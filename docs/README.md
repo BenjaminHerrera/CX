@@ -11,7 +11,7 @@ Repository Markdown is the source of truth and is included in both distribution 
 | [Getting Started](GETTING-STARTED.md) | Check prerequisites, install, choose Codex or Claude, sign in and open a project |
 | [Installation](INSTALL.md) | Custom prefixes, portable bundles, Docker/FUSE prerequisites and removal |
 | [Accounts and History Reference](ACCOUNTS.md) | Subscription/API-key profiles, authentication, shared storage and native ownership limits |
-| [Sessions](SESSIONS.md) | Open the menu, search, rename, delete and switch between saved assistants |
+| [Sessions](SESSIONS.md) | Archive, restore, search, rename, delete and switch between saved assistants |
 | [Workspaces and Environments](WORKSPACES.md) | Host/container paths, extra files, filtering and persistent development tools |
 | [SSH and Remote Files](SSH.md) | Connect through an alias, hand off authentication, use commands and mount server files |
 | [Watch for Changes](WATCH.md) | Follow GitHub, commands and files from a background monitor |
@@ -50,9 +50,10 @@ or make remote commands read-only when a file mount is read-only. See the
 ## Validation and Versions
 
 The multi-CLI and menu integration is merged into `main`; `v2` is no longer
-the implementation base. The current package version is **2.2.1**, including
-deferred cleanup for Claude session deletion and stable identities for
-switching back to running Claude sessions.
+the implementation base. The current package version is **2.3.0**, with
+archive/restore for both CLIs and automatic Sessions routing for normal managed
+local and SSH launches. The owner reported all live acceptance cases passing
+for both CLIs and editions; see the [CX-22 validation record](MAINTAINING.md#cx-22-archive-and-routing-validation).
 Use [Upgrade and Back Up](UPGRADING.md) for the current source workflow.
 
 Version 2.2.0 includes [`cx-watch`](WATCH.md),

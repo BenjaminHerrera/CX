@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-- Target v2.3.0 with CX-22 session archiving and retrieval. Use `a` to archive
+## 2.3.0 — 2026-12-04
+
+- Add CX-22 session archiving and retrieval. Use `a` to archive
   stopped conversations, `u` to restore only, and Enter to restore and resume.
   Codex uses native archive RPCs; Claude stores CX-owned archive metadata.
 - Open Sessions for normal managed local and SSH interactive launches, including
@@ -12,6 +14,10 @@
   Claude's native agent selection across New Conversation and same-CLI resume.
 - Route Codex sandbox and approval options into Sessions and retain their long,
   short, equals, and attached forms when starting or resuming conversations.
+
+- Verify live archive/routing workflows for Codex and Claude, locally and over
+  SSH, in installed and portable editions through owner-reported acceptance.
+  See the [CX-22 validation record](docs/MAINTAINING.md#cx-22-archive-and-routing-validation).
 
 ## 2.2.1 — 2026-11-24
 

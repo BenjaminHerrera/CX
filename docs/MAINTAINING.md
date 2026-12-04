@@ -137,12 +137,12 @@ cd dist
 sha256sum -c SHA256SUMS
 ```
 
-For version 2.2.0 the outputs are:
+For version 2.3.0 the outputs are:
 
 ```text
 dist/
-├── cx-2.2.0-install.tar.gz
-├── cx-2.2.0-portable.tar.gz
+├── cx-2.3.0-install.tar.gz
+├── cx-2.3.0-portable.tar.gz
 └── SHA256SUMS
 ```
 
@@ -303,6 +303,24 @@ Provider authentication and live SSH execution remain unverified for CX-13.
 
 ## CX-22 Archive and Routing Validation
 
+On December 4, 2026, the owner reported **all PASS** for the live checklist
+at implementation commit `8ef71f74b3cca82080227bb1af9044d2db72331b`,
+merged through [PR #23](https://github.com/BenjaminHerrera/CX/pull/23).
+
+| Edition | Codex local | Claude local | Codex SSH | Claude SSH |
+|---|---|---|---|---|
+| Installed | PASS | PASS | PASS | PASS |
+| Portable | PASS | PASS | PASS | PASS |
+
+These are owner-reported Docker/provider/SSH results, recorded in the
+[acceptance comment](https://github.com/BenjaminHerrera/CX/pull/23#issuecomment-7427035225);
+the reviewer did not independently execute those live checks or receive host
+logs. Reviewer-run checks passed: 52 menu/controller tests, 6 PTY routing tests,
+33 account/adapter checks, 4 archive checks, and documentation/whitespace checks.
+The release preparation changes versions and documentation; it does not alter
+the accepted archive/routing behavior. This evidence does not establish
+unrelated SSHFS/FUSE, Windows Terminal, or live scheduler compatibility.
+
 The implementation was checked with native Codex 0.174.0 using disposable
 histories and no model requests. The native protocol schema accepts
 `thread/archive` and `thread/unarchive` with a full `threadId`. The native
@@ -330,8 +348,8 @@ terminal, MCP, account and package suites retain their individual scope.
 
 ### Owner Docker and SSH Checks
 
-Live Docker, provider conversations, and a real SSH host remain pending for
-CX-22. Use disposable conversations to supply those results.
+The owner reported the following checklist passing for CX-22. Use disposable
+conversations to reproduce it when upgrading or testing another host.
 
 1. Build the image from the implementation checkout. Create both archives with
    `./scripts/package.sh --output /tmp/cx22-packages`, extract each to a fresh
