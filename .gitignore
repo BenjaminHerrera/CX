@@ -1,5 +1,6 @@
 /data/
 /dist/
+/_notes/
 *.log
 /.cx-test-*/
 /.cx-live-*/
