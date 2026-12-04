@@ -2,19 +2,22 @@
 
 [Handbook home](README.md) · [Installation reference](INSTALL.md#updates)
 
-## Pending v2.3.0 Session Management
+## Upgrade to v2.3.0
 
-CX-22 adds archive/restore actions and routes normal local interactive launches
-to Sessions. Update the host program and restart CX to load the supervisor and
-history helper changes. The implementation keeps VERSION at the current
-released value during review. See [Archive and Retrieve](SESSIONS.md#archive-and-retrieve).
+v2.3.0 adds archive/restore actions for both CLIs and routes normal managed
+local and SSH interactive launches to Sessions. Update the host program and
+rebuild the image together, then restart CX to load the supervisor, history
+helper and MCP version updates. Press `n` to start fresh, `a` to archive,
+`u` to restore only, or Enter to restore and resume. Codex uses native archive
+operations; Claude archive metadata controls CX visibility while preserving
+native transcripts and indexes. See [Archive and Retrieve](SESSIONS.md#archive-and-retrieve).
 
 ## Update from an Earlier CX Checkout
 
 The multi-CLI and session-menu work formerly developed on `v2` is now merged
 into `main`. New installations and upgrades should use `main`. The branch name
 did not itself assign a semantic release number. The current package version
-is **2.2.1**. No published release archive is required to
+is **2.3.0**. Download the [v2.3.0 release](https://github.com/BenjaminHerrera/CX/releases/tag/v2.3.0) or
 install from source.
 
 1. Exit running CX sessions and stop other writers before moving/backing up data.
@@ -26,7 +29,7 @@ git switch main
 git pull --ff-only
 ./install.sh
 cx --version
-# Expected: cx 2.2.1
+# Expected: cx 2.3.0
 cx --doctor
 ```
 

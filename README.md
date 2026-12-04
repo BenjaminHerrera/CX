@@ -31,9 +31,10 @@ with that pair or select it in the account picker. The
 [Getting Started guide](docs/GETTING-STARTED.md) walks through both choices.
 
 The `v2` integration is now on `main`. Use `main` for installs and new work;
-the package version is **2.2.1**. This release fixes Claude session deletion
-while another assistant is open and restores running Claude sessions when
-selecting their history rows. Update the program and rebuild the image; see
+the package version is **2.3.0**. Archive and restore conversations from Sessions,
+which now opens automatically for normal managed local and SSH launches.
+Download the [v2.3.0 release](https://github.com/BenjaminHerrera/CX/releases/tag/v2.3.0)
+or install from source. Update the program and rebuild the image; see
 [upgrading](docs/UPGRADING.md) for the steps.
 
 ## Everyday Use
@@ -48,9 +49,10 @@ cx . --ssh my-server --remote-dir /remote/projects/app --ssh-mount
 ```
 
 Inside an interactive session, press **Ctrl-]**, then **s** for Sessions.
-Use arrows to highlight a named conversation, `r` to rename, or `d` to delete
-with confirmation. Enter queues resume; exit the current assistant cleanly
-to complete the switch. [Sessions](docs/SESSIONS.md) explains filters, account
+Use arrows to highlight a named conversation, `a` to archive, `u` to restore,
+`r` to rename, or `d` to delete with confirmation. Enter restores/resumes the
+selected conversation; previous assistants retain their saved process and draft.
+Press `n` to start a new conversation. [Sessions](docs/SESSIONS.md) explains filters, account
 changes, shared-history deletion and all shortcuts.
 
 ```text
@@ -69,7 +71,7 @@ and Claude histories remain separate, and native ownership restrictions apply.
 | Task | Guide |
 |---|---|
 | Install, sign in and run a first session | [Getting Started](docs/GETTING-STARTED.md) |
-| Resume, rename, switch or delete conversations | [Sessions](docs/SESSIONS.md) |
+| Archive, restore, resume, rename or delete conversations | [Sessions](docs/SESSIONS.md) |
 | Bring ordinary Codex/Claude conversations into CX | [Import Native Sessions](docs/IMPORTING.md) |
 | Share files and keep tools between runs | [Workspaces and Environments](docs/WORKSPACES.md) |
 | Use an SSH alias and browse server files | [SSH and Remote Files](docs/SSH.md) |
