@@ -26,6 +26,7 @@ if(args[0]==='inspect'){
 if(args[0]==='image'&&args.includes('--format'))console.log(args.some(a=>a.includes('io.cx.ssh-agents'))?(process.env.CX_TEST_OLD_SSH_IMAGE?'1':'2'):(process.env.CX_TEST_OLD_IMAGE?'0':'1'));
 if(args.includes('/opt/cx-mcp-check.mjs')&&process.env.CX_TEST_PREFLIGHT_FAIL){console.error('adapter_permission: EACCES fixture');process.exit(31);}
 if(args.includes('/cx-connection')&&args.includes('CX_AGENT='+process.env.CX_TEST_CONNECTION_FAIL))process.exit(31);
+if(args.includes('/opt/cx-session-tools/cx-session-menu.mjs'))console.log('{"rows":[]}');
 if(args[0]==='run'&&process.env.CX_TEST_EXIT)process.exit(Number(process.env.CX_TEST_EXIT));
 if(args[0]==='run'&&process.env.CX_TEST_LIVE_DIR&&!fs.readdirSync(process.env.CX_TEST_LIVE_DIR).length)process.exit(77);
 `,{mode:0o755});
@@ -308,10 +309,27 @@ check('fresh portable and installed editions select their managed data defaults'
   assert.equal(fs.existsSync(path.join(home,'.local/share/cx/data/history/claude/projects')),true);
 });
 check('interactive picker always appears, filters by CLI and handles cancellation',()=>{
-  const runner=path.join(temp,'picker');fs.writeFileSync(runner,'#!/bin/bash\nexec "$CX_TEST_LAUNCHER" "$CX_TEST_PROJECT" ${CX_TEST_FILTER:+--agent} ${CX_TEST_FILTER:+"$CX_TEST_FILTER"}\n',{mode:0o755});
+  const runner=path.join(temp,'picker');fs.writeFileSync(runner,'#!/bin/bash\nexec "$CX_TEST_LAUNCHER" "$CX_TEST_PROJECT" ${CX_TEST_FILTER:+--agent} ${CX_TEST_FILTER:+"$CX_TEST_FILTER"} --version\n',{mode:0o755});
   const pty=(input,filter='')=>spawnSync('script',['-q','-e','-c','exec "$CX_TEST_PICKER"','/dev/null'],{env:{...env,CX_TEST_PICKER:runner,CX_TEST_FILTER:filter},input,encoding:'utf8',timeout:10000});
   let r=pty('1\n');assert.equal(r.status,0,r.stdout);assert.match(r.stdout,/Choose CLI\/account/);assert.match(r.stdout,/claude\/work/);
   r=pty('q\n','claude');assert.notEqual(r.status,0);assert.match(r.stdout,/cancelled/);assert.doesNotMatch(r.stdout,/codex\/alpha/);
+});
+
+check('startup menu routing preserves native prompts, selectors and automation',()=>{
+  const text=fs.readFileSync(launcher,'utf8'),start=text.indexOf('menu_startup() {'),end=text.indexOf('\nmain() {',start);
+  const body=text.slice(start,end)+'\nAGENT="$1"; shift; menu_startup "$@"';
+  for(const [agent,args,status] of [
+    ['codex',[],0],['claude',[],0],['codex',['--model','chosen'],0],['claude',['--model=chosen'],0],
+    ['codex',['resume'],0],['claude',['--resume'],0],
+    ['codex',['resume','11111111-1111-4111-8111-111111111111'],1],['codex',['resume','--last'],1],
+    ['claude',['--resume','11111111-1111-4111-8111-111111111111'],1],['claude',['--continue'],1],
+    ['codex',['initial prompt'],1],['claude',['initial prompt'],1],['codex',['exec','task'],1],
+    ['claude',['--print','task'],1],['claude',['-p','task'],1],['codex',['--version'],1],
+    ['codex',['--model','exec'],0],['claude',['--settings','--resume'],0],
+    ['claude',['--session-id','11111111-1111-4111-8111-111111111111'],1],
+  ]) {
+    assert.equal(spawnSync('bash',['-c',body,'cx-menu',agent,...args],{encoding:'utf8'}).status,status,agent+' '+args.join(' '));
+  }
 });
 
 // Fake native CLIs exercise the adapter itself, including stdout/status and

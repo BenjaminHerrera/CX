@@ -114,7 +114,16 @@ function claudeSession(root,id,{defer=false}={}){
     const entries=original.entries.filter(row=>!same(row.sessionId,id));
     if(entries.length!==original.entries.length)edits.push({file:index,updated:JSON.stringify({...original,entries},null,2)+'\n'});
   }
-  return transcripts.length||trees.length||edits.length?{transcripts,trees,edits}:null;
+  if(!transcripts.length&&!trees.length&&!edits.length)return null;
+  for(const metadata of ['cx-names','cx-archive']) {
+    const dir=path.join(root,metadata);directory(dir);
+    const file=path.join(dir,id+'.json'),value=stat(file);
+    if(value) {
+      if(!value.isFile())throw Error('Invalid Claude session metadata.');
+      transcripts.push(file);
+    }
+  }
+  return {transcripts,trees,edits};
 }
 async function codexSession(root,id,home,createClient){
   if(!root)return null;
@@ -259,6 +268,9 @@ export async function cleanupClaudeRemovals(root) {
     }
     directory(path.join(root,'cx-names'));
     fs.rmSync(path.join(root,'cx-names',id+'.json'),{force:true});
+    directory(path.join(root,'cx-archive'));
+    stat(path.join(root,'cx-archive',id+'.json'));
+    fs.rmSync(path.join(root,'cx-archive',id+'.json'),{force:true});
     fs.unlinkSync(path.join(root,'cx-pending-delete',id+'.json'));
   }
 }

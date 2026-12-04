@@ -77,6 +77,67 @@ class MenuTests(unittest.TestCase):
                 if status:
                     self.assertIn('History unavailable', self.menu.message)
 
+    def poll_response(self, response, operation='list', status=0):
+        self.menu.worker = Mock(returncode=status)
+        self.menu.worker.poll.return_value = status
+        self.menu.buffer = json.dumps(response).encode()
+        self.menu.started = time.monotonic()
+        self.menu.operation = operation
+        with patch('cx_sessions.os.read', return_value=b''):
+            self.menu.poll()
+
+    def test_archived_only_startup_is_discoverable_and_empty_local_start_stays_running(self):
+        (self.menu.data_home / 'profiles' / 'codex' / 'work').mkdir(parents=True)
+        self.bridge.host, self.bridge.local = '', None
+        self.bridge.start_local = Mock()
+        self.menu.start_if_empty = True
+        self.poll_response({'rows': [dict(self.menu.rows[0], archived=True)]})
+        self.assertEqual(self.menu.status_filter, 'Archived')
+        self.assertEqual(len(self.menu.rows), 1)
+        self.bridge.start_local.assert_not_called()
+        self.menu.start_if_empty = True
+        self.poll_response({'rows': []})
+        self.bridge.start_local.assert_called_once()
+        self.assertTrue(self.bridge.running)
+
+    def test_archive_and_restore_actions_protect_live_rows(self):
+        self.menu.active = ('codex', ID)
+        self.menu.handle(b'a')
+        self.assertIn('running assistant', self.menu.message)
+        self.menu.request.reset_mock()
+        self.menu.active = None
+        self.menu.handle(b'a')
+        self.menu.request.assert_called_once_with('archive', agent='codex', id=ID)
+        self.menu.rows[0]['archived'] = True
+        self.menu.handle(b'u')
+        self.menu.request.assert_called_with('restore', agent='codex', id=ID)
+
+    def test_enter_archived_restores_then_resumes_only_after_success(self):
+        (self.menu.data_home / 'profiles' / 'codex' / 'work').mkdir(parents=True)
+        self.menu.rows[0]['archived'] = True
+        self.menu.activate_selected()
+        self.menu.request.assert_called_with('restore', agent='codex', id=ID)
+        self.bridge.spawn.assert_not_called()
+        self.poll_response({'error': 'Native archive failed'}, operation='restore', status=1)
+        self.bridge.spawn.assert_not_called()
+        self.assertIsNone(self.menu.restore_then_resume)
+        self.menu.activate_selected()
+        self.poll_response({'ok': True}, operation='restore')
+        self.bridge.spawn.assert_called_once()
+        self.assertEqual(self.menu.active, ('codex', ID))
+
+    def test_new_conversation_preserves_options_and_saved_draft(self):
+        old = self.bridge.local
+        self.bridge.launcher = ['/cx', '/project', '--agent', 'codex', '--account', 'work', '--model', 'chosen']
+        self.menu.active = ('codex', ID)
+        self.menu.handle(b'n')
+        self.assertIs(self.menu.saved[('codex', ID)]['item'], old)
+        self.assertIn('--model', self.bridge.launcher)
+        self.assertIn('chosen', self.bridge.launcher)
+        self.assertNotIn('resume', self.bridge.launcher)
+        self.assertIsNone(self.menu.active)
+        self.bridge.spawn.assert_called_once()
+
     def test_pagination_deletion_refresh_and_empty_state(self):
         self.menu.rows = [dict(self.menu.rows[0], id=f'{i:08x}-1111-4111-8111-111111111111') for i in range(50)]
         self.menu.handle(b'\x1b[6~')

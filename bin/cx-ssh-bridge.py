@@ -523,6 +523,7 @@ class Bridge:
         self.switch_focus('local')
         offer_sessions, self.offer_sessions = self.offer_sessions, False
         if offer_sessions and not self.local and not self.menu.opened and not self.help.opened:
+            self.open_requested_menu = False
             self.menu.open(start_if_empty=True)
         else:
             self.notice('Remote shell ready. Starting/resuming assistant.')
@@ -1280,6 +1281,9 @@ class Bridge:
                                 self.menu.release()
                                 if self.menu.handoff(self.result):
                                     continue
+                                if (not self.menu.route_on_exit and not self.menu.saved and not self.menu.opened
+                                        and not self.pending and not self.interactive):
+                                    return
                                 self.menu.active, self.menu.live_row = None, None
                                 if self.menu.opened:
                                     self.menu.active = None
@@ -1300,6 +1304,11 @@ class Bridge:
                                     continue
                                 if self.pending or self.interactive:
                                     self.notice('Assistant exited; live remote state is retained. Ctrl-] s selects a session; Ctrl-] q explicitly exits CX.')
+                                    continue
+                                if self.menu.route_on_exit:
+                                    self.menu.open()
+                                    self.menu.message = 'Assistant exited. Enter resumes; n starts a new conversation; Esc/q closes Sessions.'
+                                    self.menu.draw()
                                     continue
                             return
 

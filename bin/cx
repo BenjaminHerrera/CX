@@ -61,7 +61,9 @@ Account selection:
   cx consumes that first --; use -- -- to forward a native CLI separator.
   Login/status/logout apply only to the selected account. API-key profiles use
   Codex's native stdin login or Claude's hidden terminal prompt.
-  Managed interactive resume opens Sessions for either CLI.
+  Normal managed interactive launches open Sessions for either CLI.
+  n starts fresh; a archives stopped rows; u restores; Enter restores/resumes.
+  Explicit prompts, exec/print, and resume IDs keep their native launch path.
   Explicit IDs and --last use native resume; native account checks still apply.
   Histories are shared among accounts of the same CLI; credentials/settings
   remain private. Do not edit one conversation concurrently. Both CLIs use
@@ -86,7 +88,7 @@ Environment:
   / searches; Tab and Left/Right change CLI/status/sort; Ctrl-O changes density.
   F2 shows/hides internal reviewer threads (hidden initially).
   Name sort and compact rows are initial defaults; metadata is right-aligned.
-  Arrows/Page keys move; Enter switches immediately; r renames; d/Delete confirms
+  Arrows/Page keys move; Enter restores/switches; n starts a new conversation; r renames; d/Delete confirms
   deletion shared by all accounts of that CLI; Esc/q closes; f refreshes.
   Previous assistants stay alive; running rows restore their saved screen/draft.
   Busy SSH/authentication blocks switching. Ctrl-] q exits all saved assistants.
@@ -1033,6 +1035,31 @@ interactive_session() {
     return 0
 }
 
+menu_startup() {
+    # Only option-only interactive invocations may open the startup menu.
+    # Positional prompts and native selectors keep their explicit intent.
+    while (($#)); do
+        case "$1" in
+            resume) [[ "$AGENT" == codex ]] || return 1; shift ;;
+            --resume|-r)
+                shift
+                if (($#)) && [[ "$1" != -* ]]; then return 1; fi ;;
+            -c)
+                [[ "$AGENT" != claude && $# -ge 2 ]] || return 1
+                shift 2 ;;
+            --model|-m|--config|--profile|-p|--enable|--disable|-C|--cd|--name|-n|--agents|--agent|--settings|--setting-sources|--permission-mode|--mcp-config|--add-dir|--add-file|--append-system-prompt|--system-prompt|--effort)
+                (($# >= 2)) || return 1
+                [[ "$1" != -p || "$AGENT" != claude ]] || return 1
+                shift 2 ;;
+            --model=*|--config=*|--profile=*|--enable=*|--disable=*|--cd=*|--name=*|--agents=*|--agent=*|--settings=*|--setting-sources=*|--permission-mode=*|--mcp-config=*|--add-dir=*|--add-file=*|--append-system-prompt=*|--system-prompt=*|--effort=*)
+                shift ;;
+            --all|--include-non-interactive|--search|--no-alt-screen|--verbose)
+                shift ;;
+            *) return 1 ;;
+        esac
+    done
+}
+
 main() {
     umask 077
     if [[ "${1:-}" == accounts ]]; then shift; accounts_command "$@"; return; fi
@@ -1130,15 +1157,13 @@ main() {
         command -v sshfs >/dev/null || die "--ssh-mount requires sshfs on the host."
         command -v fusermount3 >/dev/null || command -v fusermount >/dev/null || die "--ssh-mount requires fusermount3 or fusermount on the host."
     fi
-    local session_interactive=true argument
+    local session_interactive=true
     interactive_session "${forwarded[@]}" || session_interactive=false
     if [[ -t 0 && -t 1 && "$session_interactive" == true && "$LEGACY_ACCOUNT" == false && "${CX_SESSION_SUPERVISED:-}" != 1 ]]; then
-        local -a picker_args=()
-        for argument in "${forwarded[@]}"; do
-            case "$argument" in --all|--include-non-interactive) ;; *) picker_args+=("$argument") ;; esac
-        done
-        if ((${#picker_args[@]} == 1)) && [[ "${picker_args[0]}" == resume || "${picker_args[0]}" == --resume ]]; then
-            export CX_SESSION_OPEN=1
+        if menu_startup "${forwarded[@]}"; then
+            export CX_SESSION_OPEN=1 CX_SESSION_ROUTE=1
+        else
+            unset CX_SESSION_OPEN CX_SESSION_ROUTE
         fi
         export CX_SESSION_MENU=1 CX_SESSION_SUPERVISED=1 CX_DATA_HOME="$DATA_HOME" CX_AGENT="$AGENT" CX_ACCOUNT="$ACCOUNT" CX_SELECTED_PROFILE="$HOST_CODEX_HOME"
     fi
@@ -1155,7 +1180,7 @@ main() {
         local -a ssh_selection=()
         [[ "$LEGACY_ACCOUNT" == true ]] || ssh_selection=(--agent "$AGENT" --account "$ACCOUNT")
         local start_sessions=0
-        if [[ "${CX_SESSION_MENU:-}" == 1 ]] && ((${#forwarded[@]} == 0)); then
+        if [[ "${CX_SESSION_MENU:-}" == 1 && "${CX_SESSION_ROUTE:-}" == 1 ]]; then
             start_sessions=1
         fi
         exec env "CX_SSH_START_SESSIONS=$start_sessions" "CX_AGENT=$AGENT" "CX_ACCOUNT=$ACCOUNT" "CX_SELECTED_PROFILE=$HOST_CODEX_HOME" "CX_SSH_MOUNT_REQUEST=${mount_mode}" "CX_SSH_MCP=${ssh_mcp}" "CX_SLURM_INTERACTIVE_DIR=${slurm_interactive_dir}" "CX_SLURM_JOB_ID_PATTERN=${slurm_job_pattern}" python3 "$CX_ROOT/bin/cx-ssh-bridge.py" "$ssh_host" "$remote_dir" \

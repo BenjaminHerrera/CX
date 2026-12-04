@@ -10,6 +10,12 @@ provider ownership restrictions.
 
 ## Open the Menu
 
+Normal managed interactive launches open Sessions after account selection.
+Ordinary options such as `--model` keep this routing. Successful empty discovery
+starts a new conversation; archived-only history opens the Archived view.
+Discovery failures stay visible, with `f` to retry discovery or `n` to
+deliberately start fresh.
+
 Inside an interactive managed CX session, press **Ctrl-]**, release it, then
 **s**. This works in local and SSH mode. From your host terminal:
 
@@ -62,7 +68,10 @@ names remain separate conversations; check their CLI and ID.
 | Tab, then Left / Right | Change CLI, active/archived status or sort control |
 | Ctrl-O | Toggle comfortable/dense rows |
 | F2 | Show/hide internal Codex reviewer/subagent threads |
-| Enter | Choose the highlighted conversation for native resume |
+| Enter | Restore an archived conversation if needed, then resume or restore its saved process |
+| `n` | Start a new conversation with the current CLI/account and applicable launch options |
+| `a` | Archive the selected stopped conversation |
+| `u` | Restore the selected archived conversation without starting it |
 | `r` | Rename; Ctrl-U clears, Enter saves, Esc cancels |
 | `d` or Delete | Request deletion; `y` confirms, `n` or Esc cancels |
 | `f` | Refresh the list |
@@ -121,6 +130,32 @@ exits CX, including from the menu, and stops all its assistants. To finish one
 assistant, return to it and exit using its native controls. If others remain,
 CX opens Sessions so you can select one. Running conversations cannot be deleted
 from the menu, and saved Claude writers retain their history leases.
+
+## Archive and Retrieve
+
+Press `a` on a stopped conversation to move it from Active into Archived.
+Use the status filter to select Archived or All, then search by title, project,
+CLI, or full UUID. Press `u` to restore it to Active without launching an
+assistant. Press Enter on an archived row to restore it and then resume with
+the chosen account. A failed restore stays visible and never starts a resume.
+
+Codex uses its native `thread/archive` and `thread/unarchive` operations.
+Claude archive state is private CX metadata shared among its managed accounts.
+Its transcript and native indexes stay in place, so Claude's own history can
+still show a CX-archived conversation. Archive state survives CX restarts.
+Archive and restore preserve UUIDs and saved titles. Running/saved assistants
+and rows without a native ID must exit before archiving. Pending deletions
+cannot be restored.
+
+Press `n` from Sessions to start fresh. The current assistant, if any, is saved.
+When a normally routed assistant exits, Sessions opens again. Esc/q exits
+a local CX instance when no assistant is available to restore; in SSH mode it
+returns to the existing remote pane. Ctrl-] q exits CX explicitly.
+
+Explicit prompts, exec/print/piped runs, full resume UUIDs, `--last`, native
+continue modes, authentication and maintenance commands keep their explicit
+launch path. Legacy `CX_CODEX_HOME` launches retain native behavior. After a
+login/status command finishes, launch CX normally to enter Sessions.
 
 ## Rename or Delete
 

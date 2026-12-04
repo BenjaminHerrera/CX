@@ -300,3 +300,68 @@ to a loopback model simulator, called the actual source adapter, and returned
 the simulated Unix-socket bridge's response. Each client sent exactly one
 status request. The fixture uses disposable homes and synthetic API keys.
 Provider authentication and live SSH execution remain unverified for CX-13.
+
+## CX-22 Archive and Routing Validation
+
+The implementation was checked with native Codex 0.174.0 using disposable
+histories and no model requests. The native protocol schema accepts
+`thread/archive` and `thread/unarchive` with a full `threadId`. The native
+fixture archives, restarts its history client, unarchives, and compares UUID,
+title and transcript contents. Claude archive fixtures preserve transcript
+and native index bytes and verify CX-owned metadata across a fresh helper.
+Claude Code 2.1.323 is the configured image baseline.
+
+Run the focused checks from the implementation checkout:
+
+```bash
+node tests/session-menu.mjs
+CX_NATIVE_HISTORY=1 node tests/session-archive.mjs
+python3 -B tests/session-routing.py
+python3 -B tests/session_menu.py
+node tests/accounts.mjs
+node tests/sessions.mjs
+```
+
+The PTY routing suite uses fake Docker and SSH with real host supervisors.
+It covers both CLIs in local/SSH mode, model options, startup selection, new
+conversations, assistant exit, empty/archived-only history, explicit tasks,
+native selectors, discovery failure and explicit quit. The existing SSH,
+terminal, MCP, account and package suites retain their individual scope.
+
+### Owner Docker and SSH Checks
+
+Live Docker, provider conversations, and a real SSH host remain pending for
+CX-22. Use disposable conversations to supply those results.
+
+1. Build the image from the implementation checkout. Create both archives with
+   `./scripts/package.sh --output /tmp/cx22-packages`, extract each to a fresh
+   directory, and install the install edition under a temporary prefix using
+   its `install.sh --no-build --prefix PREFIX`. Use `PREFIX/bin/cx` and the
+   portable edition's `./cx` as the two launchers in the steps below.
+2. For each edition, select a separate disposable `CX_DATA_HOME`, add a
+   subscription profile with `accounts add --agent CLI --account smoke --auth
+   subscription`, and use its explicit `--login` command. Repeat with Codex
+   and Claude. Authentication stays in the native CLI.
+3. Launch `PROGRAM PROJECT --agent CLI --account smoke --model MODEL`. On
+   empty history the assistant should start. Send a short message and exit
+   that disposable conversation. Sessions should return. Rename the row
+   `CX-22 smoke`, then press `a` and confirm it leaves Active.
+4. Select Archived, search for `CX-22 smoke`, and press `u`. Confirm the row
+   returns to Active without an assistant launch. Archive again, restart CX,
+   and confirm archived-only discovery exposes the Archived view. Press Enter
+   to restore and resume. Confirm the previous message, title and UUID remain.
+5. Open Sessions while that assistant runs. Confirm archive is refused for its
+   running row. Press `n` to start another conversation, then select the saved
+   running row and verify its process and draft are retained. Delete only the
+   disposable stopped conversation. A Claude pending-deletion row must stay
+   hidden and unavailable for restore.
+6. Repeat the routing/archive sequence using `--ssh ALIAS --remote-dir DIR`
+   on an authorized test host. Complete login/MFA and shell-startup prompts
+   directly. Sessions must appear after readiness without another keypress.
+   Verify opening the menu leaves an existing command or idle allocation under
+   the same bridge ownership and never replays it. Record local/SSH and
+   install/portable results for each CLI independently.
+7. Confirm explicit prompt, full resume UUID, `--last`, exec/print, login,
+   auth-status, `test_connection`, shell and help commands follow their
+   explicit launch paths. Ctrl-] q must exit. Record native versions, any
+   discovery errors, and the exact implementation SHA alongside the results.

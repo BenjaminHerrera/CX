@@ -15,12 +15,13 @@ class LocalBridge(module.Bridge):
     def __init__(self, *args):
         super().__init__(*args)
         self.focus = 'local'
+        self.ready = True
         self.terminal.display.label = self.assistant_label
 
     def connect(self):
         self.focus = 'local'
         if os.environ.get('CX_SESSION_OPEN') == '1':
-            self.menu.open()
+            self.menu.open(start_if_empty=True)
         else:
             self.start_local()
 

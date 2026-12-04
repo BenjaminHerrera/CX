@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Target v2.3.0 with CX-22 session archiving and retrieval. Use `a` to archive
+  stopped conversations, `u` to restore only, and Enter to restore and resume.
+  Codex uses native archive RPCs; Claude stores CX-owned archive metadata.
+- Open Sessions for normal managed local and SSH interactive launches, including
+  model options. Offer archived-only retrieval, a New Conversation action, and
+  return to Sessions after normal exit while preserving explicit task/resume intent.
+
 ## 2.2.1 — 2026-11-24
 
 - Match ordinary fresh Claude sessions to their history rows using a native

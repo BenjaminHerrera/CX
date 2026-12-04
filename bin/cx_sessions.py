@@ -76,6 +76,8 @@ class SessionMenu:
         self.opened = False
         self.rows, self.cursor, self.top = [], 0, 0
         self.start_if_empty = False
+        self.restore_then_resume = None
+        self.route_on_exit = os.environ.get('CX_SESSION_ROUTE') == '1'
         self.all_rows = None
         self.query, self.cli_filter, self.status_filter, self.sort = '', 'All', 'Active', 'Name'
         self.control = None
@@ -143,6 +145,13 @@ class SessionMenu:
         row = self.selected()
         if not row or self.worker:
             return
+        if row.get('archived'):
+            self.restore_then_resume = dict(row)
+            self.request('restore', agent=row['agent'], id=row['id'])
+            return
+        self.select_account(row)
+
+    def select_account(self, row):
         account = os.environ.get('CX_ACCOUNT')
         accounts = self.accounts(row['agent'])
         if self.key(row) in self.saved:
@@ -159,12 +168,18 @@ class SessionMenu:
         self.operation = op
         if op == 'list':
             values['includeInternal'] = self.include_internal
+        if op in ('archive', 'restore'):
+            protected = set(self.saved)
+            if self.active and self.bridge.local:
+                protected.add(self.active)
+            values['protectedSessions'] = [dict(agent=agent,id=id) for agent,id in protected]
         try:
             self.worker = subprocess.Popen([self.bridge.launcher[0], 'sessions', 'menu-backend'],
                                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
             self.worker.stdin.write((json.dumps(dict(op=op, **values))+'\n').encode())
             self.worker.stdin.close()
         except OSError:
+            self.restore_then_resume = None
             if self.worker:
                 try:
                     self.worker.terminate()
@@ -189,6 +204,7 @@ class SessionMenu:
             chunk = None
         if len(self.buffer) > 4*1024*1024 or time.monotonic()-self.started > 120:
             self.worker.terminate()
+            self.restore_then_resume = None
             self.message = 'History operation timed out/exceeded its limit; outcome unknown. No automatic retry.'
             self.worker.stdout.close()
             self.worker = None
@@ -213,15 +229,24 @@ class SessionMenu:
                 self.replace(rows)
                 if self.start_if_empty:
                     self.start_if_empty = False
-                    eligible = any(self.accounts(agent) for agent in {row['agent'] for row in self.rows})
+                    eligible = [row for row in rows if self.accounts(row['agent'])]
+                    if eligible and not self.rows and any(row.get('archived') for row in eligible):
+                        self.status_filter = 'Archived'
+                        self.apply_filters()
+                        self.message = 'Archived conversations available. Enter restores and resumes; u restores only; n starts fresh.'
                     if self.opened and not eligible and self.bridge.ready and not self.bridge.local:
-                        self.close()
+                        self.close(launching=True)
                         self.bridge.start_local()
                         return
+            elif self.operation == 'restore' and self.restore_then_resume:
+                row, self.restore_then_resume = self.restore_then_resume, None
+                row['archived'] = False
+                self.select_account(row)
             else:
                 self.deferred_notice = bool(response.get('deferred'))
                 self.request('list')  # Discovery only; mutations are never replayed.
         except (ValueError, KeyError, TypeError):
+            self.restore_then_resume = None
             self.message = clean(response.get('error', 'History operation failed; refresh before another action.') if 'response' in locals() else 'Invalid history response; outcome unknown. No automatic retry.')
         self.draw()
 
@@ -238,7 +263,7 @@ class SessionMenu:
         self.request('list')
         self.draw()
 
-    def close(self):
+    def close(self, launching=False):
         self.start_if_empty = False
         if not self.bridge.local and self.saved and not self.queued:
             # A failed new resume must not turn Esc into termination of the
@@ -250,8 +275,11 @@ class SessionMenu:
             return
         self.opened = False
         self.bridge.terminal.switch(*self.previous)
-        if not self.bridge.local and not self.bridge.host and not self.queued:
-            self.bridge.running, self.bridge.result = False, 130
+        if not self.bridge.local and not self.queued and not launching:
+            if self.bridge.host:
+                self.bridge.switch_focus('remote')
+            else:
+                self.bridge.running, self.bridge.result = False, 130
 
     def move(self, delta):
         self.cursor = max(0, min(len(self.rows)-1, self.cursor+delta))
@@ -279,8 +307,23 @@ class SessionMenu:
         if saved and saved['account'] != account:
             self.message = 'Switch refused: this conversation is already running with account '+str(saved['account'])+'. Select its running session instead.'
             return
+        self.route_on_exit = True
         self.queued = (dict(row), account)
         if bridge.local:
+            self.park()
+        self.close()
+        self.handoff(0)
+
+    def new_conversation(self):
+        if self.worker:
+            return
+        if not self.can_switch():
+            self.message = 'Return to assistant focus after remote work finishes before starting a conversation.'
+            return
+        self.route_on_exit = True
+        self.queued = (dict(agent=os.environ.get('CX_AGENT', 'codex'), id=None),
+                       os.environ.get('CX_ACCOUNT'))
+        if self.bridge.local:
             self.park()
         self.close()
         self.handoff(0)
@@ -339,11 +382,18 @@ class SessionMenu:
         self.queued = None
         args = self.bridge.launcher
         mounts, config = [], []
-        config_flags = ({'-c', '--config', '--profile', '--enable', '--disable', '-C', '--cd'}
-                        if row['agent'] == 'codex' else {'--settings', '--setting-sources', '--permission-mode'})
+        config_flags = ({'-c', '--config', '--profile', '--enable', '--disable', '-C', '--cd', '--model', '-m', '-p', '--sandbox', '--ask-for-approval'}
+                        if row['agent'] == 'codex' else {'--settings', '--setting-sources', '--permission-mode', '--mcp-config', '--model', '-m', '--effort', '--agents', '--agent', '--append-system-prompt', '--system-prompt'})
         same_agent = row['agent'] == os.environ.get('CX_AGENT')
+        config_switches = {'--search', '--no-alt-screen'} if row['agent'] == 'codex' else {'--verbose'}
         index = 2
         while index < len(args):
+            if args[index] in ('--agent', '--account'):
+                index += 2
+                continue
+            if args[index].startswith(('--agent=', '--account=')):
+                index += 1
+                continue
             if args[index] in ('--add-dir', '--add-file') and index+1 < len(args):
                 mounts.extend(args[index:index+2]); index += 2
             else:
@@ -351,17 +401,23 @@ class SessionMenu:
                     mounts.append(args[index])
                 if same_agent:
                     flag = args[index].split('=', 1)[0]
-                    if flag in config_flags:
+                    if flag in config_switches:
+                        config.append(args[index])
+                    elif flag in config_flags:
                         config.append(args[index])
                         if '=' not in args[index] and index+1 < len(args):
                             config.append(args[index+1])
                             index += 1
                 index += 1
         agent = row['agent']
-        self.bridge.launcher = args[:2] + ['--agent', agent, '--account', account] + mounts + config + (['resume', row['id']] if agent == 'codex' else ['--resume', row['id']])
+        selection = (['resume', row['id']] if agent == 'codex' else ['--resume', row['id']]) if row['id'] else []
+        self.bridge.launcher = args[:2] + ['--agent', agent, '--account', account] + mounts + config + selection
+        if not row['id'] and agent == 'claude':
+            row = dict(row, id=str(uuid.uuid4()))
+            self.bridge.launcher += ['--session-id', row['id']]
         os.environ.update(CX_AGENT=agent, CX_ACCOUNT=account, CX_SELECTED_PROFILE=str(self.data_home/'profiles'/agent/account))
         self.bridge.assistant_label = agent.upper()+' / '+account
-        self.active = self.key(row)
+        self.active = self.key(row) if selection or agent == 'claude' else None
         saved = self.saved.pop(self.key(row), None)
         if saved:
             self.bridge.local, self.lease = saved['item'], saved['lease']
@@ -373,7 +429,7 @@ class SessionMenu:
             self.bridge.terminal.switch(self.bridge.local, self.bridge.assistant_label)
             self.bridge.resize()
             return True
-        self.live_row = dict(row)
+        self.live_row = dict(row) if selection else None
         # Completed assistant panes need not retain unbounded scrollback across
         # switches. The remote pane and its state are never discarded.
         terminal = self.bridge.terminal
@@ -555,8 +611,19 @@ class SessionMenu:
                 self.choose(self.target, self.account_rows[self.account_index])
         elif not self.worker and packet == b'f':
             self.request('list')
+        elif not self.worker and packet == b'n':
+            self.new_conversation()
         elif not self.worker and row:
-            if packet == b'r':
+            if packet in (b'a', b'u'):
+                if self.key(row) == self.active or self.key(row) in self.saved or row.get('local_only'):
+                    self.message = 'Exit the running assistant before archiving this conversation.'
+                elif packet == b'a' and not row.get('archived'):
+                    self.request('archive', agent=row['agent'], id=row['id'])
+                elif packet == b'u' and row.get('archived'):
+                    self.request('restore', agent=row['agent'], id=row['id'])
+                else:
+                    self.message = 'Use a to archive an active row, or u to restore an archived row.'
+            elif packet == b'r':
                 if row.get('local_only'):
                     self.message = 'This live assistant has no known native ID. Rename it using the native CLI.'
                     self.draw()
@@ -671,10 +738,11 @@ class SessionMenu:
             hints = ' y confirm · n/Esc cancel' if self.mode == 'delete' else status
             secondary = ''
         else:
-            hints = ' Enter resume · / search · r rename · d delete · Esc/q close'
+            hints = ' Enter resume/restore · n new · a archive · u restore · r rename · d delete · Esc/q close'
             secondary = ' ↑↓/PgUp/PgDn browse · Tab/←→ filters · ^O dense · F2 internal · f refresh'
             if width < 80:
-                secondary = ' ↑↓ browse · Tab/←→ filters · ^O dense · F2 internal'
+                hints = ' n new · a archive · u restore'
+                secondary = ' Enter resume · / search · Esc/q close'
         lines += [dim(separator), dim(identity), fit(status, width), dim(hints), dim(secondary)]
         data = '\033[?25l\033[2J\033[H'+'\r\n'.join(lines[:height])
         display.feed(self.owner, data.encode())
