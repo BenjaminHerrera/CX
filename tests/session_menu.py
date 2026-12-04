@@ -177,6 +177,30 @@ class MenuTests(unittest.TestCase):
                     else:
                         self.assertIn('--session-id', args[boundary+1:])
 
+    def test_codex_execution_policy_survives_new_and_same_cli_resume(self):
+        policies = [
+            ['-s', 'workspace-write', '-a', 'on-request'],
+            ['--sandbox', 'workspace-write', '--ask-for-approval', 'on-request'],
+            ['--sandbox=workspace-write', '--ask-for-approval=on-request'],
+            ['-s=workspace-write', '-a=on-request'],
+            ['-sworkspace-write', '-aon-request'],
+        ]
+        for policy in policies:
+            for action in ('new', 'resume'):
+                with self.subTest(policy=policy, action=action):
+                    self.bridge.launcher = ['/cx', '/project', '--agent', 'codex', '--account', 'work'] + policy
+                    self.menu.saved.clear()
+                    self.menu.active = None
+                    self.menu.live_row = None
+                    self.bridge.local = (77, Mock())
+                    self.menu.opened = True
+                    if action == 'new':
+                        self.menu.new_conversation()
+                    else:
+                        self.menu.choose(dict(agent='codex', id=OTHER, name='Codex'), 'work')
+                    for argument in policy:
+                        self.assertIn(argument, self.bridge.launcher)
+
     def test_new_conversation_preserves_options_and_saved_draft(self):
         old = self.bridge.local
         self.bridge.launcher = ['/cx', '/project', '--agent', 'codex', '--account', 'work', '--model', 'chosen']

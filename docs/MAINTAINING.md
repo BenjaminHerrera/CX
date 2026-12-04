@@ -323,7 +323,7 @@ node tests/sessions.mjs
 ```
 
 The PTY routing suite uses fake Docker and SSH with real host supervisors.
-It covers both CLIs in local/SSH mode, model options, startup selection, new
+It covers both CLIs in local/SSH mode, model and Codex policy options, startup selection, new
 conversations, assistant exit, empty/archived-only history, explicit tasks,
 native selectors, discovery failure and explicit quit. The existing SSH,
 terminal, MCP, account and package suites retain their individual scope.

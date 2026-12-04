@@ -321,6 +321,10 @@ check('startup menu routing preserves native prompts, selectors and automation',
   for(const [agent,args,status] of [
     ['codex',[],0],['claude',[],0],['codex',['--model','chosen'],0],['claude',['--model=chosen'],0],
     ['codex',['resume'],0],['claude',['--resume'],0],
+    ['codex',['--sandbox','workspace-write'],0],['codex',['-s','workspace-write'],0],
+    ['codex',['--ask-for-approval','on-request'],0],['codex',['-a','on-request'],0],
+    ['codex',['--sandbox=workspace-write'],0],['codex',['-aon-request'],0],
+    ['codex',['-s','workspace-write','exec','task'],1],
     ['codex',['resume','11111111-1111-4111-8111-111111111111'],1],['codex',['resume','--last'],1],
     ['claude',['--resume','11111111-1111-4111-8111-111111111111'],1],['claude',['--continue'],1],
     ['codex',['initial prompt'],1],['claude',['initial prompt'],1],['codex',['exec','task'],1],
@@ -371,7 +375,9 @@ check('interactive supervision respects task verbs, native flag values and wrapp
   const text=fs.readFileSync(launcher,'utf8'),start=text.indexOf('interactive_session() {'),end=text.indexOf('\nmain() {',start);
   const body=text.slice(start,end)+'\nAGENT="$1"; shift; interactive_session "$@"';
   for(const [agent,args,status] of [
-    ['codex',['exec','task'],1],['claude',['--print','task'],1],['claude',['-p','task'],1],
+    ['codex',['exec','task'],1],['claude',['--print','task'],1],
+    ['codex',['--sandbox','workspace-write','exec','task'],1],
+    ['codex',['-s','workspace-write','-a','on-request','exec','task'],1],['claude',['-p','task'],1],
     ['codex',['-p','native-profile'],0],['claude',['--name','exec'],0],['claude',['--agents','{}','exec','task'],1],
     ['codex',['--model','exec','a prompt'],0],['claude',['--','exec'],0],['claude',['--resume','exec'],0],
     ['claude',['--resume','fixture','--print'],1],['codex',['--','--','exec'],0]

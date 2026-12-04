@@ -10,6 +10,8 @@
   return to Sessions after normal exit while preserving explicit task/resume intent.
 - Cancel delayed restore-and-resume switches when Sessions closes, and retain
   Claude's native agent selection across New Conversation and same-CLI resume.
+- Route Codex sandbox and approval options into Sessions and retain their long,
+  short, equals, and attached forms when starting or resuming conversations.
 
 ## 2.2.1 — 2026-11-24
 

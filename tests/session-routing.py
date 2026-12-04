@@ -132,6 +132,25 @@ exec /bin/bash "$@"
                     self.close()
                     self.output = b''
 
+    def test_codex_policy_options_route_to_sessions_locally_and_over_ssh(self):
+        policies = [
+            ['--sandbox', 'workspace-write'], ['--ask-for-approval', 'on-request'],
+            ['-s', 'workspace-write'], ['-a', 'on-request'],
+            ['--sandbox=workspace-write'], ['--ask-for-approval=on-request'],
+            ['-sworkspace-write'], ['-aon-request'],
+        ]
+        for policy in policies:
+            for ssh in (False, True):
+                with self.subTest(policy=policy, ssh=ssh):
+                    row = dict(agent='codex', id=ID, name='Policy fixture', archived=False)
+                    self.launch('codex', policy, ssh=ssh, rows=[row])
+                    self.until(b'Policy fixture')
+                    self.assertNotIn(b'ASSISTANT START', self.output)
+                    os.write(self.master, b'\x1dq')
+                    self.process.wait(timeout=8)
+                    self.close()
+                    self.output = b''
+
     def test_empty_history_starts_fresh_and_archived_only_history_is_visible(self):
         self.launch('codex')
         self.until(b'ASSISTANT START')
@@ -162,7 +181,11 @@ exec /bin/bash "$@"
         self.assertEqual(self.process.wait(timeout=8), 17)
 
     def test_explicit_task_and_resume_uuid_bypass_startup_menu(self):
-        for arguments in (['an initial task'], ['resume', ID], ['resume', '--last']):
+        for arguments in (['an initial task'], ['resume', ID], ['resume', '--last'],
+                          ['-s', 'workspace-write', '-a', 'on-request', 'an initial task'],
+                          ['--sandbox=workspace-write', 'an initial task'],
+                          ['-s', 'workspace-write', '-a', 'on-request', 'exec', 'task'],
+                          ['--sandbox', 'workspace-write', 'exec', 'task']):
             with self.subTest(arguments=arguments):
                 self.launch('codex', arguments, rows=[dict(agent='codex', id=ID, name='Must stay hidden')])
                 self.until(b'ASSISTANT START')

@@ -11,7 +11,9 @@ provider ownership restrictions.
 ## Open the Menu
 
 Normal managed interactive launches open Sessions after account selection.
-Ordinary options such as `--model` keep this routing. Successful empty discovery
+Ordinary options such as `--model`, Codex `--sandbox` / `-s`, and
+`--ask-for-approval` / `-a` keep this routing. Sandbox and approval policies
+are retained for New Conversation and same-CLI resume. Successful empty discovery
 starts a new conversation; archived-only history opens the Archived view.
 Discovery failures stay visible, with `f` to retry discovery or `n` to
 deliberately start fresh.

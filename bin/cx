@@ -1024,7 +1024,7 @@ interactive_session() {
                 shift
                 if (($#)) && [[ "$1" != -* ]]; then shift; fi
                 continue ;;
-            --model|-m|-c|--config|--profile|--enable|--disable|-C|--cd|--name|-n|--agents|--agent|--settings|--setting-sources|--permission-mode|--mcp-config|--add-dir|--add-file|--append-system-prompt|--system-prompt|--effort|--session-id)
+            --model|-m|-c|--config|--profile|--enable|--disable|-s|--sandbox|-a|--ask-for-approval|-C|--cd|--name|-n|--agents|--agent|--settings|--setting-sources|--permission-mode|--mcp-config|--add-dir|--add-file|--append-system-prompt|--system-prompt|--effort|--session-id)
                 shift; (($# == 0)) || shift; continue ;;
             exec|e) [[ "$command_position" == false ]] || return 1 ;;
             -*) ;;
@@ -1047,6 +1047,12 @@ menu_startup() {
             -c)
                 [[ "$AGENT" != claude && $# -ge 2 ]] || return 1
                 shift 2 ;;
+            --sandbox|-s|--ask-for-approval|-a)
+                [[ "$AGENT" == codex && $# -ge 2 ]] || return 1
+                shift 2 ;;
+            --sandbox=*|--ask-for-approval=*|-s?*|-a?*)
+                [[ "$AGENT" == codex ]] || return 1
+                shift ;;
             --model|-m|--config|--profile|-p|--enable|--disable|-C|--cd|--name|-n|--agents|--agent|--settings|--setting-sources|--permission-mode|--mcp-config|--add-dir|--add-file|--append-system-prompt|--system-prompt|--effort)
                 (($# >= 2)) || return 1
                 [[ "$1" != -p || "$AGENT" != claude ]] || return 1

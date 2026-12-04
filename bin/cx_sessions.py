@@ -384,7 +384,7 @@ class SessionMenu:
         self.queued = None
         args = self.bridge.launcher
         mounts, config = [], []
-        config_flags = ({'-c', '--config', '--profile', '--enable', '--disable', '-C', '--cd', '--model', '-m', '-p', '--sandbox', '--ask-for-approval'}
+        config_flags = ({'-c', '--config', '--profile', '--enable', '--disable', '-C', '--cd', '--model', '-m', '-p', '--sandbox', '-s', '--ask-for-approval', '-a'}
                         if row['agent'] == 'codex' else {'--settings', '--setting-sources', '--permission-mode', '--mcp-config', '--model', '-m', '--effort', '--agents', '--agent', '--append-system-prompt', '--system-prompt'})
         same_agent = row['agent'] == os.environ.get('CX_AGENT')
         config_switches = {'--search', '--no-alt-screen'} if row['agent'] == 'codex' else {'--verbose'}
@@ -420,6 +420,8 @@ class SessionMenu:
                         if '=' not in args[index] and index+1 < len(args):
                             config.append(args[index+1])
                             index += 1
+                    elif row['agent'] == 'codex' and args[index].startswith(('-s', '-a')) and len(args[index]) > 2:
+                        config.append(args[index])
                 index += 1
         agent = row['agent']
         selection = (['resume', row['id']] if agent == 'codex' else ['--resume', row['id']]) if row['id'] else []
