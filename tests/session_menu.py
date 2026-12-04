@@ -126,6 +126,57 @@ class MenuTests(unittest.TestCase):
         self.bridge.spawn.assert_called_once()
         self.assertEqual(self.menu.active, ('codex', ID))
 
+    def test_closing_sessions_cancels_delayed_restore_resume(self):
+        (self.menu.data_home / 'profiles' / 'codex' / 'work').mkdir(parents=True)
+        self.menu.rows[0]['archived'] = True
+        old = self.bridge.local
+        self.menu.activate_selected()
+        self.menu.handle(b'\x1b')
+        self.assertFalse(self.menu.opened)
+        self.poll_response({'ok': True}, operation='restore')
+        self.assertIs(self.bridge.local, old)
+        self.bridge.spawn.assert_not_called()
+        self.assertFalse(self.menu.saved)
+        self.assertIsNone(self.menu.restore_then_resume)
+
+    def test_reopening_sessions_does_not_revive_cancelled_restore_intent(self):
+        (self.menu.data_home / 'profiles' / 'codex' / 'work').mkdir(parents=True)
+        self.menu.rows[0]['archived'] = True
+        self.menu.activate_selected()
+        self.menu.close()
+        self.menu.open()
+        self.poll_response({'ok': True}, operation='restore')
+        self.bridge.spawn.assert_not_called()
+        self.assertIsNone(self.menu.restore_then_resume)
+
+    def test_claude_native_agent_boundary_survives_new_and_resume(self):
+        for native in (['--agent', 'reviewer'], ['--agent=reviewer']):
+            for action in ('new', 'resume'):
+                with self.subTest(native=native, action=action):
+                    os.environ['CX_AGENT'] = 'claude'
+                    self.bridge.launcher = ['/cx', '/project', '--agent', 'claude', '--account', 'work',
+                                            '--'] + native + ['--model', 'chosen']
+                    self.menu.saved.clear()
+                    self.menu.active = None
+                    self.menu.live_row = None
+                    self.bridge.local = (77, Mock())
+                    self.menu.opened = True
+                    if action == 'new':
+                        self.menu.new_conversation()
+                    else:
+                        self.menu.choose(dict(agent='claude', id=OTHER, name='Claude'), 'work')
+                    args = self.bridge.launcher
+                    self.assertIn('--', args)
+                    boundary = args.index('--')
+                    self.assertEqual(args[:boundary], ['/cx', '/project', '--agent', 'claude', '--account', 'work'])
+                    for argument in native:
+                        self.assertIn(argument, args[boundary+1:])
+                    self.assertIn('chosen', args[boundary+1:])
+                    if action == 'resume':
+                        self.assertEqual(args[-2:], ['--resume', OTHER])
+                    else:
+                        self.assertIn('--session-id', args[boundary+1:])
+
     def test_new_conversation_preserves_options_and_saved_draft(self):
         old = self.bridge.local
         self.bridge.launcher = ['/cx', '/project', '--agent', 'codex', '--account', 'work', '--model', 'chosen']

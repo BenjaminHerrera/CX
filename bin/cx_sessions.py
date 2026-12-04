@@ -238,11 +238,12 @@ class SessionMenu:
                         self.close(launching=True)
                         self.bridge.start_local()
                         return
-            elif self.operation == 'restore' and self.restore_then_resume:
+            elif self.operation == 'restore' and self.opened and self.restore_then_resume:
                 row, self.restore_then_resume = self.restore_then_resume, None
                 row['archived'] = False
                 self.select_account(row)
             else:
+                self.restore_then_resume = None
                 self.deferred_notice = bool(response.get('deferred'))
                 self.request('list')  # Discovery only; mutations are never replayed.
         except (ValueError, KeyError, TypeError):
@@ -264,6 +265,7 @@ class SessionMenu:
         self.draw()
 
     def close(self, launching=False):
+        self.restore_then_resume = None
         self.start_if_empty = False
         if not self.bridge.local and self.saved and not self.queued:
             # A failed new resume must not turn Esc into termination of the
@@ -387,18 +389,28 @@ class SessionMenu:
         same_agent = row['agent'] == os.environ.get('CX_AGENT')
         config_switches = {'--search', '--no-alt-screen'} if row['agent'] == 'codex' else {'--verbose'}
         index = 2
+        native_boundary = False
         while index < len(args):
-            if args[index] in ('--agent', '--account'):
+            if args[index] == '--':
+                if native_boundary:
+                    break  # A native separator ends option parsing.
+                native_boundary = True
+                index += 1
+                continue
+            if not native_boundary and args[index] in ('--agent', '--account'):
                 index += 2
                 continue
-            if args[index].startswith(('--agent=', '--account=')):
+            if not native_boundary and args[index].startswith(('--agent=', '--account=')):
                 index += 1
                 continue
             if args[index] in ('--add-dir', '--add-file') and index+1 < len(args):
-                mounts.extend(args[index:index+2]); index += 2
+                target = config if native_boundary else mounts
+                target.extend(args[index:index+2])
+                index += 2
             else:
                 if args[index].startswith(('--add-dir=', '--add-file=')):
-                    mounts.append(args[index])
+                    target = config if native_boundary else mounts
+                    target.append(args[index])
                 if same_agent:
                     flag = args[index].split('=', 1)[0]
                     if flag in config_switches:
@@ -411,7 +423,8 @@ class SessionMenu:
                 index += 1
         agent = row['agent']
         selection = (['resume', row['id']] if agent == 'codex' else ['--resume', row['id']]) if row['id'] else []
-        self.bridge.launcher = args[:2] + ['--agent', agent, '--account', account] + mounts + config + selection
+        boundary = ['--'] if native_boundary else []
+        self.bridge.launcher = args[:2] + ['--agent', agent, '--account', account] + mounts + boundary + config + selection
         if not row['id'] and agent == 'claude':
             row = dict(row, id=str(uuid.uuid4()))
             self.bridge.launcher += ['--session-id', row['id']]

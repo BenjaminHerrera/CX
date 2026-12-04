@@ -8,6 +8,8 @@
 - Open Sessions for normal managed local and SSH interactive launches, including
   model options. Offer archived-only retrieval, a New Conversation action, and
   return to Sessions after normal exit while preserving explicit task/resume intent.
+- Cancel delayed restore-and-resume switches when Sessions closes, and retain
+  Claude's native agent selection across New Conversation and same-CLI resume.
 
 ## 2.2.1 — 2026-11-24
 
