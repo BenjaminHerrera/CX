@@ -77,6 +77,142 @@ class MenuTests(unittest.TestCase):
                 if status:
                     self.assertIn('History unavailable', self.menu.message)
 
+    def poll_response(self, response, operation='list', status=0):
+        self.menu.worker = Mock(returncode=status)
+        self.menu.worker.poll.return_value = status
+        self.menu.buffer = json.dumps(response).encode()
+        self.menu.started = time.monotonic()
+        self.menu.operation = operation
+        with patch('cx_sessions.os.read', return_value=b''):
+            self.menu.poll()
+
+    def test_archived_only_startup_is_discoverable_and_empty_local_start_stays_running(self):
+        (self.menu.data_home / 'profiles' / 'codex' / 'work').mkdir(parents=True)
+        self.bridge.host, self.bridge.local = '', None
+        self.bridge.start_local = Mock()
+        self.menu.start_if_empty = True
+        self.poll_response({'rows': [dict(self.menu.rows[0], archived=True)]})
+        self.assertEqual(self.menu.status_filter, 'Archived')
+        self.assertEqual(len(self.menu.rows), 1)
+        self.bridge.start_local.assert_not_called()
+        self.menu.start_if_empty = True
+        self.poll_response({'rows': []})
+        self.bridge.start_local.assert_called_once()
+        self.assertTrue(self.bridge.running)
+
+    def test_archive_and_restore_actions_protect_live_rows(self):
+        self.menu.active = ('codex', ID)
+        self.menu.handle(b'a')
+        self.assertIn('running assistant', self.menu.message)
+        self.menu.request.reset_mock()
+        self.menu.active = None
+        self.menu.handle(b'a')
+        self.menu.request.assert_called_once_with('archive', agent='codex', id=ID)
+        self.menu.rows[0]['archived'] = True
+        self.menu.handle(b'u')
+        self.menu.request.assert_called_with('restore', agent='codex', id=ID)
+
+    def test_enter_archived_restores_then_resumes_only_after_success(self):
+        (self.menu.data_home / 'profiles' / 'codex' / 'work').mkdir(parents=True)
+        self.menu.rows[0]['archived'] = True
+        self.menu.activate_selected()
+        self.menu.request.assert_called_with('restore', agent='codex', id=ID)
+        self.bridge.spawn.assert_not_called()
+        self.poll_response({'error': 'Native archive failed'}, operation='restore', status=1)
+        self.bridge.spawn.assert_not_called()
+        self.assertIsNone(self.menu.restore_then_resume)
+        self.menu.activate_selected()
+        self.poll_response({'ok': True}, operation='restore')
+        self.bridge.spawn.assert_called_once()
+        self.assertEqual(self.menu.active, ('codex', ID))
+
+    def test_closing_sessions_cancels_delayed_restore_resume(self):
+        (self.menu.data_home / 'profiles' / 'codex' / 'work').mkdir(parents=True)
+        self.menu.rows[0]['archived'] = True
+        old = self.bridge.local
+        self.menu.activate_selected()
+        self.menu.handle(b'\x1b')
+        self.assertFalse(self.menu.opened)
+        self.poll_response({'ok': True}, operation='restore')
+        self.assertIs(self.bridge.local, old)
+        self.bridge.spawn.assert_not_called()
+        self.assertFalse(self.menu.saved)
+        self.assertIsNone(self.menu.restore_then_resume)
+
+    def test_reopening_sessions_does_not_revive_cancelled_restore_intent(self):
+        (self.menu.data_home / 'profiles' / 'codex' / 'work').mkdir(parents=True)
+        self.menu.rows[0]['archived'] = True
+        self.menu.activate_selected()
+        self.menu.close()
+        self.menu.open()
+        self.poll_response({'ok': True}, operation='restore')
+        self.bridge.spawn.assert_not_called()
+        self.assertIsNone(self.menu.restore_then_resume)
+
+    def test_claude_native_agent_boundary_survives_new_and_resume(self):
+        for native in (['--agent', 'reviewer'], ['--agent=reviewer']):
+            for action in ('new', 'resume'):
+                with self.subTest(native=native, action=action):
+                    os.environ['CX_AGENT'] = 'claude'
+                    self.bridge.launcher = ['/cx', '/project', '--agent', 'claude', '--account', 'work',
+                                            '--'] + native + ['--model', 'chosen']
+                    self.menu.saved.clear()
+                    self.menu.active = None
+                    self.menu.live_row = None
+                    self.bridge.local = (77, Mock())
+                    self.menu.opened = True
+                    if action == 'new':
+                        self.menu.new_conversation()
+                    else:
+                        self.menu.choose(dict(agent='claude', id=OTHER, name='Claude'), 'work')
+                    args = self.bridge.launcher
+                    self.assertIn('--', args)
+                    boundary = args.index('--')
+                    self.assertEqual(args[:boundary], ['/cx', '/project', '--agent', 'claude', '--account', 'work'])
+                    for argument in native:
+                        self.assertIn(argument, args[boundary+1:])
+                    self.assertIn('chosen', args[boundary+1:])
+                    if action == 'resume':
+                        self.assertEqual(args[-2:], ['--resume', OTHER])
+                    else:
+                        self.assertIn('--session-id', args[boundary+1:])
+
+    def test_codex_execution_policy_survives_new_and_same_cli_resume(self):
+        policies = [
+            ['-s', 'workspace-write', '-a', 'on-request'],
+            ['--sandbox', 'workspace-write', '--ask-for-approval', 'on-request'],
+            ['--sandbox=workspace-write', '--ask-for-approval=on-request'],
+            ['-s=workspace-write', '-a=on-request'],
+            ['-sworkspace-write', '-aon-request'],
+        ]
+        for policy in policies:
+            for action in ('new', 'resume'):
+                with self.subTest(policy=policy, action=action):
+                    self.bridge.launcher = ['/cx', '/project', '--agent', 'codex', '--account', 'work'] + policy
+                    self.menu.saved.clear()
+                    self.menu.active = None
+                    self.menu.live_row = None
+                    self.bridge.local = (77, Mock())
+                    self.menu.opened = True
+                    if action == 'new':
+                        self.menu.new_conversation()
+                    else:
+                        self.menu.choose(dict(agent='codex', id=OTHER, name='Codex'), 'work')
+                    for argument in policy:
+                        self.assertIn(argument, self.bridge.launcher)
+
+    def test_new_conversation_preserves_options_and_saved_draft(self):
+        old = self.bridge.local
+        self.bridge.launcher = ['/cx', '/project', '--agent', 'codex', '--account', 'work', '--model', 'chosen']
+        self.menu.active = ('codex', ID)
+        self.menu.handle(b'n')
+        self.assertIs(self.menu.saved[('codex', ID)]['item'], old)
+        self.assertIn('--model', self.bridge.launcher)
+        self.assertIn('chosen', self.bridge.launcher)
+        self.assertNotIn('resume', self.bridge.launcher)
+        self.assertIsNone(self.menu.active)
+        self.bridge.spawn.assert_called_once()
+
     def test_pagination_deletion_refresh_and_empty_state(self):
         self.menu.rows = [dict(self.menu.rows[0], id=f'{i:08x}-1111-4111-8111-111111111111') for i in range(50)]
         self.menu.handle(b'\x1b[6~')

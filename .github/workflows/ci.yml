@@ -42,6 +42,8 @@ jobs:
           node tests/accounts.mjs
           node tests/codex-resume.mjs
           node tests/session-menu.mjs
+          node tests/session-archive.mjs
+          python3 -B tests/session-routing.py
           python3 -B tests/session_menu.py
           node tests/sessions.mjs
           node tests/import-sessions.mjs

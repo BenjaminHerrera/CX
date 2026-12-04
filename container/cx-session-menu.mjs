@@ -16,8 +16,8 @@ function safe(file) {
   try { const s=fs.lstatSync(file); if(s.isSymbolicLink())throw Error('Refusing symlinked menu storage.');return s; }
   catch(e){if(e.code==='ENOENT')return null;throw e;}
 }
-function names(root,id) {
-  const dir=path.join(root,'cx-names');safe(dir);
+function names(root,id,directory='cx-names') {
+  const dir=path.join(root,directory);safe(dir);
   const file=path.join(dir,id.toLowerCase()+'.json');safe(file);return {dir,file};
 }
 function name(root,row) {
@@ -109,7 +109,7 @@ export async function codexClient(root, home, createClient=historyClient) {
   }
   await repairMenuPaths(root,home);
   const client=createClient({config:[]},{env:{...process.env,HOME:home,CODEX_HOME:home,CODEX_SQLITE_HOME:path.join(root,'sqlite')}});
-  try {await client.rpc('initialize',{clientInfo:{name:'cx-session-menu',version:'1'},capabilities:{experimentalApi:true}});client.notify('initialized');return client;}
+  try {await client.rpc('initialize',{clientInfo:{name:'cx-session-menu',version:'1'},capabilities:{experimentalApi:true}});client.notify('initialized');client.cxHome=home;return client;}
   catch(e){await client.close();throw e;}
 }
 export function internalSource(source) {
@@ -155,7 +155,10 @@ export async function listSessions({codexRoot,claudeRoot,client,includeInternal=
           try {const meta=JSON.parse(line);if(meta.type==='custom-title'&&meta.sessionId?.toLowerCase()===id.toLowerCase())title=meta.customTitle;}catch {}
         }
         if(pending.has(id.toLowerCase()))continue;
-        const row={agent:'claude',id:id.toLowerCase(),name:title,project:clean(entry?.projectPath??index.originalPath??dir),updated:stat.mtimeMs/1000};
+        const archive=names(claudeRoot,id,'cx-archive');
+        const archiveState=fs.existsSync(archive.file)?JSON.parse(fs.readFileSync(archive.file,'utf8')):{archived:false};
+        if(typeof archiveState.archived!=='boolean')throw Error('Invalid Claude archive metadata.');
+        const row={agent:'claude',id:id.toLowerCase(),name:title,project:clean(entry?.projectPath??index.originalPath??dir),updated:stat.mtimeMs/1000,archived:archiveState.archived};
         row.name=name(claudeRoot,row);
         add(row);
       }
@@ -174,6 +177,40 @@ export async function renameSession({agent,id,value,root,client,rows}) {
   try {fs.writeFileSync(temp,JSON.stringify({name:value.trim()})+'\n',{flag:'wx',mode:0o600});fs.renameSync(temp,file);}
   finally {fs.rmSync(temp,{force:true});}
 }
+export async function archiveSession({agent,id,archived,root,client,rows,protectedSessions=[]}) {
+  if(!validId(id)||!['codex','claude'].includes(agent)||typeof archived!=='boolean')throw Error('Invalid archive request.');
+  id=id.toLowerCase();
+  if(protectedSessions.some(row=>row.agent===agent&&row.id?.toLowerCase()===id))throw Error('Exit the running assistant before archiving this conversation.');
+  if(agent==='claude'&&pendingClaudeRemovals(root).includes(id))throw Error('This conversation is pending deletion. Restore is unavailable.');
+  const row=rows.find(row=>row.agent===agent&&row.id===id);
+  if(!row)throw Error('Session no longer exists; refresh the menu.');
+  if(Boolean(row.archived)===archived)return;
+  if(agent==='codex') {
+    // The full native listing is the exact-ID guard, including the archived
+    // namespace. Never let native path fallback resolve an absent UUID.
+    const result=await client.rpc('thread/read',{threadId:id,includeTurns:false});
+    if(result?.thread?.id?.toLowerCase()!==id)throw Error('Native Codex returned a different conversation.');
+    const actual=result.thread.path;
+    if(typeof actual!=='string'||!rolloutName.test(path.basename(actual))||
+        path.basename(actual).match(rolloutName)?.[1].toLowerCase()!==id)throw Error('Invalid native conversation path.');
+    const base=[root,client.cxHome].filter(Boolean).find(base=>{
+      const relative=path.relative(base,actual);
+      return relative.startsWith('sessions'+path.sep)||relative.startsWith('archived_sessions'+path.sep);
+    });
+    if(!base||!await rolloutMatches(root,path.relative(base,actual),id))throw Error('Cannot verify this exact native conversation.');
+    await client.rpc(archived?'thread/archive':'thread/unarchive',{threadId:id});
+    return;
+  }
+  safe(root);
+  const {dir,file}=names(root,id,'cx-archive');
+  fs.mkdirSync(dir,{recursive:true,mode:0o700});
+  const temporary=path.join(dir,'.'+randomUUID()+'.tmp');
+  try {
+    fs.writeFileSync(temporary,JSON.stringify({archived})+'\n',{flag:'wx',mode:0o600});
+    fs.renameSync(temporary,file);
+  } finally {fs.rmSync(temporary,{force:true});}
+}
+
 async function main() {
   let input='';for await(const line of createInterface({input:process.stdin})) {input+=line;if(input.length>16384)throw Error('Menu request too large.');}
   const req=JSON.parse(input),codexRoot=process.env.CX_SESSION_CODEX_HISTORY,claudeRoot=process.env.CX_SESSION_CLAUDE_HISTORY;
@@ -188,13 +225,19 @@ async function main() {
       // Each helper has a fresh tmpfs. Recreate history links at the stable
       // home used by listing and native SQLite paths before resolving a thread.
       await removeSession({id:req.id,agent:req.agent,codexRoot,claudeRoot,codexHome:process.env.CX_SESSION_CODEX_HOME || path.join(work,'remove'),deferClaude:true});
-      const root=req.agent==='codex'?codexRoot:claudeRoot;if(root&&validId(req.id))fs.rmSync(names(root,req.id).file,{force:true});
+      const root=req.agent==='codex'?codexRoot:claudeRoot;
+      if(root&&validId(req.id)) {
+        fs.rmSync(names(root,req.id).file,{force:true});
+        if(req.agent==='claude')fs.rmSync(names(root,req.id,'cx-archive').file,{force:true});
+      }
     } else {
       if(codexRoot)client=await codexClient(codexRoot,process.env.CX_SESSION_CODEX_HOME || path.join(codexRoot,'cx-menu-home'));
-      const rows=await listSessions({codexRoot,claudeRoot,client,includeInternal:req.op==='rename'||req.includeInternal===true});
+      const rows=await listSessions({codexRoot,claudeRoot,client,includeInternal:req.op!=='list'||req.includeInternal===true});
       if(req.op==='list') {console.log(JSON.stringify({rows}));return;}
-      if(req.op!=='rename')throw Error('Unknown menu operation.');
-      await renameSession({...req,root:req.agent==='codex'?codexRoot:claudeRoot,client,rows});
+      const root=req.agent==='codex'?codexRoot:claudeRoot;
+      if(req.op==='rename')await renameSession({...req,root,client,rows});
+      else if(req.op==='archive'||req.op==='restore')await archiveSession({...req,archived:req.op==='archive',root,client,rows});
+      else throw Error('Unknown menu operation.');
     }
     const deferred=req.agent==='claude'&&pendingClaudeRemovals(claudeRoot).includes(req.id);
     console.log(JSON.stringify({ok:true,...(deferred?{deferred:true}:{})}));

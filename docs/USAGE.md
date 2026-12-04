@@ -56,6 +56,14 @@ interruption during authentication, disconnection or active remote commands.
 Notices/history offsets appear separately in the terminal footer or view body.
 Native CLI headers remain controlled by the CLI.
 
+Normal managed interactive startup opens Sessions, including local launches
+with ordinary model options. Empty history starts a new conversation, and
+archived-only history opens Archived. Native prompts, exec/print/non-TTY runs,
+full resume IDs, `--last`, authentication, and utility commands keep their
+explicit behavior. After a normally routed assistant exits, Sessions returns.
+See [Archive and Retrieve](SESSIONS.md#archive-and-retrieve) for lifecycle and
+CLI-specific archive semantics.
+
 The layout follows Codex's resume picker: a title, search field, filter controls,
 compact session records sorted by name, relative update times and a position
 indicator. CLI/update metadata is right-aligned separately from the name; narrow
@@ -70,7 +78,7 @@ name. F2 explicitly shows/hides them; no histories are deleted by filtering.
 
 Use Up/Down, Page Up/Down or the mouse wheel to move the highlighted row.
 The `*` marker identifies a known active session; the cursor does not activate it.
-Press Enter to resume, `r` to rename (Ctrl-U clears, Enter saves, Esc cancels),
+Press Enter to restore/resume, `n` to start fresh, `a` to archive, `u` to restore only, and `r` to rename (Ctrl-U clears, Enter saves, Esc cancels),
 `d` or Delete to confirm removal (`y` confirms, `n`/Esc cancels), `f` to refresh,
 and Esc/`q` to return. Duplicate names remain separate CLI/UUID rows.
 

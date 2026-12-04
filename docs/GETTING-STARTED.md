@@ -72,7 +72,10 @@ cx --agent codex --account personal "$HOME/projects/app"
 cx --agent claude --account work "$HOME/projects/app"
 ```
 
-The session starts in `/workspace`. Your project appears at `/workspace/main`;
+A normal interactive launch opens Sessions after you choose the CLI/account.
+Select a conversation or press `n` to start fresh. Empty history starts fresh
+automatically; archived-only history offers retrieval. Once the assistant
+starts, its working directory is `/workspace`. Your project appears at `/workspace/main`;
 that is a mount of the original project, not a second checkout. A useful first
 prompt is: **“Inspect main/ and explain how to run this project's tests.”**
 The other workspace folders are described in [Workspaces and Environments](WORKSPACES.md).
@@ -85,7 +88,9 @@ Press **Ctrl-]**, release it, then **s** to open Sessions. Or start at the menu:
 cx sessions select "$HOME/projects/app"
 ```
 
-Choose a row with the arrow keys. `r` renames it; Enter selects it for resume.
+Choose a row with the arrow keys. `r` renames it; Enter restores/resumes it.
+Use `a` to archive a stopped row, the Archived filter to find it, and `u` to
+restore it without starting. `n` starts a new conversation.
 If an assistant is already running, CX keeps it alive as a saved background
 session and switches immediately when allowed. Select its `[running]` row to
 restore its screen and draft. [Sessions](SESSIONS.md) explains switching,

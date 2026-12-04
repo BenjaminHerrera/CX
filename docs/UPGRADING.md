@@ -2,6 +2,13 @@
 
 [Handbook home](README.md) · [Installation reference](INSTALL.md#updates)
 
+## Pending v2.3.0 Session Management
+
+CX-22 adds archive/restore actions and routes normal local interactive launches
+to Sessions. Update the host program and restart CX to load the supervisor and
+history helper changes. The implementation keeps VERSION at the current
+released value during review. See [Archive and Retrieve](SESSIONS.md#archive-and-retrieve).
+
 ## Update from an Earlier CX Checkout
 
 The multi-CLI and session-menu work formerly developed on `v2` is now merged
