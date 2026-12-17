@@ -94,7 +94,7 @@ check('session removal mounts only shared histories and read-only tools without 
   assert.equal(a[a.indexOf('--entrypoint')+1],'node');
   for(const agent of ['codex','claude'])assert.ok(a.some(x=>x.startsWith(`type=bind,src=${data}/history/${agent},`)));
   assert.equal(a.some(x=>x.includes('/profiles/')||x.includes('dst=/workspace/main')||x.includes('API_KEY')),false);
-  assert.equal(a.filter(x=>x.includes('cx-session-tools/')&&x.endsWith(',readonly')).length,3);
+  assert.equal(a.filter(x=>x.includes('cx-session-tools/')&&x.endsWith(',readonly')).length,4);
   clear();ok(['sessions','menu-backend']);const menu=last();
   assert.ok(menu.includes('-i'));assert.equal(menu[menu.indexOf('--network')+1],'none');
   assert.equal(menu.at(-1),'/opt/cx-session-tools/cx-session-menu.mjs');
@@ -287,7 +287,7 @@ check('managed data cannot be exposed through an environment store or unexpected
 });
 check('fresh portable and installed editions select their managed data defaults',()=>{
   const bundle=path.join(temp,'portable');fs.mkdirSync(path.join(bundle,'bin'),{recursive:true});fs.mkdirSync(path.join(bundle,'container'));
-  for(const name of ['cx','VERSION','bin/cx','bin/cx-watch-launch.py','bin/cx-ssh-watch.py','bin/cx-accounts.sh','container/cx-sessions.mjs','container/cx-codex-resume.mjs','config'])fs.cpSync(path.join(root,name),path.join(bundle,name),{recursive:true});
+  for(const name of ['cx','VERSION','bin/cx','bin/cx-watch-launch.py','bin/cx-workflow-host.py','bin/cx-ssh-watch.py','bin/cx-accounts.sh','container/cx-sessions.mjs','container/cx-codex-resume.mjs','config'])fs.cpSync(path.join(root,name),path.join(bundle,name),{recursive:true});
   const portable=(args)=>spawnSync('bash',[path.join(bundle,'cx'),...args],{cwd:project,env:{...env,CX_DATA_HOME:''},encoding:'utf8'});
   let r=portable(['accounts','add','--agent','codex','--account','fresh','--auth','subscription']);assert.equal(r.status,0,r.stderr);
   clear();r=portable(['--agent','codex','--account','fresh',project]);assert.equal(r.status,0,r.stderr);

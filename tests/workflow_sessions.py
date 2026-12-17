@@ -1,0 +1,122 @@
+"""Offline workflow grouping, identity, privacy and detached-launch contract."""
+import importlib.util
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+from types import SimpleNamespace
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT/'bin'))
+from cx_workflows import grouped, read_projections, native_owned
+spec = importlib.util.spec_from_file_location('host', ROOT/'bin/cx-workflow-host.py')
+host = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(host)
+A = '11111111-1111-4111-8111-111111111111'
+B = '22222222-2222-4222-8222-222222222222'
+
+
+class WorkflowTests(unittest.TestCase):
+    def test_groups_keep_cli_identity_and_worker_churn_out_of_ordinary_list(self):
+        native = [dict(agent='codex', id=A, name='worker', updated=1), dict(agent='claude', id=A, name='manual', updated=1)]
+        workflow = dict(id=B, platform='codex', title='Task', status='waiting', sessions=[dict(agent='codex', id=A, role='implementer', status='completed')])
+        rows = grouped(native, [workflow], set(), lambda row: True, lambda row: row['name'])
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]['kind'], 'workflow')
+        self.assertEqual(rows[1]['agent'], 'claude')
+        expanded = grouped(native, [workflow], {B}, lambda row: row.get('name') == 'worker', lambda row: row['name'])
+        self.assertEqual([row['id'] for row in expanded], [B, A])
+        self.assertTrue(expanded[1]['workflow_owned'])
+
+    def test_private_projection_context_and_authoritative_ownership(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            file = root/(B+'.json')
+            value = dict(schema=1, id=B, context='a'*64, platform='codex', sessions=[], status='waiting', title='Task', updated=1)
+            file.write_text(json.dumps(value)); file.chmod(0o600)
+            self.assertEqual(len(read_projections(directory, 'a'*64)), 1)
+            self.assertEqual(read_projections(directory, 'b'*64), [])
+            file.chmod(0o644)
+            self.assertEqual(read_projections(directory, 'a'*64), [])
+            ownership = root/'history/codex/cx-workflow-owned'
+            ownership.mkdir(parents=True, mode=0o700)
+            (ownership/(A+'.json')).write_text('{}')
+            self.assertTrue(native_owned(root, 'codex', A))
+            self.assertFalse(native_owned(root, 'claude', A))
+
+    def test_malformed_projection_shapes_are_skipped(self):
+        with tempfile.TemporaryDirectory() as directory:
+            file = Path(directory)/(B+'.json')
+            for value in ([], None, dict(schema=1, id=B, context='a'*64, platform='codex', sessions=[]), dict(schema=1, id=B, context='a'*64, platform='codex', sessions=[], status={}, title='Task', updated=1)):
+                file.write_text(json.dumps(value));file.chmod(0o600)
+                self.assertEqual(read_projections(directory, 'a'*64), [])
+
+    def test_service_reuses_mounts_and_drops_foreground_terminal(self):
+        args = ['docker', 'run', '--rm', '-i', '-t', '--name', 'foreground', '--mount', 'type=bind,src=/path with spaces,dst=/cx-env', '--env', 'CX_AGENT=claude', 'image', '--cx-session', '--model', 'selected']
+        command = host.clone_command(args, 'service', 'a'*32, B)
+        self.assertNotIn('--rm', command)
+        self.assertNotIn('-t', command)
+        self.assertNotIn('--cx-session', command)
+        self.assertIn('type=bind,src=/path with spaces,dst=/cx-env', command)
+        self.assertIn('CX_AGENT=claude', command)
+        self.assertNotIn('docker.sock', ' '.join(command))
+        self.assertTrue(command[-1].endswith(B))
+
+    def registry(self, root):
+        file = Path(root)/(B+'.service.json')
+        file.write_text(json.dumps(dict(schema=1, id=B, instance='a'*32, container='cx-workflow-'+'a'*32)))
+        file.chmod(0o600)
+
+    def test_resume_uses_short_service_dispatch_not_long_running_runtime_exec(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.registry(directory)
+            with patch.object(host.subprocess, 'run', side_effect=[SimpleNamespace(returncode=0, stdout='a'*32+' true'), SimpleNamespace(returncode=0)]) as run:
+                self.assertEqual(host.control(directory, 'resume', B), 0)
+                command = run.call_args_list[1].args[0]
+                self.assertIn('/usr/local/bin/cx-workflow-service.cjs', command)
+                self.assertIn('--resume', command)
+                self.assertNotIn('/usr/local/bin/cx-workflow', command)
+
+    def test_recovery_restarts_only_same_registered_instance_and_requires_reconciled(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.registry(directory)
+            with patch.object(host.subprocess, 'run', return_value=SimpleNamespace(returncode=0, stdout='a'*32+' false')) as run:
+                with self.assertRaisesRegex(ValueError, 'stopped'):
+                    host.control(directory, 'recover', B)
+                self.assertEqual(run.call_count, 1)
+            boot_file = Path(directory)/'workflows'/B/'host-service.json'
+            boot_file.parent.mkdir(parents=True)
+            boot_file.write_text(json.dumps(dict(boot='old')))
+            def start(*args, **kwargs):
+                boot_file.write_text(json.dumps(dict(boot='new', restarted=True)))
+            with patch.object(host.subprocess, 'run', side_effect=[SimpleNamespace(returncode=0, stdout='a'*32+' false'), SimpleNamespace(returncode=0, stdout='true'), SimpleNamespace(returncode=0)]) as run, patch.object(host.subprocess, 'Popen', side_effect=start) as launched, patch.object(host.time, 'sleep'), patch.dict(os.environ, CX_WORKFLOW_HOST_STORE=directory):
+                host.control(directory, 'recover', B, reconciled=True)
+                self.assertEqual(launched.call_args.args[0][-4:], ['docker', 'start', '--attach', 'cx-workflow-'+'a'*32])
+                self.assertEqual(run.call_args_list[2].args[0][-3:], ['recover', B, '--reconciled'])
+
+    def test_container_label_mismatch_cannot_control_or_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.registry(directory)
+            with patch.object(host.subprocess, 'run', return_value=SimpleNamespace(returncode=0, stdout='b'*32+' true')) as run:
+                with self.assertRaises(ValueError):
+                    host.control(directory, 'recover', B, reconciled=True)
+                self.assertEqual(run.call_count, 1)
+
+    def test_local_service_launcher_does_not_require_ssh(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+            executable = Path(directory)/'python3'
+            executable.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+            executable.chmod(0o700)
+            launcher = (ROOT/'bin/cx').read_text()
+            function = launcher[launcher.index('run_with_watch() {'):launcher.index('\nrequire_docker()')]
+            result = host.subprocess.run(['/bin/bash', '-c', function+'\nrun_with_watch run --rm image'], env=dict(PATH=directory, CX_ROOT=str(ROOT), CX_WORKFLOW_HOST_STORE='/mapped', LEGACY_ACCOUNT='false'), text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('cx-workflow-host.py', result.stdout)
+            self.assertNotIn('cx-watch-launch.py', result.stdout)
+
+
+if __name__ == '__main__':
+    unittest.main()

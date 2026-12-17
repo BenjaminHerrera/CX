@@ -375,3 +375,32 @@ credential or bridge-socket permissions are broadened.
 ## Issue Workflow Runtime
 
 `container/cx-workflow` owns private accepted briefs, isolated worktrees, a per-task ownership record, a single-consumer lease, native coordinator resume and fresh independent implementation conversations. Durable watcher spools feed bounded serialized actions without model polling. The GitHub backend binds coordinator merge authority to exact head, revision, full feedback/check generation and repository rules; remote writes have durable no-replay intents. Shared native credentials and shell access are inherited; roles are orchestration restrictions, not credential isolation. See [workflow controls and recovery](WORKFLOWS.md).
+
+## Workflow Session Ownership and Host Handoff
+
+The host launcher derives a workspace projection context from the selected data
+root and canonical workspace environment store. Assistants receive only that
+workspace's private `/cx-workflows` registry. Version 1 projections allow bounded
+task titles, role/status membership with exact native UUIDs and bounded summaries;
+brief bodies, transcripts and credentials stay outside this display registry.
+Both local and SSH supervisors read the same host registry without model calls.
+History utilities retain their network-disabled, credential-free mounts.
+
+Native history stores contain authoritative `cx-workflow-owned` records. A shared
+mutation gate serializes ownership publication with archive/delete operations.
+Codex native initialization publishes a conservative starting guard before spawn,
+then replaces it with the authoritative `thread.started` identity; Claude can
+preassign a supported explicit session UUID. Starting and uncertain records block
+mutation until reconciled. Waiting and paused contexts retain ownership. Display
+projections cannot authorize mutation or establish liveness.
+
+A narrow launcher-owned Unix socket accepts only an already-persisted authorized
+ready workflow UUID. The host resolves it within the mapped store and starts an
+independent workflow container using the original launcher-built mounts, selected
+profile, resource limits and environment. Agents receive no Docker socket. A
+private registry binds controls to a random instance label and exact container;
+status does not create a consumer. The service retains its PID namespace after a
+consumer stops, allowing explicit recovery without interpreting another
+container's PIDs. Explicit reconciled recovery can restart the same stopped service container;
+its new boot stays idle and invalidates former PID identities before recovery.
+Missing service containers require inspection, rather than automatic replacement. The service never deletes worktrees as cancellation cleanup.

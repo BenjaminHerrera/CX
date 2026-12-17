@@ -5,10 +5,12 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import time
 import uuid
 from datetime import datetime, timezone
 from cx_screen import wcwidth
+from cx_workflows import read_projections, grouped, native_owned, mark_notice_read
 
 
 def clean(text):
@@ -79,6 +81,9 @@ class SessionMenu:
         self.restore_then_resume = None
         self.route_on_exit = os.environ.get('CX_SESSION_ROUTE') == '1'
         self.all_rows = None
+        self.expanded_workflows = set()
+        self.workflow_refreshed = 0
+        self.workflows = []
         self.query, self.cli_filter, self.status_filter, self.sort = '', 'All', 'Active', 'Name'
         self.control = None
         self.dense = True
@@ -107,7 +112,7 @@ class SessionMenu:
                     self.active = (agent, value.lower())
 
     def key(self, row):
-        return row['agent'], row['id']
+        return ('workflow:'+row['agent'] if row.get('kind') == 'workflow' else row['agent']), row['id']
 
     def selected(self):
         return self.rows[self.cursor] if self.rows else None
@@ -125,12 +130,12 @@ class SessionMenu:
             sources.setdefault(self.key(row), row)
         if self.live_row:
             sources.setdefault(self.key(self.live_row), self.live_row)
-        rows = [row for row in sources.values()
-                if (self.cli_filter == 'All' or row['agent'] == self.cli_filter.lower())
+        predicate = lambda row: ((self.cli_filter == 'All' or row['agent'] == self.cli_filter.lower())
                 and (self.status_filter == 'All' or bool(row.get('archived')) == (self.status_filter == 'Archived'))
                 and (self.include_internal or not row.get('internal'))
-                and all(term in ' '.join(str(row.get(field, '')) for field in ('name', 'agent', 'project', 'id')).casefold() for term in terms)]
-        rows.sort(key=(lambda row: str(row['name']).casefold()) if self.sort == 'Name' else (lambda row: float(row.get('updated', 0))), reverse=self.sort == 'Updated')
+                and all(term in ' '.join(str(row.get(field, '')) for field in ('name', 'agent', 'project', 'id', 'role', 'status')).casefold() for term in terms))
+        sort_key = (lambda row: str(row['name']).casefold()) if self.sort == 'Name' else (lambda row: float(row.get('updated', 0)))
+        rows = grouped(list(sources.values()), self.workflows, self.expanded_workflows, predicate, sort_key, self.sort == 'Updated')
         self.rows = rows
         self.cursor = next((i for i, row in enumerate(rows) if self.key(row) == key), min(self.cursor, max(0, len(rows)-1)))
 
@@ -144,6 +149,10 @@ class SessionMenu:
     def activate_selected(self):
         row = self.selected()
         if not row or self.worker:
+            return
+        if row.get('kind') == 'workflow' or row.get('workflow_owned') or native_owned(self.data_home, row['agent'], row['id']):
+            self.mode, self.target = 'workflow', dict(row)
+            mark_notice_read(os.environ.get('CX_WORKFLOW_PROJECTION_DIR'), row)
             return
         if row.get('archived'):
             self.restore_then_resume = dict(row)
@@ -174,7 +183,10 @@ class SessionMenu:
                 protected.add(self.active)
             values['protectedSessions'] = [dict(agent=agent,id=id) for agent,id in protected]
         try:
-            self.worker = subprocess.Popen([self.bridge.launcher[0], 'sessions', 'menu-backend'],
+            command = [self.bridge.launcher[0], 'sessions', 'menu-backend']
+            if op in ('workflow-pause', 'workflow-cancel'):
+                command = [sys.executable, str(Path(__file__).with_name('cx-workflow-host.py')), 'control-ui', os.environ['CX_WORKFLOW_PROJECTION_DIR'], op.removeprefix('workflow-'), values['id']]
+            self.worker = subprocess.Popen(command,
                                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
             self.worker.stdin.write((json.dumps(dict(op=op, **values))+'\n').encode())
             self.worker.stdin.close()
@@ -195,6 +207,13 @@ class SessionMenu:
         self.message = 'Loading...' if op == 'list' else 'Saving... Do not retry if the outcome is unknown.'
 
     def poll(self):
+        if time.monotonic()-self.workflow_refreshed > 2:
+            self.workflow_refreshed = time.monotonic()
+            workflows = read_projections(os.environ.get('CX_WORKFLOW_PROJECTION_DIR'), os.environ.get('CX_WORKFLOW_CONTEXT'))
+            if workflows != self.workflows:
+                self.workflows = workflows
+                self.apply_filters()
+                self.draw()
         if not self.worker:
             return
         try:
@@ -298,6 +317,10 @@ class SessionMenu:
         return sorted(p.name for p in root.glob('*') if not p.is_symlink() and p.is_dir() and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', p.name))
 
     def choose(self, row, account):
+        if native_owned(self.data_home, row['agent'], row['id']):
+            self.message = 'Native context owned by workflow; inspect workflow status or reconcile ownership.'
+            self.mode = 'list'
+            return
         bridge = self.bridge
         if (self.key(row) == self.active or self.live_row and self.key(row) == self.key(self.live_row)) and bridge.local:
             self.close()
@@ -504,6 +527,12 @@ class SessionMenu:
                 pass  # Persist the request for the next maintenance call.
 
     def shutdown(self):
+        registry, owner = os.environ.get('CX_WORKFLOW_PROJECTION_DIR'), os.environ.get('CX_WORKFLOW_HOST_OWNER')
+        if registry and owner:
+            try:
+                subprocess.run([sys.executable, str(Path(__file__).with_name('cx-workflow-host.py')), 'shutdown-owner', registry, owner], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=False)
+            except (OSError, subprocess.TimeoutExpired):
+                pass  # Durable ownership remains; interruption is never replayed.
         for saved in self.saved.values():
             if saved['lease']:
                 saved['lease'].unlink(missing_ok=True)
@@ -590,6 +619,11 @@ class SessionMenu:
                 self.queued = None
                 self.close()
                 return
+        elif self.mode == 'workflow':
+            if packet in (b'p', b'c') and not self.worker and self.target.get('kind') == 'workflow':
+                self.request('workflow-pause' if packet == b'p' else 'workflow-cancel', id=self.target['id'])
+            elif packet in (b'\r', b'\n', b'q'):
+                self.mode = 'list'
         elif self.mode == 'search':
             if packet in (b'\r', b'\n'):
                 self.mode = 'list'
@@ -629,6 +663,23 @@ class SessionMenu:
         elif not self.worker and packet == b'n':
             self.new_conversation()
         elif not self.worker and row:
+            if row.get('kind') == 'workflow':
+                if packet == b' ':
+                    if row['id'] in self.expanded_workflows:
+                        self.expanded_workflows.remove(row['id'])
+                    else:
+                        self.expanded_workflows.add(row['id'])
+                    self.apply_filters()
+                elif packet in (b'\r', b'\n'):
+                    self.activate_selected()
+                else:
+                    self.message = 'Workflow: Enter details · Space expand/collapse. History operations apply to stopped native children.'
+                self.draw()
+                return
+            if row.get('workflow_owned') and packet in (b'a', b'u', b'd', b'\x1b[3~'):
+                self.message = 'Conversation owned by workflow. Inspect workflow details before changing history.'
+                self.draw()
+                return
             if packet in (b'a', b'u'):
                 if self.key(row) == self.active or self.key(row) in self.saved or row.get('local_only'):
                     self.message = 'Exit the running assistant before archiving this conversation.'
@@ -681,6 +732,10 @@ class SessionMenu:
             lines = [lines[0], lines[1], lines[3], lines[4]]
         now = time.time()
         def metadata_text(row):
+            if row.get('kind') == 'workflow':
+                return row['agent']+' · '+clean(row['status'])+' · workflow'
+            if row.get('workflow'):
+                return clean(row.get('role'))+' · '+clean(row.get('workflow_status'))
             updated = relative_time(row['updated'], now=now)
             if width < 32:
                 updated = updated.replace('just now', 'now').replace(' ago', '').split(',')[0]
@@ -696,6 +751,8 @@ class SessionMenu:
             if self.live_row and self.key(row) == self.key(self.live_row):
                 active = ' *'
             tag = ' [internal]' if row.get('internal') else ''
+            if row.get('unread'):
+                tag += ' [notice]'
             if self.key(row) in self.saved:
                 tag += ' [running]'
             metadata = metadata_text(row)
@@ -728,7 +785,12 @@ class SessionMenu:
         identity = f" {selected['agent']} · {selected['id']}" if selected else ''
         if selected and self.key(selected) == self.active:
             identity += ' · active'
-        if self.mode == 'rename':
+        if self.mode == 'workflow':
+            row = self.target
+            lines = ['\033[1m Workflow details\033[0m', '', fit(' '+row['name'], width), fit(' '+row['id'], width), fit(' Status: '+str(row.get('status', row.get('workflow_status', 'unknown'))), width), fit(' '+str(row.get('summary', '')), width), fit(' Parent delivery: '+row.get('delivery', 'awaiting-user-interaction'), width)]
+            lines += [fit(' '+str(child.get('role', 'worker'))+' · '+str(child.get('status', 'unknown'))+' · '+str(child.get('id') or 'native ID unavailable'), width) for child in row.get('sessions', [])]
+            status = ' p pause · c cancel · Enter/Esc back · Recovery: cx workflows recover ID PROJECT --reconciled'
+        elif self.mode == 'rename':
             lines = ['\033[1m Rename session\033[0m', '', dim(' '+self.target['agent']+' · '+self.target['id']), '', fit(' Name: '+self.text+'▏', width)]
             status = ' Enter save · Esc cancel · Ctrl-U clear'
         elif self.mode == 'delete':

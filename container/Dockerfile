@@ -47,6 +47,7 @@ COPY cx-entrypoint cx-env cx-remote cx-agent cx-codex-resume.mjs cx-claude-confi
 COPY --chown=0:0 --chmod=0755 cx-gh /usr/local/bin/gh
 COPY --chown=0:0 --chmod=0755 cx-watch cx-workflow /usr/local/bin/
 COPY --chown=0:0 --chmod=0644 cx-watch-github.cjs cx-workflow-github.cjs /usr/local/bin/
+COPY --chown=0:0 --chmod=0644 cx-workflow-sessions.cjs cx-workflow-service.cjs /usr/local/bin/
 LABEL io.cx.accounts="1"
 LABEL io.cx.ssh-agents="2"
 LABEL io.cx.github-token-file="1"

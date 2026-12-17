@@ -21,3 +21,5 @@
 !skills/cx-workflow/
 !skills/cx-workflow/SKILL.md
 !cx-workflow-github.cjs
+!cx-workflow-sessions.cjs
+!cx-workflow-service.cjs

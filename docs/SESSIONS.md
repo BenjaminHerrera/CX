@@ -191,3 +191,60 @@ and [session removal](ACCOUNTS.md#remove-a-session) for failure and recovery rul
 ## Issue Workflow Preview
 
 `cx-workflow list` groups durable task metadata with coordinator platform, status and worktree. Native conversations may appear in history; grouping/filtering them in this Sessions menu is not yet implemented. Existing archive, deletion and saved PTYs are unchanged. Do not delete or archive an active workflow coordinator through another view; pause the workflow first. See [workflow lifecycle](WORKFLOWS.md).
+
+## Workflow Groups
+
+Authorized issue and local task workflows appear as a single task row when the
+selected workspace has a host projection registry. Enter opens bounded details;
+Space expands or collapses native coordinator and worker rows. Completed worker
+conversations remain members of their task group. Searching a worker can reveal
+its parent. CLI and full native UUID determine membership; similar names and
+UUIDs from another CLI remain independent. A worker with no known native UUID
+appears only in details and cannot be resumed.
+
+The details view offers `p` to pause and `c` to cancel that workflow. Closing the
+view leaves its independently owned workflow service running. These controls
+retain worktrees, drafts and artifacts. History archive/delete operations refuse
+contexts owned by active, waiting, paused or recoverable workflows, including
+requests through `cx sessions remove`. A missing display projection does not
+release native ownership. A stale native-start or mutation gate requires explicit
+inspection; CX does not clear it based on a PID guess.
+
+Host controls use the selected data and environment roots:
+
+```bash
+cx workflows status WORKFLOW_UUID /path/to/project
+cx workflows pause WORKFLOW_UUID /path/to/project
+cx workflows cancel WORKFLOW_UUID /path/to/project
+cx workflows recover WORKFLOW_UUID /path/to/project --reconciled
+cx workflows resume WORKFLOW_UUID /path/to/project
+```
+
+Inspect actions, worktrees, events and external outcomes before supplying
+`--reconciled`. Recovery and resuming are separate actions. Stopped service containers require explicit reconciled recovery of the same
+registered instance. Restart leaves the consumer idle until recovery completes;
+a missing container is reported for inspection. CX does not replace a lost
+container or replay an uncertain action. Arbitrary custom workflow
+stores without a validated host mapping cannot use this handoff.
+
+The service owns a separate Docker container and independent batch watch helper,
+so exiting a foreground assistant does not stop it. The machine and Docker must
+remain available. SSH/MCP commands still depend on the existing bridge and its
+serialized ownership; closing that bridge removes this capability. A Sessions
+notice or accepted callback does not prove an idle native parent conversation
+started a turn. Parent delivery remains awaiting user interaction until the
+specific native client supplies verified continuation receipts.
+
+Workflow transitions needing attention retain up to 32 coalesced, bounded notices
+in the private registry. `[notice]` marks an unread task update; opening details
+marks only the UI notice read. This does not acknowledge a native assistant turn
+or claim that a parent conversation woke. Whole supervisor exit requests a pause
+for workflows started by that supervisor; an unavailable host leaves durable
+ownership and recovery evidence in place.
+
+Recovery reestablishes the service's independent watch socket before attaching to
+the same container. SSH bridge and filesystem mount sources still belong to their
+original supervisor; if those sources disappeared, restart can fail and requires
+inspection of the SSH connection and mounts. Live SSH reconnection after host
+restart remains an unverified gate. No bridge or remote command is reconstructed
+or replayed automatically.

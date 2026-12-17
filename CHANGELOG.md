@@ -12,7 +12,16 @@
   durable watcher delivery and explicit recovery. Include managed skills for both
   CLIs. Preserve pending coordinator feedback through implementation, complete
   process-group shutdown before pause/cancel and bind continuation to the selected
-  account/auth/native profile context. Sessions grouping and live subscription gates remain open.
+  account/auth/native profile context. Live subscription and host validation gates remain open.
+
+### CX-25 Sessions and Host Runtime Integration
+
+- Group issue/local-task coordinators and workers in Sessions using exact native
+  identities, bounded details, and explicit pause/cancel controls.
+- Protect workflow-owned native history independently of display projections and
+  hand authorized background workflows to separately owned host containers.
+- Keep recovery explicit and report unverified parent-turn delivery honestly.
+
 
 ## 2.3.0 — 2026-12-04
 

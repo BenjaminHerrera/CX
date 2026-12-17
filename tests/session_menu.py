@@ -941,5 +941,35 @@ class PtyTests(unittest.TestCase):
                 os.close(master)
 
 
+class WorkflowMenuTests(unittest.TestCase):
+    setUp = MenuTests.setUp
+
+    def test_group_enter_and_owned_child_never_resume(self):
+        self.menu.workflows = [dict(id=OTHER, platform='codex', title='Issue', status='waiting', sessions=[dict(agent='codex', id=ID, role='coordinator', status='waiting')])]
+        self.menu.replace(self.menu.rows)
+        self.menu.cursor = next(i for i, row in enumerate(self.menu.rows) if row.get('kind') == 'workflow')
+        self.menu.choose = Mock()
+        self.menu.select_account = Mock()
+        self.menu.activate_selected()
+        self.assertEqual(self.menu.mode, 'workflow')
+        self.menu.select_account.assert_not_called()
+        self.menu.handle(b'\r')
+        self.menu.handle(b' ')
+        self.menu.cursor = next(i for i, row in enumerate(self.menu.rows) if row.get('workflow'))
+        self.menu.activate_selected()
+        self.assertEqual(self.menu.mode, 'workflow')
+        self.menu.select_account.assert_not_called()
+        self.menu.choose.assert_not_called()
+
+    def test_owned_native_without_projection_refuses_selection_and_history(self):
+        root = Path(self.temp.name)/'history/codex/cx-workflow-owned'
+        root.mkdir(parents=True, mode=0o700)
+        (root/(ID+'.json')).write_text('{}')
+        self.menu.select_account = Mock()
+        self.menu.activate_selected()
+        self.assertEqual(self.menu.mode, 'workflow')
+        self.menu.select_account.assert_not_called()
+
+
 if __name__ == '__main__':
     unittest.main()
