@@ -75,14 +75,19 @@ function publish(state) {
   const outboxFile=path.join(dir,state.id+'.outbox.json');
   let outbox=fs.existsSync(outboxFile)?record(outboxFile):{schema:1,entries:[]};
   if(outbox.schema!==1||!Array.isArray(outbox.entries)||outbox.entries.length>32)throw Error('Invalid workflow notification outbox');
-  if(['needs-decision','blocked','completed','needs-recovery'].includes(state.status)){
-    const candidate=state.accepted?.head||state.github?.snapshot?.head;
-    const head=/^[a-f0-9]{40,64}$/.test(candidate||'')?candidate:null;
-    const deliveryId=createHash('sha256').update(JSON.stringify([state.id,state.revision,state.status,head,summary])).digest('hex');
-    if(!outbox.entries.some(entry=>entry.id===deliveryId)){
+  const candidate=state.accepted?.head||state.github?.snapshot?.head;
+  const head=/^[a-f0-9]{40,64}$/.test(candidate||'')?candidate:null;
+  const signature=createHash('sha256').update(JSON.stringify([state.id,state.revision,state.status,head,summary])).digest('hex');
+  if(outbox.lastSignature!==signature){
+    const sequence=(outbox.sequence||0)+1;
+    if(!Number.isSafeInteger(sequence)||sequence<=0)throw Error('Workflow notification sequence requires reconciliation');
+    outbox.lastSignature=signature;outbox.sequence=sequence;
+    if(['needs-decision','blocked','completed','needs-recovery'].includes(state.status)){
+      const deliveryId=createHash('sha256').update(signature+':'+sequence).digest('hex');
       outbox.entries.push({id:deliveryId,status:clean(state.status),summary,head,delivery:'pending'});
-      outbox.entries=outbox.entries.slice(-32);atomic(outboxFile,outbox);
+      outbox.entries=outbox.entries.slice(-32);
     }
+    atomic(outboxFile,outbox);
   }
   atomic(path.join(dir,state.id+'.json'),{schema:1,id:state.id,context,revision:state.revision||1,updated:Date.now()/1000,title:clean(state.brief.task),platform:state.brief.platform,status:clean(state.status),sessions,summary,notice:outbox.entries.at(-1)||null,delivery:'awaiting-user-interaction'});
 }

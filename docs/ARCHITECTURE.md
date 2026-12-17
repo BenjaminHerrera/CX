@@ -412,3 +412,12 @@ Claude keys are scoped to that native action. Native workflow mode preserves the
 accepted sandbox/permission policy and Codex profile developer instructions.
 Claude actions receive managed guidance and serialized SSH/MCP registration
 without creating a foreground browser overlay inside the worker's worktree.
+
+Codex workflow actions reconstruct the managed `cx_ssh` MCP registration from
+the inherited bridge socket and opt-out flag. Before adding that fixed config,
+the native app-server `config/read` interface checks parsed effective config and
+layers for reserved-name collisions. This makes no model or remote MCP call and
+does not rewrite config. Unsupported config inspection fails with an explicit
+rebuild/opt-out diagnostic. Native profile developer instructions remain in place;
+bounded SSH execution and unknown-outcome guidance enters the focused workflow
+prompt through the launcher environment.

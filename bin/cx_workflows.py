@@ -55,7 +55,7 @@ def read_projections(directory, context):
 
 
 def grouped(native, projections, expanded, predicate, sort_key, reverse=False):
-    sources = {(r['agent'], r['id']): r for r in native}
+    sources = {(r['agent'], r['id']): r for r in native if r.get('kind') != 'workflow'}
     membership = set()
     groups = []
     for workflow in projections:

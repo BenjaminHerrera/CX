@@ -344,6 +344,15 @@ const fake=`#!/usr/bin/env node
 const fs=require('node:fs');const path=require('node:path');const a=process.argv.slice(2);
 const parsed=require('node:util').parseArgs({args:a,options:{agent:{type:'string'}},strict:false,allowPositionals:true});
 const agent=path.basename(process.argv[1]);const home=process.env[agent==='codex'?'CODEX_HOME':'CLAUDE_CONFIG_DIR'];
+if(a.includes('app-server')){
+  require('node:readline').createInterface({input:process.stdin}).on('line',line=>{
+    const req=JSON.parse(line);if(req.id===undefined)return;
+    const collision=process.env.CX_TEST_CODEX_RESERVED==='1'||a.some(arg=>arg.includes('mcp_servers.cx_ssh'));
+    const result=req.method==='config/read'?{config:collision?{mcp_servers:{cx_ssh:{command:'fixture'}}}:{developer_instructions:'owner fixture'},layers:[]}:{};
+    console.log(JSON.stringify({id:req.id,result}));
+  });
+  return;
+}
 if(a.includes('--help')){console.log([
   'Options:',
   '  --system-prompt-snapshot <on|off>  Snapshot behavior',
@@ -408,6 +417,24 @@ check('workflow native actions retain selected auth, guidance and accepted permi
   assert(!args.some(argument=>argument.startsWith('developer_instructions=')));
   fs.rmSync(path.join(ca,'api-key'));
   assert.match(adapter(['--cx-workflow-native','--print'],{CX_AUTH_MODE:'api-key'}).stderr,/manual authentication/);
+});
+check('Codex workflow SSH registers managed MCP without changing owner instructions or accepted policy',()=>{
+  const arguments_=['--cx-workflow-native','exec','--model','chosen','-c','sandbox_mode="read-only"','--json','-'];
+  const ssh={CX_AGENT:'codex',CX_SSH_SOCKET:'/cx-ssh/bridge.sock',CX_SSH_MCP:'1'};
+  const enabled=adapter(arguments_,ssh,'task');assert.equal(enabled.status,0,enabled.stderr);
+  const row=JSON.parse(enabled.stdout);
+  for(const expected of ['mcp_servers.cx_ssh.command="node"','mcp_servers.cx_ssh.args=["/opt/cx-mcp/server.mjs"]','mcp_servers.cx_ssh.env_vars=["CX_SSH_SOCKET"]','mcp_servers.cx_ssh.enabled=true','mcp_servers.cx_ssh.required=true'])assert(row.args.includes(expected));
+  assert(row.args.includes('sandbox_mode="read-only"'));assert(row.args.includes('chosen'));
+  assert(!row.args.some(argument=>argument.startsWith('developer_instructions=')));
+  assert(!row.args.includes('danger-full-access'));
+  for(const extra of [{...ssh,CX_SSH_MCP:'0'},{CX_AGENT:'codex'}]){
+    const result=adapter(arguments_,extra,'task');assert.equal(result.status,0,result.stderr);
+    assert(!JSON.parse(result.stdout).args.some(argument=>argument.includes('mcp_servers.cx_ssh')));
+  }
+  const conflict=adapter(arguments_,{...ssh,CX_TEST_CODEX_RESERVED:'1'},'task');
+  assert.notEqual(conflict.status,0);assert.match(conflict.stderr,/reserved/);assert.equal(conflict.stdout,'');
+  const override=adapter(['--cx-workflow-native','exec','-c','mcp_servers.cx_ssh.command="other"','-'],ssh,'task');
+  assert.notEqual(override.status,0);assert.match(override.stderr,/reserved/);
 });
 check('workflow service selects native adapter without retaining API keys in orchestrator',()=>{
   const copy=path.join(temp,'workflow adapter');fs.mkdirSync(copy);

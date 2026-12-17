@@ -25,6 +25,9 @@ try {
   api.publish(state);api.publish(state);
   const outbox=()=>JSON.parse(fs.readFileSync(path.join(dir,workflowId+'.outbox.json'),'utf8'));
   assert.equal(outbox().entries.length,1);assert(!JSON.stringify(outbox()).includes('sensitive'));
+  const priorNotice=outbox().entries.at(-1).id;
+  state.status='ready';api.publish(state);state.status='blocked';api.publish(state);api.publish(state);
+  assert.equal(outbox().entries.length,2);assert.notEqual(outbox().entries.at(-1).id,priorNotice);
   for(let index=0;index<40;index++){state.error='Decision '+index;api.publish(state);}
   assert.equal(outbox().entries.length,32);
   api.beginNative({root,workflowId});

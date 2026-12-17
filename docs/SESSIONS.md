@@ -258,3 +258,7 @@ Workflow status in the menu is the last reported snapshot. It does not prove a
 service or native worker is currently alive. Controls verify the registered
 container instance; quiet projection refresh does not inspect Docker or call a
 model.
+
+A return to the same attention state after an intervening transition creates a
+fresh unread notice. Consecutive saves of the same state are coalesced. The
+outbox keeps a durable transition sequence and retains its 32-notice bound.

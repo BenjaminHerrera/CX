@@ -20,6 +20,7 @@ def ssh_overrides(*, agent, launcher, host, directory, interactive_root, mount_p
                   if part.startswith('Use cx-watch ')), '')
     if watch and watch not in instructions:
         instructions += ' ' + watch
+    workflow_offset = len(instructions)
     instructions += (' SSH mode is active. Run cx-remote status first. Use cx-remote exec with one quoted '
                      'command string for remote command execution. Without a filesystem mount use it for file reads and edits too. Local file tools see '
                      'the local workspace. The remote Bash shell preserves directory and environment state. '
@@ -81,4 +82,4 @@ def ssh_overrides(*, agent, launcher, host, directory, interactive_root, mount_p
                      '-c', 'mcp_servers.cx_ssh.env_vars=["CX_SSH_SOCKET"]',
                      '-c', 'mcp_servers.cx_ssh.enabled=true',
                      '-c', 'mcp_servers.cx_ssh.required=true']
-    return overrides, {}
+    return overrides, {'CX_SSH_INSTRUCTIONS': ((MCP_GUIDANCE if mcp_enabled else '') + instructions[workflow_offset:])[:16000]}

@@ -23,3 +23,5 @@
 !cx-workflow-github.cjs
 !cx-workflow-sessions.cjs
 !cx-workflow-service.cjs
+
+!cx-codex-config.mjs

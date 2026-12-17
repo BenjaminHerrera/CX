@@ -538,6 +538,11 @@ class MCPRegistrationTests(unittest.TestCase):
                 bridge.start_local()
                 args = bridge.spawn.call_args.args[0]
                 self.assertIn('mcp_servers.cx_ssh.command="node"', args)
+                workflow_guidance = bridge.spawn.call_args.args[1]['CX_SSH_INSTRUCTIONS']
+                self.assertIn('Never replay', workflow_guidance)
+                self.assertIn('ssh_exec', workflow_guidance)
+                self.assertIn('host', workflow_guidance)
+                self.assertLessEqual(len(workflow_guidance), 16000)
                 instructions = json.loads(args[3].split('=', 1)[1])
                 self.assertIn('Use cx-watch ', instructions)
                 self.assertIn('local container shell', instructions)
@@ -551,6 +556,7 @@ class MCPRegistrationTests(unittest.TestCase):
                 os.environ['CX_SSH_MCP'] = '0'
                 bridge.start_local()
                 self.assertFalse(any('mcp_servers.cx_ssh' in arg for arg in bridge.spawn.call_args.args[0]))
+                self.assertNotIn('cx_ssh MCP', bridge.spawn.call_args.args[1]['CX_SSH_INSTRUCTIONS'])
 
 
     def test_claude_context_and_account_bar(self):

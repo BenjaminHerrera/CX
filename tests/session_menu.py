@@ -982,6 +982,13 @@ class WorkflowMenuTests(unittest.TestCase):
                 self.assertIn(str(registry_a),command)
                 self.assertNotIn(str(registry_b),command)
 
+    def test_repeated_projection_refresh_before_native_list_does_not_duplicate_groups(self):
+        self.menu.workflows = [dict(id=OTHER, platform='codex', title='Task', status='waiting', sessions=[])]
+        self.menu.all_rows = None
+        for _ in range(4):
+            self.menu.apply_filters()
+            self.assertEqual(sum(row.get('kind')=='workflow' for row in self.menu.rows),1)
+
     def test_workflow_only_startup_stays_in_sessions(self):
         self.bridge.local = None
         self.bridge.start_local = Mock()
