@@ -236,12 +236,26 @@ data root before dispatch or recovery; credential/provider identity is not infer
 
 After a restart, inspect `status`, `events`, child processes and dirty work.
 `recover ID --reconciled` refuses a live recorded consumer or worker group,
-requeues interrupted observations, invalidates acceptance and returns to review.
+requeues interrupted observations and invalidates acceptance. An interrupted action
+returns to coordinator review rather than replaying its native work.
 A verified restart of the same service invalidates only PIDs from its former
 namespace; direct `run` refuses the restart marker until explicit recovery verifies
 service instance/boot, native groups, history ownership and external writes. The
 marker is acknowledged only after recovery state is durably saved.
 Then `run ID` continues; it does not automatically replay the interrupted action.
+If the coordinator saved an implementation dispatch but no action intent was yet
+started, recovery preserves that reserved dispatch without charging another
+correction. The reservation must match the exact head, brief revision, coordinator
+and correction counter; it is consumed in the same durable write as the new action
+intent, before native launch. Pending observations and dirty files remain intact.
+`run` and `resume` also refuse missing or stale reservations. Older preview states
+with an unbound `next=implement` require owner reconciliation or an explicitly
+authorized brief revision before returning to review; no counter is refunded or
+reset. A brief revision invalidates the old reservation. Pausing retains it;
+cancelling prevents it from launching.
+A fresh Claude coordinator's preassigned native UUID is recorded before launch,
+so interruption before final output resumes that same context. A failed native
+resume blocks for reconciliation; it never falls back to a fresh coordinator.
 Recovery is serialized under the consumer lock. If recovery itself was killed,
 inspect the PID in `recovery.lock` and remove that lock only after establishing
 that its process has stopped, then retry recovery.

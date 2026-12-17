@@ -101,6 +101,24 @@ await test('recovery requires reconciliation, preserves dirty tree and pending a
  const recovered=JSON.parse(fs.readFileSync(path.join(storage,state.id,'state.json')));
  assert.equal(recovered.status,'ready');assert.equal(recovered.pending.length,1);assert.equal(fs.readFileSync(path.join(repo,'dirty'),'utf8'),'keep');fs.unlinkSync(path.join(repo,'dirty'));
 });
+await test('unlaunched correction recovery refuses missing/stale bindings and preserves owner controls',async()=>{
+ const coordinator=randomUUID();
+ function reserved(){const s=fixture();s.next='implement';s.coordinator=coordinator;s.corrections=3;s.revision=2;s.dispatch={reviewAction:randomUUID(),head,revision:2,coordinator,corrections:3};s.pending=[{key:'retained',event:{event:'review',data:{body:'Preserve feedback'}}}];s.seen=['retained'];return s;}
+ const dirty=path.join(repo,'reserved-dirty');fs.writeFileSync(dirty,'Preserve dirty work');
+ try{
+  for(const change of [s=>delete s.dispatch,s=>s.dispatch.head='0'.repeat(40),s=>s.dispatch.revision++,s=>s.dispatch.coordinator=randomUUID(),s=>s.dispatch.corrections--,s=>s.dispatch.reviewAction='-'.repeat(36)]){
+   const s=reserved();change(s);const file=path.join(storage,s.id,'state.json');fs.writeFileSync(file,JSON.stringify(s));const before=fs.readFileSync(file,'utf8');
+   await assert.rejects(workflow.main(['recover',s.id,'--reconciled']),/dispatch is missing or stale/);assert.equal(fs.readFileSync(file,'utf8'),before);assert(!fs.existsSync(path.join(storage,s.id,'consumer.lock')));assert(!fs.existsSync(path.join(storage,s.id,'recovery.lock')));
+   await assert.rejects(workflow.main(['run',s.id]),/dispatch is missing or stale/);assert.equal(fs.readFileSync(file,'utf8'),before);assert(!fs.existsSync(path.join(storage,s.id,'consumer.lock')));
+   s.status='paused';fs.writeFileSync(file,JSON.stringify(s));const paused=fs.readFileSync(file,'utf8');await assert.rejects(workflow.main(['resume',s.id]),/dispatch is missing or stale/);assert.equal(fs.readFileSync(file,'utf8'),paused);assert(!fs.existsSync(path.join(storage,s.id,'consumer.lock')));
+  }
+  assert.equal(fs.readFileSync(dirty,'utf8'),'Preserve dirty work');
+  const paused=reserved(),pausedFile=path.join(storage,paused.id,'state.json');fs.writeFileSync(pausedFile,JSON.stringify(paused));await workflow.main(['pause',paused.id]);const afterPause=JSON.parse(fs.readFileSync(pausedFile));assert.equal(afterPause.status,'paused');assert.deepEqual(afterPause.dispatch,paused.dispatch);assert.equal(afterPause.corrections,3);
+  const cancelled=reserved(),cancelFile=path.join(storage,cancelled.id,'state.json');fs.writeFileSync(cancelFile,JSON.stringify(cancelled));await workflow.main(['cancel',cancelled.id]);assert.equal(JSON.parse(fs.readFileSync(cancelFile)).status,'cancelled');await assert.rejects(workflow.run(cancelled.id),/not runnable/);
+  const revision=path.join(temp,'reserved-revision.json');fs.writeFileSync(revision,JSON.stringify({...baseBrief,acceptance:['Owner clarified acceptance']}));const output=console.log;console.log=()=>{};try{await workflow.main(['revise',paused.id,'--brief',revision,'--authorize']);}finally{console.log=output;}
+  const revised=JSON.parse(fs.readFileSync(pausedFile));assert.equal(revised.revision,3);assert.equal(revised.next,'review');assert.equal(revised.dispatch,null);assert.equal(revised.corrections,3);assert.equal(revised.coordinator,coordinator);assert.deepEqual(revised.pending,paused.pending);assert.deepEqual(revised.seen,paused.seen);
+ }finally{fs.unlinkSync(dirty);}
+});
 await test('busy worker group prevents recovery',async()=>{
  const worker=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{detached:true,stdio:'ignore'});
  try{const state=fixture();state.status='needs-recovery';state.active={pid:worker.pid};fs.writeFileSync(path.join(storage,state.id,'state.json'),JSON.stringify(state));await assert.rejects(workflow.main(['recover',state.id,'--reconciled']),/alive/);}finally{worker.kill();}
@@ -160,7 +178,7 @@ await test('failure to persist spawned action terminates the child',async()=>{
  await assert.rejects(workflow.execute([process.execPath,'-e','setInterval(()=>{},1000)'],{onSpawn(){throw Error('fixture');}}),/persist/);
 });
 await test('pending feedback remains for the coordinator across implementer dispatch',async()=>{
- reset();fs.writeFileSync(process.env.CX_FIXTURE_COUNT,'1');const state=fixture();state.next='implement';workflow.enqueue(state,{event:'review_comment',deliveryId:'queued-before-implementation',data:{body:'PENDING_REVIEW_MARKER'}});
+ reset();fs.writeFileSync(process.env.CX_FIXTURE_COUNT,'1');const state=fixture();state.next='implement';state.coordinator=randomUUID();state.dispatch={reviewAction:randomUUID(),head,revision:state.revision,coordinator:state.coordinator,corrections:0};workflow.enqueue(state,{event:'review_comment',deliveryId:'queued-before-implementation',data:{body:'PENDING_REVIEW_MARKER'}});
  const result=await workflow.run(state.id);assert.equal(result.status,'completed');
  const rows=fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8').trim().split('\n').map(JSON.parse);assert(!rows[0].input.includes('PENDING_REVIEW_MARKER'));assert(rows[1].input.includes('PENDING_REVIEW_MARKER'));
  for(const mode of ['review-feedback','approval-feedback']){

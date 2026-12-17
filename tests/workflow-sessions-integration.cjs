@@ -21,6 +21,7 @@ let input='';process.stdin.on('data',x=>input+=x);process.stdin.on('end',()=>{
  const args=process.argv.slice(2),index=args.indexOf(cli==='codex'?'resume':'--resume');
  const assigned=args.indexOf('--session-id');const id=index>=0?args[index+1]:assigned>=0?args[assigned+1]:randomUUID();
  fs.appendFileSync(process.env.CX_HOOK_INPUTS,JSON.stringify({cli,args,input,id})+'\n');
+ if(process.env.CX_HOOK_DIRTY&&input.includes('role implementer.'))fs.writeFileSync(process.env.CX_HOOK_DIRTY,'Interrupted implementation work');
  if(process.env.CX_HOOK_FAIL)process.exit(1);
  const text=input.includes('role coordinator.')?JSON.stringify({action:process.env.CX_HOOK_ACTION||'wait',head:process.env.CX_HOOK_HEAD,summary:'Bounded fixture decision',feedback:''}):'Fixture implementation';
  const done=()=>{if(cli==='codex')console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text}}));else console.log(JSON.stringify({session_id:id,result:text}));};
@@ -50,6 +51,30 @@ async function quiet(fn){const log=console.log;console.log=()=>{};try{return awa
 async function restartService(s,instance){
  const service=require('../container/cx-workflow-service.cjs').startService({root:path.join(home,s.id),id:s.id,instance,spawnChild(){throw Error('A restarted workflow must remain idle');}});
  try{await service.ready;return JSON.parse(fs.readFileSync(file(s)));}finally{await new Promise(resolve=>service.server.close(resolve));}
+}
+async function killRuntimeAt(s,predicate,environment={}){
+ const hook=path.join(temporary,'kill-'+s.id+'.cjs');
+ fs.writeFileSync(hook,`const fs=require('node:fs'),rename=fs.renameSync;fs.renameSync=function(from,to){const result=rename.call(fs,from,to);if(to===${JSON.stringify(file(s))}){const state=JSON.parse(fs.readFileSync(to));if((${predicate})(state))process.kill(process.pid,'SIGKILL');}return result;};`);
+ const child=spawn(process.execPath,['--require',hook,path.resolve(__dirname,'../container/cx-workflow'),'run',s.id],{env:{...process.env,...environment},stdio:'ignore'});
+ const exited=new Promise((resolve,reject)=>{child.once('error',reject);child.once('exit',(code,signal)=>resolve(signal));});
+ let timer,succeeded=false;
+ try{
+  const signal=await Promise.race([exited,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('Crash boundary not reached')),10000);})]);
+  assert.equal(signal,'SIGKILL','Crash boundary must terminate with SIGKILL');const interrupted=JSON.parse(fs.readFileSync(file(s)));succeeded=true;return interrupted;
+ }finally{
+  clearTimeout(timer);
+  if(!succeeded){
+   if(child.exitCode===null&&child.signalCode===null)child.kill('SIGKILL');
+   await exited.catch(()=>{}); // Reap the consumer before inspecting its final recorded child.
+   await stopFixtureWorker(JSON.parse(fs.readFileSync(file(s))));
+  }
+ }
+}
+function runnable(pid){try{const text=fs.readFileSync('/proc/'+pid+'/stat','utf8');return text.slice(text.lastIndexOf(')')+2).split(' ')[0]!=='Z';}catch(error){if(error.code==='ENOENT')return false;throw error;}}
+async function stopFixtureWorker(s){
+ const pid=s.active?.pid;if(!pid||!runnable(pid))return;
+ const environment=fs.readFileSync('/proc/'+pid+'/environ').toString().split('\0');assert(environment.includes('CX_WORKFLOW_ID='+s.id),'Only the recorded fixture-owned group may be stopped');
+ process.kill(-pid,'SIGKILL');for(let i=0;i<200&&runnable(pid);i++)await pause(10);assert(!runnable(pid),'Fixture worker must stop before recovery');
 }
 let passed=0;async function test(name,fn){await fn();console.log('PASS '+name);passed++;}
 (async()=>{try{
@@ -82,6 +107,92 @@ await test('busy history cleanup retains ownership and never leaks the consumer 
  let current;for(let i=0;i<200;i++){await pause(10);current=JSON.parse(fs.readFileSync(file(s)));if(current.coordinator)break;}assert(current.coordinator);
  const release=ownership.mutation(history('codex'),'codex',[randomUUID()]);fs.writeFileSync(process.env.CX_HOOK_GATE,'finish');let result;try{result=await running;}finally{release();delete process.env.CX_HOOK_STREAM;delete process.env.CX_HOOK_ACTION;}
  assert.equal(result.status,'needs-recovery');assert.equal(claims('codex',s).length,1);assert(!fs.existsSync(path.join(home,s.id,'consumer.lock')));await runtime.main(['recover',s.id,'--reconciled']);assert.throws(()=>ownership.mutation(history('codex'),'codex',[current.coordinator]),/owned/);await runtime.main(['cancel',s.id]);assert.equal(claims('codex',s).length,0);
+});
+await test('SIGKILL after a committed third correction preserves its unlaunched dispatch',async()=>{
+ for(const cli of ['codex','claude']){
+ const s=state(cli);s.active=null;s.implemented=true;s.corrections=2;s.revision=4;write(s);
+ const hook=path.join(temporary,'dispatch-kill.cjs');
+ fs.writeFileSync(hook,`const fs=require('node:fs'),rename=fs.renameSync;fs.renameSync=function(from,to){const result=rename.call(fs,from,to);if(to===${JSON.stringify(file(s))}){const state=JSON.parse(fs.readFileSync(to));if(state.next==='implement'&&!state.active&&state.corrections===3)process.kill(process.pid,'SIGKILL');}return result;};`);
+ const before=rows().length;
+ const killed=spawnSync(process.execPath,['--require',hook,path.resolve(__dirname,'../container/cx-workflow'),'run',s.id],{env:{...process.env,CX_HOOK_ACTION:'revise'},encoding:'utf8',timeout:15000,maxBuffer:256*1024});
+ assert.equal(killed.signal,'SIGKILL',killed.stderr);const committed=JSON.parse(fs.readFileSync(file(s)));
+ assert.equal(committed.next,'implement');assert.equal(committed.active,null);assert.equal(committed.corrections,3);assert(committed.coordinator);
+ runtime.enqueue(committed,{event:'review',deliveryId:'reserved-feedback',data:{body:'RESERVED_FEEDBACK'}});const pending=structuredClone(committed.pending),seen=[...committed.seen],dirty=path.join(repo,'reserved-dirty');fs.writeFileSync(dirty,'Keep unlaunched work');
+ await runtime.main(['recover',s.id,'--reconciled']);const recovered=JSON.parse(fs.readFileSync(file(s)));
+ assert.equal(recovered.next,'implement','the committed third correction must execute before another verdict');assert.equal(recovered.corrections,3);assert.equal(recovered.revision,4);assert.equal(recovered.coordinator,committed.coordinator);assert.deepEqual(recovered.pending,pending);assert.deepEqual(recovered.seen,seen);assert.equal(fs.readFileSync(dirty,'utf8'),'Keep unlaunched work');fs.unlinkSync(dirty);
+ await runtime.main(['pause',s.id]);assert.equal(JSON.parse(fs.readFileSync(file(s))).status,'paused');
+ process.env.CX_HOOK_ACTION='approve';try{await quiet(()=>runtime.main(['resume',s.id]));}finally{delete process.env.CX_HOOK_ACTION;}const result=JSON.parse(fs.readFileSync(file(s)));
+ assert.equal(result.status,'completed');assert.equal(result.corrections,3);assert.equal(result.coordinator,committed.coordinator);assert.equal(result.dispatch,null);
+ const inputs=rows().slice(before);assert.equal(inputs.length,3);assert(inputs[1].input.includes('role implementer.'));assert(inputs[2].input.includes('role coordinator.'));assert.equal(inputs[0].id,inputs[2].id);assert.notEqual(inputs[0].id,inputs[1].id);assert(!inputs[1].input.includes('RESERVED_FEEDBACK'));assert(inputs[2].input.includes('RESERVED_FEEDBACK'));
+ }
+});
+await test('SIGKILL at action intent/native start/identity/dirty implementation never replays an uncertain worker',async()=>{
+ for(const stage of ['intent','start','identity','dirty']){
+  const s=state();await runtime.native(s,'coordinator',{});s.active=null;s.next='implement';s.implemented=true;s.corrections=3;s.revision=2;s.dispatch={reviewAction:randomUUID(),head,revision:2,coordinator:s.coordinator,corrections:3};write(s);
+  runtime.enqueue(s,{event:'review',deliveryId:'crash-feedback-'+stage,data:{body:'RETAIN_CRASH_FEEDBACK'}});const pending=structuredClone(s.pending),seen=[...s.seen],dirty=path.join(repo,'dirty-'+stage),before=rows().length;
+  const condition=stage==='intent'?"s=>s.active?.phase==='implement'&&!s.active.pid":stage==='start'?"s=>s.active?.phase==='implement'&&s.active.pid&&!s.active.session":"s=>s.active?.phase==='implement'&&!!s.active.session";
+  let interrupted;
+  try{
+   interrupted=await killRuntimeAt(s,condition,{CX_HOOK_STREAM:'1',CX_HOOK_GATE:path.join(temporary,'missing-gate-'+s.id),...(stage==='dirty'?{CX_HOOK_DIRTY:dirty}:{})});
+   assert.equal(interrupted.dispatch,null);assert.equal(interrupted.active.phase,'implement');assert.equal(interrupted.corrections,3);assert.equal(interrupted.coordinator,s.coordinator);
+   if(stage!=='intent'){
+    // The original marked child must block recovery until its group is explicitly reconciled.
+    await assert.rejects(runtime.main(['recover',s.id,'--reconciled']),/child remains alive|worker group is still alive/);
+    if(stage==='start')assert.equal(starts('codex',s).length,1);
+    else{assert.notEqual(interrupted.active.session,s.coordinator);assert.equal(claims('codex',s).length,2);assert.equal(starts('codex',s).length,1); /* Killed after claim save, before startup-guard release. */}
+   }
+   await stopFixtureWorker(interrupted);await runtime.main(['recover',s.id,'--reconciled']);const recovered=JSON.parse(fs.readFileSync(file(s)));
+   assert.equal(recovered.next,'review');assert.equal(recovered.dispatch,null);assert.equal(recovered.coordinator,s.coordinator);assert.equal(recovered.corrections,3);assert.equal(recovered.revision,2);assert.deepEqual(recovered.pending,pending);assert.deepEqual(recovered.seen,seen);assert.equal(starts('codex',s).length,0);
+   if(stage==='dirty'){assert.equal(fs.readFileSync(dirty,'utf8'),'Interrupted implementation work');fs.unlinkSync(dirty);}
+   process.env.CX_HOOK_ACTION='approve';let result;try{result=await runtime.run(s.id);}finally{delete process.env.CX_HOOK_ACTION;}
+   assert.equal(result.status,'completed');assert.equal(result.coordinator,s.coordinator);assert.equal(rows().slice(before).filter(row=>row.input.includes('role coordinator.')).length,1);assert(rows().at(-1).input.includes('RETAIN_CRASH_FEEDBACK'));assert.equal(claims('codex',s).length,0);
+  }finally{if(interrupted)await stopFixtureWorker(interrupted);fs.rmSync(dirty,{force:true});}
+ }
+});
+await test('a missed SIGKILL boundary stops/reaps only its recorded fixture worker before failing',async()=>{
+ const s=state();s.active=null;write(s);
+ await assert.rejects(killRuntimeAt(s,'s=>{if(s.active?.session)process.exit(42);return false;}',{CX_HOOK_STREAM:'1',CX_HOOK_GATE:path.join(temporary,'never-open-'+s.id)}),/Crash boundary must terminate with SIGKILL/);
+ const interrupted=JSON.parse(fs.readFileSync(file(s)));assert(interrupted.active.pid);assert(interrupted.active.session);assert(!runnable(interrupted.active.pid));assert(!runnable(interrupted.consumer));
+ await runtime.main(['recover',s.id,'--reconciled']);await runtime.main(['cancel',s.id]);assert.equal(claims('codex',s).length,0);assert.equal(starts('codex',s).length,0);
+});
+await test('SIGKILL after a native review result replays feedback with the same coordinator before acceptance',async()=>{
+ const s=state();await runtime.native(s,'coordinator',{});s.active=null;s.implemented=true;s.corrections=3;s.revision=2;write(s);runtime.enqueue(s,{event:'review',deliveryId:'review-result-crash',data:{body:'RESULT_CRASH_FEEDBACK'}});const pending=structuredClone(s.pending),seen=[...s.seen],before=rows().length;
+ const interrupted=await killRuntimeAt(s,"s=>s.active?.phase==='review'&&s.sessions.some(row=>row.id===s.coordinator&&row.status==='waiting'&&row.actionId===s.active.id)",{CX_HOOK_ACTION:'revise'});
+ assert.equal(interrupted.active.phase,'review');assert.equal(interrupted.active.events[0].event.deliveryId,'review-result-crash');assert.equal(interrupted.corrections,3);assert(!interrupted.accepted);
+ await runtime.main(['recover',s.id,'--reconciled']);const recovered=JSON.parse(fs.readFileSync(file(s)));assert.deepEqual(recovered.pending,pending);assert.deepEqual(recovered.seen,seen);assert.equal(recovered.coordinator,s.coordinator);assert.equal(recovered.next,'review');assert.equal(recovered.corrections,3);
+ process.env.CX_HOOK_ACTION='approve';let result;try{result=await runtime.run(s.id);}finally{delete process.env.CX_HOOK_ACTION;}
+ assert.equal(result.status,'completed');assert.equal(result.corrections,3);const turns=rows().slice(before);assert.equal(turns.length,2);assert(turns.every(row=>row.id===s.coordinator&&row.input.includes('RESULT_CRASH_FEEDBACK')));assert.equal(result.pending.length,0);
+});
+await test('SIGKILL during a fresh Claude coordinator preserves the preassigned native context',async()=>{
+ const s=state('claude');s.active=null;s.implemented=true;s.corrections=2;s.decisions='OWN_CLAUDE_CONTEXT';write(s);runtime.enqueue(s,{event:'review',deliveryId:'claude-start-crash',data:{body:'CLAUDE_PENDING_CONTEXT'}});const pending=structuredClone(s.pending),seen=[...s.seen],before=rows().length;
+ const child=spawn(process.execPath,[path.resolve(__dirname,'../container/cx-workflow'),'run',s.id],{env:{...process.env,CX_HOOK_STREAM:'1',CX_HOOK_GATE:path.join(temporary,'claude-never-open-'+s.id)},stdio:'ignore'}),exited=new Promise((resolve,reject)=>{child.once('error',reject);child.once('exit',(code,signal)=>resolve(signal));});let interrupted;
+ try{
+  const deadline=Date.now()+10000;while(rows().length===before){assert(Date.now()<deadline,'Claude fixture must receive its own context');await pause(10);}
+  const first=rows().at(-1);assert(first.input.includes('role coordinator.'));assert(first.args.includes('--session-id'));const assigned=first.id;
+  child.kill('SIGKILL');assert.equal(await exited,'SIGKILL');interrupted=JSON.parse(fs.readFileSync(file(s)));assert.equal(interrupted.sessions[0].id,assigned);assert.equal(interrupted.sessions[0].role,'coordinator');
+  await assert.rejects(runtime.main(['recover',s.id,'--reconciled']),/child remains alive|worker group is still alive/);await stopFixtureWorker(interrupted);
+  await runtime.main(['recover',s.id,'--reconciled']);const recovered=JSON.parse(fs.readFileSync(file(s)));
+  assert.equal(recovered.coordinator,assigned,'Recovery must retain the preassigned coordinator UUID');assert.deepEqual(recovered.pending,pending);assert.deepEqual(recovered.seen,seen);assert.equal(recovered.decisions,'OWN_CLAUDE_CONTEXT');assert.equal(recovered.corrections,2);
+  process.env.CX_HOOK_FAIL='1';let failed;try{failed=await runtime.run(s.id);}finally{delete process.env.CX_HOOK_FAIL;}
+  assert.equal(failed.status,'needs-recovery');assert.equal(failed.coordinator,assigned);assert.equal(rows().length,before+2);assert(rows().at(-1).args.includes('--resume'));assert(!rows().at(-1).args.includes('--session-id'));
+  await runtime.main(['recover',s.id,'--reconciled']);process.env.CX_HOOK_ACTION='approve';let result;try{result=await runtime.run(s.id);}finally{delete process.env.CX_HOOK_ACTION;}
+  assert.equal(result.status,'completed');assert.equal(result.coordinator,assigned);assert.equal(result.corrections,2);const turns=rows().slice(before);assert.equal(turns.length,3);assert(turns.every(row=>row.id===assigned&&row.input.includes('OWN_CLAUDE_CONTEXT')&&row.input.includes('CLAUDE_PENDING_CONTEXT')));for(const turn of turns.slice(1)){assert(turn.args.includes('--resume'));assert(!turn.args.includes('--session-id'));}assert.equal(claims('claude',s).length,0);assert(!fs.existsSync(githubCalls));
+ }finally{if(child.exitCode===null&&child.signalCode===null)child.kill('SIGKILL');await exited.catch(()=>{});await stopFixtureWorker(interrupted||JSON.parse(fs.readFileSync(file(s))));}
+});
+await test('SIGKILL in quiet wait and after watcher spool fsync preserves one stable observation',async()=>{
+ const s=state();s.active=null;s.implemented=true;s.corrections=3;s.revision=2;write(s);
+ const waiting=await killRuntimeAt(s,"s=>s.status==='waiting'&&!s.active",{CX_HOOK_ACTION:'wait'});assert(waiting.coordinator);assert.equal(waiting.active,null);const before=rows().length;
+ const watched=path.join(temporary,'crash-watched'),watchState=path.join(temporary,'crash-watch.json'),spool=path.join(home,s.id,'watch-events.jsonl'),watcher=path.resolve(__dirname,'../container/cx-watch');fs.writeFileSync(watched,'baseline');
+ const args=[watcher,'file','--path',watched,'--state',watchState,'--json','--once'],environment={...process.env,CX_WATCH_SPOOL:spool};
+ const baseline=spawnSync(process.execPath,args,{env:environment,encoding:'utf8',timeout:5000});assert.equal(baseline.status,0,baseline.stderr);fs.writeFileSync(watched,'CHANGED_DURABLE_CRASH');
+ const hook=path.join(temporary,'spool-kill.cjs');fs.writeFileSync(hook,`const fs=require('node:fs'),sync=fs.fsyncSync;fs.fsyncSync=function(fd){const result=sync.call(fs,fd);if(fs.readlinkSync('/proc/self/fd/'+fd)===${JSON.stringify(spool)}){const lines=fs.readFileSync(${JSON.stringify(spool)},'utf8').trim().split('\\n');if(JSON.parse(lines.at(-1)).event==='changed')process.kill(process.pid,'SIGKILL');}return result;};`);
+ const killed=spawnSync(process.execPath,['--require',hook,...args],{env:environment,encoding:'utf8',timeout:5000});assert.equal(killed.signal,'SIGKILL',killed.stderr);assert(!killed.stdout.includes('changed'));
+ const record=fs.readFileSync(spool,'utf8').trim().split('\n').map(JSON.parse).find(event=>event.event==='changed');assert(record?.deliveryId);
+ // A duplicate producer delivery after restart must retain identity and consume only once.
+ const saved=JSON.parse(fs.readFileSync(watchState));assert.equal(saved.queue.length,1);assert.equal(saved.queue[0].deliveryId,record.deliveryId);const replay=spawnSync(process.execPath,args,{env:environment,encoding:'utf8',timeout:5000});assert.equal(replay.status,0,replay.stderr);assert.equal(fs.readFileSync(spool,'utf8').trim().split('\n').map(JSON.parse).filter(event=>event.deliveryId===record.deliveryId).length,2);
+ await runtime.main(['recover',s.id,'--reconciled']);const recovered=JSON.parse(fs.readFileSync(file(s)));assert.equal(recovered.coordinator,waiting.coordinator);assert.equal(recovered.corrections,3);assert.equal(recovered.revision,2);
+ process.env.CX_HOOK_ACTION='approve';let result;try{result=await runtime.run(s.id);}finally{delete process.env.CX_HOOK_ACTION;}
+ assert.equal(result.status,'completed');assert.equal(result.pending.length,0);assert.equal(result.seen.length,1);const inputs=rows().slice(before);assert.equal(inputs.length,1);assert.equal(inputs[0].id,waiting.coordinator);const handoff=JSON.parse(inputs[0].input.split('Focused handoff:\n')[1]);assert.equal(handoff.events.length,1);assert.equal(handoff.events[0].event.deliveryId,record.deliveryId);assert.equal(claims('codex',s).length,0);assert(!fs.existsSync(githubCalls));
 });
 await test('SIGKILL completion cleanup survives repeated service restarts without reopening work',async()=>{
  const originalInstance=process.env.CX_WORKFLOW_SERVICE_INSTANCE;

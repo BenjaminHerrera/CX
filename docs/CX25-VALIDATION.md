@@ -122,10 +122,42 @@ for running and restarted registered services, reject unreconciled or unrelated
 controls, and exercise the launcher's default project with either flag order.
 These are synthetic service/Docker fixtures, not live host restart evidence.
 
+## Local Interruption Windows
+
+On the pre-fix base `f57d617`, an actual SIGKILL immediately after saving the
+third correction's dispatch reproduced `recover` changing `next=implement` to
+`review`. A repeated corrective verdict blocked at counter four without launching
+the reserved implementer. The regression now preserves a head/revision/coordinator/
+counter-bound reservation and executes it once, retaining counter three, for both
+synthetic native adapters. Public run/resume/recover refuse absent or stale
+reservations; owner pause/cancel/revise cases preserve work and do not reset limits.
+
+Additional offline fixtures kill actual runtime processes at implementation action
+intent, native process start, streamed Codex identity/claim persistence, dirty
+implementation, uncommitted native review result, and committed quiet wait. They
+verify live-child recovery refusal, stopped-group reconciliation, pending/seen
+identity, original coordinator/revision/budget, and review rather than uncertain
+action replay. A real `cx-watch` producer is killed after spool fsync and before
+stdout/queue acknowledgement; its retained queue automatically replays the same
+delivery ID and the recovered consumer delivers it once to its coordinator.
+A fresh Claude coordinator is also killed while its real fixture process waits
+after receiving its focused input, before final JSON. Recovery retains the
+preassigned UUID, pending context and decisions; a synthetic failed resume stops
+without a fresh-conversation fallback, then explicit recovery resumes the same ID.
+Fault hooks exist only in disposable subprocess fixtures.
+
+These tests cover selected local process-crash windows. They do not establish
+power-loss durability, every save/journal/cleanup interleaving, arbitrary native
+history recovery (including an unobserved fresh Codex coordinator UUID), all
+remaining Claude startup windows, the watcher-consumer joint restart,
+live service/container/host crashes or remote write/merge interruption. Existing
+fake GitHub reconciliation tests remain separate evidence, and the broader crash
+matrix is still open.
+
 ## Open Full-Issue Gates
 
 Live GitHub write/merge evidence, merge-queue support, live Sessions/service lifecycle validation,
-main-session bounded notifications, brief revision UI, all shutdown crash-window
+main-session bounded notifications, brief revision UI, remaining shutdown crash-window
 injection stages, selected-account SSH transport end-to-end integration, both
 extracted editions in a live Docker host and real native write permission checks
 remain open. Native subscription evidence on entry paid and higher tiers/seats

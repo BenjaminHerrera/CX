@@ -197,6 +197,8 @@ function prepareParticipant(state,role,expected) {
   if(!participant){if(state.sessions.length>=1024)throw Error('Workflow participant limit reached');participant={agent:state.brief.platform,id:expected||null,role,status:'starting',actionId:state.active.id};state.sessions.push(participant);}
   participant.status='running';participant.actionId=state.active.id;
   if(root&&expected)workflowSessions.claim({root,agent:participant.agent,id:expected,workflowId:state.id,actionId:state.active.id});
+  // Claude's preassigned identity is already authoritative before its first output.
+  if(role==='coordinator'&&expected)state.coordinator=expected;
   save(state);return {root,participant};
 }
 async function native(state, role, context, signal) {
@@ -287,6 +289,14 @@ function enqueue(state, event) {
   if(state.seen.length >= 4096 || state.pending.length >= 256) throw Error('Event capacity reached; owner reconciliation required');
   state.seen.push(key);state.pending.push({key,event});save(state);journal(state,'event-pending',{key});return true;
 }
+function assertImplementationDispatch(state) {
+  const dispatch=state.dispatch;
+  if(!dispatch || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(dispatch.reviewAction||'') ||
+      dispatch.head!==git(state.worktree,['rev-parse','HEAD']) || dispatch.revision!==state.revision ||
+      !state.coordinator || dispatch.coordinator!==state.coordinator || dispatch.corrections!==state.corrections ||
+      !Number.isSafeInteger(dispatch.corrections) || dispatch.corrections<0 || dispatch.corrections>3 || state.github?.intent)
+    throw Error('Implementation dispatch is missing or stale; owner reconciliation or brief revision is required');
+}
 async function run(id) {
   if(fs.existsSync(path.join(location(id),'host-restart.json')))throw Error('Workflow service restarted; explicit recover --reconciled is required');
   assertIdentity(read(id));
@@ -294,7 +304,7 @@ async function run(id) {
   const lock = path.join(location(id),'consumer.lock');
   const fd = fs.openSync(lock,'wx',0o600);fs.writeFileSync(fd,String(process.pid));fs.closeSync(fd);
   let state;
-  try {state=read(id);assertIdentity(state);if(state.active || !['ready','waiting'].includes(state.status) || state.watcher)throw Error('Workflow requires explicit recovery or is not runnable');}
+  try {state=read(id);assertIdentity(state);if(state.active || !['ready','waiting'].includes(state.status) || state.watcher)throw Error('Workflow requires explicit recovery or is not runnable');if(state.next==='implement')assertImplementationDispatch(state);}
   catch(error){fs.unlinkSync(lock);throw error;}
   let watcher, wake, watchFailure, childController,githubDirty=true,lastGitHubRead=0,backend;
   const spool=path.join(location(id),'watch-events.jsonl');
@@ -351,6 +361,8 @@ async function run(id) {
       const phase = state.next || 'review';
       const head = git(state.worktree,['rev-parse','HEAD']);
       const delivered = phase==='review'?state.pending.splice(0):[]; // acknowledgement persisted with action intent
+      // Consume a committed reservation with the action intent, before any native process starts.
+      if(phase==='implement'){assertImplementationDispatch(state);state.dispatch=null;}
       state.active = {id:randomUUID(),phase,head,eventKeys:delivered.map(x=>x.key),events:delivered};
       save(state);journal(state,'action-start',state.active);
       childController = new AbortController();
@@ -379,7 +391,7 @@ async function run(id) {
           else if(decision.action==='wait'){state.status='waiting';state.next='review';}
           else {
             if(state.implemented && ++state.corrections > 3) {state.status='blocked';state.error='Correction round limit reached';}
-            else {state.next='implement';state.status='ready';}
+            else {state.next='implement';state.status='ready';state.dispatch={reviewAction:state.active.id,head,revision:state.revision,coordinator:state.coordinator,corrections:state.corrections};}
           }
         }
         journal(state,'action-complete',{id:state.active.id,head:git(state.worktree,['rev-parse','HEAD']),status:state.status});
@@ -480,7 +492,7 @@ async function main(args) {
     try{state=read(id);assertIdentity(state);if(['completed','cancelled'].includes(state.status))throw Error('Terminal workflow cannot be revised');
       const revisions=path.join(location(id),'revisions');privateDir(revisions);atomic(path.join(revisions,String(state.revision)+'.json'),{revision:state.revision,brief:state.brief,acceptance:state.accepted||null,at:state.updated});
       state.brief=brief;state.revision++;state.accepted=null;state.checks=[];if(state.github)state.github.review=null;
-      state.status=state.active||state.github?.intent?'needs-recovery':'paused';state.next='review';journal(state,'brief-revised',{revision:state.revision,authorization:'owner --authorize'});save(state);console.log(JSON.stringify(state,null,2));return;
+      state.status=state.active||state.github?.intent?'needs-recovery':'paused';state.next='review';state.dispatch=null;journal(state,'brief-revised',{revision:state.revision,authorization:'owner --authorize'});save(state);console.log(JSON.stringify(state,null,2));return;
     }finally{fs.unlinkSync(lock);}
   }
   if(command==='recover') {
@@ -520,6 +532,9 @@ async function main(args) {
         state.consumer=null;state.watcher=null;
         journal(state,'explicit-terminal-cleanup',{status:state.status});save(state);workflowSessions.acknowledgeRestart(state);return;
       }
+      // Only a committed, unlaunched action can reuse the coordinator's existing verdict.
+      const reserved=state.next==='implement'&&!state.active;
+      if(reserved)assertImplementationDispatch(state);
       restoreOwnership(state);reconcileNativeStarts(state);for(const row of state.sessions||[])if(['running','starting'].includes(row.status))row.status='interrupted';state.watcher=null;
       let mergePending=false;
       if(state.brief.github){const github=createBackend({execute,git,save,journal,enqueue,redact});const confirmed=await github.reconcileIntent(state);
@@ -528,7 +543,7 @@ async function main(args) {
         if(state.github&&!mergePending)state.github.review=null;
       }
       if(state.active?.events)state.pending.unshift(...state.active.events);
-      state.active=null;state.status=state.cancelRequested?'cancelled':state.requestedControl==='pause'?'paused':mergePending?'waiting':'ready';state.next='review';state.accepted=null;const previousError=state.error||null;state.error=null;journal(state,'explicit-recovery',{previousError});finishOwnership(state);save(state);if(state.status!=='needs-recovery')workflowSessions.acknowledgeRestart(state);return;
+      state.active=null;state.status=state.cancelRequested?'cancelled':state.requestedControl==='pause'?'paused':mergePending?'waiting':'ready';state.next=reserved?'implement':'review';if(!reserved)state.dispatch=null;state.accepted=null;const previousError=state.error||null;state.error=null;journal(state,'explicit-recovery',{previousError});finishOwnership(state);save(state);if(state.status!=='needs-recovery')workflowSessions.acknowledgeRestart(state);return;
     } finally {if(ownsConsumer)fs.unlinkSync(lock);fs.unlinkSync(recoveryLock);}
   }
   if(command==='resume') {
@@ -538,6 +553,7 @@ async function main(args) {
       state=read(id);assertIdentity(state);
       if(state.active)throw Error('Interrupted action requires explicit recovery');
       if(!['paused','waiting-for-user'].includes(state.status))throw Error('Workflow cannot resume');
+      if(state.next==='implement')assertImplementationDispatch(state);
       state.status='ready';delete state.requestedControl;save(state);
     } finally {fs.unlinkSync(lock);}
     console.log(JSON.stringify(await run(id),null,2));return;

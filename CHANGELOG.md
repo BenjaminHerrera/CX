@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Preserve a committed, unlaunched workflow correction through explicit recovery
+  without charging another round; bind dispatch to its reviewed head, brief,
+  coordinator and counter, and refuse stale or missing reservations. Record fresh
+  Claude coordinator UUIDs before launch so recovery resumes their own context.
+
 - Preserve completed/cancelled workflow outcomes across repeated same-instance
   service restarts and forward explicit cleanup-only recovery from the host.
 
