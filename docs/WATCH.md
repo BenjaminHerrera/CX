@@ -110,3 +110,8 @@ process per state file. Inspect or reset the saved state with:
 cx-watch state show --state PATH
 cx-watch state clear --state PATH
 ```
+
+
+## Workflow Event Consumers
+
+The [issue workflow preview](WORKFLOWS.md) runs a real consumer that resumes its native coordinator when cx-watch emits an external change. Quiet periods cause no model turns. A runtime-only private spool (`CX_WATCH_SPOOL`) records events durably before queue removal; standalone watchers retain their interface. A detached watcher by itself still does not wake an assistant.

@@ -370,3 +370,8 @@ preflight. Five-second/1-MiB output limits and 8-KiB stderr capture bound failur
 The Docker build normalizes MCP code/dependency readability and directory
 traversal under root ownership without granting session-user writes. No
 credential or bridge-socket permissions are broadened.
+
+
+## Issue Workflow Runtime
+
+`container/cx-workflow` owns private accepted briefs, isolated worktrees, a per-task ownership record, a single-consumer lease, native coordinator resume and fresh independent implementation conversations. Durable watcher spools feed bounded serialized actions without model polling. Exact-head local acceptance checks never authorize GitHub merge. Shared native credentials and shell access are inherited; roles are orchestration restrictions, not credential isolation. See [workflow controls and recovery](WORKFLOWS.md).

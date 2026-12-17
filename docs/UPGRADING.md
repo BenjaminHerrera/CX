@@ -177,3 +177,8 @@ Installed program backups live under `PREFIX/share/cx/backup-*/program`.
 Use the [rollback instructions](INSTALL.md#rollback-and-portable-updates) to
 restore matching program and image versions. Reverting code alone does not
 undo history, project, environment or server changes made while running it.
+
+
+## Issue Workflow Preview
+
+Rebuild the image for `cx-workflow` and its managed skill. New native profile launches discover the skill without project instruction edits. Preserve private `/cx-env/workflows` (or `CX_WORKFLOW_HOME`) alongside worktrees when backing up. Restart requires explicit recovery; it never silently replays an action. Existing native permissions still apply; the workflow does not bypass approvals. See [workflow setup](WORKFLOWS.md).

@@ -143,6 +143,10 @@ Additional files:
   /workspace/main. --shell also accepts --add-file. Use in-place writes for
   individual file mounts; replacing or deleting the mountpoint is unsupported.
 
+Issue workflows (inside a running CX container):
+  cx-workflow --help        Scoped local tasks with durable review and recovery
+  See docs/WORKFLOWS.md. GitHub merge and Sessions grouping remain unavailable.
+
 Persistent environments:
   Each primary workspace receives a private Micromamba root at /cx-env. Use
   cx-env to inspect or select named environments. Environments are created only

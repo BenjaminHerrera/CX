@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Add the CX-25 local issue workflow preview: accepted briefs, isolated worktrees,
+  persistent native coordinator review, fresh implementers, bounded corrections,
+  durable watcher delivery and explicit recovery. Include managed skills for both
+  CLIs. GitHub merge, Sessions grouping and live subscription gates remain open.
+
 ## 2.3.0 — 2026-12-04
 
 - Add CX-22 session archiving and retrieval. Use `a` to archive

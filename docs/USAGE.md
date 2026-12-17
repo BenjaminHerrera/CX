@@ -741,3 +741,8 @@ seconds, plus bounded startup and auth checks. The exit status is 0 when both
 checks succeed and 1 when either fails or cannot run. CX prints summaries
 instead of raw native output. The profile mounts read-only, and the check uses
 a temporary home without mounting shared session history or SQLite.
+
+
+## Issue Workflow Preview
+
+Inside a running CX container, use `cx-workflow --help`, `cx-workflow start --brief FILE --authorize --background`, `cx-workflow status ID`, `pause ID`, `resume ID`, `cancel ID` and `recover ID --reconciled`. See the [brief format, private state and limitations](WORKFLOWS.md). The preview supports reviewed local artifacts and has no GitHub merge backend.

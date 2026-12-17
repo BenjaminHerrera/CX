@@ -15,3 +15,8 @@
 !mcp/package.json
 !mcp/package-lock.json
 !mcp/server.mjs
+
+!cx-workflow
+!skills/
+!skills/cx-workflow/
+!skills/cx-workflow/SKILL.md

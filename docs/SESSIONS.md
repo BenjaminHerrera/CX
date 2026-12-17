@@ -186,3 +186,8 @@ Use `--agent` if the same UUID exists under both CLIs. Profile removal is a
 different operation: `cx accounts remove NAME` removes that profile while
 preserving shared conversations. See [account removal](ACCOUNTS.md#remove-an-account)
 and [session removal](ACCOUNTS.md#remove-a-session) for failure and recovery rules.
+
+
+## Issue Workflow Preview
+
+`cx-workflow list` groups durable task metadata with coordinator platform, status and worktree. Native conversations may appear in history; grouping/filtering them in this Sessions menu is not yet implemented. Existing archive, deletion and saved PTYs are unchanged. Do not delete or archive an active workflow coordinator through another view; pause the workflow first. See [workflow lifecycle](WORKFLOWS.md).

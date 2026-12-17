@@ -47,6 +47,10 @@ jobs:
           python3 -B tests/session_menu.py
           node tests/sessions.mjs
           node tests/import-sessions.mjs
+      - name: Issue Workflow Checks
+        run: |
+          node tests/workflow.cjs
+          node tests/workflow-native.cjs
       - name: Remote CLI checks
         run: node tests/remote-client.mjs
       - name: Watch checks

@@ -45,12 +45,13 @@ RUN apt-get update \
 
 COPY cx-entrypoint cx-env cx-remote cx-agent cx-codex-resume.mjs cx-claude-config.mjs /usr/local/bin/
 COPY --chown=0:0 --chmod=0755 cx-gh /usr/local/bin/gh
-COPY --chown=0:0 --chmod=0755 cx-watch /usr/local/bin/cx-watch
+COPY --chown=0:0 --chmod=0755 cx-watch cx-workflow /usr/local/bin/
 COPY --chown=0:0 --chmod=0644 cx-watch-github.cjs /usr/local/bin/cx-watch-github.cjs
 LABEL io.cx.accounts="1"
 LABEL io.cx.ssh-agents="2"
 LABEL io.cx.github-token-file="1"
 COPY cx-guidance.txt /opt/cx/guidance.txt
+COPY --chown=0:0 --chmod=0644 skills/cx-workflow/SKILL.md /opt/cx/skills/cx-workflow/SKILL.md
 COPY --chown=0:0 mcp/ /opt/cx-mcp/
 RUN cd /opt/cx-mcp && npm ci --omit=dev --ignore-scripts && npm cache clean --force \
     && chmod -R a+rX,go-w /opt/cx-mcp

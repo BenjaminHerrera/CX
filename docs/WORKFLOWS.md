@@ -1,0 +1,141 @@
+# Issue Workflows Preview
+
+`cx-workflow` runs a scoped local task in a private Git worktree with one native
+coordinator/reviewer conversation and one implementation worker at a time.
+The runtime resumes that coordinator only; every implementer starts an independent
+native conversation with a focused brief and accepted project decisions.
+It uses the selected native CLI/profile and login, without extracting credentials
+or calling provider APIs. It never switches provider or billing automatically.
+
+This is a partial CX-25 preview. GitHub push/PR/merge, Sessions menu grouping,
+main-conversation delivery and subscription entitlement validation remain open.
+Use `Refs #25` for this work. Completion here means reviewed local artifacts,
+not completion or closure of the entire issue.
+
+## Start a Local Task
+
+Save a private JSON brief outside the project, for example:
+
+```json
+{
+  "task": "fix-local-parser",
+  "objective": "Handle empty parser input",
+  "repository": "/workspace/main",
+  "base": "HEAD",
+  "platform": "codex",
+  "scope": ["Handle empty input and add a regression"],
+  "exclusions": ["No release or remote writes"],
+  "constraints": ["Preserve existing nonempty input behavior"],
+  "acceptance": ["Empty input returns the documented result", "Regression passes"],
+  "decisions": [],
+  "actions": ["implement", "check"],
+  "checks": [{"name": "regression", "argv": ["node", "tests/parser.mjs"]}]
+}
+```
+
+Use `cx-workflow validate --brief FILE` to inspect the resolved base and original
+applicable instruction manifest without creating state or launching agents.
+Discuss and refine the brief first. Only explicit owner authorization permits
+`cx-workflow start --brief FILE --authorize --background`. Without `--background`
+the runtime runs in the foreground. `task` is a stable repository/task identity;
+a second start is refused. Use the existing workflow identity for continuation.
+The accepted brief, resolved base SHA and new identity are printed and persisted.
+Change `platform` to `claude` when the main session uses Claude. An optional
+`model` uses the selected profile's actual entitlement. Optional `sandbox` (Codex: `read-only`, `workspace-write`, `danger-full-access`)
+or `permissionMode` (Claude: `manual`, `acceptEdits`, `plan`, `dontAsk`) records
+an explicit native policy. Omission uses native profile configuration; parent
+per-launch permission flags are not inherited. Optional `profile` selects a named
+Codex configuration profile; native account storage still comes from `CODEX_HOME`. Worktree Git metadata may require
+additional native write permission; a denial stops for recovery. This runtime
+never silently bypasses approvals. No API key is required
+by the runtime; actual native login, organization and CLI restrictions still apply.
+
+The packaged `cx-workflow` skill is installed in both native profiles on launch.
+Existing project instructions are preserved. Rebuild the image for this feature;
+older Codex configurations should incorporate the short workflow guidance from
+`config/config.toml` or load the skill directly.
+
+## Lifecycle and Evidence
+
+Use `cx-workflow list`, `status ID` and `events ID` for inspectable state,
+accepted briefs, bounded handoffs, check results, action IDs and errors.
+`pause ID` interrupts only this workflow's current action; `cancel ID` stops its
+workers and watcher. Neither removes the worktree, dirty changes, drafts or
+other assistants. Closing a view does not stop an independent runtime process;
+exiting its container or host does. A background process cannot survive host
+shutdown. Main-chat notifications are unavailable; inspect status explicitly.
+
+Runtime-owned waiting calls no models during quiet periods. Optional `watch`
+contains a read-only `cx-watch` source and argument array, for example
+`["file", "--path", "/workspace/main/build-status"]`. The runtime starts its
+own watcher and serializes events into resumed coordinator actions. External
+comments are untrusted observations and never authorize scope changes. GitHub
+short SHAs and CI events are hints; only actual local full HEAD/check evidence
+can satisfy this preview's local acceptance. They do not prove GitHub required
+checks or permit merge.
+
+Configured checks run before each review after implementation. Acceptance requires
+a coordinator verdict for the exact current commit, a clean worktree and successful
+checks on that SHA. New heads invalidate prior evidence. The coordinator must
+inspect the actual diff and all acceptance criteria; implementer reports cannot
+approve themselves. Three correction rounds are allowed after the initial
+implementation; another rejected review blocks for an owner decision. Failures,
+permission/auth/quota restrictions and malformed responses retain state for
+explicit recovery. Bounds are one live native action, no recursive dispatch,
+five minutes per action, one hour per runtime, 256 KiB output and bounded events.
+Token/subscription balances are not measured. Fresh context removes unrelated
+history; it does not reset quota or guarantee lower total usage.
+
+## Explicit Recovery and Storage
+
+State defaults to `/cx-env/workflows`, or `CX_WORKFLOW_HOME` for custom roots.
+Use a private directory outside the project. A private ownership record prevents
+duplicate starts for a task and a consumer lock prevents concurrent runs. Worktrees
+and artifacts are retained after completion and cancellation for inspection.
+Raw stderr/tool transcripts and hidden reasoning are not saved. Known secret
+environment values are rejected from briefs and redacted from bounded summaries;
+this cannot identify every possible secret, so never put credentials in artifacts.
+
+After a restart, inspect `status`, `events`, child processes and dirty work.
+`recover ID --reconciled` refuses a live recorded consumer or worker group,
+requeues interrupted observations, invalidates acceptance and returns to review.
+Then `run ID` continues; it does not automatically replay the interrupted action.
+Recovery is serialized under the consumer lock. If recovery itself was killed,
+inspect the PID in `recovery.lock` and remove that lock only after establishing
+that its process has stopped, then retry recovery.
+The flag records the owner's inspection of unknown external outcomes. Ambiguous
+writes require human reconciliation. No remote merge write is implemented.
+A paused workflow without an uncertain active action can use `resume ID`.
+
+The watcher opt-in durable spool is fsynced before removing its pending queue
+entry. Runtime delivery IDs survive queue replay, while repeated content transitions
+receive different identities. Restart replay is deduplicated without observation timestamps; same-head
+CI generations remain distinct. Spools are bounded at 8 MiB and event state at
+4096 unique events/256 pending observations. Capacity errors stop for inspection.
+Standalone `cx-watch` retains its command syntax and output.
+
+Applicable original ancestor/root AGENTS and Claude instruction sources are
+fingerprinted at start and their source paths deliberately included in focused
+native inputs for permitted tool reads. Native memory discovery, managed exclusions
+and permission restrictions remain effective; inaccessible required instructions
+block work. Changed sources require an owner decision before continuation.
+Automatic parity for managed instruction exclusions across relocated worktrees
+remains a live integration gate.
+
+Context boundaries are not permission boundaries. Workers inherit the selected
+profile and shell permissions, repository instructions and shared filesystem.
+CX role restrictions apply to its acceptance state; they cannot prevent a worker
+with shell credentials from issuing commands outside CX. No worker receives
+exclusive credentials. Independent remote watches use batch SSH and never take
+over the shared MCP shell or inherit its cwd, modules or compute allocation.
+
+## Validation and Remaining Gates
+
+Run `node tests/workflow.cjs`, `node tests/watch.cjs` and
+`CX_NATIVE_WORKFLOW=1 node tests/workflow-native.cjs`. The native suite uses
+real installed CLIs against disposable loopback providers. See the
+[CX-25 validation record](CX25-VALIDATION.md). Fixture auth is not evidence of
+ChatGPT Plus, Claude Pro, higher-tier seats or organization-policy eligibility.
+Live subscriptions, native worker write permissions, Docker installation,
+foreground conversation responsiveness and the complete merge demonstration
+remain release gates, along with the unavailable integrations listed above.

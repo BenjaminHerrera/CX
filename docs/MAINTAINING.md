@@ -383,3 +383,8 @@ conversations to reproduce it when upgrading or testing another host.
    auth-status, `test_connection`, shell and help commands follow their
    explicit launch paths. Ctrl-] q must exit. Record native versions, any
    discovery errors, and the exact implementation SHA alongside the results.
+
+
+## CX-25 Preview
+
+See the [versioned validation record](CX25-VALIDATION.md) for the partial local runtime, native loopback evidence and remaining full-issue gates. Both archives must include `container/cx-workflow`, its skill and the workflow suites. This preview does not satisfy live subscription, Sessions grouping or GitHub merge acceptance.

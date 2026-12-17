@@ -8,6 +8,20 @@ shift
 agent="${CX_AGENT:-codex}"
 auth="${CX_AUTH_MODE:-subscription}"
 
+# Install managed skills in the selected native profile without changing project instructions.
+skill_source="${CX_SKILLS_DIR:-/opt/cx/skills}"
+case "$agent" in
+    codex) skill_home="${CODEX_HOME:-$HOME/.codex}/skills" ;;
+    claude) skill_home="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills" ;;
+esac
+if [[ -d "$skill_source/cx-workflow" && -n "${skill_home:-}" ]]; then
+    mkdir -p -- "$skill_home"
+    if [[ ! -e "$skill_home/cx-workflow" && ! -L "$skill_home/cx-workflow" ]]; then
+        ln -s -- "$skill_source/cx-workflow" "$skill_home/cx-workflow"
+    fi
+fi
+
+
 native_arguments() {
     # The first -- belongs to cx. Consume it only at the final adapter boundary,
     # after every host wrapper has stopped parsing. A second -- remains native.
