@@ -289,6 +289,14 @@ including repeated restarts before or after cleanup. They remain idle and requir
 explicit cleanup instead of reopening review. A terminal outcome recorded by an
 older service is retained only when its recorded boot matches the previous
 same-instance service marker; inconsistent provenance stops startup for inspection.
+Service startup also migrates a directly recorded legacy pause before normalizing
+its status. An older normalized `previousStatus=paused` is retained only with a
+matching nonblank prior boot. Repeated boots preserve that pause, and outcome
+recovery cannot release it. Unverified pause provenance or inconsistent control
+flags stop startup before changing service metadata or workflow state. If older
+boots have already erased every pause record, the service cannot reconstruct the
+owner's intent; explicitly re-establish `pause ID` before recovering if the workflow
+should remain paused.
 From the host, use `cx workflows recover ID [PROJECT] --reconciled --cleanup-only`.
 The host forwards both flags when recovering the registered running service or
 restarting that same stopped service. Cleanup-only is refused for other controls

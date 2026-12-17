@@ -238,6 +238,34 @@ await test('cancelled outcomes and verified legacy terminal provenance survive r
   const again=await restartService(s,instance);assert.equal(again.status,outcome);await runtime.main(['recover',s.id,'--reconciled','--cleanup-only']);assert.equal(rows().length,before);
  }}finally{if(oldInstance===undefined)delete process.env.CX_WORKFLOW_SERVICE_INSTANCE;else process.env.CX_WORKFLOW_SERVICE_INSTANCE=oldInstance;}
 });
+await test('direct/current/verified-normalized pauses survive repeated same-instance service boots',async()=>{
+ const oldInstance=process.env.CX_WORKFLOW_SERVICE_INSTANCE,instance='paused-service-fixture';process.env.CX_WORKFLOW_SERVICE_INSTANCE=instance;
+ try{for(const cli of ['codex','claude'])for(const mode of ['direct','current','normalized']){
+  const s=state(cli);s.active=null;s.status=mode==='normalized'?'needs-recovery':'paused';s.coordinator=randomUUID();s.corrections=3;s.revision=4;s.pending=[{key:'preserved',event:{event:'review'}}];s.seen=['preserved'];s.decisions='Retain owner pause';
+  if(mode==='current')s.requestedControl='pause';if(mode==='normalized')s.serviceRestart={boot:'verified-prior-pause',previousStatus:'paused'};write(s);ownership.persist(path.join(home,s.id,'host-service.json'),{schema:1,instance,boot:'verified-prior-pause'});
+  const before=rows().length,dirty=path.join(repo,'paused-service-work');fs.writeFileSync(dirty,'Preserve dirty work');
+  try{
+   for(let boot=0;boot<2;boot++){const current=await restartService(s,instance);assert.equal(current.status,'needs-recovery');assert.equal(current.serviceRestart.previousStatus,'paused');assert.equal(current.requestedControl,'pause');for(const key of ['brief','revision','coordinator','corrections','pending','seen','decisions'])assert.deepEqual(current[key],s[key],key);await assert.rejects(runtime.run(s.id),/service restarted/);}
+   await runtime.main(['recover',s.id,'--reconciled']);const recovered=JSON.parse(fs.readFileSync(file(s)));assert.equal(recovered.status,'paused');assert.equal(recovered.requestedControl,'pause');assert.equal(recovered.corrections,3);assert.equal(recovered.coordinator,s.coordinator);assert.deepEqual(recovered.pending,s.pending);assert.deepEqual(recovered.seen,s.seen);assert.equal(fs.readFileSync(dirty,'utf8'),'Preserve dirty work');await assert.rejects(runtime.run(s.id),/not runnable/);assert.equal(rows().length,before);assert(!fs.existsSync(githubCalls));
+  }finally{fs.rmSync(dirty,{force:true});}
+ }}finally{if(oldInstance===undefined)delete process.env.CX_WORKFLOW_SERVICE_INSTANCE;else process.env.CX_WORKFLOW_SERVICE_INSTANCE=oldInstance;}
+});
+await test('unverified paused boot provenance and inconsistent controls reject before any normalization write',async()=>{
+ const instance='pause-provenance-fixture';
+ for(const [recordedBoot,serviceBoot,control]of [['wrong','actual',undefined],[undefined,undefined,undefined],['','',undefined],[' ',' ',undefined],[17,17,undefined],['same','same','invalid-control']]){
+  const s=state();s.active=null;s.status='needs-recovery';s.serviceRestart={boot:recordedBoot,previousStatus:'paused'};if(control)s.requestedControl=control;write(s);const marker=path.join(home,s.id,'host-service.json');ownership.persist(marker,{schema:1,instance,boot:serviceBoot});
+  const before=fs.readFileSync(file(s),'utf8'),metadata=fs.readFileSync(marker,'utf8'),calls=rows().length;
+  assert.throws(()=>require('../container/cx-workflow-service.cjs').startService({root:path.join(home,s.id),id:s.id,instance,spawnChild(){throw Error('No dispatch');}}),/provenance is unverified|control is inconsistent/);assert.equal(fs.readFileSync(file(s),'utf8'),before);assert.equal(fs.readFileSync(marker,'utf8'),metadata);assert(!fs.existsSync(path.join(home,s.id,'host-restart.json')));assert(!fs.existsSync(path.join(home,s.id,'host-control.sock')));assert.equal(rows().length,calls);assert(!fs.existsSync(githubCalls));
+ }
+});
+await test('already-erased restart history cannot fabricate pause; owner can re-establish it explicitly',async()=>{
+ const old=process.env.CX_WORKFLOW_SERVICE_INSTANCE,instance='erased-pause-fixture';process.env.CX_WORKFLOW_SERVICE_INSTANCE=instance;
+ try{
+  const s=state();s.active=null;s.status='needs-recovery';s.serviceRestart={boot:'older-normalized-boot',previousStatus:'needs-recovery'};write(s);ownership.persist(path.join(home,s.id,'host-service.json'),{schema:1,instance,boot:'older-normalized-boot'});const before=rows().length;
+  for(let boot=0;boot<2;boot++){const current=await restartService(s,instance);assert.equal(current.status,'needs-recovery');assert.equal(current.serviceRestart.previousStatus,'needs-recovery');assert(!current.requestedControl);await assert.rejects(runtime.run(s.id),/service restarted/);}
+  await runtime.main(['pause',s.id]);await runtime.main(['recover',s.id,'--reconciled']);assert.equal(JSON.parse(fs.readFileSync(file(s))).status,'paused');assert.equal(rows().length,before);assert(!fs.existsSync(githubCalls));
+ }finally{if(old===undefined)delete process.env.CX_WORKFLOW_SERVICE_INSTANCE;else process.env.CX_WORKFLOW_SERVICE_INSTANCE=old;}
+});
 await test('unverified legacy terminal provenance cannot change service or workflow authority',async()=>{
  for(const [recordedBoot,serviceBoot]of [['unmatched-boot','actual-previous-boot'],[undefined,undefined],['','']]){
  const s=state();await runtime.native(s,'coordinator',{});s.active=null;s.status='needs-recovery';s.serviceRestart={boot:recordedBoot,previousStatus:'completed'};s.accepted={head,coordinator:s.coordinator,revision:1};write(s);

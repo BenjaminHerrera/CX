@@ -266,6 +266,25 @@ for(const action of ['pause','cancel'])for(const legacy of [false,true])await te
   assert.equal(f.read().coordinator,uuid);assert.equal(f.read().corrections,2);assert.equal(f.lines(f.config.calls).filter(row=>row.kind==='merge').length,1);if(action==='cancel'){assert.equal(f.lines(f.config.native).length,1);assert.equal(f.lines(f.config.calls).filter(row=>row.kind==='close-issue').length,0);}
  }finally{await stopRemoteRun(f,running);await f.cleanup();}
 });
+await test('service boots retain legacy and current pause through pending/confirmed merge recovery',async()=>{
+ const fs=require('node:fs'),path=require('node:path'),service=require('../container/cx-workflow-service.cjs');
+ for(const mode of ['current','legacy','normalized']){
+  const f=await remoteCrashFixture('close-issue','request',{async:'pending',pending:false}),cwd=process.cwd();let running;
+  try{
+   await f.stopChildren();await f.runtime.main(['recover',f.state.id,'--reconciled']);await f.runtime.main(['pause',f.state.id]);const original=f.read(),intentId=original.github.intent.id,boot='prior-pause-boot';
+   if(mode!=='current'){delete original.requestedControl;delete original.cancelRequested;}if(mode==='normalized'){original.status='needs-recovery';original.serviceRestart={boot,previousStatus:'paused'};}fixtureAtomic(f.config.stateFile,original);
+   const instance='remote-paused-service';process.env.CX_WORKFLOW_SERVICE_INSTANCE=instance;fixtureAtomic(path.join(path.dirname(f.config.stateFile),'host-service.json'),{schema:1,instance,boot});let spawned=0;
+   // Relative binding keeps the fixture's Unix socket below sockaddr_un's path limit.
+   process.chdir(f.dir);for(let n=0;n<2;n++){const started=service.startService({root:path.relative(f.dir,path.dirname(f.config.stateFile)),id:f.state.id,instance,spawnChild(){spawned++;throw Error('A service reboot may not dispatch');}});try{await started.ready;}finally{await new Promise(resolve=>started.server.close(resolve));}assert.equal(f.read().requestedControl,'pause');assert.equal(f.read().serviceRestart.previousStatus,'paused');}process.chdir(cwd);
+   await assert.rejects(f.runtime.run(f.state.id),/service restarted/);const dirty=path.join(f.config.repo,'paused-work');fs.writeFileSync(dirty,'Preserve dirty work');
+   for(let n=0;n<2;n++){await f.runtime.main(['recover',f.state.id,'--reconciled']);assert.equal(f.read().status,'paused');assert.equal(f.read().github.intent.id,intentId);}
+   f.view({merged:true});await f.runtime.main(['recover',f.state.id,'--reconciled']);await f.runtime.main(['recover',f.state.id,'--reconciled']);const confirmed=f.read();assert.equal(confirmed.status,'paused');assert.equal(confirmed.requestedControl,'pause');assert.equal(confirmed.github.intent,null);assert.equal(confirmed.github.writes.filter(row=>row.id===intentId&&row.outcome==='confirmed').length,1);assert.equal(confirmed.coordinator,original.coordinator);assert.equal(confirmed.revision,original.revision);assert.equal(confirmed.corrections,original.corrections);assert.deepEqual(confirmed.seen,original.seen);assert.equal(fs.readFileSync(dirty,'utf8'),'Preserve dirty work');assert.equal(spawned,0);
+   await assert.rejects(f.runtime.run(f.state.id),/not runnable/);assert.equal(f.lines(f.config.native).length,1);assert.equal(f.lines(f.config.calls).filter(row=>row.kind==='close-issue').length,0);assert.equal(JSON.parse(fs.readFileSync(f.config.world)).issueClosed,false);fs.unlinkSync(dirty);
+   const log=console.log;console.log=()=>{};try{running=f.runtime.main(['resume',f.state.id]);await remoteResult(running,'explicit resume after service recovery');running=null;}finally{console.log=log;}
+   assert.equal(f.read().status,'completed');assert.equal(f.lines(f.config.native).length,2);assert.equal(f.lines(f.config.calls).filter(row=>row.kind==='merge').length,1);assert.equal(f.lines(f.config.calls).filter(row=>row.kind==='close-issue').length,1);assert.equal(f.read().corrections,original.corrections);
+  }finally{process.chdir(cwd);await stopRemoteRun(f,running);await f.cleanup();}
+ }
+});
 for(const change of ['feedback','ci-attempt','local-head','brief-revision'])await test('post-crash '+change+' invalidates stale issue-closure authority',async()=>{
  const fs=require('node:fs'),path=require('node:path');const f=await remoteCrashFixture('close-issue','request',{async:'pending',pending:false});let running;
  try{

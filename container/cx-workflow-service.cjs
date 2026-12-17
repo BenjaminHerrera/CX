@@ -18,17 +18,22 @@ function startService({root,id,instance,spawnChild=spawn,runtime='/usr/local/bin
   if(restarted){
     state=JSON.parse(fs.readFileSync(path.join(root,'state.json'),'utf8'));
     if(state.id!==id||!state.brief)throw Error('Invalid persisted workflow state');
-    const recordedTerminal=state.status==='needs-recovery'&&terminal(state.serviceRestart?.previousStatus);
-    if(recordedTerminal&&(typeof previous.boot!=='string'||!previous.boot||state.serviceRestart.boot!==previous.boot))throw Error('Terminal restart provenance is unverified; reconcile artifacts before retry');
-    prior=recordedTerminal?state.serviceRestart.previousStatus:state.status;
+    const recordedStop=state.status==='needs-recovery'&&(terminal(state.serviceRestart?.previousStatus)||state.serviceRestart?.previousStatus==='paused');
+    if(recordedStop&&(typeof previous.boot!=='string'||!previous.boot.trim()||state.serviceRestart.boot!==previous.boot))throw Error('Stopped restart provenance is unverified; reconcile artifacts before retry');
+    prior=recordedStop?state.serviceRestart.previousStatus:state.status;
+    // Migrate a legacy pause before normalizing status, including a single verified
+    // older boot. Carry it in the same state save so later boots cannot erase it.
+    if(prior==='paused'&&!state.cancelRequested){
+      if(state.requestedControl!=null&&state.requestedControl!=='pause')throw Error('Paused workflow control is inconsistent; reconcile artifacts before retry');
+      state.requestedControl='pause';
+    }
   }
   const metadata={schema:1,instance,boot,restarted,listenerReady:false,consumerStarted:false};
   const update=values=>{Object.assign(metadata,values);persist(marker,metadata);};
   update({});
   if(restarted){
     persist(path.join(root,'host-restart.json'),{schema:1,instance,boot,restarted});
-    // A previous same-instance boot may already have recorded a terminal outcome
-    // before an older service replaced its status with needs-recovery.
+    // Preserve a verified stopped outcome across repeated same-instance boots.
     state.serviceRestart={boot,previousStatus:prior};
     state.status=terminal(prior)?prior:'needs-recovery';
     persist(path.join(root,'state.json'),state);publish(state);

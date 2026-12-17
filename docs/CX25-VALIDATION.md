@@ -122,6 +122,21 @@ for running and restarted registered services, reject unreconciled or unrelated
 controls, and exercise the launcher's default project with either flag order.
 These are synthetic service/Docker fixtures, not live host restart evidence.
 
+The service-pause regression reproduced a separate composition failure on
+`650e57a`: two production service boots erased a legacy paused pending merge;
+pending/confirmed recovery then allowed ordinary continuation and one synthetic
+issue-closure write. Startup now migrates direct pause before normalization and
+retains a single verified older pause across repeated boots. The focused Sessions
+integration suite has 27 checks, including both adapters, malformed or mismatched
+boot rejection before writes, and explicit owner pause when all older evidence is
+already erased. A GitHub composition check exercises current, direct legacy and
+verified normalized pause through two boots and repeated pending/confirmed
+recovery. Before explicit resume each retains one original native turn, zero
+service-spawned consumers and zero closure writes; resume alone permits continuation.
+The merge-crash group passed all 14 checks in 98.0 seconds in isolated local
+execution. These fixtures use production service/runtime functions with synthetic
+native and remote transports; they establish no live host or provider behavior.
+
 ## Local Interruption Windows
 
 On the pre-fix base `f57d617`, an actual SIGKILL immediately after saving the
@@ -160,8 +175,8 @@ matrix is still open.
 at three selected boundaries for each of push, draft PR creation, draft readiness,
 merge and full-scope issue closure: durable intent before transport spawn, simulated
 remote effect before response, and confirmed audit before outer action completion.
-The default command retains all 46 GitHub checks. CI uses the same file with
-`--group baseline` (18), `--group write-crash` (15) and `--group merge-crash` (13),
+The default command retains all 47 GitHub checks. CI uses the same file with
+`--group baseline` (18), `--group write-crash` (15) and `--group merge-crash` (14),
 each under the existing three-minute step bound; malformed selectors fail. All
 three groups are required. These 15 primary cases compare exact intent/head/revision/coordinator/audit identity,
 retain pending/seen observations and dirty work, refuse live-child recovery,

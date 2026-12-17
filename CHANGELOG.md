@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Preserve legacy pauses before service restart normalization and across repeated
+  same-instance boots. Verify older pause provenance before changing state, and
+  require explicit resume after pending or confirmed merge recovery.
+
 - Keep stopped pending-merge workflows paused or cancelled through repeated outcome
   recovery. Require explicit resume to release a pause and prevent later merge
   confirmation from reopening cancellation or closing its issue, including older
