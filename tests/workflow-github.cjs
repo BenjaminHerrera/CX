@@ -59,44 +59,89 @@ await test('repeated metadata A to B to A remains deliverable and revision chang
 await test('unknown merge result and asynchronous pending state never count as merged',async()=>{const f=fixture();await f.backend.reconcile(f.state);f.world.throwMerge=true;await assert.rejects(f.approve(),/outcome unknown/);assert(f.state.github.intent);assert(await f.backend.reconcileIntent(f.state));assert.equal(f.state.github.merge.commit,c);assert.equal(f.world.requests.filter(x=>x.method==='PUT').length,1);const g=fixture();await g.backend.reconcile(g.state);g.world.async='pending';assert.equal(await g.approve(),false);assert.equal(g.state.status,'waiting');assert(!g.world.merged);assert(g.state.github.intent);g.state.active=null;assert.equal(await g.backend.finish(g.state,{role:'coordinator'}),false);assert.equal(g.world.requests.filter(x=>x.method==='PUT').length,1);g.world.merged=true;assert(await g.backend.finish(g.state,{role:'coordinator'}));assert.equal(g.world.requests.filter(x=>x.method==='PUT').length,1);});
 await test('merge queue and automatic closing commit messages are blocked',async()=>{const f=fixture();await f.backend.reconcile(f.state);f.world.queue=true;await assert.rejects(f.approve(),/queue/);assert(!f.world.merged);const g=fixture();await g.backend.reconcile(g.state);g.world.commitMessage='Fixes #99';await assert.rejects(g.approve(),/closing/);assert(!g.world.merged);});
 await test('full issue closure needs explicit accepted scope and coordinator completion evidence',async()=>{const f=fixture();f.state.brief.actions.push('close-issue');f.state.brief.github.completeIssue=true;await f.backend.reconcile(f.state);assert(await f.approve());assert(f.world.issueClosed);assert.equal(f.state.github.writes.at(-1).kind,'close-issue');const g=fixture();g.state.brief.actions.push('close-issue');g.state.brief.github.completeIssue=true;await g.backend.reconcile(g.state);await assert.rejects(g.backend.advance(g.state,{head:a,completeIssue:false},{role:'coordinator',localAccept(s){s.accepted={head:a};}}),/Full issue/);assert(!g.world.issueClosed);});
-await test('runtime resumes an inactive async merge after explicit restart without another model turn',async()=>{
+await test('runtime resumes an async merge across a forced stale transport write without another model turn',async()=>{
  const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),{spawnSync}=require('node:child_process');const runtime=require('../container/cx-workflow');
  for(const mode of ['merge','cancel-idle','cancel-pending','quiet-pause','quiet-cancel']){
  const cancelIdle=mode==='cancel-idle',cancelPending=mode==='cancel-pending',quiet=mode.startsWith('quiet-');
  const dir=fs.mkdtempSync(path.join(process.env.CX_TEST_TMP||os.tmpdir(),'cx-gh-runtime-')),old={...process.env};
- const repository=path.join(dir,'repo');fs.mkdirSync(repository);
+ const repository=path.join(dir,'repo');fs.mkdirSync(repository);let running=null,started=false;
+ const control=path.join(dir,'control');fs.mkdirSync(control);
+ const bounded=async(promise,label,ms=20000)=>{let timer;try{return await Promise.race([promise,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('Timed out: '+mode+' '+label)),ms);})]);}finally{clearTimeout(timer);}};
+ const waitFor=async(predicate,label)=>{const deadline=Date.now()+5000;while(!predicate()){assert(Date.now()<deadline,'Timed out: '+mode+' '+label);await new Promise(r=>setTimeout(r,10));}};
  const git=(args)=>{const result=spawnSync('git',['-C',repository,...args],{encoding:'utf8'});assert.equal(result.status,0,result.stderr);return result.stdout.trim();};
  try{
  git(['init','-q']);git(['config','user.name','Fixture']);git(['config','user.email','fixture@example.invalid']);fs.writeFileSync(path.join(repository,'source'),'fixture');git(['add','source']);git(['commit','-qm','Initial']);git(['branch','-m','feature/task']);const head=git(['rev-parse','HEAD']);
- const home=path.join(dir,'private'),bin=path.join(dir,'bin');fs.mkdirSync(home,{mode:0o700});fs.mkdirSync(bin);process.env.CX_WORKFLOW_HOME=home;process.env.CX_AGENT='codex';process.env.CX_TEST_GITHUB_WORLD=path.join(dir,'world.json');process.env.CX_TEST_GITHUB_RUNTIME=path.join(dir,'runtime-file');process.env.CX_TEST_NATIVE_CALLS=path.join(dir,'calls');
- const f=fixture({head});f.state.base=head;f.state.worktree=repository;f.state.brief.platform='codex';f.state.brief.checks=[];if(cancelIdle||cancelPending){f.state.brief.actions.push('close-issue');f.state.brief.github.completeIssue=true;}f.state.brief.watch=['file','--path',path.join(dir,'signal')];f.state.identity=runtime.captureIdentity('codex');f.state.status=quiet?'waiting':'ready';f.state.next='review';f.state.corrections=0;f.state.active=null;
+ const home=path.join(dir,'private'),bin=path.join(dir,'bin');fs.mkdirSync(home,{mode:0o700});fs.mkdirSync(bin);process.env.CX_WORKFLOW_HOME=home;process.env.CX_AGENT='codex';process.env.CX_TEST_GITHUB_WORLD=path.join(dir,'world.json');process.env.CX_TEST_GITHUB_RUNTIME=path.join(dir,'runtime-file');process.env.CX_TEST_NATIVE_CALLS=path.join(dir,'calls');process.env.CX_TEST_GITHUB_CONTROL=control;
+ const f=fixture({head});f.state.base=head;f.state.worktree=repository;f.state.brief.platform='codex';f.state.brief.checks=[];if(cancelIdle||cancelPending){f.state.brief.actions.push('close-issue');f.state.brief.github.completeIssue=true;}f.state.brief.watch=['file','--path',path.join(dir,'signal'),'--interval','10','--debounce','0'];f.state.identity=runtime.captureIdentity('codex');f.state.status=quiet?'waiting':'ready';f.state.next='review';f.state.corrections=0;f.state.active=null;
  const stateDirectory=path.join(home,f.state.id);fs.mkdirSync(stateDirectory,{mode:0o700});const stateFile=path.join(stateDirectory,'state.json');fs.writeFileSync(process.env.CX_TEST_GITHUB_RUNTIME,stateFile);fs.writeFileSync(path.join(dir,'signal'),'baseline');
  f.world.async='pending';fs.writeFileSync(process.env.CX_TEST_GITHUB_WORLD,JSON.stringify({...f.world,saves:[]}));
  const fixturePath=__filename;
  fs.writeFileSync(path.join(bin,'gh'),String.raw`#!/usr/bin/env node
-const fs=require('node:fs'),{fixture}=require(${JSON.stringify(fixturePath)});const file=process.env.CX_TEST_GITHUB_WORLD;let input='';process.stdin.on('data',x=>input+=x);process.stdin.on('end',async()=>{const world=JSON.parse(fs.readFileSync(file));const f=fixture({head:world.local});Object.assign(f.world,world);const runtime=JSON.parse(fs.readFileSync(fs.readFileSync(process.env.CX_TEST_GITHUB_RUNTIME,'utf8')));f.state.id=runtime.id;f.state.github=runtime.github;f.world.saves=[runtime];const args=process.argv.slice(2),method=args[args.indexOf('--method')+1],url=args.find(x=>x.startsWith('/'))||'graphql';if(world.cancelOnPR&&method==='GET'&&url.endsWith('/pulls/7')){delete f.world.cancelOnPR;await require(${JSON.stringify(require.resolve('../container/cx-workflow'))}).main(['cancel',runtime.id]);}const result=await f.request(method,url,input?JSON.parse(input):undefined);f.world.saves=[];fs.writeFileSync(file,JSON.stringify(f.world));process.stdout.write('HTTP/2.0 '+result.status+' Fixture\r\nContent-Type: application/json\r\n\r\n'+JSON.stringify(result.body));process.exitCode=result.status>=400?1:0;});`,{mode:0o700});
+const fs=require('node:fs'),path=require('node:path'),{fixture}=require(${JSON.stringify(fixturePath)});
+const file=process.env.CX_TEST_GITHUB_WORLD,control=process.env.CX_TEST_GITHUB_CONTROL;
+const marker=name=>path.join(control,name);let input='';
+process.stdin.on('data',x=>input+=x);process.stdin.on('end',async()=>{
+ const world=JSON.parse(fs.readFileSync(file)),f=fixture({head:world.local});Object.assign(f.world,world);
+ // External completion is parent-owned and never rewritten with the transport snapshot.
+ if(fs.existsSync(marker('merged')))f.world.merged=true;
+ const runtime=JSON.parse(fs.readFileSync(fs.readFileSync(process.env.CX_TEST_GITHUB_RUNTIME,'utf8')));
+ f.state.id=runtime.id;f.state.github=runtime.github;f.world.saves=[runtime];
+ const args=process.argv.slice(2),method=args[args.indexOf('--method')+1],url=args.find(x=>x.startsWith('/'))||'graphql';
+ if(fs.existsSync(marker('cancel-on-pr'))&&method==='GET'&&url.endsWith('/pulls/7')&&!fs.existsSync(marker('cancel-fired'))){
+  fs.writeFileSync(marker('cancel-fired'),'once',{flag:'wx'});await require(${JSON.stringify(require.resolve('../container/cx-workflow'))}).main(['cancel',runtime.id]);
+ }
+ const result=await f.request(method,url,input?JSON.parse(input):undefined);f.world.saves=[];
+ let barrier=false;
+ if(method==='GET'&&fs.existsSync(marker('arm'))){
+  fs.renameSync(marker('arm'),marker('claimed'));barrier=true;
+  fs.writeFileSync(marker('read'),JSON.stringify({merged:f.world.merged}));
+  const deadline=Date.now()+5000;
+  while(!fs.existsSync(marker('release'))){if(Date.now()>deadline)throw Error('Fixture barrier timed out');await new Promise(r=>setTimeout(r,10));}
+ }
+ const temporary=file+'.'+process.pid+'.tmp';fs.writeFileSync(temporary,JSON.stringify(f.world));fs.renameSync(temporary,file);
+ if(barrier)fs.writeFileSync(marker('stale-write'),JSON.stringify({merged:f.world.merged}));
+ process.stdout.write('HTTP/2.0 '+result.status+' Fixture\r\nContent-Type: application/json\r\n\r\n'+JSON.stringify(result.body));process.exitCode=result.status>=400?1:0;
+});`,{mode:0o700});
  fs.writeFileSync(path.join(bin,'codex'),String.raw`#!/usr/bin/env node
 const fs=require('node:fs');let input='';process.stdin.on('data',x=>input+=x);process.stdin.on('end',()=>{fs.appendFileSync(process.env.CX_TEST_NATIVE_CALLS,input+'\n');console.log(JSON.stringify({type:'thread.started',thread_id:${JSON.stringify(uuid)}}));console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:JSON.stringify({action:'approve',head:${JSON.stringify(head)},summary:'Exact head accepted',feedback:'',completeIssue:true})}}));});`,{mode:0o700});
  process.env.PATH=bin+path.delimiter+process.env.PATH;
  // Fail closed if this temporary directory cannot execute fixtures; never fall through to a real CLI.
  const guard=spawnSync(path.join(bin,'codex'),[],{input:'',encoding:'utf8'});assert.equal(guard.status,0,guard.error?.message||guard.stderr);fs.unlinkSync(process.env.CX_TEST_NATIVE_CALLS);
- fs.writeFileSync(stateFile,JSON.stringify(f.state));let first=runtime.run(f.state.id);
+ fs.writeFileSync(stateFile,JSON.stringify(f.state));started=true;const first=running=runtime.run(f.state.id);
  if(quiet){
   for(let i=0;i<500;i++){await new Promise(r=>setTimeout(r,10));if(JSON.parse(fs.readFileSync(stateFile)).github?.snapshot)break;}
-  const action=mode==='quiet-pause'?'pause':'cancel';await runtime.main([action,f.state.id]);const stopped=await first;
+  const action=mode==='quiet-pause'?'pause':'cancel';await runtime.main([action,f.state.id]);const stopped=await bounded(first,'quiet control');running=null;
   assert.equal(stopped.status,action==='pause'?'paused':'cancelled');assert(!fs.existsSync(path.join(stateDirectory,'control.json')));assert(!fs.existsSync(process.env.CX_TEST_NATIVE_CALLS));continue;
  }
  for(let i=0;i<500;i++){await new Promise(r=>setTimeout(r,10));const current=JSON.parse(fs.readFileSync(stateFile));if(current.github?.intent?.request&&!current.active)break;}
  let current=JSON.parse(fs.readFileSync(stateFile));assert(current.github.intent.request);assert.equal(current.active,null);assert.equal(fs.readFileSync(process.env.CX_TEST_NATIVE_CALLS,'utf8').split('role coordinator.').length-1,1);
- await runtime.main([cancelPending?'cancel':'pause',f.state.id]);const paused=await first;assert.equal(paused.status,'needs-recovery');assert.equal(paused.requestedControl,cancelPending?'cancel':'pause');assert.equal(paused.active,null);
+ await runtime.main([cancelPending?'cancel':'pause',f.state.id]);const paused=await bounded(first,'pause pending merge');running=null;assert.equal(paused.status,'needs-recovery');assert.equal(paused.requestedControl,cancelPending?'cancel':'pause');assert.equal(paused.active,null);
  // Explicit recovery preserves the durable coordinator's pending request, not a new approval.
  await runtime.main(['recover',f.state.id,'--reconciled']);current=JSON.parse(fs.readFileSync(stateFile));assert.equal(current.status,cancelPending?'cancelled':'paused');assert(current.github.intent.request);
- if(cancelPending){await assert.rejects(runtime.run(f.state.id),/recovery|runnable/);const world=JSON.parse(fs.readFileSync(process.env.CX_TEST_GITHUB_WORLD));world.merged=true;fs.writeFileSync(process.env.CX_TEST_GITHUB_WORLD,JSON.stringify(world));await runtime.main(['recover',f.state.id,'--reconciled']);const cancelled=JSON.parse(fs.readFileSync(stateFile));assert.equal(cancelled.status,'cancelled');assert.equal(cancelled.github.intent,null);const actual=JSON.parse(fs.readFileSync(process.env.CX_TEST_GITHUB_WORLD));assert(!actual.issueClosed);assert.equal(actual.requests.filter(x=>x.method==='PUT').length,1);assert.equal(fs.readFileSync(process.env.CX_TEST_NATIVE_CALLS,'utf8').split('role coordinator.').length-1,1);continue;}
- if(cancelIdle){const world=JSON.parse(fs.readFileSync(process.env.CX_TEST_GITHUB_WORLD));world.merged=true;world.cancelOnPR=true;fs.writeFileSync(process.env.CX_TEST_GITHUB_WORLD,JSON.stringify(world));}
- const output=console.log;console.log=()=>{};let resumed=runtime.main(['resume',f.state.id]).then(()=>JSON.parse(fs.readFileSync(stateFile))).finally(()=>{console.log=output;});
- if(!cancelIdle){await new Promise(r=>setTimeout(r,300));assert.equal(fs.readFileSync(process.env.CX_TEST_NATIVE_CALLS,'utf8').split('role coordinator.').length-1,1);const world=JSON.parse(fs.readFileSync(process.env.CX_TEST_GITHUB_WORLD));world.merged=true;fs.writeFileSync(process.env.CX_TEST_GITHUB_WORLD,JSON.stringify(world));fs.writeFileSync(path.join(dir,'signal'),'merge confirmed');}
- const completed=await resumed;if(cancelIdle){assert(['cancelled','needs-recovery'].includes(completed.status));assert.equal(JSON.parse(fs.readFileSync(process.env.CX_TEST_GITHUB_WORLD)).issueClosed,false);assert(!fs.existsSync(path.join(stateDirectory,'control.json')));}else{assert.equal(completed.status,'completed');assert.equal(completed.github.merge.head,head);}const finalWorld=JSON.parse(fs.readFileSync(process.env.CX_TEST_GITHUB_WORLD));assert.equal(finalWorld.requests.filter(x=>x.method==='PUT').length,1);assert.equal(fs.readFileSync(process.env.CX_TEST_NATIVE_CALLS,'utf8').split('role coordinator.').length-1,1);
- }finally{for(const key of Object.keys(process.env))delete process.env[key];Object.assign(process.env,old);fs.rmSync(dir,{recursive:true,force:true});}
+ if(cancelPending){await assert.rejects(runtime.run(f.state.id),/recovery|runnable/);fs.writeFileSync(path.join(control,'merged'),'confirmed');await runtime.main(['recover',f.state.id,'--reconciled']);const cancelled=JSON.parse(fs.readFileSync(stateFile));assert.equal(cancelled.status,'cancelled');assert.equal(cancelled.github.intent,null);const actual=JSON.parse(fs.readFileSync(process.env.CX_TEST_GITHUB_WORLD));assert(!actual.issueClosed);assert.equal(actual.requests.filter(x=>x.method==='PUT').length,1);assert.equal(fs.readFileSync(process.env.CX_TEST_NATIVE_CALLS,'utf8').split('role coordinator.').length-1,1);continue;}
+ if(cancelIdle){fs.writeFileSync(path.join(control,'merged'),'confirmed');fs.writeFileSync(path.join(control,'cancel-on-pr'),'once');}
+ else fs.writeFileSync(path.join(control,'arm'),'force stale snapshot');
+ const output=console.log;console.log=()=>{};const resumed=running=runtime.main(['resume',f.state.id]).then(()=>JSON.parse(fs.readFileSync(stateFile))).finally(()=>{console.log=output;});
+ if(!cancelIdle){
+  await waitFor(()=>fs.existsSync(path.join(control,'read')),'stale GET barrier');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(control,'read'))).merged,false);
+  assert.equal(fs.readFileSync(process.env.CX_TEST_NATIVE_CALLS,'utf8').split('role coordinator.').length-1,1);
+  fs.writeFileSync(path.join(control,'merged'),'confirmed');fs.writeFileSync(path.join(control,'release'),'continue stale write');
+  fs.writeFileSync(path.join(dir,'signal'),'merge confirmed');
+ }
+ const completed=await bounded(resumed,'merge completion');running=null;
+ if(!cancelIdle){assert.equal(JSON.parse(fs.readFileSync(path.join(control,'stale-write'))).merged,false);assert(fs.existsSync(path.join(control,'merged')));}
+ if(cancelIdle){assert(['cancelled','needs-recovery'].includes(completed.status));assert.equal(JSON.parse(fs.readFileSync(process.env.CX_TEST_GITHUB_WORLD)).issueClosed,false);assert(!fs.existsSync(path.join(stateDirectory,'control.json')));}
+ else{assert.equal(completed.status,'completed');assert.equal(completed.github.merge.head,head);}
+ const finalWorld=JSON.parse(fs.readFileSync(process.env.CX_TEST_GITHUB_WORLD));assert.equal(finalWorld.requests.filter(x=>x.method==='PUT').length,1);assert.equal(fs.readFileSync(process.env.CX_TEST_NATIVE_CALLS,'utf8').split('role coordinator.').length-1,1);
+ }finally{
+  try{
+   // Release a forced stale GET even if a preceding assertion fails, then stop the owned consumer.
+   fs.writeFileSync(path.join(control,'release'),'cleanup');
+   if(running){const id=fs.readdirSync(path.join(dir,'private')).find(name=>fs.existsSync(path.join(dir,'private',name,'state.json')));if(id)await runtime.main(['pause',id]);await bounded(running,'consumer cleanup',5000);}
+   if(started)for(const id of fs.readdirSync(path.join(dir,'private'))){const stateFile=path.join(dir,'private',id,'state.json');if(!fs.existsSync(stateFile))continue;const state=JSON.parse(fs.readFileSync(stateFile));assert.equal(state.consumer,null,'fixture must stop its consumer');assert.equal(state.watcher,null,'fixture must stop its watcher');assert(!fs.existsSync(path.join(dir,'private',id,'consumer.lock')),'fixture must release its consumer lease');}
+  }finally{for(const key of Object.keys(process.env))delete process.env[key];Object.assign(process.env,old);fs.rmSync(dir,{recursive:true,force:true});}
+ }
  }
 });
 await test('immediate confirmed merge rechecks feedback and checks before issue closure',async()=>{for(const flag of ['lateMergeFeedback','lateMergeCheck']){const f=fixture();f.state.brief.actions.push('close-issue');f.state.brief.github.completeIssue=true;await f.backend.reconcile(f.state);f.world[flag]=true;assert.equal(await f.approve(),false);assert(f.world.merged);assert(!f.world.issueClosed);assert.equal(f.state.status,'blocked');}});
