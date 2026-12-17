@@ -56,7 +56,10 @@ unavailable permissions block. Unknown remote-write outcomes require explicit
 recovery, never automatic replay. Merge is SHA bound, asynchronous and sets
 `bypass_rules: false`; active merge-queue rules require external handling.
 
-Sessions menu grouping and main-chat notifications are separate integrations. The
-runtime owns event-to-action continuation while its container remains running;
-a detached watcher alone does not wake a conversation. Native subscription
+Managed Sessions group workflow participants with role/status details and bounded
+unread notices. Opening a notice acknowledges only that UI notice; automatic
+parent-conversation delivery remains unavailable (`awaiting-user-interaction`).
+Unmanaged workflows without explicit history/UI mappings may lack grouping and
+history protection. The runtime owns event-to-action continuation while its
+container remains running; a detached watcher alone does not wake a conversation. Native subscription
 eligibility requires live validation; never copy credentials or switch billing.

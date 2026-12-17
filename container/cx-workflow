@@ -21,7 +21,10 @@ const usage = `Usage: cx-workflow validate --brief FILE
        cx-workflow revise ID --brief FILE --authorize
 Run inside the selected CX account environment. State defaults to /cx-env/workflows
 (or CX_WORKFLOW_HOME). Recovery requires reconciliation of recorded actions and worktree.
-Supports local tasks and scoped GitHub draft/review/check/merge workflows. Sessions grouping is unavailable.
+Supports local tasks and scoped GitHub draft/review/check/merge workflows.
+Managed Sessions group participants and show bounded unread notices.
+Automatic parent-conversation delivery remains unavailable; unmanaged workflows without
+explicit history/UI mappings may lack grouping and history protection.
 See docs/WORKFLOWS.md and cx-workflow skill.`;
 function root() { return path.resolve(process.env.CX_WORKFLOW_HOME || '/cx-env/workflows'); }
 function location(id) {
