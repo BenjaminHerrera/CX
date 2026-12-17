@@ -41,6 +41,11 @@ recorded actions, worker process groups and dirty work before `recover ID
 action. Existing task identity records prevent starting a second coordinator;
 continue the existing workflow instead. Run, resume and recovery require the
 original selected platform/account/auth mode and native home/profile context.
+For a stopped terminal workflow with retained history claims, use `recover ID
+--reconciled --cleanup-only`; the host equivalent is `cx workflows recover ID
+[PROJECT] --reconciled --cleanup-only`. Same-instance restarts retain the terminal
+outcome and do not reopen review. Unfinished actions, uncertain remote intents,
+live processes or inconsistent terminal restart provenance require reconciliation.
 Changed or missing bindings are refused before dispatch; migration is unsupported.
 Never move a workflow between same-label remounted accounts or billing modes.
 

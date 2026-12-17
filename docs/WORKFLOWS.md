@@ -265,6 +265,16 @@ review. Repeating successful cleanup is safe. Ordinary recovery still handles
 cancelled workflows with remote intents through read-only outcome reconciliation;
 resolve those intents before requesting cleanup-only recovery.
 
+Same-instance service restarts preserve `completed` and `cancelled` outcomes,
+including repeated restarts before or after cleanup. They remain idle and require
+explicit cleanup instead of reopening review. A terminal outcome recorded by an
+older service is retained only when its recorded boot matches the previous
+same-instance service marker; inconsistent provenance stops startup for inspection.
+From the host, use `cx workflows recover ID [PROJECT] --reconciled --cleanup-only`.
+The host forwards both flags when recovering the registered running service or
+restarting that same stopped service. Cleanup-only is refused for other controls
+or without explicit reconciliation. This does not reconstruct a missing container.
+
 Pause/cancel takes effect at backend request/write boundaries as well as native
 actions. A pending server merge cannot be undone by stopping its local process.
 Cancellation preserves the intent and permits explicit GET-only recovery to learn

@@ -118,6 +118,40 @@ class WorkflowTests(unittest.TestCase):
                     host.control(directory, 'recover', B, reconciled=True)
                 self.assertEqual(run.call_count, 1)
 
+    def test_cleanup_only_recovery_forwards_both_explicit_flags(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.registry(directory)
+            with patch.object(host.subprocess, 'run', side_effect=[SimpleNamespace(returncode=0, stdout='a'*32+' true'), SimpleNamespace(returncode=0)]) as run:
+                self.assertEqual(host.control(directory, 'recover', B, reconciled=True, cleanup_only=True), 0)
+                self.assertEqual(run.call_args_list[1].args[0][-4:], ['recover', B, '--reconciled', '--cleanup-only'])
+            boot_file = Path(directory)/'workflows'/B/'host-service.json'
+            boot_file.parent.mkdir(parents=True)
+            boot_file.write_text(json.dumps(dict(boot='old')))
+            def start(*args, **kwargs):
+                boot_file.write_text(json.dumps(dict(boot='new', restarted=True, listenerReady=True)))
+            with patch.object(host.subprocess, 'run', side_effect=[SimpleNamespace(returncode=0, stdout='a'*32+' false'), SimpleNamespace(returncode=0, stdout='true'), SimpleNamespace(returncode=0)]) as run, patch.object(host.subprocess, 'Popen', side_effect=start), patch.object(host.time, 'sleep'), patch.dict(os.environ, CX_WORKFLOW_HOST_STORE=directory):
+                self.assertEqual(host.control(directory, 'recover', B, reconciled=True, cleanup_only=True), 0)
+                self.assertEqual(run.call_args_list[2].args[0][-4:], ['recover', B, '--reconciled', '--cleanup-only'])
+
+    def test_cleanup_flag_cannot_authorize_other_controls_or_unreconciled_recovery(self):
+        with patch.object(host.subprocess, 'run') as run:
+            for operation, reconciled in [('status', True), ('resume', True), ('cancel', True), ('recover', False)]:
+                with self.subTest(operation=operation), self.assertRaisesRegex(ValueError, 'Cleanup-only'):
+                    host.control('/unused', operation, B, reconciled=reconciled, cleanup_only=True)
+            run.assert_not_called()
+
+    def test_launcher_cleanup_flag_is_not_mistaken_for_the_project(self):
+        launcher = (ROOT/'bin/cx').read_text()
+        main = launcher[launcher.index('main() {'):launcher.index('\n    if [[ "${1:-}" == sessions ]]; then shift; sessions_command', launcher.index('main() {'))]+'\n}'
+        stubs = '\ncheck_data_home() { :; }\ncanonical_directory() { printf "%s\\n" "$1"; }\nprepare_environment_mount() { printf "PROJECT=%s\\n" "$1"; CX_WORKFLOW_PROJECTION_DIR=/private; }\npython3() { printf "ARG=%s\\n" "$@"; }\n'
+        with tempfile.TemporaryDirectory(prefix='cx project ') as directory:
+            for flags in ('--cleanup-only --reconciled', '--reconciled --cleanup-only'):
+                result = host.subprocess.run(['/bin/bash', '-c', main+stubs+'\nmain workflows recover '+B+' '+flags], cwd=directory, env=dict(os.environ, CX_ROOT=str(ROOT)), text=True, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('PROJECT='+directory, result.stdout)
+                self.assertIn('ARG=--cleanup-only', result.stdout)
+                self.assertIn('ARG=--reconciled', result.stdout)
+
     def test_host_handoff_requires_listener_and_consumer_receipts(self):
         for receipt_fields, accepted in ((dict(listenerReady=False,consumerStarted=True,consumerPid=123),False),(dict(listenerReady=True,consumerStarted=False,startupError='exited'),False),(dict(listenerReady=True,consumerStarted=True,consumerPid=123),True)):
             with self.subTest(receipt=receipt_fields), tempfile.TemporaryDirectory() as directory:

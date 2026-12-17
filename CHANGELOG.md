@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Preserve completed/cancelled workflow outcomes across repeated same-instance
+  service restarts and forward explicit cleanup-only recovery from the host.
+
 - Add explicit cleanup-only recovery for stopped completed/cancelled workflows
   interrupted before history claim release, preserving acceptance and work without
   dispatching native actions or replaying remote writes.

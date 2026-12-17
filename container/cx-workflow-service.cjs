@@ -11,15 +11,26 @@ function startService({root,id,instance,spawnChild=spawn,runtime='/usr/local/bin
   const address=path.join(root,'host-control.sock');
   const marker=path.join(root,'host-service.json'),boot=randomUUID();
   const restarted=fs.existsSync(marker);
-  if(restarted&&JSON.parse(fs.readFileSync(marker,'utf8')).instance!==instance)throw Error('Service instance mismatch');
+  const previous=restarted?JSON.parse(fs.readFileSync(marker,'utf8')):null;
+  if(restarted&&(!previous||typeof previous!=='object'||Array.isArray(previous)||previous.instance!==instance))throw Error('Service instance mismatch');
+  const terminal=status=>['completed','cancelled'].includes(status);
+  let state,prior;
+  if(restarted){
+    state=JSON.parse(fs.readFileSync(path.join(root,'state.json'),'utf8'));
+    if(state.id!==id||!state.brief)throw Error('Invalid persisted workflow state');
+    const recordedTerminal=state.status==='needs-recovery'&&terminal(state.serviceRestart?.previousStatus);
+    if(recordedTerminal&&(typeof previous.boot!=='string'||!previous.boot||state.serviceRestart.boot!==previous.boot))throw Error('Terminal restart provenance is unverified; reconcile artifacts before retry');
+    prior=recordedTerminal?state.serviceRestart.previousStatus:state.status;
+  }
   const metadata={schema:1,instance,boot,restarted,listenerReady:false,consumerStarted:false};
   const update=values=>{Object.assign(metadata,values);persist(marker,metadata);};
   update({});
   if(restarted){
     persist(path.join(root,'host-restart.json'),{schema:1,instance,boot,restarted});
-    const state=JSON.parse(fs.readFileSync(path.join(root,'state.json'),'utf8'));
-    if(state.id!==id||!state.brief)throw Error('Invalid persisted workflow state');
-    state.serviceRestart={boot,previousStatus:state.status};state.status='needs-recovery';
+    // A previous same-instance boot may already have recorded a terminal outcome
+    // before an older service replaced its status with needs-recovery.
+    state.serviceRestart={boot,previousStatus:prior};
+    state.status=terminal(prior)?prior:'needs-recovery';
     persist(path.join(root,'state.json'),state);publish(state);
   }
   let child=null;

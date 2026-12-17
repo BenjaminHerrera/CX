@@ -27,7 +27,7 @@ Usage:
   cx accounts remove NAME [--agent codex|claude]
   cx sessions remove ID [--agent codex|claude]
   cx sessions select [PROJECT] [--agent codex|claude --account NAME]
-  cx workflows status|pause|cancel|resume|recover ID [PROJECT] [--reconciled]
+  cx workflows status|pause|cancel|resume|recover ID [PROJECT] [--reconciled] [--cleanup-only]
 
 Examples:
   cx .
@@ -1091,9 +1091,9 @@ main() {
     if [[ "${1:-}" == workflows ]]; then
         shift
         local operation="${1:-}" workflow_id="${2:-}" workflow_project="${3:-$PWD}"
-        [[ "$operation" == status || "$operation" == events || "$operation" == pause || "$operation" == cancel || "$operation" == resume || "$operation" == recover ]] || die "Usage: cx workflows status|events|pause|cancel|resume|recover ID [PROJECT] [--reconciled]"
+        [[ "$operation" == status || "$operation" == events || "$operation" == pause || "$operation" == cancel || "$operation" == resume || "$operation" == recover ]] || die "Usage: cx workflows status|events|pause|cancel|resume|recover ID [PROJECT] [--reconciled] [--cleanup-only]"
         check_data_home
-        [[ "$workflow_project" != --reconciled ]] || workflow_project="$PWD"
+        [[ "$workflow_project" != --reconciled && "$workflow_project" != --cleanup-only ]] || workflow_project="$PWD"
         prepare_environment_mount "$(canonical_directory "$workflow_project")"
         python3 "$CX_ROOT/bin/cx-workflow-host.py" control "$CX_WORKFLOW_PROJECTION_DIR" "$operation" "$workflow_id" "${@:3}"
         return

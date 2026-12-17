@@ -4,7 +4,7 @@ const assert=require('node:assert/strict'),fs=require('node:fs'),os=require('nod
 const {spawn,spawnSync}=require('node:child_process'),{randomUUID}=require('node:crypto');
 const runtime=require('../container/cx-workflow'),ownership=require('../container/cx-workflow-sessions.cjs');
 const parentEnv={...process.env};
-const temporary=fs.mkdtempSync(path.join(process.env.CX_TEST_TMP||os.tmpdir(),'cx-workflow-hooks-'));
+const temporary=fs.mkdtempSync(path.join(process.env.CX_TEST_TMP||os.tmpdir(),'wh-'));
 const home=path.join(temporary,'state'),bin=path.join(temporary,'bin'),repo=path.join(temporary,'repo'),projection=path.join(temporary,'projection');
 for(const dir of [home,bin,repo,projection])fs.mkdirSync(dir,{mode:0o700});
 const git=args=>{const r=spawnSync('git',['-C',repo,...args],{encoding:'utf8'});assert.equal(r.status,0,r.stderr);return r.stdout.trim();};
@@ -47,6 +47,10 @@ const claims=(cli,s)=>{const dir=path.join(history(cli),'cx-workflow-owned');ret
 const starts=(cli,s)=>{const dir=path.join(history(cli),'cx-workflow-owned');return fs.existsSync(dir)?fs.readdirSync(dir).filter(name=>name.endsWith('.starting')&&ownership.record(path.join(dir,name)).workflowId===s.id):[];};
 const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function quiet(fn){const log=console.log;console.log=()=>{};try{return await fn();}finally{console.log=log;}}
+async function restartService(s,instance){
+ const service=require('../container/cx-workflow-service.cjs').startService({root:path.join(home,s.id),id:s.id,instance,spawnChild(){throw Error('A restarted workflow must remain idle');}});
+ try{await service.ready;return JSON.parse(fs.readFileSync(file(s)));}finally{await new Promise(resolve=>service.server.close(resolve));}
+}
 let passed=0;async function test(name,fn){await fn();console.log('PASS '+name);passed++;}
 (async()=>{try{
 await test('Codex streaming UUID claims protect history before final output',async()=>{
@@ -79,8 +83,9 @@ await test('busy history cleanup retains ownership and never leaks the consumer 
  const release=ownership.mutation(history('codex'),'codex',[randomUUID()]);fs.writeFileSync(process.env.CX_HOOK_GATE,'finish');let result;try{result=await running;}finally{release();delete process.env.CX_HOOK_STREAM;delete process.env.CX_HOOK_ACTION;}
  assert.equal(result.status,'needs-recovery');assert.equal(claims('codex',s).length,1);assert(!fs.existsSync(path.join(home,s.id,'consumer.lock')));await runtime.main(['recover',s.id,'--reconciled']);assert.throws(()=>ownership.mutation(history('codex'),'codex',[current.coordinator]),/owned/);await runtime.main(['cancel',s.id]);assert.equal(claims('codex',s).length,0);
 });
-await test('SIGKILL after completed acceptance permits explicit cleanup without reopening work',async()=>{
- for(const cli of ['codex','claude']){
+await test('SIGKILL completion cleanup survives repeated service restarts without reopening work',async()=>{
+ const originalInstance=process.env.CX_WORKFLOW_SERVICE_INSTANCE;
+ try{for(const cli of ['codex','claude'])for(const restarted of [false,true]){
   const s=state(cli);s.active=null;s.implemented=true;s.corrections=2;write(s);
   const hook=path.join(temporary,'completion-kill.cjs');
   fs.writeFileSync(hook,`const fs=require('node:fs'),rename=fs.renameSync;fs.renameSync=function(from,to){const result=rename.call(fs,from,to);if(to===${JSON.stringify(file(s))}){const state=JSON.parse(fs.readFileSync(to));if(state.status==='completed'&&!state.active&&state.consumer)process.kill(process.pid,'SIGKILL');}return result;};`);
@@ -89,9 +94,16 @@ await test('SIGKILL after completed acceptance permits explicit cleanup without 
   assert.equal(completed.status,'completed');assert.equal(completed.active,null);assert.equal(completed.accepted.head,head);assert.equal(claims(cli,s).length,1);assert(fs.existsSync(path.join(home,s.id,'consumer.lock')));
   completed.pending=[{key:'post-crash',event:{event:'review',data:{body:'Preserve observation'}}}];completed.seen=['post-crash'];write(completed);
   const dirty=path.join(repo,'dirty-work');fs.writeFileSync(dirty,'Preserve dirty work');const calls=rows().length;
+  const instance='terminal-crash-fixture';
+  if(restarted){
+   process.env.CX_WORKFLOW_SERVICE_INSTANCE=instance;
+   ownership.persist(path.join(home,s.id,'host-service.json'),{schema:1,instance,boot:'before-crash'});
+   for(let boot=0;boot<2;boot++){const current=await restartService(s,instance);assert.equal(current.status,'completed');assert.equal(current.serviceRestart.previousStatus,'completed');assert.deepEqual(current.accepted,completed.accepted);await assert.rejects(runtime.run(s.id),/service restarted/);}
+  }
   await assert.rejects(runtime.main(['recover',s.id,'--reconciled']),/cleanup-only/);
   const before=fs.readFileSync(file(s),'utf8');await assert.rejects(runtime.main(['recover',s.id,'--cleanup-only']),/reconcile/);assert.equal(fs.readFileSync(file(s),'utf8'),before);
   for(let attempt=0;attempt<2;attempt++){
+   if(restarted&&attempt){const current=await restartService(s,instance);assert.equal(current.status,'completed');assert.equal(current.serviceRestart.previousStatus,'completed');}
    await runtime.main(['recover',s.id,'--reconciled','--cleanup-only']);const after=JSON.parse(fs.readFileSync(file(s)));
    for(const key of Object.keys(completed).filter(key=>!['consumer','watcher','sessions','updated'].includes(key)))assert.deepEqual(after[key],completed[key],key);
    assert.equal(after.consumer,null);assert.equal(after.watcher,null);assert.equal(after.sessions[0].status,'completed');assert.equal(claims(cli,s).length,0);assert.equal(starts(cli,s).length,0);
@@ -99,6 +111,37 @@ await test('SIGKILL after completed acceptance permits explicit cleanup without 
   }
   if(cli==='claude')assert(!fs.existsSync(path.join(history(cli),'cx-live','workflow-'+s.id+'.json')));
   assert.equal(ownership.record(path.join(projection,s.id+'.json')).status,'completed');fs.unlinkSync(dirty);
+ }}finally{if(originalInstance===undefined)delete process.env.CX_WORKFLOW_SERVICE_INSTANCE;else process.env.CX_WORKFLOW_SERVICE_INSTANCE=originalInstance;}
+});
+await test('cancelled outcomes and verified legacy terminal provenance survive repeated service boots',async()=>{
+ const oldInstance=process.env.CX_WORKFLOW_SERVICE_INSTANCE,instance='cancelled-restart-fixture';process.env.CX_WORKFLOW_SERVICE_INSTANCE=instance;
+ try{for(const cli of ['codex','claude'])for(const outcome of ['completed','cancelled']){
+  const s=state(cli);await runtime.native(s,'coordinator',{});s.active=null;s.consumer=null;s.watcher=null;s.status='needs-recovery';s.implemented=true;s.corrections=2;s.accepted={head,revision:s.revision,coordinator:s.coordinator};s.decisions='Retain terminal decision';s.pending=[{key:'retained',event:{event:'review'}}];s.seen=['retained'];
+  s.serviceRestart={boot:'legacy-terminal-boot',previousStatus:outcome};write(s);ownership.persist(path.join(home,s.id,'host-service.json'),{schema:1,instance,boot:'legacy-terminal-boot'});
+  const before=rows().length;
+  for(let boot=0;boot<2;boot++){const current=await restartService(s,instance);assert.equal(current.status,outcome);assert.equal(current.serviceRestart.previousStatus,outcome);assert.deepEqual(current.accepted,s.accepted);}
+  await assert.rejects(runtime.main(['recover',s.id,'--reconciled']),/cleanup-only/);assert.equal(claims(cli,s).length,1);
+  await runtime.main(['recover',s.id,'--reconciled','--cleanup-only']);
+  const cleaned=JSON.parse(fs.readFileSync(file(s)));for(const key of ['accepted','coordinator','corrections','decisions','pending','seen'])assert.deepEqual(cleaned[key],s[key],key);
+  assert.equal(cleaned.status,outcome);assert.equal(claims(cli,s).length,0);assert.equal(rows().length,before);assert(!fs.existsSync(githubCalls));
+  const again=await restartService(s,instance);assert.equal(again.status,outcome);await runtime.main(['recover',s.id,'--reconciled','--cleanup-only']);assert.equal(rows().length,before);
+ }}finally{if(oldInstance===undefined)delete process.env.CX_WORKFLOW_SERVICE_INSTANCE;else process.env.CX_WORKFLOW_SERVICE_INSTANCE=oldInstance;}
+});
+await test('unverified legacy terminal provenance cannot change service or workflow authority',async()=>{
+ for(const [recordedBoot,serviceBoot]of [['unmatched-boot','actual-previous-boot'],[undefined,undefined],['','']]){
+ const s=state();await runtime.native(s,'coordinator',{});s.active=null;s.status='needs-recovery';s.serviceRestart={boot:recordedBoot,previousStatus:'completed'};s.accepted={head,coordinator:s.coordinator,revision:1};write(s);
+ const marker=path.join(home,s.id,'host-service.json');ownership.persist(marker,{schema:1,instance:'verified-instance',boot:serviceBoot});
+ const snapshot=fs.readFileSync(file(s),'utf8'),serviceSnapshot=fs.readFileSync(marker,'utf8'),before=rows().length;
+ assert.throws(()=>require('../container/cx-workflow-service.cjs').startService({root:path.join(home,s.id),id:s.id,instance:'verified-instance',spawnChild(){throw Error('No dispatch permitted');}}),/provenance is unverified/);
+ assert.equal(fs.readFileSync(file(s),'utf8'),snapshot);assert.equal(fs.readFileSync(marker,'utf8'),serviceSnapshot);assert(!fs.existsSync(path.join(home,s.id,'host-restart.json')));assert.equal(claims('codex',s).length,1);assert.equal(rows().length,before);
+ }
+});
+await test('malformed previous service records cannot establish restart identity',async()=>{
+ for(const previous of [null,false,0,'',[]]){
+  const s=state();s.active=null;write(s);const marker=path.join(home,s.id,'host-service.json');ownership.persist(marker,previous);
+  const snapshot=fs.readFileSync(file(s),'utf8'),serviceSnapshot=fs.readFileSync(marker,'utf8'),before=rows().length;
+  assert.throws(()=>require('../container/cx-workflow-service.cjs').startService({root:path.join(home,s.id),id:s.id,instance:'verified-instance',spawnChild(){throw Error('No dispatch permitted');}}),/instance mismatch/);
+  assert.equal(fs.readFileSync(file(s),'utf8'),snapshot);assert.equal(fs.readFileSync(marker,'utf8'),serviceSnapshot);assert(!fs.existsSync(path.join(home,s.id,'host-restart.json')));assert.equal(rows().length,before);
  }
 });
 await test('cleanup-only recovery fails closed on unsafe terminal cleanup attempts',async()=>{

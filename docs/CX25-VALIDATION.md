@@ -113,6 +113,15 @@ intents, identity drift, live consumers/watchers/marked children, missing worktr
 history mutation contention and foreign claims. This covers one completion window;
 the broader crash matrix and live host evidence below remain open.
 
+The completion SIGKILL fixtures now compose repeated same-instance service
+restarts before cleanup and another restart after cleanup, for both adapters.
+Additional completed/cancelled fixtures retain verified older terminal provenance
+and reject inconsistent boot provenance without changing either persisted state
+or service metadata. Host control fixtures verify cleanup-only flag forwarding
+for running and restarted registered services, reject unreconciled or unrelated
+controls, and exercise the launcher's default project with either flag order.
+These are synthetic service/Docker fixtures, not live host restart evidence.
+
 ## Open Full-Issue Gates
 
 Live GitHub write/merge evidence, merge-queue support, live Sessions/service lifecycle validation,
