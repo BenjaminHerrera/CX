@@ -7,8 +7,9 @@ native conversation with a focused brief and accepted project decisions.
 It uses the selected native CLI/profile and login, without extracting credentials
 or calling provider APIs. It never switches provider or billing automatically.
 
-This is a partial CX-25 preview. Sessions menu grouping,
-main-conversation delivery and subscription entitlement validation remain open.
+This is a partial CX-25 preview. Live host validation, automatic main-conversation delivery and subscription
+entitlement validation remain open. Managed Sessions group participants and
+provide bounded unread notices; these do not prove an idle parent model turn.
 Use `Refs #25` for this work. A local workflow completes with reviewed artifacts; a GitHub workflow can publish
 a draft and merge only under its accepted scoped authority. This feature branch
 still does not establish completion or closure of the entire CX-25 issue.
@@ -65,8 +66,11 @@ workers and watcher. Interrupted native/check process groups receive SIGTERM,
 then SIGKILL after two seconds if necessary. The runtime waits for live group
 members to stop before reporting the paused/cancelled state, even when the direct
 CLI leader exits first. Unreconciled groups retain an explicit error. Neither removes the worktree, dirty changes, drafts or
-other assistants. Closing a view does not stop an independent runtime process;
-exiting its container or host does. A background process cannot survive host
+other assistants. Managed `--background` hands the accepted identity to an independent service
+container when the host socket is available; closing a view or exiting the
+foreground assistant leaves that service owned by the host. Without the host
+socket, the explicitly reported container-bound fallback stops when its container
+or host stops. An unknown handoff never starts a second local consumer. A background process cannot survive host
 shutdown. Main-chat notifications are unavailable; inspect status explicitly.
 
 Runtime-owned waiting calls no models during quiet periods. Optional `watch`
@@ -146,7 +150,7 @@ Merge requests use the 2026-03-10 asynchronous REST endpoint with expected full
 head SHA, explicit `bypass_rules: false`, and direct merge. Pending requests
 are polled by program code; pending/enqueued is never reported as merged. Active
 merge queues are explicitly unsupported and block before a request, preserving
-repository rules. See [GitHub's asynchronous merge contract](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request-asynchronously). The runtime never falls back to an administrator bypass or
+repository rules. See [GitHub's asynchronous merge contract](https://docs.github.com/en/rest/pulls/pulls?apiVersion=2026-03-10#merge-a-pull-request-asynchronously). The runtime never falls back to an administrator bypass or
 synchronous merge. The result must be confirmed against the actual merged PR
 and merge commit. New feedback after an irreversible merge blocks issue closure.
 
@@ -156,6 +160,37 @@ issue indirectly. Explicit `close-issue` additionally requires a tracked issue,
 owner-authorized `github.completeIssue: true`, and a coordinator verdict declaring
 `completeIssue: true` after evaluating the full accepted issue scope. Otherwise
 the issue remains open. Release/deployment authority is never part of these actions.
+
+## Native Participants and History Ownership
+
+The runtime records each native participant by platform, exact UUID, role and
+action ID. Codex `thread.started` is claimed while streaming, before accepting a
+final result; an unresolved startup guard blocks history changes until explicit
+reconciliation. Claude fresh contexts use a capability-detected, preassigned
+`--session-id`, claimed before dispatch and verified against the result. Coordinator
+resume retains the same UUID; implementation conversations are distinct.
+
+Managed launchers explicitly map native history roots with
+`CX_WORKFLOW_CODEX_HISTORY` or `CX_WORKFLOW_CLAUDE_HISTORY`. CX never guesses a
+history root from a profile path. Active, waiting, paused, blocked and recoverable
+participants remain owned: direct archive/delete and menu mutations refuse them.
+Only safely stopped completed/cancelled workflows release exact claims. Shared
+history-gate contention during cleanup records `needs-recovery`, retains ownership
+and releases the consumer lease so explicit recovery can proceed. Dirty worktrees,
+drafts and unrelated histories are preserved.
+
+`save` publishes bounded role/status metadata and a coalesced notice outbox into
+the explicitly mapped registry, not briefs, raw feedback or tool transcripts.
+Sessions shows task groups and status/details; opening an unread notice acknowledges
+only that UI notice. Parent delivery remains `awaiting-user-interaction` unless an
+actual client continuation is demonstrated. Raw unmanaged workflows without these
+mappings report history/UI protection unavailable.
+
+Managed native actions use `CX_WORKFLOW_NATIVE_ADAPTER` to load the selected
+profile's authentication and CX/SSH/MCP context for each turn while honoring the
+brief's native permission/sandbox flags. There is no silent raw fallback after a
+configured adapter fails. Raw local/loopback execution remains available without
+that managed capability. No provider credential is copied to workflow artifacts.
 
 ## Authorized Brief Revisions
 
@@ -178,8 +213,9 @@ Raw stderr/tool transcripts and hidden reasoning are not saved. Known secret
 environment values are rejected from briefs and redacted from bounded summaries;
 this cannot identify every possible secret, so never put credentials in artifacts.
 
-Start persists nonsecret platform, `CX_ACCOUNT`, `CX_AUTH_MODE`, native home,
-history/home paths, optional named profile and available data-root context.
+Start persists nonsecret managed data-root/workspace context, platform, `CX_ACCOUNT`, `CX_AUTH_MODE`, native home,
+history/home paths, explicit ownership/projection roots, managed native adapter,
+optional named profile and available data-root context.
 `run`, `resume` and `recover` reject a changed or missing binding before state
 mutation or native dispatch. Use the same selected account and authentication
 mode; there is no profile migration command. Earlier preview states without a
@@ -187,10 +223,16 @@ binding remain inspectable but cannot resume/recover. This binds declared CX
 selection and paths, not the provider identity inside credential files. Credentials
 are never read to establish it; a same-label account remounted at identical paths
 without a distinct data-root identity cannot be detected and is unsupported.
+New managed workflows bind `CX_WORKFLOW_CONTEXT`, refusing a different mapped
+data root before dispatch or recovery; credential/provider identity is not inferred.
 
 After a restart, inspect `status`, `events`, child processes and dirty work.
 `recover ID --reconciled` refuses a live recorded consumer or worker group,
 requeues interrupted observations, invalidates acceptance and returns to review.
+A verified restart of the same service invalidates only PIDs from its former
+namespace; direct `run` refuses the restart marker until explicit recovery verifies
+service instance/boot, native groups, history ownership and external writes. The
+marker is acknowledged only after recovery state is durably saved.
 Then `run ID` continues; it does not automatically replay the interrupted action.
 Recovery is serialized under the consumer lock. If recovery itself was killed,
 inspect the PID in `recovery.lock` and remove that lock only after establishing
@@ -234,7 +276,7 @@ over the shared MCP shell or inherit its cwd, modules or compute allocation.
 
 ## Validation and Remaining Gates
 
-Run `node tests/workflow.cjs`, `node tests/workflow-github.cjs`, `node tests/watch.cjs` and
+Run `node tests/workflow-sessions-integration.cjs`, `node tests/workflow.cjs`, `node tests/workflow-github.cjs`, `node tests/watch.cjs` and
 `CX_NATIVE_WORKFLOW=1 node tests/workflow-native.cjs`. The native suite uses
 real installed CLIs against disposable loopback providers. See the
 [CX-25 validation record](CX25-VALIDATION.md). Fixture auth is not evidence of

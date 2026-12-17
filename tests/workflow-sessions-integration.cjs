@@ -1,0 +1,113 @@
+#!/usr/bin/env node
+'use strict';
+const assert=require('node:assert/strict'),fs=require('node:fs'),os=require('node:os'),path=require('node:path'),net=require('node:net');
+const {spawnSync}=require('node:child_process'),{randomUUID}=require('node:crypto');
+const runtime=require('../container/cx-workflow'),ownership=require('../container/cx-workflow-sessions.cjs');
+const parentEnv={...process.env};
+const temporary=fs.mkdtempSync(path.join(process.env.CX_TEST_TMP||os.tmpdir(),'cx-workflow-hooks-'));
+const home=path.join(temporary,'state'),bin=path.join(temporary,'bin'),repo=path.join(temporary,'repo'),projection=path.join(temporary,'projection');
+for(const dir of [home,bin,repo,projection])fs.mkdirSync(dir,{mode:0o700});
+const git=args=>{const r=spawnSync('git',['-C',repo,...args],{encoding:'utf8'});assert.equal(r.status,0,r.stderr);return r.stdout.trim();};
+git(['init','-q']);git(['config','user.name','Fixture']);git(['config','user.email','fixture@example.invalid']);fs.writeFileSync(path.join(repo,'source'),'fixture');git(['add','.']);git(['commit','-qm','Initial']);const head=git(['rev-parse','HEAD']);
+process.env.CX_WORKFLOW_HOME=home;process.env.CX_WORKFLOW_PROJECTION_DIR=projection;process.env.CX_WORKFLOW_CONTEXT='a'.repeat(64);process.env.CX_ACCOUNT='fixture';process.env.CX_AUTH_MODE='subscription';process.env.CX_AGENT='codex';
+for(const cli of ['codex','claude']){const root=path.join(temporary,cli+'-history');fs.mkdirSync(root,{mode:0o700});process.env['CX_WORKFLOW_'+cli.toUpperCase()+'_HISTORY']=root;}
+process.env.CX_HOOK_INPUTS=path.join(temporary,'inputs');process.env.CX_HOOK_GATE=path.join(temporary,'gate');process.env.CX_HOOK_HEAD=head;
+const fake=String.raw`#!/usr/bin/env node
+const fs=require('node:fs'),{randomUUID}=require('node:crypto'),path=require('node:path');
+const cli=path.basename(process.argv[1]);
+if(process.argv.includes('--version')){console.log(cli+' fixture');process.exit();}
+if(process.argv.includes('--help')){console.log(cli==='codex'?'--json resume':'--print --output-format --resume '+(process.env.CX_HOOK_OLD?'':'--session-id'));process.exit();}
+let input='';process.stdin.on('data',x=>input+=x);process.stdin.on('end',()=>{
+ const args=process.argv.slice(2),index=args.indexOf(cli==='codex'?'resume':'--resume');
+ const assigned=args.indexOf('--session-id');const id=index>=0?args[index+1]:assigned>=0?args[assigned+1]:randomUUID();
+ fs.appendFileSync(process.env.CX_HOOK_INPUTS,JSON.stringify({cli,args,input,id})+'\n');
+ if(process.env.CX_HOOK_FAIL)process.exit(1);
+ const text=input.includes('role coordinator.')?JSON.stringify({action:process.env.CX_HOOK_ACTION||'wait',head:process.env.CX_HOOK_HEAD,summary:'Bounded fixture decision',feedback:''}):'Fixture implementation';
+ const done=()=>{if(cli==='codex')console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text}}));else console.log(JSON.stringify({session_id:id,result:text}));};
+ if(cli==='codex')console.log(JSON.stringify({type:'thread.started',thread_id:id}));
+ if(process.env.CX_HOOK_STREAM){const timer=setInterval(()=>{if(fs.existsSync(process.env.CX_HOOK_GATE)){clearInterval(timer);done();}},10);}else done();
+});
+`;
+for(const cli of ['codex','claude'])fs.writeFileSync(path.join(bin,cli),fake,{mode:0o700});
+assert.equal(spawnSync(path.join(bin,'codex'),['--version'],{encoding:'utf8'}).status,0,'Executable fixture required; never fall back to installed CLI');
+process.env.PATH=bin+path.delimiter+process.env.PATH;
+function state(platform='codex'){
+ process.env.CX_AGENT=platform;const id=randomUUID();fs.mkdirSync(path.join(home,id),{mode:0o700});
+ const value={id,revision:1,identity:runtime.captureIdentity(platform),base:head,worktree:repo,brief:{task:'fixture-'+id,objective:'Fixture',repository:repo,base:head,platform,scope:['Fixture'],exclusions:[],constraints:[],acceptance:['Fixture reviewed'],decisions:[],actions:['implement'],checks:[]},status:'ready',next:'review',coordinator:null,decisions:'',corrections:0,active:{id:randomUUID(),phase:'review'},pending:[],seen:[]};
+ write(value);return value;
+}
+function file(s){return path.join(home,s.id,'state.json');}
+function write(s){fs.writeFileSync(file(s),JSON.stringify(s),{mode:0o600});}
+function rows(){return fs.existsSync(process.env.CX_HOOK_INPUTS)?fs.readFileSync(process.env.CX_HOOK_INPUTS,'utf8').trim().split('\n').filter(Boolean).map(JSON.parse):[];}
+const history=cli=>process.env['CX_WORKFLOW_'+cli.toUpperCase()+'_HISTORY'];
+const claims=(cli,s)=>{const dir=path.join(history(cli),'cx-workflow-owned');return fs.existsSync(dir)?fs.readdirSync(dir).filter(name=>name.endsWith('.json')&&ownership.record(path.join(dir,name)).workflowId===s.id):[];};
+const starts=(cli,s)=>{const dir=path.join(history(cli),'cx-workflow-owned');return fs.existsSync(dir)?fs.readdirSync(dir).filter(name=>name.endsWith('.starting')&&ownership.record(path.join(dir,name)).workflowId===s.id):[];};
+const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+async function quiet(fn){const log=console.log;console.log=()=>{};try{return await fn();}finally{console.log=log;}}
+let passed=0;async function test(name,fn){await fn();console.log('PASS '+name);passed++;}
+(async()=>{try{
+await test('Codex streaming UUID claims protect history before final output',async()=>{
+ const s=state();process.env.CX_HOOK_STREAM='1';fs.rmSync(process.env.CX_HOOK_GATE,{force:true});const native=runtime.native(s,'coordinator',{});
+ for(let i=0;i<100&&!s.coordinator;i++)await pause(10);
+ assert(s.coordinator);assert.equal(s.sessions[0].id,s.coordinator);assert.equal(claims('codex',s).length,1);assert.equal(starts('codex',s).length,0);assert.throws(()=>ownership.mutation(history('codex'),'codex',[s.coordinator]),/owned by a workflow/);
+ const release=ownership.mutation(history('codex'),'codex',[randomUUID()]);release();
+ const projected=ownership.record(path.join(projection,s.id+'.json'));assert.equal(projected.sessions[0].id,s.coordinator);assert.equal(projected.sessions[0].status,'running');
+ fs.writeFileSync(process.env.CX_HOOK_GATE,'finish');await native;delete process.env.CX_HOOK_STREAM;assert.equal(s.sessions[0].status,'waiting');
+ const coordinator=s.coordinator;s.active={id:randomUUID(),phase:'review'};await runtime.native(s,'coordinator',{});assert.equal(s.coordinator,coordinator);assert.equal(s.sessions.length,1);
+ s.active={id:randomUUID(),phase:'implement'};await runtime.native(s,'implementer',{});assert.equal(s.sessions.length,2);assert.notEqual(s.sessions[1].id,coordinator);assert.equal(s.sessions[1].status,'completed');
+});
+await test('Claude preassigns native UUIDs and rejects unsupported fresh-session capability',async()=>{
+ const s=state('claude');await runtime.capabilities('claude');await runtime.native(s,'coordinator',{});const first=rows().at(-1);assert(first.args.includes('--session-id'));assert.equal(first.id,s.coordinator);assert.equal(claims('claude',s).length,1);
+ s.active={id:randomUUID(),phase:'review'};await runtime.native(s,'coordinator',{});assert(rows().at(-1).args.includes('--resume'));assert.equal(s.sessions.length,1);
+ s.active={id:randomUUID(),phase:'implement'};await runtime.native(s,'implementer',{});assert.notEqual(s.sessions[1].id,s.coordinator);assert(fs.existsSync(path.join(history('claude'),'cx-live','workflow-'+s.id+'.json')));
+ process.env.CX_HOOK_OLD='1';await assert.rejects(runtime.capabilities('claude'),/required fresh/);delete process.env.CX_HOOK_OLD;
+});
+await test('ambiguous native startup blocks mutation until explicit stopped recovery',async()=>{
+ const s=state();process.env.CX_HOOK_FAIL='1';await assert.rejects(runtime.native(s,'coordinator',{}),/worker failed/);delete process.env.CX_HOOK_FAIL;assert.equal(starts('codex',s).length,1);assert.throws(()=>ownership.mutation(history('codex'),'codex',[randomUUID()]),/starting/);
+ await runtime.main(['recover',s.id,'--reconciled']);assert.equal(starts('codex',s).length,0);assert.equal(JSON.parse(fs.readFileSync(file(s))).status,'ready');
+});
+await test('waiting/paused ownership persists and safe terminal completion releases exact claims',async()=>{
+ const s=state();await runtime.native(s,'coordinator',{});s.active=null;s.status='paused';write(s);assert.equal(claims('codex',s).length,1);assert.throws(()=>ownership.mutation(history('codex'),'codex',[s.coordinator]),/owned/);await runtime.main(['cancel',s.id]);assert.equal(claims('codex',s).length,0);assert.equal(JSON.parse(fs.readFileSync(file(s))).status,'cancelled');
+ const completed=state('claude');completed.active=null;completed.implemented=true;write(completed);process.env.CX_HOOK_ACTION='approve';const result=await runtime.run(completed.id);delete process.env.CX_HOOK_ACTION;assert.equal(result.status,'completed');assert.equal(claims('claude',result).length,0);assert(!fs.existsSync(path.join(history('claude'),'cx-live','workflow-'+result.id+'.json')));const projectionState=ownership.record(path.join(projection,result.id+'.json'));assert.equal(projectionState.sessions[0].status,'completed');assert.equal(projectionState.notice.status,'completed');
+});
+await test('busy history cleanup retains ownership and never leaks the consumer lease',async()=>{
+ const s=state();s.active=null;s.implemented=true;write(s);process.env.CX_HOOK_STREAM='1';process.env.CX_HOOK_ACTION='approve';fs.rmSync(process.env.CX_HOOK_GATE,{force:true});const running=runtime.run(s.id);
+ let current;for(let i=0;i<200;i++){await pause(10);current=JSON.parse(fs.readFileSync(file(s)));if(current.coordinator)break;}assert(current.coordinator);
+ const release=ownership.mutation(history('codex'),'codex',[randomUUID()]);fs.writeFileSync(process.env.CX_HOOK_GATE,'finish');let result;try{result=await running;}finally{release();delete process.env.CX_HOOK_STREAM;delete process.env.CX_HOOK_ACTION;}
+ assert.equal(result.status,'needs-recovery');assert.equal(claims('codex',s).length,1);assert(!fs.existsSync(path.join(home,s.id,'consumer.lock')));await runtime.main(['recover',s.id,'--reconciled']);assert.throws(()=>ownership.mutation(history('codex'),'codex',[current.coordinator]),/owned/);await runtime.main(['cancel',s.id]);assert.equal(claims('codex',s).length,0);
+});
+await test('verified service restart clears stale namespace PIDs only through explicit recovery',async()=>{
+ const s=state();s.status='ready';s.watcher=process.pid;s.consumer=process.pid;s.active={pid:process.pid,events:[{key:'saved',event:{event:'review'}}]};write(s);fs.writeFileSync(path.join(home,s.id,'consumer.lock'),String(process.pid),{mode:0o600});
+ const instance='fixture-instance';process.env.CX_WORKFLOW_SERVICE_INSTANCE=instance;const marker={schema:1,instance,boot:'new-boot',restarted:true};ownership.persist(path.join(home,s.id,'host-service.json'),marker);ownership.persist(path.join(home,s.id,'host-restart.json'),marker);
+ const before=rows().length;await assert.rejects(runtime.run(s.id),/service restarted/);await assert.rejects(runtime.main(['resume',s.id]),/EEXIST|resume|restart/);assert.equal(rows().length,before);
+ process.env.CX_WORKFLOW_SERVICE_INSTANCE='wrong-instance';await assert.rejects(runtime.main(['recover',s.id,'--reconciled']),/Unverified service restart/);assert(fs.existsSync(path.join(home,s.id,'host-restart.json')));
+ process.env.CX_WORKFLOW_SERVICE_INSTANCE=instance;await runtime.main(['recover',s.id,'--reconciled']);const recovered=JSON.parse(fs.readFileSync(file(s)));assert.equal(recovered.status,'ready');assert.equal(recovered.watcher,null);assert.equal(recovered.active,null);assert.equal(recovered.pending.length,1);assert(!fs.existsSync(path.join(home,s.id,'host-restart.json')));assert(!fs.existsSync(path.join(home,s.id,'consumer.lock')));assert.equal(rows().length,before);delete process.env.CX_WORKFLOW_SERVICE_INSTANCE;
+});
+await test('managed data-root context drift is refused before dispatch or recovery',async()=>{
+ const s=state();s.active=null;write(s);const before=rows().length,snapshot=fs.readFileSync(file(s),'utf8');process.env.CX_WORKFLOW_CONTEXT='b'.repeat(64);
+ try{await assert.rejects(runtime.run(s.id),/identity changed/);await assert.rejects(runtime.main(['recover',s.id,'--reconciled']),/identity changed/);assert.equal(fs.readFileSync(file(s),'utf8'),snapshot);assert.equal(rows().length,before);}finally{process.env.CX_WORKFLOW_CONTEXT='a'.repeat(64);}
+});
+await test('history and projection mapping drift is rejected before touching ownership',async()=>{
+ const s=state();s.active=null;write(s);const snapshot=fs.readFileSync(file(s),'utf8'),count=rows().length;
+ for(const key of ['CX_WORKFLOW_CODEX_HISTORY','CX_WORKFLOW_PROJECTION_DIR','CX_WORKFLOW_NATIVE_ADAPTER']){
+  const old=process.env[key];process.env[key]=path.join(temporary,'different-mapping');try{await assert.rejects(runtime.run(s.id),/identity changed/);await assert.rejects(runtime.main(['recover',s.id,'--reconciled']),/identity changed/);assert.equal(fs.readFileSync(file(s),'utf8'),snapshot);assert.equal(rows().length,count);}finally{if(old===undefined)delete process.env[key];else process.env[key]=old;}
+ }
+ const old=process.env.CX_WORKFLOW_CODEX_HISTORY;delete process.env.CX_WORKFLOW_CODEX_HISTORY;try{await assert.rejects(runtime.run(s.id),/identity changed/);}finally{process.env.CX_WORKFLOW_CODEX_HISTORY=old;}
+});
+await test('managed native adapter receives unchanged policy arguments',async()=>{
+ const adapter=path.join(bin,'managed-adapter');fs.writeFileSync(adapter,String.raw`#!/usr/bin/env node
+const cp=require('node:child_process'),fs=require('node:fs');fs.writeFileSync(process.env.CX_HOOK_ADAPTER_LOG,JSON.stringify(process.argv.slice(2)));if(process.argv[2]!=='--cx-workflow-native')process.exit(2);const r=cp.spawnSync(process.env.CX_HOOK_BINARY,process.argv.slice(3),{stdio:'inherit'});process.exit(r.status||0);
+`,{mode:0o700});process.env.CX_WORKFLOW_NATIVE_ADAPTER=adapter;process.env.CX_HOOK_ADAPTER_LOG=path.join(temporary,'adapter-log');process.env.CX_HOOK_BINARY=path.join(bin,'codex');const s=state();s.brief.sandbox='read-only';await runtime.native(s,'coordinator',{});const args=JSON.parse(fs.readFileSync(process.env.CX_HOOK_ADAPTER_LOG));assert.equal(args[0],'--cx-workflow-native');assert(args.includes('sandbox_mode="read-only"'));assert(!args.includes('--dangerously-bypass-approvals-and-sandbox'));delete process.env.CX_WORKFLOW_NATIVE_ADAPTER;
+});
+await test('background host handoff retains service state and never falls back after unknown outcome',async()=>{
+ process.env.CX_AGENT='codex';const address=path.join(temporary,'host.sock');process.env.CX_WORKFLOW_HOST_SOCKET=address;let rejectResponse=false;
+ const server=net.createServer({allowHalfOpen:true},socket=>{let data='';socket.on('data',chunk=>data+=chunk);socket.on('end',()=>{const request=JSON.parse(data),target=path.join(home,request.id,'state.json'),s=JSON.parse(fs.readFileSync(target));s.status='waiting';s.decisions='service owns the latest state';s.consumer=54321;fs.writeFileSync(target,JSON.stringify(s));if(rejectResponse)socket.end('bad response');else socket.end(JSON.stringify({accepted:true,started:true,id:request.id,container:'fixture-service'})+'\n');});});
+ await new Promise(resolve=>server.listen(address,resolve));try{
+  for(const unknown of [false,true]){rejectResponse=unknown;const task='handoff-'+randomUUID();const brief=state().brief;brief.task=task;const briefFile=path.join(temporary,task+'.json');fs.writeFileSync(briefFile,JSON.stringify(brief));const count=rows().length;
+   if(unknown)await assert.rejects(quiet(()=>runtime.main(['start','--brief',briefFile,'--authorize','--background'])),/handoff failed or outcome unknown/);else await quiet(()=>runtime.main(['start','--brief',briefFile,'--authorize','--background']));
+   const id=fs.readdirSync(home).filter(x=>/^[a-f0-9-]{36}$/.test(x)).find(x=>JSON.parse(fs.readFileSync(path.join(home,x,'state.json'))).brief.task===task);const saved=JSON.parse(fs.readFileSync(path.join(home,id,'state.json')));assert.equal(saved.consumer,54321);assert.equal(saved.decisions,'service owns the latest state');assert.equal(saved.capabilities.background,'independent-host-service');assert.equal(rows().length,count);assert(fs.existsSync(path.join(home,id,'handoff.json')));
+  }
+ }finally{await new Promise(resolve=>server.close(resolve));delete process.env.CX_WORKFLOW_HOST_SOCKET;}
+});
+console.log(passed+' workflow Sessions integration checks passed; fake native/service only');
+}finally{for(const key of Object.keys(process.env))delete process.env[key];Object.assign(process.env,parentEnv);fs.rmSync(temporary,{recursive:true,force:true});}})().catch(error=>{console.error(error);process.exitCode=1;});

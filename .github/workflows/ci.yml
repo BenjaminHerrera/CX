@@ -51,6 +51,9 @@ jobs:
         run: |
           node tests/workflow.cjs
           node tests/workflow-github.cjs
+          node tests/workflow-sessions.cjs
+          node tests/workflow-sessions-integration.cjs
+          python3 -B tests/workflow_sessions.py
           node tests/workflow-native.cjs
       - name: Remote CLI checks
         run: node tests/remote-client.mjs

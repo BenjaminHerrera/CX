@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Connect workflow core to managed Sessions: stream/claim native identities,
+  protect owned history, publish bounded participant notices, hand off background
+  tasks to the independent host service and require verified restart recovery.
+
 - Add scoped GitHub workflow publishing, marked draft PRs, full-head/app-bound
   checks and run-attempt reconciliation, coordinator-only asynchronous merge
   with rules enforced, durable no-replay writes and full-issue closure gates.

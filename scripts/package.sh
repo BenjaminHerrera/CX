@@ -32,7 +32,7 @@ files=(
     container/mcp/package.json container/mcp/package-lock.json container/mcp/server.mjs
     container/cx-sessions.mjs container/cx-session-menu.mjs tests/sessions.mjs tests/session-menu.mjs tests/session_menu.py tests/session-archive.mjs tests/session-routing.py
     container/cx-workflow container/cx-workflow-github.cjs tests/workflow-github.cjs container/skills/cx-workflow/SKILL.md tests/workflow.cjs tests/workflow-native.cjs
-    bin/cx_workflows.py bin/cx-workflow-host.py container/cx-workflow-sessions.cjs container/cx-workflow-service.cjs tests/workflow-sessions.cjs tests/workflow_sessions.py
+    bin/cx_workflows.py bin/cx-workflow-host.py container/cx-workflow-sessions.cjs container/cx-workflow-service.cjs tests/workflow-sessions.cjs tests/workflow_sessions.py tests/workflow-sessions-integration.cjs
     bin/cx-ssh-watch.py bin/cx-watch-launch.py container/cx-watch container/cx-watch-github.cjs tests/watch.cjs
     scripts/import-sessions.mjs tests/import-sessions.mjs
     tests/accounts.mjs tests/codex-resume.mjs tests/native-history.mjs tests/codex-account-history.mjs tests/mcp.mjs tests/mcp-preflight.mjs tests/slurm_setup.py

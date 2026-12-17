@@ -190,7 +190,7 @@ and [session removal](ACCOUNTS.md#remove-a-session) for failure and recovery rul
 
 ## Issue Workflow Preview
 
-`cx-workflow list` groups durable task metadata with coordinator platform, status and worktree. Native conversations may appear in history; grouping/filtering them in this Sessions menu is not yet implemented. Existing archive, deletion and saved PTYs are unchanged. Do not delete or archive an active workflow coordinator through another view; pause the workflow first. See [workflow lifecycle](WORKFLOWS.md).
+`cx-workflow list` exposes durable task metadata with coordinator platform, status and worktree. The Sessions workflow groups described below join authoritative participant UUIDs; active, waiting, paused or recoverable contexts remain protected from archive/delete even through direct commands. See [workflow lifecycle and ownership](WORKFLOWS.md).
 
 ## Workflow Groups
 

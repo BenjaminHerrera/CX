@@ -8,6 +8,7 @@ const {randomUUID, createHash} = require('node:crypto');
 const {createInterface} = require('node:readline');
 process.umask(0o077);
 const {validateGitHub,createBackend}=require('./cx-workflow-github.cjs');
+const workflowSessions=require('./cx-workflow-sessions.cjs');
 const LIMIT = 256 * 1024;
 const terminal = new Set(['completed', 'cancelled', 'blocked', 'needs-recovery']);
 const usage = `Usage: cx-workflow validate --brief FILE
@@ -38,7 +39,7 @@ function atomic(file, value) {
   fs.renameSync(temporary, file);
   const directory=fs.openSync(path.dirname(file),'r');try{fs.fsyncSync(directory);}finally{fs.closeSync(directory);}
 }
-function save(state) { state.updated = new Date().toISOString(); atomic(path.join(location(state.id), 'state.json'), state); }
+function save(state) { state.updated = new Date().toISOString(); atomic(path.join(location(state.id), 'state.json'), state); workflowSessions.publish(state); }
 function journal(state, kind, data = {}) {
   fs.appendFileSync(path.join(location(state.id), 'events.jsonl'), JSON.stringify({at:new Date().toISOString(), kind, ...data}) + '\n', {mode:0o600});
 }
@@ -77,13 +78,17 @@ function validateBrief(brief) {
 }
 function captureIdentity(platform, profile = null) {
   const env=process.env;
+  const mapped=key=>{const value=env[key];if(value&&!path.isAbsolute(value))throw Error('Workflow native/history mappings must be absolute');return value||null;};
   return {platform, selectedPlatform:env.CX_AGENT || platform, account:env.CX_ACCOUNT || null,
     authMode:env.CX_AUTH_MODE || null, home:env.HOME || null, dataHome:env.CX_DATA_HOME || null,
     nativeHome:(platform==='codex'?env.CODEX_HOME:env.CLAUDE_CONFIG_DIR) || null,
-    historyHome:platform==='codex'?(env.CODEX_SQLITE_HOME || null):null, profile};
+    historyHome:platform==='codex'?(env.CODEX_SQLITE_HOME || null):null, profile, workflowContext:env.CX_WORKFLOW_CONTEXT||null,
+    ownershipHome:mapped(platform==='codex'?'CX_WORKFLOW_CODEX_HISTORY':'CX_WORKFLOW_CLAUDE_HISTORY'),projectionHome:mapped('CX_WORKFLOW_PROJECTION_DIR'),nativeAdapter:mapped('CX_WORKFLOW_NATIVE_ADAPTER')};
 }
 function assertIdentity(state) {
-  if(!state.identity || JSON.stringify(state.identity)!==JSON.stringify(captureIdentity(state.brief.platform,state.brief.profile || null)))
+  const current=captureIdentity(state.brief.platform,state.brief.profile || null);
+  for(const key of ['workflowContext','ownershipHome','projectionHome','nativeAdapter'])if(state.identity&&!Object.hasOwn(state.identity,key)&&current[key]===null)delete current[key];
+  if(!state.identity || JSON.stringify(state.identity)!==JSON.stringify(current))
     throw Error('Workflow account/platform/auth or native home/profile identity changed or missing; migration is unsupported');
   if(state.identity.selectedPlatform!==state.brief.platform)throw Error('Workflow platform differs from selected platform');
 }
@@ -99,7 +104,7 @@ function groupAlive(pid) {
   }
   return false;
 }
-async function execute(argv, {cwd, input = '', signal, timeout = 300000, onSpawn, workflowId} = {}) {
+async function execute(argv, {cwd, input = '', signal, timeout = 300000, onSpawn, onStdout, workflowId} = {}) {
   if(signal?.aborted)throw Error('Action interrupted; reconcile before recovery');
   return new Promise((resolve,reject)=>{
     const child = spawn(argv[0], argv.slice(1), {cwd, env:{...process.env,...(workflowId?{CX_WORKFLOW_ID:workflowId}:{})}, detached:true, stdio:['pipe','pipe','pipe']});
@@ -116,7 +121,7 @@ async function execute(argv, {cwd, input = '', signal, timeout = 300000, onSpawn
     for(const stream of [child.stdout,child.stderr])stream.on('data',chunk=>{
       size+=chunk.length;
       if(size>LIMIT){failure=Error('Action output limit reached');terminate();}
-      else if(stream===child.stdout)out+=chunk;
+      else if(stream===child.stdout){try{if(!failure)onStdout?.(chunk.toString());out+=chunk;}catch(error){failure=error;terminate();}}
       // Never persist raw stderr/tool transcripts or credential-bearing errors.
     });
     try{onSpawn?.(child.pid);}catch{failure=Error('Cannot persist action identity');terminate();}
@@ -142,7 +147,7 @@ async function execute(argv, {cwd, input = '', signal, timeout = 300000, onSpawn
 async function capabilities(platform, policy = {}) {
   const version = await execute([platform,'--version'],{timeout:10000});
   const help = await execute(platform === 'codex' ? [platform,'exec','--help'] : [platform,'--help'],{timeout:10000});
-  const required = platform === 'codex' ? ['--json','resume',...(policy.profile?['--profile']:[]),...(policy.sandbox?['--config']:[])] : ['--print','--output-format','--resume',...(policy.permissionMode?['--permission-mode',policy.permissionMode]:[])];
+  const required = platform === 'codex' ? ['--json','resume',...(policy.profile?['--profile']:[]),...(policy.sandbox?['--config']:[])] : ['--print','--output-format','--resume','--session-id',...(policy.permissionMode?['--permission-mode',policy.permissionMode]:[])];
   if(version.code || help.code || required.some(flag=>!help.out.includes(flag))) throw Error('Native CLI does not expose required fresh/resume interfaces');
   return {version:version.out.trim().slice(0,120), mode:'native-independent-conversation', unattended:'runtime-owned subprocess', subscription:'not verified by capability detection'};
 }
@@ -159,6 +164,8 @@ function instructionSources(repository) {
 }
 function prompt(state, role, context) {
   let instructions='';
+  const managed=process.env.CX_SSH_INSTRUCTIONS||'';if(Buffer.byteLength(managed)>16384||redact(managed)!==managed)throw Error('Managed workflow instructions exceed bounds or contain a credential');
+  if(managed)instructions+='\nManaged CX SSH context (shared serialized transport, not an inherited remote shell):\n'+managed+'\n';
   for(const source of state.instructions || []){
     const text=fs.readFileSync(source.path,'utf8');
     if(createHash('sha256').update(text).digest('hex')!==source.digest)throw Error('Applicable instructions changed; owner decision required');
@@ -171,39 +178,88 @@ function prompt(state, role, context) {
     (role === 'coordinator' ? `You own review. Inspect actual git diff from accepted base and exact current HEAD, acceptance evidence and required checks. Return ONLY JSON {"action":"implement|revise|wait|approve|blocked","head":"full SHA","summary":"bounded decision record","feedback":"focused implementer instructions","completeIssue":false}. approve requires every acceptance criterion satisfied. Missing evidence means wait or blocked. Retain only this issue's decisions.\n` : `Implement and validate the focused task, commit changes in this worktree if successful. Do not self approve. Return a concise summary of changes, commit identity, tests and unresolved concerns.\n`) +
     instructions + `Accepted brief:\n${JSON.stringify(state.brief)}\nFocused handoff:\n${JSON.stringify(context)}\n`;
 }
+function historyRoot(state) {
+  const value=process.env[state.brief.platform==='codex'?'CX_WORKFLOW_CODEX_HISTORY':'CX_WORKFLOW_CLAUDE_HISTORY'];
+  if(!value&&process.env.CX_WORKFLOW_PROJECTION_DIR)throw Error('Managed workflow history mapping is unavailable');
+  return value?path.resolve(value):null;
+}
+function prepareParticipant(state,role,expected) {
+  const root=historyRoot(state);state.sessions ||= [];
+  state.capabilities ||= {};state.capabilities.historyOwnership=root?'protected':'unavailable';
+  state.active ||= {};state.active.id ||= randomUUID();state.active.phase ||= role==='coordinator'?'review':'implement';
+  let participant=expected&&role==='coordinator'?state.sessions.find(row=>row.agent===state.brief.platform&&row.id===expected&&row.role==='coordinator'):null;
+  if(!participant){if(state.sessions.length>=1024)throw Error('Workflow participant limit reached');participant={agent:state.brief.platform,id:expected||null,role,status:'starting',actionId:state.active.id};state.sessions.push(participant);}
+  participant.status='running';participant.actionId=state.active.id;
+  if(root&&expected)workflowSessions.claim({root,agent:participant.agent,id:expected,workflowId:state.id,actionId:state.active.id});
+  save(state);return {root,participant};
+}
 async function native(state, role, context, signal) {
   assertIdentity(state);
-  const cli = state.brief.platform;
+  const cli=state.brief.platform,resume=role==='coordinator'&&state.coordinator;
+  const expected=resume||(cli==='claude'?randomUUID():null);
+  const {root,participant}=prepareParticipant(state,role,expected);
+  let closeStart=root&&cli==='codex'?workflowSessions.beginNative({root,workflowId:state.id,actionId:state.active.id}):null;
+  let stream='',observed=null;
+  const observe=id=>{
+    if(!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(id||''))throw Error('Native session identity unavailable');
+    if(expected&&id!==expected)throw Error('Native session identity changed');
+    if(observed&&observed!==id)throw Error('Native session identity changed during turn');
+    if(!resume&&state.sessions.some(row=>row!==participant&&row.agent===cli&&row.id===id))throw Error('Fresh native conversation reused a workflow context');
+    if(root)workflowSessions.claim({root,agent:cli,id,workflowId:state.id,actionId:state.active.id});
+    participant.id=id;observed=id;state.active.session=id;
+    if(role==='coordinator')state.coordinator=id;
+    save(state);if(closeStart){closeStart();closeStart=null;}
+  };
   let args;
-  const resume = role === 'coordinator' && state.coordinator;
-  if(cli === 'codex') args = ['codex','exec',...(state.brief.profile?['--profile',state.brief.profile]:[]),...(state.brief.sandbox?['-c','sandbox_mode='+JSON.stringify(state.brief.sandbox)]:[]),...(resume ? ['resume',state.coordinator] : []),'--json',...(state.brief.model?['--model',state.brief.model]:[]),'-'];
-  else args = ['claude','--print','--output-format','json',...(state.brief.permissionMode?['--permission-mode',state.brief.permissionMode]:[]),...(resume?['--resume',state.coordinator]:[]),...(state.brief.model?['--model',state.brief.model]:[])];
-  const response = await execute(args,{cwd:state.worktree,input:prompt(state,role,context),signal,workflowId:state.id,onSpawn:pid=>{state.active.pid=pid;save(state);}});
-  if(response.code) throw Error('Native worker failed; authentication, permissions or quota may require owner action');
-  let text = '', session;
-  if(cli === 'codex') {
-    for (const line of response.out.split('\n').filter(Boolean)) {
-      const item = JSON.parse(line);
-      if(item.type === 'thread.started') session = item.thread_id;
-      if(item.type === 'item.completed' && item.item?.type === 'agent_message') text = item.item.text;
-      if(item.type === 'turn.failed' || item.type === 'error') throw Error('Native turn failed');
+  if(cli==='codex')args=['codex','exec',...(state.brief.profile?['--profile',state.brief.profile]:[]),...(state.brief.sandbox?['-c','sandbox_mode='+JSON.stringify(state.brief.sandbox)]:[]),...(resume?['resume',resume]:[]),'--json',...(state.brief.model?['--model',state.brief.model]:[]),'-'];
+  else args=['claude','--print','--output-format','json',...(state.brief.permissionMode?['--permission-mode',state.brief.permissionMode]:[]),...(resume?['--resume',resume]:['--session-id',expected]),...(state.brief.model?['--model',state.brief.model]:[])];
+  const adapter=process.env.CX_WORKFLOW_NATIVE_ADAPTER;
+  if(adapter){if(!path.isAbsolute(adapter))throw Error('Managed native adapter must be an absolute path');args=[adapter,'--cx-workflow-native',...args.slice(1)];}
+  state.capabilities.nativeAdapter=adapter?'managed-cx':'raw-native';
+  try {
+    const response=await execute(args,{cwd:state.worktree,input:prompt(state,role,context),signal,workflowId:state.id,onSpawn:pid=>{state.active.pid=pid;save(state);},onStdout:chunk=>{
+      if(cli!=='codex')return;stream+=chunk;
+      while(stream.includes('\n')){const end=stream.indexOf('\n'),line=stream.slice(0,end);stream=stream.slice(end+1);if(!line)continue;
+        let event;try{event=JSON.parse(line);}catch{throw Error('Invalid native session event');}
+        if(event.type==='thread.started')observe(event.thread_id);
+      }
+    }});
+    if(response.code)throw Error('Native worker failed; authentication, permissions or quota may require owner action');
+    let text='',session;
+    if(cli==='codex'){
+      for(const line of response.out.split('\n').filter(Boolean)){const item=JSON.parse(line);if(item.type==='thread.started')session=item.thread_id;if(item.type==='item.completed'&&item.item?.type==='agent_message')text=item.item.text;if(item.type==='turn.failed'||item.type==='error')throw Error('Native turn failed');}
+      if(!observed)observe(session);
+    }else{const result=JSON.parse(response.out);if(result.is_error)throw Error('Native turn failed');observe(result.session_id);text=result.result;}
+    participant.status=role==='coordinator'?'waiting':'completed';save(state);
+    if(role==='coordinator'){
+      let decision;try{decision=JSON.parse(text);}catch{throw Error('Invalid coordinator JSON response');}
+      if(!['implement','revise','wait','approve','blocked'].includes(decision.action)||!/^[a-f0-9]{40,64}$/.test(decision.head||'')||typeof decision.summary!=='string'||decision.summary.length>4000||typeof decision.feedback!=='string'||decision.feedback.length>8000)throw Error('Invalid coordinator decision');
+      return decision;
     }
-  } else {
-    const result = JSON.parse(response.out);
-    if(result.is_error) throw Error('Native turn failed');
-    session = result.session_id;text = result.result;
-  }
-  if(role === 'coordinator') {
-    if(!resume && !/^[a-f0-9-]{36}$/i.test(session || '')) throw Error('Native coordinator identity unavailable');
-    if(resume && session && session !== state.coordinator) throw Error('Native coordinator identity changed');
-    state.coordinator ||= session;
-    let decision;try{decision=JSON.parse(text);}catch{throw Error('Invalid coordinator JSON response');}
-    if(!['implement','revise','wait','approve','blocked'].includes(decision.action) || !/^[a-f0-9]{40,64}$/.test(decision.head || '') || typeof decision.summary !== 'string' || decision.summary.length > 4000 || typeof decision.feedback !== 'string' || decision.feedback.length > 8000) throw Error('Invalid coordinator decision');
-    return decision;
-  }
-  // Raw worker text is bounded and redacted against known credential variables.
-  return redact(String(text || '').slice(0,8000));
+    return redact(String(text||'').slice(0,8000));
+  }catch(error){participant.status='interrupted';save(state);throw error;}
 }
+function markedChildren(id) {
+  if(!fs.existsSync('/proc'))return true; // Cannot prove safe terminal release on unsupported hosts.
+  for(const entry of fs.readdirSync('/proc').filter(name=>/^\d+$/.test(name))){if(Number(entry)===process.pid)continue;
+    try{if(fs.readFileSync('/proc/'+entry+'/environ').toString().split('\0').includes('CX_WORKFLOW_ID='+id))return true;}catch(error){if(!['ENOENT','ESRCH','EACCES','EPERM'].includes(error.code))throw error;}
+  }
+  return false;
+}
+function reconcileNativeStarts(state) {
+  const root=historyRoot(state);if(root)workflowSessions.reconcileStarts({root,workflowId:state.id});
+}
+function releaseTerminal(state) {
+  if(!['completed','cancelled'].includes(state.status)||state.github?.intent)return;
+  if(state.active?.pid&&groupAlive(state.active.pid)||markedChildren(state.id)){
+    state.status='needs-recovery';state.error='Native participants remain active; history ownership retained';return;
+  }
+  reconcileNativeStarts(state);const root=historyRoot(state);
+  if(root)for(const row of state.sessions||[])if(row.id)workflowSessions.release({root,agent:row.agent,id:row.id,workflowId:state.id});
+  for(const row of state.sessions||[])row.status=state.status==='completed'?'completed':'cancelled';
+}
+function finishOwnership(state){try{releaseTerminal(state);}catch{state.status='needs-recovery';state.error='History ownership cleanup requires explicit recovery';}}
+function restoreOwnership(state){const root=historyRoot(state);if(root)for(const row of state.sessions||[])if(row.id)workflowSessions.claim({root,agent:row.agent,id:row.id,workflowId:state.id,actionId:row.actionId});}
 function redact(text) {
   for(const [key,value] of Object.entries(process.env)) if (/(TOKEN|SECRET|PASSWORD|API_KEY)$/.test(key) && value.length >= 8) text = text.split(value).join('[REDACTED]');
   return text;
@@ -226,6 +282,7 @@ function enqueue(state, event) {
   state.seen.push(key);state.pending.push({key,event});save(state);journal(state,'event-pending',{key});return true;
 }
 async function run(id) {
+  if(fs.existsSync(path.join(location(id),'host-restart.json')))throw Error('Workflow service restarted; explicit recover --reconciled is required');
   assertIdentity(read(id));
   privateDir(root());privateDir(location(id));
   const lock = path.join(location(id),'consumer.lock');
@@ -345,14 +402,14 @@ async function run(id) {
       const exited=new Promise(resolve=>watcher.once('exit',resolve));watcher.kill();
       const escalation=setTimeout(()=>watcher.kill('SIGKILL'),2000);await exited;clearTimeout(escalation);
     }
-    state.watcher=null;state.consumer=null;save(state);fs.unlinkSync(lock);
+    state.watcher=null;state.consumer=null;finishOwnership(state);try{save(state);}finally{fs.unlinkSync(lock);}
     process.removeListener('SIGTERM',interrupt);process.removeListener('SIGINT',interrupt);
   }
   return state;
 }
 async function main(args) {
   const [command,id,...rest] = args;
-  if(process.env.CX_WORKFLOW_ID&&['revise','resume','recover'].includes(command))throw Error('Workflow workers cannot authorize owner controls');
+  if(process.env.CX_WORKFLOW_ID&&['run','revise','resume','recover'].includes(command))throw Error('Workflow workers cannot authorize owner controls');
   if(!command || ['--help','-h'].includes(command)){console.log(usage);return;}
   if(command==='validate') {
     const index=args.indexOf('--brief');if(index<0||!args[index+1])throw Error('Provide --brief FILE');
@@ -381,9 +438,13 @@ async function main(args) {
     const state={id:identity,identity:captureIdentity(brief.platform,brief.profile || null),revision:1,authorizedAt:new Date().toISOString(),brief,instructions,base,worktree,status:'initializing',next:'review',coordinator:null,decisions:'',corrections:0,pending:[],seen:[],active:null,capabilities:detected};
     save(state);
     try{git(brief.repository,['worktree','add','-b','cx-workflow/'+identity,worktree,base]);state.status='ready';}catch(error){state.status='needs-recovery';state.error=error.message;save(state);throw error;}
+    state.capabilities.background=args.includes('--background')?(process.env.CX_WORKFLOW_HOST_SOCKET?'independent-host-service':'container-bound-process'):'foreground-process';
     save(state);journal(state,'authorized',{revision:1,base});console.log(JSON.stringify(state,null,2));
     if(args.includes('--background')) {
-      const child=spawn(process.execPath,[__filename,'run',identity],{detached:true,stdio:'ignore',env:process.env});child.unref();
+      if(process.env.CX_WORKFLOW_HOST_SOCKET){
+        let receipt;try{receipt={response:await workflowSessions.handoff(identity),at:new Date().toISOString()};}catch(error){receipt={outcome:'unknown',at:new Date().toISOString()};atomic(path.join(dir,'handoff.json'),receipt);throw Error('Workflow host handoff failed or outcome unknown; inspect before retry, no local fallback');}
+        atomic(path.join(dir,'handoff.json'),receipt);console.log(JSON.stringify(receipt));
+      }else{const child=spawn(process.execPath,[__filename,'run',identity],{detached:true,stdio:'ignore',env:process.env});child.unref();console.log(JSON.stringify({id:identity,background:'container-bound-process',lifecycle:'Stops when this container/host stops'}));}
     } else console.log(JSON.stringify(await run(identity),null,2));
     return;
   }
@@ -398,7 +459,7 @@ async function main(args) {
     if(fs.existsSync(lock))atomic(path.join(location(id),'control.json'),{action:command});
     else {
       const fd=fs.openSync(lock,'wx',0o600);fs.writeFileSync(fd,String(process.pid));fs.closeSync(fd);
-      try {state=read(id);if(['completed','cancelled'].includes(state.status))throw Error('Terminal workflow cannot be changed');state.status=command==='cancel'?'cancelled':'paused';save(state);}finally{fs.unlinkSync(lock);}
+      try {state=read(id);if(['completed','cancelled'].includes(state.status))throw Error('Terminal workflow cannot be changed');state.status=command==='cancel'?'cancelled':'paused';if(command==='cancel')finishOwnership(state);save(state);}finally{fs.unlinkSync(lock);}
     }
     return;
   }
@@ -423,6 +484,7 @@ async function main(args) {
     const recoveryFd=fs.openSync(recoveryLock,'wx',0o600);fs.writeFileSync(recoveryFd,String(process.pid));fs.closeSync(recoveryFd);
     let ownsConsumer=false;
     try {
+      const restarted=workflowSessions.reconcileRestart(state);
       if(fs.existsSync(lock)) {
         const pid=Number(fs.readFileSync(lock,'utf8'));if(!Number.isSafeInteger(pid)||pid<=1)throw Error('Invalid consumer lock');
         try {process.kill(pid,0);throw Error('Consumer is still alive');}catch(error){if(error.code!=='ESRCH')throw error;}
@@ -430,6 +492,7 @@ async function main(args) {
       }
       const consumerFd=fs.openSync(lock,'wx',0o600);fs.writeFileSync(consumerFd,String(process.pid));fs.closeSync(consumerFd);ownsConsumer=true;
       state=read(id);assertIdentity(state);
+      if(restarted){state.consumer=null;state.watcher=null;if(state.active)state.active.pid=null;}
       if(state.status==='completed'||state.status==='cancelled'&&!state.github?.intent)throw Error('Terminal workflows cannot be recovered');
       if(fs.existsSync('/proc'))for(const entry of fs.readdirSync('/proc').filter(x=>/^\d+$/.test(x))){
         if(Number(entry)===process.pid)continue;
@@ -438,7 +501,7 @@ async function main(args) {
       if(state.watcher){try{process.kill(state.watcher,0);throw Error('Recorded watcher is still alive; stop and reconcile it first');}catch(error){if(error.code!=='ESRCH')throw error;}}
       if(state.active?.pid && groupAlive(state.active.pid))throw Error('Recorded worker group is still alive; reconcile first');
       if(!fs.existsSync(state.worktree))throw Error('Missing worktree; reconcile interrupted initialization first');
-      state.watcher=null;
+      restoreOwnership(state);reconcileNativeStarts(state);for(const row of state.sessions||[])if(['running','starting'].includes(row.status))row.status='interrupted';state.watcher=null;
       let mergePending=false;
       if(state.brief.github){const github=createBackend({execute,git,save,journal,enqueue,redact});const confirmed=await github.reconcileIntent(state);
         mergePending=!confirmed&&state.github?.intent?.kind==='merge'&&!!state.github.intent.request;
@@ -446,7 +509,7 @@ async function main(args) {
         if(state.github&&!mergePending)state.github.review=null;
       }
       if(state.active?.events)state.pending.unshift(...state.active.events);
-      state.active=null;state.status=state.cancelRequested?'cancelled':state.requestedControl==='pause'?'paused':mergePending?'waiting':'ready';state.next='review';state.accepted=null;journal(state,'explicit-recovery');save(state);return;
+      state.active=null;state.status=state.cancelRequested?'cancelled':state.requestedControl==='pause'?'paused':mergePending?'waiting':'ready';state.next='review';state.accepted=null;journal(state,'explicit-recovery');finishOwnership(state);save(state);if(state.status!=='needs-recovery')workflowSessions.acknowledgeRestart(state);return;
     } finally {if(ownsConsumer)fs.unlinkSync(lock);fs.unlinkSync(recoveryLock);}
   }
   if(command==='resume') {

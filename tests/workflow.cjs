@@ -35,7 +35,7 @@ let input='';process.stdin.on('data',x=>input+=x);process.stdin.on('end',()=>{
  const action=count===0?'implement':process.env.CX_FIXTURE_MODE==='corrections'?'revise':process.env.CX_FIXTURE_MODE==='wait'&&count===1?'wait':'approve';
  text=JSON.stringify({action,head,summary:'Fixture verdict',feedback:'Stay in accepted scope'});
  }
- console.log(JSON.stringify({type:'thread.started',thread_id:'11111111-1111-1111-1111-111111111111'}));
+ console.log(JSON.stringify({type:'thread.started',thread_id:process.argv.includes('resume')?process.argv[process.argv.indexOf('resume')+1]:require('node:crypto').randomUUID()}));
  console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text}}));
 });
 `,{mode:0o755});

@@ -51,9 +51,20 @@ notification delivery into the parent UI. GitHub transport
 and model providers are loopback fixtures. Native identity/policy/permission live
 gates remain separate; this is no authorization to merge the implementation PR.
 
+## Sessions Core Hook Evidence
+
+`node tests/workflow-sessions-integration.cjs` uses production runtime/ownership
+modules with fake native CLIs and host transport. It covers streaming Codex claims,
+Claude preassigned identities/capabilities, coordinator continuity/fresh workers,
+startup guards, retained waiting/paused ownership, safe terminal release, shared
+mutation-gate contention, verified service restart/stale namespace PIDs, managed
+data-root identity, policy-preserving native adapter arguments, and handoff without
+stale parent overwrite or duplicate local fallback. Native/provider/host evidence
+remains explicitly distinguished from these fixtures.
+
 ## Open Full-Issue Gates
 
-Live GitHub write/merge evidence, merge-queue support, Sessions grouping,
+Live GitHub write/merge evidence, merge-queue support, live Sessions/service lifecycle validation,
 main-session bounded notifications, brief revision UI, all shutdown crash-window
 injection stages, selected-account SSH transport end-to-end integration, both
 extracted editions in a live Docker host and real native write permission checks
