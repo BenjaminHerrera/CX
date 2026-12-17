@@ -71,6 +71,11 @@ remained protected; local completion released the exact claims after process
 shutdown and retained a pending completion notice. These are native loopback
 results, without live provider, Docker or parent-notification evidence.
 
+`CX_NATIVE_HISTORY=1 node tests/codex-config.mjs` also passes against Codex
+0.178.0 with disposable native homes and SQLite storage. Native parsed-config
+inspection rejects reserved MCP keys in tables, inline/quoted keys and CLI
+overrides while retaining owner instructions; it makes no model or MCP calls.
+
 ## Open Full-Issue Gates
 
 Live GitHub write/merge evidence, merge-queue support, live Sessions/service lifecycle validation,

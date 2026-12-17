@@ -53,6 +53,7 @@ jobs:
           node tests/workflow-github.cjs
           node tests/workflow-sessions.cjs
           node tests/workflow-sessions-integration.cjs
+          node tests/codex-config.mjs
           python3 -B tests/workflow_sessions.py
           node tests/workflow-native.cjs
       - name: Remote CLI checks

@@ -14,7 +14,7 @@ await assert.rejects(validate([],{createClient:fake({config:{}})}),/Cannot verif
 assert.equal(closed,5);
 if(process.env.CX_NATIVE_HISTORY==='1'){
   const home=fs.mkdtempSync(path.join(process.env.CX_TEST_TMP||os.tmpdir(),'cx-codex-config-'));
-  const env={...process.env,HOME:home,CODEX_HOME:home};
+  const env={PATH:process.env.PATH,HOME:home,CODEX_HOME:home,CODEX_SQLITE_HOME:path.join(home,'sqlite'),DISABLE_AUTOUPDATER:'1',DISABLE_UPDATES:'1'};
   try{
     fs.writeFileSync(path.join(home,'config.toml'),'developer_instructions="Owner instructions remain intact"\n');
     await validate(['exec','--json','-'],{cwd:home,env});
