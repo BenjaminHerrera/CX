@@ -367,4 +367,4 @@ await test('background host handoff retains service state and never falls back a
  }finally{await new Promise(resolve=>server.close(resolve));delete process.env.CX_WORKFLOW_HOST_SOCKET;}
 });
 console.log(passed+' workflow Sessions integration checks passed; fake native/service only');
-}finally{for(const key of Object.keys(process.env))delete process.env[key];Object.assign(process.env,parentEnv);fs.rmSync(temporary,{recursive:true,force:true});}})().catch(error=>{console.error(error);process.exitCode=1;});
+}finally{for(const key of Object.keys(process.env))delete process.env[key];Object.assign(process.env,parentEnv);fs.rmSync(temporary,{recursive:true,force:true});}await require('./workflow-joint-restart.cjs').runJoint();})().catch(error=>{console.error(error);process.exitCode=1;});

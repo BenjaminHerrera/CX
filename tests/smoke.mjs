@@ -297,6 +297,9 @@ check('clean releases exclude runtime data and run after extraction',()=>{
       assert.ok(listing.includes('/'+required), `missing watcher file: ${required}`);
     }
     assert.match(run(process.execPath,[path.join(bundle,'container/cx-watch'),'--help']).stdout,/cx-watch github/);
+    for (const required of ['tests/workflow-joint-restart.cjs','tests/fixtures/workflow-joint-hook.cjs','tests/fixtures/workflow-joint-native.cjs','tests/fixtures/workflow-joint-subreaper.py']) {
+      assert.ok(listing.includes('/'+required), `missing joint restart fixture: ${required}`);
+    }
     assert.match(run(process.execPath,[path.join(bundle,'container/cx-workflow'),'--help']).stdout,/recover ID/);
     if (edition === 'install') {
       run('bash',[path.join(bundle,'install.sh'),'--no-build','--prefix',path.join(temp,'archive install')]);

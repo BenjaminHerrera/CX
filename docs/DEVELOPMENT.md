@@ -259,3 +259,13 @@ both providers and uses synthetic credentials with disposable history.
 ## Issue Workflow Checks
 
 Run `node tests/workflow.cjs`, `node tests/workflow-github.cjs` and `node tests/watch.cjs`. Use `CX_NATIVE_WORKFLOW=1 node tests/workflow-native.cjs` for real Codex and Claude loopback event-to-action checks. Set `CX_TEST_TMP` to an executable temporary directory if `/tmp` is mounted noexec. No subscription login or dependency installation is involved. See [CX-25 evidence and open gates](CX25-VALIDATION.md).
+
+`node tests/workflow-sessions-integration.cjs` retains its 27 integration checks
+and then runs three joint watcher/consumer interruption checks. The latter also
+run separately with `node tests/workflow-joint-restart.cjs`, including from an
+extracted archive without Git metadata. They require Linux `/proc`, existing Git
+and Python3 with its standard library subreaper support; native commands are fake.
+The original runtime-spawned watcher and consumer are killed at selected durable
+delivery boundaries, explicitly recovered, and checked for stable event identity,
+one resumed handoff, stopped pause/cancel and exact child cleanup. No live provider,
+GitHub, SSH or Docker transport is used.

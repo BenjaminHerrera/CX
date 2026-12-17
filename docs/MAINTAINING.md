@@ -394,3 +394,11 @@ the opt-in native parent suite includes actual native owner-tool public CLI
 registration and `--no-daemon` refusal. Keep current helpers/peer script in both
 release editions and the image context. Rebuilt images declare Python3; syntax
 and package fixtures do not prove a Docker build or installed-image behavior.
+
+The existing Sessions integration command also runs three joint watcher/consumer
+restart cases after its 27 original checks. `node tests/workflow-joint-restart.cjs`
+is the standalone entry; both archives include its three fixture helpers. These
+Linux process-SIGKILL cases use fake native commands and a stdlib Python subreaper,
+with no GitHub/provider transport. They cover selected original-producer delivery
+and consumer acknowledgement windows, not a complete crash matrix or live host
+restart acceptance.

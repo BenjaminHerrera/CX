@@ -248,10 +248,44 @@ Fault hooks exist only in disposable subprocess fixtures.
 These tests cover selected local process-crash windows. They do not establish
 power-loss durability, every save/journal/cleanup interleaving, arbitrary native
 history recovery (including an unobserved fresh Codex coordinator UUID), all
-remaining Claude startup windows, the watcher-consumer joint restart,
+remaining Claude startup windows, other watcher-consumer restart interleavings,
 live service/container/host crashes or live remote write/merge interruption. Existing
 fake GitHub reconciliation tests remain separate evidence, and the broader crash
 matrix is still open.
+
+### Joint Watcher and Consumer Process Recovery
+
+The three selected cases in `tests/workflow-joint-restart.cjs` compose the actual
+production consumer with the original `cx-watch` process it spawned, rather than
+replacing that producer with a standalone command. The existing integration entry
+retains its 27 checks, then runs these three separately reported cases within its
+three-minute CI step. The standalone entry works from either extracted source
+archive without a checkout or private paths. Runtime content hashes guard against
+source changes during the test; each disposable repository supplies its own head.
+
+The first case stops the consumer in quiet wait and kills its original producer
+after changed-event spool fsync, before stdout or producer queue acknowledgement.
+Explicit recovery retains the coordinator, revision and correction count; public
+run restarts the producer from its persisted queue. Two spool records carry the
+same delivery ID and yield one exact event in one resumed coordinator handoff.
+The other cases kill the consumer after fully saving pending/seen or active-event
+intent, and kill the original producer after its queue-removal save. Queued pause
+prevents native dispatch until explicit resume; queued cancel vetoes dispatch and
+acceptance permanently. All retain dirty work during recovery, stable event/context
+identity and the original budget. Quiet intervals make zero additional fake-native
+calls. Identity-checked subreaper cleanup reaps exact children, including on an
+intentional assertion-failure path, while preserving an unrelated process.
+
+The initial private fixture passed all three cases in 32.6 seconds on base
+`9bd5207`. The source integration command then passed its original 27 checks and
+the three joint cases. Each extracted edition independently passed all three from
+paths containing spaces and Unicode, without Git metadata (33.3 seconds install,
+33.2 seconds portable). The existing 25-check package suite verifies both archives
+include the driver and all three helpers.
+
+These are local process fixtures with fake native commands and no
+GitHub/provider/SSH/Docker transport. They establish neither power-loss durability,
+every producer/consumer interleaving, live host recovery nor full-issue acceptance.
 
 ## Remote Write Process Interruption Windows
 
