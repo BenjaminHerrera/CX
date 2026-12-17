@@ -251,6 +251,20 @@ without replay. A known asynchronous merge request can resume program-owned
 result polling without another model approval. Missing request IDs or unknown
 outcomes remain blocked until established.
 A paused workflow without an uncertain active action can use `resume ID`.
+
+If a process stops after saving `completed` or `cancelled` but before releasing
+history claims, inspect its state and use
+`recover ID --reconciled --cleanup-only`. This explicit mode verifies the same
+identity, stopped consumer/watcher/children, existing worktree and history mutation
+gate. It refuses active action records, unresolved GitHub intents and foreign
+participant ownership. It releases only this workflow's recorded history claims
+and startup guards, preserving the terminal outcome, exact acceptance, coordinator,
+correction count, pending/seen observations, remote write history and dirty work.
+It dispatches no native work, makes no GitHub requests and does not return to
+review. Repeating successful cleanup is safe. Ordinary recovery still handles
+cancelled workflows with remote intents through read-only outcome reconciliation;
+resolve those intents before requesting cleanup-only recovery.
+
 Pause/cancel takes effect at backend request/write boundaries as well as native
 actions. A pending server merge cannot be undone by stopping its local process.
 Cancellation preserves the intent and permits explicit GET-only recovery to learn

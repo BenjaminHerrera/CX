@@ -57,6 +57,28 @@ function beginNative({root,workflowId,actionId}) {
   try {atomic(file,{schema:1,workflowId,actionId:clean(actionId)});}finally {lock.close();}
   return ()=>{const end=gate(root);try{fs.unlinkSync(file);}finally{end.close();}};
 }
+// Cleanup-only recovery: validate every claim before releasing any, under one history gate.
+// Do not restore/overwrite claims here: a foreign owner must veto the entire cleanup.
+function releaseStopped({root,workflowId,sessions}) {
+  if(!UUID.test(workflowId||''))throw Error('Invalid workflow identity');
+  const lock=gate(root);
+  try {
+    const files=[];
+    for(const row of sessions)if(row.id){
+      const id=identity(row.agent,row.id),file=path.join(lock.dir,id+'.json');
+      if(fs.existsSync(file)){
+        const claim=record(file);
+        if(claim.workflowId!==workflowId||claim.agent!==row.agent||claim.id!==id)throw Error('Workflow ownership mismatch');
+        files.push(file);
+      }
+    }
+    const records=fs.readdirSync(lock.dir).filter(name=>name.endsWith('.json')||name.endsWith('.starting')).map(name=>({file:path.join(lock.dir,name),claim:record(path.join(lock.dir,name))}));
+    for(const row of records)if(row.file.endsWith('.starting')&&row.claim.workflowId===workflowId)files.push(row.file);
+    const releasing=new Set(files),retained=records.some(row=>row.claim.workflowId===workflowId&&!releasing.has(row.file));
+    for(const file of releasing)fs.unlinkSync(file);
+    if(!retained)fs.rmSync(path.join(root,'cx-live','workflow-'+workflowId+'.json'),{force:true});
+  }finally {lock.close();}
+}
 function mutation(root,agent,ids) {
   const lock=gate(root);
   try {if(fs.readdirSync(lock.dir).some(name=>name.endsWith('.starting')))throw Error('A workflow native context is starting or requires reconciliation');for(const id of ids){identity(agent,id);const file=path.join(lock.dir,id.toLowerCase()+'.json');if(fs.existsSync(file)){record(file);throw Error('Conversation is owned by a workflow; cancel or reconcile the workflow before history changes');}}}
@@ -91,7 +113,7 @@ function publish(state) {
   }
   atomic(path.join(dir,state.id+'.json'),{schema:1,id:state.id,context,revision:state.revision||1,updated:Date.now()/1000,title:clean(state.brief.task),platform:state.brief.platform,status:clean(state.status),sessions,summary,notice:outbox.entries.at(-1)||null,delivery:'awaiting-user-interaction'});
 }
-module.exports={claim,release,beginNative,mutation,publish,record,persist:atomic};
+module.exports={claim,release,releaseStopped,beginNative,mutation,publish,record,persist:atomic};
 // Only an already-authorized, persisted workflow UUID crosses the host boundary.
 module.exports.handoff = function handoff(id) {
   if(!UUID.test(id||''))throw Error('Invalid workflow identity');

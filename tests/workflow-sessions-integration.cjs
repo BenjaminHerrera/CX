@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 'use strict';
 const assert=require('node:assert/strict'),fs=require('node:fs'),os=require('node:os'),path=require('node:path'),net=require('node:net');
-const {spawnSync}=require('node:child_process'),{randomUUID}=require('node:crypto');
+const {spawn,spawnSync}=require('node:child_process'),{randomUUID}=require('node:crypto');
 const runtime=require('../container/cx-workflow'),ownership=require('../container/cx-workflow-sessions.cjs');
 const parentEnv={...process.env};
 const temporary=fs.mkdtempSync(path.join(process.env.CX_TEST_TMP||os.tmpdir(),'cx-workflow-hooks-'));
@@ -30,6 +30,8 @@ let input='';process.stdin.on('data',x=>input+=x);process.stdin.on('end',()=>{
 });
 `;
 for(const cli of ['codex','claude'])fs.writeFileSync(path.join(bin,cli),fake,{mode:0o700});
+const githubCalls=path.join(temporary,'github-calls');
+fs.writeFileSync(path.join(bin,'gh'),`#!/usr/bin/env node\nrequire('node:fs').appendFileSync(${JSON.stringify(githubCalls)},'unexpected call\\n');process.exit(42);\n`,{mode:0o700});
 assert.equal(spawnSync(path.join(bin,'codex'),['--version'],{encoding:'utf8'}).status,0,'Executable fixture required; never fall back to installed CLI');
 process.env.PATH=bin+path.delimiter+process.env.PATH;
 function state(platform='codex'){
@@ -76,6 +78,56 @@ await test('busy history cleanup retains ownership and never leaks the consumer 
  let current;for(let i=0;i<200;i++){await pause(10);current=JSON.parse(fs.readFileSync(file(s)));if(current.coordinator)break;}assert(current.coordinator);
  const release=ownership.mutation(history('codex'),'codex',[randomUUID()]);fs.writeFileSync(process.env.CX_HOOK_GATE,'finish');let result;try{result=await running;}finally{release();delete process.env.CX_HOOK_STREAM;delete process.env.CX_HOOK_ACTION;}
  assert.equal(result.status,'needs-recovery');assert.equal(claims('codex',s).length,1);assert(!fs.existsSync(path.join(home,s.id,'consumer.lock')));await runtime.main(['recover',s.id,'--reconciled']);assert.throws(()=>ownership.mutation(history('codex'),'codex',[current.coordinator]),/owned/);await runtime.main(['cancel',s.id]);assert.equal(claims('codex',s).length,0);
+});
+await test('SIGKILL after completed acceptance permits explicit cleanup without reopening work',async()=>{
+ for(const cli of ['codex','claude']){
+  const s=state(cli);s.active=null;s.implemented=true;s.corrections=2;write(s);
+  const hook=path.join(temporary,'completion-kill.cjs');
+  fs.writeFileSync(hook,`const fs=require('node:fs'),rename=fs.renameSync;fs.renameSync=function(from,to){const result=rename.call(fs,from,to);if(to===${JSON.stringify(file(s))}){const state=JSON.parse(fs.readFileSync(to));if(state.status==='completed'&&!state.active&&state.consumer)process.kill(process.pid,'SIGKILL');}return result;};`);
+  const killed=spawnSync(process.execPath,['--require',hook,path.resolve(__dirname,'../container/cx-workflow'),'run',s.id],{env:{...process.env,CX_HOOK_ACTION:'approve'},encoding:'utf8',timeout:15000,maxBuffer:256*1024});
+  assert.equal(killed.signal,'SIGKILL',killed.stderr);const completed=JSON.parse(fs.readFileSync(file(s)));
+  assert.equal(completed.status,'completed');assert.equal(completed.active,null);assert.equal(completed.accepted.head,head);assert.equal(claims(cli,s).length,1);assert(fs.existsSync(path.join(home,s.id,'consumer.lock')));
+  completed.pending=[{key:'post-crash',event:{event:'review',data:{body:'Preserve observation'}}}];completed.seen=['post-crash'];write(completed);
+  const dirty=path.join(repo,'dirty-work');fs.writeFileSync(dirty,'Preserve dirty work');const calls=rows().length;
+  await assert.rejects(runtime.main(['recover',s.id,'--reconciled']),/cleanup-only/);
+  const before=fs.readFileSync(file(s),'utf8');await assert.rejects(runtime.main(['recover',s.id,'--cleanup-only']),/reconcile/);assert.equal(fs.readFileSync(file(s),'utf8'),before);
+  for(let attempt=0;attempt<2;attempt++){
+   await runtime.main(['recover',s.id,'--reconciled','--cleanup-only']);const after=JSON.parse(fs.readFileSync(file(s)));
+   for(const key of Object.keys(completed).filter(key=>!['consumer','watcher','sessions','updated'].includes(key)))assert.deepEqual(after[key],completed[key],key);
+   assert.equal(after.consumer,null);assert.equal(after.watcher,null);assert.equal(after.sessions[0].status,'completed');assert.equal(claims(cli,s).length,0);assert.equal(starts(cli,s).length,0);
+   assert.equal(rows().length,calls);assert(!fs.existsSync(githubCalls));assert.equal(fs.readFileSync(dirty,'utf8'),'Preserve dirty work');assert(!fs.existsSync(path.join(home,s.id,'consumer.lock')));assert(!fs.existsSync(path.join(home,s.id,'recovery.lock')));
+  }
+  if(cli==='claude')assert(!fs.existsSync(path.join(history(cli),'cx-live','workflow-'+s.id+'.json')));
+  assert.equal(ownership.record(path.join(projection,s.id+'.json')).status,'completed');fs.unlinkSync(dirty);
+ }
+});
+await test('cleanup-only recovery fails closed on unsafe terminal cleanup attempts',async()=>{
+ const s=state();await runtime.native(s,'coordinator',{});s.active=null;s.status='cancelled';s.corrections=2;s.accepted={head,revision:1};s.consumer=null;write(s);
+ const second=randomUUID();ownership.claim({root:history('codex'),agent:'codex',id:second,workflowId:s.id});s.sessions.push({id:second,agent:'codex',role:'implementer',status:'completed'});write(s);
+ const claimFile=path.join(history('codex'),'cx-workflow-owned',second+'.json'),originalClaim=fs.readFileSync(claimFile,'utf8'),calls=rows().length;
+ const reject=async(pattern)=>{
+  const before=fs.readFileSync(file(s),'utf8'),claim=fs.readFileSync(claimFile,'utf8');
+  await assert.rejects(runtime.main(['recover',s.id,'--reconciled','--cleanup-only']),pattern);
+  assert.equal(fs.readFileSync(file(s),'utf8'),before);assert.equal(fs.readFileSync(claimFile,'utf8'),claim);assert.equal(rows().length,calls);assert(!fs.existsSync(githubCalls));
+  assert(fs.existsSync(path.join(history('codex'),'cx-workflow-owned',s.coordinator+'.json')));assert(!fs.existsSync(path.join(home,s.id,'recovery.lock')));
+ };
+ s.active={id:randomUUID(),phase:'review',events:[]};write(s);await reject(/Unresolved action/);s.active=null;
+ for(const kind of ['merge','push']){s.github={intent:{id:randomUUID(),kind}};write(s);await reject(/GitHub intent/);}delete s.github;
+ s.status='waiting';write(s);await reject(/terminal workflow/);s.status='cancelled';write(s);
+ const release=ownership.mutation(history('codex'),'codex',[randomUUID()]);try{await reject(/busy/);}finally{release();}
+ fs.writeFileSync(claimFile,JSON.stringify({...JSON.parse(originalClaim),workflowId:randomUUID()}));await reject(/ownership mismatch/);fs.writeFileSync(claimFile,originalClaim);
+ const account=process.env.CX_ACCOUNT;process.env.CX_ACCOUNT='other-fixture';try{await reject(/identity changed/);}finally{process.env.CX_ACCOUNT=account;}
+ const lock=path.join(home,s.id,'consumer.lock');fs.writeFileSync(lock,String(process.pid));try{await reject(/Consumer is still alive/);}finally{fs.unlinkSync(lock);}
+ for(const key of ['consumer','watcher']){s[key]=process.pid;write(s);await reject(/consumer is still alive|watcher is still alive/);s[key]=null;}
+ const worktree=s.worktree;s.worktree=path.join(temporary,'missing-worktree');write(s);await reject(/Missing worktree/);s.worktree=worktree;write(s);
+ const ready=path.join(temporary,'marked-child-ready');
+ const child=spawn(process.execPath,['-e',"require('node:fs').writeFileSync(process.argv[1],'ready');setInterval(()=>{},1000)",ready],{env:{...process.env,CX_WORKFLOW_ID:s.id},stdio:'ignore'});
+ const exited=new Promise(resolve=>child.once('exit',resolve));
+ try{for(let i=0;i<200&&!fs.existsSync(ready);i++)await pause(10);assert(fs.existsSync(ready));await reject(/Workflow child remains alive/);}finally{child.kill('SIGKILL');await exited;}
+ // Terminal remote history is preserved, with no backend calls even if a GitHub brief exists.
+ s.brief.github={repository:'fixture/repo',branch:'fixture',pr:1};s.github={intent:null,writes:[{id:'past-write',outcome:'confirmed'}],review:{head}};write(s);
+ await runtime.main(['recover',s.id,'--reconciled','--cleanup-only']);const after=JSON.parse(fs.readFileSync(file(s)));
+ assert.equal(after.status,'cancelled');assert.deepEqual(after.accepted,s.accepted);assert.deepEqual(after.github,s.github);assert.equal(after.corrections,2);assert.equal(claims('codex',s).length,0);assert.equal(rows().length,calls);assert(!fs.existsSync(githubCalls));
 });
 await test('native structured tool output above 256 KiB succeeds without wire transcripts in CX artifacts',async()=>{
  const s=state();s.active=null;s.implemented=true;s.corrections=1;write(s);process.env.CX_HOOK_ACTION='approve';process.env.CX_HOOK_OUTPUT_BYTES=String(384*1024);

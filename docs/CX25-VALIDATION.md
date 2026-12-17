@@ -102,6 +102,17 @@ its failure logs available sooner. A read-only reproduction of the former combin
 step passed all seven commands as a non-root user on `9760b90`; that local pass does
 not establish the cause of the observed hosted-runner stall.
 
+## Terminal Cleanup Recovery
+
+Focused terminal cleanup regressions SIGKILL actual runtime processes immediately
+after completed acceptance is saved and before history claims are released, for
+both CLI adapters using synthetic executables. Explicit cleanup preserves outcome,
+acceptance, coordinator, correction count, pending/seen observations and dirty work,
+with no new native or GitHub invocation. Guard cases cover unresolved actions and
+intents, identity drift, live consumers/watchers/marked children, missing worktrees,
+history mutation contention and foreign claims. This covers one completion window;
+the broader crash matrix and live host evidence below remain open.
+
 ## Open Full-Issue Gates
 
 Live GitHub write/merge evidence, merge-queue support, live Sessions/service lifecycle validation,

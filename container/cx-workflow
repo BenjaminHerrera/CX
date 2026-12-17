@@ -17,7 +17,7 @@ const usage = `Usage: cx-workflow validate --brief FILE
        cx-workflow start --brief FILE --authorize [--background]
        cx-workflow list | status ID | events ID
        cx-workflow run ID | pause ID | resume ID | cancel ID
-       cx-workflow recover ID --reconciled
+       cx-workflow recover ID --reconciled [--cleanup-only]
        cx-workflow revise ID --brief FILE --authorize
 Run inside the selected CX account environment. State defaults to /cx-env/workflows
 (or CX_WORKFLOW_HOME). Recovery requires reconciliation of recorded actions and worktree.
@@ -499,7 +499,13 @@ async function main(args) {
       const consumerFd=fs.openSync(lock,'wx',0o600);fs.writeFileSync(consumerFd,String(process.pid));fs.closeSync(consumerFd);ownsConsumer=true;
       state=read(id);assertIdentity(state);
       if(restarted){state.consumer=null;state.watcher=null;if(state.active)state.active.pid=null;}
-      if(state.status==='completed'||state.status==='cancelled'&&!state.github?.intent)throw Error('Terminal workflows cannot be recovered');
+      const cleanupOnly=rest.includes('--cleanup-only');
+      if(cleanupOnly){
+        if(!['completed','cancelled'].includes(state.status))throw Error('Cleanup-only recovery requires a terminal workflow');
+        if(state.active||state.github?.intent)throw Error('Unresolved action or GitHub intent prevents cleanup-only recovery');
+        if(!fs.existsSync('/proc'))throw Error('Cannot verify stopped workflow processes for cleanup-only recovery');
+        if(state.consumer){try{process.kill(state.consumer,0);throw Error('Recorded consumer is still alive');}catch(error){if(error.code!=='ESRCH')throw error;}}
+      }else if(state.status==='completed'||state.status==='cancelled'&&!state.github?.intent)throw Error('Terminal workflows require explicit --cleanup-only recovery');
       if(fs.existsSync('/proc'))for(const entry of fs.readdirSync('/proc').filter(x=>/^\d+$/.test(x))){
         if(Number(entry)===process.pid)continue;
         try{const env=fs.readFileSync('/proc/'+entry+'/environ').toString().split('\0');if(env.includes('CX_WORKFLOW_ID='+state.id))throw Object.assign(Error('Workflow child remains alive; reconcile process '+entry),{workflowBusy:true});}catch(error){if(error.workflowBusy)throw error;}
@@ -507,6 +513,13 @@ async function main(args) {
       if(state.watcher){try{process.kill(state.watcher,0);throw Error('Recorded watcher is still alive; stop and reconcile it first');}catch(error){if(error.code!=='ESRCH')throw error;}}
       if(state.active?.pid && groupAlive(state.active.pid))throw Error('Recorded worker group is still alive; reconcile first');
       if(!fs.existsSync(state.worktree))throw Error('Missing worktree; reconcile interrupted initialization first');
+      if(cleanupOnly){
+        const root=historyRoot(state);
+        if(root)workflowSessions.releaseStopped({root,workflowId:state.id,sessions:state.sessions||[]});
+        for(const row of state.sessions||[])row.status=state.status;
+        state.consumer=null;state.watcher=null;
+        journal(state,'explicit-terminal-cleanup',{status:state.status});save(state);workflowSessions.acknowledgeRestart(state);return;
+      }
       restoreOwnership(state);reconcileNativeStarts(state);for(const row of state.sessions||[])if(['running','starting'].includes(row.status))row.status='interrupted';state.watcher=null;
       let mergePending=false;
       if(state.brief.github){const github=createBackend({execute,git,save,journal,enqueue,redact});const confirmed=await github.reconcileIntent(state);

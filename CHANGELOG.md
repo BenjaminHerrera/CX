@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add explicit cleanup-only recovery for stopped completed/cancelled workflows
+  interrupted before history claim release, preserving acceptance and work without
+  dispatching native actions or replaying remote writes.
+
 - Bound native workflow JSON streams separately at 2 MiB so tool transcripts
   can accompany a bounded final answer; ordinary command/GitHub output stays
   capped at 256 KiB and oversized native turns retain explicit recovery state.
