@@ -404,3 +404,11 @@ consumer stops, allowing explicit recovery without interpreting another
 container's PIDs. Explicit reconciled recovery can restart the same stopped service container;
 its new boot stays idle and invalidates former PID identities before recovery.
 Missing service containers require inspection, rather than automatic replacement. The service never deletes worktrees as cancellation cleanup.
+
+Workflow containers enter through the selected-profile adapter service mode.
+Provider API keys are cleared from the orchestrator environment. Each native
+action enters the adapter again, loading only its selected native profile's auth;
+Claude keys are scoped to that native action. Native workflow mode preserves the
+accepted sandbox/permission policy and Codex profile developer instructions.
+Claude actions receive managed guidance and serialized SSH/MCP registration
+without creating a foreground browser overlay inside the worker's worktree.

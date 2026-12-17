@@ -10,7 +10,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from cx_screen import wcwidth
-from cx_workflows import read_projections, grouped, native_owned, mark_notice_read
+from cx_workflows import read_projections, grouped, native_owned, mark_notice_read, registry_for, read_all_projections
 
 
 def clean(text):
@@ -112,7 +112,7 @@ class SessionMenu:
                     self.active = (agent, value.lower())
 
     def key(self, row):
-        return ('workflow:'+row['agent'] if row.get('kind') == 'workflow' else row['agent']), row['id']
+        return ('workflow:'+row['agent']+':'+str(row.get('workflow_context', '')) if row.get('kind') == 'workflow' else row['agent']), row['id']
 
     def selected(self):
         return self.rows[self.cursor] if self.rows else None
@@ -152,7 +152,7 @@ class SessionMenu:
             return
         if row.get('kind') == 'workflow' or row.get('workflow_owned') or native_owned(self.data_home, row['agent'], row['id']):
             self.mode, self.target = 'workflow', dict(row)
-            mark_notice_read(os.environ.get('CX_WORKFLOW_PROJECTION_DIR'), row)
+            mark_notice_read(registry_for(self.data_home, row.get('workflow_context')), row)
             return
         if row.get('archived'):
             self.restore_then_resume = dict(row)
@@ -185,7 +185,11 @@ class SessionMenu:
         try:
             command = [self.bridge.launcher[0], 'sessions', 'menu-backend']
             if op in ('workflow-pause', 'workflow-cancel'):
-                command = [sys.executable, str(Path(__file__).with_name('cx-workflow-host.py')), 'control-ui', os.environ['CX_WORKFLOW_PROJECTION_DIR'], op.removeprefix('workflow-'), values['id']]
+                registry = registry_for(self.data_home, values.get('context'))
+                if registry is None:
+                    self.message = 'Workflow registry unavailable; inspect the owning workspace before control.'
+                    return
+                command = [sys.executable, str(Path(__file__).with_name('cx-workflow-host.py')), 'control-ui', str(registry), op.removeprefix('workflow-'), values['id']]
             self.worker = subprocess.Popen(command,
                                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
             self.worker.stdin.write((json.dumps(dict(op=op, **values))+'\n').encode())
@@ -209,10 +213,14 @@ class SessionMenu:
     def poll(self):
         if time.monotonic()-self.workflow_refreshed > 2:
             self.workflow_refreshed = time.monotonic()
-            workflows = read_projections(os.environ.get('CX_WORKFLOW_PROJECTION_DIR'), os.environ.get('CX_WORKFLOW_CONTEXT'))
+            workflows = read_all_projections(self.data_home)
             if workflows != self.workflows:
                 self.workflows = workflows
                 self.apply_filters()
+                if self.mode == 'workflow' and self.target.get('kind') == 'workflow':
+                    refreshed = next((row for row in self.rows if row.get('kind') == 'workflow' and row['id'] == self.target['id'] and row.get('workflow_context') == self.target.get('workflow_context')), None)
+                    if refreshed:
+                        self.target = dict(refreshed)
                 self.draw()
         if not self.worker:
             return
@@ -253,7 +261,7 @@ class SessionMenu:
                         self.status_filter = 'Archived'
                         self.apply_filters()
                         self.message = 'Archived conversations available. Enter restores and resumes; u restores only; n starts fresh.'
-                    if self.opened and not eligible and self.bridge.ready and not self.bridge.local:
+                    if self.opened and not eligible and not self.workflows and self.bridge.ready and not self.bridge.local:
                         self.close(launching=True)
                         self.bridge.start_local()
                         return
@@ -621,7 +629,7 @@ class SessionMenu:
                 return
         elif self.mode == 'workflow':
             if packet in (b'p', b'c') and not self.worker and self.target.get('kind') == 'workflow':
-                self.request('workflow-pause' if packet == b'p' else 'workflow-cancel', id=self.target['id'])
+                self.request('workflow-pause' if packet == b'p' else 'workflow-cancel', id=self.target['id'], context=self.target.get('workflow_context'))
             elif packet in (b'\r', b'\n', b'q'):
                 self.mode = 'list'
         elif self.mode == 'search':
@@ -733,7 +741,7 @@ class SessionMenu:
         now = time.time()
         def metadata_text(row):
             if row.get('kind') == 'workflow':
-                return row['agent']+' · '+clean(row['status'])+' · workflow'
+                return row['agent']+' · last reported '+clean(row['status'])
             if row.get('workflow'):
                 return clean(row.get('role'))+' · '+clean(row.get('workflow_status'))
             updated = relative_time(row['updated'], now=now)
@@ -787,9 +795,9 @@ class SessionMenu:
             identity += ' · active'
         if self.mode == 'workflow':
             row = self.target
-            lines = ['\033[1m Workflow details\033[0m', '', fit(' '+row['name'], width), fit(' '+row['id'], width), fit(' Status: '+str(row.get('status', row.get('workflow_status', 'unknown'))), width), fit(' '+str(row.get('summary', '')), width), fit(' Parent delivery: '+row.get('delivery', 'awaiting-user-interaction'), width)]
+            lines = ['\033[1m Workflow details\033[0m', '', fit(' '+row['name'], width), fit(' '+row['id'], width), fit(' Last reported status: '+str(row.get('status', row.get('workflow_status', 'unknown'))), width), fit(' '+str(row.get('summary', '')), width), fit(' Parent delivery: '+row.get('delivery', 'awaiting-user-interaction'), width), fit(' Service liveness: unverified until control confirms owning instance', width)]
             lines += [fit(' '+str(child.get('role', 'worker'))+' · '+str(child.get('status', 'unknown'))+' · '+str(child.get('id') or 'native ID unavailable'), width) for child in row.get('sessions', [])]
-            status = ' p pause · c cancel · Enter/Esc back · Recovery: cx workflows recover ID PROJECT --reconciled'
+            status = self.message or ' p pause · c cancel · Enter/Esc back · Recovery: cx workflows recover ID PROJECT --reconciled'
         elif self.mode == 'rename':
             lines = ['\033[1m Rename session\033[0m', '', dim(' '+self.target['agent']+' · '+self.target['id']), '', fit(' Name: '+self.text+'▏', width)]
             status = ' Enter save · Esc cancel · Ctrl-U clear'

@@ -188,14 +188,14 @@ preserving shared conversations. See [account removal](ACCOUNTS.md#remove-an-acc
 and [session removal](ACCOUNTS.md#remove-a-session) for failure and recovery rules.
 
 
-## Issue Workflow Preview
-
-`cx-workflow list` exposes durable task metadata with coordinator platform, status and worktree. The Sessions workflow groups described below join authoritative participant UUIDs; active, waiting, paused or recoverable contexts remain protected from archive/delete even through direct commands. See [workflow lifecycle and ownership](WORKFLOWS.md).
-
 ## Workflow Groups
 
+`cx-workflow list` exposes durable task metadata with coordinator platform, status
+and worktree. See [workflow lifecycle and ownership](WORKFLOWS.md).
+
 Authorized issue and local task workflows appear as a single task row when the
-selected workspace has a host projection registry. Enter opens bounded details;
+selected data root has private workflow projection registries. Discovery spans
+workspace contexts so workers remain grouped when you open another project. Enter opens bounded details;
 Space expands or collapses native coordinator and worker rows. Completed worker
 conversations remain members of their task group. Searching a worker can reveal
 its parent. CLI and full native UUID determine membership; similar names and
@@ -248,3 +248,13 @@ original supervisor; if those sources disappeared, restart can fail and requires
 inspection of the SSH connection and mounts. Live SSH reconnection after host
 restart remains an unverified gate. No bridge or remote command is reconstructed
 or replayed automatically.
+
+Service startup acknowledgement requires a listening control socket and confirmed
+runtime consumer ownership. A boot marker alone does not mean the consumer
+started. Restart marks the workflow `needs-recovery` and retains prior action
+and decision evidence until explicit reconciliation.
+
+Workflow status in the menu is the last reported snapshot. It does not prove a
+service or native worker is currently alive. Controls verify the registered
+container instance; quiet projection refresh does not inspect Docker or call a
+model.

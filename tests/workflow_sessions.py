@@ -4,6 +4,10 @@ import json
 import os
 from pathlib import Path
 import sys
+import socket
+import socketserver
+import threading
+import itertools
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -54,6 +58,14 @@ class WorkflowTests(unittest.TestCase):
                 file.write_text(json.dumps(value));file.chmod(0o600)
                 self.assertEqual(read_projections(directory, 'a'*64), [])
 
+    def test_invalid_optional_detail_fields_are_skipped(self):
+        with tempfile.TemporaryDirectory() as directory:
+            file = Path(directory)/(B+'.json')
+            base = dict(schema=1, id=B, context='a'*64, platform='codex', sessions=[], status='waiting', title='Task', updated=1)
+            for fields in (dict(delivery=[]), dict(summary={}), dict(notice=dict(id=[])), dict(sessions=[dict(agent='codex', id=A, role=[])])):
+                file.write_text(json.dumps(dict(base, **fields)));file.chmod(0o600)
+                self.assertEqual(read_projections(directory, 'a'*64), [])
+
     def test_service_reuses_mounts_and_drops_foreground_terminal(self):
         args = ['docker', 'run', '--rm', '-i', '-t', '--name', 'foreground', '--mount', 'type=bind,src=/path with spaces,dst=/cx-env', '--env', 'CX_AGENT=claude', 'image', '--cx-session', '--model', 'selected']
         command = host.clone_command(args, 'service', 'a'*32, B)
@@ -63,7 +75,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn('type=bind,src=/path with spaces,dst=/cx-env', command)
         self.assertIn('CX_AGENT=claude', command)
         self.assertNotIn('docker.sock', ' '.join(command))
-        self.assertTrue(command[-1].endswith(B))
+        self.assertEqual(command[-2:], ['--cx-workflow-service', B])
+        self.assertNotIn('--cx-shell', command)
 
     def registry(self, root):
         file = Path(root)/(B+'.service.json')
@@ -91,7 +104,7 @@ class WorkflowTests(unittest.TestCase):
             boot_file.parent.mkdir(parents=True)
             boot_file.write_text(json.dumps(dict(boot='old')))
             def start(*args, **kwargs):
-                boot_file.write_text(json.dumps(dict(boot='new', restarted=True)))
+                boot_file.write_text(json.dumps(dict(boot='new', restarted=True, listenerReady=True)))
             with patch.object(host.subprocess, 'run', side_effect=[SimpleNamespace(returncode=0, stdout='a'*32+' false'), SimpleNamespace(returncode=0, stdout='true'), SimpleNamespace(returncode=0)]) as run, patch.object(host.subprocess, 'Popen', side_effect=start) as launched, patch.object(host.time, 'sleep'), patch.dict(os.environ, CX_WORKFLOW_HOST_STORE=directory):
                 host.control(directory, 'recover', B, reconciled=True)
                 self.assertEqual(launched.call_args.args[0][-4:], ['docker', 'start', '--attach', 'cx-workflow-'+'a'*32])
@@ -104,6 +117,29 @@ class WorkflowTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     host.control(directory, 'recover', B, reconciled=True)
                 self.assertEqual(run.call_count, 1)
+
+    def test_host_handoff_requires_listener_and_consumer_receipts(self):
+        for receipt_fields, accepted in ((dict(listenerReady=False,consumerStarted=True,consumerPid=123),False),(dict(listenerReady=True,consumerStarted=False,startupError='exited'),False),(dict(listenerReady=True,consumerStarted=True,consumerPid=123),True)):
+            with self.subTest(receipt=receipt_fields), tempfile.TemporaryDirectory() as directory:
+                store=Path(directory)
+                workflow=store/'workflows'/B
+                workflow.mkdir(parents=True,mode=0o700)
+                state=workflow/'state.json'
+                state.write_text(json.dumps(dict(id=B,status='ready')));state.chmod(0o600)
+                registry=store/'registry';registry.mkdir(mode=0o700)
+                def launched(arguments, **kwargs):
+                    instance=next(value.split('=',1)[1] for value in arguments if value.startswith('CX_WORKFLOW_SERVICE_INSTANCE='))
+                    (workflow/'host-service.json').write_text(json.dumps(dict(instance=instance,**receipt_fields)))
+                with socketserver.UnixStreamServer(str(store/'test.sock'),host.Handler) as server:
+                    server.store,server.registry=store,registry
+                    server.arguments=['docker','run','image','--cx-session']
+                    count=itertools.count()
+                    with patch.object(host.subprocess,'Popen',side_effect=launched),patch.object(host.time,'sleep'),patch.object(host.time,'monotonic',side_effect=lambda:next(count)):
+                        worker=threading.Thread(target=server.handle_request);worker.start()
+                        client=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM);client.settimeout(3);client.connect(server.server_address)
+                        client.sendall((json.dumps(dict(op='start',id=B))+'\n').encode());client.shutdown(socket.SHUT_WR)
+                        response=json.loads(client.makefile('rb').readline());client.close();worker.join(timeout=3)
+                        self.assertEqual(response.get('started',False),accepted,response)
 
     def test_local_service_launcher_does_not_require_ssh(self):
         with tempfile.TemporaryDirectory(dir=ROOT) as directory:

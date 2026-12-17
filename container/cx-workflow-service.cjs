@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const net = require('node:net');
 const {randomUUID} = require('node:crypto');
-const {persist}=require('./cx-workflow-sessions.cjs');
+const {persist,publish}=require('./cx-workflow-sessions.cjs');
 const UUID=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 function startService({root,id,instance,spawnChild=spawn,runtime='/usr/local/bin/cx-workflow'}) {
   process.umask(0o077);
@@ -12,27 +12,56 @@ function startService({root,id,instance,spawnChild=spawn,runtime='/usr/local/bin
   const marker=path.join(root,'host-service.json'),boot=randomUUID();
   const restarted=fs.existsSync(marker);
   if(restarted&&JSON.parse(fs.readFileSync(marker,'utf8')).instance!==instance)throw Error('Service instance mismatch');
-  const metadata={schema:1,instance,boot,restarted};
-  persist(marker,metadata);
-  if(restarted)persist(path.join(root,'host-restart.json'),metadata);
+  const metadata={schema:1,instance,boot,restarted,listenerReady:false,consumerStarted:false};
+  const update=values=>{Object.assign(metadata,values);persist(marker,metadata);};
+  update({});
+  if(restarted){
+    persist(path.join(root,'host-restart.json'),{schema:1,instance,boot,restarted});
+    const state=JSON.parse(fs.readFileSync(path.join(root,'state.json'),'utf8'));
+    if(state.id!==id||!state.brief)throw Error('Invalid persisted workflow state');
+    state.serviceRestart={boot,previousStatus:state.status};state.status='needs-recovery';
+    persist(path.join(root,'state.json'),state);publish(state);
+  }
   let child=null;
-  function run(){
+  async function run(){
     if(child)throw Error('Workflow consumer already running');
     const state=JSON.parse(fs.readFileSync(path.join(root,'state.json'),'utf8'));
     if(!['ready','waiting','paused','waiting-for-user'].includes(state.status)||fs.existsSync(path.join(root,'host-restart.json')))throw Error('Explicit recovery required before dispatch');
     const operation=['paused','waiting-for-user'].includes(state.status)?'resume':'run';
-    child=spawnChild(process.execPath,[runtime,operation,id],{stdio:'ignore',env:process.env});
-    child.on('error',()=>{child=null;});child.on('exit',()=>{child=null;});
-    return {accepted:true,pid:child.pid,instance,boot};
+    const current=spawnChild(process.execPath,[runtime,operation,id],{stdio:'ignore',env:process.env});
+    child=current;let exited=false;
+    current.on('error',()=>{exited=true;if(child===current)child=null;});
+    current.on('exit',()=>{exited=true;if(child===current)child=null;});
+    update({consumerStarted:false,consumerPid:null,startupError:null});
+    const deadline=Date.now()+5000;
+    while(Date.now()<deadline){
+      try {
+        const observed=JSON.parse(fs.readFileSync(path.join(root,'state.json'),'utf8'));
+        const locked=fs.readFileSync(path.join(root,'consumer.lock'),'utf8').trim();
+        if(Number.isSafeInteger(current.pid)&&current.pid>1&&observed.consumer===current.pid&&locked===String(current.pid)){
+          update({consumerStarted:true,consumerPid:current.pid});
+          return {accepted:true,consumerStarted:true,pid:current.pid,instance,boot};
+        }
+      }catch(error){if(!['ENOENT'].includes(error.code))throw error;}
+      if(exited)throw Error('Workflow consumer exited before ownership confirmation; inspect status before retry');
+      await new Promise(resolve=>setTimeout(resolve,20));
+    }
+    throw Error('Workflow consumer ownership unconfirmed; inspect status before retry');
   }
   if(fs.existsSync(address))fs.unlinkSync(address);
-  const server=net.createServer(socket=>{
-    let data='';socket.setTimeout(5000,()=>socket.destroy());
+  const server=net.createServer({allowHalfOpen:true},socket=>{
+    let data='';socket.setTimeout(15000,()=>socket.destroy());
     socket.on('data',chunk=>{data+=chunk;if(data.length>4096)socket.destroy();});
-    socket.on('end',()=>{let result;try{const req=JSON.parse(data);if(req.op!=='resume'||req.instance!==instance)throw Error('Invalid service request');result=run();}catch(error){result={error:error.message};}socket.end(JSON.stringify(result)+'\n');});
+    socket.on('end',async()=>{let result;try{const req=JSON.parse(data);if(req.op!=='resume'||req.instance!==instance)throw Error('Invalid service request');result=await run();}catch(error){result={error:error.message};}socket.end(JSON.stringify(result)+'\n');});
   });
-  server.listen(address,()=>{fs.chmodSync(address,0o600);if(!restarted)run();});
-  return {server,pause(){return spawnChild(process.execPath,[runtime,'pause',id],{stdio:'ignore'});}};
+  let readyResolve;
+  const ready=new Promise(resolve=>{readyResolve=resolve;});
+  server.listen(address,async()=>{
+    fs.chmodSync(address,0o600);update({listenerReady:true});
+    if(!restarted){try{await run();}catch(error){update({startupError:error.message});}}
+    readyResolve({...metadata});
+  });
+  return {server,ready,pause(){return spawnChild(process.execPath,[runtime,'pause',id],{stdio:'ignore'});}};
 }
 function request(address,instance) {
   return new Promise((resolve,reject)=>{

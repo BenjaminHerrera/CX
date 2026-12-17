@@ -31,7 +31,7 @@ def clone_command(arguments, name, instance, workflow):
             result.append(arg)
     return result + ['--name', name, '--label', 'io.cx.workflow.instance='+instance,
                      '--env', 'CX_WORKFLOW_SERVICE_INSTANCE='+instance, arguments[boundary-1],
-                     '--cx-shell', '-c', 'exec node /usr/local/bin/cx-workflow-service.cjs '+workflow]
+                     '--cx-workflow-service', workflow]
 
 
 class Handler(socketserver.StreamRequestHandler):
@@ -39,7 +39,7 @@ class Handler(socketserver.StreamRequestHandler):
         try:
             self.connection.settimeout(30)
             request = json.loads(self.rfile.readline(16385))
-            if request.get('op') != 'start' or not UUID.fullmatch(request.get('id', '')):
+            if not isinstance(request, dict) or request.get('op') != 'start' or not UUID.fullmatch(request.get('id', '')):
                 raise ValueError('Only exact workflow start is supported')
             workflow = request['id']
             root = self.server.store / 'workflows' / workflow
@@ -51,7 +51,7 @@ class Handler(socketserver.StreamRequestHandler):
             if state_file.is_symlink() or not state_file.is_file() or st.st_uid != os.getuid() or st.st_mode & 0o077 or st.st_size > 1024*1024:
                 raise ValueError('Unsafe workflow state')
             state = json.loads(state_file.read_text())
-            if state['id'] != workflow or state['status'] != 'ready' or (root / 'consumer.lock').exists():
+            if not isinstance(state, dict) or state['id'] != workflow or state['status'] != 'ready' or (root / 'consumer.lock').exists():
                 raise ValueError('Workflow is unavailable or already owned')
             registry = self.server.registry / (workflow+'.service.json')
             instance = uuid.uuid4().hex
@@ -67,13 +67,21 @@ class Handler(socketserver.StreamRequestHandler):
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              start_new_session=True, close_fds=True)
             deadline = time.monotonic()+10
-            while not (root / 'host-service.json').exists() and time.monotonic() < deadline:
+            receipt = None
+            while time.monotonic() < deadline:
+                try:
+                    receipt = json.loads((root / 'host-service.json').read_text())
+                    if not isinstance(receipt, dict) or receipt.get('instance') != instance:
+                        raise ValueError('Service ownership mismatch; explicit reconciliation required')
+                    if receipt.get('startupError'):
+                        raise ValueError('Service consumer failed before ownership confirmation; inspect status before retry')
+                    if receipt.get('listenerReady') is True and receipt.get('consumerStarted') is True and isinstance(receipt.get('consumerPid'), int) and receipt['consumerPid'] > 1:
+                        break
+                except FileNotFoundError:
+                    pass
                 time.sleep(0.05)
-            if not (root / 'host-service.json').exists():
+            else:
                 raise ValueError('Service startup unconfirmed; inspect registry/container before retry; no automatic replay')
-            receipt = json.loads((root / 'host-service.json').read_text())
-            if receipt.get('instance') != instance:
-                raise ValueError('Service ownership mismatch; explicit reconciliation required')
             response = dict(accepted=True, started=True, id=workflow, container=name)
         except (OSError, ValueError, KeyError) as error:
             response = dict(error=str(error)[:240])
@@ -106,7 +114,7 @@ def control(registry, operation, workflow, reconciled=False):
             running = subprocess.run(['docker', 'inspect', '--format', '{{.State.Running}}', row['container']], capture_output=True, text=True, timeout=2)
             if running.returncode == 0 and running.stdout.strip() == 'true':
                 current_boot = json.loads(boot_file.read_text())
-                if current_boot.get('restarted') and current_boot.get('boot') != previous_boot:
+                if current_boot.get('restarted') and current_boot.get('boot') != previous_boot and current_boot.get('listenerReady') is True:
                     break
             time.sleep(0.05)
         else:

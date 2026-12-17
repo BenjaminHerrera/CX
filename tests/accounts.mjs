@@ -357,6 +357,8 @@ if(a.includes('--help')){console.log([
   '  -n, --name <name>  Session name',
   '  --agents <json-or-file>  Agent definitions',
   '  --output-format <format>  Output format',
+  '  --permission-mode <mode>  Permission mode',
+  '  --session-id <uuid>  Exact session identity',
   '  -d, --debug [filter]  Optional debug filter',
   '  --tools <tools...>  Tool list',
   '  --future-native-option <value>  Simulate another installed native option'
@@ -384,6 +386,47 @@ check('interactive supervision respects task verbs, native flag values and wrapp
     ['codex',['--model','exec','a prompt'],0],['claude',['--','exec'],0],['claude',['--resume','exec'],0],
     ['claude',['--resume','fixture','--print'],1],['codex',['--','--','exec'],0]
   ])assert.equal(spawnSync('bash',['-c',body,'cx-test',agent,...args],{env,encoding:'utf8'}).status,status,JSON.stringify([agent,args]));
+});
+check('workflow native actions retain selected auth, guidance and accepted permission policy',()=>{
+  const key='workflow-fixture-key';fs.writeFileSync(path.join(ca,'api-key'),key);
+  const nativeId='11111111-1111-4111-8111-111111111111';
+  for(const auth of ['api-key','subscription']){
+    const result=adapter(['--cx-workflow-native','--print','--output-format','json','--permission-mode','acceptEdits','--session-id',nativeId],{CX_AUTH_MODE:auth,CX_SSH_SOCKET:'/cx-ssh/bridge.sock',CX_SSH_MCP:'1'});
+    assert.equal(result.status,0,result.stderr);
+    const row=JSON.parse(result.stdout);
+    assert.equal(row.key,auth==='api-key'?key:null);assert.equal(row.openai,null);
+    assert(!row.args.includes('--dangerously-skip-permissions'));
+    assert.equal(row.args[row.args.indexOf('--permission-mode')+1],'acceptEdits');
+    assert.equal(row.args[row.args.indexOf('--session-id')+1],nativeId);
+    assert(row.args.includes('--append-system-prompt'));
+    assert(row.args.some(arg=>arg.includes('cx_ssh')));
+  }
+  const codex=adapter(['--cx-workflow-native','exec','-c','sandbox_mode="read-only"','--json','-'],{CX_AGENT:'codex'},'task');
+  assert.equal(codex.status,0,codex.stderr);
+  const args=JSON.parse(codex.stdout).args;
+  assert(args.includes('sandbox_mode="read-only"'));assert(!args.includes('danger-full-access'));
+  assert(!args.some(argument=>argument.startsWith('developer_instructions=')));
+  fs.rmSync(path.join(ca,'api-key'));
+  assert.match(adapter(['--cx-workflow-native','--print'],{CX_AUTH_MODE:'api-key'}).stderr,/manual authentication/);
+});
+check('workflow service selects native adapter without retaining API keys in orchestrator',()=>{
+  const copy=path.join(temp,'workflow adapter');fs.mkdirSync(copy);
+  for(const file of ['cx-agent','cx-claude-config.mjs'])fs.copyFileSync(path.join(root,'container',file),path.join(copy,file));
+  fs.writeFileSync(path.join(ca,'api-key'),'workflow-service-fixture-key');
+  fs.writeFileSync(path.join(copy,'cx-workflow-service.cjs'),`
+const {spawnSync}=require('node:child_process');
+const child=spawnSync('bash',[process.env.CX_WORKFLOW_NATIVE_ADAPTER,'--cx-workflow-native','--print','--permission-mode','default'],{encoding:'utf8',env:process.env});
+const native=JSON.parse(child.stdout);
+console.log(JSON.stringify({serviceHasKey:!!process.env.ANTHROPIC_API_KEY,nativeSelectedKey:native.key==='workflow-service-fixture-key',args:process.argv.slice(2),adapter:process.env.CX_WORKFLOW_NATIVE_ADAPTER}));
+`);
+  const id='11111111-1111-4111-8111-111111111111';
+  const result=spawnSync('bash',[path.join(copy,'cx-agent'),'--cx-workflow-service',id],{cwd:adapterWorkspace,env:{...adapterEnv,CX_AUTH_MODE:'api-key'},encoding:'utf8'});
+  assert.equal(result.status,0,result.stderr);
+  const data=JSON.parse(result.stdout);
+  assert.equal(data.serviceHasKey,false);assert.equal(data.nativeSelectedKey,true);
+  assert.deepEqual(data.args,[id]);assert.equal(data.adapter,path.join(copy,'cx-agent'));
+  assert(!result.stdout.includes('workflow-service-fixture-key'));
+  fs.rmSync(path.join(ca,'api-key'));
 });
 check('selected-account refresh/logout never overwrites another account',()=>{
   fs.writeFileSync(cb+'/auth.json','untouched');

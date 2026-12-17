@@ -62,7 +62,7 @@ if [[ "${1:-}" == "--cx-shell" ]]; then
     exec /usr/bin/tini -- /bin/bash "$@"
 fi
 
-if [[ "${1:-}" == --cx-session || "${1:-}" == --cx-auth ]]; then
+if [[ "${1:-}" == --cx-session || "${1:-}" == --cx-auth || "${1:-}" == --cx-workflow-service || "${1:-}" == --cx-workflow-native ]]; then
     mode="$1"
     shift
     exec /usr/bin/tini -- /usr/local/bin/cx-agent "$mode" "$@"

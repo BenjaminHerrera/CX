@@ -961,6 +961,44 @@ class WorkflowMenuTests(unittest.TestCase):
         self.menu.select_account.assert_not_called()
         self.menu.choose.assert_not_called()
 
+    def test_cross_workspace_membership_and_controls_resolve_owning_registry(self):
+        context_a, context_b = 'a'*64, 'b'*64
+        parent = Path(self.temp.name)/'workflows'
+        parent.mkdir(mode=0o700)
+        registry_a, registry_b = parent/context_a, parent/context_b
+        registry_a.mkdir(mode=0o700);registry_b.mkdir(mode=0o700)
+        file = registry_a/(OTHER+'.json')
+        file.write_text(json.dumps(dict(schema=1,id=OTHER,context=context_a,platform='codex',title='Project A task',status='waiting',updated=1,sessions=[dict(agent='codex',id=ID,role='implementer',status='completed')])))
+        file.chmod(0o600)
+        with patch.dict(os.environ,CX_WORKFLOW_PROJECTION_DIR=str(registry_b),CX_WORKFLOW_CONTEXT=context_b):
+            self.menu.poll()
+            self.assertEqual(len(self.menu.workflows),1)
+            self.assertFalse(any(row['id']==ID and row['agent']=='codex' for row in self.menu.rows))
+            group = next(row for row in self.menu.rows if row.get('kind')=='workflow')
+            self.assertEqual(group['workflow_context'],context_a)
+            with patch('cx_sessions.subprocess.Popen') as process, patch('cx_sessions.os.set_blocking'):
+                SessionMenu.request(self.menu,'workflow-pause',id=OTHER,context=group['workflow_context'])
+                command = process.call_args.args[0]
+                self.assertIn(str(registry_a),command)
+                self.assertNotIn(str(registry_b),command)
+
+    def test_workflow_only_startup_stays_in_sessions(self):
+        self.bridge.local = None
+        self.bridge.start_local = Mock()
+        self.menu.workflows = [dict(id=OTHER, platform='codex', title='Recoverable task', status='needs-recovery', sessions=[])]
+        self.menu.workflow_refreshed = time.monotonic()
+        self.menu.start_if_empty = True
+        self.menu.worker = Mock(returncode=0)
+        self.menu.worker.poll.return_value = 0
+        self.menu.buffer = json.dumps(dict(rows=[])).encode()
+        self.menu.started = time.monotonic()
+        self.menu.operation = 'list'
+        with patch('cx_sessions.os.read', return_value=b''):
+            self.menu.poll()
+        self.assertTrue(self.menu.opened)
+        self.assertEqual(self.menu.rows[0]['kind'], 'workflow')
+        self.bridge.start_local.assert_not_called()
+
     def test_owned_native_without_projection_refuses_selection_and_history(self):
         root = Path(self.temp.name)/'history/codex/cx-workflow-owned'
         root.mkdir(parents=True, mode=0o700)

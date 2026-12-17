@@ -1,5 +1,6 @@
 """Bounded host-only workflow projection reader; no native RPC or model calls."""
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -21,20 +22,26 @@ def read_projections(directory, context):
         if not private(root, True):
             return []
         result = []
-        for file in sorted(root.iterdir())[:256]:
+        for file in sorted(file for file in root.iterdir() if file.suffix == '.json' and UUID.fullmatch(file.stem))[:256]:
             if file.suffix != '.json' or not UUID.fullmatch(file.stem) or not private(file) or file.stat().st_size > 512*1024:
                 continue
             try:
                 row = json.loads(file.read_text())
                 if not isinstance(row, dict) or row.get('schema') != 1 or row.get('context') != context or row.get('id') != file.stem or row.get('platform') not in ('codex', 'claude'):
                     continue
-                if not isinstance(row.get('status'), str) or len(row['status']) > 240 or not isinstance(row.get('title'), str) or len(row['title']) > 240 or not isinstance(row.get('updated'), (int, float)):
+                if not isinstance(row.get('status'), str) or len(row['status']) > 240 or not isinstance(row.get('title'), str) or len(row['title']) > 240 or not isinstance(row.get('updated'), (int, float)) or not math.isfinite(row['updated']):
+                    continue
+                if any(not isinstance(row.get(field, ''), str) or len(row.get(field, '')) > 240 for field in ('summary', 'delivery')):
                     continue
                 sessions = row.get('sessions', [])
                 if not isinstance(sessions, list) or len(sessions) > 1024:
                     continue
                 row['sessions'] = [s for s in sessions if isinstance(s, dict) and s.get('agent') == row['platform'] and (s.get('id') is None or (isinstance(s.get('id'), str) and UUID.fullmatch(s['id'])))]
+                if any(any(not isinstance(child.get(field, ''), str) or len(child.get(field, '')) > 240 for field in ('role', 'status', 'actionId')) for child in row['sessions']):
+                    continue
                 notice = row.get('notice')
+                if notice is not None and (not isinstance(notice, dict) or any(not isinstance(notice.get(field, ''), str) or len(notice.get(field, '')) > 240 for field in ('id', 'status', 'summary', 'delivery'))):
+                    continue
                 row['unread'] = False
                 if isinstance(notice, dict) and re.fullmatch('[a-f0-9]{64}', notice.get('id', '')):
                     read_file = root/(file.stem+'.read')
@@ -59,9 +66,9 @@ def grouped(native, projections, expanded, predicate, sort_key, reverse=False):
             key = session['agent'], session['id']
             membership.add(key)
             if key in sources:
-                child = dict(sources[key], workflow_owned=workflow['status'] not in ('completed', 'cancelled'), workflow=workflow['id'], role=session.get('role', ''), workflow_status=session.get('status', ''))
+                child = dict(sources[key], workflow_owned=workflow['status'] not in ('completed', 'cancelled'), workflow=workflow['id'], role=session.get('role', ''), workflow_status=session.get('status', ''), workflow_context=workflow.get('context'))
                 children.append(child)
-        parent = dict(kind='workflow', agent=workflow['platform'], id=workflow['id'], name=workflow.get('title', workflow['id']), project='', updated=workflow.get('updated', 0), status=workflow['status'], summary=workflow.get('summary', ''), sessions=workflow['sessions'], delivery=workflow.get('delivery', 'awaiting-user-interaction'), unread=workflow.get('unread', False), notice=workflow.get('notice'))
+        parent = dict(kind='workflow', agent=workflow['platform'], id=workflow['id'], name=workflow.get('title', workflow['id']), project='', updated=workflow.get('updated', 0), status=workflow['status'], summary=workflow.get('summary', ''), sessions=workflow['sessions'], delivery=workflow.get('delivery', 'awaiting-user-interaction'), unread=workflow.get('unread', False), notice=workflow.get('notice'), workflow_context=workflow.get('context'))
         if predicate(parent) or any(predicate(child) for child in children):
             groups.append((parent, children))
     groups += [(row, []) for key, row in sources.items() if key not in membership and predicate(row)]
@@ -106,3 +113,35 @@ def mark_notice_read(directory, workflow):
         return
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def registry_for(data_home, context):
+    """Resolve controls only from an opaque context and selected host data root."""
+    if not isinstance(context, str) or not re.fullmatch('[a-f0-9]{64}', context):
+        return None
+    parent = Path(data_home)/'workflows'
+    root = parent/context
+    try:
+        if not private(parent, True) or not private(root, True) or root.resolve() != root.absolute():
+            return None
+        return root
+    except OSError:
+        return None
+
+
+def read_all_projections(data_home):
+    parent = Path(data_home)/'workflows'
+    try:
+        if not private(parent, True):
+            return []
+        contexts = sorted(path.name for path in parent.iterdir() if re.fullmatch('[a-f0-9]{64}', path.name))[:64]
+        rows = []
+        for context in contexts:
+            root = registry_for(data_home, context)
+            if root:
+                rows.extend(read_projections(root, context)[:256-len(rows)])
+            if len(rows) >= 256:
+                break
+        return rows
+    except OSError:
+        return []
