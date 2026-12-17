@@ -60,7 +60,7 @@ def fixture_descendants():
                                 'executable': str(executable)})
                 continue
             found.append(identity(int(entry.name)))
-        except FileNotFoundError:
+        except (FileNotFoundError, PermissionError, ProcessLookupError):
             pass
     return found, unknown
 

@@ -10,7 +10,8 @@ function executable(name){for(const directory of (process.env.PATH||'').split(pa
 const digest=value=>createHash('sha256').update(value).digest('hex');
 const read=file=>JSON.parse(fs.readFileSync(file,'utf8'));
 function atomic(file,value){const tmp=file+'.'+randomUUID(),fd=fs.openSync(tmp,'wx',0o600);try{fs.writeSync(fd,JSON.stringify(value)+'\n');fs.fsyncSync(fd);}finally{fs.closeSync(fd);}fs.renameSync(tmp,file);}
-function stat(pid){try{const entry='/proc/'+pid,text=fs.readFileSync(entry+'/stat','utf8'),fields=text.slice(text.lastIndexOf(')')+2).split(' '),value={pid,ppid:Number(fields[1]),state:fields[0],start:fields[19],boot:fs.readFileSync('/proc/sys/kernel/random/boot_id','utf8').trim(),uid:fs.statSync(entry).uid};if(value.state==='Z')return {...value,exe:null,args:[],env:[]};return {...value,exe:fs.realpathSync(entry+'/exe'),args:fs.readFileSync(entry+'/cmdline').toString().split('\0').filter(Boolean),env:fs.readFileSync(entry+'/environ').toString().split('\0').filter(Boolean)};}catch(error){if(['ENOENT','ESRCH'].includes(error.code))return null;throw error;}}
+function birth(pid){try{const entry='/proc/'+pid,text=fs.readFileSync(entry+'/stat','utf8'),fields=text.slice(text.lastIndexOf(')')+2).split(' ');return {pid,ppid:Number(fields[1]),state:fields[0],start:fields[19],boot:fs.readFileSync('/proc/sys/kernel/random/boot_id','utf8').trim(),uid:fs.statSync(entry).uid};}catch(error){if(['ENOENT','ESRCH'].includes(error.code))return null;throw error;}}
+function stat(pid){try{const value=birth(pid);if(!value)return null;if(value.state==='Z')return {...value,exe:null,args:[],env:[]};const entry='/proc/'+pid;return {...value,exe:fs.realpathSync(entry+'/exe'),args:fs.readFileSync(entry+'/cmdline').toString().split('\0').filter(Boolean),env:fs.readFileSync(entry+'/environ').toString().split('\0').filter(Boolean)};}catch(error){if(['ENOENT','ESRCH'].includes(error.code))return null;throw error;}}
 const same=(actual,expected)=>actual&&actual.pid===expected.pid&&actual.start===expected.start&&actual.boot===expected.boot;
 const sourceFiles=['container/cx-workflow','container/cx-watch','container/cx-workflow-sessions.cjs','container/cx-workflow-github.cjs','container/cx-workflow-parent.cjs'];
 function sourceGuard(){for(const [name,hash]of Object.entries(sourceHashes))assert.equal(digest(fs.readFileSync(path.join(SOURCE,name))),hash,'Runtime source changed during joint fixture: '+name);}
@@ -148,9 +149,26 @@ async function runJoint(){
  tempBase=path.resolve(process.env.CX_TEST_TMP||os.tmpdir());fs.mkdirSync(tempBase,{recursive:true,mode:0o700});
  sourceHashes=Object.fromEntries(sourceFiles.map(name=>[name,digest(fs.readFileSync(path.join(SOURCE,name)))]));
  process.umask(0o077);globalDeadline=performance.now()+150000;
- const unrelated=cp.spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{env:{PATH:'/usr/bin:/bin',HOME:'/nonexistent',CX_WORKFLOW_ID:randomUUID(),CX_JOINT_UNRELATED:'1'},stdio:'ignore'});const unrelatedExit=new Promise((resolve,reject)=>{unrelated.once('error',reject);unrelated.once('exit',resolve);});unrelatedExit.catch(()=>{});await new Promise((resolve,reject)=>{unrelated.once('spawn',resolve);unrelated.once('error',reject);});const unrelatedIdentity=stat(unrelated.pid),results=[];
- try{for(const boundary of ['producer','pending','active']){results.push(await exercise(boundary));assert(same(stat(unrelated.pid),unrelatedIdentity),'Fixture cleanup touched unrelated process');console.log('PASS joint restart '+boundary);}sourceGuard();console.log('3 joint watcher/consumer restart checks passed; fake native only, no GitHub/provider transport');return {sourceHashes,results,unrelatedPreserved:true,elapsedMs:150000-(globalDeadline-performance.now())};}
- finally{if(same(stat(unrelated.pid),unrelatedIdentity))unrelated.kill('SIGKILL');await unrelatedExit;}
+ const unrelated=[];const results=[];
+ function spawnUnrelated(argv,nondumpable=false){
+  const child=cp.spawn(argv[0],argv.slice(1),{env:{PATH:'/usr/bin:/bin',HOME:'/nonexistent',CX_WORKFLOW_ID:randomUUID(),CX_JOINT_UNRELATED:nondumpable?'nondumpable':'normal'},stdio:nondumpable?['ignore','pipe','pipe']:'ignore'}),record={child,identity:null,ready:!nondumpable,error:null};
+  record.started=new Promise((resolve,reject)=>{child.once('error',reject);child.once('spawn',()=>{try{record.identity=birth(child.pid);assert(record.identity);resolve();}catch(error){reject(error);}});});record.started.catch(()=>{});
+  record.exited=new Promise((resolve,reject)=>{child.once('error',reject);child.once('exit',code=>{if(!record.ready)record.error=Error('Nondumpable fixture exited before ready: '+code);resolve(code);});});record.exited.catch(()=>{});
+  if(nondumpable){let output='',stderr='';child.stdout.on('data',chunk=>{output+=chunk;if(output==='ready\n')record.ready=true;else if(output.length>=6)record.error=Error('Invalid nondumpable fixture ready handshake');});child.stderr.on('data',chunk=>{stderr=(stderr+chunk).slice(-2048);record.error=Error('Nondumpable fixture failed: '+stderr);});}
+  unrelated.push(record);return record;
+ }
+ try{
+  const normal=spawnUnrelated([process.execPath,'-e','setInterval(()=>{},1000)']);await normal.started;
+  const script="import ctypes,time\nlib=ctypes.CDLL(None,use_errno=True)\nassert lib.prctl(4,0,0,0,0)==0\nassert lib.prctl(3,0,0,0,0)==0\nprint('ready',flush=True)\nwhile True: time.sleep(1)\n";
+  const protectedChild=spawnUnrelated([PYTHON,'-B','-u','-c',script],true);await protectedChild.started;
+  await until(()=>{if(protectedChild.error)throw protectedChild.error;return protectedChild.ready;},'nondumpable unrelated ready handshake',5000);
+  let nondumpableEnvironmentDenied=false;try{fs.readFileSync('/proc/'+protectedChild.identity.pid+'/environ');}catch(error){if(!['EACCES','EPERM'].includes(error.code))throw error;nondumpableEnvironmentDenied=true;}
+  if(!nondumpableEnvironmentDenied)console.log('SKIP kernel /proc denial assertion: this host can inspect the nondumpable child; all three recovery cases remain required');
+  for(const boundary of ['producer','pending','active']){results.push(await exercise(boundary));for(const record of unrelated){const current=birth(record.child.pid);assert(same(current,record.identity)&&!['Z','X'].includes(current.state),'Fixture cleanup touched unrelated process');}console.log('PASS joint restart '+boundary);}
+  sourceGuard();console.log('3 joint watcher/consumer restart checks passed; fake native only, no GitHub/provider transport');return {sourceHashes,results,unrelatedPreserved:true,nondumpablePreserved:true,nondumpableEnvironmentDenied,elapsedMs:150000-(globalDeadline-performance.now())};
+ }finally{
+  await Promise.all(unrelated.map(async record=>{await record.started.catch(()=>{});if(record.identity&&same(birth(record.child.pid),record.identity))record.child.kill('SIGKILL');await record.exited;assert(!same(birth(record.child.pid),record.identity),'Unrelated fixture child must be reaped');}));
+ }
 }
 if(require.main===module){if(process.argv.length!==2){console.error('Usage: node tests/workflow-joint-restart.cjs');process.exitCode=1;}else runJoint().catch(error=>{console.error(error.stack||error.message);process.exitCode=1;});}
 module.exports={runJoint};

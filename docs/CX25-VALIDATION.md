@@ -276,6 +276,22 @@ identity and the original budget. Quiet intervals make zero additional fake-nati
 calls. Identity-checked subreaper cleanup reaps exact children, including on an
 intentional assertion-failure path, while preserving an unrelated process.
 
+Final validation of the first port on `62800bc` exposed a fixture enumeration
+failure: an unrelated same-UID nondumpable process denied `/proc` environment
+reads, and Python repeated the permission error during cleanup. The scanner now
+skips inaccessible or disappeared enumeration candidates while retaining strict
+birth/reaping checks for known children. All three cases also keep a separate
+owned nondumpable Python child alive through cleanup, with a ready handshake and
+stat-only birth tracking. Only that fixture child changes its own dumpable flag;
+no actual client permissions or native policy are changed.
+Privileged hosts that can still inspect that child report a narrow skip of the
+kernel-denial assertion; all three recovery cases and unrelated-child preservation
+remain required.
+The correction passed the combined 27 + 3 integration command and the three
+standalone cases from source and both extracted editions, with actual kernel
+denial and both unrelated children preserved. This is targeted fixture evidence;
+it does not substitute for final validation of the reviewed commit.
+
 The initial private fixture passed all three cases in 32.6 seconds on base
 `9bd5207`. The source integration command then passed its original 27 checks and
 the three joint cases. Each extracted edition independently passed all three from
