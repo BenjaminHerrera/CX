@@ -139,7 +139,8 @@ native and remote transports; they establish no live host or provider behavior.
 
 ## Explicit Codex Parent Delivery Increment
 
-The source increment based on `73f3cd9` adds 25 fake local parent-transport checks:
+The source increment based on `73f3cd9`, with its notification ownership correction,
+has 28 fake local parent-transport checks:
 active-origin/ordinary-owner-turn waiting, main-turn start setup, full-body receipt
 and corruption rejection, more than 32 retained notices and256-record overflow,
 separate UI/native acknowledgement, selected context/revision/alias drift, owner
@@ -152,6 +153,12 @@ projection save. A dead leader with a live same-group child refuses recovery;
 failure cleanup reaps exact fixture-owned children and preserves an unrelated
 process. No uncertain queue operation replays. Brief changes permit read-only
 old-intent receipt reconciliation but cannot renew its dispatch authority.
+Held queue transports also compose with public cancellation, coordinator approval
+and explicit terminal history cleanup without changing the terminal outcome or
+retaining participant claims. A live marked native worker still refuses cleanup;
+the queue retains its separate exact process/intent guards and never replays an
+uncertain send. These cases use production receivers/executors and fake native
+commands, without provider requests.
 
 `tests/workflow-parent-native.cjs` uses installed Codex 0.178.0, an actual remote
 TUI/Unix app-server/queue and a disposable loopback provider. The source receiver

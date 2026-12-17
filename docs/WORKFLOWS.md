@@ -258,6 +258,11 @@ replays an unknown send. Missing proof remains unresolved. Retargeting needs a
 new explicit registration after unknown actions are reconciled. Brief revision
 invalidates the old registration. Parent status is read-only.
 
+Notification transport has its own recorded process identity and group guards;
+it does not count as an implementation participant. Delivery alone cannot change
+a cancelled/completed workflow outcome or retain participant histories. Native
+workers still prevent terminal history cleanup until their processes stop.
+
 Managed native actions use `CX_WORKFLOW_NATIVE_ADAPTER` to load the selected
 profile's authentication and CX/SSH/MCP context for each turn while honoring the
 brief's native permission/sandbox flags. There is no silent raw fallback after a

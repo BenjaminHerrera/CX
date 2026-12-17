@@ -62,6 +62,25 @@ else: raise RuntimeError('Fixture cleanup missing')
  if(stage==='effect'){await until(()=>fs.existsSync(path.join(f.dir,'queue-effect'))||fs.existsSync(path.join(f.dir,'descendant.json')),'actual queue effect');const pid=JSON.parse(fs.readFileSync(marker)).pid;assert(marked(pid));process.kill(pid,'SIGKILL');}
  await until(()=>fs.existsSync(exit),'actual consumer kill');assert.equal(JSON.parse(fs.readFileSync(exit)).code,-9);return {cleanup,marked};
 }
+function localHistory(f){
+ const ownership=require('../container/cx-workflow-sessions.cjs'),repo=path.join(f.dir,'project');fs.mkdirSync(repo);
+ const git=args=>{const result=spawnSync('git',['-C',repo,...args],{encoding:'utf8'});assert.equal(result.status,0,result.stderr);return result.stdout.trim();};
+ git(['init','-q']);fs.writeFileSync(path.join(repo,'source'),'Fixture');git(['add','.']);git(['-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qm','Initial']);
+ process.env.CX_WORKFLOW_CODEX_HISTORY=process.env.CODEX_HOME;
+ Object.assign(f.state,{worktree:repo,base:git(['rev-parse','HEAD']),active:null,next:'review',corrections:3,pending:[],seen:[],coordinator:randomUUID()});
+ f.state.sessions=[{id:f.state.coordinator,agent:'codex',role:'coordinator',status:'waiting',actionId:randomUUID()}];
+ const claim=()=>ownership.claim({root:process.env.CODEX_HOME,agent:'codex',id:f.state.coordinator,workflowId:f.state.id});claim();
+ return {claim,file:path.join(process.env.CODEX_HOME,'cx-workflow-owned',f.state.coordinator+'.json')};
+}
+async function heldQueue(f){
+ await parent.register(f.state,f.target,runtime.captureIdentity,{authorize:true});f.world.turns[0].status='completed';f.state.status='waiting-for-user';f.state.active=null;f.save();
+ const hold=path.join(f.dir,'queue-hold');fs.writeFileSync(hold,'hold');const running=parent.run(f.state.id,f.api);
+ f.cleanup.push(async()=>{fs.rmSync(hold,{force:true});parent.stop(f.state.id);await running;});
+ await until(()=>fs.existsSync(path.join(f.dir,'queue-effect')),'live queue effect');
+ const intent=parent.record(path.join(path.dirname(f.file),'parent.json')).intent;
+ assert(parent.live(intent.process));assert(runtime.groupAlive(intent.process.pid));
+ return {intent,running};
+}
 async function main(){
  await test('explicit owner registration accepts exact active origin without queue/model work',async()=>{const f=await fixture();try{await assert.rejects(parent.register(f.state,f.target,runtime.captureIdentity),/authorize/);const reg=await parent.register(f.state,f.target,runtime.captureIdentity,{authorize:true});assert.equal(reg.target.originTurnId,f.origin);assert.equal(reg.status,'registered');assert.equal(f.queue().length,0);assert(f.world.calls.every(c=>['initialize','thread/read','thread/turns/list'].includes(c.method)));}finally{await f.close();}});
  await test('receiver waits through origin and later owner turns, then verifies full first-input body once',async()=>{const f=await fixture();let running;const controller=new AbortController();try{await parent.register(f.state,f.target,runtime.captureIdentity,{authorize:true});f.state.status='completed';f.state.decisions='Bounded full summary';f.save();running=parent.run(f.state.id,{...f.api,signal:controller.signal});await delay(120);assert.equal(f.queue().length,0);f.world.turns[0].status='completed';const user=randomUUID();f.world.turns.unshift({id:user,status:'inProgress'});await delay(1100);assert.equal(f.queue().length,0);f.world.turns[0].status='completed';await running;running=null;const reg=parent.record(path.join(path.dirname(f.file),'parent.json'));assert.equal(reg.status,'received');assert.equal(reg.lastReceipt.boundary,user);assert.equal(reg.lastReceipt.bodyDigest,parent.hash(f.queue()[0].body));assert.equal(f.queue().length,1);assert(!f.queue()[0].argv.includes('--resume'));assert.equal(parent.projection(f.state.id).parent.pending,0);assert(!fs.existsSync(path.join(process.env.CODEX_HOME,'cx-workflow-owned')));}finally{controller.abort();if(running)await running.catch(()=>{});await f.close();}});
@@ -99,6 +118,39 @@ async function main(){
    console.log=()=>{};running=runtime.main(['parent','run',f.state.id]);await until(()=>parent.projection(f.state.id).parent?.pending===1,'attention notice retained');assert.notEqual(parent.projection(f.state.id).delivery,'received');assert.equal(parent.projection(f.state.id).parent.received,null);assert.equal(f.queue().length,0);
    const ledger=parent.record(path.join(path.dirname(f.file),'parent-notices.json')),ui=parent.record(path.join(process.env.CX_WORKFLOW_PROJECTION_DIR,f.state.id+'.outbox.json'));assert.equal(ledger.latest.status,status);assert.equal(ui.entries.at(-1).id,ledger.latest.id);f.world.turns[0].status='completed';await until(()=>parent.projection(f.state.id).parent?.received,'actual native input receipt');if(status!=='cancelled')await runtime.main(['parent','stop',f.state.id]);await running;running=null;assert.equal(f.queue().length,1);assert(f.queue()[0].body.includes('Status: '+status));
   }finally{console.log=log;if(running){parent.stop(f.state.id);await running.catch(()=>{});}await f.close();}}
+ });
+ await test('public cancel ignores a live notification transport while its own recovery retains exact process guards',async()=>{
+  const f=await fixture();try{
+   const {intent,running}=await heldQueue(f);await runtime.main(['cancel',f.state.id]);
+   const cancelled=f.read();assert.equal(cancelled.status,'cancelled');assert.equal(cancelled.active,null);assert.equal(cancelled.sessions.length,0);assert.equal(cancelled.cancelRequested,true);
+   const regFile=path.join(path.dirname(f.file),'parent.json');assert.deepEqual(parent.record(regFile).intent,intent);assert(parent.live(intent.process));
+   assert(!fs.readFileSync('/proc/'+intent.process.pid+'/environ').toString().split('\0').includes('CX_WORKFLOW_ID='+f.state.id));
+   await assert.rejects(parent.recover(f.state.id,f.api),/still alive/);assert.equal(f.queue().length,1);
+   parent.stop(f.state.id);await running;assert.equal(parent.projection(f.state.id).delivery,'needs-recovery');assert.equal(parent.record(regFile).intent.id,intent.id);
+   await parent.recover(f.state.id,f.api);assert.equal(parent.record(regFile).lastReceipt.attempt,intent.id);assert.equal(f.queue().length,1);assert.equal(f.read().status,'cancelled');
+  }finally{await f.close();}
+ });
+ await test('coordinator approval releases participant histories while a notification queue remains alive',async()=>{
+  const f=await fixture();try{
+   const history=localHistory(f),adapter=path.join(f.dir,'native.cjs'),marker=path.join(f.dir,'native-marker');
+   fs.writeFileSync(adapter,'#!'+process.execPath+'\n'+`const fs=require('node:fs');if(process.argv[2]!=='--cx-workflow-native')process.exit(71);let input='';process.stdin.on('data',x=>input+=x);process.stdin.on('end',()=>{fs.writeFileSync(${JSON.stringify(marker)},process.env.CX_WORKFLOW_ID||'');console.log(JSON.stringify({type:'thread.started',thread_id:${JSON.stringify(f.state.coordinator)}}));console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:JSON.stringify({action:'approve',head:${JSON.stringify(f.state.base)},summary:'Accepted fixture',feedback:''})}}));});`,{mode:0o700});
+   process.env.CX_WORKFLOW_NATIVE_ADAPTER=adapter;f.state.identity=runtime.captureIdentity('codex');f.state.implemented=true;
+   const {intent}=await heldQueue(f);f.state.status='ready';f.save();const completed=await runtime.run(f.state.id);
+   assert.equal(completed.status,'completed');assert.equal(completed.error,undefined);assert.equal(completed.corrections,3);assert.equal(completed.coordinator,f.state.coordinator);assert.equal(completed.accepted.head,f.state.base);assert.equal(completed.sessions.length,1);assert.equal(completed.sessions[0].status,'completed');assert(!fs.existsSync(history.file));
+   assert.equal(fs.readFileSync(marker,'utf8'),f.state.id,'Native actions retain their participant marker');assert(parent.live(intent.process));
+   const accepted=completed.accepted;await runtime.main(['recover',f.state.id,'--reconciled','--cleanup-only']);assert.equal(f.read().status,'completed');assert.deepEqual(f.read().accepted,accepted);assert.equal(f.queue().length,1);
+  }finally{await f.close();}
+ });
+ await test('terminal cleanup ignores only notification transport and still refuses a live marked worker',async()=>{
+  const f=await fixture();let worker;const control=new AbortController();try{
+   const history=localHistory(f);f.state.identity=runtime.captureIdentity('codex');const {intent}=await heldQueue(f);
+   const ready=path.join(f.dir,'worker-ready');worker=runtime.execute([process.execPath,'-e',"require('node:fs').writeFileSync(process.argv[1],'ready');setInterval(()=>{},1000)",ready],{workflowId:f.state.id,signal:control.signal}).catch(error=>error);
+   f.cleanup.push(async()=>{control.abort();await worker;});await until(()=>fs.existsSync(ready),'marked native worker');
+   f.state.status='completed';f.state.accepted={head:f.state.base,revision:f.state.revision,coordinator:f.state.coordinator};f.state.pending=[{key:'retained'}];f.state.seen=['retained'];f.save();const before=fs.readFileSync(f.file,'utf8');
+   await assert.rejects(runtime.main(['recover',f.state.id,'--reconciled','--cleanup-only']),/Workflow child remains alive/);assert.equal(fs.readFileSync(f.file,'utf8'),before);assert(fs.existsSync(history.file));
+   control.abort();assert.match((await worker).message,/interrupted/);
+   await runtime.main(['recover',f.state.id,'--reconciled','--cleanup-only']);const after=f.read();assert.equal(after.status,'completed');assert.deepEqual(after.accepted,f.state.accepted);assert.deepEqual(after.pending,f.state.pending);assert.deepEqual(after.seen,f.state.seen);assert.equal(after.corrections,3);assert(!fs.existsSync(history.file));assert(parent.live(intent.process));assert.equal(f.queue().length,1);
+  }finally{control.abort();if(worker)await worker;await f.close();}
  });
  await test('global target mutex prevents an interleaved run claim from being overwritten by registration',async()=>{
   const f=await fixture(),rename=fs.renameSync;let running,injected=false,interleaved,error;

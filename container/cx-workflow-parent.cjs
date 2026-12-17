@@ -195,7 +195,9 @@ async function run(id,{read,captureIdentity,execute,publish,signal}={}){
           if(current?.id===latest.id&&current.status==='completed'){
             const notice=value.pending[0];reg.intent={id:randomUUID(),noticeId:notice.id,body:notice.body,bodyDigest:notice.bodyDigest,boundary:current.id,phase:'sending',process:null};reg.status='sending';audit(reg,'send-intent',{attempt:reg.intent.id,noticeId:notice.id,boundary:current.id});save();control();
             const argv=['codex',...(state.brief.profile?['--profile',state.brief.profile]:[]),'queue','--remote',reg.target.url,'--thread',reg.target.threadId,'--message',notice.body];
-            const result=await execute(argv,{timeout:10000,signal:controller.signal,workflowId:id,onSpawn:pid=>{reg.intent.process=processIdentity(pid);save();}});
+            // Notification transport is not an implementation participant. Its exact
+            // process/group remains guarded independently by the durable send intent.
+            const result=await execute(argv,{timeout:10000,signal:controller.signal,onSpawn:pid=>{reg.intent.process=processIdentity(pid);save();}});
             reg.intent.phase='submitted';reg.intent.exitCode=result.code;reg.status='submitted';save();if(result.code!==0)throw Error('Native queue outcome requires reconciliation');
           }
         }

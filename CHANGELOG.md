@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Keep parent notification transports separate from native implementation
+  participants so delivery does not invalidate cancellation or completion, or
+  retain participant histories. Uncertain notification sends still require
+  exact process reconciliation and are never replayed automatically.
+
 - Add opt-in durable parent delivery for an explicitly registered local Unix
   Codex remote TUI. Retain unreceived notices independently of Sessions reads,
   wait through parent turns without model polling and verify exact native input
