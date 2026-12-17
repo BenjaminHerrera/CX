@@ -47,15 +47,27 @@ jobs:
           python3 -B tests/session_menu.py
           node tests/sessions.mjs
           node tests/import-sessions.mjs
-      - name: Issue Workflow Checks
-        run: |
-          node tests/workflow.cjs
-          node tests/workflow-github.cjs
-          node tests/workflow-sessions.cjs
-          node tests/workflow-sessions-integration.cjs
-          node tests/codex-config.mjs
-          python3 -B tests/workflow_sessions.py
-          node tests/workflow-native.cjs
+      - name: Workflow Runtime Checks
+        timeout-minutes: 3
+        run: node tests/workflow.cjs
+      - name: GitHub Workflow Checks
+        timeout-minutes: 3
+        run: node tests/workflow-github.cjs
+      - name: Workflow Ownership Checks
+        timeout-minutes: 3
+        run: node tests/workflow-sessions.cjs
+      - name: Workflow Sessions Integration Checks
+        timeout-minutes: 3
+        run: node tests/workflow-sessions-integration.cjs
+      - name: Codex Configuration Checks
+        timeout-minutes: 3
+        run: node tests/codex-config.mjs
+      - name: Workflow Session Menu Checks
+        timeout-minutes: 3
+        run: python3 -B tests/workflow_sessions.py
+      - name: Native Workflow Checks
+        timeout-minutes: 3
+        run: node tests/workflow-native.cjs
       - name: Remote CLI checks
         run: node tests/remote-client.mjs
       - name: Watch checks

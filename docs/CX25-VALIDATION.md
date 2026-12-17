@@ -93,6 +93,15 @@ and ordinary execution still rejecting more than 256 KiB or an unbounded overrid
 The native action timeout remains five minutes. Recovery is explicit and reuses
 that workflow's own coordinator context.
 
+## CI Workflow Suite Diagnostics
+
+The seven workflow suites run as separate named CI steps, each bounded at three
+minutes within the existing fifteen-minute job. The commands, triggers, permissions
+and concurrency policy are unchanged. This exposes which suite stalled and makes
+its failure logs available sooner. A read-only reproduction of the former combined
+step passed all seven commands as a non-root user on `9760b90`; that local pass does
+not establish the cause of the observed hosted-runner stall.
+
 ## Open Full-Issue Gates
 
 Live GitHub write/merge evidence, merge-queue support, live Sessions/service lifecycle validation,
