@@ -90,7 +90,15 @@ approve themselves. Three correction rounds are allowed after the initial
 implementation; another rejected review blocks for an owner decision. Failures,
 permission/auth/quota restrictions and malformed responses retain state for
 explicit recovery. Bounds are one live native action, no recursive dispatch,
-five minutes per action, one hour per runtime, 256 KiB output and bounded events.
+five minutes per action, one hour per runtime and bounded events. Ordinary
+checks, GitHub requests and capability probes have a combined stdout/stderr limit
+of 256 KiB. Native structured JSON streams have a separate hard 2 MiB limit because
+they include tool events as well as the final answer. CX keeps the raw wire stream
+in memory and persists only bounded final summaries, decisions and native identity
+metadata in its workflow artifacts. The native CLI still owns its ordinary durable
+conversation/tool history. Large
+reviews should use targeted file reads and bounded diff sections. Exceeding either
+limit stops the action and retains its context/ownership for explicit recovery.
 Token/subscription balances are not measured. Fresh context removes unrelated
 history; it does not reset quota or guarantee lower total usage.
 

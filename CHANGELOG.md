@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Bound native workflow JSON streams separately at 2 MiB so tool transcripts
+  can accompany a bounded final answer; ordinary command/GitHub output stays
+  capped at 256 KiB and oversized native turns retain explicit recovery state.
+
 - Connect workflow core to managed Sessions: stream/claim native identities,
   protect owned history, publish bounded participant notices, hand off background
   tasks to the independent host service and require verified restart recovery.

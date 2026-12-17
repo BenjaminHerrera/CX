@@ -25,6 +25,7 @@ let input='';process.stdin.on('data',x=>input+=x);process.stdin.on('end',()=>{
  const text=input.includes('role coordinator.')?JSON.stringify({action:process.env.CX_HOOK_ACTION||'wait',head:process.env.CX_HOOK_HEAD,summary:'Bounded fixture decision',feedback:''}):'Fixture implementation';
  const done=()=>{if(cli==='codex')console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text}}));else console.log(JSON.stringify({session_id:id,result:text}));};
  if(cli==='codex')console.log(JSON.stringify({type:'thread.started',thread_id:id}));
+ if(cli==='codex'&&process.env.CX_HOOK_OUTPUT_BYTES)console.log(JSON.stringify({type:'item.completed',item:{type:'command_execution',aggregated_output:'RAW_TOOL_TRANSCRIPT_MARKER'+ 'x'.repeat(Number(process.env.CX_HOOK_OUTPUT_BYTES))}}));
  if(process.env.CX_HOOK_STREAM){const timer=setInterval(()=>{if(fs.existsSync(process.env.CX_HOOK_GATE)){clearInterval(timer);done();}},10);}else done();
 });
 `;
@@ -75,6 +76,24 @@ await test('busy history cleanup retains ownership and never leaks the consumer 
  let current;for(let i=0;i<200;i++){await pause(10);current=JSON.parse(fs.readFileSync(file(s)));if(current.coordinator)break;}assert(current.coordinator);
  const release=ownership.mutation(history('codex'),'codex',[randomUUID()]);fs.writeFileSync(process.env.CX_HOOK_GATE,'finish');let result;try{result=await running;}finally{release();delete process.env.CX_HOOK_STREAM;delete process.env.CX_HOOK_ACTION;}
  assert.equal(result.status,'needs-recovery');assert.equal(claims('codex',s).length,1);assert(!fs.existsSync(path.join(home,s.id,'consumer.lock')));await runtime.main(['recover',s.id,'--reconciled']);assert.throws(()=>ownership.mutation(history('codex'),'codex',[current.coordinator]),/owned/);await runtime.main(['cancel',s.id]);assert.equal(claims('codex',s).length,0);
+});
+await test('native structured tool output above 256 KiB succeeds without wire transcripts in CX artifacts',async()=>{
+ const s=state();s.active=null;s.implemented=true;s.corrections=1;write(s);process.env.CX_HOOK_ACTION='approve';process.env.CX_HOOK_OUTPUT_BYTES=String(384*1024);
+ let result;try{result=await runtime.run(s.id);}finally{delete process.env.CX_HOOK_ACTION;delete process.env.CX_HOOK_OUTPUT_BYTES;}
+ assert.equal(result.status,'completed');assert.equal(result.corrections,1);assert(result.coordinator);assert.equal(result.decisions,'Bounded fixture decision');
+ for(const artifact of [file(s),path.join(home,s.id,'events.jsonl'),path.join(projection,s.id+'.json'),path.join(projection,s.id+'.outbox.json')])assert(!fs.readFileSync(artifact,'utf8').includes('RAW_TOOL_TRANSCRIPT_MARKER'));
+ assert.equal(claims('codex',s).length,0);
+});
+await test('native output above 2 MiB retains context, budget and ownership for explicit recovery',async()=>{
+ const s=state();s.active=null;s.implemented=true;s.corrections=1;write(s);process.env.CX_HOOK_ACTION='approve';process.env.CX_HOOK_OUTPUT_BYTES=String(2*1024*1024+65536);
+ let result;try{result=await runtime.run(s.id);}finally{delete process.env.CX_HOOK_ACTION;delete process.env.CX_HOOK_OUTPUT_BYTES;}
+ assert.equal(result.status,'needs-recovery');assert.match(result.error,/output limit reached \(2097152 bytes\)/);assert.equal(result.corrections,1);assert(result.coordinator);assert.equal(result.active.session,result.coordinator);assert.equal(claims('codex',s).length,1);assert.equal(starts('codex',s).length,0);
+ assert.throws(()=>ownership.mutation(history('codex'),'codex',[result.coordinator]),/owned/);assert(!fs.readFileSync(file(s),'utf8').includes('RAW_TOOL_TRANSCRIPT_MARKER'));assert(!fs.existsSync(path.join(home,s.id,'consumer.lock')));
+ await runtime.main(['recover',s.id,'--reconciled']);const recovered=JSON.parse(fs.readFileSync(file(s)));assert.equal(recovered.coordinator,result.coordinator);assert.equal(recovered.corrections,1);assert.equal(recovered.status,'ready');await runtime.main(['cancel',s.id]);
+});
+await test('ordinary executor keeps 256 KiB bound and refuses unbounded overrides',async()=>{
+ await assert.rejects(runtime.execute([process.execPath,'-e',"process.stdout.write('x'.repeat(300*1024))"]),/output limit reached \(262144 bytes\)/);
+ for(const outputLimit of [Infinity,2*1024*1024+1])await assert.rejects(runtime.execute([process.execPath,'-e','process.exit(0)'],{outputLimit}),/bounded at 2 MiB/);
 });
 await test('verified service restart clears stale namespace PIDs only through explicit recovery',async()=>{
  const s=state();s.status='ready';s.watcher=process.pid;s.consumer=process.pid;s.active={pid:process.pid,events:[{key:'saved',event:{event:'review'}}]};write(s);fs.writeFileSync(path.join(home,s.id,'consumer.lock'),String(process.pid),{mode:0o600});

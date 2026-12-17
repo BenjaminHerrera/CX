@@ -76,6 +76,23 @@ results, without live provider, Docker or parent-notification evidence.
 inspection rejects reserved MCP keys in tables, inline/quoted keys and CLI
 overrides while retaining owner instructions; it makes no model or MCP calls.
 
+## Native Stream Bound Regression
+
+An owner-run Codex 0.178.0 coordinator on the selected personal subscription
+profile consumed actual PR feedback but stopped at the former 256 KiB combined
+output limit. Metadata-only inspection counted six tool calls with 150076 bytes
+of combined tool results (largest 41511 bytes); structured protocol events and
+overhead pushed the wire stream over the old cap. No tool text or hidden reasoning
+was copied into this record. This observation is not subscription-tier entitlement
+or full-workflow completion evidence.
+
+`tests/workflow-sessions-integration.cjs` now checks a native JSON tool stream
+above 256 KiB completing without wire transcript persistence in CX artifacts, a stream above the hard
+2 MiB bound stopping with coordinator identity/budget/history ownership retained,
+and ordinary execution still rejecting more than 256 KiB or an unbounded override.
+The native action timeout remains five minutes. Recovery is explicit and reuses
+that workflow's own coordinator context.
+
 ## Open Full-Issue Gates
 
 Live GitHub write/merge evidence, merge-queue support, live Sessions/service lifecycle validation,
