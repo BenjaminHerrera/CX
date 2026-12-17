@@ -7,7 +7,7 @@ const path = require('node:path');
 const http = require('node:http');
 const {spawnSync} = require('node:child_process');
 const {randomUUID} = require('node:crypto');
-const {native, capabilities, run, main} = require('../container/cx-workflow');
+const {native, capabilities, captureIdentity, run, main} = require('../container/cx-workflow');
 
 if (process.env.CX_NATIVE_WORKFLOW !== '1') {
   console.log('SKIP native workflow: set CX_NATIVE_WORKFLOW=1 to use disposable homes and loopback providers.');
@@ -118,7 +118,7 @@ function replaceEnvironment(values) {
 function state(platform, workspace, objective) {
   const id = randomUUID();
   fs.mkdirSync(path.join(process.env.CX_WORKFLOW_HOME, id), {mode:0o700});
-  return {id, revision:1, base:head, worktree:workspace, active:{}, coordinator:null,
+  return {id, revision:1, base:head, worktree:workspace, identity:captureIdentity(platform), active:{}, coordinator:null,
     decisions:'CX_ACCEPTED_PROJECT_DECISION', brief:{platform,
       model:platform === 'codex' ? 'fixture' : 'claude-sonnet-4-6',
       task:objective, objective, repository:workspace, base:head,

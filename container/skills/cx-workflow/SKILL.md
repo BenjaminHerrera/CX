@@ -36,7 +36,10 @@ Use `pause ID` or `cancel ID` for this workflow only. After interruption inspect
 recorded actions, worker process groups and dirty work before `recover ID
 --reconciled`, then `run ID`. Recovery never automatically replays an uncertain
 action. Existing task identity records prevent starting a second coordinator;
-continue the existing workflow instead.
+continue the existing workflow instead. Run, resume and recovery require the
+original selected platform/account/auth mode and native home/profile context.
+Changed or missing bindings are refused before dispatch; migration is unsupported.
+Never move a workflow between same-label remounted accounts or billing modes.
 
 This preview supports reviewed local artifacts. Push, PR creation and merge,
 Sessions menu grouping and main-chat notifications are not implemented. The

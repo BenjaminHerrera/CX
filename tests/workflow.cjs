@@ -21,7 +21,8 @@ if(process.argv.includes('--version')){console.log('codex-cli fixture');process.
 if(process.argv.includes('--help')){console.log('--json resume');process.exit();}
 let input='';process.stdin.on('data',x=>input+=x);process.stdin.on('end',()=>{
  const role=input.includes('role coordinator.')?'coordinator':'implementer';
- fs.appendFileSync(process.env.CX_FIXTURE_INPUT,JSON.stringify({role,args:process.argv.slice(2),input})+'\\n');
+ fs.appendFileSync(process.env.CX_FIXTURE_INPUT,JSON.stringify({role,args:process.argv.slice(2),input,account:process.env.CX_ACCOUNT,auth:process.env.CX_AUTH_MODE,platform:process.env.CX_AGENT,nativeHome:process.env.CODEX_HOME})+'\\n');
+ if(process.env.CX_FIXTURE_MODE==='descendant' && role==='implementer'){require('node:child_process').spawn(process.execPath,['-e',"process.on('SIGTERM',()=>{});require('node:fs').writeFileSync(process.env.CX_FIXTURE_DESCENDANT,String(process.pid));setInterval(()=>{},1000)"],{stdio:'ignore'});setInterval(()=>{},1000);return;}
  if(process.env.CX_FIXTURE_MODE==='sleep' && role==='implementer'){setInterval(()=>{},1000);return;}
  if(process.env.CX_FIXTURE_MODE==='fail' && role==='implementer')process.exit(1);
  const head=cp.execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim();
@@ -30,6 +31,7 @@ let input='';process.stdin.on('data',x=>input+=x);process.stdin.on('end',()=>{
  const countFile=path.join(process.cwd(),'.git-fixture-review');
  const count=Number(fs.existsSync(process.env.CX_FIXTURE_COUNT)?fs.readFileSync(process.env.CX_FIXTURE_COUNT):0);
  fs.writeFileSync(process.env.CX_FIXTURE_COUNT,String(count+1));
+ if((process.env.CX_FIXTURE_MODE==='review-feedback'&&count===0)||(process.env.CX_FIXTURE_MODE==='approval-feedback'&&count===1))fs.appendFileSync(process.env.CX_FIXTURE_SPOOL,JSON.stringify({event:'review_comment',deliveryId:'arrived-during-review',data:{body:'PENDING_REVIEW_MARKER'}})+'\\n');
  const action=count===0?'implement':process.env.CX_FIXTURE_MODE==='corrections'?'revise':process.env.CX_FIXTURE_MODE==='wait'&&count===1?'wait':'approve';
  text=JSON.stringify({action,head,summary:'Fixture verdict',feedback:'Stay in accepted scope'});
  }
@@ -44,7 +46,7 @@ let passed=0;
 async function test(name,fn){await fn();console.log('PASS '+name);passed++;}
 function fixture(brief={...baseBrief}){
  const id=randomUUID(),dir=path.join(storage,id);fs.mkdirSync(dir,{mode:0o700});
- const state={id,revision:1,brief,base:head,worktree:repo,status:'ready',next:'review',coordinator:null,decisions:'',corrections:0,pending:[],seen:[],active:null};
+ const state={id,identity:workflow.captureIdentity(brief.platform,brief.profile || null),revision:1,brief,base:head,worktree:repo,status:'ready',next:'review',coordinator:null,decisions:'',corrections:0,pending:[],seen:[],active:null};
  fs.writeFileSync(path.join(dir,'state.json'),JSON.stringify(state));return state;
 }
 function reset(mode=''){fs.writeFileSync(process.env.CX_FIXTURE_COUNT,'0');fs.writeFileSync(process.env.CX_FIXTURE_INPUT,'');process.env.CX_FIXTURE_MODE=mode;}
@@ -156,6 +158,55 @@ await test('read-only brief validation records original instructions without dis
 });
 await test('failure to persist spawned action terminates the child',async()=>{
  await assert.rejects(workflow.execute([process.execPath,'-e','setInterval(()=>{},1000)'],{onSpawn(){throw Error('fixture');}}),/persist/);
+});
+await test('pending feedback remains for the coordinator across implementer dispatch',async()=>{
+ reset();fs.writeFileSync(process.env.CX_FIXTURE_COUNT,'1');const state=fixture();state.next='implement';workflow.enqueue(state,{event:'review_comment',deliveryId:'queued-before-implementation',data:{body:'PENDING_REVIEW_MARKER'}});
+ const result=await workflow.run(state.id);assert.equal(result.status,'completed');
+ const rows=fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8').trim().split('\n').map(JSON.parse);assert(!rows[0].input.includes('PENDING_REVIEW_MARKER'));assert(rows[1].input.includes('PENDING_REVIEW_MARKER'));
+ for(const mode of ['review-feedback','approval-feedback']){
+ reset(mode);const current=fixture();process.env.CX_FIXTURE_SPOOL=path.join(storage,current.id,'watch-events.jsonl');
+ const completed=await workflow.run(current.id);assert.equal(completed.status,'completed');assert.equal(completed.pending.length,0);
+ const prompts=fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8').trim().split('\n').map(JSON.parse);const reviews=prompts.filter(x=>x.role==='coordinator');
+ assert.equal(reviews.length,mode==='review-feedback'?2:3);assert(reviews.at(-1).input.includes('PENDING_REVIEW_MARKER'));
+ }
+ delete process.env.CX_FIXTURE_SPOOL;
+});
+await test('public controls bind the selected account, auth mode and platform before mutation',async()=>{
+ const keys=['CX_AGENT','CX_ACCOUNT','CX_AUTH_MODE','CODEX_HOME','HOME'];const original=Object.fromEntries(keys.map(key=>[key,process.env[key]]));
+ try{
+ process.env.CX_AGENT='codex';process.env.CX_ACCOUNT='account-a';process.env.CX_AUTH_MODE='subscription';
+ reset('wait');const briefFile=path.join(temp,'bound-brief.json');fs.writeFileSync(briefFile,JSON.stringify({...baseBrief,task:'bound-account'}));
+ const output=console.log;let authorized;console.log=text=>{const value=JSON.parse(text);if(value.id)authorized=value;};try{await workflow.main(['start','--brief',briefFile,'--authorize']);}finally{console.log=output;}
+ const id=authorized.id,file=path.join(storage,id,'state.json');const initial=fs.readFileSync(file,'utf8');const inputs=fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8');const bound=JSON.parse(initial);
+ assert.equal(bound.identity.account,'account-a');assert.equal(bound.identity.authMode,'subscription');assert.equal(bound.status,'waiting-for-user');
+ for(const [key,changed] of [['CX_ACCOUNT','account-b'],['CX_AUTH_MODE','api-key'],['CX_AGENT','claude'],['CODEX_HOME','/different-native-home'],['HOME','/different-home']]){
+ const before=process.env[key];process.env[key]=changed;
+ for(const command of ['run','resume','recover'])await assert.rejects(workflow.main([command,id,...(command==='recover'?['--reconciled']:[])]),/identity changed/);
+ assert.equal(fs.readFileSync(file,'utf8'),initial);assert.equal(fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8'),inputs);assert(!fs.existsSync(path.join(storage,id,'consumer.lock')));assert(!fs.existsSync(path.join(storage,id,'recovery.lock')));
+ if(before===undefined)delete process.env[key];else process.env[key]=before;
+ }
+ const rows=inputs.trim().split('\n').map(JSON.parse);assert(rows.every(row=>row.account==='account-a'&&row.auth==='subscription'&&row.platform==='codex'));
+ const legacy=fixture();delete legacy.identity;fs.writeFileSync(path.join(storage,legacy.id,'state.json'),JSON.stringify(legacy));await assert.rejects(workflow.main(['recover',legacy.id,'--reconciled']),/identity changed or missing/);
+ }finally{for(const key of keys){if(original[key]===undefined)delete process.env[key];else process.env[key]=original[key];}}
+});
+await test('abort waits for TERM-ignoring descendants after the group leader exits',async()=>{
+ const pidFile=path.join(temp,'descendant-pid');const script=path.join(temp,'leader.cjs');
+ fs.writeFileSync(script,`const cp=require('node:child_process');cp.spawn(process.execPath,['-e',"process.on('SIGTERM',()=>{});require('node:fs').writeFileSync(process.argv[1],String(process.pid));setInterval(()=>{},1000)",process.argv[2]],{stdio:'ignore'});setInterval(()=>{},1000);`);
+ const controller=new AbortController();const action=workflow.execute([process.execPath,script,pidFile],{signal:controller.signal});
+ for(let i=0;i<100&&!fs.existsSync(pidFile);i++)await new Promise(r=>setTimeout(r,20));assert(fs.existsSync(pidFile));const descendant=Number(fs.readFileSync(pidFile,'utf8'));const started=Date.now();
+ try{controller.abort();await assert.rejects(action,/interrupted/);assert(Date.now()-started>=1900);assert(Date.now()-started<4500);
+ let running=false;try{const stat=fs.readFileSync('/proc/'+descendant+'/stat','utf8');running=stat.slice(stat.lastIndexOf(')')+2).split(' ')[0]!=='Z';}catch(error){if(error.code!=='ENOENT')throw error;}assert.equal(running,false);
+ }finally{try{process.kill(descendant,'SIGKILL');}catch{}}
+});
+await test('public pause/cancel finish owned descendant termination before returning state',async()=>{
+ for(const action of ['pause','cancel']){
+ reset('descendant');const state=fixture();const pidFile=path.join(temp,action+'-descendant');process.env.CX_FIXTURE_DESCENDANT=pidFile;const running=workflow.run(state.id);
+ for(let i=0;i<100&&!fs.existsSync(pidFile);i++)await new Promise(r=>setTimeout(r,20));assert(fs.existsSync(pidFile));const pid=Number(fs.readFileSync(pidFile,'utf8'));
+ try{await workflow.main([action,state.id]);const result=await running;assert.equal(result.status,action==='pause'?'paused':'cancelled');
+ let live=false;try{const stat=fs.readFileSync('/proc/'+pid+'/stat','utf8');live=stat.slice(stat.lastIndexOf(')')+2).split(' ')[0]!=='Z';}catch(error){if(error.code!=='ENOENT')throw error;}assert.equal(live,false);
+ }finally{try{process.kill(pid,'SIGKILL');}catch{}}
+ }
+ delete process.env.CX_FIXTURE_DESCENDANT;
 });
 await test('abort escalates immediately for TERM-ignoring native worker',async()=>{
  const controller=new AbortController();setTimeout(()=>controller.abort(),200);const begin=Date.now();

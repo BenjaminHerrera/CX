@@ -10,6 +10,9 @@ Codex worker on `feature/cx-25-issue-workflows`.
 - `node tests/workflow.cjs`: authorization, fresh/resumed roles, exact-SHA
   acceptance, required checks, three corrections, durable event identities,
   recovery, busy worker refusal, quiet waiting, spool replay and bounded abort.
+  Draft correction regressions cover feedback arriving across implementation and
+  approval, selected account/auth/platform/home drift through public controls, and
+  public pause/cancel with a TERM-ignoring descendant after its leader exits.
 - `CX_NATIVE_WORKFLOW=1 node tests/workflow-native.cjs`: real Codex 0.178.0 and
   Claude Code 2.1.323, disposable native homes and loopback providers. Initial
   Issue B inputs exclude Issue A/parent markers, preserve project instructions

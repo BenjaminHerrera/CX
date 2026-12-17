@@ -5,7 +5,9 @@
 - Add the CX-25 local issue workflow preview: accepted briefs, isolated worktrees,
   persistent native coordinator review, fresh implementers, bounded corrections,
   durable watcher delivery and explicit recovery. Include managed skills for both
-  CLIs. GitHub merge, Sessions grouping and live subscription gates remain open.
+  CLIs. Preserve pending coordinator feedback through implementation, complete
+  process-group shutdown before pause/cancel and bind continuation to the selected
+  account/auth/native profile context. GitHub merge, Sessions grouping and live subscription gates remain open.
 
 ## 2.3.0 — 2026-12-04
 

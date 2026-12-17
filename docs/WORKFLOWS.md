@@ -60,7 +60,10 @@ older Codex configurations should incorporate the short workflow guidance from
 Use `cx-workflow list`, `status ID` and `events ID` for inspectable state,
 accepted briefs, bounded handoffs, check results, action IDs and errors.
 `pause ID` interrupts only this workflow's current action; `cancel ID` stops its
-workers and watcher. Neither removes the worktree, dirty changes, drafts or
+workers and watcher. Interrupted native/check process groups receive SIGTERM,
+then SIGKILL after two seconds if necessary. The runtime waits for live group
+members to stop before reporting the paused/cancelled state, even when the direct
+CLI leader exits first. Unreconciled groups retain an explicit error. Neither removes the worktree, dirty changes, drafts or
 other assistants. Closing a view does not stop an independent runtime process;
 exiting its container or host does. A background process cannot survive host
 shutdown. Main-chat notifications are unavailable; inspect status explicitly.
@@ -96,6 +99,16 @@ Raw stderr/tool transcripts and hidden reasoning are not saved. Known secret
 environment values are rejected from briefs and redacted from bounded summaries;
 this cannot identify every possible secret, so never put credentials in artifacts.
 
+Start persists nonsecret platform, `CX_ACCOUNT`, `CX_AUTH_MODE`, native home,
+history/home paths, optional named profile and available data-root context.
+`run`, `resume` and `recover` reject a changed or missing binding before state
+mutation or native dispatch. Use the same selected account and authentication
+mode; there is no profile migration command. Earlier preview states without a
+binding remain inspectable but cannot resume/recover. This binds declared CX
+selection and paths, not the provider identity inside credential files. Credentials
+are never read to establish it; a same-label account remounted at identical paths
+without a distinct data-root identity cannot be detected and is unsupported.
+
 After a restart, inspect `status`, `events`, child processes and dirty work.
 `recover ID --reconciled` refuses a live recorded consumer or worker group,
 requeues interrupted observations, invalidates acceptance and returns to review.
@@ -112,7 +125,10 @@ entry. Runtime delivery IDs survive queue replay, while repeated content transit
 receive different identities. Restart replay is deduplicated without observation timestamps; same-head
 CI generations remain distinct. Spools are bounded at 8 MiB and event state at
 4096 unique events/256 pending observations. Capacity errors stop for inspection.
-Standalone `cx-watch` retains its command syntax and output.
+Only coordinator turns consume pending observations. Observations arriving during
+implementation remain queued for review; observations arriving during an approving
+review force another coordinator evaluation before acceptance. Standalone
+`cx-watch` retains its command syntax and output.
 
 Applicable original ancestor/root AGENTS and Claude instruction sources are
 fingerprinted at start and their source paths deliberately included in focused

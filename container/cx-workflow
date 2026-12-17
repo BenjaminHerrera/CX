@@ -71,29 +71,68 @@ function validateBrief(brief) {
   for (const [key,value] of Object.entries(process.env)) if (/(TOKEN|SECRET|PASSWORD|API_KEY)$/.test(key) && value.length >= 8 && encoded.includes(value)) throw Error('Brief contains a credential value');
   return brief;
 }
+function captureIdentity(platform, profile = null) {
+  const env=process.env;
+  return {platform, selectedPlatform:env.CX_AGENT || platform, account:env.CX_ACCOUNT || null,
+    authMode:env.CX_AUTH_MODE || null, home:env.HOME || null, dataHome:env.CX_DATA_HOME || null,
+    nativeHome:(platform==='codex'?env.CODEX_HOME:env.CLAUDE_CONFIG_DIR) || null,
+    historyHome:platform==='codex'?(env.CODEX_SQLITE_HOME || null):null, profile};
+}
+function assertIdentity(state) {
+  if(!state.identity || JSON.stringify(state.identity)!==JSON.stringify(captureIdentity(state.brief.platform,state.brief.profile || null)))
+    throw Error('Workflow account/platform/auth or native home/profile identity changed or missing; migration is unsupported');
+  if(state.identity.selectedPlatform!==state.brief.platform)throw Error('Workflow platform differs from selected platform');
+}
+function groupAlive(pid) {
+  if(!pid)return false;
+  try{process.kill(-pid,0);}catch(error){if(error.code==='ESRCH')return false;throw error;}
+  if(!fs.existsSync('/proc'))return true;
+  // kill(0) includes unreaped zombies, which cannot execute or write. Inspect live members.
+  for(const entry of fs.readdirSync('/proc').filter(x=>/^\d+$/.test(x))){
+    try{const stat=fs.readFileSync('/proc/'+entry+'/stat','utf8');const fields=stat.slice(stat.lastIndexOf(')')+2).split(' ');
+      if(Number(fields[2])===pid && fields[0]!=='Z')return true;
+    }catch(error){if(error.code!=='ENOENT' && error.code!=='ESRCH')throw error;}
+  }
+  return false;
+}
 async function execute(argv, {cwd, input = '', signal, timeout = 300000, onSpawn, workflowId} = {}) {
   if(signal?.aborted)throw Error('Action interrupted; reconcile before recovery');
   return new Promise((resolve,reject)=>{
     const child = spawn(argv[0], argv.slice(1), {cwd, env:{...process.env,...(workflowId?{CX_WORKFLOW_ID:workflowId}:{})}, detached:true, stdio:['pipe','pipe','pipe']});
-    let out = '', size = 0, failure;
-    const stop = () => { try { process.kill(-child.pid, 'SIGTERM'); } catch {} };
-    let killTimer;
-    const terminate = () => {stop();killTimer ||= setTimeout(()=>{try {process.kill(-child.pid,'SIGKILL');}catch{}},2000);};
-    const timer = setTimeout(()=>{failure = Error('Action runtime limit reached');terminate();}, timeout);
-    const hard = setTimeout(()=>{try {process.kill(-child.pid,'SIGKILL');} catch {}}, timeout + 2000);
-    const abort = () => {failure = Error('Action interrupted; reconcile before recovery');terminate();};
-    signal?.addEventListener('abort', abort, {once:true});
-    if (signal?.aborted) abort();
-    for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk=>{
-      size += chunk.length;
-      if(size > LIMIT) { failure = Error('Action output limit reached'); terminate(); }
-      else if(stream === child.stdout) out += chunk;
+    let out = '', size = 0, failure, killTimer, terminatingAt;
+    const terminate = () => {
+      if(terminatingAt)return;
+      terminatingAt=Date.now();
+      try {process.kill(-child.pid,'SIGTERM');}catch{}
+      killTimer=setTimeout(()=>{try{process.kill(-child.pid,'SIGKILL');}catch{}},2000);
+    };
+    const timer=setTimeout(()=>{failure=Error('Action runtime limit reached');terminate();},timeout);
+    const abort=()=>{failure=Error('Action interrupted; reconcile before recovery');terminate();};
+    signal?.addEventListener('abort',abort,{once:true});if(signal?.aborted)abort();
+    for(const stream of [child.stdout,child.stderr])stream.on('data',chunk=>{
+      size+=chunk.length;
+      if(size>LIMIT){failure=Error('Action output limit reached');terminate();}
+      else if(stream===child.stdout)out+=chunk;
       // Never persist raw stderr/tool transcripts or credential-bearing errors.
     });
-    try {onSpawn?.(child.pid);}catch {failure=Error('Cannot persist action identity');terminate();}
+    try{onSpawn?.(child.pid);}catch{failure=Error('Cannot persist action identity');terminate();}
     child.stdin.on('error',()=>{});child.stdin.end(input);
-    child.on('error',()=>{failure = Error('Cannot launch native action');});
-    child.on('close',code=>{clearTimeout(timer);clearTimeout(hard);clearTimeout(killTimer);signal?.removeEventListener('abort',abort);failure ? reject(failure) : resolve({code,out});});
+    child.on('error',()=>{failure=Error('Cannot launch native action');});
+    child.on('exit',()=>{try{if(groupAlive(child.pid))terminate();}catch{failure=Object.assign(Error('Cannot reconcile owned process group'),{unreconciledGroup:true});terminate();}});
+    child.on('close',async code=>{
+      clearTimeout(timer);
+      try{
+        if(groupAlive(child.pid))terminate();
+        // Leader closure is not descendant completion. Keep escalation active until all live
+        // group members stop; in particular, detached stdio must not cancel the SIGKILL timer.
+        while(groupAlive(child.pid)){
+          if(Date.now()-terminatingAt>4000)throw Error('Owned process group remains active; reconciliation required');
+          await new Promise(resolve=>setTimeout(resolve,25));
+        }
+      }catch(error){failure=Object.assign(error,{unreconciledGroup:true});}
+      clearTimeout(killTimer);signal?.removeEventListener('abort',abort);
+      failure?reject(failure):resolve({code,out});
+    });
   });
 }
 async function capabilities(platform, policy = {}) {
@@ -129,6 +168,7 @@ function prompt(state, role, context) {
     instructions + `Accepted brief:\n${JSON.stringify(state.brief)}\nFocused handoff:\n${JSON.stringify(context)}\n`;
 }
 async function native(state, role, context, signal) {
+  assertIdentity(state);
   const cli = state.brief.platform;
   let args;
   const resume = role === 'coordinator' && state.coordinator;
@@ -182,11 +222,12 @@ function enqueue(state, event) {
   state.seen.push(key);state.pending.push({key,event});save(state);journal(state,'event-pending',{key});return true;
 }
 async function run(id) {
+  assertIdentity(read(id));
   privateDir(root());privateDir(location(id));
   const lock = path.join(location(id),'consumer.lock');
   const fd = fs.openSync(lock,'wx',0o600);fs.writeFileSync(fd,String(process.pid));fs.closeSync(fd);
   let state;
-  try {state=read(id);if(state.active || !['ready','waiting'].includes(state.status) || state.watcher)throw Error('Workflow requires explicit recovery or is not runnable');}
+  try {state=read(id);assertIdentity(state);if(state.active || !['ready','waiting'].includes(state.status) || state.watcher)throw Error('Workflow requires explicit recovery or is not runnable');}
   catch(error){fs.unlinkSync(lock);throw error;}
   let watcher, wake, watchFailure, childController;
   const spool=path.join(location(id),'watch-events.jsonl');
@@ -206,6 +247,7 @@ async function run(id) {
       watcher.on('exit',()=>{watchFailure=true;wake?.();});
     }
     while(!terminal.has(state.status) && !stop.signal.aborted) {
+      drain();
       const control = path.join(location(id),'control.json');
       if(fs.existsSync(control)) {
         const request = JSON.parse(fs.readFileSync(control,'utf8'));fs.unlinkSync(control);
@@ -218,7 +260,7 @@ async function run(id) {
       }
       const phase = state.next || 'review';
       const head = git(state.worktree,['rev-parse','HEAD']);
-      const delivered = state.pending.splice(0); // acknowledgement persisted with action intent
+      const delivered = phase==='review'?state.pending.splice(0):[]; // acknowledgement persisted with action intent
       state.active = {id:randomUUID(),phase,head,eventKeys:delivered.map(x=>x.key),events:delivered};
       save(state);journal(state,'action-start',state.active);
       childController = new AbortController();
@@ -237,7 +279,11 @@ async function run(id) {
           const decision = await native(state,'coordinator',{head,base:state.base,report:state.report,checks:state.checks,events:delivered,decisions:state.decisions},childController.signal);
           if(decision.head!==git(state.worktree,['rev-parse','HEAD']))throw Error('Head changed during review');
           state.decisions = redact(decision.summary);state.feedback=redact(decision.feedback);
-          if(decision.action==='approve')accept(state,decision,head);
+          if(decision.action==='approve'){
+            drain();
+            if(state.pending.length){state.status='ready';state.next='review';}
+            else accept(state,decision,head);
+          }
           else if(decision.action==='blocked')state.status='blocked';
           else if(decision.action==='wait'){state.status='waiting';state.next='review';}
           else {
@@ -252,7 +298,10 @@ async function run(id) {
     if(stop.signal.aborted && !terminal.has(state.status))state.status='interrupted';
   } catch(error) {
     const control=path.join(location(id),'control.json');
-    if(fs.existsSync(control)){const request=JSON.parse(fs.readFileSync(control,'utf8'));fs.unlinkSync(control);state.status=request.action==='cancel'?'cancelled':'paused';}
+    if(fs.existsSync(control)){const request=JSON.parse(fs.readFileSync(control,'utf8'));fs.unlinkSync(control);
+      if(error.unreconciledGroup){state.status='needs-recovery';state.requestedControl=request.action;}
+      else state.status=request.action==='cancel'?'cancelled':'paused';
+    }
     else state.status='needs-recovery';
     state.error=redact(error.message);journal(state,'error',{message:state.error});
   } finally {
@@ -293,7 +342,7 @@ async function main(args) {
     const ownerFd=fs.openSync(ownership,'wx',0o600);fs.closeSync(ownerFd);
     const identity=randomUUID(),dir=location(identity);privateDir(dir);fs.writeFileSync(ownership,identity);
     const worktree=path.join(dir,'worktree');
-    const state={id:identity,revision:1,brief,instructions,base,worktree,status:'initializing',next:'review',coordinator:null,decisions:'',corrections:0,pending:[],seen:[],active:null,capabilities:detected};
+    const state={id:identity,identity:captureIdentity(brief.platform,brief.profile || null),revision:1,brief,instructions,base,worktree,status:'initializing',next:'review',coordinator:null,decisions:'',corrections:0,pending:[],seen:[],active:null,capabilities:detected};
     save(state);
     try{git(brief.repository,['worktree','add','-b','cx-workflow/'+identity,worktree,base]);state.status='ready';}catch(error){state.status='needs-recovery';state.error=error.message;save(state);throw error;}
     save(state);journal(state,'authorized',{revision:1,base});console.log(JSON.stringify(state,null,2));
@@ -318,6 +367,7 @@ async function main(args) {
     return;
   }
   if(command==='recover') {
+    assertIdentity(state);
     if(!rest.includes('--reconciled'))throw Error('Inspect actions/worktree/events and reconcile unknown outcomes before --reconciled');
     const recoveryLock=path.join(location(id),'recovery.lock');
     const recoveryFd=fs.openSync(recoveryLock,'wx',0o600);fs.writeFileSync(recoveryFd,String(process.pid));fs.closeSync(recoveryFd);
@@ -329,7 +379,7 @@ async function main(args) {
         fs.unlinkSync(lock);
       }
       const consumerFd=fs.openSync(lock,'wx',0o600);fs.writeFileSync(consumerFd,String(process.pid));fs.closeSync(consumerFd);ownsConsumer=true;
-      state=read(id);
+      state=read(id);assertIdentity(state);
       if(['completed','cancelled'].includes(state.status))throw Error('Terminal workflows cannot be recovered');
       if(fs.existsSync('/proc'))for(const entry of fs.readdirSync('/proc').filter(x=>/^\d+$/.test(x))){
         if(Number(entry)===process.pid)continue;
@@ -344,9 +394,10 @@ async function main(args) {
     } finally {if(ownsConsumer)fs.unlinkSync(lock);fs.unlinkSync(recoveryLock);}
   }
   if(command==='resume') {
+    assertIdentity(state);
     const fd=fs.openSync(lock,'wx',0o600);fs.writeFileSync(fd,String(process.pid));fs.closeSync(fd);
     try {
-      state=read(id);
+      state=read(id);assertIdentity(state);
       if(state.active)throw Error('Interrupted action requires explicit recovery');
       if(!['paused','waiting-for-user'].includes(state.status))throw Error('Workflow cannot resume');
       state.status='ready';save(state);
@@ -355,5 +406,5 @@ async function main(args) {
   }
   throw Error('Unknown workflow command');
 }
-module.exports={validateBrief,prompt,accept,enqueue,native,capabilities,execute,run,main};
+module.exports={captureIdentity,validateBrief,prompt,accept,enqueue,native,capabilities,execute,run,main};
 if(require.main===module)main(process.argv.slice(2)).catch(error=>{console.error('cx-workflow: '+redact(error.message));process.exitCode=1;});
