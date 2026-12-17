@@ -204,6 +204,7 @@ await test('public pause/cancel finish owned descendant termination before retur
  for(let i=0;i<100&&!fs.existsSync(pidFile);i++)await new Promise(r=>setTimeout(r,20));assert(fs.existsSync(pidFile));const pid=Number(fs.readFileSync(pidFile,'utf8'));
  try{await workflow.main([action,state.id]);const result=await running;assert.equal(result.status,action==='pause'?'paused':'cancelled');
  let live=false;try{const stat=fs.readFileSync('/proc/'+pid+'/stat','utf8');live=stat.slice(stat.lastIndexOf(')')+2).split(' ')[0]!=='Z';}catch(error){if(error.code!=='ENOENT')throw error;}assert.equal(live,false);
+ if(action==='pause'){await workflow.main(['recover',state.id,'--reconciled']);const recovered=JSON.parse(fs.readFileSync(path.join(storage,state.id,'state.json')));assert.equal(recovered.status,'ready');}
  }finally{try{process.kill(pid,'SIGKILL');}catch{}}
  }
  delete process.env.CX_FIXTURE_DESCENDANT;

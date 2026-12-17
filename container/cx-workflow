@@ -386,7 +386,7 @@ async function main(args) {
         try{const env=fs.readFileSync('/proc/'+entry+'/environ').toString().split('\0');if(env.includes('CX_WORKFLOW_ID='+state.id))throw Object.assign(Error('Workflow child remains alive; reconcile process '+entry),{workflowBusy:true});}catch(error){if(error.workflowBusy)throw error;}
       }
       if(state.watcher){try{process.kill(state.watcher,0);throw Error('Recorded watcher is still alive; stop and reconcile it first');}catch(error){if(error.code!=='ESRCH')throw error;}}
-      if(state.active?.pid){try{process.kill(-state.active.pid,0);throw Error('Recorded worker group is still alive; reconcile first');}catch(error){if(error.code!=='ESRCH')throw error;}}
+      if(state.active?.pid && groupAlive(state.active.pid))throw Error('Recorded worker group is still alive; reconcile first');
       if(!fs.existsSync(state.worktree))throw Error('Missing worktree; reconcile interrupted initialization first');
       state.watcher=null;
       if(state.active?.events)state.pending.unshift(...state.active.events);
