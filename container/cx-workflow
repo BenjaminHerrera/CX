@@ -512,7 +512,7 @@ async function main(args) {
         if(state.github&&!mergePending)state.github.review=null;
       }
       if(state.active?.events)state.pending.unshift(...state.active.events);
-      state.active=null;state.status=state.cancelRequested?'cancelled':state.requestedControl==='pause'?'paused':mergePending?'waiting':'ready';state.next='review';state.accepted=null;journal(state,'explicit-recovery');finishOwnership(state);save(state);if(state.status!=='needs-recovery')workflowSessions.acknowledgeRestart(state);return;
+      state.active=null;state.status=state.cancelRequested?'cancelled':state.requestedControl==='pause'?'paused':mergePending?'waiting':'ready';state.next='review';state.accepted=null;const previousError=state.error||null;state.error=null;journal(state,'explicit-recovery',{previousError});finishOwnership(state);save(state);if(state.status!=='needs-recovery')workflowSessions.acknowledgeRestart(state);return;
     } finally {if(ownsConsumer)fs.unlinkSync(lock);fs.unlinkSync(recoveryLock);}
   }
   if(command==='resume') {

@@ -89,7 +89,11 @@ await test('native output above 2 MiB retains context, budget and ownership for 
  let result;try{result=await runtime.run(s.id);}finally{delete process.env.CX_HOOK_ACTION;delete process.env.CX_HOOK_OUTPUT_BYTES;}
  assert.equal(result.status,'needs-recovery');assert.match(result.error,/output limit reached \(2097152 bytes\)/);assert.equal(result.corrections,1);assert(result.coordinator);assert.equal(result.active.session,result.coordinator);assert.equal(claims('codex',s).length,1);assert.equal(starts('codex',s).length,0);
  assert.throws(()=>ownership.mutation(history('codex'),'codex',[result.coordinator]),/owned/);assert(!fs.readFileSync(file(s),'utf8').includes('RAW_TOOL_TRANSCRIPT_MARKER'));assert(!fs.existsSync(path.join(home,s.id,'consumer.lock')));
- await runtime.main(['recover',s.id,'--reconciled']);const recovered=JSON.parse(fs.readFileSync(file(s)));assert.equal(recovered.coordinator,result.coordinator);assert.equal(recovered.corrections,1);assert.equal(recovered.status,'ready');await runtime.main(['cancel',s.id]);
+ const release=ownership.mutation(history('codex'),'codex',[randomUUID()]);try{await assert.rejects(runtime.main(['recover',s.id,'--reconciled']),/busy/);}finally{release();}
+ assert.equal(JSON.parse(fs.readFileSync(file(s))).error,result.error);
+ await runtime.main(['recover',s.id,'--reconciled']);const recovered=JSON.parse(fs.readFileSync(file(s)));assert.equal(recovered.coordinator,result.coordinator);assert.equal(recovered.corrections,1);assert.equal(recovered.status,'ready');assert.equal(recovered.error,null);
+ const events=fs.readFileSync(path.join(home,s.id,'events.jsonl'),'utf8').trim().split('\n').map(JSON.parse);assert(events.some(event=>event.kind==='error'&&event.message===result.error));assert(events.some(event=>event.kind==='explicit-recovery'&&event.previousError===result.error));
+ process.env.CX_HOOK_ACTION='approve';let completed;try{completed=await runtime.run(s.id);}finally{delete process.env.CX_HOOK_ACTION;}assert.equal(completed.status,'completed');assert.equal(completed.error,null);assert.equal(completed.coordinator,result.coordinator);assert.equal(completed.corrections,1);assert.equal(ownership.record(path.join(projection,s.id+'.json')).summary,'Bounded fixture decision');
 });
 await test('ordinary executor keeps 256 KiB bound and refuses unbounded overrides',async()=>{
  await assert.rejects(runtime.execute([process.execPath,'-e',"process.stdout.write('x'.repeat(300*1024))"]),/output limit reached \(262144 bytes\)/);
