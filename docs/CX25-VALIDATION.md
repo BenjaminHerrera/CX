@@ -140,7 +140,7 @@ native and remote transports; they establish no live host or provider behavior.
 ## Explicit Codex Parent Delivery Increment
 
 The source increment based on `73f3cd9`, with its notification ownership correction,
-has 28 fake local parent-transport checks:
+has 29 fake local parent-transport checks:
 active-origin/ordinary-owner-turn waiting, main-turn start setup, full-body receipt
 and corruption rejection, more than 32 retained notices and256-record overflow,
 separate UI/native acknowledgement, selected context/revision/alias drift, owner
@@ -180,6 +180,46 @@ default CX/app parent discovery, Claude received semantics, draft race atomicity
 cross-container endpoint mapping, selected live subscription/plan access or whole
 runtime restart. The main parent remains independently archivable/deletable;
 missing or replaced targets stop delivery instead of claiming their history.
+
+## Optional Current-Owner Codex Binding
+
+The source increment based on `d522d9c` adds opt-in `--parent-current` and
+`parent register --current`, not automatic registration for every CX/app session.
+The existing parent suite has29 checks, including bounded transient target-lock
+contention during observer initialization. The new current suite has13 checks:
+absent/invalid caller ID, worker/profile exclusion, missing/disappearing PID,
+birth/boot/home/executable/flag mismatch, peer/Python refusal, loaded active origin,
+immutable package/selection/alias drift, recorded-target continuation across owner
+IDs, unknown-send recovery, start preflight/handoff and replacement before dispatch.
+Kernel metadata is mocked there; Unix peer/RPC and public controls are real fixtures.
+
+The actual native current suite uses Codex0.178.0 through source `cx-agent`.
+A native owner tool runs the public `parent register --current --authorize` CLI
+with its actual exported UUID; the driver has no thread ID. Selected identity
+fields match its prepared workflow state. Native PID/package/protected-socket
+and peer checks precede registration. After active-origin completion, a later
+ordinary TUI owner turn remains active while program waiting makes zero extra
+model calls and sends nothing. One later production queue yields a distinct
+completed native turn whose first user input matches the entire notice/digest.
+Main history remains unclaimed. A separate real `--no-daemon` owner exports a UUID
+but public current setup refuses its absent record before RPC/queue; no fallback
+server starts. The current native cases run from the combined opt-in parent suite
+or separately via `tests/workflow-parent-current-native.cjs`.
+
+Native fixtures initialize only fresh disposable configuration: native updates
+disabled and an identical existing CLI package copied by native's own first-start
+path. Production resolution never writes these settings or installs/starts a
+daemon. The test owner CLI preserves its trusted fixture PATH to use the existing
+Python environment in an older image; no ID/account/policy value is injected.
+Rebuilt images declaratively add Python3 for the stdlib verifier. No package
+manager or Docker build ran for this change; live image/install behavior remains
+open. Optional native checks still skip by default in hosted CI.
+
+This proves a fresh synthetic local source-adapter context, not a current root
+client, live subscription/profile, general named-profile/SSH/app eligibility,
+cross-container mapping, draft atomicity, Claude receipt or native MCP permission
+popup changes. Missing/changed current bindings remain unavailable without
+searching, silently rebinding or replaying an uncertain send.
 
 ## Local Interruption Windows
 

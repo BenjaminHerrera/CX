@@ -111,9 +111,16 @@ rebuilds these projections from durable rollout records.
 
 `node tests/workflow-parent.cjs` checks optional parent delivery with fake Unix
 native transport, including actual process kills and no uncertain queue replay.
+`node tests/workflow-parent-current.cjs` adds fake native-process/package drift,
+real local peer refusal and public current/start preflight checks.
 `CX_NATIVE_WORKFLOW=1 node tests/workflow-parent-native.cjs` exercises the actual
-Codex remote TUI/queue against a disposable loopback provider. It uses no live
-account and does not establish default/app discovery or host socket mapping.
+Codex explicit remote TUI and current-owner default daemon against disposable
+loopback providers; it also runs the embedded negative. The current cases can be
+run separately with `CX_NATIVE_WORKFLOW=1 node tests/workflow-parent-current-native.cjs`.
+They invoke public `parent register --current` from an actual native owner tool,
+not a driver-injected thread ID. Tests use existing binaries and fixture-only
+native updater-disabled configuration/local package copies, never live accounts.
+They do not establish automatic app discovery, live image or host socket mapping.
 
 - **Launcher, paths, mounts, installation:** run `smoke.mjs`; use live Docker
   verification for changed container/mount behavior.

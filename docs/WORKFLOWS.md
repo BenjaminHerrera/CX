@@ -197,11 +197,11 @@ mappings report history/UI protection unavailable.
 
 ### Explicit Codex Parent Delivery
 
-The experimental first mode supports a known Codex remote TUI on an explicit
-local Unix app-server endpoint reachable in this process namespace. It does not
-discover the current default CX TUI/app endpoint or parent ID. Claude parent
-delivery is unavailable. Do not select a recent history entry or start another
-server as a substitute for the owning parent.
+The experimental explicit mode supports a known Codex remote TUI on an owned
+local Unix app-server endpoint reachable in this process namespace. An optional
+current-owner mode also supports eligible Linux Codex 0.178.0 default daemons,
+as described below. App and Claude delivery remain unavailable. Do not select a
+recent history entry or start another server as a substitute for the owning parent.
 
 Record an owner-controlled private target outside the project:
 
@@ -224,6 +224,36 @@ can be placed in an owner-managed background terminal/process. Start's receiver
 is detached but container-bound; independent workflow-service progress does not
 prove the parent receiver survived its own container exit. No host socket mounts
 or namespace translation are added. Check `parent status ID` for actual state.
+
+From an active native Codex owner turn with its authoritative `CODEX_THREAD_ID`,
+you can instead use:
+
+```bash
+cx-workflow start --brief /private/brief.json --parent-current --authorize --background
+cx-workflow parent register ID --current --authorize
+```
+
+The existing-workflow command still needs `parent run ID`. These flags are mutually
+exclusive with their target-file alternatives. Current setup requires Linux,
+Python3, the default local profile, an existing dedicated native daemon package in
+the selected `CODEX_HOME`, a live matching PID record and exact loaded active
+origin. It verifies native birth/boot/PID namespace, UID, selected home, package
+manifest/executable, owned alias/protected socket and peer before RPC. The parent
+UUID comes only from the native owner context; do not manufacture/export one to
+make an unrelated shell appear eligible. No socket/history search, daemon startup,
+installation, updater/profile change or replacement server occurs during resolution.
+Missing/unstable records, Python, wrong peers and unavailable contexts refuse setup
+before workflow dispatch. Rebuild the image for the Python3 helper; raw source or
+older images need an existing Python3 on the invoking CLI's PATH.
+
+Registration retains that exact daemon, package, socket, target and origin. Later
+owner `run`/recovery commands use the stored target even if their own thread ID is
+different. A daemon restart, package/socket replacement or selected-context drift
+requires explicit reconciliation; an unknown send never replays or silently
+rebinds. Stop/reconcile before explicitly registering a new eligible target.
+Embedded/`--no-daemon`, named-profile, unverified SSH/app and cross-container
+contexts are not generically supported. This does not override native client or
+MCP send approval policy.
 
 The receiver waits for origin completion and ordinary later owner turns on that
 same parent. It records the actual latest completed send boundary before native

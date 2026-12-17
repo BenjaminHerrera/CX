@@ -71,6 +71,9 @@ jobs:
       - name: Native Parent Delivery Opt-In Checks
         timeout-minutes: 3
         run: node tests/workflow-parent-native.cjs
+      - name: Current Parent Binding Checks
+        timeout-minutes: 3
+        run: node tests/workflow-parent-current.cjs
       - name: Codex Configuration Checks
         timeout-minutes: 3
         run: node tests/codex-config.mjs

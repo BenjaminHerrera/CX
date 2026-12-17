@@ -306,7 +306,10 @@ provided release archives do not contain `cx-image.tar`.
 
 After upgrading workflow runtime files, rebuild the image before using optional
 [explicit Codex parent delivery](WORKFLOWS.md#explicit-codex-parent-delivery).
-Existing workflows remain unregistered; no parent socket/profile discovery or
+Rebuilt images include Python3's standard library for optional current-owner peer
+verification. This dependency is separate from user/Conda environments; raw source
+and older images refuse current setup when Python3 is unavailable. Existing
+workflows remain unregistered; no automatic parent socket/profile discovery or
 automatic migration occurs. Reconcile uncertain delivery before replacing a
 receiver or target. Installed and portable editions use the same optional module.
 

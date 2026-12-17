@@ -63,18 +63,29 @@ recovery, never automatic replay. Merge is SHA bound, asynchronous and sets
 
 Managed Sessions group workflow participants with role/status details and bounded
 unread notices. Opening a notice acknowledges only that UI notice; automatic
-parent-conversation delivery is optional for an explicitly registered local Unix
-Codex remote TUI only. Supply an owner-controlled target file with `schema:1`,
+parent-conversation delivery is optional. For a known local Unix Codex remote TUI,
+supply an owner-controlled target file with `schema:1`,
 `mode:"codex-unix-idle"`, exact `threadId`, explicit `endpoint:"unix:///private/socket"`
 and `idleParentOnly:true`. Use `start --parent-target FILE --authorize --background`
 or `parent register ID --target FILE --authorize` then `parent run ID`. Registration
 may occur during an active main turn; the program waits for actual completion.
+An eligible Linux Codex0.178.0 default-daemon owner turn may instead use
+`start --parent-current --authorize --background` or
+`parent register ID --current --authorize` then `parent run ID`; choose one mode,
+never combine current and target-file flags. Current mode uses the native caller's
+exact `CODEX_THREAD_ID`, existing selected-home PID/package/protected socket and
+peer. It requires Python3 and an active loaded origin; missing/unstable metadata,
+embedded/named-profile/unsupported contexts refuse without daemon startup or
+workflow dispatch. Never export a guessed ID, install/bootstrap a server, or change
+profile/updater policy to make resolution pass. Stored bindings remain fixed on
+later owner turns; native restart/package/socket drift requires reconciliation.
 Use `parent status|stop ID` and `parent recover ID --reconciled`. The receiver has
 no default expiry, preserves uncertain sends without replay and verifies the full
 notice in a distinct completed parent turn before reporting received. Never guess
 an endpoint/UUID, start a replacement server, steer/resume the parent, or claim its
-history as a workflow participant. Default CX/app endpoint discovery, Claude
-parent delivery and atomic draft races remain unavailable/unproven; retain
+history as a workflow participant. Automatic app discovery, unverified SSH or
+cross-container current resolution, Claude delivery and atomic draft races remain
+unavailable/unproven; retain
 `awaiting-user-interaction` there. UI read and native received are separate.
 Unmanaged workflows without explicit history/UI mappings may lack grouping and
 history protection. The runtime owns event-to-action continuation while its

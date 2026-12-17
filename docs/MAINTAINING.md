@@ -388,3 +388,9 @@ conversations to reproduce it when upgrading or testing another host.
 ## CX-25 Preview
 
 See the [versioned validation record](CX25-VALIDATION.md) for the partial local runtime, native loopback evidence and remaining full-issue gates. Both archives must include `container/cx-workflow`, its skill and the workflow suites. Optional parent delivery adds `workflow-parent.cjs` fake crash/transport checks and `CX_NATIVE_WORKFLOW=1 node tests/workflow-parent-native.cjs` for a disposable actual Codex parent receipt. Queue submission and UI notice reads do not count as receipt. This preview does not satisfy live subscription, host lifecycle or full GitHub merge acceptance.
+
+Current-owner binding additionally uses `tests/workflow-parent-current.cjs`;
+the opt-in native parent suite includes actual native owner-tool public CLI
+registration and `--no-daemon` refusal. Keep current helpers/peer script in both
+release editions and the image context. Rebuilt images declare Python3; syntax
+and package fixtures do not prove a Docker build or installed-image behavior.

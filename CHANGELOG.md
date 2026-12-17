@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Add optional `--parent-current` / `parent register --current` for eligible
+  Linux Codex 0.178.0 default-daemon owner turns. Verify the exact native process,
+  package, protected socket and peer before attaching, preserve that binding
+  through delivery/recovery, and refuse unavailable contexts without starting a
+  daemon. Rebuilt images include Python3 for the stdlib peer verifier.
+
 - Keep parent notification transports separate from native implementation
   participants so delivery does not invalidate cancellation or completion, or
   retain participant histories. Uncertain notification sends still require
@@ -10,7 +16,7 @@
 - Add opt-in durable parent delivery for an explicitly registered local Unix
   Codex remote TUI. Retain unreceived notices independently of Sessions reads,
   wait through parent turns without model polling and verify exact native input
-  receipts. Default/app discovery and Claude parent delivery remain unavailable.
+  receipts. Automatic app discovery and Claude parent delivery remain unavailable.
 
 - Preserve legacy pauses before service restart normalization and across repeated
   same-instance boots. Verify older pause provenance before changing state, and

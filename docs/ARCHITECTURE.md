@@ -388,8 +388,13 @@ neither a replacement history server nor newest-session discovery is allowed.
 The authoritative parent notice ledger is separate from bounded UI history/read
 state and the active workflow JSON. The program receiver waits without model
 polling/default expiry, but remains tied to its own CX process/container lifetime.
-Default/app endpoint discovery, Claude parent receipt and cross-container socket
-mapping are outside this slice. See [parent setup and recovery](WORKFLOWS.md#explicit-codex-parent-delivery).
+Optional current-owner setup derives only the exact native caller UUID and selected
+home's existing default-daemon record/alias. Linux birth/boot/namespace, UID,
+selected package/executable, protected socket and Python stdlib peer checks precede
+RPC; stored bindings are rechecked without re-resolving a later caller. No native
+settings/package initialization or bootstrap occurs in production probes. Automatic
+app discovery, Claude receipt and cross-container socket mapping remain outside
+this slice. See [parent setup and recovery](WORKFLOWS.md#explicit-codex-parent-delivery).
 
 The host launcher derives a workspace projection context from the selected data
 root and canonical workspace environment store. Assistants receive only that

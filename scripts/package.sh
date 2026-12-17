@@ -34,6 +34,7 @@ files=(
     container/cx-workflow container/cx-workflow-github.cjs tests/workflow-github.cjs container/skills/cx-workflow/SKILL.md tests/workflow.cjs tests/workflow-native.cjs
     bin/cx_workflows.py bin/cx-workflow-host.py container/cx-workflow-sessions.cjs container/cx-workflow-service.cjs tests/workflow-sessions.cjs tests/workflow_sessions.py tests/workflow-sessions-integration.cjs
     container/cx-workflow-parent.cjs container/cx-workflow-parent-rpc.cjs tests/workflow-parent.cjs tests/workflow-parent-native.cjs
+    container/cx-workflow-parent-current.cjs container/cx-workflow-parent-peer.py tests/workflow-parent-current.cjs tests/workflow-parent-current-native.cjs
     bin/cx-ssh-watch.py bin/cx-watch-launch.py container/cx-watch container/cx-watch-github.cjs tests/watch.cjs
     scripts/import-sessions.mjs tests/import-sessions.mjs
     tests/accounts.mjs tests/codex-config.mjs tests/codex-resume.mjs tests/native-history.mjs tests/codex-account-history.mjs tests/mcp.mjs tests/mcp-preflight.mjs tests/slurm_setup.py

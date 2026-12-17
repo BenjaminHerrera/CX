@@ -20,6 +20,7 @@ RUN apt-get update \
         less \
         openssh-client \
         procps \
+        python3 \
         ripgrep \
         tini \
         tzdata \
@@ -49,6 +50,7 @@ COPY --chown=0:0 --chmod=0755 cx-watch cx-workflow /usr/local/bin/
 COPY --chown=0:0 --chmod=0644 cx-watch-github.cjs cx-workflow-github.cjs /usr/local/bin/
 COPY --chown=0:0 --chmod=0644 cx-workflow-sessions.cjs cx-workflow-service.cjs /usr/local/bin/
 COPY --chown=0:0 --chmod=0644 cx-workflow-parent.cjs cx-workflow-parent-rpc.cjs /usr/local/bin/
+COPY --chown=0:0 --chmod=0644 cx-workflow-parent-current.cjs cx-workflow-parent-peer.py /usr/local/bin/
 LABEL io.cx.accounts="1"
 LABEL io.cx.ssh-agents="2"
 LABEL io.cx.github-token-file="1"

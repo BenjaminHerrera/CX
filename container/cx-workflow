@@ -15,8 +15,8 @@ const LIMIT = 256 * 1024;
 const NATIVE_STREAM_LIMIT = 2 * 1024 * 1024;
 const terminal = new Set(['completed', 'cancelled', 'blocked', 'needs-recovery']);
 const usage = `Usage: cx-workflow validate --brief FILE
-       cx-workflow start --brief FILE --authorize [--background] [--parent-target FILE]
-       cx-workflow parent register ID --target FILE --authorize
+       cx-workflow start --brief FILE --authorize [--background] [--parent-target FILE | --parent-current]
+       cx-workflow parent register ID (--target FILE | --current) --authorize
        cx-workflow parent run|status|stop ID | parent recover ID --reconciled
        cx-workflow list | status ID | events ID
        cx-workflow run ID | pause ID | resume ID | cancel ID
@@ -26,8 +26,9 @@ Run inside the selected CX account environment. State defaults to /cx-env/workfl
 (or CX_WORKFLOW_HOME). Recovery requires reconciliation of recorded actions and worktree.
 Supports local tasks and scoped GitHub draft/review/check/merge workflows.
 Managed Sessions group participants and show bounded unread notices.
-Optional parent delivery supports explicitly registered local Unix Codex remote TUIs.
-Default/app foreground discovery and Claude parent delivery remain unavailable. Unmanaged workflows without
+Optional parent delivery supports explicit local Unix Codex targets, or --current
+from an eligible Linux Codex 0.178.0 default-daemon owner turn (existing Python3 required).
+App/embedded/Claude and unverified foreground contexts remain unavailable. Unmanaged workflows without
 explicit history/UI mappings may lack grouping and history protection.
 See docs/WORKFLOWS.md and cx-workflow skill.`;
 function root() { return path.resolve(process.env.CX_WORKFLOW_HOME || '/cx-env/workflows'); }
@@ -438,7 +439,7 @@ async function main(args) {
     if(state.id!==workflow)throw Error('Parent workflow identity mismatch');
     if(operation!=='status')assertIdentity(state);
     const api={read,captureIdentity,execute,groupAlive,publish:workflowSessions.publish};let result;
-    if(operation==='register'){const index=options.indexOf('--target');if(index<0||!options[index+1])throw Error('Provide --target FILE');result=await parentDelivery.register(state,parentDelivery.readTarget(options[index+1]),captureIdentity,{authorize:options.includes('--authorize')});}
+    if(operation==='register'){const index=options.indexOf('--target'),current=options.includes('--current');if(current&&index>=0||options.filter(x=>x==='--current').length>1||!current&&(index<0||!options[index+1]))throw Error('Choose --current or --target FILE');result=await parentDelivery.register(state,current?null:parentDelivery.readTarget(options[index+1]),captureIdentity,{authorize:options.includes('--authorize'),current});}
     else if(operation==='run')result=await parentDelivery.run(workflow,api);
     else if(operation==='status')result=parentDelivery.projection(workflow);
     else if(operation==='stop')result=parentDelivery.stop(workflow);
@@ -456,14 +457,15 @@ async function main(args) {
     if(!args.includes('--authorize'))throw Error('Explicit --authorize is required; discussion does not launch workers');
     const index=args.indexOf('--brief');if(index<0 || !args[index+1])throw Error('Provide --brief FILE');
     const brief=validateBrief(JSON.parse(fs.readFileSync(args[index+1],'utf8')));
-    const parentIndex=args.indexOf('--parent-target');let parentTarget;
-    if(parentIndex>=0){if(!args[parentIndex+1]||!args.includes('--background'))throw Error('Parent setup requires --parent-target FILE and --background');parentTarget=parentDelivery.readTarget(args[parentIndex+1]);}
+    const parentIndex=args.indexOf('--parent-target'),parentCurrent=args.includes('--parent-current');let parentTarget,parentPreflight;
+    if(parentCurrent&&parentIndex>=0||args.filter(x=>x==='--parent-current').length>1)throw Error('Choose --parent-current or --parent-target FILE');
+    if(parentCurrent||parentIndex>=0){if(!args.includes('--background')||parentIndex>=0&&!args[parentIndex+1])throw Error('Parent setup requires --background and --parent-current or --parent-target FILE');if(parentIndex>=0)parentTarget=parentDelivery.readTarget(args[parentIndex+1]);}
     privateDir(root());
     if(path.resolve(root())===path.resolve(brief.repository)||path.resolve(root()).startsWith(path.resolve(brief.repository)+path.sep))throw Error('Workflow storage must be outside the project');
     brief.repository=fs.realpathSync(brief.repository);
     const instructions=instructionSources(brief.repository);
     const detected=await capabilities(brief.platform,brief);
-    if(parentTarget)await parentDelivery.probe({brief,identity:captureIdentity(brief.platform,brief.profile||null)},parentTarget,captureIdentity);
+    if(parentTarget||parentCurrent)parentPreflight=await parentDelivery.probe({brief,identity:captureIdentity(brief.platform,brief.profile||null)},parentTarget,captureIdentity,{current:parentCurrent});
     const canonicalRoot=fs.realpathSync(root());
     if(canonicalRoot===brief.repository || canonicalRoot.startsWith(brief.repository+path.sep))throw Error('Workflow storage must be outside the project');
     const base=git(brief.repository,['rev-parse',brief.base+'^{commit}']);
@@ -475,11 +477,11 @@ async function main(args) {
     const worktree=path.join(dir,'worktree');
     const state={id:identity,identity:captureIdentity(brief.platform,brief.profile || null),revision:1,authorizedAt:new Date().toISOString(),brief,instructions,base,worktree,status:'initializing',next:'review',coordinator:null,decisions:'',corrections:0,pending:[],seen:[],active:null,capabilities:detected};
     save(state);
-    if(parentTarget){try{await parentDelivery.register(state,parentTarget,captureIdentity,{authorize:true});}catch(error){state.status='needs-recovery';state.error='Parent setup refused before workflow dispatch: '+error.message;save(state);throw error;}}
+    if(parentTarget||parentCurrent){try{await parentDelivery.register(state,parentTarget,captureIdentity,{authorize:true,current:parentCurrent,prepared:parentPreflight});}catch(error){state.status='needs-recovery';state.error='Parent setup refused before workflow dispatch: '+error.message;save(state);throw error;}}
     try{git(brief.repository,['worktree','add','-b','cx-workflow/'+identity,worktree,base]);state.status='ready';}catch(error){state.status='needs-recovery';state.error=error.message;save(state);throw error;}
     state.capabilities.background=args.includes('--background')?(process.env.CX_WORKFLOW_HOST_SOCKET?'independent-host-service':'container-bound-process'):'foreground-process';
     save(state);journal(state,'authorized',{revision:1,base});console.log(JSON.stringify(state,null,2));
-    if(parentTarget)console.log(JSON.stringify({parentReceiver:parentDelivery.launch(identity,__filename)}));
+    if(parentTarget||parentCurrent)console.log(JSON.stringify({parentReceiver:parentDelivery.launch(identity,__filename)}));
     if(args.includes('--background')) {
       if(process.env.CX_WORKFLOW_HOST_SOCKET){
         let receipt;try{receipt={response:await workflowSessions.handoff(identity),at:new Date().toISOString()};}catch(error){receipt={outcome:'unknown',at:new Date().toISOString()};atomic(path.join(dir,'handoff.json'),receipt);throw Error('Workflow host handoff failed or outcome unknown; inspect before retry, no local fallback');}

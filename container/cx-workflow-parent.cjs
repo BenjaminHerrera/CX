@@ -3,6 +3,7 @@ const fs=require('node:fs'),path=require('node:path');
 const {spawn,spawnSync}=require('node:child_process');
 const {randomUUID,createHash}=require('node:crypto');
 const {connect}=require('./cx-workflow-parent-rpc.cjs');
+const currentParent=require('./cx-workflow-parent-current.cjs');
 const UUID=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 const ATTENTION=new Set(['needs-decision','waiting-for-user','blocked','completed','cancelled','needs-recovery']);
 const attention=status=>ATTENTION.has(status);
@@ -13,7 +14,7 @@ function directory(dir){fs.mkdirSync(dir,{recursive:true,mode:0o700});const st=f
 function base(id){if(!UUID.test(id||''))throw Error('Invalid workflow UUID');return directory(path.join(root(),id));}
 function record(file){const st=fs.lstatSync(file);if(!st.isFile()||st.isSymbolicLink()||st.uid!==process.getuid()||(st.mode&0o077)||st.size>1024*1024)throw Error('Unsafe parent delivery record');return JSON.parse(fs.readFileSync(file,'utf8'));}
 function readTarget(file){if(fs.lstatSync(file).size>32768)throw Error('Parent target exceeds 32 KiB');return record(file);}
-function registration(file,id){const value=record(file);if(value.schema!==1||value.workflow!==id||!UUID.test(value.id||''))throw Error('Parent registration workflow identity mismatch');return value;}
+function registration(file,id){const value=record(file);if(value.schema!==1||value.workflow!==id||!UUID.test(value.id||''))throw Error('Parent registration workflow identity mismatch');if(value.source&&!['explicit','current-default'].includes(value.source)||(value.source==='current-default')!==!!value.nativeDaemon)throw Error('Parent native registration binding unavailable');return value;}
 function startup(dir,id,reg){
   const file=path.join(dir,'parent-start.json');if(!fs.existsSync(file))return null;
   const start=record(file);if(start.schema!==1||start.workflow!==id||start.registration!==reg.id||!UUID.test(start.id||''))throw Error('Parent startup identity mismatch');
@@ -89,16 +90,23 @@ async function headers(rpc,threadId,{boundary,origin,latestOnly=false}={}){
   }throw Error('Parent turn scan bound reached; explicit reconciliation required');
 }
 async function checkTarget(rpc,target){const value=await rpc.call('thread/read',{threadId:target.threadId,includeTurns:false});if(value.thread?.id!==target.threadId||!['idle','active'].includes(value.thread?.status?.type)||!/^[a-zA-Z0-9_.-]{1,80}$/.test(value.thread?.modelProvider||''))throw Error('Parent target is missing, archived or not loaded');if(target.modelProvider&&target.modelProvider!==value.thread.modelProvider)throw Error('Parent model provider changed');return value.thread;}
-function checkBinding(state,reg,captureIdentity,{revision=true,workflow=state.id,claimTarget=true}={}){if(reg.schema!==1||reg.workflow!==workflow||state.id!==workflow||!UUID.test(reg.id||''))throw Error('Parent registration workflow identity mismatch');if(revision&&state.revision!==reg.revision||JSON.stringify(fingerprint(state,captureIdentity))!==JSON.stringify(reg.binding)||JSON.stringify(endpoint(reg.target.url))!==JSON.stringify(reg.target.endpoint))throw Error('Parent registration identity, revision or endpoint changed');if(claimTarget)claim(reg);}
-async function probe(state,target,captureIdentity){
+function checkBinding(state,reg,captureIdentity,{revision=true,workflow=state.id,claimTarget=true}={}){if(reg.schema!==1||reg.workflow!==workflow||state.id!==workflow||!UUID.test(reg.id||''))throw Error('Parent registration workflow identity mismatch');if(revision&&state.revision!==reg.revision||JSON.stringify(fingerprint(state,captureIdentity))!==JSON.stringify(reg.binding)||JSON.stringify(endpoint(reg.target.url))!==JSON.stringify(reg.target.endpoint))throw Error('Parent registration identity, revision or endpoint changed');if(reg.nativeDaemon)currentParent.inspect(reg.binding.home,processIdentity,reg.nativeDaemon);if(claimTarget)claim(reg);}
+async function probe(state,target,captureIdentity,{current=false,prepared}={}){
+  const binding=fingerprint(state,captureIdentity);let nativeDaemon;
+  if(current){
+    if(target||process.env.CX_WORKFLOW_ID||state.brief.profile||binding.identity.selectedPlatform!=='codex'||!UUID.test(process.env.CODEX_THREAD_ID||''))throw Error('Current parent requires an owner Codex thread UUID and default local profile');
+    if(prepared&&(prepared.source!=='current-default'||prepared.target.threadId!==process.env.CODEX_THREAD_ID||JSON.stringify(prepared.binding)!==JSON.stringify(binding)))throw Error('Current parent preflight context changed');
+    nativeDaemon=currentParent.inspect(binding.home,processIdentity,prepared?.nativeDaemon);currentParent.peer(nativeDaemon,processIdentity);
+    target={schema:1,mode:'codex-unix-idle',threadId:process.env.CODEX_THREAD_ID,endpoint:'unix://'+nativeDaemon.alias.path,idleParentOnly:true,...(prepared?{originTurnId:prepared.target.originTurnId}:{})};
+  }
   if(!target||Buffer.byteLength(JSON.stringify(target))>32768||Object.keys(target).some(key=>!['schema','mode','threadId','originTurnId','endpoint','idleParentOnly','deadline'].includes(key))||target.schema!==1||target.mode!=='codex-unix-idle'||target.idleParentOnly!==true||!UUID.test(target.threadId||'')||target.originTurnId&&!UUID.test(target.originTurnId))throw Error('Invalid explicit Codex parent target');
-  const binding=fingerprint(state,captureIdentity),bound=endpoint(target.endpoint);
-  const help=spawnSync('codex',['queue','--help'],{encoding:'utf8',timeout:5000,maxBuffer:256*1024});
-  if(help.status!==0||['--thread','--message','--remote'].some(flag=>!help.stdout.includes(flag)))throw Error('Supported native Codex queue interface unavailable; rebuild or use manual notices');
+  const bound=endpoint(target.endpoint);
+  if(!current){const help=spawnSync('codex',['queue','--help'],{encoding:'utf8',timeout:5000,maxBuffer:256*1024});
+    if(help.status!==0||['--thread','--message','--remote'].some(flag=>!help.stdout.includes(flag)))throw Error('Supported native Codex queue interface unavailable; rebuild or use manual notices');}
   if(target.deadline!==undefined&&(!Number.isSafeInteger(target.deadline)||target.deadline<=Date.now()))throw Error('Parent deadline must be an explicit future epoch millisecond');
-  const rpc=await connect(bound.path);try{const thread=await checkTarget(rpc,{threadId:target.threadId});const turns=await headers(rpc,target.threadId,{origin:target.originTurnId,latestOnly:!target.originTurnId});const origin=target.originTurnId?turns.find(row=>row.id===target.originTurnId):turns[0];if(!origin)throw Error('Exact parent origin unavailable');if(!['completed','inProgress'].includes(origin.status))throw Error('Parent origin failed or interrupted; explicit current-turn registration required');return {binding,target:{url:target.endpoint,endpoint:bound,threadId:target.threadId,originTurnId:origin.id,modelProvider:thread.modelProvider}};}finally{rpc.close();}
+  const rpc=await connect(bound.path);try{const thread=await checkTarget(rpc,{threadId:target.threadId});const turns=await headers(rpc,target.threadId,{origin:target.originTurnId,latestOnly:!target.originTurnId});const origin=target.originTurnId?turns.find(row=>row.id===target.originTurnId):turns[0];if(!origin)throw Error('Exact parent origin unavailable');if(!['completed','inProgress'].includes(origin.status))throw Error('Parent origin failed or interrupted; explicit current-turn registration required');if(current){if(thread.status.type!=='active'||origin.status!=='inProgress'||turns[0].id!==origin.id)throw Error('Current parent requires the exact loaded active caller origin');currentParent.inspect(binding.home,processIdentity,nativeDaemon);}return {source:current?'current-default':'explicit',...(nativeDaemon?{nativeDaemon}:{}),binding,target:{url:target.endpoint,endpoint:bound,threadId:target.threadId,originTurnId:origin.id,modelProvider:thread.modelProvider}};}finally{rpc.close();}
 }
-async function register(state,target,captureIdentity,{authorize=false}={}){
+async function register(state,target,captureIdentity,{authorize=false,current=false,prepared}={}){
   if(!authorize||process.env.CX_WORKFLOW_ID)throw Error('Parent registration requires explicit owner --authorize');
   const dir=base(state.id),close=lock(path.join(dir,'parent-control.lock'));
   try{
@@ -106,8 +114,8 @@ async function register(state,target,captureIdentity,{authorize=false}={}){
     if(fs.existsSync(path.join(dir,'parent-run.lock'))||prior?.intent)throw Error('Stop/reconcile the existing parent receiver before registration');
     if(prior?.receiver&&live(prior.receiver))throw Error('Parent receiver is still alive');
     const pendingStart=prior?startup(dir,state.id,prior):null;if(pendingStart&&!pendingStart.ack)throw Error('Parent startup requires explicit recovery before registration');
-    const candidate=await probe(state,target,captureIdentity);
-    const reg={schema:1,id:randomUUID(),workflow:state.id,revision:state.revision,...candidate,deadline:target.deadline||null,status:'registered',intent:null,receiver:null,audit:[],authorizedAt:new Date().toISOString()};
+    const candidate=await probe(state,target,captureIdentity,{current,prepared});
+    const reg={schema:1,id:randomUUID(),workflow:state.id,revision:state.revision,...candidate,deadline:target?.deadline||null,status:'registered',intent:null,receiver:null,audit:[],authorizedAt:new Date().toISOString()};
     // Retargeting cannot overwrite any uncertain send; retain the old registration.
     const owned=ownership(reg),targetClose=targetLock(owned);
     try{
@@ -181,7 +189,7 @@ async function run(id,{read,captureIdentity,execute,publish,signal}={}){
   function control(){if(controller.signal.aborted||fs.existsSync(path.join(dir,'parent-stop.json'))){stopped=true;controller.abort();throw Error('Parent receiver stopped');}}
   const poll=setInterval(()=>{if(fs.existsSync(path.join(dir,'parent-stop.json')))controller.abort();},100);
   try{
-    publish?.(read(id));rpc=await connect(reg.target.endpoint.path,{signal:controller.signal});
+    publish?.(read(id));if(reg.nativeDaemon)currentParent.peer(reg.nativeDaemon,processIdentity);rpc=await connect(reg.target.endpoint.path,{signal:controller.signal});checkBinding(read(id),reg,captureIdentity,{claimTarget:false});
     while(true){
       control();const state=read(id);await retryTarget(()=>checkBinding(state,reg,captureIdentity,{workflow:id}),control);if(reg.deadline&&Date.now()>=reg.deadline){reg.status='expired';save();break;}
       const notices=observe(state);if(notices?.busy){await new Promise(resolve=>setTimeout(resolve,200));continue;}if(notices?.error)throw Error(notices.error);await checkTarget(rpc,reg.target);
@@ -193,8 +201,9 @@ async function run(id,{read,captureIdentity,execute,publish,signal}={}){
         if(origin.status==='completed'&&latest?.status==='completed'){
           const current=(await headers(rpc,reg.target.threadId,{latestOnly:true}))[0];control();await retryTarget(()=>checkBinding(read(id),reg,captureIdentity,{workflow:id}),control);
           if(current?.id===latest.id&&current.status==='completed'){
+            if(reg.nativeDaemon)currentParent.peer(reg.nativeDaemon,processIdentity);control();
             const notice=value.pending[0];reg.intent={id:randomUUID(),noticeId:notice.id,body:notice.body,bodyDigest:notice.bodyDigest,boundary:current.id,phase:'sending',process:null};reg.status='sending';audit(reg,'send-intent',{attempt:reg.intent.id,noticeId:notice.id,boundary:current.id});save();control();
-            const argv=['codex',...(state.brief.profile?['--profile',state.brief.profile]:[]),'queue','--remote',reg.target.url,'--thread',reg.target.threadId,'--message',notice.body];
+            const argv=[reg.nativeDaemon?.package.binary.metadata.path||'codex',...(state.brief.profile?['--profile',state.brief.profile]:[]),'queue','--remote',reg.target.url,'--thread',reg.target.threadId,'--message',notice.body];
             // Notification transport is not an implementation participant. Its exact
             // process/group remains guarded independently by the durable send intent.
             const result=await execute(argv,{timeout:10000,signal:controller.signal,onSpawn:pid=>{reg.intent.process=processIdentity(pid);save();}});
@@ -221,7 +230,7 @@ async function recover(id,{read,captureIdentity,groupAlive}={}){
       else throw Error('Parent startup outcome unknown; inspect before replacement');
     }
     clearStale(path.join(dir,'parent-run.lock'));clearStale(path.join(dir,'parent-notices.lock'));
-    rpc=await connect(reg.target.endpoint.path);await checkTarget(rpc,reg.target);
+    if(reg.nativeDaemon)currentParent.peer(reg.nativeDaemon,processIdentity);rpc=await connect(reg.target.endpoint.path);checkBinding(state,reg,captureIdentity,{revision:false,claimTarget:false});await checkTarget(rpc,reg.target);
     if(reg.intent){const proof=await receipt(rpc,reg);if(!proof)throw Error('Parent send remains unknown; never automatically replay');commitReceipt(reg,proof);}
     reg.status=fs.existsSync(path.join(dir,'parent-stop.json'))||state.revision!==reg.revision?'stopped':'registered';reg.error=state.revision!==reg.revision?'Brief changed; explicit parent registration required':null;reg.receiver=null;audit(reg,'explicit-recovery');atomic(file,reg);for(const name of ['parent-start.json','parent-started.json'])fs.rmSync(path.join(dir,name),{force:true});observe(read(id));if(reg.status==='stopped')release(reg,{strict:false});return projection(id);
   }finally{rpc?.close();close();}
