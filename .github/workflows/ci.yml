@@ -52,7 +52,13 @@ jobs:
         run: node tests/workflow.cjs
       - name: GitHub Workflow Checks
         timeout-minutes: 3
-        run: node tests/workflow-github.cjs
+        run: node tests/workflow-github.cjs --group baseline
+      - name: GitHub Write Crash Recovery Checks
+        timeout-minutes: 3
+        run: node tests/workflow-github.cjs --group write-crash
+      - name: GitHub Merge Crash Recovery Checks
+        timeout-minutes: 3
+        run: node tests/workflow-github.cjs --group merge-crash
       - name: Workflow Ownership Checks
         timeout-minutes: 3
         run: node tests/workflow-sessions.cjs

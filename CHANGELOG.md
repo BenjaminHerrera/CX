@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Keep stopped pending-merge workflows paused or cancelled through repeated outcome
+  recovery. Require explicit resume to release a pause and prevent later merge
+  confirmation from reopening cancellation or closing its issue, including older
+  stopped-state snapshots without explicit control flags.
+
+- Add offline SIGKILL coverage for selected GitHub write/confirmation windows,
+  asynchronous outcome reconciliation and stale issue-closure authority, with
+  exact owned-child cleanup and no replay of uncertain writes.
+
 - Preserve a committed, unlaunched workflow correction through explicit recovery
   without charging another round; bind dispatch to its reviewed head, brief,
   coordinator and counter, and refuse stale or missing reservations. Record fresh

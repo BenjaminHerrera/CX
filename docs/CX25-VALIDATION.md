@@ -150,9 +150,59 @@ These tests cover selected local process-crash windows. They do not establish
 power-loss durability, every save/journal/cleanup interleaving, arbitrary native
 history recovery (including an unobserved fresh Codex coordinator UUID), all
 remaining Claude startup windows, the watcher-consumer joint restart,
-live service/container/host crashes or remote write/merge interruption. Existing
+live service/container/host crashes or live remote write/merge interruption. Existing
 fake GitHub reconciliation tests remain separate evidence, and the broader crash
 matrix is still open.
+
+## Remote Write Process Interruption Windows
+
+`tests/workflow-github.cjs` additionally SIGKILLs actual production-runtime consumers
+at three selected boundaries for each of push, draft PR creation, draft readiness,
+merge and full-scope issue closure: durable intent before transport spawn, simulated
+remote effect before response, and confirmed audit before outer action completion.
+The default command retains all 46 GitHub checks. CI uses the same file with
+`--group baseline` (18), `--group write-crash` (15) and `--group merge-crash` (13),
+each under the existing three-minute step bound; malformed selectors fail. All
+three groups are required. These 15 primary cases compare exact intent/head/revision/coordinator/audit identity,
+retain pending/seen observations and dirty work, refuse live-child recovery,
+reconcile matching outcomes through GET, and never repeat a mutation. Absent
+or mismatched proof remains unresolved even when the fixture knows no write ran.
+
+Async cases cover a lost request UUID, persisted pending/enqueued UUID, transient
+reads, wrong head, unexpected bypass, unknown/rejected status and exact merged
+proof. Known-request waiting and completion make no additional synthetic native
+turns or merge requests. A cancel queued after consumer death prevents issue
+closure after merge confirmation. Changed feedback, CI attempt, local head or
+owner-authorized brief revision blocks stale closure authority. New feedback can
+reach the same coordinator as an observation and return to waiting without a
+correction charge.
+
+The fake remote owns atomic world-state writes; parent controls are separate
+files. Absolute-path executable probes and narrow fake git/gh/native adapters
+fail closed. The suite uses Linux `/proc` and a disposable Python-standard-library
+subreaper to preserve and then reap orphaned fixture children. Failure cleanup
+checks exact context/workflow/executable identity and preserves an unrelated
+process. Fault hooks exist only in disposable subprocesses; the suite uses no
+real GitHub transport, native provider, account credentials or Docker/SSH runtime.
+A public-route reproduction on `c3bb609` found a stopped-control defect after
+recovering a pending merge: direct cancel saved only terminal status, then later
+recovery reopened it and a normal continuation issued a synthetic close PATCH.
+Direct pause also returned to waiting/ready during recovery. Stopped controls now
+persist their requested action and cancellation flag. Repeated GET-only recovery
+retains pause/cancel through merge confirmation; only explicit resume releases a
+pause, and cancellation cannot reopen the workflow. Separate cases retain the
+queued-control path under a stale consumer lease. Legacy stopped snapshots infer
+those flags in memory before reconciliation can save a pending result or confirmed
+audit. A pure GET failure preserves the original state bytes. Actual SIGKILL during
+the first legacy confirmation save proves that the flags survive before recovery's
+final transition; explicit cleanup of the proven-dead recovery lock then permits
+safe recovery without reopening work.
+
+This is process-interruption evidence against file-backed fake transports, not
+server/network durability, live GitHub write/merge evidence, power loss, every
+intent/audit/journal interleaving, all combined host/service/watcher crashes or a
+complete crash matrix. Existing native-adapter and subscription evidence remains
+separate.
 
 ## Open Full-Issue Gates
 

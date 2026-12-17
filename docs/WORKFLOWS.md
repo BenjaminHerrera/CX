@@ -265,6 +265,11 @@ without replay. A known asynchronous merge request can resume program-owned
 result polling without another model approval. Missing request IDs or unknown
 outcomes remain blocked until established.
 A paused workflow without an uncertain active action can use `resume ID`.
+Stopped pause/cancel requests persist through repeated recovery of pending remote
+outcomes. Learning that an already-requested merge completed does not reopen a
+cancelled workflow or release a pause. Recovery may confirm that outcome through
+GET, but cannot issue a new closure write. Only explicit `resume` releases a pause;
+cancellation remains terminal once its outstanding intent is reconciled.
 
 If a process stops after saving `completed` or `cancelled` but before releasing
 history claims, inspect its state and use

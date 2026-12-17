@@ -477,7 +477,7 @@ async function main(args) {
     if(fs.existsSync(lock))atomic(path.join(location(id),'control.json'),{action:command});
     else {
       const fd=fs.openSync(lock,'wx',0o600);fs.writeFileSync(fd,String(process.pid));fs.closeSync(fd);
-      try {state=read(id);if(['completed','cancelled'].includes(state.status))throw Error('Terminal workflow cannot be changed');state.status=command==='cancel'?'cancelled':'paused';if(command==='cancel')finishOwnership(state);save(state);}finally{fs.unlinkSync(lock);}
+      try {state=read(id);if(['completed','cancelled'].includes(state.status))throw Error('Terminal workflow cannot be changed');state.status=command==='cancel'?'cancelled':'paused';state.requestedControl=command;if(command==='cancel'){state.cancelRequested=true;finishOwnership(state);}save(state);}finally{fs.unlinkSync(lock);}
     }
     return;
   }
@@ -536,6 +536,12 @@ async function main(args) {
       const reserved=state.next==='implement'&&!state.active;
       if(reserved)assertImplementationDispatch(state);
       restoreOwnership(state);reconcileNativeStarts(state);for(const row of state.sessions||[])if(['running','starting'].includes(row.status))row.status='interrupted';state.watcher=null;
+      // Legacy stopped states may predate explicit flags. Any reconciliation save must
+      // carry their stop intent, including confirmation saved before recovery completes.
+      if(state.github?.intent&&['paused','cancelled'].includes(state.status)){
+        state.requestedControl=state.status==='paused'?'pause':'cancel';
+        if(state.status==='cancelled')state.cancelRequested=true;
+      }
       let mergePending=false;
       if(state.brief.github){const github=createBackend({execute,git,save,journal,enqueue,redact});const confirmed=await github.reconcileIntent(state);
         mergePending=!confirmed&&state.github?.intent?.kind==='merge'&&!!state.github.intent.request;
