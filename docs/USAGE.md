@@ -745,4 +745,4 @@ a temporary home without mounting shared session history or SQLite.
 
 ## Issue Workflow Preview
 
-Inside a running CX container, use `cx-workflow --help`, `cx-workflow start --brief FILE --authorize --background`, `cx-workflow status ID`, `pause ID`, `resume ID`, `cancel ID` and `recover ID --reconciled`. See the [brief format, private state and limitations](WORKFLOWS.md). The preview supports reviewed local artifacts and has no GitHub merge backend.
+Inside a running CX container, use `cx-workflow --help`, `cx-workflow start --brief FILE --authorize --background`, `cx-workflow status ID`, `pause ID`, `resume ID`, `cancel ID` and `recover ID --reconciled`. See the [brief format, private state and limitations](WORKFLOWS.md). Local workflows produce reviewed artifacts; scoped GitHub workflows can publish drafts and perform coordinator-authorized merges with durable reconciliation.

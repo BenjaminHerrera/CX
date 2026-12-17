@@ -30,9 +30,30 @@ under ordinary selected host/profile permissions. The fixture also verifies
 linked-worktree commits with Git metadata outside the worktree and preservation
 of the original repository.
 
+## GitHub Backend Fixture Evidence
+
+`node tests/workflow-github.cjs` covers full-SHA/app-bound required checks, active
+rules/protection permissions, same-head Actions attempts, feedback edits and lost
+notifications, coordinator-only acceptance, stale evidence, marked draft creation,
+unknown push/PR/merge recovery, asynchronous pending results, no-bypass merge and
+explicit full-issue closure. A production-runtime fixture pauses and explicitly
+recovers an inactive pending merge, with one model turn and one merge request.
+`tests/workflow.cjs` also covers explicit brief revision without losing coordinator,
+pending observations or uncertain remote intents. All remote writes are fake.
+
+The coordinator's native suite additionally demonstrates real cx-watch GitHub/CI
+attempt changes reaching the actual native coordinator on both supported CLIs,
+with full head/attempt metadata and zero quiet model requests. While the GitHub
+consumer waits, both actual native CLIs also hold an independent unrelated
+foreground conversation with distinct session IDs and no cross-history markers;
+the workflow then resumes on the CI change. This does not establish automatic
+notification delivery into the parent UI. GitHub transport
+and model providers are loopback fixtures. Native identity/policy/permission live
+gates remain separate; this is no authorization to merge the implementation PR.
+
 ## Open Full-Issue Gates
 
-GitHub write/merge reconciliation, PR required-check enforcement, Sessions grouping,
+Live GitHub write/merge evidence, merge-queue support, Sessions grouping,
 main-session bounded notifications, brief revision UI, all shutdown crash-window
 injection stages, selected-account SSH transport end-to-end integration, both
 extracted editions in a live Docker host and real native write permission checks

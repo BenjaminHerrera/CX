@@ -145,7 +145,7 @@ Additional files:
 
 Issue workflows (inside a running CX container):
   cx-workflow --help        Scoped local tasks with durable review and recovery
-  See docs/WORKFLOWS.md. GitHub merge and Sessions grouping remain unavailable.
+  See docs/WORKFLOWS.md. Scoped GitHub workflows are supported; Sessions grouping is separate.
 
 Persistent environments:
   Each primary workspace receives a private Micromamba root at /cx-env. Use

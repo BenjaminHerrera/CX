@@ -50,6 +50,7 @@ jobs:
       - name: Issue Workflow Checks
         run: |
           node tests/workflow.cjs
+          node tests/workflow-github.cjs
           node tests/workflow-native.cjs
       - name: Remote CLI checks
         run: node tests/remote-client.mjs

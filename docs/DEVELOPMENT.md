@@ -245,4 +245,4 @@ both providers and uses synthetic credentials with disposable history.
 
 ## Issue Workflow Checks
 
-Run `node tests/workflow.cjs` and `node tests/watch.cjs`. Use `CX_NATIVE_WORKFLOW=1 node tests/workflow-native.cjs` for real Codex and Claude loopback event-to-action checks. Set `CX_TEST_TMP` to an executable temporary directory if `/tmp` is mounted noexec. No subscription login or dependency installation is involved. See [CX-25 evidence and open gates](CX25-VALIDATION.md).
+Run `node tests/workflow.cjs`, `node tests/workflow-github.cjs` and `node tests/watch.cjs`. Use `CX_NATIVE_WORKFLOW=1 node tests/workflow-native.cjs` for real Codex and Claude loopback event-to-action checks. Set `CX_TEST_TMP` to an executable temporary directory if `/tmp` is mounted noexec. No subscription login or dependency installation is involved. See [CX-25 evidence and open gates](CX25-VALIDATION.md).

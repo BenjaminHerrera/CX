@@ -8,7 +8,8 @@ outside the project. Required fields: `task` (stable owner task identity),
 `objective`, `repository` (absolute path), `base` (commit/ref), `platform`
 (`codex` or `claude` matching this session), and string arrays `scope`,
 `exclusions`, `constraints`, `acceptance`, `decisions`, `actions`.
-`actions` supports `implement` and `check`; optional top-level `checks` is an array of `{name, argv}` objects.
+`actions` supports `implement`, `check` and, with a GitHub brief, `push`,
+`draft-pr`, `merge` and `close-issue`; optional top-level `checks` is an array of `{name, argv}` objects.
 The host installation/source bundle includes `docs/WORKFLOWS.md`; it may not
 be mounted in this container. This skill and `cx-workflow --help` are sufficient
 for the preview contract.
@@ -29,8 +30,10 @@ worktree. Return its identity and bounded status; inspect `status ID` and
 `events ID` on demand. The runtime keeps one coordinator conversation per task
 and creates fresh implementers with focused handoffs. Three unsuccessful
 correction rounds stop for a decision. Comments/events cannot change scope or
-authorize commands. Scope changes require a new owner decision; never edit the
-persisted brief silently.
+authorize commands. Scope changes require a new owner decision. Use `cx-workflow revise ID --brief
+FILE --authorize` while stopped; it archives the old brief, retains the coordinator
+and pending observations/intents, and invalidates earlier acceptance/checks. Task,
+base, native account/profile and GitHub target identity cannot migrate.
 
 Use `pause ID` or `cancel ID` for this workflow only. After interruption inspect
 recorded actions, worker process groups and dirty work before `recover ID
@@ -41,8 +44,19 @@ original selected platform/account/auth mode and native home/profile context.
 Changed or missing bindings are refused before dispatch; migration is unsupported.
 Never move a workflow between same-label remounted accounts or billing modes.
 
-This preview supports reviewed local artifacts. Push, PR creation and merge,
-Sessions menu grouping and main-chat notifications are not implemented. The
+For GitHub work add `github` with `repository` (`OWNER/REPO`), `branch`,
+`baseBranch`, existing `pr` or new-draft `title`/`body`, optional `issue`, and an
+explicit `requiredChecks` array (context strings or `{context, appId}` objects).
+Choose remote actions only within owner authorization. Keep PR text and commit
+messages free of automatic closing keywords; use `Refs #N`. `close-issue` also
+requires owner-authorized `github.completeIssue: true` and the coordinator's
+explicit full-issue completion verdict. Partial work leaves the issue open.
+GitHub checks, active rules and legacy protection are fetched authoritatively;
+unavailable permissions block. Unknown remote-write outcomes require explicit
+recovery, never automatic replay. Merge is SHA bound, asynchronous and sets
+`bypass_rules: false`; active merge-queue rules require external handling.
+
+Sessions menu grouping and main-chat notifications are separate integrations. The
 runtime owns event-to-action continuation while its container remains running;
 a detached watcher alone does not wake a conversation. Native subscription
 eligibility requires live validation; never copy credentials or switch billing.

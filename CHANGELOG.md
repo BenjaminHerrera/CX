@@ -2,12 +2,17 @@
 
 ## Unreleased
 
+- Add scoped GitHub workflow publishing, marked draft PRs, full-head/app-bound
+  checks and run-attempt reconciliation, coordinator-only asynchronous merge
+  with rules enforced, durable no-replay writes and full-issue closure gates.
+  Add explicit owner-authorized brief revisions; merge queues remain blocked.
+
 - Add the CX-25 local issue workflow preview: accepted briefs, isolated worktrees,
   persistent native coordinator review, fresh implementers, bounded corrections,
   durable watcher delivery and explicit recovery. Include managed skills for both
   CLIs. Preserve pending coordinator feedback through implementation, complete
   process-group shutdown before pause/cancel and bind continuation to the selected
-  account/auth/native profile context. GitHub merge, Sessions grouping and live subscription gates remain open.
+  account/auth/native profile context. Sessions grouping and live subscription gates remain open.
 
 ## 2.3.0 — 2026-12-04
 

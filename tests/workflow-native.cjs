@@ -7,6 +7,7 @@ const path = require('node:path');
 const http = require('node:http');
 const {spawnSync} = require('node:child_process');
 const {randomUUID} = require('node:crypto');
+const {pathToFileURL} = require('node:url');
 const {native, capabilities, captureIdentity, run, main} = require('../container/cx-workflow');
 
 if (process.env.CX_NATIVE_WORKFLOW !== '1') {
@@ -21,12 +22,40 @@ let fixtureError;
 const head = 'a'.repeat(40);
 let runtimeCase;
 let writeCase;
+let githubCase;
+const executableFixtures=[];
 const server = http.createServer((request, response) => handle(request, response).catch(error => {
   fixtureError ||= error;
   response.destroy();
 }));
 
 async function handle(request, response) {
+  if(request.url.startsWith('/repos/')) {
+    assert.ok(githubCase, 'GitHub requests require an explicit fixture');
+    assert.equal(request.method, 'GET', 'Native event fixture permits no GitHub writes');
+    assert.equal(request.headers.authorization, 'Bearer disposable-github-credential');
+    const url=new URL(request.url,'http://fixture'),route=decodeURIComponent(url.pathname),g=githubCase;
+    g.reads.push(route);
+    const active=g.attempt===1,repo='/repos/fixture/cx-workflow';
+    const check={id:100,name:'Fixture CI',head_sha:g.head,app:{id:10},
+      status:active?'in_progress':'completed',conclusion:active?null:'success',started_at:'2026-01-01T00:00:00Z'};
+    let value;
+    if(route===repo)value={full_name:'fixture/cx-workflow'};
+    else if(route===repo+'/git/ref/heads/native/github')value={object:{sha:g.head}};
+    else if(route===repo+'/branches/main')value={protected:false};
+    else if(route===repo+'/rules/branches/main')value=[];
+    else if(route===repo+'/pulls/26')value={number:26,node_id:'PR_fixture',head:{sha:g.head,ref:'native/github',repo:{full_name:'fixture/cx-workflow'}},
+      base:{ref:'main',sha:g.head},body:'Refs #25',draft:true,state:'open',merged:false,mergeable_state:'clean',html_url:'https://github.com/fixture/cx-workflow/pull/26'};
+    else if(route===repo+'/issues/25')value={state:'open'};
+    else if(route===repo+'/commits/'+g.head+'/status')value={sha:g.head,state:active?'pending':'success'};
+    else if(route===repo+'/commits/'+g.head+'/statuses')value=[];
+    else if(route===repo+'/commits/'+g.head+'/check-runs')value={check_runs:[check]};
+    else if(route===repo+'/actions/runs')value={workflow_runs:[{id:50,workflow_id:1,run_attempt:g.attempt,head_sha:g.head,status:check.status,conclusion:check.conclusion,name:'Fixture CI'}]};
+    else if(route===repo+'/actions/runs/50/jobs')value={jobs:[{...check,check_run_url:'https://api.github.com/repos/fixture/cx-workflow/check-runs/100'}]};
+    else if(route.endsWith('/comments')||route.endsWith('/reviews'))value=[];
+    else throw Error('Unexpected GitHub fixture route: '+route);
+    response.setHeader('Content-Type','application/json');response.end(JSON.stringify(value));return;
+  }
   const chunks = [];
   for await (const chunk of request) chunks.push(chunk);
   const body = JSON.parse(Buffer.concat(chunks).toString() || '{}');
@@ -252,6 +281,88 @@ async function check(platform, endpoint) {
     await running;
     runtimeCase = undefined;
   }
+  await checkGithub(platform,endpoint,home,workspace,storage,actualHead);
+}
+
+async function checkGithub(platform,endpoint,home,workspace,storage,actualHead) {
+  // Both production transports stay in the fixture: gh is a verified executable,
+  // and the real watcher's API fetches are redirected before network access.
+  const executableRoot=process.env.CX_TEST_TMP||(fs.existsSync('/cx-env')?'/cx-env':os.tmpdir());
+  const bin=fs.mkdtempSync(path.join(executableRoot,'cx-native-gh-'));executableFixtures.push(bin);
+  const gh=path.join(bin,'gh'),redirect=path.join(bin,'redirect.mjs');
+  fs.writeFileSync(redirect,`const original=globalThis.fetch;
+globalThis.fetch=(input,options)=>{
+ const u=new URL(typeof input==='string'||input instanceof URL?input:input.url);
+ if(u.origin==='https://api.github.com'){
+  if(!u.pathname.startsWith('/repos/fixture/cx-workflow'))throw Error('Unexpected GitHub fixture target');
+  return original(new URL(u.pathname+u.search,process.env.CX_NATIVE_FIXTURE_ENDPOINT),options);
+ }
+ if(u.hostname!=='127.0.0.1')throw Error('External network forbidden by native fixture');
+ return original(input,options);
+};\n`);
+  fs.writeFileSync(gh,`#!/usr/bin/env node
+if(process.argv.includes('--version')){console.log('gh native-loopback-fixture');process.exit();}
+const a=process.argv.slice(2),i=a.indexOf('--method'),method=i<0?'GET':a[i+1];
+if(method!=='GET')throw Error('Fixture forbids GitHub writes');
+const route=a.find(x=>x.startsWith('/repos/fixture/cx-workflow'));
+if(!route)throw Error('Unexpected gh fixture arguments');
+fetch(new URL(route,process.env.CX_NATIVE_FIXTURE_ENDPOINT),{headers:{Authorization:'Bearer disposable-github-credential'}})
+ .then(async r=>{const body=await r.text();process.stdout.write('HTTP/1.1 '+r.status+' Fixture\\r\\nContent-Type: application/json\\r\\n\\r\\n'+body);if(!r.ok)process.exitCode=1;})
+ .catch(()=>{process.stderr.write('Fixture transport failed\\n');process.exitCode=1;});
+`,{mode:0o700});
+  const verified=spawnSync(gh,['--version'],{encoding:'utf8'});
+  assert.equal(verified.status,0,'Fake gh must be executable; never fall through to real credentials');
+  assert.match(verified.stdout,/native-loopback-fixture/);
+  const saved={PATH:process.env.PATH,NODE_OPTIONS:process.env.NODE_OPTIONS,GH_TOKEN:process.env.GH_TOKEN,CX_NATIVE_FIXTURE_ENDPOINT:process.env.CX_NATIVE_FIXTURE_ENDPOINT};
+  process.env.PATH=bin+path.delimiter+process.env.PATH;
+  process.env.NODE_OPTIONS=(saved.NODE_OPTIONS?saved.NODE_OPTIONS+' ':'')+'--import='+pathToFileURL(redirect).href;
+  process.env.GH_TOKEN='disposable-github-credential';process.env.CX_NATIVE_FIXTURE_ENDPOINT=endpoint;
+  const consumer=state(platform,workspace,'CX_NATIVE_GITHUB_CI_EVENT_MARKER');
+  Object.assign(consumer,{base:actualHead,active:null,status:'ready',next:'review',pending:[],seen:[],corrections:0});
+  consumer.brief.base=actualHead;
+  consumer.brief.github={repository:'fixture/cx-workflow',branch:'native/github',baseBranch:'main',pr:26,issue:25,requiredChecks:[{context:'Fixture CI',appId:10}]};
+  consumer.brief.watch=['github','--repo','fixture/cx-workflow','--pr','26','--issue','25','--interval','10','--debounce','0'];
+  const statePath=path.join(storage,consumer.id,'state.json'),watchPath=path.join(storage,consumer.id,'watch.json');
+  fs.writeFileSync(statePath,JSON.stringify(consumer));
+  githubCase={head:actualHead,attempt:1,reads:[]};runtimeCase={platform,head:actualHead,changed:false};
+  const timeout=setTimeout(()=>{main(['cancel',consumer.id]).catch(()=>{});},50000);
+  const running=run(consumer.id);
+  try{
+    await until(()=>fs.existsSync(watchPath)&&JSON.parse(fs.readFileSync(watchPath)).snapshot.initialized&&JSON.parse(fs.readFileSync(statePath)).status==='waiting',25000);
+    let before=requests.length;
+    await new Promise(resolve=>setTimeout(resolve,600));
+    assert.equal(requests.length,before,'Quiet GitHub waiting must create zero native model calls');
+    const foreground=state(platform,workspace,'CX_CONCURRENT_FOREGROUND_OTHER_TOPIC');
+    await native(foreground,'coordinator',{head:actualHead,handoff:'CX_FOREGROUND_DISCUSSION_WHILE_GITHUB_WAITS'});
+    const foregroundInput=requestContaining(platform,'CX_FOREGROUND_DISCUSSION_WHILE_GITHUB_WAITS',before);
+    assert.ok(!foregroundInput.includes('CX_NATIVE_GITHUB_CI_EVENT_MARKER'),'Independent foreground conversation receives no workflow history');
+    const waiting=JSON.parse(fs.readFileSync(statePath));
+    assert.equal(waiting.status,'waiting');
+    assert.ok(waiting.consumer&&waiting.watcher,'Workflow consumer and watcher remain alive during unrelated native conversation');
+    assert.notEqual(foreground.coordinator,waiting.coordinator);
+    before=requests.length;
+    githubCase.attempt=2;runtimeCase.changed=true;
+    const outcome=await running;
+    assert.equal(outcome.status,'blocked',outcome.error);
+    assert.equal(outcome.github.snapshot.head,actualHead);
+    assert.equal(outcome.github.snapshot.checks.actions[0].attempt,2);
+    assert.ok(outcome.github.snapshot.checks.successful);
+    const delivered=requests.slice(before).filter(row=>row.platform===platform);
+    assert.equal(delivered.length,1,'CI generation change must produce one coordinator continuation');
+    const input=JSON.stringify(delivered[0].body);
+    assert.ok(!input.includes('CX_CONCURRENT_FOREGROUND_OTHER_TOPIC'),'Workflow continuation receives no foreground conversation history');
+    assert.ok(input.includes(actualHead),'Actual native request receives authoritative full head');
+    assert.match(input,/attempt[^0-9]{0,8}2/,'Actual native request receives current Actions attempt');
+    assert.ok(outcome.seen.length,'GitHub change is recorded durably');
+    if(fixtureError)throw fixtureError;
+    console.log(`PASS ${platform}: unrelated native conversation stays isolated during GitHub wait; real CI rerun resumes coordinator with full head/current attempt and zero quiet model calls.`);
+  }finally{
+    clearTimeout(timeout);
+    if(JSON.parse(fs.readFileSync(statePath)).consumer)await main(['cancel',consumer.id]);
+    await running;
+    githubCase=undefined;runtimeCase=undefined;
+    for(const [key,value]of Object.entries(saved)){if(value===undefined)delete process.env[key];else process.env[key]=value;}
+  }
 }
 
 async function until(condition, milliseconds) {
@@ -275,5 +386,6 @@ async function until(condition, milliseconds) {
     server.closeAllConnections();
     await new Promise(resolve => server.close(resolve));
     fs.rmSync(directory, {recursive:true, force:true});
+    for(const fixture of executableFixtures)fs.rmSync(fixture,{recursive:true,force:true});
   }
 })().catch(error => {console.error(error.message); process.exitCode = 1;});

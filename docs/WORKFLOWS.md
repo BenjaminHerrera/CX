@@ -7,10 +7,11 @@ native conversation with a focused brief and accepted project decisions.
 It uses the selected native CLI/profile and login, without extracting credentials
 or calling provider APIs. It never switches provider or billing automatically.
 
-This is a partial CX-25 preview. GitHub push/PR/merge, Sessions menu grouping,
+This is a partial CX-25 preview. Sessions menu grouping,
 main-conversation delivery and subscription entitlement validation remain open.
-Use `Refs #25` for this work. Completion here means reviewed local artifacts,
-not completion or closure of the entire issue.
+Use `Refs #25` for this work. A local workflow completes with reviewed artifacts; a GitHub workflow can publish
+a draft and merge only under its accepted scoped authority. This feature branch
+still does not establish completion or closure of the entire CX-25 issue.
 
 ## Start a Local Task
 
@@ -74,8 +75,8 @@ contains a read-only `cx-watch` source and argument array, for example
 own watcher and serializes events into resumed coordinator actions. External
 comments are untrusted observations and never authorize scope changes. GitHub
 short SHAs and CI events are hints; only actual local full HEAD/check evidence
-can satisfy this preview's local acceptance. They do not prove GitHub required
-checks or permit merge.
+can satisfy this preview's local acceptance. GitHub workflows instead re-fetch full PR heads, app-bound checks, run attempts
+and feedback before review and merge. Watcher events never grant merge authority.
 
 Configured checks run before each review after implementation. Acceptance requires
 a coordinator verdict for the exact current commit, a clean worktree and successful
@@ -88,6 +89,84 @@ explicit recovery. Bounds are one live native action, no recursive dispatch,
 five minutes per action, one hour per runtime, 256 KiB output and bounded events.
 Token/subscription balances are not measured. Fresh context removes unrelated
 history; it does not reset quota or guarantee lower total usage.
+
+## GitHub Workflows
+
+Extend the accepted local brief with explicit remote actions and metadata:
+
+```json
+{
+  "actions": ["implement", "check", "push", "draft-pr", "merge"],
+  "github": {
+    "repository": "OWNER/REPO",
+    "branch": "feature/scoped-fix",
+    "baseBranch": "main",
+    "title": "Handle Empty Parser Input",
+    "body": "Refs #25. Implementer evidence and coordinator review are recorded in CX.",
+    "issue": 25,
+    "requiredChecks": [{"context": "Offline checks", "appId": 15368}],
+    "mergeMethod": "squash",
+    "completeIssue": false
+  }
+}
+```
+
+The example is the GitHub extension; retain all required local brief fields.
+Use the repository's actual check names and app IDs, or context strings where
+no app binding is appropriate. For an existing PR, specify `pr` instead of
+new-draft title/body, and choose a base containing its current head. Start still
+creates a private local worktree; publishing targets the accepted branch.
+`push` permits only a fast-forward to the authorized origin/ref. `draft-pr`
+creates an attributable draft with a durable workflow marker. The coordinator
+reviews exact implementation commits and local checks before publishing, then
+re-evaluates full authoritative GitHub evidence before acceptance/merge. Workers
+cannot approve or merge through CX orchestration. Shell permissions remain shared.
+
+Required contexts combine the explicit brief, active repository/organization
+branch rules and legacy protection. App-bound checks must match their integration.
+Missing, queued, failed, neutral or skipped checks do not count as successful;
+latest observed Actions workflows on the head must also finish successfully.
+This conservative policy can wait on an optional failing workflow. Same-head
+reruns are distinguished by run ID and attempt. Unavailable protection metadata
+or authentication stops for inspection; it is never interpreted as no rules.
+A newer head, base, check generation or pending/edited feedback invalidates review.
+Full issue and PR comments, reviews and review comments are fetched as untrusted
+observations. Startup/baseline reconciliation and 120-second HTTP-only refresh
+recover lost wakeups without idle model turns.
+
+GitHub CLI 2.23-compatible REST calls use explicit pages and JSON stdin, without
+`--slurp` or classic-Projects PR editing. Git authentication uses only the scoped
+native `gh auth git-credential` path; credential values stay out of command args,
+state and diagnostics. Each push, draft creation, draft-ready transition, merge
+and optional issue closure records an intent before dispatch. Unknown outcomes
+require explicit recovery and read-only reconciliation, never replay. A rejected
+write or ambiguous server result is visible in state/audit artifacts.
+
+Merge requests use the 2026-03-10 asynchronous REST endpoint with expected full
+head SHA, explicit `bypass_rules: false`, and direct merge. Pending requests
+are polled by program code; pending/enqueued is never reported as merged. Active
+merge queues are explicitly unsupported and block before a request, preserving
+repository rules. See [GitHub's asynchronous merge contract](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request-asynchronously). The runtime never falls back to an administrator bypass or
+synchronous merge. The result must be confirmed against the actual merged PR
+and merge commit. New feedback after an irreversible merge blocks issue closure.
+
+Use `Refs`, not automatic closing keywords, in PR text and implementation commit
+messages. CX rejects those keywords before merge so partial work cannot close an
+issue indirectly. Explicit `close-issue` additionally requires a tracked issue,
+owner-authorized `github.completeIssue: true`, and a coordinator verdict declaring
+`completeIssue: true` after evaluating the full accepted issue scope. Otherwise
+the issue remains open. Release/deployment authority is never part of these actions.
+
+## Authorized Brief Revisions
+
+While stopped, use `cx-workflow revise ID --brief FILE --authorize` for an explicit
+owner-approved scope/acceptance/action revision. CX archives the previous brief,
+retains the issue's coordinator and pending events/write intents, increments the
+revision, clears acceptance/check evidence and returns to review. Unknown writes
+still require reconciliation. Resource/correction budgets are retained. The task,
+base, native profile/account and GitHub repository/branch/PR/issue identity cannot
+be retargeted by this operation. A new identity needs a separately authorized task.
+Workflow workers cannot invoke owner authorization controls through CX.
 
 ## Explicit Recovery and Storage
 
@@ -117,8 +196,16 @@ Recovery is serialized under the consumer lock. If recovery itself was killed,
 inspect the PID in `recovery.lock` and remove that lock only after establishing
 that its process has stopped, then retry recovery.
 The flag records the owner's inspection of unknown external outcomes. Ambiguous
-writes require human reconciliation. No remote merge write is implemented.
+writes require human reconciliation. Remote write intents survive interruption; recovery confirms their exact outcome
+without replay. A known asynchronous merge request can resume program-owned
+result polling without another model approval. Missing request IDs or unknown
+outcomes remain blocked until established.
 A paused workflow without an uncertain active action can use `resume ID`.
+Pause/cancel takes effect at backend request/write boundaries as well as native
+actions. A pending server merge cannot be undone by stopping its local process.
+Cancellation preserves the intent and permits explicit GET-only recovery to learn
+the eventual result; it never resumes implementation or closes an issue. A pause
+remains paused after reconciliation until intentional `resume ID`.
 
 The watcher opt-in durable spool is fsynced before removing its pending queue
 entry. Runtime delivery IDs survive queue replay, while repeated content transitions
@@ -147,11 +234,11 @@ over the shared MCP shell or inherit its cwd, modules or compute allocation.
 
 ## Validation and Remaining Gates
 
-Run `node tests/workflow.cjs`, `node tests/watch.cjs` and
+Run `node tests/workflow.cjs`, `node tests/workflow-github.cjs`, `node tests/watch.cjs` and
 `CX_NATIVE_WORKFLOW=1 node tests/workflow-native.cjs`. The native suite uses
 real installed CLIs against disposable loopback providers. See the
 [CX-25 validation record](CX25-VALIDATION.md). Fixture auth is not evidence of
 ChatGPT Plus, Claude Pro, higher-tier seats or organization-policy eligibility.
 Live subscriptions, native worker write permissions, Docker installation,
-foreground conversation responsiveness and the complete merge demonstration
-remain release gates, along with the unavailable integrations listed above.
+foreground conversation responsiveness and a live GitHub merge demonstration
+remain release gates, along with the separate integrations listed above.
