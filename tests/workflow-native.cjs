@@ -9,6 +9,7 @@ const {spawnSync} = require('node:child_process');
 const {randomUUID} = require('node:crypto');
 const {pathToFileURL} = require('node:url');
 const {native, capabilities, captureIdentity, run, main} = require('../container/cx-workflow');
+const workflowSessions = require('../container/cx-workflow-sessions.cjs');
 
 if (process.env.CX_NATIVE_WORKFLOW !== '1') {
   console.log('SKIP native workflow: set CX_NATIVE_WORKFLOW=1 to use disposable homes and loopback providers.');
@@ -57,9 +58,11 @@ async function handle(request, response) {
     response.setHeader('Content-Type','application/json');response.end(JSON.stringify(value));return;
   }
   const chunks = [];
+  if(request.url.includes('messages'))assert.equal(request.headers['x-api-key'],'disposable-fixture-key','Managed Claude native calls use the selected disposable profile key');
+  if(request.url.includes('responses'))assert.equal(request.headers.authorization,'Bearer disposable-fixture-key','Managed Codex native calls use the selected disposable provider');
   for await (const chunk of request) chunks.push(chunk);
   const body = JSON.parse(Buffer.concat(chunks).toString() || '{}');
-  const reply = JSON.stringify({action:runtimeCase?.changed ? 'blocked' : 'wait',
+  const reply = JSON.stringify({action:runtimeCase?.finalAction || (runtimeCase?.changed ? 'blocked' : 'wait'),
     head:runtimeCase?.head || head, summary:'Native fixture review record', feedback:''});
   let commandTool;
   if (writeCase && !writeCase.dispatched && JSON.stringify(body).includes('CX_ACTUAL_WRITE_MARKER')) {
@@ -147,7 +150,7 @@ function replaceEnvironment(values) {
 function state(platform, workspace, objective) {
   const id = randomUUID();
   fs.mkdirSync(path.join(process.env.CX_WORKFLOW_HOME, id), {mode:0o700});
-  return {id, revision:1, base:head, worktree:workspace, identity:captureIdentity(platform), active:{}, coordinator:null,
+  return {id, revision:1, base:head, worktree:workspace, identity:captureIdentity(platform), active:{id:randomUUID(),phase:'review'}, coordinator:null,
     decisions:'CX_ACCEPTED_PROJECT_DECISION', brief:{platform,
       model:platform === 'codex' ? 'fixture' : 'claude-sonnet-4-6',
       task:objective, objective, repository:workspace, base:head,
@@ -163,6 +166,30 @@ function requestContaining(platform, marker, after) {
   return JSON.stringify(found.at(-1).body);
 }
 
+function participantEvidence(workflow, platform, roles) {
+  const root=process.env['CX_WORKFLOW_'+platform.toUpperCase()+'_HISTORY'];
+  assert.ok(Array.isArray(workflow.sessions)&&workflow.sessions.length,'Native participants must be persisted');
+  for(const role of roles)assert.ok(workflow.sessions.some(row=>row.role===role&&row.id),'Expected native '+role+' identity');
+  for(const session of workflow.sessions.filter(row=>row.id)) {
+    assert.equal(session.agent,platform);
+    const record=JSON.parse(fs.readFileSync(path.join(root,'cx-workflow-owned',session.id+'.json')));
+    assert.equal(record.workflowId,workflow.id);
+    assert.equal(record.id,session.id);
+    assert.equal(record.agent,platform);
+    assert.throws(()=>workflowSessions.mutation(root,platform,[session.id]),/owned/,'Native history changes must honor workflow ownership');
+  }
+  assert.ok(workflow.sessions.some(row=>row.role==='coordinator'&&row.id===workflow.coordinator));
+  const projection=JSON.parse(fs.readFileSync(path.join(process.env.CX_WORKFLOW_PROJECTION_DIR,workflow.id+'.json')));
+  assert.equal(projection.context,process.env.CX_WORKFLOW_CONTEXT);
+  assert.equal(projection.platform,platform);
+  assert.equal(projection.status,workflow.status||'');
+  assert.ok(projection.sessions.some(row=>row.id===workflow.coordinator));
+  assert.ok(!JSON.stringify(projection).includes('disposable-fixture-key'),'Projection contains no fixture credentials');
+  for(const name of fs.readdirSync(path.join(root,'cx-workflow-owned')).filter(name=>name.endsWith('.starting'))) {
+    assert.notEqual(JSON.parse(fs.readFileSync(path.join(root,'cx-workflow-owned',name))).workflowId,workflow.id,'Successful native identity capture clears its starting guard');
+  }
+}
+
 async function check(platform, endpoint) {
   const home = path.join(directory, platform);
   const workspace = path.join(home, 'project');
@@ -172,15 +199,22 @@ async function check(platform, endpoint) {
   fs.writeFileSync(path.join(workspace, 'AGENTS.md'), 'CX_REQUIRED_PROJECT_AGENTS_MARKER\n');
   fs.writeFileSync(path.join(workspace, 'CLAUDE.md'), '@AGENTS.md\nCX_REQUIRED_CLAUDE_MARKER\n');
   assert.equal(spawnSync('git', ['init', '-q', workspace]).status, 0);
-  const common = {HOME:home, CX_WORKFLOW_HOME:storage, DISABLE_AUTOUPDATER:'1', DISABLE_UPDATES:'1'};
+  const common = {HOME:home, CX_WORKFLOW_HOME:storage, DISABLE_AUTOUPDATER:'1', DISABLE_UPDATES:'1',
+    CX_AGENT:platform,CX_ACCOUNT:'native-loopback-fixture',CX_AUTH_MODE:'api-key',
+    CX_WORKFLOW_NATIVE_ADAPTER:path.resolve(__dirname,'../container/cx-agent'),
+    CX_GUIDANCE_FILE:path.resolve(__dirname,'../container/cx-guidance.txt'),CX_PROJECT_ROOT:workspace,
+    ['CX_WORKFLOW_'+platform.toUpperCase()+'_HISTORY']:home,
+    CX_WORKFLOW_PROJECTION_DIR:path.join(home,'workflow-projection'),
+    CX_WORKFLOW_CONTEXT:(platform==='codex'?'c':'d').repeat(64)};
   if (platform === 'codex') {
     fs.writeFileSync(path.join(home, 'config.toml'),
-      `model_provider = "fixture"\nmodel = "fixture"\napproval_policy = "never"\nsandbox_mode = "read-only"\n` +
+      `model_provider = "fixture"\nmodel = "fixture"\napproval_policy = "never"\nsandbox_mode = "read-only"\ndeveloper_instructions = "CX_SELECTED_PROFILE_DEVELOPER_INSTRUCTIONS"\n` +
       `[model_providers.fixture]\nname = "CX Loopback Fixture"\nbase_url = "${endpoint}/v1"\n` +
       'env_key = "CX_FIXTURE_KEY"\nwire_api = "responses"\nsupports_websockets = false\n');
     replaceEnvironment({...common, CODEX_HOME:home, CX_FIXTURE_KEY:'disposable-fixture-key'});
   } else {
-    replaceEnvironment({...common, CLAUDE_CONFIG_DIR:home, ANTHROPIC_API_KEY:'disposable-fixture-key',
+    fs.writeFileSync(path.join(home,'api-key'),'disposable-fixture-key',{mode:0o600});
+    replaceEnvironment({...common, CLAUDE_CONFIG_DIR:home,
       ANTHROPIC_BASE_URL:endpoint, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:'1'});
   }
   const detected = await capabilities(platform);
@@ -196,6 +230,7 @@ async function check(platform, endpoint) {
   const first = requestContaining(platform, 'CX_ISSUE_B_FIRST_REVIEW', start);
   assert.ok(first.includes('CX_REQUIRED_PROJECT_AGENTS_MARKER'), 'Required project instructions reach native input');
   assert.ok(first.includes('CX_ACCEPTED_PROJECT_DECISION'));
+  if(platform==='codex')assert.ok(first.includes('CX_SELECTED_PROFILE_DEVELOPER_INSTRUCTIONS'),'Managed workflow retains selected profile instructions');
   assert.ok(!first.includes('CX_UNRELATED_ISSUE_A_MARKER'));
   assert.ok(!first.includes('CX_UNRELATED_PARENT_HISTORY_MARKER'));
   const coordinatorId = workflow.coordinator;
@@ -211,6 +246,9 @@ async function check(platform, endpoint) {
   assert.ok(!implementer.includes('CX_ISSUE_B_SECOND_REVIEW'), 'Implementer receives no coordinator conversation history');
   assert.ok(!implementer.includes('CX_UNRELATED_ISSUE_A_MARKER'));
   assert.ok(implementer.includes('CX_REQUIRED_PROJECT_AGENTS_MARKER'));
+  participantEvidence(workflow,platform,['coordinator','implementer']);
+  assert.equal(new Set(workflow.sessions.filter(row=>row.role==='coordinator').map(row=>row.id)).size,1);
+  assert.ok(workflow.sessions.filter(row=>row.role==='implementer').every(row=>row.id!==workflow.coordinator));
   if (fixtureError) throw fixtureError;
   console.log(`PASS ${platform}: actual native initial input isolates Issue A/parent, retains instructions/decisions, resumes Issue B, and starts fresh implementer.`);
 
@@ -282,6 +320,30 @@ async function check(platform, endpoint) {
     runtimeCase = undefined;
   }
   await checkGithub(platform,endpoint,home,workspace,storage,actualHead);
+  await checkTerminalRelease(platform,workspace,storage,actualHead);
+}
+
+async function checkTerminalRelease(platform,workspace,storage,actualHead) {
+  const workflow=state(platform,workspace,'CX_NATIVE_TERMINAL_RELEASE_MARKER');
+  Object.assign(workflow,{base:actualHead,active:null,status:'ready',next:'review',pending:[],seen:[],corrections:0,implemented:true});
+  workflow.brief.base=actualHead;
+  fs.writeFileSync(path.join(storage,workflow.id,'state.json'),JSON.stringify(workflow));
+  runtimeCase={platform,head:actualHead,finalAction:'approve'};
+  try {
+    const outcome=await run(workflow.id);
+    assert.equal(outcome.status,'completed',outcome.error);
+    assert.ok(outcome.sessions.some(row=>row.id===outcome.coordinator));
+    const root=process.env['CX_WORKFLOW_'+platform.toUpperCase()+'_HISTORY'];
+    for(const session of outcome.sessions.filter(row=>row.id)) {
+      assert.ok(!fs.existsSync(path.join(root,'cx-workflow-owned',session.id+'.json')),'Completed native contexts release history ownership after process shutdown');
+      workflowSessions.mutation(root,platform,[session.id])();
+    }
+    const projection=JSON.parse(fs.readFileSync(path.join(process.env.CX_WORKFLOW_PROJECTION_DIR,workflow.id+'.json')));
+    assert.equal(projection.status,'completed');
+    assert.equal(projection.notice.status,'completed');
+    assert.equal(projection.delivery,'awaiting-user-interaction');
+    console.log(`PASS ${platform}: native completion releases exact history claims after shutdown and persists a bounded pending notice.`);
+  } finally {runtimeCase=undefined;}
 }
 
 async function checkGithub(platform,endpoint,home,workspace,storage,actualHead) {
@@ -338,12 +400,14 @@ fetch(new URL(route,process.env.CX_NATIVE_FIXTURE_ENDPOINT),{headers:{Authorizat
     assert.ok(!foregroundInput.includes('CX_NATIVE_GITHUB_CI_EVENT_MARKER'),'Independent foreground conversation receives no workflow history');
     const waiting=JSON.parse(fs.readFileSync(statePath));
     assert.equal(waiting.status,'waiting');
+    participantEvidence(waiting,platform,['coordinator']);
     assert.ok(waiting.consumer&&waiting.watcher,'Workflow consumer and watcher remain alive during unrelated native conversation');
     assert.notEqual(foreground.coordinator,waiting.coordinator);
     before=requests.length;
     githubCase.attempt=2;runtimeCase.changed=true;
     const outcome=await running;
     assert.equal(outcome.status,'blocked',outcome.error);
+    participantEvidence(outcome,platform,['coordinator']);
     assert.equal(outcome.github.snapshot.head,actualHead);
     assert.equal(outcome.github.snapshot.checks.actions[0].attempt,2);
     assert.ok(outcome.github.snapshot.checks.successful);

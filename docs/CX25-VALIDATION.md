@@ -62,6 +62,15 @@ data-root identity, policy-preserving native adapter arguments, and handoff with
 stale parent overwrite or duplicate local fallback. Native/provider/host evidence
 remains explicitly distinguished from these fixtures.
 
+The coordinator also ran the actual native suite through the managed CX adapter
+on both recorded CLI versions. Claude loaded its synthetic key from the disposable
+selected profile, and the loopback provider checked the request credential;
+Codex retained a seeded profile developer instruction. Actual native UUIDs matched
+the ownership records and bounded projections. Waiting and blocked histories
+remained protected; local completion released the exact claims after process
+shutdown and retained a pending completion notice. These are native loopback
+results, without live provider, Docker or parent-notification evidence.
+
 ## Open Full-Issue Gates
 
 Live GitHub write/merge evidence, merge-queue support, live Sessions/service lifecycle validation,
