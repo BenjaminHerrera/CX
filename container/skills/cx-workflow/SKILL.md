@@ -63,7 +63,19 @@ recovery, never automatic replay. Merge is SHA bound, asynchronous and sets
 
 Managed Sessions group workflow participants with role/status details and bounded
 unread notices. Opening a notice acknowledges only that UI notice; automatic
-parent-conversation delivery remains unavailable (`awaiting-user-interaction`).
+parent-conversation delivery is optional for an explicitly registered local Unix
+Codex remote TUI only. Supply an owner-controlled target file with `schema:1`,
+`mode:"codex-unix-idle"`, exact `threadId`, explicit `endpoint:"unix:///private/socket"`
+and `idleParentOnly:true`. Use `start --parent-target FILE --authorize --background`
+or `parent register ID --target FILE --authorize` then `parent run ID`. Registration
+may occur during an active main turn; the program waits for actual completion.
+Use `parent status|stop ID` and `parent recover ID --reconciled`. The receiver has
+no default expiry, preserves uncertain sends without replay and verifies the full
+notice in a distinct completed parent turn before reporting received. Never guess
+an endpoint/UUID, start a replacement server, steer/resume the parent, or claim its
+history as a workflow participant. Default CX/app endpoint discovery, Claude
+parent delivery and atomic draft races remain unavailable/unproven; retain
+`awaiting-user-interaction` there. UI read and native received are separate.
 Unmanaged workflows without explicit history/UI mappings may lack grouping and
 history protection. The runtime owns event-to-action continuation while its
 container remains running; a detached watcher alone does not wake a conversation. Native subscription

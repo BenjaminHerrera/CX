@@ -190,9 +190,73 @@ drafts and unrelated histories are preserved.
 `save` publishes bounded role/status metadata and a coalesced notice outbox into
 the explicitly mapped registry, not briefs, raw feedback or tool transcripts.
 Sessions shows task groups and status/details; opening an unread notice acknowledges
-only that UI notice. Parent delivery remains `awaiting-user-interaction` unless an
-actual client continuation is demonstrated. Raw unmanaged workflows without these
+only that UI notice. Optional explicitly registered Codex parent delivery verifies
+a separate native receipt, as described below. Other modes remain
+`awaiting-user-interaction`. Raw unmanaged workflows without these
 mappings report history/UI protection unavailable.
+
+### Explicit Codex Parent Delivery
+
+The experimental first mode supports a known Codex remote TUI on an explicit
+local Unix app-server endpoint reachable in this process namespace. It does not
+discover the current default CX TUI/app endpoint or parent ID. Claude parent
+delivery is unavailable. Do not select a recent history entry or start another
+server as a substitute for the owning parent.
+
+Record an owner-controlled private target outside the project:
+
+```json
+{"schema":1,"mode":"codex-unix-idle","endpoint":"unix:///private/server.sock",
+ "threadId":"00000000-0000-4000-8000-000000000001","idleParentOnly":true}
+```
+
+Use the actual native UUID and socket. Registration reads and binds the exact
+thread's current/latest origin; optional `originTurnId` must be an exact native
+turn. The origin may still be active. Starting from the main turn needs no pause:
+
+```bash
+cx-workflow start --brief /private/brief.json --parent-target /private/target.json --authorize --background
+```
+
+For an existing active workflow, run `cx-workflow parent register ID --target FILE
+--authorize`, then `cx-workflow parent run ID`. `run` owns a program wait and
+can be placed in an owner-managed background terminal/process. Start's receiver
+is detached but container-bound; independent workflow-service progress does not
+prove the parent receiver survived its own container exit. No host socket mounts
+or namespace translation are added. Check `parent status ID` for actual state.
+
+The receiver waits for origin completion and ordinary later owner turns on that
+same parent. It records the actual latest completed send boundary before native
+queueing, without steering, automatic resume or model polling. There is no default
+expiry; optional target `deadline` is an explicitly chosen future epoch millisecond.
+The initial mode requires the idle/no-draft opt-in: native draft/check-to-queue
+races are not an atomic guarantee. Missing, archived or unloaded targets stop
+delivery rather than inhibiting normal parent archive/delete. The main parent
+never becomes a workflow-owned history participant.
+
+Selected platform/account/auth/profile/context, native-home directory and exact
+socket identities are bound. An owned native socket alias is resolved only from
+the explicit path; both alias and private canonical socket metadata are retained.
+Endpoint replacement, home/profile/revision drift and competing receivers require
+explicit reconciliation. No auth-token values or native transcript copies enter
+the registration. Same-user shared filesystem permissions are not an isolation
+boundary or proof of hidden credential equality.
+
+Notices contain at most 1000 UTF-8 bytes of status, summary, head, revision and a
+details command, explicitly marked as observations rather than owner authorization.
+Up to 256 unreceived notices remain in a separate durable ledger;
+Sessions' 32 display trim/read never consumes them. Overflow preserves retained
+records and reports a delivery blocker, while normal workflow saves continue.
+Submission, exit0 or UI read is not received: the exact full rendered body/digest
+must appear as the first user input in a distinct completed native turn. Receipt
+evidence stores bounded IDs/digests/statuses, not parent output or reasoning.
+
+`cx-workflow parent stop ID` stops this receiver only. After a crash or uncertain
+send inspect its records, then use `parent recover ID --reconciled`. Recovery
+verifies stopped exact process identities and queries native evidence; it never
+replays an unknown send. Missing proof remains unresolved. Retargeting needs a
+new explicit registration after unknown actions are reconciled. Brief revision
+invalidates the old registration. Parent status is read-only.
 
 Managed native actions use `CX_WORKFLOW_NATIVE_ADAPTER` to load the selected
 profile's authentication and CX/SSH/MCP context for each turn while honoring the

@@ -66,6 +66,23 @@ class WorkflowTests(unittest.TestCase):
                 file.write_text(json.dumps(dict(base, **fields)));file.chmod(0o600)
                 self.assertEqual(read_projections(directory, 'a'*64), [])
 
+    def test_parent_receipt_is_display_only_and_never_claims_parent_membership(self):
+        with tempfile.TemporaryDirectory() as directory:
+            file = Path(directory)/(B+'.json')
+            receipt = dict(turnId=A, threadId=A, boundary=B, bodyDigest='b'*64, matched=True)
+            value = dict(schema=1, id=B, context='a'*64, platform='codex', sessions=[], status='completed', title='Task', updated=1, delivery='received', parent=dict(registration=B, threadId=A, status='received', pending=0, received=receipt, body='PRIVATE_BODY'))
+            file.write_text(json.dumps(value)); file.chmod(0o600)
+            projections = read_projections(directory, 'a'*64)
+            rows = grouped([dict(agent='codex', id=A, name='parent', updated=1)], projections, set(), lambda row: True, lambda row: row['name'])
+            self.assertEqual(len(rows), 2)
+            group = next(row for row in rows if row.get('kind') == 'workflow')
+            self.assertEqual(group['parent_delivery']['receivedTurn'], A)
+            self.assertNotIn('PRIVATE_BODY', json.dumps(group))
+            self.assertFalse(next(row for row in rows if row['id'] == A).get('workflow_owned', False))
+            value['parent']['received']['matched'] = False
+            file.write_text(json.dumps(value))
+            self.assertEqual(read_projections(directory, 'a'*64), [])
+
     def test_service_reuses_mounts_and_drops_foreground_terminal(self):
         args = ['docker', 'run', '--rm', '-i', '-t', '--name', 'foreground', '--mount', 'type=bind,src=/path with spaces,dst=/cx-env', '--env', 'CX_AGENT=claude', 'image', '--cx-session', '--model', 'selected']
         command = host.clone_command(args, 'service', 'a'*32, B)

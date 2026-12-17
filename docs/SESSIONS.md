@@ -232,13 +232,17 @@ so exiting a foreground assistant does not stop it. The machine and Docker must
 remain available. SSH/MCP commands still depend on the existing bridge and its
 serialized ownership; closing that bridge removes this capability. A Sessions
 notice or accepted callback does not prove an idle native parent conversation
-started a turn. Parent delivery remains awaiting user interaction until the
-specific native client supplies verified continuation receipts.
+started a turn. Optional [explicit Codex parent delivery](WORKFLOWS.md#explicit-codex-parent-delivery)
+uses a separate durable registration/receiver and native receipt; default/app and
+Claude modes remain awaiting user interaction. Its main parent is never a claimed
+workflow participant, so normal parent history controls remain available.
 
 Workflow transitions needing attention retain up to 32 coalesced, bounded notices
 in the private registry. `[notice]` marks an unread task update; opening details
 marks only the UI notice read. This does not acknowledge a native assistant turn
-or claim that a parent conversation woke. Whole supervisor exit requests a pause
+or claim that a parent conversation woke. The parent ledger retains up to 256
+unreceived notices independently of this display trim. Parent delivery status and
+receipt are distinct from `[notice]` unread state. Whole supervisor exit requests a pause
 for workflows started by that supervisor; an unavailable host leaves durable
 ownership and recovery evidence in place.
 

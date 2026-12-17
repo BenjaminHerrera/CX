@@ -304,6 +304,12 @@ docker load -i cx-image.tar
 This avoids a build download. Codex still needs service connectivity. The
 provided release archives do not contain `cx-image.tar`.
 
+After upgrading workflow runtime files, rebuild the image before using optional
+[explicit Codex parent delivery](WORKFLOWS.md#explicit-codex-parent-delivery).
+Existing workflows remain unregistered; no parent socket/profile discovery or
+automatic migration occurs. Reconcile uncertain delivery before replacing a
+receiver or target. Installed and portable editions use the same optional module.
+
 ## Remove an installation
 
 From an install release:

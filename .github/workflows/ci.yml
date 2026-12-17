@@ -65,6 +65,12 @@ jobs:
       - name: Workflow Sessions Integration Checks
         timeout-minutes: 3
         run: node tests/workflow-sessions-integration.cjs
+      - name: Workflow Parent Delivery Checks
+        timeout-minutes: 3
+        run: node tests/workflow-parent.cjs
+      - name: Native Parent Delivery Opt-In Checks
+        timeout-minutes: 3
+        run: node tests/workflow-parent-native.cjs
       - name: Codex Configuration Checks
         timeout-minutes: 3
         run: node tests/codex-config.mjs

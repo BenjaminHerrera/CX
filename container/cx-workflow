@@ -9,12 +9,15 @@ const {createInterface} = require('node:readline');
 process.umask(0o077);
 const {validateGitHub,createBackend}=require('./cx-workflow-github.cjs');
 const workflowSessions=require('./cx-workflow-sessions.cjs');
+const parentDelivery=require('./cx-workflow-parent.cjs');
 const LIMIT = 256 * 1024;
 // Native JSON includes tool events as well as the final answer; keep a separate hard wire bound.
 const NATIVE_STREAM_LIMIT = 2 * 1024 * 1024;
 const terminal = new Set(['completed', 'cancelled', 'blocked', 'needs-recovery']);
 const usage = `Usage: cx-workflow validate --brief FILE
-       cx-workflow start --brief FILE --authorize [--background]
+       cx-workflow start --brief FILE --authorize [--background] [--parent-target FILE]
+       cx-workflow parent register ID --target FILE --authorize
+       cx-workflow parent run|status|stop ID | parent recover ID --reconciled
        cx-workflow list | status ID | events ID
        cx-workflow run ID | pause ID | resume ID | cancel ID
        cx-workflow recover ID --reconciled [--cleanup-only]
@@ -23,7 +26,8 @@ Run inside the selected CX account environment. State defaults to /cx-env/workfl
 (or CX_WORKFLOW_HOME). Recovery requires reconciliation of recorded actions and worktree.
 Supports local tasks and scoped GitHub draft/review/check/merge workflows.
 Managed Sessions group participants and show bounded unread notices.
-Automatic parent-conversation delivery remains unavailable; unmanaged workflows without
+Optional parent delivery supports explicitly registered local Unix Codex remote TUIs.
+Default/app foreground discovery and Claude parent delivery remain unavailable. Unmanaged workflows without
 explicit history/UI mappings may lack grouping and history protection.
 See docs/WORKFLOWS.md and cx-workflow skill.`;
 function root() { return path.resolve(process.env.CX_WORKFLOW_HOME || '/cx-env/workflows'); }
@@ -427,8 +431,21 @@ async function run(id) {
 }
 async function main(args) {
   const [command,id,...rest] = args;
-  if(process.env.CX_WORKFLOW_ID&&['run','revise','resume','recover'].includes(command))throw Error('Workflow workers cannot authorize owner controls');
+  if(process.env.CX_WORKFLOW_ID&&['run','revise','resume','recover','parent'].includes(command))throw Error('Workflow workers cannot authorize owner controls');
   if(!command || ['--help','-h'].includes(command)){console.log(usage);return;}
+  if(command==='parent'){
+    const [operation,workflow,...options]=args.slice(1);if(!operation||['--help','-h'].includes(operation)){console.log(usage);return;}const state=read(workflow);
+    if(state.id!==workflow)throw Error('Parent workflow identity mismatch');
+    if(operation!=='status')assertIdentity(state);
+    const api={read,captureIdentity,execute,groupAlive,publish:workflowSessions.publish};let result;
+    if(operation==='register'){const index=options.indexOf('--target');if(index<0||!options[index+1])throw Error('Provide --target FILE');result=await parentDelivery.register(state,parentDelivery.readTarget(options[index+1]),captureIdentity,{authorize:options.includes('--authorize')});}
+    else if(operation==='run')result=await parentDelivery.run(workflow,api);
+    else if(operation==='status')result=parentDelivery.projection(workflow);
+    else if(operation==='stop')result=parentDelivery.stop(workflow);
+    else if(operation==='recover'){if(!options.includes('--reconciled'))throw Error('Parent recovery requires --reconciled');result=await parentDelivery.recover(workflow,api);}
+    else throw Error('Use parent register/run/status/stop/recover');
+    if(operation!=='status')workflowSessions.publish(read(workflow));console.log(JSON.stringify(result,null,2));return;
+  }
   if(command==='validate') {
     const index=args.indexOf('--brief');if(index<0||!args[index+1])throw Error('Provide --brief FILE');
     const brief=validateBrief(JSON.parse(fs.readFileSync(args[index+1],'utf8')));
@@ -439,11 +456,14 @@ async function main(args) {
     if(!args.includes('--authorize'))throw Error('Explicit --authorize is required; discussion does not launch workers');
     const index=args.indexOf('--brief');if(index<0 || !args[index+1])throw Error('Provide --brief FILE');
     const brief=validateBrief(JSON.parse(fs.readFileSync(args[index+1],'utf8')));
+    const parentIndex=args.indexOf('--parent-target');let parentTarget;
+    if(parentIndex>=0){if(!args[parentIndex+1]||!args.includes('--background'))throw Error('Parent setup requires --parent-target FILE and --background');parentTarget=parentDelivery.readTarget(args[parentIndex+1]);}
     privateDir(root());
     if(path.resolve(root())===path.resolve(brief.repository)||path.resolve(root()).startsWith(path.resolve(brief.repository)+path.sep))throw Error('Workflow storage must be outside the project');
     brief.repository=fs.realpathSync(brief.repository);
     const instructions=instructionSources(brief.repository);
     const detected=await capabilities(brief.platform,brief);
+    if(parentTarget)await parentDelivery.probe({brief,identity:captureIdentity(brief.platform,brief.profile||null)},parentTarget,captureIdentity);
     const canonicalRoot=fs.realpathSync(root());
     if(canonicalRoot===brief.repository || canonicalRoot.startsWith(brief.repository+path.sep))throw Error('Workflow storage must be outside the project');
     const base=git(brief.repository,['rev-parse',brief.base+'^{commit}']);
@@ -455,9 +475,11 @@ async function main(args) {
     const worktree=path.join(dir,'worktree');
     const state={id:identity,identity:captureIdentity(brief.platform,brief.profile || null),revision:1,authorizedAt:new Date().toISOString(),brief,instructions,base,worktree,status:'initializing',next:'review',coordinator:null,decisions:'',corrections:0,pending:[],seen:[],active:null,capabilities:detected};
     save(state);
+    if(parentTarget){try{await parentDelivery.register(state,parentTarget,captureIdentity,{authorize:true});}catch(error){state.status='needs-recovery';state.error='Parent setup refused before workflow dispatch: '+error.message;save(state);throw error;}}
     try{git(brief.repository,['worktree','add','-b','cx-workflow/'+identity,worktree,base]);state.status='ready';}catch(error){state.status='needs-recovery';state.error=error.message;save(state);throw error;}
     state.capabilities.background=args.includes('--background')?(process.env.CX_WORKFLOW_HOST_SOCKET?'independent-host-service':'container-bound-process'):'foreground-process';
     save(state);journal(state,'authorized',{revision:1,base});console.log(JSON.stringify(state,null,2));
+    if(parentTarget)console.log(JSON.stringify({parentReceiver:parentDelivery.launch(identity,__filename)}));
     if(args.includes('--background')) {
       if(process.env.CX_WORKFLOW_HOST_SOCKET){
         let receipt;try{receipt={response:await workflowSessions.handoff(identity),at:new Date().toISOString()};}catch(error){receipt={outcome:'unknown',at:new Date().toISOString()};atomic(path.join(dir,'handoff.json'),receipt);throw Error('Workflow host handoff failed or outcome unknown; inspect before retry, no local fallback');}
@@ -566,5 +588,5 @@ async function main(args) {
   }
   throw Error('Unknown workflow command');
 }
-module.exports={captureIdentity,validateBrief,prompt,accept,enqueue,native,capabilities,execute,run,main};
+module.exports={captureIdentity,validateBrief,prompt,accept,enqueue,native,capabilities,execute,groupAlive,run,main};
 if(require.main===module)main(process.argv.slice(2)).catch(error=>{console.error('cx-workflow: '+redact(error.message));process.exitCode=1;});

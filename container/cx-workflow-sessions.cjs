@@ -87,6 +87,9 @@ function mutation(root,agent,ids) {
 }
 function clean(value) {return String(value||'').replace(/(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,}|bearer\s+\S+)/gi,'[redacted]').replace(/((?:api[_-]?key|access[_-]?token|password|secret)\s*[:=]\s*)\S+/gi,'$1[redacted]').replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g,' ').slice(0,240);}
 function publish(state) {
+  // History-only utilities mount this ownership helper without delivery/runtime.
+  const parentDelivery=require('./cx-workflow-parent.cjs');
+  const durable=parentDelivery.observe(state);
   const dir=process.env.CX_WORKFLOW_PROJECTION_DIR,context=process.env.CX_WORKFLOW_CONTEXT;
   if(!dir||!context)return;
   if(!UUID.test(state.id)||!/^[a-f0-9]{64}$/.test(context))throw Error('Invalid projection context');
@@ -100,18 +103,22 @@ function publish(state) {
   const candidate=state.accepted?.head||state.github?.snapshot?.head;
   const head=/^[a-f0-9]{40,64}$/.test(candidate||'')?candidate:null;
   const signature=createHash('sha256').update(JSON.stringify([state.id,state.revision,state.status,head,summary])).digest('hex');
-  if(outbox.lastSignature!==signature){
+  const durableNotice=durable?.notice;
+  const missingNotice=durableNotice&&outbox.entries.at(-1)?.id!==durableNotice.id;
+  if(outbox.lastSignature!==signature||missingNotice){
     const sequence=(outbox.sequence||0)+1;
     if(!Number.isSafeInteger(sequence)||sequence<=0)throw Error('Workflow notification sequence requires reconciliation');
     outbox.lastSignature=signature;outbox.sequence=sequence;
-    if(['needs-decision','blocked','completed','needs-recovery'].includes(state.status)){
-      const deliveryId=createHash('sha256').update(signature+':'+sequence).digest('hex');
-      outbox.entries.push({id:deliveryId,status:clean(state.status),summary,head,delivery:'pending'});
+    if(durableNotice||parentDelivery.attention(state.status)){
+      const notice=durableNotice;
+      const deliveryId=notice?.id||createHash('sha256').update(signature+':'+sequence).digest('hex');
+      if((!durable||notice)&&outbox.entries.at(-1)?.id!==deliveryId)outbox.entries.push(notice?{id:notice.id,status:notice.status,summary:notice.summary,head:notice.head,delivery:notice.delivery}:{id:deliveryId,status:clean(state.status),summary,head,delivery:'pending'});
       outbox.entries=outbox.entries.slice(-32);
     }
     atomic(outboxFile,outbox);
   }
-  atomic(path.join(dir,state.id+'.json'),{schema:1,id:state.id,context,revision:state.revision||1,updated:Date.now()/1000,title:clean(state.brief.task),platform:state.brief.platform,status:clean(state.status),sessions,summary,notice:outbox.entries.at(-1)||null,delivery:'awaiting-user-interaction'});
+  const parent=durable?parentDelivery.projection(state.id):{delivery:'awaiting-user-interaction',parent:null};
+  atomic(path.join(dir,state.id+'.json'),{schema:1,id:state.id,context,revision:state.revision||1,updated:Date.now()/1000,title:clean(state.brief.task),platform:state.brief.platform,status:clean(state.status),sessions,summary,notice:outbox.entries.at(-1)||null,...parent});
 }
 module.exports={claim,release,releaseStopped,beginNative,mutation,publish,record,persist:atomic};
 // Only an already-authorized, persisted workflow UUID crosses the host boundary.

@@ -9,6 +9,11 @@ async function main(){
 const root=fs.mkdtempSync(path.join(process.env.CX_TEST_TMP||os.tmpdir(),'cx-workflow-sessions-'));
 const id=randomUUID(),workflowId=randomUUID();
 try {
+  const utility=path.join(root,'history-only-tools');fs.mkdirSync(utility,{mode:0o700});
+  for(const file of ['cx-workflow-sessions.cjs','cx-sessions.mjs','cx-codex-resume.mjs','cx-session-menu.mjs'])fs.copyFileSync(path.join(__dirname,'../container',file),path.join(utility,file));
+  await import(require('node:url').pathToFileURL(path.join(utility,'cx-session-menu.mjs')).href);
+  const standalone=require(path.join(utility,'cx-workflow-sessions.cjs'));
+  const utilityHistory=path.join(root,'utility-history');fs.mkdirSync(utilityHistory,{mode:0o700});standalone.claim({root:utilityHistory,agent:'codex',id,workflowId});assert.throws(()=>standalone.mutation(utilityHistory,'codex',[id]),/owned/);standalone.release({root:utilityHistory,agent:'codex',id,workflowId});standalone.mutation(utilityHistory,'codex',[id])();assert(!fs.existsSync(path.join(utility,'cx-workflow-parent.cjs')));
   const starting=api.beginNative({root,workflowId,actionId:randomUUID()});
   assert.throws(()=>api.mutation(root,'codex',[id]),/starting/);
   api.claim({root,agent:'codex',id,workflowId});starting();

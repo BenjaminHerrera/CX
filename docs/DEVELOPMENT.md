@@ -109,6 +109,12 @@ rebuilds these projections from durable rollout records.
 
 ## Choosing validation
 
+`node tests/workflow-parent.cjs` checks optional parent delivery with fake Unix
+native transport, including actual process kills and no uncertain queue replay.
+`CX_NATIVE_WORKFLOW=1 node tests/workflow-parent-native.cjs` exercises the actual
+Codex remote TUI/queue against a disposable loopback provider. It uses no live
+account and does not establish default/app discovery or host socket mapping.
+
 - **Launcher, paths, mounts, installation:** run `smoke.mjs`; use live Docker
   verification for changed container/mount behavior.
 - **SSH transport, framing, handoff:** run `ssh_bridge.py` and `remote-client.mjs`.

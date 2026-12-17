@@ -387,4 +387,4 @@ conversations to reproduce it when upgrading or testing another host.
 
 ## CX-25 Preview
 
-See the [versioned validation record](CX25-VALIDATION.md) for the partial local runtime, native loopback evidence and remaining full-issue gates. Both archives must include `container/cx-workflow`, its skill and the workflow suites. This preview does not satisfy live subscription, Sessions grouping or live GitHub merge acceptance.
+See the [versioned validation record](CX25-VALIDATION.md) for the partial local runtime, native loopback evidence and remaining full-issue gates. Both archives must include `container/cx-workflow`, its skill and the workflow suites. Optional parent delivery adds `workflow-parent.cjs` fake crash/transport checks and `CX_NATIVE_WORKFLOW=1 node tests/workflow-parent-native.cjs` for a disposable actual Codex parent receipt. Queue submission and UI notice reads do not count as receipt. This preview does not satisfy live subscription, host lifecycle or full GitHub merge acceptance.

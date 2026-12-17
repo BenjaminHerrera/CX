@@ -137,6 +137,43 @@ The merge-crash group passed all 14 checks in 98.0 seconds in isolated local
 execution. These fixtures use production service/runtime functions with synthetic
 native and remote transports; they establish no live host or provider behavior.
 
+## Explicit Codex Parent Delivery Increment
+
+The source increment based on `73f3cd9` adds 25 fake local parent-transport checks:
+active-origin/ordinary-owner-turn waiting, main-turn start setup, full-body receipt
+and corruption rejection, more than 32 retained notices and256-record overflow,
+separate UI/native acknowledgement, selected context/revision/alias drift, owner
+controls/deadline and absence of default expiry, producer contention and namespace
+refusal. Cancellation and waiting-for-user notices share the same durable/UI
+identity; received requires native proof. Deterministic target-lock, copied-record,
+missed-projection and delayed-start cases verify scope and lifecycle invariants.
+Actual SIGKILL fixtures cover intent, simulated effect, receipt save and
+projection save. A dead leader with a live same-group child refuses recovery;
+failure cleanup reaps exact fixture-owned children and preserves an unrelated
+process. No uncertain queue operation replays. Brief changes permit read-only
+old-intent receipt reconciliation but cannot renew its dispatch authority.
+
+`tests/workflow-parent-native.cjs` uses installed Codex 0.178.0, an actual remote
+TUI/Unix app-server/queue and a disposable loopback provider. The source receiver
+registers an active origin, waits through a later owner turn and verifies the full
+rendered notice/digest in the first user input of a distinct completed native turn.
+Quiet intervals make zero additional model requests, parent profile instructions
+are retained and no parent history claim is created. Receipt logs project only
+native IDs/digests and booleans; native homes/history are removed after cleanup.
+The attempted status-read tool action hits this container's native `bwrap` barrier
+under the selected read-only policy, so that action is explicitly skipped without
+bypass. It is not a successful tool-action or live-host claim.
+
+Sessions projection/control 14, controller 57, core 23, existing integration 27,
+ownership (including the exact four-file history-only utility mount layout) and
+package 25 checks pass locally. Native receipt is locally opt-in; its default CI
+step skips without `CX_NATIVE_WORKFLOW=1` and is not hosted native evidence.
+This evidence does not establish
+default CX/app parent discovery, Claude received semantics, draft race atomicity,
+cross-container endpoint mapping, selected live subscription/plan access or whole
+runtime restart. The main parent remains independently archivable/deletable;
+missing or replaced targets stop delivery instead of claiming their history.
+
 ## Local Interruption Windows
 
 On the pre-fix base `f57d617`, an actual SIGKILL immediately after saving the

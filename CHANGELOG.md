@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Add opt-in durable parent delivery for an explicitly registered local Unix
+  Codex remote TUI. Retain unreceived notices independently of Sessions reads,
+  wait through parent turns without model polling and verify exact native input
+  receipts. Default/app discovery and Claude parent delivery remain unavailable.
+
 - Preserve legacy pauses before service restart normalization and across repeated
   same-instance boots. Verify older pause provenance before changing state, and
   require explicit resume after pending or confirmed merge recovery.

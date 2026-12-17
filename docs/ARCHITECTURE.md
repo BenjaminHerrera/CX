@@ -378,6 +378,19 @@ credential or bridge-socket permissions are broadened.
 
 ## Workflow Session Ownership and Host Handoff
 
+Optional Codex parent delivery uses an explicit owned local Unix endpoint and
+exact parent UUID, separate from native participant ownership. A bounded read-only
+observer uses paginated turn/item metadata; only native `codex queue` sends a
+1000-byte notice. Durable send intent precedes dispatch, and exact full-body first
+user input in a distinct completed turn establishes receipt. Unknown sends never
+replay. Selected context and alias/canonical socket metadata bind the target;
+neither a replacement history server nor newest-session discovery is allowed.
+The authoritative parent notice ledger is separate from bounded UI history/read
+state and the active workflow JSON. The program receiver waits without model
+polling/default expiry, but remains tied to its own CX process/container lifetime.
+Default/app endpoint discovery, Claude parent receipt and cross-container socket
+mapping are outside this slice. See [parent setup and recovery](WORKFLOWS.md#explicit-codex-parent-delivery).
+
 The host launcher derives a workspace projection context from the selected data
 root and canonical workspace environment store. Assistants receive only that
 workspace's private `/cx-workflows` registry. Version 1 projections allow bounded
