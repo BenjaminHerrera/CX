@@ -151,6 +151,13 @@ configured additional workers, broader interrupted-native reconciliation and liv
 subscription/image/SSH compatibility remain open. Omitting `workers` preserves
 the existing exec/print path. See [the validation limits](CX25-VALIDATION.md).
 
+The session registry is prepared to display Claude native subagents under their
+issue coordinator. Such records keep an agent ID and its parent/tool invocation
+separately from conversation UUIDs. They appear only in workflow details and
+cannot be selected as standalone native history rows. This registry support does
+not enable Claude dispatch, establish native completion or authorize history
+changes. The existing coordinator's UUID remains the history ownership target.
+
 ## GitHub Workflows
 
 Extend the accepted local brief with explicit remote actions and metadata:

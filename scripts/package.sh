@@ -36,6 +36,7 @@ files=(
     tests/workflow-native-spawn-native.cjs tests/fixtures/workflow-native-dispatch-supervisor.py
     tests/fixtures/workflow-native-dispatch-events.cjs
     bin/cx_workflows.py bin/cx-workflow-host.py container/cx-workflow-sessions.cjs container/cx-workflow-service.cjs tests/workflow-sessions.cjs tests/workflow_sessions.py tests/workflow-sessions-integration.cjs
+    tests/workflow-claude-membership.cjs
     tests/workflow-joint-restart.cjs tests/fixtures/workflow-joint-hook.cjs tests/fixtures/workflow-joint-native.cjs tests/fixtures/workflow-joint-subreaper.py
     container/cx-workflow-parent.cjs container/cx-workflow-parent-rpc.cjs tests/workflow-parent.cjs tests/workflow-parent-native.cjs
     container/cx-workflow-parent-current.cjs container/cx-workflow-parent-peer.py tests/workflow-parent-current.cjs tests/workflow-parent-current-native.cjs

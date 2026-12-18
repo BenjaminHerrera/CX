@@ -925,7 +925,12 @@ class SessionMenu:
                     lines += [fit(' Response observed (not final idle): '+delivery['responseObservedPrompt'], width)]
                 if delivery.get('receivedTurn'):
                     lines += [fit(' Received native turn: '+delivery['receivedTurn'], width)]
-            lines += [fit(' '+str(child.get('role', 'worker'))+' · '+str(child.get('status', 'unknown'))+' · '+str(child.get('id') or 'native ID unavailable'), width) for child in row.get('sessions', [])]
+            for child in row.get('sessions', []):
+                native = child.get('kind') == 'claude-subagent'
+                child_id = 'Claude agent '+child['nativeId'] if native else str(child.get('id') or 'native ID unavailable')
+                lines.append(fit(' '+str(child.get('role', 'worker'))+' · '+str(child.get('status', 'unknown'))+' · '+child_id, width))
+                if native:
+                    lines += [fit('   Parent session: '+child['parentSession'], width), fit('   Parent tool use: '+child['parentToolUseId'], width)]
             status = self.message or ' p pause · c cancel · r revise file · t new template · Enter/Esc back'
         elif self.mode.startswith('revision-'):
             target = self.revision['target'] if self.revision else self.target

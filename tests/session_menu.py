@@ -944,6 +944,23 @@ class PtyTests(unittest.TestCase):
 class WorkflowMenuTests(unittest.TestCase):
     setUp = MenuTests.setUp
 
+    def test_claude_agent_details_show_native_identity_and_parent_without_history_controls(self):
+        self.bridge.terminal.display.resize(40, 160)
+        self.menu.mode = 'workflow'
+        child = dict(agent='claude', id=None, kind='claude-subagent', nativeId='ad89cc3343a1a13f5', parentSession=ID, parentToolUseId='toolu_agent', role='implementer', status='interrupted', actionId=OTHER)
+        self.menu.target = dict(kind='workflow', agent='claude', id=OTHER, name='Task', status='needs-recovery', sessions=[child])
+        self.menu.draw()
+        text = '\n'.join(self.bridge.terminal.display.pane(self.menu.owner).screen.display)
+        self.assertIn('implementer · interrupted · Claude agent '+child['nativeId'], text)
+        self.assertIn('Parent session: '+ID, text)
+        self.assertIn('Parent tool use: toolu_agent', text)
+        self.assertNotIn('native ID unavailable', text)
+        self.menu.request.reset_mock()
+        for packet in (b'a', b'd', b'u'):
+            self.menu.handle(packet)
+            self.assertEqual(self.menu.mode, 'workflow')
+        self.menu.request.assert_not_called()
+
     def test_claude_observed_response_is_not_rendered_as_completed_turn(self):
         self.bridge.terminal.display.resize(40, 160)
         self.menu.mode = 'workflow'

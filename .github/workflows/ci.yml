@@ -52,7 +52,9 @@ jobs:
         run: node tests/workflow.cjs
       - name: Native Dispatch Authority
         timeout-minutes: 3
-        run: node tests/workflow-native-spawn.cjs
+        run: |
+          node tests/workflow-native-spawn.cjs
+          node tests/workflow-claude-membership.cjs
       - name: Native Dispatch Fixture Checks
         run: |
           node tests/workflow-native-spawn-native.cjs

@@ -86,6 +86,39 @@ function mutation(root,agent,ids) {
   return lock.close;
 }
 function clean(value) {return String(value||'').replace(/(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,}|bearer\s+\S+)/gi,'[redacted]').replace(/((?:api[_-]?key|access[_-]?token|password|secret)\s*[:=]\s*)\S+/gi,'$1[redacted]').replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g,' ').slice(0,240);}
+const nativeId = value=>typeof value==='string'&&value.length>0&&value.length<=128&&!/[^A-Za-z0-9_-]/.test(value);
+const exactUUID = value=>typeof value==='string'&&value.length===36&&UUID.test(value);
+function validateSubagent(row) {
+  if(row.agent!=='claude'||row.kind!=='claude-subagent'||row.id!==null||row.role!=='implementer'||
+      !nativeId(row.nativeId)||!exactUUID(row.parentSession)||!nativeId(row.parentToolUseId)||!exactUUID(row.actionId)||typeof row.status!=='string'||row.status.length>240)throw Error('Invalid Claude subagent membership');
+}
+// Consumer-side membership only. The caller must authenticate native events and
+// join creation/completion evidence; an entry itself grants no dispatch authority.
+function observeClaudeSubagent(state,{nativeId,parentSession,parentToolUseId,actionId}) {
+  const row={agent:'claude',id:null,kind:'claude-subagent',nativeId,parentSession:typeof parentSession==='string'?parentSession.toLowerCase():parentSession,parentToolUseId,actionId,role:'implementer',status:'running'};
+  validateSubagent(row);
+  if(!exactUUID(state.id)||state.brief?.platform!=='claude'||state.active?.phase!=='implement'||state.active.id!==actionId||state.coordinator!==row.parentSession||
+      !state.sessions?.some(s=>s.agent==='claude'&&s.id===row.parentSession&&s.role==='coordinator'))throw Error('Claude subagent parent/action is unavailable');
+  const existing=state.sessions.find(s=>s.kind==='claude-subagent'&&s.parentSession===row.parentSession&&(s.nativeId===nativeId||s.actionId===actionId&&s.parentToolUseId===parentToolUseId));
+  if(existing){validateSubagent(existing);if(existing.nativeId!==nativeId||existing.actionId!==actionId||existing.parentToolUseId!==parentToolUseId)throw Error('Claude subagent identity changed');return existing;}
+  if(state.sessions.length>=1024)throw Error('Workflow participant limit reached');
+  state.sessions.push(row);return row;
+}
+function projectSessions(state) {
+  const rows=state.sessions||[],seen=new Set(),calls=new Set();
+  for(const row of rows)if(row.kind!==undefined||['nativeId','parentSession','parentToolUseId'].some(key=>Object.hasOwn(row,key)))validateSubagent(row);
+  return rows.filter(s=>(s.id==null||UUID.test(s.id))&&['codex','claude'].includes(s.agent)).map(s=>{
+    const result={agent:s.agent,id:s.id?s.id.toLowerCase():null,role:clean(s.role),status:clean(s.status),actionId:clean(s.actionId)};
+    if(s.kind!==undefined||['nativeId','parentSession','parentToolUseId'].some(key=>Object.hasOwn(s,key))){
+      validateSubagent(s);
+      if(state.brief.platform!=='claude'||!rows.some(p=>p.agent==='claude'&&p.id===s.parentSession&&p.role==='coordinator'))throw Error('Claude subagent parent membership is unavailable');
+      const identity=s.parentSession+':'+s.nativeId,call=s.actionId+':'+s.parentToolUseId;
+      if(seen.has(identity)||calls.has(call))throw Error('Duplicate Claude subagent membership');seen.add(identity);calls.add(call);
+      Object.assign(result,{kind:s.kind,nativeId:s.nativeId,parentSession:s.parentSession.toLowerCase(),parentToolUseId:s.parentToolUseId,actionId:s.actionId.toLowerCase()});
+    }
+    return result;
+  });
+}
 function publish(state) {
   // History-only utilities mount this ownership helper without delivery/runtime.
   const parentDelivery=require('./cx-workflow-parent.cjs');
@@ -95,7 +128,7 @@ function publish(state) {
   if(!UUID.test(state.id)||!/^[a-f0-9]{64}$/.test(context))throw Error('Invalid projection context');
   privateDir(dir);
   if((state.sessions||[]).length>1024)throw Error('Workflow participant limit reached; explicit reconciliation required');
-  const sessions=(state.sessions||[]).filter(s=>(s.id==null||UUID.test(s.id))&&['codex','claude'].includes(s.agent)).map(s=>({agent:s.agent,id:s.id?s.id.toLowerCase():null,role:clean(s.role),status:clean(s.status),actionId:clean(s.actionId)}));
+  const sessions=projectSessions(state);
   const summary=clean(state.error||state.decisions);
   const outboxFile=path.join(dir,state.id+'.outbox.json');
   let outbox=fs.existsSync(outboxFile)?record(outboxFile):{schema:1,entries:[]};
@@ -122,7 +155,7 @@ function publish(state) {
   const parent=durable?parentDelivery.projection(state.id):{delivery:'awaiting-user-interaction',parent:null};
   atomic(path.join(dir,state.id+'.json'),{schema:1,id:state.id,context,revision:state.revision||1,updated:Date.now()/1000,title:clean(state.brief.task),platform:state.brief.platform,status:clean(state.status),sessions,summary,notice:outbox.entries.at(-1)||null,...parent});
 }
-module.exports={claim,release,releaseStopped,beginNative,mutation,publish,record,persist:atomic};
+module.exports={claim,release,releaseStopped,beginNative,mutation,publish,record,persist:atomic,observeClaudeSubagent};
 // Only an already-authorized, persisted workflow UUID crosses the host boundary.
 module.exports.handoff = function handoff(id) {
   if(!UUID.test(id||''))throw Error('Invalid workflow identity');

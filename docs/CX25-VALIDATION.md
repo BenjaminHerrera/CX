@@ -596,6 +596,30 @@ no-replay/dirty-work/counter retention checks remained effective. Config files
 and permission/sandbox choices stayed unchanged. These remain local synthetic
 provider results; the full-issue live gates below are still open.
 
+## Claude Subagent Membership Groundwork
+
+The registry now supports typed Claude agent IDs separately from conversation
+UUIDs. Consumer-side observations require an existing issue coordinator and the
+current implementation action; identity/tool-call rebinding and participant
+overflow refuse before inserting a member. Repeated observations preserve status
+and do not imply completion. Display projections retain only the bounded agent,
+parent, tool-call and action identity, plus role/status. The host validates the
+association independently and strips native payload fields. A UUID-shaped native
+agent ID is still display-only; it cannot hide an unrelated ordinary history row
+or become a separate resume/archive/delete target. Parent ownership continues to
+protect Claude's subagent artifacts.
+
+Offline checks passed: eight new Claude membership groups, 23 workflow projection
+and host tests, 64 Sessions menu tests, existing ownership tests, 27 workflow
+integration cases plus three joint restart cases, 27 core cases, 18 native-dispatch
+authority/recovery cases, 25 smoke/package checks and docs 29/243. Both extracted
+editions are checked with the membership, projection and menu suites under paths
+with spaces and Unicode, without Git metadata. This increment changes no native
+CLI invocation, hook configuration, policy, credentials or completion/recovery
+evidence. It does not enable Claude literal dispatch. No new native/provider test
+was run for this registry-only change; previous native evidence remains tied to
+its recorded sources.
+
 ## Open Full-Issue Gates
 
 The Sessions narrative brief-revision subset is covered by offline core, host

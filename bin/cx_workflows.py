@@ -7,6 +7,41 @@ import re
 import stat
 
 UUID = re.compile(r'^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$')
+NATIVE_ID = re.compile(r'^[A-Za-z0-9_-]{1,128}$')
+
+
+def projected_sessions(sessions, platform):
+    """Display metadata only; Claude agent IDs never become history UUIDs."""
+    if not isinstance(sessions, list) or len(sessions) > 1024:
+        raise ValueError('Invalid workflow sessions')
+    result, identities, calls = [], set(), set()
+    for child in sessions:
+        if not isinstance(child, dict):
+            continue
+        tagged = any(key in child for key in ('kind', 'nativeId', 'parentSession', 'parentToolUseId'))
+        if tagged:
+            if platform != 'claude' or child.get('agent') != 'claude' or child.get('kind') != 'claude-subagent' or child.get('id', 'missing') is not None or child.get('role') != 'implementer':
+                raise ValueError('Invalid Claude subagent')
+            for field, pattern in [('nativeId', NATIVE_ID), ('parentSession', UUID), ('parentToolUseId', NATIVE_ID), ('actionId', UUID)]:
+                if not isinstance(child.get(field), str) or not pattern.fullmatch(child[field]):
+                    raise ValueError('Invalid Claude subagent identity')
+            parent = child['parentSession']
+            if not any(isinstance(row, dict) and row.get('agent') == 'claude' and row.get('id') == parent and row.get('role') == 'coordinator' and 'kind' not in row for row in sessions):
+                raise ValueError('Missing Claude subagent coordinator')
+            identity, call = (parent, child['nativeId']), (child['actionId'], child['parentToolUseId'])
+            if identity in identities or call in calls:
+                raise ValueError('Duplicate Claude subagent')
+            identities.add(identity)
+            calls.add(call)
+        elif child.get('agent') != platform or child.get('id') is not None and (not isinstance(child.get('id'), str) or not UUID.fullmatch(child['id'])):
+            continue
+        if any(not isinstance(child.get(field, ''), str) or len(child.get(field, '')) > 240 for field in ('role', 'status', 'actionId')):
+            raise ValueError('Invalid workflow session details')
+        fields = ['agent', 'id', 'role', 'status', 'actionId']
+        if tagged:
+            fields += ['kind', 'nativeId', 'parentSession', 'parentToolUseId']
+        result.append({field: child[field] for field in fields if field in child})
+    return result
 
 
 def private(path, directory=False):
@@ -59,12 +94,7 @@ def read_projections(directory, context):
                             continue
                         # UI needs only IDs/counts, never native payload or caller receipt data.
                         row['parent'] = dict(threadId=parent['threadId'], pending=parent['pending'], receivedTurn=receipt['turnId'] if receipt else None)
-                sessions = row.get('sessions', [])
-                if not isinstance(sessions, list) or len(sessions) > 1024:
-                    continue
-                row['sessions'] = [s for s in sessions if isinstance(s, dict) and s.get('agent') == row['platform'] and (s.get('id') is None or (isinstance(s.get('id'), str) and UUID.fullmatch(s['id'])))]
-                if any(any(not isinstance(child.get(field, ''), str) or len(child.get(field, '')) > 240 for field in ('role', 'status', 'actionId')) for child in row['sessions']):
-                    continue
+                row['sessions'] = projected_sessions(row.get('sessions', []), row['platform'])
                 notice = row.get('notice')
                 if notice is not None and (not isinstance(notice, dict) or any(not isinstance(notice.get(field, ''), str) or len(notice.get(field, '')) > 240 for field in ('id', 'status', 'summary', 'delivery'))):
                     continue

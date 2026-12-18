@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Prepare workflow membership and Sessions details for Claude native subagents:
+  retain their typed agent ID, coordinator UUID and tool invocation without
+  treating an agent ID as a resumable conversation or history mutation target.
+  Claude literal worker dispatch remains under development.
+
 - Add an opt-in Codex 0.178.0 native worker preview. Authorize its invocation-only
   spawn guard in the accepted brief; dispatch one no-history child from the same
   coordinator, verify native lineage/completed turns, run checks and review

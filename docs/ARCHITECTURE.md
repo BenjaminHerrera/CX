@@ -435,6 +435,20 @@ preassign a supported explicit session UUID. Starting and uncertain records bloc
 mutation until reconciled. Waiting and paused contexts retain ownership. Display
 projections cannot authorize mutation or establish liveness.
 
+Claude subagent membership uses a separate `kind: "claude-subagent"` record with
+`id: null`, a bounded native `nativeId`, `parentSession` coordinator UUID,
+`parentToolUseId` and implementation `actionId`. The consumer-side membership
+helper requires that existing coordinator and active action, rejects rebinding
+either the native identity or the tool invocation, and preserves an observed
+member's status on repeated observations. Callers still have to authenticate
+native events and establish completion; membership alone proves neither. The
+display writer and host reader validate the parent association and allowlist
+these fields without native payloads. Sessions shows the agent and parent in
+workflow details; only actual conversation UUIDs enter ordinary history groups,
+resume and archive/delete operations. Even a UUID-shaped agent ID remains typed
+display metadata. Parent history ownership covers its subagent artifacts. This
+membership groundwork does not enable Claude literal worker dispatch.
+
 A narrow launcher-owned Unix socket accepts only an already-persisted authorized
 ready workflow UUID. The host resolves it within the mapped store and starts an
 independent workflow container using the original launcher-built mounts, selected

@@ -22,9 +22,65 @@ host = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(host)
 A = '11111111-1111-4111-8111-111111111111'
 B = '22222222-2222-4222-8222-222222222222'
+C = '33333333-3333-4333-8333-333333333333'
 
 
 class WorkflowTests(unittest.TestCase):
+    def claude_projection(self):
+        parent = dict(agent='claude', id=A, role='coordinator', status='waiting', actionId=C)
+        child = dict(agent='claude', id=None, kind='claude-subagent', nativeId='ad89cc3343a1a13f5', parentSession=A, parentToolUseId='toolu_agent', role='implementer', status='interrupted', actionId=C)
+        return dict(schema=1, id=B, context='a'*64, platform='claude', sessions=[parent, child], status='needs-recovery', title='Task', updated=1)
+
+    def test_claude_native_agent_identity_is_display_only_under_its_parent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            file = Path(directory)/(B+'.json')
+            value = self.claude_projection()
+            # A native ID that happens to look like a UUID is still not a history ID.
+            value['sessions'][1]['nativeId'] = C
+            value['sessions'][1]['transcript'] = 'PRIVATE_PAYLOAD'
+            value['sessions'][0]['prompt'] = 'PRIVATE_PAYLOAD'
+            file.write_text(json.dumps(value)); file.chmod(0o600)
+            projections = read_projections(directory, 'a'*64)
+            self.assertEqual(len(projections), 1)
+            child = projections[0]['sessions'][1]
+            self.assertIsNone(child['id'])
+            self.assertEqual(child['nativeId'], C)
+            self.assertEqual(child['parentSession'], A)
+            self.assertEqual(child['parentToolUseId'], 'toolu_agent')
+            self.assertEqual(child['status'], 'interrupted')
+            self.assertNotIn('PRIVATE_PAYLOAD', json.dumps(projections))
+            native = [dict(agent='claude', id=A, name='coordinator', updated=1), dict(agent='claude', id=C, name='manual', updated=1)]
+            rows = grouped(native, projections, {B}, lambda row: True, lambda row: row['name'])
+            self.assertEqual([row['id'] for row in rows], [B, A, C])
+            self.assertEqual(rows[0]['sessions'][1], child)
+            self.assertTrue(rows[1]['workflow_owned'])
+            self.assertNotIn('workflow_owned', rows[2])
+            self.assertNotIn('kind', rows[2])
+
+    def test_malformed_claude_native_agent_membership_is_not_downgraded_to_history(self):
+        with tempfile.TemporaryDirectory() as directory:
+            file = Path(directory)/(B+'.json')
+            for changed in [dict(id=C), dict(id='a_native'), dict(kind='conversation'), dict(kind=None), dict(agent='codex'), dict(role='coordinator'), dict(nativeId=[]), dict(nativeId='a\n'), dict(nativeId='a'*129), dict(parentSession=C), dict(parentSession=A+'\n'), dict(parentToolUseId=[]), dict(actionId='invalid')]:
+                with self.subTest(changed=changed):
+                    value = self.claude_projection()
+                    value['sessions'][1].update(changed)
+                    file.write_text(json.dumps(value)); file.chmod(0o600)
+                    self.assertEqual(read_projections(directory, 'a'*64), [])
+            for change in ('no-parent', 'wrong-platform', 'duplicate-id', 'duplicate-call', 'no-tag'):
+                value = self.claude_projection()
+                if change == 'no-parent':
+                    value['sessions'].pop(0)
+                elif change == 'wrong-platform':
+                    value['platform'] = 'codex'
+                elif change == 'no-tag':
+                    del value['sessions'][1]['kind']
+                else:
+                    duplicate = dict(value['sessions'][1])
+                    duplicate.update(dict(parentToolUseId='other') if change == 'duplicate-id' else dict(nativeId='other'))
+                    value['sessions'].append(duplicate)
+                file.write_text(json.dumps(value))
+                self.assertEqual(read_projections(directory, 'a'*64), [])
+
     def test_groups_keep_cli_identity_and_worker_churn_out_of_ordinary_list(self):
         native = [dict(agent='codex', id=A, name='worker', updated=1), dict(agent='claude', id=A, name='manual', updated=1)]
         workflow = dict(id=B, platform='codex', title='Task', status='waiting', sessions=[dict(agent='codex', id=A, role='implementer', status='completed')])
