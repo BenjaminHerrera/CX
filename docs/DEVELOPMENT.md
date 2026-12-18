@@ -300,6 +300,10 @@ completion metadata and no-replay recovery. It needs no native CLI/provider.
 with disposable profiles and a synthetic loopback provider; use
 `CX_NATIVE_WORKFLOW_DISPATCH_CASE=interrupted` or `nested` for its separate bounded
 SIGKILL/recovery and native depth cases. Python3 stdlib supplies the subreaper.
+Use `node tests/workflow-native-spawn-native.cjs --check-fixtures` for offline
+supervisor exit/cleanup reporting, and run the supervisor Python fixture with
+`--check` for deterministic fresh-process visibility/reconciliation checks.
+These commands use disposable control processes without a native CLI or provider.
 There is no login, profile config write or permission override. Test fixtures
 do not establish subscription entitlement or live host/image support.
 

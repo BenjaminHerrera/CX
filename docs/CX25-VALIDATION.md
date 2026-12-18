@@ -566,6 +566,36 @@ above unchanged. Final archives are rebuilt and byte-verified after this record
 update. Native cases were not repeated from extracted editions, and the unchanged
 full workflow/parent/native suites were not rerun for this increment.
 
+### Native Fixture Visibility Correction
+
+The subsequent review reproduced a transient `/proc/PID/environ` denial after
+a live descendant birth snapshot. It aborted the committed supervisor before
+model execution and was initially masked by the JS driver's 85-second timeout.
+That was a fixture/reporter defect; diagnostic-workaround native runs are not
+treated as passes of the affected committed fixture.
+
+Fresh candidates now retain their observed birth/ownership while rich metadata
+visibility retries for at most five seconds. Genuine disappearance or kernel
+reaping reconciles a pending row; EACCES does not. Unresolved pending rows, birth
+changes and known-identity denial prevent a positive cleanup proof. Kernel reaping
+continues after observation errors. The JS driver immediately reports unexpected
+supervisor exit or failed/incomplete cleanup through the same monitor exercised
+by offline control processes. Production runtime code is unchanged.
+
+Eight Python fixture groups passed, including one injected environment-read
+denial for a still-live owned child, bounded persistent denial, strict known-birth
+denial/substitution and actual reaped absence. JS lifecycle checks verified prompt
+unexpected-exit/cleanup-failure reporting with real disposable Node processes.
+All three corrected committed native cases then passed as ordinary UID1000,
+without diagnostic workarounds: positive/nested/interrupted used 8/8/5 synthetic
+requests and reaped all 53/57/36 recorded identities. Positive/interrupted cases
+deferred 1/3 fresh observations and reconciled their genuine disappearance;
+every cleanup had empty unresolved visibility and no failure. Fresh input,
+fork/duplicate/depth refusal, program checks/separate review and interrupted
+no-replay/dirty-work/counter retention checks remained effective. Config files
+and permission/sandbox choices stayed unchanged. These remain local synthetic
+provider results; the full-issue live gates below are still open.
+
 ## Open Full-Issue Gates
 
 The Sessions narrative brief-revision subset is covered by offline core, host

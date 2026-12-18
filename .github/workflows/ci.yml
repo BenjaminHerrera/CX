@@ -56,6 +56,7 @@ jobs:
       - name: Native Dispatch Fixture Checks
         run: |
           node tests/workflow-native-spawn-native.cjs
+          node tests/workflow-native-spawn-native.cjs --check-fixtures
           python3 -B tests/fixtures/workflow-native-dispatch-supervisor.py --check
       - name: GitHub Workflow Checks
         timeout-minutes: 3
