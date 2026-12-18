@@ -292,6 +292,17 @@ both providers and uses synthetic credentials with disposable history.
 
 ## Issue Workflow Checks
 
+`node tests/workflow-native-spawn.cjs` covers the opt-in Codex native dispatch
+guard, exact durable consumption, bounded invocation trust composition, native
+completion metadata and no-replay recovery. It needs no native CLI/provider.
+`tests/workflow-native-spawn-native.cjs` skips by default. Set
+`CX_NATIVE_WORKFLOW_DISPATCH=1` for the actual Codex0.178.0 source-adapter fixture
+with disposable profiles and a synthetic loopback provider; use
+`CX_NATIVE_WORKFLOW_DISPATCH_CASE=interrupted` or `nested` for its separate bounded
+SIGKILL/recovery and native depth cases. Python3 stdlib supplies the subreaper.
+There is no login, profile config write or permission override. Test fixtures
+do not establish subscription entitlement or live host/image support.
+
 Run `node tests/workflow.cjs`, `node tests/workflow-github.cjs` and `node tests/watch.cjs`. Use `CX_NATIVE_WORKFLOW=1 node tests/workflow-native.cjs` for real Codex and Claude loopback event-to-action checks. Set `CX_TEST_TMP` to an executable temporary directory if `/tmp` is mounted noexec. No subscription login or dependency installation is involved. See [CX-25 evidence and open gates](CX25-VALIDATION.md).
 
 `node tests/workflow-sessions-integration.cjs` retains its 27 integration checks

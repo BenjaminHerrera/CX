@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Add an opt-in Codex 0.178.0 native worker preview. Authorize its invocation-only
+  spawn guard in the accepted brief; dispatch one no-history child from the same
+  coordinator, verify native lineage/completed turns, run checks and review
+  separately. Retain unresolved spawns without replay or correction refunds.
+
 - Add opt-in managed Claude owner notifications with an explicit finite launch
   runtime. Bind the actual native session and selected profile, retain durable
   notice attempts, and distinguish submission and response observation from

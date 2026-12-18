@@ -50,6 +50,13 @@ jobs:
       - name: Workflow Runtime Checks
         timeout-minutes: 3
         run: node tests/workflow.cjs
+      - name: Native Dispatch Authority
+        timeout-minutes: 3
+        run: node tests/workflow-native-spawn.cjs
+      - name: Native Dispatch Fixture Checks
+        run: |
+          node tests/workflow-native-spawn-native.cjs
+          python3 -B tests/fixtures/workflow-native-dispatch-supervisor.py --check
       - name: GitHub Workflow Checks
         timeout-minutes: 3
         run: node tests/workflow-github.cjs --group baseline

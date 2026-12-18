@@ -378,6 +378,18 @@ credential or bridge-socket permissions are broadened.
 
 ## Workflow Session Ownership and Host Handoff
 
+The opt-in Codex native worker backend resumes the issue coordinator for an
+implementation dispatch turn. A workflow/action-specific PreToolUse declaration
+uses native invocation-only trust with explicit brief authorization; effective
+trust entries and native depth/concurrency limits are verified before launch.
+Its authenticated descendant callback consumes a separate fsynced spawn intent,
+without writing the consumer's state. A global history startup guard covers
+creation until the actual child UUID is claimed. Read-only native lineage and
+completed-turn headers bind completion beyond the saved coordinator boundary;
+child transcripts are not used. Checks and separate review remain in the original
+runtime. Unknown consumed spawns keep ownership and block automatic recovery.
+See [the preview contract](WORKFLOWS.md#codex-native-worker-preview).
+
 Optional Codex parent delivery uses an explicit owned local Unix endpoint and
 exact parent UUID, separate from native participant ownership. A bounded read-only
 observer uses paginated turn/item metadata; only native `codex queue` sends a

@@ -501,14 +501,70 @@ A. Injecting A into the identified child input failed the independent predicate.
 Five/four synthetic model requests and 11/10 reaped processes were recorded.
 Child request sizes were 36,595/48,703 bytes in these fixtures; these are measured
 input bytes, not token counts, subscription balances or general usage savings.
-Production implementation dispatch still uses independent exec/print conversations;
-literal builtin dispatch and configured additional workers remain code gaps.
+The default implementation path retains independent exec/print conversations.
+The subsequent Codex native worker preview below adds an opt-in literal path;
+Claude literal dispatch and configured additional workers remain code gaps.
 
 Finite coverage, submission and response observation do not prove indefinite idle
 coverage, post-all-user-hook final idle, live subscription entitlement, Docker
 image/mount/tini behavior, selected-account SSH transport or a full owner-to-merge
 demonstration. No production hook forces user trust confirmations or enables
 hooks disabled by native policy.
+
+## Codex Native Worker Preview
+
+The accepted `workers: {dispatch:"native", hookAuthorization:"authorize"}` subset
+uses Codex0.178.0, one native child and depth one. It resumes the same coordinator
+for dispatch, consumes the exact no-history spawn through a durable native guard,
+claims the actual UUID, verifies native lineage/completed-turn metadata, runs
+program checks and resumes separate review. The default exec/print behavior is
+retained. Other matching rewrite hooks, versions/platforms and unverifiable
+activation are refused. Invocation trust preserves unrelated trust/disabled
+entries without writing native profile configuration or overriding permissions.
+
+The source-adapter positive passed with actual Codex0.178.0: eight synthetic
+requests, exactly one child, actual forked and duplicate-call denial, native
+completion, a program check, separate review and local acceptance. Native UUID /
+request-header correlation identified the child independently of input content.
+Its 38,777-byte initial request contained the focused brief and repository
+instructions without the unrelated coordinator-only marker. The parent retained
+that marker. These are input bytes, not token counts or subscription usage.
+All 53 recorded identities were reaped/absent.
+
+A separate SIGKILL case passed during the actual child's outstanding request.
+The exact supervisor-recorded executable/birth/boot and runtime launcher were
+checked before signalling. Explicit public recovery refused the consumed unknown
+spawn with byte-identical state/intent, retained dirty work/history claims and
+unchanged correction count; no further model request occurred. Five requests and
+31 reaped identities were recorded. Unknown native outcomes cannot resume through
+this preview's recovery CLI; broader authoritative reconciliation remains open.
+
+The final native depth case also completed the normal dispatch/check/review path:
+the sole actual child did not expose a recursive spawn builtin at depth one.
+It made eight synthetic requests, rejected forked/duplicate calls and reaped all
+52 recorded identities. This final case includes the effective native depth cap;
+the interruption case preceded that additional cap. Each used fresh selected
+profiles and the source account adapter, without a permission/sandbox override or
+configuration-file write. None establishes live subscription or write permissions.
+
+The initial source proof needed three bounded corrections: quoted dotted trust
+paths failed preflight with zero model calls; the fixture initially used legacy
+wait arguments; ordinary-input/activity matching was then replaced by the actual
+v2 contract. V2 wait is a mailbox wake, and child input is a native agent message.
+The exact guarded arguments establish dispatch input; stable native header
+revisions, lineage, null fork origin and completed child/new parent turns
+establish completion without reading transcripts. Failed cases cleaned all
+6/29/40 recorded identities. No uncertain operation or historical budget replayed.
+
+Offline source checks passed: 18 native dispatch authority/recovery cases,
+27 core cases, 47 fake GitHub cases, ownership checks, 25 smoke/package checks
+and documentation/whitespace (29 documents / 243 links). Both extracted editions
+passed the 18 dispatch and 27 core cases under Unicode/space paths without Git
+metadata. A final pure-tested storage-path normalization also covers recovery
+when `CX_WORKFLOW_HOME` is relative; it leaves the absolute-path native behavior
+above unchanged. Final archives are rebuilt and byte-verified after this record
+update. Native cases were not repeated from extracted editions, and the unchanged
+full workflow/parent/native suites were not rerun for this increment.
 
 ## Open Full-Issue Gates
 
@@ -522,8 +578,9 @@ Docker lifecycle validation of this UI, legacy service migration, cross-context
 revision, remote file selection and editing action/policy fields in Sessions are
 not established by these fixtures.
 
-Literal builtin dispatch and configurable additional independent workers remain
-implementation gaps. Live GitHub writes/merge, Sessions/service lifecycle,
+Claude literal builtin dispatch and configurable additional independent workers
+remain implementation gaps. The Codex preview requires explicit native activation;
+broader interrupted-native recovery is not established. Live GitHub writes/merge, Sessions/service lifecycle,
 selected-account SSH transport, both extracted editions on a Docker host and
 ordinary selected-profile write permissions remain unverified. Native subscription
 evidence on entry paid and higher tiers/seats has not been supplied. The complete

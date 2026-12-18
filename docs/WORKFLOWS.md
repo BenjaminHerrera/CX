@@ -2,8 +2,10 @@
 
 `cx-workflow` runs a scoped local task in a private Git worktree with one native
 coordinator/reviewer conversation and one implementation worker at a time.
-The runtime resumes that coordinator only; every implementer starts an independent
-native conversation with a focused brief and accepted project decisions.
+The runtime resumes that coordinator only; implementers receive a focused brief
+and accepted project decisions. The default uses independent native exec/print
+conversations. The [Codex native worker preview](#codex-native-worker-preview)
+dispatches a literal no-history child through that same coordinator.
 It uses the selected native CLI/profile and login, without extracting credentials
 or calling provider APIs. It never switches provider or billing automatically.
 
@@ -90,7 +92,8 @@ approve themselves. Three correction rounds are allowed after the initial
 implementation; another rejected review blocks for an owner decision. Failures,
 permission/auth/quota restrictions and malformed responses retain state for
 explicit recovery. Bounds are one live native action, no recursive dispatch,
-five minutes per action, one hour per runtime and bounded events. Ordinary
+five minutes per native execution plus bounded metadata reads, one hour per
+runtime and bounded events. Ordinary
 checks, GitHub requests and capability probes have a combined stdout/stderr limit
 of 256 KiB. Native structured JSON streams have a separate hard 2 MiB limit because
 they include tool events as well as the final answer. CX keeps the raw wire stream
@@ -101,6 +104,52 @@ reviews should use targeted file reads and bounded diff sections. Exceeding eith
 limit stops the action and retains its context/ownership for explicit recovery.
 Token/subscription balances are not measured. Fresh context removes unrelated
 history; it does not reset quota or guarantee lower total usage.
+
+## Codex Native Worker Preview
+
+With rebuilt runtime code and Codex 0.178.0, add this to the accepted brief:
+
+```json
+"workers": {"dispatch": "native", "hookAuthorization": "authorize"}
+```
+
+This explicitly authorizes the CX PreToolUse guard for this workflow's native
+invocations. It enables native v2 agents, limits concurrent children and depth to
+one, and preserves other native configuration/trust entries. CX does not write
+the profile configuration, bypass permission/trust policy, or issue an overriding
+permission-allow response. Another enabled hook that could rewrite spawn arguments
+is refused; unrelated hooks remain configured. Unsupported versions/platforms or
+unverifiable activation refuse rather than silently falling back.
+
+After its review verdict, the existing issue coordinator resumes in a dispatch
+turn and calls builtin `spawn_agent` with the exact focused message, a unique
+action task name and explicit `fork_turns="none"`. Before creation, the native
+callback verifies its recorded process generation and current workflow/action,
+brief, revision, head and correction reservation, then fsyncs one immutable spawn
+intent. Forked/changed/recursive/duplicate calls and context-injecting follow-ups
+are refused. Native settings/model selection and filesystem permissions remain
+inherited; same-user application code is trusted, not isolated by this guard.
+
+The runtime records the actual native child UUID and protects its history before
+releasing the startup gate. Native metadata must confirm its parent, null fork
+origin, worktree and one completed child turn, plus a new completed coordinator
+turn beyond the recorded dispatch boundary. Stable history revisions are checked
+without loading child transcripts or reasoning. Native v2 `wait_agent` is only a
+mailbox wake. Program checks and a separate exact-head coordinator review follow;
+a dispatch handoff cannot approve or merge.
+
+Pause/cancel retain the existing owned-process-group controls. An interrupted
+consumed spawn without confirmed completion stays `needs-recovery`; even explicit
+recovery refuses automatic resume/replay, preserving dirty work, claims and
+counters. Inspect/reconcile that native outcome before further dispatch. A saved
+validated completion can recover to review. There is no forced clear/retry control
+in this preview. Metadata requests are bounded and can delay control completion;
+no new native execution starts after an observed abort.
+
+Only one native implementation child is supported. Claude literal subagents,
+configured additional workers, broader interrupted-native reconciliation and live
+subscription/image/SSH compatibility remain open. Omitting `workers` preserves
+the existing exec/print path. See [the validation limits](CX25-VALIDATION.md).
 
 ## GitHub Workflows
 

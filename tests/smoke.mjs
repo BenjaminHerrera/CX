@@ -300,6 +300,8 @@ check('clean releases exclude runtime data and run after extraction',()=>{
     for (const required of ['tests/workflow-joint-restart.cjs','tests/fixtures/workflow-joint-hook.cjs','tests/fixtures/workflow-joint-native.cjs','tests/fixtures/workflow-joint-subreaper.py']) {
       assert.ok(listing.includes('/'+required), `missing joint restart fixture: ${required}`);
     }
+    for (const required of ['container/cx-workflow-native-spawn.cjs','tests/workflow-native-spawn.cjs','tests/workflow-native-spawn-native.cjs','tests/fixtures/workflow-native-dispatch-supervisor.py']) assert.ok(fs.existsSync(path.join(bundle,required)),required);
+    assert.match(run(process.execPath,[path.join(bundle,'tests/workflow-native-spawn-native.cjs')],{env:{...env,CX_NATIVE_WORKFLOW_DISPATCH:'0'}}).stdout,/SKIP native dispatch/);
     for (const required of ['container/cx-workflow-claude-owner.cjs','container/cx-workflow-claude-peer.py','container/cx-workflow-parent-claude.cjs','tests/workflow-parent-claude.cjs','tests/workflow-parent-claude-native.cjs','tests/fixtures/workflow-claude-hook.cjs','tests/fixtures/workflow_claude_tui.py','tests/fixtures/workflow_claude_startup.py']) {
       assert.ok(listing.includes('/'+required), `missing Claude native fixture: ${required}`);
     }

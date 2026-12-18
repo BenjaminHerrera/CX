@@ -24,6 +24,7 @@
 !cx-workflow-sessions.cjs
 !cx-workflow-service.cjs
 !cx-workflow-parent.cjs
+!cx-workflow-native-spawn.cjs
 !cx-workflow-parent-rpc.cjs
 !cx-workflow-parent-current.cjs
 !cx-workflow-parent-peer.py
