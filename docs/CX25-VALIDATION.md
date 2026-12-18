@@ -373,6 +373,54 @@ intent/audit/journal interleaving, all combined host/service/watcher crashes or 
 complete crash matrix. Existing native-adapter and subscription evidence remains
 separate.
 
+## Opt-In Native Claude Transport Feasibility
+
+`CX_NATIVE_WORKFLOW_CLAUDE=1 node tests/workflow-parent-claude-native.cjs` ports
+the private feasibility proof into a standalone source test. Default execution
+skips; `--check-fixtures` exercises only pure identity/digest projection and bounded
+rendered-setup recognition. The native path pins existing Claude Code 2.1.323 and
+uses Linux `/proc`, Python stdlib PTY/subreaper support and CX's bundled renderer.
+Homes, settings and model responses are disposable synthetic fixtures. No real
+profile, login, provider, permission override or production hook is used.
+
+The positive case completes an origin and later ordinary owner turn in the same
+actual TUI, then leaves an unsent draft. A native `asyncRewake` Stop hook exiting 2
+delivers the full exact notice to the synthetic provider. Native UserPromptSubmit
+must contain that full body/digest and join the same session/distinct prompt to a
+completed Stop with `stopHookActive=true`. The draft remains absent until explicit
+owner Enter without retyping. The exit-0 control stays idle before that Enter.
+Four positive requests versus three negative requests, zero extra quiet requests
+and inherited native `permissionMode=auto` are required.
+
+Pre-origin setup uses the rendered current screen only: at most four cosmetic,
+own-empty-workspace or synthetic-key acknowledgements, one key navigation and one
+workspace navigation. Unknown screens refuse with metadata only. Projection stops
+permanently at the first native hook or provider boundary. No raw viewport mode,
+native prompt body, terminal output or native history is retained in results.
+Each case has an 85-second flow budget plus bounded process cleanup, eight model
+requests and 2 MiB request/terminal bounds. Exact markers and retained process
+birth identities govern signalling/reaping; an unrelated nondumpable child stays
+alive throughout the pair. Fresh native profiles/history are removed after verified
+cleanup. Both release editions include the standalone driver and three helpers.
+
+This is selected Linux/native-version transport evidence under controlled fixture
+hooks, not packaged Claude parent delivery. Native Stop audits a completed response
+before other parallel user/plugin Stop decisions might block or continue; the
+fixture's known hooks and quiet-after-response checks do not prove arbitrary
+user-hook final idle or general production receipt semantics. Wake during an active
+owner turn, durable rearming beyond the 55-second waiter/60-second hook lifetime,
+crash/unknown-result recovery, multiple notices, actual subscription entitlement,
+managed CX launch integration and live host behavior remain open. The packaged
+runtime still refuses Claude parent delivery.
+
+The source positive/negative pair passed with Claude 2.1.323. Each extracted
+edition also passed its pair from Unicode/space paths without Git metadata. Each
+required four versus three model requests, zero extra quiet requests, the exact native submit/
+Stop join, default auto policy, retained draft and verified cleanup of every
+recorded identity. Pure fixtures also cover delayed process visibility with
+birth/parent refusal and exact rendered setup choices. These are local opt-in
+results, not hosted native CI or subscription evidence.
+
 ## Open Full-Issue Gates
 
 Live GitHub write/merge evidence, merge-queue support, live Sessions/service lifecycle validation,

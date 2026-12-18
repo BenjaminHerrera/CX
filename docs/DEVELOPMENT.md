@@ -122,6 +122,19 @@ not a driver-injected thread ID. Tests use existing binaries and fixture-only
 native updater-disabled configuration/local package copies, never live accounts.
 They do not establish automatic app discovery, live image or host socket mapping.
 
+`CX_NATIVE_WORKFLOW_CLAUDE=1 node tests/workflow-parent-claude-native.cjs`
+is a separate opt-in transport feasibility test, skipped by default. It requires
+existing Claude Code 2.1.323, Python3 stdlib and the bundled renderer. Use
+`CX_NATIVE_CLAUDE=/path/to/claude` to select that existing binary and `CX_TEST_TMP`
+for an executable temporary directory. Fresh profiles and a synthetic loopback
+provider exercise native async Stop-hook exit 2 versus exit 0, exact notice
+UserPromptSubmit/completed-Stop joins, ordinary owner continuation and an unsent
+draft. No permission-mode override, login or production hook installation occurs.
+`node tests/workflow-parent-claude-native.cjs --check-fixtures` runs only pure
+metadata and rendered-setup checks without a native CLI or provider. Both entries
+work from extracted editions without Git metadata. Packaged Claude parent delivery
+remains unsupported; see the [validation limits](CX25-VALIDATION.md).
+
 - **Launcher, paths, mounts, installation:** run `smoke.mjs`; use live Docker
   verification for changed container/mount behavior.
 - **SSH transport, framing, handoff:** run `ssh_bridge.py` and `remote-client.mjs`.

@@ -299,6 +299,21 @@ brief's native permission/sandbox flags. There is no silent raw fallback after a
 configured adapter fails. Raw local/loopback execution remains available without
 that managed capability. No provider credential is copied to workflow artifacts.
 
+### Native Claude Feasibility Test
+
+Packaged Claude parent delivery remains unavailable. Developers can separately run
+`CX_NATIVE_WORKFLOW_CLAUDE=1 node tests/workflow-parent-claude-native.cjs` with
+existing Claude Code 2.1.323, Linux/Python3 and an executable `CX_TEST_TMP` path.
+It uses fresh synthetic profiles and a loopback provider, preserves the native
+default auto policy and installs hooks only in its disposable settings. Default
+execution skips. The positive/exit-0 pair tests a full notice's native submit and
+completed-response identity while retaining an unsent draft; it does not enable
+this transport in `cx-workflow parent`.
+
+The fixture's 85-second flow and bounded cleanup do not settle production receiver
+lifetime, active-owner wake, crash recovery, subscriptions or arbitrary parallel
+user/plugin Stop-hook decisions. See the [native feasibility evidence and limits](CX25-VALIDATION.md#opt-in-native-claude-transport-feasibility).
+
 ## Authorized Brief Revisions
 
 While stopped, use `cx-workflow revise ID --brief FILE --authorize` for an explicit

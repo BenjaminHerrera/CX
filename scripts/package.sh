@@ -36,6 +36,7 @@ files=(
     tests/workflow-joint-restart.cjs tests/fixtures/workflow-joint-hook.cjs tests/fixtures/workflow-joint-native.cjs tests/fixtures/workflow-joint-subreaper.py
     container/cx-workflow-parent.cjs container/cx-workflow-parent-rpc.cjs tests/workflow-parent.cjs tests/workflow-parent-native.cjs
     container/cx-workflow-parent-current.cjs container/cx-workflow-parent-peer.py tests/workflow-parent-current.cjs tests/workflow-parent-current-native.cjs
+    tests/workflow-parent-claude-native.cjs tests/fixtures/workflow-claude-hook.cjs tests/fixtures/workflow_claude_tui.py tests/fixtures/workflow_claude_startup.py
     bin/cx-ssh-watch.py bin/cx-watch-launch.py container/cx-watch container/cx-watch-github.cjs tests/watch.cjs
     scripts/import-sessions.mjs tests/import-sessions.mjs
     tests/accounts.mjs tests/codex-config.mjs tests/codex-resume.mjs tests/native-history.mjs tests/codex-account-history.mjs tests/mcp.mjs tests/mcp-preflight.mjs tests/slurm_setup.py

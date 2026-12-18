@@ -300,6 +300,10 @@ check('clean releases exclude runtime data and run after extraction',()=>{
     for (const required of ['tests/workflow-joint-restart.cjs','tests/fixtures/workflow-joint-hook.cjs','tests/fixtures/workflow-joint-native.cjs','tests/fixtures/workflow-joint-subreaper.py']) {
       assert.ok(listing.includes('/'+required), `missing joint restart fixture: ${required}`);
     }
+    for (const required of ['tests/workflow-parent-claude-native.cjs','tests/fixtures/workflow-claude-hook.cjs','tests/fixtures/workflow_claude_tui.py','tests/fixtures/workflow_claude_startup.py']) {
+      assert.ok(listing.includes('/'+required), `missing Claude native fixture: ${required}`);
+    }
+    assert.match(run(process.execPath,[path.join(bundle,'tests/workflow-parent-claude-native.cjs')],{env:{...env,CX_NATIVE_WORKFLOW_CLAUDE:'0'}}).stdout,/SKIP native Claude/);
     assert.match(run(process.execPath,[path.join(bundle,'container/cx-workflow'),'--help']).stdout,/recover ID/);
     if (edition === 'install') {
       run('bash',[path.join(bundle,'install.sh'),'--no-build','--prefix',path.join(temp,'archive install')]);
