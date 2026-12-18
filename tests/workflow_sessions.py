@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 import socket
 import socketserver
+import subprocess
 import threading
 import itertools
 import tempfile
@@ -203,6 +204,121 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('cx-workflow-host.py', result.stdout)
             self.assertNotIn('cx-watch-launch.py', result.stdout)
+
+
+class RevisionHostTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix='cx revision 計画 ')
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.registry = self.root/'workflows'/('a'*64)
+        self.registry.mkdir(parents=True, mode=0o700)
+        profile = self.root/'profiles/codex/work'
+        profile.mkdir(parents=True, mode=0o700)
+        (profile/'home').mkdir(mode=0o700)
+        self.auth = profile/'auth-mode'
+        self.auth.write_text('subscription\n');self.auth.chmod(0o600)
+        environment = patch.dict(os.environ, CX_DATA_HOME=str(self.root), CX_WORKFLOW_CONTEXT='a'*64, CX_AGENT='codex', CX_ACCOUNT='work', CX_SELECTED_PROFILE=str(profile), CX_WORKFLOW_PROJECTION_DIR=str(self.registry))
+        environment.start();self.addCleanup(environment.stop)
+        self.selected = host.revision_selection(self.registry)
+        (self.registry/(B+'.service.json')).write_text(json.dumps(dict(id=B, instance='b'*32, container='cx-workflow-'+'b'*32, selected=self.selected)))
+        (self.registry/(B+'.service.json')).chmod(0o600)
+        self.file = self.root/'修正 brief.json'
+        self.file.write_text('{"objective":"Reviewed bytes"}')
+        self.preview = dict(id=B, selected=self.selected, instance='b'*32, boot=A, revision=1, currentDigest='c'*64, candidateDigest='d'*64, changes=[dict(field='objective', before='Old', after='Reviewed bytes')])
+
+    def fake(self, command, **kwargs):
+        if command[1] == 'inspect':
+            return SimpleNamespace(returncode=0, stdout='e'*64+' '+'b'*32+' true')
+        self.assertEqual(command[:4], ['docker', 'exec', '-i', 'e'*64])
+        self.assertEqual(command[-3:-1], ['revision-ui', B])
+        self.payload = json.loads(kwargs['input'])
+        return SimpleNamespace(returncode=0, stdout=json.dumps(self.preview if command[-1] == 'preview' else dict(id=B, revision=2)))
+
+    def snapshot(self):
+        with patch.object(host.subprocess, 'run', side_effect=self.fake):
+            return host.revision_ui(self.registry, B, dict(op='preview', path=str(self.file)))
+
+    def apply(self, snapshot):
+        return dict(op='apply', candidate=snapshot['candidate'], binding=snapshot['binding'], authorize=True, **{key: snapshot['preview'][key] for key in ('boot', 'revision', 'currentDigest', 'candidateDigest')})
+
+    def test_host_local_unicode_snapshot_apply_never_reopens_file_or_uses_ssh(self):
+        snapshot = self.snapshot()
+        self.file.write_text('{"objective":"Replaced after review"}')
+        with patch.object(host.subprocess, 'run', side_effect=self.fake) as run:
+            result = host.revision_ui(self.registry, B, self.apply(snapshot))
+        self.assertEqual(result['revision'], 2)
+        self.assertEqual(result['id'], B)
+        self.assertEqual(self.payload['candidate'], snapshot['candidate'])
+        self.assertNotIn('Replaced', self.payload['candidate'])
+        self.assertEqual([call.args[0][0] for call in run.call_args_list], ['docker', 'docker'])
+        self.assertNotIn(str(self.file), str(run.call_args_list))
+
+    def test_launcher_home_and_menu_account_selection_use_same_nonsecret_metadata(self):
+        profile = self.root/'profiles/codex/work'
+        with patch.dict(os.environ, CX_SELECTED_PROFILE=str(profile/'home')):
+            self.assertEqual(host.revision_selection(self.registry), self.selected)
+            snapshot = self.snapshot()
+        with patch.object(host.subprocess, 'run', side_effect=self.fake):
+            self.assertEqual(host.revision_ui(self.registry, B, self.apply(snapshot))['revision'], 2)
+
+    def test_symlink_fifo_oversize_and_unselected_context_refuse(self):
+        link = self.root/'link';link.symlink_to(self.file)
+        fifo = self.root/'pipe';os.mkfifo(fifo)
+        large = self.root/'large';large.write_bytes(b'x'*32769)
+        for file in (link, fifo, large):
+            with self.subTest(file=file.name), patch.object(host.subprocess, 'run', side_effect=self.fake) as run:
+                with self.assertRaises((ValueError, OSError)):
+                    host.revision_ui(self.registry, B, dict(op='preview', path=str(file)))
+                self.assertEqual(run.call_count, 1)  # Inspect only, no runtime command.
+        with patch.dict(os.environ, CX_WORKFLOW_CONTEXT='f'*64), patch.object(host.subprocess, 'run') as run:
+            with self.assertRaises(ValueError):
+                host.revision_ui(self.registry, B, dict(op='preview', path=str(self.file)))
+            run.assert_not_called()
+
+    def test_replaced_service_profile_and_missing_authorization_refuse_before_exec(self):
+        snapshot = self.snapshot()
+        for changed in (dict(binding={}), dict(authorize=False)):
+            with patch.object(host.subprocess, 'run', side_effect=self.fake) as run:
+                with self.assertRaises(ValueError):
+                    host.revision_ui(self.registry, B, dict(self.apply(snapshot), **changed))
+                self.assertEqual(run.call_count, 1)
+        with patch.object(host.subprocess, 'run', return_value=SimpleNamespace(returncode=0, stdout='f'*64+' '+'b'*32+' true')) as run:
+            with self.assertRaises(ValueError):
+                host.revision_ui(self.registry, B, self.apply(snapshot))
+            self.assertEqual(run.call_count, 1)
+        self.auth.write_text('api-key\n')
+        with patch.object(host.subprocess, 'run') as run:
+            with self.assertRaises(ValueError):
+                host.revision_ui(self.registry, B, self.apply(snapshot))
+            run.assert_not_called()
+
+    def test_successful_write_with_lost_reply_is_never_replayed(self):
+        snapshot = self.snapshot()
+        writes = []
+        def lost(command, **kwargs):
+            if command[1] == 'inspect':
+                return self.fake(command, **kwargs)
+            writes.append(json.loads(kwargs['input']))
+            raise subprocess.TimeoutExpired(command, 30)
+        with patch.object(host.subprocess, 'run', side_effect=lost) as run:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                host.revision_ui(self.registry, B, self.apply(snapshot))
+            self.assertEqual(run.call_count, 2)
+        self.assertEqual(len(writes), 1)
+
+    def test_template_export_is_explicit_create_only_and_private(self):
+        target = self.root/'new template.json'
+        def template(command, **kwargs):
+            if command[1] == 'inspect':
+                return self.fake(command, **kwargs)
+            return SimpleNamespace(returncode=0, stdout=json.dumps(dict(id=B, brief=dict(objective='Private template'))))
+        with patch.object(host.subprocess, 'run', side_effect=template):
+            host.revision_ui(self.registry, B, dict(op='template', path=str(target)))
+            with self.assertRaises(FileExistsError):
+                host.revision_ui(self.registry, B, dict(op='template', path=str(target)))
+        self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(target.read_text())['objective'], 'Private template')
 
 
 if __name__ == '__main__':

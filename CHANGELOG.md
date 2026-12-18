@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Add file-based narrative brief revision in Sessions for paused workflows in the
+  current managed project/account. Review every diff page, then explicitly
+  authorize against the original service, revision and brief digests. Keep the
+  workflow paused and refuse stale previews or uncertain writes without replay.
+
 - Add optional `--parent-current` / `parent register --current` for eligible
   Linux Codex 0.178.0 default-daemon owner turns. Verify the exact native process,
   package, protected socket and peer before attaching, preserve that binding

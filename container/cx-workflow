@@ -22,6 +22,7 @@ const usage = `Usage: cx-workflow validate --brief FILE
        cx-workflow run ID | pause ID | resume ID | cancel ID
        cx-workflow recover ID --reconciled [--cleanup-only]
        cx-workflow revise ID --brief FILE --authorize
+       cx-workflow revision-ui ID preview|apply|template (bounded JSON stdin; managed Sessions)
 Run inside the selected CX account environment. State defaults to /cx-env/workflows
 (or CX_WORKFLOW_HOME). Recovery requires reconciliation of recorded actions and worktree.
 Supports local tasks and scoped GitHub draft/review/check/merge workflows.
@@ -101,6 +102,70 @@ function assertIdentity(state) {
   if(!state.identity || JSON.stringify(state.identity)!==JSON.stringify(current))
     throw Error('Workflow account/platform/auth or native home/profile identity changed or missing; migration is unsupported');
   if(state.identity.selectedPlatform!==state.brief.platform)throw Error('Workflow platform differs from selected platform');
+}
+const narrativeFields=['objective','scope','exclusions','constraints','acceptance','decisions'];
+function canonical(value) {
+  if(Array.isArray(value))return '['+value.map(canonical).join(',')+']';
+  if(value&&typeof value==='object')return '{'+Object.keys(value).sort().map(key=>JSON.stringify(key)+':'+canonical(value[key])).join(',')+'}';
+  return JSON.stringify(value);
+}
+function briefDigest(brief){return createHash('sha256').update(canonical(brief)).digest('hex');}
+function revisionBrief(state, value, narrativeOnly=false) {
+  const brief=validateBrief(value);brief.repository=fs.realpathSync(brief.repository);
+  for(const key of ['task','repository','base','platform','profile'])if((brief[key]??null)!==(state.brief[key]??null))throw Error('Revision cannot migrate task/base/platform/profile identity');
+  for(const key of ['repository','branch','baseBranch','pr','issue'])if((brief.github?.[key]??null)!==(state.brief.github?.[key]??null))throw Error('Revision cannot retarget GitHub identity');
+  if(!!brief.github!==!!state.brief.github)throw Error('Revision cannot migrate local/GitHub identity');
+  if(narrativeOnly){
+    const protectedFields=value=>Object.fromEntries(Object.entries(value).filter(([key])=>!narrativeFields.includes(key)));
+    if(canonical(protectedFields(brief))!==canonical(protectedFields(state.brief)))throw Error('Sessions revisions can change narrative fields only');
+    for(const value of [state.brief,brief])for(const key of narrativeFields){
+      const strings=Array.isArray(value[key])?value[key]:[value[key]];
+      if(strings.some(text=>typeof text!=='string'||/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\u200b-\u200f\ufeff\ud800-\udfff]/u.test(text)))throw Error('Narrative contains unreviewable controls or characters');
+    }
+  }
+  return brief;
+}
+function reviseState(state,brief) {
+  const revisions=path.join(location(state.id),'revisions');privateDir(revisions);atomic(path.join(revisions,String(state.revision)+'.json'),{revision:state.revision,brief:state.brief,acceptance:state.accepted||null,at:state.updated});
+  state.brief=brief;state.revision++;state.accepted=null;state.checks=[];if(state.github)state.github.review=null;
+  state.status=state.active||state.github?.intent?'needs-recovery':'paused';state.next='review';state.dispatch=null;journal(state,'brief-revised',{revision:state.revision,authorization:'owner --authorize'});save(state);
+}
+function revisionUIBinding(state,request) {
+  assertIdentity(state);
+  const selected={context:state.identity.workflowContext,platform:state.identity.selectedPlatform,account:state.identity.account,authMode:state.identity.authMode};
+  if(!/^[a-f0-9]{64}$/.test(selected.context||'')||!selected.account||!selected.authMode||canonical(request.selected)!==canonical(selected))throw Error('Sessions selected context/profile changed');
+  const service=JSON.parse(fs.readFileSync(path.join(location(state.id),'host-service.json'),'utf8'));
+  if(!process.env.CX_WORKFLOW_SERVICE_INSTANCE||service.instance!==process.env.CX_WORKFLOW_SERVICE_INSTANCE||!service.listenerReady||service.startupError||typeof service.boot!=='string'||!service.boot||
+      request.instance!==service.instance||request.boot&&request.boot!==service.boot||fs.existsSync(path.join(location(state.id),'host-restart.json')))throw Error('Sessions service changed or requires recovery');
+  if(state.status!=='paused'||state.active||state.consumer||state.watcher||state.error||state.github?.intent||state.github?.merge||state.github?.snapshot?.merged||state.github?.snapshot?.state==='closed'||
+      state.github?.writes?.some(row=>!['confirmed','rejected'].includes(row.outcome))||state.cancelRequested||state.requestedControl&&state.requestedControl!=='pause'||
+      ['completed','cancelled'].includes(state.serviceRestart?.previousStatus)||state.sessions?.some(row=>['running','starting'].includes(row.status))||fs.existsSync(path.join(location(state.id),'control.json'))||markedChildren(state.id))throw Error('Sessions revision requires a paused, quiescent workflow');
+  return {id:state.id,selected,profile:state.brief.profile||null,instance:service.instance,boot:service.boot,revision:state.revision,currentDigest:briefDigest(state.brief)};
+}
+async function readRevisionInput() {
+  const timer=setTimeout(()=>process.stdin.destroy(Error('Sessions revision input timeout')),10000);
+  try{const chunks=[];let size=0;for await(const chunk of process.stdin){size+=chunk.length;if(size>98304)throw Error('Sessions revision request too large');chunks.push(chunk);}
+    const value=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(chunks)));if(!value||typeof value!=='object'||Array.isArray(value))throw Error('Invalid Sessions revision request');return value;
+  }finally{clearTimeout(timer);}
+}
+function revisionUI(id,operation,request) {
+  if(!['preview','apply','template'].includes(operation))throw Error('Invalid Sessions revision operation');
+  const lock=path.join(location(id),'consumer.lock'),fd=fs.openSync(lock,'wx',0o600);fs.writeFileSync(fd,String(process.pid));fs.closeSync(fd);
+  try {
+    const state=read(id);if(state.id!==id||!Number.isSafeInteger(state.revision)||state.revision<1)throw Error('Invalid workflow revision identity');
+    const binding=revisionUIBinding(state,request);
+    if(operation==='template'){revisionBrief(state,structuredClone(state.brief),true);return {...binding,brief:state.brief};}
+    if(typeof request.candidate!=='string'||Buffer.byteLength(request.candidate)>32768)throw Error('Invalid Sessions brief size');
+    const brief=revisionBrief(state,JSON.parse(request.candidate),true),candidateDigest=briefDigest(brief);
+    if(operation==='apply'&&(request.authorize!==true||!request.boot||request.revision!==state.revision||request.currentDigest!==binding.currentDigest||request.candidateDigest!==candidateDigest))throw Error('Sessions revision authorization is stale; preview again');
+    const changes=narrativeFields.filter(key=>canonical(state.brief[key])!==canonical(brief[key])).map(field=>({field,before:state.brief[field],after:brief[field]}));
+    if(!changes.length)throw Error('No narrative changes to authorize');
+    if(Buffer.byteLength(JSON.stringify(changes))>24576)throw Error('Narrative diff too large for Sessions review; use the explicit CLI');
+    if(operation==='apply'){
+      reviseState(state,brief);return {id,revision:state.revision,digest:candidateDigest,status:state.status};
+    }
+    return {...binding,candidateDigest,changes};
+  } finally {fs.unlinkSync(lock);}
 }
 function groupAlive(pid) {
   if(!pid)return false;
@@ -432,7 +497,7 @@ async function run(id) {
 }
 async function main(args) {
   const [command,id,...rest] = args;
-  if(process.env.CX_WORKFLOW_ID&&['run','revise','resume','recover','parent'].includes(command))throw Error('Workflow workers cannot authorize owner controls');
+  if(process.env.CX_WORKFLOW_ID&&['run','revise','revision-ui','resume','recover','parent'].includes(command))throw Error('Workflow workers cannot authorize owner controls');
   if(!command || ['--help','-h'].includes(command)){console.log(usage);return;}
   if(command==='parent'){
     const [operation,workflow,...options]=args.slice(1);if(!operation||['--help','-h'].includes(operation)){console.log(usage);return;}const state=read(workflow);
@@ -491,6 +556,7 @@ async function main(args) {
     return;
   }
   if(command==='list') {console.log(JSON.stringify(fs.existsSync(root())?fs.readdirSync(root()).filter(x=>/^[a-f0-9-]{36}$/.test(x)).map(x=>{const s=read(x);return {id:x,status:s.status,platform:s.brief.platform,role:'coordinator',worktree:s.worktree};}):[],null,2));return;}
+  if(command==='revision-ui'){console.log(JSON.stringify(revisionUI(id,rest[0],await readRevisionInput())));return;}
   let state=read(id);
   if(command==='status'){console.log(JSON.stringify(state,null,2));return;}
   if(command==='events'){process.stdout.write(fs.readFileSync(path.join(location(id),'events.jsonl'),'utf8'));return;}
@@ -508,15 +574,10 @@ async function main(args) {
   if(command==='revise') {
     assertIdentity(state);if(!rest.includes('--authorize'))throw Error('Brief revision requires explicit --authorize');
     const index=rest.indexOf('--brief');if(index<0||!rest[index+1])throw Error('Provide --brief FILE');
-    const brief=validateBrief(JSON.parse(fs.readFileSync(rest[index+1],'utf8')));brief.repository=fs.realpathSync(brief.repository);
-    for(const key of ['task','repository','base','platform','profile'])if((brief[key]??null)!==(state.brief[key]??null))throw Error('Revision cannot migrate task/base/platform/profile identity');
-    for(const key of ['repository','branch','baseBranch','pr','issue'])if((brief.github?.[key]??null)!==(state.brief.github?.[key]??null))throw Error('Revision cannot retarget GitHub identity');
-    if(!!brief.github!==!!state.brief.github)throw Error('Revision cannot migrate local/GitHub identity');
+    const candidate=JSON.parse(fs.readFileSync(rest[index+1],'utf8'));
     const fd=fs.openSync(lock,'wx',0o600);fs.writeFileSync(fd,String(process.pid));fs.closeSync(fd);
     try{state=read(id);assertIdentity(state);if(['completed','cancelled'].includes(state.status))throw Error('Terminal workflow cannot be revised');
-      const revisions=path.join(location(id),'revisions');privateDir(revisions);atomic(path.join(revisions,String(state.revision)+'.json'),{revision:state.revision,brief:state.brief,acceptance:state.accepted||null,at:state.updated});
-      state.brief=brief;state.revision++;state.accepted=null;state.checks=[];if(state.github)state.github.review=null;
-      state.status=state.active||state.github?.intent?'needs-recovery':'paused';state.next='review';state.dispatch=null;journal(state,'brief-revised',{revision:state.revision,authorization:'owner --authorize'});save(state);console.log(JSON.stringify(state,null,2));return;
+      const brief=revisionBrief(state,candidate);reviseState(state,brief);console.log(JSON.stringify(state,null,2));return;
     }finally{fs.unlinkSync(lock);}
   }
   if(command==='recover') {
@@ -590,5 +651,5 @@ async function main(args) {
   }
   throw Error('Unknown workflow command');
 }
-module.exports={captureIdentity,validateBrief,prompt,accept,enqueue,native,capabilities,execute,groupAlive,run,main};
-if(require.main===module)main(process.argv.slice(2)).catch(error=>{console.error('cx-workflow: '+redact(error.message));process.exitCode=1;});
+module.exports={captureIdentity,validateBrief,prompt,accept,enqueue,native,capabilities,execute,groupAlive,run,main,revisionUI,briefDigest};
+if(require.main===module)main(process.argv.slice(2)).catch(error=>{console.error('cx-workflow: '+(process.argv[2]==='revision-ui'?'Sessions revision unavailable; inspect/reconcile before a fresh preview':redact(error.message)));process.exitCode=1;});

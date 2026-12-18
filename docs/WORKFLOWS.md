@@ -316,6 +316,18 @@ user/plugin Stop-hook decisions. See the [native feasibility evidence and limits
 
 ## Authorized Brief Revisions
 
+Sessions provides a narrower [file-based revision flow](SESSIONS.md) for an
+already paused, quiescent workflow in the current managed project/account. It
+allows narrative changes only, reviews the full bounded diff and requires a
+separate confirmation bound to the original service instance/boot, selected
+identity, revision and both brief digests. It refuses active/uncertain writes or
+known cancelled/merged lifecycle provenance without performing reconciliation.
+Original services created before selected-account registry metadata was recorded
+cannot use this UI. The file is host-local in both local and SSH mode; there is
+no remote read, automatic recovery or resume. Read-only template export is an
+explicit create-only private host-file operation. No brief contents enter the
+status projection or notice outbox.
+
 While stopped, use `cx-workflow revise ID --brief FILE --authorize` for an explicit
 owner-approved scope/acceptance/action revision. CX archives the previous brief,
 retains the issue's coordinator and pending events/write intents, increments the

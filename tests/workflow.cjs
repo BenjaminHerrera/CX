@@ -234,6 +234,60 @@ await test('explicit brief revisions retain context and pending intents while in
  const updated=JSON.parse(fs.readFileSync(path.join(storage,state.id,'state.json')));assert.equal(updated.revision,2);assert.equal(updated.coordinator,state.coordinator);assert.equal(updated.pending.length,1);assert.equal(updated.github.intent.id,'unknown-write');assert.equal(updated.status,'needs-recovery');assert.equal(updated.accepted,null);assert.equal(updated.github.review,null);assert.deepEqual(updated.checks,[]);assert(fs.existsSync(path.join(storage,state.id,'revisions','1.json')));
  fs.writeFileSync(file,JSON.stringify({...revised,github:{...revised.github,pr:8}}));await assert.rejects(workflow.main(['revise',state.id,'--brief',file,'--authorize']),/retarget/);
 });
+await test('managed narrative preview binds revision, digest, service and every protected field',async()=>{
+ const keys=['CX_WORKFLOW_CONTEXT','CX_AGENT','CX_ACCOUNT','CX_AUTH_MODE','CX_WORKFLOW_SERVICE_INSTANCE'],before=Object.fromEntries(keys.map(key=>[key,process.env[key]]));
+ Object.assign(process.env,{CX_WORKFLOW_CONTEXT:'a'.repeat(64),CX_AGENT:'codex',CX_ACCOUNT:'fixture',CX_AUTH_MODE:'subscription',CX_WORKFLOW_SERVICE_INSTANCE:'b'.repeat(32)});
+ try{
+  const brief={...baseBrief,sandbox:'read-only',unknown:{kept:['exact',7]}},state=fixture(brief),dir=path.join(storage,state.id),file=path.join(dir,'state.json');
+  state.status='paused';state.coordinator=randomUUID();state.corrections=2;state.pending=[{key:'pending',event:{event:'review'}}];state.seen=['seen'];state.checks=[{name:'node',head,code:0}];state.accepted={head};state.parent={registration:'unchanged'};state.github={intent:null,writes:[],review:{head}};fs.writeFileSync(file,JSON.stringify(state));
+  const boot=randomUUID();fs.writeFileSync(path.join(dir,'host-service.json'),JSON.stringify({instance:process.env.CX_WORKFLOW_SERVICE_INSTANCE,boot,listenerReady:true}));
+  const request={selected:{context:process.env.CX_WORKFLOW_CONTEXT,platform:'codex',account:'fixture',authMode:'subscription'},instance:process.env.CX_WORKFLOW_SERVICE_INSTANCE,candidate:JSON.stringify({...brief,objective:'Changed owner goal',acceptance:['Exact revised acceptance']})};
+  const baseline=fs.readFileSync(file,'utf8'),preview=workflow.revisionUI(state.id,'preview',request);
+  assert.equal(fs.readFileSync(file,'utf8'),baseline);assert(!fs.existsSync(path.join(dir,'events.jsonl')));assert(!fs.existsSync(path.join(dir,'revisions')));assert.deepEqual(preview.changes.map(x=>x.field),['objective','acceptance']);assert(!Object.hasOwn(preview,'brief'));assert.equal(workflow.revisionUI(state.id,'template',request).brief.unknown.kept[1],7);
+  const apply={...request,...Object.fromEntries(['boot','revision','currentDigest','candidateDigest'].map(key=>[key,preview[key]])),authorize:true};
+  const reject=request=>{assert.throws(()=>workflow.revisionUI(state.id,'apply',request));assert.equal(fs.readFileSync(file,'utf8'),baseline);assert(!fs.existsSync(path.join(dir,'revisions')));assert(!fs.existsSync(path.join(dir,'events.jsonl')));};
+  for(const changed of [{authorize:false},{revision:2},{currentDigest:'0'.repeat(64)},{candidateDigest:'0'.repeat(64)},{boot:randomUUID()},{selected:{...request.selected,account:'other'}},{candidate:JSON.stringify({...brief,objective:'Other unseen goal'})}])reject({...apply,...changed});
+  for(const changed of [{unknown:{kept:['changed']}},{checks:[{name:'node',argv:['false']}]},{actions:['implement']},{sandbox:'workspace-write'},{watch:['local','printf unsafe']},{model:'different'}])reject({...apply,candidate:JSON.stringify({...brief,objective:'Changed owner goal',...changed})});
+  reject({...apply,candidate:JSON.stringify({...brief,objective:'Hidden\u202echange'})});
+  const nativeHome=process.env.CODEX_HOME;process.env.CODEX_HOME=path.join(temp,'different-profile');try{reject(apply);}finally{if(nativeHome===undefined)delete process.env.CODEX_HOME;else process.env.CODEX_HOME=nativeHome;}
+  fs.writeFileSync(path.join(dir,'consumer.lock'),String(process.pid));assert.throws(()=>workflow.revisionUI(state.id,'apply',apply),/EEXIST/);fs.unlinkSync(path.join(dir,'consumer.lock'));
+  const result=workflow.revisionUI(state.id,'apply',apply),updated=JSON.parse(fs.readFileSync(file));assert.equal(result.revision,2);assert.equal(updated.status,'paused');assert.equal(updated.coordinator,state.coordinator);assert.equal(updated.corrections,2);assert.deepEqual(updated.pending,state.pending);assert.deepEqual(updated.seen,state.seen);assert.deepEqual(updated.parent,state.parent);assert.deepEqual(updated.brief.unknown,brief.unknown);assert.equal(updated.accepted,null);assert.equal(updated.github.review,null);assert.deepEqual(updated.checks,[]);assert.equal(updated.next,'review');assert.equal(JSON.parse(fs.readFileSync(path.join(dir,'revisions','1.json'))).brief.objective,brief.objective);
+  const saved=fs.readFileSync(file,'utf8');assert.throws(()=>workflow.revisionUI(state.id,'apply',apply),/stale/);assert.equal(fs.readFileSync(file,'utf8'),saved);
+ }finally{for(const key of keys)if(before[key]===undefined)delete process.env[key];else process.env[key]=before[key];}
+});
+await test('managed UI refuses lifecycle uncertainty without repairing or writing state',async()=>{
+ const keys=['CX_WORKFLOW_CONTEXT','CX_AGENT','CX_ACCOUNT','CX_AUTH_MODE','CX_WORKFLOW_SERVICE_INSTANCE'],before=Object.fromEntries(keys.map(key=>[key,process.env[key]]));
+ Object.assign(process.env,{CX_WORKFLOW_CONTEXT:'a'.repeat(64),CX_AGENT:'codex',CX_ACCOUNT:'fixture',CX_AUTH_MODE:'subscription',CX_WORKFLOW_SERVICE_INSTANCE:'b'.repeat(32)});
+ try{
+  const state=fixture(),dir=path.join(storage,state.id),file=path.join(dir,'state.json');state.status='paused';
+  fs.writeFileSync(path.join(dir,'host-service.json'),JSON.stringify({instance:process.env.CX_WORKFLOW_SERVICE_INSTANCE,boot:randomUUID(),listenerReady:true}));
+  const request={selected:{context:process.env.CX_WORKFLOW_CONTEXT,platform:'codex',account:'fixture',authMode:'subscription'},instance:process.env.CX_WORKFLOW_SERVICE_INSTANCE,candidate:JSON.stringify({...baseBrief,objective:'Revised'})};
+  for(const changed of [{status:'completed'},{status:'cancelled'},{active:{id:'uncertain'}},{consumer:process.pid},{watcher:process.pid},{error:'unknown'},{github:{intent:{kind:'merge',request:{status:'pending'}}}},{github:{merge:{head}}},{github:{snapshot:{merged:true}}},{github:{writes:[{outcome:'unknown'}]}},{cancelRequested:true},{requestedControl:'cancel'},{serviceRestart:{previousStatus:'cancelled'}},{sessions:[{status:'starting'}]}]){
+   fs.writeFileSync(file,JSON.stringify({...state,...changed}));const snapshot=fs.readFileSync(file,'utf8');assert.throws(()=>workflow.revisionUI(state.id,'preview',request));assert.equal(fs.readFileSync(file,'utf8'),snapshot);assert(!fs.existsSync(path.join(dir,'events.jsonl')));
+  }
+  fs.writeFileSync(file,JSON.stringify(state));fs.writeFileSync(path.join(dir,'host-restart.json'),'{}');assert.throws(()=>workflow.revisionUI(state.id,'preview',request),/service/);assert(fs.existsSync(path.join(dir,'host-restart.json')));
+  fs.unlinkSync(path.join(dir,'host-restart.json'));
+  const child=spawn(process.execPath,['-e',"require('node:fs').writeFileSync(process.env.CX_FIXTURE_READY,'ready');setInterval(()=>{},1000)"],{env:{...process.env,CX_WORKFLOW_ID:state.id,CX_FIXTURE_READY:path.join(dir,'child-ready')},stdio:'ignore'});
+  try{const deadline=Date.now()+5000;while(!fs.existsSync(path.join(dir,'child-ready'))){assert(Date.now()<deadline,'Fixture child did not start');await new Promise(resolve=>setTimeout(resolve,10));}assert.throws(()=>workflow.revisionUI(state.id,'preview',request),/quiescent/);assert.equal(JSON.parse(fs.readFileSync(file)).status,'paused');}finally{const stopped=new Promise(resolve=>child.once('exit',resolve));child.kill();await stopped;}
+ }finally{for(const key of keys)if(before[key]===undefined)delete process.env[key];else process.env[key]=before[key];}
+});
+await test('managed UI stdin preserves split UTF-8 bytes and emits only a preview DTO',async()=>{
+ const state=fixture(),dir=path.join(storage,state.id),file=path.join(dir,'state.json'),env={...process.env,CX_WORKFLOW_CONTEXT:'a'.repeat(64),CX_AGENT:'codex',CX_ACCOUNT:'fixture',CX_AUTH_MODE:'subscription',CX_WORKFLOW_SERVICE_INSTANCE:'b'.repeat(32)};
+ const keys=Object.keys(env).filter(key=>['CX_WORKFLOW_CONTEXT','CX_AGENT','CX_ACCOUNT','CX_AUTH_MODE','CX_WORKFLOW_SERVICE_INSTANCE'].includes(key)),before=Object.fromEntries(keys.map(key=>[key,process.env[key]]));
+ try{for(const key of keys)process.env[key]=env[key];state.identity=workflow.captureIdentity('codex');}finally{for(const key of keys)if(before[key]===undefined)delete process.env[key];else process.env[key]=before[key];}
+ state.status='paused';fs.writeFileSync(file,JSON.stringify(state));fs.writeFileSync(path.join(dir,'host-service.json'),JSON.stringify({instance:env.CX_WORKFLOW_SERVICE_INSTANCE,boot:randomUUID(),listenerReady:true}));
+ const input=Buffer.from(JSON.stringify({selected:{context:env.CX_WORKFLOW_CONTEXT,platform:'codex',account:'fixture',authMode:'subscription'},instance:env.CX_WORKFLOW_SERVICE_INSTANCE,candidate:JSON.stringify({...baseBrief,objective:'計画'})}));
+ const wrapper="process.stdin.once('data',()=>process.stdout.write('SPLIT_READ\\n'));require(process.argv[1]).main(process.argv.slice(2)).catch(()=>{process.exitCode=1;});";
+ const child=spawn(process.execPath,['-e',wrapper,path.resolve(__dirname,'../container/cx-workflow'),'revision-ui',state.id,'preview'],{env,stdio:['pipe','pipe','pipe']});let out='',err='';child.stdout.on('data',data=>out+=data);child.stderr.on('data',data=>err+=data);
+ const closed=new Promise(resolve=>child.on('close',resolve));const split=input.indexOf(Buffer.from('計'))+1;child.stdin.write(input.subarray(0,split));const deadline=Date.now()+5000;while(!out.includes('SPLIT_READ\n')){if(Date.now()>deadline){child.kill();await closed;throw Error('Split-read fixture did not acknowledge input');}await new Promise(resolve=>setTimeout(resolve,10));}child.stdin.end(input.subarray(split));assert.equal(await closed,0,err);const dto=JSON.parse(out.slice('SPLIT_READ\n'.length));assert.equal(dto.changes[0].after,'計画');assert(!Object.hasOwn(dto,'brief'));assert(!Object.hasOwn(dto,'identity'));assert.equal(JSON.parse(fs.readFileSync(file)).revision,1);
+});
+await test('legacy revise compares immutable targets against state reread under the lock',async()=>{
+ const state=fixture(),file=path.join(storage,state.id,'state.json'),candidate=path.join(temp,'locked-revision.json');fs.writeFileSync(candidate,JSON.stringify({...baseBrief,objective:'Owner update'}));
+ const open=fs.openSync;let locked;
+ fs.openSync=function(fileName,...args){const fd=open.call(fs,fileName,...args);if(fileName===path.join(storage,state.id,'consumer.lock')){locked={...state,brief:{...state.brief,base:'Changed while waiting'}};fs.writeFileSync(file,JSON.stringify(locked));}return fd;};
+ try{await assert.rejects(workflow.main(['revise',state.id,'--brief',candidate,'--authorize']),/migrate/);}finally{fs.openSync=open;}
+ assert.deepEqual(JSON.parse(fs.readFileSync(file)),locked);assert(!fs.existsSync(path.join(storage,state.id,'revisions')));assert(!fs.existsSync(path.join(storage,state.id,'events.jsonl')));
+});
 await test('abort escalates immediately for TERM-ignoring native worker',async()=>{
  const controller=new AbortController();setTimeout(()=>controller.abort(),200);const begin=Date.now();
  await assert.rejects(workflow.execute([process.execPath,'-e',"process.on('SIGTERM',()=>{});setInterval(()=>{},1000)"],{signal:controller.signal}),/interrupted/);

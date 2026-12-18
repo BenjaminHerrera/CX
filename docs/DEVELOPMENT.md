@@ -109,6 +109,15 @@ rebuilds these projections from durable rollout records.
 
 ## Choosing validation
 
+`node tests/workflow.cjs`, `python3 -B tests/workflow_sessions.py` and
+`python3 -B tests/session_menu.py` cover the Sessions brief-revision boundary:
+locked expected-revision/digest and selected-service checks, narrative-only
+changes without dropping unknown fields, retained coordinator/events/budgets,
+file snapshots, complete paginated review, separate authorization, stale service
+and unknown-response refusal without replay. Fixtures use temporary profiles,
+fake Docker responses and native stubs, not live Docker, SSH or providers.
+These suites also run from either extracted edition without Git metadata.
+
 `node tests/workflow-parent.cjs` checks optional parent delivery with fake Unix
 native transport, including actual process kills and no uncertain queue replay.
 `node tests/workflow-parent-current.cjs` adds fake native-process/package drift,

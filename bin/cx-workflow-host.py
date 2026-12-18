@@ -2,6 +2,7 @@
 """Host-owned workflow handoff. Reuses exact launcher mounts, never exports Docker access."""
 import json
 import os
+import stat
 from pathlib import Path
 import re
 import socketserver
@@ -13,6 +14,88 @@ import time
 import uuid
 
 UUID = re.compile(r'^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$')
+
+
+def read_regular(file, limit):
+    """Read one owned host-local snapshot; never wait on a pipe or follow its final link."""
+    fd = os.open(file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_size > limit:
+            raise ValueError('Expected a bounded, owned regular file')
+        data = b''
+        while len(data) <= limit:
+            chunk = os.read(fd, limit+1-len(data))
+            if not chunk:
+                break
+            data += chunk
+        if len(data) > limit:
+            raise ValueError('File exceeds its limit')
+        return data.decode('utf-8')
+    finally:
+        os.close(fd)
+
+
+def revision_selection(registry):
+    """Nonsecret managed selection only. Never inspect native settings or credentials."""
+    context, agent, account = (os.environ.get(key, '') for key in ('CX_WORKFLOW_CONTEXT', 'CX_AGENT', 'CX_ACCOUNT'))
+    profile = Path(os.environ.get('CX_SELECTED_PROFILE', '/nonexistent'))
+    expected = Path(os.environ.get('CX_DATA_HOME', '/nonexistent'))/'profiles'/agent/account
+    if not re.fullmatch('[a-f0-9]{64}', context) or agent not in ('codex', 'claude') or not re.fullmatch('[A-Za-z0-9][A-Za-z0-9._-]{0,63}', account):
+        raise ValueError('Open the owning managed project/account to revise')
+    # The launcher exports the mounted home; a menu account switch exports its
+    # account directory before relaunch. Both identify the same managed home.
+    if Path(registry).resolve() != Path(os.environ.get('CX_WORKFLOW_PROJECTION_DIR', '/nonexistent')).resolve() or Path(registry).name != context or profile.is_symlink() or expected.is_symlink() or (expected/'home').is_symlink() or profile.resolve() not in (expected.resolve(), (expected/'home').resolve()):
+        raise ValueError('Selected workflow context/profile mapping changed')
+    auth = read_regular(expected/'auth-mode', 64).strip()
+    if auth not in ('subscription', 'api-key'):
+        raise ValueError('Selected account metadata unavailable')
+    return dict(context=context, platform=agent, account=account, authMode=auth)
+
+
+def revision_ui(registry, workflow, request):
+    if not UUID.fullmatch(workflow) or request.get('op') not in ('preview', 'apply', 'template'):
+        raise ValueError('Invalid revision operation')
+    selected = revision_selection(registry)
+    file = Path(registry)/(workflow+'.service.json')
+    if file.lstat().st_mode & 0o077:
+        raise ValueError('Unsafe workflow service registry')
+    row = json.loads(read_regular(file, 4096))
+    if row.get('id') != workflow or row.get('selected') != selected or not re.fullmatch('[a-f0-9]{32}', row.get('instance', '')) or row.get('container') != 'cx-workflow-'+row['instance']:
+        raise ValueError('Service selection unavailable or changed; use the owning CLI for legacy services')
+    inspected = subprocess.run(['docker', 'inspect', '--format', '{{.Id}} {{index .Config.Labels "io.cx.workflow.instance"}} {{.State.Running}}', row['container']], capture_output=True, text=True, timeout=10)
+    parts = inspected.stdout.strip().split()
+    if inspected.returncode or len(parts) != 3 or not re.fullmatch('[a-f0-9]{64}', parts[0]) or parts[1:] != [row['instance'], 'true']:
+        raise ValueError('Original workflow service is unavailable; inspect/reconcile without retry')
+    binding = dict(container=parts[0], instance=row['instance'], selected=selected)
+    operation = request['op']
+    if operation == 'apply' and (request.get('binding') != binding or request.get('authorize') is not True):
+        raise ValueError('Revision preview expired; obtain a fresh preview')
+    payload = dict(selected=selected, instance=row['instance'])
+    if operation != 'template':
+        candidate = read_regular(request['path'], 32768) if operation == 'preview' else request.get('candidate')
+        if not isinstance(candidate, str) or len(candidate.encode('utf-8')) > 32768:
+            raise ValueError('Invalid candidate size')
+        payload['candidate'] = candidate
+    if operation == 'apply':
+        payload.update({key: request.get(key) for key in ('boot', 'revision', 'currentDigest', 'candidateDigest', 'authorize')})
+    command = ['docker', 'exec', '-i', parts[0], 'node', '/usr/local/bin/cx-workflow', 'revision-ui', workflow, operation]
+    # The runtime returns only a bounded DTO, never raw state/instructions or stderr.
+    result = subprocess.run(command, input=json.dumps(payload, ensure_ascii=False), capture_output=True, text=True, timeout=30)
+    if result.returncode or len(result.stdout.encode('utf-8')) > 98304:
+        raise ValueError('Revision failed or outcome unknown; inspect/reconcile before a fresh preview. No automatic retry.')
+    response = json.loads(result.stdout)
+    if not isinstance(response, dict) or response.get('id') != workflow:
+        raise ValueError('Invalid revision response; outcome unknown. Inspect before a fresh preview.')
+    if operation == 'template':
+        data = json.dumps(response['brief'], ensure_ascii=False, separators=(',', ':'))+'\n'
+        fd = os.open(request['path'], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, 'w') as output:
+            output.write(data)
+        return dict(ok=True, template=True)
+    if operation == 'preview':
+        return dict(ok=True, preview=response, candidate=candidate, binding=binding)
+    return dict(ok=True, id=workflow, revision=response['revision'])
 
 
 def clone_command(arguments, name, instance, workflow):
@@ -57,8 +140,12 @@ class Handler(socketserver.StreamRequestHandler):
             instance = uuid.uuid4().hex
             name = 'cx-workflow-'+instance
             fd = os.open(registry, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                selected = revision_selection(self.server.registry)
+            except (OSError, ValueError):
+                selected = None  # Legacy/unmapped services retain all existing controls.
             with os.fdopen(fd, 'w') as output:
-                json.dump(dict(schema=1, id=workflow, instance=instance, container=name, owner=os.environ.get('CX_WORKFLOW_HOST_OWNER')), output)
+                json.dump(dict(schema=1, id=workflow, instance=instance, container=name, owner=os.environ.get('CX_WORKFLOW_HOST_OWNER'), selected=selected), output)
             command = clone_command(self.server.arguments, name, instance, workflow)
             # The watch wrapper remains alive independently, owning its own batch SSH watches.
             watch_directory = self.server.registry/('watch-'+instance)
@@ -141,6 +228,15 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False)
 
 
 def main():
+    if sys.argv[1:2] == ['revision-ui']:
+        data = sys.stdin.buffer.read(98305)
+        if len(data) > 98304:
+            raise ValueError('Revision request too large')
+        request = json.loads(data)
+        if not isinstance(request, dict):
+            raise ValueError('Invalid revision request')
+        print(json.dumps(revision_ui(sys.argv[2], sys.argv[3], request), ensure_ascii=False))
+        return 0
     if sys.argv[1:2] == ['shutdown-owner']:
         directory, owner = Path(sys.argv[2]), sys.argv[3]
         deadline = time.monotonic()+4
@@ -185,7 +281,9 @@ if __name__ == '__main__':
     try:
         sys.exit(main())
     except (ValueError, OSError, subprocess.TimeoutExpired) as error:
-        if sys.argv[1:2] == ['control-ui']:
+        if sys.argv[1:2] == ['revision-ui']:
+            print(json.dumps(dict(error='Revision unavailable or outcome unknown; inspect/reconcile before a fresh preview. No automatic retry.')))
+        elif sys.argv[1:2] == ['control-ui']:
             print(json.dumps(dict(error=str(error)[:240])))
         else:
             print('cx: '+str(error), file=sys.stderr)

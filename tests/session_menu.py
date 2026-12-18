@@ -944,6 +944,114 @@ class PtyTests(unittest.TestCase):
 class WorkflowMenuTests(unittest.TestCase):
     setUp = MenuTests.setUp
 
+    def revision_row(self):
+        self.menu.request.reset_mock()
+        self.env_context = patch.dict(os.environ, CX_WORKFLOW_CONTEXT='a'*64)
+        self.env_context.start();self.addCleanup(self.env_context.stop)
+        self.menu.target = dict(kind='workflow', agent='codex', id=OTHER, workflow_context='a'*64, status='paused', name='Task')
+        self.menu.mode = 'workflow'
+        return self.menu.target.copy()
+
+    def revision_response(self):
+        return dict(ok=True, candidate='{"objective":"Reviewed"}', binding=dict(container='e'*64), preview=dict(id=OTHER, revision=1, boot=ID, currentDigest='b'*64, candidateDigest='c'*64, selected=dict(platform='codex', account='work', authMode='subscription'), changes=[dict(field='objective', before='Original', after='Full reviewed text '+('x'*1600))]))
+
+    def deliver_revision(self, response):
+        self.menu.workflow_refreshed = time.monotonic()
+        self.menu.worker = Mock(returncode=0)
+        self.menu.worker.poll.return_value = 0
+        self.menu.operation = 'revision-preview'
+        self.menu.buffer = json.dumps(response).encode()
+        self.menu.started = time.monotonic()
+        with patch('cx_sessions.os.read', return_value=b''):
+            self.menu.poll()
+
+    def test_file_preview_is_not_authorization_and_every_page_precedes_explicit_confirm(self):
+        pinned = self.revision_row()
+        self.menu.handle(b'r')
+        self.assertEqual(self.menu.mode, 'revision-file')
+        self.menu.text = '/host/修正 file.json'
+        self.menu.handle(b'\r')
+        self.menu.request.assert_called_with('revision-preview', id=OTHER, context='a'*64, path=self.menu.text)
+        self.deliver_revision(self.revision_response())
+        self.assertEqual(self.menu.mode, 'revision-review')
+        self.menu.handle(b'a')
+        self.assertEqual(self.menu.mode, 'revision-review')  # Unseen pages cannot authorize.
+        count = len(self.menu.revision_pages())
+        for _ in range(count):
+            self.menu.handle(b'n')
+        self.assertEqual(len(self.menu.revision['viewed']), count)
+        self.menu.target = dict(pinned, id=ID, workflow_context='d'*64)
+        self.menu.handle(b'a')
+        self.assertEqual(self.menu.mode, 'revision-confirm')
+        self.menu.request.assert_called_once()  # Confirmation page still has no write.
+        self.menu.handle(b'y')
+        self.assertEqual(self.menu.request.call_args.args, ('revision-apply',))
+        self.assertEqual(self.menu.request.call_args.kwargs['id'], OTHER)
+        self.assertEqual(self.menu.request.call_args.kwargs['context'], 'a'*64)
+        self.assertTrue(self.menu.request.call_args.kwargs['authorize'])
+        self.assertEqual(self.menu.request.call_args.kwargs['candidate'], self.revision_response()['candidate'])
+        self.assertIsNone(self.menu.revision)
+
+    def test_cancel_late_preview_and_terminal_resize_never_reuse_authorization(self):
+        self.revision_row();self.menu.handle(b'r');self.menu.text = '/host/file';self.menu.handle(b'\r')
+        self.menu.handle(b'\x1b')
+        self.deliver_revision(self.revision_response())
+        self.assertEqual(self.menu.mode, 'workflow')
+        self.assertIsNone(self.menu.revision)
+        self.assertEqual(self.menu.request.call_count, 1)
+        self.menu.handle(b'r');self.menu.text = '/host/file';self.menu.handle(b'\r')
+        self.deliver_revision(self.revision_response())
+        for _ in self.menu.revision_pages():
+            self.menu.handle(b'n')
+        self.menu.handle(b'a');self.assertEqual(self.menu.mode, 'revision-confirm')
+        self.bridge.terminal.display.columns = 41
+        self.menu.handle(b'y')
+        self.assertEqual(self.menu.mode, 'revision-review')
+        self.assertEqual(self.menu.request.call_count, 2)
+
+    def test_revision_lost_reply_discards_snapshot_without_automatic_request(self):
+        self.revision_row();self.menu.revision = dict(candidate='old authorized bytes');self.menu.mode = 'workflow'
+        self.menu.revision_pending_target = OTHER
+        self.menu.operation = 'revision-apply';self.menu.worker = Mock(returncode=1);self.menu.worker.poll.return_value = 0
+        self.menu.buffer = b'';self.menu.started = time.monotonic();self.menu.workflow_refreshed = time.monotonic()
+        with patch('cx_sessions.os.read', return_value=b''):
+            self.menu.poll()
+        self.assertIsNone(self.menu.revision)
+        self.assertIn('outcome unknown', self.menu.message)
+        self.assertIn(OTHER, self.menu.message)
+        self.menu.request.assert_not_called()
+
+    def test_pending_apply_navigation_keeps_original_success_and_unknown_attribution(self):
+        self.revision_row()
+        for response, code in [(dict(ok=True, id=OTHER, revision=2), 0), (dict(error='Lost response'), 1)]:
+            self.menu.revision_pending_target = OTHER
+            self.menu.operation = 'revision-apply';self.menu.worker = Mock(returncode=code);self.menu.worker.poll.return_value = None
+            self.menu.handle(b'\r')  # Details back to list while apply is in flight.
+            self.menu.rows = [dict(kind='workflow', agent='codex', id=ID, name='Other task', workflow_context='a'*64, status='paused')]
+            self.menu.cursor = 0;self.menu.activate_selected()
+            self.assertEqual(self.menu.target['id'], ID)
+            self.menu.worker.poll.return_value = code;self.menu.buffer = json.dumps(response).encode();self.menu.started = time.monotonic();self.menu.workflow_refreshed = time.monotonic()
+            with patch('cx_sessions.os.read', return_value=b''):
+                self.menu.poll()
+            self.assertEqual(self.menu.target['id'], ID)
+            self.assertIn(OTHER, self.menu.message)
+            self.assertIn('revised to 2' if code == 0 else 'outcome unknown', self.menu.message)
+        self.menu.request.assert_not_called()
+
+    def test_unpaused_or_other_context_revision_and_pasted_authorization_refuse(self):
+        self.revision_row();self.menu.target['status'] = 'waiting';self.menu.handle(b'r')
+        self.assertEqual(self.menu.mode, 'workflow')
+        self.menu.target['status'] = 'paused';self.menu.target['workflow_context'] = 'b'*64;self.menu.handle(b'r')
+        self.assertEqual(self.menu.mode, 'workflow')
+        self.menu.target['workflow_context'] = 'a'*64;self.menu.handle(b'r')
+        self.menu.handle(b'\x1b[200~')
+        for char in '/host/計画 file.json'.encode():
+            self.menu.handle(bytes([char]))
+        self.menu.handle(b'\r');self.menu.handle(b'y');self.menu.handle(b'\x1b[201~')
+        self.assertEqual(self.menu.mode, 'revision-file')
+        self.assertTrue(self.menu.text.startswith('/host/計画 file.json'))
+        self.menu.request.assert_not_called()
+
     def test_group_enter_and_owned_child_never_resume(self):
         self.menu.workflows = [dict(id=OTHER, platform='codex', title='Issue', status='waiting', sessions=[dict(agent='codex', id=ID, role='coordinator', status='waiting')])]
         self.menu.replace(self.menu.rows)

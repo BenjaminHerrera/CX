@@ -210,6 +210,32 @@ requests through `cx sessions remove`. A missing display projection does not
 release native ownership. A stale native-start or mutation gate requires explicit
 inspection; CX does not clear it based on a PID guess.
 
+For a paused workflow in the current managed project/account, `t` creates a new
+private JSON brief template at a host-local path you choose; it never overwrites
+an existing file. Edit that file outside Sessions, then press `r` and enter its
+host-local path to preview changes. The path is local to the host even in SSH
+mode; CX does not read a remote file or borrow the SSH command channel.
+Only objective, scope, exclusions, constraints, acceptance and decisions can
+change through this UI. All actions, checks, watches, models, permission policies,
+budgets, target identities and other fields must remain unchanged.
+
+Use `n`/`p` to read every page of the complete before/after diff, displayed as
+inert JSON with escaped Unicode. Then press `a` to open a separate confirmation
+and `y` to authorize revision N → N+1. Entering a filename or opening the
+confirmation does not authorize anything. Esc discards the preview. Terminal
+resizing requires reviewing the pages at the new size. The file is read once;
+authorization applies those reviewed bytes even if the pathname changes later.
+
+Revision requires a quiescent original service with matching context/account,
+service instance/boot, revision and brief digests. Active/uncertain actions,
+pending writes, cancellation/merged provenance, service restarts and stale
+previews refuse the operation. Legacy services without recorded selected-account
+metadata and workflows in another context require the owning CLI. A successful
+revision retains conversations, events and budgets, invalidates acceptance/check
+evidence and stays paused; resume separately. A lost reply has an unknown outcome:
+inspect/reconcile it and obtain a fresh preview. CX never retries authorization.
+Keep credentials out of brief files; detection cannot find every secret.
+
 Host controls use the selected data and environment roots:
 
 ```bash

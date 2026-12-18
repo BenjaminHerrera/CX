@@ -423,8 +423,18 @@ results, not hosted native CI or subscription evidence.
 
 ## Open Full-Issue Gates
 
+The Sessions narrative brief-revision subset is covered by offline core, host
+and menu fixtures: current managed context/account, already paused/quiescent
+original service, host-local snapshot, complete diff pages and separate explicit
+authorization with locked revision/digest checks. Protected and unknown fields
+are retained exactly; stale service/boot/profile/revision or an unknown reply
+cannot replay authorization. The broader CLI revision remains available. Live
+Docker lifecycle validation of this UI, legacy service migration, cross-context
+revision, remote file selection and editing action/policy fields in Sessions are
+not established by these fixtures.
+
 Live GitHub write/merge evidence, merge-queue support, live Sessions/service lifecycle validation,
-main-session bounded notifications, brief revision UI, remaining shutdown crash-window
+main-session bounded notifications, broader brief revision UI, remaining shutdown crash-window
 injection stages, selected-account SSH transport end-to-end integration, both
 extracted editions in a live Docker host and real native write permission checks
 remain open. Native subscription evidence on entry paid and higher tiers/seats
