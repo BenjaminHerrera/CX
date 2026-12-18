@@ -292,6 +292,26 @@ standalone cases from source and both extracted editions, with actual kernel
 denial and both unrelated children preserved. This is targeted fixture evidence;
 it does not substitute for final validation of the reviewed commit.
 
+A subsequent combined integration run on `8e22125` exposed another fixture race:
+after verifying and killing its original watcher, the reap wait still read detailed
+`/proc` metadata that could become inaccessible during teardown. Reap waits and
+known-child cleanup checks now use the retained birth/stat identity, while strict
+executable/context checks still precede signals. Permission errors are not globally
+treated as process absence.
+
+The active case deterministically reproduces that reader interleaving in the
+fixture process only. It holds the verified subreaper, kills the verified watcher,
+and confirms a real unreaped zombie. One captured pre-kill stat snapshot followed
+by denied detailed metadata makes the former reader fail. The birth-only wait
+must remain pending until the verified subreaper resumes and records the exact
+watcher's reap. Scoped readers are restored and the subreaper resumed in failure
+cleanup. The three original windows and unrelated nondumpable-child check remain
+required; production runtime and permission policy are unchanged.
+The corrected combined 27 + 3 command and all three standalone cases from source
+and both Unicode/space-path archives passed, including the deterministic denied
+reader and actual-reap assertions. Full reviewed-commit validation remains a
+separate requirement.
+
 The initial private fixture passed all three cases in 32.6 seconds on base
 `9bd5207`. The source integration command then passed its original 27 checks and
 the three joint cases. Each extracted edition independently passed all three from
