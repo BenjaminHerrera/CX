@@ -438,6 +438,18 @@ ledger errors and safe optional projection failure. Existing checks passed for
 29 Codex parent cases, 37 accounts, 21 Sessions cases and 63 menu cases. These are local offline results;
 record exact reviewed source hashes and any later corrections with the PR.
 
+The subsequent offered-attempt recovery correction keeps receiver startup armed;
+the existing proof validator alone establishes submission/response observation.
+Its 34-case Claude suite covers a durable offer with no emitter or callback,
+exact receiver SIGKILL/reaping, explicit recovery and resumed waiting with the
+same attempt and pending notice. Public status and the published Sessions
+projection remain armed with no submission proof. The same attempt later gains
+matching full-body Submit and active Stop evidence. A second recovered offer
+also stays armed while retaining the previous attempt's historical proofs.
+The regression failed against the previous startup logic with false `submitted`.
+Unknown emitted effects continue to refuse replay. This correction uses offline
+kernel-peer/native-ancestry fixtures; the native results below precede it.
+
 The opt-in `CX_NATIVE_WORKFLOW_CLAUDE_OWNER=1 node
 tests/workflow-parent-claude-managed-native.cjs` also passed against the staged
 source with actual Claude 2.1.323. The product hooks-only overlay composed with

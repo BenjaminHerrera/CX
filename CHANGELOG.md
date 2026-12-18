@@ -6,6 +6,7 @@
   runtime. Bind the actual native session and selected profile, retain durable
   notice attempts, and distinguish submission and response observation from
   Codex completed-turn receipts. Expiry and unknown outcomes retain pending work.
+  Recovered offers stay armed until matching native submission evidence arrives.
 
 - Add file-based narrative brief revision in Sessions for paused workflows in the
   current managed project/account. Review every diff page, then explicitly
