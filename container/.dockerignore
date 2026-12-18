@@ -27,5 +27,8 @@
 !cx-workflow-parent-rpc.cjs
 !cx-workflow-parent-current.cjs
 !cx-workflow-parent-peer.py
+!cx-workflow-claude-owner.cjs
+!cx-workflow-claude-peer.py
+!cx-workflow-parent-claude.cjs
 
 !cx-codex-config.mjs

@@ -393,8 +393,19 @@ home's existing default-daemon record/alias. Linux birth/boot/namespace, UID,
 selected package/executable, protected socket and Python stdlib peer checks precede
 RPC; stored bindings are rechecked without re-resolving a later caller. No native
 settings/package initialization or bootstrap occurs in production probes. Automatic
-app discovery, Claude receipt and cross-container socket mapping remain outside
+app discovery and cross-container socket mapping remain outside
 this slice. See [parent setup and recovery](WORKFLOWS.md#explicit-codex-parent-delivery).
+
+An optional finite Claude owner launch adds a temporary hooks-only overlay and
+private Python Unix broker. Kernel incoming peer credentials and nearest native
+ancestry bind callbacks to the selected native process/profile generation;
+clients authenticate the broker peer and socket identity. Native SessionStart
+provides the session UUID. The existing parent controls and notice ledger retain
+one durable attempt; exact Submit/Stop callbacks produce tagged submission or
+response observations, separate from Codex receipts. Expiry, missing callbacks
+and uncertain effects retain pending notices. Native same-process application
+code remains trusted; this mechanism is not a security sandbox or a claim of
+post-all-hooks final idle. See [the finite Claude contract](WORKFLOWS.md#managed-claude-owner-delivery).
 
 The host launcher derives a workspace projection context from the selected data
 root and canonical workspace environment store. Assistants receive only that

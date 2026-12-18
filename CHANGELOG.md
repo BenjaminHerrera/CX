@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Add opt-in managed Claude owner notifications with an explicit finite launch
+  runtime. Bind the actual native session and selected profile, retain durable
+  notice attempts, and distinguish submission and response observation from
+  Codex completed-turn receipts. Expiry and unknown outcomes retain pending work.
+
 - Add file-based narrative brief revision in Sessions for paused workflows in the
   current managed project/account. Review every diff page, then explicitly
   authorize against the original service, revision and brief digests. Keep the
@@ -21,7 +26,7 @@
 - Add opt-in durable parent delivery for an explicitly registered local Unix
   Codex remote TUI. Retain unreceived notices independently of Sessions reads,
   wait through parent turns without model polling and verify exact native input
-  receipts. Automatic app discovery and Claude parent delivery remain unavailable.
+  receipts. Automatic app discovery remains unavailable.
 
 - Preserve legacy pauses before service restart normalization and across repeated
   same-instance boots. Verify older pause provenance before changing state, and

@@ -202,6 +202,11 @@ its parent. CLI and full native UUID determine membership; similar names and
 UUIDs from another CLI remain independent. A worker with no known native UUID
 appears only in details and cannot be resumed.
 
+Optional Claude parent notifications expose `submitted`, `response-observed`
+and finite expiry separately from Codex's completed-turn `received` evidence.
+Reading a Sessions notice does not advance those native delivery states. See
+[managed Claude owner delivery](WORKFLOWS.md#managed-claude-owner-delivery).
+
 The details view offers `p` to pause and `c` to cancel that workflow. Closing the
 view leaves its independently owned workflow service running. These controls
 retain worktrees, drafts and artifacts. History archive/delete operations refuse
@@ -259,8 +264,10 @@ remain available. SSH/MCP commands still depend on the existing bridge and its
 serialized ownership; closing that bridge removes this capability. A Sessions
 notice or accepted callback does not prove an idle native parent conversation
 started a turn. Optional [explicit Codex parent delivery](WORKFLOWS.md#explicit-codex-parent-delivery)
-uses a separate durable registration/receiver and native receipt; default/app and
-Claude modes remain awaiting user interaction. Its main parent is never a claimed
+uses a separate durable registration/receiver and native receipt. Eligible managed
+Claude owners have [finite opt-in delivery](WORKFLOWS.md#managed-claude-owner-delivery)
+with separately tagged response observation. Unsupported app/owner contexts
+remain awaiting user interaction. The main parent is never a claimed
 workflow participant, so normal parent history controls remain available.
 
 Workflow transitions needing attention retain up to 32 coalesced, bounded notices

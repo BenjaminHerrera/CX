@@ -115,3 +115,10 @@ cx-watch state clear --state PATH
 ## Workflow Event Consumers
 
 The [issue workflow preview](WORKFLOWS.md) runs a real consumer that resumes its native coordinator when cx-watch emits an external change. Quiet periods cause no model turns. A runtime-only private spool (`CX_WATCH_SPOOL`) records events durably before queue removal; standalone watchers retain their interface. A detached watcher by itself still does not wake an assistant.
+
+Owner-conversation notification is separate. Eligible Codex owners can register
+the documented native target; managed Claude owners can select
+[finite delivery at launch](WORKFLOWS.md#managed-claude-owner-delivery). A watcher
+event, emitted hook message or Sessions read does not establish native receipt.
+Claude submission/response observations remain distinct from Codex completed-turn
+receipts; unavailable owners retain notices for explicit interaction/recovery.

@@ -29,7 +29,9 @@ Supports local tasks and scoped GitHub draft/review/check/merge workflows.
 Managed Sessions group participants and show bounded unread notices.
 Optional parent delivery supports explicit local Unix Codex targets, or --current
 from an eligible Linux Codex 0.178.0 default-daemon owner turn (existing Python3 required).
-App/embedded/Claude and unverified foreground contexts remain unavailable. Unmanaged workflows without
+Claude 2.1.323 managed owners may opt in at launch with --claude-parent-runtime SECONDS;
+--parent-current then records submitted/response-observed, never completed-turn received.
+App/embedded and unverified foreground contexts remain unavailable. Unmanaged workflows without
 explicit history/UI mappings may lack grouping and history protection.
 See docs/WORKFLOWS.md and cx-workflow skill.`;
 function root() { return path.resolve(process.env.CX_WORKFLOW_HOME || '/cx-env/workflows'); }

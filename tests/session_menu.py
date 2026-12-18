@@ -944,6 +944,17 @@ class PtyTests(unittest.TestCase):
 class WorkflowMenuTests(unittest.TestCase):
     setUp = MenuTests.setUp
 
+    def test_claude_observed_response_is_not_rendered_as_completed_turn(self):
+        self.bridge.terminal.display.resize(40, 160)
+        self.menu.mode = 'workflow'
+        self.menu.target = dict(kind='workflow', agent='claude', id=OTHER, name='Task', status='completed', delivery='response-observed', parent_delivery=dict(platform='claude', sessionId=ID, pending=0, submittedPrompt=ID, responseObservedPrompt=OTHER))
+        self.menu.draw()
+        text = '\n'.join(self.bridge.terminal.display.pane(self.menu.owner).screen.display)
+        self.assertIn('Response observed (not final idle): '+OTHER, text)
+        self.assertIn('Submitted native prompt: '+ID, text)
+        self.assertIn('Parent target: '+ID, text)
+        self.assertNotIn('Received native turn:', text)
+
     def revision_row(self):
         self.menu.request.reset_mock()
         self.env_context = patch.dict(os.environ, CX_WORKFLOW_CONTEXT='a'*64)

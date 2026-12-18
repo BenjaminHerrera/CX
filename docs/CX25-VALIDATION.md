@@ -410,8 +410,9 @@ fixture's known hooks and quiet-after-response checks do not prove arbitrary
 user-hook final idle or general production receipt semantics. Wake during an active
 owner turn, durable rearming beyond the 55-second waiter/60-second hook lifetime,
 crash/unknown-result recovery, multiple notices, actual subscription entitlement,
-managed CX launch integration and live host behavior remain open. The packaged
-runtime still refuses Claude parent delivery.
+managed CX launch integration and live host behavior are separate from that
+raw-native test. The finite managed adapter below uses explicitly weaker,
+tagged response-observation semantics.
 
 The source positive/negative pair passed with Claude 2.1.323. Each extracted
 edition also passed its pair from Unicode/space paths without Git metadata. Each
@@ -420,6 +421,82 @@ Stop join, default auto policy, retained draft and verified cleanup of every
 recorded identity. Pure fixtures also cover delayed process visibility with
 birth/parent refusal and exact rendered setup choices. These are local opt-in
 results, not hosted native CI or subscription evidence.
+
+## Finite Managed Claude Owner Delivery
+
+`node tests/workflow-parent-claude.cjs` exercises the managed owner broker and
+tagged parent backend with disposable Linux process/Unix-socket fixtures and
+Python3. It uses real kernel peer credentials, fake native identities and no
+provider or account login. The production entry point is the explicit
+`--claude-parent-runtime SECONDS` launch option followed by the existing current
+registration controls. See [the supported contract](WORKFLOWS.md#managed-claude-owner-delivery).
+
+The staged source passed 31 focused Claude checks, including actual receiver
+SIGKILL/unknown-result recovery, exact hook application/native ancestry, duplicate
+waiters, stale revision and generation refusal, quiet expiry, split UTF-8 input,
+ledger errors and safe optional projection failure. Existing checks passed for
+29 Codex parent cases, 37 accounts, 21 Sessions cases and 63 menu cases. These are local offline results;
+record exact reviewed source hashes and any later corrections with the PR.
+
+The opt-in `CX_NATIVE_WORKFLOW_CLAUDE_OWNER=1 node
+tests/workflow-parent-claude-managed-native.cjs` also passed against the staged
+source with actual Claude 2.1.323. The product hooks-only overlay composed with
+the synthetic profile audit hooks. An authenticated native UserPromptSubmit hook
+invoked one public current registration, then the production parent receiver;
+this is not an interactive Bash-tool approval test. A real durable workflow
+attention notice reached the same owner in a new prompt, and both product and
+independent fixture callbacks joined its exact body/digest to the native response.
+Four model requests, quiet0 and the retained draft were required. All 56 recorded
+identities were absent/reaped, the subreaper verified descendant cleanup, and the
+unrelated nondumpable control survived until its own cleanup. Native/source hashes
+were unchanged. This proves owner registration/notification in a local synthetic
+task-state fixture, not the complete task coordinator/merge or live host path.
+
+Both extracted editions also passed the managed native case from Unicode/space
+paths without Git metadata. Each used four requests, quiet0, the preserved draft
+and a matching product response observation; all 55/54 recorded processes were
+reaped with subreaper and unrelated-process checks. Both passed the 31-case Claude
+suite and 21 Sessions parser checks. Source validation additionally passed 27 core
+and 13 current-parent checks, ownership checks, 27 integration cases plus three
+joint restarts, 25 smoke checks and documentation checks. The existing Codex parent fixture now waits for
+the exact startup acknowledgement and released control lock before teardown;
+an earlier parallel run exposed that fixture race, and its corrected 29-case run
+passed. Runtime locking was not weakened. Final archives are rebuilt after this
+record update and compared against the tested runtime/fixture bytes.
+
+Implementation-time precursor proofs separately exercised the unmodified source
+`cx-agent --cx-session` with Claude Code 2.1.323 and fresh synthetic profiles.
+The native owner, selected profile key/directory, context and source guidance,
+project AGENTS/CLAUDE and user instructions matched. The source's existing native
+policy was `bypassPermissions`; this differs from the raw-native `auto` test.
+Known fixture-only setup acknowledged the exact generated AGENTS import and
+existing source policy warning, with no new permission flag or real profile edit.
+Four requests covered origin, ordinary later owner conversation, full-notice
+submission/response and explicit Enter of a retained draft. Quiet periods made
+zero extra model requests; all 34 recorded processes were reaped and an unrelated
+nondumpable child was preserved/reaped. Exact native Submit and same-prompt Stop
+prove response observation, not universal final idle. The active-owner and
+blocking-user-Stop precursor cases also established deferred delivery and the
+need to preserve that distinction. These precursor fixtures are separate from
+the product broker/receiver test above.
+
+Separate literal-native spawn proofs used Codex 0.178.0 with per-invocation stable
+v2 opt-in and explicit `fork_turns="none"`, and Claude 2.1.323 non-fork foreground
+Agent. Native child IDs/events identified the actual first child requests before
+checking their contents. Parent marker A was absent; focused brief B, selected
+project decisions and project instructions were present. Resumed parents retained
+A. Injecting A into the identified child input failed the independent predicate.
+Five/four synthetic model requests and 11/10 reaped processes were recorded.
+Child request sizes were 36,595/48,703 bytes in these fixtures; these are measured
+input bytes, not token counts, subscription balances or general usage savings.
+Production implementation dispatch still uses independent exec/print conversations;
+literal builtin dispatch and configured additional workers remain code gaps.
+
+Finite coverage, submission and response observation do not prove indefinite idle
+coverage, post-all-user-hook final idle, live subscription entitlement, Docker
+image/mount/tini behavior, selected-account SSH transport or a full owner-to-merge
+demonstration. No production hook forces user trust confirmations or enables
+hooks disabled by native policy.
 
 ## Open Full-Issue Gates
 
@@ -433,11 +510,13 @@ Docker lifecycle validation of this UI, legacy service migration, cross-context
 revision, remote file selection and editing action/policy fields in Sessions are
 not established by these fixtures.
 
-Live GitHub write/merge evidence, merge-queue support, live Sessions/service lifecycle validation,
-main-session bounded notifications, broader brief revision UI, remaining shutdown crash-window
-injection stages, selected-account SSH transport end-to-end integration, both
-extracted editions in a live Docker host and real native write permission checks
-remain open. Native subscription evidence on entry paid and higher tiers/seats
-has not been supplied. No foreground conversation/merge/owner completion
-end-to-end demonstration is claimed. The [workflow guide](WORKFLOWS.md) documents
-the usable local preview and its limits.
+Literal builtin dispatch and configurable additional independent workers remain
+implementation gaps. Live GitHub writes/merge, Sessions/service lifecycle,
+selected-account SSH transport, both extracted editions on a Docker host and
+ordinary selected-profile write permissions remain unverified. Native subscription
+evidence on entry paid and higher tiers/seats has not been supplied. The complete
+owner authorization, independent conversation, dispatch/review/CI/merge and bounded
+completion-report demonstration remains open. Selected process-shutdown fixtures
+do not establish live host restart behavior. Broader revision UI and merge-queue
+handling remain documented limits rather than universal additional acceptance
+requirements. The [workflow guide](WORKFLOWS.md) documents the usable preview.

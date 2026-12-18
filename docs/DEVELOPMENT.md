@@ -122,6 +122,17 @@ These suites also run from either extracted edition without Git metadata.
 native transport, including actual process kills and no uncertain queue replay.
 `node tests/workflow-parent-current.cjs` adds fake native-process/package drift,
 real local peer refusal and public current/start preflight checks.
+`node tests/workflow-parent-claude.cjs` covers the finite managed Claude owner
+broker and tagged parent backend with disposable Linux process/Unix-peer fixtures.
+It requires an existing Python3 and no native CLI, provider or account login.
+`CX_NATIVE_WORKFLOW_CLAUDE_OWNER=1 node tests/workflow-parent-claude-managed-native.cjs`
+is the separate opt-in source-managed owner/broker/receiver test. It uses existing
+Claude 2.1.323, synthetic profiles and a loopback provider. Registration comes from
+an authenticated native fixture hook, with built-in tools disabled; this is not
+interactive tool approval or live subscription evidence. Default execution skips.
+Use `--check-fixtures` for metadata, known fixture setup and process-control
+checks without a native CLI or provider. Both extracted editions include its
+managed hook/TUI helpers as well as the original raw-native helpers.
 `CX_NATIVE_WORKFLOW=1 node tests/workflow-parent-native.cjs` exercises the actual
 Codex explicit remote TUI and current-owner default daemon against disposable
 loopback providers; it also runs the embedded negative. The current cases can be
@@ -141,8 +152,9 @@ UserPromptSubmit/completed-Stop joins, ordinary owner continuation and an unsent
 draft. No permission-mode override, login or production hook installation occurs.
 `node tests/workflow-parent-claude-native.cjs --check-fixtures` runs only pure
 metadata and rendered-setup checks without a native CLI or provider. Both entries
-work from extracted editions without Git metadata. Packaged Claude parent delivery
-remains unsupported; see the [validation limits](CX25-VALIDATION.md).
+work from extracted editions without Git metadata. These raw-native cases are
+separate from [managed Claude delivery](WORKFLOWS.md#managed-claude-owner-delivery)
+and its [validation limits](CX25-VALIDATION.md).
 
 - **Launcher, paths, mounts, installation:** run `smoke.mjs`; use live Docker
   verification for changed container/mount behavior.

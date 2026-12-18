@@ -146,6 +146,7 @@ Additional files:
 
 Issue workflows (inside a running CX container):
   cx-workflow --help        Scoped local tasks with durable review and recovery
+  cx --agent claude . --claude-parent-runtime 3600  Opt-in finite owner reminders
   See docs/WORKFLOWS.md. Scoped GitHub workflows and grouped Sessions controls are supported.
 
 Persistent environments:
@@ -610,6 +611,9 @@ run_container() {
     # --cx-shell performs the image's environment setup without adding a -c
     # override to Codex; the mounted system config supplies those instructions.
     local -a ssh_args=()
+    if [[ -n "${CX_CLAUDE_PARENT_RUNTIME_SECONDS:-}" ]]; then
+        ssh_args+=(--env "CX_CLAUDE_PARENT_RUNTIME_SECONDS=$CX_CLAUDE_PARENT_RUNTIME_SECONDS")
+    fi
     if [[ "$AGENT" == claude ]]; then
         ssh_args+=(--tmpfs "/workspace/.claude:rw,nosuid,nodev,size=16m,mode=700,uid=${uid},gid=${gid}")
     fi
@@ -1157,11 +1161,18 @@ main() {
     local workspace
     workspace="$(canonical_directory "$target")"
     validate_workspace "$workspace"
-    local ssh_host="" remote_dir="" saw_ssh=false saw_dir=false parse_remote=true mount_mode="" ssh_mcp=1
+    local ssh_host="" remote_dir="" saw_ssh=false saw_dir=false parse_remote=true mount_mode="" ssh_mcp=1 parent_runtime_explicit=false
     local -a forwarded=()
     while (($#)); do
         if [[ "$parse_remote" == true ]]; then
             case "$1" in
+                --claude-parent-runtime)
+                    (($# >= 2)) && [[ "$2" =~ ^[0-9]+$ && ${#2} -le 6 ]] || die '--claude-parent-runtime requires 60..604800 seconds.'
+                    [[ "$AGENT" == claude && "$LEGACY_ACCOUNT" == false && "$parent_runtime_explicit" == false ]] || die 'Claude parent runtime requires one managed Claude owner option.'
+                    ((10#$2 >= 60 && 10#$2 <= 604800)) || die '--claude-parent-runtime requires 60..604800 seconds.'
+                    export CX_CLAUDE_PARENT_RUNTIME_SECONDS="$2"
+                    parent_runtime_explicit=true
+                    shift 2; continue ;;
                 --no-ssh-mcp) ssh_mcp=0; shift; continue ;;
                 --) parse_remote=false ;;
                 --ssh-mount|--ssh-mount=*)
@@ -1194,6 +1205,12 @@ main() {
     fi
     local session_interactive=true
     interactive_session "${forwarded[@]}" || session_interactive=false
+    if [[ "$AGENT" != claude || "$LEGACY_ACCOUNT" != false || "$session_interactive" != true ]]; then
+        [[ "$parent_runtime_explicit" == false ]] || die 'Claude parent runtime requires an interactive managed Claude session.'
+        # Session-menu handoff can change CLI/task mode; this inherited opt-in
+        # cannot poison an unrelated native launch or renew the old owner.
+        unset CX_CLAUDE_PARENT_RUNTIME_SECONDS
+    fi
     if [[ -t 0 && -t 1 && "$session_interactive" == true && "$LEGACY_ACCOUNT" == false && "${CX_SESSION_SUPERVISED:-}" != 1 ]]; then
         if menu_startup "${forwarded[@]}"; then
             export CX_SESSION_OPEN=1 CX_SESSION_ROUTE=1

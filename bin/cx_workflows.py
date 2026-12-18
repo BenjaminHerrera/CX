@@ -35,13 +35,30 @@ def read_projections(directory, context):
                     continue
                 parent = row.get('parent')
                 if parent is not None:
-                    if not isinstance(parent, dict) or not UUID.fullmatch(str(parent.get('registration', ''))) or not UUID.fullmatch(str(parent.get('threadId', ''))) or not isinstance(parent.get('status'), str) or len(parent['status']) > 240 or type(parent.get('pending')) is not int or not 0 <= parent['pending'] <= 256:
+                    if not isinstance(parent, dict) or not UUID.fullmatch(str(parent.get('registration', ''))) or not isinstance(parent.get('status'), str) or len(parent['status']) > 240 or type(parent.get('pending')) is not int or not 0 <= parent['pending'] <= 256:
                         continue
-                    receipt = parent.get('received')
-                    if receipt is not None and (not isinstance(receipt, dict) or any(not UUID.fullmatch(str(receipt.get(key, ''))) for key in ('turnId', 'threadId', 'boundary')) or not re.fullmatch('[a-f0-9]{64}', str(receipt.get('bodyDigest', ''))) or receipt.get('matched') is not True):
-                        continue
-                    # UI needs only these IDs/counts; no payload/body or arbitrary fields.
-                    row['parent'] = dict(threadId=parent['threadId'], pending=parent['pending'], receivedTurn=receipt['turnId'] if receipt else None)
+                    if parent.get('platform') == 'claude':
+                        if row['platform'] != 'claude' or not UUID.fullmatch(str(parent.get('sessionId', ''))) or parent.get('received') is not None:
+                            continue
+                        proofs = []
+                        valid = True
+                        for field, kind in [('submitted', 'submitted'), ('responseObserved', 'response-observed')]:
+                            proof = parent.get(field)
+                            if proof is not None and (not isinstance(proof, dict) or proof.get('kind') != kind or proof.get('registration') != parent['registration'] or proof.get('sessionId') != parent['sessionId'] or not UUID.fullmatch(str(proof.get('promptId', ''))) or not re.fullmatch('[a-f0-9]{64}', str(proof.get('bodyDigest', ''))) or kind == 'response-observed' and proof.get('stopHookActive') is not True):
+                                valid = False
+                                break
+                            proofs.append(proof['promptId'] if proof else None)
+                        if not valid:
+                            continue
+                        row['parent'] = dict(platform='claude', sessionId=parent['sessionId'], pending=parent['pending'], submittedPrompt=proofs[0], responseObservedPrompt=proofs[1])
+                    else:
+                        if parent.get('platform') not in (None, 'codex') or not UUID.fullmatch(str(parent.get('threadId', ''))):
+                            continue
+                        receipt = parent.get('received')
+                        if receipt is not None and (not isinstance(receipt, dict) or any(not UUID.fullmatch(str(receipt.get(key, ''))) for key in ('turnId', 'threadId', 'boundary')) or not re.fullmatch('[a-f0-9]{64}', str(receipt.get('bodyDigest', ''))) or receipt.get('matched') is not True):
+                            continue
+                        # UI needs only IDs/counts, never native payload or caller receipt data.
+                        row['parent'] = dict(threadId=parent['threadId'], pending=parent['pending'], receivedTurn=receipt['turnId'] if receipt else None)
                 sessions = row.get('sessions', [])
                 if not isinstance(sessions, list) or len(sessions) > 1024:
                     continue

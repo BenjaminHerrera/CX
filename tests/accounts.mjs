@@ -141,6 +141,14 @@ check('wrapper selection before/after workspace preserves native profile and -- 
   ok(pair('claude','work','-c'));assert.equal(last().at(-1),'-c');
   assert.equal(run(pair('codex','beta','exec','-'),{CX_TEST_EXIT:'23'}).status,23);
 });
+check('finite Claude runtime is explicit per invocation and inherited only by eligible owner reentry',()=>{
+  clear();ok(pair('claude','work','--claude-parent-runtime','120'));assert.ok(last().includes('CX_CLAUDE_PARENT_RUNTIME_SECONDS=120'));assert.equal(last().includes('--claude-parent-runtime'),false);
+  clear();ok(pair('claude','work'),{CX_CLAUDE_PARENT_RUNTIME_SECONDS:'300'});assert.ok(last().includes('CX_CLAUDE_PARENT_RUNTIME_SECONDS=300'));
+  clear();ok(pair('claude','work','--claude-parent-runtime','240'),{CX_CLAUDE_PARENT_RUNTIME_SECONDS:'300'});assert.ok(last().includes('CX_CLAUDE_PARENT_RUNTIME_SECONDS=240'));
+  for(const args of [pair('codex','alpha'),pair('claude','work','exec','synthetic task'),pair('claude','work','-p','synthetic task')]){clear();ok(args,{CX_CLAUDE_PARENT_RUNTIME_SECONDS:'300'});assert.equal(last().some(arg=>arg.startsWith('CX_CLAUDE_PARENT_RUNTIME_SECONDS=')),false);}
+  clear();ok([project,'exec','synthetic task'],{CX_CODEX_HOME:path.join(temp,'runtime-legacy'),CX_CLAUDE_PARENT_RUNTIME_SECONDS:'300'});assert.equal(last().some(arg=>arg.startsWith('CX_CLAUDE_PARENT_RUNTIME_SECONDS=')),false);
+  for(const args of [pair('codex','alpha','--claude-parent-runtime','120'),pair('claude','work','--claude-parent-runtime','120','--claude-parent-runtime','120'),pair('claude','work','--claude-parent-runtime','120','exec','synthetic task'),pair('claude','work','--claude-parent-runtime','59')]){clear();assert.notEqual(run(args).status,0);assert.equal(last(),undefined);}
+});
 check('only selected account and its own CLI history are mounted; refresh paths are directories',()=>{
   for(const [agent,name] of [['codex','alpha'],['codex','beta'],['claude','work']]){
     clear();ok(pair(agent,name));const a=last();const mounts=a.filter(x=>x.startsWith('type=bind,'));

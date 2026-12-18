@@ -200,7 +200,8 @@ mappings report history/UI protection unavailable.
 The experimental explicit mode supports a known Codex remote TUI on an owned
 local Unix app-server endpoint reachable in this process namespace. An optional
 current-owner mode also supports eligible Linux Codex 0.178.0 default daemons,
-as described below. App and Claude delivery remain unavailable. Do not select a
+as described below. Managed Claude has a separate opt-in mode below. App delivery
+remains unavailable. Do not select a
 recent history entry or start another server as a substitute for the owning parent.
 
 Record an owner-controlled private target outside the project:
@@ -299,10 +300,63 @@ brief's native permission/sandbox flags. There is no silent raw fallback after a
 configured adapter fails. Raw local/loopback execution remains available without
 that managed capability. No provider credential is copied to workflow artifacts.
 
+### Managed Claude Owner Delivery
+
+The experimental Claude mode requires a managed interactive Linux session,
+Claude Code 2.1.323 and Python3. Select its finite runtime when launching CX:
+
+```bash
+cx PROJECT --agent claude --account NAME --claude-parent-runtime 3600
+```
+
+The value must be 60..604800 seconds. There is no default. Coverage ends at the
+absolute deadline measured from that native launch; it does not restart when a
+workflow begins. Existing user/project hooks, permissions, guidance and native
+trust confirmations remain in force. The opt-in refuses an explicit native
+`--settings` argument rather than replacing it. Rebuild the image for the new
+helpers. Starting a workflow does not install hooks into an already-running
+Claude session.
+
+From that owner conversation, use the existing commands:
+
+```bash
+cx-workflow start --brief /private/brief.json --parent-current --authorize --background
+cx-workflow parent register ID --current --authorize
+```
+
+The existing-workflow command also needs `parent run ID`. Native SessionStart
+seals the actual owner UUID; current registration binds the active origin,
+selected account/profile directory, native process generation and local broker.
+Linux Unix peer credentials and native ancestry authenticate the launch context.
+They do not isolate arbitrary same-user code or distinguish every in-process
+agent. Workflow workers and identified subagent contexts cannot register as the
+owner. One workflow may bind to a finite owner launch. This preview cannot
+replace an existing workflow's parent registration, including after owner
+replacement; it retains that registration and its pending evidence. Retargeting
+is refused before mutation. The main history is never an implementation
+participant.
+
+Waiting uses one native Stop-hook waiter and program polling, with zero model
+polling. `submitted` means the complete rendered notice matched native
+UserPromptSubmit in a distinct prompt. `response-observed` additionally joins a
+same-prompt Stop with `stop_hook_active=true`. Another user/plugin Stop handler
+may continue that response; this status does not claim final idle or Codex's
+completed-turn `received`. Sessions read acknowledgement, workflow acceptance
+and notification evidence remain separate.
+
+The original owner container must remain available. Expiry or owner exit stops
+delivery and retains unobserved notices. `parent stop ID` stops notification
+delivery only. After interruption, inspect `parent status ID`, then use
+`parent recover ID --reconciled`; unknown emission never authorizes replay.
+Missing hooks, native/profile/socket changes and unavailable peers refuse
+delivery. No daemon replacement, cross-container socket mapping, billing change
+or client approval override occurs. Live subscription and host evidence remain
+in the [validation record](CX25-VALIDATION.md).
+
 ### Native Claude Feasibility Test
 
-Packaged Claude parent delivery remains unavailable. Developers can separately run
-`CX_NATIVE_WORKFLOW_CLAUDE=1 node tests/workflow-parent-claude-native.cjs` with
+Developers can separately run the original raw-native feasibility test,
+`CX_NATIVE_WORKFLOW_CLAUDE=1 node tests/workflow-parent-claude-native.cjs`, with
 existing Claude Code 2.1.323, Linux/Python3 and an executable `CX_TEST_TMP` path.
 It uses fresh synthetic profiles and a loopback provider, preserves the native
 default auto policy and installs hooks only in its disposable settings. Default

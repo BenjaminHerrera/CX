@@ -222,6 +222,16 @@ case "$agent" in
         fi
         guidance="$(cat "${CX_GUIDANCE_FILE:-/opt/cx/guidance.txt}")"
         if [[ -n "${CX_SSH_INSTRUCTIONS:-}" ]]; then guidance+=" ${CX_SSH_INSTRUCTIONS}"; fi
+        if [[ -n "${CX_CLAUDE_PARENT_RUNTIME_SECONDS:-}" ]]; then
+            [[ "$mode" == --cx-session ]] || fail 'Claude parent delivery requires an interactive managed owner.'
+            for arg in "${NATIVE_ARGS[@]}"; do
+                case "$arg" in --print|-p|--output-format|--input-format|--settings|--settings=*) fail 'Claude parent runtime requires an interactive owner without explicit --settings.' ;; esac
+            done
+            owner_setup="$(node "$(dirname -- "${BASH_SOURCE[0]}")/cx-workflow-claude-owner.cjs" prepare "$$" "$CX_CLAUDE_PARENT_RUNTIME_SECONDS" "${NATIVE_ARGS[@]}")" || fail 'Claude parent setup unavailable.'
+            export CX_CLAUDE_PARENT_OWNER="$(printf '%s' "$owner_setup" | node -e 'let s="";process.stdin.on("data",c=>s+=c);process.stdin.on("end",()=>process.stdout.write(JSON.parse(s).file));')"
+            owner_settings="$(printf '%s' "$owner_setup" | node -e 'let s="";process.stdin.on("data",c=>s+=c);process.stdin.on("end",()=>process.stdout.write(JSON.parse(s).settings));')"
+            extra+=(--settings "$owner_settings")
+        fi
         exec claude "${extra[@]}" --dangerously-skip-permissions --system-prompt-snapshot off \
             --append-system-prompt "$guidance" "${NATIVE_ARGS[@]}" ;;
     *) fail 'Unknown CLI adapter.' ;;

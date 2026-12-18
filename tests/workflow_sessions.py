@@ -67,6 +67,29 @@ class WorkflowTests(unittest.TestCase):
                 file.write_text(json.dumps(dict(base, **fields)));file.chmod(0o600)
                 self.assertEqual(read_projections(directory, 'a'*64), [])
 
+    def test_claude_response_observation_is_typed_and_keeps_parent_outside_membership(self):
+        with tempfile.TemporaryDirectory() as directory:
+            file = Path(directory)/(B+'.json')
+            proof = dict(kind='response-observed', registration=B, sessionId=A, promptId=B, stopHookActive=True, bodyDigest='a'*64, body='DO_NOT_DISPLAY')
+            value = dict(schema=1, id=B, context='a'*64, platform='claude', sessions=[], status='completed', title='Task', updated=1, delivery='response-observed', parent=dict(platform='claude', registration=B, sessionId=A, status='response-observed', pending=0, received=None, responseObserved=proof))
+            file.write_text(json.dumps(value)); file.chmod(0o600)
+            projections = read_projections(directory, 'a'*64)
+            self.assertEqual(len(projections), 1)
+            self.assertEqual(projections[0]['parent']['responseObservedPrompt'], B)
+            self.assertNotIn('receivedTurn', projections[0]['parent'])
+            self.assertNotIn('DO_NOT_DISPLAY', json.dumps(projections))
+            rows = grouped([dict(agent='claude', id=A, name='ordinary owner', updated=1)], projections, set(), lambda row: True, lambda row: row['name'])
+            self.assertEqual(len(rows), 2)
+            self.assertFalse(rows[1].get('workflow_owned', False))
+            for mutation in [dict(stopHookActive=False), dict(sessionId=B), dict(promptId='invalid'), dict(kind='received')]:
+                value['parent']['responseObserved'] = dict(proof, **mutation)
+                file.write_text(json.dumps(value))
+                self.assertEqual(read_projections(directory, 'a'*64), [])
+            value['parent']['responseObserved'] = proof
+            value['parent']['received'] = dict(turnId=B)
+            file.write_text(json.dumps(value))
+            self.assertEqual(read_projections(directory, 'a'*64), [])
+
     def test_parent_receipt_is_display_only_and_never_claims_parent_membership(self):
         with tempfile.TemporaryDirectory() as directory:
             file = Path(directory)/(B+'.json')

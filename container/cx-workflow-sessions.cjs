@@ -117,6 +117,8 @@ function publish(state) {
     }
     atomic(outboxFile,outbox);
   }
+  // Native evidence changes delivery without changing the workflow/UI read signature.
+  if(durableNotice){const entry=outbox.entries.find(row=>row.id===durableNotice.id);if(entry&&entry.delivery!==durableNotice.delivery){entry.delivery=durableNotice.delivery;atomic(outboxFile,outbox);}}
   const parent=durable?parentDelivery.projection(state.id):{delivery:'awaiting-user-interaction',parent:null};
   atomic(path.join(dir,state.id+'.json'),{schema:1,id:state.id,context,revision:state.revision||1,updated:Date.now()/1000,title:clean(state.brief.task),platform:state.brief.platform,status:clean(state.status),sessions,summary,notice:outbox.entries.at(-1)||null,...parent});
 }

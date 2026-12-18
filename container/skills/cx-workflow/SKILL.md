@@ -84,10 +84,27 @@ no default expiry, preserves uncertain sends without replay and verifies the ful
 notice in a distinct completed parent turn before reporting received. Never guess
 an endpoint/UUID, start a replacement server, steer/resume the parent, or claim its
 history as a workflow participant. Automatic app discovery, unverified SSH or
-cross-container current resolution, Claude delivery and atomic draft races remain
+cross-container current resolution and atomic Codex draft races remain
 unavailable/unproven; retain
 `awaiting-user-interaction` there. UI read and native received are separate.
 Unmanaged workflows without explicit history/UI mappings may lack grouping and
 history protection. The runtime owns event-to-action continuation while its
 container remains running; a detached watcher alone does not wake a conversation. Native subscription
 eligibility requires live validation; never copy credentials or switch billing.
+
+Managed interactive Claude Code 2.1.323 has a separate finite opt-in. The owner
+must select `--claude-parent-runtime SECONDS` (60..604800) when launching CX;
+do not restart or modify a running owner to manufacture eligibility. From that
+native owner use `start --parent-current --authorize --background`, or
+`parent register ID --current --authorize` then `parent run ID`. The deadline
+starts at launch and one workflow binds to that launch. Existing workflow parent
+registrations cannot be replaced in this preview; inspect/reconcile retained
+evidence rather than delete the record to force retargeting. An explicit native
+`--settings` collision, missing hooks or changed owner/profile refuses setup.
+Native permissions and user hooks stay in force. Report `submitted` for an exact
+native notice input and `response-observed` for its same-prompt native response;
+never call these Codex `received`, workflow acceptance or post-all-hooks final
+idle. Parent stop, expiry and unavailable owners retain pending/unknown notices;
+explicit recovery never replays an uncertain emission. Unsupported owners keep
+`awaiting-user-interaction`. Native ancestry identifies the launch context,
+not a security boundary against arbitrary same-user application code.

@@ -917,7 +917,12 @@ class SessionMenu:
             lines = ['\033[1m Workflow details\033[0m', '', fit(' '+row['name'], width), fit(' '+row['id'], width), fit(' Last reported status: '+str(row.get('status', row.get('workflow_status', 'unknown'))), width), fit(' '+str(row.get('summary', '')), width), fit(' Parent delivery: '+row.get('delivery', 'awaiting-user-interaction'), width), fit(' Service liveness: unverified until control confirms owning instance', width)]
             if isinstance(row.get('parent_delivery'), dict):
                 delivery = row['parent_delivery']
-                lines += [fit(' Parent target: '+str(delivery.get('threadId', 'unknown')), width), fit(' Unreceived notices: '+str(delivery.get('pending', 'unknown')), width)]
+                target = delivery.get('sessionId') if delivery.get('platform') == 'claude' else delivery.get('threadId')
+                lines += [fit(' Parent target: '+str(target or 'unknown'), width), fit(' Unreceived notices: '+str(delivery.get('pending', 'unknown')), width)]
+                if delivery.get('submittedPrompt'):
+                    lines += [fit(' Submitted native prompt: '+delivery['submittedPrompt'], width)]
+                if delivery.get('responseObservedPrompt'):
+                    lines += [fit(' Response observed (not final idle): '+delivery['responseObservedPrompt'], width)]
                 if delivery.get('receivedTurn'):
                     lines += [fit(' Received native turn: '+delivery['receivedTurn'], width)]
             lines += [fit(' '+str(child.get('role', 'worker'))+' · '+str(child.get('status', 'unknown'))+' · '+str(child.get('id') or 'native ID unavailable'), width) for child in row.get('sessions', [])]

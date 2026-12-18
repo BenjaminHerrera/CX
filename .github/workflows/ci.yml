@@ -74,6 +74,15 @@ jobs:
       - name: Current Parent Binding Checks
         timeout-minutes: 3
         run: node tests/workflow-parent-current.cjs
+      - name: Claude Parent Delivery Checks
+        timeout-minutes: 3
+        run: node tests/workflow-parent-claude.cjs
+      - name: Native Managed Claude Parent Opt-In Checks
+        timeout-minutes: 3
+        run: node tests/workflow-parent-claude-managed-native.cjs
+      - name: Managed Claude Parent Fixture Checks
+        timeout-minutes: 3
+        run: node tests/workflow-parent-claude-managed-native.cjs --check-fixtures
       - name: Codex Configuration Checks
         timeout-minutes: 3
         run: node tests/codex-config.mjs
