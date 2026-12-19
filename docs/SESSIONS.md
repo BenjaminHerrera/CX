@@ -133,6 +133,12 @@ assistant, return to it and exit using its native controls. If others remain,
 CX opens Sessions so you can select one. Running conversations cannot be deleted
 from the menu, and saved Claude writers retain their history leases.
 
+In SSH mode the remote shell is shared and runs one command at a time. While any
+command runs on it, including one from a workflow worker, other commands get a
+busy result and Sessions refuses to switch conversations. The running
+conversation and its unsent draft stay intact; switch after the command finishes.
+Workflow-owned conversations cannot be archived, restored or deleted from Sessions.
+
 ## Archive and Retrieve
 
 Press `a` on a stopped conversation to move it from Active into Archived.

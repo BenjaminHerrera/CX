@@ -849,7 +849,7 @@ clause has no evidence yet. Partial evidence is never counted as met.
 | 7 | Quiet waits cost zero model turns; a real watched CI/PR event reaches the coordinator while the parent is idle, with no reminder or cron, on both CLIs | `tests/workflow.cjs` "quiet waits create no periodic model turns…"; `tests/workflow-native.cjs` zero quiet requests and a loopback CI rerun resuming the coordinator on both CLIs | Needs live evidence | Real GitHub CI/PR events and an idle owner session together (L5) |
 | 8 | Coordinator-only merge tied to the brief, reviewed SHA and required checks; a newer head forces re-evaluation; implementers cannot merge; protections stay effective | `tests/workflow-github.cjs` "only coordinator can accept or merge; newer heads invalidate review", "coordinator exact-head acceptance issues one rules-enforced merge…", merge-queue and closure refusals | Needs live evidence | Real repository protections and a live merge (L5); merge queues unsupported |
 | 9 | Recovery tests simulate shutdown at dispatch, implementation, review, waiting and merge; state survives; no duplicate coordinator or replay; dirty work kept | `tests/workflow-sessions-integration.cjs` SIGKILL groups; `tests/workflow-github.cjs` write/merge-crash; `tests/workflow.cjs` "task ownership prevents duplicate coordinator starts"; native SIGKILL windows 1-5 on both CLIs ([Configured Two-Worker Native Batches](#configured-two-worker-native-batches)) | Met with actual native synthetic provider | Simulated shutdowns only; live host or power-loss restart is not covered |
-| 10 | Sessions grouping, local use without GitHub, archive/delete, saved drafts/PTYs and issue cleanup; remote watch independence and shared MCP ownership without allocations | `tests/workflow_sessions.py` grouping, local launcher and cleanup cases; `tests/session_menu.py` draft/PTY parking; `tests/watch.cjs` independent remote watch; `tests/workflow-sessions.cjs` ownership | Not met | Drafts/PTYs and shared MCP ownership are not tested together with an active workflow; live Sessions and SSH lifecycle (L1, L2) |
+| 10 | Sessions grouping, local use without GitHub, archive/delete, saved drafts/PTYs and issue cleanup; remote watch independence and shared MCP ownership without allocations | `tests/ssh_bridge.py` "active workflow with parked draft and shared MCP ownership" (one fixture); `tests/workflow_sessions.py` grouping, local launcher and cleanup-only cases; `tests/session_menu.py` draft/PTY parking; `tests/watch.cjs` independent remote watch; `tests/workflow-sessions.cjs` ownership | Met offline | Live Sessions and SSH lifecycle remain L1/L2 |
 | 11 | Credentials absent from briefs, artifacts, logs, summaries and packaged files; permission inheritance and role-enforcement limits documented | `tests/workflow.cjs` brief credential rejection and "planted credentials never reach workflow state, events, journals, reports or native prompts"; `tests/workflow-sessions.cjs` planted projection/outbox check; `tests/smoke.mjs` planted runtime data absent from both packaged editions; [workflow guide](WORKFLOWS.md) permission and redaction limits | Met offline | Redaction is pattern-based and cannot identify every possible secret (documented) |
 | 12 | Native subscription access on entry paid and higher tiers for each platform, with exact CLI versions | None (fixture authentication only) | Needs live evidence | L4 |
 | 13 | Both extracted editions contain the skill and runtime files and pass checks; no runtime data in archives | `tests/smoke.mjs` "clean releases exclude runtime data and run after extraction"; both editions rerun each increment (183 checks each at this increment) | Needs live evidence | Native cases not run from extracted editions; Docker-host install (L1) |
@@ -890,6 +890,15 @@ in any prompt sent to the native CLI. Each fix is load-bearing:
 
 `tests/smoke.mjs` plants credential-bearing runtime data in an ignored checkout
 path and finds it in neither extracted edition.
+
+Composed Sessions evidence: `tests/ssh_bridge.py` runs one fixture (fake SSH, no
+allocation). A workflow worker's MCP command owns the shared remote shell, and
+the owner's own command gets busy status 125. The owner's attempts to archive,
+restore or delete the workflow-owned coordinator row are refused without a
+request. Switching conversations is refused while the workflow command runs, and
+the owner's process and unsent draft stay intact. After the workflow command
+completes with its own output (none of the owner's), the owner parks the drafted
+conversation, opens another and returns with the draft restored.
 
 Owner live steps. For each, record the CX head SHA, the native CLI versions and the
 host OS and architecture. Supply `cx-workflow status`/`events` output without
