@@ -749,7 +749,7 @@ exact recorded native launcher through the source fixture's kill-window variable
 
 | Window | Kill point | Single case | Batch case | Expected outcome |
 |---|---|---|---|---|
-| 1 | Intent saved, before the native start | `positive` | `batch` | Refuse, then abandon as `before-native-start` |
+| 1 | Both CLIs expose the skill and run an authorized task with one coordinator and dispatchable implementers on the selected platform/profile | `tests/workflow-native.cjs` "the native CLI discovers the packaged cx-workflow skill…" on both CLIs, from source and from both extracted editions; `tests/workflow.cjs` "fresh implementer and resumed coordinator complete exact-SHA review"; native dispatch `positive`/`batch`/`write` cells; Claude ordinary `acceptEdits` writers complete through the runtime commit | Needs live evidence | Codex ordinary `workspace-write` cannot be evaluated in this container (Bubblewrap); real selected profiles and plans are L3/L4 |
 | 3 | Child completed, before the parent result | `positive` | `batch` | Refuse, then abandon as `child-started` (Codex) or `child-stopped` (Claude) |
 | 4 | During the writer commit, with and without `index.lock` | `write` | `batch-write` | Refuse, then abandon as `child-started`; the commit or lock is retained |
 | 5 | During coordinator review | `positive` | `batch` | Ordinary recovery and a continued run complete with no new child request |
@@ -852,7 +852,7 @@ clause has no evidence yet. Partial evidence is never counted as met.
 | 10 | Sessions grouping, local use without GitHub, archive/delete, saved drafts/PTYs and issue cleanup; remote watch independence and shared MCP ownership without allocations | `tests/ssh_bridge.py` "active workflow with parked draft and shared MCP ownership" (one fixture); `tests/workflow_sessions.py` grouping, local launcher and cleanup-only cases; `tests/session_menu.py` draft/PTY parking; `tests/watch.cjs` independent remote watch; `tests/workflow-sessions.cjs` ownership | Met offline | Live Sessions and SSH lifecycle remain L1/L2 |
 | 11 | Credentials absent from briefs, artifacts, logs, summaries and packaged files; permission inheritance and role-enforcement limits documented | `tests/workflow.cjs` brief credential rejection and "planted credentials never reach workflow state, events, journals, reports or native prompts"; `tests/workflow-sessions.cjs` planted projection/outbox check; `tests/smoke.mjs` planted runtime data absent from both packaged editions; [workflow guide](WORKFLOWS.md) permission and redaction limits | Met offline | Redaction is pattern-based and cannot identify every possible secret (documented) |
 | 12 | Native subscription access on entry paid and higher tiers for each platform, with exact CLI versions | None (fixture authentication only) | Needs live evidence | L4 |
-| 13 | Both extracted editions contain the skill and runtime files and pass checks; no runtime data in archives | `tests/smoke.mjs` "clean releases exclude runtime data and run after extraction"; both editions rerun each increment (183 checks each at this increment) | Needs live evidence | Native cases not run from extracted editions; Docker-host install (L1) |
+| 13 | Both extracted editions contain the skill and runtime files and pass checks; no runtime data in archives | Both editions' packaged checks each increment (188); from inside each extracted edition, native dispatch `positive` and `batch-write` on both CLIs and the whole `tests/workflow-native.cjs` suite (14 cases, including skill discovery); `tests/smoke.mjs` planted runtime data absent from both editions | Met with actual native synthetic provider | Docker-host image install of the editions is L1 |
 | 14 | Docs updated for v2.4.0 (help, guides, Sessions, architecture, configuration and upgrade, agent instructions, CHANGELOG); docs and link checks pass | Docs check (29 documents / 248 links) at this increment; workflow, watch, Sessions, architecture, usage, upgrading, maintaining guides, skill and guidance updated | Not met | CHANGELOG entries sit under Unreleased; the v2.4.0 heading needs an owner-authorized version change |
 | 15 | End-to-end owner demonstration with a versioned record naming who supplied live evidence | None | Needs live evidence | L5 |
 
@@ -899,6 +899,19 @@ request. Switching conversations is refused while the workflow command runs, and
 the owner's process and unsent draft stay intact. After the workflow command
 completes with its own output (none of the owner's), the owner parks the drafted
 conversation, opens another and returns with the draft restored.
+
+Extracted-edition native evidence at 8d051ea and 6d735f4: from inside freshly
+extracted install and portable editions (paths with a space, Unicode and an
+apostrophe; no Git metadata), these all passed:
+- native dispatch `positive` and `batch-write` on Codex 0.178.0 and Claude
+  2.1.323 (8 runs, every identity reaped, writer commits made);
+- the whole native workflow suite (14 PASS lines per edition).
+
+Skill discovery: the managed adapter links `skills/cx-workflow` into each
+selected profile, pointing at the packaged skill. Codex then lists
+`cx-workflow: (file: …/cx-workflow/SKILL.md)` in its skills instructions, and
+Claude presents the skill's description, both in the native CLI's own provider
+requests.
 
 Owner live steps. For each, record the CX head SHA, the native CLI versions and the
 host OS and architecture. Supply `cx-workflow status`/`events` output without
