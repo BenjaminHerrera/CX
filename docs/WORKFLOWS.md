@@ -72,8 +72,12 @@ sandbox, commits what the writer left uncommitted:
 - It records a `runtime-commit` event and `lastRuntimeCommit` in `status`. The
   coordinator then reviews an ordinary new HEAD.
 
-It never commits on interruption, abandonment, recovery or cancel. A refusal,
-including a missing identity, stops in `needs-recovery` with the reason. This runtime
+It never commits on interruption, abandonment or cancel, or for an unproven
+completion. A batch's verified proofs are saved (`proven.json`) before the
+commit. A refusal, including a missing identity, stops in `needs-recovery` with
+the reason. After the owner fixes the cause, ordinary `recover --reconciled`
+retries the commit for that proven completion. A repeated refusal writes
+nothing. This runtime
 never silently bypasses approvals. No API key is required
 by the runtime; actual native login, organization and CLI restrictions still apply.
 

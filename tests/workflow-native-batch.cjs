@@ -276,6 +276,23 @@ function abandoned(f,window){
   assert.equal(event.processes.length,2);assert(event.processes.some(row=>row.pid===forker.pid));assert(event.processes.every(row=>row.outcome==='stopped'));assert.equal(event.remaining,0);
   for(const row of event.processes)try{process.kill(row.pid,'SIGKILL');}catch{}
  });
+ await check('a proven batch whose runtime commit was refused finishes on ordinary recovery',async()=>{
+  const anonymous=()=>{const saved={GIT_CONFIG_GLOBAL:process.env.GIT_CONFIG_GLOBAL,GIT_CONFIG_NOSYSTEM:process.env.GIT_CONFIG_NOSYSTEM};Object.assign(process.env,{GIT_CONFIG_GLOBAL:'/dev/null',GIT_CONFIG_NOSYSTEM:'1'});return ()=>{for(const [key,value] of Object.entries(saved))value===undefined?delete process.env[key]:process.env[key]=value;};};
+  for(const scope of ['owned','foreign']){
+   const f=await recoverable(),ids=await children(f),proofs=ids.map((child,i)=>({coordinator:f.config.coordinator,child,toolUseId:'tool_'+i})),directory=path.dirname(f.file);
+   common.atomic(path.join(directory,'proven.json'),{binding:batch.binding(f.config),proofs,report:'proven handoff'});f.interrupt({parentCompleted:true,childCompleted:true,completionProof:proofs});
+   fs.writeFileSync(f.state.worktree+'/first.txt','writer left this uncommitted');if(scope==='foreign')fs.writeFileSync(f.state.worktree+'/second.txt','not owned');
+   const stateFile=path.join(f.config.workflowDirectory,'state.json'),before=fs.readFileSync(stateFile),head=f.git(['rev-parse','HEAD']);
+   if(scope==='foreign'){f.git(['config','user.name','Fixture Owner']);f.git(['config','user.email','owner@example.invalid']);await assert.rejects(f.recover(),/outside writer ownership/);}
+   else{const restore=anonymous();try{await assert.rejects(f.recover(),/No Git author identity is configured/);}finally{restore();}}
+   assert.deepEqual(fs.readFileSync(stateFile),before);assert.equal(f.git(['rev-parse','HEAD']),head);assert(!fs.existsSync(path.join(directory,'completion.json')));assert.equal(f.git(['diff','--cached','--name-only']),'');
+   if(scope==='foreign')continue;
+   f.git(['config','user.name','Fixture Owner']);f.git(['config','user.email','owner@example.invalid']);await f.recover();
+   const s=f.saved(),[commit]=f.events().filter(row=>row.kind==='runtime-commit');
+   assert.equal(s.active,null);assert.equal(s.implemented,true);assert.equal(s.next,'review');assert.equal(s.report,'proven handoff');assert.equal(s.corrections,2);
+   assert.equal(commit.paths,1);assert.equal(commit.slot,'first');assert.equal(s.lastRuntimeCommit.sha,f.git(['rev-parse','HEAD']));assert.equal(f.git(['status','--porcelain']),'');assert(fs.existsSync(path.join(directory,'completion.json')));
+  }
+ });
  await check('started, stopped and parent-completed batches record their observed window',async()=>{
   for(const [platform,window] of [['codex','child-started'],['codex','parent-completed'],['claude','child-stopped']]){
    const f=await recoverable({platform});await children(f);

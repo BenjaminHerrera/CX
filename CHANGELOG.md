@@ -7,6 +7,8 @@
   the repository's configured identity. Ordinary Claude and Codex permissions
   cannot commit in a linked worktree, and CX does not widen them.
 - Rescan for leftover processes forked during a stop, for up to three rounds.
+- Retry a refused runtime commit on ordinary recovery for a proven completion:
+  batch proofs are saved before the commit.
 - Let `cancel` and `recover --reconciled --stop-leftovers` stop a crashed
   workflow's own leftover processes, verified by marker or launcher relation
   and start time, with SIGTERM then SIGKILL, a verified reap and a journal entry.

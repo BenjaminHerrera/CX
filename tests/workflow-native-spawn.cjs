@@ -16,7 +16,8 @@ async function reaped(){const child=spawn('sleep',['30'],{detached:true,stdio:'i
 function recoverable(){const runtime=require('../container/cx-workflow');process.env.CX_AGENT='codex';process.env.CX_WORKFLOW_HOME=root;state.identity=runtime.captureIdentity('codex',null);config.identityDigest=native.digest(state.identity);Object.assign(state,{next:'review',pending:[],seen:[],sessions:[],decisions:''});save();
   const dir=config.workflowDirectory,action=config.action;return {recover:(...flags)=>runtime.main(['recover',workflow,'--reconciled',...flags]),saved:()=>common.record(path.join(dir,'state.json')),events:()=>{try{return fs.readFileSync(path.join(dir,'events.jsonl'),'utf8').split('\n').filter(Boolean).map(JSON.parse).filter(row=>row.kind==='native-abandoned'&&row.action===action);}catch(error){if(error.code==='ENOENT')return [];throw error;}},interrupt(extra={}){state.status='needs-recovery';state.active.nativeSpawn={file,phase:'implement',...extra};save();}};}
 (async()=>{try{
-  git(['init','-q']);git(['-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qm','Initialize','--allow-empty']);
+  // The worktree is this suite's root; keep its own state directories out of Git status.
+  git(['init','-q']);fs.appendFileSync(path.join(root,'.git/info/exclude'),'/'+workflow+'/\n/fake-app-server/\n');git(['-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qm','Initialize','--allow-empty']);
   await check('explicit native hook authorization is required for either platform',()=>{native.validate({platform:'codex'});native.validate({platform:'codex',workers:{dispatch:'native',hookAuthorization:'authorize'}});for(const workers of [null,[],{}, {dispatch:'native'},{dispatch:'native',hookAuthorization:'authorize',concurrency:2}])assert.throws(()=>native.validate({platform:'codex',workers}));native.validate({platform:'claude',workers:{dispatch:'native',hookAuthorization:'authorize'}});assert.throws(()=>native.validate({platform:'unknown',workers:{dispatch:'native',hookAuthorization:'authorize'}}));});
   await check('fresh arguments explicitly omit history and all model/policy overrides',()=>{assert.deepEqual(native.argumentsFor(message),{task_name:'cx_implementer',message,fork_turns:'none'});assert.notEqual(native.argumentsFor(message,randomUUID()).task_name,native.argumentsFor(message,randomUUID()).task_name);assert.throws(()=>native.argumentsFor('x'.repeat(65537)));});
   await check('native pre-tool guard consumes a durable exact intent without permission allow',()=>{const f=fixture(),result=call(f.event);assert.equal(result.status,0,result.stderr);assert.equal(result.stdout,'');const intent=native.recordIntent(file);assert.equal(intent.action,config.action);assert.equal(intent.toolUseId,f.event.tool_use_id);assert.equal(intent.argumentsDigest,native.digest(args));assert.equal(intent.permissionMode,'default');assert.equal(fs.statSync(f.intent).mode&0o777,0o600);});
@@ -62,6 +63,17 @@ function recoverable(){const runtime=require('../container/cx-workflow');process
     process.env.PATH=bin+path.delimiter+process.env.PATH;process.env.CX_FAKE_APP_SERVER=data;
     serve('inProgress');await assert.rejects(r.recover(),/re-verification: Native completed turn evidence unavailable/);assert(!fs.existsSync(path.join(path.dirname(file),'completion.json')));
     serve('completed');await r.recover();const s=r.saved();assert.equal(s.active,null);assert.equal(s.implemented,true);assert.equal(s.next,'review');assert.equal(s.corrections,2);assert.equal(r.events().length,0);
+  }finally{process.env=saved;}});
+  await check('a validated single completion whose runtime commit was refused commits on ordinary recovery',async()=>{const saved={...process.env};try{
+    const f=fixture(),r=recoverable();assert.equal(call(f.event).status,0);
+    const child=randomUUID(),proof={child,coordinator,toolUseId:f.event.tool_use_id,parentTurn:randomUUID(),childTurn:randomUUID()};
+    common.atomic(path.join(path.dirname(file),'completion.json'),{schema:1,workflow,action:config.action,revision:1,coordinator,child,toolUseId:f.event.tool_use_id,proof,report:'bounded handoff'});
+    r.interrupt({child,childCompleted:true,parentCompleted:true,completionProof:proof});fs.writeFileSync(path.join(root,'single-dirty.txt'),'writer left this uncommitted');
+    const head=git(['rev-parse','HEAD']);Object.assign(process.env,{GIT_CONFIG_GLOBAL:'/dev/null',GIT_CONFIG_NOSYSTEM:'1'});
+    await assert.rejects(r.recover(),/No Git author identity is configured/);assert.equal(git(['rev-parse','HEAD']),head);assert.equal(r.saved().status,'needs-recovery');
+    git(['config','user.name','Fixture Owner']);git(['config','user.email','owner@example.invalid']);await r.recover();
+    const s=r.saved();assert.equal(s.implemented,true);assert.equal(s.next,'review');assert.notEqual(git(['rev-parse','HEAD']),head);assert.equal(git(['show','--name-only','--format=','HEAD']),'single-dirty.txt');assert.equal(s.lastRuntimeCommit.slot,null);
+    git(['config','--unset','user.name']);git(['config','--unset','user.email']);
   }finally{process.env=saved;}});
   console.log(checks+' native dispatch checks passed; offline fixtures only');
 }finally{fs.rmSync(root,{recursive:true,force:true});}})().catch(error=>{console.error(error.stack);process.exitCode=1;});

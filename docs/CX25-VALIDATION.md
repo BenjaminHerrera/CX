@@ -795,7 +795,12 @@ Ordinary-permission writer observations (`…_POLICY=ordinary`, `write` and
   - a tracked `core.hooksPath` hook that a plain `git commit` runs but the
     runtime commit does not;
   - a missing identity refuses;
-  - a gitlink and a symlink refuse.
+  - a gitlink and a symlink refuse;
+  - a refused commit on a proven completion (batch and single, through the real
+    `recover` CLI) refuses again without writing while no identity is
+    configured. Once an identity is configured, ordinary recovery commits and
+    reaches review with `implemented`. A non-owned dirty path in a batch
+    refuses with nothing written.
 - Codex with `sandbox: workspace-write` cannot be evaluated in this container.
   Bubblewrap cannot create user namespaces ("No permissions to create new
   namespace"), so every command fails before running. This is an environment

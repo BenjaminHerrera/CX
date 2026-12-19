@@ -523,13 +523,11 @@ async function native(state, role, context, signal) {
             ? nativeClaude.foregroundProof(spawnFile,batchResults.get(member.nativeId),claudeResult,slot)
             : await nativeSpawn.verifyCompletion(spawnFile,{cwd:state.worktree,baseFlags:[...(state.brief.profile?['--profile',state.brief.profile]:[])],dispatchText:prompt(state,role,context),workerText:args.message,child:member.id,slot}));
         }
-        // Both proofs are verified: commit the writer's owned leftovers, then fence.
-        const writerRow=spawnConfig.batch.assignments.find(row=>row.mode==='implementation');
-        recordRuntimeCommit(state,nativeBatch.runtimeCommit(spawnConfig.worktree,{owned:writerRow?.files||[],message:runtimeMessage(state,writerRow?.name)}),writerRow?.name||null);
-        const fence=nativeBatch.fence(spawnConfig);
+        // Both proofs are verified: record them durably, commit the writer's owned
+        // leftovers, then fence and write the completion.
         for(const member of batchMembers.values())member.status='completed';
-        state.active.nativeSpawn.childCompleted=true;state.active.nativeSpawn.completionProof=proofs;save(state);
-        atomic(path.join(path.dirname(spawnFile),'completion.json'),{binding:nativeBatch.binding(spawnConfig),proofs,fence,report:redact(String(text||'').slice(0,8000))});
+        const report=redact(String(text||'').slice(0,8000));proveBatch(state,spawnConfig,spawnFile,proofs,report);
+        commitAndFenceBatch(state,spawnConfig,spawnFile,proofs,report);
       }else{
         if(!spawnChild||!state.active.nativeSpawn.waitObserved||!state.active.nativeSpawn.parentCompleted)throw Error('Native dispatch did not establish its child and parent turn');
         const proof=cli==='claude'?nativeClaude.foregroundProof(spawnFile,claudeToolResult,claudeResult):await nativeSpawn.verifyCompletion(spawnFile,{cwd:state.worktree,baseFlags:[...(state.brief.profile?['--profile',state.brief.profile]:[])],dispatchText:prompt(state,role,context),workerText:prompt(state,'implementer',context),child:spawnChild.id});
@@ -551,6 +549,33 @@ async function native(state, role, context, signal) {
 // example app-server lag under load), explicit recovery re-reads them. It
 // never re-runs a worker or a model turn, and it writes nothing on failure.
 const runtimeMessage=(state,slot)=>'CX workflow '+state.id.slice(0,8)+': '+String(state.brief.task).slice(0,72)+' (implementation '+state.active.id.slice(0,8)+(slot?' '+slot:'')+')';
+// A verified batch completion is made durable (proven.json) before the runtime
+// commit, so a refused commit is retried by ordinary recovery instead of needing
+// abandonment. completion.json still follows only a clean fence.
+function commitAndFenceBatch(state,config,file,proofs,report){
+  const writerRow=config.batch.assignments.find(row=>row.mode==='implementation');
+  recordRuntimeCommit(state,nativeBatch.runtimeCommit(config.worktree,{owned:writerRow?.files||[],message:runtimeMessage(state,writerRow?.name)}),writerRow?.name||null);
+  const value={binding:nativeBatch.binding(config),proofs,fence:nativeBatch.fence(config),report};
+  atomic(path.join(path.dirname(file),'completion.json'),value);return value;
+}
+function proveBatch(state,config,file,proofs,report){
+  state.active.nativeSpawn.childCompleted=true;state.active.nativeSpawn.completionProof=proofs;save(state);
+  atomic(path.join(path.dirname(file),'proven.json'),{binding:nativeBatch.binding(config),proofs,report});
+}
+// Ordinary recovery only: finish a proven batch whose runtime commit was refused
+// (for example, no configured identity). A single worker is finished after its
+// completion record validates, in recovery itself. Never under abandonment,
+// cancel or an unproven completion; a repeated refusal writes nothing new.
+function resumeProvenCommit(state){
+  const info=state.active?.nativeSpawn;if(info?.phase!=='implement'||!info.childCompleted)return;
+  const directory=path.join(location(state.id),'native-'+state.active.id);if(info.file!==path.join(directory,'config.json'))return;
+  if(info.batch){
+    if(fs.existsSync(path.join(directory,'completion.json'))||!fs.existsSync(path.join(directory,'proven.json')))return;
+    const config=JSON.parse(fs.readFileSync(info.file,'utf8')),proven=JSON.parse(fs.readFileSync(path.join(directory,'proven.json'),'utf8'));
+    if(nativeSpawn.digest(proven.binding)!==nativeSpawn.digest(nativeBatch.binding(config))||nativeSpawn.digest(proven.proofs)!==nativeSpawn.digest(info.completionProof)||typeof proven.report!=='string')throw Error('Proven native batch record changed; reconcile before recovery');
+    commitAndFenceBatch(state,config,info.file,proven.proofs,proven.report);
+  }
+}
 function recordRuntimeCommit(state,commit,slot){if(!commit)return;state.lastRuntimeCommit={sha:commit.sha,paths:commit.paths,slot,action:state.active.id,at:new Date().toISOString()};journal(state,'runtime-commit',state.lastRuntimeCommit);}
 const REVERIFIED_REPORT='Native completion was verified from native metadata during explicit recovery; the coordinator handoff text was not retained.';
 async function reverifyCompletion(state) {
@@ -564,7 +589,7 @@ async function reverifyCompletion(state) {
     const children=nativeBatch.starts(config,info.file);if(children.length!==config.batch.slots.length)return null;
     const inputs=batchArguments(state,context),proofs=[];
     for(const slot of config.batch.slots)proofs.push(await nativeSpawn.verifyCompletion(info.file,{cwd:state.worktree,baseFlags,dispatchText,workerText:inputs.find(row=>row.name===slot.name).args.message,child:children.find(row=>row.slot.name===slot.name).nativeId,slot}));
-    value={binding:nativeBatch.binding(config),proofs,fence:nativeBatch.fence(config),report:REVERIFIED_REPORT};info.completionProof=proofs;
+    for(const row of state.sessions||[])if(row.actionId===state.active.id&&row.role==='implementer')row.status='completed';proveBatch(state,config,info.file,proofs,REVERIFIED_REPORT);value=commitAndFenceBatch(state,config,info.file,proofs,REVERIFIED_REPORT);journal(state,'native-completion-reverified',{action:state.active.id});return value;
   }else{
     if(!info.child)return null;
     const proof=await nativeSpawn.verifyCompletion(info.file,{cwd:state.worktree,baseFlags,dispatchText,workerText:prompt(state,'implementer',context),child:info.child});
@@ -902,7 +927,10 @@ async function main(args) {
       state.gitLocks=gitLocks(state.worktree);
       // Only a committed, unlaunched action can reuse the coordinator's existing verdict.
       let reverifyError=null;if(!abandonment)try{await reverifyCompletion(state);}catch(error){reverifyError=error;}
-      let nativeCompletion=null;if(!abandonment)try{nativeCompletion=nativeSpawn.completion(state);}catch(error){if(reverifyError)error.message+='; read-only completion re-verification: '+String(reverifyError.message).slice(0,200);throw error;}if(nativeCompletion){state.implemented=true;state.report=nativeCompletion.report;}
+      if(!abandonment)resumeProvenCommit(state);
+      let nativeCompletion=null;if(!abandonment)try{nativeCompletion=nativeSpawn.completion(state);}catch(error){if(reverifyError)error.message+='; read-only completion re-verification: '+String(reverifyError.message).slice(0,200);throw error;}if(nativeCompletion){state.implemented=true;state.report=nativeCompletion.report;
+        // A validated single-worker completion whose runtime commit was refused is committed now.
+        if(!state.active.nativeSpawn?.batch&&git(state.worktree,['status','--porcelain']))recordRuntimeCommit(state,nativeBatch.runtimeCommit(state.worktree,{message:runtimeMessage(state)}),null);}
       const reserved=state.next==='implement'&&!state.active;
       if(reserved)assertImplementationDispatch(state);
       restoreOwnership(state);reconcileNativeStarts(state);for(const row of state.sessions||[])if(['running','starting'].includes(row.status))row.status='interrupted';state.watcher=null;
