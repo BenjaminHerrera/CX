@@ -694,10 +694,16 @@ unsupported. Unknown consumed batches require reconciliation.
 The Git fence enumerates every new commit and uses merge-aware `diff-tree`
 evidence against every parent. Its filename records are NUL-delimited raw bytes,
 so embedded newlines or invalid UTF-8 cannot become different authorized paths.
-The 26-case offline batch suite includes ordinary owned merges, an analyst change
+Parentage comes from real commit objects. Local replace refs and commit-graph
+files, which are never pushed, are ignored. Grafts are refused because Git still
+honors them with replace objects disabled. A shallow boundary inside the audited
+range is refused; a shallow accepted head is allowed.
+The 30-case offline batch suite includes ordinary owned merges, an analyst change
 introduced and restored through merge resolutions, a reverted newline-containing
-filename and non-UTF-8 history names. These checks cover intermediate history
-even when the final diff and worktree are clean.
+filename and non-UTF-8 history names. It also hides an intermediate analyst edit
+with a replace ref, grafts and a forged commit-graph parent, and crosses a shallow
+boundary. These checks cover intermediate history even when the final diff and
+worktree are clean.
 
 The source fixtures have optional `batch`, `batch-write` and `batch-interrupted`
 cases using the existing native-dispatch case environment variables. They hold

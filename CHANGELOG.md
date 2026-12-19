@@ -4,6 +4,9 @@
 
 - Fix native batch ownership checks to audit merge changes against every parent
   and preserve exact filename bytes through NUL-delimited Git records.
+- Read batch ownership history from real commit objects. Replace refs and
+  commit-graph files are ignored; grafts and shallow boundaries inside the
+  audited range are refused.
 
 - Add optional two-worker native batches with focused assignments, disjoint file
   ownership and at most one writer in the issue worktree. Join both native

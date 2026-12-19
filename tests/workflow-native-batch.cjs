@@ -1,6 +1,6 @@
 // Offline authority, ownership and recovery checks. No native CLI/model calls.
 const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),assert=require('node:assert/strict');
-const {spawnSync}=require('node:child_process'),{randomUUID}=require('node:crypto');
+const {spawnSync}=require('node:child_process'),{randomUUID,createHash}=require('node:crypto');
 const batch=require('../container/cx-workflow-native-batch.cjs'),native=require('../container/cx-workflow-native-spawn.cjs'),common=require('../container/cx-workflow-parent.cjs'),runtime=require('../container/cx-workflow');
 const root=fs.mkdtempSync(path.join(process.env.CX_TEST_TMP||os.tmpdir(),'cx-batch-')),saved={...process.env};let count=0;
 async function check(name,fn){await fn();count++;console.log('PASS '+name);}
@@ -29,6 +29,23 @@ function mergedHistory({analystResolution=false}={}){
   f.git(['checkout','-q',main]);f.git(['merge','--no-ff','--no-commit','side-b']);
   if(analystResolution){fs.writeFileSync(f.state.worktree+'/second.txt','second');f.git(['add','--','second.txt']);}
   f.git(['commit','-qm','Second Merge']);return f;
+}
+// B edits the analyst file, R restores it and O makes the owned change.
+function restoredHistory(){
+  const f=fixture(),at=()=>f.git(['rev-parse','HEAD']);
+  fs.writeFileSync(f.state.worktree+'/second.txt','analyst file changed');f.commit();const B=at();
+  fs.writeFileSync(f.state.worktree+'/second.txt','second');f.commit();const R=at();
+  fs.writeFileSync(f.state.worktree+'/first.txt','writer changed');f.commit();
+  assert.equal(f.git(['diff','--name-only',f.config.head,'HEAD']),'first.txt');return {f,B,R,O:at()};
+}
+const gitPath=(f,name)=>path.resolve(f.state.worktree,f.git(['rev-parse','--git-path',name]));
+// Point one commit-graph entry's first parent at another commit and reseal it.
+function forgeGraphParent(f,commit,parent){
+  f.git(['commit-graph','write','--reachable']);const file=gitPath(f,'objects/info/commit-graph'),buf=Buffer.from(fs.readFileSync(file)),chunk={};
+  for(let i=0;i<=buf[6];i++)chunk[buf.toString('latin1',8+12*i,12+12*i)]=Number(buf.readBigUInt64BE(12+12*i));
+  const count=buf.readUInt32BE(chunk.OIDF+1020),position=oid=>{for(let i=0;i<count;i++)if(buf.toString('hex',chunk.OIDL+20*i,chunk.OIDL+20*i+20)===oid)return i;throw Error('missing graph commit');};
+  buf.writeUInt32BE(position(parent),chunk.CDAT+36*position(commit)+20);createHash('sha1').update(buf.subarray(0,buf.length-20)).digest().copy(buf,buf.length-20);
+  fs.chmodSync(file,0o644);fs.writeFileSync(file,buf);
 }
 (async()=>{try{
  await check('default remains one and only explicit integer ceilings one or two validate',()=>{for(const maxConcurrent of [undefined,1,2])native.validate({platform:'codex',workers:{dispatch:'native',hookAuthorization:'authorize',...(maxConcurrent===undefined?{}:{maxConcurrent})}});for(const maxConcurrent of [0,3,'2',null,1.5])assert.throws(()=>native.validate({platform:'codex',workers:{dispatch:'native',hookAuthorization:'authorize',maxConcurrent}}));});
@@ -68,6 +85,23 @@ function mergedHistory({analystResolution=false}={}){
   const f=fixture(),name=Buffer.concat([Buffer.from(f.state.worktree+'/'),Buffer.from([0xff])]);f.rows[0].files.push('\ufffd');
   fs.writeFileSync(name,'raw Git filename');f.git(['add','--all']);f.commit();fs.unlinkSync(name);f.git(['add','--all']);f.commit();
   assert.equal(f.git(['diff','--name-only',f.config.head,'HEAD']),'');assert.throws(()=>batch.fence(f.config),/outside writer ownership/);
+ });
+ await check('local replace refs cannot hide an intermediate out-of-scope commit',()=>{
+  const {f,B}=restoredHistory();f.git(['replace',B,f.git(['-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit-tree',f.config.head+'^{tree}','-p',f.config.head,'-m','Replacement'])]);
+  assert.equal(f.git(['diff-tree','-r','--name-only','--no-commit-id',B]),'');assert.throws(()=>batch.fence(f.config),/outside writer ownership/);
+ });
+ await check('grafted parentage refuses even when it hides the out-of-scope commit',()=>{
+  const {f,O}=restoredHistory();fs.writeFileSync(gitPath(f,'info/grafts'),O+' '+f.config.head+'\n');
+  assert.equal(f.git(['rev-list',f.config.head+'..HEAD']),O);assert.throws(()=>batch.fence(f.config),/grafted/);
+ });
+ await check('a forged commit-graph parent cannot hide an intermediate commit',()=>{
+  const {f,R}=restoredHistory();forgeGraphParent(f,R,f.config.head);
+  assert.equal(f.git(['rev-list',f.config.head+'..HEAD']).split('\n').length,2);assert.throws(()=>batch.fence(f.config),/outside writer ownership/);
+ });
+ await check('history crossing a shallow boundary refuses; a shallow accepted head passes',()=>{
+  const f=mergedHistory(),side=f.git(['rev-parse','side-b']);fs.writeFileSync(gitPath(f,'shallow'),side+'\n');assert.throws(()=>batch.fence(f.config),/shallow boundary/);
+  const g=mergedHistory();g.git(['commit-graph','write','--reachable']);fs.writeFileSync(gitPath(g,'shallow'),g.config.head+'\n');
+  assert.deepEqual(batch.fence(g.config).changed,['writer-a.txt','writer-b.txt','writer-c.txt']);
  });
  await check('partial intent publication is retained and refuses replay',async()=>{const f=fixture();const file=batch.target(f.file,f.config.batch.slots[0],'intent');fs.writeFileSync(file+'.lock','');await assert.rejects(batch.pretool(f.config,f.file,f.event(0)));assert(batch.consumed(f.config,f.file));assert(fs.existsSync(file+'.lock'));});
  await check('unknown whole-batch outcomes refuse recovery without counter or intent changes',async()=>{const f=fixture();await children(f);f.state.active.nativeSpawn={file:f.file,phase:'implement',batch:true};process.env.CX_WORKFLOW_HOME=root;const before=JSON.stringify(f.state),intent=fs.readFileSync(batch.target(f.file,f.config.batch.slots[0],'intent'));assert.throws(()=>native.completion(f.state),/unresolved/);assert.equal(JSON.stringify(f.state),before);assert.deepEqual(fs.readFileSync(batch.target(f.file,f.config.batch.slots[0],'intent')),intent);});

@@ -224,6 +224,8 @@ descend from its accepted boundary, and every changed path in every new commit
 must belong to the sole writer. Analysis-only batches cannot change HEAD.
 History checks inspect every new commit against all of its parents, including
 merge resolutions, and compare raw NUL-delimited filenames without decoding them.
+They read real commit objects: replace refs and commit-graph files are ignored, and
+grafted parentage or a shallow boundary inside the audited range is refused.
 Direct Claude editing tools additionally check the caller's declared file ownership.
 Shared shell access and ignored files are not isolated by this Git fence: selected
 native permissions remain authoritative, and same-user code is trusted. This is

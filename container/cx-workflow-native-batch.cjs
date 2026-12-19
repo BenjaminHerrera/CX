@@ -4,7 +4,20 @@ const fs=require('node:fs'),path=require('node:path'),{spawnSync}=require('node:
 const native=require('./cx-workflow-native-spawn.cjs'),common=require('./cx-workflow-parent.cjs');
 const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 const id=value=>typeof value==='string'&&/^[A-Za-z0-9_-]{1,128}$/.test(value);
-function git(cwd,args,{raw=false,input}={}){const r=spawnSync('git',['-C',cwd,...args],{encoding:raw?undefined:'utf8',input,timeout:5000,maxBuffer:1048576});if(r.status!==0||r.error)throw Error('Batch Git evidence unavailable');return r.stdout;}
+// Read real commit objects only. Replace refs and commit-graph files are local
+// repository state that is never pushed, so they cannot redirect the evidence.
+// -C names the repository; inherited variables cannot select another one.
+const gitEnv=()=>{const env={...process.env,GIT_NO_REPLACE_OBJECTS:'1'};for(const name of ['GIT_DIR','GIT_WORK_TREE','GIT_COMMON_DIR','GIT_INDEX_FILE','GIT_OBJECT_DIRECTORY','GIT_ALTERNATE_OBJECT_DIRECTORIES','GIT_GRAFT_FILE','GIT_REPLACE_REF_BASE','GIT_NAMESPACE'])delete env[name];return env;};
+function git(cwd,args,{raw=false,input}={}){const r=spawnSync('git',['-C',cwd,'-c','core.commitGraph=false',...args],{encoding:raw?undefined:'utf8',input,env:gitEnv(),timeout:5000,maxBuffer:1048576});if(r.status!==0||r.error)throw Error('Batch Git evidence unavailable');return r.stdout;}
+// Grafts and shallow markers rewrite parentage without changing pushed objects.
+// Git still honors grafts with replace objects disabled, so refuse them.
+function parentage(worktree,commits){
+  const local=name=>path.resolve(worktree,git(worktree,['rev-parse','--git-path',name]).replace(/\n$/,''));
+  if(fs.existsSync(local('info/grafts')))throw Error('Batch Git parentage is grafted');
+  let shallow='';try{shallow=fs.readFileSync(local('shallow'),'utf8');}catch(error){if(error.code!=='ENOENT')throw error;}
+  const boundary=new Set(shallow.split('\n').filter(Boolean));
+  if(commits.some(commit=>boundary.has(commit)))throw Error('Batch Git history crosses a shallow boundary');
+}
 function ownedPaths(worktree,args,allowed,input){
   const output=git(worktree,args,{raw:true,input}),names=[];
   for(let offset=0;offset<output.length;){
@@ -57,6 +70,7 @@ function fence(config){
   // A later revert, including a merge resolution, cannot hide an earlier edit.
   const commits=git(config.worktree,['rev-list',config.head+'..HEAD']);
   if(commits&&!/^(?:(?:[a-f0-9]{40}|[a-f0-9]{64})\n)+$/.test(commits))throw Error('Batch Git commit evidence unavailable');
+  parentage(config.worktree,commits.split('\n').filter(Boolean));
   ownedPaths(config.worktree,['diff-tree','--stdin','--root','-r','--diff-merges=separate','--no-commit-id','--name-only','--no-renames','-z'],allowed,commits);
   return {head:git(config.worktree,['rev-parse','HEAD']).trim(),changed,ownershipDigest:native.digest(rows)};
 }
