@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Redact secret environment values and token-shaped strings from workflow
+  events, the watcher spool and watch state, and the Sessions projection.
 - Escalate native usage-limit and authentication failures with a bounded reason,
   keeping work and counters and never retrying, and redact token-shaped strings
   from runtime errors and reports.

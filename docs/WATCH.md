@@ -47,6 +47,9 @@ then a single regular file named like `*token*` directly under
 select among multiple matching files. `--verbose` reports the source name and
 HTTP status codes on stderr. GitHub uses GET requests, conditional ETags during
 a running watch, and backoff for rate-limit and transient responses.
+Every source's output, the workflow spool and saved watch state redact secret
+environment values (names ending in `TOKEN`, `SECRET`, `PASSWORD` or `API_KEY`) and
+token-shaped strings such as `sk-…`, `ghp_…`, bearer tokens and `key=…` values.
 
 ## Wait for a Remote Result
 

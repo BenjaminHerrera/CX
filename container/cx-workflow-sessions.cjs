@@ -85,7 +85,8 @@ function mutation(root,agent,ids) {
   catch(error){lock.close();throw error;}
   return lock.close;
 }
-function clean(value) {return String(value||'').replace(/(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,}|bearer\s+\S+)/gi,'[redacted]').replace(/((?:api[_-]?key|access[_-]?token|password|secret)\s*[:=]\s*)\S+/gi,'$1[redacted]').replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g,' ').slice(0,240);}
+// Projection text loses secret environment values and token-shaped strings.
+function clean(value) {let text=String(value||'');for(const [key,secret] of Object.entries(process.env))if(/(TOKEN|SECRET|PASSWORD|API_KEY)$/.test(key)&&secret&&secret.length>=8)text=text.split(secret).join('[redacted]');return text.replace(/(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,}|bearer\s+\S+)/gi,'[redacted]').replace(/((?:api[_-]?key|access[_-]?token|password|secret)\s*[:=]\s*)\S+/gi,'$1[redacted]').replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g,' ').slice(0,240);}
 const nativeId = value=>typeof value==='string'&&value.length>0&&value.length<=128&&!/[^A-Za-z0-9_-]/.test(value);
 const exactUUID = value=>typeof value==='string'&&value.length===36&&UUID.test(value);
 function validateSubagent(row) {

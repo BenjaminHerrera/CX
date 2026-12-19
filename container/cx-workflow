@@ -662,7 +662,10 @@ function enqueue(state, event) {
   const key = createHash('sha256').update(event.deliveryId || JSON.stringify(identity)).digest('hex');
   if(state.seen.includes(key)) return false;
   if(state.seen.length >= 4096 || state.pending.length >= 256) throw Error('Event capacity reached; owner reconciliation required');
-  state.seen.push(key);state.pending.push({key,event});save(state);journal(state,'event-pending',{key});return true;
+  // Events reach durable state and coordinator prompts only after redaction; the
+  // delivery key above still comes from the original identity.
+  const safe=JSON.parse(JSON.stringify(event),(field,value)=>typeof value==='string'?redact(value):value);
+  state.seen.push(key);state.pending.push({key,event:safe});save(state);journal(state,'event-pending',{key});return true;
 }
 function assertImplementationDispatch(state) {
   const dispatch=state.dispatch;

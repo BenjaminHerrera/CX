@@ -850,7 +850,7 @@ clause has no evidence yet. Partial evidence is never counted as met.
 | 8 | Coordinator-only merge tied to the brief, reviewed SHA and required checks; a newer head forces re-evaluation; implementers cannot merge; protections stay effective | `tests/workflow-github.cjs` "only coordinator can accept or merge; newer heads invalidate review", "coordinator exact-head acceptance issues one rules-enforced merge…", merge-queue and closure refusals | Needs live evidence | Real repository protections and a live merge (L5); merge queues unsupported |
 | 9 | Recovery tests simulate shutdown at dispatch, implementation, review, waiting and merge; state survives; no duplicate coordinator or replay; dirty work kept | `tests/workflow-sessions-integration.cjs` SIGKILL groups; `tests/workflow-github.cjs` write/merge-crash; `tests/workflow.cjs` "task ownership prevents duplicate coordinator starts"; native SIGKILL windows 1-5 on both CLIs ([Configured Two-Worker Native Batches](#configured-two-worker-native-batches)) | Met with actual native synthetic provider | Simulated shutdowns only; live host or power-loss restart is not covered |
 | 10 | Sessions grouping, local use without GitHub, archive/delete, saved drafts/PTYs and issue cleanup; remote watch independence and shared MCP ownership without allocations | `tests/workflow_sessions.py` grouping, local launcher and cleanup cases; `tests/session_menu.py` draft/PTY parking; `tests/watch.cjs` independent remote watch; `tests/workflow-sessions.cjs` ownership | Not met | Drafts/PTYs and shared MCP ownership are not tested together with an active workflow; live Sessions and SSH lifecycle (L1, L2) |
-| 11 | Credentials absent from briefs, artifacts, logs, summaries and packaged files; permission inheritance and role-enforcement limits documented | `tests/workflow.cjs` brief credential rejection; `tests/workflow-sessions.cjs` projection/outbox redaction; `tests/smoke.mjs` package exclusions; [workflow guide](WORKFLOWS.md) permission limits | Not met | No test plants a credential and scans the runtime's events, journals, reports and summaries |
+| 11 | Credentials absent from briefs, artifacts, logs, summaries and packaged files; permission inheritance and role-enforcement limits documented | `tests/workflow.cjs` brief credential rejection and "planted credentials never reach workflow state, events, journals, reports or native prompts"; `tests/workflow-sessions.cjs` planted projection/outbox check; `tests/smoke.mjs` planted runtime data absent from both packaged editions; [workflow guide](WORKFLOWS.md) permission and redaction limits | Met offline | Redaction is pattern-based and cannot identify every possible secret (documented) |
 | 12 | Native subscription access on entry paid and higher tiers for each platform, with exact CLI versions | None (fixture authentication only) | Needs live evidence | L4 |
 | 13 | Both extracted editions contain the skill and runtime files and pass checks; no runtime data in archives | `tests/smoke.mjs` "clean releases exclude runtime data and run after extraction"; both editions rerun each increment (183 checks each at this increment) | Needs live evidence | Native cases not run from extracted editions; Docker-host install (L1) |
 | 14 | Docs updated for v2.4.0 (help, guides, Sessions, architecture, configuration and upgrade, agent instructions, CHANGELOG); docs and link checks pass | Docs check (29 documents / 248 links) at this increment; workflow, watch, Sessions, architecture, usage, upgrading, maintaining guides, skill and guidance updated | Not met | CHANGELOG entries sit under Unreleased; the v2.4.0 heading needs an owner-authorized version change |
@@ -871,6 +871,25 @@ coordinator's second review request. While each is held it runs a separate
 native conversation. That conversation completed in about 0.3-0.6 s each time,
 received no workflow history, and the workflow's requests received none of it.
 The workflow then completed with its check passing.
+
+Planted-credential evidence: `tests/workflow.cjs` sets a secret-named environment
+value and two token-shaped strings, and plants them in:
+- the implementer's output;
+- the coordinator's summary and feedback;
+- a check's stdout and stderr;
+- a real `cx-watch` event in the workflow's spool;
+- a raw event enqueued directly.
+
+The workflow completes. No planted value appears in any file under its state
+directory (`state.json`, `events.jsonl`, `watch-events.jsonl`, native records) or
+in any prompt sent to the native CLI. Each fix is load-bearing:
+- without the `enqueue` redaction, the raw event leaks into `events.jsonl`;
+- with the previous `cx-watch` redactor, it leaks into `watch-events.jsonl`;
+- without the Sessions `clean()` change, a planted environment value reaches the
+  projection.
+
+`tests/smoke.mjs` plants credential-bearing runtime data in an ignored checkout
+path and finds it in neither extracted edition.
 
 Owner live steps. For each, record the CX head SHA, the native CLI versions and the
 host OS and architecture. Supply `cx-workflow status`/`events` output without

@@ -31,14 +31,15 @@ let input='';process.stdin.on('data',x=>input+=x);process.stdin.on('end',()=>{
  // Observed native signatures: Codex 0.178.0 usage-limit and 401 turn failures.
  if(['limit','auth'].includes(process.env.CX_FIXTURE_MODE) && role==='coordinator'){fs.writeFileSync(process.env.CX_FIXTURE_COUNT,String(Number(fs.existsSync(process.env.CX_FIXTURE_COUNT)?fs.readFileSync(process.env.CX_FIXTURE_COUNT):0)+1));console.log(JSON.stringify({type:'turn.started'}));console.log(JSON.stringify({type:'turn.failed',error:{message:process.env.CX_FIXTURE_MODE==='limit'?'You\u2019ve hit your usage limit. Upgrade to Pro or try again later. token=sk-SECRETSECRET1234':'unexpected status 401 Unauthorized: Incorrect API key provided'}}));process.exit(1);}
  const head=cp.execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim();
- let text='Implemented no-op fixture at '+head;
+ let text='Implemented no-op fixture at '+head+(process.env.CX_FIXTURE_MODE==='leak'?' '+process.env.CX_FIXTURE_LEAK:'');
  if(role==='coordinator'){
  const countFile=path.join(process.cwd(),'.git-fixture-review');
  const count=Number(fs.existsSync(process.env.CX_FIXTURE_COUNT)?fs.readFileSync(process.env.CX_FIXTURE_COUNT):0);
  fs.writeFileSync(process.env.CX_FIXTURE_COUNT,String(count+1));
  if((process.env.CX_FIXTURE_MODE==='review-feedback'&&count===0)||(process.env.CX_FIXTURE_MODE==='approval-feedback'&&count===1))fs.appendFileSync(process.env.CX_FIXTURE_SPOOL,JSON.stringify({event:'review_comment',deliveryId:'arrived-during-review',data:{body:'PENDING_REVIEW_MARKER'}})+'\\n');
  const action=process.env.CX_FIXTURE_MODE==='blocked'?(count===0?'blocked':count===1?'implement':'approve'):count===0?'implement':process.env.CX_FIXTURE_MODE==='corrections'?'revise':process.env.CX_FIXTURE_MODE==='wait'&&count===1?'wait':'approve';
- text=JSON.stringify({action,head,summary:action==='blocked'?'Scope change needs an owner decision: also refactor the parser':'Fixture verdict',feedback:action==='blocked'?'Unresolved: widen scope to the parser refactor?':'Stay in accepted scope'});
+ const leak=process.env.CX_FIXTURE_MODE==='leak'?' '+process.env.CX_FIXTURE_LEAK:'';
+ text=JSON.stringify({action,head,summary:leak?'Fixture verdict'+leak:action==='blocked'?'Scope change needs an owner decision: also refactor the parser':'Fixture verdict',feedback:leak?'Feedback'+leak:action==='blocked'?'Unresolved: widen scope to the parser refactor?':'Stay in accepted scope'});
  }
  console.log(JSON.stringify({type:'thread.started',thread_id:process.argv.includes('resume')?process.argv[process.argv.indexOf('resume')+1]:require('node:crypto').randomUUID()}));
  console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text}}));
@@ -188,6 +189,25 @@ await test('instruction credential detection refuses real secret values, not doc
  const secret='FixtureSecretValue-1234567890',saved=process.env.FIXTURE_API_KEY;process.env.FIXTURE_API_KEY=secret;
  try{const leaked=docs+'key '+secret+'\n';fs.writeFileSync(file,leaked);state.instructions=[{path:file,digest:createHash('sha256').update(leaked).digest('hex')}];assert.throws(()=>workflow.prompt(state,'coordinator',{head}),/credential value/);}
  finally{saved===undefined?delete process.env.FIXTURE_API_KEY:process.env.FIXTURE_API_KEY=saved;}
+});
+await test('planted credentials never reach workflow state, events, journals, reports or native prompts',async()=>{
+ const suffix=randomUUID().replace(/-/g,''),planted=['PlantedEnvValue-'+suffix,'ghp_Planted'+suffix,'sk-planted'+suffix],saved=process.env.FIXTURE_ACCESS_TOKEN;
+ process.env.FIXTURE_ACCESS_TOKEN=planted[0];process.env.CX_FIXTURE_LEAK=planted.join(' ');
+ try{
+  reset('leak');const state=fixture({...baseBrief,checks:[{name:'leaky check',argv:[process.execPath,'-e','console.log(process.env.CX_FIXTURE_LEAK);console.error(process.env.CX_FIXTURE_LEAK)']}]});
+  // The real watcher writes an event carrying the planted values into this workflow's spool.
+  const source=path.join(temp,'leak-source-'+suffix),watchState=path.join(temp,'leak-watch-'+suffix+'.json'),spool=path.join(storage,state.id,'watch-events.jsonl');fs.writeFileSync(source,'baseline');
+  const watch=()=>{const r=spawnSync(process.execPath,[path.resolve(__dirname,'../container/cx-watch'),'local','--cmd','cat '+source,'--state',watchState,'--json','--once'],{env:{...process.env,CX_WATCH_SPOOL:spool},encoding:'utf8'});assert.equal(r.status,0,r.stderr);};
+  watch();fs.writeFileSync(source,'token '+planted.join(' ')+' api_key=PlantedKey'+suffix);watch();
+  assert.equal(fs.readFileSync(spool,'utf8').split('\n').filter(Boolean).map(JSON.parse).filter(row=>row.event==='changed').length,1);
+  // A raw event from a source that does not redact (any non-cx-watch caller of enqueue).
+  assert(workflow.enqueue(state,{event:'changed',deliveryId:'raw-'+suffix,data:{output:'raw '+planted.join(' ')}}));
+  const result=await workflow.run(state.id);assert.equal(result.status,'completed',result.error);assert(result.report.includes('[REDACTED]'));
+  const scanned=[],walk=dir=>{for(const entry of fs.readdirSync(dir,{withFileTypes:true})){const full=path.join(dir,entry.name);if(entry.isDirectory())walk(full);else scanned.push([full,fs.readFileSync(full,'utf8')]);}};walk(path.join(storage,state.id));
+  assert(scanned.some(([file])=>file.endsWith('state.json'))&&scanned.some(([file])=>file.endsWith('events.jsonl'))&&scanned.some(([file])=>file.endsWith('watch-events.jsonl')));
+  for(const [file,text] of scanned)for(const value of [...planted,'PlantedKey'+suffix])assert(!text.includes(value),value+' leaked into '+path.relative(storage,file));
+  const prompts=fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8');for(const value of [...planted,'PlantedKey'+suffix])assert(!prompts.includes(value),value+' reached a native prompt');
+ }finally{saved===undefined?delete process.env.FIXTURE_ACCESS_TOKEN:process.env.FIXTURE_ACCESS_TOKEN=saved;delete process.env.CX_FIXTURE_LEAK;}
 });
 await test('task ownership prevents duplicate coordinator starts',async()=>{
  reset();const briefFile=path.join(temp,'brief.json');fs.writeFileSync(briefFile,JSON.stringify({...baseBrief,task:'unique-start'}));

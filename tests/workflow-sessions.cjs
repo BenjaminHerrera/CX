@@ -40,6 +40,9 @@ try {
   state.nativeAbandonment={action:randomUUID(),window:'child-started',platform:'codex',batch:true,at:'x',slots:'SECRET'};state.gitLocks=['index.lock','HEAD.lock','config.lock','packed-refs.lock','refs/heads/x.lock','extra.lock'];api.publish(state);
   assert.equal(projected().recovery,'Native worker outcome abandoned by owner (child-started, batch); Git lock: index.lock, HEAD.lock, config.lock, packed-refs.lock, refs/heads/x.lock');assert(projected().recovery.length<=240);
   delete state.nativeAbandonment;state.gitLocks=[];api.publish(state);assert.equal(projected().recovery,undefined);
+  // A planted secret environment value never reaches the projection or the outbox.
+  process.env.FIXTURE_PLANTED_TOKEN='PlantedProjectionSecret-'+randomUUID();state.error='Failure mentioning '+process.env.FIXTURE_PLANTED_TOKEN;state.status='blocked';api.publish(state);
+  assert(!fs.readFileSync(path.join(dir,workflowId+'.json'),'utf8').includes(process.env.FIXTURE_PLANTED_TOKEN));assert(!JSON.stringify(outbox()).includes(process.env.FIXTURE_PLANTED_TOKEN));assert.match(projected().summary,/\[redacted\]/);delete process.env.FIXTURE_PLANTED_TOKEN;
   api.beginNative({root,workflowId});
   api.reconcileStarts({root,workflowId:randomUUID()});
   assert.throws(()=>api.mutation(root,'codex',[id]),/starting/);

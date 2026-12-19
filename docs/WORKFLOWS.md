@@ -633,8 +633,11 @@ Use a private directory outside the project. A private ownership record prevents
 duplicate starts for a task and a consumer lock prevents concurrent runs. Worktrees
 and artifacts are retained after completion and cancellation for inspection.
 Raw stderr/tool transcripts and hidden reasoning are not saved. Known secret
-environment values are rejected from briefs and redacted from bounded summaries;
-this cannot identify every possible secret, so never put credentials in artifacts.
+environment values are rejected from briefs. Secret environment values and
+token-shaped strings (`sk-`, `gh?_`, `github_pat_`, bearer tokens, `key=`/`token=`/
+`password=`/`secret=` values) are redacted from stored reports, decisions, errors,
+events, the watcher spool and the Sessions projection. This cannot identify every
+possible secret, so never put credentials in artifacts.
 
 Start persists nonsecret managed data-root/workspace context, platform, `CX_ACCOUNT`, `CX_AUTH_MODE`, native home,
 history/home paths, explicit ownership/projection roots, managed native adapter,

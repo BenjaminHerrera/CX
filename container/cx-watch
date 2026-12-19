@@ -171,11 +171,17 @@ function lineText(text) {
     return String(text).replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, ' ');
 }
 
+// Secret environment values and token-shaped strings never reach watch output,
+// the workflow spool or saved watch state.
 function redactor(secrets) {
+    const values = [...secrets, ...Object.entries(process.env)
+        .filter(([key, value]) => /(TOKEN|SECRET|PASSWORD|API_KEY)$/.test(key) && value && value.length >= 8).map(([, value]) => value)];
     return function redact(value) {
         if (typeof value === 'string') {
-            for (const token of secrets) if (token) value = value.replaceAll(token, '[redacted]');
-            return value.replace(/\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)\b/g, '[redacted]');
+            for (const token of values) if (token) value = value.replaceAll(token, '[redacted]');
+            return value.replace(/\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)\b/g, '[redacted]')
+                .replace(/\bsk-[A-Za-z0-9_-]{8,}/g, '[redacted]').replace(/\bbearer\s+[A-Za-z0-9._~+\/=-]{8,}/gi, 'Bearer [redacted]')
+                .replace(/((?:api[_-]?key|access[_-]?token|password|secret)\s*[:=]\s*)\S+/gi, '$1[redacted]');
         }
         if (Array.isArray(value)) return value.map(redact);
         if (value && typeof value === 'object') {
