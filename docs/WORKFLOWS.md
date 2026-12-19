@@ -49,7 +49,8 @@ Change `platform` to `claude` when the main session uses Claude. An optional
 or `permissionMode` (Claude: `manual`, `acceptEdits`, `plan`, `dontAsk`) records
 an explicit native policy. Omission uses native profile configuration; parent
 per-launch permission flags are not inherited. Optional `profile` selects a named
-Codex configuration profile; native account storage still comes from `CODEX_HOME`. A native writer may commit its own changes, but ordinary permissions often cannot.
+Codex configuration profile; native account storage still comes from `CODEX_HOME`. A writer, whether the default implementer or a native worker, may commit its own
+changes, but ordinary permissions often cannot.
 Its issue worktree is a linked worktree whose index and objects live under the
 main repository's `.git`, outside the worktree:
 
@@ -57,9 +58,18 @@ main repository's `.git`, outside the worktree:
   approval that a non-interactive worker cannot give.
 - A Codex `workspace-write` sandbox cannot write that Git directory.
 
-CX does not widen native permissions. Instead, after a native implementation
-completes with verified proof, the CX runtime, which runs outside the native
-sandbox, commits what the writer left uncommitted:
+CX does not widen native permissions. Instead, after an implementation action
+is proven complete, the CX runtime, which runs outside the native sandbox,
+commits what the writer left uncommitted. An action is proven complete when:
+
+- **Default implementer** (no `workers`): the native CLI exited 0 with a parsed
+  successful final result (a Codex agent message with no failed turn, or a
+  Claude `success` result), the action was not interrupted, and the runtime has
+  saved its result record, `implementer-<action>.json`, before committing.
+- **Native worker**: its completion proof is verified (and, for a batch, saved as
+  `proven.json`).
+
+The runtime commit:
 
 - It stages exactly the listed paths as raw bytes, never `-A` or `.`.
 - It refuses symlinks, gitlinks, type changes, unmerged and unsafe paths.
@@ -73,11 +83,14 @@ sandbox, commits what the writer left uncommitted:
   coordinator then reviews an ordinary new HEAD.
 
 It never commits on interruption, abandonment or cancel, or for an unproven
-completion. A batch's verified proofs are saved (`proven.json`) before the
-commit. A refusal, including a missing identity, stops in `needs-recovery` with
-the reason. After the owner fixes the cause, ordinary `recover --reconciled`
-retries the commit for that proven completion. A repeated refusal writes
-nothing. This runtime
+completion. A refusal, including a missing identity, stops in `needs-recovery`
+with the reason. After the owner fixes the cause, ordinary `recover --reconciled`
+retries the commit for that proven completion, from the saved result record or
+proofs, and returns to coordinator review without re-running the implementer. A
+result record that no longer matches the action, revision, start head, session
+or brief refuses recovery. A repeated refusal writes nothing. Without a record
+(for example, a crash before the CLI finished), recovery commits nothing and
+the owner commits or cleans the work. This runtime
 never silently bypasses approvals. No API key is required
 by the runtime; actual native login, organization and CLI restrictions still apply.
 

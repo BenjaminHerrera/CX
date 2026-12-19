@@ -577,6 +577,23 @@ function resumeProvenCommit(state){
     commitAndFenceBatch(state,config,info.file,proven.proofs,proven.report);
   }
 }
+// A default (exec/print) implementer has no native child proof. Its completion
+// is proven when the native CLI exited 0 with a parsed successful final result,
+// the action was not interrupted, and this record was saved before any commit.
+const implementerResultFile=state=>path.join(location(state.id),'implementer-'+state.active.id+'.json');
+function saveImplementerResult(state){
+  atomic(implementerResultFile(state),{schema:1,workflow:state.id,action:state.active.id,revision:state.revision,head:state.active.head,session:state.active.session||null,briefDigest:briefDigest(state.brief),report:state.report});
+  journal(state,'implementer-result',{action:state.active.id,session:state.active.session||null});
+}
+// Ordinary recovery only: a recorded default implementer result for the active
+// action. Any mismatch refuses without writing; no record means unproven.
+function implementerResult(state){
+  const active=state.active;if(active?.phase!=='implement'||active.nativeSpawn||nativeSpawn.enabled(state.brief)||typeof active.id!=='string'||!/^[a-f0-9-]{36}$/.test(active.id))return null;
+  const file=implementerResultFile(state);if(!fs.existsSync(file))return null;
+  const value=JSON.parse(fs.readFileSync(file,'utf8'));
+  if(value.schema!==1||value.workflow!==state.id||value.action!==active.id||value.revision!==state.revision||value.head!==active.head||value.session!==(active.session||null)||value.briefDigest!==briefDigest(state.brief)||typeof value.report!=='string')throw Error('Implementer result record changed; reconcile before recovery');
+  return value;
+}
 function recordRuntimeCommit(state,commit,slot){if(!commit)return;state.lastRuntimeCommit={sha:commit.sha,paths:commit.paths,slot,action:state.active.id,at:new Date().toISOString()};journal(state,'runtime-commit',state.lastRuntimeCommit);}
 const REVERIFIED_REPORT='Native completion was verified from native metadata during explicit recovery; the coordinator handoff text was not retained.';
 async function reverifyCompletion(state) {
@@ -748,10 +765,14 @@ async function run(id) {
       const poll = setInterval(()=>{if(fs.existsSync(control)){childController.abort();if(backend)stop.abort();}},200);
       try {
         if(phase==='implement') {
-          state.report = await native(state,nativeSpawn.enabled(state.brief)?'dispatcher':'implementer',{head,feedback:state.feedback,decisions:state.decisions},childController.signal);
+          const role=nativeSpawn.enabled(state.brief)?'dispatcher':'implementer';
+          state.report = await native(state,role,{head,feedback:state.feedback,decisions:state.decisions},childController.signal);
+          // A default implementer's completion is its successful, uninterrupted final
+          // result; it is saved before the commit so a refused commit can resume.
+          if(role==='implementer'){if(childController.signal.aborted)throw Error('Implementation was interrupted before its result was recorded');saveImplementerResult(state);}
           // Ordinary native permissions often cannot commit in the linked worktree, so
           // after a proven completion the runtime commits what the writer left.
-          if(nativeSpawn.enabled(state.brief))recordRuntimeCommit(state,nativeBatch.runtimeCommit(state.worktree,{message:runtimeMessage(state)}),null);
+          recordRuntimeCommit(state,nativeBatch.runtimeCommit(state.worktree,{message:runtimeMessage(state)}),null);
           state.implemented=true;state.next='review';state.checks=[];
         } else {
           state.checks=[];
@@ -959,6 +980,9 @@ async function main(args) {
       let nativeCompletion=null;if(!abandonment)try{nativeCompletion=nativeSpawn.completion(state);}catch(error){if(reverifyError)error.message+='; read-only completion re-verification: '+String(reverifyError.message).slice(0,200);throw error;}if(nativeCompletion){state.implemented=true;state.report=nativeCompletion.report;
         // A validated single-worker completion whose runtime commit was refused is committed now.
         if(!state.active.nativeSpawn?.batch&&git(state.worktree,['status','--porcelain']))recordRuntimeCommit(state,nativeBatch.runtimeCommit(state.worktree,{message:runtimeMessage(state)}),null);}
+      // A recorded default implementer result whose runtime commit was refused is committed now.
+      const implemented=abandonment?null:implementerResult(state);
+      if(implemented){state.implemented=true;state.report=implemented.report;if(git(state.worktree,['status','--porcelain']))recordRuntimeCommit(state,nativeBatch.runtimeCommit(state.worktree,{message:runtimeMessage(state)}),null);}
       const reserved=state.next==='implement'&&!state.active;
       if(reserved)assertImplementationDispatch(state);
       restoreOwnership(state);reconcileNativeStarts(state);for(const row of state.sessions||[])if(['running','starting'].includes(row.status))row.status='interrupted';state.watcher=null;

@@ -72,12 +72,14 @@ async function handle(request, response) {
     if(gate&&!gate.done){gate.arrived=true;await gate.released;gate.done=true;}
   }
   const reply = JSON.stringify({action:phaseAction||runtimeCase?.finalAction || (runtimeCase?.changed ? 'blocked' : 'wait'),
-    head:runtimeCase?.head || head, summary:'Native fixture review record', feedback:''});
+    head:runtimeCase?.headOf?.() || runtimeCase?.head || head, summary:'Native fixture review record', feedback:''});
   let commandTool;
-  if (writeCase && !writeCase.dispatched && JSON.stringify(body).includes('CX_ACTUAL_WRITE_MARKER')) {
+  if (writeCase && !writeCase.dispatched && serialized.includes(writeCase.marker || 'CX_ACTUAL_WRITE_MARKER') &&
+    (!writeCase.marker || serialized.includes('role implementer.'))) {
     const tools = (body.tools || []).flatMap(tool => tool.tools ?
       tool.tools.map(entry => ({...entry, namespace:tool.name})) : [tool]);
-    commandTool = tools.find(tool => ['exec_command', 'shell_command', 'Bash'].includes(tool.name));
+    commandTool = writeCase.file && request.url.includes('messages') ? tools.find(tool => tool.name === 'Write') :
+      tools.find(tool => ['exec_command', 'shell_command', 'Bash'].includes(tool.name));
     assert.ok(commandTool, 'Native CLI must expose a command tool for the write fixture: ' + tools.map(tool => tool.name).join(', '));
     writeCase.dispatched = true;
   }
@@ -92,7 +94,8 @@ async function handle(request, response) {
       content:[{type:'text', text:reply}], stop_reason:'end_turn', stop_sequence:null,
       usage:{input_tokens:10, output_tokens:10}};
     if (commandTool) {
-      message.content = [{type:'tool_use', id:'toolu_write', name:commandTool.name, input:{command:writeCase.command}}];
+      message.content = [{type:'tool_use', id:'toolu_write', name:commandTool.name,
+        input:commandTool.name === 'Write' ? {file_path:writeCase.file, content:writeCase.content} : {command:writeCase.command}}];
       message.stop_reason = 'tool_use';
     }
     if (!body.stream) {
@@ -333,6 +336,42 @@ async function check(platform, endpoint) {
   await checkTerminalRelease(platform,workspace,storage,actualHead);
   await checkPhaseResponsiveness(platform,workspace,storage,actualHead);
   checkSkillDiscovery(platform,home);
+  await checkDefaultWriter(platform,home,workspace,storage);
+}
+
+// The default (exec/print) implementer under ordinary edit permissions leaves its
+// change uncommitted: Claude acceptEdits with no Bash pre-allowance only writes a
+// file. The runtime records the successful result, commits exactly that path in
+// the linked worktree, and the coordinator approves the new HEAD.
+async function checkDefaultWriter(platform,home,workspace,storage) {
+  const marker='CX_DEFAULT_WRITER_MARKER',linked=path.join(home,'default-writer');
+  const gitIn=(cwd,args)=>{const result=spawnSync('git',['-C',cwd,...args],{encoding:'utf8'});assert.equal(result.status,0,result.stderr);return result.stdout.trim();};
+  gitIn(workspace,['worktree','add','-qb','default-writer',linked,'HEAD']);
+  gitIn(workspace,['config','user.name','CX Fixture']);gitIn(workspace,['config','user.email','fixture@example.invalid']);
+  const before=gitIn(linked,['rev-parse','HEAD']),workflow=state(platform,linked,marker),statePath=path.join(storage,workflow.id,'state.json');
+  Object.assign(workflow,{base:before,active:null,status:'ready',next:'review',pending:[],seen:[],corrections:0});
+  workflow.brief.base=before;workflow.brief.repository=linked;
+  if(platform==='codex')workflow.brief.sandbox='danger-full-access';
+  else {workflow.brief.permissionMode='acceptEdits';fs.writeFileSync(path.join(home,'settings.json'),'{}');}
+  fs.writeFileSync(statePath,JSON.stringify(workflow));
+  writeCase={marker,dispatched:false,file:path.join(linked,'DEFAULT_WRITE.txt'),content:'Default writer\n',command:"printf 'Default writer\\n' > DEFAULT_WRITE.txt && printf CX_DEFAULT_WRITE_DONE"};
+  runtimeCase={platform,headOf:()=>gitIn(linked,['rev-parse','HEAD']),phases:{marker,reviews:0,gates:{}}};
+  try {
+    const outcome=await run(workflow.id);
+    assert.equal(writeCase.dispatched,true);
+    assert.equal(outcome.status,'completed',outcome.error);
+    const after=gitIn(linked,['rev-parse','HEAD']);
+    assert.notEqual(after,before);assert.equal(outcome.accepted.head,after);
+    assert.equal(outcome.lastRuntimeCommit.sha,after);assert.equal(outcome.lastRuntimeCommit.paths,1);
+    assert.equal(gitIn(linked,['show','-s','--format=%an <%ae>',after]),'CX Fixture <fixture@example.invalid>');
+    assert.equal(gitIn(linked,['show','--name-status','--format=',after]),'A\tDEFAULT_WRITE.txt');
+    assert.equal(fs.readFileSync(writeCase.file,'utf8'),'Default writer\n');
+    assert.equal(gitIn(linked,['status','--porcelain']),'');
+    const events=fs.readFileSync(path.join(storage,workflow.id,'events.jsonl'),'utf8').split('\n').filter(Boolean).map(JSON.parse).map(row=>row.kind);
+    assert.ok(events.indexOf('implementer-result')>=0&&events.indexOf('implementer-result')<events.indexOf('runtime-commit'),'Result recorded before the runtime commit');
+    if(fixtureError)throw fixtureError;
+    console.log(`PASS ${platform}: the default native implementer's uncommitted write (${platform==='claude'?'acceptEdits, no Bash allowance':'exec command, no commit'}) is committed by the runtime and the coordinator approves the new HEAD.`);
+  } finally {writeCase=undefined;runtimeCase=undefined;}
 }
 
 // The owner's independent conversation stays responsive and isolated while the

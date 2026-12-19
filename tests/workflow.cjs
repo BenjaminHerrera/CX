@@ -28,6 +28,9 @@ let input='';process.stdin.on('data',x=>input+=x);process.stdin.on('end',()=>{
  if(process.env.CX_FIXTURE_MODE==='descendant' && role==='implementer'){require('node:child_process').spawn(process.execPath,['-e',"process.on('SIGTERM',()=>{});require('node:fs').writeFileSync(process.env.CX_FIXTURE_DESCENDANT,String(process.pid));setInterval(()=>{},1000)"],{stdio:'ignore'});setInterval(()=>{},1000);return;}
  if(process.env.CX_FIXTURE_MODE==='sleep' && role==='implementer'){setInterval(()=>{},1000);return;}
  if(process.env.CX_FIXTURE_MODE==='fail' && role==='implementer')process.exit(1);
+ // A worker that answers SIGTERM with a well-formed result and exit 0.
+ if(process.env.CX_FIXTURE_MODE==='graceful' && role==='implementer'){fs.writeFileSync(path.join(process.cwd(),'graceful.txt'),'partial');console.log(JSON.stringify({type:'thread.started',thread_id:require('node:crypto').randomUUID()}));process.on('SIGTERM',()=>{console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'Stopped cleanly'}}));process.exit(0);});setInterval(()=>{},1000);return;}
+ if(process.env.CX_FIXTURE_MODE==='write' && role==='implementer')fs.writeFileSync(path.join(process.cwd(),'default writer.txt'),'Default writer\\n');
  // Observed native signatures: Codex 0.178.0 usage-limit and 401 turn failures.
  if(['limit','auth'].includes(process.env.CX_FIXTURE_MODE) && role==='coordinator'){fs.writeFileSync(process.env.CX_FIXTURE_COUNT,String(Number(fs.existsSync(process.env.CX_FIXTURE_COUNT)?fs.readFileSync(process.env.CX_FIXTURE_COUNT):0)+1));console.log(JSON.stringify({type:'turn.started'}));console.log(JSON.stringify({type:'turn.failed',error:{message:process.env.CX_FIXTURE_MODE==='limit'?'You\u2019ve hit your usage limit. Upgrade to Pro or try again later. token=sk-SECRETSECRET1234':'unexpected status 401 Unauthorized: Incorrect API key provided'}}));process.exit(1);}
  const head=cp.execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim();
@@ -145,13 +148,82 @@ await test('pause and cancel interrupt owned workers and preserve dirty work',as
  reset('sleep');const state=fixture();const running=workflow.run(state.id);
  for(let i=0;i<100;i++){await new Promise(r=>setTimeout(r,20));const current=JSON.parse(fs.readFileSync(path.join(storage,state.id,'state.json')));if(current.active?.phase==='implement'&&current.active.pid)break;}
  fs.writeFileSync(path.join(repo,'dirty'),'preserved');await workflow.main([action,state.id]);
- const result=await running;assert.equal(result.status,action==='pause'?'paused':'cancelled');assert.equal(fs.readFileSync(path.join(repo,'dirty'),'utf8'),'preserved');fs.unlinkSync(path.join(repo,'dirty'));
+ const result=await running;assert.equal(result.status,action==='pause'?'paused':'cancelled');assert.equal(fs.readFileSync(path.join(repo,'dirty'),'utf8'),'preserved');
+ assert.equal(git(['rev-parse','HEAD']),head,'An interrupted implementer is never committed');assert.equal(result.lastRuntimeCommit,undefined);assert(!fs.readdirSync(path.join(storage,state.id)).some(name=>name.startsWith('implementer-')));fs.unlinkSync(path.join(repo,'dirty'));
  if(action==='pause'){await workflow.main(['recover',state.id,'--reconciled']);}
  }
 });
 await test('terminal controls and rejected runs preserve recorded watcher identity',async()=>{
  const state=fixture();state.status='completed';fs.writeFileSync(path.join(storage,state.id,'state.json'),JSON.stringify(state));await assert.rejects(workflow.main(['pause',state.id]),/Terminal/);await assert.rejects(workflow.main(['resume',state.id]),/cannot resume/);
  state.status='needs-recovery';state.watcher=123456789;fs.writeFileSync(path.join(storage,state.id,'state.json'),JSON.stringify(state));await assert.rejects(workflow.run(state.id),/recovery/);assert.equal(JSON.parse(fs.readFileSync(path.join(storage,state.id,'state.json'))).watcher,state.watcher);
+});
+await test('the runtime commits a default implementer\'s uncommitted changes after its recorded result',async()=>{
+ reset('write');const state=fixture();
+ try{
+  const result=await workflow.run(state.id);
+  assert.equal(result.status,'completed',result.error);
+  const after=git(['rev-parse','HEAD']);assert.notEqual(after,head);assert.equal(result.accepted.head,after);
+  assert.equal(result.lastRuntimeCommit.sha,after);assert.equal(result.lastRuntimeCommit.paths,1);assert.equal(result.lastRuntimeCommit.slot,null);
+  assert.equal(git(['show','--name-status','--format=%an%n%s',after]),'Fixture\nCX workflow '+state.id.slice(0,8)+': local-task (implementation '+result.lastRuntimeCommit.action.slice(0,8)+')\n\nA\tdefault writer.txt');
+  assert.equal(git(['status','--porcelain']),'');
+  const record=JSON.parse(fs.readFileSync(path.join(storage,state.id,'implementer-'+result.lastRuntimeCommit.action+'.json')));
+  assert.equal(record.action,result.lastRuntimeCommit.action);assert.equal(record.head,head);assert.match(record.report,/Implemented no-op fixture/);
+  const kinds=fs.readFileSync(path.join(storage,state.id,'events.jsonl'),'utf8').trim().split('\n').map(line=>JSON.parse(line).kind);
+  assert(kinds.indexOf('implementer-result')>=0&&kinds.indexOf('implementer-result')<kinds.indexOf('runtime-commit'));
+  const inputs=fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8').trim().split('\n').map(JSON.parse);
+  assert.deepEqual(inputs.map(row=>row.role),['coordinator','implementer','coordinator']);
+ }finally{git(['reset','-q','--hard',head]);git(['clean','-qfd']);}
+});
+await test('a refused default runtime commit resumes on ordinary recovery from the recorded result only',async()=>{
+ reset('write');const state=fixture(),file=path.join(storage,state.id,'state.json');
+ const saved={global:process.env.GIT_CONFIG_GLOBAL,nosystem:process.env.GIT_CONFIG_NOSYSTEM};
+ const noIdentity=()=>{git(['config','--unset','user.name']);git(['config','--unset','user.email']);process.env.GIT_CONFIG_GLOBAL='/dev/null';process.env.GIT_CONFIG_NOSYSTEM='1';};
+ const identity=()=>{git(['config','user.email','fixture@example.invalid']);git(['config','user.name','Fixture']);if(saved.global===undefined)delete process.env.GIT_CONFIG_GLOBAL;else process.env.GIT_CONFIG_GLOBAL=saved.global;if(saved.nosystem===undefined)delete process.env.GIT_CONFIG_NOSYSTEM;else process.env.GIT_CONFIG_NOSYSTEM=saved.nosystem;};
+ try{
+  noIdentity();
+  const result=await workflow.run(state.id);
+  assert.equal(result.status,'needs-recovery');assert.match(result.error,/No Git author identity/);assert.equal(result.active.phase,'implement');
+  assert.equal(git(['rev-parse','HEAD']),head);assert.equal(git(['status','--porcelain']),'?? "default writer.txt"');assert.equal(git(['diff','--cached','--name-only']),'');
+  const record=path.join(storage,state.id,'implementer-'+result.active.id+'.json');assert(fs.existsSync(record));
+  // A repeated refusal writes nothing.
+  const before=fs.readFileSync(file,'utf8');
+  await assert.rejects(workflow.main(['recover',state.id,'--reconciled']),/No Git author identity/);
+  assert.equal(fs.readFileSync(file,'utf8'),before);assert.equal(git(['rev-parse','HEAD']),head);assert.equal(git(['diff','--cached','--name-only']),'');
+  identity();
+  // A changed record is refused, never committed.
+  const original=fs.readFileSync(record,'utf8');fs.writeFileSync(record,JSON.stringify({...JSON.parse(original),revision:2}));
+  await assert.rejects(workflow.main(['recover',state.id,'--reconciled']),/Implementer result record changed/);
+  assert.equal(fs.readFileSync(file,'utf8'),before);assert.equal(git(['rev-parse','HEAD']),head);
+  fs.writeFileSync(record,original);
+  await workflow.main(['recover',state.id,'--reconciled']);
+  const recovered=JSON.parse(fs.readFileSync(file,'utf8')),after=git(['rev-parse','HEAD']);
+  assert.equal(recovered.status,'ready');assert.equal(recovered.next,'review');assert.equal(recovered.implemented,true);assert.equal(recovered.active,null);
+  assert.equal(recovered.report,JSON.parse(original).report);assert.equal(recovered.corrections,0);
+  assert.notEqual(after,head);assert.equal(recovered.lastRuntimeCommit.sha,after);assert.equal(recovered.lastRuntimeCommit.paths,1);assert.equal(git(['status','--porcelain']),'');
+  const done=await workflow.run(state.id);assert.equal(done.status,'completed',done.error);assert.equal(done.accepted.head,after);
+  const inputs=fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8').trim().split('\n').map(JSON.parse);
+  assert.deepEqual(inputs.map(row=>row.role),['coordinator','implementer','coordinator'],'Recovery never re-runs the implementer');
+ }finally{identity();git(['reset','-q','--hard',head]);git(['clean','-qfd']);}
+});
+await test('an interrupted default implementer that exits 0 is neither recorded nor committed',async()=>{
+ reset('graceful');const state=fixture(),file=path.join(storage,state.id,'state.json');const running=workflow.run(state.id);
+ try{
+  for(let i=0;i<200;i++){await new Promise(r=>setTimeout(r,20));const current=JSON.parse(fs.readFileSync(file));if(current.active?.phase==='implement'&&current.active.pid&&fs.existsSync(path.join(repo,'graceful.txt')))break;}
+  await workflow.main(['pause',state.id]);const result=await running;
+  assert.equal(result.status,'paused');assert.equal(result.active.phase,'implement');assert.equal(result.lastRuntimeCommit,undefined);
+  assert.equal(git(['rev-parse','HEAD']),head);assert.equal(git(['status','--porcelain']),'?? graceful.txt');
+  assert(!fs.readdirSync(path.join(storage,state.id)).some(name=>name.startsWith('implementer-')));
+ }finally{await running.catch(()=>{});fs.rmSync(path.join(repo,'graceful.txt'),{force:true});}
+});
+await test('an unrecorded default implementation is never committed by recovery',async()=>{
+ const state=fixture();state.status='needs-recovery';state.active={id:randomUUID(),phase:'implement',head,events:[]};
+ fs.writeFileSync(path.join(storage,state.id,'state.json'),JSON.stringify(state));fs.writeFileSync(path.join(repo,'unproven'),'keep');
+ try{
+  await workflow.main(['recover',state.id,'--reconciled']);
+  const recovered=JSON.parse(fs.readFileSync(path.join(storage,state.id,'state.json')));
+  assert.equal(recovered.status,'ready');assert.equal(recovered.implemented,undefined);assert.equal(recovered.lastRuntimeCommit,undefined);
+  assert.equal(git(['rev-parse','HEAD']),head);assert.equal(git(['status','--porcelain']),'?? unproven');
+ }finally{fs.unlinkSync(path.join(repo,'unproven'));}
 });
 await test('worker failure retains interrupted action for explicit recovery',async()=>{
  reset('fail');const result=await workflow.run(fixture().id);assert.equal(result.status,'needs-recovery');assert.equal(result.active.phase,'implement');assert(!result.accepted);

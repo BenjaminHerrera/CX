@@ -10,13 +10,14 @@ during owner-authorized release preparation.
 - Escalate native usage-limit and authentication failures with a bounded reason,
   keeping work and counters and never retrying, and redact token-shaped strings
   from runtime errors and reports.
-- Commit what a native writer leaves uncommitted from the CX runtime after a
-  proven completion: owned paths only, staged explicitly, with hooks disabled and
+- Commit what an implementer (the default exec/print implementer or a native
+  worker) leaves uncommitted from the CX runtime after a proven completion: owned paths only, staged explicitly, with hooks disabled and
   the repository's configured identity. Ordinary Claude and Codex permissions
   cannot commit in a linked worktree, and CX does not widen them.
 - Rescan for leftover processes forked during a stop, for up to three rounds.
 - Retry a refused runtime commit on ordinary recovery for a proven completion:
-  batch proofs are saved before the commit.
+  a default implementer's result record and batch proofs are saved before the
+  commit.
 - Let `cancel` and `recover --reconciled --stop-leftovers` stop a crashed
   workflow's own leftover processes, verified by marker or launcher relation
   and start time, with SIGTERM then SIGKILL, a verified reap and a journal entry.

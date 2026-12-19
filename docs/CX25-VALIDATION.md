@@ -801,6 +801,21 @@ Ordinary-permission writer observations (`…_POLICY=ordinary`, `write` and
     configured. Once an identity is configured, ordinary recovery commits and
     reaches review with `implemented`. A non-owned dirty path in a batch
     refuses with nothing written.
+- The default (exec/print) implementer, without `workers`, gets the same runtime
+  commit. Its completion is proven by a successful native exit with a parsed
+  final result, no interruption, and a saved `implementer-<action>.json` written
+  before the commit. Offline (`tests/workflow.cjs`): the runtime commits a
+  default implementer's untracked file (a name with a space) and the workflow
+  completes on the new HEAD; a refused commit (no identity) stops in
+  `needs-recovery`, a repeated recovery refuses without writing, a changed
+  record refuses, and with an identity ordinary recovery commits and returns to
+  review without re-running the implementer; an unrecorded implementation and
+  an interrupted implementer that exits 0 are never committed. Native synthetic
+  (`tests/workflow-native.cjs` "the default native implementer's uncommitted
+  write…"): a production `run()` in a linked worktree where Claude with
+  `acceptEdits` and no Bash allowance only uses Write, and Codex (disposable
+  `danger-full-access`) writes without committing; both reach `completed` with
+  one `runtime-commit` by the repository identity.
 - Codex with `sandbox: workspace-write` cannot be evaluated in this container.
   Bubblewrap cannot create user namespaces ("No permissions to create new
   namespace"), so every command fails before running. This is an environment
@@ -840,7 +855,7 @@ clause has no evidence yet. Partial evidence is never counted as met.
 
 | # | Definition-of-Done item | Evidence | Status | Gap |
 |---|---|---|---|---|
-| 1 | Both CLIs expose the skill and run an authorized task with one coordinator and dispatchable implementers on the selected platform/profile | `tests/workflow-native.cjs` "the native CLI discovers the packaged cx-workflow skill…" on both CLIs, from source and from both extracted editions; `tests/workflow.cjs` "fresh implementer and resumed coordinator complete exact-SHA review"; native dispatch `positive`/`batch`/`write` cells; Claude ordinary `acceptEdits` writers complete through the runtime commit | Needs live evidence | Codex ordinary `workspace-write` cannot be evaluated in this container (Bubblewrap); real selected profiles and plans are L3/L4 |
+| 1 | Both CLIs expose the skill and run an authorized task with one coordinator and dispatchable implementers on the selected platform/profile | `tests/workflow-native.cjs` "the native CLI discovers the packaged cx-workflow skill…" on both CLIs, from source and from both extracted editions; `tests/workflow.cjs` "fresh implementer and resumed coordinator complete exact-SHA review"; native dispatch `positive`/`batch`/`write` cells; Claude ordinary `acceptEdits` writers, native-worker and default-implementer, complete through the runtime commit | Needs live evidence | Codex ordinary `workspace-write` cannot be evaluated in this container (Bubblewrap); real selected profiles and plans are L3/L4 |
 | 2 | Discussion launches no workers; the brief records scope, acceptance and authority; scope changes and unresolved decisions return to the owner | `tests/workflow.cjs` "discussion requires authorization and validates scope/actions", "read-only brief validation records original instructions without dispatch", "explicit brief revisions retain context…", "a blocked verdict for a scope change returns to the owner without dispatch; the owner declines or authorizes"; owner notice for `blocked` in `tests/workflow-sessions.cjs` | Met offline | None within the item |
 | 3 | Fresh-context input for Issue B excludes Issue A and parent history, keeps instructions, decisions and brief; resume keeps its own continuity | `tests/workflow-native.cjs` (both CLIs); native dispatch child-input marker checks; [Codex Native Worker Preview](#codex-native-worker-preview) | Met with actual native synthetic provider | Sizes are input bytes, not token or quota usage |
 | 4 | The main session stays responsive while implementation, testing, review and CI waiting progress elsewhere; main gets bounded summaries | `tests/workflow-native.cjs` "independent native conversation stays responsive and isolated during implementation, checks and review" and "unrelated native conversation stays isolated during GitHub wait…" on both CLIs; `tests/workflow-parent-native.cjs`; `tests/workflow-parent-claude-managed-native.cjs`; projection bounds in `tests/workflow-sessions.cjs` | Needs live evidence | A real native conversation stands in for the owner's main session; the owner's actual main CX session is L5 |
@@ -932,8 +947,9 @@ secrets, and name who ran the step.
   - Claude: `permissionMode` omitted or `acceptEdits`, with and without
     `Bash(git add:*)` and `Bash(git commit:*)` allowed.
 
-  Report whether the worker committed itself or the CX runtime recorded a
-  `runtime-commit`, and whether the workflow completed.
+  Run it once with the default implementer (no `workers`) and once with a
+  native worker. Report whether the worker committed itself or the CX runtime
+  recorded a `runtime-commit`, and whether the workflow completed.
 - **L4 Subscription tiers.** Run L3 with one worker and with
   `workers.maxConcurrent: 2` on each of: the Codex entry plan and a higher plan,
   and the Claude entry plan and a higher plan. Report each plan, model and any

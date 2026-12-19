@@ -182,8 +182,8 @@ undo history, project, environment or server changes made while running it.
 ## Issue Workflow Preview
 
 When upgrading an existing preview:
-- Native writers may now leave changes uncommitted: after a proven completion, the
-  CX runtime commits them without running hooks, using the repository's
+- Implementers, default and native workers alike, may now leave changes
+  uncommitted: after a proven completion, the CX runtime commits them without running hooks, using the repository's
   configured `user.name` and `user.email`. Configure an identity in repositories
   used with workflows.
 - `recover ID --reconciled` adds `--stop-leftovers` (stop a crashed workflow's own
