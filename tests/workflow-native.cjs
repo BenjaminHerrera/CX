@@ -62,7 +62,16 @@ async function handle(request, response) {
   if(request.url.includes('responses'))assert.equal(request.headers.authorization,'Bearer disposable-fixture-key','Managed Codex native calls use the selected disposable provider');
   for await (const chunk of request) chunks.push(chunk);
   const body = JSON.parse(Buffer.concat(chunks).toString() || '{}');
-  const reply = JSON.stringify({action:runtimeCase?.finalAction || (runtimeCase?.changed ? 'blocked' : 'wait'),
+  // Phase responsiveness: answer the workflow's coordinator in sequence and hold
+  // its implementer turn and second review until the test releases them.
+  const phases=runtimeCase?.phases,serialized=JSON.stringify(body);let phaseAction;
+  if(phases&&serialized.includes(phases.marker)&&!request.url.includes('count_tokens')){
+    const role=serialized.includes('role implementer.')?'implementer':serialized.includes('role coordinator.')?'coordinator':null;
+    if(role==='coordinator'){phases.reviews++;phaseAction=phases.reviews===1?'implement':'approve';}
+    const gate=role==='implementer'?phases.gates.implement:role==='coordinator'&&phases.reviews===2?phases.gates.review:null;
+    if(gate&&!gate.done){gate.arrived=true;await gate.released;gate.done=true;}
+  }
+  const reply = JSON.stringify({action:phaseAction||runtimeCase?.finalAction || (runtimeCase?.changed ? 'blocked' : 'wait'),
     head:runtimeCase?.head || head, summary:'Native fixture review record', feedback:''});
   let commandTool;
   if (writeCase && !writeCase.dispatched && JSON.stringify(body).includes('CX_ACTUAL_WRITE_MARKER')) {
@@ -321,6 +330,45 @@ async function check(platform, endpoint) {
   }
   await checkGithub(platform,endpoint,home,workspace,storage,actualHead);
   await checkTerminalRelease(platform,workspace,storage,actualHead);
+  await checkPhaseResponsiveness(platform,workspace,storage,actualHead);
+}
+
+// The owner's independent conversation stays responsive and isolated while the
+// workflow is mid-implementation, mid-check and mid-review: each foreground turn
+// completes while the workflow's own request or check is still held open.
+async function checkPhaseResponsiveness(platform,workspace,storage,actualHead) {
+  const marker='CX_PHASE_RESPONSIVENESS_MARKER',workflow=state(platform,workspace,marker),statePath=path.join(storage,workflow.id,'state.json');
+  const release=path.join(storage,workflow.id+'-check-release'),started=path.join(storage,workflow.id+'-check-started');
+  Object.assign(workflow,{base:actualHead,active:null,status:'ready',next:'review',pending:[],seen:[],corrections:0});
+  workflow.brief.base=actualHead;workflow.brief.actions=['implement','check'];
+  workflow.brief.checks=[{name:'Held phase check',argv:[process.execPath,'-e',"const fs=require('fs'),[release,started]=process.argv.slice(1),end=Date.now()+45000;fs.writeFileSync(started,'1');(function wait(){if(fs.existsSync(release))process.exit(0);if(Date.now()>end)process.exit(1);setTimeout(wait,50);})();",release,started]}];
+  fs.writeFileSync(statePath,JSON.stringify(workflow));
+  const gate=()=>{const value={arrived:false,done:false};value.released=new Promise(resolve=>{value.release=resolve;});return value;};
+  runtimeCase={platform,head:actualHead,phases:{marker,reviews:0,gates:{implement:gate(),review:gate()}}};
+  const gates=runtimeCase.phases.gates,timings={};
+  const foreground=async(topic,stillHeld)=>{
+    const other=state(platform,workspace,'CX_FOREGROUND_TOPIC_'+topic),before=requests.length,begun=Date.now();
+    await native(other,'coordinator',{head:actualHead,handoff:'CX_FOREGROUND_'+topic});timings[topic]=Date.now()-begun;
+    const input=requestContaining(platform,'CX_FOREGROUND_'+topic,before);
+    assert.ok(!input.includes(marker),'Independent conversation receives no workflow history during '+topic);
+    assert.ok(stillHeld(),'Workflow '+topic+' was still in progress when the independent turn completed');
+  };
+  const timeout=setTimeout(()=>{main(['cancel',workflow.id]).catch(()=>{});for(const value of Object.values(gates))value.release();fs.writeFileSync(release,'timeout');},90000);
+  const running=run(workflow.id);
+  try{
+    await until(()=>gates.implement.arrived,40000);assert.equal(JSON.parse(fs.readFileSync(statePath)).active.phase,'implement');
+    await foreground('IMPLEMENTATION',()=>!gates.implement.done);gates.implement.release();
+    await until(()=>fs.existsSync(started),40000);assert.equal(JSON.parse(fs.readFileSync(statePath)).active.phase,'review');
+    await foreground('CHECKS',()=>!fs.existsSync(release));fs.writeFileSync(release,'go');
+    await until(()=>gates.review.arrived,40000);
+    await foreground('REVIEW',()=>!gates.review.done);gates.review.release();
+    const outcome=await running;
+    assert.equal(outcome.status,'completed',outcome.error);assert.equal(outcome.checks[0].code,0);
+    for(const row of requests.filter(row=>row.platform===platform&&JSON.stringify(row.body).includes(marker)))
+      assert.ok(!JSON.stringify(row.body).includes('CX_FOREGROUND_'),'Workflow requests receive no foreground conversation history');
+    if(fixtureError)throw fixtureError;
+    console.log(`PASS ${platform}: independent native conversation stays responsive and isolated during implementation (${timings.IMPLEMENTATION} ms), checks (${timings.CHECKS} ms) and review (${timings.REVIEW} ms).`);
+  }finally{clearTimeout(timeout);for(const value of Object.values(gates))value.release();if(!fs.existsSync(release))fs.writeFileSync(release,'cleanup');await running.catch(()=>{});runtimeCase=undefined;}
 }
 
 async function checkTerminalRelease(platform,workspace,storage,actualHead) {
