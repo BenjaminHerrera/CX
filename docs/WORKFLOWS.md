@@ -221,8 +221,10 @@ Each actual native ID is published in workflow membership while running.
 
 The batch must start and finish with a clean Git tree. The resulting HEAD must
 descend from its accepted boundary, and every changed path in every new commit
-must belong to the sole writer. Analysis-only batches cannot change HEAD. Direct
-Claude editing tools additionally check the caller's declared file ownership.
+must belong to the sole writer. Analysis-only batches cannot change HEAD.
+History checks inspect every new commit against all of its parents, including
+merge resolutions, and compare raw NUL-delimited filenames without decoding them.
+Direct Claude editing tools additionally check the caller's declared file ownership.
 Shared shell access and ignored files are not isolated by this Git fence: selected
 native permissions remain authoritative, and same-user code is trusted. This is
 explicit ownership/integration in one issue worktree, not a shell sandbox.

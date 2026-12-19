@@ -691,6 +691,14 @@ Shared native shell access is not isolated by the Git fence; ignored files are
 outside that evidence. More workers, multiple writers and partial replay remain
 unsupported. Unknown consumed batches require reconciliation.
 
+The Git fence enumerates every new commit and uses merge-aware `diff-tree`
+evidence against every parent. Its filename records are NUL-delimited raw bytes,
+so embedded newlines or invalid UTF-8 cannot become different authorized paths.
+The 26-case offline batch suite includes ordinary owned merges, an analyst change
+introduced and restored through merge resolutions, a reverted newline-containing
+filename and non-UTF-8 history names. These checks cover intermediate history
+even when the final diff and worktree are clean.
+
 The source fixtures have optional `batch`, `batch-write` and `batch-interrupted`
 cases using the existing native-dispatch case environment variables. They hold
 both initial child requests to establish overlap, join requests to native

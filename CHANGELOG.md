@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Fix native batch ownership checks to audit merge changes against every parent
+  and preserve exact filename bytes through NUL-delimited Git records.
+
 - Add optional two-worker native batches with focused assignments, disjoint file
   ownership and at most one writer in the issue worktree. Join both native
   completions, verify committed Git changes against ownership, then run checks

@@ -4,7 +4,20 @@ const fs=require('node:fs'),path=require('node:path'),{spawnSync}=require('node:
 const native=require('./cx-workflow-native-spawn.cjs'),common=require('./cx-workflow-parent.cjs');
 const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 const id=value=>typeof value==='string'&&/^[A-Za-z0-9_-]{1,128}$/.test(value);
-function git(cwd,args){const r=spawnSync('git',['-C',cwd,...args],{encoding:'utf8',timeout:5000,maxBuffer:1048576});if(r.status!==0||r.error)throw Error('Batch Git evidence unavailable');return r.stdout;}
+function git(cwd,args,{raw=false,input}={}){const r=spawnSync('git',['-C',cwd,...args],{encoding:raw?undefined:'utf8',input,timeout:5000,maxBuffer:1048576});if(r.status!==0||r.error)throw Error('Batch Git evidence unavailable');return r.stdout;}
+function ownedPaths(worktree,args,allowed,input){
+  const output=git(worktree,args,{raw:true,input}),names=[];
+  for(let offset=0;offset<output.length;){
+    const end=output.indexOf(0,offset);
+    if(end<=offset)throw Error('Batch Git path records are incomplete');
+    // Compare raw filename bytes. Newlines and non-UTF-8 names are not record
+    // boundaries and cannot alias a different authorized filename on decoding.
+    const key=output.subarray(offset,end).toString('hex');
+    if(!allowed.has(key))throw Error('Concurrent worker changed a file outside writer ownership');
+    names.push(allowed.get(key));offset=end+1;
+  }
+  return names;
+}
 function assignments(value,brief){
   if(value===undefined)return null;
   if(!native.enabled(brief)||brief.workers.maxConcurrent!==2||!Array.isArray(value)||value.length!==2)throw Error('Two assignments require workers.maxConcurrent:2');
@@ -36,12 +49,15 @@ function prepare(state){const rows=assignments(state.active.assignments,state.br
 function fence(config){
   const rows=config.batch.assignments;paths(config.worktree,rows);clean(config.worktree);
   git(config.worktree,['merge-base','--is-ancestor',config.head,'HEAD']);
-  const writer=rows.find(row=>row.mode==='implementation'),allowed=new Set(writer?.files||[]),changed=git(config.worktree,['diff','--name-only','--no-renames','-z',config.head,'HEAD']).split('\0').filter(Boolean);
+  const writer=rows.find(row=>row.mode==='implementation'),allowed=new Map((writer?.files||[]).map(file=>[Buffer.from(file).toString('hex'),file]));
+  const changed=ownedPaths(config.worktree,['diff','--name-only','--no-renames','-z',config.head,'HEAD'],allowed);
   if(!writer&&git(config.worktree,['rev-parse','HEAD']).trim()!==config.head)throw Error('Analysis-only batch changed Git HEAD');
-  // Include every intermediate commit, so an out-of-scope edit cannot be hidden
-  // by reverting it before the final handoff.
-  const history=git(config.worktree,['log','--format=','--name-only','--no-renames','-z',config.head+'..HEAD']).split(/[\0\n]/).filter(Boolean);
-  if([...changed,...history].some(file=>!allowed.has(file)))throw Error('Concurrent worker changed a file outside writer ownership');
+  // Feed explicit commit IDs to diff-tree, with a separate diff against every
+  // merge parent. --no-commit-id leaves only NUL-terminated filename records.
+  // A later revert, including a merge resolution, cannot hide an earlier edit.
+  const commits=git(config.worktree,['rev-list',config.head+'..HEAD']);
+  if(commits&&!/^(?:(?:[a-f0-9]{40}|[a-f0-9]{64})\n)+$/.test(commits))throw Error('Batch Git commit evidence unavailable');
+  ownedPaths(config.worktree,['diff-tree','--stdin','--root','-r','--diff-merges=separate','--no-commit-id','--name-only','--no-renames','-z'],allowed,commits);
   return {head:git(config.worktree,['rev-parse','HEAD']).trim(),changed,ownershipDigest:native.digest(rows)};
 }
 function binding(config){return {schema:1,workflow:config.workflow,action:config.action,revision:config.revision,coordinator:config.coordinator,head:config.head,planDigest:native.digest(config.batch),generationDigest:native.digest(config.launcher)};}

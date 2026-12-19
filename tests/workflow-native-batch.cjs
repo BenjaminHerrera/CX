@@ -6,7 +6,7 @@ const root=fs.mkdtempSync(path.join(process.env.CX_TEST_TMP||os.tmpdir(),'cx-bat
 async function check(name,fn){await fn();count++;console.log('PASS '+name);}
 const run=(cwd,args)=>{const r=spawnSync('git',['-C',cwd,...args],{encoding:'utf8'});assert.equal(r.status,0,r.stderr);return r.stdout.trim();};
 function fixture({analysis=false,platform='codex'}={}){
-  const workflow=randomUUID(),action=randomUUID(),coordinator=randomUUID(),worktree=path.join(root,workflow,'repo'),directory=path.join(root,workflow,'native-'+action);fs.mkdirSync(worktree,{recursive:true});fs.mkdirSync(directory,{mode:0o700});run(worktree,['init','-q']);fs.writeFileSync(worktree+'/first.txt','first');fs.writeFileSync(worktree+'/second.txt','second');run(worktree,['add','.']);run(worktree,['-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qm','Initialize']);
+  const workflow=randomUUID(),action=randomUUID(),coordinator=randomUUID(),worktree=path.join(root,workflow,'repo'),directory=path.join(root,workflow,'native-'+action);fs.mkdirSync(worktree,{recursive:true});fs.mkdirSync(directory,{mode:0o700});run(worktree,['init','-q']);fs.writeFileSync(worktree+'/first.txt','first');fs.writeFileSync(worktree+'/second.txt','second');fs.writeFileSync(worktree+'/analysis.txt','analysis');run(worktree,['add','.']);run(worktree,['-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qm','Initialize']);
   const rows=[{name:'first',mode:analysis?'analysis':'implementation',files:['first.txt'],instructions:'OWN_FIRST_FOCUSED'},{name:'second',mode:'analysis',files:['second.txt'],instructions:'OWN_SECOND_FOCUSED'}],head=run(worktree,['rev-parse','HEAD']);
   const state={id:workflow,revision:1,coordinator,corrections:2,status:'ready',worktree,identity:{selected:'fixture'},brief:{platform,workers:{dispatch:'native',hookAuthorization:'authorize',maxConcurrent:2}},active:{id:action,phase:'implement',head,assignments:rows}};
   const args=runtime.batchArguments(state,{head,decisions:'Accepted decision'}),config={schema:1,platform,workflow,workflowDirectory:path.dirname(directory),action,revision:1,head,coordinator,corrections:2,worktree,briefDigest:native.digest(state.brief),identityDigest:native.digest(state.identity),launcher:common.processIdentity(),phase:'implement',batch:{assignments:rows,slots:args.map(row=>({name:row.name,argumentsDigest:native.digest(row.args)}))}},file=path.join(directory,'config.json');
@@ -15,6 +15,21 @@ function fixture({analysis=false,platform='codex'}={}){
   return {state,config,file,rows,args,save,event,git:args=>run(worktree,args),commit:()=>run(worktree,['-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qam','Worker Change'])};
 }
 async function children(f){const ids=[];for(let i=0;i<2;i++){await batch.pretool(f.config,f.file,f.event(i));const id=randomUUID();await batch.start(f.config,f.file,id);ids.push(id);}return ids;}
+function mergedHistory({analystResolution=false}={}){
+  const f=fixture(),main=f.git(['branch','--show-current']);
+  f.git(['config','user.name','Fixture']);f.git(['config','user.email','fixture@example.invalid']);
+  f.rows[0].files.push('writer-a.txt','writer-b.txt','writer-c.txt');
+  const commitFile=(name,text)=>{fs.writeFileSync(path.join(f.state.worktree,name),text);f.git(['add','--',name]);f.git(['commit','-qm','Owned Branch Change']);};
+  f.git(['branch','side-a']);commitFile('writer-a.txt','a');
+  f.git(['checkout','-q','side-a']);commitFile('writer-b.txt','b');
+  f.git(['checkout','-q',main]);f.git(['merge','--no-ff','--no-commit','side-a']);
+  if(analystResolution){fs.writeFileSync(f.state.worktree+'/second.txt','merge resolution changed analyst file');f.git(['add','--','second.txt']);}
+  f.git(['commit','-qm','First Merge']);
+  f.git(['checkout','-qb','side-b',f.config.head]);commitFile('writer-c.txt','c');
+  f.git(['checkout','-q',main]);f.git(['merge','--no-ff','--no-commit','side-b']);
+  if(analystResolution){fs.writeFileSync(f.state.worktree+'/second.txt','second');f.git(['add','--','second.txt']);}
+  f.git(['commit','-qm','Second Merge']);return f;
+}
 (async()=>{try{
  await check('default remains one and only explicit integer ceilings one or two validate',()=>{for(const maxConcurrent of [undefined,1,2])native.validate({platform:'codex',workers:{dispatch:'native',hookAuthorization:'authorize',...(maxConcurrent===undefined?{}:{maxConcurrent})}});for(const maxConcurrent of [0,3,'2',null,1.5])assert.throws(()=>native.validate({platform:'codex',workers:{dispatch:'native',hookAuthorization:'authorize',maxConcurrent}}));});
  await check('two assignments are optional and require owner-configured concurrency',()=>{const f=fixture();assert.equal(batch.assignments(undefined,f.state.brief),null);assert.equal(batch.assignments(f.rows,f.state.brief).length,2);assert.throws(()=>batch.assignments(f.rows,{...f.state.brief,workers:{dispatch:'native'}}));for(const rows of [[],[f.rows[0]],[...f.rows,f.rows[0]],f.rows.map(row=>({...row,mode:'implementation'}))])assert.throws(()=>batch.assignments(rows,f.state.brief));});
@@ -32,6 +47,28 @@ async function children(f){const ids=[];for(let i=0;i<2;i++){await batch.pretool
  await check('committed writer-owned changes pass the final fence',()=>{const f=fixture();fs.writeFileSync(f.state.worktree+'/first.txt','writer changed');f.commit();assert.deepEqual(batch.fence(f.config).changed,['first.txt']);});
  await check('dirty results and committed out-of-scope edits cannot integrate',()=>{for(const commit of [false,true]){const f=fixture();fs.writeFileSync(f.state.worktree+'/second.txt','wrong owner');if(commit)f.commit();assert.throws(()=>batch.fence(f.config));}});
  await check('reverted out-of-scope edits and analysis-only empty commits still refuse',()=>{const f=fixture();fs.writeFileSync(f.state.worktree+'/second.txt','wrong owner');f.commit();f.git(['revert','--no-commit','HEAD']);f.commit();assert.throws(()=>batch.fence(f.config));const a=fixture({analysis:true});a.git(['-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','--allow-empty','-qm','Forbidden']);assert.throws(()=>batch.fence(a.config));});
+ await check('owned branch changes and normal merge commits pass the history fence',()=>{
+  const f=mergedHistory();assert.deepEqual(batch.fence(f.config).changed,['writer-a.txt','writer-b.txt','writer-c.txt']);
+ });
+ await check('merge resolutions remain audited after another merge restores the analyst file',()=>{
+  for(const mode of ['off','combined','dense-combined','first-parent','separate']){
+   const f=mergedHistory({analystResolution:true});f.git(['config','log.diffMerges',mode]);
+   assert.equal(f.git(['status','--porcelain']),'');assert.equal(fs.readFileSync(f.state.worktree+'/second.txt','utf8'),'second');
+   assert.deepEqual(f.git(['diff','--name-only',f.config.head,'HEAD']).split('\n'),['writer-a.txt','writer-b.txt','writer-c.txt']);
+   assert.throws(()=>batch.fence(f.config),/outside writer ownership/);
+  }
+ });
+ await check('a reverted filename containing a newline remains one out-of-scope record',()=>{
+  const f=fixture(),name='first.txt\nsecond.txt';f.rows[0].files.push('second.txt');f.rows[1].files=['analysis.txt'];batch.assignments(f.rows,f.state.brief);
+  fs.writeFileSync(path.join(f.state.worktree,name),'one distinct unusual filename');f.git(['add','--',name]);f.commit();
+  f.git(['rm','-q','--',name]);f.commit();assert.equal(f.git(['status','--porcelain']),'');assert.equal(f.git(['diff','--name-only',f.config.head,'HEAD']),'');
+  assert.throws(()=>batch.fence(f.config),/outside writer ownership/);
+ });
+ await check('non-UTF-8 history filenames cannot alias an authorized replacement character',()=>{
+  const f=fixture(),name=Buffer.concat([Buffer.from(f.state.worktree+'/'),Buffer.from([0xff])]);f.rows[0].files.push('\ufffd');
+  fs.writeFileSync(name,'raw Git filename');f.git(['add','--all']);f.commit();fs.unlinkSync(name);f.git(['add','--all']);f.commit();
+  assert.equal(f.git(['diff','--name-only',f.config.head,'HEAD']),'');assert.throws(()=>batch.fence(f.config),/outside writer ownership/);
+ });
  await check('partial intent publication is retained and refuses replay',async()=>{const f=fixture();const file=batch.target(f.file,f.config.batch.slots[0],'intent');fs.writeFileSync(file+'.lock','');await assert.rejects(batch.pretool(f.config,f.file,f.event(0)));assert(batch.consumed(f.config,f.file));assert(fs.existsSync(file+'.lock'));});
  await check('unknown whole-batch outcomes refuse recovery without counter or intent changes',async()=>{const f=fixture();await children(f);f.state.active.nativeSpawn={file:f.file,phase:'implement',batch:true};process.env.CX_WORKFLOW_HOME=root;const before=JSON.stringify(f.state),intent=fs.readFileSync(batch.target(f.file,f.config.batch.slots[0],'intent'));assert.throws(()=>native.completion(f.state),/unresolved/);assert.equal(JSON.stringify(f.state),before);assert.deepEqual(fs.readFileSync(batch.target(f.file,f.config.batch.slots[0],'intent')),intent);});
  await check('exact whole-batch completion recovers only with both proofs and unchanged Git fence',async()=>{const f=fixture();const ids=await children(f),proofs=ids.map((child,i)=>({coordinator:f.config.coordinator,child,toolUseId:'tool_'+i}));f.state.active.nativeSpawn={file:f.file,phase:'implement',batch:true,parentCompleted:true,childCompleted:true,completionProof:proofs};const value={binding:batch.binding(f.config),proofs,fence:batch.fence(f.config),report:'bounded handoff'};common.atomic(path.join(path.dirname(f.file),'completion.json'),value);process.env.CX_WORKFLOW_HOME=root;assert.deepEqual(native.completion(f.state),value);f.state.active.nativeSpawn.childCompleted=false;assert.throws(()=>native.completion(f.state));f.state.active.nativeSpawn.childCompleted=true;fs.writeFileSync(f.state.worktree+'/first.txt','dirty');assert.throws(()=>native.completion(f.state));});
