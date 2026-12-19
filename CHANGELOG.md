@@ -2,9 +2,11 @@
 
 ## Unreleased
 
-- Stop a native implementation that leaves uncommitted changes with an explicit
-  reason instead of reviewing a tree that cannot be accepted, and document the
-  commit permissions ordinary Claude and Codex policies need.
+- Commit what a native writer leaves uncommitted from the CX runtime after a
+  proven completion: owned paths only, staged explicitly, with hooks disabled and
+  the repository's configured identity. Ordinary Claude and Codex permissions
+  cannot commit in a linked worktree, and CX does not widen them.
+- Rescan for leftover processes forked during a stop, for up to three rounds.
 - Let `cancel` and `recover --reconciled --stop-leftovers` stop a crashed
   workflow's own leftover processes, verified by marker or launcher relation
   and start time, with SIGTERM then SIGKILL, a verified reap and a journal entry.

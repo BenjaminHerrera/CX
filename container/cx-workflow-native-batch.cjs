@@ -58,6 +58,33 @@ function paths(worktree,rows){
   }
 }
 function clean(worktree,after=false){const dirty=git(worktree,['status','--porcelain=v1','-z','--untracked-files=all']);if(dirty)throw Error(after?'Concurrent dispatch left '+dirty.split('\0').filter(Boolean).length+' uncommitted path(s); the selected native permissions may not allow git commit in the linked issue worktree. Commit or clean them as the owner, or select a profile that allows commits, then recover':'Concurrent dispatch requires a clean issue worktree');}
+// After a proven native completion, the runtime (outside the native sandbox)
+// commits what the writer left uncommitted. It stages exactly the listed paths,
+// as raw bytes, and never runs hooks or fsmonitor: workers can edit tracked hook
+// scripts, which must not execute outside their sandbox. The repository's
+// configured identity is required; none is invented. Returns null when clean.
+function runtimeCommit(worktree,{owned=null,message}){
+  const run=(args,input)=>{const r=spawnSync('git',['-C',worktree,'-c','core.commitGraph=false','-c','core.hooksPath=/dev/null','-c','core.fsmonitor=false',...args],{input,env:gitEnv(),timeout:30000,maxBuffer:16777216});if(r.error||r.status!==0)throw Error('Runtime commit failed at git '+args.find(arg=>!arg.startsWith('-'))+': '+String(r.stderr||'').trim().split('\n')[0].slice(0,200));return r.stdout;};
+  const status=run(['status','--porcelain=v1','-z','--untracked-files=all','--no-renames']),records=[];
+  for(let offset=0;offset<status.length;){const end=status.indexOf(0,offset);if(end<offset+4)throw Error('Runtime commit status records are incomplete');records.push({code:status.subarray(offset,offset+2).toString('latin1'),path:status.subarray(offset+3,end)});offset=end+1;}
+  if(!records.length)return null;
+  const allowed=owned&&new Set(owned.map(file=>Buffer.from(file).toString('hex'))),label=raw=>JSON.stringify(raw.toString()).slice(0,120);
+  for(const {code,path:raw} of records){
+    if(/[TU]/.test(code))throw Error('Runtime commit refuses a type change or unmerged path: '+label(raw));
+    if(raw.toString('latin1').split('/').some(part=>!part||part==='.'||part==='..'))throw Error('Runtime commit refuses an unsafe path: '+label(raw));
+    if(allowed&&!allowed.has(raw.toString('hex')))throw Error('Concurrent worker changed a file outside writer ownership');
+    let stat=null;try{stat=fs.lstatSync(Buffer.concat([Buffer.from(worktree+'/'),raw]));}catch(error){if(error.code!=='ENOENT')throw error;}
+    if(stat&&(stat.isSymbolicLink()||stat.isDirectory()))throw Error('Runtime commit refuses a symlink, directory or submodule path: '+label(raw));
+  }
+  // Index-side modes catch gitlinks and symlinks even when the worktree path is gone.
+  for(const raw of [run(['diff','--cached','--raw','-z','--no-renames']),run(['diff','--raw','-z','--no-renames'])])for(let offset=0;offset<raw.length;){const end=raw.indexOf(0,offset),meta=raw.subarray(offset,end).toString('latin1'),pathEnd=raw.indexOf(0,end+1);if(end<0||pathEnd<0)throw Error('Runtime commit mode records are incomplete');
+    if(/^:(?:160000|120000) |^:\d{6} (?:160000|120000) /.test(meta))throw Error('Runtime commit refuses a submodule or symlink path: '+label(raw.subarray(end+1,pathEnd)));offset=pathEnd+1;}
+  try{run(['config','--get','user.name']);run(['config','--get','user.email']);}catch{throw Error('No Git author identity is configured for this repository; configure user.name and user.email, then recover');}
+  run(['--literal-pathspecs','add','--pathspec-from-file=-','--pathspec-file-nul'],Buffer.concat(records.flatMap(row=>[row.path,Buffer.from([0])])));
+  run(['commit','--no-verify','-q','-m',message]);
+  if(run(['status','--porcelain=v1','-z','--untracked-files=all']).length)throw Error('Runtime commit left the worktree dirty');
+  return {sha:run(['rev-parse','HEAD']).toString().trim(),paths:records.length};
+}
 function prepare(state){const rows=assignments(state.active.assignments,state.brief);paths(state.worktree,rows);clean(state.worktree);return rows;}
 // Every new commit since the accepted head may touch only writer-owned paths.
 // The final fence and a later sibling's creation guard both apply this audit.
@@ -164,4 +191,4 @@ function completion(state){
   if(config.platform==='claude')for(const row of children){const {slot,...start}=row;if(native.digest(common.record(target(info.file,slot,'stop')))!==native.digest(start))throw Error('Concurrent Claude stop requires reconciliation');}
   return value;
 }
-module.exports={assignments,prepare,paths,clean,history,fence,binding,authority,target,intent,starts,reserve,start,pretool,consumed,completion,once};
+module.exports={runtimeCommit,assignments,prepare,paths,clean,history,fence,binding,authority,target,intent,starts,reserve,start,pretool,consumed,completion,once};

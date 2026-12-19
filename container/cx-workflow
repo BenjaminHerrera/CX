@@ -241,24 +241,29 @@ function stopLeftovers(state) {
   for(let pid=process.pid,depth=0;pid>1&&depth<128;depth++){own.add(pid);pid=procStat(pid)?.ppid||0;}
   const comparable=!!launcher&&launcher.boot===self.boot&&launcher.namespace===self.namespace,occupant=comparable?procStat(launcher.pid):null,reused=!!occupant&&occupant.state!=='Z'&&occupant.start!==String(launcher.start);
   const related=pid=>{if(!comparable)return null;for(let current=pid,depth=0;current>1&&depth<128;depth++){const info=procStat(current);if(!info)return null;if(current===launcher.pid&&info.start===String(launcher.start))return 'ancestry';if(info.pgrp===launcher.pid||info.session===launcher.pid)return reused?'unverified':'generation';current=info.ppid;}return null;};
-  const targets=[],skipped=[];
-  for(const entry of fs.readdirSync('/proc').filter(name=>/^\d+$/.test(name))){
+  const targets=[],skipped=[],seen=new Set();
+  // A target can fork between the scan and its signal, so scan again after each
+  // stop, for at most three rounds; anything still found is reported as remaining.
+  const scan=()=>{const found=[];for(const entry of fs.readdirSync('/proc').filter(name=>/^\d+$/.test(name))){
     const pid=Number(entry);if(own.has(pid))continue;
     let owner;try{owner=fs.statSync('/proc/'+entry).uid;}catch(error){if(['ENOENT','ESRCH'].includes(error.code))continue;throw error;}
     const info=owner===uid?procStat(pid):null;if(!info||info.state==='Z')continue;
     let status;try{status=environState(pid,marker);}catch(error){if(!['EACCES','EPERM'].includes(error.code))throw error;status='unknown';}
     if(status==='gone'||status==='foreign')continue;
     const relation=status==='marked'?'marked':related(pid);
-    if(relation==='unverified'){if(skipped.length<16)skipped.push({pid,start:info.start,reason:'launcher-pid-reused'});continue;}
-    if(relation)targets.push({pid,start:info.start,reason:relation,signals:[]});
-  }
+    if(relation==='unverified'){if(skipped.length<16&&!skipped.some(row=>row.pid===pid))skipped.push({pid,start:info.start,reason:'launcher-pid-reused'});continue;}
+    if(relation&&!seen.has(pid+':'+info.start))found.push({pid,start:info.start,reason:relation,signals:[]});
+  }return found;};
   const live=row=>{const info=procStat(row.pid);return !!info&&info.start===row.start&&info.state!=='Z';};
-  const grace=ms=>{const end=Date.now()+ms;while(Date.now()<end&&targets.some(live))Atomics.wait(environPause,0,0,25);};
-  for(const [signal,ms] of [['SIGTERM',3000],['SIGKILL',2000]]){
-    for(const row of targets)if(live(row)){try{process.kill(row.pid,signal);row.signals.push(signal.slice(3));}catch(error){if(error.code!=='ESRCH')throw error;}}
-    grace(ms);
+  for(let round=0;round<3;round++){
+    const batch=scan();if(!batch.length)break;for(const row of batch){seen.add(row.pid+':'+row.start);targets.push(row);}
+    const grace=ms=>{const end=Date.now()+ms;while(Date.now()<end&&batch.some(live))Atomics.wait(environPause,0,0,25);};
+    for(const [signal,ms] of [['SIGTERM',3000],['SIGKILL',2000]]){
+      for(const row of batch)if(live(row)){try{process.kill(row.pid,signal);row.signals.push(signal.slice(3));}catch(error){if(error.code!=='ESRCH')throw error;}}
+      grace(ms);
+    }
   }
-  for(const row of targets)row.outcome=live(row)?'remaining':'stopped';
+  for(const row of [...targets,...scan()]){if(!targets.includes(row))targets.push(row);row.outcome=live(row)?'remaining':'stopped';}
   const result={stopped:targets.filter(row=>row.outcome==='stopped').length,remaining:targets.filter(row=>row.outcome==='remaining').length,processes:targets.slice(0,32),skipped};
   if(targets.length||skipped.length)journal(state,'leftovers-stopped',result);
   return result;
@@ -518,6 +523,9 @@ async function native(state, role, context, signal) {
             ? nativeClaude.foregroundProof(spawnFile,batchResults.get(member.nativeId),claudeResult,slot)
             : await nativeSpawn.verifyCompletion(spawnFile,{cwd:state.worktree,baseFlags:[...(state.brief.profile?['--profile',state.brief.profile]:[])],dispatchText:prompt(state,role,context),workerText:args.message,child:member.id,slot}));
         }
+        // Both proofs are verified: commit the writer's owned leftovers, then fence.
+        const writerRow=spawnConfig.batch.assignments.find(row=>row.mode==='implementation');
+        recordRuntimeCommit(state,nativeBatch.runtimeCommit(spawnConfig.worktree,{owned:writerRow?.files||[],message:runtimeMessage(state,writerRow?.name)}),writerRow?.name||null);
         const fence=nativeBatch.fence(spawnConfig);
         for(const member of batchMembers.values())member.status='completed';
         state.active.nativeSpawn.childCompleted=true;state.active.nativeSpawn.completionProof=proofs;save(state);
@@ -542,7 +550,8 @@ async function native(state, role, context, signal) {
 // its parent turn complete but could not yet read the completed turns (for
 // example app-server lag under load), explicit recovery re-reads them. It
 // never re-runs a worker or a model turn, and it writes nothing on failure.
-const UNCOMMITTED=count=>'Native implementation left '+count+' uncommitted path(s). The selected native permissions may not allow git commit in the linked issue worktree (Claude needs Bash git add/commit approval; a Codex workspace-write sandbox cannot write the worktree gitdir). Commit or clean them as the owner, or select a profile that allows commits, then recover --reconciled.';
+const runtimeMessage=(state,slot)=>'CX workflow '+state.id.slice(0,8)+': '+String(state.brief.task).slice(0,72)+' (implementation '+state.active.id.slice(0,8)+(slot?' '+slot:'')+')';
+function recordRuntimeCommit(state,commit,slot){if(!commit)return;state.lastRuntimeCommit={sha:commit.sha,paths:commit.paths,slot,action:state.active.id,at:new Date().toISOString()};journal(state,'runtime-commit',state.lastRuntimeCommit);}
 const REVERIFIED_REPORT='Native completion was verified from native metadata during explicit recovery; the coordinator handoff text was not retained.';
 async function reverifyCompletion(state) {
   const info=state.active?.nativeSpawn;
@@ -688,10 +697,9 @@ async function run(id) {
       try {
         if(phase==='implement') {
           state.report = await native(state,nativeSpawn.enabled(state.brief)?'dispatcher':'implementer',{head,feedback:state.feedback,decisions:state.decisions},childController.signal);
-          // A native writer commits its own changes. Uncommitted changes usually mean the
-          // selected permissions did not allow git commit in the linked issue worktree.
-          // Stop with that reason rather than review a tree that cannot be accepted.
-          if(nativeSpawn.enabled(state.brief)){const dirty=git(state.worktree,['status','--porcelain']).split('\n').filter(Boolean).length;if(dirty)throw Error(UNCOMMITTED(dirty));}
+          // Ordinary native permissions often cannot commit in the linked worktree, so
+          // after a proven completion the runtime commits what the writer left.
+          if(nativeSpawn.enabled(state.brief))recordRuntimeCommit(state,nativeBatch.runtimeCommit(state.worktree,{message:runtimeMessage(state)}),null);
           state.implemented=true;state.next='review';state.checks=[];
         } else {
           state.checks=[];

@@ -49,22 +49,31 @@ Change `platform` to `claude` when the main session uses Claude. An optional
 or `permissionMode` (Claude: `manual`, `acceptEdits`, `plan`, `dontAsk`) records
 an explicit native policy. Omission uses native profile configuration; parent
 per-launch permission flags are not inherited. Optional `profile` selects a named
-Codex configuration profile; native account storage still comes from `CODEX_HOME`. A native writer must commit its own changes, and its
-issue worktree is a linked worktree. Its index and objects live under the main
-repository's `.git`, outside the worktree. With ordinary policies:
+Codex configuration profile; native account storage still comes from `CODEX_HOME`. A native writer may commit its own changes, but ordinary permissions often cannot.
+Its issue worktree is a linked worktree whose index and objects live under the
+main repository's `.git`, outside the worktree:
 
 - Claude `acceptEdits` lets the worker edit, but `git add` and `git commit` need
-  approval that a non-interactive worker cannot give. If workers should commit,
-  add `Bash(git add:*)` and `Bash(git commit:*)` to the selected profile's allow
-  list.
-- A Codex `workspace-write` sandbox cannot write that Git directory, so the commit
-  fails. CX does not widen the sandbox to it, because write access to `.git/hooks`
-  or `.git/config` would let sandboxed code run outside the sandbox later. Select
-  a profile that permits commits only if you accept that.
+  approval that a non-interactive worker cannot give.
+- A Codex `workspace-write` sandbox cannot write that Git directory.
 
-When a native implementation ends with uncommitted changes, CX stops in
-`needs-recovery` with that reason before review. The owner commits or cleans the
-changes, or changes the profile, and then recovers. This runtime
+CX does not widen native permissions. Instead, after a native implementation
+completes with verified proof, the CX runtime, which runs outside the native
+sandbox, commits what the writer left uncommitted:
+
+- It stages exactly the listed paths as raw bytes, never `-A` or `.`.
+- It refuses symlinks, gitlinks, type changes, unmerged and unsafe paths.
+- In a batch, it accepts only the writer's owned paths.
+- It commits with `--no-verify`, `core.hooksPath=/dev/null` and fsmonitor off.
+  Workers can edit tracked hook scripts, and those must not run outside the
+  sandbox. The workflow's required checks are where project checks run.
+- It uses the repository's configured `user.name` and `user.email`; it never
+  invents one.
+- It records a `runtime-commit` event and `lastRuntimeCommit` in `status`. The
+  coordinator then reviews an ordinary new HEAD.
+
+It never commits on interruption, abandonment, recovery or cancel. A refusal,
+including a missing identity, stops in `needs-recovery` with the reason. This runtime
 never silently bypasses approvals. No API key is required
 by the runtime; actual native login, organization and CLI restrictions still apply.
 

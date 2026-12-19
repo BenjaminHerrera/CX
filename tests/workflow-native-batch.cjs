@@ -247,6 +247,35 @@ function abandoned(f,window){
   const kinds=f.events().map(row=>row.kind);assert(kinds.indexOf('leftovers-stopped')>=0&&kinds.indexOf('leftovers-stopped')<kinds.indexOf('native-abandoned'));abandoned(f,'child-started');
   await assert.rejects(runtime.main(['recover',f.state.id,'--reconciled','--cleanup-only','--stop-leftovers']),/cannot be combined/);
  });
+ await check('the runtime commits exactly the writer leftovers, without hooks or an invented identity',async()=>{
+  const identity=f=>{f.git(['config','user.name','Fixture Owner']);f.git(['config','user.email','owner@example.invalid']);};
+  const single=fixture();identity(single);fs.writeFileSync(single.state.worktree+'/first.txt','changed');fs.writeFileSync(single.state.worktree+'/new file.txt','new');fs.unlinkSync(single.state.worktree+'/analysis.txt');
+  const made=batch.runtimeCommit(single.state.worktree,{message:'CX workflow test: single'});assert.equal(made.paths,3);assert.equal(single.git(['rev-parse','HEAD']),made.sha);assert.equal(single.git(['status','--porcelain']),'');
+  assert.deepEqual(single.git(['show','--name-status','--format=%an|%s','HEAD']).split('\n').filter(Boolean),['Fixture Owner|CX workflow test: single','D\tanalysis.txt','M\tfirst.txt','A\tnew file.txt']);
+  assert.equal(batch.runtimeCommit(single.state.worktree,{message:'nothing'}),null);
+  const owned=fixture();identity(owned);fs.writeFileSync(owned.state.worktree+'/first.txt','owned change');assert.equal(batch.runtimeCommit(owned.state.worktree,{owned:['first.txt'],message:'owned'}).paths,1);
+  const head=owned.git(['rev-parse','HEAD']);fs.writeFileSync(owned.state.worktree+'/first.txt','owned again');fs.writeFileSync(owned.state.worktree+'/second.txt','not owned');
+  assert.throws(()=>batch.runtimeCommit(owned.state.worktree,{owned:['first.txt'],message:'mixed'}),/outside writer ownership/);assert.equal(owned.git(['rev-parse','HEAD']),head);assert.equal(owned.git(['diff','--cached','--name-only']),'');
+  const hooked=fixture();identity(hooked);const marker=path.join(root,'hook-ran-'+randomUUID());fs.mkdirSync(hooked.state.worktree+'/.githooks');
+  for(const hook of ['pre-commit','commit-msg','post-commit'])fs.writeFileSync(hooked.state.worktree+'/.githooks/'+hook,'#!/bin/sh\necho '+hook+' >> "'+marker+'"\n',{mode:0o755});
+  hooked.git(['config','core.hooksPath','.githooks']);hooked.git(['add','.githooks']);hooked.git(['-c','core.hooksPath=/dev/null','commit','-qm','Track hooks']);
+  fs.writeFileSync(hooked.state.worktree+'/first.txt','runtime commit');batch.runtimeCommit(hooked.state.worktree,{message:'no hooks'});assert(!fs.existsSync(marker));
+  fs.writeFileSync(hooked.state.worktree+'/first.txt','plain commit');hooked.git(['commit','-qam','Plain']);assert.match(fs.readFileSync(marker,'utf8'),/pre-commit/);
+  const anonymous=fixture(),saved={HOME:process.env.HOME,GIT_CONFIG_GLOBAL:process.env.GIT_CONFIG_GLOBAL,GIT_CONFIG_NOSYSTEM:process.env.GIT_CONFIG_NOSYSTEM};
+  Object.assign(process.env,{HOME:root,GIT_CONFIG_GLOBAL:'/dev/null',GIT_CONFIG_NOSYSTEM:'1'});
+  try{fs.writeFileSync(anonymous.state.worktree+'/first.txt','no identity');assert.throws(()=>batch.runtimeCommit(anonymous.state.worktree,{message:'x'}),/No Git author identity is configured/);assert.equal(anonymous.git(['diff','--cached','--name-only']),'');}
+  finally{for(const [key,value] of Object.entries(saved))value===undefined?delete process.env[key]:process.env[key]=value;}
+  const linked=fixture();identity(linked);linked.git(['update-index','--add','--cacheinfo','160000,'+linked.git(['rev-parse','HEAD'])+',vendor']);assert.throws(()=>batch.runtimeCommit(linked.state.worktree,{message:'x'}),/submodule or symlink/);
+  const symlinked=fixture();identity(symlinked);fs.symlinkSync('first.txt',symlinked.state.worktree+'/alias');assert.throws(()=>batch.runtimeCommit(symlinked.state.worktree,{message:'x'}),/symlink/);
+ });
+ await check('leftover stopping rescans for a child forked during the stop',async()=>{
+  const f=await recoverable();await children(f);f.interrupt();
+  const forker=spawn(process.execPath,['-e',"process.on('SIGTERM',()=>{require('child_process').spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{detached:true,stdio:'ignore'}).unref();setTimeout(()=>process.exit(0),50);});setInterval(()=>{},1000)"],{detached:true,stdio:'ignore',env:{...process.env,CX_WORKFLOW_ID:f.state.id}});
+  await new Promise(r=>forker.once('spawn',r));await new Promise(r=>setTimeout(r,150));
+  await runtime.main(['cancel',f.state.id]);const [event]=f.events().filter(row=>row.kind==='leftovers-stopped');
+  assert.equal(event.processes.length,2);assert(event.processes.some(row=>row.pid===forker.pid));assert(event.processes.every(row=>row.outcome==='stopped'));assert.equal(event.remaining,0);
+  for(const row of event.processes)try{process.kill(row.pid,'SIGKILL');}catch{}
+ });
  await check('started, stopped and parent-completed batches record their observed window',async()=>{
   for(const [platform,window] of [['codex','child-started'],['codex','parent-completed'],['claude','child-stopped']]){
    const f=await recoverable({platform});await children(f);

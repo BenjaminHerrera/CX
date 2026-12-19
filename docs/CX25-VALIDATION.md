@@ -785,20 +785,26 @@ Ordinary-permission writer observations (`…_POLICY=ordinary`, `write` and
 
 - Claude with `permissionMode: acceptEdits` and no Write or Bash pre-allowance can
   edit, but `git add`/`git commit` require approval, which the non-interactive
-  worker cannot give. The change stays uncommitted. The workflow now stops in
-  `needs-recovery` right after implementation, with an explicit "uncommitted
-  path(s)" reason for a single worker. A batch stops at the fence with the same
-  reason. After the owner commits, a Codex batch re-verifies on ordinary
-  recovery. A Claude batch has no re-verification path, so it still needs
-  `--abandon-native`, which keeps the commit.
+  worker cannot give. After the proven completion the CX runtime commits the
+  writer's leftovers (one path; batch slot `first`), and both `write` and
+  `batch-write` reach `completed` with a clean tree and one `runtime-commit`
+  event. Offline checks cover these runtime-commit cases:
+  - a single-worker commit of a modified, an untracked and a deleted file;
+  - a batch owned-only commit, where a non-owned dirty path refuses with nothing
+    staged;
+  - a tracked `core.hooksPath` hook that a plain `git commit` runs but the
+    runtime commit does not;
+  - a missing identity refuses;
+  - a gitlink and a symlink refuse.
 - Codex with `sandbox: workspace-write` cannot be evaluated in this container.
   Bubblewrap cannot create user namespaces ("No permissions to create new
   namespace"), so every command fails before running. This is an environment
   limit, not a pass. On a host where the sandbox works, the linked worktree's
   index and objects live under the main repository's `.git`, outside the
   sandbox's writable roots, so commits are expected to fail and stop the same
-  way. CX deliberately does not add that directory to the writable roots.
-  The host-sandbox behavior remains owner live evidence.
+  way without the runtime commit. CX deliberately does not add that directory to
+  the writable roots; the runtime commit covers it. The host-sandbox behavior
+  remains owner live evidence.
 
 The source fixtures have optional `batch`, `batch-write` and `batch-interrupted`
 cases using the existing native-dispatch case environment variables. They hold
@@ -829,7 +835,7 @@ clause has no evidence yet. Partial evidence is never counted as met.
 
 | # | Definition-of-Done item | Evidence | Status | Gap |
 |---|---|---|---|---|
-| 1 | Both CLIs expose the skill and run an authorized task with one coordinator and dispatchable implementers on the selected platform/profile | `tests/workflow.cjs` "fresh implementer and resumed coordinator complete exact-SHA review"; `tests/workflow-native.cjs`; native dispatch `positive`/`batch`/`write` cells; skill packaging in `tests/smoke.mjs` | Needs live evidence | No test shows a native CLI discovering the packaged skill; writer cells use disposable full-access profiles; ordinary Codex sandbox unevaluated here (L1, L3, L4) |
+| 1 | Both CLIs expose the skill and run an authorized task with one coordinator and dispatchable implementers on the selected platform/profile | `tests/workflow.cjs` "fresh implementer and resumed coordinator complete exact-SHA review"; `tests/workflow-native.cjs`; native dispatch `positive`/`batch`/`write` cells; Claude `write`/`batch-write` with ordinary `acceptEdits` complete through the runtime commit; skill packaging in `tests/smoke.mjs` | Needs live evidence | No test shows a native CLI discovering the packaged skill; Codex ordinary `workspace-write` is unevaluated in this container (Bubblewrap cannot create namespaces) (L1, L3, L4) |
 | 2 | Discussion launches no workers; the brief records scope, acceptance and authority; scope changes and unresolved decisions return to the owner | `tests/workflow.cjs` "discussion requires authorization and validates scope/actions", "read-only brief validation records original instructions without dispatch", "explicit brief revisions retain context…", "all three correction rounds run, fourth verdict escalates" | Not met | No test of the coordinator `blocked` verdict, or of a coordinator-raised scope change or unresolved decision returning to the owner |
 | 3 | Fresh-context input for Issue B excludes Issue A and parent history, keeps instructions, decisions and brief; resume keeps its own continuity | `tests/workflow-native.cjs` (both CLIs); native dispatch child-input marker checks; [Codex Native Worker Preview](#codex-native-worker-preview) | Met with actual native synthetic provider | Sizes are input bytes, not token or quota usage |
 | 4 | The main session stays responsive while implementation, testing, review and CI waiting progress elsewhere; main gets bounded summaries | `tests/workflow-native.cjs` separate conversation during the GitHub wait; `tests/workflow-parent-native.cjs`; `tests/workflow-parent-claude-managed-native.cjs`; projection bounds in `tests/workflow-sessions.cjs` | Not met | The independent conversation is shown only during CI waiting, not during implementation, testing or review; delivery into the owner's real main session is live (L5) |
@@ -864,8 +870,8 @@ secrets, and name who ran the step.
   - Claude: `permissionMode` omitted or `acceptEdits`, with and without
     `Bash(git add:*)` and `Bash(git commit:*)` allowed.
 
-  Report whether the worker committed or CX stopped with the
-  uncommitted-changes reason.
+  Report whether the worker committed itself or the CX runtime recorded a
+  `runtime-commit`, and whether the workflow completed.
 - **L4 Subscription tiers.** Run L3 with one worker and with
   `workers.maxConcurrent: 2` on each of: the Codex entry plan and a higher plan,
   and the Claude entry plan and a higher plan. Report each plan, model and any
