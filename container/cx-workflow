@@ -373,12 +373,12 @@ function instructionSources(repository) {
 function batchArguments(state,context){const adapter=state.brief.platform==='claude'?nativeClaude:nativeSpawn;return state.active.assignments.map(assignment=>({name:assignment.name,args:adapter.argumentsFor(prompt(state,'implementer',{head:context.head,feedback:assignment.instructions,decisions:context.decisions,assignment}),state.active.id,assignment.name)}));}
 function prompt(state, role, context) {
   let instructions='';
-  const managed=process.env.CX_SSH_INSTRUCTIONS||'';if(Buffer.byteLength(managed)>16384||redact(managed)!==managed)throw Error('Managed workflow instructions exceed bounds or contain a credential');
+  const managed=process.env.CX_SSH_INSTRUCTIONS||'';if(Buffer.byteLength(managed)>16384||redactEnv(managed)!==managed)throw Error('Managed workflow instructions exceed bounds or contain a credential');
   if(managed)instructions+='\nManaged CX SSH context (shared serialized transport, not an inherited remote shell):\n'+managed+'\n';
   for(const source of state.instructions || []){
     const text=fs.readFileSync(source.path,'utf8');
     if(createHash('sha256').update(text).digest('hex')!==source.digest)throw Error('Applicable instructions changed; owner decision required');
-    if(redact(text)!==text)throw Error('Instruction source contains credential value');
+    if(redactEnv(text)!==text)throw Error('Instruction source contains credential value');
     instructions += `\nOriginal instruction source: ${source.path} (SHA256 ${source.digest}). Read through permitted native tools, honoring managed exclusions and permission policy; report a blocker if required instructions cannot be accessed.\n`;
   }
   if(Buffer.byteLength(instructions)>65536)throw Error('Applicable instructions exceed focused handoff limit');
@@ -634,12 +634,18 @@ function releaseTerminal(state) {
 }
 function finishOwnership(state){try{releaseTerminal(state);}catch{state.status='needs-recovery';state.error='History ownership cleanup requires explicit recovery';}}
 function restoreOwnership(state){const root=historyRoot(state);if(root)for(const row of state.sessions||[])if(row.id)workflowSessions.claim({root,agent:row.agent,id:row.id,workflowId:state.id,actionId:row.actionId});}
-// Remove secret environment values and token-shaped strings (the same patterns
-// the Sessions projection uses) from text the runtime stores or reports.
-function redact(text) {
+// Remove the values of secret environment variables. Credential detectors on
+// instruction sources use this alone: documentation that merely mentions a
+// bearer token or a password field is not a credential.
+function redactEnv(text) {
   text=String(text??'');
   for(const [key,value] of Object.entries(process.env)) if (/(TOKEN|SECRET|PASSWORD|API_KEY)$/.test(key) && value.length >= 8) text = text.split(value).join('[REDACTED]');
-  return text.replace(/(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,}|bearer\s+\S+)/gi,'[REDACTED]').replace(/((?:api[_-]?key|access[_-]?token|password|secret)\s*[:=]\s*)\S+/gi,'$1[REDACTED]');
+  return text;
+}
+// Text the runtime stores or reports also loses token-shaped strings (the same
+// patterns the Sessions projection uses).
+function redact(text) {
+  return redactEnv(text).replace(/(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,}|bearer\s+\S+)/gi,'[REDACTED]').replace(/((?:api[_-]?key|access[_-]?token|password|secret)\s*[:=]\s*)\S+/gi,'$1[REDACTED]');
 }
 function accept(state, decision, head) {
   if (decision.head !== head) throw Error('Review head does not match current implementation');

@@ -181,6 +181,14 @@ await test('a blocked verdict for a scope change returns to the owner without di
  await quiet(['revise',accepted.id,'--brief',unauthorized,'--authorize']);result=JSON.parse(fs.readFileSync(path.join(storage,accepted.id,'state.json')));assert.equal(result.revision,2);assert.deepEqual(result.brief.scope,['No-op','Parser refactor']);
  await quiet(['resume',accepted.id]);result=JSON.parse(fs.readFileSync(path.join(storage,accepted.id,'state.json')));assert.equal(result.status,'completed',result.error);assert.equal(implementers(),1);assert.equal(Number(fs.readFileSync(process.env.CX_FIXTURE_COUNT)),3);
 });
+await test('instruction credential detection refuses real secret values, not documentation about tokens',async()=>{
+ const {createHash}=require('node:crypto'),file=path.join(temp,'AGENTS-doc.md'),docs='Send `Authorization: Bearer <token>` and set password: <your password>; never commit sk-placeholder-example.\n';
+ fs.writeFileSync(file,docs);const state=fixture();state.instructions=[{path:file,digest:createHash('sha256').update(docs).digest('hex')}];
+ assert.match(workflow.prompt(state,'coordinator',{head}),/Original instruction source/);
+ const secret='FixtureSecretValue-1234567890',saved=process.env.FIXTURE_API_KEY;process.env.FIXTURE_API_KEY=secret;
+ try{const leaked=docs+'key '+secret+'\n';fs.writeFileSync(file,leaked);state.instructions=[{path:file,digest:createHash('sha256').update(leaked).digest('hex')}];assert.throws(()=>workflow.prompt(state,'coordinator',{head}),/credential value/);}
+ finally{saved===undefined?delete process.env.FIXTURE_API_KEY:process.env.FIXTURE_API_KEY=saved;}
+});
 await test('task ownership prevents duplicate coordinator starts',async()=>{
  reset();const briefFile=path.join(temp,'brief.json');fs.writeFileSync(briefFile,JSON.stringify({...baseBrief,task:'unique-start'}));
  const output=console.log;console.log=()=>{};try{await workflow.main(['start','--brief',briefFile,'--authorize']);await assert.rejects(workflow.main(['start','--brief',briefFile,'--authorize']),/already owned/);}finally{console.log=output;}
