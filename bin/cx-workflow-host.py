@@ -175,13 +175,15 @@ class Handler(socketserver.StreamRequestHandler):
         self.wfile.write((json.dumps(response)+'\n').encode())
 
 
-def control(registry, operation, workflow, reconciled=False, cleanup_only=False, abandon_native=False):
+def control(registry, operation, workflow, reconciled=False, cleanup_only=False, abandon_native=False, stop_leftovers=False):
     if not UUID.fullmatch(workflow) or operation not in ('status', 'events', 'pause', 'cancel', 'resume', 'recover'):
         raise ValueError('Invalid workflow control')
     if cleanup_only and (operation != 'recover' or not reconciled):
         raise ValueError('Cleanup-only recovery requires recover --reconciled')
     if abandon_native and (operation != 'recover' or not reconciled or cleanup_only):
         raise ValueError('Native abandonment requires recover --reconciled without --cleanup-only')
+    if stop_leftovers and (operation != 'recover' or not reconciled or cleanup_only):
+        raise ValueError('Stopping leftovers requires recover --reconciled without --cleanup-only')
     file = Path(registry) / (workflow+'.service.json')
     st = file.lstat()
     if not file.is_file() or file.is_symlink() or st.st_uid != os.getuid() or st.st_mode & 0o077 or st.st_size > 4096:
@@ -221,6 +223,8 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
         command += ['--reconciled']
         if cleanup_only:
             command += ['--cleanup-only']
+        if stop_leftovers:
+            command += ['--stop-leftovers']
         if abandon_native:
             command += ['--abandon-native']
     if operation == 'status' or operation == 'events':
@@ -263,7 +267,7 @@ def main():
         print(json.dumps(dict(ok=result == 0)))
         return result
     if sys.argv[1:2] == ['control']:
-        return control(sys.argv[2], sys.argv[3], sys.argv[4], '--reconciled' in sys.argv[5:], '--cleanup-only' in sys.argv[5:], '--abandon-native' in sys.argv[5:])
+        return control(sys.argv[2], sys.argv[3], sys.argv[4], '--reconciled' in sys.argv[5:], '--cleanup-only' in sys.argv[5:], '--abandon-native' in sys.argv[5:], '--stop-leftovers' in sys.argv[5:])
     args = sys.argv[1:]
     if args[:2] != ['docker', 'run']:
         raise ValueError('Expected launcher Docker arguments')

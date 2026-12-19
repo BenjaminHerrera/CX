@@ -64,6 +64,7 @@ async function generationWithDescendant(){
 function emptyEnviron(pid,times){const original=fs.readFileSync;let left=times;fs.readFileSync=function(file,...rest){if(file==='/proc/'+pid+'/environ'&&left!==0){if(left>0)left--;return Buffer.alloc(0);}return original.call(this,file,...rest);};return ()=>{fs.readFileSync=original;};}
 // A fake Codex app-server answering only the read-only completion RPCs from a JSON file.
 const FAKE_APP_SERVER="const fs=require('fs');let buffer='';process.stdin.on('data',chunk=>{buffer+=chunk;while(buffer.includes('\\n')){const n=buffer.indexOf('\\n'),line=buffer.slice(0,n);buffer=buffer.slice(n+1);const m=JSON.parse(line);if(m.id===undefined)continue;const d=JSON.parse(fs.readFileSync(process.env.CX_FAKE_APP_SERVER,'utf8'));let result={};if(m.method==='thread/read')result={thread:d.threads[m.params.threadId]};if(m.method==='thread/turns/list')result=d.turns[m.params.threadId];process.stdout.write(JSON.stringify({id:m.id,result})+'\\n');}});";
+const processIdentityLive=identity=>{const now=common.processIdentity(identity.pid);return !!now&&!now.zombie&&now.start===identity.start;};
 async function recoverable(options={}){
   process.env.CX_AGENT=options.platform||'codex';process.env.CX_WORKFLOW_HOME=root;
   const f=fixture(options),gone=await sleeper();await gone.stop();
@@ -119,7 +120,7 @@ function abandoned(f,window){
   await assert.rejects(batch.pretool(f.config,f.file,{...f.event(0),session_id:randomUUID(),tool_name:'exec_command'}),/start is not recorded yet; retry this tool call/);assert(Date.now()-started>=3400);
  });
  await check('committed writer-owned changes pass the final fence',()=>{const f=fixture();fs.writeFileSync(f.state.worktree+'/first.txt','writer changed');f.commit();assert.deepEqual(batch.fence(f.config).changed,['first.txt']);});
- await check('dirty results and committed out-of-scope edits cannot integrate',()=>{for(const commit of [false,true]){const f=fixture();fs.writeFileSync(f.state.worktree+'/second.txt','wrong owner');if(commit)f.commit();assert.throws(()=>batch.fence(f.config));}});
+ await check('dirty results and committed out-of-scope edits cannot integrate',()=>{for(const commit of [false,true]){const f=fixture();fs.writeFileSync(f.state.worktree+'/second.txt','wrong owner');if(commit)f.commit();assert.throws(()=>batch.fence(f.config),commit?/outside writer ownership/:/left 1 uncommitted path\(s\); the selected native permissions may not allow git commit/);}const p=fixture();fs.writeFileSync(p.state.worktree+'/first.txt','dirty before dispatch');assert.throws(()=>batch.prepare(p.state),/^Error: Concurrent dispatch requires a clean issue worktree$/);});
  await check('reverted out-of-scope edits and analysis-only empty commits still refuse',()=>{const f=fixture();fs.writeFileSync(f.state.worktree+'/second.txt','wrong owner');f.commit();f.git(['revert','--no-commit','HEAD']);f.commit();assert.throws(()=>batch.fence(f.config));const a=fixture({analysis:true});a.git(['-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','--allow-empty','-qm','Forbidden']);assert.throws(()=>batch.fence(a.config));});
  await check('owned branch changes and normal merge commits pass the history fence',()=>{
   const f=mergedHistory();assert.deepEqual(batch.fence(f.config).changed,['writer-a.txt','writer-b.txt','writer-c.txt']);
@@ -225,6 +226,26 @@ function abandoned(f,window){
   const s=f.saved(),kinds=f.events().map(row=>row.kind);
   assert.equal(s.active,null);assert.equal(s.implemented,true);assert.equal(s.next,'review');assert.equal(s.corrections,2);assert.match(s.report,/verified from native metadata during explicit recovery/);
   assert.equal(kinds.filter(kind=>kind==='native-completion-reverified').length,1);assert(!kinds.includes('native-abandoned'));
+ });
+ await check('cancel stops exactly this workflow\'s leftovers and keeps work, intents and locks',async()=>{
+  const g=await recoverable(),generation=await generationWithDescendant();g.config.launcher=generation.identity;g.save();await children(g);
+  fs.writeFileSync(g.state.worktree+'/dirty.txt','keep');const lock=path.resolve(g.state.worktree,g.git(['rev-parse','--git-path','index.lock']));fs.writeFileSync(lock,'');g.interrupt();
+  const intent=fs.readFileSync(batch.target(g.file,g.config.batch.slots[0],'intent'));
+  const stubborn=spawn(process.execPath,['-e',"process.on('SIGTERM',()=>{});setInterval(()=>{},1000)"],{detached:true,stdio:'ignore',env:{...process.env,CX_WORKFLOW_ID:g.state.id}});await new Promise(r=>stubborn.once('spawn',r));await new Promise(r=>setTimeout(r,100));
+  const stubbornExit=new Promise(r=>stubborn.once('exit',r)),other=await sleeper({CX_WORKFLOW_ID:randomUUID()}),unrelated=await nondumpable();
+  try{
+   await runtime.main(['cancel',g.state.id]);
+   const [event]=g.events().filter(row=>row.kind==='leftovers-stopped'),byPid=Object.fromEntries(event.processes.map(row=>[row.pid,row]));
+   assert.deepEqual(Object.keys(byPid).map(Number).sort(),[stubborn.pid,generation.descendant].sort());
+   assert.deepEqual(byPid[stubborn.pid].signals,['TERM','KILL']);assert.equal(byPid[stubborn.pid].reason,'marked');assert.equal(byPid[generation.descendant].reason,'generation');
+   assert(event.processes.every(row=>row.outcome==='stopped'));assert.equal(event.remaining,0);await stubbornExit;
+   assert(processIdentityLive(other.identity));assert.equal(g.saved().status,'cancelled');
+   assert.equal(fs.readFileSync(g.state.worktree+'/dirty.txt','utf8'),'keep');assert(fs.existsSync(lock));assert.deepEqual(fs.readFileSync(batch.target(g.file,g.config.batch.slots[0],'intent')),intent);
+  }finally{await other.stop();await unrelated.stop();await generation.stop();try{process.kill(stubborn.pid,'SIGKILL');}catch{}}
+  const f=await recoverable();await children(f);f.interrupt();const marked=await sleeper({CX_WORKFLOW_ID:f.state.id});
+  try{await assert.rejects(f.recover('--abandon-native'),/remains alive/);await f.recover('--stop-leftovers','--abandon-native');}finally{await marked.stop();}
+  const kinds=f.events().map(row=>row.kind);assert(kinds.indexOf('leftovers-stopped')>=0&&kinds.indexOf('leftovers-stopped')<kinds.indexOf('native-abandoned'));abandoned(f,'child-started');
+  await assert.rejects(runtime.main(['recover',f.state.id,'--reconciled','--cleanup-only','--stop-leftovers']),/cannot be combined/);
  });
  await check('started, stopped and parent-completed batches record their observed window',async()=>{
   for(const [platform,window] of [['codex','child-started'],['codex','parent-completed'],['claude','child-stopped']]){

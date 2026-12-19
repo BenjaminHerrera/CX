@@ -77,6 +77,8 @@ A consumed native worker without a validated completion can be ended only by the
 owner with `recover ID --reconciled --abandon-native` after its native generation
 is reaped. It never replays or refunds, keeps commits, dirty files and Git locks,
 and returns to coordinator review. Run it only when the owner explicitly asks.
+After a crash, `cancel ID` and `recover ID --reconciled --stop-leftovers` stop only
+this workflow's own leftover processes, verified by identity, and journal them.
 Never move a workflow between same-label remounted accounts or billing modes.
 
 For GitHub work add `github` with `repository` (`OWNER/REPO`), `branch`,

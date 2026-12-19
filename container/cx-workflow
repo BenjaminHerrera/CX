@@ -23,7 +23,7 @@ const usage = `Usage: cx-workflow validate --brief FILE
        cx-workflow parent run|status|stop ID | parent recover ID --reconciled
        cx-workflow list | status ID | events ID
        cx-workflow run ID | pause ID | resume ID | cancel ID
-       cx-workflow recover ID --reconciled [--cleanup-only | --abandon-native]
+       cx-workflow recover ID --reconciled [--cleanup-only | [--stop-leftovers] [--abandon-native]]
        cx-workflow revise ID --brief FILE --authorize
        cx-workflow revision-ui ID preview|apply|template (bounded JSON stdin; managed Sessions)
 Run inside the selected CX account environment. State defaults to /cx-env/workflows
@@ -223,6 +223,45 @@ function gitLocks(worktree, strict=false) {
 }
 function assertNoGitLocks(state) {
   const locks=gitLocks(state.worktree,true);state.gitLocks=locks;if(locks.length)throw Error('Git lock present ('+locks.join(', ')+'); the owner must resolve it before any new dispatch or commit');
+}
+// /proc/PID/stat stays readable for non-dumpable processes.
+function procStat(pid) {try{const raw=fs.readFileSync('/proc/'+pid+'/stat','utf8'),fields=raw.slice(raw.lastIndexOf(')')+2).split(' ');return {state:fields[0],ppid:Number(fields[1]),pgrp:Number(fields[2]),session:Number(fields[3]),start:fields[19]};}catch(error){if(['ENOENT','ESRCH'].includes(error.code))return null;throw error;}}
+// Stop exactly this workflow's leftover processes after a crash: same-user ones
+// carrying its marker, and ones related to the recorded native launcher by
+// ancestry, process group or session. Group and session relation is trusted only
+// while the launcher's PID has not been reused by another process. Each target's
+// start time is re-verified before every signal: SIGTERM, a bounded grace, then
+// SIGKILL and a verified reap. Nothing is selected by name, and no worktree, intent,
+// commit or lock is touched. A PID could still be reused between the final
+// re-verification and the signal; Node offers no pidfd to close that gap.
+function stopLeftovers(state) {
+  if(!fs.existsSync('/proc'))throw Error('Workflow processes cannot be identified without /proc');
+  let launcher=null;try{if(state.active?.nativeSpawn?.file)launcher=JSON.parse(fs.readFileSync(state.active.nativeSpawn.file,'utf8')).launcher||null;}catch(error){if(error.code!=='ENOENT')throw error;}
+  const self=parentDelivery.processIdentity(),uid=process.getuid(),marker='CX_WORKFLOW_ID='+state.id,own=new Set();
+  for(let pid=process.pid,depth=0;pid>1&&depth<128;depth++){own.add(pid);pid=procStat(pid)?.ppid||0;}
+  const comparable=!!launcher&&launcher.boot===self.boot&&launcher.namespace===self.namespace,occupant=comparable?procStat(launcher.pid):null,reused=!!occupant&&occupant.state!=='Z'&&occupant.start!==String(launcher.start);
+  const related=pid=>{if(!comparable)return null;for(let current=pid,depth=0;current>1&&depth<128;depth++){const info=procStat(current);if(!info)return null;if(current===launcher.pid&&info.start===String(launcher.start))return 'ancestry';if(info.pgrp===launcher.pid||info.session===launcher.pid)return reused?'unverified':'generation';current=info.ppid;}return null;};
+  const targets=[],skipped=[];
+  for(const entry of fs.readdirSync('/proc').filter(name=>/^\d+$/.test(name))){
+    const pid=Number(entry);if(own.has(pid))continue;
+    let owner;try{owner=fs.statSync('/proc/'+entry).uid;}catch(error){if(['ENOENT','ESRCH'].includes(error.code))continue;throw error;}
+    const info=owner===uid?procStat(pid):null;if(!info||info.state==='Z')continue;
+    let status;try{status=environState(pid,marker);}catch(error){if(!['EACCES','EPERM'].includes(error.code))throw error;status='unknown';}
+    if(status==='gone'||status==='foreign')continue;
+    const relation=status==='marked'?'marked':related(pid);
+    if(relation==='unverified'){if(skipped.length<16)skipped.push({pid,start:info.start,reason:'launcher-pid-reused'});continue;}
+    if(relation)targets.push({pid,start:info.start,reason:relation,signals:[]});
+  }
+  const live=row=>{const info=procStat(row.pid);return !!info&&info.start===row.start&&info.state!=='Z';};
+  const grace=ms=>{const end=Date.now()+ms;while(Date.now()<end&&targets.some(live))Atomics.wait(environPause,0,0,25);};
+  for(const [signal,ms] of [['SIGTERM',3000],['SIGKILL',2000]]){
+    for(const row of targets)if(live(row)){try{process.kill(row.pid,signal);row.signals.push(signal.slice(3));}catch(error){if(error.code!=='ESRCH')throw error;}}
+    grace(ms);
+  }
+  for(const row of targets)row.outcome=live(row)?'remaining':'stopped';
+  const result={stopped:targets.filter(row=>row.outcome==='stopped').length,remaining:targets.filter(row=>row.outcome==='remaining').length,processes:targets.slice(0,32),skipped};
+  if(targets.length||skipped.length)journal(state,'leftovers-stopped',result);
+  return result;
 }
 // Abandonment needs positive proof that the whole native generation is gone:
 // its launcher identity, its process group and every marked descendant. A
@@ -503,6 +542,7 @@ async function native(state, role, context, signal) {
 // its parent turn complete but could not yet read the completed turns (for
 // example app-server lag under load), explicit recovery re-reads them. It
 // never re-runs a worker or a model turn, and it writes nothing on failure.
+const UNCOMMITTED=count=>'Native implementation left '+count+' uncommitted path(s). The selected native permissions may not allow git commit in the linked issue worktree (Claude needs Bash git add/commit approval; a Codex workspace-write sandbox cannot write the worktree gitdir). Commit or clean them as the owner, or select a profile that allows commits, then recover --reconciled.';
 const REVERIFIED_REPORT='Native completion was verified from native metadata during explicit recovery; the coordinator handoff text was not retained.';
 async function reverifyCompletion(state) {
   const info=state.active?.nativeSpawn;
@@ -648,6 +688,10 @@ async function run(id) {
       try {
         if(phase==='implement') {
           state.report = await native(state,nativeSpawn.enabled(state.brief)?'dispatcher':'implementer',{head,feedback:state.feedback,decisions:state.decisions},childController.signal);
+          // A native writer commits its own changes. Uncommitted changes usually mean the
+          // selected permissions did not allow git commit in the linked issue worktree.
+          // Stop with that reason rather than review a tree that cannot be accepted.
+          if(nativeSpawn.enabled(state.brief)){const dirty=git(state.worktree,['status','--porcelain']).split('\n').filter(Boolean).length;if(dirty)throw Error(UNCOMMITTED(dirty));}
           state.implemented=true;state.next='review';state.checks=[];
         } else {
           state.checks=[];
@@ -775,7 +819,7 @@ async function main(args) {
     if(fs.existsSync(lock))atomic(path.join(location(id),'control.json'),{action:command});
     else {
       const fd=fs.openSync(lock,'wx',0o600);fs.writeFileSync(fd,String(process.pid));fs.closeSync(fd);
-      try {state=read(id);if(['completed','cancelled'].includes(state.status))throw Error('Terminal workflow cannot be changed');state.status=command==='cancel'?'cancelled':'paused';state.requestedControl=command;if(command==='cancel'){state.cancelRequested=true;finishOwnership(state);}save(state);}finally{fs.unlinkSync(lock);}
+      try {state=read(id);if(['completed','cancelled'].includes(state.status))throw Error('Terminal workflow cannot be changed');state.status=command==='cancel'?'cancelled':'paused';state.requestedControl=command;if(command==='cancel'){state.cancelRequested=true;stopLeftovers(state);finishOwnership(state);}save(state);}finally{fs.unlinkSync(lock);}
     }
     return;
   }
@@ -805,7 +849,9 @@ async function main(args) {
       state=read(id);assertIdentity(state);
       if(restarted){state.consumer=null;state.watcher=null;if(state.active)state.active.pid=null;}
       const cleanupOnly=rest.includes('--cleanup-only'),abandonNative=rest.includes('--abandon-native');
-      if(cleanupOnly&&abandonNative)throw Error('Choose either --cleanup-only or --abandon-native');
+      if(cleanupOnly&&(abandonNative||rest.includes('--stop-leftovers')))throw Error('--cleanup-only cannot be combined with --abandon-native or --stop-leftovers');
+      // Explicit owner option: stop this workflow's own leftovers before the liveness checks below.
+      if(rest.includes('--stop-leftovers')){const stop=stopLeftovers(state);if(stop.remaining)throw Error(stop.remaining+' workflow process(es) survived SIGKILL; reconcile them before recovery');}
       if(cleanupOnly){
         if(!['completed','cancelled'].includes(state.status))throw Error('Cleanup-only recovery requires a terminal workflow');
         if(state.active||state.github?.intent)throw Error('Unresolved action or GitHub intent prevents cleanup-only recovery');
@@ -882,5 +928,5 @@ async function main(args) {
   }
   throw Error('Unknown workflow command');
 }
-module.exports={environState,batchArguments,captureIdentity,validateBrief,prompt,accept,enqueue,native,capabilities,execute,groupAlive,run,main,revisionUI,briefDigest};
+module.exports={environState,stopLeftovers,batchArguments,captureIdentity,validateBrief,prompt,accept,enqueue,native,capabilities,execute,groupAlive,run,main,revisionUI,briefDigest};
 if(require.main===module)main(process.argv.slice(2)).catch(error=>{console.error('cx-workflow: '+(process.argv[2]==='revision-ui'?'Sessions revision unavailable; inspect/reconcile before a fresh preview':redact(error.message)));process.exitCode=1;});

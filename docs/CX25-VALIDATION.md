@@ -766,6 +766,40 @@ the correction counter and dirty work or commits are retained, and an
 visibility. Window 1 depends on killing before native creation; the fixture
 records whether a start record already existed at the kill, and none did.
 
+#### Crash leftovers, cancel and ordinary writer permissions
+
+`cancel` on an idle workflow and `recover --reconciled --stop-leftovers` stop that
+workflow's own leftovers. Offline, one crashed batch has four processes alive.
+Two are stopped: a SIGTERM-ignoring marked process (TERM, then KILL) and a
+non-dumpable descendant left in the dead launcher's session. Two survive: a
+process marked for another workflow and an unrelated non-dumpable process. Dirty
+work, the intent and `index.lock` are retained, and one `leftovers-stopped` event
+lists exactly the two stopped PIDs. In the native cells, the harness no longer
+kills anything itself. Abandonment runs with `--stop-leftovers`, and a
+`RESOLVE=cancel` variant ends the refusal cell with `cancel`. Claude's lock cells
+leave two Bash leftovers carrying the marker, and both mechanisms stopped them
+with SIGTERM. Codex left none.
+
+Ordinary-permission writer observations (`…_POLICY=ordinary`, `write` and
+`batch-write`):
+
+- Claude with `permissionMode: acceptEdits` and no Write or Bash pre-allowance can
+  edit, but `git add`/`git commit` require approval, which the non-interactive
+  worker cannot give. The change stays uncommitted. The workflow now stops in
+  `needs-recovery` right after implementation, with an explicit "uncommitted
+  path(s)" reason for a single worker. A batch stops at the fence with the same
+  reason. After the owner commits, a Codex batch re-verifies on ordinary
+  recovery. A Claude batch has no re-verification path, so it still needs
+  `--abandon-native`, which keeps the commit.
+- Codex with `sandbox: workspace-write` cannot be evaluated in this container.
+  Bubblewrap cannot create user namespaces ("No permissions to create new
+  namespace"), so every command fails before running. This is an environment
+  limit, not a pass. On a host where the sandbox works, the linked worktree's
+  index and objects live under the main repository's `.git`, outside the
+  sandbox's writable roots, so commits are expected to fail and stop the same
+  way. CX deliberately does not add that directory to the writable roots.
+  The host-sandbox behavior remains owner live evidence.
+
 The source fixtures have optional `batch`, `batch-write` and `batch-interrupted`
 cases using the existing native-dispatch case environment variables. They hold
 both initial child requests to establish overlap, join requests to native
@@ -784,6 +818,64 @@ ordinary native permission checks and no bypass. All providers/authentication ar
 synthetic and loopback-only. These runs are source evidence, not live subscription,
 Docker, SSH, extracted-image or complete issue acceptance.
 
+## Definition-of-Done Traceability
+
+Strict status for each issue Definition-of-Done item. "Met offline" uses fake or
+fixture transports only. "Met with actual native synthetic provider" means real
+Codex 0.178.0 and Claude 2.1.323 CLIs against loopback providers with disposable
+authentication. "Needs live evidence" means every testable clause is covered and
+the rest require the owner (steps L1-L5 below). "Not met" means at least one
+clause has no evidence yet. Partial evidence is never counted as met.
+
+| # | Definition-of-Done item | Evidence | Status | Gap |
+|---|---|---|---|---|
+| 1 | Both CLIs expose the skill and run an authorized task with one coordinator and dispatchable implementers on the selected platform/profile | `tests/workflow.cjs` "fresh implementer and resumed coordinator complete exact-SHA review"; `tests/workflow-native.cjs`; native dispatch `positive`/`batch`/`write` cells; skill packaging in `tests/smoke.mjs` | Needs live evidence | No test shows a native CLI discovering the packaged skill; writer cells use disposable full-access profiles; ordinary Codex sandbox unevaluated here (L1, L3, L4) |
+| 2 | Discussion launches no workers; the brief records scope, acceptance and authority; scope changes and unresolved decisions return to the owner | `tests/workflow.cjs` "discussion requires authorization and validates scope/actions", "read-only brief validation records original instructions without dispatch", "explicit brief revisions retain context…", "all three correction rounds run, fourth verdict escalates" | Not met | No test of the coordinator `blocked` verdict, or of a coordinator-raised scope change or unresolved decision returning to the owner |
+| 3 | Fresh-context input for Issue B excludes Issue A and parent history, keeps instructions, decisions and brief; resume keeps its own continuity | `tests/workflow-native.cjs` (both CLIs); native dispatch child-input marker checks; [Codex Native Worker Preview](#codex-native-worker-preview) | Met with actual native synthetic provider | Sizes are input bytes, not token or quota usage |
+| 4 | The main session stays responsive while implementation, testing, review and CI waiting progress elsewhere; main gets bounded summaries | `tests/workflow-native.cjs` separate conversation during the GitHub wait; `tests/workflow-parent-native.cjs`; `tests/workflow-parent-claude-managed-native.cjs`; projection bounds in `tests/workflow-sessions.cjs` | Not met | The independent conversation is shown only during CI waiting, not during implementation, testing or review; delivery into the owner's real main session is live (L5) |
+| 5 | Dispatch/review/fix loops; three correction rounds, escalation, worker failure, quota exhaustion, cancellation and approval rejection have tested behavior | `tests/workflow.cjs` correction rounds, "worker failure retains interrupted action…", "pause and cancel interrupt owned workers…", "stale head, dirty work, missing checks, approval before implementation refused" | Not met | Quota exhaustion is only a generic failure message; approval rejection has no named test |
+| 6 | A fake GitHub/event transport covers duplicates, lost notifications, ack/restart, head changes, same-head CI reruns, stale reviews, transient/auth errors and unknown writes, with no duplicate dispatch or unsafe merge | `tests/workflow-github.cjs` (47 cases incl. "feedback edits and lost notifications…", "auth, transient errors…", "unknown push and PR outcomes reconcile…", write/merge SIGKILL groups); `tests/workflow.cjs` duplicate-delivery and spool cases; `tests/workflow-joint-restart.cjs`; `tests/watch.cjs` | Met offline | None within the item, which asks for a fake transport |
+| 7 | Quiet waits cost zero model turns; a real watched CI/PR event reaches the coordinator while the parent is idle, with no reminder or cron, on both CLIs | `tests/workflow.cjs` "quiet waits create no periodic model turns…"; `tests/workflow-native.cjs` zero quiet requests and a loopback CI rerun resuming the coordinator on both CLIs | Needs live evidence | Real GitHub CI/PR events and an idle owner session together (L5) |
+| 8 | Coordinator-only merge tied to the brief, reviewed SHA and required checks; a newer head forces re-evaluation; implementers cannot merge; protections stay effective | `tests/workflow-github.cjs` "only coordinator can accept or merge; newer heads invalidate review", "coordinator exact-head acceptance issues one rules-enforced merge…", merge-queue and closure refusals | Needs live evidence | Real repository protections and a live merge (L5); merge queues unsupported |
+| 9 | Recovery tests simulate shutdown at dispatch, implementation, review, waiting and merge; state survives; no duplicate coordinator or replay; dirty work kept | `tests/workflow-sessions-integration.cjs` SIGKILL groups; `tests/workflow-github.cjs` write/merge-crash; `tests/workflow.cjs` "task ownership prevents duplicate coordinator starts"; native SIGKILL windows 1-5 on both CLIs ([Configured Two-Worker Native Batches](#configured-two-worker-native-batches)) | Met with actual native synthetic provider | Simulated shutdowns only; live host or power-loss restart is not covered |
+| 10 | Sessions grouping, local use without GitHub, archive/delete, saved drafts/PTYs and issue cleanup; remote watch independence and shared MCP ownership without allocations | `tests/workflow_sessions.py` grouping, local launcher and cleanup cases; `tests/session_menu.py` draft/PTY parking; `tests/watch.cjs` independent remote watch; `tests/workflow-sessions.cjs` ownership | Not met | Drafts/PTYs and shared MCP ownership are not tested together with an active workflow; live Sessions and SSH lifecycle (L1, L2) |
+| 11 | Credentials absent from briefs, artifacts, logs, summaries and packaged files; permission inheritance and role-enforcement limits documented | `tests/workflow.cjs` brief credential rejection; `tests/workflow-sessions.cjs` projection/outbox redaction; `tests/smoke.mjs` package exclusions; [workflow guide](WORKFLOWS.md) permission limits | Not met | No test plants a credential and scans the runtime's events, journals, reports and summaries |
+| 12 | Native subscription access on entry paid and higher tiers for each platform, with exact CLI versions | None (fixture authentication only) | Needs live evidence | L4 |
+| 13 | Both extracted editions contain the skill and runtime files and pass checks; no runtime data in archives | `tests/smoke.mjs` "clean releases exclude runtime data and run after extraction"; both editions rerun each increment (183 checks each at this increment) | Needs live evidence | Native cases not run from extracted editions; Docker-host install (L1) |
+| 14 | Docs updated for v2.4.0 (help, guides, Sessions, architecture, configuration and upgrade, agent instructions, CHANGELOG); docs and link checks pass | Docs check (29 documents / 248 links) at this increment; workflow, watch, Sessions, architecture, usage, upgrading, maintaining guides, skill and guidance updated | Not met | CHANGELOG entries sit under Unreleased; the v2.4.0 heading needs an owner-authorized version change |
+| 15 | End-to-end owner demonstration with a versioned record naming who supplied live evidence | None | Needs live evidence | L5 |
+
+Owner live steps. For each, record the CX head SHA, the native CLI versions and the
+host OS and architecture. Supply `cx-workflow status`/`events` output without
+secrets, and name who ran the step.
+
+- **L1 Docker-host editions.** Run `./scripts/verify-docker.sh --build`, then
+  [Owner Docker and SSH Checks](MAINTAINING.md#owner-docker-and-ssh-checks)
+  steps 1-3 for both editions. In each, run `cx-workflow validate --brief FILE`
+  and an authorized local task from the [workflow guide](WORKFLOWS.md#start-a-local-task)
+  to completion. Report the Docker version and the image ID.
+- **L2 Selected-account SSH.** Run the same checklist's step 6 with
+  `--ssh ALIAS --remote-dir DIR --account ACCOUNT`, then the L1 local task
+  from that session.
+- **L3 Ordinary selected-profile write.** Run a local task whose implementer edits
+  and commits one file:
+  - Codex: `sandbox` omitted or `workspace-write`, on a host where its sandbox
+    runs.
+  - Claude: `permissionMode` omitted or `acceptEdits`, with and without
+    `Bash(git add:*)` and `Bash(git commit:*)` allowed.
+
+  Report whether the worker committed or CX stopped with the
+  uncommitted-changes reason.
+- **L4 Subscription tiers.** Run L3 with one worker and with
+  `workers.maxConcurrent: 2` on each of: the Codex entry plan and a higher plan,
+  and the Claude entry plan and a higher plan. Report each plan, model and any
+  entitlement or quota error verbatim.
+- **L5 Owner-to-merge.** In a disposable GitHub repository with a required
+  check, authorize a GitHub brief from the main session. Keep an unrelated
+  conversation going while the workflow implements, opens the draft PR, passes
+  CI, is reviewed and merged by the coordinator, and returns a bounded report.
+  Report the PR URL, merge SHA, events and the main-session notice receipt.
+
 ## Open Full-Issue Gates
 
 The Sessions narrative brief-revision subset is covered by offline core, host
@@ -797,8 +889,9 @@ revision, remote file selection and editing action/policy fields in Sessions are
 not established by these fixtures.
 
 Configurable two-worker batches are now implemented in the bounded subset above.
-Both native worker previews require explicit activation;
-broader interrupted-native recovery is not established. Live GitHub writes/merge, Sessions/service lifecycle,
+Both native worker previews require explicit activation. Simulated interrupted-native
+recovery windows 1-5 are covered on both platforms for single workers and
+batches (see above); live host restart is not. Live GitHub writes/merge, Sessions/service lifecycle,
 selected-account SSH transport, both extracted editions on a Docker host and
 ordinary selected-profile write permissions remain unverified. Native subscription
 evidence on entry paid and higher tiers/seats has not been supplied. The complete

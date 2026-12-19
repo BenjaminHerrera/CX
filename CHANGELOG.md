@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Stop a native implementation that leaves uncommitted changes with an explicit
+  reason instead of reviewing a tree that cannot be accepted, and document the
+  commit permissions ordinary Claude and Codex policies need.
+- Let `cancel` and `recover --reconciled --stop-leftovers` stop a crashed
+  workflow's own leftover processes, verified by marker or launcher relation
+  and start time, with SIGTERM then SIGKILL, a verified reap and a journal entry.
 - Re-read empty /proc environments in workflow process scans instead of treating
   a process mid-exec as unmarked, and let explicit recovery re-verify a Codex
   native completion read-only when its turn evidence lagged.

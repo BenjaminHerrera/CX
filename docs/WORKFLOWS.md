@@ -49,8 +49,22 @@ Change `platform` to `claude` when the main session uses Claude. An optional
 or `permissionMode` (Claude: `manual`, `acceptEdits`, `plan`, `dontAsk`) records
 an explicit native policy. Omission uses native profile configuration; parent
 per-launch permission flags are not inherited. Optional `profile` selects a named
-Codex configuration profile; native account storage still comes from `CODEX_HOME`. Worktree Git metadata may require
-additional native write permission; a denial stops for recovery. This runtime
+Codex configuration profile; native account storage still comes from `CODEX_HOME`. A native writer must commit its own changes, and its
+issue worktree is a linked worktree. Its index and objects live under the main
+repository's `.git`, outside the worktree. With ordinary policies:
+
+- Claude `acceptEdits` lets the worker edit, but `git add` and `git commit` need
+  approval that a non-interactive worker cannot give. If workers should commit,
+  add `Bash(git add:*)` and `Bash(git commit:*)` to the selected profile's allow
+  list.
+- A Codex `workspace-write` sandbox cannot write that Git directory, so the commit
+  fails. CX does not widen the sandbox to it, because write access to `.git/hooks`
+  or `.git/config` would let sandboxed code run outside the sandbox later. Select
+  a profile that permits commits only if you accept that.
+
+When a native implementation ends with uncommitted changes, CX stops in
+`needs-recovery` with that reason before review. The owner commits or cleans the
+changes, or changes the profile, and then recovers. This runtime
 never silently bypasses approvals. No API key is required
 by the runtime; actual native login, organization and CLI restrictions still apply.
 
@@ -138,7 +152,18 @@ without loading child transcripts or reasoning. Native v2 `wait_agent` is only a
 mailbox wake. Program checks and a separate exact-head coordinator review follow;
 a dispatch handoff cannot approve or merge.
 
-Pause/cancel retain the existing owned-process-group controls. An interrupted
+Pause/cancel retain the existing owned-process-group controls. When no runtime
+owns the workflow, for example after a crash, `cancel` also stops that workflow's
+leftover processes. Those are same-user processes that carry its marker, or that
+are related to the recorded native launcher by ancestry, process group or
+session. Group and session relation counts only while the launcher's PID has
+not been reused. Each target's start time is re-verified before SIGTERM and again
+before SIGKILL, after a bounded grace, and the reap is verified. A
+`leftovers-stopped` event records each PID, its reason, the signals sent and the
+outcome. Nothing is selected by name. Unrelated processes, dirty work, intents,
+commits and locks are untouched. `recover ID --reconciled --stop-leftovers` runs
+the same stop before recovery and can be combined with `--abandon-native`. An
+interrupted
 consumed spawn without confirmed completion stays `needs-recovery`; even explicit
 recovery refuses automatic resume/replay, preserving dirty work, claims and
 counters. Inspect/reconcile that native outcome before further dispatch. A saved
@@ -152,8 +177,8 @@ no new native execution starts after an observed abort.
 
 One native implementation child is the default. Optional
 [two-worker batches](#optional-two-worker-batches) are available on both platforms.
-Broader interrupted-native reconciliation and live
-subscription/image/SSH compatibility remain open. Omitting `workers` preserves
+Simulated interrupted-native recovery windows are covered; live
+subscription/image/SSH compatibility and live host restart remain open. Omitting `workers` preserves
 the existing exec/print path. See [the validation limits](CX25-VALIDATION.md).
 
 ## Claude Native Worker Preview
@@ -255,7 +280,8 @@ action explicitly with `recover ID --reconciled --abandon-native` (host:
 `cx workflows recover ID [PROJECT] --reconciled --abandon-native`). It applies to
 single workers and batches on both platforms and:
 
-- requires positive proof that the whole native generation is gone: its recorded
+- requires positive proof that the whole native generation is gone (add
+  `--stop-leftovers` to stop this workflow's own leftovers first): its recorded
   launcher identity is not live, its process group has no live members and no
   process carries the workflow marker. A missing or incomplete launcher record or
   missing `/proc` refuses. A same-user process whose environment cannot be read

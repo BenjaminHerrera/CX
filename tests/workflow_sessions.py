@@ -236,6 +236,16 @@ class WorkflowTests(unittest.TestCase):
             with patch.object(host.subprocess, 'run', side_effect=[SimpleNamespace(returncode=0, stdout='a'*32+' true'), SimpleNamespace(returncode=0)]) as run:
                 self.assertEqual(host.control(directory, 'recover', B, reconciled=True, abandon_native=True), 0)
                 self.assertEqual(run.call_args_list[1].args[0][-4:], ['recover', B, '--reconciled', '--abandon-native'])
+        with tempfile.TemporaryDirectory() as directory:
+            self.registry(directory)
+            with patch.object(host.subprocess, 'run', side_effect=[SimpleNamespace(returncode=0, stdout='a'*32+' true'), SimpleNamespace(returncode=0)]) as run:
+                self.assertEqual(host.control(directory, 'recover', B, reconciled=True, abandon_native=True, stop_leftovers=True), 0)
+                self.assertEqual(run.call_args_list[1].args[0][-5:], ['recover', B, '--reconciled', '--stop-leftovers', '--abandon-native'])
+        with patch.object(host.subprocess, 'run') as run:
+            for operation, reconciled, cleanup in [('cancel', True, False), ('recover', False, False), ('recover', True, True)]:
+                with self.subTest(stop=operation), self.assertRaisesRegex(ValueError, 'Stopping leftovers'):
+                    host.control('/unused', operation, B, reconciled=reconciled, cleanup_only=cleanup, stop_leftovers=True)
+            run.assert_not_called()
         with patch.object(host.subprocess, 'run') as run:
             for operation, reconciled, cleanup in [('resume', True, False), ('cancel', True, False), ('recover', False, False), ('recover', True, True)]:
                 with self.subTest(operation=operation, reconciled=reconciled, cleanup=cleanup), self.assertRaisesRegex(ValueError, 'abandonment'):

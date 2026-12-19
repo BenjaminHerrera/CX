@@ -57,7 +57,7 @@ function paths(worktree,rows){
     }
   }
 }
-function clean(worktree){if(git(worktree,['status','--porcelain=v1','-z','--untracked-files=all']))throw Error('Concurrent dispatch requires a clean issue worktree');}
+function clean(worktree,after=false){const dirty=git(worktree,['status','--porcelain=v1','-z','--untracked-files=all']);if(dirty)throw Error(after?'Concurrent dispatch left '+dirty.split('\0').filter(Boolean).length+' uncommitted path(s); the selected native permissions may not allow git commit in the linked issue worktree. Commit or clean them as the owner, or select a profile that allows commits, then recover':'Concurrent dispatch requires a clean issue worktree');}
 function prepare(state){const rows=assignments(state.active.assignments,state.brief);paths(state.worktree,rows);clean(state.worktree);return rows;}
 // Every new commit since the accepted head may touch only writer-owned paths.
 // The final fence and a later sibling's creation guard both apply this audit.
@@ -75,7 +75,7 @@ function history(config){
   return allowed;
 }
 function fence(config){
-  const rows=config.batch.assignments;paths(config.worktree,rows);clean(config.worktree);
+  const rows=config.batch.assignments;paths(config.worktree,rows);clean(config.worktree,true);
   const changed=ownedPaths(config.worktree,['diff','--name-only','--no-renames','-z',config.head,'HEAD'],history(config));
   return {head:git(config.worktree,['rev-parse','HEAD']).trim(),changed,ownershipDigest:native.digest(rows)};
 }
