@@ -214,8 +214,11 @@ Each child gets its own assignment plus accepted brief/decisions/instructions,
 without its peer's task or coordinator transcript.
 
 Creation guards serialize only the short native identity attribution, retaining
-one durable intent per assignment. The children then run concurrently; ordinary
-child tools wait until both identities have been recorded. Claude uses two
+one durable intent per assignment. The children then run concurrently. Each child's
+ordinary tools wait only for its own recorded identity, never for its sibling's.
+If the writer commits before the coordinator creates the sibling, that creation
+guard accepts only history the final fence would accept. A HEAD change before
+the writer has started refuses creation. Claude uses two
 foreground Agent calls in one assistant message; Codex creates both before waiting.
 No additional model/policy/worktree overrides or context follow-ups are allowed.
 Each actual native ID is published in workflow membership while running.

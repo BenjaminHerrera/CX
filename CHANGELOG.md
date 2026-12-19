@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Let a started batch worker use ordinary tools without waiting for its sibling's
+  creation. A slow second spawn previously denied the writer's own commit after
+  3.5 seconds. A later sibling's creation guard now audits the writer's history.
 - Add owner-only `recover --reconciled --abandon-native` for consumed native
   worker intents without a validated completion. It requires a verified reap of
   the native generation, refuses beside GitHub intents, never replays or refunds,

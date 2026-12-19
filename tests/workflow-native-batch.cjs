@@ -88,7 +88,32 @@ function abandoned(f,window){
  await check('changed authority, stop markers or HEAD refuse before reservation',async()=>{for(const change of ['revision','corrections','identity','plan','control','head']){const f=fixture();if(change==='revision')f.state.revision++;if(change==='corrections')f.state.corrections++;if(change==='identity')f.state.identity.selected='other';if(change==='plan')f.state.active.assignments=structuredClone(f.rows).reverse();if(change==='control')common.atomic(path.join(f.config.workflowDirectory,'control.json'),{});if(change==='head'){fs.writeFileSync(f.state.worktree+'/first.txt','changed');f.commit();}f.save();await assert.rejects(batch.pretool(f.config,f.file,f.event(0)));assert(!batch.consumed(f.config,f.file));}});
  await check('root dispatch cannot edit or run shell commands and cannot send follow-ups',async()=>{const f=fixture();for(const tool_name of ['exec_command','Write','Read','send_input','Skill'])await assert.rejects(batch.pretool(f.config,f.file,{...f.event(0),tool_name}));await batch.pretool(f.config,f.file,{...f.event(0),tool_name:'collaborationwait_agent'});});
  await check('native creation cannot reuse IDs or change its parent tool identity',async()=>{const f=fixture();await batch.pretool(f.config,f.file,f.event(0));await assert.rejects(batch.start(f.config,f.file,randomUUID(),'foreign'));const id=randomUUID();await batch.start(f.config,f.file,id);await batch.pretool(f.config,f.file,f.event(1));await assert.rejects(batch.start(f.config,f.file,id));assert.equal(batch.starts(f.config,f.file).length,1);});
- await check('child tool barrier waits for both starts, and analysis direct writes refuse',async()=>{const f=fixture();await batch.pretool(f.config,f.file,f.event(0));const first=randomUUID();await batch.start(f.config,f.file,first);let passed=false;const waiting=batch.pretool(f.config,f.file,{...f.event(0),session_id:first,tool_name:'exec_command'}).then(()=>{passed=true;});await new Promise(r=>setTimeout(r,30));assert(!passed);await batch.pretool(f.config,f.file,f.event(1));const second=randomUUID();await batch.start(f.config,f.file,second);await waiting;await assert.rejects(batch.pretool(f.config,f.file,{...f.event(0),session_id:second,tool_name:'Write',tool_input:{file_path:'second.txt'}}));await batch.pretool(f.config,f.file,{...f.event(0),session_id:first,tool_name:'Write',tool_input:{file_path:'first.txt'}});await assert.rejects(batch.pretool(f.config,f.file,{...f.event(0),session_id:first,tool_name:'Write',tool_input:{file_path:'second.txt'}}));});
+ await check('a started child acts without waiting for its sibling, and analysis direct writes refuse',async()=>{
+  const f=fixture();await batch.pretool(f.config,f.file,f.event(0));const first=randomUUID();await batch.start(f.config,f.file,first);
+  await batch.pretool(f.config,f.file,{...f.event(0),session_id:first,tool_name:'exec_command'});
+  const late=randomUUID();let passed=false;const own=batch.pretool(f.config,f.file,{...f.event(0),session_id:late,tool_name:'exec_command'}).then(()=>{passed=true;});
+  await batch.pretool(f.config,f.file,f.event(1));await new Promise(r=>setTimeout(r,30));assert(!passed);await batch.start(f.config,f.file,late);await own;
+  await assert.rejects(batch.pretool(f.config,f.file,{...f.event(0),session_id:randomUUID(),tool_name:'exec_command'}),/Unrecognized concurrent tool actor/);
+  await assert.rejects(batch.pretool(f.config,f.file,{...f.event(0),session_id:late,tool_name:'Write',tool_input:{file_path:'second.txt'}}));await batch.pretool(f.config,f.file,{...f.event(0),session_id:first,tool_name:'Write',tool_input:{file_path:'first.txt'}});await assert.rejects(batch.pretool(f.config,f.file,{...f.event(0),session_id:first,tool_name:'Write',tool_input:{file_path:'second.txt'}}));
+ });
+ await check('a slow second spawn never denies the started writer; its guard audits the writer history',async()=>{
+  // Deterministic slow-second ordering: the writer starts, works and commits
+  // long before the coordinator creates its sibling.
+  for(const scope of ['owned','foreign']){
+   const f=fixture();await batch.pretool(f.config,f.file,f.event(0));const writer=randomUUID();await batch.start(f.config,f.file,writer);
+   await batch.pretool(f.config,f.file,{...f.event(0),session_id:writer,tool_name:'exec_command',tool_input:{cmd:'git commit'}});
+   fs.writeFileSync(f.state.worktree+(scope==='owned'?'/first.txt':'/second.txt'),'writer commit before sibling creation');f.commit();
+   if(scope==='owned'){await batch.pretool(f.config,f.file,f.event(1));await batch.start(f.config,f.file,randomUUID());assert.equal(batch.starts(f.config,f.file).length,2);assert.deepEqual(batch.fence(f.config).changed,['first.txt']);}
+   else{await assert.rejects(batch.pretool(f.config,f.file,f.event(1)),/outside writer ownership/);assert(!fs.existsSync(batch.target(f.file,f.config.batch.slots[1],'intent')));}
+  }
+  const a=fixture({analysis:true});await batch.pretool(a.config,a.file,a.event(0));await batch.start(a.config,a.file,randomUUID());
+  a.git(['-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','--allow-empty','-qm','Analyst commit']);
+  await assert.rejects(batch.pretool(a.config,a.file,a.event(1)),/before its writer started/);
+ });
+ await check('a child whose own start is never recorded gets a retryable refusal, not an ownership denial',async()=>{
+  const f=fixture();await batch.pretool(f.config,f.file,f.event(0));const started=Date.now();
+  await assert.rejects(batch.pretool(f.config,f.file,{...f.event(0),session_id:randomUUID(),tool_name:'exec_command'}),/start is not recorded yet; retry this tool call/);assert(Date.now()-started>=3400);
+ });
  await check('committed writer-owned changes pass the final fence',()=>{const f=fixture();fs.writeFileSync(f.state.worktree+'/first.txt','writer changed');f.commit();assert.deepEqual(batch.fence(f.config).changed,['first.txt']);});
  await check('dirty results and committed out-of-scope edits cannot integrate',()=>{for(const commit of [false,true]){const f=fixture();fs.writeFileSync(f.state.worktree+'/second.txt','wrong owner');if(commit)f.commit();assert.throws(()=>batch.fence(f.config));}});
  await check('reverted out-of-scope edits and analysis-only empty commits still refuse',()=>{const f=fixture();fs.writeFileSync(f.state.worktree+'/second.txt','wrong owner');f.commit();f.git(['revert','--no-commit','HEAD']);f.commit();assert.throws(()=>batch.fence(f.config));const a=fixture({analysis:true});a.git(['-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','--allow-empty','-qm','Forbidden']);assert.throws(()=>batch.fence(a.config));});

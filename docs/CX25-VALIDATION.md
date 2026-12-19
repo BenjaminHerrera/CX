@@ -720,7 +720,20 @@ refuses only when it descends from, or shares a session with, the launcher; an
 unrelated one does not block. Neither result depends on the host's own processes. A GitHub intent beside a native intent refuses
 and names both, and a valid saved completion refuses abandonment and recovers to
 review. The host forwarding, Sessions details and projection bounds have their
-own checks. Actual-process SIGKILL cells for these windows are not yet covered.
+own checks.
+
+A started batch worker no longer waits for its sibling's start record. Before this
+change, a sibling created more than 3.5 seconds later made the hook deny the
+writer's own tool call; an offline reproduction showed that denial after 3503 ms.
+The batch suite now covers that slow-second ordering deterministically: a writer
+commits before its sibling exists, the sibling's guard accepts owned history and
+refuses foreign history, and a HEAD change before the writer started refuses.
+A child whose own start is never recorded gets a retryable refusal.
+The intermittent actual-native Codex `batch-write` failures had a different cause:
+the test fixture supervisor read an empty `/proc/PID/environ` during a
+descendant's exec transition and treated it as a context mismatch. In a local
+measurement, 15,695 of 180,012 reads during process start or exit were empty.
+The supervisor now defers empty reads until its visibility deadline. Actual-process SIGKILL cells for these windows are not yet covered.
 
 The source fixtures have optional `batch`, `batch-write` and `batch-interrupted`
 cases using the existing native-dispatch case environment variables. They hold

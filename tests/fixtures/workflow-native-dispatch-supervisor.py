@@ -28,7 +28,12 @@ def same(left, right):
 
 def context(pid, root, marker):
     proc = Path('/proc', str(pid))
-    environment = (proc/'environ').read_bytes().split(b'\0')
+    environment = (proc/'environ').read_bytes()
+    if not environment:
+        # exec/exit transitions briefly expose an empty environment; retry until
+        # the visibility deadline instead of treating it as another context.
+        raise ProcessLookupError('Descendant environment not yet visible')
+    environment = environment.split(b'\0')
     if (proc.stat().st_uid != os.getuid()
         or b'CX_FRESH_SPAWN_FIXTURE='+marker not in environment
         or ('HOME='+str(root)).encode() not in environment):
@@ -268,7 +273,7 @@ def main(config):
                         import base64
                         emit(dict(kind='stdout', job=role, data=base64.b64encode(chunk).decode()))
     except BaseException as error:
-        failure = type(error).__name__
+        failure = type(error).__name__ + (": " + str(error)[:80] if str(error) else "")
     finally:
         # Continue cleanup of recognized children if an unrelated enumeration/read fails.
         try:
@@ -383,6 +388,22 @@ if __name__ == '__main__':
                 assert not tracker.pending and len(emitted) == 1 and child.pid in known
                 assert known[child.pid]['executable'] == str(Path(sys.executable).resolve())
                 print('PASS fresh live descendant retries one environment-read denial and binds exactly once')
+
+                empty = [1]
+                def environ_empty(file, *args, **kwargs):
+                    if str(file) == f'/proc/{child.pid}/environ' and empty[0]:
+                        empty[0] -= 1
+                        return b''
+                    return read_bytes(file, *args, **kwargs)
+                Path.read_bytes = environ_empty
+                emitted, known = [], {}
+                transient = CandidateVisibility(root, marker, known, emitted.append)
+                transient.observe(original)
+                assert child.pid in transient.pending and not emitted
+                transient.reconcile()
+                assert not transient.pending and len(emitted) == 1 and child.pid in known
+                Path.read_bytes = environ_denied
+                print('PASS an empty exec-transition environment defers instead of failing the binding')
 
                 def always_denied(*_):
                     raise PermissionError('injected persistent rich-metadata denial')

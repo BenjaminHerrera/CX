@@ -59,11 +59,11 @@ function paths(worktree,rows){
 }
 function clean(worktree){if(git(worktree,['status','--porcelain=v1','-z','--untracked-files=all']))throw Error('Concurrent dispatch requires a clean issue worktree');}
 function prepare(state){const rows=assignments(state.active.assignments,state.brief);paths(state.worktree,rows);clean(state.worktree);return rows;}
-function fence(config){
-  const rows=config.batch.assignments;paths(config.worktree,rows);clean(config.worktree);
-  git(config.worktree,['merge-base','--is-ancestor',config.head,'HEAD']);
+// Every new commit since the accepted head may touch only writer-owned paths.
+// The final fence and a later sibling's creation guard both apply this audit.
+function history(config){
+  const rows=config.batch.assignments;git(config.worktree,['merge-base','--is-ancestor',config.head,'HEAD']);
   const writer=rows.find(row=>row.mode==='implementation'),allowed=new Map((writer?.files||[]).map(file=>[Buffer.from(file).toString('hex'),file]));
-  const changed=ownedPaths(config.worktree,['diff','--name-only','--no-renames','-z',config.head,'HEAD'],allowed);
   if(!writer&&git(config.worktree,['rev-parse','HEAD']).trim()!==config.head)throw Error('Analysis-only batch changed Git HEAD');
   // Feed explicit commit IDs to diff-tree, with a separate diff against every
   // merge parent. --no-commit-id leaves only NUL-terminated filename records.
@@ -72,6 +72,11 @@ function fence(config){
   if(commits&&!/^(?:(?:[a-f0-9]{40}|[a-f0-9]{64})\n)+$/.test(commits))throw Error('Batch Git commit evidence unavailable');
   parentage(config.worktree,commits.split('\n').filter(Boolean));
   ownedPaths(config.worktree,['diff-tree','--stdin','--root','-r','--diff-merges=separate','--no-commit-id','--name-only','--no-renames','-z'],allowed,commits);
+  return allowed;
+}
+function fence(config){
+  const rows=config.batch.assignments;paths(config.worktree,rows);clean(config.worktree);
+  const changed=ownedPaths(config.worktree,['diff','--name-only','--no-renames','-z',config.head,'HEAD'],history(config));
   return {head:git(config.worktree,['rev-parse','HEAD']).trim(),changed,ownershipDigest:native.digest(rows)};
 }
 function binding(config){return {schema:1,workflow:config.workflow,action:config.action,revision:config.revision,coordinator:config.coordinator,head:config.head,planDigest:native.digest(config.batch),generationDigest:native.digest(config.launcher)};}
@@ -97,7 +102,13 @@ async function reserve(config,file,event,slot){
     const pending=config.batch.slots.filter(s=>fs.existsSync(target(file,s,'intent'))&&!fs.existsSync(target(file,s,'start')));
     if(config.batch.slots.some(s=>fs.existsSync(target(file,s,'intent'))&&intent(config,file,s).toolUseId===event.tool_use_id))throw Error('Native tool invocation was already consumed');
     if(pending.length)return false;
-    if(git(config.worktree,['rev-parse','HEAD']).trim()!==config.head)throw Error('Concurrent dispatch head changed before all workers started');
+    // A started writer may already have committed before its sibling is created.
+    // Accept only history the final fence would accept; otherwise HEAD is fixed.
+    if(git(config.worktree,['rev-parse','HEAD']).trim()!==config.head){
+      const writer=config.batch.assignments.find(row=>row.mode==='implementation'),writerSlot=writer&&config.batch.slots.find(row=>row.name===writer.name);
+      if(!writerSlot||!fs.existsSync(target(file,writerSlot,'start')))throw Error('Concurrent dispatch head changed before its writer started');
+      history(config);
+    }
     if(fs.existsSync(path.join(config.workflowDirectory,'control.json'))||fs.existsSync(path.join(config.workflowDirectory,'host-restart.json')))throw Error('Concurrent dispatch stopped');
     once(target(file,slot,'intent'),{...binding(config),name:slot.name,argumentsDigest:slot.argumentsDigest,toolUseId:event.tool_use_id});return true;
   });if(accepted)return;if(Date.now()>=deadline)throw Error('Previous native creation outcome unresolved');await pause(10);}
@@ -115,12 +126,16 @@ async function start(config,file,nativeId,toolUseId){
 async function ordinary(config,file,event){
   const root=event.session_id===config.coordinator&&!event.agent_id&&!event.parent_tool_use_id;
   if(root){if(!/(?:wait_agent|list_agents)$/.test(event.tool_name))throw Error('Concurrent dispatcher may only orchestrate its children');return;}
-  // The first writer cannot change HEAD before the other creation guard has
-  // checked the accepted boundary. No child ordinary tool runs before both IDs.
-  const deadline=Date.now()+3500;let children;
-  for(;;){children=starts(config,file);if(children.length===config.batch.slots.length)break;if(Date.now()>=deadline)throw Error('Concurrent workers have not all started');await pause(10);}
-  const actor=event.agent_id||event.session_id;
-  const child=children.find(row=>row.nativeId===actor);if(!child)throw Error('Unrecognized concurrent tool actor');
+  // A child needs only its own durable start record, never its sibling's: the
+  // coordinator may create the sibling much later. That sibling's creation guard
+  // audits any commits the writer made first. The bounded wait covers only the
+  // runtime recording this child's own start, and its refusal asks for a retry.
+  const actor=event.agent_id||event.session_id,deadline=Date.now()+3500;let child;
+  for(;;){
+    const children=starts(config,file);child=children.find(row=>row.nativeId===actor);if(child)break;
+    if(children.length===config.batch.slots.length)throw Error('Unrecognized concurrent tool actor');
+    if(Date.now()>=deadline)throw Error('Concurrent worker start is not recorded yet; retry this tool call');await pause(10);
+  }
   if(![config.coordinator,child.nativeId].includes(event.session_id))throw Error('Concurrent tool session changed');
   const row=config.batch.assignments.find(row=>row.name===child.name);
   if(/^(?:Write|Edit|MultiEdit|NotebookEdit)$/.test(event.tool_name)){
@@ -149,4 +164,4 @@ function completion(state){
   if(config.platform==='claude')for(const row of children){const {slot,...start}=row;if(native.digest(common.record(target(info.file,slot,'stop')))!==native.digest(start))throw Error('Concurrent Claude stop requires reconciliation');}
   return value;
 }
-module.exports={assignments,prepare,paths,clean,fence,binding,authority,target,intent,starts,reserve,start,pretool,consumed,completion,once};
+module.exports={assignments,prepare,paths,clean,history,fence,binding,authority,target,intent,starts,reserve,start,pretool,consumed,completion,once};
