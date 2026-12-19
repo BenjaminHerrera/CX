@@ -502,8 +502,8 @@ Five/four synthetic model requests and 11/10 reaped processes were recorded.
 Child request sizes were 36,595/48,703 bytes in these fixtures; these are measured
 input bytes, not token counts, subscription balances or general usage savings.
 The default implementation path retains independent exec/print conversations.
-The subsequent Codex native worker preview below adds an opt-in literal path;
-Claude literal dispatch and configured additional workers remain code gaps.
+The subsequent native worker previews below add opt-in literal paths for both
+platforms; configured additional workers remain a code gap.
 
 Finite coverage, submission and response observation do not prove indefinite idle
 coverage, post-all-user-hook final idle, live subscription entitlement, Docker
@@ -598,8 +598,8 @@ provider results; the full-issue live gates below are still open.
 
 ## Claude Subagent Membership Groundwork
 
-The registry now supports typed Claude agent IDs separately from conversation
-UUIDs. Consumer-side observations require an existing issue coordinator and the
+The membership increment at `63b2935` added typed Claude agent IDs separately
+from conversation UUIDs. Consumer-side observations require an existing issue coordinator and the
 current implementation action; identity/tool-call rebinding and participant
 overflow refuse before inserting a member. Repeated observations preserve status
 and do not imply completion. Display projections retain only the bounded agent,
@@ -614,11 +614,70 @@ and host tests, 64 Sessions menu tests, existing ownership tests, 27 workflow
 integration cases plus three joint restart cases, 27 core cases, 18 native-dispatch
 authority/recovery cases, 25 smoke/package checks and docs 29/243. Both extracted
 editions are checked with the membership, projection and menu suites under paths
-with spaces and Unicode, without Git metadata. This increment changes no native
+with spaces and Unicode, without Git metadata. That membership-only increment changed no native
 CLI invocation, hook configuration, policy, credentials or completion/recovery
-evidence. It does not enable Claude literal dispatch. No new native/provider test
+evidence and did not enable Claude literal dispatch. No new native/provider test
 was run for this registry-only change; previous native evidence remains tied to
 its recorded sources.
+
+## Claude Foreground Native Dispatch
+
+The Claude 2.1.323 source path now resumes the same issue coordinator for a
+foreground builtin Agent. Before admitting its prompt, the same CLI answers
+native initialize/effective-settings/hook-listing requests. Native policy and
+failure-blocking support must agree with the exact declaration. Each accepted
+Agent tool use is audited again while its callback waits, before the immutable
+intent is consumed. Other matching handlers refuse; unrelated hooks remain.
+Custom agent definitions and Skill activation are unsupported in this subset.
+Native profile/auth/model/permission choices are preserved without an API fallback
+or permission-allow hook output.
+
+Separate private callback records bind session generation, native child Start/Stop
+and tool invocation without writing workflow state. The consumer publishes typed
+membership while the child is running. Matching foreground result plus successful
+parent CLI result/exit establish completion; Stop alone and async launches do not.
+Program checks precede separate same-coordinator review. Unknown consumed intent
+refuses even explicit recovery, without replay, state changes or correction refund.
+
+Actual source-adapter loopback cases passed as ordinary UID1000: positive,
+nested, interrupted and matching-hook refusal made 7 / 8 / 4 / 0 synthetic model
+requests. Recorded identities were fully reaped (28 / 29 / 19 / 8 respectively).
+The child had 51,410 bytes of initial native input, with focused brief, accepted
+project decision and project instructions present and the parent-only history
+marker absent. Classification used native Start/foreground dependency membership
+before testing the markers. The nested case exercised an actual recursive Agent
+attempt and native guard refusal. The configured native denied-Write policy kept
+Write out of child definitions; profile settings remained byte-identical. This
+is preserved denial, not evidence of ordinary native write/commit capability.
+The extra Agent-matching hook refused before CX admitted any prompt/model request.
+
+The interruption case verified the exact live native process generation and
+current selected executable before SIGKILL. Public recovery then refused with
+identical workflow state and spawn-intent bytes, retained dirty work/root history
+claim and no additional provider requests. The supervisor reused the corrected
+bounded descendant visibility/cleanup implementation. Final positive/interrupted
+runs also covered the controlled-prompt admission check. The normal Codex native
+regression passed with eight synthetic requests and all 51 identities reaped.
+
+Two fixture assumptions were corrected during validation: native deny can omit
+Write from tool definitions, and an owned process's first executable observation
+can be the launcher shell before exec. Neither was a production runtime failure;
+both failed runs stopped and reaped every recorded identity before correction.
+Earlier correction budgets were not reset. A separate native metadata-only probe
+verified the read-only control interfaces without a model request and reaped both
+recorded identities. No native SDK package was installed; the runtime uses the
+selected CLI's bounded JSON protocol directly.
+
+Offline guard/protocol checks cover 21 groups, including pre-prompt admission,
+matching-hook/failure-policy verification, per-call audits, concurrent exclusive
+consumption, post-audit authority changes, callback identity, typed lifecycle and
+foreground/no-replay recovery. Existing core, ownership, projection/menu,
+Codex-dispatch and GitHub/watch regressions remain part of verification. Both
+extracted editions include the helper/tests and are checked without Git metadata;
+actual native cases are source runs, not extracted-image or subscription evidence.
+The implementation uses synthetic credentials and a local analysis task. Broader
+app/profile/lifecycle, live subscription, write-policy, Docker/image/SSH and the
+complete owner-to-merge demonstration remain open.
 
 ## Open Full-Issue Gates
 
@@ -632,8 +691,8 @@ Docker lifecycle validation of this UI, legacy service migration, cross-context
 revision, remote file selection and editing action/policy fields in Sessions are
 not established by these fixtures.
 
-Claude literal builtin dispatch and configurable additional independent workers
-remain implementation gaps. The Codex preview requires explicit native activation;
+Configurable additional independent workers remain an implementation gap. Both
+native worker previews require explicit activation;
 broader interrupted-native recovery is not established. Live GitHub writes/merge, Sessions/service lifecycle,
 selected-account SSH transport, both extracted editions on a Docker host and
 ordinary selected-profile write permissions remain unverified. Native subscription

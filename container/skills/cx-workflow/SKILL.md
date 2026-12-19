@@ -22,16 +22,22 @@ additional native permissions; report denial without silently bypassing it.
 Optional `model` must be authorized and available on this profile. Optional
 `watch` is a cx-watch source/argument array of read-only observations.
 
-An opt-in Codex0.178.0 preview accepts `workers: {dispatch:"native",
+Opt-in Codex 0.178.0 / Claude 2.1.323 previews accept `workers: {dispatch:"native",
 hookAuthorization:"authorize"}` in the reviewed brief. Explain this explicit
 invocation-only native hook activation before start; it preserves profile config
 and other trust entries, refuses ambiguous matching rewrite hooks, and never
 bypasses native permissions. The same coordinator dispatches one builtin child
-with exact focused input and `fork_turns:"none"`; program code verifies native
-identity/completion, runs checks, then resumes separate review. Depth/concurrency
-are one. Unknown consumed spawns block even explicit recovery without replay or
-counter refund. Claude literal subagents and additional workers are unavailable
-in this preview. Omission retains independent exec/print conversations.
+with exact focused input: Codex uses `fork_turns:"none"`; Claude uses foreground
+`Agent`, `subagent_type:"general-purpose"`, `run_in_background:false`. Program code
+verifies native identity/completion, runs checks, then resumes separate review.
+Only one child is allowed. Claude reads native effective settings/hooks before
+admitting the prompt and again for each authorized Agent call; the callback waits
+for its exact audit before consuming intent. Custom agent definitions and Skill
+activation are unsupported. Claude Start/Stop alone never establish completion;
+matching foreground result and successful parent action are also required. Keep
+its agent ID separate from parent conversation UUIDs. Unknown consumed spawns
+block even explicit recovery without replay or counter refund. Additional workers
+remain unavailable. Omission retains independent exec/print conversations.
 
 Run `cx-workflow validate --brief FILE` to inspect resolved base and instructions
 without launching an agent or creating state. Show the accepted brief. Discussion is not authorization. After explicit owner

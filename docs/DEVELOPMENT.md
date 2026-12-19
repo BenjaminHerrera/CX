@@ -307,6 +307,19 @@ These commands use disposable control processes without a native CLI or provider
 There is no login, profile config write or permission override. Test fixtures
 do not establish subscription entitlement or live host/image support.
 
+`node tests/workflow-native-claude.cjs` covers Claude guard/protocol admission,
+effective hook composition, concurrent consumption, native lifecycle joins,
+foreground completion and no-replay recovery offline. The source fixture
+`tests/workflow-native-claude-native.cjs` skips by default. Set
+`CX_NATIVE_WORKFLOW_CLAUDE_DISPATCH=1` for Claude 2.1.323, disposable profiles and a
+loopback provider through the public workflow/source adapter. Optional
+`CX_NATIVE_WORKFLOW_CLAUDE_CASE=nested|interrupted|rewrite` selects recursive
+refusal, exact native SIGKILL/recovery, or matching-hook refusal before any prompt.
+It reuses the corrected process supervisor/reporting helpers. Native denied-Write
+policy stays selected; a denied tool may be omitted from native tool definitions.
+No permission bypass or permission-allow hook is added. These analysis fixtures
+do not establish ordinary native write/commit permissions or subscription tiers.
+
 Run `node tests/workflow.cjs`, `node tests/workflow-github.cjs` and `node tests/watch.cjs`. Use `CX_NATIVE_WORKFLOW=1 node tests/workflow-native.cjs` for real Codex and Claude loopback event-to-action checks. Set `CX_TEST_TMP` to an executable temporary directory if `/tmp` is mounted noexec. No subscription login or dependency installation is involved. See [CX-25 evidence and open gates](CX25-VALIDATION.md).
 
 `node tests/workflow-sessions-integration.cjs` retains its 27 integration checks

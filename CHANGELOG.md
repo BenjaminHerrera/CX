@@ -2,10 +2,15 @@
 
 ## Unreleased
 
-- Prepare workflow membership and Sessions details for Claude native subagents:
+- Add an opt-in Claude 2.1.323 foreground native worker preview. Audit effective
+  native hooks before prompt admission and each Agent call, retain one durable
+  spawn intent, join native lifecycle with the foreground result, and run checks
+  before separate coordinator review. Preserve native permissions and unknown
+  outcomes without replay. Custom agents and Skill activation are unsupported.
+
+- Add workflow membership and Sessions details for Claude native subagents:
   retain their typed agent ID, coordinator UUID and tool invocation without
   treating an agent ID as a resumable conversation or history mutation target.
-  Claude literal worker dispatch remains under development.
 
 - Add an opt-in Codex 0.178.0 native worker preview. Authorize its invocation-only
   spawn guard in the accepted brief; dispatch one no-history child from the same

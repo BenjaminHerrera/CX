@@ -54,10 +54,12 @@ jobs:
         timeout-minutes: 3
         run: |
           node tests/workflow-native-spawn.cjs
+          node tests/workflow-native-claude.cjs
           node tests/workflow-claude-membership.cjs
       - name: Native Dispatch Fixture Checks
         run: |
           node tests/workflow-native-spawn-native.cjs
+          node tests/workflow-native-claude-native.cjs
           node tests/workflow-native-spawn-native.cjs --check-fixtures
           python3 -B tests/fixtures/workflow-native-dispatch-supervisor.py --check
       - name: GitHub Workflow Checks

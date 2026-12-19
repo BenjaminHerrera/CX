@@ -390,6 +390,21 @@ child transcripts are not used. Checks and separate review remain in the origina
 runtime. Unknown consumed spawns keep ownership and block automatic recovery.
 See [the preview contract](WORKFLOWS.md#codex-native-worker-preview).
 
+The Claude 2.1.323 backend uses the same coordinator and finite native CLI action.
+Its native JSON control protocol supplies effective settings and the live hook
+listing, including policy and failure-blocking support, before the program sends
+its prompt. Each exact root Agent tool use triggers another audit; the native
+callback waits for that generation/tool-specific private receipt before consuming
+the one immutable spawn intent. Other Agent-matching handlers refuse rather than
+race argument rewrites; unrelated native hooks and policy remain intact. Callbacks
+publish separate atomic SessionStart/SubagentStart/SubagentStop records, leaving
+the consumer as the only workflow state writer. Native Stop observation alone
+cannot establish completion: the matching foreground Agent result and successful
+parent CLI action are required. No child transcript is loaded or child UUID
+invented. Unknown consumed intent blocks recovery without replay. Custom agent
+definitions and Skill activation remain unsupported. See
+[the Claude subset](WORKFLOWS.md#claude-native-worker-preview).
+
 Optional Codex parent delivery uses an explicit owned local Unix endpoint and
 exact parent UUID, separate from native participant ownership. A bounded read-only
 observer uses paginated turn/item metadata; only native `codex queue` sends a
@@ -447,7 +462,7 @@ these fields without native payloads. Sessions shows the agent and parent in
 workflow details; only actual conversation UUIDs enter ordinary history groups,
 resume and archive/delete operations. Even a UUID-shaped agent ID remains typed
 display metadata. Parent history ownership covers its subagent artifacts. This
-membership groundwork does not enable Claude literal worker dispatch.
+registry is used by the guarded foreground Claude dispatcher.
 
 A narrow launcher-owned Unix socket accepts only an already-persisted authorized
 ready workflow UUID. The host resolves it within the mapped store and starts an

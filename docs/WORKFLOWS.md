@@ -146,17 +146,48 @@ validated completion can recover to review. There is no forced clear/retry contr
 in this preview. Metadata requests are bounded and can delay control completion;
 no new native execution starts after an observed abort.
 
-Only one native implementation child is supported. Claude literal subagents,
-configured additional workers, broader interrupted-native reconciliation and live
+Only one native implementation child is supported. Configured additional workers,
+broader interrupted-native reconciliation and live
 subscription/image/SSH compatibility remain open. Omitting `workers` preserves
 the existing exec/print path. See [the validation limits](CX25-VALIDATION.md).
 
-The session registry is prepared to display Claude native subagents under their
-issue coordinator. Such records keep an agent ID and its parent/tool invocation
-separately from conversation UUIDs. They appear only in workflow details and
-cannot be selected as standalone native history rows. This registry support does
-not enable Claude dispatch, establish native completion or authorize history
-changes. The existing coordinator's UUID remains the history ownership target.
+## Claude Native Worker Preview
+
+With Claude Code 2.1.323 and rebuilt runtime code, use `platform: "claude"` and the
+same explicit `workers` authorization above. The existing issue coordinator
+dispatches one builtin `Agent` with an exact focused prompt,
+`subagent_type: "general-purpose"` and `run_in_background: false`. Native model,
+authentication and permission settings stay selected; no API fallback, permission
+bypass or permission-allow hook output is added.
+
+The same native CLI answers read-only `initialize`, `get_settings` and
+`get_hooks_listing` control requests before CX admits its prompt. Version, effective
+guard declarations, failure-blocking support and native policy must agree.
+Another Agent-matching hook is refused because it could rewrite arguments;
+unrelated hooks stay configured. Each exact Agent call receives a fresh audit
+bound to its action, process generation and native tool-use ID. The callback waits
+for that receipt before reserving the immutable spawn intent. Review-phase,
+background, changed, recursive and duplicate calls refuse. Checks and separate
+exact-head review follow completion; the dispatch handoff cannot approve.
+
+Native callbacks record startup and child Start/Stop separately from workflow
+state. The consumer joins those records to the actual foreground Agent result and
+successful parent CLI result/exit. A Stop callback alone, an async launch or a
+model's claimed child ID cannot establish completion. Claude agent IDs stay tagged
+under the coordinator UUID in workflow details, with their parent/tool invocation.
+They are never standalone conversation history/resume/archive/delete targets.
+The coordinator's history claim protects its subagent artifacts.
+
+This subset refuses custom agent definitions and Skill activation, which can add
+unverified agent configuration or hooks. Metadata calls have a two-second bound;
+the callback audit wait is six seconds and native guard timeout is eight seconds
+with `onFailure: "block"`. Unsupported metadata stops the action and retains
+state; native guard failures block the tool call. A JSON frame is limited to one
+MiB within the two-MiB total native wire bound. Owned-process controls
+remain in effect. Unknown consumed spawns retain dirty work, membership, ownership
+and counters; even explicit recovery refuses automatic replay. Exact saved
+completion can recover to review. Broader native reconciliation, live subscription
+and write-policy compatibility remain open; see [validation](CX25-VALIDATION.md).
 
 ## GitHub Workflows
 
