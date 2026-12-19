@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Escalate native usage-limit and authentication failures with a bounded reason,
+  keeping work and counters and never retrying, and redact token-shaped strings
+  from runtime errors and reports.
 - Commit what a native writer leaves uncommitted from the CX runtime after a
   proven completion: owned paths only, staged explicitly, with hooks disabled and
   the repository's configured identity. Ordinary Claude and Codex permissions

@@ -28,6 +28,8 @@ let input='';process.stdin.on('data',x=>input+=x);process.stdin.on('end',()=>{
  if(process.env.CX_FIXTURE_MODE==='descendant' && role==='implementer'){require('node:child_process').spawn(process.execPath,['-e',"process.on('SIGTERM',()=>{});require('node:fs').writeFileSync(process.env.CX_FIXTURE_DESCENDANT,String(process.pid));setInterval(()=>{},1000)"],{stdio:'ignore'});setInterval(()=>{},1000);return;}
  if(process.env.CX_FIXTURE_MODE==='sleep' && role==='implementer'){setInterval(()=>{},1000);return;}
  if(process.env.CX_FIXTURE_MODE==='fail' && role==='implementer')process.exit(1);
+ // Observed native signatures: Codex 0.178.0 usage-limit and 401 turn failures.
+ if(['limit','auth'].includes(process.env.CX_FIXTURE_MODE) && role==='coordinator'){fs.writeFileSync(process.env.CX_FIXTURE_COUNT,String(Number(fs.existsSync(process.env.CX_FIXTURE_COUNT)?fs.readFileSync(process.env.CX_FIXTURE_COUNT):0)+1));console.log(JSON.stringify({type:'turn.started'}));console.log(JSON.stringify({type:'turn.failed',error:{message:process.env.CX_FIXTURE_MODE==='limit'?'You\u2019ve hit your usage limit. Upgrade to Pro or try again later. token=sk-SECRETSECRET1234':'unexpected status 401 Unauthorized: Incorrect API key provided'}}));process.exit(1);}
  const head=cp.execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim();
  let text='Implemented no-op fixture at '+head;
  if(role==='coordinator'){
@@ -35,8 +37,8 @@ let input='';process.stdin.on('data',x=>input+=x);process.stdin.on('end',()=>{
  const count=Number(fs.existsSync(process.env.CX_FIXTURE_COUNT)?fs.readFileSync(process.env.CX_FIXTURE_COUNT):0);
  fs.writeFileSync(process.env.CX_FIXTURE_COUNT,String(count+1));
  if((process.env.CX_FIXTURE_MODE==='review-feedback'&&count===0)||(process.env.CX_FIXTURE_MODE==='approval-feedback'&&count===1))fs.appendFileSync(process.env.CX_FIXTURE_SPOOL,JSON.stringify({event:'review_comment',deliveryId:'arrived-during-review',data:{body:'PENDING_REVIEW_MARKER'}})+'\\n');
- const action=count===0?'implement':process.env.CX_FIXTURE_MODE==='corrections'?'revise':process.env.CX_FIXTURE_MODE==='wait'&&count===1?'wait':'approve';
- text=JSON.stringify({action,head,summary:'Fixture verdict',feedback:'Stay in accepted scope'});
+ const action=process.env.CX_FIXTURE_MODE==='blocked'?(count===0?'blocked':count===1?'implement':'approve'):count===0?'implement':process.env.CX_FIXTURE_MODE==='corrections'?'revise':process.env.CX_FIXTURE_MODE==='wait'&&count===1?'wait':'approve';
+ text=JSON.stringify({action,head,summary:action==='blocked'?'Scope change needs an owner decision: also refactor the parser':'Fixture verdict',feedback:action==='blocked'?'Unresolved: widen scope to the parser refactor?':'Stay in accepted scope'});
  }
  console.log(JSON.stringify({type:'thread.started',thread_id:process.argv.includes('resume')?process.argv[process.argv.indexOf('resume')+1]:require('node:crypto').randomUUID()}));
  console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text}}));
@@ -152,6 +154,32 @@ await test('terminal controls and rejected runs preserve recorded watcher identi
 });
 await test('worker failure retains interrupted action for explicit recovery',async()=>{
  reset('fail');const result=await workflow.run(fixture().id);assert.equal(result.status,'needs-recovery');assert.equal(result.active.phase,'implement');assert(!result.accepted);
+});
+await test('usage-limit and auth failures escalate with a bounded reason, keep work and never retry',async()=>{
+ for(const [mode,kind,pattern] of [['limit','usage-limit',/^Native usage limit reached \(codex\): /],['auth','auth',/^Native authentication failed \(codex\): /]]){
+  reset(mode);const state=fixture(),dirty=path.join(repo,'escalation-'+mode);fs.writeFileSync(dirty,'keep');
+  const result=await workflow.run(state.id),events=fs.readFileSync(path.join(storage,state.id,'events.jsonl'),'utf8');
+  assert.equal(result.status,'needs-recovery');assert.match(result.error,pattern);assert.match(result.error,/nothing is retried/);assert.equal(result.escalation.kind,kind);assert.equal(result.escalation.platform,'codex');
+  assert(!result.error.includes('sk-SECRET'));assert(result.error.length<500);assert.equal(result.corrections,0);assert.equal(Number(fs.readFileSync(process.env.CX_FIXTURE_COUNT)),1);
+  assert(events.includes('"kind":"native-limit"'));assert.equal(fs.readFileSync(dirty,'utf8'),'keep');fs.unlinkSync(dirty);
+  reset();await workflow.main(['recover',state.id,'--reconciled']);const recovered=JSON.parse(fs.readFileSync(path.join(storage,state.id,'state.json')));assert.equal(recovered.escalation,undefined);assert.equal(recovered.status,'ready');
+ }
+ reset('fail');const generic=await workflow.run(fixture().id);assert.equal(generic.escalation,undefined);assert.match(generic.error,/Native worker failed/);
+});
+await test('a blocked verdict for a scope change returns to the owner without dispatch; the owner declines or authorizes',async()=>{
+ const implementers=()=>fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8').split('\n').filter(Boolean).map(JSON.parse).filter(row=>row.role==='implementer').length;
+ const quiet=async args=>{const output=console.log;console.log=()=>{};try{return await workflow.main(args);}finally{console.log=output;}};
+ // Decline: the owner cancels; nothing is dispatched and work is kept.
+ reset('blocked');const declined=fixture(),dirty=path.join(repo,'blocked-work');fs.writeFileSync(dirty,'keep');
+ let result=await workflow.run(declined.id);assert.equal(result.status,'blocked');assert.match(result.decisions,/Scope change needs an owner decision/);assert.match(result.feedback,/Unresolved: widen scope/);
+ assert.equal(result.dispatch??null,null);assert.equal(result.corrections,0);assert.equal(implementers(),0);
+ const unauthorized=path.join(temp,'blocked-revision.json');fs.writeFileSync(unauthorized,JSON.stringify({...baseBrief,scope:['No-op','Parser refactor']}));
+ await assert.rejects(workflow.main(['revise',declined.id,'--brief',unauthorized]),/--authorize/);assert.equal(JSON.parse(fs.readFileSync(path.join(storage,declined.id,'state.json'))).status,'blocked');
+ await workflow.main(['cancel',declined.id]);result=JSON.parse(fs.readFileSync(path.join(storage,declined.id,'state.json')));assert.equal(result.status,'cancelled');assert.equal(implementers(),0);assert.equal(fs.readFileSync(dirty,'utf8'),'keep');fs.unlinkSync(dirty);
+ // Authorize: an explicit owner revision resolves the decision, then review dispatches.
+ reset('blocked');const accepted=fixture();result=await workflow.run(accepted.id);assert.equal(result.status,'blocked');assert.equal(implementers(),0);
+ await quiet(['revise',accepted.id,'--brief',unauthorized,'--authorize']);result=JSON.parse(fs.readFileSync(path.join(storage,accepted.id,'state.json')));assert.equal(result.revision,2);assert.deepEqual(result.brief.scope,['No-op','Parser refactor']);
+ await quiet(['resume',accepted.id]);result=JSON.parse(fs.readFileSync(path.join(storage,accepted.id,'state.json')));assert.equal(result.status,'completed',result.error);assert.equal(implementers(),1);assert.equal(Number(fs.readFileSync(process.env.CX_FIXTURE_COUNT)),3);
 });
 await test('task ownership prevents duplicate coordinator starts',async()=>{
  reset();const briefFile=path.join(temp,'brief.json');fs.writeFileSync(briefFile,JSON.stringify({...baseBrief,task:'unique-start'}));

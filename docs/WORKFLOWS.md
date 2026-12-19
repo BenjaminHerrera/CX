@@ -165,6 +165,18 @@ without loading child transcripts or reasoning. Native v2 `wait_agent` is only a
 mailbox wake. Program checks and a separate exact-head coordinator review follow;
 a dispatch handoff cannot approve or merge.
 
+A native usage limit or authentication failure (a Codex `turn.failed` usage-limit
+or 401 message, or a Claude error result with `api_error_status` 429, 401 or 403)
+escalates the workflow to `needs-recovery`. It records a bounded, redacted reason, an
+`escalation` record and a `native-limit` event. Work, intents and counters are
+kept, nothing is retried and no other account or billing path is tried. After
+the limit resets or the owner signs in again, `recover ID --reconciled` clears the
+escalation and returns to review. Other native failures keep the generic reason.
+A coordinator `blocked` verdict, for example a scope change or an unresolved
+decision, stops without dispatch and returns to the owner as a notice. The owner
+either declines with `cancel`, which keeps the work, or resolves it with an
+authorized brief revision followed by `resume`.
+
 Pause/cancel retain the existing owned-process-group controls. When no runtime
 owns the workflow, for example after a crash, `cancel` also stops that workflow's
 leftover processes. Those are same-user processes that carry its marker, or that

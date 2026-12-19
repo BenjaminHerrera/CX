@@ -507,6 +507,7 @@ async function native(state, role, context, signal) {
       }
     }});
     await batchPending;if(claudePollError)throw claudePollError;
+    const limit=nativeFailure(cli,response.out,claudeResult);if(limit)throw limit;
     if(response.code)throw Error('Native worker failed; authentication, permissions or quota may require owner action');
     let text='',session;
     if(cli==='codex'){
@@ -598,6 +599,20 @@ async function reverifyCompletion(state) {
   for(const row of state.sessions||[])if(row.actionId===state.active.id&&row.role==='implementer')row.status='completed';
   info.childCompleted=true;save(state);atomic(path.join(directory,'completion.json'),value);journal(state,'native-completion-reverified',{action:state.active.id});return value;
 }
+// Recognize the native CLIs' usage-limit and authentication outcomes (observed
+// with Codex 0.178.0 and Claude 2.1.323 against loopback 429 and 401 responses)
+// so the workflow escalates with a bounded reason. Work, intents and counters are
+// kept, nothing is retried and no other account or billing path is tried.
+// Unrecognized failures keep the generic message.
+function nativeFailure(cli, out, claudeResult) {
+  let text='',status=null;
+  if(cli==='codex'){for(const line of String(out||'').split('\n')){if(!line.startsWith('{'))continue;let event;try{event=JSON.parse(line);}catch{continue;}if(event.type==='turn.failed')text=String(event.error?.message||text);else if(event.type==='error'&&!text)text=String(event.message||'');}}
+  else if(claudeResult?.is_error){status=Number.isSafeInteger(claudeResult.api_error_status)?claudeResult.api_error_status:null;text=String(claudeResult.result||'');}
+  const kind=status===429||/usage limit|rate limit|limit reached|quota|too many requests|\b429\b/i.test(text)?'usage-limit':status===401||status===403||/\b40[13]\b|unauthori[sz]ed|forbidden|authentication_error|invalid api key|not logged in|codex login|\/login/i.test(text)?'auth':null;
+  if(!kind)return null;
+  const reason=redact(text).replace(/\s+/g,' ').slice(0,240);
+  return Object.assign(Error((kind==='usage-limit'?'Native usage limit reached':'Native authentication failed')+' ('+cli+(status?' '+status:'')+'): '+reason+'. Work and counters are kept and nothing is retried; recover --reconciled once the owner has resolved it.'),{nativeLimit:{kind,platform:cli,status,reason}});
+}
 function markedChildren(id) {
   if(!fs.existsSync('/proc'))return true; // Cannot prove safe terminal release on unsupported hosts.
   for(const entry of fs.readdirSync('/proc').filter(name=>/^\d+$/.test(name))){if(Number(entry)===process.pid)continue;
@@ -619,9 +634,12 @@ function releaseTerminal(state) {
 }
 function finishOwnership(state){try{releaseTerminal(state);}catch{state.status='needs-recovery';state.error='History ownership cleanup requires explicit recovery';}}
 function restoreOwnership(state){const root=historyRoot(state);if(root)for(const row of state.sessions||[])if(row.id)workflowSessions.claim({root,agent:row.agent,id:row.id,workflowId:state.id,actionId:row.actionId});}
+// Remove secret environment values and token-shaped strings (the same patterns
+// the Sessions projection uses) from text the runtime stores or reports.
 function redact(text) {
+  text=String(text??'');
   for(const [key,value] of Object.entries(process.env)) if (/(TOKEN|SECRET|PASSWORD|API_KEY)$/.test(key) && value.length >= 8) text = text.split(value).join('[REDACTED]');
-  return text;
+  return text.replace(/(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,}|bearer\s+\S+)/gi,'[REDACTED]').replace(/((?:api[_-]?key|access[_-]?token|password|secret)\s*[:=]\s*)\S+/gi,'$1[REDACTED]');
 }
 function accept(state, decision, head) {
   if (decision.head !== head) throw Error('Review head does not match current implementation');
@@ -769,6 +787,7 @@ async function run(id) {
     }
     else state.status='needs-recovery';
     state.error=redact(error.message);journal(state,'error',{message:state.error});
+    if(error.nativeLimit){state.escalation={...error.nativeLimit,action:state.active?.id||null,at:new Date().toISOString()};const {kind,...detail}=state.escalation;journal(state,'native-limit',{limit:kind,...detail});}
   } finally {
     clearTimeout(deadline);clearInterval(backendControl);
     if(watcher && watcher.exitCode===null && watcher.signalCode===null){
@@ -947,7 +966,7 @@ async function main(args) {
         if(state.github&&!mergePending)state.github.review=null;
       }
       if(state.active?.events)state.pending.unshift(...state.active.events);
-      state.active=null;state.status=state.cancelRequested?'cancelled':state.requestedControl==='pause'?'paused':mergePending?'waiting':'ready';state.next=reserved?'implement':'review';if(!reserved)state.dispatch=null;state.accepted=null;const previousError=state.error||null;state.error=null;journal(state,'explicit-recovery',{previousError});finishOwnership(state);save(state);if(state.status!=='needs-recovery')workflowSessions.acknowledgeRestart(state);return;
+      state.active=null;state.status=state.cancelRequested?'cancelled':state.requestedControl==='pause'?'paused':mergePending?'waiting':'ready';state.next=reserved?'implement':'review';if(!reserved)state.dispatch=null;state.accepted=null;const previousError=state.error||null;delete state.escalation;state.error=null;journal(state,'explicit-recovery',{previousError});finishOwnership(state);save(state);if(state.status!=='needs-recovery')workflowSessions.acknowledgeRestart(state);return;
     } finally {if(ownsConsumer)fs.unlinkSync(lock);fs.unlinkSync(recoveryLock);}
   }
   if(command==='resume') {
@@ -964,5 +983,5 @@ async function main(args) {
   }
   throw Error('Unknown workflow command');
 }
-module.exports={environState,stopLeftovers,batchArguments,captureIdentity,validateBrief,prompt,accept,enqueue,native,capabilities,execute,groupAlive,run,main,revisionUI,briefDigest};
+module.exports={nativeFailure,environState,stopLeftovers,batchArguments,captureIdentity,validateBrief,prompt,accept,enqueue,native,capabilities,execute,groupAlive,run,main,revisionUI,briefDigest};
 if(require.main===module)main(process.argv.slice(2)).catch(error=>{console.error('cx-workflow: '+(process.argv[2]==='revision-ui'?'Sessions revision unavailable; inspect/reconcile before a fresh preview':redact(error.message)));process.exitCode=1;});
