@@ -208,8 +208,14 @@ function assertNoGitLocks(state) {
   const locks=gitLocks(state.worktree,true);state.gitLocks=locks;if(locks.length)throw Error('Git lock present ('+locks.join(', ')+'); the owner must resolve it before any new dispatch or commit');
 }
 // Abandonment needs positive proof that the whole native generation is gone:
-// its launcher identity, its process group and every marked descendant. Any
-// process this user cannot inspect makes liveness undetermined, which refuses.
+// its launcher identity, its process group and every marked descendant. A
+// same-user process whose environment cannot be read (non-dumpable, such as
+// ssh-agent) refuses when it is related to the generation: it or an ancestor is
+// the launcher, or is in the launcher's process group or session. The launcher
+// leads both, because native processes start detached, and that relation
+// survives reparenting. Unrelated ones are recorded and skipped. Limit: a
+// non-dumpable descendant that both left the launcher's session and was
+// reparented away cannot be attributed; readable marked processes always refuse.
 // A launcher from another PID namespace on this boot is gone only after a
 // verified restart of the same service instance, which invalidates that namespace.
 function reapedGeneration(state, launcher, restarted=false) {
@@ -220,19 +226,23 @@ function reapedGeneration(state, launcher, restarted=false) {
   if(formerNamespace&&!restarted)throw Error('Native generation liveness cannot be determined in this process namespace; only a verified service restart invalidates it');
   if(!formerNamespace&&parentDelivery.live(launcher))throw Error('Native generation is still live; stop and reap it before abandoning');
   for(const pid of new Set([sameBoot&&!formerNamespace?launcher.pid:null,state.active?.pid||null].filter(Boolean)))if(groupAlive(pid))throw Error('Native generation process group '+pid+' is still live');
-  let scanned=0;const uid=process.getuid();
+  // /proc/PID/stat stays readable for non-dumpable processes.
+  const stat=pid=>{try{const raw=fs.readFileSync('/proc/'+pid+'/stat','utf8'),fields=raw.slice(raw.lastIndexOf(')')+2).split(' ');return {state:fields[0],ppid:Number(fields[1]),pgrp:Number(fields[2]),session:Number(fields[3]),start:fields[19]};}catch(error){if(['ENOENT','ESRCH'].includes(error.code))return null;throw error;}};
+  const related=pid=>{if(!sameBoot||formerNamespace)return false;for(let current=pid,depth=0;current>1&&depth<128;depth++){const info=stat(current);if(!info)return false;if(current===launcher.pid&&info.start===String(launcher.start)||info.pgrp===launcher.pid||info.session===launcher.pid)return true;current=info.ppid;}return false;};
+  let scanned=0;const unrelated=[],uid=process.getuid();
   for(const entry of fs.readdirSync('/proc').filter(name=>/^\d+$/.test(name))){
     if(Number(entry)===process.pid)continue;let environ;
     try{environ=fs.readFileSync('/proc/'+entry+'/environ');}catch(error){
       if(['ENOENT','ESRCH'].includes(error.code))continue;
       if(!['EACCES','EPERM'].includes(error.code))throw error;
       let owner;try{owner=fs.statSync('/proc/'+entry).uid;}catch(statError){if(['ENOENT','ESRCH'].includes(statError.code))continue;throw statError;}
-      if(owner===uid)throw Error('Process '+entry+' cannot be inspected; native generation liveness cannot be determined');
-      continue;
+      if(owner!==uid||stat(Number(entry))?.state==='Z')continue;
+      if(related(Number(entry)))throw Error('Process '+entry+' cannot be inspected and belongs to the native generation; stop it before abandoning');
+      const info=stat(Number(entry));if(info&&unrelated.length<16)unrelated.push({pid:Number(entry),ppid:info.ppid,start:info.start});continue;
     }
     scanned++;if(environ.toString().split('\0').includes('CX_WORKFLOW_ID='+state.id))throw Error('Workflow process '+entry+' is still live; stop and reap it before abandoning');
   }
-  return {launcher:{pid:launcher.pid,start:launcher.start},sameBoot,formerNamespace,restartVerified:!!restarted,launcherLive:false,groupLive:false,markedProcesses:0,scannedProcesses:scanned};
+  return {launcher:{pid:launcher.pid,start:launcher.start},sameBoot,formerNamespace,restartVerified:!!restarted,launcherLive:false,groupLive:false,markedProcesses:0,scannedProcesses:scanned,uninspectableUnrelated:unrelated};
 }
 async function execute(argv, {cwd, input = '', signal, timeout = 300000, onSpawn, onStdout, onInput, workflowId, outputLimit = LIMIT} = {}) {
   if(!Number.isSafeInteger(outputLimit)||outputLimit<1||outputLimit>NATIVE_STREAM_LIMIT)throw Error('Output limit must be bounded at 2 MiB or less');

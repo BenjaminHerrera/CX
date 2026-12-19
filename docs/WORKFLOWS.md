@@ -251,8 +251,12 @@ single workers and batches on both platforms and:
 
 - requires positive proof that the whole native generation is gone: its recorded
   launcher identity is not live, its process group has no live members and no
-  process carries the workflow marker. A missing or incomplete launcher record,
-  an unreadable same-user process or missing `/proc` refuses. A launcher from a
+  process carries the workflow marker. A missing or incomplete launcher record or
+  missing `/proc` refuses. A same-user process whose environment cannot be read
+  (for example a non-dumpable agent) refuses when it or an ancestor is the
+  launcher or in the launcher's process group or session; unrelated ones are
+  recorded in the event and do not block. Limit: a non-dumpable descendant that
+  left the launcher's session and was reparented away cannot be attributed. A launcher from a
   former PID namespace counts as gone only after a verified restart of the same
   service instance;
 - refuses when the outcome is resolved (use ordinary recovery), when no intent was

@@ -50,6 +50,16 @@ function forgeGraphParent(f,commit,parent){
 // Owner abandonment drives the real recover CLI against a full workflow state.
 // The launcher is a real process that has exited and been reaped.
 async function sleeper(env={}){const child=spawn('sleep',['30'],{detached:true,stdio:'ignore',env:{...process.env,...env}});await new Promise(r=>child.once('spawn',r));const identity=common.processIdentity(child.pid),exited=new Promise(r=>child.once('exit',r));return {identity,stop:async()=>{try{process.kill(-child.pid,'SIGKILL');}catch{}await exited;}};}
+// A same-user process whose environment cannot be read, like ssh-agent.
+async function nondumpable(){const child=spawn('python3',['-c','import ctypes,time;ctypes.CDLL(None).prctl(4,0,0,0,0);print("ready",flush=True);time.sleep(30)'],{detached:true,stdio:['ignore','pipe','ignore']});await new Promise((resolve,reject)=>{child.stdout.on('data',resolve);child.once('exit',()=>reject(Error('non-dumpable fixture exited')));});const exited=new Promise(r=>child.once('exit',r));assert.throws(()=>fs.readFileSync('/proc/'+child.pid+'/environ'),/EACCES|EPERM/);return {stop:async()=>{try{process.kill(-child.pid,'SIGKILL');}catch{}await exited;}};}
+// A launcher that leaves a non-dumpable descendant in its session after it dies.
+async function generationWithDescendant(){
+  const child=spawn('python3',['-c','import ctypes,os,time\nif os.fork()==0:\n os.setpgid(0,0);ctypes.CDLL(None).prctl(4,0,0,0,0);print("ready",os.getpid(),flush=True);time.sleep(60)\nelse:\n time.sleep(60)'],{detached:true,stdio:['ignore','pipe','ignore']});
+  const line=await new Promise((resolve,reject)=>{let out='';child.stdout.on('data',chunk=>{out+=chunk;if(out.includes('\n'))resolve(out.trim());});child.once('exit',()=>reject(Error('generation fixture exited')));});
+  const descendant=Number(line.split(' ')[1]),identity=common.processIdentity(child.pid),exited=new Promise(r=>child.once('exit',r));process.kill(child.pid,'SIGKILL');await exited;
+  const gone=()=>{try{return fs.readFileSync('/proc/'+descendant+'/stat','utf8').split(') ')[1][0]==='Z';}catch{return true;}};
+  return {identity,descendant,stop:async()=>{try{process.kill(descendant,'SIGKILL');}catch{}for(let i=0;i<200&&!gone();i++)await new Promise(r=>setTimeout(r,10));assert(gone());}};
+}
 async function recoverable(options={}){
   process.env.CX_AGENT=options.platform||'codex';process.env.CX_WORKFLOW_HOME=root;
   const f=fixture(options),gone=await sleeper();await gone.stop();
@@ -146,6 +156,14 @@ function abandoned(f,window){
   const dir=f.config.workflowDirectory;common.atomic(path.join(dir,'host-service.json'),{boot:'service-boot'});common.atomic(path.join(dir,'host-restart.json'),{instance:'a'.repeat(32),boot:'service-boot',restarted:true});
   process.env.CX_WORKFLOW_SERVICE_INSTANCE='a'.repeat(32);try{await f.recover('--abandon-native');}finally{delete process.env.CX_WORKFLOW_SERVICE_INSTANCE;}
   const event=abandoned(f,'child-started');assert.equal(event.liveness.formerNamespace,true);assert.equal(event.liveness.restartVerified,true);assert(!fs.existsSync(path.join(dir,'host-restart.json')));
+ });
+ await check('uninspectable same-user processes block only when related to the native generation',async()=>{
+  const f=await recoverable();await children(f);f.interrupt();const unrelated=await nondumpable();
+  try{await f.recover('--abandon-native');}finally{await unrelated.stop();}
+  assert(abandoned(f,'child-started').liveness.uninspectableUnrelated.length>=1);
+  const g=await recoverable(),generation=await generationWithDescendant();g.config.launcher=generation.identity;g.save();await children(g);g.interrupt();
+  try{await assert.rejects(g.recover('--abandon-native'),new RegExp('Process '+generation.descendant+' cannot be inspected and belongs to the native generation'));assert(!fs.existsSync(g.marker));assert.equal(g.events().length,0);}finally{await generation.stop();}
+  await g.recover('--abandon-native');abandoned(g,'child-started');
  });
  await check('started, stopped and parent-completed batches record their observed window',async()=>{
   for(const [platform,window] of [['codex','child-started'],['codex','parent-completed'],['claude','child-stopped']]){
