@@ -285,6 +285,22 @@ await test('task ownership prevents duplicate coordinator starts',async()=>{
  reset();const briefFile=path.join(temp,'brief.json');fs.writeFileSync(briefFile,JSON.stringify({...baseBrief,task:'unique-start'}));
  const output=console.log;console.log=()=>{};try{await workflow.main(['start','--brief',briefFile,'--authorize']);await assert.rejects(workflow.main(['start','--brief',briefFile,'--authorize']),/already owned/);}finally{console.log=output;}
 });
+await test('a background host handoff records the host\'s bounded error and reserves unknown for no reply',async()=>{
+ const net=require('node:net'),socket=path.join(temp,'host.sock'),saved=process.env.CX_WORKFLOW_HOST_SOCKET;
+ const handoffs=()=>fs.readdirSync(storage).filter(name=>fs.existsSync(path.join(storage,name,'handoff.json'))).map(name=>JSON.parse(fs.readFileSync(path.join(storage,name,'handoff.json'),'utf8')));
+ for(const [task,reply,pattern,expected] of [
+  ['handoff-host-error',JSON.stringify({error:'Service launcher exited with code 1 before startup; see X.service.log in the workflow registry token=sk-HOSTSECRET1234567890'})+'\n',/Workflow host handoff failed: Service launcher exited with code 1 before startup/,'host-error'],
+  ['handoff-no-reply','',/outcome unknown/,'unknown']]){
+  const before=handoffs().length,host=net.createServer(connection=>{connection.on('data',()=>{});connection.on('end',()=>connection.end(reply));});
+  await new Promise(resolve=>host.listen(socket,resolve));process.env.CX_WORKFLOW_HOST_SOCKET=socket;
+  const briefFile=path.join(temp,task+'.json');fs.writeFileSync(briefFile,JSON.stringify({...baseBrief,task}));
+  const output=console.log;console.log=()=>{};
+  try{await assert.rejects(workflow.main(['start','--brief',briefFile,'--authorize','--background']),error=>{assert.match(error.message,pattern);assert(!error.message.includes('HOSTSECRET'));return true;});}
+  finally{console.log=output;saved===undefined?delete process.env.CX_WORKFLOW_HOST_SOCKET:process.env.CX_WORKFLOW_HOST_SOCKET=saved;await new Promise(resolve=>host.close(resolve));}
+  const rows=handoffs();assert.equal(rows.length,before+1);const row=rows.find(row=>row.outcome===expected);assert(row,JSON.stringify(rows));
+  if(expected==='host-error'){assert.match(row.hostError,/^Service launcher exited with code 1/);assert(!row.hostError.includes('HOSTSECRET'));assert(row.hostError.length<=240);}else assert.equal(row.hostError,undefined);
+ }
+});
 await test('watcher durable spool retains replay identity and repeated transitions',async()=>{
  const watched=path.join(temp,'watched');const watchState=path.join(temp,'watch.json');const spool=path.join(temp,'spool.jsonl');fs.writeFileSync(watched,'A');
  const command=[path.resolve(__dirname,'../container/cx-watch'),'file','--path',watched,'--state',watchState,'--json','--once'];

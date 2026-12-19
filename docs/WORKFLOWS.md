@@ -113,7 +113,16 @@ container when the host socket is available; closing a view or exiting the
 foreground assistant leaves that service owned by the host. Without the host
 socket, the explicitly reported container-bound fallback stops when its container
 or host stops. An unknown handoff never starts a second local consumer. A background process cannot survive host
-shutdown. Main-chat notifications are unavailable; inspect status explicitly.
+shutdown.
+
+The handoff result is saved as `handoff.json` in the workflow's directory. When
+the host replies with an error, the bounded, redacted message is printed and
+saved with `outcome: "host-error"`; `outcome: "unknown"` means the host did not
+reply. The host launcher for each service writes its own startup failures and
+the service container's exit code to `<id>.service.log` (private, at most 64 KiB)
+in the workflow registry. Container output stays in `docker logs`. Host-side
+service sockets are bound by a short name inside their directory, so a long
+data home path does not exceed the operating system's socket path limit. Main-chat notifications are unavailable; inspect status explicitly.
 
 Runtime-owned waiting calls no models during quiet periods. Optional `watch`
 contains a read-only `cx-watch` source and argument array, for example

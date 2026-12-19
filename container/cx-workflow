@@ -883,7 +883,11 @@ async function main(args) {
     if(parentTarget||parentCurrent)console.log(JSON.stringify({parentReceiver:parentDelivery.launch(identity,__filename)}));
     if(args.includes('--background')) {
       if(process.env.CX_WORKFLOW_HOST_SOCKET){
-        let receipt;try{receipt={response:await workflowSessions.handoff(identity),at:new Date().toISOString()};}catch(error){receipt={outcome:'unknown',at:new Date().toISOString()};atomic(path.join(dir,'handoff.json'),receipt);throw Error('Workflow host handoff failed or outcome unknown; inspect before retry, no local fallback');}
+        let receipt;try{receipt={response:await workflowSessions.handoff(identity),at:new Date().toISOString()};}catch(error){
+          // Keep the host's own bounded reply; "unknown" means no reply at all.
+          const hostError=error.hostReplied?redact(String(error.message)).slice(0,240):null;
+          receipt=hostError?{outcome:'host-error',hostError,at:new Date().toISOString()}:{outcome:'unknown',at:new Date().toISOString()};atomic(path.join(dir,'handoff.json'),receipt);
+          throw Error(hostError?'Workflow host handoff failed: '+hostError+'; inspect before retry, no local fallback':'Workflow host handoff failed or outcome unknown; inspect before retry, no local fallback');}
         atomic(path.join(dir,'handoff.json'),receipt);console.log(JSON.stringify(receipt));
       }else{const child=spawn(process.execPath,[__filename,'run',identity],{detached:true,stdio:'ignore',env:process.env});child.unref();console.log(JSON.stringify({id:identity,background:'container-bound-process',lifecycle:'Stops when this container/host stops'}));}
     } else console.log(JSON.stringify(await run(identity),null,2));

@@ -187,6 +187,10 @@ When upgrading an existing preview:
   current-parent delivery accept. An image with another Codex version refuses
   native workers. `CX_CODEX_VERSION` still overrides the build, outside those
   previews.
+- `--background` services now start under long data home paths, including the
+  default `~/.local/share/cx/data`. A failed handoff saves the host's error in
+  `handoff.json`; each service's host launcher logs to `<id>.service.log` in the
+  workflow registry.
 - Implementers, default and native workers alike, may now leave changes
   uncommitted: after a proven completion, the CX runtime commits them without running hooks, using the repository's
   configured `user.name` and `user.email`. Configure an identity in repositories

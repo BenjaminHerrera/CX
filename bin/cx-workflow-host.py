@@ -117,6 +117,40 @@ def clone_command(arguments, name, instance, workflow):
                      '--cx-workflow-service', workflow]
 
 
+def bind_in(directory, name, factory):
+    """Bind an AF_UNIX socket by its short name; long host paths exceed sun_path."""
+    previous = os.open('.', os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+    try:
+        os.chdir(directory)
+        server = factory(name)
+        try:
+            os.chmod(name, 0o600)
+        except OSError:
+            server.server_close()
+            raise
+        return server
+    finally:
+        os.fchdir(previous)
+        os.close(previous)
+
+
+SERVICE_LOG_LIMIT = 65536
+
+
+def service_log(registry, workflow, append=False):
+    """A private, bounded log for one workflow service's host launcher."""
+    file = Path(registry)/(workflow+'.service.log')
+    flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | (os.O_APPEND if append else os.O_TRUNC)
+    fd = os.open(file, flags, 0o600)
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+        os.close(fd)
+        raise ValueError('Unsafe workflow service log')
+    if st.st_size > SERVICE_LOG_LIMIT:
+        os.ftruncate(fd, 0)
+    return fd
+
+
 class Handler(socketserver.StreamRequestHandler):
     def handle(self):
         try:
@@ -149,13 +183,20 @@ class Handler(socketserver.StreamRequestHandler):
             command = clone_command(self.server.arguments, name, instance, workflow)
             # The watch wrapper remains alive independently, owning its own batch SSH watches.
             watch_directory = self.server.registry/('watch-'+instance)
-            subprocess.Popen([sys.executable, str(Path(__file__).with_name('cx-watch-launch.py'))]+command,
-                             env=dict(os.environ, CX_WATCH_HOST_DIR=str(watch_directory)),
-                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                             start_new_session=True, close_fds=True)
+            log = service_log(self.server.registry, workflow)
+            try:
+                launcher = subprocess.Popen([sys.executable, str(Path(__file__).with_name('cx-watch-launch.py'))]+command,
+                                            env=dict(os.environ, CX_WATCH_HOST_DIR=str(watch_directory)),
+                                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log,
+                                            start_new_session=True, close_fds=True)
+            finally:
+                os.close(log)
             deadline = time.monotonic()+10
             receipt = None
             while time.monotonic() < deadline:
+                code = launcher.poll()
+                if code is not None and not (root / 'host-service.json').exists():
+                    raise ValueError('Service launcher exited with code %s before startup; see %s.service.log in the workflow registry; inspect before retry, no automatic replay' % (code, workflow))
                 try:
                     receipt = json.loads((root / 'host-service.json').read_text())
                     if not isinstance(receipt, dict) or receipt.get('instance') != instance:
@@ -201,7 +242,11 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
         boot_file = Path(store)/'workflows'/workflow/'host-service.json'
         previous_boot = json.loads(boot_file.read_text()).get('boot')
         # Restore the persistent watch socket before starting its existing bind mount.
-        subprocess.Popen([sys.executable, str(Path(__file__).with_name('cx-watch-launch.py')), 'docker', 'start', '--attach', row['container']], env=dict(os.environ, CX_WATCH_HOST_DIR=str(Path(registry)/('watch-'+row['instance']))), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        log = service_log(registry, workflow, append=True)
+        try:
+            subprocess.Popen([sys.executable, str(Path(__file__).with_name('cx-watch-launch.py')), 'docker', 'start', '--attach', row['container']], env=dict(os.environ, CX_WATCH_HOST_DIR=str(Path(registry)/('watch-'+row['instance']))), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log, start_new_session=True)
+        finally:
+            os.close(log)
         deadline = time.monotonic()+10
         while time.monotonic() < deadline:
             running = subprocess.run(['docker', 'inspect', '--format', '{{.State.Running}}', row['container']], capture_output=True, text=True, timeout=2)
@@ -272,8 +317,7 @@ def main():
     if args[:2] != ['docker', 'run']:
         raise ValueError('Expected launcher Docker arguments')
     with tempfile.TemporaryDirectory(prefix='cx-workflow-host-') as directory:
-        with socketserver.UnixStreamServer(directory+'/control.sock', Handler) as server:
-            os.chmod(directory+'/control.sock', 0o600)
+        with bind_in(directory, 'control.sock', lambda name: socketserver.UnixStreamServer(name, Handler)) as server:
             server.arguments = args
             server.store = Path(os.environ['CX_WORKFLOW_HOST_STORE'])
             server.registry = Path(os.environ['CX_WORKFLOW_PROJECTION_DIR'])

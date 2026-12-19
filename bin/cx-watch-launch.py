@@ -77,6 +77,27 @@ class WatchHandler(socketserver.BaseRequestHandler):
                 server.capacity.release()
 
 
+def bind_in(directory, name, factory):
+    """Bind an AF_UNIX socket in directory by its short relative name.
+
+    Socket addresses are limited to about 104-108 bytes, while data homes and
+    workflow registries are not, so the path is never passed to bind().
+    """
+    previous = os.open('.', os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+    try:
+        os.chdir(directory)
+        server = factory(name)
+        try:
+            os.chmod(name, 0o600)
+        except OSError:
+            server.server_close()
+            raise
+        return server
+    finally:
+        os.fchdir(previous)
+        os.close(previous)
+
+
 def main():
     args = sys.argv[1:]
     restarting = len(args) == 4 and args[:3] == ['docker', 'start', '--attach']
@@ -93,8 +114,7 @@ def main():
         if address.exists():
             address.unlink()
     with (nullcontext(persistent) if persistent else tempfile.TemporaryDirectory(prefix='cx-watch-')) as directory:
-        with WatchServer(directory + '/watch.sock') as server:
-            os.chmod(directory + '/watch.sock', 0o600)
+        with bind_in(directory, 'watch.sock', WatchServer) as server:
             threading.Thread(target=lambda: server.serve_forever(poll_interval=0.05), daemon=True).start()
             mount = ['--mount', f'type=bind,src={directory},dst=/cx-watch-host,readonly',
                      '--env', 'CX_WATCH_SOCKET=/cx-watch-host/watch.sock']
@@ -107,8 +127,14 @@ def main():
             signal.signal(signal.SIGTERM, stop)
             signal.signal(signal.SIGINT, stop)
             try:
-                process = subprocess.Popen(args if restarting else args[:2] + mount + args[2:])
-                return process.wait()
+                # A host-owned service launcher logs only its own outcome; the
+                # attached container output stays out of that log, as before.
+                quiet = dict(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) if persistent else {}
+                process = subprocess.Popen(args if restarting else args[:2] + mount + args[2:], **quiet)
+                code = process.wait()
+                if persistent:
+                    print(f'cx-watch-launch: docker exited with code {code}', file=sys.stderr, flush=True)
+                return code
             finally:
                 server.shutdown()
                 with server.lock:

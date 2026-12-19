@@ -283,6 +283,7 @@ class WorkflowTests(unittest.TestCase):
                 def launched(arguments, **kwargs):
                     instance=next(value.split('=',1)[1] for value in arguments if value.startswith('CX_WORKFLOW_SERVICE_INSTANCE='))
                     (workflow/'host-service.json').write_text(json.dumps(dict(instance=instance,**receipt_fields)))
+                    return SimpleNamespace(poll=lambda: None)
                 with socketserver.UnixStreamServer(str(store/'test.sock'),host.Handler) as server:
                     server.store,server.registry=store,registry
                     server.arguments=['docker','run','image','--cx-session']
@@ -293,6 +294,121 @@ class WorkflowTests(unittest.TestCase):
                         client.sendall((json.dumps(dict(op='start',id=B))+'\n').encode());client.shutdown(socket.SHUT_WR)
                         response=json.loads(client.makefile('rb').readline());client.close();worker.join(timeout=3)
                         self.assertEqual(response.get('started',False),accepted,response)
+
+    def long_store(self, base):
+        # A realistic installed data home: the watch socket path far exceeds sun_path.
+        store = Path(base)/('cx25-data-install-'+'d'*48)/'workflows'/('e'*64)
+        workflow = store/'workflows'/B
+        workflow.mkdir(parents=True, mode=0o700)
+        state = workflow/'state.json'
+        state.write_text(json.dumps(dict(id=B, status='ready')))
+        state.chmod(0o600)
+        registry = store/('registry-'+'f'*20)
+        registry.mkdir(mode=0o700)
+        return store, workflow, registry
+
+    def handoff(self, store, registry, docker, timeout=20):
+        # The host's own control socket lives in a short private directory.
+        with tempfile.TemporaryDirectory(prefix='cxh-') as short:
+            server = host.bind_in(short, 'control.sock', lambda name: socketserver.UnixStreamServer(name, host.Handler))
+            with server:
+                server.store, server.registry = store, registry
+                server.arguments = ['docker', 'run', '--rm', 'image', '--cx-session']
+                worker = threading.Thread(target=server.handle_request)
+                worker.start()
+                client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                client.settimeout(timeout)
+                client.connect(short+'/control.sock')
+                client.sendall((json.dumps(dict(op='start', id=B))+'\n').encode())
+                client.shutdown(socket.SHUT_WR)
+                response = json.loads(client.makefile('rb').readline())
+                client.close()
+                worker.join(timeout=timeout)
+                return response
+
+    def fake_docker(self, directory, receipt, code=0):
+        # Stands in for the service container: it reaches the launcher's watch
+        # socket through its bind mount and writes the service receipt.
+        scripts = Path(directory)/'bin'
+        scripts.mkdir()
+        docker = scripts/'docker'
+        docker.write_text('#!'+sys.executable+'''
+import json, os, socket, sys
+args = sys.argv[1:]
+mount = next(value for value in args if value.startswith('type=bind,src=') and 'dst=/cx-watch-host,' in value)
+source = mount.split('src=', 1)[1].split(',dst=', 1)[0]
+instance = next(value.split('=', 1)[1] for value in args if value.startswith('CX_WORKFLOW_SERVICE_INSTANCE='))
+os.chdir(source)
+client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+client.settimeout(5)
+client.connect('watch.sock')
+client.sendall(b'{"op":"probe"}\\n')
+reply = json.loads(client.makefile('rb').readline())
+client.close()
+receipt = json.loads(os.environ['FIXTURE_RECEIPT_FIELDS'])
+if receipt is not None:
+    receipt.update(instance=instance, watchReply=reply.get('error', {}).get('message') if isinstance(reply.get('error'), dict) else str(reply)[:200])
+    with open(os.environ['FIXTURE_RECEIPT'], 'w') as output:
+        json.dump(receipt, output)
+sys.exit(int(os.environ.get('FIXTURE_DOCKER_CODE', '0')))
+''')
+        docker.chmod(0o700)
+        return dict(PATH=str(scripts)+os.pathsep+os.environ.get('PATH', ''), FIXTURE_RECEIPT_FIELDS=json.dumps(receipt), FIXTURE_DOCKER_CODE=str(code))
+
+    def test_host_handoff_starts_a_service_under_a_long_data_home(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store, workflow, registry = self.long_store(directory)
+            self.assertGreater(len(str(store)), 60)
+            # The persistent watch socket path exceeds sun_path; a direct bind fails.
+            long_socket = str(registry/('watch-'+'0'*32)/'watch.sock')
+            self.assertGreater(len(long_socket.encode()), 108)
+            (registry/('watch-'+'0'*32)).mkdir(mode=0o700)
+            with socket.socket(socket.AF_UNIX) as probe, self.assertRaises(OSError):
+                probe.bind(long_socket)
+            fields = dict(listenerReady=True, consumerStarted=True, consumerPid=4242)
+            environment = self.fake_docker(directory, fields)
+            environment['FIXTURE_RECEIPT'] = str(workflow/'host-service.json')
+            with patch.dict(os.environ, environment):
+                response = self.handoff(store, registry, None)
+            self.assertEqual(response.get('started'), True, response)
+            receipt = json.loads((workflow/'host-service.json').read_text())
+            row = json.loads((registry/(B+'.service.json')).read_text())
+            self.assertEqual(receipt['instance'], row['instance'])
+            self.assertTrue(receipt['watchReply'], 'The container reached the live watch socket')
+            watch = registry/('watch-'+row['instance'])/'watch.sock'
+            self.assertGreater(len(str(watch).encode()), 108)
+            log = registry/(B+'.service.log')
+            self.assertEqual(log.stat().st_mode & 0o077, 0)
+            for _ in range(100):
+                if 'docker exited with code 0' in log.read_text():
+                    break
+                threading.Event().wait(0.05)
+            self.assertIn('docker exited with code 0', log.read_text())
+
+    def test_host_handoff_reports_an_early_launcher_exit_with_its_log(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store, workflow, registry = self.long_store(directory)
+            environment = self.fake_docker(directory, None, code=3)
+            environment['FIXTURE_RECEIPT'] = str(workflow/'host-service.json')
+            with patch.dict(os.environ, environment):
+                response = self.handoff(store, registry, None)
+            self.assertNotIn('started', response)
+            self.assertRegex(response['error'], r'^Service launcher exited with code 3 before startup; see '+B+r'\.service\.log')
+            self.assertLessEqual(len(response['error']), 240)
+            self.assertIn('docker exited with code 3', (registry/(B+'.service.log')).read_text())
+            self.assertFalse((workflow/'host-service.json').exists())
+
+    def test_service_log_is_private_bounded_and_refuses_links(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory)/(B+'.service.log')
+            log.write_bytes(b'x'*(host.SERVICE_LOG_LIMIT+1))
+            os.close(host.service_log(directory, B, append=True))
+            self.assertEqual(log.stat().st_size, 0)
+            log.unlink()
+            log.symlink_to(Path(directory)/'elsewhere')
+            with self.assertRaises(OSError):
+                host.service_log(directory, B)
+            self.assertFalse((Path(directory)/'elsewhere').exists())
 
     def test_local_service_launcher_does_not_require_ssh(self):
         with tempfile.TemporaryDirectory(dir=ROOT) as directory:

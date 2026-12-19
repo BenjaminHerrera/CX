@@ -5,6 +5,12 @@
 Planned for v2.4.0 (CX-25 issue workflows). The version and release heading are set
 during owner-authorized release preparation.
 
+- Start `--background` workflow services under long data home paths: host
+  sockets are bound by a short name inside their directory instead of a full
+  path that can exceed the AF_UNIX limit. Keep a host handoff error in the
+  printed message and `handoff.json` (`outcome: "host-error"`), and log each
+  service launcher's startup failures and container exit code to a private,
+  bounded `<id>.service.log`.
 - Pin the image's Codex CLI to 0.178.0 (previously `latest`), the version the
   native-worker previews require, and check offline that the Dockerfile pins,
   build defaults and native gates agree. `verify-docker.sh` checks the built

@@ -169,7 +169,7 @@ module.exports.handoff = function handoff(id) {
     socket.setTimeout(30000,()=>socket.destroy(Error('Workflow handoff outcome unknown; inspect status before retry')));
     socket.on('connect',()=>socket.end(JSON.stringify({op:'start',id})+'\n'));
     socket.on('data',chunk=>{data+=chunk;if(data.length>16384)socket.destroy(Error('Workflow host response exceeded limit'));});
-    socket.on('error',reject);socket.on('end',()=>{try{const response=JSON.parse(data);if(response.error)reject(Error(response.error));else resolve(response);}catch(error){reject(error);}});
+    socket.on('error',reject);socket.on('end',()=>{try{const response=JSON.parse(data);if(response.error)reject(Object.assign(Error(String(response.error).slice(0,240)),{hostReplied:true}));else resolve(response);}catch(error){reject(error);}});
   });
 };
 // Call only after cancellation/recovery proved this workflow's native groups stopped.
