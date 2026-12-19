@@ -211,6 +211,7 @@ async function check(platform, endpoint) {
   const common = {HOME:home, CX_WORKFLOW_HOME:storage, DISABLE_AUTOUPDATER:'1', DISABLE_UPDATES:'1',
     CX_AGENT:platform,CX_ACCOUNT:'native-loopback-fixture',CX_AUTH_MODE:'api-key',
     CX_WORKFLOW_NATIVE_ADAPTER:path.resolve(__dirname,'../container/cx-agent'),
+    CX_SKILLS_DIR:path.resolve(__dirname,'../container/skills'),
     CX_GUIDANCE_FILE:path.resolve(__dirname,'../container/cx-guidance.txt'),CX_PROJECT_ROOT:workspace,
     ['CX_WORKFLOW_'+platform.toUpperCase()+'_HISTORY']:home,
     CX_WORKFLOW_PROJECTION_DIR:path.join(home,'workflow-projection'),
@@ -331,6 +332,7 @@ async function check(platform, endpoint) {
   await checkGithub(platform,endpoint,home,workspace,storage,actualHead);
   await checkTerminalRelease(platform,workspace,storage,actualHead);
   await checkPhaseResponsiveness(platform,workspace,storage,actualHead);
+  checkSkillDiscovery(platform,home);
 }
 
 // The owner's independent conversation stays responsive and isolated while the
@@ -369,6 +371,20 @@ async function checkPhaseResponsiveness(platform,workspace,storage,actualHead) {
     if(fixtureError)throw fixtureError;
     console.log(`PASS ${platform}: independent native conversation stays responsive and isolated during implementation (${timings.IMPLEMENTATION} ms), checks (${timings.CHECKS} ms) and review (${timings.REVIEW} ms).`);
   }finally{clearTimeout(timeout);for(const value of Object.values(gates))value.release();if(!fs.existsSync(release))fs.writeFileSync(release,'cleanup');await running.catch(()=>{});runtimeCase=undefined;}
+}
+
+// The managed adapter links the packaged skill into the selected native profile,
+// and the native CLI itself presents it to the model: its own provider requests
+// carry the skill's name and description. Works from source or an extracted edition.
+function checkSkillDiscovery(platform,home) {
+  const packaged=fs.realpathSync(path.resolve(__dirname,'../container/skills/cx-workflow'));
+  const linked=path.join(platform==='codex'?home:process.env.CLAUDE_CONFIG_DIR||path.join(home,'.claude'),'skills','cx-workflow');
+  assert.equal(fs.realpathSync(linked),packaged,'Managed adapter links the packaged cx-workflow skill into the selected profile');
+  const bodies=requests.filter(row=>row.platform===platform).map(row=>JSON.stringify(row.body));
+  // Codex 0.178.0 lists skills by name and SKILL.md path; Claude presents the description.
+  const presented=platform==='codex'?body=>/cx-workflow: \(file: [^)]*cx-workflow\/SKILL\.md\)/.test(body):body=>body.includes('cx-workflow')&&body.includes('Run a scoped, explicitly authorized local issue');
+  assert.ok(bodies.some(presented),platform+' native requests must present the cx-workflow skill');
+  console.log(`PASS ${platform}: the native CLI discovers the packaged cx-workflow skill from ${path.relative(path.resolve(__dirname,'..'),packaged)} and presents it to the model.`);
 }
 
 async function checkTerminalRelease(platform,workspace,storage,actualHead) {
