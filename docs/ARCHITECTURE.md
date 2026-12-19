@@ -376,6 +376,16 @@ credential or bridge-socket permissions are broadened.
 
 `container/cx-workflow` owns private accepted briefs, isolated worktrees, a per-task ownership record, a single-consumer lease, native coordinator resume and fresh independent implementation conversations. Durable watcher spools feed bounded serialized actions without model polling. The GitHub backend binds coordinator merge authority to exact head, revision, full feedback/check generation and repository rules; remote writes have durable no-replay intents. Shared native credentials and shell access are inherited; roles are orchestration restrictions, not credential isolation. See [workflow controls and recovery](WORKFLOWS.md).
 
+Two runtime responsibilities sit outside native sandboxes. After a proven native
+completion, the runtime commits what a writer left uncommitted: owned paths only
+in a batch, staged as raw bytes, with hooks and fsmonitor disabled and the
+repository's configured identity. A batch saves its proofs before the commit so
+that ordinary recovery can retry a refused commit. Crash recovery stops only a
+workflow's own leftovers: processes carrying its marker, or related to the
+recorded launcher by ancestry, process group or session. Each is re-verified
+before it is signalled. Abandonment requires proof that the whole native
+generation is gone. See [the workflow guide](WORKFLOWS.md).
+
 ## Workflow Session Ownership and Host Handoff
 
 The opt-in Codex native worker backend resumes the issue coordinator for an

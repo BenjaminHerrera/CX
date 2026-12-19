@@ -181,4 +181,17 @@ undo history, project, environment or server changes made while running it.
 
 ## Issue Workflow Preview
 
+When upgrading an existing preview:
+- Native writers may now leave changes uncommitted: after a proven completion, the
+  CX runtime commits them without running hooks, using the repository's
+  configured `user.name` and `user.email`. Configure an identity in repositories
+  used with workflows.
+- `recover ID --reconciled` adds `--stop-leftovers` (stop a crashed workflow's own
+  processes) and `--abandon-native` (end an unresolved native worker without
+  replay). `cancel` also stops a crashed workflow's leftovers.
+- Native usage-limit and authentication failures stop in `needs-recovery` with an
+  `escalation` record; recover after resolving them.
+- Stored workflow text, events, the watcher spool and the Sessions projection
+  now redact token-shaped strings.
+
 Rebuild the image for `cx-workflow` and its managed skill. New native profile launches discover the skill without project instruction edits. Preserve private `/cx-env/workflows` (or `CX_WORKFLOW_HOME`) alongside worktrees when backing up. Restart requires explicit recovery; it never silently replays an action. Existing native permissions still apply; the workflow does not bypass approvals. See [workflow setup](WORKFLOWS.md).

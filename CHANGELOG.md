@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+Planned for v2.4.0 (CX-25 issue workflows). The version and release heading are set
+during owner-authorized release preparation.
+
 - Redact secret environment values and token-shaped strings from workflow
   events, the watcher spool and watch state, and the Sessions projection.
 - Escalate native usage-limit and authentication failures with a bounded reason,
