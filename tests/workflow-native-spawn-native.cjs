@@ -60,7 +60,7 @@ function tool(body,name){const all=(body.tools||[]).flatMap(t=>t.tools?t.tools.m
       receipt.recoveryRefusedWithoutReplay=true;receipt.dirtyWorkRetained=true;receipt.correctionCountRetained=true;
     }else {assert.equal(final.status,'completed',final.error);assert.equal(denials,2);receipt.checks=final.checks;}
     assert.deepEqual(fs.readFileSync(home+'/config.toml'),configBefore);assert.equal(fs.readdirSync(home+'/cx-workflow-owned').filter(x=>x.endsWith('.starting')).length,0);if(writeBatch){assert(receipt.nativeOwnedCommit);receipt.policy='Explicit disposable brief sandbox danger-full-access for native write/commit; not ordinary sandbox evidence';}receipt.workflow=workflowId;receipt.coordinator=parentId;receipt.child=childId;receipt.deniedBeforeCreation=denials;receipt.status='passed';
-  }catch(error){failure ||= error;receipt.status='failed';receipt.failure=String(error.message).slice(0,300);const s=state();if(s?.error)receipt.runtimeError=String(s.error).slice(0,300);}
+  }catch(error){failure ||= error;receipt.status='failed';receipt.firstFailure ||= String(error.stack).slice(0,2000);receipt.failure=String(error.message).slice(0,300);const s=state();if(s?.error)receipt.runtimeError=String(s.error).slice(0,300);}
   finally{
     if(server){server.closeAllConnections();await new Promise(r=>server.close(r));}
     if(supervisor&&!exit){supervisorStopping=true;supervisor.stdin.end('{"op":"stop"}\n');await Promise.race([finished,pause(8000)]);if(!exit&&same(birth(supervisor.pid),supervisorBirth)){supervisor.kill('SIGTERM');await Promise.race([finished,pause(15000)]);}}

@@ -66,7 +66,7 @@ def read_projections(directory, context):
                     continue
                 if not isinstance(row.get('status'), str) or len(row['status']) > 240 or not isinstance(row.get('title'), str) or len(row['title']) > 240 or not isinstance(row.get('updated'), (int, float)) or not math.isfinite(row['updated']):
                     continue
-                if any(not isinstance(row.get(field, ''), str) or len(row.get(field, '')) > 240 for field in ('summary', 'delivery')):
+                if any(not isinstance(row.get(field, ''), str) or len(row.get(field, '')) > 240 for field in ('summary', 'delivery', 'recovery')):
                     continue
                 parent = row.get('parent')
                 if parent is not None:
@@ -124,7 +124,7 @@ def grouped(native, projections, expanded, predicate, sort_key, reverse=False):
             if key in sources:
                 child = dict(sources[key], workflow_owned=workflow['status'] not in ('completed', 'cancelled'), workflow=workflow['id'], role=session.get('role', ''), workflow_status=session.get('status', ''), workflow_context=workflow.get('context'))
                 children.append(child)
-        parent = dict(kind='workflow', agent=workflow['platform'], id=workflow['id'], name=workflow.get('title', workflow['id']), project='', updated=workflow.get('updated', 0), status=workflow['status'], summary=workflow.get('summary', ''), sessions=workflow['sessions'], delivery=workflow.get('delivery', 'awaiting-user-interaction'), parent_delivery=workflow.get('parent'), unread=workflow.get('unread', False), notice=workflow.get('notice'), workflow_context=workflow.get('context'))
+        parent = dict(kind='workflow', agent=workflow['platform'], id=workflow['id'], name=workflow.get('title', workflow['id']), project='', updated=workflow.get('updated', 0), status=workflow['status'], summary=workflow.get('summary', ''), recovery=workflow.get('recovery', ''), sessions=workflow['sessions'], delivery=workflow.get('delivery', 'awaiting-user-interaction'), parent_delivery=workflow.get('parent'), unread=workflow.get('unread', False), notice=workflow.get('notice'), workflow_context=workflow.get('context'))
         if predicate(parent) or any(predicate(child) for child in children):
             groups.append((parent, children))
     groups += [(row, []) for key, row in sources.items() if key not in membership and predicate(row)]

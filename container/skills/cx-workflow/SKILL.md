@@ -73,6 +73,10 @@ For a stopped terminal workflow with retained history claims, use `recover ID
 outcome and do not reopen review. Unfinished actions, uncertain remote intents,
 live processes or inconsistent terminal restart provenance require reconciliation.
 Changed or missing bindings are refused before dispatch; migration is unsupported.
+A consumed native worker without a validated completion can be ended only by the
+owner with `recover ID --reconciled --abandon-native` after its native generation
+is reaped. It never replays or refunds, keeps commits, dirty files and Git locks,
+and returns to coordinator review. Run it only when the owner explicitly asks.
 Never move a workflow between same-label remounted accounts or billing modes.
 
 For GitHub work add `github` with `repository` (`OWNER/REPO`), `branch`,

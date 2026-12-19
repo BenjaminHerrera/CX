@@ -1,6 +1,6 @@
 // Offline authority, ownership and recovery checks. No native CLI/model calls.
 const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),assert=require('node:assert/strict');
-const {spawnSync}=require('node:child_process'),{randomUUID,createHash}=require('node:crypto');
+const {spawnSync,spawn}=require('node:child_process'),{randomUUID,createHash}=require('node:crypto');
 const batch=require('../container/cx-workflow-native-batch.cjs'),native=require('../container/cx-workflow-native-spawn.cjs'),common=require('../container/cx-workflow-parent.cjs'),runtime=require('../container/cx-workflow');
 const root=fs.mkdtempSync(path.join(process.env.CX_TEST_TMP||os.tmpdir(),'cx-batch-')),saved={...process.env};let count=0;
 async function check(name,fn){await fn();count++;console.log('PASS '+name);}
@@ -46,6 +46,24 @@ function forgeGraphParent(f,commit,parent){
   const count=buf.readUInt32BE(chunk.OIDF+1020),position=oid=>{for(let i=0;i<count;i++)if(buf.toString('hex',chunk.OIDL+20*i,chunk.OIDL+20*i+20)===oid)return i;throw Error('missing graph commit');};
   buf.writeUInt32BE(position(parent),chunk.CDAT+36*position(commit)+20);createHash('sha1').update(buf.subarray(0,buf.length-20)).digest().copy(buf,buf.length-20);
   fs.chmodSync(file,0o644);fs.writeFileSync(file,buf);
+}
+// Owner abandonment drives the real recover CLI against a full workflow state.
+// The launcher is a real process that has exited and been reaped.
+async function sleeper(env={}){const child=spawn('sleep',['30'],{detached:true,stdio:'ignore',env:{...process.env,...env}});await new Promise(r=>child.once('spawn',r));const identity=common.processIdentity(child.pid),exited=new Promise(r=>child.once('exit',r));return {identity,stop:async()=>{try{process.kill(-child.pid,'SIGKILL');}catch{}await exited;}};}
+async function recoverable(options={}){
+  process.env.CX_AGENT=options.platform||'codex';process.env.CX_WORKFLOW_HOME=root;
+  const f=fixture(options),gone=await sleeper();await gone.stop();
+  f.state.identity=runtime.captureIdentity(f.state.brief.platform,null);f.config.identityDigest=native.digest(f.state.identity);f.config.launcher=gone.identity;
+  Object.assign(f.state,{next:'review',pending:[],seen:[],sessions:[],decisions:''});f.save();
+  const dir=f.config.workflowDirectory,events=()=>{try{return fs.readFileSync(path.join(dir,'events.jsonl'),'utf8').split('\n').filter(Boolean).map(JSON.parse);}catch(error){if(error.code==='ENOENT')return [];throw error;}};
+  return {...f,events,saved:()=>common.record(path.join(dir,'state.json')),marker:path.join(path.dirname(f.file),'abandoned.json'),
+    interrupt(extra={}){f.state.status='needs-recovery';f.state.active.nativeSpawn={file:f.file,phase:'implement',batch:true,children:[],...extra};f.save();},
+    recover:(...flags)=>runtime.main(['recover',f.state.id,'--reconciled',...flags])};
+}
+function abandoned(f,window){
+  const s=f.saved(),rows=f.events().filter(row=>row.kind==='native-abandoned');
+  assert.equal(s.active,null);assert.equal(s.status,'ready');assert.equal(s.next,'review');assert.equal(s.dispatch??null,null);assert.equal(s.corrections,2);assert.equal(s.nativeAbandonment.window,window);
+  assert.equal(rows.length,1);assert.equal(rows[0].window,window);assert.equal(rows[0].corrections,2);assert.equal(rows[0].liveness.launcherLive,false);assert.equal(rows[0].liveness.markedProcesses,0);assert(fs.existsSync(f.marker));return rows[0];
 }
 (async()=>{try{
  await check('default remains one and only explicit integer ceilings one or two validate',()=>{for(const maxConcurrent of [undefined,1,2])native.validate({platform:'codex',workers:{dispatch:'native',hookAuthorization:'authorize',...(maxConcurrent===undefined?{}:{maxConcurrent})}});for(const maxConcurrent of [0,3,'2',null,1.5])assert.throws(()=>native.validate({platform:'codex',workers:{dispatch:'native',hookAuthorization:'authorize',maxConcurrent}}));});
@@ -109,5 +127,55 @@ function forgeGraphParent(f,commit,parent){
  await check('the same native tool ID cannot bind two assignments and a third task cannot consume',async()=>{const f=fixture();await batch.pretool(f.config,f.file,f.event(0));await batch.start(f.config,f.file,randomUUID());await assert.rejects(batch.pretool(f.config,f.file,{...f.event(1),tool_use_id:f.event(0).tool_use_id}));const third=structuredClone(f.event(1));third.tool_input.task_name='unapproved_third';await assert.rejects(batch.pretool(f.config,f.file,third));assert.equal(batch.starts(f.config,f.file).length,1);});
  await check('known child IDs do not authorize foreign callback sessions',async()=>{const f=fixture(),ids=await children(f);await assert.rejects(batch.pretool(f.config,f.file,{...f.event(0),session_id:randomUUID(),agent_id:ids[0],tool_name:'exec_command'}));await batch.pretool(f.config,f.file,{...f.event(0),session_id:f.config.coordinator,agent_id:ids[0],tool_name:'exec_command'});});
  await check('Claude whole-batch recovery requires both typed stop records',async()=>{const f=fixture({platform:'claude'}),ids=await children(f),proofs=ids.map((nativeId,i)=>({kind:'claude-foreground-agent',parentSession:f.config.coordinator,nativeId,toolUseId:'tool_'+i}));f.state.active.nativeSpawn={file:f.file,phase:'implement',batch:true,parentCompleted:true,childCompleted:true,completionProof:proofs};const value={binding:batch.binding(f.config),proofs,fence:batch.fence(f.config),report:'bounded handoff'};common.atomic(path.join(path.dirname(f.file),'completion.json'),value);process.env.CX_WORKFLOW_HOME=root;assert.throws(()=>native.completion(f.state));for(const row of batch.starts(f.config,f.file)){const {slot,...record}=row;batch.once(batch.target(f.file,slot,'stop'),record);}assert.deepEqual(native.completion(f.state),value);const row=batch.starts(f.config,f.file)[0];common.atomic(batch.target(f.file,row.slot,'stop'),{...row,nativeId:'foreign'});assert.throws(()=>native.completion(f.state));});
+ for(const platform of ['codex','claude'])await check(platform+' unstarted batch refuses, then abandons only after a verified reap',async()=>{
+  const f=await recoverable({platform});await batch.pretool(f.config,f.file,f.event(0));f.interrupt();
+  const intent=fs.readFileSync(batch.target(f.file,f.config.batch.slots[0],'intent'));
+  await assert.rejects(f.recover(),/unresolved/);
+  const launcher=f.config.launcher;f.config.launcher=null;f.save();await assert.rejects(f.recover('--abandon-native'),/not recorded/);
+  const live=await sleeper();f.config.launcher=live.identity;f.save();await assert.rejects(f.recover('--abandon-native'),/still live/);await live.stop();
+  f.config.launcher=launcher;f.save();const marked=await sleeper({CX_WORKFLOW_ID:f.state.id});await assert.rejects(f.recover('--abandon-native'),/alive|live/);await marked.stop();
+  assert(!fs.existsSync(f.marker));assert.equal(f.events().length,0);
+  await f.recover('--abandon-native');const event=abandoned(f,'before-native-start');
+  assert.deepEqual(event.slots.map(slot=>[slot.consumed,slot.toolUseId,slot.started]),[[true,'tool_0',false],[false,null,false]]);
+  assert.deepEqual(fs.readFileSync(batch.target(f.file,f.config.batch.slots[0],'intent')),intent);
+  await assert.rejects(f.recover('--abandon-native'),/No native worker action/);assert.equal(f.events().filter(row=>row.kind==='native-abandoned').length,1);
+ });
+ await check('a launcher from a former PID namespace abandons only after a verified service restart',async()=>{
+  const f=await recoverable();await children(f);f.config.launcher={...f.config.launcher,namespace:'pid:[1]'};f.interrupt();
+  await assert.rejects(f.recover('--abandon-native'),/verified service restart/);assert.equal(f.events().length,0);
+  const dir=f.config.workflowDirectory;common.atomic(path.join(dir,'host-service.json'),{boot:'service-boot'});common.atomic(path.join(dir,'host-restart.json'),{instance:'a'.repeat(32),boot:'service-boot',restarted:true});
+  process.env.CX_WORKFLOW_SERVICE_INSTANCE='a'.repeat(32);try{await f.recover('--abandon-native');}finally{delete process.env.CX_WORKFLOW_SERVICE_INSTANCE;}
+  const event=abandoned(f,'child-started');assert.equal(event.liveness.formerNamespace,true);assert.equal(event.liveness.restartVerified,true);assert(!fs.existsSync(path.join(dir,'host-restart.json')));
+ });
+ await check('started, stopped and parent-completed batches record their observed window',async()=>{
+  for(const [platform,window] of [['codex','child-started'],['codex','parent-completed'],['claude','child-stopped']]){
+   const f=await recoverable({platform});await children(f);
+   if(window==='child-stopped')for(const row of batch.starts(f.config,f.file)){const {slot,...record}=row;batch.once(batch.target(f.file,slot,'stop'),record);}
+   f.interrupt(window==='parent-completed'?{parentCompleted:true}:{});await assert.rejects(f.recover(),/unresolved/);
+   await f.recover('--abandon-native');assert(abandoned(f,window).slots.every(slot=>slot.consumed&&slot.started));
+  }
+ });
+ await check('an interrupted writer commit and index.lock are retained and block dispatch',async()=>{
+  const f=await recoverable(),ids=await children(f);fs.writeFileSync(f.state.worktree+'/first.txt','writer commit');f.commit();
+  const lock=path.resolve(f.state.worktree,f.git(['rev-parse','--git-path','index.lock']));fs.writeFileSync(lock,'');f.interrupt();
+  await assert.rejects(f.recover(),/unresolved/);await f.recover('--abandon-native');const event=abandoned(f,'child-started');
+  assert.deepEqual(event.git.locks,['index.lock']);assert.equal(event.git.commits,1);assert(fs.existsSync(lock));assert.notEqual(f.git(['rev-parse','HEAD']),f.config.head);
+  assert.deepEqual(f.saved().gitLocks,['index.lock']);assert(ids.length===2);
+  const s=f.saved();Object.assign(s,{status:'paused',next:'implement',dispatch:{reviewAction:randomUUID(),head:f.git(['rev-parse','HEAD']),revision:1,coordinator:s.coordinator,corrections:s.corrections+1}});common.atomic(path.join(f.config.workflowDirectory,'state.json'),s);
+  await assert.rejects(runtime.main(['resume',s.id]),/Git lock present \(index\.lock\)/);
+  fs.unlinkSync(lock);await assert.rejects(runtime.main(['resume',s.id]),/missing or stale/);
+ });
+ await check('a GitHub write intent beside a native intent refuses abandonment and names both',async()=>{
+  const f=await recoverable();await children(f);f.state.github={intent:{kind:'push'}};f.interrupt();
+  await assert.rejects(f.recover('--abandon-native'),/native worker outcome \(child-started\) and GitHub push intent/);
+  assert(!fs.existsSync(f.marker));assert.equal(f.events().length,0);assert.deepEqual(f.saved().github,{intent:{kind:'push'}});
+ });
+ await check('a valid saved completion refuses abandonment and recovers to review',async()=>{
+  const f=await recoverable();const ids=await children(f),proofs=ids.map((child,i)=>({coordinator:f.config.coordinator,child,toolUseId:'tool_'+i}));
+  common.atomic(path.join(path.dirname(f.file),'completion.json'),{binding:batch.binding(f.config),proofs,fence:batch.fence(f.config),report:'bounded handoff'});
+  f.interrupt({parentCompleted:true,childCompleted:true,completionProof:proofs});
+  await assert.rejects(f.recover('--abandon-native'),/resolved/);assert(!fs.existsSync(f.marker));
+  await f.recover();const s=f.saved();assert.equal(s.active,null);assert.equal(s.next,'review');assert.equal(s.implemented,true);assert.equal(s.corrections,2);assert.equal(s.nativeAbandonment,undefined);
+ });
  console.log(count+' native batch checks passed; offline only');
 }finally{process.env=saved;fs.rmSync(root,{recursive:true,force:true});}})().catch(error=>{console.error(error.stack);process.exitCode=1;});

@@ -142,8 +142,9 @@ Pause/cancel retain the existing owned-process-group controls. An interrupted
 consumed spawn without confirmed completion stays `needs-recovery`; even explicit
 recovery refuses automatic resume/replay, preserving dirty work, claims and
 counters. Inspect/reconcile that native outcome before further dispatch. A saved
-validated completion can recover to review. There is no forced clear/retry control
-in this preview. Metadata requests are bounded and can delay control completion;
+validated completion can recover to review. When the outcome cannot be established,
+see [abandoning an unresolved native worker](#abandoning-an-unresolved-native-worker).
+Metadata requests are bounded and can delay control completion;
 no new native execution starts after an observed abort.
 
 One native implementation child is the default. Optional
@@ -236,8 +237,41 @@ the Git fence, program checks and separate exact-head review. One batch consumes
 one existing correction round, never a new budget per child. An uncertain creation,
 missing result, interrupted worker or failed fence retains the whole batch for
 reconciliation without replay. Exact saved whole-batch completion can recover to
-review only while its Git evidence still matches. More than two workers, multiple
-writers and broader partial-native recovery remain unsupported in this preview.
+review only while its Git evidence still matches. More than two workers and
+multiple writers remain unsupported in this preview.
+
+### Abandoning an Unresolved Native Worker
+
+A consumed native worker intent without a validated completion stays
+`needs-recovery`, and ordinary `recover ID --reconciled` refuses it. After
+inspecting `status`, `events`, the worktree and processes, the owner can end that
+action explicitly with `recover ID --reconciled --abandon-native` (host:
+`cx workflows recover ID [PROJECT] --reconciled --abandon-native`). It applies to
+single workers and batches on both platforms and:
+
+- requires positive proof that the whole native generation is gone: its recorded
+  launcher identity is not live, its process group has no live members and no
+  process carries the workflow marker. A missing or incomplete launcher record,
+  an unreadable same-user process or missing `/proc` refuses. A launcher from a
+  former PID namespace counts as gone only after a verified restart of the same
+  service instance;
+- refuses when the outcome is resolved (use ordinary recovery), when no intent was
+  consumed, and when a GitHub write intent is also unresolved, reporting both;
+- keeps every intent, start and stop record and adds `abandoned.json` beside them.
+  It never replays the worker and never refunds the correction already charged;
+- retains partial commits, dirty files and Git locks. `index.lock`, `HEAD.lock`,
+  `config.lock`, `packed-refs.lock` and the branch ref lock appear in `status`
+  and Sessions details and block any new dispatch until the owner resolves them;
+- returns to coordinator review of the current tree and HEAD. It never dispatches
+  on its own; a new implementation needs the coordinator's normal verdict.
+
+Each abandonment journals one `native-abandoned` event with the observed window
+(`before-native-start`, `child-started`, `child-stopped` or `parent-completed`),
+platform, per-slot intent IDs and start/stop evidence, liveness evidence and Git
+head, commit count, dirty count and locks. Codex records no child stop, so its
+window cannot be narrower than `child-started` or `parent-completed`. Repeating
+the command after success is refused and adds no event; a retry after a crash
+completes the same abandonment once.
 
 ## GitHub Workflows
 

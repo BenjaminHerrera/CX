@@ -77,7 +77,7 @@ const result=(body,call)=>(body.messages||[]).flatMap(message=>Array.isArray(mes
    }else{assert.equal(final.status,'completed',final.error);assert.equal(denials,2);assert(writeBatch?receipt.nativeOwnedCommit:receipt.nativeWritePolicyPreserved);if(mode==='nested')assert(receipt.recursiveBuiltinAbsent||receipt.recursiveSpawnDenied);receipt.checks=final.checks;}
   }
   assert.deepEqual(fs.readFileSync(profile+'/settings.json'),settingsBefore);if(writeBatch)receipt.policy='Disposable selected profile allows Write and Bash; ordinary native permission checks remain, no bypass';receipt.workflow=workflow;receipt.coordinator=final.coordinator;receipt.nativeId=child||null;receipt.deniedBeforeCreation=denials;receipt.status='passed';
- }catch(error){failure ||= error;receipt.status='failed';receipt.failure=String(error.message).slice(0,300);const s=state();if(s?.error)receipt.runtimeError=String(s.error).slice(0,300);}
+ }catch(error){failure ||= error;receipt.status='failed';receipt.firstFailure ||= String(error.stack).slice(0,2000);receipt.failure=String(error.message).slice(0,300);const s=state();if(s?.error)receipt.runtimeError=String(s.error).slice(0,300);}
  finally{
   if(server){server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}
   if(supervisor&&!exit){stopping=true;supervisor.stdin.end('{"op":"stop"}\n');await Promise.race([finished,pause(8000)]);if(!exit&&same(birth(supervisor.pid),supervisorBirth)){supervisor.kill('SIGTERM');await Promise.race([finished,pause(15000)]);}}

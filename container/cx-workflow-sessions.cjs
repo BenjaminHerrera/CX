@@ -130,6 +130,8 @@ function publish(state) {
   if((state.sessions||[]).length>1024)throw Error('Workflow participant limit reached; explicit reconciliation required');
   const sessions=projectSessions(state);
   const summary=clean(state.error||state.decisions);
+  // Bounded recovery facts for Sessions details; full evidence stays in events.
+  const abandoned=state.nativeAbandonment,recovery=clean([abandoned?'Native worker outcome abandoned by owner ('+abandoned.window+(abandoned.batch?', batch':'')+')':'',state.gitLocks?.length?'Git lock: '+state.gitLocks.slice(0,5).join(', '):''].filter(Boolean).join('; ')).slice(0,240);
   const outboxFile=path.join(dir,state.id+'.outbox.json');
   let outbox=fs.existsSync(outboxFile)?record(outboxFile):{schema:1,entries:[]};
   if(outbox.schema!==1||!Array.isArray(outbox.entries)||outbox.entries.length>32)throw Error('Invalid workflow notification outbox');
@@ -153,7 +155,7 @@ function publish(state) {
   // Native evidence changes delivery without changing the workflow/UI read signature.
   if(durableNotice){const entry=outbox.entries.find(row=>row.id===durableNotice.id);if(entry&&entry.delivery!==durableNotice.delivery){entry.delivery=durableNotice.delivery;atomic(outboxFile,outbox);}}
   const parent=durable?parentDelivery.projection(state.id):{delivery:'awaiting-user-interaction',parent:null};
-  atomic(path.join(dir,state.id+'.json'),{schema:1,id:state.id,context,revision:state.revision||1,updated:Date.now()/1000,title:clean(state.brief.task),platform:state.brief.platform,status:clean(state.status),sessions,summary,notice:outbox.entries.at(-1)||null,...parent});
+  atomic(path.join(dir,state.id+'.json'),{schema:1,id:state.id,context,revision:state.revision||1,updated:Date.now()/1000,title:clean(state.brief.task),platform:state.brief.platform,status:clean(state.status),sessions,summary,...(recovery?{recovery}:{}),notice:outbox.entries.at(-1)||null,...parent});
 }
 module.exports={claim,release,releaseStopped,beginNative,mutation,publish,record,persist:atomic,observeClaudeSubagent};
 // Only an already-authorized, persisted workflow UUID crosses the host boundary.

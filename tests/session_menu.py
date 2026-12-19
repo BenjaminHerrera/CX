@@ -961,6 +961,17 @@ class WorkflowMenuTests(unittest.TestCase):
             self.assertEqual(self.menu.mode, 'workflow')
         self.menu.request.assert_not_called()
 
+    def test_workflow_details_show_bounded_recovery_facts(self):
+        self.bridge.terminal.display.resize(40, 160)
+        self.menu.mode = 'workflow'
+        self.menu.target = dict(kind='workflow', agent='codex', id=OTHER, name='Task', status='ready', recovery='Native worker outcome abandoned by owner (child-started, batch); Git lock: index.lock')
+        self.menu.draw()
+        text = '\n'.join(self.bridge.terminal.display.pane(self.menu.owner).screen.display)
+        self.assertIn('Recovery: Native worker outcome abandoned by owner (child-started, batch); Git lock: index.lock', text)
+        self.menu.target = dict(kind='workflow', agent='codex', id=OTHER, name='Task', status='ready')
+        self.menu.draw()
+        self.assertNotIn('Recovery:', '\n'.join(self.bridge.terminal.display.pane(self.menu.owner).screen.display))
+
     def test_claude_observed_response_is_not_rendered_as_completed_turn(self):
         self.bridge.terminal.display.resize(40, 160)
         self.menu.mode = 'workflow'

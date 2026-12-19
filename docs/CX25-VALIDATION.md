@@ -705,6 +705,21 @@ with a replace ref, grafts and a forged commit-graph parent, and crosses a shall
 boundary. These checks cover intermediate history even when the final diff and
 worktree are clean.
 
+Owner abandonment of unresolved native workers is covered offline through the real
+`recover` CLI with real reaped and live launcher processes. Batch (37 checks),
+single Codex (20) and single Claude (23) suites show, for every unresolved window
+they can stage (`before-native-start`, `child-started`, Claude `child-stopped`,
+Codex `parent-completed`), that ordinary recovery refuses first. They then show
+that abandonment refuses a live launcher, a missing launcher record and a live
+marked process, and succeeds only after a verified reap. Success leaves intents
+unchanged, keeps the correction counter, and returns to review with exactly one
+event, and a second attempt adds none. A writer commit plus `index.lock` is retained
+and blocks dispatch until removed. A launcher from a former PID namespace refuses
+until a verified same-instance service restart. A GitHub intent beside a native intent refuses
+and names both, and a valid saved completion refuses abandonment and recovers to
+review. The host forwarding, Sessions details and projection bounds have their
+own checks. Actual-process SIGKILL cells for these windows are not yet covered.
+
 The source fixtures have optional `batch`, `batch-write` and `batch-interrupted`
 cases using the existing native-dispatch case environment variables. They hold
 both initial child requests to establish overlap, join requests to native

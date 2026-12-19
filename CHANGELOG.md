@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Add owner-only `recover --reconciled --abandon-native` for consumed native
+  worker intents without a validated completion. It requires a verified reap of
+  the native generation, refuses beside GitHub intents, never replays or refunds,
+  journals one event, retains commits, dirty work and Git locks, and returns to
+  coordinator review. Git locks block new dispatch and appear in status and
+  Sessions details.
 - Fix native batch ownership checks to audit merge changes against every parent
   and preserve exact filename bytes through NUL-delimited Git records.
 - Read batch ownership history from real commit objects. Replace refs and

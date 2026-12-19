@@ -81,5 +81,25 @@ async function verifyCompletion(file,{cwd,baseFlags=[],dispatchText,workerText,c
   }finally{await client.close();}
 }
 function completion(state){if(state.active?.nativeSpawn?.batch)return require('./cx-workflow-native-batch.cjs').completion(state);if(state.brief?.platform==='claude')return require('./cx-workflow-native-claude.cjs').completion(state);const active=state.active,info=active?.nativeSpawn;if(!info||info.phase!=='implement')return null;const directory=path.join(path.resolve(process.env.CX_WORKFLOW_HOME||'/cx-env/workflows'),state.id,'native-'+active.id);if(info.file!==path.join(directory,'config.json'))throw Error('Native dispatch recovery path changed');if(!fs.existsSync(path.join(directory,'spawn-intent.json')))return null;const intent=recordIntent(info.file);if(!fs.existsSync(path.join(directory,'completion.json')))throw Error('Native child outcome unresolved; retained intent cannot be replayed or automatically resumed');const value=record(path.join(directory,'completion.json'));if(value.schema!==1||value.workflow!==state.id||value.action!==active.id||value.revision!==state.revision||value.coordinator!==state.coordinator||value.toolUseId!==intent.toolUseId||value.child!==info.child||!info.childCompleted||!info.parentCompleted||!value.proof||value.proof.child!==value.child||value.proof.coordinator!==state.coordinator||value.proof.toolUseId!==intent.toolUseId||!UUID.test(value.proof.parentTurn||'')||!UUID.test(value.proof.childTurn||'')||digest(value.proof)!==digest(info.completionProof)||typeof value.report!=='string'||value.report.length>8000)throw Error('Native dispatch completion requires reconciliation');return value;}
-module.exports={validate,enabled,argumentsFor,isSpawn,matches,declaration,toml,flags,command,select,entries,codexFlags,digest,check,consume,recordIntent,verifyCompletion,completion,caller,UUID,TOOL,DENIED};
+// Owner abandonment evidence. Inspect consumed intents and native start/stop
+// records without treating them as completion. A valid completion, or no
+// consumed intent, refuses: ordinary recovery handles both without abandonment.
+function abandonable(state){
+  const active=state.active,info=active?.nativeSpawn;
+  if(!info||info.phase!=='implement')throw Error('No native worker action to abandon');
+  const directory=path.join(path.resolve(process.env.CX_WORKFLOW_HOME||'/cx-env/workflows'),state.id,'native-'+active.id),file=path.join(directory,'config.json');
+  if(info.file!==file)throw Error('Native abandonment path changed');
+  const config=record(file),platform=state.brief.platform,batch=!!info.batch,tool=value=>typeof value==='string'&&/^[A-Za-z0-9_-]{1,128}$/.test(value)?value:null,exists=name=>fs.existsSync(path.join(directory,name));
+  let slots;
+  if(batch){const group=require('./cx-workflow-native-batch.cjs');slots=(config.batch?.slots||[]).map(slot=>{const intent=group.target(file,slot,'intent');let toolUseId=null;try{toolUseId=tool(group.intent(config,file,slot).toolUseId);}catch{}return {name:slot.name,consumed:fs.existsSync(intent)||fs.existsSync(intent+'.lock'),toolUseId,started:fs.existsSync(group.target(file,slot,'start')),stopped:platform==='claude'?fs.existsSync(group.target(file,slot,'stop')):null};});}
+  else{let toolUseId=null;try{const intent=record(path.join(directory,'spawn-intent.json'));toolUseId=tool(platform==='claude'?intent.parentToolUseId:intent.toolUseId);}catch{}
+    slots=[{name:'implementer',consumed:exists('spawn-intent.json'),toolUseId,started:platform==='claude'?exists('child-start.json'):!!info.child,stopped:platform==='claude'?exists('child-stop.json'):null}];}
+  if(!slots.length||!slots.some(slot=>slot.consumed))throw Error('No consumed native worker intent; recover without --abandon-native');
+  let resolved=null,reason=null;try{resolved=completion(state);}catch(error){reason=String(error.message).slice(0,240);}
+  if(resolved)throw Error('Native worker outcome is resolved; recover without --abandon-native');
+  const started=slots.filter(slot=>slot.consumed).every(slot=>slot.started)&&slots.every(slot=>slot.consumed);
+  const window=!started?'before-native-start':slots.every(slot=>slot.stopped===true)?'child-stopped':info.parentCompleted?'parent-completed':'child-started';
+  return {directory,config,platform,batch,window,slots,completionRecord:exists('completion.json')?'unverified':'absent',reason,flags:{waitObserved:!!info.waitObserved,parentCompleted:!!info.parentCompleted,childCompleted:!!info.childCompleted}};
+}
+module.exports={abandonable,validate,enabled,argumentsFor,isSpawn,matches,declaration,toml,flags,command,select,entries,codexFlags,digest,check,consume,recordIntent,verifyCompletion,completion,caller,UUID,TOOL,DENIED};
 if(require.main===module){const [mode,file,...extra]=process.argv.slice(2);if(mode!=='hook'||!path.isAbsolute(file||'')||extra.length){process.stderr.write(DENIED+'\n');process.exitCode=2;}else hook(file).catch(()=>{process.stderr.write(DENIED+'\n');process.exitCode=2;});}

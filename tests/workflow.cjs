@@ -5,6 +5,9 @@ const os=require('node:os');
 const path=require('node:path');
 const {spawnSync,spawn}=require('node:child_process');
 const {randomUUID}=require('node:crypto');
+// Hermetic identity: the developer's selected platform/account/native homes must
+// not change fixture results. Individual tests set these explicitly when needed.
+for(const name of ['CX_AGENT','CX_ACCOUNT','CX_AUTH_MODE','CX_DATA_HOME','CODEX_HOME','CODEX_SQLITE_HOME','CLAUDE_CONFIG_DIR','CX_WORKFLOW_ID','CX_WORKFLOW_CONTEXT','CX_WORKFLOW_CODEX_HISTORY','CX_WORKFLOW_CLAUDE_HISTORY','CX_WORKFLOW_PROJECTION_DIR','CX_WORKFLOW_NATIVE_ADAPTER','CX_WORKFLOW_HOST_SOCKET'])delete process.env[name];
 const workflow=require('../container/cx-workflow');
 const temp=fs.mkdtempSync(path.join(process.env.CX_TEST_TMP || os.tmpdir(),'cx-workflow-test-'));
 const storage=path.join(temp,'state');fs.mkdirSync(storage,{mode:0o700});

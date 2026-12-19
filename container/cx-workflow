@@ -23,7 +23,7 @@ const usage = `Usage: cx-workflow validate --brief FILE
        cx-workflow parent run|status|stop ID | parent recover ID --reconciled
        cx-workflow list | status ID | events ID
        cx-workflow run ID | pause ID | resume ID | cancel ID
-       cx-workflow recover ID --reconciled [--cleanup-only]
+       cx-workflow recover ID --reconciled [--cleanup-only | --abandon-native]
        cx-workflow revise ID --brief FILE --authorize
        cx-workflow revision-ui ID preview|apply|template (bounded JSON stdin; managed Sessions)
 Run inside the selected CX account environment. State defaults to /cx-env/workflows
@@ -190,6 +190,49 @@ function groupAlive(pid) {
     }catch(error){if(error.code!=='ENOENT' && error.code!=='ESRCH')throw error;}
   }
   return false;
+}
+// Locks a killed native writer can leave behind. Recovery never deletes them,
+// because only the owner knows whether the Git operation that made them finished.
+// Recovery and status only report them; the dispatch gate is strict and also
+// refuses when the repository cannot be inspected.
+function gitLocks(worktree, strict=false) {
+  const unknown=()=>{if(strict)throw Error('Git locks cannot be inspected; the owner must reconcile the worktree before dispatch');return [];};
+  if(!worktree||!fs.existsSync(worktree))return unknown();
+  const names=['index.lock','HEAD.lock','config.lock','packed-refs.lock'],branch=spawnSync('git',['-C',worktree,'symbolic-ref','-q','HEAD'],{encoding:'utf8'});
+  if(branch.status===0&&/^refs\/heads\/\S+$/.test(branch.stdout.trim()))names.push(branch.stdout.trim()+'.lock');
+  const located=spawnSync('git',['-C',worktree,'rev-parse',...names.flatMap(name=>['--git-path',name])],{encoding:'utf8'}),paths=located.stdout?.split('\n').filter(Boolean)||[];
+  if(located.status!==0||paths.length!==names.length)return unknown();
+  return names.filter((name,index)=>fs.existsSync(path.resolve(worktree,paths[index])));
+}
+function assertNoGitLocks(state) {
+  const locks=gitLocks(state.worktree,true);state.gitLocks=locks;if(locks.length)throw Error('Git lock present ('+locks.join(', ')+'); the owner must resolve it before any new dispatch or commit');
+}
+// Abandonment needs positive proof that the whole native generation is gone:
+// its launcher identity, its process group and every marked descendant. Any
+// process this user cannot inspect makes liveness undetermined, which refuses.
+// A launcher from another PID namespace on this boot is gone only after a
+// verified restart of the same service instance, which invalidates that namespace.
+function reapedGeneration(state, launcher, restarted=false) {
+  if(!fs.existsSync('/proc'))throw Error('Native generation liveness cannot be determined without /proc');
+  if(!launcher)throw Error('Native generation identity was not recorded; liveness cannot be determined');
+  if(!Number.isSafeInteger(launcher.pid)||!launcher.start||!launcher.boot||!launcher.namespace)throw Error('Native generation identity is incomplete; liveness cannot be determined');
+  const self=parentDelivery.processIdentity(),sameBoot=launcher.boot===self.boot,formerNamespace=sameBoot&&launcher.namespace!==self.namespace;
+  if(formerNamespace&&!restarted)throw Error('Native generation liveness cannot be determined in this process namespace; only a verified service restart invalidates it');
+  if(!formerNamespace&&parentDelivery.live(launcher))throw Error('Native generation is still live; stop and reap it before abandoning');
+  for(const pid of new Set([sameBoot&&!formerNamespace?launcher.pid:null,state.active?.pid||null].filter(Boolean)))if(groupAlive(pid))throw Error('Native generation process group '+pid+' is still live');
+  let scanned=0;const uid=process.getuid();
+  for(const entry of fs.readdirSync('/proc').filter(name=>/^\d+$/.test(name))){
+    if(Number(entry)===process.pid)continue;let environ;
+    try{environ=fs.readFileSync('/proc/'+entry+'/environ');}catch(error){
+      if(['ENOENT','ESRCH'].includes(error.code))continue;
+      if(!['EACCES','EPERM'].includes(error.code))throw error;
+      let owner;try{owner=fs.statSync('/proc/'+entry).uid;}catch(statError){if(['ENOENT','ESRCH'].includes(statError.code))continue;throw statError;}
+      if(owner===uid)throw Error('Process '+entry+' cannot be inspected; native generation liveness cannot be determined');
+      continue;
+    }
+    scanned++;if(environ.toString().split('\0').includes('CX_WORKFLOW_ID='+state.id))throw Error('Workflow process '+entry+' is still live; stop and reap it before abandoning');
+  }
+  return {launcher:{pid:launcher.pid,start:launcher.start},sameBoot,formerNamespace,restartVerified:!!restarted,launcherLive:false,groupLive:false,markedProcesses:0,scannedProcesses:scanned};
 }
 async function execute(argv, {cwd, input = '', signal, timeout = 300000, onSpawn, onStdout, onInput, workflowId, outputLimit = LIMIT} = {}) {
   if(!Number.isSafeInteger(outputLimit)||outputLimit<1||outputLimit>NATIVE_STREAM_LIMIT)throw Error('Output limit must be bounded at 2 MiB or less');
@@ -470,6 +513,7 @@ function enqueue(state, event) {
 }
 function assertImplementationDispatch(state) {
   const dispatch=state.dispatch;
+  assertNoGitLocks(state);
   if(!dispatch || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(dispatch.reviewAction||'') ||
       dispatch.head!==git(state.worktree,['rev-parse','HEAD']) || dispatch.revision!==state.revision ||
       !state.coordinator || dispatch.coordinator!==state.coordinator || dispatch.corrections!==state.corrections ||
@@ -541,7 +585,7 @@ async function run(id) {
       const head = git(state.worktree,['rev-parse','HEAD']);
       const delivered = phase==='review'?state.pending.splice(0):[]; // acknowledgement persisted with action intent
       // Consume a committed reservation with the action intent, before any native process starts.
-      let assignments;if(phase==='implement'){assertImplementationDispatch(state);assignments=nativeBatch.assignments(state.dispatch.assignments,state.brief);state.dispatch=null;}
+      let assignments;if(phase==='implement'){assertImplementationDispatch(state);delete state.nativeAbandonment;assignments=nativeBatch.assignments(state.dispatch.assignments,state.brief);state.dispatch=null;}
       state.active = {id:randomUUID(),phase,head,...(assignments?{assignments}:{}),eventKeys:delivered.map(x=>x.key),events:delivered};
       save(state);journal(state,'action-start',state.active);
       childController = new AbortController();
@@ -667,7 +711,7 @@ async function main(args) {
   if(command==='list') {console.log(JSON.stringify(fs.existsSync(root())?fs.readdirSync(root()).filter(x=>/^[a-f0-9-]{36}$/.test(x)).map(x=>{const s=read(x);return {id:x,status:s.status,platform:s.brief.platform,role:'coordinator',worktree:s.worktree};}):[],null,2));return;}
   if(command==='revision-ui'){console.log(JSON.stringify(revisionUI(id,rest[0],await readRevisionInput())));return;}
   let state=read(id);
-  if(command==='status'){console.log(JSON.stringify(state,null,2));return;}
+  if(command==='status'){console.log(JSON.stringify({...state,gitLocks:gitLocks(state.worktree)},null,2));return;}
   if(command==='events'){process.stdout.write(fs.readFileSync(path.join(location(id),'events.jsonl'),'utf8'));return;}
   if(command==='run'){console.log(JSON.stringify(await run(id),null,2));return;}
   const lock=path.join(location(id),'consumer.lock');
@@ -705,7 +749,8 @@ async function main(args) {
       const consumerFd=fs.openSync(lock,'wx',0o600);fs.writeFileSync(consumerFd,String(process.pid));fs.closeSync(consumerFd);ownsConsumer=true;
       state=read(id);assertIdentity(state);
       if(restarted){state.consumer=null;state.watcher=null;if(state.active)state.active.pid=null;}
-      const cleanupOnly=rest.includes('--cleanup-only');
+      const cleanupOnly=rest.includes('--cleanup-only'),abandonNative=rest.includes('--abandon-native');
+      if(cleanupOnly&&abandonNative)throw Error('Choose either --cleanup-only or --abandon-native');
       if(cleanupOnly){
         if(!['completed','cancelled'].includes(state.status))throw Error('Cleanup-only recovery requires a terminal workflow');
         if(state.active||state.github?.intent)throw Error('Unresolved action or GitHub intent prevents cleanup-only recovery');
@@ -726,8 +771,28 @@ async function main(args) {
         state.consumer=null;state.watcher=null;
         journal(state,'explicit-terminal-cleanup',{status:state.status});save(state);workflowSessions.acknowledgeRestart(state);return;
       }
+      // --abandon-native is the owner's explicit exit for a consumed native worker
+      // whose outcome cannot be established. It never replays or refunds a
+      // correction and never touches GitHub intents, Git locks, commits or files.
+      let abandonment=null;
+      if(abandonNative){
+        const native=nativeSpawn.abandonable(state);
+        if(state.github?.intent)throw Error('Unresolved native worker outcome ('+native.window+') and GitHub '+state.github.intent.kind+' intent; native abandonment never resolves remote writes, so reconcile the GitHub intent first');
+        const liveness=reapedGeneration(state,native.config.launcher,restarted),head=git(state.worktree,['rev-parse','HEAD']);
+        let commits=null;try{commits=Number(git(state.worktree,['rev-list','--count',native.config.head+'..HEAD']));}catch{}
+        abandonment={schema:1,workflow:state.id,action:state.active.id,revision:state.revision,coordinator:state.coordinator,corrections:state.corrections,platform:native.platform,batch:native.batch,window:native.window,slots:native.slots,completionRecord:native.completionRecord,reason:native.reason,flags:native.flags,liveness,
+          git:{base:native.config.head,head,commits,dirty:git(state.worktree,['status','--porcelain']).split('\n').filter(Boolean).length,locks:gitLocks(state.worktree)},at:new Date().toISOString()};
+        const marker=path.join(native.directory,'abandoned.json');let resumed=false;
+        try{const fd=fs.openSync(marker,'wx',0o600);try{fs.writeFileSync(fd,JSON.stringify(abandonment,null,2)+'\n');fs.fsyncSync(fd);}finally{fs.closeSync(fd);}}
+        catch(error){if(error.code!=='EEXIST')throw error;const prior=JSON.parse(fs.readFileSync(marker,'utf8'));if(prior.workflow!==state.id||prior.action!==state.active.id)throw Error('Native abandonment marker belongs to another action');abandonment=prior;resumed=true;}
+        // A retry after a crash finishes the same abandonment without a second event.
+        let journaled=false;if(resumed)try{journaled=fs.readFileSync(path.join(location(state.id),'events.jsonl'),'utf8').split('\n').some(line=>{try{const row=JSON.parse(line);return row.kind==='native-abandoned'&&row.action===abandonment.action;}catch{return false;}});}catch(error){if(error.code!=='ENOENT')throw error;}
+        if(!journaled)journal(state,'native-abandoned',abandonment);
+        state.nativeAbandonment={action:abandonment.action,window:abandonment.window,platform:abandonment.platform,batch:abandonment.batch,at:abandonment.at};
+      }
+      state.gitLocks=gitLocks(state.worktree);
       // Only a committed, unlaunched action can reuse the coordinator's existing verdict.
-      const nativeCompletion=nativeSpawn.completion(state);if(nativeCompletion){state.implemented=true;state.report=nativeCompletion.report;}
+      const nativeCompletion=abandonment?null:nativeSpawn.completion(state);if(nativeCompletion){state.implemented=true;state.report=nativeCompletion.report;}
       const reserved=state.next==='implement'&&!state.active;
       if(reserved)assertImplementationDispatch(state);
       restoreOwnership(state);reconcileNativeStarts(state);for(const row of state.sessions||[])if(['running','starting'].includes(row.status))row.status='interrupted';state.watcher=null;

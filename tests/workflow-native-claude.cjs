@@ -6,6 +6,11 @@ const root=fs.mkdtempSync(path.join(process.env.CX_TEST_TMP||os.tmpdir(),'cx-cl-
 const git=args=>{const r=spawnSync('git',['-C',root,...args],{encoding:'utf8'});assert.equal(r.status,0,r.stderr);return r.stdout.trim();};
 const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));let count=0;
 async function check(name,fn){await fn();console.log('PASS '+name);count++;}
+// Owner abandonment through the real recover CLI. The live test process is the
+// launcher while hooks run; a reaped process replaces it before abandonment.
+async function reaped(){const child=spawn('sleep',['30'],{detached:true,stdio:'ignore'});await new Promise(r=>child.once('spawn',r));const identity=common.processIdentity(child.pid),exited=new Promise(r=>child.once('exit',r));process.kill(-child.pid,'SIGKILL');await exited;return identity;}
+function recoverable(f){const runtime=require('../container/cx-workflow');process.env.CX_AGENT='claude';process.env.CX_WORKFLOW_HOME=root;f.state.identity=runtime.captureIdentity('claude',null);f.config.identityDigest=native.digest(f.state.identity);Object.assign(f.state,{next:'review',pending:[],seen:[],decisions:''});f.save();
+  const dir=f.config.workflowDirectory;return {recover:(...flags)=>runtime.main(['recover',workflow,'--reconciled',...flags]),saved:()=>common.record(path.join(dir,'state.json')),events:()=>{try{return fs.readFileSync(path.join(dir,'events.jsonl'),'utf8').split('\n').filter(Boolean).map(JSON.parse).filter(row=>row.kind==='native-abandoned'&&row.action===f.config.action);}catch(error){if(error.code==='ENOENT')return [];throw error;}},interrupt(extra={}){f.state.status='needs-recovery';f.state.active.nativeSpawn={file:f.file,phase:'implement',...extra};f.save();}};}
 async function until(fn){const deadline=Date.now()+3000;while(!fn()){assert(Date.now()<deadline,'Offline protocol timed out');await pause(5);}}
 function fixture(){
   const action=randomUUID(),directory=path.join(root,workflow,'native-'+action);fs.mkdirSync(directory,{recursive:true,mode:0o700});
@@ -57,5 +62,24 @@ function foreground(f,nativeId){return {event:{type:'user',session_id:coordinato
   await check('SubagentStop alone never proves foreground completion or retains native payload',async()=>{const f=await admitted(fixture());assert.equal(call(f,f.event).status,0);const child=started(f);stopped(f,child);assert.throws(()=>claude.foregroundProof(f.file));const proof=foreground(f,child),expected=claude.foregroundProof(f.file,proof.event,proof.result);assert.equal(expected.kind,'claude-foreground-agent');assert(!JSON.stringify(expected).includes('PRIVATE_NATIVE_PAYLOAD'));for(const change of [p=>p.event.parent_tool_use_id='nested',p=>p.event.session_id=randomUUID(),p=>p.event.tool_use_result.agentId='other',p=>p.event.message.content[0].tool_use_id='other',p=>p.event.message.content[0].is_error=true,p=>p.event.message.content[0].is_error='false',p=>p.event.tool_use_result.isAsync=true,p=>p.event.tool_use_result.status='async_launched',p=>p.result.is_error=true,p=>p.result.subtype='error',p=>p.result.session_id=randomUUID()]){const p=structuredClone(proof);change(p);assert.throws(()=>claude.foregroundProof(f.file,p.event,p.result));}});
   await check('consumed unknown outcomes refuse explicit recovery without replay or budget changes',async()=>{const f=await admitted(fixture());assert.equal(call(f,f.event).status,0);f.state.active.nativeSpawn={file:f.file,phase:'implement'};process.env.CX_WORKFLOW_HOME=root;const before=fs.readFileSync(f.intent);assert.throws(()=>native.completion(f.state),/unresolved/);assert.equal(f.state.corrections,2);assert.deepEqual(fs.readFileSync(f.intent),before);});
   await check('exact saved foreground completion recovers to review without inventing a child UUID',async()=>{const f=await admitted(fixture());assert.equal(call(f,f.event).status,0);const child=started(f);stopped(f,child);const p=foreground(f,child),proof=claude.foregroundProof(f.file,p.event,p.result);f.state.active.nativeSpawn={file:f.file,phase:'implement',child,childCompleted:true,parentCompleted:true,completionProof:proof};const value={schema:1,workflow,action:f.config.action,revision:1,coordinator,child,toolUseId:f.event.tool_use_id,proof,report:'bounded handoff'};common.atomic(path.join(f.directory,'completion.json'),value);process.env.CX_WORKFLOW_HOME=root;assert.deepEqual(native.completion(f.state),value);process.env.CX_WORKFLOW_HOME=path.relative(process.cwd(),root);assert.deepEqual(native.completion(f.state),value);f.state.active.nativeSpawn.parentCompleted=false;assert.throws(()=>native.completion(f.state),/reconciliation/);});
+  await check('single Claude unknown outcomes refuse, then abandon only after a verified reap',async()=>{
+    for(const window of ['before-native-start','child-started','child-stopped']){
+      const f=fixture(),r=recoverable(f);await admitted(f);assert.equal(call(f,f.event).status,0);let child=null;
+      if(window!=='before-native-start')child=started(f);if(window==='child-stopped')stopped(f,child);
+      r.interrupt(child?{child}:{});const before=fs.readFileSync(f.intent);
+      await assert.rejects(r.recover(),/unresolved/);await assert.rejects(r.recover('--abandon-native'),/still live/);assert.equal(r.events().length,0);
+      f.config.launcher=await reaped();f.save();await r.recover('--abandon-native');
+      const s=r.saved(),[event]=r.events();assert.equal(r.events().length,1);assert.equal(s.active,null);assert.equal(s.status,'ready');assert.equal(s.next,'review');assert.equal(s.corrections,2);assert.equal(s.nativeAbandonment.window,window);
+      assert.equal(event.platform,'claude');assert.deepEqual(event.slots,[{name:'implementer',consumed:true,toolUseId:f.event.tool_use_id,started:!!child,stopped:window==='child-stopped'}]);
+      assert(s.sessions.every(row=>row.status!=='running'));assert.deepEqual(fs.readFileSync(f.intent),before);
+      await assert.rejects(r.recover('--abandon-native'),/No native worker action/);assert.equal(r.events().length,1);
+    }
+  });
+  await check('single Claude valid completion refuses abandonment and recovers to review',async()=>{
+    const f=fixture(),r=recoverable(f);await admitted(f);assert.equal(call(f,f.event).status,0);const child=started(f);stopped(f,child);const p=foreground(f,child),proof=claude.foregroundProof(f.file,p.event,p.result);
+    common.atomic(path.join(f.directory,'completion.json'),{schema:1,workflow,action:f.config.action,revision:1,coordinator,child,toolUseId:f.event.tool_use_id,proof,report:'bounded handoff'});
+    r.interrupt({child,childCompleted:true,parentCompleted:true,completionProof:proof});await assert.rejects(r.recover('--abandon-native'),/resolved/);
+    await r.recover();const s=r.saved();assert.equal(s.active,null);assert.equal(s.implemented,true);assert.equal(s.next,'review');assert.equal(r.events().length,0);
+  });
   console.log(count+' Claude native guard/protocol checks passed; offline only');
 }finally{process.env=saved;fs.rmSync(root,{recursive:true,force:true});}})().catch(error=>{console.error(error.stack);process.exitCode=1;});
