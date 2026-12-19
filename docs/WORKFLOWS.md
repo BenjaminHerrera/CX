@@ -146,8 +146,9 @@ validated completion can recover to review. There is no forced clear/retry contr
 in this preview. Metadata requests are bounded and can delay control completion;
 no new native execution starts after an observed abort.
 
-Only one native implementation child is supported. Configured additional workers,
-broader interrupted-native reconciliation and live
+One native implementation child is the default. Optional
+[two-worker batches](#optional-two-worker-batches) are available on both platforms.
+Broader interrupted-native reconciliation and live
 subscription/image/SSH compatibility remain open. Omitting `workers` preserves
 the existing exec/print path. See [the validation limits](CX25-VALIDATION.md).
 
@@ -188,6 +189,51 @@ remain in effect. Unknown consumed spawns retain dirty work, membership, ownersh
 and counters; even explicit recovery refuses automatic replay. Exact saved
 completion can recover to review. Broader native reconciliation, live subscription
 and write-policy compatibility remain open; see [validation](CX25-VALIDATION.md).
+
+## Optional Two-Worker Batches
+
+Set `"maxConcurrent": 2` inside the authorized `workers` object to allow an
+optional pair of independent tasks. The default ceiling is one. The coordinator
+may include the following in an `implement` or `revise` verdict; omitting
+`assignments` still selects one worker:
+
+```json
+"assignments": [
+  {"name": "parser", "mode": "implementation", "files": ["src/parser.js"], "instructions": "Implement the accepted parser change and commit only this file."},
+  {"name": "cases", "mode": "analysis", "files": ["tests/parser.js"], "instructions": "Analyze these cases and report gaps without editing or committing."}
+]
+```
+
+Exactly two assignments are supported, with unique ASCII names of at most 32
+characters, bounded instructions and disjoint exact relative file paths. Directory
+scopes, symlinks, hardlinks and missing analysis files refuse; new writer files are
+allowed. At most one task may use `implementation`; the other is analysis only.
+This serializes staging/commits in the issue worktree. Both may be analysis tasks.
+Each child gets its own assignment plus accepted brief/decisions/instructions,
+without its peer's task or coordinator transcript.
+
+Creation guards serialize only the short native identity attribution, retaining
+one durable intent per assignment. The children then run concurrently; ordinary
+child tools wait until both identities have been recorded. Claude uses two
+foreground Agent calls in one assistant message; Codex creates both before waiting.
+No additional model/policy/worktree overrides or context follow-ups are allowed.
+Each actual native ID is published in workflow membership while running.
+
+The batch must start and finish with a clean Git tree. The resulting HEAD must
+descend from its accepted boundary, and every changed path in every new commit
+must belong to the sole writer. Analysis-only batches cannot change HEAD. Direct
+Claude editing tools additionally check the caller's declared file ownership.
+Shared shell access and ignored files are not isolated by this Git fence: selected
+native permissions remain authoritative, and same-user code is trusted. This is
+explicit ownership/integration in one issue worktree, not a shell sandbox.
+
+Both native completions and the completed coordinator dispatch are required before
+the Git fence, program checks and separate exact-head review. One batch consumes
+one existing correction round, never a new budget per child. An uncertain creation,
+missing result, interrupted worker or failed fence retains the whole batch for
+reconciliation without replay. Exact saved whole-batch completion can recover to
+review only while its Git evidence still matches. More than two workers, multiple
+writers and broader partial-native recovery remain unsupported in this preview.
 
 ## GitHub Workflows
 

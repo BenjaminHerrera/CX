@@ -118,6 +118,12 @@ and unknown-response refusal without replay. Fixtures use temporary profiles,
 fake Docker responses and native stubs, not live Docker, SSH or providers.
 These suites also run from either extracted edition without Git metadata.
 
+`node tests/workflow-native-batch.cjs` checks bounded concurrent assignment ownership,
+creation attribution, Git integration and whole-batch recovery without a native
+CLI. The existing source-native dispatcher fixtures accept `batch`, `batch-write`
+and `batch-interrupted` cases via their platform case environment variables;
+see [the validation limits](CX25-VALIDATION.md#configured-two-worker-native-batches).
+
 `node tests/workflow-parent.cjs` checks optional parent delivery with fake Unix
 native transport, including actual process kills and no uncertain queue replay.
 `node tests/workflow-parent-current.cjs` adds fake native-process/package drift,

@@ -1,0 +1,122 @@
+// Bounded shared-worktree dispatch. Ownership is an orchestration contract,
+// verified against Git; same-UID native tools are not a filesystem sandbox.
+const fs=require('node:fs'),path=require('node:path'),{spawnSync}=require('node:child_process');
+const native=require('./cx-workflow-native-spawn.cjs'),common=require('./cx-workflow-parent.cjs');
+const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+const id=value=>typeof value==='string'&&/^[A-Za-z0-9_-]{1,128}$/.test(value);
+function git(cwd,args){const r=spawnSync('git',['-C',cwd,...args],{encoding:'utf8',timeout:5000,maxBuffer:1048576});if(r.status!==0||r.error)throw Error('Batch Git evidence unavailable');return r.stdout;}
+function assignments(value,brief){
+  if(value===undefined)return null;
+  if(!native.enabled(brief)||brief.workers.maxConcurrent!==2||!Array.isArray(value)||value.length!==2)throw Error('Two assignments require workers.maxConcurrent:2');
+  const names=new Set(),files=new Set();let writers=0;
+  return value.map(row=>{
+    if(!row||Object.keys(row).sort().join(',')!=='files,instructions,mode,name'||!id(row.name)||row.name.length>32||names.has(row.name)||!['implementation','analysis'].includes(row.mode)||typeof row.instructions!=='string'||!row.instructions.trim()||Buffer.byteLength(row.instructions)>8000||!Array.isArray(row.files)||!row.files.length||row.files.length>64)throw Error('Invalid focused worker assignment');
+    names.add(row.name);if(row.mode==='implementation'&&++writers>1)throw Error('A shared-worktree batch permits at most one writer');
+    const owned=row.files.map(file=>{
+      if(typeof file!=='string'||file.length>512||file.includes('\\')||/[\x00-\x1f\x7f]/.test(file)||path.posix.isAbsolute(file)||file.split('/').some(p=>!p||p==='.'||p==='..'||p.toLowerCase()==='.git'))throw Error('Worker ownership requires exact relative file paths');
+      for(const other of files)if(other===file||other.startsWith(file+'/')||file.startsWith(other+'/'))throw Error('Worker file ownership overlaps');
+      files.add(file);return file;
+    });
+    return {name:row.name,mode:row.mode,instructions:row.instructions,files:owned};
+  });
+}
+function paths(worktree,rows){
+  const inodes=new Set();
+  for(const row of rows)for(const file of row.files){
+    let current=worktree;
+    for(const [index,part]of file.split('/').entries()){
+      current=path.join(current,part);let stat;try{stat=fs.lstatSync(current);}catch(error){if(error.code!=='ENOENT')throw error;if(row.mode==='analysis')throw Error('Analysis ownership file is missing');break;}
+      if(stat.isSymbolicLink()||(index===file.split('/').length-1?!stat.isFile():!stat.isDirectory()))throw Error('Worker ownership cannot contain aliases or directories');
+      if(stat.isFile()){if(stat.nlink!==1||inodes.has(stat.dev+':'+stat.ino))throw Error('Worker ownership aliases another file');inodes.add(stat.dev+':'+stat.ino);}
+    }
+  }
+}
+function clean(worktree){if(git(worktree,['status','--porcelain=v1','-z','--untracked-files=all']))throw Error('Concurrent dispatch requires a clean issue worktree');}
+function prepare(state){const rows=assignments(state.active.assignments,state.brief);paths(state.worktree,rows);clean(state.worktree);return rows;}
+function fence(config){
+  const rows=config.batch.assignments;paths(config.worktree,rows);clean(config.worktree);
+  git(config.worktree,['merge-base','--is-ancestor',config.head,'HEAD']);
+  const writer=rows.find(row=>row.mode==='implementation'),allowed=new Set(writer?.files||[]),changed=git(config.worktree,['diff','--name-only','--no-renames','-z',config.head,'HEAD']).split('\0').filter(Boolean);
+  if(!writer&&git(config.worktree,['rev-parse','HEAD']).trim()!==config.head)throw Error('Analysis-only batch changed Git HEAD');
+  // Include every intermediate commit, so an out-of-scope edit cannot be hidden
+  // by reverting it before the final handoff.
+  const history=git(config.worktree,['log','--format=','--name-only','--no-renames','-z',config.head+'..HEAD']).split(/[\0\n]/).filter(Boolean);
+  if([...changed,...history].some(file=>!allowed.has(file)))throw Error('Concurrent worker changed a file outside writer ownership');
+  return {head:git(config.worktree,['rev-parse','HEAD']).trim(),changed,ownershipDigest:native.digest(rows)};
+}
+function binding(config){return {schema:1,workflow:config.workflow,action:config.action,revision:config.revision,coordinator:config.coordinator,head:config.head,planDigest:native.digest(config.batch),generationDigest:native.digest(config.launcher)};}
+function authority(config,state,recovery=false){
+  if(state.id!==config.workflow||state.revision!==config.revision||state.coordinator!==config.coordinator||state.active?.id!==config.action||state.active.phase!=='implement'||state.active.head!==config.head||state.worktree!==config.worktree||state.corrections!==config.corrections||native.digest(state.identity)!==config.identityDigest||native.digest(state.brief)!==config.briefDigest||native.digest(state.active.assignments)!==native.digest(config.batch.assignments)||!recovery&&state.status!=='ready')throw Error('Concurrent dispatch authority changed');
+  const rows=assignments(config.batch.assignments,state.brief);if(config.batch.slots?.length!==rows.length||config.batch.slots.some((slot,i)=>slot.name!==rows[i].name||!slot.argumentsDigest))throw Error('Concurrent dispatch plan changed');
+}
+const target=(file,slot,kind)=>path.join(path.dirname(file),'worker-'+slot.name+'-'+kind+'.json');
+function once(file,value){const fd=fs.openSync(file+'.lock','wx',0o600);try{fs.fsyncSync(fd);}finally{fs.closeSync(fd);}common.atomic(file,value);}
+function read(file,slot,kind){return common.record(target(file,slot,kind));}
+function intent(config,file,slot){const value=read(file,slot,'intent');if(!id(value.toolUseId)||native.digest(value)!==native.digest({...binding(config),name:slot.name,argumentsDigest:slot.argumentsDigest,toolUseId:value.toolUseId}))throw Error('Concurrent worker intent changed');return value;}
+function starts(config,file){return config.batch.slots.filter(slot=>fs.existsSync(target(file,slot,'start'))).map(slot=>{const start=read(file,slot,'start'),accepted=intent(config,file,slot);if(!id(start.nativeId)||native.digest(start)!==native.digest({...accepted,nativeId:start.nativeId}))throw Error('Concurrent native child identity changed');return {...start,slot};});}
+async function mutex(file,fn){
+  const lock=path.join(path.dirname(file),'creation.lock'),deadline=Date.now()+3500;
+  for(;;){try{fs.mkdirSync(lock,{mode:0o700});break;}catch(error){if(error.code!=='EEXIST')throw error;if(Date.now()>=deadline)throw Error('Native creation ownership unresolved');await pause(10);}}
+  try{return fn();}finally{fs.rmdirSync(lock);}
+}
+async function reserve(config,file,event,slot){
+  const deadline=Date.now()+3500;
+  for(;;){const accepted=await mutex(file,()=>{
+    authority(config,common.record(path.join(config.workflowDirectory,'state.json')));
+    if(fs.existsSync(target(file,slot,'intent'))||fs.existsSync(target(file,slot,'intent')+'.lock'))throw Error('Concurrent assignment was already consumed');
+    const pending=config.batch.slots.filter(s=>fs.existsSync(target(file,s,'intent'))&&!fs.existsSync(target(file,s,'start')));
+    if(config.batch.slots.some(s=>fs.existsSync(target(file,s,'intent'))&&intent(config,file,s).toolUseId===event.tool_use_id))throw Error('Native tool invocation was already consumed');
+    if(pending.length)return false;
+    if(git(config.worktree,['rev-parse','HEAD']).trim()!==config.head)throw Error('Concurrent dispatch head changed before all workers started');
+    if(fs.existsSync(path.join(config.workflowDirectory,'control.json'))||fs.existsSync(path.join(config.workflowDirectory,'host-restart.json')))throw Error('Concurrent dispatch stopped');
+    once(target(file,slot,'intent'),{...binding(config),name:slot.name,argumentsDigest:slot.argumentsDigest,toolUseId:event.tool_use_id});return true;
+  });if(accepted)return;if(Date.now()>=deadline)throw Error('Previous native creation outcome unresolved');await pause(10);}
+}
+async function start(config,file,nativeId,toolUseId){
+  if(!id(nativeId)||nativeId===config.coordinator)throw Error('Invalid concurrent native identity');
+  return mutex(file,()=>{
+    if(starts(config,file).some(row=>row.nativeId===nativeId))throw Error('Concurrent native child was reused');
+    const pending=config.batch.slots.filter(slot=>fs.existsSync(target(file,slot,'intent'))&&!fs.existsSync(target(file,slot,'start')));
+    if(pending.length!==1)throw Error('Native creation cannot be attributed to one assignment');const slot=pending[0],accepted=intent(config,file,slot);
+    if(toolUseId&&toolUseId!==accepted.toolUseId)throw Error('Concurrent native tool identity changed');
+    once(target(file,slot,'start'),{...accepted,nativeId});return {slot,...accepted,nativeId};
+  });
+}
+async function ordinary(config,file,event){
+  const root=event.session_id===config.coordinator&&!event.agent_id&&!event.parent_tool_use_id;
+  if(root){if(!/(?:wait_agent|list_agents)$/.test(event.tool_name))throw Error('Concurrent dispatcher may only orchestrate its children');return;}
+  // The first writer cannot change HEAD before the other creation guard has
+  // checked the accepted boundary. No child ordinary tool runs before both IDs.
+  const deadline=Date.now()+3500;let children;
+  for(;;){children=starts(config,file);if(children.length===config.batch.slots.length)break;if(Date.now()>=deadline)throw Error('Concurrent workers have not all started');await pause(10);}
+  const actor=event.agent_id||event.session_id;
+  const child=children.find(row=>row.nativeId===actor);if(!child)throw Error('Unrecognized concurrent tool actor');
+  if(![config.coordinator,child.nativeId].includes(event.session_id))throw Error('Concurrent tool session changed');
+  const row=config.batch.assignments.find(row=>row.name===child.name);
+  if(/^(?:Write|Edit|MultiEdit|NotebookEdit)$/.test(event.tool_name)){
+    if(row.mode!=='implementation')throw Error('Analysis worker cannot use direct editing tools');
+    const filePath=event.tool_input?.file_path||event.tool_input?.notebook_path;
+    if(typeof filePath!=='string'||!row.files.includes(path.relative(config.worktree,path.resolve(config.worktree,filePath))))throw Error('Direct edit exceeds worker ownership');
+  }
+}
+async function pretool(config,file,event){
+  authority(config,common.record(path.join(config.workflowDirectory,'state.json')));
+  if(event.hook_event_name!=='PreToolUse'||typeof event.tool_name!=='string'||/(?:send_input|send_message|followup_task|interrupt_agent|Skill|SendMessage|TaskOutput|TaskStop)/i.test(event.tool_name))throw Error('Unapproved concurrent native tool');
+  if(!native.isSpawn(event.tool_name))return ordinary(config,file,event);
+  const slot=config.batch.slots.find(slot=>slot.argumentsDigest===native.digest(event.tool_input));
+  if(event.tool_name!==(config.platform==='claude'?'Agent':native.TOOL)||event.session_id!==config.coordinator||event.agent_id||event.parent_tool_use_id||!id(event.tool_use_id)||!slot)throw Error('Native spawn is outside the concurrent plan');
+  return reserve(config,file,event,slot);
+}
+function consumed(config,file){return config.batch.slots.some(slot=>fs.existsSync(target(file,slot,'intent'))||fs.existsSync(target(file,slot,'intent')+'.lock'));}
+function completion(state){
+  const info=state.active?.nativeSpawn;if(!info?.batch)return null;
+  const directory=path.join(path.resolve(process.env.CX_WORKFLOW_HOME||'/cx-env/workflows'),state.id,'native-'+state.active.id);
+  if(info.file!==path.join(directory,'config.json'))throw Error('Concurrent recovery path changed');const config=common.record(info.file);authority(config,state,true);
+  if(!consumed(config,info.file))return null;
+  if(!fs.existsSync(path.join(directory,'completion.json')))throw Error('Concurrent native outcomes unresolved; consumed assignments cannot be replayed');
+  const value=common.record(path.join(directory,'completion.json')),children=starts(config,info.file);
+  if(children.length!==config.batch.slots.length||!info.parentCompleted||!info.childCompleted||native.digest(value.binding)!==native.digest(binding(config))||native.digest(value.proofs)!==native.digest(info.completionProof)||!Array.isArray(value.proofs)||value.proofs.length!==children.length||children.some(row=>!value.proofs.some(proof=>(proof.child||proof.nativeId)===row.nativeId&&proof.toolUseId===row.toolUseId))||typeof value.report!=='string'||value.report.length>8000||native.digest(value.fence)!==native.digest(fence(config)))throw Error('Concurrent native completion requires reconciliation');
+  if(config.platform==='claude')for(const row of children){const {slot,...start}=row;if(native.digest(common.record(target(info.file,slot,'stop')))!==native.digest(start))throw Error('Concurrent Claude stop requires reconciliation');}
+  return value;
+}
+module.exports={assignments,prepare,paths,clean,fence,binding,authority,target,intent,starts,reserve,start,pretool,consumed,completion,once};

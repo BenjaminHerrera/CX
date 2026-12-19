@@ -30,14 +30,23 @@ bypasses native permissions. The same coordinator dispatches one builtin child
 with exact focused input: Codex uses `fork_turns:"none"`; Claude uses foreground
 `Agent`, `subagent_type:"general-purpose"`, `run_in_background:false`. Program code
 verifies native identity/completion, runs checks, then resumes separate review.
-Only one child is allowed. Claude reads native effective settings/hooks before
+One child is the default. Optional `workers.maxConcurrent:2` permits a coordinator
+implement/revise verdict with exactly two `assignments`: `{name,mode,files,instructions}`.
+Names are unique ASCII identifiers of at most 32 characters; mode is `implementation`
+or `analysis`; files are disjoint exact relative file paths, not directories or
+aliases. At most one implementation writer may edit/stage/commit; analysts only
+read their own scope. Omit assignments to retain one worker. The batch starts
+clean, joins both native completions and checks every new commit against writer
+ownership before checks/review. This is a shared-worktree contract and Git fence,
+not arbitrary-shell isolation. Unknown partial batches cannot replay or refund
+their correction round. Claude reads native effective settings/hooks before
 admitting the prompt and again for each authorized Agent call; the callback waits
 for its exact audit before consuming intent. Custom agent definitions and Skill
 activation are unsupported. Claude Start/Stop alone never establish completion;
 matching foreground result and successful parent action are also required. Keep
 its agent ID separate from parent conversation UUIDs. Unknown consumed spawns
-block even explicit recovery without replay or counter refund. Additional workers
-remain unavailable. Omission retains independent exec/print conversations.
+block even explicit recovery without replay or counter refund. More than two
+workers and multiple writers remain unavailable. Omission retains independent exec/print conversations.
 
 Run `cx-workflow validate --brief FILE` to inspect resolved base and instructions
 without launching an agent or creating state. Show the accepted brief. Discussion is not authorization. After explicit owner

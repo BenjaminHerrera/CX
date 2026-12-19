@@ -503,7 +503,7 @@ Child request sizes were 36,595/48,703 bytes in these fixtures; these are measur
 input bytes, not token counts, subscription balances or general usage savings.
 The default implementation path retains independent exec/print conversations.
 The subsequent native worker previews below add opt-in literal paths for both
-platforms; configured additional workers remain a code gap.
+platforms; the subsequent two-worker subset below addresses bounded additional workers.
 
 Finite coverage, submission and response observation do not prove indefinite idle
 coverage, post-all-user-hook final idle, live subscription entitlement, Docker
@@ -679,6 +679,36 @@ The implementation uses synthetic credentials and a local analysis task. Broader
 app/profile/lifecycle, live subscription, write-policy, Docker/image/SSH and the
 complete owner-to-merge demonstration remain open.
 
+## Configured Two-Worker Native Batches
+
+Optional `workers.maxConcurrent:2` allows a coordinator-owned pair of focused
+assignments on both pinned native platforms. One writer at most, disjoint exact
+file ownership, a clean Git boundary, durable per-assignment creation intents and
+both actual native completions precede the final Git fence, checks and separate
+review. The default is still one worker. The creation attribution is serialized;
+actual worker execution overlaps. No correction budget is created per child.
+Shared native shell access is not isolated by the Git fence; ignored files are
+outside that evidence. More workers, multiple writers and partial replay remain
+unsupported. Unknown consumed batches require reconciliation.
+
+The source fixtures have optional `batch`, `batch-write` and `batch-interrupted`
+cases using the existing native-dispatch case environment variables. They hold
+both initial child requests to establish overlap, join requests to native
+membership/authorized focused inputs before checking markers, and verify own
+instructions without peer instructions or parent-only history. Writer cases
+commit the owned file through actual native tools and require checks plus a new
+coordinator review at the changed HEAD. Interruptions kill the exact selected
+native generation and exercise public recovery without replay, dirty-work loss
+or correction refund. Supervisor cleanup must reap every recorded identity with
+no unresolved visibility. Default execution still skips native cases.
+
+Codex's writer fixture explicitly selects `sandbox: "danger-full-access"` in its
+disposable brief; it is not proof of ordinary sandbox write permissions. Claude's
+writer fixture uses a disposable selected profile allowing Write and Bash, with
+ordinary native permission checks and no bypass. All providers/authentication are
+synthetic and loopback-only. These runs are source evidence, not live subscription,
+Docker, SSH, extracted-image or complete issue acceptance.
+
 ## Open Full-Issue Gates
 
 The Sessions narrative brief-revision subset is covered by offline core, host
@@ -691,8 +721,8 @@ Docker lifecycle validation of this UI, legacy service migration, cross-context
 revision, remote file selection and editing action/policy fields in Sessions are
 not established by these fixtures.
 
-Configurable additional independent workers remain an implementation gap. Both
-native worker previews require explicit activation;
+Configurable two-worker batches are now implemented in the bounded subset above.
+Both native worker previews require explicit activation;
 broader interrupted-native recovery is not established. Live GitHub writes/merge, Sessions/service lifecycle,
 selected-account SSH transport, both extracted editions on a Docker host and
 ordinary selected-profile write permissions remain unverified. Native subscription

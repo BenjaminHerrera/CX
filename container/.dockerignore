@@ -26,6 +26,7 @@
 !cx-workflow-parent.cjs
 !cx-workflow-native-spawn.cjs
 !cx-workflow-native-claude.cjs
+!cx-workflow-native-batch.cjs
 !cx-workflow-parent-rpc.cjs
 !cx-workflow-parent-current.cjs
 !cx-workflow-parent-peer.py

@@ -52,6 +52,7 @@ COPY --chown=0:0 --chmod=0644 cx-workflow-sessions.cjs cx-workflow-service.cjs /
 COPY --chown=0:0 --chmod=0644 cx-workflow-parent.cjs cx-workflow-parent-rpc.cjs /usr/local/bin/
 COPY --chown=0:0 --chmod=0644 cx-workflow-native-spawn.cjs /usr/local/bin/
 COPY --chown=0:0 --chmod=0644 cx-workflow-native-claude.cjs /usr/local/bin/
+COPY --chown=0:0 --chmod=0644 cx-workflow-native-batch.cjs /usr/local/bin/
 COPY --chown=0:0 --chmod=0644 cx-workflow-parent-current.cjs cx-workflow-parent-peer.py /usr/local/bin/
 COPY --chown=0:0 --chmod=0644 cx-workflow-claude-owner.cjs cx-workflow-claude-peer.py cx-workflow-parent-claude.cjs /usr/local/bin/
 LABEL io.cx.accounts="1"

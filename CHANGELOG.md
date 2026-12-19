@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Add optional two-worker native batches with focused assignments, disjoint file
+  ownership and at most one writer in the issue worktree. Join both native
+  completions, verify committed Git changes against ownership, then run checks
+  and separate coordinator review. Unknown batches retain all intents for
+  reconciliation without replay or correction refunds; one worker stays default.
+
 - Add an opt-in Claude 2.1.323 foreground native worker preview. Audit effective
   native hooks before prompt admission and each Agent call, retain one durable
   spawn intent, join native lifecycle with the foreground result, and run checks

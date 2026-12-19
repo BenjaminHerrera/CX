@@ -55,6 +55,7 @@ jobs:
         run: |
           node tests/workflow-native-spawn.cjs
           node tests/workflow-native-claude.cjs
+          node tests/workflow-native-batch.cjs
           node tests/workflow-claude-membership.cjs
       - name: Native Dispatch Fixture Checks
         run: |

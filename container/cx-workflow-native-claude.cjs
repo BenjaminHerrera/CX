@@ -5,7 +5,7 @@ const native=require('./cx-workflow-native-spawn.cjs'),common=require('./cx-work
 const id=value=>typeof value==='string'&&value.length>0&&value.length<=128&&!/[^A-Za-z0-9_-]/.test(value);
 const uuid=value=>typeof value==='string'&&value.length===36&&native.UUID.test(value);
 const quote=value=>"'"+value.replaceAll("'","'\\''")+"'";
-function argumentsFor(prompt,action){native.argumentsFor(prompt,action);return {description:action?'CX '+action.replaceAll('-','').slice(0,20):'Focused CX implementer',prompt,subagent_type:'general-purpose',run_in_background:false};}
+function argumentsFor(prompt,action,worker){native.argumentsFor(prompt,action,worker);return {description:action?'CX '+action.replaceAll('-','').slice(0,20)+(worker?' '+worker:''):'Focused CX implementer',prompt,subagent_type:'general-purpose',run_in_background:false};}
 function hooks(file){
   const command=[fs.realpathSync(process.execPath),fs.realpathSync(__filename),'hook',file].map(quote).join(' ');
   return Object.fromEntries(['SessionStart','PreToolUse','SubagentStart','SubagentStop'].map(event=>[event,[{...(event==='PreToolUse'?{matcher:'*'}:{}),hooks:[{type:'command',command,timeout:8,onFailure:'block'}]}]]));
@@ -56,6 +56,7 @@ async function consume(file,event,{verifyCaller=native.caller}={}){
     // Skill activation can register additional hooks. Activation/composition is
     // deliberately unsupported in this primitive, along with child follow-ups.
     if(typeof event.tool_name==='string'&&(/(?:send_input|send_message|followup_task|interrupt_agent)/i.test(event.tool_name)||['Skill','SendMessage','TaskOutput','TaskStop'].includes(event.tool_name)))throw Error('Claude handoff cannot activate hooks or send child follow-ups');
+    if(config.batch){if(native.isSpawn(event.tool_name))await waitAudit(config,file,event.tool_use_id);return require('./cx-workflow-native-batch.cjs').pretool(config,file,event);}
     if(!native.isSpawn(event.tool_name))return;
     if(config.phase!=='implement'||event.tool_name!=='Agent'||event.agent_id!=null||event.parent_tool_use_id!=null||!id(event.tool_use_id)||native.digest(event.tool_input)!==config.argumentsDigest)throw Error('Claude spawn is outside the focused handoff');
     await waitAudit(config,file,event.tool_use_id);
@@ -67,6 +68,7 @@ async function consume(file,event,{verifyCaller=native.caller}={}){
     once(target,{...base,parentToolUseId:event.tool_use_id,permissionMode:typeof event.permission_mode==='string'?event.permission_mode.slice(0,120):null},true);return;
   }
   if(!['SubagentStart','SubagentStop'].includes(event.hook_event_name)||config.phase!=='implement'||event.agent_type!=='general-purpose'||!id(event.agent_id))throw Error('Unexpected Claude child callback');
+  if(config.batch){const batch=require('./cx-workflow-native-batch.cjs');if(event.hook_event_name==='SubagentStart')return batch.start(config,file,event.agent_id,event.parent_tool_use_id);const start=batch.starts(config,file).find(row=>row.nativeId===event.agent_id);if(!start||event.parent_tool_use_id&&event.parent_tool_use_id!==start.toolUseId)throw Error('Concurrent stop has no matching start');const {slot,...record}=start;batch.once(batch.target(file,slot,'stop'),record);return;}
   const accepted=intent(config,file);
   if(event.parent_tool_use_id&&event.parent_tool_use_id!==accepted.parentToolUseId)throw Error('Claude child tool invocation changed');
   const member={...accepted,kind:'claude-subagent',nativeId:event.agent_id};
@@ -76,10 +78,11 @@ async function consume(file,event,{verifyCaller=native.caller}={}){
   // SubagentStop is an observation, not foreground completion.
 }
 function observed(file){const config=configuration(file);session(config,file);const value=child(config,file);return {nativeId:value.nativeId,parentSession:value.parentSession,parentToolUseId:value.parentToolUseId,actionId:value.action};}
-function foregroundProof(file,event,result){
-  const config=configuration(file);session(config,file);const start=child(config,file),stop=child(config,file,'child-stop.json');
+function foregroundProof(file,event,result,slot){
+  const config=configuration(file);session(config,file);let start,stop;
+  if(slot){const batch=require('./cx-workflow-native-batch.cjs'),value=batch.starts(config,file).find(row=>row.name===slot.name);if(!value)throw Error('Concurrent start missing');const {slot:ignored,...record}=value;start={...record,parentToolUseId:record.toolUseId};stop={...common.record(batch.target(file,slot,'stop')),parentToolUseId:record.toolUseId};}else{start=child(config,file);stop=child(config,file,'child-stop.json');}
   if(!same(start,stop)||event?.type!=='user'||event.session_id!==config.coordinator||event.parent_tool_use_id!==null||event.tool_use_result?.agentId!==start.nativeId||event.tool_use_result.isAsync!==undefined&&event.tool_use_result.isAsync!==false||event.tool_use_result.status!==undefined&&event.tool_use_result.status!=='completed'||!Array.isArray(event.message?.content)||event.message.content.filter(block=>block.type==='tool_result'&&block.tool_use_id===start.parentToolUseId&&(block.is_error===undefined||block.is_error===false)).length!==1||result?.type!=='result'||result.subtype!=='success'||result.is_error!==false||result.session_id!==config.coordinator)throw Error('Claude foreground completion is unverified');
-  return {kind:'claude-foreground-agent',...observed(file),generationDigest:start.generationDigest,argumentsDigest:start.argumentsDigest};
+  return {kind:'claude-foreground-agent',...(slot?{nativeId:start.nativeId,parentSession:config.coordinator,parentToolUseId:start.parentToolUseId,toolUseId:start.parentToolUseId,actionId:config.action}:observed(file)),generationDigest:start.generationDigest,argumentsDigest:start.argumentsDigest};
 }
 function audit(file,settings,listing,initialized){
   if(initialized?.claude_code_version!=='2.1.323'||initialized.hook_on_failure_supported!==true||!Array.isArray(listing?.hooks)||listing.hooks.length>256||!Array.isArray(listing.events)||listing.events.length>64||!listing.policy||['disabledByPolicy','managedOnly','pluginOnly','allDisabled'].some(key=>listing.policy[key]!==false))throw Error('Claude native hook policy is unavailable');
@@ -122,7 +125,7 @@ function protocol({file,input,onEvent=()=>{}}){
       if(event.type==='assistant'&&event.parent_tool_use_id==null)for(const block of event.message?.content||[])if(block.type==='tool_use'&&block.name==='Agent'){
         const config=configuration(file);
         if(event.session_id!==config.coordinator)throw Error('Claude audit session changed');
-        if(id(block.id)&&native.digest(block.input)===config.argumentsDigest){
+        if(id(block.id)&&(native.digest(block.input)===config.argumentsDigest||config.batch?.slots.some(slot=>native.digest(block.input)===slot.argumentsDigest))){
           if(++audits>16)throw Error('Claude native audit bound exceeded');
           (async()=>{await inspect();once(auditFile(file,block.id),{...identity(config),parentToolUseId:block.id,compositionVerified:true});})().catch(failed);
         }
