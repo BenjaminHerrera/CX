@@ -304,6 +304,20 @@ docker load -i cx-image.tar
 This avoids a build download. Codex still needs service connectivity. The
 provided release archives do not contain `cx-image.tar`.
 
+After upgrading workflow runtime files, rebuild the image before using optional
+[explicit Codex parent delivery](WORKFLOWS.md#explicit-codex-parent-delivery) or
+[finite managed Claude delivery](WORKFLOWS.md#managed-claude-owner-delivery).
+Rebuilt images include Python3's standard library for optional current-owner peer
+verification. This dependency is separate from user/Conda environments; raw source
+and older images refuse current setup when Python3 is unavailable. Existing
+workflows remain unregistered; no automatic parent socket/profile discovery or
+automatic migration occurs. Reconcile uncertain delivery before replacing a
+receiver or target. Installed and portable editions use the same optional module.
+Claude additionally needs a new managed interactive launch with explicit
+`--claude-parent-runtime SECONDS`; upgrading code does not add hooks to an
+existing owner or change its native trust/permission choices. The finite runtime
+does not renew automatically when a workflow starts.
+
 ## Remove an installation
 
 From an install release:

@@ -43,6 +43,9 @@ elif '/opt/cx-session-tools/cx-session-menu.mjs' in args:
         print('{"ok":true}')
 elif '--cx-session' in args:
     model = args[args.index('--model')+1] if '--model' in args else ''
+    if os.environ.get('CX_TEST_OWNER_LOG'):
+        with open(os.environ['CX_TEST_OWNER_LOG'], 'a') as output:
+            output.write(json.dumps(dict(owner=os.environ.get('CX_WORKFLOW_HOST_OWNER'), registry=os.environ.get('CX_WORKFLOW_PROJECTION_DIR')))+'\\n')
     print('ASSISTANT START '+model, flush=True)
     sys.stdin.readline()
     sys.exit(int(os.environ.get('CX_TEST_NATIVE_STATUS', '0')))
@@ -131,6 +134,27 @@ exec /bin/bash "$@"
                     self.process.wait(timeout=8)
                     self.close()
                     self.output = b''
+
+    def test_supervisor_owner_is_created_and_retained_across_foreground_sessions(self):
+        log = self.root/'owners.jsonl'
+        self.env['CX_TEST_OWNER_LOG'] = str(log)
+        self.launch('codex')
+        self.until(b'ASSISTANT START')
+        os.write(self.master, b'\r')
+        self.until(b'Assistant exited.')
+        self.until(b'Active: native/new session')
+        os.write(self.master, b'n')
+        self.until(b'ASSISTANT START')
+        deadline = time.monotonic()+3
+        while len(log.read_text().splitlines()) < 2 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        owners = [json.loads(line) for line in log.read_text().splitlines()]
+        self.assertEqual(len(owners), 2)
+        self.assertRegex(owners[0]['owner'], r'^[a-f0-9-]{36}$')
+        self.assertEqual(owners[0], owners[1])
+        self.assertTrue(Path(owners[0]['registry']).is_dir())
+        os.write(self.master, b'\x1dq')
+        self.process.wait(timeout=8)
 
     def test_codex_policy_options_route_to_sessions_locally_and_over_ssh(self):
         policies = [

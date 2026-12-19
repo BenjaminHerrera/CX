@@ -1,3 +1,4 @@
+import workflowSessions from './cx-workflow-sessions.cjs';
 // History-only operations for the host menu; no account credentials are mounted.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -180,6 +181,8 @@ export async function renameSession({agent,id,value,root,client,rows}) {
 export async function archiveSession({agent,id,archived,root,client,rows,protectedSessions=[]}) {
   if(!validId(id)||!['codex','claude'].includes(agent)||typeof archived!=='boolean')throw Error('Invalid archive request.');
   id=id.toLowerCase();
+  const releaseWorkflowGate=workflowSessions.mutation(root,agent,[id]);
+  try {
   if(protectedSessions.some(row=>row.agent===agent&&row.id?.toLowerCase()===id))throw Error('Exit the running assistant before archiving this conversation.');
   if(agent==='claude'&&pendingClaudeRemovals(root).includes(id))throw Error('This conversation is pending deletion. Restore is unavailable.');
   const row=rows.find(row=>row.agent===agent&&row.id===id);
@@ -209,6 +212,7 @@ export async function archiveSession({agent,id,archived,root,client,rows,protect
     fs.writeFileSync(temporary,JSON.stringify({archived})+'\n',{flag:'wx',mode:0o600});
     fs.renameSync(temporary,file);
   } finally {fs.rmSync(temporary,{force:true});}
+  } finally {releaseWorkflowGate();}
 }
 
 async function main() {

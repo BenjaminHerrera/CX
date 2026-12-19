@@ -27,6 +27,7 @@ Usage:
   cx accounts remove NAME [--agent codex|claude]
   cx sessions remove ID [--agent codex|claude]
   cx sessions select [PROJECT] [--agent codex|claude --account NAME]
+  cx workflows status|pause|cancel|resume|recover ID [PROJECT] [--reconciled] [--cleanup-only | [--stop-leftovers] [--abandon-native]]
 
 Examples:
   cx .
@@ -143,6 +144,11 @@ Additional files:
   /workspace/main. --shell also accepts --add-file. Use in-place writes for
   individual file mounts; replacing or deleting the mountpoint is unsupported.
 
+Issue workflows (inside a running CX container):
+  cx-workflow --help        Scoped local tasks with durable review and recovery
+  cx --agent claude . --claude-parent-runtime 3600  Opt-in finite owner reminders
+  See docs/WORKFLOWS.md. Scoped GitHub workflows and grouped Sessions controls are supported.
+
 Persistent environments:
   Each primary workspace receives a private Micromamba root at /cx-env. Use
   cx-env to inspect or select named environments. Environments are created only
@@ -158,7 +164,9 @@ die() {
 source "$CX_ROOT/bin/cx-accounts.sh"
 
 run_with_watch() {
-    if command -v python3 >/dev/null && command -v ssh >/dev/null; then
+    if command -v python3 >/dev/null && [[ -n "${CX_WORKFLOW_HOST_STORE:-}" && "${LEGACY_ACCOUNT:-true}" == false ]]; then
+        python3 -B "$CX_ROOT/bin/cx-workflow-host.py" docker "$@"
+    elif command -v python3 >/dev/null && command -v ssh >/dev/null; then
         python3 -B "$CX_ROOT/bin/cx-watch-launch.py" docker "$@"
     else
         docker "$@"
@@ -276,7 +284,18 @@ prepare_environment_mount() {
         chmod 600 -- "$metadata_file"
     fi
 
+    local workflow_context workflow_registry
+    workflow_context="$(printf '%s\0%s' "$DATA_HOME" "$HOST_WORKSPACE_ENV" | sha256sum)"
+    workflow_context="${workflow_context%% *}"
+    workflow_registry="$DATA_HOME/workflows/$workflow_context"
+    private_directory "$DATA_HOME/workflows"
+    private_directory "$workflow_registry"
+    export CX_WORKFLOW_CONTEXT="$workflow_context" CX_WORKFLOW_PROJECTION_DIR="$workflow_registry" CX_WORKFLOW_HOST_STORE="$HOST_WORKSPACE_ENV"
     ENVIRONMENT_DOCKER_ARGS=(
+        --mount "type=bind,src=${workflow_registry},dst=/cx-workflows"
+        --env CX_WORKFLOW_PROJECTION_DIR=/cx-workflows
+        --env "CX_WORKFLOW_CONTEXT=$workflow_context"
+        --env "CX_WORKFLOW_${AGENT^^}_HISTORY=/cx-history"
         --mount "type=bind,src=${HOST_WORKSPACE_ENV},dst=/cx-env"
         --env MAMBA_ROOT_PREFIX=/cx-env
         --env CX_WATCH_STATE_HOME=/cx-env/.cx-state
@@ -592,6 +611,9 @@ run_container() {
     # --cx-shell performs the image's environment setup without adding a -c
     # override to Codex; the mounted system config supplies those instructions.
     local -a ssh_args=()
+    if [[ -n "${CX_CLAUDE_PARENT_RUNTIME_SECONDS:-}" ]]; then
+        ssh_args+=(--env "CX_CLAUDE_PARENT_RUNTIME_SECONDS=$CX_CLAUDE_PARENT_RUNTIME_SECONDS")
+    fi
     if [[ "$AGENT" == claude ]]; then
         ssh_args+=(--tmpfs "/workspace/.claude:rw,nosuid,nodev,size=16m,mode=700,uid=${uid},gid=${gid}")
     fi
@@ -1001,6 +1023,7 @@ sessions_command() {
         --tmpfs "/tmp:rw,nosuid,nodev,noexec,size=128m,mode=1777" \
         --tmpfs "/codex-home:rw,nosuid,nodev,size=16m,mode=700,uid=$(id -u),gid=$(id -g)" \
         "${history_mounts[@]}" "${history_env[@]}" \
+        --mount "type=bind,src=$CX_ROOT/container/cx-workflow-sessions.cjs,dst=/opt/cx-session-tools/cx-workflow-sessions.cjs,readonly" \
         --mount "type=bind,src=$CX_ROOT/container/cx-sessions.mjs,dst=/opt/cx-session-tools/cx-sessions.mjs,readonly" \
         --mount "type=bind,src=$CX_ROOT/container/cx-codex-resume.mjs,dst=/opt/cx-session-tools/cx-codex-resume.mjs,readonly" \
         --mount "type=bind,src=$CX_ROOT/container/cx-session-menu.mjs,dst=/opt/cx-session-tools/cx-session-menu.mjs,readonly" \
@@ -1069,6 +1092,16 @@ menu_startup() {
 main() {
     umask 077
     if [[ "${1:-}" == accounts ]]; then shift; accounts_command "$@"; return; fi
+    if [[ "${1:-}" == workflows ]]; then
+        shift
+        local operation="${1:-}" workflow_id="${2:-}" workflow_project="${3:-$PWD}"
+        [[ "$operation" == status || "$operation" == events || "$operation" == pause || "$operation" == cancel || "$operation" == resume || "$operation" == recover ]] || die "Usage: cx workflows status|events|pause|cancel|resume|recover ID [PROJECT] [--reconciled] [--cleanup-only | [--stop-leftovers] [--abandon-native]]"
+        check_data_home
+        [[ "$workflow_project" != --reconciled && "$workflow_project" != --cleanup-only && "$workflow_project" != --abandon-native && "$workflow_project" != --stop-leftovers ]] || workflow_project="$PWD"
+        prepare_environment_mount "$(canonical_directory "$workflow_project")"
+        python3 "$CX_ROOT/bin/cx-workflow-host.py" control "$CX_WORKFLOW_PROJECTION_DIR" "$operation" "$workflow_id" "${@:3}"
+        return
+    fi
     if [[ "${1:-}" == sessions ]]; then shift; sessions_command "$@"; return; fi
     account_options "$@"
     set -- "${SELECTION_ARGS[@]}"
@@ -1128,11 +1161,18 @@ main() {
     local workspace
     workspace="$(canonical_directory "$target")"
     validate_workspace "$workspace"
-    local ssh_host="" remote_dir="" saw_ssh=false saw_dir=false parse_remote=true mount_mode="" ssh_mcp=1
+    local ssh_host="" remote_dir="" saw_ssh=false saw_dir=false parse_remote=true mount_mode="" ssh_mcp=1 parent_runtime_explicit=false
     local -a forwarded=()
     while (($#)); do
         if [[ "$parse_remote" == true ]]; then
             case "$1" in
+                --claude-parent-runtime)
+                    (($# >= 2)) && [[ "$2" =~ ^[0-9]+$ && ${#2} -le 6 ]] || die '--claude-parent-runtime requires 60..604800 seconds.'
+                    [[ "$AGENT" == claude && "$LEGACY_ACCOUNT" == false && "$parent_runtime_explicit" == false ]] || die 'Claude parent runtime requires one managed Claude owner option.'
+                    ((10#$2 >= 60 && 10#$2 <= 604800)) || die '--claude-parent-runtime requires 60..604800 seconds.'
+                    export CX_CLAUDE_PARENT_RUNTIME_SECONDS="$2"
+                    parent_runtime_explicit=true
+                    shift 2; continue ;;
                 --no-ssh-mcp) ssh_mcp=0; shift; continue ;;
                 --) parse_remote=false ;;
                 --ssh-mount|--ssh-mount=*)
@@ -1165,12 +1205,20 @@ main() {
     fi
     local session_interactive=true
     interactive_session "${forwarded[@]}" || session_interactive=false
+    if [[ "$AGENT" != claude || "$LEGACY_ACCOUNT" != false || "$session_interactive" != true ]]; then
+        [[ "$parent_runtime_explicit" == false ]] || die 'Claude parent runtime requires an interactive managed Claude session.'
+        # Session-menu handoff can change CLI/task mode; this inherited opt-in
+        # cannot poison an unrelated native launch or renew the old owner.
+        unset CX_CLAUDE_PARENT_RUNTIME_SECONDS
+    fi
     if [[ -t 0 && -t 1 && "$session_interactive" == true && "$LEGACY_ACCOUNT" == false && "${CX_SESSION_SUPERVISED:-}" != 1 ]]; then
         if menu_startup "${forwarded[@]}"; then
             export CX_SESSION_OPEN=1 CX_SESSION_ROUTE=1
         else
             unset CX_SESSION_OPEN CX_SESSION_ROUTE
         fi
+        prepare_environment_mount "$workspace"
+        export CX_WORKFLOW_HOST_OWNER="${CX_WORKFLOW_HOST_OWNER:-$(cat /proc/sys/kernel/random/uuid)}"
         export CX_SESSION_MENU=1 CX_SESSION_SUPERVISED=1 CX_DATA_HOME="$DATA_HOME" CX_AGENT="$AGENT" CX_ACCOUNT="$ACCOUNT" CX_SELECTED_PROFILE="$HOST_CODEX_HOME"
     fi
     if [[ "$saw_ssh" == true ]]; then

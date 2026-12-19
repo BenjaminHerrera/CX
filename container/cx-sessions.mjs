@@ -5,6 +5,7 @@ import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {randomUUID} from 'node:crypto';
 import {DatabaseSync} from 'node:sqlite';
+import workflowSessions from './cx-workflow-sessions.cjs';
 import {historyClient} from './cx-codex-resume.mjs';
 
 const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -189,7 +190,7 @@ export async function removeSession({id,agent,codexRoot,claudeRoot,codexHome,def
   if(agent&&!['codex','claude'].includes(agent))throw new Error('Invalid --agent.');
   let codex;
   let claudeLock;
-  const staged=[],guards=[];
+  const staged=[],guards=[],workflowGuards=[];
   try{
     // Complete discovery and validation before deleting anything. A collision
     // across CLIs must never implicitly remove both conversations.
@@ -198,6 +199,7 @@ export async function removeSession({id,agent,codexRoot,claudeRoot,codexHome,def
     if(codex&&claude)throw new Error('Session ID exists for both CLIs; specify --agent codex or --agent claude.');
     if(!codex&&!claude)throw new Error(`Unknown session: ${id}`);
     const selected=codex||claude;
+    workflowGuards.push(workflowSessions.mutation(codex?codexRoot:claudeRoot,codex?'codex':'claude',codex?[...codex.ids]:[id]));
     if(claude){
       const lock=path.join(claudeRoot,'cx-delete-lock');
       fs.mkdirSync(lock,{mode:0o700});
@@ -238,6 +240,7 @@ export async function removeSession({id,agent,codexRoot,claudeRoot,codexHome,def
       for(const file of guards)fs.rmSync(file,{force:true});
       for(const {temporary} of staged)fs.rmSync(temporary,{force:true});
       if(claudeLock)fs.rmdirSync(claudeLock);
+      for(const close of workflowGuards)close();
     }
   }
 }

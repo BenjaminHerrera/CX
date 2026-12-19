@@ -1,0 +1,426 @@
+"""Offline workflow grouping, identity, privacy and detached-launch contract."""
+import importlib.util
+import json
+import os
+from pathlib import Path
+import sys
+import socket
+import socketserver
+import subprocess
+import threading
+import itertools
+import tempfile
+import unittest
+from unittest.mock import patch
+from types import SimpleNamespace
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT/'bin'))
+from cx_workflows import grouped, read_projections, native_owned
+spec = importlib.util.spec_from_file_location('host', ROOT/'bin/cx-workflow-host.py')
+host = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(host)
+A = '11111111-1111-4111-8111-111111111111'
+B = '22222222-2222-4222-8222-222222222222'
+C = '33333333-3333-4333-8333-333333333333'
+
+
+class WorkflowTests(unittest.TestCase):
+    def claude_projection(self):
+        parent = dict(agent='claude', id=A, role='coordinator', status='waiting', actionId=C)
+        child = dict(agent='claude', id=None, kind='claude-subagent', nativeId='ad89cc3343a1a13f5', parentSession=A, parentToolUseId='toolu_agent', role='implementer', status='interrupted', actionId=C)
+        return dict(schema=1, id=B, context='a'*64, platform='claude', sessions=[parent, child], status='needs-recovery', title='Task', updated=1)
+
+    def test_claude_native_agent_identity_is_display_only_under_its_parent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            file = Path(directory)/(B+'.json')
+            value = self.claude_projection()
+            # A native ID that happens to look like a UUID is still not a history ID.
+            value['sessions'][1]['nativeId'] = C
+            value['sessions'][1]['transcript'] = 'PRIVATE_PAYLOAD'
+            value['sessions'][0]['prompt'] = 'PRIVATE_PAYLOAD'
+            file.write_text(json.dumps(value)); file.chmod(0o600)
+            projections = read_projections(directory, 'a'*64)
+            self.assertEqual(len(projections), 1)
+            child = projections[0]['sessions'][1]
+            self.assertIsNone(child['id'])
+            self.assertEqual(child['nativeId'], C)
+            self.assertEqual(child['parentSession'], A)
+            self.assertEqual(child['parentToolUseId'], 'toolu_agent')
+            self.assertEqual(child['status'], 'interrupted')
+            self.assertNotIn('PRIVATE_PAYLOAD', json.dumps(projections))
+            native = [dict(agent='claude', id=A, name='coordinator', updated=1), dict(agent='claude', id=C, name='manual', updated=1)]
+            rows = grouped(native, projections, {B}, lambda row: True, lambda row: row['name'])
+            self.assertEqual([row['id'] for row in rows], [B, A, C])
+            self.assertEqual(rows[0]['sessions'][1], child)
+            self.assertTrue(rows[1]['workflow_owned'])
+            self.assertNotIn('workflow_owned', rows[2])
+            self.assertNotIn('kind', rows[2])
+
+    def test_malformed_claude_native_agent_membership_is_not_downgraded_to_history(self):
+        with tempfile.TemporaryDirectory() as directory:
+            file = Path(directory)/(B+'.json')
+            for changed in [dict(id=C), dict(id='a_native'), dict(kind='conversation'), dict(kind=None), dict(agent='codex'), dict(role='coordinator'), dict(nativeId=[]), dict(nativeId='a\n'), dict(nativeId='a'*129), dict(parentSession=C), dict(parentSession=A+'\n'), dict(parentToolUseId=[]), dict(actionId='invalid')]:
+                with self.subTest(changed=changed):
+                    value = self.claude_projection()
+                    value['sessions'][1].update(changed)
+                    file.write_text(json.dumps(value)); file.chmod(0o600)
+                    self.assertEqual(read_projections(directory, 'a'*64), [])
+            for change in ('no-parent', 'wrong-platform', 'duplicate-id', 'duplicate-call', 'no-tag'):
+                value = self.claude_projection()
+                if change == 'no-parent':
+                    value['sessions'].pop(0)
+                elif change == 'wrong-platform':
+                    value['platform'] = 'codex'
+                elif change == 'no-tag':
+                    del value['sessions'][1]['kind']
+                else:
+                    duplicate = dict(value['sessions'][1])
+                    duplicate.update(dict(parentToolUseId='other') if change == 'duplicate-id' else dict(nativeId='other'))
+                    value['sessions'].append(duplicate)
+                file.write_text(json.dumps(value))
+                self.assertEqual(read_projections(directory, 'a'*64), [])
+
+    def test_groups_keep_cli_identity_and_worker_churn_out_of_ordinary_list(self):
+        native = [dict(agent='codex', id=A, name='worker', updated=1), dict(agent='claude', id=A, name='manual', updated=1)]
+        workflow = dict(id=B, platform='codex', title='Task', status='waiting', sessions=[dict(agent='codex', id=A, role='implementer', status='completed')])
+        rows = grouped(native, [workflow], set(), lambda row: True, lambda row: row['name'])
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]['kind'], 'workflow')
+        self.assertEqual(rows[1]['agent'], 'claude')
+        expanded = grouped(native, [workflow], {B}, lambda row: row.get('name') == 'worker', lambda row: row['name'])
+        self.assertEqual([row['id'] for row in expanded], [B, A])
+        self.assertTrue(expanded[1]['workflow_owned'])
+
+    def test_private_projection_context_and_authoritative_ownership(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            file = root/(B+'.json')
+            value = dict(schema=1, id=B, context='a'*64, platform='codex', sessions=[], status='waiting', title='Task', updated=1)
+            file.write_text(json.dumps(value)); file.chmod(0o600)
+            self.assertEqual(len(read_projections(directory, 'a'*64)), 1)
+            self.assertEqual(read_projections(directory, 'b'*64), [])
+            file.chmod(0o644)
+            self.assertEqual(read_projections(directory, 'a'*64), [])
+            ownership = root/'history/codex/cx-workflow-owned'
+            ownership.mkdir(parents=True, mode=0o700)
+            (ownership/(A+'.json')).write_text('{}')
+            self.assertTrue(native_owned(root, 'codex', A))
+            self.assertFalse(native_owned(root, 'claude', A))
+
+    def test_malformed_projection_shapes_are_skipped(self):
+        with tempfile.TemporaryDirectory() as directory:
+            file = Path(directory)/(B+'.json')
+            for value in ([], None, dict(schema=1, id=B, context='a'*64, platform='codex', sessions=[]), dict(schema=1, id=B, context='a'*64, platform='codex', sessions=[], status={}, title='Task', updated=1)):
+                file.write_text(json.dumps(value));file.chmod(0o600)
+                self.assertEqual(read_projections(directory, 'a'*64), [])
+
+    def test_invalid_optional_detail_fields_are_skipped(self):
+        with tempfile.TemporaryDirectory() as directory:
+            file = Path(directory)/(B+'.json')
+            base = dict(schema=1, id=B, context='a'*64, platform='codex', sessions=[], status='waiting', title='Task', updated=1)
+            for fields in (dict(delivery=[]), dict(summary={}), dict(recovery=[]), dict(recovery='x'*241), dict(notice=dict(id=[])), dict(sessions=[dict(agent='codex', id=A, role=[])])):
+                file.write_text(json.dumps(dict(base, **fields)));file.chmod(0o600)
+                self.assertEqual(read_projections(directory, 'a'*64), [])
+
+    def test_claude_response_observation_is_typed_and_keeps_parent_outside_membership(self):
+        with tempfile.TemporaryDirectory() as directory:
+            file = Path(directory)/(B+'.json')
+            proof = dict(kind='response-observed', registration=B, sessionId=A, promptId=B, stopHookActive=True, bodyDigest='a'*64, body='DO_NOT_DISPLAY')
+            value = dict(schema=1, id=B, context='a'*64, platform='claude', sessions=[], status='completed', title='Task', updated=1, delivery='response-observed', parent=dict(platform='claude', registration=B, sessionId=A, status='response-observed', pending=0, received=None, responseObserved=proof))
+            file.write_text(json.dumps(value)); file.chmod(0o600)
+            projections = read_projections(directory, 'a'*64)
+            self.assertEqual(len(projections), 1)
+            self.assertEqual(projections[0]['parent']['responseObservedPrompt'], B)
+            self.assertNotIn('receivedTurn', projections[0]['parent'])
+            self.assertNotIn('DO_NOT_DISPLAY', json.dumps(projections))
+            rows = grouped([dict(agent='claude', id=A, name='ordinary owner', updated=1)], projections, set(), lambda row: True, lambda row: row['name'])
+            self.assertEqual(len(rows), 2)
+            self.assertFalse(rows[1].get('workflow_owned', False))
+            for mutation in [dict(stopHookActive=False), dict(sessionId=B), dict(promptId='invalid'), dict(kind='received')]:
+                value['parent']['responseObserved'] = dict(proof, **mutation)
+                file.write_text(json.dumps(value))
+                self.assertEqual(read_projections(directory, 'a'*64), [])
+            value['parent']['responseObserved'] = proof
+            value['parent']['received'] = dict(turnId=B)
+            file.write_text(json.dumps(value))
+            self.assertEqual(read_projections(directory, 'a'*64), [])
+
+    def test_parent_receipt_is_display_only_and_never_claims_parent_membership(self):
+        with tempfile.TemporaryDirectory() as directory:
+            file = Path(directory)/(B+'.json')
+            receipt = dict(turnId=A, threadId=A, boundary=B, bodyDigest='b'*64, matched=True)
+            value = dict(schema=1, id=B, context='a'*64, platform='codex', sessions=[], status='completed', title='Task', updated=1, delivery='received', parent=dict(registration=B, threadId=A, status='received', pending=0, received=receipt, body='PRIVATE_BODY'))
+            file.write_text(json.dumps(value)); file.chmod(0o600)
+            projections = read_projections(directory, 'a'*64)
+            rows = grouped([dict(agent='codex', id=A, name='parent', updated=1)], projections, set(), lambda row: True, lambda row: row['name'])
+            self.assertEqual(len(rows), 2)
+            group = next(row for row in rows if row.get('kind') == 'workflow')
+            self.assertEqual(group['parent_delivery']['receivedTurn'], A)
+            self.assertNotIn('PRIVATE_BODY', json.dumps(group))
+            self.assertFalse(next(row for row in rows if row['id'] == A).get('workflow_owned', False))
+            value['parent']['received']['matched'] = False
+            file.write_text(json.dumps(value))
+            self.assertEqual(read_projections(directory, 'a'*64), [])
+
+    def test_service_reuses_mounts_and_drops_foreground_terminal(self):
+        args = ['docker', 'run', '--rm', '-i', '-t', '--name', 'foreground', '--mount', 'type=bind,src=/path with spaces,dst=/cx-env', '--env', 'CX_AGENT=claude', 'image', '--cx-session', '--model', 'selected']
+        command = host.clone_command(args, 'service', 'a'*32, B)
+        self.assertNotIn('--rm', command)
+        self.assertNotIn('-t', command)
+        self.assertNotIn('--cx-session', command)
+        self.assertIn('type=bind,src=/path with spaces,dst=/cx-env', command)
+        self.assertIn('CX_AGENT=claude', command)
+        self.assertNotIn('docker.sock', ' '.join(command))
+        self.assertEqual(command[-2:], ['--cx-workflow-service', B])
+        self.assertNotIn('--cx-shell', command)
+
+    def registry(self, root):
+        file = Path(root)/(B+'.service.json')
+        file.write_text(json.dumps(dict(schema=1, id=B, instance='a'*32, container='cx-workflow-'+'a'*32)))
+        file.chmod(0o600)
+
+    def test_resume_uses_short_service_dispatch_not_long_running_runtime_exec(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.registry(directory)
+            with patch.object(host.subprocess, 'run', side_effect=[SimpleNamespace(returncode=0, stdout='a'*32+' true'), SimpleNamespace(returncode=0)]) as run:
+                self.assertEqual(host.control(directory, 'resume', B), 0)
+                command = run.call_args_list[1].args[0]
+                self.assertIn('/usr/local/bin/cx-workflow-service.cjs', command)
+                self.assertIn('--resume', command)
+                self.assertNotIn('/usr/local/bin/cx-workflow', command)
+
+    def test_recovery_restarts_only_same_registered_instance_and_requires_reconciled(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.registry(directory)
+            with patch.object(host.subprocess, 'run', return_value=SimpleNamespace(returncode=0, stdout='a'*32+' false')) as run:
+                with self.assertRaisesRegex(ValueError, 'stopped'):
+                    host.control(directory, 'recover', B)
+                self.assertEqual(run.call_count, 1)
+            boot_file = Path(directory)/'workflows'/B/'host-service.json'
+            boot_file.parent.mkdir(parents=True)
+            boot_file.write_text(json.dumps(dict(boot='old')))
+            def start(*args, **kwargs):
+                boot_file.write_text(json.dumps(dict(boot='new', restarted=True, listenerReady=True)))
+            with patch.object(host.subprocess, 'run', side_effect=[SimpleNamespace(returncode=0, stdout='a'*32+' false'), SimpleNamespace(returncode=0, stdout='true'), SimpleNamespace(returncode=0)]) as run, patch.object(host.subprocess, 'Popen', side_effect=start) as launched, patch.object(host.time, 'sleep'), patch.dict(os.environ, CX_WORKFLOW_HOST_STORE=directory):
+                host.control(directory, 'recover', B, reconciled=True)
+                self.assertEqual(launched.call_args.args[0][-4:], ['docker', 'start', '--attach', 'cx-workflow-'+'a'*32])
+                self.assertEqual(run.call_args_list[2].args[0][-3:], ['recover', B, '--reconciled'])
+
+    def test_container_label_mismatch_cannot_control_or_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.registry(directory)
+            with patch.object(host.subprocess, 'run', return_value=SimpleNamespace(returncode=0, stdout='b'*32+' true')) as run:
+                with self.assertRaises(ValueError):
+                    host.control(directory, 'recover', B, reconciled=True)
+                self.assertEqual(run.call_count, 1)
+
+    def test_cleanup_only_recovery_forwards_both_explicit_flags(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.registry(directory)
+            with patch.object(host.subprocess, 'run', side_effect=[SimpleNamespace(returncode=0, stdout='a'*32+' true'), SimpleNamespace(returncode=0)]) as run:
+                self.assertEqual(host.control(directory, 'recover', B, reconciled=True, cleanup_only=True), 0)
+                self.assertEqual(run.call_args_list[1].args[0][-4:], ['recover', B, '--reconciled', '--cleanup-only'])
+            boot_file = Path(directory)/'workflows'/B/'host-service.json'
+            boot_file.parent.mkdir(parents=True)
+            boot_file.write_text(json.dumps(dict(boot='old')))
+            def start(*args, **kwargs):
+                boot_file.write_text(json.dumps(dict(boot='new', restarted=True, listenerReady=True)))
+            with patch.object(host.subprocess, 'run', side_effect=[SimpleNamespace(returncode=0, stdout='a'*32+' false'), SimpleNamespace(returncode=0, stdout='true'), SimpleNamespace(returncode=0)]) as run, patch.object(host.subprocess, 'Popen', side_effect=start), patch.object(host.time, 'sleep'), patch.dict(os.environ, CX_WORKFLOW_HOST_STORE=directory):
+                self.assertEqual(host.control(directory, 'recover', B, reconciled=True, cleanup_only=True), 0)
+                self.assertEqual(run.call_args_list[2].args[0][-4:], ['recover', B, '--reconciled', '--cleanup-only'])
+
+    def test_native_abandonment_forwards_only_with_reconciled_recovery(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.registry(directory)
+            with patch.object(host.subprocess, 'run', side_effect=[SimpleNamespace(returncode=0, stdout='a'*32+' true'), SimpleNamespace(returncode=0)]) as run:
+                self.assertEqual(host.control(directory, 'recover', B, reconciled=True, abandon_native=True), 0)
+                self.assertEqual(run.call_args_list[1].args[0][-4:], ['recover', B, '--reconciled', '--abandon-native'])
+        with tempfile.TemporaryDirectory() as directory:
+            self.registry(directory)
+            with patch.object(host.subprocess, 'run', side_effect=[SimpleNamespace(returncode=0, stdout='a'*32+' true'), SimpleNamespace(returncode=0)]) as run:
+                self.assertEqual(host.control(directory, 'recover', B, reconciled=True, abandon_native=True, stop_leftovers=True), 0)
+                self.assertEqual(run.call_args_list[1].args[0][-5:], ['recover', B, '--reconciled', '--stop-leftovers', '--abandon-native'])
+        with patch.object(host.subprocess, 'run') as run:
+            for operation, reconciled, cleanup in [('cancel', True, False), ('recover', False, False), ('recover', True, True)]:
+                with self.subTest(stop=operation), self.assertRaisesRegex(ValueError, 'Stopping leftovers'):
+                    host.control('/unused', operation, B, reconciled=reconciled, cleanup_only=cleanup, stop_leftovers=True)
+            run.assert_not_called()
+        with patch.object(host.subprocess, 'run') as run:
+            for operation, reconciled, cleanup in [('resume', True, False), ('cancel', True, False), ('recover', False, False), ('recover', True, True)]:
+                with self.subTest(operation=operation, reconciled=reconciled, cleanup=cleanup), self.assertRaisesRegex(ValueError, 'abandonment'):
+                    host.control('/unused', operation, B, reconciled=reconciled, cleanup_only=cleanup, abandon_native=True)
+            run.assert_not_called()
+
+    def test_cleanup_flag_cannot_authorize_other_controls_or_unreconciled_recovery(self):
+        with patch.object(host.subprocess, 'run') as run:
+            for operation, reconciled in [('status', True), ('resume', True), ('cancel', True), ('recover', False)]:
+                with self.subTest(operation=operation), self.assertRaisesRegex(ValueError, 'Cleanup-only'):
+                    host.control('/unused', operation, B, reconciled=reconciled, cleanup_only=True)
+            run.assert_not_called()
+
+    def test_launcher_cleanup_flag_is_not_mistaken_for_the_project(self):
+        launcher = (ROOT/'bin/cx').read_text()
+        main = launcher[launcher.index('main() {'):launcher.index('\n    if [[ "${1:-}" == sessions ]]; then shift; sessions_command', launcher.index('main() {'))]+'\n}'
+        stubs = '\ncheck_data_home() { :; }\ncanonical_directory() { printf "%s\\n" "$1"; }\nprepare_environment_mount() { printf "PROJECT=%s\\n" "$1"; CX_WORKFLOW_PROJECTION_DIR=/private; }\npython3() { printf "ARG=%s\\n" "$@"; }\n'
+        with tempfile.TemporaryDirectory(prefix='cx project ') as directory:
+            for flags in ('--cleanup-only --reconciled', '--reconciled --cleanup-only'):
+                result = host.subprocess.run(['/bin/bash', '-c', main+stubs+'\nmain workflows recover '+B+' '+flags], cwd=directory, env=dict(os.environ, CX_ROOT=str(ROOT)), text=True, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('PROJECT='+directory, result.stdout)
+                self.assertIn('ARG=--cleanup-only', result.stdout)
+                self.assertIn('ARG=--reconciled', result.stdout)
+
+    def test_host_handoff_requires_listener_and_consumer_receipts(self):
+        for receipt_fields, accepted in ((dict(listenerReady=False,consumerStarted=True,consumerPid=123),False),(dict(listenerReady=True,consumerStarted=False,startupError='exited'),False),(dict(listenerReady=True,consumerStarted=True,consumerPid=123),True)):
+            with self.subTest(receipt=receipt_fields), tempfile.TemporaryDirectory() as directory:
+                store=Path(directory)
+                workflow=store/'workflows'/B
+                workflow.mkdir(parents=True,mode=0o700)
+                state=workflow/'state.json'
+                state.write_text(json.dumps(dict(id=B,status='ready')));state.chmod(0o600)
+                registry=store/'registry';registry.mkdir(mode=0o700)
+                def launched(arguments, **kwargs):
+                    instance=next(value.split('=',1)[1] for value in arguments if value.startswith('CX_WORKFLOW_SERVICE_INSTANCE='))
+                    (workflow/'host-service.json').write_text(json.dumps(dict(instance=instance,**receipt_fields)))
+                with socketserver.UnixStreamServer(str(store/'test.sock'),host.Handler) as server:
+                    server.store,server.registry=store,registry
+                    server.arguments=['docker','run','image','--cx-session']
+                    count=itertools.count()
+                    with patch.object(host.subprocess,'Popen',side_effect=launched),patch.object(host.time,'sleep'),patch.object(host.time,'monotonic',side_effect=lambda:next(count)):
+                        worker=threading.Thread(target=server.handle_request);worker.start()
+                        client=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM);client.settimeout(3);client.connect(server.server_address)
+                        client.sendall((json.dumps(dict(op='start',id=B))+'\n').encode());client.shutdown(socket.SHUT_WR)
+                        response=json.loads(client.makefile('rb').readline());client.close();worker.join(timeout=3)
+                        self.assertEqual(response.get('started',False),accepted,response)
+
+    def test_local_service_launcher_does_not_require_ssh(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+            executable = Path(directory)/'python3'
+            executable.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+            executable.chmod(0o700)
+            launcher = (ROOT/'bin/cx').read_text()
+            function = launcher[launcher.index('run_with_watch() {'):launcher.index('\nrequire_docker()')]
+            result = host.subprocess.run(['/bin/bash', '-c', function+'\nrun_with_watch run --rm image'], env=dict(PATH=directory, CX_ROOT=str(ROOT), CX_WORKFLOW_HOST_STORE='/mapped', LEGACY_ACCOUNT='false'), text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('cx-workflow-host.py', result.stdout)
+            self.assertNotIn('cx-watch-launch.py', result.stdout)
+
+
+class RevisionHostTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix='cx revision 計画 ')
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.registry = self.root/'workflows'/('a'*64)
+        self.registry.mkdir(parents=True, mode=0o700)
+        profile = self.root/'profiles/codex/work'
+        profile.mkdir(parents=True, mode=0o700)
+        (profile/'home').mkdir(mode=0o700)
+        self.auth = profile/'auth-mode'
+        self.auth.write_text('subscription\n');self.auth.chmod(0o600)
+        environment = patch.dict(os.environ, CX_DATA_HOME=str(self.root), CX_WORKFLOW_CONTEXT='a'*64, CX_AGENT='codex', CX_ACCOUNT='work', CX_SELECTED_PROFILE=str(profile), CX_WORKFLOW_PROJECTION_DIR=str(self.registry))
+        environment.start();self.addCleanup(environment.stop)
+        self.selected = host.revision_selection(self.registry)
+        (self.registry/(B+'.service.json')).write_text(json.dumps(dict(id=B, instance='b'*32, container='cx-workflow-'+'b'*32, selected=self.selected)))
+        (self.registry/(B+'.service.json')).chmod(0o600)
+        self.file = self.root/'修正 brief.json'
+        self.file.write_text('{"objective":"Reviewed bytes"}')
+        self.preview = dict(id=B, selected=self.selected, instance='b'*32, boot=A, revision=1, currentDigest='c'*64, candidateDigest='d'*64, changes=[dict(field='objective', before='Old', after='Reviewed bytes')])
+
+    def fake(self, command, **kwargs):
+        if command[1] == 'inspect':
+            return SimpleNamespace(returncode=0, stdout='e'*64+' '+'b'*32+' true')
+        self.assertEqual(command[:4], ['docker', 'exec', '-i', 'e'*64])
+        self.assertEqual(command[-3:-1], ['revision-ui', B])
+        self.payload = json.loads(kwargs['input'])
+        return SimpleNamespace(returncode=0, stdout=json.dumps(self.preview if command[-1] == 'preview' else dict(id=B, revision=2)))
+
+    def snapshot(self):
+        with patch.object(host.subprocess, 'run', side_effect=self.fake):
+            return host.revision_ui(self.registry, B, dict(op='preview', path=str(self.file)))
+
+    def apply(self, snapshot):
+        return dict(op='apply', candidate=snapshot['candidate'], binding=snapshot['binding'], authorize=True, **{key: snapshot['preview'][key] for key in ('boot', 'revision', 'currentDigest', 'candidateDigest')})
+
+    def test_host_local_unicode_snapshot_apply_never_reopens_file_or_uses_ssh(self):
+        snapshot = self.snapshot()
+        self.file.write_text('{"objective":"Replaced after review"}')
+        with patch.object(host.subprocess, 'run', side_effect=self.fake) as run:
+            result = host.revision_ui(self.registry, B, self.apply(snapshot))
+        self.assertEqual(result['revision'], 2)
+        self.assertEqual(result['id'], B)
+        self.assertEqual(self.payload['candidate'], snapshot['candidate'])
+        self.assertNotIn('Replaced', self.payload['candidate'])
+        self.assertEqual([call.args[0][0] for call in run.call_args_list], ['docker', 'docker'])
+        self.assertNotIn(str(self.file), str(run.call_args_list))
+
+    def test_launcher_home_and_menu_account_selection_use_same_nonsecret_metadata(self):
+        profile = self.root/'profiles/codex/work'
+        with patch.dict(os.environ, CX_SELECTED_PROFILE=str(profile/'home')):
+            self.assertEqual(host.revision_selection(self.registry), self.selected)
+            snapshot = self.snapshot()
+        with patch.object(host.subprocess, 'run', side_effect=self.fake):
+            self.assertEqual(host.revision_ui(self.registry, B, self.apply(snapshot))['revision'], 2)
+
+    def test_symlink_fifo_oversize_and_unselected_context_refuse(self):
+        link = self.root/'link';link.symlink_to(self.file)
+        fifo = self.root/'pipe';os.mkfifo(fifo)
+        large = self.root/'large';large.write_bytes(b'x'*32769)
+        for file in (link, fifo, large):
+            with self.subTest(file=file.name), patch.object(host.subprocess, 'run', side_effect=self.fake) as run:
+                with self.assertRaises((ValueError, OSError)):
+                    host.revision_ui(self.registry, B, dict(op='preview', path=str(file)))
+                self.assertEqual(run.call_count, 1)  # Inspect only, no runtime command.
+        with patch.dict(os.environ, CX_WORKFLOW_CONTEXT='f'*64), patch.object(host.subprocess, 'run') as run:
+            with self.assertRaises(ValueError):
+                host.revision_ui(self.registry, B, dict(op='preview', path=str(self.file)))
+            run.assert_not_called()
+
+    def test_replaced_service_profile_and_missing_authorization_refuse_before_exec(self):
+        snapshot = self.snapshot()
+        for changed in (dict(binding={}), dict(authorize=False)):
+            with patch.object(host.subprocess, 'run', side_effect=self.fake) as run:
+                with self.assertRaises(ValueError):
+                    host.revision_ui(self.registry, B, dict(self.apply(snapshot), **changed))
+                self.assertEqual(run.call_count, 1)
+        with patch.object(host.subprocess, 'run', return_value=SimpleNamespace(returncode=0, stdout='f'*64+' '+'b'*32+' true')) as run:
+            with self.assertRaises(ValueError):
+                host.revision_ui(self.registry, B, self.apply(snapshot))
+            self.assertEqual(run.call_count, 1)
+        self.auth.write_text('api-key\n')
+        with patch.object(host.subprocess, 'run') as run:
+            with self.assertRaises(ValueError):
+                host.revision_ui(self.registry, B, self.apply(snapshot))
+            run.assert_not_called()
+
+    def test_successful_write_with_lost_reply_is_never_replayed(self):
+        snapshot = self.snapshot()
+        writes = []
+        def lost(command, **kwargs):
+            if command[1] == 'inspect':
+                return self.fake(command, **kwargs)
+            writes.append(json.loads(kwargs['input']))
+            raise subprocess.TimeoutExpired(command, 30)
+        with patch.object(host.subprocess, 'run', side_effect=lost) as run:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                host.revision_ui(self.registry, B, self.apply(snapshot))
+            self.assertEqual(run.call_count, 2)
+        self.assertEqual(len(writes), 1)
+
+    def test_template_export_is_explicit_create_only_and_private(self):
+        target = self.root/'new template.json'
+        def template(command, **kwargs):
+            if command[1] == 'inspect':
+                return self.fake(command, **kwargs)
+            return SimpleNamespace(returncode=0, stdout=json.dumps(dict(id=B, brief=dict(objective='Private template'))))
+        with patch.object(host.subprocess, 'run', side_effect=template):
+            host.revision_ui(self.registry, B, dict(op='template', path=str(target)))
+            with self.assertRaises(FileExistsError):
+                host.revision_ui(self.registry, B, dict(op='template', path=str(target)))
+        self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(target.read_text())['objective'], 'Private template')
+
+
+if __name__ == '__main__':
+    unittest.main()

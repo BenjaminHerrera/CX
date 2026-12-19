@@ -20,6 +20,7 @@ RUN apt-get update \
         less \
         openssh-client \
         procps \
+        python3 \
         ripgrep \
         tini \
         tzdata \
@@ -43,21 +44,29 @@ RUN apt-get update \
     && rm -f /tmp/micromamba /tmp/micromamba.sha256 \
     && rm -rf /var/lib/apt/lists/*
 
-COPY cx-entrypoint cx-env cx-remote cx-agent cx-codex-resume.mjs cx-claude-config.mjs /usr/local/bin/
+COPY cx-entrypoint cx-env cx-remote cx-agent cx-codex-resume.mjs cx-codex-config.mjs cx-claude-config.mjs /usr/local/bin/
 COPY --chown=0:0 --chmod=0755 cx-gh /usr/local/bin/gh
-COPY --chown=0:0 --chmod=0755 cx-watch /usr/local/bin/cx-watch
-COPY --chown=0:0 --chmod=0644 cx-watch-github.cjs /usr/local/bin/cx-watch-github.cjs
+COPY --chown=0:0 --chmod=0755 cx-watch cx-workflow /usr/local/bin/
+COPY --chown=0:0 --chmod=0644 cx-watch-github.cjs cx-workflow-github.cjs /usr/local/bin/
+COPY --chown=0:0 --chmod=0644 cx-workflow-sessions.cjs cx-workflow-service.cjs /usr/local/bin/
+COPY --chown=0:0 --chmod=0644 cx-workflow-parent.cjs cx-workflow-parent-rpc.cjs /usr/local/bin/
+COPY --chown=0:0 --chmod=0644 cx-workflow-native-spawn.cjs /usr/local/bin/
+COPY --chown=0:0 --chmod=0644 cx-workflow-native-claude.cjs /usr/local/bin/
+COPY --chown=0:0 --chmod=0644 cx-workflow-native-batch.cjs /usr/local/bin/
+COPY --chown=0:0 --chmod=0644 cx-workflow-parent-current.cjs cx-workflow-parent-peer.py /usr/local/bin/
+COPY --chown=0:0 --chmod=0644 cx-workflow-claude-owner.cjs cx-workflow-claude-peer.py cx-workflow-parent-claude.cjs /usr/local/bin/
 LABEL io.cx.accounts="1"
 LABEL io.cx.ssh-agents="2"
 LABEL io.cx.github-token-file="1"
 COPY cx-guidance.txt /opt/cx/guidance.txt
+COPY --chown=0:0 --chmod=0644 skills/cx-workflow/SKILL.md /opt/cx/skills/cx-workflow/SKILL.md
 COPY --chown=0:0 mcp/ /opt/cx-mcp/
 RUN cd /opt/cx-mcp && npm ci --omit=dev --ignore-scripts && npm cache clean --force \
     && chmod -R a+rX,go-w /opt/cx-mcp
 
 # The actual UID/GID is supplied by `docker run`.
 RUN chmod 0755 /usr/local/bin/cx-entrypoint /usr/local/bin/cx-env /usr/local/bin/cx-remote /usr/local/bin/cx-agent \
-    && chmod 0644 /usr/local/bin/cx-codex-resume.mjs /usr/local/bin/cx-claude-config.mjs /opt/cx/guidance.txt \
+    && chmod 0644 /usr/local/bin/cx-codex-config.mjs /usr/local/bin/cx-codex-resume.mjs /usr/local/bin/cx-claude-config.mjs /opt/cx/guidance.txt \
     && mkdir -p /workspace/main /workspace/cx-external /workspace/remote /workspace/.claude /cx-env /codex-home /claude-home /cx-history /home/codex \
     && chmod 1777 /workspace /cx-env /codex-home /home/codex
 

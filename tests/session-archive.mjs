@@ -5,6 +5,7 @@ import path from 'node:path';
 import os from 'node:os';
 import {spawnSync} from 'node:child_process';
 import {archiveSession,codexClient,listSessions} from '../container/cx-session-menu.mjs';
+import ownership from '../container/cx-workflow-sessions.cjs';
 import {removeSession} from '../container/cx-sessions.mjs';
 
 const root=fs.mkdtempSync(path.join(os.tmpdir(),'cx22-archive-'));
@@ -40,6 +41,16 @@ try {
     assert.equal(fs.readFileSync(transcript,'utf8'),contents);
     assert.equal(fs.readFileSync(index,'utf8'),indexData);
   });
+  await test('authoritative workflow ownership blocks archive and direct removal without a projection',async()=>{
+    ownership.claim({root:claude,agent:'claude',id,workflowId:other});
+    assert(fs.existsSync(path.join(claude,'cx-live','workflow-'+other+'.json')));
+    const rows=await claudeRows();
+    await assert.rejects(archiveSession({agent:'claude',id,archived:true,root:claude,rows}),/owned by a workflow/);
+    await assert.rejects(removeSession({id,agent:'claude',claudeRoot:claude,deferClaude:true}),/owned by a workflow/);
+    assert.equal(fs.readFileSync(transcript,'utf8'),contents);
+    ownership.release({root:claude,agent:'claude',id,workflowId:other});
+    assert(!fs.existsSync(path.join(claude,'cx-live','workflow-'+other+'.json')));
+  });
   await test('archive rejects unknown, running, unsafe and pending-deletion conversations',async()=>{
     const rows=await claudeRows();
     await assert.rejects(archiveSession({agent:'claude',id:other,archived:true,root:claude,rows}),/no longer exists/);
@@ -48,7 +59,7 @@ try {
     fs.unlinkSync(archive);fs.symlinkSync(transcript,archive);
     await assert.rejects(archiveSession({agent:'claude',id,archived:true,root:claude,rows}),/symlink/);
     fs.unlinkSync(archive);
-    const live=path.join(claude,'cx-live');fs.mkdirSync(live);fs.writeFileSync(path.join(live,'instance.json'),'{}');
+    const live=path.join(claude,'cx-live');fs.mkdirSync(live,{recursive:true});fs.writeFileSync(path.join(live,'instance.json'),'{}');
     await removeSession({id,agent:'claude',claudeRoot:claude,deferClaude:true});
     await assert.rejects(archiveSession({agent:'claude',id,archived:false,root:claude,rows}),/pending deletion/);
     assert.equal((await claudeRows()).length,0);

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run an assistant container with a private host OpenSSH watch service."""
 import importlib.util
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -78,9 +79,20 @@ class WatchHandler(socketserver.BaseRequestHandler):
 
 def main():
     args = sys.argv[1:]
-    if args[:2] != ['docker', 'run']:
-        raise SystemExit('cx-watch-launch requires docker run arguments.')
-    with tempfile.TemporaryDirectory(prefix='cx-watch-') as directory:
+    restarting = len(args) == 4 and args[:3] == ['docker', 'start', '--attach']
+    if args[:2] != ['docker', 'run'] and not restarting:
+        raise SystemExit('cx-watch-launch requires docker run or exact attached start arguments.')
+    persistent = os.environ.get('CX_WATCH_HOST_DIR')
+    if persistent:
+        directory_path = Path(persistent)
+        directory_path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        st = directory_path.lstat()
+        if directory_path.is_symlink() or st.st_uid != os.getuid() or st.st_mode & 0o077:
+            raise SystemExit('Unsafe persistent watch host directory.')
+        address = directory_path/'watch.sock'
+        if address.exists():
+            address.unlink()
+    with (nullcontext(persistent) if persistent else tempfile.TemporaryDirectory(prefix='cx-watch-')) as directory:
         with WatchServer(directory + '/watch.sock') as server:
             os.chmod(directory + '/watch.sock', 0o600)
             threading.Thread(target=lambda: server.serve_forever(poll_interval=0.05), daemon=True).start()
@@ -95,7 +107,7 @@ def main():
             signal.signal(signal.SIGTERM, stop)
             signal.signal(signal.SIGINT, stop)
             try:
-                process = subprocess.Popen(args[:2] + mount + args[2:])
+                process = subprocess.Popen(args if restarting else args[:2] + mount + args[2:])
                 return process.wait()
             finally:
                 server.shutdown()

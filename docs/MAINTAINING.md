@@ -43,6 +43,8 @@ python3 -B tests/screens.py
 | `scripts/docs.mjs --check` | Canonical handbook source inventory, local Markdown targets/anchors; wiki generation is also checked in CI and both extracted editions |
 | `import-sessions.mjs` | Copy-only native history migration, dry run, independent copies, archive/compression deduplication, conflicts, metadata merge, SQLite/WAL and missing/truncated rollout checks; opt-in native discovery and paginated resume |
 | `sessions.mjs` | Exact-ID removal, CLI collisions, transcript/index preservation, symlink refusal and native error handling; opt-in native Codex fixtures cover archives, descendants and SQLite cleanup |
+| `workflow-claude-membership.cjs`, `workflow_sessions.py`, `session_menu.py` | Typed Claude subagent membership, parent/action and rebinding checks, projection privacy, grouping and detail rendering; agent IDs never become standalone history targets. These offline checks alone do not establish native completion |
+| `workflow-native-claude.cjs`, `workflow-native-claude-native.cjs` | Offline native protocol/guard/lifecycle/recovery checks; opt-in actual Claude foreground dispatch, nested refusal, exact SIGKILL/no replay and matching-hook refusal with synthetic profiles/providers. Preserves native policy; no live subscription/write/host/image claim |
 | `smoke.mjs` | Shell syntax, Docker argument generation, workspace layout, file/directory mounts, masking, piped tasks, credential/path rejection, install/upgrade/removal, environments, packaging, and extracted editions |
 | `screens.py` | Saved screen isolation, full-width bars, normal/alternate scrollback, pinned history, resize, Unicode, dim text and background shading, indexed/RGB colors, underline styles, standalone imports, and optional native VT tests |
 | `slurm_setup.py` | Fake SSH server setup, separate aliases, paths with spaces, job-ID patterns, idempotence, hook discovery, configuration privacy, and refusal of unmanaged hooks |
@@ -383,3 +385,22 @@ conversations to reproduce it when upgrading or testing another host.
    auth-status, `test_connection`, shell and help commands follow their
    explicit launch paths. Ctrl-] q must exit. Record native versions, any
    discovery errors, and the exact implementation SHA alongside the results.
+
+
+## CX-25 Preview
+
+See the [versioned validation record](CX25-VALIDATION.md) for the partial local runtime, native loopback evidence and remaining full-issue gates. Both archives must include `container/cx-workflow`, its skill and the workflow suites. Optional parent delivery adds `workflow-parent.cjs` fake crash/transport checks and `CX_NATIVE_WORKFLOW=1 node tests/workflow-parent-native.cjs` for a disposable actual Codex parent receipt. Queue submission and UI notice reads do not count as receipt. This preview does not satisfy live subscription, host lifecycle or full GitHub merge acceptance.
+
+Current-owner binding additionally uses `tests/workflow-parent-current.cjs`;
+the opt-in native parent suite includes actual native owner-tool public CLI
+registration and `--no-daemon` refusal. Keep current helpers/peer script in both
+release editions and the image context. Rebuilt images declare Python3; syntax
+and package fixtures do not prove a Docker build or installed-image behavior.
+
+The existing Sessions integration command also runs three joint watcher/consumer
+restart cases after its 27 original checks. `node tests/workflow-joint-restart.cjs`
+is the standalone entry; both archives include its three fixture helpers. These
+Linux process-SIGKILL cases use fake native commands and a stdlib Python subreaper,
+with no GitHub/provider transport. They cover selected original-producer delivery
+and consumer acknowledgement windows, not a complete crash matrix or live host
+restart acceptance.

@@ -3,6 +3,9 @@
 import importlib.util
 import json
 import os
+# Hermetic: the developer's selected CX/Claude/Codex session must not change results.
+for _name in [name for name in os.environ if name.startswith(('CX_', 'CLAUDE', 'CODEX_')) and name != 'CX_TEST_TMP'] + ['AI_AGENT']:
+    os.environ.pop(_name, None)
 from pathlib import Path
 import re
 import select
@@ -235,6 +238,71 @@ exec /bin/sh -c "${@: -1}"
     def test_quoting_and_marker_like_output(self):
         events = self.command("printf '%s\\n' \"single ' double \\\"\"; printf '\\036not-a-marker:0\\037';\ntrue")
         self.assertEqual(events[-1]['status'], 0)
+
+    def test_active_workflow_with_parked_draft_and_shared_mcp_ownership(self):
+        # One fixture: a workflow worker's MCP command owns the shared remote shell
+        # while the owner refuses to touch workflow-owned history, parks a drafted
+        # conversation, opens another and returns. No allocation is requested.
+        workflow_receive, workflow_send = socket.socketpair()
+        workflow_receive.settimeout(.1)
+        self.addCleanup(workflow_receive.close)
+        self.addCleanup(workflow_send.close)
+        self.bridge.begin('sleep 1; echo workflow-command-done', workflow_send)
+        self.bridge.request(self.send, {'op': 'exec', 'command': 'echo owner-must-not-run'})
+        self.assertEqual(json.loads(self.receive.recv(4096))['status'], 125)
+        current, owned, other, workflow = (str(module.uuid.uuid4()) for _ in range(4))
+        env = patch.dict(os.environ, CX_DATA_HOME=self.temp.name, CX_SESSION_MENU='1', CX_AGENT='codex', CX_ACCOUNT='work')
+        env.start()
+        self.addCleanup(env.stop)
+        self.bridge.local = (77, Mock())
+        self.bridge.launcher = ['/cx', '/project', '--agent', 'codex', '--account', 'work']
+        self.bridge.runtime = self.temp.name
+        self.bridge.mount_files = Mock()
+        self.bridge.spawn = Mock(return_value=(88, Mock()))
+        self.bridge.start_local = Mock()
+        starts = lambda: self.bridge.spawn.call_count + self.bridge.start_local.call_count
+        menu = self.bridge.menu = module.SessionMenu(self.bridge)
+        menu.request = Mock()
+        menu.rows = [dict(kind='workflow', agent='codex', id=workflow, name='Active workflow', project='/p', updated=3, status='implementing', sessions=[]),
+                     dict(agent='codex', id=owned, name='Workflow coordinator', project='/p', updated=2, workflow_owned=True, workflow=workflow, role='coordinator', workflow_status='running'),
+                     dict(agent='codex', id=other, name='Other conversation', project='/p', updated=1)]
+        menu.active = ('codex', current)
+        old = self.bridge.local
+        self.bridge.terminal.display.feed(old, b'UNSENT OWNER DRAFT')
+        menu.open()
+        menu.request.reset_mock()
+        menu.cursor = 1
+        for packet in (b'a', b'u', b'd'):
+            menu.handle(packet)
+            self.assertIn('owned by workflow', menu.message)
+        menu.request.assert_not_called()
+        self.assertIsNotNone(self.bridge.pending, 'Workflow MCP command still owns the shared shell')
+        # While the workflow's command owns the shared shell, switching is refused and
+        # the owner's running conversation and draft stay untouched.
+        menu.choose(menu.rows[2], 'work')
+        self.assertIn('Switch refused: remote work', menu.message)
+        self.assertIs(self.bridge.local, old)
+        self.assertEqual(starts(), 0)
+        self.pump(lambda: self.bridge.pending is None)
+        received = b''
+        while b'"done"' not in received:
+            received += workflow_receive.recv(65536)
+        events = [json.loads(line) for line in received.decode().splitlines() if line.strip()]
+        done = [event for event in events if event.get('type') == 'done'][-1]
+        self.assertEqual(done['status'], 0)
+        import base64
+        text = ''.join(base64.b64decode(event['data']).decode() for event in events if event.get('type') == 'output')
+        self.assertIn('workflow-command-done', text)
+        self.assertNotIn('owner-must-not-run', text)
+        # Once it finishes, the owner parks the drafted conversation, opens another and returns.
+        menu.open()
+        menu.choose(menu.rows[2], 'work')
+        self.assertIs(menu.saved[('codex', current)]['item'], old)
+        self.assertEqual(starts(), 1)
+        menu.open()
+        menu.choose(menu.saved[('codex', current)]['row'], 'work')
+        self.assertIs(self.bridge.local, old)
+        self.assertIn('UNSENT OWNER DRAFT', '\n'.join(self.bridge.terminal.display.pane(old).screen.display))
 
     def test_busy_and_disconnect(self):
         self.bridge.begin('sleep 10', self.send)
@@ -538,6 +606,11 @@ class MCPRegistrationTests(unittest.TestCase):
                 bridge.start_local()
                 args = bridge.spawn.call_args.args[0]
                 self.assertIn('mcp_servers.cx_ssh.command="node"', args)
+                workflow_guidance = bridge.spawn.call_args.args[1]['CX_SSH_INSTRUCTIONS']
+                self.assertIn('Never replay', workflow_guidance)
+                self.assertIn('ssh_exec', workflow_guidance)
+                self.assertIn('host', workflow_guidance)
+                self.assertLessEqual(len(workflow_guidance), 16000)
                 instructions = json.loads(args[3].split('=', 1)[1])
                 self.assertIn('Use cx-watch ', instructions)
                 self.assertIn('local container shell', instructions)
@@ -551,6 +624,7 @@ class MCPRegistrationTests(unittest.TestCase):
                 os.environ['CX_SSH_MCP'] = '0'
                 bridge.start_local()
                 self.assertFalse(any('mcp_servers.cx_ssh' in arg for arg in bridge.spawn.call_args.args[0]))
+                self.assertNotIn('cx_ssh MCP', bridge.spawn.call_args.args[1]['CX_SSH_INSTRUCTIONS'])
 
 
     def test_claude_context_and_account_bar(self):

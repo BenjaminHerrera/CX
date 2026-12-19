@@ -370,3 +370,136 @@ preflight. Five-second/1-MiB output limits and 8-KiB stderr capture bound failur
 The Docker build normalizes MCP code/dependency readability and directory
 traversal under root ownership without granting session-user writes. No
 credential or bridge-socket permissions are broadened.
+
+
+## Issue Workflow Runtime
+
+`container/cx-workflow` owns private accepted briefs, isolated worktrees, a per-task ownership record, a single-consumer lease, native coordinator resume and fresh independent implementation conversations. Durable watcher spools feed bounded serialized actions without model polling. The GitHub backend binds coordinator merge authority to exact head, revision, full feedback/check generation and repository rules; remote writes have durable no-replay intents. Shared native credentials and shell access are inherited; roles are orchestration restrictions, not credential isolation. See [workflow controls and recovery](WORKFLOWS.md).
+
+Two runtime responsibilities sit outside native sandboxes. After a proven
+implementation (a default implementer's successful, uninterrupted result or a
+native worker's verified proof), the runtime commits what a writer left
+uncommitted: owned paths only in a batch, staged as raw bytes, with hooks and
+fsmonitor disabled and the repository's configured identity. The result record
+or batch proofs are saved before the commit so that ordinary recovery can retry
+a refused commit. Crash recovery stops only a
+workflow's own leftovers: processes carrying its marker, or related to the
+recorded launcher by ancestry, process group or session. Each is re-verified
+before it is signalled. Abandonment requires proof that the whole native
+generation is gone. See [the workflow guide](WORKFLOWS.md).
+
+## Workflow Session Ownership and Host Handoff
+
+The opt-in Codex native worker backend resumes the issue coordinator for an
+implementation dispatch turn. A workflow/action-specific PreToolUse declaration
+uses native invocation-only trust with explicit brief authorization; effective
+trust entries and native depth/concurrency limits are verified before launch.
+Its authenticated descendant callback consumes a separate fsynced spawn intent,
+without writing the consumer's state. A global history startup guard covers
+creation until the actual child UUID is claimed. Read-only native lineage and
+completed-turn headers bind completion beyond the saved coordinator boundary;
+child transcripts are not used. Checks and separate review remain in the original
+runtime. Unknown consumed spawns keep ownership and block automatic recovery.
+See [the preview contract](WORKFLOWS.md#codex-native-worker-preview).
+
+The Claude 2.1.323 backend uses the same coordinator and finite native CLI action.
+Its native JSON control protocol supplies effective settings and the live hook
+listing, including policy and failure-blocking support, before the program sends
+its prompt. Each exact root Agent tool use triggers another audit; the native
+callback waits for that generation/tool-specific private receipt before consuming
+the one immutable spawn intent. Other Agent-matching handlers refuse rather than
+race argument rewrites; unrelated native hooks and policy remain intact. Callbacks
+publish separate atomic SessionStart/SubagentStart/SubagentStop records, leaving
+the consumer as the only workflow state writer. Native Stop observation alone
+cannot establish completion: the matching foreground Agent result and successful
+parent CLI action are required. No child transcript is loaded or child UUID
+invented. Unknown consumed intent blocks recovery without replay. Custom agent
+definitions and Skill activation remain unsupported. See
+[the Claude subset](WORKFLOWS.md#claude-native-worker-preview).
+
+Optional Codex parent delivery uses an explicit owned local Unix endpoint and
+exact parent UUID, separate from native participant ownership. A bounded read-only
+observer uses paginated turn/item metadata; only native `codex queue` sends a
+1000-byte notice. Durable send intent precedes dispatch, and exact full-body first
+user input in a distinct completed turn establishes receipt. Unknown sends never
+replay. Selected context and alias/canonical socket metadata bind the target;
+neither a replacement history server nor newest-session discovery is allowed.
+The authoritative parent notice ledger is separate from bounded UI history/read
+state and the active workflow JSON. The program receiver waits without model
+polling/default expiry, but remains tied to its own CX process/container lifetime.
+Optional current-owner setup derives only the exact native caller UUID and selected
+home's existing default-daemon record/alias. Linux birth/boot/namespace, UID,
+selected package/executable, protected socket and Python stdlib peer checks precede
+RPC; stored bindings are rechecked without re-resolving a later caller. No native
+settings/package initialization or bootstrap occurs in production probes. Automatic
+app discovery and cross-container socket mapping remain outside
+this slice. See [parent setup and recovery](WORKFLOWS.md#explicit-codex-parent-delivery).
+
+An optional finite Claude owner launch adds a temporary hooks-only overlay and
+private Python Unix broker. Kernel incoming peer credentials and nearest native
+ancestry bind callbacks to the selected native process/profile generation;
+clients authenticate the broker peer and socket identity. Native SessionStart
+provides the session UUID. The existing parent controls and notice ledger retain
+one durable attempt; exact Submit/Stop callbacks produce tagged submission or
+response observations, separate from Codex receipts. Expiry, missing callbacks
+and uncertain effects retain pending notices. Native same-process application
+code remains trusted; this mechanism is not a security sandbox or a claim of
+post-all-hooks final idle. See [the finite Claude contract](WORKFLOWS.md#managed-claude-owner-delivery).
+
+The host launcher derives a workspace projection context from the selected data
+root and canonical workspace environment store. Assistants receive only that
+workspace's private `/cx-workflows` registry. Version 1 projections allow bounded
+task titles, role/status membership with exact native UUIDs and bounded summaries;
+brief bodies, transcripts and credentials stay outside this display registry.
+Both local and SSH supervisors read the same host registry without model calls.
+History utilities retain their network-disabled, credential-free mounts.
+
+Native history stores contain authoritative `cx-workflow-owned` records. A shared
+mutation gate serializes ownership publication with archive/delete operations.
+Codex native initialization publishes a conservative starting guard before spawn,
+then replaces it with the authoritative `thread.started` identity; Claude can
+preassign a supported explicit session UUID. Starting and uncertain records block
+mutation until reconciled. Waiting and paused contexts retain ownership. Display
+projections cannot authorize mutation or establish liveness.
+
+Claude subagent membership uses a separate `kind: "claude-subagent"` record with
+`id: null`, a bounded native `nativeId`, `parentSession` coordinator UUID,
+`parentToolUseId` and implementation `actionId`. The consumer-side membership
+helper requires that existing coordinator and active action, rejects rebinding
+either the native identity or the tool invocation, and preserves an observed
+member's status on repeated observations. Callers still have to authenticate
+native events and establish completion; membership alone proves neither. The
+display writer and host reader validate the parent association and allowlist
+these fields without native payloads. Sessions shows the agent and parent in
+workflow details; only actual conversation UUIDs enter ordinary history groups,
+resume and archive/delete operations. Even a UUID-shaped agent ID remains typed
+display metadata. Parent history ownership covers its subagent artifacts. This
+registry is used by the guarded foreground Claude dispatcher.
+
+A narrow launcher-owned Unix socket accepts only an already-persisted authorized
+ready workflow UUID. The host resolves it within the mapped store and starts an
+independent workflow container using the original launcher-built mounts, selected
+profile, resource limits and environment. Agents receive no Docker socket. A
+private registry binds controls to a random instance label and exact container;
+status does not create a consumer. The service retains its PID namespace after a
+consumer stops, allowing explicit recovery without interpreting another
+container's PIDs. Explicit reconciled recovery can restart the same stopped service container;
+its new boot stays idle and invalidates former PID identities before recovery.
+Missing service containers require inspection, rather than automatic replacement. The service never deletes worktrees as cancellation cleanup.
+
+Workflow containers enter through the selected-profile adapter service mode.
+Provider API keys are cleared from the orchestrator environment. Each native
+action enters the adapter again, loading only its selected native profile's auth;
+Claude keys are scoped to that native action. Native workflow mode preserves the
+accepted sandbox/permission policy and Codex profile developer instructions.
+Claude actions receive managed guidance and serialized SSH/MCP registration
+without creating a foreground browser overlay inside the worker's worktree.
+
+Codex workflow actions reconstruct the managed `cx_ssh` MCP registration from
+the inherited bridge socket and opt-out flag. Before adding that fixed config,
+the native app-server `config/read` interface checks parsed effective config and
+layers for reserved-name collisions. This makes no model or remote MCP call and
+does not rewrite config. Unsupported config inspection fails with an explicit
+rebuild/opt-out diagnostic. Native profile developer instructions remain in place;
+bounded SSH execution and unknown-outcome guidance enters the focused workflow
+prompt through the launcher environment.

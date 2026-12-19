@@ -2,6 +2,9 @@
 """Screen isolation, colors, alternate buffers, sizing, and native VT checks."""
 import importlib.util
 import os
+# Hermetic: the developer's selected CX/Claude/Codex session must not change results.
+for _name in [name for name in os.environ if name.startswith(('CX_', 'CLAUDE', 'CODEX_')) and name != 'CX_TEST_TMP'] + ['AI_AGENT']:
+    os.environ.pop(_name, None)
 from pathlib import Path
 import re
 import shutil

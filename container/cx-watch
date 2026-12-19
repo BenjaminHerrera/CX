@@ -171,11 +171,17 @@ function lineText(text) {
     return String(text).replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, ' ');
 }
 
+// Secret environment values and token-shaped strings never reach watch output,
+// the workflow spool or saved watch state.
 function redactor(secrets) {
+    const values = [...secrets, ...Object.entries(process.env)
+        .filter(([key, value]) => /(TOKEN|SECRET|PASSWORD|API_KEY)$/.test(key) && value && value.length >= 8).map(([, value]) => value)];
     return function redact(value) {
         if (typeof value === 'string') {
-            for (const token of secrets) if (token) value = value.replaceAll(token, '[redacted]');
-            return value.replace(/\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)\b/g, '[redacted]');
+            for (const token of values) if (token) value = value.replaceAll(token, '[redacted]');
+            return value.replace(/\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)\b/g, '[redacted]')
+                .replace(/\bsk-[A-Za-z0-9_-]{8,}/g, '[redacted]').replace(/\bbearer\s+[A-Za-z0-9._~+\/=-]{8,}/gi, 'Bearer [redacted]')
+                .replace(/((?:api[_-]?key|access[_-]?token|password|secret)\s*[:=]\s*)\S+/gi, '$1[redacted]');
         }
         if (Array.isArray(value)) return value.map(redact);
         if (value && typeof value === 'object') {
@@ -185,8 +191,17 @@ function redactor(secrets) {
     };
 }
 
-function output(options, source, target, event, data) {
-    const record = {time: time(), source, target, event, data};
+function output(options, source, target, event, data, deliveryId) {
+    const record = {time: time(), source, target, event, data, ...(process.env.CX_WATCH_SPOOL ? {deliveryId:deliveryId || randomUUID()} : {})};
+    // Opt-in durable delivery for the workflow consumer.
+    if (process.env.CX_WATCH_SPOOL) {
+        const fd = fs.openSync(process.env.CX_WATCH_SPOOL, fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT | fs.constants.O_NOFOLLOW, 0o600);
+        try {
+            const st = fs.fstatSync(fd);
+            if (!st.isFile() || st.uid !== process.getuid() || (st.mode & 0o077) || st.size > 8 * 1024 * 1024) throw new Error('Unsafe or full workflow spool');
+            fs.writeSync(fd, JSON.stringify(record) + '\n'); fs.fsyncSync(fd);
+        } finally { fs.closeSync(fd); }
+    }
     if (options.json) {
         process.stdout.write(JSON.stringify(record) + '\n');
         return;
@@ -201,7 +216,7 @@ function enqueue(queue, target, event, data, debounce) {
     const key = JSON.stringify([target, event, ...phase]);
     const previous = queue.find(item => item.key === key);
     if (!previous) {
-        queue.push({key, target, event, data, due: Date.now() + debounce});
+        queue.push({key, ...(process.env.CX_WATCH_SPOOL ? {deliveryId:randomUUID()} : {}), target, event, data, due: Date.now() + debounce});
     } else if (['comment', 'review', 'review_comment', 'line'].includes(event)) {
         const items = previous.data.items || [previous.data];
         if (items.length < MARK_MAX) items.push(data);
@@ -382,7 +397,7 @@ async function monitor(config, apiBase) {
     const {options, source, target, key, statePath} = config;
     const secrets = [process.env.GH_TOKEN, process.env.GITHUB_TOKEN];
     const redact = redactor(secrets);
-    const emit = (itemTarget, kind, data) => output(options, source, redact(itemTarget), kind, redact(data));
+    const emit = (itemTarget, kind, data, deliveryId) => output(options, source, redact(itemTarget), kind, redact(data), deliveryId);
     const verbose = message => { if (options.verbose) console.error('cx-watch: ' + message); };
     const controller = new AbortController();
     const interrupt = () => controller.abort();
@@ -395,9 +410,11 @@ async function monitor(config, apiBase) {
     const flush = (all = false) => {
         let index;
         while ((index = state.queue.findIndex(item => all || item.due <= Date.now())) >= 0) {
-            const [item] = state.queue.splice(index, 1);
+            const item = state.queue[index];
+            if(process.env.CX_WATCH_SPOOL && !item.deliveryId){item.deliveryId=randomUUID();save(statePath,state);}
+            emit(item.target, item.event, item.data, item.deliveryId);
+            state.queue.splice(index, 1);
             save(statePath, state);
-            emit(item.target, item.event, item.data);
         }
     };
     try {
