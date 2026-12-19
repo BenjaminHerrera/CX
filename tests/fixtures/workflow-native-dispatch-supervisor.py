@@ -243,9 +243,11 @@ def main(config):
                             stopping = True
                             break
                         role = command.get('op')
-                        if role not in ('seed', 'resume') or role in jobs or (role == 'resume' and 'seed' not in jobs):
+                        # Each job runs once: seed, then explicit recovery, then optionally
+                        # owner abandonment or a continued run of the same workflow.
+                        if role not in ('seed', 'resume', 'abandon', 'run') or role in jobs or (role == 'resume' and 'seed' not in jobs) or (role in ('abandon', 'run') and 'resume' not in jobs):
                             raise ValueError('Unexpected native job')
-                        argv = config['seedArgv'] if role == 'seed' else [value.replace('{SESSION}', command['session']) for value in config['resumeArgv']]
+                        argv = config['seedArgv'] if role == 'seed' else [value.replace('{SESSION}', command['session']) for value in config[role+'Argv']]
                         child = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                                  cwd=config['project'], env=config['environment'], start_new_session=True)
                         birth = identity(child.pid)

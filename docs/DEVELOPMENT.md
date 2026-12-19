@@ -120,8 +120,16 @@ These suites also run from either extracted edition without Git metadata.
 
 `node tests/workflow-native-batch.cjs` checks bounded concurrent assignment ownership,
 creation attribution, Git integration and whole-batch recovery without a native
-CLI. The existing source-native dispatcher fixtures accept `batch`, `batch-write`
-and `batch-interrupted` cases via their platform case environment variables;
+CLI. The existing source-native dispatcher fixtures accept `batch`, `batch-write`,
+`batch-interrupted` and single-writer `write` cases via their platform case
+environment variables. `CX_NATIVE_WORKFLOW_DISPATCH_KILL` (Codex) or
+`CX_NATIVE_WORKFLOW_CLAUDE_KILL` (Claude) SIGKILLs the exact native launcher at a
+recovery window. `intent` kills after the intent is saved but before the native
+start. `child-done` kills after child completion but before the parent result.
+`commit` and `commit-lock` kill during the writer commit and need a writer case.
+`review` kills during coordinator review. Refusal windows then require ordinary
+recovery to refuse and `--abandon-native` to succeed after the owner reaps
+leftovers. `review` requires recovery and a continued run to complete;
 see [the validation limits](CX25-VALIDATION.md#configured-two-worker-native-batches).
 
 `node tests/workflow-parent.cjs` checks optional parent delivery with fake Unix

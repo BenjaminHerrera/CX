@@ -741,7 +741,30 @@ marked process still refuse abandonment, and a persistently empty one refuses
 ordinary recovery. Codex completion evidence that lagged at dispatch is re-read
 during ordinary recovery. With a fake app-server, an in-progress child turn
 refuses and writes nothing; a completed one reaches review without abandonment,
-for both a batch and a single worker. Actual-process SIGKILL cells for these windows are not yet covered.
+for both a batch and a single worker.
+
+Actual-process SIGKILL cells now cover recovery windows 1, 3, 4 and 5 on Codex
+0.178.0 and Claude 2.1.323, for single workers and batches. Each cell kills the
+exact recorded native launcher through the source fixture's kill-window variable.
+
+| Window | Kill point | Single case | Batch case | Expected outcome |
+|---|---|---|---|---|
+| 1 | Intent saved, before the native start | `positive` | `batch` | Refuse, then abandon as `before-native-start` |
+| 3 | Child completed, before the parent result | `positive` | `batch` | Refuse, then abandon as `child-started` (Codex) or `child-stopped` (Claude) |
+| 4 | During the writer commit, with and without `index.lock` | `write` | `batch-write` | Refuse, then abandon as `child-started`; the commit or lock is retained |
+| 5 | During coordinator review | `positive` | `batch` | Ordinary recovery and a continued run complete with no new child request |
+
+Window 2 remains the existing `interrupted` and `batch-interrupted` cases.
+
+In the refusal cells, ordinary recovery exits 1 with state bytes unchanged and no
+new model request. The owner then reaps leftovers. Claude's lock cells left a
+sleeping Bash child, which had to be stopped first. `--abandon-native` then
+exits 0 with exactly one event in the expected window. Intent bytes,
+the correction counter and dirty work or commits are retained, and an
+`index.lock` stays in place and in status. Window 5 cells resume to
+`completed`. Every run reaped all recorded identities with no unresolved
+visibility. Window 1 depends on killing before native creation; the fixture
+records whether a start record already existed at the kill, and none did.
 
 The source fixtures have optional `batch`, `batch-write` and `batch-interrupted`
 cases using the existing native-dispatch case environment variables. They hold
