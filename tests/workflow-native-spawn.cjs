@@ -51,5 +51,17 @@ function recoverable(){const runtime=require('../container/cx-workflow');process
     r.interrupt({child,childCompleted:true,parentCompleted:true,completionProof:proof});await assert.rejects(r.recover('--abandon-native'),/resolved/);
     await r.recover();const s=r.saved();assert.equal(s.active,null);assert.equal(s.implemented,true);assert.equal(s.next,'review');assert.equal(r.events().length,0);
   }finally{process.env=saved;}});
+  await check('single Codex ordinary recovery re-reads completion evidence and reaches review',async()=>{const saved={...process.env};try{
+    const runtime=require('../container/cx-workflow'),f=fixture(),r=recoverable(),context={head:state.active.head,feedback:undefined,decisions:''};
+    const workerText=runtime.prompt(state,'implementer',context),workerArgs=native.argumentsFor(workerText,config.action);config.argumentsDigest=native.digest(workerArgs);config.dispatchDigest=native.digest(runtime.prompt(state,'dispatcher',context));save();
+    assert.equal(call({...f.event,tool_input:workerArgs}).status,0);const child=randomUUID();r.interrupt({child,toolUseId:f.event.tool_use_id,parentCompleted:true,waitObserved:true});
+    const bin=path.join(root,'fake-app-server'),data=path.join(bin,'data.json');fs.mkdirSync(bin);
+    fs.writeFileSync(path.join(bin,'codex'),'#!'+process.execPath+'\n'+"const fs=require('fs');let b='';process.stdin.on('data',c=>{b+=c;while(b.includes('\\n')){const n=b.indexOf('\\n'),l=b.slice(0,n);b=b.slice(n+1);const m=JSON.parse(l);if(m.id===undefined)continue;const d=JSON.parse(fs.readFileSync(process.env.CX_FAKE_APP_SERVER,'utf8'));const result=m.method==='thread/read'?{thread:d.threads[m.params.threadId]}:m.method==='thread/turns/list'?d.turns[m.params.threadId]:{};process.stdout.write(JSON.stringify({id:m.id,result})+'\\n');}});",{mode:0o755});
+    const thread=(id,parent)=>({id,parentThreadId:parent,forkedFromId:null,cwd:root,cliVersion:'0.178.0'}),turns={[coordinator]:randomUUID(),[child]:randomUUID()};
+    const serve=status=>fs.writeFileSync(data,JSON.stringify({threads:{[coordinator]:thread(coordinator,null),[child]:thread(child,coordinator)},turns:Object.fromEntries(Object.entries(turns).map(([id,turn])=>[id,{data:[{id:turn,status:id===child?status:'completed'}],itemsRevision:'r1',nextCursor:null}]))}));
+    process.env.PATH=bin+path.delimiter+process.env.PATH;process.env.CX_FAKE_APP_SERVER=data;
+    serve('inProgress');await assert.rejects(r.recover(),/re-verification: Native completed turn evidence unavailable/);assert(!fs.existsSync(path.join(path.dirname(file),'completion.json')));
+    serve('completed');await r.recover();const s=r.saved();assert.equal(s.active,null);assert.equal(s.implemented,true);assert.equal(s.next,'review');assert.equal(s.corrections,2);assert.equal(r.events().length,0);
+  }finally{process.env=saved;}});
   console.log(checks+' native dispatch checks passed; offline fixtures only');
 }finally{fs.rmSync(root,{recursive:true,force:true});}})().catch(error=>{console.error(error.stack);process.exitCode=1;});

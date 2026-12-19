@@ -60,6 +60,10 @@ async function generationWithDescendant(){
   const gone=()=>{try{return fs.readFileSync('/proc/'+descendant+'/stat','utf8').split(') ')[1][0]==='Z';}catch{return true;}};
   return {identity,descendant,stop:async()=>{try{process.kill(descendant,'SIGKILL');}catch{}for(let i=0;i<200&&!gone();i++)await new Promise(r=>setTimeout(r,10));assert(gone());}};
 }
+// Deterministic exec-transition race: one process's environment reads back empty.
+function emptyEnviron(pid,times){const original=fs.readFileSync;let left=times;fs.readFileSync=function(file,...rest){if(file==='/proc/'+pid+'/environ'&&left!==0){if(left>0)left--;return Buffer.alloc(0);}return original.call(this,file,...rest);};return ()=>{fs.readFileSync=original;};}
+// A fake Codex app-server answering only the read-only completion RPCs from a JSON file.
+const FAKE_APP_SERVER="const fs=require('fs');let buffer='';process.stdin.on('data',chunk=>{buffer+=chunk;while(buffer.includes('\\n')){const n=buffer.indexOf('\\n'),line=buffer.slice(0,n);buffer=buffer.slice(n+1);const m=JSON.parse(line);if(m.id===undefined)continue;const d=JSON.parse(fs.readFileSync(process.env.CX_FAKE_APP_SERVER,'utf8'));let result={};if(m.method==='thread/read')result={thread:d.threads[m.params.threadId]};if(m.method==='thread/turns/list')result=d.turns[m.params.threadId];process.stdout.write(JSON.stringify({id:m.id,result})+'\\n');}});";
 async function recoverable(options={}){
   process.env.CX_AGENT=options.platform||'codex';process.env.CX_WORKFLOW_HOME=root;
   const f=fixture(options),gone=await sleeper();await gone.stop();
@@ -189,6 +193,38 @@ function abandoned(f,window){
   const g=await recoverable(),generation=await generationWithDescendant();g.config.launcher=generation.identity;g.save();await children(g);g.interrupt();
   try{await assert.rejects(g.recover('--abandon-native'),new RegExp('Process '+generation.descendant+' cannot be inspected and belongs to the native generation'));assert(!fs.existsSync(g.marker));assert.equal(g.events().length,0);}finally{await generation.stop();}
   await g.recover('--abandon-native');abandoned(g,'child-started');
+ });
+ await check('an empty mid-exec environment is re-read and never counted as unmarked',async()=>{
+  const marker='CX_WORKFLOW_ID='+randomUUID(),marked=await sleeper({CX_WORKFLOW_ID:marker.split('=')[1]}),pid=marked.identity.pid;
+  try{let restore=emptyEnviron(pid,3);try{assert.equal(runtime.environState(pid,marker),'marked');}finally{restore();}
+   restore=emptyEnviron(pid,-1);try{assert.equal(runtime.environState(pid,marker),'unknown');}finally{restore();}
+   assert.equal(runtime.environState(pid,'CX_WORKFLOW_ID=other'),'unmarked');}finally{await marked.stop();}
+  assert.equal(runtime.environState(pid,marker),'gone');
+  const f=await recoverable();await children(f);f.interrupt();const live=await sleeper({CX_WORKFLOW_ID:f.state.id});
+  let restore=emptyEnviron(live.identity.pid,2);
+  try{await assert.rejects(f.recover('--abandon-native'),/remains alive|still live/);}finally{restore();}
+  restore=emptyEnviron(live.identity.pid,-1);
+  try{await assert.rejects(f.recover(),/environment stays unreadable/);}finally{restore();await live.stop();}
+  assert(!fs.existsSync(f.marker));assert.equal(f.events().length,0);await f.recover('--abandon-native');abandoned(f,'child-started');
+ });
+ await check('ordinary recovery re-reads Codex completion evidence and reaches review without abandonment',async()=>{
+  const f=await recoverable(),context={head:f.state.active.head,feedback:undefined,decisions:'Accepted decision'};f.state.decisions='Accepted decision';
+  f.config.boundary=randomUUID();f.config.dispatchDigest=native.digest(runtime.prompt(f.state,'dispatcher',context));f.save();
+  const ids=await children(f);f.interrupt({parentCompleted:true,waitObserved:true});
+  const bin=path.join(root,'fake-app-server-'+randomUUID()),data=path.join(bin,'data.json'),turnIds=Object.fromEntries([f.config.coordinator,...ids].map(id=>[id,randomUUID()]));fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin,'codex'),'#!'+process.execPath+'\n'+FAKE_APP_SERVER,{mode:0o755});
+  const thread=(id,parent)=>({id,parentThreadId:parent,forkedFromId:null,cwd:f.state.worktree,cliVersion:'0.178.0'});
+  const serve=status=>fs.writeFileSync(data,JSON.stringify({threads:Object.fromEntries([[f.config.coordinator,thread(f.config.coordinator,null)],...ids.map(id=>[id,thread(id,f.config.coordinator)])]),turns:Object.fromEntries(Object.entries(turnIds).map(([id,turn])=>[id,{data:[{id:turn,status:id===f.config.coordinator?'completed':status}],itemsRevision:'r1',nextCursor:null}]))}));
+  const previous=process.env.PATH;process.env.PATH=bin+path.delimiter+previous;process.env.CX_FAKE_APP_SERVER=data;
+  try{
+   const stateFile=path.join(f.config.workflowDirectory,'state.json'),before=fs.readFileSync(stateFile);serve('inProgress');
+   await assert.rejects(f.recover(),/unresolved[^]*re-verification: Native completed turn evidence unavailable/);
+   assert.deepEqual(fs.readFileSync(stateFile),before);assert(!fs.existsSync(path.join(path.dirname(f.file),'completion.json')));
+   serve('completed');await f.recover();
+  }finally{process.env.PATH=previous;delete process.env.CX_FAKE_APP_SERVER;}
+  const s=f.saved(),kinds=f.events().map(row=>row.kind);
+  assert.equal(s.active,null);assert.equal(s.implemented,true);assert.equal(s.next,'review');assert.equal(s.corrections,2);assert.match(s.report,/verified from native metadata during explicit recovery/);
+  assert.equal(kinds.filter(kind=>kind==='native-completion-reverified').length,1);assert(!kinds.includes('native-abandoned'));
  });
  await check('started, stopped and parent-completed batches record their observed window',async()=>{
   for(const [platform,window] of [['codex','child-started'],['codex','parent-completed'],['claude','child-stopped']]){

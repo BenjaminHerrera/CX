@@ -142,7 +142,10 @@ Pause/cancel retain the existing owned-process-group controls. An interrupted
 consumed spawn without confirmed completion stays `needs-recovery`; even explicit
 recovery refuses automatic resume/replay, preserving dirty work, claims and
 counters. Inspect/reconcile that native outcome before further dispatch. A saved
-validated completion can recover to review. When the outcome cannot be established,
+validated completion can recover to review. For Codex, if the dispatch saw its
+parent turn complete but could not yet read the completed native turns, explicit
+recovery re-reads that metadata read-only. It never re-runs a worker or a model
+turn. Once the proof verifies, it records the completion and returns to review. When the outcome cannot be established,
 see [abandoning an unresolved native worker](#abandoning-an-unresolved-native-worker).
 Metadata requests are bounded and can delay control completion;
 no new native execution starts after an observed abort.
@@ -259,7 +262,10 @@ single workers and batches on both platforms and:
   (for example a non-dumpable agent) refuses when it or an ancestor is the
   launcher or in the launcher's process group or session; unrelated ones are
   recorded in the event and do not block. Limit: a non-dumpable descendant that
-  left the launcher's session and was reparented away cannot be attributed. A launcher from a
+  left the launcher's session and was reparented away cannot be attributed.
+  Environments that read back empty, as they briefly do during exec or exit,
+  are re-read for about 100 ms. One that stays empty is never treated as
+  unmarked: ordinary recovery and terminal release refuse it. A launcher from a
   former PID namespace counts as gone only after a verified restart of the same
   service instance;
 - refuses when the outcome is resolved (use ordinary recovery), when no intent was

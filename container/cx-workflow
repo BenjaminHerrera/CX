@@ -191,6 +191,23 @@ function groupAlive(pid) {
   }
   return false;
 }
+// Exec and exit transitions briefly expose an empty environment that reads
+// successfully. Re-read for about 100 ms: a live same-user process whose
+// environment stays empty is 'unknown', never 'unmarked'. Other users'
+// processes and kernel threads are 'foreign'; zombies and exited ones 'gone'.
+// Permission errors propagate to the caller.
+const environPause=new Int32Array(new SharedArrayBuffer(4));
+function environState(pid, marker) {
+  for(let attempt=0;;attempt++){
+    let raw;try{raw=fs.readFileSync('/proc/'+pid+'/environ');}catch(error){if(['ENOENT','ESRCH'].includes(error.code))return 'gone';throw error;}
+    if(raw.length)return raw.toString().split('\0').includes(marker)?'marked':'unmarked';
+    let fields,owner;try{const stat=fs.readFileSync('/proc/'+pid+'/stat','utf8');fields=stat.slice(stat.lastIndexOf(')')+2).split(' ');owner=fs.statSync('/proc/'+pid).uid;}catch(error){if(['ENOENT','ESRCH'].includes(error.code))return 'gone';throw error;}
+    if(fields[0]==='Z')return 'gone';
+    if(owner!==process.getuid()||Number(pid)===2||fields[1]==='2')return 'foreign';
+    if(attempt>=20)return 'unknown';
+    Atomics.wait(environPause,0,0,5);
+  }
+}
 // Locks a killed native writer can leave behind. Recovery never deletes them,
 // because only the owner knows whether the Git operation that made them finished.
 // Recovery and status only report them; the dispatch gate is strict and also
@@ -231,16 +248,19 @@ function reapedGeneration(state, launcher, restarted=false) {
   const related=pid=>{if(!sameBoot||formerNamespace)return false;for(let current=pid,depth=0;current>1&&depth<128;depth++){const info=stat(current);if(!info)return false;if(current===launcher.pid&&info.start===String(launcher.start)||info.pgrp===launcher.pid||info.session===launcher.pid)return true;current=info.ppid;}return false;};
   let scanned=0;const unrelated=[],uid=process.getuid();
   for(const entry of fs.readdirSync('/proc').filter(name=>/^\d+$/.test(name))){
-    if(Number(entry)===process.pid)continue;let environ;
-    try{environ=fs.readFileSync('/proc/'+entry+'/environ');}catch(error){
-      if(['ENOENT','ESRCH'].includes(error.code))continue;
+    if(Number(entry)===process.pid)continue;let status;
+    try{status=environState(entry,'CX_WORKFLOW_ID='+state.id);}catch(error){
       if(!['EACCES','EPERM'].includes(error.code))throw error;
       let owner;try{owner=fs.statSync('/proc/'+entry).uid;}catch(statError){if(['ENOENT','ESRCH'].includes(statError.code))continue;throw statError;}
       if(owner!==uid||stat(Number(entry))?.state==='Z')continue;
+      status='unknown';
+    }
+    if(status==='gone'||status==='foreign')continue;
+    if(status==='unknown'){
       if(related(Number(entry)))throw Error('Process '+entry+' cannot be inspected and belongs to the native generation; stop it before abandoning');
       const info=stat(Number(entry));if(info&&unrelated.length<16)unrelated.push({pid:Number(entry),ppid:info.ppid,start:info.start});continue;
     }
-    scanned++;if(environ.toString().split('\0').includes('CX_WORKFLOW_ID='+state.id))throw Error('Workflow process '+entry+' is still live; stop and reap it before abandoning');
+    scanned++;if(status==='marked')throw Error('Workflow process '+entry+' is still live; stop and reap it before abandoning');
   }
   return {launcher:{pid:launcher.pid,start:launcher.start},sameBoot,formerNamespace,restartVerified:!!restarted,launcherLive:false,groupLive:false,markedProcesses:0,scannedProcesses:scanned,uninspectableUnrelated:unrelated};
 }
@@ -479,10 +499,35 @@ async function native(state, role, context, signal) {
     return redact(String(text||'').slice(0,8000));
   }catch(error){participant.status='interrupted';if(spawnChild&&spawnChild.status!=='completed')spawnChild.status='interrupted';for(const member of batchMembers.values())if(member.status!=='completed')member.status='interrupted';save(state);throw error;}finally{clearInterval(childTimer);claudeProtocol?.close();}
 }
+// A Codex completion proof is read-only native metadata. When the dispatch saw
+// its parent turn complete but could not yet read the completed turns (for
+// example app-server lag under load), explicit recovery re-reads them. It
+// never re-runs a worker or a model turn, and it writes nothing on failure.
+const REVERIFIED_REPORT='Native completion was verified from native metadata during explicit recovery; the coordinator handoff text was not retained.';
+async function reverifyCompletion(state) {
+  const info=state.active?.nativeSpawn;
+  if(state.brief.platform!=='codex'||info?.phase!=='implement'||!info.parentCompleted||!info.waitObserved)return null;
+  const directory=path.join(location(state.id),'native-'+state.active.id);
+  if(info.file!==path.join(directory,'config.json')||fs.existsSync(path.join(directory,'completion.json')))return null;
+  const config=JSON.parse(fs.readFileSync(info.file,'utf8')),context={head:state.active.head,feedback:state.feedback,decisions:state.decisions};
+  const dispatchText=prompt(state,'dispatcher',context),baseFlags=[...(state.brief.profile?['--profile',state.brief.profile]:[])];let value;
+  if(info.batch){
+    const children=nativeBatch.starts(config,info.file);if(children.length!==config.batch.slots.length)return null;
+    const inputs=batchArguments(state,context),proofs=[];
+    for(const slot of config.batch.slots)proofs.push(await nativeSpawn.verifyCompletion(info.file,{cwd:state.worktree,baseFlags,dispatchText,workerText:inputs.find(row=>row.name===slot.name).args.message,child:children.find(row=>row.slot.name===slot.name).nativeId,slot}));
+    value={binding:nativeBatch.binding(config),proofs,fence:nativeBatch.fence(config),report:REVERIFIED_REPORT};info.completionProof=proofs;
+  }else{
+    if(!info.child)return null;
+    const proof=await nativeSpawn.verifyCompletion(info.file,{cwd:state.worktree,baseFlags,dispatchText,workerText:prompt(state,'implementer',context),child:info.child});
+    value={schema:1,workflow:state.id,action:state.active.id,revision:state.revision,coordinator:state.coordinator,child:info.child,toolUseId:info.toolUseId,proof,report:REVERIFIED_REPORT};info.completionProof=proof;
+  }
+  for(const row of state.sessions||[])if(row.actionId===state.active.id&&row.role==='implementer')row.status='completed';
+  info.childCompleted=true;save(state);atomic(path.join(directory,'completion.json'),value);journal(state,'native-completion-reverified',{action:state.active.id});return value;
+}
 function markedChildren(id) {
   if(!fs.existsSync('/proc'))return true; // Cannot prove safe terminal release on unsupported hosts.
   for(const entry of fs.readdirSync('/proc').filter(name=>/^\d+$/.test(name))){if(Number(entry)===process.pid)continue;
-    try{if(fs.readFileSync('/proc/'+entry+'/environ').toString().split('\0').includes('CX_WORKFLOW_ID='+id))return true;}catch(error){if(!['ENOENT','ESRCH','EACCES','EPERM'].includes(error.code))throw error;}
+    try{if(['marked','unknown'].includes(environState(entry,'CX_WORKFLOW_ID='+id)))return true;}catch(error){if(!['ENOENT','ESRCH','EACCES','EPERM'].includes(error.code))throw error;}
   }
   return false;
 }
@@ -769,7 +814,7 @@ async function main(args) {
       }else if(state.status==='completed'||state.status==='cancelled'&&!state.github?.intent)throw Error('Terminal workflows require explicit --cleanup-only recovery');
       if(fs.existsSync('/proc'))for(const entry of fs.readdirSync('/proc').filter(x=>/^\d+$/.test(x))){
         if(Number(entry)===process.pid)continue;
-        try{const env=fs.readFileSync('/proc/'+entry+'/environ').toString().split('\0');if(env.includes('CX_WORKFLOW_ID='+state.id))throw Object.assign(Error('Workflow child remains alive; reconcile process '+entry),{workflowBusy:true});}catch(error){if(error.workflowBusy)throw error;}
+        try{const status=environState(entry,'CX_WORKFLOW_ID='+state.id);if(status==='marked')throw Object.assign(Error('Workflow child remains alive; reconcile process '+entry),{workflowBusy:true});if(status==='unknown')throw Object.assign(Error('Workflow process '+entry+' environment stays unreadable; reconcile it before recovery'),{workflowBusy:true});}catch(error){if(error.workflowBusy)throw error;}
       }
       if(state.watcher){try{process.kill(state.watcher,0);throw Error('Recorded watcher is still alive; stop and reconcile it first');}catch(error){if(error.code!=='ESRCH')throw error;}}
       if(state.active?.pid && groupAlive(state.active.pid))throw Error('Recorded worker group is still alive; reconcile first');
@@ -802,7 +847,8 @@ async function main(args) {
       }
       state.gitLocks=gitLocks(state.worktree);
       // Only a committed, unlaunched action can reuse the coordinator's existing verdict.
-      const nativeCompletion=abandonment?null:nativeSpawn.completion(state);if(nativeCompletion){state.implemented=true;state.report=nativeCompletion.report;}
+      let reverifyError=null;if(!abandonment)try{await reverifyCompletion(state);}catch(error){reverifyError=error;}
+      let nativeCompletion=null;if(!abandonment)try{nativeCompletion=nativeSpawn.completion(state);}catch(error){if(reverifyError)error.message+='; read-only completion re-verification: '+String(reverifyError.message).slice(0,200);throw error;}if(nativeCompletion){state.implemented=true;state.report=nativeCompletion.report;}
       const reserved=state.next==='implement'&&!state.active;
       if(reserved)assertImplementationDispatch(state);
       restoreOwnership(state);reconcileNativeStarts(state);for(const row of state.sessions||[])if(['running','starting'].includes(row.status))row.status='interrupted';state.watcher=null;
@@ -836,5 +882,5 @@ async function main(args) {
   }
   throw Error('Unknown workflow command');
 }
-module.exports={batchArguments,captureIdentity,validateBrief,prompt,accept,enqueue,native,capabilities,execute,groupAlive,run,main,revisionUI,briefDigest};
+module.exports={environState,batchArguments,captureIdentity,validateBrief,prompt,accept,enqueue,native,capabilities,execute,groupAlive,run,main,revisionUI,briefDigest};
 if(require.main===module)main(process.argv.slice(2)).catch(error=>{console.error('cx-workflow: '+(process.argv[2]==='revision-ui'?'Sessions revision unavailable; inspect/reconcile before a fresh preview':redact(error.message)));process.exitCode=1;});

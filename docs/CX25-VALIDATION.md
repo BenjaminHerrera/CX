@@ -733,7 +733,15 @@ The intermittent actual-native Codex `batch-write` failures had a different caus
 the test fixture supervisor read an empty `/proc/PID/environ` during a
 descendant's exec transition and treated it as a context mismatch. In a local
 measurement, 15,695 of 180,012 reads during process start or exit were empty.
-The supervisor now defers empty reads until its visibility deadline. Actual-process SIGKILL cells for these windows are not yet covered.
+The supervisor now defers empty reads until its visibility deadline. The runtime's
+own marker scans (abandonment, ordinary recovery and terminal release) re-read an
+empty environment for about 100 ms and treat one that stays empty as unknown. A
+deterministic regression stubs one process's environment. Two empty reads of a
+marked process still refuse abandonment, and a persistently empty one refuses
+ordinary recovery. Codex completion evidence that lagged at dispatch is re-read
+during ordinary recovery. With a fake app-server, an in-progress child turn
+refuses and writes nothing; a completed one reaches review without abandonment,
+for both a batch and a single worker. Actual-process SIGKILL cells for these windows are not yet covered.
 
 The source fixtures have optional `batch`, `batch-write` and `batch-interrupted`
 cases using the existing native-dispatch case environment variables. They hold
