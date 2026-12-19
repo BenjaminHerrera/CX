@@ -102,8 +102,9 @@ validation gates. To retain an existing native Codex home, explicitly set
 `CX_CODEX_HOME="$HOME/.codex"`; for an older portable bundle, use its `data/codex`
 path. Legacy mode cannot be combined with managed selection or Claude.
 
-The image defaults to Claude 2.1.323; set `CX_CLAUDE_VERSION` before building for
-an override. `CX_CODEX_VERSION` remains supported. Both Claude self-update paths
+The image pins Codex 0.178.0 and Claude 2.1.323, the versions the workflow
+native-worker previews accept; set `CX_CODEX_VERSION` or `CX_CLAUDE_VERSION`
+before building for an override, outside those previews. Both Claude self-update paths
 are disabled; update through an image rebuild. Claude permission bypass requires
 a non-root host UID. The current package version is 2.3.0.
 
@@ -249,9 +250,8 @@ For portable updates, extract a fresh bundle and, with cx stopped, move your
 old `data/` directory into it. Also copy any intentional `config/config.toml`
 changes. Never overwrite a bundle's existing data with an empty directory.
 
-`cx --build` refreshes the base image and builds using cached layers. Cached
-npm layers may retain an older Codex version. `cx --rebuild` refreshes every
-layer and installs the currently selected package version. For a specific
+`cx --build` refreshes the base image and builds using cached layers.
+`cx --rebuild` refreshes every layer and installs the selected package versions. For a specific
 version and a separate image tag:
 
 ```bash
@@ -259,9 +259,10 @@ CX_IMAGE=local/cx:team CX_CODEX_VERSION=YOUR_VERSION cx --rebuild
 CX_IMAGE=local/cx:team cx /path/to/project
 ```
 
-Replace `YOUR_VERSION` with a published npm version. `latest` is the default;
-these sources do not promise reproducible image bytes. For stricter builds,
-pin the Node base digest, `CODEX_VERSION`, and apt sources in the Dockerfile.
+Replace `YOUR_VERSION` with a published npm version. The default is the pinned
+0.178.0; another version refuses the workflow native-worker previews. These
+sources do not promise reproducible image bytes. For stricter builds, also pin
+the Node base digest and apt sources in the Dockerfile.
 Micromamba is already pinned to the supplied version and its downloaded binary
 is checked against the release checksum.
 

@@ -867,7 +867,7 @@ clause has no evidence yet. Partial evidence is never counted as met.
 | 10 | Sessions grouping, local use without GitHub, archive/delete, saved drafts/PTYs and issue cleanup; remote watch independence and shared MCP ownership without allocations | `tests/ssh_bridge.py` "active workflow with parked draft and shared MCP ownership" (one fixture); `tests/workflow_sessions.py` grouping, local launcher and cleanup-only cases; `tests/session_menu.py` draft/PTY parking; `tests/watch.cjs` independent remote watch; `tests/workflow-sessions.cjs` ownership | Met offline | Live Sessions and SSH lifecycle remain L1/L2 |
 | 11 | Credentials absent from briefs, artifacts, logs, summaries and packaged files; permission inheritance and role-enforcement limits documented | `tests/workflow.cjs` brief credential rejection and "planted credentials never reach workflow state, events, journals, reports or native prompts"; `tests/workflow-sessions.cjs` planted projection/outbox check; `tests/smoke.mjs` planted runtime data absent from both packaged editions; [workflow guide](WORKFLOWS.md) permission and redaction limits | Met offline | Redaction is pattern-based and cannot identify every possible secret (documented) |
 | 12 | Native subscription access on entry paid and higher tiers for each platform, with exact CLI versions | None (fixture authentication only) | Needs live evidence | L4 |
-| 13 | Both extracted editions contain the skill and runtime files and pass checks; no runtime data in archives | Both editions' packaged checks each increment (188); from inside each extracted edition, native dispatch `positive` and `batch-write` on both CLIs and the whole `tests/workflow-native.cjs` suite (14 cases, including skill discovery); `tests/smoke.mjs` planted runtime data absent from both editions | Met with actual native synthetic provider | Docker-host image install of the editions is L1 |
+| 13 | Both extracted editions contain the skill and runtime files and pass checks; no runtime data in archives | Both editions' packaged checks each increment (188); from inside each extracted edition, native dispatch `positive` and `batch-write` on both CLIs and the whole `tests/workflow-native.cjs` suite (14 cases, including skill discovery); `tests/smoke.mjs` planted runtime data absent from both editions, and Dockerfile CLI pins equal the native gates | Met with actual native synthetic provider | Docker-host image install of the editions is L1 |
 | 14 | Docs updated for v2.4.0 (help, guides, Sessions, architecture, configuration and upgrade, agent instructions, CHANGELOG); docs and link checks pass | Docs check (29 documents / 253 links); help, the workflow, watch and Sessions guides, architecture, upgrading, usage and maintaining, the skill and the agent guidance cover the v2.4.0 behavior; CHANGELOG entries under Unreleased labeled for v2.4.0 | Met (release heading deferred to authorized release prep) | `VERSION` and the v2.4.0 heading change only in owner-authorized release preparation |
 | 15 | End-to-end owner demonstration with a versioned record naming who supplied live evidence | None | Needs live evidence | L5 |
 
@@ -936,7 +936,10 @@ secrets, and name who ran the step.
   [Owner Docker and SSH Checks](MAINTAINING.md#owner-docker-and-ssh-checks)
   steps 1-3 for both editions. In each, run `cx-workflow validate --brief FILE`
   and an authorized local task from the [workflow guide](WORKFLOWS.md#start-a-local-task)
-  to completion. Report the Docker version and the image ID.
+  to completion. Report the Docker version, the image ID and the image's CLI
+  versions; `verify-docker.sh` now fails unless they are the Dockerfile pins
+  (Codex 0.178.0, Claude 2.1.323). The first L1 run, at `2202ec2`, built Codex
+  0.179.0 from the former `latest` default; the pin fixes that.
 - **L2 Selected-account SSH.** Run the same checklist's step 6 with
   `--ssh ALIAS --remote-dir DIR --account ACCOUNT`, then the L1 local task
   from that session.

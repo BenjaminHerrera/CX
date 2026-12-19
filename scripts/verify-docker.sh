@@ -18,6 +18,16 @@ image="${CX_IMAGE:-local/codex-isolated:latest}"
 docker image inspect "$image" >/dev/null 2>&1 || {
     printf 'verify: image %s is missing; rerun with --build.\n' "$image" >&2; exit 1;
 }
+# The workflow native previews accept only the CLI versions pinned in the Dockerfile.
+pinned_codex="$(sed -n 's/^ARG CODEX_VERSION=//p' "$root/container/Dockerfile")"
+pinned_claude="$(sed -n 's/^ARG CLAUDE_VERSION=//p' "$root/container/Dockerfile")"
+image_codex="$(docker run --rm --entrypoint codex "$image" --version)"
+image_claude="$(docker run --rm --entrypoint claude "$image" --version)"
+[[ "$image_codex" == "codex-cli $pinned_codex" && "$image_claude" == "$pinned_claude (Claude Code)" ]] || {
+    printf 'verify: image CLIs are "%s" and "%s"; the pinned versions are Codex %s and Claude %s. Rebuild without CX_CODEX_VERSION or CX_CLAUDE_VERSION overrides.\n' \
+        "$image_codex" "$image_claude" "$pinned_codex" "$pinned_claude" >&2; exit 1;
+}
+printf 'PASS: image CLIs match the pinned versions: %s, %s\n' "$image_codex" "$image_claude"
 fixture="$(mktemp -d "$root/.cx-live.XXXXXX")"
 cleanup() { rm -rf -- "$fixture"; }
 trap cleanup EXIT

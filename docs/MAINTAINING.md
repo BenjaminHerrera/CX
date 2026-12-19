@@ -67,6 +67,16 @@ login, provider compatibility or Docker mount behavior. See [account verificatio
 and open gates](ACCOUNTS.md#verification-and-open-gates). Recheck compatible CLI
 versions when changing either version override or storage topology.
 
+The image pins both CLIs: `ARG CODEX_VERSION=0.178.0` and
+`ARG CLAUDE_VERSION=2.1.323` in `container/Dockerfile`, with the same defaults in
+`bin/cx` and `scripts/verify-mcp-image.sh`. The workflow native-worker previews
+and current-parent delivery accept only those exact versions. `tests/smoke.mjs`
+fails if a pin, a build default or a native gate drifts, and
+`scripts/verify-docker.sh` fails if the image's CLIs differ from the pins.
+Moving either pin is a separate change that updates the gates together and
+reruns the actual native suites (`CX_NATIVE_WORKFLOW=1 tests/workflow-native.cjs`
+and both native-dispatch harnesses) on the new version.
+
 ## Live Docker verification
 
 On a supported host with a local Docker daemon:
@@ -75,7 +85,8 @@ On a supported host with a local Docker daemon:
 ./scripts/verify-docker.sh --build
 ```
 
-This builds the image, packages and extracts both editions, installs to a
+This builds the image, checks that its Codex and Claude versions equal the
+Dockerfile pins, packages and extracts both editions, installs to a
 disposable prefix, and runs containers against temporary projects. It checks
 the three-folder workspace layout, project and added-directory writes,
 standalone file writes, read-only ignore masks, and persistent storage. It

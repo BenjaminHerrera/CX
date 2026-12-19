@@ -5,6 +5,10 @@
 Planned for v2.4.0 (CX-25 issue workflows). The version and release heading are set
 during owner-authorized release preparation.
 
+- Pin the image's Codex CLI to 0.178.0 (previously `latest`), the version the
+  native-worker previews require, and check offline that the Dockerfile pins,
+  build defaults and native gates agree. `verify-docker.sh` checks the built
+  image's CLI versions.
 - Redact secret environment values and token-shaped strings from workflow
   events, the watcher spool and watch state, and the Sessions projection.
 - Escalate native usage-limit and authentication failures with a bounded reason,

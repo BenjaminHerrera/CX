@@ -182,6 +182,11 @@ undo history, project, environment or server changes made while running it.
 ## Issue Workflow Preview
 
 When upgrading an existing preview:
+- Rebuild the image. It now pins Codex 0.178.0 (previously `latest`) alongside
+  Claude 2.1.323, the exact versions the native-worker previews and
+  current-parent delivery accept. An image with another Codex version refuses
+  native workers. `CX_CODEX_VERSION` still overrides the build, outside those
+  previews.
 - Implementers, default and native workers alike, may now leave changes
   uncommitted: after a proven completion, the CX runtime commits them without running hooks, using the repository's
   configured `user.name` and `user.email`. Configure an identity in repositories

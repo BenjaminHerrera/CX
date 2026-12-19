@@ -291,8 +291,8 @@ files or copies of their instruction text.
 
 Claude receives the common cx guidance as an addition to its default prompt.
 `--system-prompt-snapshot off` ensures resume renders current session guidance.
-The image defaults to Claude **2.1.323** and accepts `CX_CLAUDE_VERSION` at build
-time; `CX_CODEX_VERSION` retains its existing override. Managed Codex history
+The image pins Claude **2.1.323** and Codex **0.178.0** and accepts
+`CX_CLAUDE_VERSION` and `CX_CODEX_VERSION` overrides at build time. Managed Codex history
 requires Codex 0.169.0 or later; older versions fail before launching a session. Automatic and manual Claude
 self-updates are disabled. Incompatible images fail with a rebuild instruction.
 Claude permission bypass requires a non-root invoking UID. Claude SSH/MCP/Slurm integration reuses the existing bridge and requires the

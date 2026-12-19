@@ -60,6 +60,24 @@ check('doctor reports prerequisites without creating state',()=>{
   assert.match(bash('cx',['--doctor']).stdout,/OK: image exists/);
   assert.equal(fs.existsSync(path.join(fixture,'data')),false);
 });
+check('pinned image CLI versions equal the workflow native-preview gates',()=>{
+  const read=file=>fs.readFileSync(path.join(root,file),'utf8');
+  const only=(values,label)=>{const set=[...new Set(values)];assert.equal(set.length,1,label+': '+JSON.stringify(set));return set[0];};
+  const all=(text,pattern)=>[...text.matchAll(pattern)].map(match=>match[1]);
+  const dockerfile=read('container/Dockerfile');
+  const codex=only(all(dockerfile,/^ARG CODEX_VERSION=(.*)$/gm),'Dockerfile Codex pin'),claude=only(all(dockerfile,/^ARG CLAUDE_VERSION=(.*)$/gm),'Dockerfile Claude pin');
+  assert.match(codex,/^\d+\.\d+\.\d+$/,'Codex must be pinned to an exact version');assert.match(claude,/^\d+\.\d+\.\d+$/,'Claude must be pinned to an exact version');
+  for(const file of ['bin/cx','scripts/verify-mcp-image.sh']){
+    assert.equal(only(all(read(file),/CODEX_VERSION=\$\{CX_CODEX_VERSION:-([^}]*)\}/g),file+' Codex default'),codex);
+    assert.equal(only(all(read(file),/CLAUDE_VERSION=\$\{CX_CLAUDE_VERSION:-([^}]*)\}/g),file+' Claude default'),claude);
+  }
+  const workflow=read('container/cx-workflow'),nativeClaude=read('container/cx-workflow-native-claude.cjs'),current=read('container/cx-workflow-parent-current.cjs');
+  assert.equal(only(all(workflow,/'codex-cli (\d+\.\d+\.\d+)'/g),'workflow Codex gate'),codex);
+  assert.equal(only([...all(workflow,/'(\d+\.\d+\.\d+) \(Claude Code\)'/g),...all(workflow,/nativeVersion:'([^']+)'/g),...all(nativeClaude,/(?:nativeVersion|claude_code_version)!=='([^']+)'/g)],'Claude gates'),claude);
+  assert.equal(only(all(current,/manifest\.version==='([^']+)'/g),'current-parent Codex gate'),codex);
+  reset(); bash('cx',['--build']);
+  const build=calls().find(x=>x[0]==='build');contains(build,'CODEX_VERSION='+codex);contains(build,'CLAUDE_VERSION='+claude);
+});
 check('build uses bundle-relative context and requested version',()=>{
   reset(); bash('cx',['--build'],{env:{...env,CX_CODEX_VERSION:'test-version'}});
   const build = calls().find(x=>x[0]==='build');

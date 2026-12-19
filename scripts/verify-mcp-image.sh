@@ -30,7 +30,7 @@ if [[ "$build" == true ]]; then
     done
     chmod 0600 "$fixture/context/mcp/"*
     owned_image=true
-    docker build --build-arg "CODEX_VERSION=${CX_CODEX_VERSION:-latest}" \
+    docker build --build-arg "CODEX_VERSION=${CX_CODEX_VERSION:-0.178.0}" \
         --build-arg "CLAUDE_VERSION=${CX_CLAUDE_VERSION:-2.1.323}" -t "$image" "$fixture/context"
 fi
 docker image inspect "$image" >/dev/null
