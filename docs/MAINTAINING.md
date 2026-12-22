@@ -86,7 +86,8 @@ On a supported host with a local Docker daemon:
 ```
 
 This builds the image, checks that its Codex and Claude versions equal the
-Dockerfile pins, packages and extracts both editions, installs to a
+Dockerfile pins, checks as the runtime user that the packaged `cx-workflow` skill
+is readable and installed into both CLIs' profiles, packages and extracts both editions, installs to a
 disposable prefix, and runs containers against temporary projects. It checks
 the three-folder workspace layout, project and added-directory writes,
 standalone file writes, read-only ignore masks, and persistent storage. It

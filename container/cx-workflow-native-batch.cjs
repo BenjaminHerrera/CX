@@ -114,18 +114,18 @@ function authority(config,state,recovery=false){
 const target=(file,slot,kind)=>path.join(path.dirname(file),'worker-'+slot.name+'-'+kind+'.json');
 function once(file,value){const fd=fs.openSync(file+'.lock','wx',0o600);try{fs.fsyncSync(fd);}finally{fs.closeSync(fd);}common.atomic(file,value);}
 function read(file,slot,kind){return common.record(target(file,slot,kind));}
-function intent(config,file,slot){const value=read(file,slot,'intent');if(!id(value.toolUseId)||native.digest(value)!==native.digest({...binding(config),name:slot.name,argumentsDigest:slot.argumentsDigest,toolUseId:value.toolUseId}))throw Error('Concurrent worker intent changed');return value;}
+function intent(config,file,slot){const value=read(file,slot,'intent'),form=value.messageForm===undefined?{}:{messageForm:value.messageForm,messageDigest:value.messageDigest,messageBytes:value.messageBytes};if(!id(value.toolUseId)||value.messageForm!==undefined&&(!['plaintext','encrypted'].includes(value.messageForm)||!/^[a-f0-9]{64}$/.test(value.messageDigest||'')||!Number.isInteger(value.messageBytes))||native.digest(value)!==native.digest({...binding(config),name:slot.name,argumentsDigest:slot.argumentsDigest,toolUseId:value.toolUseId,...form}))throw Error('Concurrent worker intent changed');return value;}
 function starts(config,file){return config.batch.slots.filter(slot=>fs.existsSync(target(file,slot,'start'))).map(slot=>{const start=read(file,slot,'start'),accepted=intent(config,file,slot);if(!id(start.nativeId)||native.digest(start)!==native.digest({...accepted,nativeId:start.nativeId}))throw Error('Concurrent native child identity changed');return {...start,slot};});}
 async function mutex(file,fn){
   const lock=path.join(path.dirname(file),'creation.lock'),deadline=Date.now()+3500;
   for(;;){try{fs.mkdirSync(lock,{mode:0o700});break;}catch(error){if(error.code!=='EEXIST')throw error;if(Date.now()>=deadline)throw Error('Native creation ownership unresolved');await pause(10);}}
   try{return fn();}finally{fs.rmdirSync(lock);}
 }
-async function reserve(config,file,event,slot){
+async function reserve(config,file,event,slot,form='plaintext'){
   const deadline=Date.now()+3500;
   for(;;){const accepted=await mutex(file,()=>{
     authority(config,common.record(path.join(config.workflowDirectory,'state.json')));
-    if(fs.existsSync(target(file,slot,'intent'))||fs.existsSync(target(file,slot,'intent')+'.lock'))throw Error('Concurrent assignment was already consumed');
+    if(fs.existsSync(target(file,slot,'intent'))||fs.existsSync(target(file,slot,'intent')+'.lock'))throw native.denial('consumed','Concurrent assignment was already consumed');
     const pending=config.batch.slots.filter(s=>fs.existsSync(target(file,s,'intent'))&&!fs.existsSync(target(file,s,'start')));
     if(config.batch.slots.some(s=>fs.existsSync(target(file,s,'intent'))&&intent(config,file,s).toolUseId===event.tool_use_id))throw Error('Native tool invocation was already consumed');
     if(pending.length)return false;
@@ -137,7 +137,7 @@ async function reserve(config,file,event,slot){
       history(config);
     }
     if(fs.existsSync(path.join(config.workflowDirectory,'control.json'))||fs.existsSync(path.join(config.workflowDirectory,'host-restart.json')))throw Error('Concurrent dispatch stopped');
-    once(target(file,slot,'intent'),{...binding(config),name:slot.name,argumentsDigest:slot.argumentsDigest,toolUseId:event.tool_use_id});return true;
+    once(target(file,slot,'intent'),{...binding(config),name:slot.name,argumentsDigest:slot.argumentsDigest,toolUseId:event.tool_use_id,...native.delivered(event.tool_input,form)});return true;
   });if(accepted)return;if(Date.now()>=deadline)throw Error('Previous native creation outcome unresolved');await pause(10);}
 }
 async function start(config,file,nativeId,toolUseId){
@@ -173,11 +173,17 @@ async function ordinary(config,file,event){
 }
 async function pretool(config,file,event){
   authority(config,common.record(path.join(config.workflowDirectory,'state.json')));
-  if(event.hook_event_name!=='PreToolUse'||typeof event.tool_name!=='string'||/(?:send_input|send_message|followup_task|interrupt_agent|Skill|SendMessage|TaskOutput|TaskStop)/i.test(event.tool_name))throw Error('Unapproved concurrent native tool');
+  if(event.hook_event_name!=='PreToolUse'||typeof event.tool_name!=='string'||/(?:send_input|send_message|followup_task|interrupt_agent|Skill|SendMessage|TaskOutput|TaskStop)/i.test(event.tool_name))throw native.denial('follow-up','Unapproved concurrent native tool');
   if(!native.isSpawn(event.tool_name))return ordinary(config,file,event);
-  const slot=config.batch.slots.find(slot=>slot.argumentsDigest===native.digest(event.tool_input));
-  if(event.tool_name!==(config.platform==='claude'?'Agent':native.TOOL)||event.session_id!==config.coordinator||event.agent_id||event.parent_tool_use_id||!id(event.tool_use_id)||!slot)throw Error('Native spawn is outside the concurrent plan');
-  return reserve(config,file,event,slot);
+  const outside=check=>native.denial(check,'Native spawn is outside the concurrent plan');
+  if(event.tool_name!==(config.platform==='claude'?'Agent':native.TOOL))throw outside('tool');
+  if(event.session_id!==config.coordinator)throw outside('session');
+  if(event.agent_id||event.parent_tool_use_id)throw outside('nested');
+  if(!id(event.tool_use_id))throw outside('tool-use-id');
+  // Each slot's task_name names its worker, so an encrypted call still selects one slot.
+  const matches=config.batch.slots.map(slot=>({slot,form:native.inputForm(event.tool_input,slot)})).filter(row=>row.form);
+  if(matches.length!==1)throw outside('arguments');
+  return reserve(config,file,event,matches[0].slot,matches[0].form);
 }
 function consumed(config,file){return config.batch.slots.some(slot=>fs.existsSync(target(file,slot,'intent'))||fs.existsSync(target(file,slot,'intent')+'.lock'));}
 function completion(state){

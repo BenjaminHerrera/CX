@@ -58,6 +58,9 @@ COPY --chown=0:0 --chmod=0644 cx-workflow-claude-owner.cjs cx-workflow-claude-pe
 LABEL io.cx.accounts="1"
 LABEL io.cx.ssh-agents="2"
 LABEL io.cx.github-token-file="1"
+# Create the skill directories first: COPY --chmod also applies its file mode to
+# parent directories it creates, and 0644 directories are not searchable.
+RUN install -d -o 0 -g 0 -m 0755 /opt/cx /opt/cx/skills /opt/cx/skills/cx-workflow
 COPY cx-guidance.txt /opt/cx/guidance.txt
 COPY --chown=0:0 --chmod=0644 skills/cx-workflow/SKILL.md /opt/cx/skills/cx-workflow/SKILL.md
 COPY --chown=0:0 mcp/ /opt/cx-mcp/

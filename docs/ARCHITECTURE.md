@@ -395,7 +395,10 @@ implementation dispatch turn. A workflow/action-specific PreToolUse declaration
 uses native invocation-only trust with explicit brief authorization; effective
 trust entries and native depth/concurrency limits are verified before launch.
 Its authenticated descendant callback consumes a separate fsynced spawn intent,
-without writing the consumer's state. A global history startup guard covers
+without writing the consumer's state. The intent binds the exact arguments, or,
+for a message the OpenAI service returns encrypted, the exact remaining arguments
+and the ciphertext digest; CX cannot read that plaintext. Refusals are recorded as
+bounded check names, without tool input. A global history startup guard covers
 creation until the actual child UUID is claimed. Read-only native lineage and
 completed-turn headers bind completion beyond the saved coordinator boundary;
 child transcripts are not used. Checks and separate review remain in the original

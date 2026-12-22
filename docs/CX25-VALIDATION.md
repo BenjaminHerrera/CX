@@ -553,7 +553,9 @@ wait arguments; ordinary-input/activity matching was then replaced by the actual
 v2 contract. V2 wait is a mailbox wake, and child input is a native agent message.
 The exact guarded arguments establish dispatch input; stable native header
 revisions, lineage, null fork origin and completed child/new parent turns
-establish completion without reading transcripts. Failed cases cleaned all
+establish completion without reading transcripts. (For encrypted spawn messages,
+see [Encrypted Spawn Messages and Guard Denials](#encrypted-spawn-messages-and-guard-denials).)
+Failed cases cleaned all
 6/29/40 recorded identities. No uncertain operation or historical budget replayed.
 
 Offline source checks passed: 18 native dispatch authority/recovery cases,
@@ -595,6 +597,62 @@ fork/duplicate/depth refusal, program checks/separate review and interrupted
 no-replay/dirty-work/counter retention checks remained effective. Config files
 and permission/sandbox choices stayed unchanged. These remain local synthetic
 provider results; the full-issue live gates below are still open.
+
+### Encrypted Spawn Messages and Guard Denials
+
+The owner's L1 run at `c0ee748` (Codex account, subscription) reached the dispatch
+turn, and the guard denied the coordinator's exact `spawn_agent` call. Its
+`task_name` and `fork_turns` were the authorized values. The `message` was a
+2,744-character Fernet-shaped token, not the worker prompt. Codex 0.178.0 declares
+that parameter `encrypted` (`multi_agents_spec.rs`). For an OpenAI-provider call
+the ciphertext reaches the PreToolUse hook and the child unchanged
+(`AgentMessage::Encrypted`), and `thread/read` history omits inter-agent messages.
+No client-side comparison with the authorized prompt is therefore possible. All
+earlier native cases used plaintext synthetic providers.
+
+The guard now admits that form only inside the authorized envelope; see
+[the workflow guide](WORKFLOWS.md#codex-native-worker-preview). The native
+fixture's `CX_NATIVE_WORKFLOW_DISPATCH_MESSAGE=encrypted` mode reproduces the
+live shape: the synthetic provider returns each `spawn_agent` message as a random
+Fernet-shaped token with `encrypted_function_args: ["message"]`.
+`CX_NATIVE_WORKFLOW_DISPATCH_CASE=denied` ends after a refused spawn, as the live
+run did.
+
+Evidence with actual Codex 0.178.0 (npm tarball, sha512 verified) and the
+source adapter:
+
+- **Reproduction.** At unmodified `c0ee748`, the encrypted positive case made four
+  coordinator requests and no child request: the exact encrypted spawn was denied,
+  as in the live run.
+- **Encrypted.** `positive` (8 requests, one child), `write` (the worker committed
+  its owned file), `batch` and `batch-write` (two children, 10 and 11 requests)
+  completed through checks and separate review. Each consumed intent and proof
+  recorded `encrypted` with the ciphertext digest. Each child's first request
+  carried that ciphertext and not the plaintext brief. Forked and duplicate spawns
+  were still denied (the duplicate after a writer's commit by the `head` check).
+  `interrupted`, `batch-interrupted` and the `intent` SIGKILL window refused
+  recovery without replay, as with plaintext.
+- **Denied.** With either message form, the coordinator ended after one refused
+  spawn. The workflow error ended "native guard denied collaborationspawn_agent
+  (check arguments: Native spawn is outside the accepted dispatch)"; `status`
+  showed `nativeDenial` and `events` one `native-hook-denied` entry. The record
+  held no ciphertext or brief text. No intent was consumed, so `recover
+  --reconciled` returned to review, cleared the denial and released the startup
+  gate.
+- **Plaintext regression.** `positive`, `write`, `batch`, `batch-write`,
+  `interrupted`, `batch-interrupted`, `nested`, the `review` SIGKILL window and
+  the usage-limit provider failure passed unchanged. Claude 2.1.323 `positive`,
+  `write`, `batch` and `batch-write` passed with the shared hook entry point.
+
+Every case reaped all recorded identities (14-71). Claude 2.1.323 has no encrypted
+tool-input marker; its Agent inputs stay plaintext and exact. These are synthetic
+provider runs: the live OpenAI ciphertext shape is reproduced, not its decryption,
+and the owner's L1 rerun remains the live check.
+
+The packaged-skill fix was checked on the owner's Docker host (Ubuntu 26.04.1,
+Docker 29.9.1) as a non-root user: the `c0ee748` image fails the new
+`verify-docker.sh` skill check with the same "Permission denied", and the
+patched image passes the whole script for both editions.
 
 ## Claude Subagent Membership Groundwork
 
@@ -855,7 +913,7 @@ clause has no evidence yet. Partial evidence is never counted as met.
 
 | # | Definition-of-Done item | Evidence | Status | Gap |
 |---|---|---|---|---|
-| 1 | Both CLIs expose the skill and run an authorized task with one coordinator and dispatchable implementers on the selected platform/profile | `tests/workflow-native.cjs` "the native CLI discovers the packaged cx-workflow skill…" on both CLIs, from source and from both extracted editions; `tests/workflow.cjs` "fresh implementer and resumed coordinator complete exact-SHA review"; native dispatch `positive`/`batch`/`write` cells; Claude ordinary `acceptEdits` writers, native-worker and default-implementer, complete through the runtime commit | Needs live evidence | Codex ordinary `workspace-write` cannot be evaluated in this container (Bubblewrap); real selected profiles and plans are L3/L4 |
+| 1 | Both CLIs expose the skill and run an authorized task with one coordinator and dispatchable implementers on the selected platform/profile | `tests/workflow-native.cjs` "the native CLI discovers the packaged cx-workflow skill…" on both CLIs, from source and from both extracted editions; `tests/workflow.cjs` "fresh implementer and resumed coordinator complete exact-SHA review"; native dispatch `positive`/`batch`/`write` cells; Claude ordinary `acceptEdits` writers, native-worker and default-implementer, complete through the runtime commit | Needs live evidence | Codex ordinary `workspace-write` cannot be evaluated in this container (Bubblewrap); real selected profiles and plans are L3/L4. L1 at `c0ee748` found the image's skill unreadable by the runtime user and live encrypted Codex spawns denied; both are fixed and the image check now runs in `verify-docker.sh`, but the L1 rerun is still needed |
 | 2 | Discussion launches no workers; the brief records scope, acceptance and authority; scope changes and unresolved decisions return to the owner | `tests/workflow.cjs` "discussion requires authorization and validates scope/actions", "read-only brief validation records original instructions without dispatch", "explicit brief revisions retain context…", "a blocked verdict for a scope change returns to the owner without dispatch; the owner declines or authorizes"; owner notice for `blocked` in `tests/workflow-sessions.cjs` | Met offline | None within the item |
 | 3 | Fresh-context input for Issue B excludes Issue A and parent history, keeps instructions, decisions and brief; resume keeps its own continuity | `tests/workflow-native.cjs` (both CLIs); native dispatch child-input marker checks; [Codex Native Worker Preview](#codex-native-worker-preview) | Met with actual native synthetic provider | Sizes are input bytes, not token or quota usage |
 | 4 | The main session stays responsive while implementation, testing, review and CI waiting progress elsewhere; main gets bounded summaries | `tests/workflow-native.cjs` "independent native conversation stays responsive and isolated during implementation, checks and review" and "unrelated native conversation stays isolated during GitHub wait…" on both CLIs; `tests/workflow-parent-native.cjs`; `tests/workflow-parent-claude-managed-native.cjs`; projection bounds in `tests/workflow-sessions.cjs` | Needs live evidence | A real native conversation stands in for the owner's main session; the owner's actual main CX session is L5 |
@@ -939,7 +997,12 @@ secrets, and name who ran the step.
   to completion. Report the Docker version, the image ID and the image's CLI
   versions; `verify-docker.sh` now fails unless they are the Dockerfile pins
   (Codex 0.178.0, Claude 2.1.323). The first L1 run, at `2202ec2`, built Codex
-  0.179.0 from the former `latest` default; the pin fixes that.
+  0.179.0 from the former `latest` default; the pin fixes that. The L1 run at
+  `c0ee748` found the packaged skill unreadable by the runtime user (0644 skill
+  directories) and every live Codex native dispatch denied (an encrypted spawn
+  message); see [Encrypted Spawn Messages and Guard Denials](#encrypted-spawn-messages-and-guard-denials).
+  `verify-docker.sh` now also checks the skill as the runtime user. Rerun L1 from a
+  clean data home and report `status`'s `nativeDenial`, if any.
 - **L2 Selected-account SSH.** Run the same checklist's step 6 with
   `--ssh ALIAS --remote-dir DIR --account ACCOUNT`, then the L1 local task
   from that session.

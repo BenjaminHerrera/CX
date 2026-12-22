@@ -179,6 +179,25 @@ intent. Forked/changed/recursive/duplicate calls and context-injecting follow-up
 are refused. Native settings/model selection and filesystem permissions remain
 inherited; same-user application code is trusted, not isolated by this guard.
 
+Codex 0.178.0 marks the `spawn_agent` message as encrypted. With the OpenAI
+service the coordinator's call can carry that message as opaque ciphertext, which
+the guard and the child both receive and only the service can decrypt. The guard
+then admits the call only if every other argument is exactly the authorized task
+name and `fork_turns="none"`, with no added argument, and the message has the
+ciphertext shape. The single-use intent and completion proof record
+`messageForm: "encrypted"` and the ciphertext's digest. In that form CX proves
+which call created the child, not the plaintext the service decrypts; the
+coordinator's dispatch turn is trusted to copy the authorized message. A plaintext
+message must still equal the authorized prompt exactly. Claude Agent inputs are
+always plaintext.
+
+When the guard refuses a tool call it writes `hook-denied.json` beside the action's
+dispatch configuration: the failing check (such as `arguments`, `session`,
+`consumed` or `input-json`), a fixed reason and the tool name, at most eight
+entries, never tool input or prompts. If the action then fails, the workflow error
+names the last denial, `status` shows `nativeDenial` and `events` has a
+`native-hook-denied` entry. Explicit recovery clears `nativeDenial`.
+
 The runtime records the actual native child UUID and protects its history before
 releasing the startup gate. Native metadata must confirm its parent, null fork
 origin, worktree and one completed child turn, plus a new completed coordinator

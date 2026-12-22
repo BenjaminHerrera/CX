@@ -5,6 +5,18 @@
 Planned for v2.4.0 (CX-25 issue workflows). The version and release heading are set
 during owner-authorized release preparation.
 
+- Accept a Codex native worker spawn whose `message` the OpenAI service returns as
+  opaque ciphertext (Codex 0.178.0 marks it `encrypted`). The guard admits only
+  the exact authorized task name and `fork_turns` with no other argument, consumes
+  the single-use intent, and records the delivered form and ciphertext digest in
+  the intent and completion proof. Every such live dispatch was previously denied.
+- Record each native guard denial in a bounded `hook-denied.json` (the failing
+  check name and tool, never tool input) and name it in the workflow error,
+  `status` (`nativeDenial`) and a `native-hook-denied` event.
+- Create the image's `/opt/cx/skills` directories at mode 0755: they were created
+  0644 by `COPY --chmod`, so the runtime user could not read the packaged
+  `cx-workflow` skill. `verify-docker.sh` now checks, as the runtime user, that the
+  skill is readable and installed into both CLIs' profiles.
 - Start `--background` workflow services under long data home paths: host
   sockets are bound by a short name inside their directory instead of a full
   path that can exceed the AF_UNIX limit. Keep a host handoff error in the

@@ -148,6 +148,7 @@ function completion(state){
   if(!same(start,stop)||value.schema!==1||value.workflow!==state.id||value.action!==state.active.id||value.revision!==state.revision||value.coordinator!==state.coordinator||value.child!==start.nativeId||value.child!==info.child||value.toolUseId!==accepted.parentToolUseId||!info.childCompleted||!info.parentCompleted||!same(value.proof,proof)||!same(info.completionProof,proof)||typeof value.report!=='string'||value.report.length>8000)throw Error('Claude completion requires reconciliation');
   return value;
 }
-async function hook(file){let bytes=0;const chunks=[];for await(const chunk of process.stdin){bytes+=chunk.length;if(bytes>131072)throw Error('Claude callback exceeds bound');chunks.push(chunk);}await consume(file,JSON.parse(Buffer.concat(chunks).toString('utf8')));}
+// Same bounded input and denial record as the Codex guard.
+function hook(file){return native.hook(file,consume);}
 module.exports={argumentsFor,hooks,consume,observed,foregroundProof,audit,protocol,completion};
 if(require.main===module){const [mode,file,...extra]=process.argv.slice(2);if(mode!=='hook'||!path.isAbsolute(file||'')||extra.length){process.stderr.write(native.DENIED+'\n');process.exitCode=2;}else hook(file).catch(()=>{process.stderr.write(native.DENIED+'\n');process.exitCode=2;});}

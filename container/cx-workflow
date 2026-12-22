@@ -439,8 +439,8 @@ async function native(state, role, context, signal) {
       if(!coordinating)throw Error('Native worker preview requires its issue coordinator');
       if(state.capabilities.version!==(cli==='codex'?'codex-cli 0.178.0':'2.1.323 (Claude Code)'))throw Error('Native worker preview requires its verified native CLI');
       const directory=path.join(location(state.id),'native-'+state.active.id);privateDir(directory);spawnFile=path.join(directory,'config.json');
-      spawnConfig={schema:1,platform:cli,...(cli==='claude'?{nativeVersion:'2.1.323'}:{}),workflow:state.id,workflowDirectory:location(state.id),action:state.active.id,revision:state.revision,head:context.head,coordinator:state.coordinator,corrections:state.corrections,briefDigest:nativeSpawn.digest(state.brief),identityDigest:nativeSpawn.digest(state.identity),dispatchDigest:nativeSpawn.digest(prompt(state,role,context)),worktree:state.worktree,phase:role==='dispatcher'?'implement':'review',argumentsDigest:role==='dispatcher'?nativeSpawn.digest((cli==='claude'?nativeClaude:nativeSpawn).argumentsFor(prompt(state,'implementer',context),state.active.id)):null,launcher:null};
-      if(role==='dispatcher'&&state.active.assignments){const assignments=nativeBatch.prepare(state),slots=batchArguments(state,context).map(row=>({name:row.name,argumentsDigest:nativeSpawn.digest(row.args)}));spawnConfig.batch={assignments,slots};}
+      spawnConfig={schema:1,platform:cli,...(cli==='claude'?{nativeVersion:'2.1.323'}:{}),workflow:state.id,workflowDirectory:location(state.id),action:state.active.id,revision:state.revision,head:context.head,coordinator:state.coordinator,corrections:state.corrections,briefDigest:nativeSpawn.digest(state.brief),identityDigest:nativeSpawn.digest(state.identity),dispatchDigest:nativeSpawn.digest(prompt(state,role,context)),worktree:state.worktree,phase:role==='dispatcher'?'implement':'review',argumentsDigest:role==='dispatcher'?nativeSpawn.digest((cli==='claude'?nativeClaude:nativeSpawn).argumentsFor(prompt(state,'implementer',context),state.active.id)):null,envelopeDigest:role==='dispatcher'&&cli==='codex'?nativeSpawn.envelope(nativeSpawn.argumentsFor(prompt(state,'implementer',context),state.active.id)):null,launcher:null};
+      if(role==='dispatcher'&&state.active.assignments){const assignments=nativeBatch.prepare(state),slots=batchArguments(state,context).map(row=>({name:row.name,argumentsDigest:nativeSpawn.digest(row.args),...(cli==='codex'?{envelopeDigest:nativeSpawn.envelope(row.args)}:{})}));spawnConfig.batch={assignments,slots};}
       atomic(spawnFile,spawnConfig);state.active.nativeSpawn={file:spawnFile,phase:spawnConfig.phase,...(spawnConfig.batch?{batch:true,children:[]}: {})};save(state);
       const baseFlags=[...(state.brief.profile?['--profile',state.brief.profile]:[]),...(state.brief.sandbox?['-c','sandbox_mode='+JSON.stringify(state.brief.sandbox)]:[])];
       observeBatch=()=>{
@@ -543,7 +543,11 @@ async function native(state, role, context, signal) {
       return decision;
     }
     return redact(String(text||'').slice(0,8000));
-  }catch(error){participant.status='interrupted';if(spawnChild&&spawnChild.status!=='completed')spawnChild.status='interrupted';for(const member of batchMembers.values())if(member.status!=='completed')member.status='interrupted';save(state);throw error;}finally{clearInterval(childTimer);claudeProtocol?.close();}
+  }catch(error){
+    // Name the guard's refusal, when there was one, so a live failure is diagnosable
+    // from status and events without the native transcript.
+    const denied=spawnFile&&nativeSpawn.denials(spawnFile);if(denied&&!error.nativeDenial){const last=denied.denials.at(-1);error.nativeDenial=denied;error.message+='; native guard denied '+(last.tool||'a tool')+' (check '+last.check+': '+last.reason+')';}
+    participant.status='interrupted';if(spawnChild&&spawnChild.status!=='completed')spawnChild.status='interrupted';for(const member of batchMembers.values())if(member.status!=='completed')member.status='interrupted';save(state);throw error;}finally{clearInterval(childTimer);claudeProtocol?.close();}
 }
 // A Codex completion proof is read-only native metadata. When the dispatch saw
 // its parent turn complete but could not yet read the completed turns (for
@@ -818,6 +822,7 @@ async function run(id) {
     else state.status='needs-recovery';
     state.error=redact(error.message);journal(state,'error',{message:state.error});
     if(error.nativeLimit){state.escalation={...error.nativeLimit,action:state.active?.id||null,at:new Date().toISOString()};const {kind,...detail}=state.escalation;journal(state,'native-limit',{limit:kind,...detail});}
+    if(error.nativeDenial){state.nativeDenial={action:state.active?.id||null,...error.nativeDenial};journal(state,'native-hook-denied',state.nativeDenial);}
   } finally {
     clearTimeout(deadline);clearInterval(backendControl);
     if(watcher && watcher.exitCode===null && watcher.signalCode===null){
@@ -1003,7 +1008,7 @@ async function main(args) {
         if(state.github&&!mergePending)state.github.review=null;
       }
       if(state.active?.events)state.pending.unshift(...state.active.events);
-      state.active=null;state.status=state.cancelRequested?'cancelled':state.requestedControl==='pause'?'paused':mergePending?'waiting':'ready';state.next=reserved?'implement':'review';if(!reserved)state.dispatch=null;state.accepted=null;const previousError=state.error||null;delete state.escalation;state.error=null;journal(state,'explicit-recovery',{previousError});finishOwnership(state);save(state);if(state.status!=='needs-recovery')workflowSessions.acknowledgeRestart(state);return;
+      state.active=null;state.status=state.cancelRequested?'cancelled':state.requestedControl==='pause'?'paused':mergePending?'waiting':'ready';state.next=reserved?'implement':'review';if(!reserved)state.dispatch=null;state.accepted=null;const previousError=state.error||null;delete state.escalation;delete state.nativeDenial;state.error=null;journal(state,'explicit-recovery',{previousError});finishOwnership(state);save(state);if(state.status!=='needs-recovery')workflowSessions.acknowledgeRestart(state);return;
     } finally {if(ownsConsumer)fs.unlinkSync(lock);fs.unlinkSync(recoveryLock);}
   }
   if(command==='resume') {

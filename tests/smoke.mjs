@@ -60,6 +60,17 @@ check('doctor reports prerequisites without creating state',()=>{
   assert.match(bash('cx',['--doctor']).stdout,/OK: image exists/);
   assert.equal(fs.existsSync(path.join(fixture,'data')),false);
 });
+check('image skill directories are created searchable before COPY --chmod files land in them',()=>{
+  // COPY --chmod also applies its file mode to parent directories it creates.
+  const lines=fs.readFileSync(path.join(root,'container/Dockerfile'),'utf8').split('\n');
+  const copies=lines.map((line,i)=>[line,i]).filter(([line])=>/^COPY\b.*--chmod=0?[0-7]*[0246][0-7]*\b.*\s(\/opt\/cx\/\S*)$/.test(line)&&/\/opt\/cx\//.test(line));
+  assert(copies.length>0,'packaged skill COPY expected');
+  for(const [line,index] of copies){
+    const target=line.trim().split(/\s+/).pop(),parents=[];for(let dir=path.posix.dirname(target);dir!=='/'&&dir!=='/opt';dir=path.posix.dirname(dir))parents.push(dir);
+    const made=lines.slice(0,index).filter(l=>/^RUN install -d\b.*-m 0755\b/.test(l)).flatMap(l=>l.trim().split(/\s+/).filter(word=>word.startsWith('/')));
+    for(const dir of parents)assert(made.includes(dir),dir+' must be created 0755 before: '+line);
+  }
+});
 check('pinned image CLI versions equal the workflow native-preview gates',()=>{
   const read=file=>fs.readFileSync(path.join(root,file),'utf8');
   const only=(values,label)=>{const set=[...new Set(values)];assert.equal(set.length,1,label+': '+JSON.stringify(set));return set[0];};
