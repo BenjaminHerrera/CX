@@ -124,6 +124,19 @@ in the workflow registry. Container output stays in `docker logs`. Host-side
 service sockets are bound by a short name inside their directory, so a long
 data home path does not exceed the operating system's socket path limit. Main-chat notifications are unavailable; inspect status explicitly.
 
+A service container keeps running after its workflow reaches `completed` or
+`cancelled`. It is idle (about 12 MiB, no model calls) and keeps host
+`cx workflows status|events` working, since those run inside it. It is started
+without `--rm` so that a stopped service can be restarted for recovery. Nothing
+stops a finished service automatically. When you no longer need host status for
+a workflow that `status` shows as `completed` or `cancelled`, remove its
+container with `docker rm -f cx-workflow-INSTANCE`. `INSTANCE` is the `instance`
+in `<id>.service.json` in the workflow registry, and `docker ps --filter
+label=io.cx.workflow.instance` lists them. Removal keeps the workflow's
+`state.json`, `events.jsonl` and worktree in the project's environment
+directory; host controls for that ID then report the service as unknown. Never
+remove the container of a workflow in any other state.
+
 Runtime-owned waiting calls no models during quiet periods. Optional `watch`
 contains a read-only `cx-watch` source and argument array, for example
 `["file", "--path", "/workspace/main/build-status"]`. The runtime starts its
@@ -444,6 +457,39 @@ issue indirectly. Explicit `close-issue` additionally requires a tracked issue,
 owner-authorized `github.completeIssue: true`, and a coordinator verdict declaring
 `completeIssue: true` after evaluating the full accepted issue scope. Otherwise
 the issue remains open. Release/deployment authority is never part of these actions.
+
+### GitHub Token Permissions
+
+GitHub workflows use the token from `CX_GH_TOKEN_FILE` (see
+[GitHub CLI access](ACCOUNTS.md#github-cli-access)). Every evaluation reads check
+runs, and GitHub's fine-grained personal access tokens
+[cannot call the Checks API](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens#fine-grained-personal-access-tokens-limitations).
+Use a classic token with the `repo` scope, adding `workflow` if the work can change
+`.github/workflows` files, or the OAuth token of a `gh auth login` session
+(`gh auth token`), which has those scopes by default.
+
+For reference, these are the repository permissions each part of a workflow uses,
+as GitHub names them for fine-grained tokens:
+
+| Workflow part | Requests | Permission |
+|---|---|---|
+| Every evaluation (waiting, review, acceptance) | branch, Git ref | Contents: read |
+| | branch rules | Metadata: read |
+| | legacy protection, when the base branch is protected | Administration: read |
+| | commit statuses | Commit statuses: read |
+| | check runs | Checks API (classic or OAuth token only) |
+| | Actions runs | Actions: read |
+| | pull requests, reviews and review comments | Pull requests: read |
+| | issue comments | Issues: read |
+| `push` | `git push` | Contents: write, plus Workflows: write for workflow files |
+| `draft-pr`, draft to ready | create the PR; mark it ready | Pull requests: write (GitHub states none for the ready mutation) |
+| `merge` | asynchronous merge | Contents: write |
+| `close-issue` | close the issue | Issues: write |
+
+A rejected read names its request class and, for a 403 or 404, the permission
+GitHub documents for it, for example `GitHub branch-protection read rejected
+(403); needs Administration: read`. The URL and token are never included. A
+rejected write names its action, such as `push` or `merge`.
 
 ## Native Participants and History Ownership
 

@@ -5,6 +5,13 @@
 Planned for v2.4.0 (CX-25 issue workflows). The version and release heading are set
 during owner-authorized release preparation.
 
+- Name a rejected GitHub read by its request class and the token permission
+  GitHub documents for it, without the URL (for example `branch-protection read
+  rejected (403); needs Administration: read`), and document the token each
+  GitHub workflow action needs. Fine-grained tokens cannot read check runs, so
+  GitHub workflows need a classic `repo` token or a `gh auth login` token.
+- Document that a workflow's service container stays running, idle, after the
+  workflow finishes, and how to remove it.
 - Accept a Codex native worker spawn whose `message` the OpenAI service returns as
   opaque ciphertext (Codex 0.178.0 marks it `encrypted`). The guard admits only
   the exact authorized task name and `fork_turns` with no other argument, consumes

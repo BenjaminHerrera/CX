@@ -38,6 +38,27 @@ function ghTransport(execute){
     return result;
   };
 }
+// Names a rejected request by class and the fine-grained token permission GitHub
+// documents for it, never by URL, so status alone shows the cause.
+const REQUEST_CLASSES=[
+  [/\/branches\/[^/]+\/protection$/,'branch-protection','Administration: read'],
+  [/\/rules\/branches\/[^/]+$/,'branch-rules','Metadata: read'],
+  [/\/branches\/[^/]+$/,'branch','Contents: read'],
+  [/\/commits\/[^/]+\/status(?:es)?$/,'commit-status','Commit statuses: read'],
+  [/\/commits\/[^/]+\/check-runs$/,'check-runs','a classic token with repo scope or gh OAuth login; fine-grained tokens cannot call the Checks API'],
+  [/\/actions\/runs$/,'actions-runs','Actions: read'],
+  [/\/git\/refs?\//,'git-ref','Contents: read'],
+  [/\/pulls\/\d+\/(?:reviews|comments)$/,'pull-request-feedback','Pull requests: read'],
+  [/\/issues\/\d+\/comments$/,'issue-comments','Issues: read'],
+  [/\/pulls(?:\/\d+)?$/,'pull-request','Pull requests: read'],
+  [/\/issues\/\d+$/,'issue','Issues: read'],
+];
+function requestClass(method,url){
+  if(method!=='GET')return {name:'write',permission:null};
+  const pathname=String(url).split('?')[0];for(const [pattern,name,permission] of REQUEST_CLASSES)if(pattern.test(pathname))return {name:name+' read',permission};
+  return {name:'read',permission:null};
+}
+function rejection(method,url,status){const {name,permission}=requestClass(method,url);return 'GitHub '+name+' rejected ('+status+')'+([403,404].includes(status)&&permission?'; needs '+permission:'')+'; reconcile permissions, authentication or server state';}
 function createBackend({execute,git,save,journal,enqueue,redact=value=>value,request=ghTransport(execute),signal,shouldStop=()=>false}){
   let writingState;
   async function api(method,url,body,options={}){
@@ -46,7 +67,7 @@ function createBackend({execute,git,save,journal,enqueue,redact=value=>value,req
     const tracked=method!=='GET'?{workflowId:writingState.id,onSpawn:pid=>{writingState.github.intent.pid=pid;save(writingState);}}:{};
     const response=await request(method,url,body,{signal,...tracked,...options});
     if(!response||!Number.isInteger(response.status))throw new GitHubError('GitHub response unavailable');
-    if(response.status<200||response.status>=300)throw new GitHubError('GitHub request rejected ('+response.status+'); reconcile permissions, authentication or server state',response.status);
+    if(response.status<200||response.status>=300)throw new GitHubError(rejection(method,url,response.status),response.status);
     return response.body;
   }
   async function list(url,field){const rows=[];for(let page=1;page<=20;page++){

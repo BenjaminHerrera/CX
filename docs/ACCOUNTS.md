@@ -507,7 +507,9 @@ CX_GH_TOKEN_FILE="$HOME/.config/cx/github-token" cx /path/to/project --agent cla
 From either assistant container, `gh api user --jq .login` checks GitHub
 authentication and prints the account name. Repository, issue and PR operations
 use the token's permissions. A 401 indicates rejected credentials. A 403 or
-404 can indicate that the token lacks permission or repository access.
+404 can indicate that the token lacks permission or repository access. GitHub
+workflows also read check runs, which fine-grained tokens cannot do; see
+[GitHub token permissions](WORKFLOWS.md#github-token-permissions).
 
 The file is mounted read-only in assistant containers launched by that CX
 invocation, including sessions opened through its Sessions menu and SSH-mode

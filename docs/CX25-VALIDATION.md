@@ -810,7 +810,7 @@ exact recorded native launcher through the source fixture's kill-window variable
 
 | Window | Kill point | Single case | Batch case | Expected outcome |
 |---|---|---|---|---|
-| 1 | Intent saved, before the native start | `positive` | `batch` | Refuse, then abandon as `before-native-start` |
+| 1 | Intent saved, before the native start | `positive` | Needs live evidence | Codex ordinary `workspace-write` cannot be evaluated on the owner's host: AppArmor restricts unprivileged user namespaces, so Bubblewrap fails and the coordinator reports `blocked`. Claude `acceptEdits`, with and without git allowances, completed live through the runtime commit; Codex completed live in CX's `danger-full-access` posture |
 | 3 | Child completed, before the parent result | `positive` | `batch` | Refuse, then abandon as `child-started` (Codex) or `child-stopped` (Claude) |
 | 4 | During the writer commit, with and without `index.lock` | `write` | `batch-write` | Refuse, then abandon as `child-started`; the commit or lock is retained |
 | 5 | During coordinator review | `positive` | `batch` | Ordinary recovery and a continued run complete with no new child request |
@@ -905,6 +905,38 @@ ordinary native permission checks and no bypass. All providers/authentication ar
 synthetic and loopback-only. These runs are source evidence, not live subscription,
 Docker, SSH, extracted-image or complete issue acceptance.
 
+## Live Runs on the Owner's Host
+
+Run by the reviewer as a dedicated unprivileged user in the `docker` group on the
+owner's machine (Ubuntu 26.04.1, Linux 7.0.0-48 x86_64, Docker 29.9.1), with the
+owner's authorization and accounts `codex/smoke` (ChatGPT Pro Lite) and
+`claude/smoke` (Claude Team). Image `sha256:56f392757a4b…` built from `1d66e0d`,
+with Codex 0.178.0 and Claude 2.1.323; fresh data homes.
+
+- **L1 editions.** `verify-docker.sh --build` passed, including the skill check.
+  From the install edition, Codex native, Claude native, both default
+  implementers and both two-worker batches completed with check code 0; from the
+  portable edition, Codex and Claude native completed. Codex workers committed
+  their own changes; Claude `acceptEdits` workers could not, and the runtime
+  committed exactly the owned file. Live Codex spawns were admitted as
+  `encrypted`. `error`, `nativeDenial` and `escalation` were null throughout.
+- **L2 SSH.** Through a key-only loopback alias to the same host and user, Codex
+  and Claude native workflows completed with the selected account identity. Without
+  a terminal, SSH mode refuses as documented.
+- **L3.** Codex with no brief `sandbox` stopped as `blocked` (Bubblewrap cannot
+  create namespaces on this host), with no false completion. Claude `acceptEdits`
+  with `Bash(git add:*)` and `Bash(git commit:*)` allowed completed; the worker
+  still did not commit, and the runtime commit did.
+- **L4.** Higher tiers only, by owner decision.
+- **L5, first attempt.** Refused truthfully before any model call or write: the
+  owner's fine-grained token was rejected (403) reading branch protection, and
+  fine-grained tokens cannot read check runs at all. The error now names the
+  request class, and [the workflow guide](WORKFLOWS.md#github-token-permissions)
+  lists the token each action needs.
+- **Service lifetime.** Finished workflows' service containers stay running, idle;
+  [the workflow guide](WORKFLOWS.md#lifecycle-and-evidence) now documents this and how
+  to remove them.
+
 ## Definition-of-Done Traceability
 
 Strict status for each issue Definition-of-Done item. "Met offline" uses fake or
@@ -912,7 +944,9 @@ fixture transports only. "Met with actual native synthetic provider" means real
 Codex 0.178.0 and Claude 2.1.323 CLIs against loopback providers with disposable
 authentication. "Needs live evidence" means every testable clause is covered and
 the rest require the owner (steps L1-L5 below). "Not met" means at least one
-clause has no evidence yet. Partial evidence is never counted as met.
+clause has no evidence yet. Partial evidence is never counted as met. "Met live"
+adds live runs on the owner's Docker host with subscription accounts
+([Live Runs on the Owner's Host](#live-runs-on-the-owners-host)).
 
 | # | Definition-of-Done item | Evidence | Status | Gap |
 |---|---|---|---|---|
@@ -925,10 +959,10 @@ clause has no evidence yet. Partial evidence is never counted as met.
 | 7 | Quiet waits cost zero model turns; a real watched CI/PR event reaches the coordinator while the parent is idle, with no reminder or cron, on both CLIs | `tests/workflow.cjs` "quiet waits create no periodic model turns…"; `tests/workflow-native.cjs` zero quiet requests and a loopback CI rerun resuming the coordinator on both CLIs | Needs live evidence | Real GitHub CI/PR events and an idle owner session together (L5) |
 | 8 | Coordinator-only merge tied to the brief, reviewed SHA and required checks; a newer head forces re-evaluation; implementers cannot merge; protections stay effective | `tests/workflow-github.cjs` "only coordinator can accept or merge; newer heads invalidate review", "coordinator exact-head acceptance issues one rules-enforced merge…", merge-queue and closure refusals | Needs live evidence | Real repository protections and a live merge (L5); merge queues unsupported |
 | 9 | Recovery tests simulate shutdown at dispatch, implementation, review, waiting and merge; state survives; no duplicate coordinator or replay; dirty work kept | `tests/workflow-sessions-integration.cjs` SIGKILL groups; `tests/workflow-github.cjs` write/merge-crash; `tests/workflow.cjs` "task ownership prevents duplicate coordinator starts"; native SIGKILL windows 1-5 on both CLIs ([Configured Two-Worker Native Batches](#configured-two-worker-native-batches)) | Met with actual native synthetic provider | Simulated shutdowns only; live host or power-loss restart is not covered |
-| 10 | Sessions grouping, local use without GitHub, archive/delete, saved drafts/PTYs and issue cleanup; remote watch independence and shared MCP ownership without allocations | `tests/ssh_bridge.py` "active workflow with parked draft and shared MCP ownership" (one fixture); `tests/workflow_sessions.py` grouping, local launcher and cleanup-only cases, and a real host handoff through the watch launcher under a long data home; `tests/session_menu.py` draft/PTY parking; `tests/watch.cjs` independent remote watch; `tests/workflow-sessions.cjs` ownership | Met offline | Live Sessions and SSH lifecycle remain L1/L2 |
+| 10 | Sessions grouping, local use without GitHub, archive/delete, saved drafts/PTYs and issue cleanup; remote watch independence and shared MCP ownership without allocations | `tests/ssh_bridge.py` "active workflow with parked draft and shared MCP ownership" (one fixture); `tests/workflow_sessions.py` grouping, local launcher and cleanup-only cases, and a real host handoff through the watch launcher under a long data home; `tests/session_menu.py` draft/PTY parking; `tests/watch.cjs` independent remote watch; `tests/workflow-sessions.cjs` ownership | Met live | The interactive Sessions-menu archive/restore sequence over SSH was not rerun for CX-25 (owner-verified for CX-22) |
 | 11 | Credentials absent from briefs, artifacts, logs, summaries and packaged files; permission inheritance and role-enforcement limits documented | `tests/workflow.cjs` brief credential rejection and "planted credentials never reach workflow state, events, journals, reports or native prompts"; `tests/workflow-sessions.cjs` planted projection/outbox check; `tests/smoke.mjs` planted runtime data absent from both packaged editions; [workflow guide](WORKFLOWS.md) permission and redaction limits | Met offline | Redaction is pattern-based and cannot identify every possible secret (documented) |
-| 12 | Native subscription access on entry paid and higher tiers for each platform, with exact CLI versions | None (fixture authentication only) | Needs live evidence | L4 |
-| 13 | Both extracted editions contain the skill and runtime files and pass checks; no runtime data in archives | Both editions' packaged checks each increment (188); from inside each extracted edition, native dispatch `positive` and `batch-write` on both CLIs and the whole `tests/workflow-native.cjs` suite (14 cases, including skill discovery); `tests/smoke.mjs` planted runtime data absent from both editions, and Dockerfile CLI pins equal the native gates | Met with actual native synthetic provider | Docker-host image install of the editions is L1 |
+| 12 | Native subscription access on entry paid and higher tiers for each platform, with exact CLI versions | [Live runs](#live-runs-on-the-owners-host) with Codex 0.178.0 (ChatGPT Pro Lite) and Claude 2.1.323 (Claude Team): native, default and two-worker on both CLIs | Met on higher tiers | Entry paid tier not tested, by owner decision: "You don't need to test on other tiers for now. Use what you have." Live runs used Codex Pro Lite and Claude Team |
+| 13 | Both extracted editions contain the skill and runtime files and pass checks; no runtime data in archives | Both editions' packaged checks each increment (188); from inside each extracted edition, native dispatch `positive` and `batch-write` on both CLIs and the whole `tests/workflow-native.cjs` suite (14 cases, including skill discovery); `tests/smoke.mjs` planted runtime data absent from both editions, and Dockerfile CLI pins equal the native gates | Met live | None within the item |
 | 14 | Docs updated for v2.4.0 (help, guides, Sessions, architecture, configuration and upgrade, agent instructions, CHANGELOG); docs and link checks pass | Docs check (29 documents / 253 links); help, the workflow, watch and Sessions guides, architecture, upgrading, usage and maintaining, the skill and the agent guidance cover the v2.4.0 behavior; CHANGELOG entries under Unreleased labeled for v2.4.0 | Met (release heading deferred to authorized release prep) | `VERSION` and the v2.4.0 heading change only in owner-authorized release preparation |
 | 15 | End-to-end owner demonstration with a versioned record naming who supplied live evidence | None | Needs live evidence | L5 |
 
