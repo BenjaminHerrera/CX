@@ -207,6 +207,13 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(launched.call_args.args[0][-4:], ['docker', 'start', '--attach', 'cx-workflow-'+'a'*32])
                 self.assertEqual(run.call_args_list[2].args[0][-3:], ['recover', B, '--reconciled'])
 
+    def test_unknown_workflow_id_reports_the_project_registry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(host.subprocess, 'run') as run:
+                with self.assertRaisesRegex(ValueError, "^No workflow "+B+" in this project's registry; check the ID"):
+                    host.control(directory, 'status', B)
+                run.assert_not_called()
+
     def test_container_label_mismatch_cannot_control_or_restart(self):
         with tempfile.TemporaryDirectory() as directory:
             self.registry(directory)

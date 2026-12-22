@@ -66,7 +66,7 @@ check('host workflow controls need no legacy Codex or Claude home',()=>{
   const bare=path.join(temp,'bare home'),data=path.join(temp,'bare data'),id='0d7c8e29-eba2-4d62-b208-81dd10851431',instance='e'.repeat(32);
   fs.mkdirSync(bare,{recursive:true});const options={env:{...env,HOME:bare,CX_DATA_HOME:data,CX_ENV_HOME:path.join(data,'environments')}};
   const first=run('bash',[path.join(fixture,'cx'),'workflows','status',id,project],{...options,ok:false});
-  assert.doesNotMatch(first.stderr,/Not a directory/);assert.notEqual(first.status,0);
+  assert.doesNotMatch(first.stderr,/Not a directory/);assert.equal(first.status,1);assert.match(first.stderr,new RegExp('^cx: No workflow '+id+" in this project's registry"));
   const registries=fs.readdirSync(path.join(data,'workflows')).filter(name=>/^[a-f0-9]{64}$/.test(name));assert.equal(registries.length,1);
   fs.writeFileSync(path.join(data,'workflows',registries[0],id+'.service.json'),JSON.stringify({id,instance,container:'cx-workflow-'+instance}),{mode:0o600});
   reset();run('bash',[path.join(fixture,'cx'),'workflows','status',id,project],{env:{...options.env,MOCK_INSPECT:instance+' true'}});

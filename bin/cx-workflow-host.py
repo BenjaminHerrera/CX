@@ -226,7 +226,10 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
     if stop_leftovers and (operation != 'recover' or not reconciled or cleanup_only):
         raise ValueError('Stopping leftovers requires recover --reconciled without --cleanup-only')
     file = Path(registry) / (workflow+'.service.json')
-    st = file.lstat()
+    try:
+        st = file.lstat()
+    except FileNotFoundError:
+        raise ValueError('No workflow '+workflow+" in this project's registry; check the ID and run from, or pass, the project it was started in") from None
     if not file.is_file() or file.is_symlink() or st.st_uid != os.getuid() or st.st_mode & 0o077 or st.st_size > 4096:
         raise ValueError('Unsafe workflow service registry')
     row = json.loads(file.read_text())
