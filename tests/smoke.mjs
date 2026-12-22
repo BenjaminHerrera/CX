@@ -30,6 +30,7 @@ fs.appendFileSync(process.env.MOCK_DOCKER_LOG, JSON.stringify(args)+'\\n');
 if (process.env.MOCK_DOCKER_FAIL && args[0] === process.env.MOCK_DOCKER_FAIL) process.exit(37);
 if (args[0] === 'image' && process.env.MOCK_IMAGE_MISSING === '1') process.exit(1);
 if (args[0] === 'image' && args.includes('--format')) console.log('1');
+if (args[0] === 'inspect' && process.env.MOCK_INSPECT) console.log(process.env.MOCK_INSPECT);
 ` ,{mode:0o755});
 function run(command,args=[],options={}) {
   const result = spawnSync(command,args,{cwd:project,env:{...env,...options.env},encoding:'utf8',...options});
@@ -59,6 +60,18 @@ check('help and version do not invoke Docker or create portable data',()=>{
 check('doctor reports prerequisites without creating state',()=>{
   assert.match(bash('cx',['--doctor']).stdout,/OK: image exists/);
   assert.equal(fs.existsSync(path.join(fixture,'data')),false);
+});
+check('host workflow controls need no legacy Codex or Claude home',()=>{
+  // A managed-only or fresh install has no ~/.codex; host controls mount no credentials.
+  const bare=path.join(temp,'bare home'),data=path.join(temp,'bare data'),id='0d7c8e29-eba2-4d62-b208-81dd10851431',instance='e'.repeat(32);
+  fs.mkdirSync(bare,{recursive:true});const options={env:{...env,HOME:bare,CX_DATA_HOME:data,CX_ENV_HOME:path.join(data,'environments')}};
+  const first=run('bash',[path.join(fixture,'cx'),'workflows','status',id,project],{...options,ok:false});
+  assert.doesNotMatch(first.stderr,/Not a directory/);assert.notEqual(first.status,0);
+  const registries=fs.readdirSync(path.join(data,'workflows')).filter(name=>/^[a-f0-9]{64}$/.test(name));assert.equal(registries.length,1);
+  fs.writeFileSync(path.join(data,'workflows',registries[0],id+'.service.json'),JSON.stringify({id,instance,container:'cx-workflow-'+instance}),{mode:0o600});
+  reset();run('bash',[path.join(fixture,'cx'),'workflows','status',id,project],{env:{...options.env,MOCK_INSPECT:instance+' true'}});
+  assert.deepEqual(calls().at(-1),['exec','cx-workflow-'+instance,'node','/usr/local/bin/cx-workflow','status',id]);
+  for(const name of ['.codex','.claude'])assert.equal(fs.existsSync(path.join(bare,name)),false,name);
 });
 check('image skill directories are created searchable before COPY --chmod files land in them',()=>{
   // COPY --chmod also applies its file mode to parent directories it creates.

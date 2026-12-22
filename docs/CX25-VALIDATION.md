@@ -646,8 +646,11 @@ source adapter:
 
 Every case reaped all recorded identities (14-71). Claude 2.1.323 has no encrypted
 tool-input marker; its Agent inputs stay plaintext and exact. These are synthetic
-provider runs: the live OpenAI ciphertext shape is reproduced, not its decryption,
-and the owner's L1 rerun remains the live check.
+provider runs: the live OpenAI ciphertext shape is reproduced, not its decryption.
+The reviewer's live L1 rerun at `1d66e0d` (install edition, Codex subscription
+account, fresh data home) then completed a native dispatch end to end: the intent
+and proof recorded `encrypted` (2,552 bytes), the worker committed, checks and
+review passed, and the coordinator read the skill without a permission error.
 
 The packaged-skill fix was checked on the owner's Docker host (Ubuntu 26.04.1,
 Docker 29.9.1) as a non-root user: the `c0ee748` image fails the new
@@ -1001,8 +1004,10 @@ secrets, and name who ran the step.
   `c0ee748` found the packaged skill unreadable by the runtime user (0644 skill
   directories) and every live Codex native dispatch denied (an encrypted spawn
   message); see [Encrypted Spawn Messages and Guard Denials](#encrypted-spawn-messages-and-guard-denials).
-  `verify-docker.sh` now also checks the skill as the runtime user. Rerun L1 from a
-  clean data home and report `status`'s `nativeDenial`, if any.
+  `verify-docker.sh` now also checks the skill as the runtime user. The L1 rerun at
+  `1d66e0d` passed for the install edition with Codex. It also found that host
+  `cx workflows …` controls failed for a user without a legacy `~/.codex`; they
+  no longer need a native CLI home. Report `status`'s `nativeDenial`, if any.
 - **L2 Selected-account SSH.** Run the same checklist's step 6 with
   `--ssh ALIAS --remote-dir DIR --account ACCOUNT`, then the L1 local task
   from that session.
