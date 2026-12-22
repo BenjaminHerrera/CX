@@ -466,7 +466,9 @@ runs, and GitHub's fine-grained personal access tokens
 [cannot call the Checks API](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens#fine-grained-personal-access-tokens-limitations).
 Use a classic token with the `repo` scope, adding `workflow` if the work can change
 `.github/workflows` files, or the OAuth token of a `gh auth login` session
-(`gh auth token`), which has those scopes by default.
+(`gh auth token`), which has those scopes by default. On a public repository a
+fine-grained token can read check runs, commit statuses and Actions runs without
+those permissions.
 
 For reference, these are the repository permissions each part of a workflow uses,
 as GitHub names them for fine-grained tokens:

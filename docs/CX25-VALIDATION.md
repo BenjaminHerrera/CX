@@ -810,7 +810,7 @@ exact recorded native launcher through the source fixture's kill-window variable
 
 | Window | Kill point | Single case | Batch case | Expected outcome |
 |---|---|---|---|---|
-| 1 | Intent saved, before the native start | `positive` | Needs live evidence | Codex ordinary `workspace-write` cannot be evaluated on the owner's host: AppArmor restricts unprivileged user namespaces, so Bubblewrap fails and the coordinator reports `blocked`. Claude `acceptEdits`, with and without git allowances, completed live through the runtime commit; Codex completed live in CX's `danger-full-access` posture |
+| 1 | Intent saved, before the native start | `positive` | `batch` | Refuse, then abandon as `before-native-start` |
 | 3 | Child completed, before the parent result | `positive` | `batch` | Refuse, then abandon as `child-started` (Codex) or `child-stopped` (Claude) |
 | 4 | During the writer commit, with and without `index.lock` | `write` | `batch-write` | Refuse, then abandon as `child-started`; the commit or lock is retained |
 | 5 | During coordinator review | `positive` | `batch` | Ordinary recovery and a continued run complete with no new child request |
@@ -907,6 +907,7 @@ Docker, SSH, extracted-image or complete issue acceptance.
 
 ## Live Runs on the Owner's Host
 
+Evidence comments: [L1](https://github.com/BenjaminHerrera/CX/pull/26#issuecomment-7970961877), [L1 matrix and L3](https://github.com/BenjaminHerrera/CX/pull/26#issuecomment-7971336516), [L2, L3 and L5 first attempt](https://github.com/BenjaminHerrera/CX/pull/26#issuecomment-7972003220) and [L5](https://github.com/BenjaminHerrera/CX/pull/26#issuecomment-7972503708).
 Run by the reviewer as a dedicated unprivileged user in the `docker` group on the
 owner's machine (Ubuntu 26.04.1, Linux 7.0.0-48 x86_64, Docker 29.9.1), with the
 owner's authorization and accounts `codex/smoke` (ChatGPT Pro Lite) and
@@ -928,11 +929,27 @@ with Codex 0.178.0 and Claude 2.1.323; fresh data homes.
   with `Bash(git add:*)` and `Bash(git commit:*)` allowed completed; the worker
   still did not commit, and the runtime commit did.
 - **L4.** Higher tiers only, by owner decision.
-- **L5, first attempt.** Refused truthfully before any model call or write: the
-  owner's fine-grained token was rejected (403) reading branch protection, and
-  fine-grained tokens cannot read check runs at all. The error now names the
-  request class, and [the workflow guide](WORKFLOWS.md#github-token-permissions)
-  lists the token each action needs.
+- **L5 owner-to-merge.** A disposable repository (`BenjaminHerrera/cx25-l5`, made
+  public so the owner's fine-grained token could read check runs) with `main`
+  protected by a strict required check `test` (GitHub Actions). Each workflow was
+  started with `--parent-current --background` from an interactive main session,
+  with actions `implement, check, push, draft-pr, merge` and `completeIssue: false`:
+  - **Codex** (`1b831394`): the worker committed; push, draft PR, ready and merge
+    were confirmed; [PR #2](https://github.com/BenjaminHerrera/cx25-l5/pull/2)
+    passed CI and was squash-merged as `ceafaa9` at the reviewed head `ef3b4cc`.
+    The notice reached the main session while an unrelated question was queued,
+    and `parent status` showed it received.
+  - **Claude** (`69122071`): the runtime committed; the same writes were
+    confirmed; [PR #4](https://github.com/BenjaminHerrera/cx25-l5/pull/4) was
+    squash-merged as `dd55731` at the reviewed head `2d1d495`. The notice arrived
+    through the Stop hook after the unrelated answer.
+
+  Both issues stayed open. A first attempt (`f4f2db03`), with the repository
+  private, failed closed on the token's 403 before any model call or write;
+  fine-grained tokens cannot call the Checks API, and
+  [the workflow guide](WORKFLOWS.md#github-token-permissions) now lists the token
+  each action needs. The notice summary is truncated and does not name the PR or
+  merge commit; that is a possible follow-up.
 - **Service lifetime.** Finished workflows' service containers stay running, idle;
   [the workflow guide](WORKFLOWS.md#lifecycle-and-evidence) now documents this and how
   to remove them.
@@ -950,21 +967,21 @@ adds live runs on the owner's Docker host with subscription accounts
 
 | # | Definition-of-Done item | Evidence | Status | Gap |
 |---|---|---|---|---|
-| 1 | Both CLIs expose the skill and run an authorized task with one coordinator and dispatchable implementers on the selected platform/profile | `tests/workflow-native.cjs` "the native CLI discovers the packaged cx-workflow skill…" on both CLIs, from source and from both extracted editions; `tests/workflow.cjs` "fresh implementer and resumed coordinator complete exact-SHA review"; native dispatch `positive`/`batch`/`write` cells; Claude ordinary `acceptEdits` writers, native-worker and default-implementer, complete through the runtime commit | Needs live evidence | Codex ordinary `workspace-write` cannot be evaluated in this container (Bubblewrap); real selected profiles and plans are L3/L4. L1 at `c0ee748` found the image's skill unreadable by the runtime user and live encrypted Codex spawns denied; both are fixed and the image check now runs in `verify-docker.sh`, but the L1 rerun is still needed |
+| 1 | Both CLIs expose the skill and run an authorized task with one coordinator and dispatchable implementers on the selected platform/profile | `tests/workflow-native.cjs` "the native CLI discovers the packaged cx-workflow skill…" on both CLIs, from source and from both extracted editions; `tests/workflow.cjs` "fresh implementer and resumed coordinator complete exact-SHA review"; native dispatch `positive`/`batch`/`write` cells; Claude ordinary `acceptEdits` writers, native-worker and default-implementer, complete through the runtime commit; [live](#live-runs-on-the-owners-host) Claude `acceptEdits`, with and without git allowances, in native, default and batch modes through `runtime-commit`; Codex on both editions | Met live | Codex ordinary `workspace-write` can't run on the owner's host (`apparmor_restrict_unprivileged_userns=1`; `bwrap` can't create a namespace); CX refused truthfully (`blocked`), as the runbook anticipates. Codex in CX's own `danger-full-access` posture completes on both editions |
 | 2 | Discussion launches no workers; the brief records scope, acceptance and authority; scope changes and unresolved decisions return to the owner | `tests/workflow.cjs` "discussion requires authorization and validates scope/actions", "read-only brief validation records original instructions without dispatch", "explicit brief revisions retain context…", "a blocked verdict for a scope change returns to the owner without dispatch; the owner declines or authorizes"; owner notice for `blocked` in `tests/workflow-sessions.cjs` | Met offline | None within the item |
 | 3 | Fresh-context input for Issue B excludes Issue A and parent history, keeps instructions, decisions and brief; resume keeps its own continuity | `tests/workflow-native.cjs` (both CLIs); native dispatch child-input marker checks; [Codex Native Worker Preview](#codex-native-worker-preview) | Met with actual native synthetic provider | Sizes are input bytes, not token or quota usage |
-| 4 | The main session stays responsive while implementation, testing, review and CI waiting progress elsewhere; main gets bounded summaries | `tests/workflow-native.cjs` "independent native conversation stays responsive and isolated during implementation, checks and review" and "unrelated native conversation stays isolated during GitHub wait…" on both CLIs; `tests/workflow-parent-native.cjs`; `tests/workflow-parent-claude-managed-native.cjs`; projection bounds in `tests/workflow-sessions.cjs` | Needs live evidence | A real native conversation stands in for the owner's main session; the owner's actual main CX session is L5 |
-| 5 | Dispatch/review/fix loops; three correction rounds, escalation, worker failure, quota exhaustion, cancellation and approval rejection have tested behavior | `tests/workflow.cjs` correction rounds, "worker failure retains interrupted action…", "pause and cancel interrupt owned workers…", "usage-limit and auth failures escalate with a bounded reason, keep work and never retry", the blocked-verdict owner decline; native provider-failure cells (real 429 and 401 responses) on both CLIs; approval rejection as native permission denial: Claude's selected policy denies Write and `git commit` without bypass, and both CLIs' guard denials are counted in the native receipts | Met with actual native synthetic provider | Live usage-limit wording on real plans is confirmed by L4 |
+| 4 | The main session stays responsive while implementation, testing, review and CI waiting progress elsewhere; main gets bounded summaries | `tests/workflow-native.cjs` "independent native conversation stays responsive and isolated during implementation, checks and review" and "unrelated native conversation stays isolated during GitHub wait…" on both CLIs; `tests/workflow-parent-native.cjs`; `tests/workflow-parent-claude-managed-native.cjs`; projection bounds in `tests/workflow-sessions.cjs`; [live](#live-runs-on-the-owners-host) L5: the owner's interactive main session answered an unrelated question while each workflow ran, and received a bounded notice on both CLIs | Met live | None within the item |
+| 5 | Dispatch/review/fix loops; three correction rounds, escalation, worker failure, quota exhaustion, cancellation and approval rejection have tested behavior | `tests/workflow.cjs` correction rounds, "worker failure retains interrupted action…", "pause and cancel interrupt owned workers…", "usage-limit and auth failures escalate with a bounded reason, keep work and never retry", the blocked-verdict owner decline; native provider-failure cells (real 429 and 401 responses) on both CLIs; approval rejection as native permission denial: Claude's selected policy denies Write and `git commit` without bypass, and both CLIs' guard denials are counted in the native receipts | Met with actual native synthetic provider | Live usage-limit and authentication wording was not observed: no live run hit a limit or an authentication failure |
 | 6 | A fake GitHub/event transport covers duplicates, lost notifications, ack/restart, head changes, same-head CI reruns, stale reviews, transient/auth errors and unknown writes, with no duplicate dispatch or unsafe merge | `tests/workflow-github.cjs` (47 cases incl. "feedback edits and lost notifications…", "auth, transient errors…", "unknown push and PR outcomes reconcile…", write/merge SIGKILL groups); `tests/workflow.cjs` duplicate-delivery and spool cases; `tests/workflow-joint-restart.cjs`; `tests/watch.cjs` | Met offline | None within the item, which asks for a fake transport |
-| 7 | Quiet waits cost zero model turns; a real watched CI/PR event reaches the coordinator while the parent is idle, with no reminder or cron, on both CLIs | `tests/workflow.cjs` "quiet waits create no periodic model turns…"; `tests/workflow-native.cjs` zero quiet requests and a loopback CI rerun resuming the coordinator on both CLIs | Needs live evidence | Real GitHub CI/PR events and an idle owner session together (L5) |
-| 8 | Coordinator-only merge tied to the brief, reviewed SHA and required checks; a newer head forces re-evaluation; implementers cannot merge; protections stay effective | `tests/workflow-github.cjs` "only coordinator can accept or merge; newer heads invalidate review", "coordinator exact-head acceptance issues one rules-enforced merge…", merge-queue and closure refusals | Needs live evidence | Real repository protections and a live merge (L5); merge queues unsupported |
+| 7 | Quiet waits cost zero model turns; a real watched CI/PR event reaches the coordinator while the parent is idle, with no reminder or cron, on both CLIs | `tests/workflow.cjs` "quiet waits create no periodic model turns…"; `tests/workflow-native.cjs` zero quiet requests and a loopback CI rerun resuming the coordinator on both CLIs; [live](#live-runs-on-the-owners-host) L5: no action between the waiting review and the real CI event on both CLIs | Met live | None within the item |
+| 8 | Coordinator-only merge tied to the brief, reviewed SHA and required checks; a newer head forces re-evaluation; implementers cannot merge; protections stay effective | `tests/workflow-github.cjs` "only coordinator can accept or merge; newer heads invalidate review", "coordinator exact-head acceptance issues one rules-enforced merge…", merge-queue and closure refusals; [live](#live-runs-on-the-owners-host) L5: squash merges at the reviewed heads through a protected `main` with a strict required check, on both CLIs | Met live | Merge queues are unsupported and refused before a merge request |
 | 9 | Recovery tests simulate shutdown at dispatch, implementation, review, waiting and merge; state survives; no duplicate coordinator or replay; dirty work kept | `tests/workflow-sessions-integration.cjs` SIGKILL groups; `tests/workflow-github.cjs` write/merge-crash; `tests/workflow.cjs` "task ownership prevents duplicate coordinator starts"; native SIGKILL windows 1-5 on both CLIs ([Configured Two-Worker Native Batches](#configured-two-worker-native-batches)) | Met with actual native synthetic provider | Simulated shutdowns only; live host or power-loss restart is not covered |
 | 10 | Sessions grouping, local use without GitHub, archive/delete, saved drafts/PTYs and issue cleanup; remote watch independence and shared MCP ownership without allocations | `tests/ssh_bridge.py` "active workflow with parked draft and shared MCP ownership" (one fixture); `tests/workflow_sessions.py` grouping, local launcher and cleanup-only cases, and a real host handoff through the watch launcher under a long data home; `tests/session_menu.py` draft/PTY parking; `tests/watch.cjs` independent remote watch; `tests/workflow-sessions.cjs` ownership | Met live | The interactive Sessions-menu archive/restore sequence over SSH was not rerun for CX-25 (owner-verified for CX-22) |
 | 11 | Credentials absent from briefs, artifacts, logs, summaries and packaged files; permission inheritance and role-enforcement limits documented | `tests/workflow.cjs` brief credential rejection and "planted credentials never reach workflow state, events, journals, reports or native prompts"; `tests/workflow-sessions.cjs` planted projection/outbox check; `tests/smoke.mjs` planted runtime data absent from both packaged editions; [workflow guide](WORKFLOWS.md) permission and redaction limits | Met offline | Redaction is pattern-based and cannot identify every possible secret (documented) |
 | 12 | Native subscription access on entry paid and higher tiers for each platform, with exact CLI versions | [Live runs](#live-runs-on-the-owners-host) with Codex 0.178.0 (ChatGPT Pro Lite) and Claude 2.1.323 (Claude Team): native, default and two-worker on both CLIs | Met on higher tiers | Entry paid tier not tested, by owner decision: "You don't need to test on other tiers for now. Use what you have." Live runs used Codex Pro Lite and Claude Team |
 | 13 | Both extracted editions contain the skill and runtime files and pass checks; no runtime data in archives | Both editions' packaged checks each increment (188); from inside each extracted edition, native dispatch `positive` and `batch-write` on both CLIs and the whole `tests/workflow-native.cjs` suite (14 cases, including skill discovery); `tests/smoke.mjs` planted runtime data absent from both editions, and Dockerfile CLI pins equal the native gates | Met live | None within the item |
 | 14 | Docs updated for v2.4.0 (help, guides, Sessions, architecture, configuration and upgrade, agent instructions, CHANGELOG); docs and link checks pass | Docs check (29 documents / 253 links); help, the workflow, watch and Sessions guides, architecture, upgrading, usage and maintaining, the skill and the agent guidance cover the v2.4.0 behavior; CHANGELOG entries under Unreleased labeled for v2.4.0 | Met (release heading deferred to authorized release prep) | `VERSION` and the v2.4.0 heading change only in owner-authorized release preparation |
-| 15 | End-to-end owner demonstration with a versioned record naming who supplied live evidence | None | Needs live evidence | L5 |
+| 15 | End-to-end owner demonstration with a versioned record naming who supplied live evidence | None; [live](#live-runs-on-the-owners-host) L1-L5, run by the reviewer on the owner's host with the owner's accounts and decisions | Met live | None within the item |
 
 Usage-limit and authentication evidence: a loopback provider returned the real
 response shapes to Codex 0.178.0 and Claude 2.1.323. Codex reported `turn.failed`
@@ -1042,9 +1059,11 @@ secrets, and name who ran the step.
   `1d66e0d` passed for the install edition with Codex. It also found that host
   `cx workflows …` controls failed for a user without a legacy `~/.codex`; they
   no longer need a native CLI home. Report `status`'s `nativeDenial`, if any.
+  **Result:** passed at `1d66e0d` for both editions and both CLIs
+  ([L1](https://github.com/BenjaminHerrera/CX/pull/26#issuecomment-7970961877), [matrix](https://github.com/BenjaminHerrera/CX/pull/26#issuecomment-7971336516)).
 - **L2 Selected-account SSH.** Run the same checklist's step 6 with
   `--ssh ALIAS --remote-dir DIR --account ACCOUNT`, then the L1 local task
-  from that session.
+  from that session. **Result:** passed for Codex and Claude ([evidence](https://github.com/BenjaminHerrera/CX/pull/26#issuecomment-7972003220)).
 - **L3 Ordinary selected-profile write.** Run a local task whose implementer edits
   and commits one file:
   - Codex: `sandbox` omitted or `workspace-write`, on a host where its sandbox
@@ -1055,10 +1074,16 @@ secrets, and name who ran the step.
   Run it once with the default implementer (no `workers`) and once with a
   native worker. Report whether the worker committed itself or the CX runtime
   recorded a `runtime-commit`, and whether the workflow completed.
+  **Result:** Claude `acceptEdits` completed through `runtime-commit` with and
+  without git allowances. Codex `workspace-write` cannot run on the owner's host
+  (`apparmor_restrict_unprivileged_userns=1`), and CX reported `blocked`
+  ([L3](https://github.com/BenjaminHerrera/CX/pull/26#issuecomment-7971336516), [allowances](https://github.com/BenjaminHerrera/CX/pull/26#issuecomment-7972003220)).
 - **L4 Subscription tiers.** Run L3 with one worker and with
   `workers.maxConcurrent: 2` on each of: the Codex entry plan and a higher plan,
   and the Claude entry plan and a higher plan. Report each plan, model and any
-  entitlement or quota error verbatim.
+  entitlement or quota error verbatim. **Result:** higher tiers only (Codex Pro
+  Lite, Claude Team), by owner decision: "You don't need to test on other tiers
+  for now. Use what you have." ([decision](https://github.com/BenjaminHerrera/CX/pull/26#issuecomment-7972003220)).
 - **L5 Owner-to-merge.** In a disposable GitHub repository with a required
   check, authorize a GitHub brief from the main session. Keep an unrelated
   conversation going while the workflow implements, opens the draft PR, passes
@@ -1067,7 +1092,8 @@ secrets, and name who ran the step.
   Use `--background`. The first L1 attempt (at `e2d72cd`) found that the
   service could not start under a real data home, because its watch socket
   path exceeded the AF_UNIX limit; the fix binds host sockets by short names.
-  Report `handoff.json` and the service log if a handoff fails.
+  Report `handoff.json` and the service log if a handoff fails. **Result:** passed
+  for Codex and Claude, merged as `ceafaa9` and `dd55731` ([L5](https://github.com/BenjaminHerrera/CX/pull/26#issuecomment-7972503708)).
 
 ## Open Full-Issue Gates
 
