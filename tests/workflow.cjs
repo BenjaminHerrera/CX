@@ -346,7 +346,7 @@ await test('action limits accept only integer seconds in the supported range',()
   assert.throws(()=>workflow.validateBrief({...baseBrief,limits}),/limits/);
 });
 await test('model actions select review and implementation limits and report the revision remedy',async()=>{
- for(const [role,seconds] of [['coordinator',300],['implementer',900],['dispatcher',900]]){
+ for(const [role,seconds] of [['coordinator',600],['implementer',900],['dispatcher',900]]){
   assert.equal(workflow.actionTiming(baseBrief,role).timeout,seconds*1000);
   assert.equal(workflow.actionTiming({...baseBrief,limits:{actionSeconds:1200}},role).timeout,1200000);
  }

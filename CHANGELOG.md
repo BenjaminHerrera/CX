@@ -8,7 +8,9 @@ during owner-authorized release preparation.
 - Filter inherited variables for workflow checks and give checks, implementers
   and native dispatchers a private executable temporary directory per workflow.
 - Allow workflow briefs to set `limits.actionSeconds` for model turns. Implementation
-  now defaults to 15 minutes and coordinator review stays at 5 minutes.
+  defaults to 15 minutes.
+- Explain how coordinator approval triggers GitHub publication, block waits
+  that cannot start publication and raise the default review limit to 10 minutes.
 - Add a Workflows filter to the Sessions menu (`All` by default, `Hide`, or
   `Only`). The menu prefixes workflow sessions with `[CX-WORKFLOW]` without
   changing their saved names.

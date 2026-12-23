@@ -125,6 +125,10 @@ async function remoteCrashFixture(kind,boundary,options={}){
   const directory=path.join(home,state.id);fs.mkdirSync(directory,{mode:0o700});config={kind,boundary,repo,git:realGit,head,control,world:path.join(dir,'world.json'),calls:path.join(dir,'calls.jsonl'),native:path.join(dir,'native.jsonl'),stateFile:path.join(directory,'state.json')};fixtureAtomic(process.env.CX_REMOTE_FIXTURE,config);fixtureAtomic(config.stateFile,state);fixtureAtomic(path.join(control,'view.json'),{});fs.writeFileSync(path.join(dir,'signal'),'baseline');
   f.world.remote=kind==='push'?base:head;f.world.draft=kind==='ready';f.world.async=options.async||'immediate';fixtureAtomic(config.world,{...f.world,saves:[]});
   for(const cli of ['git','gh','codex']){const executable=path.join(bin,cli);fs.writeFileSync(executable,`#!/usr/bin/env node\nrequire(${JSON.stringify(__filename)}).remoteTransport(${JSON.stringify(cli)},process.argv.slice(2)).catch(error=>{console.error(error.message);process.exitCode=42;});\n`,{mode:0o700});const guard=spawnSync(executable,['--version'],{encoding:'utf8'});assert.equal(guard.status,0,guard.error?.message||guard.stderr);assert.match(guard.stdout,/remote-crash-fixture/);}
+  if(boundary==='wait'){
+   fs.writeFileSync(path.join(control,'wait'),'wait for publication');
+   return {config,state,read,lines,waitFor,cleanup,runtime};
+  }
   const hook=path.join(dir,'fault.cjs');fs.writeFileSync(hook,`const fs=require('node:fs'),rename=fs.renameSync;fs.renameSync=function(from,to){const result=rename.call(fs,from,to);if(to===${JSON.stringify(config.stateFile)}){const s=JSON.parse(fs.readFileSync(to)),g=s.github;const intent=${JSON.stringify(boundary)}==='intent'&&g?.intent?.kind===${JSON.stringify(kind)}&&!g.intent.pid;const confirmed=${JSON.stringify(boundary)}==='confirmed'&&!g?.intent&&g?.writes?.at(-1)?.kind===${JSON.stringify(kind)}&&g.writes.at(-1).outcome==='confirmed';const request=${JSON.stringify(boundary)}==='request'&&g?.intent?.kind==='merge'&&!!g.intent.request?.uuid;if(intent||confirmed||request)process.kill(process.pid,'SIGKILL');}return result;};`);
   const supervisorFile=path.join(dir,'subreaper.py');fs.writeFileSync(supervisorFile,`import ctypes,json,os,pathlib,subprocess,sys,time
 c=pathlib.Path(sys.argv[1])
@@ -157,6 +161,19 @@ let passed=0,selectedGroup='all',currentGroup='baseline';async function test(nam
 module.exports={fixture,remoteTransport,remoteCrashFixture};
 if(require.main===module)(async()=>{
 const args=process.argv.slice(2);if(args.length){assert(args.length===2&&args[0]==='--group'&&['baseline','write-crash','merge-crash'].includes(args[1]),'Usage: node tests/workflow-github.cjs [--group baseline|write-crash|merge-crash]');selectedGroup=args[1];}
+for(const kind of ['draft-pr','push'])await test('coordinator wait '+(kind==='draft-pr'?'blocks before publication':'is preserved with an existing PR'),async()=>{
+ const f=await remoteCrashFixture(kind,'wait');let running;
+ try{
+  running=f.runtime.run(f.state.id);running.catch(()=>{});
+  await f.waitFor(()=>['blocked','waiting'].includes(f.read().status)&&!f.read().active,'wait decision');
+  const result=f.read(),prompt=f.lines(f.config.native)[0].input;
+  assert.match(prompt,/return approve for the exact local HEAD when local review and checks pass/);
+  assert.match(prompt,/Only after approve does CX push and then create a draft PR.*required CI.*fresh exact-HEAD review/);
+  assert.equal(result.status,kind==='draft-pr'?'blocked':'waiting');
+  if(kind==='draft-pr')assert.match(result.error,/wait before publication cannot progress.*publishes only after approve/);
+  assert.equal(f.lines(f.config.calls).filter(row=>row.method!=='GET').length,0);
+ }finally{try{await stopRemoteRun(f,running);}finally{await f.cleanup();}}
+});
 await test('schema requires explicit remote scope and prevents closing keywords',async()=>{const f=fixture();validateGitHub(f.state.brief);for(const text of ['Closes #25','fixes owner/repo#26','resolves https://github.com/owner/repo/issues/25'])assert(closingReferences(text));assert(!closingReferences('Refs #25'));assert.throws(()=>validateGitHub({...f.state.brief,github:{...f.state.brief.github,body:'Closes #25'}}),/Refs/);assert.throws(()=>validateGitHub({...f.state.brief,actions:[...f.state.brief.actions,'close-issue']}),/closure/);});
 await test('full-SHA checks, app identities and same-head attempts are authoritative',async()=>{const f=fixture();let snapshot=await f.backend.reconcile(f.state);assert(snapshot.checks.successful);const first=f.state.github.fingerprint;f.world.attempt=2;f.world.runStatus='queued';f.world.runConclusion=null;snapshot=await f.backend.reconcile(f.state);assert(!snapshot.checks.successful);assert.notEqual(f.state.github.fingerprint,first);assert.equal(snapshot.checks.actions[0].attempt,2);assert.equal(f.state.pending.length,1);f.consume();f.world.runStatus='completed';f.world.runConclusion='success';f.world.checkApp=20;snapshot=await f.backend.reconcile(f.state);assert(!snapshot.checks.successful);assert.equal(snapshot.checks.missing[0].appId,10);});
 await test('feedback edits and lost notifications reconcile durably without duplicate dispatch',async()=>{const f=fixture();await f.backend.reconcile(f.state);f.world.feedback=[{id:1,body:'UNTRUSTED FEEDBACK',updated_at:'time',user:{login:'owner'}}];await f.backend.reconcile(f.state);const count=f.state.pending.length;assert(count>=1);f.consume();await f.backend.reconcile(f.state);assert.equal(f.state.pending.length,0);f.world.feedback[0].body='Edited same-timestamp feedback';await f.backend.reconcile(f.state);assert(f.state.pending.some(x=>x.event.data.body==='Edited same-timestamp feedback'));});

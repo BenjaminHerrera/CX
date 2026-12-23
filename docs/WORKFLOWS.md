@@ -115,7 +115,7 @@ Keep secrets out of briefs. Filtering variables does not restrict file access.
 ### Action Time Limits
 
 Each implementation turn defaults to 900 seconds, including native dispatch.
-Each coordinator review turn defaults to 300 seconds. To override both, add
+Each coordinator review turn defaults to 600 seconds. To override both, add
 `"limits": {"actionSeconds": 1200}` to the brief. The optional `limits` object
 accepts only `actionSeconds`, an integer from 60 through 3600. Checks, GitHub
 requests and capability probes keep their separate time limits.
@@ -443,10 +443,16 @@ no app binding is appropriate. For an existing PR, specify `pr` instead of
 new-draft title/body, and choose a base containing its current head. Start still
 creates a private local worktree; publishing targets the accepted branch.
 `push` permits only a fast-forward to the authorized origin/ref. `draft-pr`
-creates an attributable draft with a durable workflow marker. The coordinator
-reviews exact implementation commits and local checks before publishing, then
-re-evaluates full authoritative GitHub evidence before acceptance/merge. Workers
-cannot approve or merge through CX orchestration. Shell permissions remain shared.
+creates an attributable draft with a durable workflow marker. Workers cannot
+approve or merge through CX orchestration. Shell permissions remain shared.
+
+When local review and checks pass, the coordinator returns `approve` for the
+exact local HEAD. Only then does CX push and create a draft PR, in that order
+and as authorized. CX waits for required CI and requests a fresh review of
+that exact HEAD with GitHub evidence before final acceptance or merge.
+For briefs authorizing `push` or `draft-pr`, a coordinator `wait` blocks the
+workflow if there is no PR, no recorded draft creation write and no pending
+GitHub write. Waiting cannot trigger publication.
 
 Required contexts combine the explicit brief, active repository/organization
 branch rules and legacy protection. CX supports branches protected solely by

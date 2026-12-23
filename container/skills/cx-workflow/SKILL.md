@@ -12,7 +12,7 @@ outside the project. Required fields: `task` (stable owner task identity),
 `draft-pr`, `merge` and `close-issue`; optional top-level `checks` is an array of `{name, argv}` objects.
 Checks get only PATH, HOME, LANG, standard LC_* settings, TERM and private executable TMPDIR. Pass extra nonsecret settings via argv like `["env","MODE=test","node","test.js"]`.
 Optional `limits` accepts only `actionSeconds`, an integer from 60 through 3600
-that overrides both defaults (900 seconds for implementation and 300 for review).
+that overrides both defaults (900 seconds for implementation and 600 for review).
 The host installation/source bundle includes `docs/WORKFLOWS.md`; it may not
 be mounted in this container. This skill and `cx-workflow --help` are sufficient
 for the preview contract.
@@ -94,6 +94,10 @@ Choose remote actions only within owner authorization. Keep PR text and commit
 messages free of automatic closing keywords; use `Refs #N`. `close-issue` also
 requires owner-authorized `github.completeIssue: true` and the coordinator's
 explicit full-issue completion verdict. Partial work leaves the issue open.
+When local review and checks pass, return `approve` as coordinator for the exact
+local HEAD so CX can push and create the draft PR as authorized. A coordinator
+`wait` before publication blocks progress. CX requests fresh review of the
+exact HEAD after required CI.
 GitHub checks, active rules and legacy protection are fetched authoritatively;
 unavailable permissions block. Unknown remote-write outcomes require explicit
 recovery, never automatic replay. Merge is SHA bound, asynchronous and sets
