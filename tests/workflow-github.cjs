@@ -124,7 +124,7 @@ async function remoteCrashFixture(kind,boundary,options={}){
   state.pending=[{key:'retained-observation',event:{event:'review',deliveryId:'retained-observation',data:{body:'RETAIN_REMOTE_CONTEXT'}}}];state.seen=['retained-observation'];if(options.pending===false){state.pending=[];state.seen=[];}
   const directory=path.join(home,state.id);fs.mkdirSync(directory,{mode:0o700});config={kind,boundary,repo,git:realGit,head,control,world:path.join(dir,'world.json'),calls:path.join(dir,'calls.jsonl'),native:path.join(dir,'native.jsonl'),stateFile:path.join(directory,'state.json')};fixtureAtomic(process.env.CX_REMOTE_FIXTURE,config);fixtureAtomic(config.stateFile,state);fixtureAtomic(path.join(control,'view.json'),{});fs.writeFileSync(path.join(dir,'signal'),'baseline');
   f.world.remote=kind==='push'?base:head;f.world.draft=kind==='ready';f.world.async=options.async||'immediate';fixtureAtomic(config.world,{...f.world,saves:[]});
-  for(const cli of ['git','gh','codex']){const executable=path.join(bin,cli);fs.writeFileSync(executable,`#!/usr/bin/env node\nrequire(${JSON.stringify(__filename)}).remoteTransport(${JSON.stringify(cli)},process.argv.slice(2)).catch(error=>{console.error(error.message);process.exitCode=42;});\n`,{mode:0o700});const guard=spawnSync(executable,['--version'],{encoding:'utf8'});assert.equal(guard.status,0,guard.error?.message||guard.stderr);assert.match(guard.stdout,/remote-crash-fixture/);}
+  for(const cli of ['git','gh','codex']){const executable=path.join(bin,cli);fs.writeFileSync(executable,`#!/usr/bin/env node\nrequire(${JSON.stringify(__filename)}).remoteTransport(${JSON.stringify(cli)},process.argv.slice(2)).catch(error=>{console.error(error.message);process.exitCode=42;});\n`,{mode:0o700});const guard=spawnSync(executable,['--version'],{encoding:'utf8'});assert.equal(guard.status,0,guard.error?.message||guard.signal||guard.stderr);assert.match(guard.stdout,/remote-crash-fixture/);}
   if(boundary==='wait'){
    fs.writeFileSync(path.join(control,'wait'),'wait for publication');
    return {config,state,read,lines,waitFor,cleanup,runtime};
@@ -150,8 +150,16 @@ while True:
  time.sleep(.01)
 `);
   supervisor=spawn('python3',[supervisorFile,control,process.execPath,'--require',hook,require.resolve('../container/cx-workflow'),'run',state.id],{stdio:'ignore'});supervisorExit=new Promise((resolve,reject)=>{supervisor.once('error',reject);supervisor.once('exit',code=>resolve(code));});supervisorExit.catch(()=>{});await waitFor(()=>fs.existsSync(path.join(control,'consumer.json')),'consumer startup');
-  if(boundary==='effect'){await waitFor(()=>fs.existsSync(path.join(control,kind+'.effect')),'remote effect');await killConsumer();}else await waitFor(()=>fs.existsSync(path.join(control,'exit.json')),'persisted kill boundary');
-  assert.equal(JSON.parse(fs.readFileSync(path.join(control,'exit.json'))).returncode,-9,'Actual consumer SIGKILL required');
+  const exited=()=>fs.existsSync(path.join(control,'exit.json'));
+  if(boundary==='effect'){
+   const effect=()=>fs.existsSync(path.join(control,kind+'.effect'));
+   await waitFor(()=>effect()||exited(),'remote effect');
+   assert(effect(),'Consumer exited before '+kind+' effect: '+String(read().error||'no recorded error').slice(0,512));
+   await killConsumer();
+  }else await waitFor(exited,'persisted kill boundary');
+  const current=read();
+  assert.equal(JSON.parse(fs.readFileSync(path.join(control,'exit.json'))).returncode,-9,
+   'Actual consumer SIGKILL required at '+kind+'/'+boundary+' ('+current.status+'): '+String(current.error||'no recorded error').slice(0,512));
   return {config,state,read,lines,git,waitFor,killConsumer,stopWatcher,stopChildren:async()=>{await stopChildren();supervisor=null;},cleanup,control,dir,runtime,view:value=>fixtureAtomic(path.join(control,'view.json'),value)};
  }catch(error){await cleanup();throw error;}
 }
@@ -420,7 +428,7 @@ process.stdin.on('data',x=>input+=x);process.stdin.on('end',async()=>{
 const fs=require('node:fs');let input='';process.stdin.on('data',x=>input+=x);process.stdin.on('end',()=>{fs.appendFileSync(process.env.CX_TEST_NATIVE_CALLS,input+'\n');console.log(JSON.stringify({type:'thread.started',thread_id:${JSON.stringify(uuid)}}));console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:JSON.stringify({action:'approve',head:${JSON.stringify(head)},summary:'Exact head accepted',feedback:'',completeIssue:true})}}));});`,{mode:0o700});
  process.env.PATH=bin+path.delimiter+process.env.PATH;
  // Fail closed if this temporary directory cannot execute fixtures; never fall through to a real CLI.
- const guard=spawnSync(path.join(bin,'codex'),[],{input:'',encoding:'utf8'});assert.equal(guard.status,0,guard.error?.message||guard.stderr);fs.unlinkSync(process.env.CX_TEST_NATIVE_CALLS);
+ const guard=spawnSync(path.join(bin,'codex'),[],{input:'',encoding:'utf8'});assert.equal(guard.status,0,guard.error?.message||guard.signal||guard.stderr);fs.unlinkSync(process.env.CX_TEST_NATIVE_CALLS);
  fs.writeFileSync(stateFile,JSON.stringify(f.state));started=true;const first=running=runtime.run(f.state.id);
  if(quiet){
   for(let i=0;i<500;i++){await new Promise(r=>setTimeout(r,10));if(JSON.parse(fs.readFileSync(stateFile)).github?.snapshot)break;}
