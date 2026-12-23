@@ -484,6 +484,36 @@ await test('cancel during paused consumer watcher shutdown is applied before own
   for(const name of ['control.json','consumer.lock','recovery.lock'])assert(!fs.existsSync(path.join(dir,name)));
  }finally{ChildProcess.prototype.kill=kill;}
 });
+await test('service inherits a SIGKILLed consumer shutdown guard before direct pause and cancel',async()=>{
+ reset('sleep');
+ const state=fixture(),dir=path.join(storage,state.id),file=path.join(dir,'state.json');
+ const read=()=>JSON.parse(fs.readFileSync(file));
+ const runtime=path.join(temp,'shutdown-crash.cjs');
+ fs.writeFileSync(runtime,`
+   const fs=require('node:fs'),link=fs.linkSync;
+   fs.linkSync=function(source,target){
+     link(source,target);
+     if(target.endsWith('/recovery.lock')){
+       fs.writeFileSync(target+'.held',String(process.pid));
+       process.kill(process.pid,'SIGKILL');
+     }
+   };
+   require(${JSON.stringify(require.resolve('../container/cx-workflow'))}).main(process.argv.slice(2));
+ `);
+ // Keep the Unix socket path short even under a long workflow TMPDIR.
+ const cwd=process.cwd();process.chdir(storage);
+ const service=require('../container/cx-workflow-service.cjs').startService({root:state.id,id:state.id,instance:'fixture',runtime});
+ try{
+  const receipt=await service.ready;assert(receipt.consumerStarted);
+  await workflow.main(['pause',state.id]);
+  for(let n=0;n<350&&read().consumer;n++)await new Promise(resolve=>setTimeout(resolve,20));
+  assert.equal(fs.readFileSync(path.join(dir,'recovery.lock.held'),'utf8'),String(receipt.consumerPid));
+  assert.equal(read().consumer,null);assert.match(read().error,/SIGKILL/);
+  assert(!fs.readdirSync(dir).some(name=>name.startsWith('shutdown-')||['consumer.lock','recovery.lock'].includes(name)));
+  await workflow.main(['pause',state.id]);assert.equal(read().status,'paused');
+  await workflow.main(['cancel',state.id]);assert.equal(read().status,'cancelled');
+ }finally{service.server.close();process.chdir(cwd);workflow.stopLeftovers(read());}
+});
 await test('SIGKILL leaves no consumer to delegate pause or cancellation to',async()=>{
  reset('sleep');
  const state=fixture(),dir=path.join(storage,state.id),file=path.join(dir,'state.json');

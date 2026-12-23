@@ -95,7 +95,8 @@ function startService({root,id,instance,spawnChild=spawn,runtime='/usr/local/bin
       return {consumerStarted:false,status:state.status};
     if(!['ready','waiting','paused','waiting-for-user'].includes(state.status)||fs.existsSync(path.join(root,'host-restart.json')))throw Error('Explicit recovery required before dispatch');
     const operation=['paused','waiting-for-user'].includes(state.status)?'resume':'run';
-    const current=spawnChild(process.execPath,[runtime,operation,id],{stdio:['ignore','pipe','pipe'],env:process.env});
+    const launch=randomUUID();
+    const current=spawnChild(process.execPath,[runtime,operation,id],{stdio:['ignore','pipe','pipe'],env:{...process.env,CX_WORKFLOW_SHUTDOWN_ID:launch}});
     capture(root,current.stdout);capture(root,current.stderr);
     child=current;let exited=false,confirmed=false;
     async function stopped(code,signal){
@@ -123,7 +124,7 @@ function startService({root,id,instance,spawnChild=spawn,runtime='/usr/local/bin
           persist(file,saved);
           fs.appendFileSync(path.join(root,'events.jsonl'),JSON.stringify({at:saved.updated,kind:'consumer-exited',pid:current.pid,code,signal})+'\n',{mode:0o600});
           publish(saved);
-        });
+        },launch);
       }catch{console.error('Unable to record workflow consumer exit; inspect recovery.lock and reconcile');}
       finally{if(child===current)child=null;}
     }

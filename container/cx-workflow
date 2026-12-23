@@ -238,16 +238,33 @@ function assertNoGitLocks(state) {
 }
 // Shutdown can overlap a control writer. Wait for its short critical section,
 // but surface a stuck recovery lock for explicit reconciliation.
-async function withShutdownGuard(root,finish) {
+async function withShutdownGuard(root,finish,exitedLaunch=null) {
   const guard=path.join(root,'recovery.lock'),deadline=Date.now()+10000;
-  for(;;){
-    try{fs.writeFileSync(guard,String(process.pid),{flag:'wx',mode:0o600});break;}
-    catch(error){
-      if(error.code!=='EEXIST'||Date.now()>=deadline)throw error;
-      await new Promise(resolve=>setTimeout(resolve,25));
+  // Publish a complete lock atomically. Keep its private link until release
+  // so the service can inherit exactly its reaped child's guard, even after
+  // PID reuse. No other writer can release that guard while cleanup runs.
+  const launch=exitedLaunch||process.env.CX_WORKFLOW_SHUTDOWN_ID||randomUUID();
+  if(!/^[a-f0-9-]{36}$/.test(launch))throw Error('Invalid workflow shutdown ID');
+  const source=path.join(root,'shutdown-'+launch);
+  if(!exitedLaunch)fs.writeFileSync(source,String(process.pid),{flag:'wx',mode:0o600});
+  try{
+    for(;;){
+      try{
+        if(exitedLaunch)fs.writeFileSync(guard,String(process.pid),{flag:'wx',mode:0o600});
+        else fs.linkSync(source,guard);
+        break;
+      }catch(error){
+        if(error.code!=='EEXIST'||Date.now()>=deadline)throw error;
+        if(exitedLaunch){
+          const owner=fs.lstatSync(source,{throwIfNoEntry:false,bigint:true});
+          const held=fs.lstatSync(guard,{throwIfNoEntry:false,bigint:true});
+          if(owner?.isFile()&&held&&owner.dev===held.dev&&owner.ino===held.ino)break;
+        }
+        await new Promise(resolve=>setTimeout(resolve,25));
+      }
     }
-  }
-  try{finish();}finally{fs.unlinkSync(guard);}
+    try{finish();}finally{fs.unlinkSync(guard);}
+  }finally{fs.rmSync(source,{force:true});}
 }
 // /proc/PID/stat stays readable for non-dumpable processes.
 // Called under recovery.lock. A live short-lived writer (revision, resume,
