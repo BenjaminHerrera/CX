@@ -5,6 +5,9 @@
 Planned for v2.4.0 (CX-25 issue workflows). The version and release heading are set
 during owner-authorized release preparation.
 
+- Add a Workflows filter to the Sessions menu (`All` by default, `Hide`, or
+  `Only`). The menu prefixes workflow sessions with `[CX-WORKFLOW]` without
+  changing their saved names.
 - Support GitHub workflow base branches protected solely by rulesets.
 - Name a rejected GitHub read by its request class and the token permission
   GitHub documents for it, without the URL (for example `branch-protection read
