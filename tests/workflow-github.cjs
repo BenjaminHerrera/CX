@@ -298,11 +298,16 @@ await test('a known async failure after crash records rejection without another 
   await f.runtime.main(['recover',f.state.id,'--reconciled']);assert.equal(f.read().status,'ready');assert.equal(f.lines(f.config.native).length,1);assert.equal(f.lines(f.config.calls).filter(row=>row.kind==='merge').length,1);
  }finally{await stopRemoteRun(f,running);await f.cleanup();}
 });
-await test('cancel queued after SIGKILL prevents closure when the pending merge later confirms',async()=>{
+await test('direct cancellation after SIGKILL prevents closure when the pending merge later confirms',async()=>{
  const fs=require('node:fs'),path=require('node:path');const f=await remoteCrashFixture('close-issue','request',{async:'pending',pending:false});let running;
  try{
-  await f.runtime.main(['cancel',f.state.id]);assert(fs.existsSync(path.join(path.dirname(f.config.stateFile),'control.json')));await f.stopChildren();f.view({merged:true});await f.runtime.main(['recover',f.state.id,'--reconciled']);assert(f.read().github.merge);assert(fs.existsSync(path.join(path.dirname(f.config.stateFile),'control.json'))||f.read().cancelRequested);
-  running=f.runtime.run(f.state.id);const cancelled=await remoteResult(running,'cancel after crashed merge');running=null;assert.equal(cancelled.status,'cancelled');assert.equal(f.lines(f.config.calls).filter(row=>row.kind==='merge').length,1);assert.equal(f.lines(f.config.calls).filter(row=>row.kind==='close-issue').length,0);assert.equal(f.lines(f.config.native).length,1);assert(!JSON.parse(fs.readFileSync(f.config.world)).issueClosed);
+  await f.runtime.main(['cancel',f.state.id]);
+  assert(!fs.existsSync(path.join(path.dirname(f.config.stateFile),'control.json')));
+  assert.equal(f.read().status,'cancelled');assert(f.read().cancelRequested);
+  await f.stopChildren();f.view({merged:true});await f.runtime.main(['recover',f.state.id,'--reconciled']);
+  assert(f.read().github.merge);assert(f.read().cancelRequested);assert.equal(f.read().status,'cancelled');
+  await assert.rejects(f.runtime.run(f.state.id),/recovery|runnable/);
+  assert.equal(f.lines(f.config.calls).filter(row=>row.kind==='merge').length,1);assert.equal(f.lines(f.config.calls).filter(row=>row.kind==='close-issue').length,0);assert.equal(f.lines(f.config.native).length,1);assert(!JSON.parse(fs.readFileSync(f.config.world)).issueClosed);
  }finally{await stopRemoteRun(f,running);await f.cleanup();}
 });
 for(const action of ['pause','cancel'])for(const legacy of [false,true])await test((legacy?'legacy ':'')+'stopped '+action+' survives pending and confirmed merge recovery until explicit owner continuation',async()=>{
