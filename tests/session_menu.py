@@ -1091,6 +1091,77 @@ class WorkflowMenuTests(unittest.TestCase):
         self.assertTrue(self.menu.text.startswith('/host/計画 file.json'))
         self.menu.request.assert_not_called()
 
+    def test_workflows_filter_and_display_names(self):
+        menu = self.menu
+        root = Path(self.temp.name)/'history/claude/cx-workflow-owned'
+        root.mkdir(parents=True, mode=0o700)
+        (root/(OTHER+'.json')).write_text('{}')
+        menu.workflows = [dict(id=OTHER, platform='codex', title='Issue', status='completed',
+                               sessions=[dict(agent='codex', id=ID, role='worker')])]
+        menu.expanded_workflows.add(OTHER)
+        owned = dict(menu.rows[1], id=OTHER, name='[CX-WORKFLOW] Orphan')
+        menu.replace([*menu.rows, owned])
+        display = self.bridge.terminal.display
+        display.resize(30, 120)
+
+        def screen():
+            menu.draw()
+            return '\n'.join(display.pane(menu.owner).screen.display)
+
+        text = screen()
+        self.assertIn('Workflows: All', text)
+        self.assertIn('[CX-WORKFLOW] Issue', text)
+        self.assertIn('[CX-WORKFLOW] 計画', text)
+        self.assertIn('[CX-WORKFLOW] Orphan', text)
+        self.assertEqual(text.count('[CX-WORKFLOW]'), 3)
+        self.assertEqual(len(menu.rows), 4)
+        for _ in range(4):
+            menu.handle(b'\t')
+        self.assertEqual(menu.control, 'workflows')
+        menu.handle(b'\x1b[C')
+        self.assertEqual([row['name'] for row in menu.rows], ['Duplicate'])
+        menu.handle(b'\x1b[C')
+        self.assertEqual(len(menu.rows), 3)
+        for width in (15, 30, 60, 80):
+            display.resize(30, width)
+            self.assertIn('Only', screen().splitlines()[3])
+        menu.query = '[cx-workflow] 計画'
+        menu.cli_filter = 'Claude'
+        menu.apply_filters()
+        self.assertEqual(menu.rows, [])
+        menu.cli_filter = 'Codex'
+        menu.apply_filters()
+        self.assertEqual([row['name'] for row in menu.rows], ['Issue', '計画'])
+        menu.status_filter = 'Archived'
+        menu.apply_filters()
+        self.assertEqual(menu.rows, [])
+        menu.status_filter = 'Active'
+        menu.query = '[cx-workflow]'
+        menu.change_option(1)
+        self.assertEqual(menu.workflows_filter, 'All')
+        self.assertEqual(len(menu.rows), 2)
+        menu.change_option(1)
+        self.assertEqual(menu.rows, [])
+
+    def test_workflow_dialog_labels_preserve_native_rename_and_ids(self):
+        menu = self.menu
+        menu.workflows = [dict(id=OTHER, platform='codex', title='Issue', status='completed',
+                               sessions=[dict(agent='codex', id=ID)])]
+        menu.expanded_workflows.add(OTHER)
+        menu.replace(menu.rows[:1])
+        menu.cursor = 1
+        menu.request.reset_mock()
+        display = self.bridge.terminal.display
+        display.resize(30, 120)
+        for key in (b'd', b'r'):
+            menu.handle(key)
+            self.assertIn('[CX-WORKFLOW] 計画', '\n'.join(display.pane(menu.owner).screen.display))
+            if key == b'd':
+                menu.handle(b'\x1b')
+        self.assertEqual(menu.text, '計画')
+        menu.handle(b'\r')
+        menu.request.assert_called_once_with('rename', agent='codex', id=ID, value='計画')
+
     def test_group_enter_and_owned_child_never_resume(self):
         self.menu.workflows = [dict(id=OTHER, platform='codex', title='Issue', status='waiting', sessions=[dict(agent='codex', id=ID, role='coordinator', status='waiting')])]
         self.menu.replace(self.menu.rows)
@@ -1098,6 +1169,8 @@ class WorkflowMenuTests(unittest.TestCase):
         self.menu.choose = Mock()
         self.menu.select_account = Mock()
         self.menu.activate_selected()
+        self.menu.draw()
+        self.assertIn('[CX-WORKFLOW] Issue', '\n'.join(self.bridge.terminal.display.pane(self.menu.owner).screen.display))
         self.assertEqual(self.menu.mode, 'workflow')
         self.menu.select_account.assert_not_called()
         self.menu.handle(b'\r')
@@ -1159,6 +1232,8 @@ class WorkflowMenuTests(unittest.TestCase):
         (root/(ID+'.json')).write_text('{}')
         self.menu.select_account = Mock()
         self.menu.activate_selected()
+        self.menu.draw()
+        self.assertIn('[CX-WORKFLOW] 計画', '\n'.join(self.bridge.terminal.display.pane(self.menu.owner).screen.display))
         self.assertEqual(self.menu.mode, 'workflow')
         self.menu.select_account.assert_not_called()
 

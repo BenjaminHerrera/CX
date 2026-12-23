@@ -67,7 +67,7 @@ names remain separate conversations; check their CLI and ID.
 |---|---|
 | Up / Down, Page Up / Page Down, mouse wheel | Move the highlighted row |
 | `/` | Search names, projects, CLIs or IDs; chat text is not searched |
-| Tab, then Left / Right | Change CLI, active/archived status or sort control |
+| Tab, then Left / Right | Change CLI, Status, Sort or Workflows |
 | Ctrl-O | Toggle comfortable/dense rows |
 | F2 | Show/hide internal Codex reviewer/subagent threads |
 | Enter | Restore an archived conversation if needed, then resume or restore its saved process |
@@ -198,6 +198,14 @@ and [session removal](ACCOUNTS.md#remove-a-session) for failure and recovery rul
 
 `cx-workflow list` exposes durable task metadata with coordinator platform, status
 and worktree. See [workflow lifecycle and ownership](WORKFLOWS.md).
+
+Use Tab to focus **Workflows** after **Sort**, then Left or Right to cycle
+through **All** (default), **Hide** and **Only**. Hide removes workflow groups
+and their sessions. Only shows those groups and sessions, including sessions
+identified by native ownership even when no group is available. CLI, Status
+and search still apply. Search for `[CX-WORKFLOW]` to match the display label
+on task titles and native session names. Renaming a session edits its native
+name without adding the label to history.
 
 Authorized issue and local task workflows appear as a single task row when the
 selected data root has private workflow projection registries. Discovery spans

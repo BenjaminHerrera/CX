@@ -137,19 +137,32 @@ def grouped(native, projections, expanded, predicate, sort_key, reverse=False):
     return result
 
 
-def native_owned(data_home, agent, identity):
+def native_owned(data_home, agent, identity, *, display_cache=None):
     """Conservative runtime ownership check independent of the display projection."""
     if not UUID.fullmatch(identity or '') or agent not in ('codex', 'claude'):
         return False
+    # Share one directory listing per CLI within a single menu filter pass.
+    # Action checks always read ownership afresh.
+    if display_cache is not None:
+        if agent not in display_cache:
+            display_cache[agent] = _ownership_files(data_home, agent)
+        files = display_cache[agent]
+    else:
+        files = _ownership_files(data_home, agent)
+    return files is None or identity+'.json' in files
+
+
+def _ownership_files(data_home, agent):
     root = Path(data_home) / 'history' / agent / 'cx-workflow-owned'
     try:
         if not root.exists():
-            return False
+            return set()
         if not private(root, True) or (root / '.mutation').exists():
-            return True
-        return any(file.name.endswith('.starting') or file.name == identity+'.json' for file in root.iterdir())
+            return None
+        files = {file.name for file in root.iterdir()}
+        return None if any(name.endswith('.starting') for name in files) else files
     except OSError:
-        return True
+        return None
 
 
 def mark_notice_read(directory, workflow):

@@ -513,7 +513,13 @@ drafts and unrelated histories are preserved.
 
 `save` publishes bounded role/status metadata and a coalesced notice outbox into
 the explicitly mapped registry, not briefs, raw feedback or tool transcripts.
-Sessions shows task groups and status/details; opening an unread notice acknowledges
+Sessions displays each task as `[CX-WORKFLOW] <task title>` and each participant
+as `[CX-WORKFLOW] <native name>`, including owned sessions without a visible
+group. The searchable label is display-only. The [Sessions](SESSIONS.md)
+**Workflows** filter defaults to **All**. Choose **Hide** to exclude these
+rows or **Only** to focus on them. Space expands or collapses a task group.
+
+Opening an unread notice acknowledges
 only that UI notice. Optional explicitly registered Codex parent delivery verifies
 a separate native receipt, as described below. Other modes remain
 `awaiting-user-interaction`. Raw unmanaged workflows without these
