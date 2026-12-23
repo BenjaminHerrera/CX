@@ -103,6 +103,9 @@ Never move a workflow between same-label remounted accounts or billing modes.
 For GitHub work add `github` with `repository` (`OWNER/REPO`), `branch`,
 `baseBranch`, existing `pr` or new-draft `title`/`body`, optional `issue`, and an
 explicit `requiredChecks` array (context strings or `{context, appId}` objects).
+`github.mergeMethod` defaults to `merge` (a regular merge commit). Both `merge`
+and `squash` use the reviewed PR title and record the reviewed SHA and workflow
+ID in the message. With `rebase`, CX sends no commit title or message.
 Choose remote actions only within owner authorization. Keep PR text and commit
 messages free of automatic closing keywords; use `Refs #N`. `close-issue` also
 requires owner-authorized `github.completeIssue: true` and the coordinator's

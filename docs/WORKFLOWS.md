@@ -447,7 +447,7 @@ Extend the accepted local brief with explicit remote actions and metadata:
     "body": "Refs #25. Implementer evidence and coordinator review are recorded in CX.",
     "issue": 25,
     "requiredChecks": [{"context": "Offline checks", "appId": 15368}],
-    "mergeMethod": "squash",
+    "mergeMethod": "merge",
     "completeIssue": false
   }
 }
@@ -491,6 +491,12 @@ state and diagnostics. Each push, draft creation, draft-ready transition, merge
 and optional issue closure records an intent before dispatch. Unknown outcomes
 require explicit recovery and read-only reconciliation, never replay. A rejected
 write or ambiguous server result is visible in state/audit artifacts.
+
+`github.mergeMethod` defaults to `merge`, which creates a regular merge commit
+titled `Merge pull request #<N>: <PR title>`. Set it to `squash` for the title
+`<PR title> (#<N>)`. Both methods use the reviewed PR title and the message
+`Reviewed head <sha>; CX workflow <id>.` With `rebase`, CX sends neither a
+commit title nor a message.
 
 Merge requests use the 2026-03-10 asynchronous REST endpoint with expected full
 head SHA, explicit `bypass_rules: false`, and direct merge. Pending requests

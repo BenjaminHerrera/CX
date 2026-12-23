@@ -6,7 +6,7 @@ const {randomUUID}=require('node:crypto');
 const a='a'.repeat(40),b='b'.repeat(40),c='c'.repeat(40),uuid='11111111-1111-1111-1111-111111111111';
 function fixture({existing=true,head=a}={}){
  const state={id:randomUUID(),revision:1,base:b,coordinator:uuid,active:{phase:'review'},worktree:'/fixture',implemented:true,pending:[],seen:[],checks:[],brief:{actions:['implement','check','push','draft-pr','merge'],github:{repository:'owner/repo',branch:'feature/task',baseBranch:'main',pr:existing?7:undefined,issue:25,title:'Fix the Parser',body:'Refs #25',requiredChecks:[{context:'ci',appId:10}]}}};
- const world={remote:existing?head:null,local:head,pr:existing,body:'Refs #25',draft:false,merged:false,attempt:1,runStatus:'completed',runConclusion:'success',checkStatus:'completed',checkConclusion:'success',checkApp:10,feedback:[],requiredApp:10,queue:false,async:'immediate',issueClosed:false,requests:[],saves:[],fail:null,pushes:0,commitMessage:'Refs #25'};
+ const world={remote:existing?head:null,local:head,pr:existing,title:'Fix the Parser',body:'Refs #25',draft:false,merged:false,attempt:1,runStatus:'completed',runConclusion:'success',checkStatus:'completed',checkConclusion:'success',checkApp:10,feedback:[],requiredApp:10,queue:false,async:'immediate',issueClosed:false,requests:[],saves:[],fail:null,pushes:0,commitMessage:'Refs #25'};
  const save=()=>world.saves.push(structuredClone(state));
  function enqueue(s,event){if(s.seen.includes(event.deliveryId))return;s.seen.push(event.deliveryId);s.pending.push({key:event.deliveryId,event});}
  const git=(cwd,args)=>{switch(args[0]){case'branch':return'feature/task';case'rev-parse':return world.local;case'status':return world.dirty?'dirty':'';case'remote':return'https://github.com/owner/repo.git';case'merge-base':return'';case'log':return world.commitMessage;default:throw Error('Unexpected fixture git '+args);}};
@@ -22,7 +22,7 @@ function fixture({existing=true,head=a}={}){
    if(pathname.endsWith('/statuses'))return response(200,[]);
    if(pathname.endsWith('/check-runs'))return response(200,{check_runs:[{id:100,name:'ci',app:{id:world.checkApp},head_sha:world.remote,status:world.checkStatus,conclusion:world.checkConclusion,started_at:'2026-01-01T00:00:00Z'}]});
    if(pathname.endsWith('/actions/runs'))return response(200,{workflow_runs:[{id:50,workflow_id:1,run_attempt:world.attempt,head_sha:world.remote,status:world.runStatus,conclusion:world.runConclusion}]});
-   if(pathname.endsWith('/pulls/7'))return response(200,{number:7,node_id:'PR_fixture',html_url:'https://github.com/owner/repo/pull/7',head:{sha:world.remote,ref:'feature/task',repo:{full_name:'owner/repo'}},base:{ref:'main',sha:world.merged?c:b},body:world.body,title:'Fix the Parser',draft:world.draft,state:world.merged?'closed':'open',merged:world.merged,merge_commit_sha:world.merged?c:null,mergeable_state:'clean'});
+   if(pathname.endsWith('/pulls/7'))return response(200,{number:7,node_id:'PR_fixture',html_url:'https://github.com/owner/repo/pull/7',head:{sha:world.remote,ref:'feature/task',repo:{full_name:'owner/repo'}},base:{ref:'main',sha:world.merged?c:b},body:world.body,title:world.title,draft:world.draft,state:world.merged?'closed':'open',merged:world.merged,merge_commit_sha:world.merged?c:null,mergeable_state:'clean'});
    if(pathname.endsWith('/pulls'))return response(200,world.pr?[{number:7,body:world.body}]:[]);
    if(pathname.endsWith('/issues/25'))return response(200,{state:world.issueClosed?'closed':'open'});
    if(pathname.includes('/merge-async/')){if(world.async==='merged')world.merged=true;return response(200,{status:world.async,details:{uuid,expected_head_sha:world.remote,bypass_rules:world.bypassRules===true}});}
@@ -181,6 +181,29 @@ await test('full-SHA checks, app identities and same-head attempts are authorita
 await test('feedback edits and lost notifications reconcile durably without duplicate dispatch',async()=>{const f=fixture();await f.backend.reconcile(f.state);f.world.feedback=[{id:1,body:'UNTRUSTED FEEDBACK',updated_at:'time',user:{login:'owner'}}];await f.backend.reconcile(f.state);const count=f.state.pending.length;assert(count>=1);f.consume();await f.backend.reconcile(f.state);assert.equal(f.state.pending.length,0);f.world.feedback[0].body='Edited same-timestamp feedback';await f.backend.reconcile(f.state);assert(f.state.pending.some(x=>x.event.data.body==='Edited same-timestamp feedback'));});
 await test('only coordinator can accept or merge; newer heads invalidate review',async()=>{const f=fixture();await f.backend.reconcile(f.state);await assert.rejects(f.backend.advance(f.state,{head:a},{role:'implementer'}),/coordinator/);f.world.remote=c;await f.backend.reconcile(f.state);assert.equal(f.state.github.snapshot.head,c);assert(f.state.pending.length);assert(!f.state.accepted);await assert.rejects(f.backend.advance(f.state,{head:b},{role:'coordinator'}),/another head/);});
 await test('coordinator exact-head acceptance issues one rules-enforced merge, not issue closure',async()=>{const f=fixture();await f.backend.reconcile(f.state);assert(await f.approve());assert.equal(f.state.status,'completed');assert(f.world.merged);assert(!f.world.issueClosed);assert.equal(f.world.requests.filter(x=>x.method==='PUT').length,1);assert.equal(f.state.github.writes.at(-1).kind,'merge');assert.equal(f.state.github.merge.head,a);});
+for(const method of [undefined,'merge','squash','rebase'])await test('merge request uses reviewed PR metadata for '+(method||'default method'),async()=>{
+ const f=fixture();
+ if(method)f.state.brief.github.mergeMethod=method;
+ f.world.title='Improve Parser Diagnostics';
+ await f.backend.reconcile(f.state);
+ assert(await f.approve());
+ const {body}=f.world.requests.find(x=>x.method==='PUT');
+ assert.equal(body.merge_method,method||'merge');
+ if(method==='rebase'){
+  assert(!Object.hasOwn(body,'commit_title'));
+  assert(!Object.hasOwn(body,'commit_message'));
+ }else{
+  assert.equal(body.commit_title,method==='squash'?'Improve Parser Diagnostics (#7)':'Merge pull request #7: Improve Parser Diagnostics');
+  assert.equal(body.commit_message,`Reviewed head ${a}; CX workflow ${f.state.id}.`);
+ }
+});
+await test('automatic issue-closing references in a changed PR title prevent merge dispatch',async()=>{
+ const f=fixture();
+ await f.backend.reconcile(f.state);
+ f.world.title='Improve Parser Diagnostics (Fixes #25)';
+ await assert.rejects(f.approve(),/issue-closing/);
+ assert(!f.world.requests.some(x=>x.method==='PUT'));
+});
 await test('changed check generation or pending feedback during review blocks stale approval',async()=>{const f=fixture();await f.backend.reconcile(f.state);f.world.attempt=2;assert.equal(await f.approve(),false);assert(!f.world.merged);assert.equal(f.state.status,'ready');f.consume();await f.backend.reconcile(f.state);f.world.feedback=[{id:2,body:'Late finding',updated_at:'new'}];assert.equal(await f.approve(),false);assert(!f.world.merged);});
 await test('a rejected read names its request class and documented token permission, never the URL',async()=>{
   for(const [path,label] of [['/protection','branch-protection read rejected \\(403\\); needs Administration: read'],['/check-runs','check-runs read rejected \\(403\\); needs a classic token with repo scope or gh OAuth login; fine-grained tokens cannot call the Checks API'],['/status','commit-status read rejected \\(403\\); needs Commit statuses: read'],['/actions/runs','actions-runs read rejected \\(403\\); needs Actions: read']]){
