@@ -464,19 +464,58 @@ await test('public pause/cancel finish owned descendant termination before retur
  }
  delete process.env.CX_FIXTURE_DESCENDANT;
 });
+await test('SIGKILL leaves no consumer to delegate pause or cancellation to',async()=>{
+ reset('sleep');
+ const state=fixture(),dir=path.join(storage,state.id),file=path.join(dir,'state.json');
+ const read=()=>JSON.parse(fs.readFileSync(file));
+ const child=spawn(process.execPath,[require.resolve('../container/cx-workflow'),'run',state.id],{stdio:'ignore'});
+ const exited=new Promise(resolve=>child.once('exit',resolve));
+ try{
+  for(let n=0;n<250&&!fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8').includes('"implementer"');n++)await new Promise(resolve=>setTimeout(resolve,20));
+  const worker=read().active?.pid;assert(worker&&workflow.groupAlive(worker));
+  child.kill('SIGKILL');await exited;
+  await workflow.main(['pause',state.id]);assert.equal(read().status,'paused');assert.equal(read().consumer,null);
+  assert(!fs.existsSync(path.join(dir,'control.json')));
+  // A reused PID must not receive the request either.
+  const identity=require('../container/cx-workflow-parent.cjs').processIdentity();
+  fs.writeFileSync(file,JSON.stringify({...read(),consumer:process.pid,consumerIdentity:{...identity,start:'0'}}));
+  fs.writeFileSync(path.join(dir,'consumer.lock'),String(process.pid));
+  await workflow.main(['cancel',state.id]);
+  assert.equal(read().status,'cancelled');assert(!workflow.groupAlive(worker));
+  assert(!fs.existsSync(path.join(dir,'consumer.lock')));assert(!fs.existsSync(path.join(dir,'control.json')));
+ }finally{child.kill('SIGKILL');await exited;workflow.stopLeftovers(read());}
+});
 await test('host revisions use bounded stdin, preserve the coordinator and resume only after success',async()=>{
  const state=fixture(),file=path.join(storage,state.id,'state.json'),instance='a'.repeat(32),container='b'.repeat(64);
+ const entry=path.resolve(__dirname,'../container/cx-entrypoint');
+ // Observe only the identity at the service exec boundary. Docker exec starts
+ // from the original container settings without cx-agent's exported adapter.
+ const launcher=path.join(temp,'launcher');fs.mkdirSync(launcher);
+ fs.writeFileSync(path.join(launcher,'node'),`#!/bin/sh
+case "$1" in */cx-workflow-service.cjs) exec "$NODE" -e "console.log(JSON.stringify(require(process.env.RUNTIME).captureIdentity('codex')))";; esac
+exit 1
+`,{mode:0o700});
+ const settings={...process.env,CX_SKILLS_DIR:temp,CODEX_HOME:path.join(temp,'codex'),CODEX_SQLITE_HOME:path.join(temp,'history')};
+ const service=spawnSync(path.join(path.dirname(entry),'cx-agent'),['--cx-workflow-service',state.id],
+  {encoding:'utf8',env:{...settings,PATH:launcher+path.delimiter+settings.PATH,NODE:process.execPath,RUNTIME:require.resolve('../container/cx-workflow')}});
+ assert.equal(service.status,0,service.stderr);state.identity=JSON.parse(service.stdout);
+ assert(state.identity.nativeAdapter);
  state.coordinator=randomUUID();state.status='paused';fs.writeFileSync(file,JSON.stringify(state));
  fs.writeFileSync(path.join(temp,state.id+'.service.json'),JSON.stringify({id:state.id,instance,container:'cx-workflow-'+instance}),{mode:0o600});
  const candidate=path.join(temp,'host brief.json'),calls=path.join(temp,'docker.args'),link=candidate+'.link';
  fs.writeFileSync(path.join(bin,'docker'),`#!/bin/sh
 echo "$@" >> "$CALLS"
-if [ "$1" = inspect ]; then echo "${instance} true ${container}"; exit; fi
-if [ "$2" = -i ] && [ "$3" = "${container}" ]; then shift 5; exec node "$RUNTIME" "$@"; fi
+if [ "$1" = inspect ]; then
+ case "$3" in *Id*) echo "${instance} true ${container}";; *) echo "${instance} true";; esac
+ exit
+fi
+if [ "$2" = -i ] && [ "$3" = "${container}" ]; then shift; fi
+if [ "$3" = /usr/local/bin/cx-entrypoint ]; then shift 3; exec "$ENTRY" "$@"; fi
+if [ "$5" = --after-recovery ]; then exit 0; fi
 [ "$2" = "${container}" ] && [ "$5" = --resume ]
 `,{mode:0o700});
  const run=(options=['--authorize','--resume'],source=candidate)=>spawnSync('python3',[path.resolve(__dirname,'../bin/cx-workflow-host.py'),'control',temp,'revise',state.id,'--brief',source,...options],
-  {encoding:'utf8',env:{...process.env,CALLS:calls,RUNTIME:require.resolve('../container/cx-workflow'),FIXTURE_SECRET:'fixture-private-value'}});
+  {encoding:'utf8',env:{...settings,CALLS:calls,ENTRY:entry,FIXTURE_SECRET:'fixture-private-value'}});
  const valid={...baseBrief,objective:'Private revised objective'};
  fs.writeFileSync(candidate,JSON.stringify(valid));fs.symlinkSync(candidate,link);
  assert.match(run([]).stderr,/--authorize/);assert.notEqual(run(undefined,link).status,0);
@@ -490,6 +529,12 @@ if [ "$2" = -i ] && [ "$3" = "${container}" ]; then shift 5; exec node "$RUNTIME
  fs.writeFileSync(candidate,JSON.stringify(valid));state.status='running';fs.writeFileSync(file,JSON.stringify(state));
  assert.match(run().stderr,/requires a stopped workflow/);
  state.status='paused';fs.writeFileSync(file,JSON.stringify(state));
+ const recover=()=>spawnSync('python3',[path.resolve(__dirname,'../bin/cx-workflow-host.py'),'control',temp,'recover',state.id,'--reconciled'],
+  {encoding:'utf8',env:{...settings,CALLS:calls,ENTRY:entry}});
+ fs.writeFileSync(file,JSON.stringify({...state,identity:{...state.identity,account:'other'}}));
+ for(const result of [recover(),run()])assert.match(result.stderr,/identity changed or missing/);
+ fs.writeFileSync(file,JSON.stringify(state));
+ const recovered=recover();assert.equal(recovered.status,0,recovered.stderr);
  const first=run(['--authorize']);assert.equal(first.status,0,first.stderr);
  assert.deepEqual(JSON.parse(first.stdout),{id:state.id,revision:2,status:'paused'});
  assert(!fs.readFileSync(calls,'utf8').includes('--resume'));

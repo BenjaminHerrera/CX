@@ -101,22 +101,29 @@ function startService({root,id,instance,spawnChild=spawn,runtime='/usr/local/bin
     function stopped(code,signal){
       if(child!==current)return;
       exited=true;child=null;
+      const guard=path.join(root,'recovery.lock');
+      let held=false;
       try{
         update({consumerStarted:false,consumerPid:null});
+        fs.writeFileSync(guard,String(process.pid),{flag:'wx',mode:0o600});held=true;
+        const lock=path.join(root,'consumer.lock');
+        if(fs.existsSync(lock)){
+          if(fs.readFileSync(lock,'utf8').trim()!==String(current.pid))return;
+          fs.unlinkSync(lock);
+        }
         const file=path.join(root,'state.json'),saved=JSON.parse(fs.readFileSync(file,'utf8'));
         if(saved.id!==id||terminal(saved.status)||['blocked','needs-recovery'].includes(saved.status))return;
         if(['paused','waiting-for-user'].includes(saved.status)&&!saved.active&&!saved.consumer&&!saved.watcher)return;
         if(saved.consumer&&saved.consumer!==current.pid)return;
-        const lock=path.join(root,'consumer.lock');
-        if(fs.existsSync(lock)&&fs.readFileSync(lock,'utf8').trim()!==String(current.pid))return;
         const reason=signal?'signal '+signal:'exit code '+code;
         if(saved.status==='paused'&&!saved.cancelRequested)saved.requestedControl='pause';
         saved.status='needs-recovery';saved.error='Workflow consumer exited unexpectedly ('+reason+')';
-        saved.consumer=null;saved.updated=new Date().toISOString();
+        saved.consumer=null;delete saved.consumerIdentity;saved.updated=new Date().toISOString();
         persist(file,saved);
         fs.appendFileSync(path.join(root,'events.jsonl'),JSON.stringify({at:saved.updated,kind:'consumer-exited',pid:current.pid,code,signal})+'\n',{mode:0o600});
         publish(saved);
-      }catch{console.error('Unable to record workflow consumer exit');}
+      }catch(error){if(error.code!=='EEXIST')console.error('Unable to record workflow consumer exit');}
+      finally{if(held)fs.unlinkSync(guard);}
     }
     current.once('error',error=>stopped(error.code||'unknown',null));
     current.once('exit',stopped);

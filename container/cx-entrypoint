@@ -57,6 +57,10 @@ export CX_ENV_PREFIX="$environment_prefix"
 export CX_ENV_AVAILABLE="$environment_available"
 export CX_ENV_SESSION_OVERRIDE="$session_override"
 
+if [[ "${1:-}" == --cx-workflow-control ]]; then
+    exec "$(dirname -- "${BASH_SOURCE[0]}")/cx-agent" "$@"
+fi
+
 if [[ "${1:-}" == "--cx-shell" ]]; then
     shift
     exec /usr/bin/tini -- /bin/bash "$@"

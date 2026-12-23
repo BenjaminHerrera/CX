@@ -197,6 +197,9 @@ class WorkflowTests(unittest.TestCase):
                     self.assertEqual(json.loads(output.getvalue())['service'], 'stopped')
                     host.control(directory, 'events', B)
                     self.assertTrue(output.getvalue().endswith(events.read_text()))
+                    for operation in ('pause', 'cancel', 'resume'):
+                        with self.assertRaisesRegex(ValueError, 'already terminal'):
+                            host.control(directory, operation, B)
             cid = 'b'*64
             inspect = SimpleNamespace(returncode=0, stdout=stopped.stdout+' '+cid)
             with patch.object(host.subprocess, 'run', side_effect=[inspect, SimpleNamespace(returncode=0)]) as run:

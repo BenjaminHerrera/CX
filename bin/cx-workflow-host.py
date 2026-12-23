@@ -80,7 +80,7 @@ def revision_ui(registry, workflow, request):
         payload['candidate'] = candidate
     if operation == 'apply':
         payload.update({key: request.get(key) for key in ('boot', 'revision', 'currentDigest', 'candidateDigest', 'authorize')})
-    command = ['docker', 'exec', '-i', parts[0], 'node', '/usr/local/bin/cx-workflow', 'revision-ui', workflow, operation]
+    command = ['docker', 'exec', '-i', parts[0], '/usr/local/bin/cx-entrypoint', '--cx-workflow-control', 'revision-ui', workflow, operation]
     # The runtime returns only a bounded DTO, never raw state/instructions or stderr.
     result = subprocess.run(command, input=json.dumps(payload, ensure_ascii=False), capture_output=True, text=True, timeout=30)
     if result.returncode or len(result.stdout.encode('utf-8')) > 98304:
@@ -260,6 +260,10 @@ def stored_control(workflow, operation, container_id=None):
     state = json.loads(read_regular(root/'state.json', 8*1024*1024))
     if not isinstance(state, dict) or state.get('id') != workflow:
         raise ValueError('Invalid stored workflow identity')
+    if operation in ('pause', 'cancel', 'resume'):
+        if state.get('status') in ('completed', 'cancelled'):
+            raise ValueError(f"Workflow is already terminal ({state['status']})")
+        raise ValueError('Workflow service stopped; inspect worktree/events then recover --reconciled')
     if operation == 'cleanup':
         if state.get('status') not in ('completed', 'cancelled'):
             raise ValueError('Cleanup requires a completed or cancelled workflow')
@@ -296,7 +300,7 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
     if operation in ('cleanup', 'revise'):
         template += ' {{.Id}}'
     inspected = subprocess.run(['docker', 'inspect', '--format', template, row['container']], capture_output=True, text=True, timeout=10)
-    if operation in ('status', 'events'):
+    if operation in ('status', 'events', 'pause', 'cancel', 'resume'):
         absent = inspected.returncode and re.search(r'No such (object|container):', inspected.stderr, re.I)
         if absent or (not inspected.returncode and inspected.stdout.strip() == row['instance']+' false'):
             return stored_control(workflow, operation)
@@ -307,7 +311,7 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
         if not running:
             raise ValueError('Revision requires the matching running workflow service')
         container = running.group(1)
-        result = run_control(['docker', 'exec', '-i', container, 'node', '/usr/local/bin/cx-workflow',
+        result = run_control(['docker', 'exec', '-i', container, '/usr/local/bin/cx-entrypoint', '--cx-workflow-control',
                               'revise', workflow, '--brief-stdin', '--authorize'], candidate)
         try:
             response = json.loads(result.stdout[:512])
@@ -351,7 +355,7 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
             raise ValueError('Same workflow container restart unconfirmed; inspect before retry')
     elif inspected.stdout.strip() != row['instance']+' true':
         raise ValueError('Workflow service stopped; inspect worktree/events then recover --reconciled')
-    command = ['docker', 'exec', row['container'], 'node', '/usr/local/bin/cx-workflow', operation, workflow]
+    command = ['docker', 'exec', row['container'], '/usr/local/bin/cx-entrypoint', '--cx-workflow-control', operation, workflow]
     if operation == 'resume':
         command = ['docker', 'exec', row['container'], 'node', '/usr/local/bin/cx-workflow-service.cjs', '--resume', workflow]
     if operation == 'recover':

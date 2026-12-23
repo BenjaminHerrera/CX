@@ -237,6 +237,21 @@ function assertNoGitLocks(state) {
   const locks=gitLocks(state.worktree,true);state.gitLocks=locks;if(locks.length)throw Error('Git lock present ('+locks.join(', ')+'); the owner must resolve it before any new dispatch or commit');
 }
 // /proc/PID/stat stays readable for non-dumpable processes.
+// Called under recovery.lock. A live short-lived writer (revision, resume,
+// etc.) also takes consumer.lock, but cannot consume a control request.
+function liveConsumer(lock,state) {
+  if(!fs.existsSync(lock))return false;
+  const pid=Number(fs.readFileSync(lock,'utf8'));
+  if(!Number.isSafeInteger(pid)||pid<=1)throw Error('Invalid consumer lock');
+  const current=procStat(pid);
+  if(current&&current.state!=='Z'){
+    if(state.consumer!==pid||state.consumerIdentity?.pid!==pid)
+      throw Error('Consumer is still alive or lock ownership is unverified');
+    if(parentDelivery.live(state.consumerIdentity))return true;
+  }
+  fs.unlinkSync(lock);
+  return false;
+}
 function procStat(pid) {try{const raw=fs.readFileSync('/proc/'+pid+'/stat','utf8'),fields=raw.slice(raw.lastIndexOf(')')+2).split(' ');return {state:fields[0],ppid:Number(fields[1]),pgrp:Number(fields[2]),session:Number(fields[3]),start:fields[19]};}catch(error){if(['ENOENT','ESRCH'].includes(error.code))return null;throw error;}}
 // Stop exactly this workflow's leftover processes after a crash: same-user ones
 // carrying its marker, and ones related to the recorded native launcher by
@@ -836,7 +851,7 @@ async function run(id) {
   const backendControl=setInterval(()=>{if(backend&&fs.existsSync(path.join(location(id),'control.json'))){stop.abort();childController?.abort();wake?.();}},200);
   try {
     prepareWorkflowTemp(state);
-    state.consumer = process.pid;save(state);
+    state.consumer = process.pid;state.consumerIdentity=parentDelivery.processIdentity();save(state);
     if(state.brief.github){backend=createBackend({execute,git,save,journal,enqueue,redact,signal:stop.signal,shouldStop:()=>{if(fs.existsSync(path.join(location(id),'control.json'))){stop.abort();return true;}return false;}});backend.initialize(state);}
     drain();
     const watchArgs=state.brief.watch||(backend?['github','--repo',state.github.repository,'--branch',state.github.branch,...(state.github.issue?['--issue',String(state.github.issue)]:[])]:null);
@@ -951,7 +966,7 @@ async function run(id) {
       const exited=new Promise(resolve=>watcher.once('exit',resolve));watcher.kill();
       const escalation=setTimeout(()=>watcher.kill('SIGKILL'),2000);await exited;clearTimeout(escalation);
     }
-    state.watcher=null;state.consumer=null;finishOwnership(state);try{save(state);}finally{fs.unlinkSync(lock);}
+    state.watcher=null;state.consumer=null;delete state.consumerIdentity;finishOwnership(state);try{save(state);}finally{fs.unlinkSync(lock);}
     process.removeListener('SIGTERM',interrupt);process.removeListener('SIGINT',interrupt);
   }
   return state;
@@ -1045,11 +1060,29 @@ async function main(args) {
   const lock=path.join(location(id),'consumer.lock');
   if(['pause','cancel'].includes(command)) {
     if(['completed','cancelled'].includes(state.status))throw Error('Terminal workflow cannot be changed');
-    if(fs.existsSync(lock))atomic(path.join(location(id),'control.json'),{action:command});
-    else {
-      const fd=fs.openSync(lock,'wx',0o600);fs.writeFileSync(fd,String(process.pid));fs.closeSync(fd);
-      try {state=read(id);if(['completed','cancelled'].includes(state.status))throw Error('Terminal workflow cannot be changed');state.status=command==='cancel'?'cancelled':'paused';state.requestedControl=command;if(command==='cancel'){state.cancelRequested=true;stopLeftovers(state);finishOwnership(state);}save(state);}finally{fs.unlinkSync(lock);}
-    }
+    const guard=path.join(location(id),'recovery.lock'),control=path.join(location(id),'control.json');
+    fs.writeFileSync(guard,String(process.pid),{flag:'wx',mode:0o600});
+    try {
+      state=read(id);
+      if(liveConsumer(lock,state)){
+        atomic(control,{action:command});
+        if(!fs.existsSync(control)||liveConsumer(lock,read(id)))return;
+      }
+      fs.writeFileSync(lock,String(process.pid),{flag:'wx',mode:0o600});
+      try {
+        state=read(id);
+        if(['completed','cancelled'].includes(state.status))throw Error('Terminal workflow cannot be changed');
+        state.consumer=null;delete state.consumerIdentity;
+        state.status=command==='cancel'?'cancelled':'paused';state.requestedControl=command;
+        if(command==='cancel'){
+          state.cancelRequested=true;
+          if(stopLeftovers(state).remaining)throw Error('Workflow processes survived cancellation; reconcile before retry');
+          finishOwnership(state);
+        }
+        save(state);
+        fs.rmSync(control,{force:true});
+      }finally{fs.unlinkSync(lock);}
+    }finally{fs.unlinkSync(guard);}
     return;
   }
   if(command==='revise') {
@@ -1072,13 +1105,9 @@ async function main(args) {
     let ownsConsumer=false;
     try {
       const restarted=workflowSessions.reconcileRestart(state);
-      if(fs.existsSync(lock)) {
-        const pid=Number(fs.readFileSync(lock,'utf8'));if(!Number.isSafeInteger(pid)||pid<=1)throw Error('Invalid consumer lock');
-        try {process.kill(pid,0);throw Error('Consumer is still alive');}catch(error){if(error.code!=='ESRCH')throw error;}
-        fs.unlinkSync(lock);
-      }
+      if(liveConsumer(lock,read(id)))throw Error('Consumer is still alive');
       const consumerFd=fs.openSync(lock,'wx',0o600);fs.writeFileSync(consumerFd,String(process.pid));fs.closeSync(consumerFd);ownsConsumer=true;
-      state=read(id);assertIdentity(state);
+      state=read(id);assertIdentity(state);delete state.consumerIdentity;
       if(restarted){state.consumer=null;state.watcher=null;if(state.active)state.active.pid=null;}
       const cleanupOnly=rest.includes('--cleanup-only'),abandonNative=rest.includes('--abandon-native');
       if(cleanupOnly&&(abandonNative||rest.includes('--stop-leftovers')))throw Error('--cleanup-only cannot be combined with --abandon-native or --stop-leftovers');
@@ -1155,7 +1184,7 @@ async function main(args) {
         if(state.github&&!mergePending)state.github.review=null;
       }
       if(state.active?.events)state.pending.unshift(...state.active.events);
-      state.active=null;state.status=state.cancelRequested?'cancelled':state.requestedControl==='pause'?'paused':mergePending?'waiting':'ready';state.next=reserved?'implement':'review';if(!reserved)state.dispatch=null;state.accepted=null;const previousError=state.error||null;delete state.escalation;delete state.nativeDenial;state.error=null;journal(state,'explicit-recovery',{previousError});finishOwnership(state);save(state);if(state.status!=='needs-recovery')workflowSessions.acknowledgeRestart(state);return;
+      state.consumer=null;state.active=null;state.status=state.cancelRequested?'cancelled':state.requestedControl==='pause'?'paused':mergePending?'waiting':'ready';state.next=reserved?'implement':'review';if(!reserved)state.dispatch=null;state.accepted=null;const previousError=state.error||null;delete state.escalation;delete state.nativeDenial;state.error=null;journal(state,'explicit-recovery',{previousError});finishOwnership(state);save(state);if(state.status!=='needs-recovery')workflowSessions.acknowledgeRestart(state);return;
     } finally {if(ownsConsumer)fs.unlinkSync(lock);fs.unlinkSync(recoveryLock);}
   }
   if(command==='resume') {

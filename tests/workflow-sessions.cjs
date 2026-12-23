@@ -72,6 +72,7 @@ try {
   assert.match(fs.readFileSync(log,'utf8'),/password=\[REDACTED\]\nlast diagnostic/);
   fs.writeFileSync(stateFile,JSON.stringify({...saved(),active:{id:'interrupted'}}));
   children[0].emit('exit',null,'SIGKILL');
+  assert(!fs.existsSync(path.join(serviceRoot,'consumer.lock')));
   assert.equal(saved().status,'needs-recovery');assert.match(saved().error,/SIGKILL/);
   assert.equal(saved().active.id,'interrupted');assert.equal(saved().consumer,null);
   const event=JSON.parse(fs.readFileSync(path.join(serviceRoot,'events.jsonl')));

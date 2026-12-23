@@ -279,7 +279,14 @@ decision, stops without dispatch and returns to the owner as a notice. The owner
 either declines with `cancel`, which keeps the work, or resolves it with an
 authorized brief revision followed by `resume`.
 
-Pause/cancel retain the existing owned-process-group controls. When no runtime
+Host controls use the service launcher to select the native adapter and
+environment. Recovery and revision still refuse changed account or profile
+bindings. A stopped service reports a completed or cancelled workflow as
+already terminal for pause, cancel and resume.
+
+Pause and cancel delegate only to a live consumer with the recorded process
+identity. After a crash the service clears that consumer's lock. If a stale
+lock remains, pause records the paused state directly. When no runtime
 owns the workflow, for example after a crash, `cancel` also stops that workflow's
 leftover processes. Those are same-user processes that carry its marker, or that
 are related to the recorded native launcher by ancestry, process group or

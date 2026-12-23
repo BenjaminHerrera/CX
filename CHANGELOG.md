@@ -5,6 +5,8 @@
 Planned for v2.4.0 (CX-25 issue workflows). The version and release heading are set
 during owner-authorized release preparation.
 
+- Preserve service identity for host workflow controls and make pause and
+  cancel take effect after a consumer crash.
 - Revise a stopped workflow from the host with `cx workflows revise` and
   optionally resume it without launching a separate assistant session.
 - Stop finished idle workflow services, keep host status and events available,
