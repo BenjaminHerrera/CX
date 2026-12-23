@@ -81,6 +81,13 @@ function validateBrief(brief) {
   validateGitHub(brief);
   if (!['codex','claude'].includes(brief.platform)) throw Error('Select codex or claude');
   nativeSpawn.validate(brief);
+  const {limits} = brief;
+  if (limits !== undefined) {
+    if (!limits || typeof limits !== 'object' || Array.isArray(limits) || Object.keys(limits).some(key => key !== 'actionSeconds'))
+      throw Error('Brief limits must be an object containing only actionSeconds');
+    if (!Number.isInteger(limits.actionSeconds) || limits.actionSeconds < 60 || limits.actionSeconds > 3600)
+      throw Error('limits.actionSeconds must be an integer from 60 through 3600');
+  }
   if (process.env.CX_AGENT && brief.platform !== process.env.CX_AGENT) throw Error('Workers must use the selected platform');
   if(brief.platform!=='codex' && brief.sandbox!==undefined || brief.platform!=='claude' && brief.permissionMode!==undefined)throw Error('Permission policy does not match platform');
   if(brief.sandbox!==undefined && !['read-only','workspace-write','danger-full-access'].includes(brief.sandbox))throw Error('Invalid Codex sandbox policy');
@@ -308,7 +315,14 @@ function reapedGeneration(state, launcher, restarted=false) {
   }
   return {launcher:{pid:launcher.pid,start:launcher.start},sameBoot,formerNamespace,restartVerified:!!restarted,launcherLive:false,groupLive:false,markedProcesses:0,scannedProcesses:scanned,uninspectableUnrelated:unrelated};
 }
-async function execute(argv, {cwd, input = '', signal, timeout = 300000, onSpawn, onStdout, onInput, workflowId, outputLimit = LIMIT} = {}) {
+function actionTiming(brief, role) {
+  const seconds = brief.limits?.actionSeconds ?? (role === 'coordinator' ? 300 : 900);
+  return {
+    timeout: seconds * 1000,
+    timeoutMessage: `Action runtime limit reached (${seconds} s); raise limits.actionSeconds with an authorized brief revision`
+  };
+}
+async function execute(argv, {cwd, input = '', signal, timeout = 300000, timeoutMessage = 'Action runtime limit reached', onSpawn, onStdout, onInput, workflowId, outputLimit = LIMIT} = {}) {
   if(!Number.isSafeInteger(outputLimit)||outputLimit<1||outputLimit>NATIVE_STREAM_LIMIT)throw Error('Output limit must be bounded at 2 MiB or less');
   if(signal?.aborted)throw Error('Action interrupted; reconcile before recovery');
   return new Promise((resolve,reject)=>{
@@ -320,7 +334,7 @@ async function execute(argv, {cwd, input = '', signal, timeout = 300000, onSpawn
       try {process.kill(-child.pid,'SIGTERM');}catch{}
       killTimer=setTimeout(()=>{try{process.kill(-child.pid,'SIGKILL');}catch{}},2000);
     };
-    const timer=setTimeout(()=>{failure=Error('Action runtime limit reached');terminate();},timeout);
+    const timer=setTimeout(()=>{failure=Error(timeoutMessage);terminate();},timeout);
     const abort=()=>{failure=Error('Action interrupted; reconcile before recovery');terminate();};
     signal?.addEventListener('abort',abort,{once:true});if(signal?.aborted)abort();
     if(onInput)child.stdout.setEncoding('utf8');
@@ -483,7 +497,7 @@ async function native(state, role, context, signal) {
         if(role==='dispatcher'&&!spawnConfig.batch)childTimer=setInterval(()=>{try{if(!spawnChild)observeChild();}catch(error){claudePollError ||= error;claudeFail?.(error);}},25);
       }
     }
-    const response=await execute(args,{cwd:state.worktree,input:prompt(state,role,context),signal,workflowId:state.id,outputLimit:NATIVE_STREAM_LIMIT,...((claudeProtocol||spawnConfig?.batch)?{onInput:(stdin,fail)=>{claudeFail=fail;if(claudeProtocol)claudeProtocol.start(stdin,fail);else stdin.end(prompt(state,role,context));}}:{}),onSpawn:pid=>{state.active.pid=pid;if(spawnConfig){spawnConfig.launcher=parentDelivery.processIdentity(pid);if(!spawnConfig.launcher)throw Error('Native launch identity unavailable');atomic(spawnFile,spawnConfig);}save(state);},onStdout:chunk=>{
+    const response=await execute(args,{...actionTiming(state.brief,role),cwd:state.worktree,input:prompt(state,role,context),signal,workflowId:state.id,outputLimit:NATIVE_STREAM_LIMIT,...((claudeProtocol||spawnConfig?.batch)?{onInput:(stdin,fail)=>{claudeFail=fail;if(claudeProtocol)claudeProtocol.start(stdin,fail);else stdin.end(prompt(state,role,context));}}:{}),onSpawn:pid=>{state.active.pid=pid;if(spawnConfig){spawnConfig.launcher=parentDelivery.processIdentity(pid);if(!spawnConfig.launcher)throw Error('Native launch identity unavailable');atomic(spawnFile,spawnConfig);}save(state);},onStdout:chunk=>{
       if(claudePollError)throw claudePollError;
       if(claudeProtocol){claudeProtocol.feed(chunk);return;}
       if(cli!=='codex')return;stream+=chunk;
@@ -1025,5 +1039,5 @@ async function main(args) {
   }
   throw Error('Unknown workflow command');
 }
-module.exports={nativeFailure,environState,stopLeftovers,batchArguments,captureIdentity,validateBrief,prompt,accept,enqueue,native,capabilities,execute,groupAlive,run,main,revisionUI,briefDigest};
+module.exports={actionTiming,nativeFailure,environState,stopLeftovers,batchArguments,captureIdentity,validateBrief,prompt,accept,enqueue,native,capabilities,execute,groupAlive,run,main,revisionUI,briefDigest};
 if(require.main===module)main(process.argv.slice(2)).catch(error=>{console.error('cx-workflow: '+(process.argv[2]==='revision-ui'?'Sessions revision unavailable; inspect/reconcile before a fresh preview':redact(error.message)));process.exitCode=1;});

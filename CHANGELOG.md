@@ -5,6 +5,8 @@
 Planned for v2.4.0 (CX-25 issue workflows). The version and release heading are set
 during owner-authorized release preparation.
 
+- Allow workflow briefs to set `limits.actionSeconds` for model turns. Implementation
+  now defaults to 15 minutes and coordinator review stays at 5 minutes.
 - Add a Workflows filter to the Sessions menu (`All` by default, `Hide`, or
   `Only`). The menu prefixes workflow sessions with `[CX-WORKFLOW]` without
   changing their saved names.

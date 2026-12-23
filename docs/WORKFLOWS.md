@@ -99,6 +99,18 @@ Existing project instructions are preserved. Rebuild the image for this feature;
 older Codex configurations should incorporate the short workflow guidance from
 `config/config.toml` or load the skill directly.
 
+### Action Time Limits
+
+Each implementation turn defaults to 900 seconds, including native dispatch.
+Each coordinator review turn defaults to 300 seconds. To override both, add
+`"limits": {"actionSeconds": 1200}` to the brief. The optional `limits` object
+accepts only `actionSeconds`, an integer from 60 through 3600. Checks, GitHub
+requests and capability probes keep their separate time limits.
+
+If a turn times out, inspect the interrupted work before recovery. To raise the
+limit while stopped, update the brief and use
+`cx-workflow revise ID --brief FILE --authorize` with owner authorization.
+
 ## Lifecycle and Evidence
 
 Use `cx-workflow list`, `status ID` and `events ID` for inspectable state,

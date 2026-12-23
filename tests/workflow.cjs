@@ -312,11 +312,26 @@ await test('watcher durable spool retains replay identity and repeated transitio
  const replayed=fs.readFileSync(spool,'utf8').trim().split('\n').map(JSON.parse).filter(x=>x.deliveryId===records[0].deliveryId);assert.equal(replayed.length,2);
  const state=fixture();assert(workflow.enqueue(state,replayed[0]));assert(!workflow.enqueue(state,replayed[1]));
 });
+await test('action limits accept only integer seconds in the supported range',()=>{
+ for(const actionSeconds of [60,1200,3600])workflow.validateBrief({...baseBrief,limits:{actionSeconds}});
+ for(const limits of [null,[],60,{}, {actionSeconds:60,extra:true},...[59,3601,60.5,'60',null,true].map(actionSeconds=>({actionSeconds}))])
+  assert.throws(()=>workflow.validateBrief({...baseBrief,limits}),/limits/);
+});
+await test('model actions select review and implementation limits and report the revision remedy',async()=>{
+ for(const [role,seconds] of [['coordinator',300],['implementer',900],['dispatcher',900]]){
+  assert.equal(workflow.actionTiming(baseBrief,role).timeout,seconds*1000);
+  assert.equal(workflow.actionTiming({...baseBrief,limits:{actionSeconds:1200}},role).timeout,1200000);
+ }
+ const timing=workflow.actionTiming(baseBrief,'dispatcher');
+ await assert.rejects(workflow.execute([process.execPath,'-e','setInterval(()=>{},1000)'],{...timing,timeout:10}),
+  {message:'Action runtime limit reached (900 s); raise limits.actionSeconds with an authorized brief revision'});
+});
 await test('read-only brief validation records original instructions without dispatch',async()=>{
  const ancestor=path.join(temp,'AGENTS.md');fs.writeFileSync(ancestor,'Original ancestor instructions');
- const briefFile=path.join(temp,'validate.json');fs.writeFileSync(briefFile,JSON.stringify(baseBrief));
+ const briefFile=path.join(temp,'validate.json');fs.writeFileSync(briefFile,JSON.stringify({...baseBrief,limits:{actionSeconds:600}}));
  const before=fs.readdirSync(storage);const inputBefore=fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8');let validated;
  const output=console.log;console.log=text=>validated=JSON.parse(text);try{await workflow.main(['validate','--brief',briefFile]);}finally{console.log=output;}
+ assert.deepEqual(validated.brief.limits,{actionSeconds:600});
  assert.equal(validated.base,head);assert(validated.instructions.some(x=>x.path===ancestor));assert.deepEqual(fs.readdirSync(storage),before);assert.equal(fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8'),inputBefore);
  const state=fixture();state.instructions=validated.instructions;assert(workflow.prompt(state,'implementer',{}).includes(ancestor));assert(!workflow.prompt(state,'implementer',{}).includes('Original ancestor instructions'));
  fs.writeFileSync(ancestor,'Changed');assert.throws(()=>workflow.prompt(state,'implementer',{}),/instructions changed/);fs.unlinkSync(ancestor);
@@ -376,9 +391,10 @@ await test('public pause/cancel finish owned descendant termination before retur
 });
 await test('explicit brief revisions retain context and pending intents while invalidating acceptance',async()=>{
  const brief={...baseBrief,actions:['implement','check','push','merge'],github:{repository:'owner/repo',branch:'feature/task',pr:7,requiredChecks:[]}};const state=fixture(brief);state.coordinator='11111111-1111-1111-1111-111111111111';state.github={intent:{id:'unknown-write',kind:'merge'},review:{head}};state.accepted={head};state.checks=[{name:'node',head,code:0}];state.pending=[{key:'feedback',event:{event:'review'}}];state.status='needs-recovery';fs.writeFileSync(path.join(storage,state.id,'state.json'),JSON.stringify(state));
- const revised={...brief,acceptance:['Clarified scope'],actions:['implement','check','push','merge']};const file=path.join(temp,'revision.json');fs.writeFileSync(file,JSON.stringify(revised));await assert.rejects(workflow.main(['revise',state.id,'--brief',file]),/authorize/);
+ const revised={...brief,limits:{actionSeconds:1800},acceptance:['Clarified scope'],actions:['implement','check','push','merge']};const file=path.join(temp,'revision.json');fs.writeFileSync(file,JSON.stringify(revised));await assert.rejects(workflow.main(['revise',state.id,'--brief',file]),/authorize/);
  const output=console.log;console.log=()=>{};try{await workflow.main(['revise',state.id,'--brief',file,'--authorize']);}finally{console.log=output;}
  const updated=JSON.parse(fs.readFileSync(path.join(storage,state.id,'state.json')));assert.equal(updated.revision,2);assert.equal(updated.coordinator,state.coordinator);assert.equal(updated.pending.length,1);assert.equal(updated.github.intent.id,'unknown-write');assert.equal(updated.status,'needs-recovery');assert.equal(updated.accepted,null);assert.equal(updated.github.review,null);assert.deepEqual(updated.checks,[]);assert(fs.existsSync(path.join(storage,state.id,'revisions','1.json')));
+ assert.deepEqual(updated.brief.limits,revised.limits);
  fs.writeFileSync(file,JSON.stringify({...revised,github:{...revised.github,pr:8}}));await assert.rejects(workflow.main(['revise',state.id,'--brief',file,'--authorize']),/retarget/);
 });
 await test('managed narrative preview binds revision, digest, service and every protected field',async()=>{
