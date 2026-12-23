@@ -69,7 +69,7 @@ function recoverable(){const runtime=require('../container/cx-workflow');process
   await check('single Codex unknown outcomes refuse, then abandon only after a verified reap',async()=>{const saved={...process.env};try{
     for(const [window,extra] of [['before-native-start',{}],['child-started',{child:randomUUID()}],['parent-completed',{child:randomUUID(),parentCompleted:true,waitObserved:true}]]){
       const f=fixture(),r=recoverable();assert.equal(call(f.event).status,0);r.interrupt(extra);const before=fs.readFileSync(f.intent);
-      await assert.rejects(r.recover(),/unresolved/);await assert.rejects(r.recover('--abandon-native'),/still live/);assert.equal(r.events().length,0);
+      await assert.rejects(r.recover(),/Consumed native worker without validated completion.*owner.*--abandon-native.*unresolved/);await assert.rejects(r.recover('--abandon-native'),/still live/);assert.equal(r.events().length,0);
       config.launcher=await reaped();save();await r.recover('--abandon-native');
       const s=r.saved(),[event]=r.events();assert.equal(r.events().length,1);assert.equal(s.active,null);assert.equal(s.status,'ready');assert.equal(s.next,'review');assert.equal(s.corrections,2);assert.equal(s.nativeAbandonment.window,window);
       assert.equal(event.window,window);assert.equal(event.platform,'codex');assert.deepEqual(event.slots,[{name:'implementer',consumed:true,toolUseId:f.event.tool_use_id,started:window!=='before-native-start',stopped:null}]);assert.equal(event.liveness.launcherLive,false);

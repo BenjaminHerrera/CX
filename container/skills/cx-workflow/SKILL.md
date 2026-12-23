@@ -67,7 +67,8 @@ base, native account/profile and GitHub target identity cannot migrate.
 Use `pause ID` or `cancel ID` for this workflow only. After interruption inspect
 recorded actions, worker process groups and dirty work before `recover ID
 --reconciled`, then `run ID`. Recovery never automatically replays an uncertain
-action. Existing task identity records prevent starting a second coordinator;
+action. Check status for consumer.log after consumer death. Host recovery restarts runnable workflows only.
+Existing task identity records prevent starting a second coordinator;
 continue the existing workflow instead. Run, resume and recovery require the
 original selected platform/account/auth mode and native home/profile context.
 For a stopped terminal workflow with retained history claims, use `recover ID

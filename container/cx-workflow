@@ -983,7 +983,9 @@ async function main(args) {
   if(command==='list') {console.log(JSON.stringify(fs.existsSync(root())?fs.readdirSync(root()).filter(x=>/^[a-f0-9-]{36}$/.test(x)).map(x=>{const s=read(x);return {id:x,status:s.status,platform:s.brief.platform,role:'coordinator',worktree:s.worktree};}):[],null,2));return;}
   if(command==='revision-ui'){console.log(JSON.stringify(revisionUI(id,rest[0],await readRevisionInput())));return;}
   let state=read(id);
-  if(command==='status'){console.log(JSON.stringify({...state,gitLocks:gitLocks(state.worktree)},null,2));return;}
+  if(command==='status'){
+    const log=path.join(location(id),'consumer.log');
+    console.log(JSON.stringify({...state,consumerLog:fs.existsSync(log)?log:undefined,gitLocks:gitLocks(state.worktree)},null,2));return;}
   if(command==='events'){process.stdout.write(fs.readFileSync(path.join(location(id),'events.jsonl'),'utf8'));return;}
   if(command==='run'){console.log(JSON.stringify(await run(id),null,2));return;}
   const lock=path.join(location(id),'consumer.lock');
@@ -1069,7 +1071,12 @@ async function main(args) {
       // Only a committed, unlaunched action can reuse the coordinator's existing verdict.
       let reverifyError=null;if(!abandonment)try{await reverifyCompletion(state);}catch(error){reverifyError=error;}
       if(!abandonment)resumeProvenCommit(state);
-      let nativeCompletion=null;if(!abandonment)try{nativeCompletion=nativeSpawn.completion(state);}catch(error){if(reverifyError)error.message+='; read-only completion re-verification: '+String(reverifyError.message).slice(0,200);throw error;}if(nativeCompletion){state.implemented=true;state.report=nativeCompletion.report;
+      let nativeCompletion=null;if(!abandonment)try{nativeCompletion=nativeSpawn.completion(state);}catch(error){
+        // Only suggest abandonment when the retained evidence establishes consumption.
+        let consumed=false;
+        try{nativeSpawn.abandonable(state);consumed=true;}catch{}
+        if(consumed)error.message='Consumed native worker without validated completion. Only the owner may use --abandon-native after verifying the generation has stopped. '+error.message;
+        if(reverifyError)error.message+='; read-only completion re-verification: '+String(reverifyError.message).slice(0,200);throw error;}if(nativeCompletion){state.implemented=true;state.report=nativeCompletion.report;
         // A validated single-worker completion whose runtime commit was refused is committed now.
         if(!state.active.nativeSpawn?.batch&&git(state.worktree,['status','--porcelain']))recordRuntimeCommit(state,nativeBatch.runtimeCommit(state.worktree,{message:runtimeMessage(state)}),null);}
       // A recorded default implementer result whose runtime commit was refused is committed now.
@@ -1108,5 +1115,5 @@ async function main(args) {
   }
   throw Error('Unknown workflow command');
 }
-module.exports={shortTemp,actionTiming,nativeFailure,environState,stopLeftovers,batchArguments,captureIdentity,validateBrief,prompt,accept,enqueue,native,capabilities,execute,groupAlive,run,main,revisionUI,briefDigest};
+module.exports={redact,shortTemp,actionTiming,nativeFailure,environState,stopLeftovers,batchArguments,captureIdentity,validateBrief,prompt,accept,enqueue,native,capabilities,execute,groupAlive,run,main,revisionUI,briefDigest};
 if(require.main===module)main(process.argv.slice(2)).catch(error=>{console.error('cx-workflow: '+(process.argv[2]==='revision-ui'?'Sessions revision unavailable; inspect/reconcile before a fresh preview':redact(error.message)));process.exitCode=1;});

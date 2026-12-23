@@ -784,6 +784,13 @@ without a distinct data-root identity cannot be detected and is unsupported.
 New managed workflows bind `CX_WORKFLOW_CONTEXT`, refusing a different mapped
 data root before dispatch or recovery; credential/provider identity is not inferred.
 
+If the managed consumer exits unexpectedly, the service records the exit
+code or signal in `needs-recovery` and journals `consumer-exited`. It retains
+interrupted work for inspection. Status shows the path to `consumer.log` in
+workflow storage. This owner-only log keeps up to 256 KiB of redacted stdout
+and stderr, dropping old output and omitting oversized lines. Host control
+failures include a bounded, redacted line from the container when available.
+
 After a restart, inspect `status`, `events`, child processes and dirty work.
 `recover ID --reconciled` refuses a live recorded consumer or worker group,
 requeues interrupted observations and invalidates acceptance. An interrupted action
@@ -792,7 +799,10 @@ A verified restart of the same service invalidates only PIDs from its former
 namespace; direct `run` refuses the restart marker until explicit recovery verifies
 service instance/boot, native groups, history ownership and external writes. The
 marker is acknowledged only after recovery state is durably saved.
-Then `run ID` continues; it does not automatically replay the interrupted action.
+After in-container recovery, use `run ID` to continue. Host
+`cx workflows recover ID [PROJECT] --reconciled` starts the consumer when
+reconciliation leaves it ready or waiting with no interrupted action. A paused
+workflow stays paused until explicit resume. Neither path replays uncertain work.
 If the coordinator saved an implementation dispatch but no action intent was yet
 started, recovery preserves that reserved dispatch without charging another
 correction. The reservation must match the exact head, brief revision, coordinator

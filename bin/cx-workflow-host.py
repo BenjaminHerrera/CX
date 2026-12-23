@@ -216,6 +216,19 @@ class Handler(socketserver.StreamRequestHandler):
         self.wfile.write((json.dumps(response)+'\n').encode())
 
 
+def run_control(command):
+    result = subprocess.run(command, capture_output=True, text=True, errors='replace', timeout=30)
+    if result.returncode:
+        detail = result.stderr or result.stdout or ''
+        for key, value in os.environ.items():
+            if key.endswith(('TOKEN', 'SECRET', 'PASSWORD', 'API_KEY')) and len(value) >= 8:
+                detail = detail.replace(value, '[REDACTED]')
+        detail = re.sub(r'sk-[\w-]{8,}|gh[pousr]_\w{8,}|github_pat_\w{8,}|bearer\s+\S+|(?:api[_-]?key|access[_-]?token|password|secret)\s*[:=]\s*\S+', '[REDACTED]', detail, flags=re.I)
+        detail = ' '.join(''.join(c if c.isprintable() else ' ' for c in detail).split())[:480]
+        message = 'Workflow control failed; inspect status before retry; no automatic replay'
+        raise ValueError(message + (': ' + detail if detail else ''))
+
+
 def control(registry, operation, workflow, reconciled=False, cleanup_only=False, abandon_native=False, stop_leftovers=False):
     if not UUID.fullmatch(workflow) or operation not in ('status', 'events', 'pause', 'cancel', 'resume', 'recover'):
         raise ValueError('Invalid workflow control')
@@ -277,9 +290,9 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
             command += ['--abandon-native']
     if operation == 'status' or operation == 'events':
         return subprocess.call(command)
-    result = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
-    if result.returncode:
-        raise ValueError('Workflow control failed; inspect status before retry; no automatic replay')
+    run_control(command)
+    if operation == 'recover' and not cleanup_only:
+        run_control(['docker', 'exec', row['container'], 'node', '/usr/local/bin/cx-workflow-service.cjs', '--after-recovery', workflow])
     return 0
 
 
