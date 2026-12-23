@@ -464,6 +464,26 @@ await test('public pause/cancel finish owned descendant termination before retur
  }
  delete process.env.CX_FIXTURE_DESCENDANT;
 });
+await test('cancel during paused consumer watcher shutdown is applied before ownership release',async()=>{
+ reset('sleep');
+ const state=fixture({...baseBrief,watch:['local','--cmd','true']}),dir=path.join(storage,state.id);
+ const read=()=>JSON.parse(fs.readFileSync(path.join(dir,'state.json')));
+ const {ChildProcess}=require('node:child_process'),kill=ChildProcess.prototype.kill;
+ let cancellation;
+ ChildProcess.prototype.kill=function(signal){
+  if(!signal&&this.pid===read().watcher)cancellation=workflow.main(['cancel',state.id]);
+  return kill.call(this,signal);
+ };
+ try{
+  const running=workflow.run(state.id);
+  assert(read().watcher);
+  await workflow.main(['pause',state.id]);
+  const result=await running;
+  assert(cancellation);await cancellation;
+  assert.equal(result.status,'cancelled');assert.equal(read().status,'cancelled');
+  for(const name of ['control.json','consumer.lock','recovery.lock'])assert(!fs.existsSync(path.join(dir,name)));
+ }finally{ChildProcess.prototype.kill=kill;}
+});
 await test('SIGKILL leaves no consumer to delegate pause or cancellation to',async()=>{
  reset('sleep');
  const state=fixture(),dir=path.join(storage,state.id),file=path.join(dir,'state.json');

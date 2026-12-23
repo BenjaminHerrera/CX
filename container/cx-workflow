@@ -236,6 +236,19 @@ function gitLocks(worktree, strict=false) {
 function assertNoGitLocks(state) {
   const locks=gitLocks(state.worktree,true);state.gitLocks=locks;if(locks.length)throw Error('Git lock present ('+locks.join(', ')+'); the owner must resolve it before any new dispatch or commit');
 }
+// Shutdown can overlap a control writer. Wait for its short critical section,
+// but surface a stuck recovery lock for explicit reconciliation.
+async function withShutdownGuard(root,finish) {
+  const guard=path.join(root,'recovery.lock'),deadline=Date.now()+10000;
+  for(;;){
+    try{fs.writeFileSync(guard,String(process.pid),{flag:'wx',mode:0o600});break;}
+    catch(error){
+      if(error.code!=='EEXIST'||Date.now()>=deadline)throw error;
+      await new Promise(resolve=>setTimeout(resolve,25));
+    }
+  }
+  try{finish();}finally{fs.unlinkSync(guard);}
+}
 // /proc/PID/stat stays readable for non-dumpable processes.
 // Called under recovery.lock. A live short-lived writer (revision, resume,
 // etc.) also takes consumer.lock, but cannot consume a control request.
@@ -966,7 +979,23 @@ async function run(id) {
       const exited=new Promise(resolve=>watcher.once('exit',resolve));watcher.kill();
       const escalation=setTimeout(()=>watcher.kill('SIGKILL'),2000);await exited;clearTimeout(escalation);
     }
-    state.watcher=null;state.consumer=null;delete state.consumerIdentity;finishOwnership(state);try{save(state);}finally{fs.unlinkSync(lock);}
+    // A control may have arrived while the watcher was stopping. Close
+    // delegation only after consuming it, without an intervening writer.
+    await withShutdownGuard(location(id),()=>{
+      const control=path.join(location(id),'control.json');
+      if(fs.existsSync(control)){
+        const {action}=JSON.parse(fs.readFileSync(control,'utf8'));
+        if(state.status==='needs-recovery'||state.github?.intent){
+          state.status='needs-recovery';state.requestedControl=state.cancelRequested?'cancel':action;
+          state.cancelRequested=state.requestedControl==='cancel';
+        }else if(!['completed','cancelled'].includes(state.status)){
+          state.status=action==='cancel'?'cancelled':'paused';
+        }
+        fs.unlinkSync(control);
+      }
+      state.watcher=null;state.consumer=null;delete state.consumerIdentity;finishOwnership(state);
+      try{save(state);}finally{fs.unlinkSync(lock);}
+    });
     process.removeListener('SIGTERM',interrupt);process.removeListener('SIGINT',interrupt);
   }
   return state;
@@ -1064,7 +1093,10 @@ async function main(args) {
     fs.writeFileSync(guard,String(process.pid),{flag:'wx',mode:0o600});
     try {
       state=read(id);
+      if(['completed','cancelled'].includes(state.status))throw Error('Terminal workflow cannot be changed');
       if(liveConsumer(lock,state)){
+        if(command==='pause'&&fs.existsSync(control)&&JSON.parse(fs.readFileSync(control,'utf8')).action==='cancel')
+          throw Error('Cancellation already pending');
         atomic(control,{action:command});
         if(!fs.existsSync(control)||liveConsumer(lock,read(id)))return;
       }
@@ -1201,5 +1233,5 @@ async function main(args) {
   }
   throw Error('Unknown workflow command');
 }
-module.exports={redact,shortTemp,actionTiming,nativeFailure,environState,stopLeftovers,batchArguments,captureIdentity,validateBrief,prompt,accept,enqueue,native,capabilities,execute,groupAlive,run,main,revisionUI,briefDigest};
+module.exports={withShutdownGuard,redact,shortTemp,actionTiming,nativeFailure,environState,stopLeftovers,batchArguments,captureIdentity,validateBrief,prompt,accept,enqueue,native,capabilities,execute,groupAlive,run,main,revisionUI,briefDigest};
 if(require.main===module)main(process.argv.slice(2)).catch(error=>{console.error('cx-workflow: '+(process.argv[2]==='revision-ui'?'Sessions revision unavailable; inspect/reconcile before a fresh preview':redact(error.message)));process.exitCode=1;});

@@ -5,7 +5,7 @@ const path = require('node:path');
 const net = require('node:net');
 const {randomUUID} = require('node:crypto');
 const {persist,publish}=require('./cx-workflow-sessions.cjs');
-const {redact}=require('./cx-workflow');
+const {redact,withShutdownGuard}=require('./cx-workflow');
 const LOG_LIMIT=256*1024;
 
 // Redact whole lines, including secrets split across pipe reads. Discard an
@@ -97,33 +97,35 @@ function startService({root,id,instance,spawnChild=spawn,runtime='/usr/local/bin
     const operation=['paused','waiting-for-user'].includes(state.status)?'resume':'run';
     const current=spawnChild(process.execPath,[runtime,operation,id],{stdio:['ignore','pipe','pipe'],env:process.env});
     capture(root,current.stdout);capture(root,current.stderr);
-    child=current;let exited=false;
-    function stopped(code,signal){
-      if(child!==current)return;
-      exited=true;child=null;
-      const guard=path.join(root,'recovery.lock');
-      let held=false;
+    child=current;let exited=false,confirmed=false;
+    async function stopped(code,signal){
+      if(child!==current||exited)return;
+      exited=true;
       try{
         update({consumerStarted:false,consumerPid:null});
-        fs.writeFileSync(guard,String(process.pid),{flag:'wx',mode:0o600});held=true;
-        const lock=path.join(root,'consumer.lock');
-        if(fs.existsSync(lock)){
-          if(fs.readFileSync(lock,'utf8').trim()!==String(current.pid))return;
-          fs.unlinkSync(lock);
-        }
-        const file=path.join(root,'state.json'),saved=JSON.parse(fs.readFileSync(file,'utf8'));
-        if(saved.id!==id||terminal(saved.status)||['blocked','needs-recovery'].includes(saved.status))return;
-        if(['paused','waiting-for-user'].includes(saved.status)&&!saved.active&&!saved.consumer&&!saved.watcher)return;
-        if(saved.consumer&&saved.consumer!==current.pid)return;
-        const reason=signal?'signal '+signal:'exit code '+code;
-        if(saved.status==='paused'&&!saved.cancelRequested)saved.requestedControl='pause';
-        saved.status='needs-recovery';saved.error='Workflow consumer exited unexpectedly ('+reason+')';
-        saved.consumer=null;delete saved.consumerIdentity;saved.updated=new Date().toISOString();
-        persist(file,saved);
-        fs.appendFileSync(path.join(root,'events.jsonl'),JSON.stringify({at:saved.updated,kind:'consumer-exited',pid:current.pid,code,signal})+'\n',{mode:0o600});
-        publish(saved);
-      }catch(error){if(error.code!=='EEXIST')console.error('Unable to record workflow consumer exit');}
-      finally{if(held)fs.unlinkSync(guard);}
+        await withShutdownGuard(root,()=>{
+          child=null;
+          const lock=path.join(root,'consumer.lock');
+          if(fs.existsSync(lock)){
+            if(fs.readFileSync(lock,'utf8').trim()!==String(current.pid))return;
+            fs.unlinkSync(lock);
+          }
+          const file=path.join(root,'state.json'),saved=JSON.parse(fs.readFileSync(file,'utf8'));
+          if(saved.id!==id||terminal(saved.status)||['blocked','needs-recovery'].includes(saved.status))return;
+          if(['paused','waiting-for-user'].includes(saved.status)&&!saved.active&&!saved.consumer&&!saved.watcher)return;
+          // A control or recovery may have finished while cleanup waited.
+          if(confirmed&&!saved.consumer&&['ready','waiting','paused'].includes(saved.status))return;
+          if(saved.consumer&&saved.consumer!==current.pid)return;
+          const reason=signal?'signal '+signal:'exit code '+code;
+          if(saved.status==='paused'&&!saved.cancelRequested)saved.requestedControl='pause';
+          saved.status='needs-recovery';saved.error='Workflow consumer exited unexpectedly ('+reason+')';
+          saved.consumer=null;delete saved.consumerIdentity;saved.updated=new Date().toISOString();
+          persist(file,saved);
+          fs.appendFileSync(path.join(root,'events.jsonl'),JSON.stringify({at:saved.updated,kind:'consumer-exited',pid:current.pid,code,signal})+'\n',{mode:0o600});
+          publish(saved);
+        });
+      }catch{console.error('Unable to record workflow consumer exit; inspect recovery.lock and reconcile');}
+      finally{if(child===current)child=null;}
     }
     current.once('error',error=>stopped(error.code||'unknown',null));
     current.once('exit',stopped);
@@ -134,7 +136,7 @@ function startService({root,id,instance,spawnChild=spawn,runtime='/usr/local/bin
         const observed=JSON.parse(fs.readFileSync(path.join(root,'state.json'),'utf8'));
         const locked=fs.readFileSync(path.join(root,'consumer.lock'),'utf8').trim();
         if(Number.isSafeInteger(current.pid)&&current.pid>1&&observed.consumer===current.pid&&locked===String(current.pid)){
-          update({consumerStarted:true,consumerPid:current.pid});
+          confirmed=true;update({consumerStarted:true,consumerPid:current.pid});
           return {accepted:true,consumerStarted:true,pid:current.pid,instance,boot};
         }
       }catch(error){if(!['ENOENT'].includes(error.code))throw error;}

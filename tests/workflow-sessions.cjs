@@ -71,7 +71,12 @@ try {
   assert(fs.statSync(log).size<=256*1024);
   assert.match(fs.readFileSync(log,'utf8'),/password=\[REDACTED\]\nlast diagnostic/);
   fs.writeFileSync(stateFile,JSON.stringify({...saved(),active:{id:'interrupted'}}));
+  const guard=path.join(serviceRoot,'recovery.lock');
+  fs.writeFileSync(guard,String(process.pid));
   children[0].emit('exit',null,'SIGKILL');
+  assert(fs.existsSync(path.join(serviceRoot,'consumer.lock')));
+  fs.unlinkSync(guard);
+  for(let n=0;n<100&&saved().consumer;n++)await new Promise(resolve=>setTimeout(resolve,20));
   assert(!fs.existsSync(path.join(serviceRoot,'consumer.lock')));
   assert.equal(saved().status,'needs-recovery');assert.match(saved().error,/SIGKILL/);
   assert.equal(saved().active.id,'interrupted');assert.equal(saved().consumer,null);
