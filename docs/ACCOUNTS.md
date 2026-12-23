@@ -291,8 +291,8 @@ files or copies of their instruction text.
 
 Claude receives the common cx guidance as an addition to its default prompt.
 `--system-prompt-snapshot off` ensures resume renders current session guidance.
-The image defaults to Claude **2.1.323** and accepts `CX_CLAUDE_VERSION` at build
-time; `CX_CODEX_VERSION` retains its existing override. Managed Codex history
+The image pins Claude **2.1.323** and Codex **0.178.0** and accepts
+`CX_CLAUDE_VERSION` and `CX_CODEX_VERSION` overrides at build time. Managed Codex history
 requires Codex 0.169.0 or later; older versions fail before launching a session. Automatic and manual Claude
 self-updates are disabled. Incompatible images fail with a rebuild instruction.
 Claude permission bypass requires a non-root invoking UID. Claude SSH/MCP/Slurm integration reuses the existing bridge and requires the
@@ -507,7 +507,9 @@ CX_GH_TOKEN_FILE="$HOME/.config/cx/github-token" cx /path/to/project --agent cla
 From either assistant container, `gh api user --jq .login` checks GitHub
 authentication and prints the account name. Repository, issue and PR operations
 use the token's permissions. A 401 indicates rejected credentials. A 403 or
-404 can indicate that the token lacks permission or repository access.
+404 can indicate that the token lacks permission or repository access. GitHub
+workflows also read check runs, which fine-grained tokens cannot do; see
+[GitHub token permissions](WORKFLOWS.md#github-token-permissions).
 
 The file is mounted read-only in assistant containers launched by that CX
 invocation, including sessions opened through its Sessions menu and SSH-mode

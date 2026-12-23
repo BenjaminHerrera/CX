@@ -14,7 +14,7 @@ if [[ -e "$token_file" ]]; then
         printf 'cx: CX_GH_TOKEN_FILE must contain one nonempty token.\n' >&2
         exit 1
     fi
-    if [[ "${1:-}" == auth ]]; then
+    if [[ "${1:-}" == auth && "${2:-}" != git-credential ]]; then
         printf 'cx: This session uses CX_GH_TOKEN_FILE. Check access with gh api user --jq .login.\n' >&2
         exit 1
     fi

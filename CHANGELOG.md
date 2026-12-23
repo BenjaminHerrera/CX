@@ -2,6 +2,175 @@
 
 ## Unreleased
 
+Planned for v2.4.0 (CX-25 issue workflows). The version and release heading are set
+during owner-authorized release preparation.
+
+- Name a rejected GitHub read by its request class and the token permission
+  GitHub documents for it, without the URL (for example `branch-protection read
+  rejected (403); needs Administration: read`), and document the token each
+  GitHub workflow action needs. Fine-grained tokens cannot read check runs, so
+  GitHub workflows need a classic `repo` token or a `gh auth login` token.
+- Document that a workflow's service container stays running, idle, after the
+  workflow finishes, and how to remove it.
+- Accept a Codex native worker spawn whose `message` the OpenAI service returns as
+  opaque ciphertext (Codex 0.178.0 marks it `encrypted`). The guard admits only
+  the exact authorized task name and `fork_turns` with no other argument, consumes
+  the single-use intent, and records the delivered form and ciphertext digest in
+  the intent and completion proof. Every such live dispatch was previously denied.
+- Record each native guard denial in a bounded `hook-denied.json` (the failing
+  check name and tool, never tool input) and name it in the workflow error,
+  `status` (`nativeDenial`) and a `native-hook-denied` event.
+- Create the image's `/opt/cx/skills` directories at mode 0755: they were created
+  0644 by `COPY --chmod`, so the runtime user could not read the packaged
+  `cx-workflow` skill. `verify-docker.sh` now checks, as the runtime user, that the
+  skill is readable and installed into both CLIs' profiles.
+- Start `--background` workflow services under long data home paths: host
+  sockets are bound by a short name inside their directory instead of a full
+  path that can exceed the AF_UNIX limit. Keep a host handoff error in the
+  printed message and `handoff.json` (`outcome: "host-error"`), and log each
+  service launcher's startup failures and container exit code to a private,
+  bounded `<id>.service.log`.
+- Pin the image's Codex CLI to 0.178.0 (previously `latest`), the version the
+  native-worker previews require, and check offline that the Dockerfile pins,
+  build defaults and native gates agree. `verify-docker.sh` checks the built
+  image's CLI versions.
+- Redact secret environment values and token-shaped strings from workflow
+  events, the watcher spool and watch state, and the Sessions projection.
+- Escalate native usage-limit and authentication failures with a bounded reason,
+  keeping work and counters and never retrying, and redact token-shaped strings
+  from runtime errors and reports.
+- Commit what an implementer (the default exec/print implementer or a native
+  worker) leaves uncommitted from the CX runtime after a proven completion: owned paths only, staged explicitly, with hooks disabled and
+  the repository's configured identity. Ordinary Claude and Codex permissions
+  cannot commit in a linked worktree, and CX does not widen them.
+- Rescan for leftover processes forked during a stop, for up to three rounds.
+- Retry a refused runtime commit on ordinary recovery for a proven completion:
+  a default implementer's result record and batch proofs are saved before the
+  commit.
+- Let `cancel` and `recover --reconciled --stop-leftovers` stop a crashed
+  workflow's own leftover processes, verified by marker or launcher relation
+  and start time, with SIGTERM then SIGKILL, a verified reap and a journal entry.
+- Re-read empty /proc environments in workflow process scans instead of treating
+  a process mid-exec as unmarked, and let explicit recovery re-verify a Codex
+  native completion read-only when its turn evidence lagged.
+- Let a started batch worker use ordinary tools without waiting for its sibling's
+  creation. A slow second spawn previously denied the writer's own commit after
+  3.5 seconds. A later sibling's creation guard now audits the writer's history.
+- Add owner-only `recover --reconciled --abandon-native` for consumed native
+  worker intents without a validated completion. It requires a verified reap of
+  the native generation, refuses beside GitHub intents, never replays or refunds,
+  journals one event, retains commits, dirty work and Git locks, and returns to
+  coordinator review. Git locks block new dispatch and appear in status and
+  Sessions details.
+- Fix native batch ownership checks to audit merge changes against every parent
+  and preserve exact filename bytes through NUL-delimited Git records.
+- Read batch ownership history from real commit objects. Replace refs and
+  commit-graph files are ignored; grafts and shallow boundaries inside the
+  audited range are refused.
+
+- Add optional two-worker native batches with focused assignments, disjoint file
+  ownership and at most one writer in the issue worktree. Join both native
+  completions, verify committed Git changes against ownership, then run checks
+  and separate coordinator review. Unknown batches retain all intents for
+  reconciliation without replay or correction refunds; one worker stays default.
+
+- Add an opt-in Claude 2.1.323 foreground native worker preview. Audit effective
+  native hooks before prompt admission and each Agent call, retain one durable
+  spawn intent, join native lifecycle with the foreground result, and run checks
+  before separate coordinator review. Preserve native permissions and unknown
+  outcomes without replay. Custom agents and Skill activation are unsupported.
+
+- Add workflow membership and Sessions details for Claude native subagents:
+  retain their typed agent ID, coordinator UUID and tool invocation without
+  treating an agent ID as a resumable conversation or history mutation target.
+
+- Add an opt-in Codex 0.178.0 native worker preview. Authorize its invocation-only
+  spawn guard in the accepted brief; dispatch one no-history child from the same
+  coordinator, verify native lineage/completed turns, run checks and review
+  separately. Retain unresolved spawns without replay or correction refunds.
+
+- Add opt-in managed Claude owner notifications with an explicit finite launch
+  runtime. Bind the actual native session and selected profile, retain durable
+  notice attempts, and distinguish submission and response observation from
+  Codex completed-turn receipts. Expiry and unknown outcomes retain pending work.
+  Recovered offers stay armed until matching native submission evidence arrives.
+
+- Add file-based narrative brief revision in Sessions for paused workflows in the
+  current managed project/account. Review every diff page, then explicitly
+  authorize against the original service, revision and brief digests. Keep the
+  workflow paused and refuse stale previews or uncertain writes without replay.
+
+- Add optional `--parent-current` / `parent register --current` for eligible
+  Linux Codex 0.178.0 default-daemon owner turns. Verify the exact native process,
+  package, protected socket and peer before attaching, preserve that binding
+  through delivery/recovery, and refuse unavailable contexts without starting a
+  daemon. Rebuilt images include Python3 for the stdlib peer verifier.
+
+- Keep parent notification transports separate from native implementation
+  participants so delivery does not invalidate cancellation or completion, or
+  retain participant histories. Uncertain notification sends still require
+  exact process reconciliation and are never replayed automatically.
+
+- Add opt-in durable parent delivery for an explicitly registered local Unix
+  Codex remote TUI. Retain unreceived notices independently of Sessions reads,
+  wait through parent turns without model polling and verify exact native input
+  receipts. Automatic app discovery remains unavailable.
+
+- Preserve legacy pauses before service restart normalization and across repeated
+  same-instance boots. Verify older pause provenance before changing state, and
+  require explicit resume after pending or confirmed merge recovery.
+
+- Keep stopped pending-merge workflows paused or cancelled through repeated outcome
+  recovery. Require explicit resume to release a pause and prevent later merge
+  confirmation from reopening cancellation or closing its issue, including older
+  stopped-state snapshots without explicit control flags.
+
+- Add offline SIGKILL coverage for selected GitHub write/confirmation windows,
+  asynchronous outcome reconciliation and stale issue-closure authority, with
+  exact owned-child cleanup and no replay of uncertain writes.
+
+- Preserve a committed, unlaunched workflow correction through explicit recovery
+  without charging another round; bind dispatch to its reviewed head, brief,
+  coordinator and counter, and refuse stale or missing reservations. Record fresh
+  Claude coordinator UUIDs before launch so recovery resumes their own context.
+
+- Preserve completed/cancelled workflow outcomes across repeated same-instance
+  service restarts and forward explicit cleanup-only recovery from the host.
+
+- Add explicit cleanup-only recovery for stopped completed/cancelled workflows
+  interrupted before history claim release, preserving acceptance and work without
+  dispatching native actions or replaying remote writes.
+
+- Bound native workflow JSON streams separately at 2 MiB so tool transcripts
+  can accompany a bounded final answer; ordinary command/GitHub output stays
+  capped at 256 KiB and oversized native turns retain explicit recovery state.
+  Successful recovery clears the current diagnostic while preserving its audit history.
+
+- Connect workflow core to managed Sessions: stream/claim native identities,
+  protect owned history, publish bounded participant notices, hand off background
+  tasks to the independent host service and require verified restart recovery.
+
+- Add scoped GitHub workflow publishing, marked draft PRs, full-head/app-bound
+  checks and run-attempt reconciliation, coordinator-only asynchronous merge
+  with rules enforced, durable no-replay writes and full-issue closure gates.
+  Add explicit owner-authorized brief revisions; merge queues remain blocked.
+
+- Add the CX-25 local issue workflow preview: accepted briefs, isolated worktrees,
+  persistent native coordinator review, fresh implementers, bounded corrections,
+  durable watcher delivery and explicit recovery. Include managed skills for both
+  CLIs. Preserve pending coordinator feedback through implementation, complete
+  process-group shutdown before pause/cancel and bind continuation to the selected
+  account/auth/native profile context. Live subscription and host validation gates remain open.
+
+### CX-25 Sessions and Host Runtime Integration
+
+- Group issue/local-task coordinators and workers in Sessions using exact native
+  identities, bounded details, and explicit pause/cancel controls.
+- Protect workflow-owned native history independently of display projections and
+  hand authorized background workflows to separately owned host containers.
+- Keep recovery explicit and report unverified parent-turn delivery honestly.
+
+
 ## 2.3.0 — 2026-12-04
 
 - Add CX-22 session archiving and retrieval. Use `a` to archive

@@ -301,7 +301,7 @@ permission gate. A human running shell commands controls those changes directly.
 | Variable | Default for installed cx | Meaning |
 |---|---|---|
 | `CX_IMAGE` | `local/codex-isolated:latest` | Image to build and run |
-| `CX_CODEX_VERSION` | `latest` | npm package version for builds only |
+| `CX_CODEX_VERSION` | `0.178.0` | Codex npm version for builds only |
 | `CX_CLAUDE_VERSION` | `2.1.323` | Claude npm version for builds only |
 | `CX_DATA_HOME` | `~/.local/share/cx/data` | Managed profiles, shared native history and automation default |
 | `CX_GH_TOKEN_FILE` | Unset | Host token file mounted read-only for `gh` in assistant containers. See [GitHub CLI access](ACCOUNTS.md#github-cli-access). |
@@ -741,3 +741,13 @@ seconds, plus bounded startup and auth checks. The exit status is 0 when both
 checks succeed and 1 when either fails or cannot run. CX prints summaries
 instead of raw native output. The profile mounts read-only, and the check uses
 a temporary home without mounting shared session history or SQLite.
+
+
+## Issue Workflow Preview
+
+Inside a running CX container, use `cx-workflow --help`, `cx-workflow start --brief FILE --authorize --background`, `cx-workflow status ID`, `pause ID`, `resume ID`, `cancel ID` and `recover ID --reconciled`. See the [brief format, private state and limitations](WORKFLOWS.md). Local workflows produce reviewed artifacts; scoped GitHub workflows can publish drafts and perform coordinator-authorized merges with durable reconciliation.
+
+For optional Claude owner notifications, launch the managed interactive session
+with `--claude-parent-runtime SECONDS` (60..604800), then register from that owner
+using `--parent-current`. The deadline starts at launch. See
+[Claude delivery, observed responses and recovery](WORKFLOWS.md#managed-claude-owner-delivery).

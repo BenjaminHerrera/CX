@@ -5,10 +5,12 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import time
 import uuid
 from datetime import datetime, timezone
 from cx_screen import wcwidth
+from cx_workflows import read_projections, grouped, native_owned, mark_notice_read, registry_for, read_all_projections
 
 
 def clean(text):
@@ -79,6 +81,9 @@ class SessionMenu:
         self.restore_then_resume = None
         self.route_on_exit = os.environ.get('CX_SESSION_ROUTE') == '1'
         self.all_rows = None
+        self.expanded_workflows = set()
+        self.workflow_refreshed = 0
+        self.workflows = []
         self.query, self.cli_filter, self.status_filter, self.sort = '', 'All', 'Active', 'Name'
         self.control = None
         self.dense = True
@@ -89,6 +94,8 @@ class SessionMenu:
         self.live_row = None
         self.queued = None
         self.worker = None
+        self.revision = None
+        self.revision_pending_target = None
         self.lease = None
         self.deferred_notice = False
         self.decoder = codecs.getincrementaldecoder('utf-8')('replace')
@@ -107,7 +114,7 @@ class SessionMenu:
                     self.active = (agent, value.lower())
 
     def key(self, row):
-        return row['agent'], row['id']
+        return ('workflow:'+row['agent']+':'+str(row.get('workflow_context', '')) if row.get('kind') == 'workflow' else row['agent']), row['id']
 
     def selected(self):
         return self.rows[self.cursor] if self.rows else None
@@ -125,12 +132,12 @@ class SessionMenu:
             sources.setdefault(self.key(row), row)
         if self.live_row:
             sources.setdefault(self.key(self.live_row), self.live_row)
-        rows = [row for row in sources.values()
-                if (self.cli_filter == 'All' or row['agent'] == self.cli_filter.lower())
+        predicate = lambda row: ((self.cli_filter == 'All' or row['agent'] == self.cli_filter.lower())
                 and (self.status_filter == 'All' or bool(row.get('archived')) == (self.status_filter == 'Archived'))
                 and (self.include_internal or not row.get('internal'))
-                and all(term in ' '.join(str(row.get(field, '')) for field in ('name', 'agent', 'project', 'id')).casefold() for term in terms)]
-        rows.sort(key=(lambda row: str(row['name']).casefold()) if self.sort == 'Name' else (lambda row: float(row.get('updated', 0))), reverse=self.sort == 'Updated')
+                and all(term in ' '.join(str(row.get(field, '')) for field in ('name', 'agent', 'project', 'id', 'role', 'status')).casefold() for term in terms))
+        sort_key = (lambda row: str(row['name']).casefold()) if self.sort == 'Name' else (lambda row: float(row.get('updated', 0)))
+        rows = grouped(list(sources.values()), self.workflows, self.expanded_workflows, predicate, sort_key, self.sort == 'Updated')
         self.rows = rows
         self.cursor = next((i for i, row in enumerate(rows) if self.key(row) == key), min(self.cursor, max(0, len(rows)-1)))
 
@@ -143,7 +150,13 @@ class SessionMenu:
 
     def activate_selected(self):
         row = self.selected()
-        if not row or self.worker:
+        if not row:
+            return
+        if row.get('kind') == 'workflow' or row.get('workflow_owned') or native_owned(self.data_home, row['agent'], row['id']):
+            self.mode, self.target = 'workflow', dict(row)
+            mark_notice_read(registry_for(self.data_home, row.get('workflow_context')), row)
+            return
+        if self.worker:
             return
         if row.get('archived'):
             self.restore_then_resume = dict(row)
@@ -166,6 +179,8 @@ class SessionMenu:
         if self.worker:
             return
         self.operation = op
+        if op.startswith('revision-'):
+            self.revision_pending_target = values.get('id')
         if op == 'list':
             values['includeInternal'] = self.include_internal
         if op in ('archive', 'restore'):
@@ -174,9 +189,24 @@ class SessionMenu:
                 protected.add(self.active)
             values['protectedSessions'] = [dict(agent=agent,id=id) for agent,id in protected]
         try:
-            self.worker = subprocess.Popen([self.bridge.launcher[0], 'sessions', 'menu-backend'],
+            command = [self.bridge.launcher[0], 'sessions', 'menu-backend']
+            if op in ('workflow-pause', 'workflow-cancel'):
+                registry = registry_for(self.data_home, values.get('context'))
+                if registry is None:
+                    self.message = 'Workflow registry unavailable; inspect the owning workspace before control.'
+                    return
+                command = [sys.executable, str(Path(__file__).with_name('cx-workflow-host.py')), 'control-ui', str(registry), op.removeprefix('workflow-'), values['id']]
+            elif op.startswith('revision-'):
+                registry = registry_for(self.data_home, values.get('context'))
+                if registry is None or values.get('context') != os.environ.get('CX_WORKFLOW_CONTEXT'):
+                    self.revision = None
+                    self.mode = 'workflow'
+                    self.message = 'Open the owning managed project/account to revise.'
+                    return
+                command = [sys.executable, str(Path(__file__).with_name('cx-workflow-host.py')), 'revision-ui', str(registry), values['id']]
+            self.worker = subprocess.Popen(command,
                                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-            self.worker.stdin.write((json.dumps(dict(op=op, **values))+'\n').encode())
+            self.worker.stdin.write((json.dumps(dict(values, op=op.removeprefix('revision-') if op.startswith('revision-') else op), ensure_ascii=False)+'\n').encode())
             self.worker.stdin.close()
         except OSError:
             self.restore_then_resume = None
@@ -187,14 +217,32 @@ class SessionMenu:
                     pass
                 self.worker.stdout.close()
             self.worker = None
+            if op.startswith('revision-'):
+                self.revision = None
+                self.mode = 'workflow'
             self.message = 'History helper unavailable; outcome unknown. No automatic retry. The current terminals are retained.'
+            if op.startswith('revision-'):
+                self.message = self.revision_unknown()
             return
         os.set_blocking(self.worker.stdout.fileno(), False)
         self.buffer = b''
         self.started = time.monotonic()
         self.message = 'Loading...' if op == 'list' else 'Saving... Do not retry if the outcome is unknown.'
+        if op == 'revision-apply':
+            self.message = f'Authorizing {self.revision_pending_target}; do not retry an unknown outcome.'
 
     def poll(self):
+        if time.monotonic()-self.workflow_refreshed > 2:
+            self.workflow_refreshed = time.monotonic()
+            workflows = read_all_projections(self.data_home)
+            if workflows != self.workflows:
+                self.workflows = workflows
+                self.apply_filters()
+                if self.mode == 'workflow' and self.target.get('kind') == 'workflow':
+                    refreshed = next((row for row in self.rows if row.get('kind') == 'workflow' and row['id'] == self.target['id'] and row.get('workflow_context') == self.target.get('workflow_context')), None)
+                    if refreshed:
+                        self.target = dict(refreshed)
+                self.draw()
         if not self.worker:
             return
         try:
@@ -208,6 +256,11 @@ class SessionMenu:
             self.message = 'History operation timed out/exceeded its limit; outcome unknown. No automatic retry.'
             self.worker.stdout.close()
             self.worker = None
+            if self.operation.startswith('revision-'):
+                self.revision = None
+                if self.mode.startswith('revision-'):
+                    self.mode = 'workflow'
+                self.message = self.revision_unknown()
             self.draw()
             return
         if self.worker.poll() is None or chunk:
@@ -219,7 +272,22 @@ class SessionMenu:
             if response.get('error') or process.returncode:
                 raise ValueError(response.get('error', 'History operation failed.'))
             self.message = ''
-            if self.operation == 'list':
+            if self.operation.startswith('revision-'):
+                if self.operation == 'revision-preview' and self.mode == 'revision-wait' and self.revision:
+                    preview = response['preview']
+                    if preview.get('id') != self.revision['target']['id'] or not isinstance(preview.get('changes'), list) or not preview['changes']:
+                        raise ValueError('Invalid revision preview; obtain a fresh preview.')
+                    self.revision.update(response, page=0, viewed=set(), dimensions=None)
+                    self.mode = 'revision-review'
+                elif self.operation == 'revision-apply':
+                    if response.get('id') != self.revision_pending_target or not isinstance(response.get('revision'), int) or response['revision'] < 2:
+                        raise ValueError('Invalid revision acknowledgement')
+                    self.message = f"Brief {response['id']} revised to {response['revision']}; paused."
+                elif self.operation == 'revision-template':
+                    self.message = 'Private template created. Edit narrative fields, then choose r to preview.'
+                    self.revision = None
+                    self.mode = 'workflow'
+            elif self.operation == 'list':
                 if self.deferred_notice:
                     self.message = 'Removed from CX. Disk cleanup is queued until all Claude assistants exit.'
                     self.deferred_notice = False
@@ -234,7 +302,7 @@ class SessionMenu:
                         self.status_filter = 'Archived'
                         self.apply_filters()
                         self.message = 'Archived conversations available. Enter restores and resumes; u restores only; n starts fresh.'
-                    if self.opened and not eligible and self.bridge.ready and not self.bridge.local:
+                    if self.opened and not eligible and not self.workflows and self.bridge.ready and not self.bridge.local:
                         self.close(launching=True)
                         self.bridge.start_local()
                         return
@@ -249,7 +317,35 @@ class SessionMenu:
         except (ValueError, KeyError, TypeError):
             self.restore_then_resume = None
             self.message = clean(response.get('error', 'History operation failed; refresh before another action.') if 'response' in locals() else 'Invalid history response; outcome unknown. No automatic retry.')
+            if self.operation.startswith('revision-'):
+                self.revision = None
+                if self.mode.startswith('revision-'):
+                    self.mode = 'workflow'
+                self.message = self.revision_unknown()
         self.draw()
+
+    def revision_unknown(self):
+        target = self.revision_pending_target or 'unverified workflow'
+        return f'Revision for {target}: unavailable or outcome unknown. Inspect/reconcile; fresh preview required. No automatic retry.'
+
+    def revision_pages(self):
+        """ASCII JSON makes every character visible without interpreting terminal input."""
+        display = self.bridge.terminal.display
+        dimensions = (display.columns, display.lines)
+        if dimensions[0] < 40 or dimensions[1] < 14:
+            return []
+        if self.revision['dimensions'] != dimensions:
+            self.revision.update(dimensions=dimensions, viewed=set(), page=0)
+        lines = []
+        for change in self.revision['preview']['changes']:
+            lines += ['FIELD: '+change['field']]
+            for label in ('before', 'after'):
+                lines += [label.upper()+' (JSON):']
+                for line in json.dumps(change[label], ensure_ascii=True, indent=2).splitlines():
+                    lines += [line[index:index+dimensions[0]-2] for index in range(0, max(1, len(line)), dimensions[0]-2)]
+            lines += ['']
+        capacity = dimensions[1]-11
+        return [lines[index:index+capacity] for index in range(0, len(lines), capacity)]
 
     def open(self, start_if_empty=False):
         if self.opened:
@@ -298,6 +394,10 @@ class SessionMenu:
         return sorted(p.name for p in root.glob('*') if not p.is_symlink() and p.is_dir() and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', p.name))
 
     def choose(self, row, account):
+        if native_owned(self.data_home, row['agent'], row['id']):
+            self.message = 'Native context owned by workflow; inspect workflow status or reconcile ownership.'
+            self.mode = 'list'
+            return
         bridge = self.bridge
         if (self.key(row) == self.active or self.live_row and self.key(row) == self.key(self.live_row)) and bridge.local:
             self.close()
@@ -504,6 +604,12 @@ class SessionMenu:
                 pass  # Persist the request for the next maintenance call.
 
     def shutdown(self):
+        registry, owner = os.environ.get('CX_WORKFLOW_PROJECTION_DIR'), os.environ.get('CX_WORKFLOW_HOST_OWNER')
+        if registry and owner:
+            try:
+                subprocess.run([sys.executable, str(Path(__file__).with_name('cx-workflow-host.py')), 'shutdown-owner', registry, owner], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=False)
+            except (OSError, subprocess.TimeoutExpired):
+                pass  # Durable ownership remains; interruption is never replayed.
         for saved in self.saved.values():
             if saved['lease']:
                 saved['lease'].unlink(missing_ok=True)
@@ -521,9 +627,12 @@ class SessionMenu:
             self.pasting = False
             return
         if self.pasting:
-            if self.mode in ('rename', 'search') and len(packet) == 1 and packet[0] >= 32:
+            if self.mode in ('rename', 'search', 'revision-file') and len(packet) == 1 and packet[0] >= 32:
                 decoded = self.decoder.decode(packet)
-                if self.mode == 'rename':
+                if self.mode == 'revision-file':
+                    if len(self.text+decoded) <= 4096:
+                        self.text += decoded
+                elif self.mode == 'rename':
                     self.text = (self.text + decoded)[:200]
                 else:
                     self.query = clean(self.query + decoded)[:200]
@@ -584,12 +693,64 @@ class SessionMenu:
                 return
         row = self.selected()
         if packet in (b'\x1b', b'\x03') or (self.mode == 'list' and packet == b'q'):
-            if self.mode != 'list':
+            if self.mode.startswith('revision-'):
+                self.revision = None
+                self.mode = 'workflow'
+                self.message = ''
+            elif self.mode != 'list':
                 self.mode = 'list'
             else:
                 self.queued = None
                 self.close()
                 return
+        elif self.mode == 'workflow':
+            if packet in (b'p', b'c') and not self.worker and self.target.get('kind') == 'workflow':
+                self.request('workflow-pause' if packet == b'p' else 'workflow-cancel', id=self.target['id'], context=self.target.get('workflow_context'))
+            elif packet in (b'r', b't') and not self.worker and self.target.get('kind') == 'workflow':
+                if self.target.get('workflow_context') != os.environ.get('CX_WORKFLOW_CONTEXT') or self.target.get('status') != 'paused':
+                    self.message = 'Revision requires a paused workflow in the current managed project/account.'
+                else:
+                    self.revision = dict(target=dict(self.target), template=packet == b't')
+                    self.mode, self.text, self.message = 'revision-file', '', ''
+                    self.decoder.reset()
+            elif packet in (b'\r', b'\n', b'q'):
+                self.mode = 'list'
+        elif self.mode == 'revision-file':
+            if packet in (b'\r', b'\n') and self.text and not self.worker:
+                target = self.revision['target']
+                operation = 'revision-template' if self.revision['template'] else 'revision-preview'
+                self.mode = 'revision-wait'
+                self.request(operation, id=target['id'], context=target['workflow_context'], path=self.text)
+            elif packet in (b'\x7f', b'\x08'):
+                self.text = self.text[:-1]
+            elif packet == b'\x15':
+                self.text = ''
+            elif len(packet) == 1 and packet[0] >= 32 and len(self.text) < 4096:
+                self.text += self.decoder.decode(packet)
+        elif self.mode == 'revision-review':
+            pages = self.revision_pages()
+            if pages:
+                if packet in (b'n', b'\x1b[C', b'\x1b[6~'):
+                    self.revision['page'] = min(len(pages)-1, self.revision['page']+1)
+                elif packet in (b'p', b'\x1b[D', b'\x1b[5~'):
+                    self.revision['page'] = max(0, self.revision['page']-1)
+                elif packet == b'a' and len(self.revision['viewed']) == len(pages):
+                    self.mode = 'revision-confirm'
+        elif self.mode == 'revision-confirm':
+            if packet == b'y' and not self.worker:
+                pages = self.revision_pages()
+                if not pages or len(self.revision['viewed']) != len(pages):
+                    self.mode = 'revision-review'
+                    self.draw()
+                    return
+                snapshot = self.revision
+                preview, target = snapshot['preview'], snapshot['target']
+                self.mode = 'workflow'
+                self.request('revision-apply', id=target['id'], context=target['workflow_context'], candidate=snapshot['candidate'], binding=snapshot['binding'], authorize=True,
+                             **{key: preview[key] for key in ('boot', 'revision', 'currentDigest', 'candidateDigest')})
+                self.revision = None  # No authorization replay after an uncertain response.
+            elif packet == b'n':
+                self.mode = 'revision-review'
         elif self.mode == 'search':
             if packet in (b'\r', b'\n'):
                 self.mode = 'list'
@@ -629,6 +790,23 @@ class SessionMenu:
         elif not self.worker and packet == b'n':
             self.new_conversation()
         elif not self.worker and row:
+            if row.get('kind') == 'workflow':
+                if packet == b' ':
+                    if row['id'] in self.expanded_workflows:
+                        self.expanded_workflows.remove(row['id'])
+                    else:
+                        self.expanded_workflows.add(row['id'])
+                    self.apply_filters()
+                elif packet in (b'\r', b'\n'):
+                    self.activate_selected()
+                else:
+                    self.message = 'Workflow: Enter details · Space expand/collapse. History operations apply to stopped native children.'
+                self.draw()
+                return
+            if row.get('workflow_owned') and packet in (b'a', b'u', b'd', b'\x1b[3~'):
+                self.message = 'Conversation owned by workflow. Inspect workflow details before changing history.'
+                self.draw()
+                return
             if packet in (b'a', b'u'):
                 if self.key(row) == self.active or self.key(row) in self.saved or row.get('local_only'):
                     self.message = 'Exit the running assistant before archiving this conversation.'
@@ -681,6 +859,10 @@ class SessionMenu:
             lines = [lines[0], lines[1], lines[3], lines[4]]
         now = time.time()
         def metadata_text(row):
+            if row.get('kind') == 'workflow':
+                return row['agent']+' · last reported '+clean(row['status'])
+            if row.get('workflow'):
+                return clean(row.get('role'))+' · '+clean(row.get('workflow_status'))
             updated = relative_time(row['updated'], now=now)
             if width < 32:
                 updated = updated.replace('just now', 'now').replace(' ago', '').split(',')[0]
@@ -696,6 +878,8 @@ class SessionMenu:
             if self.live_row and self.key(row) == self.key(self.live_row):
                 active = ' *'
             tag = ' [internal]' if row.get('internal') else ''
+            if row.get('unread'):
+                tag += ' [notice]'
             if self.key(row) in self.saved:
                 tag += ' [running]'
             metadata = metadata_text(row)
@@ -728,7 +912,55 @@ class SessionMenu:
         identity = f" {selected['agent']} · {selected['id']}" if selected else ''
         if selected and self.key(selected) == self.active:
             identity += ' · active'
-        if self.mode == 'rename':
+        if self.mode == 'workflow':
+            row = self.target
+            lines = ['\033[1m Workflow details\033[0m', '', fit(' '+row['name'], width), fit(' '+row['id'], width), fit(' Last reported status: '+str(row.get('status', row.get('workflow_status', 'unknown'))), width), fit(' '+str(row.get('summary', '')), width)] + ([fit(' Recovery: '+row['recovery'], width)] if row.get('recovery') else []) + [fit(' Parent delivery: '+row.get('delivery', 'awaiting-user-interaction'), width), fit(' Service liveness: unverified until control confirms owning instance', width)]
+            if isinstance(row.get('parent_delivery'), dict):
+                delivery = row['parent_delivery']
+                target = delivery.get('sessionId') if delivery.get('platform') == 'claude' else delivery.get('threadId')
+                lines += [fit(' Parent target: '+str(target or 'unknown'), width), fit(' Unreceived notices: '+str(delivery.get('pending', 'unknown')), width)]
+                if delivery.get('submittedPrompt'):
+                    lines += [fit(' Submitted native prompt: '+delivery['submittedPrompt'], width)]
+                if delivery.get('responseObservedPrompt'):
+                    lines += [fit(' Response observed (not final idle): '+delivery['responseObservedPrompt'], width)]
+                if delivery.get('receivedTurn'):
+                    lines += [fit(' Received native turn: '+delivery['receivedTurn'], width)]
+            for child in row.get('sessions', []):
+                native = child.get('kind') == 'claude-subagent'
+                child_id = 'Claude agent '+child['nativeId'] if native else str(child.get('id') or 'native ID unavailable')
+                lines.append(fit(' '+str(child.get('role', 'worker'))+' · '+str(child.get('status', 'unknown'))+' · '+child_id, width))
+                if native:
+                    lines += [fit('   Parent session: '+child['parentSession'], width), fit('   Parent tool use: '+child['parentToolUseId'], width)]
+            status = self.message or ' p pause · c cancel · r revise file · t new template · Enter/Esc back'
+        elif self.mode.startswith('revision-'):
+            target = self.revision['target'] if self.revision else self.target
+            lines = ['\033[1m Revise workflow brief\033[0m', ' '+target['id']]
+            if self.mode == 'revision-file':
+                lines += ['', ' Create a NEW private template file:' if self.revision['template'] else ' Read a host-local JSON brief file:', fit(' '+self.text+'▏', width), ' Host-local in SSH mode too; no remote read.']
+                status = ' Enter create template' if self.revision['template'] else ' Enter preview only; does not authorize'
+            elif self.mode == 'revision-wait':
+                lines += ['', ' Waiting for the original service...']
+                status = self.message
+            else:
+                preview = self.revision['preview']
+                lines += [f" Revision {preview['revision']} → {preview['revision']+1}"]
+                lines += [fit(' '+preview['selected']['platform']+'/'+preview['selected']['account']+' · '+preview['selected']['authMode'], width)]
+                if self.mode == 'revision-confirm':
+                    lines += ['', ' Authorize this reviewed narrative revision?', ' Previous approvals and checks will be cleared.', ' Workflow stays paused.']
+                    status = ' y Authorize revision · n review · Esc cancel'
+                else:
+                    pages = self.revision_pages()
+                    if pages:
+                        index = self.revision['page']
+                        self.revision['viewed'].add(index)
+                        lines += [f' Page {index+1}/{len(pages)}', '']+[' '+line for line in pages[index]]
+                        status = f" n/p pages · {len(self.revision['viewed'])}/{len(pages)} viewed"
+                        if len(self.revision['viewed']) == len(pages):
+                            status += ' · a authorize…'
+                    else:
+                        lines += ['', ' Enlarge terminal to at least 40×14 to review.']
+                        status = ' Authorization disabled · Esc cancel'
+        elif self.mode == 'rename':
             lines = ['\033[1m Rename session\033[0m', '', dim(' '+self.target['agent']+' · '+self.target['id']), '', fit(' Name: '+self.text+'▏', width)]
             status = ' Enter save · Esc cancel · Ctrl-U clear'
         elif self.mode == 'delete':
@@ -749,7 +981,9 @@ class SessionMenu:
         # action lines. The list never scrolls through the header or footer.
         body_height = max(0, height-5)
         lines = lines[:body_height]+['']*max(0, body_height-len(lines))
-        if self.mode in ('rename', 'delete', 'account'):
+        if self.mode.startswith('revision-'):
+            hints, secondary = ' Esc cancel · no automatic resume or retry', ''
+        elif self.mode in ('rename', 'delete', 'account'):
             hints = ' y confirm · n/Esc cancel' if self.mode == 'delete' else status
             secondary = ''
         else:

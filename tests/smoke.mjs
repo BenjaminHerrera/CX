@@ -30,6 +30,7 @@ fs.appendFileSync(process.env.MOCK_DOCKER_LOG, JSON.stringify(args)+'\\n');
 if (process.env.MOCK_DOCKER_FAIL && args[0] === process.env.MOCK_DOCKER_FAIL) process.exit(37);
 if (args[0] === 'image' && process.env.MOCK_IMAGE_MISSING === '1') process.exit(1);
 if (args[0] === 'image' && args.includes('--format')) console.log('1');
+if (args[0] === 'inspect' && process.env.MOCK_INSPECT) console.log(process.env.MOCK_INSPECT);
 ` ,{mode:0o755});
 function run(command,args=[],options={}) {
   const result = spawnSync(command,args,{cwd:project,env:{...env,...options.env},encoding:'utf8',...options});
@@ -59,6 +60,47 @@ check('help and version do not invoke Docker or create portable data',()=>{
 check('doctor reports prerequisites without creating state',()=>{
   assert.match(bash('cx',['--doctor']).stdout,/OK: image exists/);
   assert.equal(fs.existsSync(path.join(fixture,'data')),false);
+});
+check('host workflow controls need no legacy Codex or Claude home',()=>{
+  // A managed-only or fresh install has no ~/.codex; host controls mount no credentials.
+  const bare=path.join(temp,'bare home'),data=path.join(temp,'bare data'),id='0d7c8e29-eba2-4d62-b208-81dd10851431',instance='e'.repeat(32);
+  fs.mkdirSync(bare,{recursive:true});const options={env:{...env,HOME:bare,CX_DATA_HOME:data,CX_ENV_HOME:path.join(data,'environments')}};
+  const first=run('bash',[path.join(fixture,'cx'),'workflows','status',id,project],{...options,ok:false});
+  assert.doesNotMatch(first.stderr,/Not a directory/);assert.equal(first.status,1);assert.match(first.stderr,new RegExp('^cx: No workflow '+id+" in this project's registry"));
+  const registries=fs.readdirSync(path.join(data,'workflows')).filter(name=>/^[a-f0-9]{64}$/.test(name));assert.equal(registries.length,1);
+  fs.writeFileSync(path.join(data,'workflows',registries[0],id+'.service.json'),JSON.stringify({id,instance,container:'cx-workflow-'+instance}),{mode:0o600});
+  reset();run('bash',[path.join(fixture,'cx'),'workflows','status',id,project],{env:{...options.env,MOCK_INSPECT:instance+' true'}});
+  assert.deepEqual(calls().at(-1),['exec','cx-workflow-'+instance,'node','/usr/local/bin/cx-workflow','status',id]);
+  for(const name of ['.codex','.claude'])assert.equal(fs.existsSync(path.join(bare,name)),false,name);
+});
+check('image skill directories are created searchable before COPY --chmod files land in them',()=>{
+  // COPY --chmod also applies its file mode to parent directories it creates.
+  const lines=fs.readFileSync(path.join(root,'container/Dockerfile'),'utf8').split('\n');
+  const copies=lines.map((line,i)=>[line,i]).filter(([line])=>/^COPY\b.*--chmod=0?[0-7]*[0246][0-7]*\b.*\s(\/opt\/cx\/\S*)$/.test(line)&&/\/opt\/cx\//.test(line));
+  assert(copies.length>0,'packaged skill COPY expected');
+  for(const [line,index] of copies){
+    const target=line.trim().split(/\s+/).pop(),parents=[];for(let dir=path.posix.dirname(target);dir!=='/'&&dir!=='/opt';dir=path.posix.dirname(dir))parents.push(dir);
+    const made=lines.slice(0,index).filter(l=>/^RUN install -d\b.*-m 0755\b/.test(l)).flatMap(l=>l.trim().split(/\s+/).filter(word=>word.startsWith('/')));
+    for(const dir of parents)assert(made.includes(dir),dir+' must be created 0755 before: '+line);
+  }
+});
+check('pinned image CLI versions equal the workflow native-preview gates',()=>{
+  const read=file=>fs.readFileSync(path.join(root,file),'utf8');
+  const only=(values,label)=>{const set=[...new Set(values)];assert.equal(set.length,1,label+': '+JSON.stringify(set));return set[0];};
+  const all=(text,pattern)=>[...text.matchAll(pattern)].map(match=>match[1]);
+  const dockerfile=read('container/Dockerfile');
+  const codex=only(all(dockerfile,/^ARG CODEX_VERSION=(.*)$/gm),'Dockerfile Codex pin'),claude=only(all(dockerfile,/^ARG CLAUDE_VERSION=(.*)$/gm),'Dockerfile Claude pin');
+  assert.match(codex,/^\d+\.\d+\.\d+$/,'Codex must be pinned to an exact version');assert.match(claude,/^\d+\.\d+\.\d+$/,'Claude must be pinned to an exact version');
+  for(const file of ['bin/cx','scripts/verify-mcp-image.sh']){
+    assert.equal(only(all(read(file),/CODEX_VERSION=\$\{CX_CODEX_VERSION:-([^}]*)\}/g),file+' Codex default'),codex);
+    assert.equal(only(all(read(file),/CLAUDE_VERSION=\$\{CX_CLAUDE_VERSION:-([^}]*)\}/g),file+' Claude default'),claude);
+  }
+  const workflow=read('container/cx-workflow'),nativeClaude=read('container/cx-workflow-native-claude.cjs'),current=read('container/cx-workflow-parent-current.cjs');
+  assert.equal(only(all(workflow,/'codex-cli (\d+\.\d+\.\d+)'/g),'workflow Codex gate'),codex);
+  assert.equal(only([...all(workflow,/'(\d+\.\d+\.\d+) \(Claude Code\)'/g),...all(workflow,/nativeVersion:'([^']+)'/g),...all(nativeClaude,/(?:nativeVersion|claude_code_version)!=='([^']+)'/g)],'Claude gates'),claude);
+  assert.equal(only(all(current,/manifest\.version==='([^']+)'/g),'current-parent Codex gate'),codex);
+  reset(); bash('cx',['--build']);
+  const build=calls().find(x=>x[0]==='build');contains(build,'CODEX_VERSION='+codex);contains(build,'CLAUDE_VERSION='+claude);
 });
 check('build uses bundle-relative context and requested version',()=>{
   reset(); bash('cx',['--build'],{env:{...env,CX_CODEX_VERSION:'test-version'}});
@@ -274,7 +316,11 @@ check('cx-env selects environments, rejects invalid names, and preserves session
   assert.notEqual(bash('container/cx-env',['path','../bad'],{...opts,ok:false}).status,0);
 });
 check('clean releases exclude runtime data and run after extraction',()=>{
-  const output=path.join(temp,'releases'); bash('scripts/package.sh',['--output',output]);
+  // Plant workflow runtime data carrying credentials in an ignored checkout path;
+  // no packaged file may contain them.
+  const plantedValue='ghp_SmokePlanted'+process.pid+Date.now(),plantedDir=path.join(root,'.cx-live-planted-'+process.pid);
+  fs.mkdirSync(path.join(plantedDir,'workflows'),{recursive:true});fs.writeFileSync(path.join(plantedDir,'workflows','state.json'),JSON.stringify({error:plantedValue,report:'sk-SmokePlanted'+process.pid}));
+  const output=path.join(temp,'releases');try{bash('scripts/package.sh',['--output',output]);}finally{fs.rmSync(plantedDir,{recursive:true,force:true});}
   run('sha256sum',['-c','SHA256SUMS'],{cwd:output});
   for (const edition of ['install','portable']) {
     const archive=path.join(output,`cx-${version}-${edition}.tar.gz`);
@@ -288,15 +334,30 @@ check('clean releases exclude runtime data and run after extraction',()=>{
     const extract=path.join(temp,`extract-${edition}`); fs.mkdirSync(extract);
     run('tar',['-xzf',archive,'-C',extract]);
     const bundle=path.join(extract,`cx-${version}-${edition}`);
+    const scan=dir=>{for(const entry of fs.readdirSync(dir,{withFileTypes:true})){const full=path.join(dir,entry.name);if(entry.isDirectory())scan(full);else if(entry.isFile()){const text=fs.readFileSync(full,'latin1');assert.ok(!text.includes(plantedValue)&&!text.includes('sk-SmokePlanted'+process.pid),'planted credential packaged in '+full);}}};scan(bundle);
     run('sha256sum',['-c','MANIFEST.sha256'],{cwd:bundle});
     run(process.execPath,[path.join(bundle,'scripts/docs.mjs'),'--check']);
     run(process.execPath,[path.join(bundle,'scripts/docs.mjs'),'--wiki-dir',path.join(temp,`wiki-${edition}`)]);
     assert.match(run('bash',[path.join(bundle,'cx'),'--version']).stdout,new RegExp(version.replaceAll('.', '\\.')));
     run(process.execPath,[path.join(bundle,'scripts/import-sessions.mjs'),'--help']);
-    for (const required of ['bin/cx-ssh-watch.py','bin/cx-watch-launch.py','container/cx-watch','container/cx-watch-github.cjs','docs/WATCH.md','tests/watch.cjs']) {
+    for (const required of ['bin/cx-ssh-watch.py','bin/cx-watch-launch.py','container/cx-watch','container/cx-watch-github.cjs','docs/WATCH.md','tests/watch.cjs','container/cx-workflow','container/cx-workflow-github.cjs','tests/workflow-github.cjs','container/skills/cx-workflow/SKILL.md','docs/WORKFLOWS.md','docs/CX25-VALIDATION.md','tests/workflow.cjs','tests/workflow-native.cjs','bin/cx_workflows.py','bin/cx-workflow-host.py','container/cx-workflow-sessions.cjs','container/cx-workflow-service.cjs','tests/workflow-sessions.cjs','tests/workflow_sessions.py','tests/workflow-sessions-integration.cjs','container/cx-codex-config.mjs','tests/codex-config.mjs','container/cx-workflow-parent.cjs','container/cx-workflow-parent-rpc.cjs','tests/workflow-parent.cjs','tests/workflow-parent-native.cjs','container/cx-workflow-parent-current.cjs','container/cx-workflow-parent-peer.py','tests/workflow-parent-current.cjs','tests/workflow-parent-current-native.cjs']) {
       assert.ok(listing.includes('/'+required), `missing watcher file: ${required}`);
     }
     assert.match(run(process.execPath,[path.join(bundle,'container/cx-watch'),'--help']).stdout,/cx-watch github/);
+    for (const required of ['tests/workflow-joint-restart.cjs','tests/fixtures/workflow-joint-hook.cjs','tests/fixtures/workflow-joint-native.cjs','tests/fixtures/workflow-joint-subreaper.py']) {
+      assert.ok(listing.includes('/'+required), `missing joint restart fixture: ${required}`);
+    }
+    for (const required of ['container/cx-workflow-native-batch.cjs','tests/workflow-native-batch.cjs','container/cx-workflow-native-spawn.cjs','tests/workflow-native-spawn.cjs','tests/workflow-native-spawn-native.cjs','tests/fixtures/workflow-native-dispatch-supervisor.py','tests/fixtures/workflow-native-dispatch-events.cjs']) assert.ok(fs.existsSync(path.join(bundle,required)),required);
+    assert.match(run(process.execPath,[path.join(bundle,'tests/workflow-native-spawn-native.cjs')],{env:{...env,CX_NATIVE_WORKFLOW_DISPATCH:'0'}}).stdout,/SKIP native dispatch/);
+    for (const required of ['container/cx-workflow-claude-owner.cjs','container/cx-workflow-claude-peer.py','container/cx-workflow-parent-claude.cjs','tests/workflow-parent-claude.cjs','tests/workflow-parent-claude-native.cjs','tests/fixtures/workflow-claude-hook.cjs','tests/fixtures/workflow_claude_tui.py','tests/fixtures/workflow_claude_startup.py']) {
+      assert.ok(listing.includes('/'+required), `missing Claude native fixture: ${required}`);
+    }
+    assert.match(run(process.execPath,[path.join(bundle,'tests/workflow-parent-claude-native.cjs')],{env:{...env,CX_NATIVE_WORKFLOW_CLAUDE:'0'}}).stdout,/SKIP native Claude/);
+    assert.match(run(process.execPath,[path.join(bundle,'tests/workflow-parent-claude-managed-native.cjs')],{env:{...env,CX_NATIVE_WORKFLOW_CLAUDE_OWNER:'0'}}).stdout,/SKIP/);
+    for (const required of ['tests/workflow-parent-claude-managed-native.cjs','tests/fixtures/workflow-claude-managed-hook.cjs','tests/fixtures/workflow_claude_managed_tui.py']) {
+      assert.ok(fs.existsSync(path.join(bundle,required)),`Missing packaged ${required}`);
+    }
+    assert.match(run(process.execPath,[path.join(bundle,'container/cx-workflow'),'--help']).stdout,/recover ID/);
     if (edition === 'install') {
       run('bash',[path.join(bundle,'install.sh'),'--no-build','--prefix',path.join(temp,'archive install')]);
       run(process.execPath,[path.join(temp,'archive install/share/cx/program/bin/cx-import-sessions.mjs'),'--help']);

@@ -8,6 +8,20 @@ shift
 agent="${CX_AGENT:-codex}"
 auth="${CX_AUTH_MODE:-subscription}"
 
+# Install managed skills in the selected native profile without changing project instructions.
+skill_source="${CX_SKILLS_DIR:-/opt/cx/skills}"
+case "$agent" in
+    codex) skill_home="${CODEX_HOME:-$HOME/.codex}/skills" ;;
+    claude) skill_home="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills" ;;
+esac
+if [[ -d "$skill_source/cx-workflow" && -n "${skill_home:-}" ]]; then
+    mkdir -p -- "$skill_home"
+    if [[ ! -e "$skill_home/cx-workflow" && ! -L "$skill_home/cx-workflow" ]]; then
+        ln -s -- "$skill_source/cx-workflow" "$skill_home/cx-workflow"
+    fi
+fi
+
+
 native_arguments() {
     # The first -- belongs to cx. Consume it only at the final adapter boundary,
     # after every host wrapper has stopped parsing. A second -- remains native.
@@ -28,6 +42,18 @@ unset OPENAI_API_KEY CODEX_API_KEY CODEX_ACCESS_TOKEN ANTHROPIC_API_KEY ANTHROPI
 unset CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY
 export DISABLE_AUTOUPDATER=1 DISABLE_UPDATES=1
 
+# Workflow services retain profile selection, while native action wrappers load
+# credentials only for that action. Checks/GitHub commands receive no API keys.
+if [[ "$mode" == --cx-workflow-service ]]; then
+    (($# == 1)) && [[ "$1" =~ ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$ ]] || fail 'Use an exact workflow UUID.'
+    [[ "$agent" == codex || "$agent" == claude ]] || fail 'Unknown CLI adapter.'
+    export CX_WORKFLOW_NATIVE_ADAPTER="$(realpath -- "${BASH_SOURCE[0]}")"
+    exec node "$(dirname -- "${BASH_SOURCE[0]}")/cx-workflow-service.cjs" "$1"
+fi
+if [[ "$mode" == --cx-session ]]; then
+    export CX_WORKFLOW_NATIVE_ADAPTER="$(realpath -- "${BASH_SOURCE[0]}")"
+fi
+
 case "$agent" in
     codex)
         command -v codex >/dev/null || fail 'Codex is missing from the image; run cx --rebuild.'
@@ -43,6 +69,20 @@ case "$agent" in
                 logout) exec codex logout ;;
                 *) fail 'Unknown authentication action.' ;;
             esac
+        fi
+        if [[ "$mode" == --cx-workflow-native ]]; then
+            # Native profile configuration retains the owner's developer
+            # instructions; the accepted workflow policy owns sandbox settings.
+            extra=()
+            if [[ -n "${CX_SSH_SOCKET:-}" && "${CX_SSH_MCP:-1}" == 1 ]]; then
+                node "$(dirname -- "${BASH_SOURCE[0]}")/cx-codex-config.mjs" "$@"
+                extra=(-c 'mcp_servers.cx_ssh.command="node"'
+                       -c 'mcp_servers.cx_ssh.args=["/opt/cx-mcp/server.mjs"]'
+                       -c 'mcp_servers.cx_ssh.env_vars=["CX_SSH_SOCKET"]'
+                       -c 'mcp_servers.cx_ssh.enabled=true'
+                       -c 'mcp_servers.cx_ssh.required=true')
+            fi
+            exec codex "${extra[@]}" "$@"
         fi
         [[ "$mode" == --cx-session ]] || fail 'Unknown adapter mode.'
         if [[ -n "${CODEX_SQLITE_HOME:-}" ]]; then
@@ -87,6 +127,9 @@ case "$agent" in
             rm -f -- "$profile/api-key"
             exec claude auth logout
         fi
+        if [[ "$mode" == --cx-workflow-native && "$auth" == api-key ]]; then
+            [[ -s "$profile/api-key" ]] || fail 'Selected Claude API-key profile needs manual authentication.'
+        fi
         if [[ "$auth" == api-key && -f "$profile/api-key" ]]; then
             export ANTHROPIC_API_KEY="$(<"$profile/api-key")"
         fi
@@ -96,6 +139,22 @@ case "$agent" in
                 status) exec claude auth status ;;
                 *) fail 'Unknown authentication action.' ;;
             esac
+        fi
+        if [[ "$mode" == --cx-workflow-native ]]; then
+            # Worktree-local native settings and instructions stay native; never
+            # create the foreground browser overlay inside a worker worktree.
+            help="$(claude --help)"
+            [[ "$help" == *--append-system-prompt* && "$help" == *--system-prompt-snapshot* ]] || fail 'Claude image lacks workflow prompt capabilities; rebuild cx.'
+            guidance="$(cat "${CX_GUIDANCE_FILE:-/opt/cx/guidance.txt}")"
+            if [[ -n "${CX_SSH_INSTRUCTIONS:-}" ]]; then guidance+=" ${CX_SSH_INSTRUCTIONS}"; fi
+            extra=()
+            if [[ -n "${CX_SSH_SOCKET:-}" && "${CX_SSH_MCP:-1}" == 1 ]]; then
+                extra+=(--mcp-config '{"mcpServers":{"cx_ssh":{"command":"node","args":["/opt/cx-mcp/server.mjs"],"env":{"CX_SSH_SOCKET":"/cx-ssh/bridge.sock"}}}}')
+                CX_CLAUDE_HELP="$help" node "$(dirname -- "${BASH_SOURCE[0]}")/cx-claude-config.mjs" "$@"
+            fi
+            if [[ -f .mcp.json ]]; then extra+=(--mcp-config "$PWD/.mcp.json"); fi
+            # Caller supplies explicit permission-mode; never append bypass.
+            exec claude "${extra[@]}" --system-prompt-snapshot off --append-system-prompt "$guidance" "$@"
         fi
         [[ "$mode" == --cx-session ]] || fail 'Unknown adapter mode.'
         [[ "$(id -u)" != 0 ]] || fail 'Claude permission bypass requires a non-root UID.'
@@ -163,6 +222,16 @@ case "$agent" in
         fi
         guidance="$(cat "${CX_GUIDANCE_FILE:-/opt/cx/guidance.txt}")"
         if [[ -n "${CX_SSH_INSTRUCTIONS:-}" ]]; then guidance+=" ${CX_SSH_INSTRUCTIONS}"; fi
+        if [[ -n "${CX_CLAUDE_PARENT_RUNTIME_SECONDS:-}" ]]; then
+            [[ "$mode" == --cx-session ]] || fail 'Claude parent delivery requires an interactive managed owner.'
+            for arg in "${NATIVE_ARGS[@]}"; do
+                case "$arg" in --print|-p|--output-format|--input-format|--settings|--settings=*) fail 'Claude parent runtime requires an interactive owner without explicit --settings.' ;; esac
+            done
+            owner_setup="$(node "$(dirname -- "${BASH_SOURCE[0]}")/cx-workflow-claude-owner.cjs" prepare "$$" "$CX_CLAUDE_PARENT_RUNTIME_SECONDS" "${NATIVE_ARGS[@]}")" || fail 'Claude parent setup unavailable.'
+            export CX_CLAUDE_PARENT_OWNER="$(printf '%s' "$owner_setup" | node -e 'let s="";process.stdin.on("data",c=>s+=c);process.stdin.on("end",()=>process.stdout.write(JSON.parse(s).file));')"
+            owner_settings="$(printf '%s' "$owner_setup" | node -e 'let s="";process.stdin.on("data",c=>s+=c);process.stdin.on("end",()=>process.stdout.write(JSON.parse(s).settings));')"
+            extra+=(--settings "$owner_settings")
+        fi
         exec claude "${extra[@]}" --dangerously-skip-permissions --system-prompt-snapshot off \
             --append-system-prompt "$guidance" "${NATIVE_ARGS[@]}" ;;
     *) fail 'Unknown CLI adapter.' ;;

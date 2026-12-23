@@ -47,6 +47,64 @@ jobs:
           python3 -B tests/session_menu.py
           node tests/sessions.mjs
           node tests/import-sessions.mjs
+      - name: Workflow Runtime Checks
+        timeout-minutes: 3
+        run: node tests/workflow.cjs
+      - name: Native Dispatch Authority
+        timeout-minutes: 3
+        run: |
+          node tests/workflow-native-spawn.cjs
+          node tests/workflow-native-claude.cjs
+          node tests/workflow-native-batch.cjs
+          node tests/workflow-claude-membership.cjs
+      - name: Native Dispatch Fixture Checks
+        run: |
+          node tests/workflow-native-spawn-native.cjs
+          node tests/workflow-native-claude-native.cjs
+          node tests/workflow-native-spawn-native.cjs --check-fixtures
+          python3 -B tests/fixtures/workflow-native-dispatch-supervisor.py --check
+      - name: GitHub Workflow Checks
+        timeout-minutes: 3
+        run: node tests/workflow-github.cjs --group baseline
+      - name: GitHub Write Crash Recovery Checks
+        timeout-minutes: 3
+        run: node tests/workflow-github.cjs --group write-crash
+      - name: GitHub Merge Crash Recovery Checks
+        timeout-minutes: 3
+        run: node tests/workflow-github.cjs --group merge-crash
+      - name: Workflow Ownership Checks
+        timeout-minutes: 3
+        run: node tests/workflow-sessions.cjs
+      - name: Workflow Sessions Integration Checks
+        timeout-minutes: 3
+        run: node tests/workflow-sessions-integration.cjs
+      - name: Workflow Parent Delivery Checks
+        timeout-minutes: 3
+        run: node tests/workflow-parent.cjs
+      - name: Native Parent Delivery Opt-In Checks
+        timeout-minutes: 3
+        run: node tests/workflow-parent-native.cjs
+      - name: Current Parent Binding Checks
+        timeout-minutes: 3
+        run: node tests/workflow-parent-current.cjs
+      - name: Claude Parent Delivery Checks
+        timeout-minutes: 3
+        run: node tests/workflow-parent-claude.cjs
+      - name: Native Managed Claude Parent Opt-In Checks
+        timeout-minutes: 3
+        run: node tests/workflow-parent-claude-managed-native.cjs
+      - name: Managed Claude Parent Fixture Checks
+        timeout-minutes: 3
+        run: node tests/workflow-parent-claude-managed-native.cjs --check-fixtures
+      - name: Codex Configuration Checks
+        timeout-minutes: 3
+        run: node tests/codex-config.mjs
+      - name: Workflow Session Menu Checks
+        timeout-minutes: 3
+        run: python3 -B tests/workflow_sessions.py
+      - name: Native Workflow Checks
+        timeout-minutes: 3
+        run: node tests/workflow-native.cjs
       - name: Remote CLI checks
         run: node tests/remote-client.mjs
       - name: Watch checks

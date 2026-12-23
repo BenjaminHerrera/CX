@@ -94,7 +94,7 @@ check('session removal mounts only shared histories and read-only tools without 
   assert.equal(a[a.indexOf('--entrypoint')+1],'node');
   for(const agent of ['codex','claude'])assert.ok(a.some(x=>x.startsWith(`type=bind,src=${data}/history/${agent},`)));
   assert.equal(a.some(x=>x.includes('/profiles/')||x.includes('dst=/workspace/main')||x.includes('API_KEY')),false);
-  assert.equal(a.filter(x=>x.includes('cx-session-tools/')&&x.endsWith(',readonly')).length,3);
+  assert.equal(a.filter(x=>x.includes('cx-session-tools/')&&x.endsWith(',readonly')).length,4);
   clear();ok(['sessions','menu-backend']);const menu=last();
   assert.ok(menu.includes('-i'));assert.equal(menu[menu.indexOf('--network')+1],'none');
   assert.equal(menu.at(-1),'/opt/cx-session-tools/cx-session-menu.mjs');
@@ -140,6 +140,14 @@ check('wrapper selection before/after workspace preserves native profile and -- 
   assert.ok(last().includes('CX_AGENT=claude'));
   ok(pair('claude','work','-c'));assert.equal(last().at(-1),'-c');
   assert.equal(run(pair('codex','beta','exec','-'),{CX_TEST_EXIT:'23'}).status,23);
+});
+check('finite Claude runtime is explicit per invocation and inherited only by eligible owner reentry',()=>{
+  clear();ok(pair('claude','work','--claude-parent-runtime','120'));assert.ok(last().includes('CX_CLAUDE_PARENT_RUNTIME_SECONDS=120'));assert.equal(last().includes('--claude-parent-runtime'),false);
+  clear();ok(pair('claude','work'),{CX_CLAUDE_PARENT_RUNTIME_SECONDS:'300'});assert.ok(last().includes('CX_CLAUDE_PARENT_RUNTIME_SECONDS=300'));
+  clear();ok(pair('claude','work','--claude-parent-runtime','240'),{CX_CLAUDE_PARENT_RUNTIME_SECONDS:'300'});assert.ok(last().includes('CX_CLAUDE_PARENT_RUNTIME_SECONDS=240'));
+  for(const args of [pair('codex','alpha'),pair('claude','work','exec','synthetic task'),pair('claude','work','-p','synthetic task')]){clear();ok(args,{CX_CLAUDE_PARENT_RUNTIME_SECONDS:'300'});assert.equal(last().some(arg=>arg.startsWith('CX_CLAUDE_PARENT_RUNTIME_SECONDS=')),false);}
+  clear();ok([project,'exec','synthetic task'],{CX_CODEX_HOME:path.join(temp,'runtime-legacy'),CX_CLAUDE_PARENT_RUNTIME_SECONDS:'300'});assert.equal(last().some(arg=>arg.startsWith('CX_CLAUDE_PARENT_RUNTIME_SECONDS=')),false);
+  for(const args of [pair('codex','alpha','--claude-parent-runtime','120'),pair('claude','work','--claude-parent-runtime','120','--claude-parent-runtime','120'),pair('claude','work','--claude-parent-runtime','120','exec','synthetic task'),pair('claude','work','--claude-parent-runtime','59')]){clear();assert.notEqual(run(args).status,0);assert.equal(last(),undefined);}
 });
 check('only selected account and its own CLI history are mounted; refresh paths are directories',()=>{
   for(const [agent,name] of [['codex','alpha'],['codex','beta'],['claude','work']]){
@@ -267,6 +275,8 @@ esac
     ['github_pat_invalid',['api','user'],1,/401/],
     ['github_pat_valid',['api','repos/private'],1,/403/],
     ['github_pat_valid',['auth','token'],1,/CX_GH_TOKEN_FILE/],
+    ['github_pat_valid',['auth','git-credential','get'],0,/fixture-user/],
+    ['github_pat_invalid',['auth','git-credential','get'],1,/401/],
     ['bad token',['api','user'],1,/one nonempty token/],
   ]) {
     fs.writeFileSync(file,token+'\n',{mode:0o600});
@@ -285,7 +295,7 @@ check('managed data cannot be exposed through an environment store or unexpected
 });
 check('fresh portable and installed editions select their managed data defaults',()=>{
   const bundle=path.join(temp,'portable');fs.mkdirSync(path.join(bundle,'bin'),{recursive:true});fs.mkdirSync(path.join(bundle,'container'));
-  for(const name of ['cx','VERSION','bin/cx','bin/cx-watch-launch.py','bin/cx-ssh-watch.py','bin/cx-accounts.sh','container/cx-sessions.mjs','container/cx-codex-resume.mjs','config'])fs.cpSync(path.join(root,name),path.join(bundle,name),{recursive:true});
+  for(const name of ['cx','VERSION','bin/cx','bin/cx-watch-launch.py','bin/cx-workflow-host.py','bin/cx-ssh-watch.py','bin/cx-accounts.sh','container/cx-sessions.mjs','container/cx-codex-resume.mjs','config'])fs.cpSync(path.join(root,name),path.join(bundle,name),{recursive:true});
   const portable=(args)=>spawnSync('bash',[path.join(bundle,'cx'),...args],{cwd:project,env:{...env,CX_DATA_HOME:''},encoding:'utf8'});
   let r=portable(['accounts','add','--agent','codex','--account','fresh','--auth','subscription']);assert.equal(r.status,0,r.stderr);
   clear();r=portable(['--agent','codex','--account','fresh',project]);assert.equal(r.status,0,r.stderr);
@@ -342,6 +352,15 @@ const fake=`#!/usr/bin/env node
 const fs=require('node:fs');const path=require('node:path');const a=process.argv.slice(2);
 const parsed=require('node:util').parseArgs({args:a,options:{agent:{type:'string'}},strict:false,allowPositionals:true});
 const agent=path.basename(process.argv[1]);const home=process.env[agent==='codex'?'CODEX_HOME':'CLAUDE_CONFIG_DIR'];
+if(a.includes('app-server')){
+  require('node:readline').createInterface({input:process.stdin}).on('line',line=>{
+    const req=JSON.parse(line);if(req.id===undefined)return;
+    const collision=process.env.CX_TEST_CODEX_RESERVED==='1'||a.some(arg=>arg.includes('mcp_servers.cx_ssh'));
+    const result=req.method==='config/read'?{config:collision?{mcp_servers:{cx_ssh:{command:'fixture'}}}:{developer_instructions:'owner fixture'},layers:[]}:{};
+    console.log(JSON.stringify({id:req.id,result}));
+  });
+  return;
+}
 if(a.includes('--help')){console.log([
   'Options:',
   '  --system-prompt-snapshot <on|off>  Snapshot behavior',
@@ -355,6 +374,8 @@ if(a.includes('--help')){console.log([
   '  -n, --name <name>  Session name',
   '  --agents <json-or-file>  Agent definitions',
   '  --output-format <format>  Output format',
+  '  --permission-mode <mode>  Permission mode',
+  '  --session-id <uuid>  Exact session identity',
   '  -d, --debug [filter]  Optional debug filter',
   '  --tools <tools...>  Tool list',
   '  --future-native-option <value>  Simulate another installed native option'
@@ -382,6 +403,65 @@ check('interactive supervision respects task verbs, native flag values and wrapp
     ['codex',['--model','exec','a prompt'],0],['claude',['--','exec'],0],['claude',['--resume','exec'],0],
     ['claude',['--resume','fixture','--print'],1],['codex',['--','--','exec'],0]
   ])assert.equal(spawnSync('bash',['-c',body,'cx-test',agent,...args],{env,encoding:'utf8'}).status,status,JSON.stringify([agent,args]));
+});
+check('workflow native actions retain selected auth, guidance and accepted permission policy',()=>{
+  const key='workflow-fixture-key';fs.writeFileSync(path.join(ca,'api-key'),key);
+  const nativeId='11111111-1111-4111-8111-111111111111';
+  for(const auth of ['api-key','subscription']){
+    const result=adapter(['--cx-workflow-native','--print','--output-format','json','--permission-mode','acceptEdits','--session-id',nativeId],{CX_AUTH_MODE:auth,CX_SSH_SOCKET:'/cx-ssh/bridge.sock',CX_SSH_MCP:'1'});
+    assert.equal(result.status,0,result.stderr);
+    const row=JSON.parse(result.stdout);
+    assert.equal(row.key,auth==='api-key'?key:null);assert.equal(row.openai,null);
+    assert(!row.args.includes('--dangerously-skip-permissions'));
+    assert.equal(row.args[row.args.indexOf('--permission-mode')+1],'acceptEdits');
+    assert.equal(row.args[row.args.indexOf('--session-id')+1],nativeId);
+    assert(row.args.includes('--append-system-prompt'));
+    assert(row.args.some(arg=>arg.includes('cx_ssh')));
+  }
+  const codex=adapter(['--cx-workflow-native','exec','-c','sandbox_mode="read-only"','--json','-'],{CX_AGENT:'codex'},'task');
+  assert.equal(codex.status,0,codex.stderr);
+  const args=JSON.parse(codex.stdout).args;
+  assert(args.includes('sandbox_mode="read-only"'));assert(!args.includes('danger-full-access'));
+  assert(!args.some(argument=>argument.startsWith('developer_instructions=')));
+  fs.rmSync(path.join(ca,'api-key'));
+  assert.match(adapter(['--cx-workflow-native','--print'],{CX_AUTH_MODE:'api-key'}).stderr,/manual authentication/);
+});
+check('Codex workflow SSH registers managed MCP without changing owner instructions or accepted policy',()=>{
+  const arguments_=['--cx-workflow-native','exec','--model','chosen','-c','sandbox_mode="read-only"','--json','-'];
+  const ssh={CX_AGENT:'codex',CX_SSH_SOCKET:'/cx-ssh/bridge.sock',CX_SSH_MCP:'1'};
+  const enabled=adapter(arguments_,ssh,'task');assert.equal(enabled.status,0,enabled.stderr);
+  const row=JSON.parse(enabled.stdout);
+  for(const expected of ['mcp_servers.cx_ssh.command="node"','mcp_servers.cx_ssh.args=["/opt/cx-mcp/server.mjs"]','mcp_servers.cx_ssh.env_vars=["CX_SSH_SOCKET"]','mcp_servers.cx_ssh.enabled=true','mcp_servers.cx_ssh.required=true'])assert(row.args.includes(expected));
+  assert(row.args.includes('sandbox_mode="read-only"'));assert(row.args.includes('chosen'));
+  assert(!row.args.some(argument=>argument.startsWith('developer_instructions=')));
+  assert(!row.args.includes('danger-full-access'));
+  for(const extra of [{...ssh,CX_SSH_MCP:'0'},{CX_AGENT:'codex'}]){
+    const result=adapter(arguments_,extra,'task');assert.equal(result.status,0,result.stderr);
+    assert(!JSON.parse(result.stdout).args.some(argument=>argument.includes('mcp_servers.cx_ssh')));
+  }
+  const conflict=adapter(arguments_,{...ssh,CX_TEST_CODEX_RESERVED:'1'},'task');
+  assert.notEqual(conflict.status,0);assert.match(conflict.stderr,/reserved/);assert.equal(conflict.stdout,'');
+  const override=adapter(['--cx-workflow-native','exec','-c','mcp_servers.cx_ssh.command="other"','-'],ssh,'task');
+  assert.notEqual(override.status,0);assert.match(override.stderr,/reserved/);
+});
+check('workflow service selects native adapter without retaining API keys in orchestrator',()=>{
+  const copy=path.join(temp,'workflow adapter');fs.mkdirSync(copy);
+  for(const file of ['cx-agent','cx-claude-config.mjs'])fs.copyFileSync(path.join(root,'container',file),path.join(copy,file));
+  fs.writeFileSync(path.join(ca,'api-key'),'workflow-service-fixture-key');
+  fs.writeFileSync(path.join(copy,'cx-workflow-service.cjs'),`
+const {spawnSync}=require('node:child_process');
+const child=spawnSync('bash',[process.env.CX_WORKFLOW_NATIVE_ADAPTER,'--cx-workflow-native','--print','--permission-mode','default'],{encoding:'utf8',env:process.env});
+const native=JSON.parse(child.stdout);
+console.log(JSON.stringify({serviceHasKey:!!process.env.ANTHROPIC_API_KEY,nativeSelectedKey:native.key==='workflow-service-fixture-key',args:process.argv.slice(2),adapter:process.env.CX_WORKFLOW_NATIVE_ADAPTER}));
+`);
+  const id='11111111-1111-4111-8111-111111111111';
+  const result=spawnSync('bash',[path.join(copy,'cx-agent'),'--cx-workflow-service',id],{cwd:adapterWorkspace,env:{...adapterEnv,CX_AUTH_MODE:'api-key'},encoding:'utf8'});
+  assert.equal(result.status,0,result.stderr);
+  const data=JSON.parse(result.stdout);
+  assert.equal(data.serviceHasKey,false);assert.equal(data.nativeSelectedKey,true);
+  assert.deepEqual(data.args,[id]);assert.equal(data.adapter,path.join(copy,'cx-agent'));
+  assert(!result.stdout.includes('workflow-service-fixture-key'));
+  fs.rmSync(path.join(ca,'api-key'));
 });
 check('selected-account refresh/logout never overwrites another account',()=>{
   fs.writeFileSync(cb+'/auth.json','untouched');

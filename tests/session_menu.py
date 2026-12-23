@@ -941,5 +941,227 @@ class PtyTests(unittest.TestCase):
                 os.close(master)
 
 
+class WorkflowMenuTests(unittest.TestCase):
+    setUp = MenuTests.setUp
+
+    def test_claude_agent_details_show_native_identity_and_parent_without_history_controls(self):
+        self.bridge.terminal.display.resize(40, 160)
+        self.menu.mode = 'workflow'
+        child = dict(agent='claude', id=None, kind='claude-subagent', nativeId='ad89cc3343a1a13f5', parentSession=ID, parentToolUseId='toolu_agent', role='implementer', status='interrupted', actionId=OTHER)
+        self.menu.target = dict(kind='workflow', agent='claude', id=OTHER, name='Task', status='needs-recovery', sessions=[child])
+        self.menu.draw()
+        text = '\n'.join(self.bridge.terminal.display.pane(self.menu.owner).screen.display)
+        self.assertIn('implementer · interrupted · Claude agent '+child['nativeId'], text)
+        self.assertIn('Parent session: '+ID, text)
+        self.assertIn('Parent tool use: toolu_agent', text)
+        self.assertNotIn('native ID unavailable', text)
+        self.menu.request.reset_mock()
+        for packet in (b'a', b'd', b'u'):
+            self.menu.handle(packet)
+            self.assertEqual(self.menu.mode, 'workflow')
+        self.menu.request.assert_not_called()
+
+    def test_workflow_details_show_bounded_recovery_facts(self):
+        self.bridge.terminal.display.resize(40, 160)
+        self.menu.mode = 'workflow'
+        self.menu.target = dict(kind='workflow', agent='codex', id=OTHER, name='Task', status='ready', recovery='Native worker outcome abandoned by owner (child-started, batch); Git lock: index.lock')
+        self.menu.draw()
+        text = '\n'.join(self.bridge.terminal.display.pane(self.menu.owner).screen.display)
+        self.assertIn('Recovery: Native worker outcome abandoned by owner (child-started, batch); Git lock: index.lock', text)
+        self.menu.target = dict(kind='workflow', agent='codex', id=OTHER, name='Task', status='ready')
+        self.menu.draw()
+        self.assertNotIn('Recovery:', '\n'.join(self.bridge.terminal.display.pane(self.menu.owner).screen.display))
+
+    def test_claude_observed_response_is_not_rendered_as_completed_turn(self):
+        self.bridge.terminal.display.resize(40, 160)
+        self.menu.mode = 'workflow'
+        self.menu.target = dict(kind='workflow', agent='claude', id=OTHER, name='Task', status='completed', delivery='response-observed', parent_delivery=dict(platform='claude', sessionId=ID, pending=0, submittedPrompt=ID, responseObservedPrompt=OTHER))
+        self.menu.draw()
+        text = '\n'.join(self.bridge.terminal.display.pane(self.menu.owner).screen.display)
+        self.assertIn('Response observed (not final idle): '+OTHER, text)
+        self.assertIn('Submitted native prompt: '+ID, text)
+        self.assertIn('Parent target: '+ID, text)
+        self.assertNotIn('Received native turn:', text)
+
+    def revision_row(self):
+        self.menu.request.reset_mock()
+        self.env_context = patch.dict(os.environ, CX_WORKFLOW_CONTEXT='a'*64)
+        self.env_context.start();self.addCleanup(self.env_context.stop)
+        self.menu.target = dict(kind='workflow', agent='codex', id=OTHER, workflow_context='a'*64, status='paused', name='Task')
+        self.menu.mode = 'workflow'
+        return self.menu.target.copy()
+
+    def revision_response(self):
+        return dict(ok=True, candidate='{"objective":"Reviewed"}', binding=dict(container='e'*64), preview=dict(id=OTHER, revision=1, boot=ID, currentDigest='b'*64, candidateDigest='c'*64, selected=dict(platform='codex', account='work', authMode='subscription'), changes=[dict(field='objective', before='Original', after='Full reviewed text '+('x'*1600))]))
+
+    def deliver_revision(self, response):
+        self.menu.workflow_refreshed = time.monotonic()
+        self.menu.worker = Mock(returncode=0)
+        self.menu.worker.poll.return_value = 0
+        self.menu.operation = 'revision-preview'
+        self.menu.buffer = json.dumps(response).encode()
+        self.menu.started = time.monotonic()
+        with patch('cx_sessions.os.read', return_value=b''):
+            self.menu.poll()
+
+    def test_file_preview_is_not_authorization_and_every_page_precedes_explicit_confirm(self):
+        pinned = self.revision_row()
+        self.menu.handle(b'r')
+        self.assertEqual(self.menu.mode, 'revision-file')
+        self.menu.text = '/host/修正 file.json'
+        self.menu.handle(b'\r')
+        self.menu.request.assert_called_with('revision-preview', id=OTHER, context='a'*64, path=self.menu.text)
+        self.deliver_revision(self.revision_response())
+        self.assertEqual(self.menu.mode, 'revision-review')
+        self.menu.handle(b'a')
+        self.assertEqual(self.menu.mode, 'revision-review')  # Unseen pages cannot authorize.
+        count = len(self.menu.revision_pages())
+        for _ in range(count):
+            self.menu.handle(b'n')
+        self.assertEqual(len(self.menu.revision['viewed']), count)
+        self.menu.target = dict(pinned, id=ID, workflow_context='d'*64)
+        self.menu.handle(b'a')
+        self.assertEqual(self.menu.mode, 'revision-confirm')
+        self.menu.request.assert_called_once()  # Confirmation page still has no write.
+        self.menu.handle(b'y')
+        self.assertEqual(self.menu.request.call_args.args, ('revision-apply',))
+        self.assertEqual(self.menu.request.call_args.kwargs['id'], OTHER)
+        self.assertEqual(self.menu.request.call_args.kwargs['context'], 'a'*64)
+        self.assertTrue(self.menu.request.call_args.kwargs['authorize'])
+        self.assertEqual(self.menu.request.call_args.kwargs['candidate'], self.revision_response()['candidate'])
+        self.assertIsNone(self.menu.revision)
+
+    def test_cancel_late_preview_and_terminal_resize_never_reuse_authorization(self):
+        self.revision_row();self.menu.handle(b'r');self.menu.text = '/host/file';self.menu.handle(b'\r')
+        self.menu.handle(b'\x1b')
+        self.deliver_revision(self.revision_response())
+        self.assertEqual(self.menu.mode, 'workflow')
+        self.assertIsNone(self.menu.revision)
+        self.assertEqual(self.menu.request.call_count, 1)
+        self.menu.handle(b'r');self.menu.text = '/host/file';self.menu.handle(b'\r')
+        self.deliver_revision(self.revision_response())
+        for _ in self.menu.revision_pages():
+            self.menu.handle(b'n')
+        self.menu.handle(b'a');self.assertEqual(self.menu.mode, 'revision-confirm')
+        self.bridge.terminal.display.columns = 41
+        self.menu.handle(b'y')
+        self.assertEqual(self.menu.mode, 'revision-review')
+        self.assertEqual(self.menu.request.call_count, 2)
+
+    def test_revision_lost_reply_discards_snapshot_without_automatic_request(self):
+        self.revision_row();self.menu.revision = dict(candidate='old authorized bytes');self.menu.mode = 'workflow'
+        self.menu.revision_pending_target = OTHER
+        self.menu.operation = 'revision-apply';self.menu.worker = Mock(returncode=1);self.menu.worker.poll.return_value = 0
+        self.menu.buffer = b'';self.menu.started = time.monotonic();self.menu.workflow_refreshed = time.monotonic()
+        with patch('cx_sessions.os.read', return_value=b''):
+            self.menu.poll()
+        self.assertIsNone(self.menu.revision)
+        self.assertIn('outcome unknown', self.menu.message)
+        self.assertIn(OTHER, self.menu.message)
+        self.menu.request.assert_not_called()
+
+    def test_pending_apply_navigation_keeps_original_success_and_unknown_attribution(self):
+        self.revision_row()
+        for response, code in [(dict(ok=True, id=OTHER, revision=2), 0), (dict(error='Lost response'), 1)]:
+            self.menu.revision_pending_target = OTHER
+            self.menu.operation = 'revision-apply';self.menu.worker = Mock(returncode=code);self.menu.worker.poll.return_value = None
+            self.menu.handle(b'\r')  # Details back to list while apply is in flight.
+            self.menu.rows = [dict(kind='workflow', agent='codex', id=ID, name='Other task', workflow_context='a'*64, status='paused')]
+            self.menu.cursor = 0;self.menu.activate_selected()
+            self.assertEqual(self.menu.target['id'], ID)
+            self.menu.worker.poll.return_value = code;self.menu.buffer = json.dumps(response).encode();self.menu.started = time.monotonic();self.menu.workflow_refreshed = time.monotonic()
+            with patch('cx_sessions.os.read', return_value=b''):
+                self.menu.poll()
+            self.assertEqual(self.menu.target['id'], ID)
+            self.assertIn(OTHER, self.menu.message)
+            self.assertIn('revised to 2' if code == 0 else 'outcome unknown', self.menu.message)
+        self.menu.request.assert_not_called()
+
+    def test_unpaused_or_other_context_revision_and_pasted_authorization_refuse(self):
+        self.revision_row();self.menu.target['status'] = 'waiting';self.menu.handle(b'r')
+        self.assertEqual(self.menu.mode, 'workflow')
+        self.menu.target['status'] = 'paused';self.menu.target['workflow_context'] = 'b'*64;self.menu.handle(b'r')
+        self.assertEqual(self.menu.mode, 'workflow')
+        self.menu.target['workflow_context'] = 'a'*64;self.menu.handle(b'r')
+        self.menu.handle(b'\x1b[200~')
+        for char in '/host/計画 file.json'.encode():
+            self.menu.handle(bytes([char]))
+        self.menu.handle(b'\r');self.menu.handle(b'y');self.menu.handle(b'\x1b[201~')
+        self.assertEqual(self.menu.mode, 'revision-file')
+        self.assertTrue(self.menu.text.startswith('/host/計画 file.json'))
+        self.menu.request.assert_not_called()
+
+    def test_group_enter_and_owned_child_never_resume(self):
+        self.menu.workflows = [dict(id=OTHER, platform='codex', title='Issue', status='waiting', sessions=[dict(agent='codex', id=ID, role='coordinator', status='waiting')])]
+        self.menu.replace(self.menu.rows)
+        self.menu.cursor = next(i for i, row in enumerate(self.menu.rows) if row.get('kind') == 'workflow')
+        self.menu.choose = Mock()
+        self.menu.select_account = Mock()
+        self.menu.activate_selected()
+        self.assertEqual(self.menu.mode, 'workflow')
+        self.menu.select_account.assert_not_called()
+        self.menu.handle(b'\r')
+        self.menu.handle(b' ')
+        self.menu.cursor = next(i for i, row in enumerate(self.menu.rows) if row.get('workflow'))
+        self.menu.activate_selected()
+        self.assertEqual(self.menu.mode, 'workflow')
+        self.menu.select_account.assert_not_called()
+        self.menu.choose.assert_not_called()
+
+    def test_cross_workspace_membership_and_controls_resolve_owning_registry(self):
+        context_a, context_b = 'a'*64, 'b'*64
+        parent = Path(self.temp.name)/'workflows'
+        parent.mkdir(mode=0o700)
+        registry_a, registry_b = parent/context_a, parent/context_b
+        registry_a.mkdir(mode=0o700);registry_b.mkdir(mode=0o700)
+        file = registry_a/(OTHER+'.json')
+        file.write_text(json.dumps(dict(schema=1,id=OTHER,context=context_a,platform='codex',title='Project A task',status='waiting',updated=1,sessions=[dict(agent='codex',id=ID,role='implementer',status='completed')])))
+        file.chmod(0o600)
+        with patch.dict(os.environ,CX_WORKFLOW_PROJECTION_DIR=str(registry_b),CX_WORKFLOW_CONTEXT=context_b):
+            self.menu.poll()
+            self.assertEqual(len(self.menu.workflows),1)
+            self.assertFalse(any(row['id']==ID and row['agent']=='codex' for row in self.menu.rows))
+            group = next(row for row in self.menu.rows if row.get('kind')=='workflow')
+            self.assertEqual(group['workflow_context'],context_a)
+            with patch('cx_sessions.subprocess.Popen') as process, patch('cx_sessions.os.set_blocking'):
+                SessionMenu.request(self.menu,'workflow-pause',id=OTHER,context=group['workflow_context'])
+                command = process.call_args.args[0]
+                self.assertIn(str(registry_a),command)
+                self.assertNotIn(str(registry_b),command)
+
+    def test_repeated_projection_refresh_before_native_list_does_not_duplicate_groups(self):
+        self.menu.workflows = [dict(id=OTHER, platform='codex', title='Task', status='waiting', sessions=[])]
+        self.menu.all_rows = None
+        for _ in range(4):
+            self.menu.apply_filters()
+            self.assertEqual(sum(row.get('kind')=='workflow' for row in self.menu.rows),1)
+
+    def test_workflow_only_startup_stays_in_sessions(self):
+        self.bridge.local = None
+        self.bridge.start_local = Mock()
+        self.menu.workflows = [dict(id=OTHER, platform='codex', title='Recoverable task', status='needs-recovery', sessions=[])]
+        self.menu.workflow_refreshed = time.monotonic()
+        self.menu.start_if_empty = True
+        self.menu.worker = Mock(returncode=0)
+        self.menu.worker.poll.return_value = 0
+        self.menu.buffer = json.dumps(dict(rows=[])).encode()
+        self.menu.started = time.monotonic()
+        self.menu.operation = 'list'
+        with patch('cx_sessions.os.read', return_value=b''):
+            self.menu.poll()
+        self.assertTrue(self.menu.opened)
+        self.assertEqual(self.menu.rows[0]['kind'], 'workflow')
+        self.bridge.start_local.assert_not_called()
+
+    def test_owned_native_without_projection_refuses_selection_and_history(self):
+        root = Path(self.temp.name)/'history/codex/cx-workflow-owned'
+        root.mkdir(parents=True, mode=0o700)
+        (root/(ID+'.json')).write_text('{}')
+        self.menu.select_account = Mock()
+        self.menu.activate_selected()
+        self.assertEqual(self.menu.mode, 'workflow')
+        self.menu.select_account.assert_not_called()
+
+
 if __name__ == '__main__':
     unittest.main()

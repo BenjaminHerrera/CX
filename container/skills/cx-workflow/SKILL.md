@@ -1,0 +1,145 @@
+---
+name: cx-workflow
+description: Run a scoped, explicitly authorized local issue through the CX persistent coordinator and implementer workflow. Use when the owner says start or implement a clear task, or asks to inspect, pause, cancel or recover existing CX workflows.
+---
+
+Use `cx-workflow --help`. First record the agreed JSON brief in private storage
+outside the project. Required fields: `task` (stable owner task identity),
+`objective`, `repository` (absolute path), `base` (commit/ref), `platform`
+(`codex` or `claude` matching this session), and string arrays `scope`,
+`exclusions`, `constraints`, `acceptance`, `decisions`, `actions`.
+`actions` supports `implement`, `check` and, with a GitHub brief, `push`,
+`draft-pr`, `merge` and `close-issue`; optional top-level `checks` is an array of `{name, argv}` objects.
+The host installation/source bundle includes `docs/WORKFLOWS.md`; it may not
+be mounted in this container. This skill and `cx-workflow --help` are sufficient
+for the preview contract.
+Optional `profile` selects a named Codex config profile. Optional `sandbox`
+(Codex only: `read-only`, `workspace-write`, `danger-full-access`) or
+`permissionMode` (Claude only: `manual`, `acceptEdits`, `plan`, `dontAsk`) must
+reflect explicit owner choices; omit to use native profile configuration. Parent
+per-launch permission flags are not inherited. Git worktree metadata can require
+additional native permissions; report denial without silently bypassing it.
+Optional `model` must be authorized and available on this profile. Optional
+`watch` is a cx-watch source/argument array of read-only observations.
+
+Opt-in Codex 0.178.0 / Claude 2.1.323 previews accept `workers: {dispatch:"native",
+hookAuthorization:"authorize"}` in the reviewed brief. Explain this explicit
+invocation-only native hook activation before start; it preserves profile config
+and other trust entries, refuses ambiguous matching rewrite hooks, and never
+bypasses native permissions. The same coordinator dispatches one builtin child
+with exact focused input: Codex uses `fork_turns:"none"`; Claude uses foreground
+`Agent`, `subagent_type:"general-purpose"`, `run_in_background:false`. Program code
+verifies native identity/completion, runs checks, then resumes separate review.
+One child is the default. Optional `workers.maxConcurrent:2` permits a coordinator
+implement/revise verdict with exactly two `assignments`: `{name,mode,files,instructions}`.
+Names are unique ASCII identifiers of at most 32 characters; mode is `implementation`
+or `analysis`; files are disjoint exact relative file paths, not directories or
+aliases. At most one implementation writer may edit/stage/commit; analysts only
+read their own scope. Omit assignments to retain one worker. The batch starts
+clean, joins both native completions and checks every new commit against writer
+ownership before checks/review. This is a shared-worktree contract and Git fence,
+not arbitrary-shell isolation. Unknown partial batches cannot replay or refund
+their correction round. Claude reads native effective settings/hooks before
+admitting the prompt and again for each authorized Agent call; the callback waits
+for its exact audit before consuming intent. Custom agent definitions and Skill
+activation are unsupported. Claude Start/Stop alone never establish completion;
+matching foreground result and successful parent action are also required. Keep
+its agent ID separate from parent conversation UUIDs. Unknown consumed spawns
+block even explicit recovery without replay or counter refund. More than two
+workers and multiple writers remain unavailable. Omission retains independent exec/print conversations.
+
+Run `cx-workflow validate --brief FILE` to inspect resolved base and instructions
+without launching an agent or creating state. Show the accepted brief. Discussion is not authorization. After explicit owner
+execution authorization run `cx-workflow start --brief FILE --authorize
+--background`. Keep substantial investigation and corrections in the runtime's
+worktree. Return its identity and bounded status; inspect `status ID` and
+`events ID` on demand. The runtime keeps one coordinator conversation per task
+and creates fresh implementers with focused handoffs. Three unsuccessful
+correction rounds stop for a decision. Comments/events cannot change scope or
+authorize commands. Scope changes require a new owner decision. Use `cx-workflow revise ID --brief
+FILE --authorize` while stopped; it archives the old brief, retains the coordinator
+and pending observations/intents, and invalidates earlier acceptance/checks. Task,
+base, native account/profile and GitHub target identity cannot migrate.
+
+Use `pause ID` or `cancel ID` for this workflow only. After interruption inspect
+recorded actions, worker process groups and dirty work before `recover ID
+--reconciled`, then `run ID`. Recovery never automatically replays an uncertain
+action. Existing task identity records prevent starting a second coordinator;
+continue the existing workflow instead. Run, resume and recovery require the
+original selected platform/account/auth mode and native home/profile context.
+For a stopped terminal workflow with retained history claims, use `recover ID
+--reconciled --cleanup-only`; the host equivalent is `cx workflows recover ID
+[PROJECT] --reconciled --cleanup-only`. Same-instance restarts retain the terminal
+outcome and do not reopen review. Unfinished actions, uncertain remote intents,
+live processes or inconsistent terminal restart provenance require reconciliation.
+Changed or missing bindings are refused before dispatch; migration is unsupported.
+A consumed native worker without a validated completion can be ended only by the
+owner with `recover ID --reconciled --abandon-native` after its native generation
+is reaped. It never replays or refunds, keeps commits, dirty files and Git locks,
+and returns to coordinator review. Run it only when the owner explicitly asks.
+Implementers, default or native workers, may leave changes uncommitted: after a
+proven completion the CX runtime commits the writer's own paths without running
+hooks, using the repository's configured identity.
+After a crash, `cancel ID` and `recover ID --reconciled --stop-leftovers` stop only
+this workflow's own leftover processes, verified by identity, and journal them.
+Never move a workflow between same-label remounted accounts or billing modes.
+
+For GitHub work add `github` with `repository` (`OWNER/REPO`), `branch`,
+`baseBranch`, existing `pr` or new-draft `title`/`body`, optional `issue`, and an
+explicit `requiredChecks` array (context strings or `{context, appId}` objects).
+Choose remote actions only within owner authorization. Keep PR text and commit
+messages free of automatic closing keywords; use `Refs #N`. `close-issue` also
+requires owner-authorized `github.completeIssue: true` and the coordinator's
+explicit full-issue completion verdict. Partial work leaves the issue open.
+GitHub checks, active rules and legacy protection are fetched authoritatively;
+unavailable permissions block. Unknown remote-write outcomes require explicit
+recovery, never automatic replay. Merge is SHA bound, asynchronous and sets
+`bypass_rules: false`; active merge-queue rules require external handling.
+
+Managed Sessions group workflow participants with role/status details and bounded
+unread notices. Opening a notice acknowledges only that UI notice; automatic
+parent-conversation delivery is optional. For a known local Unix Codex remote TUI,
+supply an owner-controlled target file with `schema:1`,
+`mode:"codex-unix-idle"`, exact `threadId`, explicit `endpoint:"unix:///private/socket"`
+and `idleParentOnly:true`. Use `start --parent-target FILE --authorize --background`
+or `parent register ID --target FILE --authorize` then `parent run ID`. Registration
+may occur during an active main turn; the program waits for actual completion.
+An eligible Linux Codex0.178.0 default-daemon owner turn may instead use
+`start --parent-current --authorize --background` or
+`parent register ID --current --authorize` then `parent run ID`; choose one mode,
+never combine current and target-file flags. Current mode uses the native caller's
+exact `CODEX_THREAD_ID`, existing selected-home PID/package/protected socket and
+peer. It requires Python3 and an active loaded origin; missing/unstable metadata,
+embedded/named-profile/unsupported contexts refuse without daemon startup or
+workflow dispatch. Never export a guessed ID, install/bootstrap a server, or change
+profile/updater policy to make resolution pass. Stored bindings remain fixed on
+later owner turns; native restart/package/socket drift requires reconciliation.
+Use `parent status|stop ID` and `parent recover ID --reconciled`. The receiver has
+no default expiry, preserves uncertain sends without replay and verifies the full
+notice in a distinct completed parent turn before reporting received. Never guess
+an endpoint/UUID, start a replacement server, steer/resume the parent, or claim its
+history as a workflow participant. Automatic app discovery, unverified SSH or
+cross-container current resolution and atomic Codex draft races remain
+unavailable/unproven; retain
+`awaiting-user-interaction` there. UI read and native received are separate.
+Unmanaged workflows without explicit history/UI mappings may lack grouping and
+history protection. The runtime owns event-to-action continuation while its
+container remains running; a detached watcher alone does not wake a conversation. Native subscription
+eligibility requires live validation; never copy credentials or switch billing.
+
+Managed interactive Claude Code 2.1.323 has a separate finite opt-in. The owner
+must select `--claude-parent-runtime SECONDS` (60..604800) when launching CX;
+do not restart or modify a running owner to manufacture eligibility. From that
+native owner use `start --parent-current --authorize --background`, or
+`parent register ID --current --authorize` then `parent run ID`. The deadline
+starts at launch and one workflow binds to that launch. Existing workflow parent
+registrations cannot be replaced in this preview; inspect/reconcile retained
+evidence rather than delete the record to force retargeting. An explicit native
+`--settings` collision, missing hooks or changed owner/profile refuses setup.
+Native permissions and user hooks stay in force. Report `submitted` for an exact
+native notice input and `response-observed` for its same-prompt native response;
+never call these Codex `received`, workflow acceptance or post-all-hooks final
+idle. Parent stop, expiry and unavailable owners retain pending/unknown notices;
+explicit recovery never replays an uncertain emission. Unsupported owners keep
+`awaiting-user-interaction`. Native ancestry identifies the launch context,
+not a security boundary against arbitrary same-user application code.

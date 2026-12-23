@@ -133,6 +133,12 @@ assistant, return to it and exit using its native controls. If others remain,
 CX opens Sessions so you can select one. Running conversations cannot be deleted
 from the menu, and saved Claude writers retain their history leases.
 
+In SSH mode the remote shell is shared and runs one command at a time. While any
+command runs on it, including one from a workflow worker, other commands get a
+busy result and Sessions refuses to switch conversations. The running
+conversation and its unsent draft stay intact; switch after the command finishes.
+Workflow-owned conversations cannot be archived, restored or deleted from Sessions.
+
 ## Archive and Retrieve
 
 Press `a` on a stopped conversation to move it from Active into Archived.
@@ -186,3 +192,116 @@ Use `--agent` if the same UUID exists under both CLIs. Profile removal is a
 different operation: `cx accounts remove NAME` removes that profile while
 preserving shared conversations. See [account removal](ACCOUNTS.md#remove-an-account)
 and [session removal](ACCOUNTS.md#remove-a-session) for failure and recovery rules.
+
+
+## Workflow Groups
+
+`cx-workflow list` exposes durable task metadata with coordinator platform, status
+and worktree. See [workflow lifecycle and ownership](WORKFLOWS.md).
+
+Authorized issue and local task workflows appear as a single task row when the
+selected data root has private workflow projection registries. Discovery spans
+workspace contexts so workers remain grouped when you open another project. Enter opens bounded details;
+Space expands or collapses native coordinator and worker rows. Completed worker
+conversations remain members of their task group. Searching a worker can reveal
+its parent. CLI and full native UUID determine membership; similar names and
+UUIDs from another CLI remain independent. A worker with no known native UUID
+appears only in details and cannot be resumed.
+
+Optional Claude parent notifications expose `submitted`, `response-observed`
+and finite expiry separately from Codex's completed-turn `received` evidence.
+Reading a Sessions notice does not advance those native delivery states. See
+[managed Claude owner delivery](WORKFLOWS.md#managed-claude-owner-delivery).
+
+The details view offers `p` to pause and `c` to cancel that workflow. Closing the
+view leaves its independently owned workflow service running. These controls
+retain worktrees, drafts and artifacts. History archive/delete operations refuse
+contexts owned by active, waiting, paused or recoverable workflows, including
+requests through `cx sessions remove`. A missing display projection does not
+release native ownership. A stale native-start or mutation gate requires explicit
+inspection; CX does not clear it based on a PID guess.
+
+For a paused workflow in the current managed project/account, `t` creates a new
+private JSON brief template at a host-local path you choose; it never overwrites
+an existing file. Edit that file outside Sessions, then press `r` and enter its
+host-local path to preview changes. The path is local to the host even in SSH
+mode; CX does not read a remote file or borrow the SSH command channel.
+Only objective, scope, exclusions, constraints, acceptance and decisions can
+change through this UI. All actions, checks, watches, models, permission policies,
+budgets, target identities and other fields must remain unchanged.
+
+Use `n`/`p` to read every page of the complete before/after diff, displayed as
+inert JSON with escaped Unicode. Then press `a` to open a separate confirmation
+and `y` to authorize revision N → N+1. Entering a filename or opening the
+confirmation does not authorize anything. Esc discards the preview. Terminal
+resizing requires reviewing the pages at the new size. The file is read once;
+authorization applies those reviewed bytes even if the pathname changes later.
+
+Revision requires a quiescent original service with matching context/account,
+service instance/boot, revision and brief digests. Active/uncertain actions,
+pending writes, cancellation/merged provenance, service restarts and stale
+previews refuse the operation. Legacy services without recorded selected-account
+metadata and workflows in another context require the owning CLI. A successful
+revision retains conversations, events and budgets, invalidates acceptance/check
+evidence and stays paused; resume separately. A lost reply has an unknown outcome:
+inspect/reconcile it and obtain a fresh preview. CX never retries authorization.
+Keep credentials out of brief files; detection cannot find every secret.
+
+Host controls use the selected data and environment roots:
+
+```bash
+cx workflows status WORKFLOW_UUID /path/to/project
+cx workflows pause WORKFLOW_UUID /path/to/project
+cx workflows cancel WORKFLOW_UUID /path/to/project
+cx workflows recover WORKFLOW_UUID /path/to/project --reconciled
+cx workflows resume WORKFLOW_UUID /path/to/project
+```
+
+Inspect actions, worktrees, events and external outcomes before supplying
+`--reconciled`. Recovery and resuming are separate actions. Stopped service containers require explicit reconciled recovery of the same
+registered instance. Restart leaves the consumer idle until recovery completes;
+a missing container is reported for inspection. CX does not replace a lost
+container or replay an uncertain action. Arbitrary custom workflow
+stores without a validated host mapping cannot use this handoff.
+
+The service owns a separate Docker container and independent batch watch helper,
+so exiting a foreground assistant does not stop it. The machine and Docker must
+remain available. SSH/MCP commands still depend on the existing bridge and its
+serialized ownership; closing that bridge removes this capability. A Sessions
+notice or accepted callback does not prove an idle native parent conversation
+started a turn. Optional [explicit Codex parent delivery](WORKFLOWS.md#explicit-codex-parent-delivery)
+uses a separate durable registration/receiver and native receipt. Eligible managed
+Claude owners have [finite opt-in delivery](WORKFLOWS.md#managed-claude-owner-delivery)
+with separately tagged response observation. Unsupported app/owner contexts
+remain awaiting user interaction. The main parent is never a claimed
+workflow participant, so normal parent history controls remain available.
+
+Workflow transitions needing attention retain up to 32 coalesced, bounded notices
+in the private registry. `[notice]` marks an unread task update; opening details
+marks only the UI notice read. This does not acknowledge a native assistant turn
+or claim that a parent conversation woke. The parent ledger retains up to 256
+unreceived notices independently of this display trim. Parent delivery status and
+receipt are distinct from `[notice]` unread state. Whole supervisor exit requests a pause
+for workflows started by that supervisor; an unavailable host leaves durable
+ownership and recovery evidence in place.
+
+Recovery reestablishes the service's independent watch socket before attaching to
+the same container. SSH bridge and filesystem mount sources still belong to their
+original supervisor; if those sources disappeared, restart can fail and requires
+inspection of the SSH connection and mounts. Live SSH reconnection after host
+restart remains an unverified gate. No bridge or remote command is reconstructed
+or replayed automatically.
+
+Service startup acknowledgement requires a listening control socket and confirmed
+runtime consumer ownership. A boot marker alone does not mean the consumer
+started. Restart marks the workflow `needs-recovery` and retains prior action
+and decision evidence until explicit reconciliation.
+
+Workflow status in the menu is the last reported snapshot. It does not prove a
+service or native worker is currently alive. Controls verify the registered
+container instance; quiet projection refresh does not inspect Docker or call a
+model.
+
+A return to the same attention state after an intervening transition creates a
+fresh unread notice. Consecutive saves of the same state are coalesced. The
+outbox keeps a durable transition sequence and retains its 32-notice bound.

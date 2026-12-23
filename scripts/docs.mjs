@@ -15,6 +15,8 @@ const pages=[
   ['Workspaces and Environments','docs/WORKSPACES.md','User Guides'],
   ['SSH and Remote Files','docs/SSH.md','User Guides'],
   ['Watch for Changes','docs/WATCH.md','User Guides'],
+  ['Issue Workflows Preview','docs/WORKFLOWS.md','User Guides'],
+  ['CX25 Validation','docs/CX25-VALIDATION.md','Integration Records'],
   ['Slurm Setup','docs/SLURM.md','User Guides'],
   ['Import Native Sessions','docs/IMPORTING.md','User Guides'],
   ['Upgrade and Back Up','docs/UPGRADING.md','User Guides'],

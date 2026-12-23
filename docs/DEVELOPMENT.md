@@ -109,6 +109,67 @@ rebuilds these projections from durable rollout records.
 
 ## Choosing validation
 
+`node tests/workflow.cjs`, `python3 -B tests/workflow_sessions.py` and
+`python3 -B tests/session_menu.py` cover the Sessions brief-revision boundary:
+locked expected-revision/digest and selected-service checks, narrative-only
+changes without dropping unknown fields, retained coordinator/events/budgets,
+file snapshots, complete paginated review, separate authorization, stale service
+and unknown-response refusal without replay. Fixtures use temporary profiles,
+fake Docker responses and native stubs, not live Docker, SSH or providers.
+These suites also run from either extracted edition without Git metadata.
+
+`node tests/workflow-native-batch.cjs` checks bounded concurrent assignment ownership,
+creation attribution, Git integration and whole-batch recovery without a native
+CLI. The existing source-native dispatcher fixtures accept `batch`, `batch-write`,
+`batch-interrupted` and single-writer `write` cases via their platform case
+environment variables. `CX_NATIVE_WORKFLOW_DISPATCH_KILL` (Codex) or
+`CX_NATIVE_WORKFLOW_CLAUDE_KILL` (Claude) SIGKILLs the exact native launcher at a
+recovery window. `intent` kills after the intent is saved but before the native
+start. `child-done` kills after child completion but before the parent result.
+`commit` and `commit-lock` kill during the writer commit and need a writer case.
+`review` kills during coordinator review. Refusal windows then require ordinary
+recovery to refuse and `--abandon-native` to succeed after the owner reaps
+leftovers. `review` requires recovery and a continued run to complete;
+see [the validation limits](CX25-VALIDATION.md#configured-two-worker-native-batches).
+
+`node tests/workflow-parent.cjs` checks optional parent delivery with fake Unix
+native transport, including actual process kills and no uncertain queue replay.
+`node tests/workflow-parent-current.cjs` adds fake native-process/package drift,
+real local peer refusal and public current/start preflight checks.
+`node tests/workflow-parent-claude.cjs` covers the finite managed Claude owner
+broker and tagged parent backend with disposable Linux process/Unix-peer fixtures.
+It requires an existing Python3 and no native CLI, provider or account login.
+`CX_NATIVE_WORKFLOW_CLAUDE_OWNER=1 node tests/workflow-parent-claude-managed-native.cjs`
+is the separate opt-in source-managed owner/broker/receiver test. It uses existing
+Claude 2.1.323, synthetic profiles and a loopback provider. Registration comes from
+an authenticated native fixture hook, with built-in tools disabled; this is not
+interactive tool approval or live subscription evidence. Default execution skips.
+Use `--check-fixtures` for metadata, known fixture setup and process-control
+checks without a native CLI or provider. Both extracted editions include its
+managed hook/TUI helpers as well as the original raw-native helpers.
+`CX_NATIVE_WORKFLOW=1 node tests/workflow-parent-native.cjs` exercises the actual
+Codex explicit remote TUI and current-owner default daemon against disposable
+loopback providers; it also runs the embedded negative. The current cases can be
+run separately with `CX_NATIVE_WORKFLOW=1 node tests/workflow-parent-current-native.cjs`.
+They invoke public `parent register --current` from an actual native owner tool,
+not a driver-injected thread ID. Tests use existing binaries and fixture-only
+native updater-disabled configuration/local package copies, never live accounts.
+They do not establish automatic app discovery, live image or host socket mapping.
+
+`CX_NATIVE_WORKFLOW_CLAUDE=1 node tests/workflow-parent-claude-native.cjs`
+is a separate opt-in transport feasibility test, skipped by default. It requires
+existing Claude Code 2.1.323, Python3 stdlib and the bundled renderer. Use
+`CX_NATIVE_CLAUDE=/path/to/claude` to select that existing binary and `CX_TEST_TMP`
+for an executable temporary directory. Fresh profiles and a synthetic loopback
+provider exercise native async Stop-hook exit 2 versus exit 0, exact notice
+UserPromptSubmit/completed-Stop joins, ordinary owner continuation and an unsent
+draft. No permission-mode override, login or production hook installation occurs.
+`node tests/workflow-parent-claude-native.cjs --check-fixtures` runs only pure
+metadata and rendered-setup checks without a native CLI or provider. Both entries
+work from extracted editions without Git metadata. These raw-native cases are
+separate from [managed Claude delivery](WORKFLOWS.md#managed-claude-owner-delivery)
+and its [validation limits](CX25-VALIDATION.md).
+
 - **Launcher, paths, mounts, installation:** run `smoke.mjs`; use live Docker
   verification for changed container/mount behavior.
 - **SSH transport, framing, handoff:** run `ssh_bridge.py` and `remote-client.mjs`.
@@ -241,3 +302,46 @@ bridge fixture. Set `CX_NATIVE_CODEX` or `CX_NATIVE_CLAUDE` to select binaries.
 Run `CX_NATIVE_CONNECTION=1 node tests/native-history.mjs` for the connection
 diagnostic with native binaries and loopback providers. The fixture exercises
 both providers and uses synthetic credentials with disposable history.
+
+
+## Issue Workflow Checks
+
+`node tests/workflow-native-spawn.cjs` covers the opt-in Codex native dispatch
+guard, exact durable consumption, bounded invocation trust composition, native
+completion metadata and no-replay recovery. It needs no native CLI/provider.
+`tests/workflow-native-spawn-native.cjs` skips by default. Set
+`CX_NATIVE_WORKFLOW_DISPATCH=1` for the actual Codex0.178.0 source-adapter fixture
+with disposable profiles and a synthetic loopback provider; use
+`CX_NATIVE_WORKFLOW_DISPATCH_CASE=interrupted` or `nested` for its separate bounded
+SIGKILL/recovery and native depth cases. Python3 stdlib supplies the subreaper.
+Use `node tests/workflow-native-spawn-native.cjs --check-fixtures` for offline
+supervisor exit/cleanup reporting, and run the supervisor Python fixture with
+`--check` for deterministic fresh-process visibility/reconciliation checks.
+These commands use disposable control processes without a native CLI or provider.
+There is no login, profile config write or permission override. Test fixtures
+do not establish subscription entitlement or live host/image support.
+
+`node tests/workflow-native-claude.cjs` covers Claude guard/protocol admission,
+effective hook composition, concurrent consumption, native lifecycle joins,
+foreground completion and no-replay recovery offline. The source fixture
+`tests/workflow-native-claude-native.cjs` skips by default. Set
+`CX_NATIVE_WORKFLOW_CLAUDE_DISPATCH=1` for Claude 2.1.323, disposable profiles and a
+loopback provider through the public workflow/source adapter. Optional
+`CX_NATIVE_WORKFLOW_CLAUDE_CASE=nested|interrupted|rewrite` selects recursive
+refusal, exact native SIGKILL/recovery, or matching-hook refusal before any prompt.
+It reuses the corrected process supervisor/reporting helpers. Native denied-Write
+policy stays selected; a denied tool may be omitted from native tool definitions.
+No permission bypass or permission-allow hook is added. These analysis fixtures
+do not establish ordinary native write/commit permissions or subscription tiers.
+
+Run `node tests/workflow.cjs`, `node tests/workflow-github.cjs` and `node tests/watch.cjs`. Use `CX_NATIVE_WORKFLOW=1 node tests/workflow-native.cjs` for real Codex and Claude loopback event-to-action checks. Set `CX_TEST_TMP` to an executable temporary directory if `/tmp` is mounted noexec. No subscription login or dependency installation is involved. See [CX-25 evidence and open gates](CX25-VALIDATION.md).
+
+`node tests/workflow-sessions-integration.cjs` retains its 27 integration checks
+and then runs three joint watcher/consumer interruption checks. The latter also
+run separately with `node tests/workflow-joint-restart.cjs`, including from an
+extracted archive without Git metadata. They require Linux `/proc`, existing Git
+and Python3 with its standard library subreaper support; native commands are fake.
+The original runtime-spawned watcher and consumer are killed at selected durable
+delivery boundaries, explicitly recovered, and checked for stable event identity,
+one resumed handoff, stopped pause/cancel and exact child cleanup. No live provider,
+GitHub, SSH or Docker transport is used.

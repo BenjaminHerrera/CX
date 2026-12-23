@@ -1,0 +1,198 @@
+// Shared workflow/native-history ownership protocol. Display projections never authorize writes.
+const fs = require('node:fs');
+const path = require('node:path');
+const {randomUUID,createHash} = require('node:crypto');
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+function privateDir(dir) {
+  fs.mkdirSync(dir,{recursive:true,mode:0o700});
+  const st=fs.lstatSync(dir);
+  if(fs.realpathSync(dir)!==path.resolve(dir)||!st.isDirectory()||st.isSymbolicLink()||st.uid!==process.getuid()||(st.mode&0o077))throw Error('Unsafe workflow ownership directory');
+}
+function record(file) {
+  const st=fs.lstatSync(file);
+  if(!st.isFile()||st.isSymbolicLink()||st.uid!==process.getuid()||(st.mode&0o077)||st.size>65536)throw Error('Unsafe workflow record');
+  return JSON.parse(fs.readFileSync(file,'utf8'));
+}
+function atomic(file,data) {
+  const temp=file+'.'+randomUUID();
+  try {
+    const fd=fs.openSync(temp,'wx',0o600);
+    try {fs.writeFileSync(fd,JSON.stringify(data)+'\n');fs.fsyncSync(fd);}finally{fs.closeSync(fd);}
+    fs.renameSync(temp,file);
+    const parent=fs.openSync(path.dirname(file),'r');try{fs.fsyncSync(parent);}finally{fs.closeSync(parent);}
+  }
+  finally {fs.rmSync(temp,{force:true});}
+}
+function identity(agent,id) {if(!['codex','claude'].includes(agent)||!UUID.test(id||''))throw Error('Invalid native workflow identity');return id.toLowerCase();}
+function gate(root) {
+  const dir=path.join(root,'cx-workflow-owned');privateDir(dir);
+  const lock=path.join(dir,'.mutation');
+  try {fs.mkdirSync(lock,{mode:0o700});}catch {throw Error('Workflow ownership is busy or requires reconciliation; retry after inspection');}
+  return {dir,close:()=>fs.rmdirSync(lock)};
+}
+function claim({root,agent,id,workflowId,actionId}) {
+  id=identity(agent,id);if(!UUID.test(workflowId||''))throw Error('Invalid workflow identity');
+  const lock=gate(root);
+  try {
+    const file=path.join(lock.dir,id+'.json');
+    if(fs.existsSync(file)&&record(file).workflowId!==workflowId)throw Error('Native context already belongs to another workflow');
+    if(agent==='claude'){
+      const live=path.join(root,'cx-live');privateDir(live);
+      if(fs.existsSync(path.join(root,'cx-delete-lock')))throw Error('Claude deletion in progress');
+      atomic(path.join(live,'workflow-'+workflowId+'.json'),{schema:1,kind:'workflow',workflowId});
+    }
+    atomic(file,{schema:1,agent,id,workflowId,actionId:actionId||null});
+  }finally {lock.close();}
+}
+function release({root,agent,id,workflowId}) {
+  id=identity(agent,id);const lock=gate(root);
+  try {const file=path.join(lock.dir,id+'.json');if(fs.existsSync(file)){if(record(file).workflowId!==workflowId)throw Error('Workflow ownership mismatch');fs.unlinkSync(file);}
+    if(agent==='claude'&&!fs.readdirSync(lock.dir).filter(name=>name.endsWith('.json')||name.endsWith('.starting')).some(name=>record(path.join(lock.dir,name)).workflowId===workflowId))fs.rmSync(path.join(root,'cx-live','workflow-'+workflowId+'.json'),{force:true});
+  }
+  finally {lock.close();}
+}
+function beginNative({root,workflowId,actionId}) {
+  if(!UUID.test(workflowId||''))throw Error('Invalid workflow identity');
+  const lock=gate(root),file=path.join(lock.dir,randomUUID()+'.starting');
+  try {atomic(file,{schema:1,workflowId,actionId:clean(actionId)});}finally {lock.close();}
+  return ()=>{const end=gate(root);try{fs.unlinkSync(file);}finally{end.close();}};
+}
+// Cleanup-only recovery: validate every claim before releasing any, under one history gate.
+// Do not restore/overwrite claims here: a foreign owner must veto the entire cleanup.
+function releaseStopped({root,workflowId,sessions}) {
+  if(!UUID.test(workflowId||''))throw Error('Invalid workflow identity');
+  const lock=gate(root);
+  try {
+    const files=[];
+    for(const row of sessions)if(row.id){
+      const id=identity(row.agent,row.id),file=path.join(lock.dir,id+'.json');
+      if(fs.existsSync(file)){
+        const claim=record(file);
+        if(claim.workflowId!==workflowId||claim.agent!==row.agent||claim.id!==id)throw Error('Workflow ownership mismatch');
+        files.push(file);
+      }
+    }
+    const records=fs.readdirSync(lock.dir).filter(name=>name.endsWith('.json')||name.endsWith('.starting')).map(name=>({file:path.join(lock.dir,name),claim:record(path.join(lock.dir,name))}));
+    for(const row of records)if(row.file.endsWith('.starting')&&row.claim.workflowId===workflowId)files.push(row.file);
+    const releasing=new Set(files),retained=records.some(row=>row.claim.workflowId===workflowId&&!releasing.has(row.file));
+    for(const file of releasing)fs.unlinkSync(file);
+    if(!retained)fs.rmSync(path.join(root,'cx-live','workflow-'+workflowId+'.json'),{force:true});
+  }finally {lock.close();}
+}
+function mutation(root,agent,ids) {
+  const lock=gate(root);
+  try {if(fs.readdirSync(lock.dir).some(name=>name.endsWith('.starting')))throw Error('A workflow native context is starting or requires reconciliation');for(const id of ids){identity(agent,id);const file=path.join(lock.dir,id.toLowerCase()+'.json');if(fs.existsSync(file)){record(file);throw Error('Conversation is owned by a workflow; cancel or reconcile the workflow before history changes');}}}
+  catch(error){lock.close();throw error;}
+  return lock.close;
+}
+// Projection text loses secret environment values and token-shaped strings.
+function clean(value) {let text=String(value||'');for(const [key,secret] of Object.entries(process.env))if(/(TOKEN|SECRET|PASSWORD|API_KEY)$/.test(key)&&secret&&secret.length>=8)text=text.split(secret).join('[redacted]');return text.replace(/(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,}|bearer\s+\S+)/gi,'[redacted]').replace(/((?:api[_-]?key|access[_-]?token|password|secret)\s*[:=]\s*)\S+/gi,'$1[redacted]').replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g,' ').slice(0,240);}
+const nativeId = value=>typeof value==='string'&&value.length>0&&value.length<=128&&!/[^A-Za-z0-9_-]/.test(value);
+const exactUUID = value=>typeof value==='string'&&value.length===36&&UUID.test(value);
+function validateSubagent(row) {
+  if(row.agent!=='claude'||row.kind!=='claude-subagent'||row.id!==null||row.role!=='implementer'||
+      !nativeId(row.nativeId)||!exactUUID(row.parentSession)||!nativeId(row.parentToolUseId)||!exactUUID(row.actionId)||typeof row.status!=='string'||row.status.length>240)throw Error('Invalid Claude subagent membership');
+}
+// Consumer-side membership only. The caller must authenticate native events and
+// join creation/completion evidence; an entry itself grants no dispatch authority.
+function observeClaudeSubagent(state,{nativeId,parentSession,parentToolUseId,actionId}) {
+  const row={agent:'claude',id:null,kind:'claude-subagent',nativeId,parentSession:typeof parentSession==='string'?parentSession.toLowerCase():parentSession,parentToolUseId,actionId,role:'implementer',status:'running'};
+  validateSubagent(row);
+  if(!exactUUID(state.id)||state.brief?.platform!=='claude'||state.active?.phase!=='implement'||state.active.id!==actionId||state.coordinator!==row.parentSession||
+      !state.sessions?.some(s=>s.agent==='claude'&&s.id===row.parentSession&&s.role==='coordinator'))throw Error('Claude subagent parent/action is unavailable');
+  const existing=state.sessions.find(s=>s.kind==='claude-subagent'&&s.parentSession===row.parentSession&&(s.nativeId===nativeId||s.actionId===actionId&&s.parentToolUseId===parentToolUseId));
+  if(existing){validateSubagent(existing);if(existing.nativeId!==nativeId||existing.actionId!==actionId||existing.parentToolUseId!==parentToolUseId)throw Error('Claude subagent identity changed');return existing;}
+  if(state.sessions.length>=1024)throw Error('Workflow participant limit reached');
+  state.sessions.push(row);return row;
+}
+function projectSessions(state) {
+  const rows=state.sessions||[],seen=new Set(),calls=new Set();
+  for(const row of rows)if(row.kind!==undefined||['nativeId','parentSession','parentToolUseId'].some(key=>Object.hasOwn(row,key)))validateSubagent(row);
+  return rows.filter(s=>(s.id==null||UUID.test(s.id))&&['codex','claude'].includes(s.agent)).map(s=>{
+    const result={agent:s.agent,id:s.id?s.id.toLowerCase():null,role:clean(s.role),status:clean(s.status),actionId:clean(s.actionId)};
+    if(s.kind!==undefined||['nativeId','parentSession','parentToolUseId'].some(key=>Object.hasOwn(s,key))){
+      validateSubagent(s);
+      if(state.brief.platform!=='claude'||!rows.some(p=>p.agent==='claude'&&p.id===s.parentSession&&p.role==='coordinator'))throw Error('Claude subagent parent membership is unavailable');
+      const identity=s.parentSession+':'+s.nativeId,call=s.actionId+':'+s.parentToolUseId;
+      if(seen.has(identity)||calls.has(call))throw Error('Duplicate Claude subagent membership');seen.add(identity);calls.add(call);
+      Object.assign(result,{kind:s.kind,nativeId:s.nativeId,parentSession:s.parentSession.toLowerCase(),parentToolUseId:s.parentToolUseId,actionId:s.actionId.toLowerCase()});
+    }
+    return result;
+  });
+}
+function publish(state) {
+  // History-only utilities mount this ownership helper without delivery/runtime.
+  const parentDelivery=require('./cx-workflow-parent.cjs');
+  const durable=parentDelivery.observe(state);
+  const dir=process.env.CX_WORKFLOW_PROJECTION_DIR,context=process.env.CX_WORKFLOW_CONTEXT;
+  if(!dir||!context)return;
+  if(!UUID.test(state.id)||!/^[a-f0-9]{64}$/.test(context))throw Error('Invalid projection context');
+  privateDir(dir);
+  if((state.sessions||[]).length>1024)throw Error('Workflow participant limit reached; explicit reconciliation required');
+  const sessions=projectSessions(state);
+  const summary=clean(state.error||state.decisions);
+  // Bounded recovery facts for Sessions details; full evidence stays in events.
+  const abandoned=state.nativeAbandonment,recovery=clean([abandoned?'Native worker outcome abandoned by owner ('+abandoned.window+(abandoned.batch?', batch':'')+')':'',state.gitLocks?.length?'Git lock: '+state.gitLocks.slice(0,5).join(', '):''].filter(Boolean).join('; ')).slice(0,240);
+  const outboxFile=path.join(dir,state.id+'.outbox.json');
+  let outbox=fs.existsSync(outboxFile)?record(outboxFile):{schema:1,entries:[]};
+  if(outbox.schema!==1||!Array.isArray(outbox.entries)||outbox.entries.length>32)throw Error('Invalid workflow notification outbox');
+  const candidate=state.accepted?.head||state.github?.snapshot?.head;
+  const head=/^[a-f0-9]{40,64}$/.test(candidate||'')?candidate:null;
+  const signature=createHash('sha256').update(JSON.stringify([state.id,state.revision,state.status,head,summary])).digest('hex');
+  const durableNotice=durable?.notice;
+  const missingNotice=durableNotice&&outbox.entries.at(-1)?.id!==durableNotice.id;
+  if(outbox.lastSignature!==signature||missingNotice){
+    const sequence=(outbox.sequence||0)+1;
+    if(!Number.isSafeInteger(sequence)||sequence<=0)throw Error('Workflow notification sequence requires reconciliation');
+    outbox.lastSignature=signature;outbox.sequence=sequence;
+    if(durableNotice||parentDelivery.attention(state.status)){
+      const notice=durableNotice;
+      const deliveryId=notice?.id||createHash('sha256').update(signature+':'+sequence).digest('hex');
+      if((!durable||notice)&&outbox.entries.at(-1)?.id!==deliveryId)outbox.entries.push(notice?{id:notice.id,status:notice.status,summary:notice.summary,head:notice.head,delivery:notice.delivery}:{id:deliveryId,status:clean(state.status),summary,head,delivery:'pending'});
+      outbox.entries=outbox.entries.slice(-32);
+    }
+    atomic(outboxFile,outbox);
+  }
+  // Native evidence changes delivery without changing the workflow/UI read signature.
+  if(durableNotice){const entry=outbox.entries.find(row=>row.id===durableNotice.id);if(entry&&entry.delivery!==durableNotice.delivery){entry.delivery=durableNotice.delivery;atomic(outboxFile,outbox);}}
+  const parent=durable?parentDelivery.projection(state.id):{delivery:'awaiting-user-interaction',parent:null};
+  atomic(path.join(dir,state.id+'.json'),{schema:1,id:state.id,context,revision:state.revision||1,updated:Date.now()/1000,title:clean(state.brief.task),platform:state.brief.platform,status:clean(state.status),sessions,summary,...(recovery?{recovery}:{}),notice:outbox.entries.at(-1)||null,...parent});
+}
+module.exports={claim,release,releaseStopped,beginNative,mutation,publish,record,persist:atomic,observeClaudeSubagent};
+// Only an already-authorized, persisted workflow UUID crosses the host boundary.
+module.exports.handoff = function handoff(id) {
+  if(!UUID.test(id||''))throw Error('Invalid workflow identity');
+  const address=process.env.CX_WORKFLOW_HOST_SOCKET;
+  if(!address)throw Error('Independent workflow host unavailable');
+  return new Promise((resolve,reject)=>{
+    const socket=require('node:net').createConnection(address);let data='';
+    socket.setTimeout(30000,()=>socket.destroy(Error('Workflow handoff outcome unknown; inspect status before retry')));
+    socket.on('connect',()=>socket.end(JSON.stringify({op:'start',id})+'\n'));
+    socket.on('data',chunk=>{data+=chunk;if(data.length>16384)socket.destroy(Error('Workflow host response exceeded limit'));});
+    socket.on('error',reject);socket.on('end',()=>{try{const response=JSON.parse(data);if(response.error)reject(Object.assign(Error(String(response.error).slice(0,240)),{hostReplied:true}));else resolve(response);}catch(error){reject(error);}});
+  });
+};
+// Call only after cancellation/recovery proved this workflow's native groups stopped.
+module.exports.reconcileStarts = function({root,workflowId}) {
+  const lock=gate(root);
+  try {for(const name of fs.readdirSync(lock.dir).filter(name=>name.endsWith('.starting'))){const file=path.join(lock.dir,name);if(record(file).workflowId===workflowId)fs.unlinkSync(file);}}
+  finally {lock.close();}
+};
+// A verified restart of the same Docker instance invalidates its former PID namespace.
+// The caller must already require explicit recover --reconciled and still reconcile external writes.
+module.exports.reconcileRestart = function(state) {
+  const base=path.join(process.env.CX_WORKFLOW_HOME||'/cx-env/workflows',state.id);
+  const file=path.join(base,'host-restart.json');
+  if(!fs.existsSync(file))return false;
+  const restart=record(file),current=record(path.join(base,'host-service.json'));
+  if(!process.env.CX_WORKFLOW_SERVICE_INSTANCE||restart.instance!==process.env.CX_WORKFLOW_SERVICE_INSTANCE||current.boot!==restart.boot||!restart.restarted)throw Error('Unverified service restart');
+  state.consumer=null;state.watcher=null;
+  if(state.active)state.active.pid=null;
+  fs.rmSync(path.join(base,'consumer.lock'),{force:true});
+  // Preserve marker until recovery completes; caller calls acknowledgeRestart after save.
+  return true;
+};
+module.exports.acknowledgeRestart = function(state) {
+  const file=path.join(process.env.CX_WORKFLOW_HOME||'/cx-env/workflows',state.id,'host-restart.json');
+  if(fs.existsSync(file)){const data=record(file);if(data.instance!==process.env.CX_WORKFLOW_SERVICE_INSTANCE)throw Error('Service identity mismatch');fs.unlinkSync(file);}
+};

@@ -1,0 +1,217 @@
+// GitHub workflow backend. gh owns authentication; no credential files or provider APIs.
+'use strict';
+const {createHash,randomUUID}=require('node:crypto');
+const digest=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const fullSha=value=>typeof value==='string'&&/^[a-f0-9]{40}$/.test(value);
+class GitHubError extends Error {
+  constructor(message,status){super(message);this.status=status;}
+}
+function closingReferences(text){return /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+(?:[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)?#\d+|\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+https:\/\/github\.com\/[^\s]+\/issues\/\d+/i.test(text||'');}
+function validateGitHub(brief){
+  const g=brief.github;if(!g)return;
+  if(!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(g.repository||''))throw Error('GitHub repository must be OWNER/REPO');
+  for(const key of ['pr','issue'])if(g[key]!==undefined&&(!Number.isSafeInteger(g[key])||g[key]<1))throw Error('Invalid GitHub '+key);
+  for(const key of ['branch','baseBranch'])if(g[key]!==undefined&&(!/^[A-Za-z0-9][A-Za-z0-9_./-]*$/.test(g[key])||g[key].includes('..')||g[key].endsWith('/')||g[key].includes('@{')))throw Error('Invalid GitHub branch');
+  if(!Array.isArray(g.requiredChecks))throw Error('Explicit github.requiredChecks array required');
+  for(const check of g.requiredChecks)if(typeof check==='string'?!check.trim():!check||typeof check.context!=='string'||!check.context.trim()||check.appId!==undefined&&(!Number.isSafeInteger(check.appId)||check.appId<1))throw Error('Invalid required check identity');
+  if(g.mergeMethod!==undefined&&!['merge','squash','rebase'].includes(g.mergeMethod))throw Error('Invalid merge method');
+  if(g.completeIssue!==undefined&&typeof g.completeIssue!=='boolean')throw Error('completeIssue must be boolean');
+  if(brief.actions.includes('close-issue')&&(!g.completeIssue||!g.issue||!brief.actions.includes('merge')))throw Error('Issue closure requires merge, completeIssue and issue in the accepted brief');
+  if(closingReferences(g.body)||closingReferences(g.title))throw Error('Use Refs instead of automatic issue-closing references; issue closure is separately gated');
+  if(!g.pr&&brief.actions.includes('draft-pr')&&(!g.title||typeof g.body!=='string'))throw Error('Draft creation requires title/body');
+  if(brief.actions.includes('merge')&&!g.pr&&!brief.actions.includes('draft-pr'))throw Error('Merge requires an existing PR or draft-pr action');
+  if(brief.actions.includes('merge')&&!brief.actions.includes('push'))throw Error('Merge authorization requires push authorization');
+}
+function parseResponse(out){
+  const match=out.match(/^HTTP\/[^\s]+\s+(\d+)[^\n]*\r?\n/);if(!match)throw new GitHubError('GitHub response omitted HTTP status');
+  const split=out.search(/\r?\n\r?\n/);if(split<0)throw new GitHubError('Invalid GitHub response headers');
+  const raw=out.slice(split).trim();let body=null;try{body=raw?JSON.parse(raw):null;}catch{throw new GitHubError('Invalid GitHub JSON response');}
+  return {status:Number(match[1]),body};
+}
+function ghTransport(execute){
+  return async(method,endpoint,body,options={})=>{
+    const args=['gh','api','--include','--method',method,'-H','Accept: application/vnd.github+json',...(endpoint.includes('/merge-async')?['-H','X-GitHub-Api-Version: 2026-03-10']:[]),endpoint];
+    if(body!==undefined)args.push('--input','-');
+    const response=await execute(args,{...options,timeout:30000,input:body===undefined?'':JSON.stringify(body)});
+    const result=parseResponse(response.out);
+    if(response.code!==0&&result.status<400)throw new GitHubError('GitHub command failed before a definitive response');
+    return result;
+  };
+}
+// Names a rejected request by class and the fine-grained token permission GitHub
+// documents for it, never by URL, so status alone shows the cause.
+const REQUEST_CLASSES=[
+  [/\/branches\/[^/]+\/protection$/,'branch-protection','Administration: read'],
+  [/\/rules\/branches\/[^/]+$/,'branch-rules','Metadata: read'],
+  [/\/branches\/[^/]+$/,'branch','Contents: read'],
+  [/\/commits\/[^/]+\/status(?:es)?$/,'commit-status','Commit statuses: read'],
+  [/\/commits\/[^/]+\/check-runs$/,'check-runs','a classic token with repo scope or gh OAuth login; fine-grained tokens cannot call the Checks API'],
+  [/\/actions\/runs$/,'actions-runs','Actions: read'],
+  [/\/git\/refs?\//,'git-ref','Contents: read'],
+  [/\/pulls\/\d+\/(?:reviews|comments)$/,'pull-request-feedback','Pull requests: read'],
+  [/\/issues\/\d+\/comments$/,'issue-comments','Issues: read'],
+  [/\/pulls(?:\/\d+)?$/,'pull-request','Pull requests: read'],
+  [/\/issues\/\d+$/,'issue','Issues: read'],
+];
+function requestClass(method,url){
+  if(method!=='GET')return {name:'write',permission:null};
+  const pathname=String(url).split('?')[0];for(const [pattern,name,permission] of REQUEST_CLASSES)if(pattern.test(pathname))return {name:name+' read',permission};
+  return {name:'read',permission:null};
+}
+function rejection(method,url,status){const {name,permission}=requestClass(method,url);return 'GitHub '+name+' rejected ('+status+')'+([403,404].includes(status)&&permission?'; needs '+permission:'')+'; reconcile permissions, authentication or server state';}
+function createBackend({execute,git,save,journal,enqueue,redact=value=>value,request=ghTransport(execute),signal,shouldStop=()=>false}){
+  let writingState;
+  async function api(method,url,body,options={}){
+    if(signal?.aborted||shouldStop())throw Error('Workflow stopped before GitHub request');
+    if(method!=='GET'&&!writingState)throw Error('GitHub writes require a durable coordinator intent');
+    const tracked=method!=='GET'?{workflowId:writingState.id,onSpawn:pid=>{writingState.github.intent.pid=pid;save(writingState);}}:{};
+    const response=await request(method,url,body,{signal,...tracked,...options});
+    if(!response||!Number.isInteger(response.status))throw new GitHubError('GitHub response unavailable');
+    if(response.status<200||response.status>=300)throw new GitHubError(rejection(method,url,response.status),response.status);
+    return response.body;
+  }
+  async function list(url,field){const rows=[];for(let page=1;page<=20;page++){
+    const result=await api('GET',url+(url.includes('?')?'&':'?')+'per_page=100&page='+page);
+    const items=field?result[field]:result;if(!Array.isArray(items))throw new GitHubError('Invalid GitHub list');rows.push(...items);if(items.length<100)return rows;
+  }throw new GitHubError('GitHub pagination limit exceeded');}
+  const base=state=>'/repos/'+state.github.repository;
+  const requireAction=(state,action)=>{if(!state.brief.actions.includes(action))throw Error('Accepted brief does not authorize '+action);};
+  function coordinator(state,role){if(role!=='coordinator'||!state.coordinator||(state.active?state.active.phase!=='review':(state.github?.review?.coordinator||state.github?.intent?.coordinator)!==state.coordinator))throw Error('Only the active coordinator review can authorize GitHub actions');}
+  function initialize(state){if(!state.github){const g=state.brief.github;state.github={repository:g.repository,branch:g.branch||git(state.worktree,['branch','--show-current']),baseBranch:g.baseBranch||'main',pr:g.pr||null,issue:g.issue||null,feedbackSeen:[],writes:[],intent:null};save(state);}return state.github;}
+  async function remote(state){try{const ref=await api('GET',base(state)+'/git/ref/heads/'+encodeURIComponent(state.github.branch));if(!fullSha(ref.object?.sha))throw Error('Invalid remote head');return ref.object.sha;}catch(error){if(error.status===404)return null;throw error;}}
+  function marker(state){return '<!-- cx-workflow:'+state.id+' -->';}
+  async function findPR(state){const g=state.github;if(g.pr)return api('GET',base(state)+'/pulls/'+g.pr);
+    const rows=await list(base(state)+'/pulls?state=all&head='+encodeURIComponent(g.repository.split('/')[0]+':'+g.branch)+'&base='+encodeURIComponent(g.baseBranch));
+    const owned=rows.filter(row=>(row.body||'').includes(marker(state)));if(owned.length>1)throw Error('Multiple workflow PRs require owner reconciliation');
+    if(owned.length){g.pr=owned[0].number;save(state);return api('GET',base(state)+'/pulls/'+g.pr);}return null;
+  }
+  async function requirements(state,branch){
+    const root=base(state),name=encodeURIComponent(branch),info=await api('GET',root+'/branches/'+name);
+    const rules=await list(root+'/rules/branches/'+name);
+    let legacy=[];if(info.protected){const protection=await api('GET',root+'/branches/'+name+'/protection');const checks=protection.required_status_checks;
+      if(checks)legacy=checks.checks?.length?checks.checks.map(c=>({context:c.context,appId:c.app_id>0?c.app_id:null})):(checks.contexts||[]).map(context=>({context,appId:null}));}
+    const configured=state.brief.github.requiredChecks.map(c=>typeof c==='string'?{context:c,appId:null}:{context:c.context,appId:c.appId||null});
+    state.github.queueRequired=rules.some(rule=>rule.type==='merge_queue');
+    const active=rules.filter(r=>r.type==='required_status_checks').flatMap(r=>(r.parameters?.required_status_checks||[]).map(c=>({context:c.context,appId:c.integration_id>0?c.integration_id:null})));
+    return [...new Map([...configured,...legacy,...active].map(c=>[JSON.stringify(c),c])).values()].sort((a,b)=>JSON.stringify(a).localeCompare(JSON.stringify(b)));
+  }
+  async function checks(state,head,required){
+    const root=base(state);const status=await api('GET',root+'/commits/'+head+'/status');if(status.sha!==head)throw Error('Commit status returned another head');
+    const statuses=await list(root+'/commits/'+head+'/statuses');
+    const checkRuns=await list(root+'/commits/'+head+'/check-runs?filter=latest','check_runs');
+    const runs=await list(root+'/actions/runs?head_sha='+head,'workflow_runs');
+    const latest=new Map();for(const row of checkRuns){if(row.head_sha!==head)throw Error('Check run returned another head');const key=row.name+'\0'+row.app?.id;const previous=latest.get(key);if(!previous||row.id>previous.id)latest.set(key,{id:row.id,name:row.name,appId:row.app?.id||null,status:row.status,conclusion:row.conclusion,updated:row.completed_at||row.started_at});}
+    const latestStatuses=new Map();for(const row of statuses){if(!latestStatuses.has(row.context))latestStatuses.set(row.context,{id:row.id,name:row.context,state:row.state,updated:row.updated_at});}
+    const latestRuns=new Map();for(const row of runs){if(row.head_sha!==head)throw Error('Actions run returned another head');const previous=latestRuns.get(row.workflow_id);if(!previous||row.id>previous.id||row.id===previous.id&&(row.run_attempt||1)>previous.attempt)latestRuns.set(row.workflow_id,{id:row.id,workflow:row.workflow_id,attempt:row.run_attempt||1,status:row.status,conclusion:row.conclusion});}
+    const observations=[...latest.values()].sort((a,b)=>a.id-b.id),commits=[...latestStatuses.values()].sort((a,b)=>a.id-b.id),actions=[...latestRuns.values()].sort((a,b)=>a.id-b.id);
+    const missing=[];for(const check of required){const candidates=observations.filter(r=>r.name===check.context&&(!check.appId||r.appId===check.appId));const commit=!check.appId?latestStatuses.get(check.context):null;
+      if(!candidates.length&&!commit||candidates.some(c=>c.status!=='completed'||c.conclusion!=='success')||commit&&commit.state!=='success')missing.push(check);}
+    const successful=missing.length===0&&actions.every(run=>run.status==='completed'&&run.conclusion==='success');
+    return {head,required,observations,statuses:commits,actions,successful,missing,generation:digest({required,observations,commits,actions})};
+  }
+  async function feedback(state){const g=state.github,root=base(state);const sources=[];
+    if(g.issue)sources.push(['issue',root+'/issues/'+g.issue+'/comments']);
+    if(g.pr)sources.push(['comment',root+'/issues/'+g.pr+'/comments'],['review',root+'/pulls/'+g.pr+'/reviews'],['review-comment',root+'/pulls/'+g.pr+'/comments']);
+    let bytes=0;for(const [kind,url]of sources)for(const row of await list(url)){
+      const content={id:row.id,kind,at:row.updated_at||row.submitted_at||row.created_at,author:row.user?.login||null,body:redact(String(row.body||'')),state:row.state||null,commit:row.commit_id||null,path:row.path||null};
+      const key=kind+':'+row.id+':'+digest(content);if(g.feedbackSeen.includes(key))continue;
+      bytes+=Buffer.byteLength(JSON.stringify(content));if(bytes>49152||g.feedbackSeen.length>=4096)throw Error('Feedback exceeds focused inbox limit; owner decision required');
+      enqueue(state,{source:'github',target:g.repository+'#'+(kind==='issue'?g.issue:g.pr),event:kind,deliveryId:key,data:content});g.feedbackSeen.push(key);state.accepted=null;g.review=null;save(state);
+    }
+    return digest(g.feedbackSeen);
+  }
+  async function reconcile(state){const g=initialize(state),pr=await findPR(state),head=await remote(state);
+    if(pr&&(closingReferences(pr.body)||closingReferences(pr.title)))throw Error('PR contains automatic issue-closing references; remove them before CX merge');
+    if(pr&&(pr.head?.repo?.full_name!==g.repository||pr.head?.ref!==g.branch||pr.base?.ref!==g.baseBranch||pr.head.sha!==head))throw Error('PR and authorized branch identity/head disagree');
+    const required=await requirements(state,g.baseBranch);const evidence=head?await checks(state,head,required):null;
+    const feedbackGeneration=await feedback(state);
+    if(pr&&Buffer.byteLength(pr.body||'')>32768)throw Error('PR body exceeds focused metadata limit');
+    const snapshot={head,title:pr?.title||null,body:pr?redact(pr.body||''):null,pr:g.pr,url:pr?.html_url||null,base:pr?.base?.sha||null,draft:pr?.draft??null,merged:!!pr?.merged,mergeCommit:pr?.merge_commit_sha||null,state:pr?.state||null,mergeable:pr?.mergeable_state||null,nodeId:pr?.node_id||null,checks:evidence,feedbackGeneration};
+    const fingerprint=digest({head,title:snapshot.title,body:snapshot.body,state:snapshot.state,base:snapshot.base,checks:evidence?.generation,feedbackGeneration});
+    if(g.snapshot&&g.fingerprint!==fingerprint){state.accepted=null;g.review=null;g.snapshotSequence=(g.snapshotSequence||0)+1;enqueue(state,{source:'github',target:g.repository,event:'metadata',deliveryId:'metadata:'+g.snapshotSequence+':'+fingerprint,data:snapshot});}
+    if(g.expectedRemote===undefined)g.expectedRemote=head;
+    g.snapshot=snapshot;g.fingerprint=fingerprint;save(state);return snapshot;
+  }
+  async function write(state,kind,payload,operation){if(signal?.aborted||shouldStop())throw Error('Workflow stopped before remote write');const g=state.github;if(g.intent)throw Error('Unresolved GitHub write intent; explicit recovery required');
+    g.intent={id:randomUUID(),kind,payload,revision:state.revision,at:new Date().toISOString(),role:'coordinator',coordinator:state.coordinator};save(state);journal(state,'github-write-intent',g.intent);
+    writingState=state;try{await operation();}catch(error){
+      if([400,401,403,404,422,429].includes(error.status)){g.writes.push({...g.intent,outcome:'rejected',status:error.status});g.intent=null;save(state);journal(state,'github-write-rejected',{kind,status:error.status});throw Error('GitHub '+kind+' rejected ('+error.status+'); owner decision required');}
+      throw Error('GitHub '+kind+' outcome unknown; explicit reconciliation required, never replay');
+    }finally{writingState=null;}
+    if(!await reconcileIntent(state)&&!(kind==='merge'&&g.intent?.request&&['pending','enqueued'].includes(g.intent.request.status)))throw Error('GitHub '+kind+' result unconfirmed; explicit recovery required');
+  }
+  async function reconcileIntent(state){const g=initialize(state),intent=g.intent;if(!intent)return true;let confirmed=false;
+    if(intent.kind==='push')confirmed=(await remote(state))===intent.payload.head;
+    else if(intent.kind==='draft-pr'){const pr=await findPR(state);confirmed=!!pr&&(pr.body||'').includes(marker(state))&&pr.head?.sha===intent.payload.head;}
+    else if(intent.kind==='ready'){const pr=await findPR(state);confirmed=!!pr&&!pr.draft&&pr.head?.sha===intent.payload.head;}
+    else if(intent.kind==='merge'){const pr=await findPR(state);confirmed=!!pr&&pr.merged&&pr.head?.sha===intent.payload.head&&fullSha(pr.merge_commit_sha);
+      if(confirmed)g.merge={head:intent.payload.head,commit:pr.merge_commit_sha,pr:g.pr};
+      else if(intent.request?.uuid){const result=await api('GET',base(state)+'/pulls/'+g.pr+'/merge-async/'+encodeURIComponent(intent.request.uuid));
+        if(result.details?.expected_head_sha&&result.details.expected_head_sha!==intent.payload.head)throw Error('Async merge belongs to another reviewed head');
+        if(result.details?.bypass_rules===true)throw Error('Async merge unexpectedly bypasses rules');
+        intent.request.status=result.status;save(state);
+        if(result.status==='failed'){g.writes.push({...intent,outcome:'rejected'});g.intent=null;save(state);throw Error('GitHub rejected async merge; owner decision required');}
+        if(!['pending','enqueued','merged'].includes(result.status))throw Error('Unknown async merge state');
+      }
+    }
+    else if(intent.kind==='close-issue'){const issue=await api('GET',base(state)+'/issues/'+g.issue);confirmed=issue.state==='closed';}
+    if(!confirmed)return false;
+    if(intent.kind==='push')g.expectedRemote=intent.payload.head;
+    g.writes.push({...intent,outcome:'confirmed',confirmedAt:new Date().toISOString()});if(g.writes.length>64)throw Error('Write audit capacity exhausted');g.intent=null;save(state);journal(state,'github-write-confirmed',{id:intent.id,kind:intent.kind});return true;
+  }
+  async function publish(state,head){const g=state.github;const actual=await remote(state);if(actual!==g.expectedRemote)throw Error('Remote branch advanced outside this workflow; owner reconciliation required');
+    if(actual!==head){requireAction(state,'push');if(actual)git(state.worktree,['merge-base','--is-ancestor',actual,head]);
+      const url=git(state.worktree,['remote','get-url','origin']);const allowed=['https://github.com/'+g.repository,'https://github.com/'+g.repository+'.git','git@github.com:'+g.repository+'.git'];if(!allowed.includes(url))throw Error('Origin differs from authorized GitHub repository');
+      await write(state,'push',{head,before:actual},()=>execute(['git','-C',state.worktree,'-c','credential.helper=','-c','credential.helper=!gh auth git-credential','push','--porcelain','origin',head+':refs/heads/'+g.branch],{signal,workflowId:state.id,onSpawn:pid=>{g.intent.pid=pid;save(state);}}).then(r=>{if(r.code)throw Error('Push failed');}));g.expectedRemote=head;save(state);
+    }
+    if(!g.pr&&state.brief.actions.includes('draft-pr')){requireAction(state,'draft-pr');const body=state.brief.github.body+'\n\n'+marker(state)+'\nCoordinator: '+state.coordinator+'; brief revision '+state.revision+'.';
+      await write(state,'draft-pr',{head},()=>api('POST',base(state)+'/pulls',{title:state.brief.github.title,body,head:g.branch,base:g.baseBranch,draft:true}));}
+  }
+  async function advance(state,decision,{role='implementer',localAccept}={}){
+    coordinator(state,role);if(!fullSha(decision.head)||decision.head!==git(state.worktree,['rev-parse','HEAD']))throw Error('Coordinator reviewed another head');
+    const before=state.github?.fingerprint;await reconcile(state);const g=state.github;
+    if(g.snapshot.state==='closed'&&!g.snapshot.merged)throw Error('PR closed without merge; owner decision required');
+    if(state.pending.length||before&&before!==g.fingerprint){state.status='ready';state.next='review';return false;}
+    // Local acceptance is recorded before publishing, and is invalidated by new remote evidence.
+    localAccept(state,decision,decision.head);state.status='waiting';save(state);
+    await publish(state,decision.head);await reconcile(state);
+    if(g.snapshot.head!==decision.head||state.pending.length||!g.snapshot.checks?.successful){state.accepted=null;state.next='review';save(state);return false;}
+    if(before!==g.fingerprint){state.accepted=null;state.next='review';save(state);return false;}
+    g.review={head:decision.head,revision:state.revision,coordinator:state.coordinator,fingerprint:g.fingerprint,checkGeneration:g.snapshot.checks.generation,feedbackGeneration:g.snapshot.feedbackGeneration,completeIssue:decision.completeIssue===true,at:new Date().toISOString()};state.accepted={...state.accepted,github:g.review};save(state);
+    if(!state.brief.actions.includes('merge')){state.status='completed';save(state);return true;}
+    if(g.snapshot.draft){await write(state,'ready',{head:decision.head},()=>api('POST','graphql',{query:'mutation($id:ID!){markPullRequestReadyForReview(input:{pullRequestId:$id}){pullRequest{id isDraft}}}',variables:{id:g.snapshot.nodeId}}));}
+    return finish(state,{role});
+  }
+  async function finish(state,{role='implementer'}={}){
+    coordinator(state,role);requireAction(state,'merge');const g=state.github,review=g.review||g.intent?.payload?.review;if(g.intent){if(g.intent.kind!=='merge')throw Error('Unreconciled GitHub write blocks merge');if(!await reconcileIntent(state)){await reconcile(state);state.status='waiting';save(state);return false;}}if(!review)return false;
+    await reconcile(state);
+    if(g.snapshot.merged&&g.merge?.head===review.head){
+      // Merging advances the base SHA itself. That expected metadata transition does not
+      // invalidate the decision which authorized the already-confirmed transaction.
+      const unchanged=review.revision===state.revision&&g.snapshot.head===review.head&&git(state.worktree,['rev-parse','HEAD'])===review.head&&g.snapshot.checks?.generation===review.checkGeneration&&g.snapshot.feedbackGeneration===review.feedbackGeneration;
+      if(unchanged)state.pending=state.pending.filter(item=>!(item.event.event==='metadata'&&item.event.data?.merged&&item.event.data?.head===review.head&&item.event.data?.checks?.generation===review.checkGeneration));
+      if(!unchanged||state.pending.length){state.status='blocked';state.error='Merge confirmed; new evidence needs review before any issue closure';save(state);return false;}
+      g.review=review;state.accepted={head:review.head,revision:review.revision,coordinator:review.coordinator,github:review};await closeIssue(state,review);state.status=state.cancelRequested?'cancelled':'completed';save(state);return true;
+    }
+    if(!g.review||state.pending.length||review.revision!==state.revision||review.coordinator!==state.coordinator||review.head!==g.snapshot.head||review.head!==git(state.worktree,['rev-parse','HEAD'])||review.fingerprint!==g.fingerprint||!g.snapshot.checks?.successful){state.accepted=null;state.status='ready';state.next='review';save(state);return false;}
+    if(git(state.worktree,['status','--porcelain']))throw Error('Merge requires a clean reviewed worktree');
+    if(g.snapshot.merged){await closeIssue(state,review);state.status='completed';save(state);return true;}
+    if(g.queueRequired)throw Error('Merge queue requires external handling; CX will not bypass queue rules');
+    if(g.snapshot.state!=='open'||g.snapshot.draft||g.snapshot.mergeable!=='clean'){state.status='waiting';save(state);return false;}
+    if(closingReferences(git(state.worktree,['log','--format=%B',state.base+'..'+review.head])))throw Error('Implementation commits contain automatic issue-closing references');
+    await write(state,'merge',{head:review.head,review},async()=>{
+      const result=await api('PUT',base(state)+'/pulls/'+g.pr+'/merge-async',{sha:review.head,merge_method:state.brief.github.mergeMethod||'squash',merge_action:'direct_merge',bypass_rules:false,commit_title:'Apply reviewed CX workflow '+state.id,commit_message:'Reviewed head '+review.head+'; no automatic issue closure.'});
+      const uuid=result.details?.uuid;if(uuid&&!/^[a-f0-9-]{36}$/i.test(uuid))throw Error('Invalid async merge identity');
+      g.intent.request={uuid:uuid||null,status:result.status};save(state);
+    });
+    if(g.intent){state.status='waiting';save(state);return false;}
+    return finish(state,{role}); // Confirmed direct merges also re-fetch feedback/checks before closure.
+  }
+  async function closeIssue(state,review){if(state.cancelRequested)return;const g=state.github;if(!state.brief.actions.includes('close-issue'))return;
+    if(!state.brief.github.completeIssue||!g.issue||!review.completeIssue||g.merge?.head!==review.head)throw Error('Full issue completion is not established; issue remains open');
+    const issue=await api('GET',base(state)+'/issues/'+g.issue);if(issue.state==='closed')return;
+    await write(state,'close-issue',{issue:g.issue,head:review.head},()=>api('PATCH',base(state)+'/issues/'+g.issue,{state:'closed'}));
+  }
+  return {initialize,reconcile,reconcileIntent,advance,finish,api,list};
+}
+module.exports={closingReferences,validateGitHub,createBackend,ghTransport,parseResponse,GitHubError};

@@ -18,6 +18,33 @@ image="${CX_IMAGE:-local/codex-isolated:latest}"
 docker image inspect "$image" >/dev/null 2>&1 || {
     printf 'verify: image %s is missing; rerun with --build.\n' "$image" >&2; exit 1;
 }
+# The workflow native previews accept only the CLI versions pinned in the Dockerfile.
+pinned_codex="$(sed -n 's/^ARG CODEX_VERSION=//p' "$root/container/Dockerfile")"
+pinned_claude="$(sed -n 's/^ARG CLAUDE_VERSION=//p' "$root/container/Dockerfile")"
+image_codex="$(docker run --rm --entrypoint codex "$image" --version)"
+image_claude="$(docker run --rm --entrypoint claude "$image" --version)"
+[[ "$image_codex" == "codex-cli $pinned_codex" && "$image_claude" == "$pinned_claude (Claude Code)" ]] || {
+    printf 'verify: image CLIs are "%s" and "%s"; the pinned versions are Codex %s and Claude %s. Rebuild without CX_CODEX_VERSION or CX_CLAUDE_VERSION overrides.\n' \
+        "$image_codex" "$image_claude" "$pinned_codex" "$pinned_claude" >&2; exit 1;
+}
+printf 'PASS: image CLIs match the pinned versions: %s, %s\n' "$image_codex" "$image_claude"
+# The packaged workflow skill must be readable by the non-root runtime user, and
+# cx-agent must install it into each native profile. -i passes the heredoc to bash.
+docker run --rm -i --network none --user "$(id -u):$(id -g)" -e HOME=/tmp/cx-skill-home \
+    --entrypoint /bin/bash "$image" -s <<'CHECK' || { printf 'verify: the packaged cx-workflow skill is not readable or installed for the runtime user.\n' >&2; exit 1; }
+set -Eeuo pipefail
+skill=/opt/cx/skills/cx-workflow/SKILL.md
+for directory in /opt/cx /opt/cx/skills /opt/cx/skills/cx-workflow; do test -x "$directory"; done
+grep -q '^name: cx-workflow$' "$skill"
+mkdir -p "$HOME"
+for agent in codex claude; do
+    profile="$HOME/$agent"
+    CX_AGENT="$agent" CODEX_HOME="$profile" CLAUDE_CONFIG_DIR="$profile" \
+        timeout 30 /usr/local/bin/cx-agent --cx-auth status >/dev/null 2>&1 || true
+    cmp -s "$skill" "$profile/skills/cx-workflow/SKILL.md"
+done
+CHECK
+printf 'PASS: the cx-workflow skill is readable by the runtime user and installed for Codex and Claude\n'
 fixture="$(mktemp -d "$root/.cx-live.XXXXXX")"
 cleanup() { rm -rf -- "$fixture"; }
 trap cleanup EXIT
