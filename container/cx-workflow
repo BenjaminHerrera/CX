@@ -1085,9 +1085,9 @@ async function main(args) {
       const reserved=state.next==='implement'&&!state.active;
       if(reserved)assertImplementationDispatch(state);
       restoreOwnership(state);reconcileNativeStarts(state);for(const row of state.sessions||[])if(['running','starting'].includes(row.status))row.status='interrupted';state.watcher=null;
-      // Legacy stopped states may predate explicit flags. Any reconciliation save must
+      // A live pause may set only status. Any reconciliation save must
       // carry their stop intent, including confirmation saved before recovery completes.
-      if(state.github?.intent&&['paused','cancelled'].includes(state.status)){
+      if(['paused','cancelled'].includes(state.status)){
         state.requestedControl=state.status==='paused'?'pause':'cancel';
         if(state.status==='cancelled')state.cancelRequested=true;
       }

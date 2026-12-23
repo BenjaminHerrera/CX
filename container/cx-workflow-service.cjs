@@ -50,6 +50,11 @@ function capture(root,stream){
   stream.on('error',()=>console.error('Unable to read workflow consumer output'));
 }
 const UUID=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
+function runnableAfterRecovery(state){
+  const intent=state.github?.intent;
+  const uncertain=intent&&!(intent.kind==='merge'&&intent.request);
+  return ['ready','waiting'].includes(state.status)&&!state.active&&!state.watcher&&!uncertain&&!state.requestedControl&&!state.cancelRequested;
+}
 function startService({root,id,instance,spawnChild=spawn,runtime='/usr/local/bin/cx-workflow'}) {
   process.umask(0o077);
   const address=path.join(root,'host-control.sock');
@@ -86,9 +91,7 @@ function startService({root,id,instance,spawnChild=spawn,runtime='/usr/local/bin
   async function run(afterRecovery=false){
     if(child)throw Error('Workflow consumer already running');
     const state=JSON.parse(fs.readFileSync(path.join(root,'state.json'),'utf8'));
-    const intent=state.github?.intent;
-    const uncertain=intent&&!(intent.kind==='merge'&&intent.request);
-    if(afterRecovery&&(!['ready','waiting'].includes(state.status)||state.active||state.watcher||uncertain||state.requestedControl||state.cancelRequested))
+    if(afterRecovery&&!runnableAfterRecovery(state))
       return {consumerStarted:false,status:state.status};
     if(!['ready','waiting','paused','waiting-for-user'].includes(state.status)||fs.existsSync(path.join(root,'host-restart.json')))throw Error('Explicit recovery required before dispatch');
     const operation=['paused','waiting-for-user'].includes(state.status)?'resume':'run';
@@ -168,5 +171,5 @@ async function main(){
     setTimeout(()=>process.exit(1),5000).unref();
   });
 }
-module.exports={startService,request};
+module.exports={startService,request,runnableAfterRecovery};
 if(require.main===module)main().catch(error=>{console.error('cx-workflow: '+redact(error.message));process.exitCode=1;});
