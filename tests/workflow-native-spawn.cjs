@@ -99,6 +99,7 @@ function recoverable(){const runtime=require('../container/cx-workflow');process
       const adapter=path.join(root,workflow,'stall-adapter');
       fs.writeFileSync(adapter,'#!'+process.execPath+'\n'+`
         const fs=require('fs'),native=require(${JSON.stringify(require.resolve('../container/cx-workflow-native-spawn.cjs'))});
+        if(process.env.CX_STALL_EXIT)process.on('SIGTERM',()=>process.exit(Number(process.env.CX_STALL_EXIT)));
         const file=process.env.CX_STALL_FILE,config=JSON.parse(fs.readFileSync(file));
         const emit=value=>console.log(JSON.stringify(value));
         let text='';process.stdin.on('data',chunk=>text+=chunk).on('end',()=>{
@@ -115,7 +116,8 @@ function recoverable(){const runtime=require('../container/cx-workflow');process
       process.env.CX_WORKFLOW_NATIVE_ADAPTER=adapter;
       native.codexFlags=async file=>{process.env.CX_STALL_FILE=file;return {flags:[],boundary:randomUUID()};};
       global.setTimeout=(fn,ms,...args)=>timer(fn,ms===60000?20:ms,...args);
-      for(const proven of [true,false]){
+      for(const [code,proven] of [['',true],['143',true],['130',false]]){
+        process.env.CX_STALL_EXIT=code;
         fixture();recoverable();state.capabilities={version:'codex-cli 0.178.0'};
         const context={head:config.head},child=process.env.CX_STALL_CHILD=randomUUID();
         assert.match(runtime.prompt(state,'dispatcher',context),/unavailable and denied/);

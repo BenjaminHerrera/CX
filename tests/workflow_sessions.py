@@ -206,6 +206,12 @@ class WorkflowTests(unittest.TestCase):
                 host.control(directory, 'cleanup', B)
                 self.assertEqual(run.call_args.args[0], ['docker', 'rm', cid])
             self.assertTrue(state.exists() and events.exists())
+            for github in [{'intent': {'kind': 'push'}}, {'writes': [{'outcome': 'unknown'}]}]:
+                state.write_text(json.dumps(dict(id=B, status='cancelled', github=github)))
+                with patch.object(host.subprocess, 'run', return_value=inspect) as run:
+                    with self.assertRaisesRegex(ValueError, 'container for reconciliation'):
+                        host.control(directory, 'cleanup', B)
+                    self.assertEqual(run.call_count, 1)
             for result, status in [('a'*32+' true', 'completed'), ('b'*32+' false', 'completed'), (stopped.stdout, 'paused')]:
                 state.write_text(json.dumps(dict(id=B, status=status)))
                 with patch.object(host.subprocess, 'run', return_value=SimpleNamespace(returncode=0, stdout=result+' '+cid)) as run:

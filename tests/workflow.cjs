@@ -24,7 +24,7 @@ if(process.argv.includes('--version')){console.log('codex-cli fixture');process.
 if(process.argv.includes('--help')){console.log('--json resume');process.exit();}
 let input='';process.stdin.on('data',x=>input+=x);process.stdin.on('end',()=>{
  const role=input.includes('role coordinator.')?'coordinator':'implementer';
- fs.appendFileSync(process.env.CX_FIXTURE_INPUT,JSON.stringify({role,workflowId:process.env.CX_WORKFLOW_ID,tmpdir:process.env.TMPDIR,args:process.argv.slice(2),input,account:process.env.CX_ACCOUNT,auth:process.env.CX_AUTH_MODE,platform:process.env.CX_AGENT,nativeHome:process.env.CODEX_HOME})+'\\n');
+ fs.appendFileSync(process.env.CX_FIXTURE_INPUT,JSON.stringify({role,workflowId:process.env.CX_WORKFLOW_ID,service:[process.env.CX_WORKFLOW_SHUTDOWN_ID,process.env.CX_WORKFLOW_SERVICE_INSTANCE,process.env.CX_WORKFLOW_HOST_SOCKET],tmpdir:process.env.TMPDIR,args:process.argv.slice(2),input,account:process.env.CX_ACCOUNT,auth:process.env.CX_AUTH_MODE,platform:process.env.CX_AGENT,nativeHome:process.env.CODEX_HOME})+'\\n');
  if(process.env.CX_FIXTURE_MODE==='descendant' && role==='implementer'){require('node:child_process').spawn(process.execPath,['-e',"process.on('SIGTERM',()=>{});require('node:fs').writeFileSync(process.env.CX_FIXTURE_DESCENDANT,String(process.pid));setInterval(()=>{},1000)"],{stdio:'ignore'});setInterval(()=>{},1000);return;}
  if(process.env.CX_FIXTURE_MODE==='sleep' && role==='implementer'){setInterval(()=>{},1000);return;}
  if(process.env.CX_FIXTURE_MODE==='fail' && role==='implementer')process.exit(1);
@@ -81,13 +81,29 @@ await test('worker checks share runtime environment without evidence and require
  const state=fixture(),dir=path.join(storage,state.id),file=path.join(dir,'state.json');
  state.worktree=path.join(dir,'worktree');fs.mkdirSync(state.worktree);state.tmpdir=workflow.shortTemp(state.id);
  const probe="const env=process.env;if(env.TMPDIR!==process.argv[1]||env.GITHUB_TOKEN||Object.keys(env).some(k=>k.startsWith('CX_')))process.exit(3);console.log('private output')";
- state.brief={...baseBrief,checks:[{name:'failed',argv:[process.execPath,'-e','process.exit(7)']},{name:'environment',argv:[process.execPath,'-e',probe,state.tmpdir]}]};
+ state.brief={...baseBrief,checks:[{name:'failed',argv:[process.execPath,'-e',"console.error('x'.repeat(3000)+' failure fixture-only password=hidden');process.exitCode=7"]},{name:'environment',argv:[process.execPath,'-e',probe,state.tmpdir]}]};
  const before=JSON.stringify(state);fs.writeFileSync(file,before);
  const checks=cwd=>spawnSync(process.execPath,[require.resolve('../container/cx-workflow'),'checks'],{cwd,env:{...process.env,CX_WORKFLOW_ID:state.id,GITHUB_TOKEN:'fixture-only'},encoding:'utf8'});
  assert.match(checks(repo).stderr,/current workflow worktree/);
  const result=checks(state.worktree);assert.equal(result.status,1);assert.equal(result.stdout,'"failed" exit 7\n"environment" exit 0\n',result.stderr);
+ assert(result.stderr.length<1100);assert.match(result.stderr,/failure \[REDACTED\] password=\[REDACTED\]/);
+ assert.doesNotMatch(result.stderr,/private output|hidden|fixture-only/);
  assert.equal(fs.readFileSync(file,'utf8'),before);assert.deepEqual(fs.readdirSync(dir).sort(),['state.json','worktree']);
  assert.match(workflow.prompt(state,'implementer',{}),/cx-workflow checks/);
+});
+await test('worker checks apply the brief runtime limit',()=>{
+ const state=fixture(),dir=path.join(storage,state.id);
+ state.worktree=path.join(dir,'worktree');fs.mkdirSync(state.worktree);
+ state.brief.limits={actionSeconds:123};
+ fs.writeFileSync(path.join(dir,'state.json'),JSON.stringify(state));
+ const script=`
+  const timer=global.setTimeout;
+  global.setTimeout=(fn,ms,...args)=>timer(fn,ms===123000?0:ms,...args);
+  require(process.argv[1]).main(['checks']).catch(error=>console.error(error.message));
+ `;
+ const result=spawnSync(process.execPath,['-e',script,require.resolve('../container/cx-workflow')],{
+  cwd:state.worktree,env:{...process.env,CX_WORKFLOW_ID:state.id},encoding:'utf8'});
+ assert.match(result.stderr,/runtime limit reached \(123 s\)/);
 });
 await test('checks use a clean environment and share private executable temporary storage with the implementer',async()=>{
  reset();
@@ -114,7 +130,7 @@ await test('checks use a clean environment and share private executable temporar
  state.brief={...baseBrief,checks:[{name:'environment',argv:[process.execPath,'-e',probe,tmp]}]};
  fs.writeFileSync(path.join(dir,'state.json'),JSON.stringify(state));
  const run=spawnSync(process.execPath,[require.resolve('../container/cx-workflow'),'run',state.id],
-  {env:{...process.env,GITHUB_TOKEN:'fixture-only',LC_MESSAGES:'C'},encoding:'utf8'});
+  {env:{...process.env,GITHUB_TOKEN:'fixture-only',LC_MESSAGES:'C',CX_WORKFLOW_SHUTDOWN_ID:randomUUID(),CX_WORKFLOW_SERVICE_INSTANCE:'instance',CX_WORKFLOW_HOST_SOCKET:'socket'},encoding:'utf8'});
  assert.equal(run.status,0,run.stderr);
  const result=JSON.parse(fs.readFileSync(path.join(dir,'state.json')));
  assert.equal(result.checks[0].code,0);
@@ -122,7 +138,7 @@ await test('checks use a clean environment and share private executable temporar
  const worker=fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8').trim().split('\n').map(JSON.parse).find(row=>row.role==='implementer');
  assert.equal(result.tmpdir,tmp);
  assert.equal(fs.statSync(path.dirname(tmp)).mode & 0o777,0o700);
- assert.equal(worker.workflowId,state.id);assert.equal(worker.tmpdir,tmp);
+ assert.deepEqual(worker.service,[null,null,null]);assert.equal(worker.workflowId,state.id);assert.equal(worker.tmpdir,tmp);
  assert(!fs.existsSync(tmp));assert.equal(fs.readFileSync(path.join(repo,'README'),'utf8'),'fixture');
 });
 await test('cleanup-only validates recorded temporary paths and supports legacy storage',async()=>{
@@ -218,6 +234,28 @@ await test('recovery identifies and stops the recorded check group after consume
   const event=fs.readFileSync(path.join(dir,'events.jsonl'),'utf8').trim().split('\n').map(JSON.parse).find(row=>row.kind==='leftovers-stopped');
   assert.equal(event.remaining,0);assert.deepEqual(event.processes.find(row=>row.pid===pid).signals,['TERM','KILL']);
  }finally{child.kill('SIGKILL');await exited;if(read().active?.group?.check&&workflow.groupAlive(read().active.pid))process.kill(-read().active.pid,'SIGKILL');}
+});
+for(const signal of ['SIGINT','SIGTERM','SIGKILL'])await test('worker check interruption '+signal+' and detached recovery',async()=>{
+ const state=fixture(),dir=path.join(storage,state.id),ready=path.join(dir,'ready');
+ state.worktree=path.join(dir,'worktree');fs.mkdirSync(state.worktree);
+ state.status='needs-recovery';state.tmpdir=workflow.shortTemp(state.id);
+ state.brief.checks=[{name:'slow',argv:['sh','-c','echo $$ > "$1"; exec sleep 60','sh',ready]}];
+ fs.writeFileSync(path.join(dir,'state.json'),JSON.stringify(state));
+ const child=spawn(process.execPath,[require.resolve('../container/cx-workflow'),'checks'],{cwd:state.worktree,stdio:'ignore',env:{...process.env,CX_WORKFLOW_ID:state.id}});
+ const exited=new Promise(resolve=>child.once('exit',resolve));
+ let pid;
+ try{
+  for(let n=0;n<250&&!fs.existsSync(ready);n++)await new Promise(resolve=>setTimeout(resolve,20));
+  pid=Number(fs.readFileSync(ready));assert(pid>1);
+  child.kill(signal);await exited;
+  if(signal==='SIGKILL'){
+   assert(workflow.groupAlive(null,state));
+   const recover=['recover',state.id,'--reconciled'];
+   await assert.rejects(workflow.main(recover),new RegExp('child remains alive.*'+pid));
+   await workflow.main([...recover,'--stop-leftovers']);
+  }
+  assert(!workflow.groupAlive(pid));
+ }finally{child.kill('SIGKILL');if(pid&&workflow.groupAlive(pid))process.kill(-pid,'SIGKILL');}
 });
 await test('busy worker group prevents recovery',async()=>{
  const worker=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{detached:true,stdio:'ignore'});

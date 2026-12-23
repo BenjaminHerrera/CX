@@ -267,6 +267,10 @@ def stored_control(workflow, operation, container_id=None):
     if operation == 'cleanup':
         if state.get('status') not in ('completed', 'cancelled'):
             raise ValueError('Cleanup requires a completed or cancelled workflow')
+        github = state.get('github') or {}
+        if github.get('intent') is not None or any(
+                write.get('outcome') not in ('confirmed', 'rejected') for write in github.get('writes', [])):
+            raise ValueError('Unresolved GitHub intent or uncertain write requires this container for reconciliation')
         run_control(['docker', 'rm', container_id])
     elif operation == 'events':
         sys.stdout.write(read_regular(root/'events.jsonl', 16*1024*1024))

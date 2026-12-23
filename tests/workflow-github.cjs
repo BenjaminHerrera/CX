@@ -117,9 +117,9 @@ async function remoteCrashFixture(kind,boundary,options={}){
   const python=spawnSync('python3',['-c',"import ctypes; assert ctypes.CDLL(None).prctl(36,1,0,0,0)==0"],{encoding:'utf8'});assert.equal(python.status,0,python.error?.message||python.stderr||'Linux Python subreaper fixture required');
   git(['init','-q']);git(['config','user.name','Fixture']);git(['config','user.email','fixture@example.invalid']);fs.writeFileSync(path.join(repo,'source'),'base');git(['add','.']);git(['commit','-qm','Initial']);const base=git(['rev-parse','HEAD']);fs.writeFileSync(path.join(repo,'source'),'reviewed');git(['commit','-qam','Refs #25']);const head=git(['rev-parse','HEAD']);git(['branch','-m','feature/task']);git(['remote','add','origin','https://github.com/owner/repo.git']);
   process.env.CX_WORKFLOW_HOME=home;process.env.CX_AGENT='codex';process.env.CX_REMOTE_FIXTURE=path.join(dir,'config.json');process.env.PATH=bin+path.delimiter+previous.PATH;
-  const f=fixture({existing:kind!=='draft-pr',head});state=f.state;Object.assign(state,{identity:runtime.captureIdentity('codex'),revision:3,base,worktree:repo,status:'ready',next:'review',active:null,corrections:2,decisions:'RETAIN_REMOTE_DECISIONS'});
+  const f=fixture({existing:kind!=='draft-pr'&&kind!=='push-only',head});state=f.state;Object.assign(state,{identity:runtime.captureIdentity('codex'),revision:3,base,worktree:repo,status:'ready',next:'review',active:null,corrections:2,decisions:'RETAIN_REMOTE_DECISIONS'});
   state.brief={...state.brief,task:'remote-'+state.id,objective:'Synthetic remote write recovery',repository:repo,base,platform:'codex',scope:['Synthetic remote operation'],exclusions:[],constraints:[],acceptance:['Fixture reviewed'],decisions:[],checks:[],watch:['file','--path',path.join(dir,'signal'),'--interval','10','--debounce','0']};
-  if(kind==='push')state.brief.actions=['implement','push'];if(kind==='draft-pr')state.brief.actions=['implement','push','draft-pr'];if(kind==='close-issue'){state.brief.actions.push('close-issue');state.brief.github.completeIssue=true;}
+  if(kind==='push'||kind==='push-only')state.brief.actions=['implement','push'];if(kind==='draft-pr')state.brief.actions=['implement','push','draft-pr'];if(kind==='close-issue'){state.brief.actions.push('close-issue');state.brief.github.completeIssue=true;}
   runtime.validateBrief(state.brief);
   state.pending=[{key:'retained-observation',event:{event:'review',deliveryId:'retained-observation',data:{body:'RETAIN_REMOTE_CONTEXT'}}}];state.seen=['retained-observation'];if(options.pending===false){state.pending=[];state.seen=[];}
   const directory=path.join(home,state.id);fs.mkdirSync(directory,{mode:0o700});config={kind,boundary,repo,git:realGit,head,control,world:path.join(dir,'world.json'),calls:path.join(dir,'calls.jsonl'),native:path.join(dir,'native.jsonl'),stateFile:path.join(directory,'state.json')};fixtureAtomic(process.env.CX_REMOTE_FIXTURE,config);fixtureAtomic(config.stateFile,state);fixtureAtomic(path.join(control,'view.json'),{});fs.writeFileSync(path.join(dir,'signal'),'baseline');
@@ -171,7 +171,7 @@ if(require.main===module)(async()=>{
 // Simulated owners and their children must use only the fixture's workflow bindings.
 for(const key of Object.keys(process.env))if(key.startsWith('CX_WORKFLOW_'))delete process.env[key];
 const args=process.argv.slice(2);if(args.length){assert(args.length===2&&args[0]==='--group'&&['baseline','write-crash','merge-crash'].includes(args[1]),'Usage: node tests/workflow-github.cjs [--group baseline|write-crash|merge-crash]');selectedGroup=args[1];}
-for(const kind of ['draft-pr','push'])await test('coordinator wait '+(kind==='draft-pr'?'blocks before publication':'is preserved with an existing PR'),async()=>{
+for(const kind of ['draft-pr','push','push-only'])await test('coordinator wait with '+kind,async()=>{
  const f=await remoteCrashFixture(kind,'wait');let running;
  try{
   running=f.runtime.run(f.state.id);running.catch(()=>{});

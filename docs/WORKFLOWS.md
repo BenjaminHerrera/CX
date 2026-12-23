@@ -105,6 +105,9 @@ Workers can run `cx-workflow checks` from the workflow worktree root to
 reproduce the brief checks with the runtime environment and temporary directory.
 It reports names and exit codes without recording evidence, changing workflow
 state or granting authority. The checks themselves can still modify files.
+Each worker check uses `limits.actionSeconds` or the 900-second implementation
+default. SIGINT and SIGTERM stop its process group. On a nonzero exit the worker
+also prints a short redacted tail of the check output to stderr.
 
 Brief checks inherit only `PATH`, `HOME`, `LANG`, standard Linux `LC_*` locale
 settings and `TERM` when set. CX supplies `TMPDIR` in private workflow storage
@@ -174,9 +177,13 @@ owned regular files (8 MiB state, 16 MiB journal maximum).
 
 Use `cx workflows cleanup ID [PROJECT]` to remove a stopped service container
 after completion or cancellation. CX checks the registered instance label and
-refuses running containers and nonterminal workflows. Cleanup preserves the
-workflow store, worktree and history. A removed container cannot be restarted
-for recovery.
+refuses running containers and nonterminal workflows. An unresolved GitHub
+intent or uncertain write also prevents cleanup because reconciliation requires
+the container. Cleanup preserves the workflow store, worktree and history.
+A removed container cannot be restarted for recovery.
+
+A push-only workflow can wait for CI once CX confirms publication of the
+reviewed commit, even without a PR.
 
 Runtime-owned waiting calls no models during quiet periods. Optional `watch`
 contains a read-only `cx-watch` source and argument array, for example
@@ -309,6 +316,8 @@ If a consumer dies during a check or worker action, plain recovery identifies
 the live group and suggests `--stop-leftovers`. The runtime verifies the group
 leader's recorded PID, start time, boot, PID namespace and workflow marker
 (the private `TMPDIR` for restricted checks) before targeting the group.
+The process scan also identifies checks by that directory when they run in
+separate sessions without a recorded group, including worker checks.
 If identity cannot be verified, inspect and reconcile the remaining processes.
 
 An interrupted
