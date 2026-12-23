@@ -159,9 +159,11 @@ service sockets are bound by a short name inside their directory, so a long
 data home path does not exceed the operating system's socket path limit. Main-chat notifications are unavailable; inspect status explicitly.
 
 After `completed` or `cancelled`, the service journals `service-exited` and
-exits cleanly once the consumer has exited, registered parent deliveries have
-drained and no watcher or GitHub intent remains. Without a registered parent,
-unread Sessions notices remain available in the store. Other workflow states
+exits cleanly once the consumer has exited, no parent notices or outbox entries
+await delivery and no watcher or GitHub intent remains. Notices created without
+a registered parent remain unread in Sessions until acknowledged. Registering
+a parent queues those notices for delivery. Losing the registration does not
+clear pending deliveries. Other workflow states
 keep the service available for controls and recovery.
 
 On the host, `cx workflows status ID [PROJECT]` and

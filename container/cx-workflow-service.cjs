@@ -152,19 +152,17 @@ function startService({root,id,instance,spawnChild=spawn,runtime='/usr/local/bin
       const saved=read(path.join(root,'state.json'));
       if(saved.id!==id||!terminal(saved.status)||saved.active||saved.consumer||saved.watcher||saved.github?.intent)return;
       if(['consumer.lock','recovery.lock','parent-run.lock','parent-notices.lock'].some(exists))return;
-      // Without a registered receiver the ledger and Sessions outbox are
-      // retained UI history. No process can deliver those notices here.
-      if(exists('parent.json')){
-        const parent=read(path.join(root,'parent.json'));
-        const ledger=read(path.join(root,'parent-notices.json'));
-        if(parent.intent||parent.receiver||ledger.error||ledger.pending.length||exists('parent-notices-error.json'))return;
-        const dir=process.env.CX_WORKFLOW_PROJECTION_DIR;
-        if(dir){
-          const outbox=path.join(dir,id+'.outbox.json');
-          // Older projection entries can predate their native receipts.
-          const delivered=new Set([...ledger.received,...(ledger.observed||[])].map(row=>row.id));
-          if(fs.existsSync(outbox)&&read(outbox).entries.some(row=>row.delivery==='pending'&&!delivered.has(row.id)))return;
-        }
+      if(exists('parent-control.lock')||exists('parent-notices-error.json'))return;
+      const parent=exists('parent.json')?read(path.join(root,'parent.json')):null;
+      if(parent?.intent||parent?.receiver)return;
+      const ledger=exists('parent-notices.json')?read(path.join(root,'parent-notices.json')):null;
+      if((parent&&!ledger)||ledger?.error||ledger?.pending.some(row=>parent||row.delivery!=='ui-only'))return;
+      const dir=process.env.CX_WORKFLOW_PROJECTION_DIR;
+      if(dir){
+        const outbox=path.join(dir,id+'.outbox.json');
+        // Older projection entries can predate their native receipts.
+        const delivered=new Set([...(ledger?.received||[]),...(ledger?.observed||[])].map(row=>row.id));
+        if(fs.existsSync(outbox)&&read(outbox).entries.some(row=>row.delivery==='pending'&&!delivered.has(row.id)))return;
       }
       fs.appendFileSync(path.join(root,'events.jsonl'),JSON.stringify({at:new Date().toISOString(),kind:'service-exited',status:saved.status,boot})+'\n',{mode:0o600});
       server.close();

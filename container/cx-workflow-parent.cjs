@@ -39,12 +39,20 @@ function observe(state){
     dir=base(state.id);
     close=lock(path.join(dir,'parent-notices.lock'));const value=ledger(state.id),summary=clean(state.error||state.decisions),candidate=state.accepted?.head||state.github?.snapshot?.head;
     const head=/^[a-f0-9]{40,64}$/.test(candidate||'')?candidate:null,signature=hash(JSON.stringify([state.id,state.revision,state.status,head,summary]));
+    // Keep unread history eligible for later registration without implying
+    // an outstanding send. Never downgrade a queued notice on registration loss.
+    const registered=fs.existsSync(path.join(dir,'parent.json'));
+    if(registered&&value.pending.some(row=>row.delivery==='ui-only')){
+      for(const row of value.pending)if(row.delivery==='ui-only')row.delivery='pending';
+      if(value.latest?.delivery==='ui-only')value.latest.delivery='pending';
+      atomic(path.join(dir,'parent-notices.json'),value);
+    }
     const missing=attention(state.status)&&(!value.latest||value.latest.status!==state.status||value.latest.revision!==(state.revision||1)||value.latest.summary!==summary||value.latest.head!==head);
     if(value.lastSignature!==signature||missing){
       const sequence=value.sequence+1;if(!Number.isSafeInteger(sequence))throw Error('Parent notice sequence exhausted');
       if(attention(state.status)){
         if(value.pending.length===256){value.error='Parent notice capacity reached; unreceived records retained';atomic(path.join(dir,'parent-notices.json'),value);return {notice:value.latest||null,error:value.error};}
-        const notice={id:hash(signature+':'+sequence),workflow:state.id,revision:state.revision||1,sequence,status:state.status,summary,head,delivery:'pending'};
+        const notice={id:hash(signature+':'+sequence),workflow:state.id,revision:state.revision||1,sequence,status:state.status,summary,head,delivery:registered?'pending':'ui-only'};
         notice.body=body(notice);notice.bodyDigest=hash(notice.body);if(Buffer.byteLength(notice.body)>1000)throw Error('Parent notice exceeds payload bound');value.pending.push(notice);value.latest=notice;
       }
       value.lastSignature=signature;value.sequence=sequence;value.error=null;atomic(path.join(dir,'parent-notices.json'),value);

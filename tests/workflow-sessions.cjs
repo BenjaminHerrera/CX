@@ -6,7 +6,7 @@ const path=require('node:path');
 const {randomUUID}=require('node:crypto');
 const api=require('../container/cx-workflow-sessions.cjs');
 async function main(){
-const root=fs.mkdtempSync(path.join(process.env.CX_TEST_TMP||os.tmpdir(),'cx-workflow-sessions-'));
+const root=fs.mkdtempSync(path.join(process.env.CX_TEST_TMP||os.tmpdir(),'ws-'));
 const id=randomUUID(),workflowId=randomUUID();
 try {
   const utility=path.join(root,'history-only-tools');fs.mkdirSync(utility,{mode:0o700});
@@ -51,7 +51,8 @@ try {
   assert.throws(()=>api.claim({root:path.join(root,'bad'),agent:'codex',id,workflowId}),/Unsafe|owned|permission/i);
   const serviceApi=require('../container/cx-workflow-service.cjs');
   const {EventEmitter,once}=require('node:events');
-  const serviceRoot=path.join(root,'service');fs.mkdirSync(serviceRoot);
+  process.env.CX_WORKFLOW_HOME=root;
+  const serviceRoot=path.join(root,workflowId);fs.mkdirSync(serviceRoot,{mode:0o700});
   const stateFile=path.join(serviceRoot,'state.json');
   fs.writeFileSync(stateFile,JSON.stringify({id:workflowId,brief:{task:'Service fixture',platform:'codex'},status:'ready'}));
   const calls=[],children=[];
@@ -98,16 +99,31 @@ try {
   keepAlive({...terminal,status:'paused'});
   keepAlive({...terminal,watcher:42});
   keepAlive({...terminal,github:{intent:{kind:'merge'}}});
-  fs.writeFileSync(path.join(serviceRoot,'parent.json'),'{}');
+  const registration=path.join(serviceRoot,'parent.json');
   const ledger=path.join(serviceRoot,'parent-notices.json'),noticeFile=path.join(dir,workflowId+'.outbox.json');
-  fs.writeFileSync(ledger,JSON.stringify({pending:[{}],received:[]}));
+  api.publish(terminal);
+  const history=JSON.parse(fs.readFileSync(ledger)),ui=outbox();
+  assert.equal(history.latest.delivery,'ui-only');
+  assert.equal(ui.entries.at(-1).delivery,'ui-only');
+  fs.writeFileSync(registration,JSON.stringify({schema:1,id:randomUUID(),workflow:workflowId}),{mode:0o600});
+  api.publish(terminal);
+  assert.equal(outbox().entries.at(-1).delivery,'pending');
+  assert.equal(outbox().entries.at(-1).id,history.latest.id);
   keepAlive(terminal);
-  fs.writeFileSync(ledger,JSON.stringify({pending:[],received:[]}));
-  fs.writeFileSync(noticeFile,JSON.stringify({schema:1,entries:[{delivery:'pending'}]}));
+  // Losing registration must not discard either source of pending work.
+  fs.unlinkSync(registration);
+  const queued=outbox();
+  fs.writeFileSync(noticeFile,JSON.stringify(ui));
   keepAlive(terminal);
-  fs.writeFileSync(noticeFile,JSON.stringify({schema:1,entries:[]}));
+  fs.writeFileSync(ledger,JSON.stringify(history));
+  fs.writeFileSync(noticeFile,JSON.stringify(queued));
+  keepAlive(terminal);
+  fs.writeFileSync(noticeFile,JSON.stringify(ui));
   const closed=new Promise(resolve=>service.server.once('close',resolve));
   service.exitIfIdle();assert(!service.server.listening);await closed;
+  assert.deepEqual(outbox(),ui);
+  assert.deepEqual(JSON.parse(fs.readFileSync(ledger)),history);
+  assert.deepEqual(history.received,[]);
   assert.equal(JSON.parse(fs.readFileSync(path.join(serviceRoot,'events.jsonl'),'utf8').trim().split('\n').at(-1)).kind,'service-exited');
   fs.writeFileSync(stateFile,JSON.stringify({...terminal,status:'running'}));
   const restart=serviceApi.startService({root:serviceRoot,id:workflowId,instance:'instance',spawnChild});
