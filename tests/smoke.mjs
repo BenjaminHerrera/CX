@@ -70,7 +70,7 @@ check('host workflow controls need no legacy Codex or Claude home',()=>{
   const registries=fs.readdirSync(path.join(data,'workflows')).filter(name=>/^[a-f0-9]{64}$/.test(name));assert.equal(registries.length,1);
   fs.writeFileSync(path.join(data,'workflows',registries[0],id+'.service.json'),JSON.stringify({id,instance,container:'cx-workflow-'+instance}),{mode:0o600});
   reset();run('bash',[path.join(fixture,'cx'),'workflows','status',id,project],{env:{...options.env,MOCK_INSPECT:instance+' true'}});
-  assert.deepEqual(calls().at(-1),['exec','cx-workflow-'+instance,'node','/usr/local/bin/cx-workflow','status',id]);
+  assert.deepEqual(calls().at(-1),['exec','cx-workflow-'+instance,'/usr/local/bin/cx-entrypoint','--cx-workflow-control','status',id]);
   for(const name of ['.codex','.claude'])assert.equal(fs.existsSync(path.join(bare,name)),false,name);
 });
 check('image skill directories are created searchable before COPY --chmod files land in them',()=>{

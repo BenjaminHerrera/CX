@@ -3,6 +3,11 @@ name: cx-workflow
 description: Run a scoped, explicitly authorized local issue through the CX persistent coordinator and implementer workflow. Use when the owner says start or implement a clear task, or asks to inspect, pause, cancel or recover existing CX workflows.
 ---
 
+Finished idle services exit automatically. Host `cx workflows status ID [PROJECT]`
+and `cx workflows events ID [PROJECT]` still read stored records. Use host
+`cx workflows cleanup ID [PROJECT]` to remove a stopped completed or cancelled
+service container while preserving the store, worktree and history.
+
 Use `cx-workflow --help`. First record the agreed JSON brief in private storage
 outside the project. Required fields: `task` (stable owner task identity),
 `objective`, `repository` (absolute path), `base` (commit/ref), `platform`
@@ -10,6 +15,14 @@ outside the project. Required fields: `task` (stable owner task identity),
 `exclusions`, `constraints`, `acceptance`, `decisions`, `actions`.
 `actions` supports `implement`, `check` and, with a GitHub brief, `push`,
 `draft-pr`, `merge` and `close-issue`; optional top-level `checks` is an array of `{name, argv}` objects.
+Workers can run `cx-workflow checks` from the workflow worktree root to
+reproduce the brief checks with the runtime environment and temporary directory.
+It reports names and exit codes without recording evidence, changing workflow
+state or granting authority. The checks themselves can still modify files.
+
+Checks get only PATH, HOME, LANG, standard LC_* settings, TERM and private executable TMPDIR. Pass extra nonsecret settings via argv like `["env","MODE=test","node","test.js"]`.
+Optional `limits` accepts only `actionSeconds`, an integer from 60 through 3600
+that overrides both defaults (900 seconds for implementation and 600 for review).
 The host installation/source bundle includes `docs/WORKFLOWS.md`; it may not
 be mounted in this container. This skill and `cx-workflow --help` are sufficient
 for the preview contract.
@@ -30,6 +43,13 @@ bypasses native permissions. The same coordinator dispatches one builtin child
 with exact focused input: Codex uses `fork_turns:"none"`; Claude uses foreground
 `Agent`, `subagent_type:"general-purpose"`, `run_in_background:false`. Program code
 verifies native identity/completion, runs checks, then resumes separate review.
+After native dispatch, only wait for the final results. Follow-up messages
+are denied. After a recorded denial and observed completion of all children,
+CX gives the parent 60 seconds to finish within the action limit. It then
+stops the stalled launcher and still requires full native completion proof.
+Missing proof requires recovery. Only the owner can authorize
+`--abandon-native` after reconciliation. CX never replays the call.
+
 One child is the default. Optional `workers.maxConcurrent:2` permits a coordinator
 implement/revise verdict with exactly two `assignments`: `{name,mode,files,instructions}`.
 Names are unique ASCII identifiers of at most 32 characters; mode is `implementation`
@@ -61,10 +81,15 @@ FILE --authorize` while stopped; it archives the old brief, retains the coordina
 and pending observations/intents, and invalidates earlier acceptance/checks. Task,
 base, native account/profile and GitHub target identity cannot migrate.
 
+With the workflow stopped and its service running, the owner can use
+`cx workflows revise ID [PROJECT] --brief FILE --authorize [--resume]` on the
+host with a complete regular JSON file (32 KiB maximum) without a model turn.
+
 Use `pause ID` or `cancel ID` for this workflow only. After interruption inspect
 recorded actions, worker process groups and dirty work before `recover ID
 --reconciled`, then `run ID`. Recovery never automatically replays an uncertain
-action. Existing task identity records prevent starting a second coordinator;
+action. Check status for consumer.log after consumer death. Host recovery restarts runnable workflows only.
+Existing task identity records prevent starting a second coordinator;
 continue the existing workflow instead. Run, resume and recovery require the
 original selected platform/account/auth mode and native home/profile context.
 For a stopped terminal workflow with retained history claims, use `recover ID
@@ -87,10 +112,18 @@ Never move a workflow between same-label remounted accounts or billing modes.
 For GitHub work add `github` with `repository` (`OWNER/REPO`), `branch`,
 `baseBranch`, existing `pr` or new-draft `title`/`body`, optional `issue`, and an
 explicit `requiredChecks` array (context strings or `{context, appId}` objects).
+`github.mergeMethod` defaults to `merge` (a regular merge commit). Both `merge`
+and `squash` use the reviewed PR title and record the reviewed SHA and workflow
+ID in the message. With `rebase`, CX sends no commit title or message.
 Choose remote actions only within owner authorization. Keep PR text and commit
 messages free of automatic closing keywords; use `Refs #N`. `close-issue` also
 requires owner-authorized `github.completeIssue: true` and the coordinator's
 explicit full-issue completion verdict. Partial work leaves the issue open.
+If no implementation is needed and publication is authorized or HEAD differs from base, return `approve` to trigger runtime checks and a fresh exact-HEAD review.
+When local review and checks pass, return `approve` as coordinator for the exact
+local HEAD so CX can push and create the draft PR as authorized. A coordinator
+`wait` before publication blocks progress. CX requests fresh review of the
+exact HEAD after required CI.
 GitHub checks, active rules and legacy protection are fetched authoritatively;
 unavailable permissions block. Unknown remote-write outcomes require explicit
 recovery, never automatic replay. Merge is SHA bound, asynchronous and sets

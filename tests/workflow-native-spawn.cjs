@@ -69,7 +69,7 @@ function recoverable(){const runtime=require('../container/cx-workflow');process
   await check('single Codex unknown outcomes refuse, then abandon only after a verified reap',async()=>{const saved={...process.env};try{
     for(const [window,extra] of [['before-native-start',{}],['child-started',{child:randomUUID()}],['parent-completed',{child:randomUUID(),parentCompleted:true,waitObserved:true}]]){
       const f=fixture(),r=recoverable();assert.equal(call(f.event).status,0);r.interrupt(extra);const before=fs.readFileSync(f.intent);
-      await assert.rejects(r.recover(),/unresolved/);await assert.rejects(r.recover('--abandon-native'),/still live/);assert.equal(r.events().length,0);
+      await assert.rejects(r.recover(),/Consumed native worker without validated completion.*owner.*--abandon-native.*unresolved/);await assert.rejects(r.recover('--abandon-native'),/still live/);assert.equal(r.events().length,0);
       config.launcher=await reaped();save();await r.recover('--abandon-native');
       const s=r.saved(),[event]=r.events();assert.equal(r.events().length,1);assert.equal(s.active,null);assert.equal(s.status,'ready');assert.equal(s.next,'review');assert.equal(s.corrections,2);assert.equal(s.nativeAbandonment.window,window);
       assert.equal(event.window,window);assert.equal(event.platform,'codex');assert.deepEqual(event.slots,[{name:'implementer',consumed:true,toolUseId:f.event.tool_use_id,started:window!=='before-native-start',stopped:null}]);assert.equal(event.liveness.launcherLive,false);
@@ -93,6 +93,54 @@ function recoverable(){const runtime=require('../container/cx-workflow');process
     serve('inProgress');await assert.rejects(r.recover(),/re-verification: Native completed turn evidence unavailable/);assert(!fs.existsSync(path.join(path.dirname(file),'completion.json')));
     serve('completed');await r.recover();const s=r.saved();assert.equal(s.active,null);assert.equal(s.implemented,true);assert.equal(s.next,'review');assert.equal(s.corrections,2);assert.equal(r.events().length,0);
   }finally{process.env=saved;}});
+  await check('denied follow-up bounds stalled dispatch and still requires a completed parent turn',async()=>{
+    const runtime=require('../container/cx-workflow'),saved={...process.env},flags=native.codexFlags,timer=global.setTimeout;
+    try{
+      const adapter=path.join(root,workflow,'stall-adapter');
+      fs.writeFileSync(adapter,'#!'+process.execPath+'\n'+`
+        const fs=require('fs'),native=require(${JSON.stringify(require.resolve('../container/cx-workflow-native-spawn.cjs'))});
+        if(process.env.CX_STALL_EXIT)process.on('SIGTERM',()=>process.exit(Number(process.env.CX_STALL_EXIT)));
+        const file=process.env.CX_STALL_FILE,config=JSON.parse(fs.readFileSync(file));
+        const emit=value=>console.log(JSON.stringify(value));
+        let text='';process.stdin.on('data',chunk=>text+=chunk).on('end',()=>{
+          const args=JSON.parse(text.trim().split('\\n').at(-1));
+          const event={hook_event_name:'PreToolUse',session_id:config.coordinator,tool_name:native.TOOL,tool_use_id:'stall',tool_input:args};
+          native.consume(file,event,{verifyCaller:()=>{}});
+          emit({type:'thread.started',thread_id:config.coordinator});
+          for(const tool of ['spawn_agent','wait'])emit({type:'item.completed',item:{type:'collab_tool_call',tool,status:'completed',sender_thread_id:config.coordinator,receiver_thread_ids:[process.env.CX_STALL_CHILD]}});
+          event.tool_name='send_message';
+          try{native.check(event,config);}catch(error){native.recordDenial(file,event,error);}
+          setTimeout(()=>process.exit(2),10000);
+        });
+      `,{mode:0o755});
+      process.env.CX_WORKFLOW_NATIVE_ADAPTER=adapter;
+      native.codexFlags=async file=>{process.env.CX_STALL_FILE=file;return {flags:[],boundary:randomUUID()};};
+      global.setTimeout=(fn,ms,...args)=>timer(fn,ms===60000?20:ms,...args);
+      for(const [code,proven] of [['',true],['143',true],['130',false]]){
+        process.env.CX_STALL_EXIT=code;
+        fixture();recoverable();state.capabilities={version:'codex-cli 0.178.0'};
+        const context={head:config.head},child=process.env.CX_STALL_CHILD=randomUUID();
+        assert.match(runtime.prompt(state,'dispatcher',context),/unavailable and denied/);
+        const probe=native.childFinished,verify=native.verifyCompletion;
+        let observed=false,verified=false;
+        native.childFinished=async(_,options)=>{assert.equal(options.child,child);observed=true;};
+        native.verifyCompletion=async()=>{verified=true;if(!proven)throw Error('Native completed turn evidence unavailable');return {child,coordinator,toolUseId:'stall',parentTurn:randomUUID(),childTurn:randomUUID()};};
+        try{
+          if(proven){
+            await runtime.native(state,'dispatcher',context);
+            assert.equal(native.completion(state).child,child);
+          }else{
+            state.dispatch={reviewAction:randomUUID(),head:config.head,revision:1,coordinator,corrections:2};
+            state.next='implement';state.active=null;save();
+            const result=await runtime.run(workflow);
+            assert.equal(result.status,'needs-recovery');assert.match(result.error,/follow-up denied.*--abandon-native.*completed turn evidence/);
+            assert(!result.active.nativeSpawn.parentCompleted);
+          }
+          assert(observed&&verified);
+        }finally{native.childFinished=probe;native.verifyCompletion=verify;}
+      }
+    }finally{global.setTimeout=timer;native.codexFlags=flags;process.env=saved;}
+  });
   await check('a validated single completion whose runtime commit was refused commits on ordinary recovery',async()=>{const saved={...process.env};try{
     const f=fixture(),r=recoverable();assert.equal(call(f.event).status,0);
     const child=randomUUID(),proof={child,coordinator,toolUseId:f.event.tool_use_id,parentTurn:randomUUID(),childTurn:randomUUID()};

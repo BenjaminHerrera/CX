@@ -1,5 +1,6 @@
 """Offline workflow grouping, identity, privacy and detached-launch contract."""
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -180,6 +181,68 @@ class WorkflowTests(unittest.TestCase):
         file.write_text(json.dumps(dict(schema=1, id=B, instance='a'*32, container='cx-workflow-'+'a'*32)))
         file.chmod(0o600)
 
+    def test_stopped_service_reads_and_cleanup(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, CX_WORKFLOW_HOST_STORE=directory):
+            self.registry(directory)
+            root = Path(directory)/'workflows'/B
+            root.mkdir(parents=True)
+            state, events = root/'state.json', root/'events.jsonl'
+            state.write_text(json.dumps(dict(id=B, status='cancelled')))
+            events.write_text('{"kind":"service-exited"}\n')
+            stopped = SimpleNamespace(returncode=0, stdout='a'*32+' false')
+            missing = SimpleNamespace(returncode=1, stderr='Error: No such object: cx-workflow-example')
+            for response in (stopped, missing):
+                with patch.object(host.subprocess, 'run', return_value=response), patch('sys.stdout', new_callable=io.StringIO) as output:
+                    host.control(directory, 'status', B)
+                    self.assertEqual(json.loads(output.getvalue())['service'], 'stopped')
+                    host.control(directory, 'events', B)
+                    self.assertTrue(output.getvalue().endswith(events.read_text()))
+                    for operation in ('pause', 'cancel', 'resume'):
+                        with self.assertRaisesRegex(ValueError, 'already terminal'):
+                            host.control(directory, operation, B)
+            cid = 'b'*64
+            inspect = SimpleNamespace(returncode=0, stdout=stopped.stdout+' '+cid)
+            with patch.object(host.subprocess, 'run', side_effect=[inspect, SimpleNamespace(returncode=0)]) as run:
+                host.control(directory, 'cleanup', B)
+                self.assertEqual(run.call_args.args[0], ['docker', 'rm', cid])
+            self.assertTrue(state.exists() and events.exists())
+            for github in [{'intent': {'kind': 'push'}}, {'writes': [{'outcome': 'unknown'}]}]:
+                state.write_text(json.dumps(dict(id=B, status='cancelled', github=github)))
+                with patch.object(host.subprocess, 'run', return_value=inspect) as run:
+                    with self.assertRaisesRegex(ValueError, 'container for reconciliation'):
+                        host.control(directory, 'cleanup', B)
+                    self.assertEqual(run.call_count, 1)
+            for result, status in [('a'*32+' true', 'completed'), ('b'*32+' false', 'completed'), (stopped.stdout, 'paused')]:
+                state.write_text(json.dumps(dict(id=B, status=status)))
+                with patch.object(host.subprocess, 'run', return_value=SimpleNamespace(returncode=0, stdout=result+' '+cid)) as run:
+                    with self.assertRaises(ValueError):
+                        host.control(directory, 'cleanup', B)
+                    self.assertEqual(run.call_count, 1)
+            state.write_text(json.dumps(dict(id=A)))
+            with patch.object(host.subprocess, 'run', return_value=stopped):
+                with self.assertRaisesRegex(ValueError, 'identity'):
+                    host.control(directory, 'events', B)
+
+    def test_host_control_success_line(self):
+        for operation in ('pause', 'cancel', 'resume', 'recover', 'cleanup'):
+            with self.subTest(operation=operation), patch.object(host, 'control', return_value=0), \
+                    patch.object(sys, 'argv', ['host', 'control', 'registry', operation, B]), \
+                    patch('sys.stdout', new_callable=io.StringIO) as output:
+                self.assertEqual(host.main(), 0)
+                self.assertEqual(output.getvalue().splitlines(), [json.dumps(dict(id=B, operation=operation, ok=True))])
+
+    def test_failed_control_reports_bounded_redacted_error_without_dispatch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.registry(directory)
+            failure = SimpleNamespace(returncode=1, stderr='cx-workflow: Consumer is still alive\nBearer fixture-key password=hidden '+ 'x'*600)
+            for op in ('recover', 'resume', 'pause', 'cancel'):
+                with patch.object(host.subprocess, 'run', side_effect=[SimpleNamespace(returncode=0, stdout='a'*32+' true'), failure]) as run:
+                    with self.assertRaisesRegex(ValueError, 'Consumer is still alive') as caught:
+                        host.control(directory, op, B, reconciled=op == 'recover')
+                    self.assertEqual(run.call_count, 2)
+                    self.assertNotRegex(str(caught.exception), 'fixture-key|hidden|\n')
+                    self.assertLess(len(str(caught.exception)), 560)
+
     def test_resume_uses_short_service_dispatch_not_long_running_runtime_exec(self):
         with tempfile.TemporaryDirectory() as directory:
             self.registry(directory)
@@ -202,9 +265,10 @@ class WorkflowTests(unittest.TestCase):
             boot_file.write_text(json.dumps(dict(boot='old')))
             def start(*args, **kwargs):
                 boot_file.write_text(json.dumps(dict(boot='new', restarted=True, listenerReady=True)))
-            with patch.object(host.subprocess, 'run', side_effect=[SimpleNamespace(returncode=0, stdout='a'*32+' false'), SimpleNamespace(returncode=0, stdout='true'), SimpleNamespace(returncode=0)]) as run, patch.object(host.subprocess, 'Popen', side_effect=start) as launched, patch.object(host.time, 'sleep'), patch.dict(os.environ, CX_WORKFLOW_HOST_STORE=directory):
+            with patch.object(host.subprocess, 'run', side_effect=[SimpleNamespace(returncode=0, stdout='a'*32+' false'), SimpleNamespace(returncode=0, stdout='true'), SimpleNamespace(returncode=0), SimpleNamespace(returncode=0)]) as run, patch.object(host.subprocess, 'Popen', side_effect=start) as launched, patch.object(host.time, 'sleep'), patch.dict(os.environ, CX_WORKFLOW_HOST_STORE=directory):
                 host.control(directory, 'recover', B, reconciled=True)
                 self.assertEqual(launched.call_args.args[0][-4:], ['docker', 'start', '--attach', 'cx-workflow-'+'a'*32])
+                self.assertEqual(run.call_args_list[3].args[0][-2:], ['--after-recovery', B])
                 self.assertEqual(run.call_args_list[2].args[0][-3:], ['recover', B, '--reconciled'])
 
     def test_unknown_workflow_id_reports_the_project_registry(self):
@@ -240,12 +304,12 @@ class WorkflowTests(unittest.TestCase):
     def test_native_abandonment_forwards_only_with_reconciled_recovery(self):
         with tempfile.TemporaryDirectory() as directory:
             self.registry(directory)
-            with patch.object(host.subprocess, 'run', side_effect=[SimpleNamespace(returncode=0, stdout='a'*32+' true'), SimpleNamespace(returncode=0)]) as run:
+            with patch.object(host.subprocess, 'run', side_effect=[SimpleNamespace(returncode=0, stdout='a'*32+' true'), SimpleNamespace(returncode=0), SimpleNamespace(returncode=0)]) as run:
                 self.assertEqual(host.control(directory, 'recover', B, reconciled=True, abandon_native=True), 0)
                 self.assertEqual(run.call_args_list[1].args[0][-4:], ['recover', B, '--reconciled', '--abandon-native'])
         with tempfile.TemporaryDirectory() as directory:
             self.registry(directory)
-            with patch.object(host.subprocess, 'run', side_effect=[SimpleNamespace(returncode=0, stdout='a'*32+' true'), SimpleNamespace(returncode=0)]) as run:
+            with patch.object(host.subprocess, 'run', side_effect=[SimpleNamespace(returncode=0, stdout='a'*32+' true'), SimpleNamespace(returncode=0), SimpleNamespace(returncode=0)]) as run:
                 self.assertEqual(host.control(directory, 'recover', B, reconciled=True, abandon_native=True, stop_leftovers=True), 0)
                 self.assertEqual(run.call_args_list[1].args[0][-5:], ['recover', B, '--reconciled', '--stop-leftovers', '--abandon-native'])
         with patch.object(host.subprocess, 'run') as run:

@@ -5,6 +5,32 @@
 Planned for v2.4.0 (CX-25 issue workflows). The version and release heading are set
 during owner-authorized release preparation.
 
+- Allow coordinators to approve existing work after CX runs the brief checks
+  and requests a fresh review of the same commit.
+- Recover detached workflow checks, honor worker check limits, show redacted
+  failure output, allow push-only CI waits and preserve service containers
+  for unresolved GitHub writes.
+- Recover interrupted workflow check groups with `--stop-leftovers`, refuse
+  new pauses during recovery and confirm successful host controls on one line.
+- Preserve service identity for host workflow controls and make pause and
+  cancel take effect after a consumer crash.
+- Revise a stopped workflow from the host with `cx workflows revise` and
+  optionally resume it without launching a separate assistant session.
+- Stop finished idle workflow services, keep host status and events available,
+  and add `cx workflows cleanup` to remove stopped terminal containers.
+- Default GitHub workflows to regular merges and use the reviewed PR title
+  for merge and squash commits.
+- Bound native dispatcher waits after denied follow-ups and let workers run
+  `cx-workflow checks` without recording review evidence.
+- Record unexpected workflow consumer exits and bounded private logs, report
+  container control errors and restart runnable consumers after host recovery.
+- Filter inherited variables for workflow checks and give checks, implementers
+  and native dispatchers a private executable temporary directory per workflow
+  with a short default path for Unix sockets.
+- Allow workflow briefs to set `limits.actionSeconds` for model turns. Implementation
+  defaults to 15 minutes.
+- Explain how coordinator approval triggers GitHub publication, block waits
+  that cannot start publication and raise the default review limit to 10 minutes.
 - Add a Workflows filter to the Sessions menu (`All` by default, `Hide`, or
   `Only`). The menu prefixes workflow sessions with `[CX-WORKFLOW]` without
   changing their saved names.

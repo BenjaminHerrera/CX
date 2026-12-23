@@ -52,6 +52,10 @@ async function restartService(s,instance){
  const service=require('../container/cx-workflow-service.cjs').startService({root:path.join(home,s.id),id:s.id,instance,spawnChild(){throw Error('A restarted workflow must remain idle');}});
  try{await service.ready;return JSON.parse(fs.readFileSync(file(s)));}finally{await new Promise(resolve=>service.server.close(resolve));}
 }
+async function assertLiveWorkerBlocksRecovery(interrupted){
+ const refusal=new RegExp(`Workflow child remains alive|Recorded worker group ${interrupted.active.pid} is still alive.*--stop-leftovers`);
+ await assert.rejects(runtime.main(['recover',interrupted.id,'--reconciled']),refusal);
+}
 async function killRuntimeAt(s,predicate,environment={}){
  const hook=path.join(temporary,'kill-'+s.id+'.cjs');
  fs.writeFileSync(hook,`const fs=require('node:fs'),rename=fs.renameSync;fs.renameSync=function(from,to){const result=rename.call(fs,from,to);if(to===${JSON.stringify(file(s))}){const state=JSON.parse(fs.readFileSync(to));if((${predicate})(state))process.kill(process.pid,'SIGKILL');}return result;};`);
@@ -137,7 +141,7 @@ await test('SIGKILL at action intent/native start/identity/dirty implementation 
    assert.equal(interrupted.dispatch,null);assert.equal(interrupted.active.phase,'implement');assert.equal(interrupted.corrections,3);assert.equal(interrupted.coordinator,s.coordinator);
    if(stage!=='intent'){
     // The original marked child must block recovery until its group is explicitly reconciled.
-    await assert.rejects(runtime.main(['recover',s.id,'--reconciled']),/child remains alive|worker group is still alive/);
+    await assertLiveWorkerBlocksRecovery(interrupted);
     if(stage==='start')assert.equal(starts('codex',s).length,1);
     else{assert.notEqual(interrupted.active.session,s.coordinator);assert.equal(claims('codex',s).length,2);assert.equal(starts('codex',s).length,1); /* Killed after claim save, before startup-guard release. */}
    }
@@ -170,7 +174,7 @@ await test('SIGKILL during a fresh Claude coordinator preserves the preassigned 
   const deadline=Date.now()+10000;while(rows().length===before){assert(Date.now()<deadline,'Claude fixture must receive its own context');await pause(10);}
   const first=rows().at(-1);assert(first.input.includes('role coordinator.'));assert(first.args.includes('--session-id'));const assigned=first.id;
   child.kill('SIGKILL');assert.equal(await exited,'SIGKILL');interrupted=JSON.parse(fs.readFileSync(file(s)));assert.equal(interrupted.sessions[0].id,assigned);assert.equal(interrupted.sessions[0].role,'coordinator');
-  await assert.rejects(runtime.main(['recover',s.id,'--reconciled']),/child remains alive|worker group is still alive/);await stopFixtureWorker(interrupted);
+  await assertLiveWorkerBlocksRecovery(interrupted);await stopFixtureWorker(interrupted);
   await runtime.main(['recover',s.id,'--reconciled']);const recovered=JSON.parse(fs.readFileSync(file(s)));
   assert.equal(recovered.coordinator,assigned,'Recovery must retain the preassigned coordinator UUID');assert.deepEqual(recovered.pending,pending);assert.deepEqual(recovered.seen,seen);assert.equal(recovered.decisions,'OWN_CLAUDE_CONTEXT');assert.equal(recovered.corrections,2);
   process.env.CX_HOOK_FAIL='1';let failed;try{failed=await runtime.run(s.id);}finally{delete process.env.CX_HOOK_FAIL;}
@@ -216,8 +220,8 @@ await test('SIGKILL completion cleanup survives repeated service restarts withou
   for(let attempt=0;attempt<2;attempt++){
    if(restarted&&attempt){const current=await restartService(s,instance);assert.equal(current.status,'completed');assert.equal(current.serviceRestart.previousStatus,'completed');}
    await runtime.main(['recover',s.id,'--reconciled','--cleanup-only']);const after=JSON.parse(fs.readFileSync(file(s)));
-   for(const key of Object.keys(completed).filter(key=>!['consumer','watcher','sessions','updated'].includes(key)))assert.deepEqual(after[key],completed[key],key);
-   assert.equal(after.consumer,null);assert.equal(after.watcher,null);assert.equal(after.sessions[0].status,'completed');assert.equal(claims(cli,s).length,0);assert.equal(starts(cli,s).length,0);
+   for(const key of Object.keys(completed).filter(key=>!['consumer','consumerIdentity','watcher','sessions','updated'].includes(key)))assert.deepEqual(after[key],completed[key],key);
+   assert.equal(after.consumer,null);assert.equal(after.consumerIdentity,undefined);assert.equal(after.watcher,null);assert.equal(after.sessions[0].status,'completed');assert.equal(claims(cli,s).length,0);assert.equal(starts(cli,s).length,0);
    assert.equal(rows().length,calls);assert(!fs.existsSync(githubCalls));assert.equal(fs.readFileSync(dirty,'utf8'),'Preserve dirty work');assert(!fs.existsSync(path.join(home,s.id,'consumer.lock')));assert(!fs.existsSync(path.join(home,s.id,'recovery.lock')));
   }
   if(cli==='claude')assert(!fs.existsSync(path.join(history(cli),'cx-live','workflow-'+s.id+'.json')));
@@ -263,7 +267,10 @@ await test('already-erased restart history cannot fabricate pause; owner can re-
  try{
   const s=state();s.active=null;s.status='needs-recovery';s.serviceRestart={boot:'older-normalized-boot',previousStatus:'needs-recovery'};write(s);ownership.persist(path.join(home,s.id,'host-service.json'),{schema:1,instance,boot:'older-normalized-boot'});const before=rows().length;
   for(let boot=0;boot<2;boot++){const current=await restartService(s,instance);assert.equal(current.status,'needs-recovery');assert.equal(current.serviceRestart.previousStatus,'needs-recovery');assert(!current.requestedControl);await assert.rejects(runtime.run(s.id),/service restarted/);}
-  await runtime.main(['pause',s.id]);await runtime.main(['recover',s.id,'--reconciled']);assert.equal(JSON.parse(fs.readFileSync(file(s))).status,'paused');assert.equal(rows().length,before);assert(!fs.existsSync(githubCalls));
+  const snapshot=fs.readFileSync(file(s),'utf8');
+  await assert.rejects(runtime.main(['pause',s.id]),/needs recovery.*--reconciled/);assert.equal(fs.readFileSync(file(s),'utf8'),snapshot);
+  await runtime.main(['recover',s.id,'--reconciled']);assert.equal(JSON.parse(fs.readFileSync(file(s))).status,'ready');
+  await runtime.main(['pause',s.id]);assert.equal(JSON.parse(fs.readFileSync(file(s))).status,'paused');assert.equal(rows().length,before);assert(!fs.existsSync(githubCalls));
  }finally{if(old===undefined)delete process.env.CX_WORKFLOW_SERVICE_INSTANCE;else process.env.CX_WORKFLOW_SERVICE_INSTANCE=old;}
 });
 await test('unverified legacy terminal provenance cannot change service or workflow authority',async()=>{

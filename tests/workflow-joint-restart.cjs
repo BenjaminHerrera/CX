@@ -124,6 +124,11 @@ async function initialCrash(f){
   assert(!fs.existsSync(path.join(f.config.control,'producer-stdout.json')));assert(read(f.config.watchState).queue.some(row=>row.deliveryId===delivery.deliveryId));assert(!f.current().seen.includes(key));assert.equal(f.current().pending.length,0);f.signal(job.identity.pid,job.identity);
  }else{
   await until(()=>fs.existsSync(path.join(f.config.control,'consumer-'+f.config.boundary+'.json')),'consumer full-fsync boundary');assert.equal(read(f.config.watchState).queue.length,0);
+  // Only a live consumer queues controls. Kill it before it can consume the request.
+  await until(()=>f.owned(job.identity.pid,job.identity).state==='T','consumer barrier stop');
+  const control=f.config.boundary==='pending'?'pause':'cancel';
+  await f.command(control);assert.equal(read(path.join(path.dirname(f.config.state),'control.json')).action,control);
+  f.signal(job.identity.pid,job.identity);
  }
  assert.equal((await f.finish(job,null)).returncode,-9,'Original consumer must die by SIGKILL');assert.equal(f.calls().length,1,'No native dispatch at chosen crash boundary');
  if(f.config.boundary==='producer'){
@@ -141,8 +146,6 @@ async function exercise(boundary){
   if(boundary!=='producer'){assert.equal(interrupted.seen.filter(value=>value===key).length,1);assert(originalRow);assert.deepEqual(originalRow.event,delivery);}
   const reapProof=await f.stopWatcher(watcher,boundary==='active');
   const dirty=path.join(f.config.repo,'dirty-fixture');fs.writeFileSync(dirty,'Preserve this interrupted work exactly\n');const dirtyBytes=fs.readFileSync(dirty);
-  const control=boundary==='pending'?'pause':boundary==='active'?'cancel':null;
-  if(control){await f.command(control);assert.equal(read(path.join(path.dirname(f.config.state),'control.json')).action,control);}
   await f.command('recover');const recovered=f.current();stable(recovered,interrupted);assert.equal(recovered.active,null);assert.equal(fs.readFileSync(dirty).compare(dirtyBytes),0);assert.equal(f.calls().length,1);assert.equal(recovered.pending.length,boundary==='producer'?0:1);
   if(originalRow)assert.deepEqual(recovered.pending[0],originalRow);assert.equal(recovered.seen.filter(value=>value===key).length,boundary==='producer'?0:1);
   fs.unlinkSync(dirty);atomic(f.config.policy,{action:'approve',hold:boundary==='producer'});

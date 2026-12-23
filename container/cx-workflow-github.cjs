@@ -211,8 +211,16 @@ function createBackend({execute,git,save,journal,enqueue,redact=value=>value,req
     if(g.queueRequired)throw Error('Merge queue requires external handling; CX will not bypass queue rules');
     if(g.snapshot.state!=='open'||g.snapshot.draft||g.snapshot.mergeable!=='clean'){state.status='waiting';save(state);return false;}
     if(closingReferences(git(state.worktree,['log','--format=%B',state.base+'..'+review.head])))throw Error('Implementation commits contain automatic issue-closing references');
+    const method=state.brief.github.mergeMethod||'merge';
+    const payload={sha:review.head,merge_method:method,merge_action:'direct_merge',bypass_rules:false};
+    if(method!=='rebase'){
+      const title=g.snapshot.title;
+      if(typeof title!=='string'||!title.trim())throw Error('Merge requires a PR title');
+      payload.commit_title=method==='squash'?`${title} (#${g.pr})`:`Merge pull request #${g.pr}: ${title}`;
+      payload.commit_message=`Reviewed head ${review.head}; CX workflow ${state.id}.`;
+    }
     await write(state,'merge',{head:review.head,review},async()=>{
-      const result=await api('PUT',base(state)+'/pulls/'+g.pr+'/merge-async',{sha:review.head,merge_method:state.brief.github.mergeMethod||'squash',merge_action:'direct_merge',bypass_rules:false,commit_title:'Apply reviewed CX workflow '+state.id,commit_message:'Reviewed head '+review.head+'; no automatic issue closure.'});
+      const result=await api('PUT',base(state)+'/pulls/'+g.pr+'/merge-async',payload);
       const uuid=result.details?.uuid;if(uuid&&!/^[a-f0-9-]{36}$/i.test(uuid))throw Error('Invalid async merge identity');
       g.intent.request={uuid:uuid||null,status:result.status};save(state);
     });

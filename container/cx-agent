@@ -44,14 +44,16 @@ export DISABLE_AUTOUPDATER=1 DISABLE_UPDATES=1
 
 # Workflow services retain profile selection, while native action wrappers load
 # credentials only for that action. Checks/GitHub commands receive no API keys.
+if [[ "$mode" == --cx-workflow-service || "$mode" == --cx-workflow-control || "$mode" == --cx-session ]]; then
+    export CX_WORKFLOW_NATIVE_ADAPTER="$(realpath -- "${BASH_SOURCE[0]}")"
+fi
+if [[ "$mode" == --cx-workflow-control ]]; then
+    exec node "$(dirname -- "${BASH_SOURCE[0]}")/cx-workflow" "$@"
+fi
 if [[ "$mode" == --cx-workflow-service ]]; then
     (($# == 1)) && [[ "$1" =~ ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$ ]] || fail 'Use an exact workflow UUID.'
     [[ "$agent" == codex || "$agent" == claude ]] || fail 'Unknown CLI adapter.'
-    export CX_WORKFLOW_NATIVE_ADAPTER="$(realpath -- "${BASH_SOURCE[0]}")"
     exec node "$(dirname -- "${BASH_SOURCE[0]}")/cx-workflow-service.cjs" "$1"
-fi
-if [[ "$mode" == --cx-session ]]; then
-    export CX_WORKFLOW_NATIVE_ADAPTER="$(realpath -- "${BASH_SOURCE[0]}")"
 fi
 
 case "$agent" in

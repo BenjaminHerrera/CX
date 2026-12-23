@@ -99,6 +99,43 @@ Existing project instructions are preserved. Rebuild the image for this feature;
 older Codex configurations should incorporate the short workflow guidance from
 `config/config.toml` or load the skill directly.
 
+### Check environment
+
+Workers can run `cx-workflow checks` from the workflow worktree root to
+reproduce the brief checks with the runtime environment and temporary directory.
+It reports names and exit codes without recording evidence, changing workflow
+state or granting authority. The checks themselves can still modify files.
+Each worker check uses `limits.actionSeconds` or the 900-second implementation
+default. SIGINT and SIGTERM stop its process group. On a nonzero exit the worker
+also prints a short redacted tail of the check output to stderr.
+
+Brief checks inherit only `PATH`, `HOME`, `LANG`, standard Linux `LC_*` locale
+settings and `TERM` when set. CX supplies `TMPDIR` in private workflow storage
+outside the worktree (mode `0700`), so tests can run temporary executables even
+when `/tmp` is mounted `noexec`. Implementers and native dispatchers share that
+directory and retain their workflow controls. The default path is
+`/cx-env/t/<workflow UUID without hyphens>`, leaving 65 bytes for Unix socket
+paths. Custom workflow homes keep temporary storage under their own `t/`
+directory. CX records the path and removes it on completion or cancellation
+once participants have stopped. Cleanup-only recovery also handles older
+workflows with an existing `tmp/` directory under their workflow ID.
+
+Checks receive no inherited `CX_*` or credential variables. To supply an extra
+setting, use an argument array like `["env", "MODE=test", "node", "test.js"]`.
+Keep secrets out of briefs. Filtering variables does not restrict file access.
+
+### Action Time Limits
+
+Each implementation turn defaults to 900 seconds, including native dispatch.
+Each coordinator review turn defaults to 600 seconds. To override both, add
+`"limits": {"actionSeconds": 1200}` to the brief. The optional `limits` object
+accepts only `actionSeconds`, an integer from 60 through 3600. Checks, GitHub
+requests and capability probes keep their separate time limits.
+
+If a turn times out, inspect the interrupted work before recovery. To raise the
+limit while stopped, update the brief and use
+`cx-workflow revise ID --brief FILE --authorize` with owner authorization.
+
 ## Lifecycle and Evidence
 
 Use `cx-workflow list`, `status ID` and `events ID` for inspectable state,
@@ -124,18 +161,29 @@ in the workflow registry. Container output stays in `docker logs`. Host-side
 service sockets are bound by a short name inside their directory, so a long
 data home path does not exceed the operating system's socket path limit. Main-chat notifications are unavailable; inspect status explicitly.
 
-A service container keeps running after its workflow reaches `completed` or
-`cancelled`. It is idle (about 12 MiB, no model calls) and keeps host
-`cx workflows status|events` working, since those run inside it. It is started
-without `--rm` so that a stopped service can be restarted for recovery. Nothing
-stops a finished service automatically. When you no longer need host status for
-a workflow that `status` shows as `completed` or `cancelled`, remove its
-container with `docker rm -f cx-workflow-INSTANCE`. `INSTANCE` is the `instance`
-in `<id>.service.json` in the workflow registry, and `docker ps --filter
-label=io.cx.workflow.instance` lists them. Removal keeps the workflow's
-`state.json`, `events.jsonl` and worktree in the project's environment
-directory; host controls for that ID then report the service as unknown. Never
-remove the container of a workflow in any other state.
+After `completed` or `cancelled`, the service journals `service-exited` and
+exits cleanly once the consumer has exited, no parent notices or outbox entries
+await delivery and no watcher or GitHub intent remains. Notices created without
+a registered parent remain unread in Sessions until acknowledged. Registering
+a parent queues those notices for delivery. Losing the registration does not
+clear pending deliveries. Other workflow states
+keep the service available for controls and recovery.
+
+On the host, `cx workflows status ID [PROJECT]` and
+`cx workflows events ID [PROJECT]` read the saved state and journal directly
+when the container has stopped or been removed. Status includes
+`"service": "stopped"`. These reads require matching workflow identity and
+owned regular files (8 MiB state, 16 MiB journal maximum).
+
+Use `cx workflows cleanup ID [PROJECT]` to remove a stopped service container
+after completion or cancellation. CX checks the registered instance label and
+refuses running containers and nonterminal workflows. An unresolved GitHub
+intent or uncertain write also prevents cleanup because reconciliation requires
+the container. Cleanup preserves the workflow store, worktree and history.
+A removed container cannot be restarted for recovery.
+
+A push-only workflow can wait for CI once CX confirms publication of the
+reviewed commit, even without a PR.
 
 Runtime-owned waiting calls no models during quiet periods. Optional `watch`
 contains a read-only `cx-watch` source and argument array, for example
@@ -192,6 +240,13 @@ intent. Forked/changed/recursive/duplicate calls and context-injecting follow-up
 are refused. Native settings/model selection and filesystem permissions remain
 inherited; same-user application code is trusted, not isolated by this guard.
 
+After native dispatch, only wait for the final results. Follow-up messages
+are denied. After a recorded denial and observed completion of all children,
+CX gives the parent 60 seconds to finish within the action limit. It then
+stops the stalled launcher and still requires full native completion proof.
+Missing proof requires recovery. Only the owner can authorize
+`--abandon-native` after reconciliation. CX never replays the call.
+
 Codex 0.178.0 marks the `spawn_agent` message as encrypted. With the OpenAI
 service the coordinator's call can carry that message as opaque ciphertext, which
 the guard and the child both receive and only the service can decrypt. The guard
@@ -231,7 +286,22 @@ decision, stops without dispatch and returns to the owner as a notice. The owner
 either declines with `cancel`, which keeps the work, or resolves it with an
 authorized brief revision followed by `resume`.
 
-Pause/cancel retain the existing owned-process-group controls. When no runtime
+Host controls use the service launcher to select the native adapter and
+environment. Recovery and revision still refuse changed account or profile
+bindings. A stopped service reports a completed or cancelled workflow as
+already terminal for pause, cancel and resume. Successful host controls print
+one JSON line. Pause, cancel, resume, recover and cleanup confirm the operation
+and workflow ID. Revision reports the revision number and status before any
+optional resume. Use `status` to check progress after a request.
+
+Pause and cancel delegate only to a live consumer with the recorded process
+identity. After a crash the service clears that consumer's lock. If a stale
+lock remains, pause records the paused state directly unless the workflow
+needs recovery. In `needs-recovery`, a new pause is refused. Inspect the work
+and run `recover ID --reconciled` first. Recovery keeps a previously requested
+pause.
+
+When no runtime
 owns the workflow, for example after a crash, `cancel` also stops that workflow's
 leftover processes. Those are same-user processes that carry its marker, or that
 are related to the recorded native launcher by ancestry, process group or
@@ -241,8 +311,16 @@ before SIGKILL, after a bounded grace, and the reap is verified. A
 `leftovers-stopped` event records each PID, its reason, the signals sent and the
 outcome. Nothing is selected by name. Unrelated processes, dirty work, intents,
 commits and locks are untouched. `recover ID --reconciled --stop-leftovers` runs
-the same stop before recovery and can be combined with `--abandon-native`. An
-interrupted
+the same stop before recovery and can be combined with `--abandon-native`.
+If a consumer dies during a check or worker action, plain recovery identifies
+the live group and suggests `--stop-leftovers`. The runtime verifies the group
+leader's recorded PID, start time, boot, PID namespace and workflow marker
+(the private `TMPDIR` for restricted checks) before targeting the group.
+The process scan also identifies checks by that directory when they run in
+separate sessions without a recorded group, including worker checks.
+If identity cannot be verified, inspect and reconcile the remaining processes.
+
+An interrupted
 consumed spawn without confirmed completion stays `needs-recovery`; even explicit
 recovery refuses automatic resume/replay, preserving dirty work, claims and
 counters. Inspect/reconcile that native outcome before further dispatch. A saved
@@ -406,7 +484,7 @@ Extend the accepted local brief with explicit remote actions and metadata:
     "body": "Refs #25. Implementer evidence and coordinator review are recorded in CX.",
     "issue": 25,
     "requiredChecks": [{"context": "Offline checks", "appId": 15368}],
-    "mergeMethod": "squash",
+    "mergeMethod": "merge",
     "completeIssue": false
   }
 }
@@ -418,10 +496,24 @@ no app binding is appropriate. For an existing PR, specify `pr` instead of
 new-draft title/body, and choose a base containing its current head. Start still
 creates a private local worktree; publishing targets the accepted branch.
 `push` permits only a fast-forward to the authorized origin/ref. `draft-pr`
-creates an attributable draft with a durable workflow marker. The coordinator
-reviews exact implementation commits and local checks before publishing, then
-re-evaluates full authoritative GitHub evidence before acceptance/merge. Workers
-cannot approve or merge through CX orchestration. Shell permissions remain shared.
+creates an attributable draft with a durable workflow marker. Workers cannot
+approve or merge through CX orchestration. Shell permissions remain shared.
+
+If no implementation is needed, return `approve` when the brief authorizes
+`push`, `draft-pr` or `merge`, or when HEAD differs from the accepted base.
+This first approval starts a review-only round. CX runs the brief checks and
+resumes the coordinator with the results for that exact commit. Failed checks
+can lead to implementation, revision or a blocked verdict. Acceptance requires
+a fresh approval of the same HEAD, passing checks and a clean worktree.
+Local workflows at the unchanged base still require an implementation round.
+
+When local review and checks pass, the coordinator returns `approve` for the
+exact local HEAD. Only then does CX push and create a draft PR, in that order
+and as authorized. CX waits for required CI and requests a fresh review of
+that exact HEAD with GitHub evidence before final acceptance or merge.
+For briefs authorizing `push` or `draft-pr`, a coordinator `wait` blocks the
+workflow if there is no PR, no recorded draft creation write and no pending
+GitHub write. Waiting cannot trigger publication.
 
 Required contexts combine the explicit brief, active repository/organization
 branch rules and legacy protection. CX supports branches protected solely by
@@ -444,6 +536,12 @@ state and diagnostics. Each push, draft creation, draft-ready transition, merge
 and optional issue closure records an intent before dispatch. Unknown outcomes
 require explicit recovery and read-only reconciliation, never replay. A rejected
 write or ambiguous server result is visible in state/audit artifacts.
+
+`github.mergeMethod` defaults to `merge`, which creates a regular merge commit
+titled `Merge pull request #<N>: <PR title>`. Set it to `squash` for the title
+`<PR title> (#<N>)`. Both methods use the reviewed PR title and the message
+`Reviewed head <sha>; CX workflow <id>.` With `rebase`, CX sends neither a
+commit title nor a message.
 
 Merge requests use the 2026-03-10 asynchronous REST endpoint with expected full
 head SHA, explicit `bypass_rules: false`, and direct merge. Pending requests
@@ -714,6 +812,16 @@ no remote read, automatic recovery or resume. Read-only template export is an
 explicit create-only private host-file operation. No brief contents enter the
 status projection or notice outbox.
 
+From the host, run `cx workflows revise ID [PROJECT] --brief FILE --authorize`
+without launching an assistant session. Stop the workflow first and leave its
+service container running. PROJECT defaults to the current directory. Supply
+the complete revised brief as an owned regular UTF-8 JSON file on the host
+(no symlinks, maximum 32 KiB). Keep the original container repository path.
+CX sends the file through stdin and prints the ID, revision and status.
+Add `--resume` to continue after a successful revision that leaves the workflow
+paused. If resume fails, inspect status before taking further action. The
+revision remains applied.
+
 While stopped, use `cx-workflow revise ID --brief FILE --authorize` for an explicit
 owner-approved scope/acceptance/action revision. CX archives the previous brief,
 retains the issue's coordinator and pending events/write intents, increments the
@@ -749,6 +857,13 @@ without a distinct data-root identity cannot be detected and is unsupported.
 New managed workflows bind `CX_WORKFLOW_CONTEXT`, refusing a different mapped
 data root before dispatch or recovery; credential/provider identity is not inferred.
 
+If the managed consumer exits unexpectedly, the service records the exit
+code or signal in `needs-recovery` and journals `consumer-exited`. It retains
+interrupted work for inspection. Status shows the path to `consumer.log` in
+workflow storage. This owner-only log keeps up to 256 KiB of redacted stdout
+and stderr, dropping old output and omitting oversized lines. Host control
+failures include a bounded, redacted line from the container when available.
+
 After a restart, inspect `status`, `events`, child processes and dirty work.
 `recover ID --reconciled` refuses a live recorded consumer or worker group,
 requeues interrupted observations and invalidates acceptance. An interrupted action
@@ -757,7 +872,10 @@ A verified restart of the same service invalidates only PIDs from its former
 namespace; direct `run` refuses the restart marker until explicit recovery verifies
 service instance/boot, native groups, history ownership and external writes. The
 marker is acknowledged only after recovery state is durably saved.
-Then `run ID` continues; it does not automatically replay the interrupted action.
+After in-container recovery, use `run ID` to continue. Host
+`cx workflows recover ID [PROJECT] --reconciled` starts the consumer when
+reconciliation leaves it ready or waiting with no interrupted action. A paused
+workflow stays paused until explicit resume. Neither path replays uncertain work.
 If the coordinator saved an implementation dispatch but no action intent was yet
 started, recovery preserves that reserved dispatch without charging another
 correction. The reservation must match the exact head, brief revision, coordinator
@@ -810,8 +928,8 @@ matching nonblank prior boot. Repeated boots preserve that pause, and outcome
 recovery cannot release it. Unverified pause provenance or inconsistent control
 flags stop startup before changing service metadata or workflow state. If older
 boots have already erased every pause record, the service cannot reconstruct the
-owner's intent; explicitly re-establish `pause ID` before recovering if the workflow
-should remain paused.
+owner's intent. After reconciling the work, run `recover ID --reconciled` first.
+Then run `pause ID` before resuming work if the workflow should remain paused.
 From the host, use `cx workflows recover ID [PROJECT] --reconciled --cleanup-only`.
 The host forwards both flags when recovering the registered running service or
 restarting that same stopped service. Cleanup-only is refused for other controls

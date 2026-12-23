@@ -148,7 +148,7 @@ function publish(state) {
     if(durableNotice||parentDelivery.attention(state.status)){
       const notice=durableNotice;
       const deliveryId=notice?.id||createHash('sha256').update(signature+':'+sequence).digest('hex');
-      if((!durable||notice)&&outbox.entries.at(-1)?.id!==deliveryId)outbox.entries.push(notice?{id:notice.id,status:notice.status,summary:notice.summary,head:notice.head,delivery:notice.delivery}:{id:deliveryId,status:clean(state.status),summary,head,delivery:'pending'});
+      if((!durable||notice)&&outbox.entries.at(-1)?.id!==deliveryId)outbox.entries.push(notice?{id:notice.id,status:notice.status,summary:notice.summary,head:notice.head,delivery:notice.delivery}:{id:deliveryId,status:clean(state.status),summary,head,delivery:'ui-only'});
       outbox.entries=outbox.entries.slice(-32);
     }
     atomic(outboxFile,outbox);

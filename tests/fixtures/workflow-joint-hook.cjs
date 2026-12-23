@@ -34,7 +34,7 @@ if(process.env.CX_JOINT_FAULT==='1'){
     renamedState=false;const state=read(config.state);
     const pending=state.pending.find(matches),active=state.active?.events?.find(matches);
     const hit=config.boundary==='pending'?pending&&!state.active:config.boundary==='active'?active&&!state.active.pid: false;
-    if(hit){receipt('consumer-'+config.boundary,{key:(pending||active).key,state});process.kill(process.pid,'SIGKILL');}
+    if(hit)stop('consumer-'+config.boundary,{key:(pending||active).key,state});
    }
    return result;
   };

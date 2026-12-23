@@ -6,7 +6,7 @@ const {randomUUID}=require('node:crypto');
 const a='a'.repeat(40),b='b'.repeat(40),c='c'.repeat(40),uuid='11111111-1111-1111-1111-111111111111';
 function fixture({existing=true,head=a}={}){
  const state={id:randomUUID(),revision:1,base:b,coordinator:uuid,active:{phase:'review'},worktree:'/fixture',implemented:true,pending:[],seen:[],checks:[],brief:{actions:['implement','check','push','draft-pr','merge'],github:{repository:'owner/repo',branch:'feature/task',baseBranch:'main',pr:existing?7:undefined,issue:25,title:'Fix the Parser',body:'Refs #25',requiredChecks:[{context:'ci',appId:10}]}}};
- const world={remote:existing?head:null,local:head,pr:existing,body:'Refs #25',draft:false,merged:false,attempt:1,runStatus:'completed',runConclusion:'success',checkStatus:'completed',checkConclusion:'success',checkApp:10,feedback:[],requiredApp:10,queue:false,async:'immediate',issueClosed:false,requests:[],saves:[],fail:null,pushes:0,commitMessage:'Refs #25'};
+ const world={remote:existing?head:null,local:head,pr:existing,title:'Fix the Parser',body:'Refs #25',draft:false,merged:false,attempt:1,runStatus:'completed',runConclusion:'success',checkStatus:'completed',checkConclusion:'success',checkApp:10,feedback:[],requiredApp:10,queue:false,async:'immediate',issueClosed:false,requests:[],saves:[],fail:null,pushes:0,commitMessage:'Refs #25'};
  const save=()=>world.saves.push(structuredClone(state));
  function enqueue(s,event){if(s.seen.includes(event.deliveryId))return;s.seen.push(event.deliveryId);s.pending.push({key:event.deliveryId,event});}
  const git=(cwd,args)=>{switch(args[0]){case'branch':return'feature/task';case'rev-parse':return world.local;case'status':return world.dirty?'dirty':'';case'remote':return'https://github.com/owner/repo.git';case'merge-base':return'';case'log':return world.commitMessage;default:throw Error('Unexpected fixture git '+args);}};
@@ -22,7 +22,7 @@ function fixture({existing=true,head=a}={}){
    if(pathname.endsWith('/statuses'))return response(200,[]);
    if(pathname.endsWith('/check-runs'))return response(200,{check_runs:[{id:100,name:'ci',app:{id:world.checkApp},head_sha:world.remote,status:world.checkStatus,conclusion:world.checkConclusion,started_at:'2026-01-01T00:00:00Z'}]});
    if(pathname.endsWith('/actions/runs'))return response(200,{workflow_runs:[{id:50,workflow_id:1,run_attempt:world.attempt,head_sha:world.remote,status:world.runStatus,conclusion:world.runConclusion}]});
-   if(pathname.endsWith('/pulls/7'))return response(200,{number:7,node_id:'PR_fixture',html_url:'https://github.com/owner/repo/pull/7',head:{sha:world.remote,ref:'feature/task',repo:{full_name:'owner/repo'}},base:{ref:'main',sha:world.merged?c:b},body:world.body,title:'Fix the Parser',draft:world.draft,state:world.merged?'closed':'open',merged:world.merged,merge_commit_sha:world.merged?c:null,mergeable_state:'clean'});
+   if(pathname.endsWith('/pulls/7'))return response(200,{number:7,node_id:'PR_fixture',html_url:'https://github.com/owner/repo/pull/7',head:{sha:world.remote,ref:'feature/task',repo:{full_name:'owner/repo'}},base:{ref:'main',sha:world.merged?c:b},body:world.body,title:world.title,draft:world.draft,state:world.merged?'closed':'open',merged:world.merged,merge_commit_sha:world.merged?c:null,mergeable_state:'clean'});
    if(pathname.endsWith('/pulls'))return response(200,world.pr?[{number:7,body:world.body}]:[]);
    if(pathname.endsWith('/issues/25'))return response(200,{state:world.issueClosed?'closed':'open'});
    if(pathname.includes('/merge-async/')){if(world.async==='merged')world.merged=true;return response(200,{status:world.async,details:{uuid,expected_head_sha:world.remote,bypass_rules:world.bypassRules===true}});}
@@ -117,14 +117,23 @@ async function remoteCrashFixture(kind,boundary,options={}){
   const python=spawnSync('python3',['-c',"import ctypes; assert ctypes.CDLL(None).prctl(36,1,0,0,0)==0"],{encoding:'utf8'});assert.equal(python.status,0,python.error?.message||python.stderr||'Linux Python subreaper fixture required');
   git(['init','-q']);git(['config','user.name','Fixture']);git(['config','user.email','fixture@example.invalid']);fs.writeFileSync(path.join(repo,'source'),'base');git(['add','.']);git(['commit','-qm','Initial']);const base=git(['rev-parse','HEAD']);fs.writeFileSync(path.join(repo,'source'),'reviewed');git(['commit','-qam','Refs #25']);const head=git(['rev-parse','HEAD']);git(['branch','-m','feature/task']);git(['remote','add','origin','https://github.com/owner/repo.git']);
   process.env.CX_WORKFLOW_HOME=home;process.env.CX_AGENT='codex';process.env.CX_REMOTE_FIXTURE=path.join(dir,'config.json');process.env.PATH=bin+path.delimiter+previous.PATH;
-  const f=fixture({existing:kind!=='draft-pr',head});state=f.state;Object.assign(state,{identity:runtime.captureIdentity('codex'),revision:3,base,worktree:repo,status:'ready',next:'review',active:null,corrections:2,decisions:'RETAIN_REMOTE_DECISIONS'});
+  const f=fixture({existing:kind!=='draft-pr'&&kind!=='push-only',head});state=f.state;Object.assign(state,{identity:runtime.captureIdentity('codex'),revision:3,base,worktree:repo,status:'ready',next:'review',active:null,corrections:2,decisions:'RETAIN_REMOTE_DECISIONS'});
   state.brief={...state.brief,task:'remote-'+state.id,objective:'Synthetic remote write recovery',repository:repo,base,platform:'codex',scope:['Synthetic remote operation'],exclusions:[],constraints:[],acceptance:['Fixture reviewed'],decisions:[],checks:[],watch:['file','--path',path.join(dir,'signal'),'--interval','10','--debounce','0']};
-  if(kind==='push')state.brief.actions=['implement','push'];if(kind==='draft-pr')state.brief.actions=['implement','push','draft-pr'];if(kind==='close-issue'){state.brief.actions.push('close-issue');state.brief.github.completeIssue=true;}
+  if(kind==='push'||kind==='push-only')state.brief.actions=['implement','push'];if(kind==='draft-pr')state.brief.actions=['implement','push','draft-pr'];if(kind==='close-issue'){state.brief.actions.push('close-issue');state.brief.github.completeIssue=true;}
+  if(boundary==='review-only'){
+   state.implemented=false;state.base=state.brief.base=head;
+   state.brief.actions.push('check');state.brief.checks=[{name:'probe',argv:[process.execPath,'-e','process.exit(0)']}];
+  }
   runtime.validateBrief(state.brief);
   state.pending=[{key:'retained-observation',event:{event:'review',deliveryId:'retained-observation',data:{body:'RETAIN_REMOTE_CONTEXT'}}}];state.seen=['retained-observation'];if(options.pending===false){state.pending=[];state.seen=[];}
   const directory=path.join(home,state.id);fs.mkdirSync(directory,{mode:0o700});config={kind,boundary,repo,git:realGit,head,control,world:path.join(dir,'world.json'),calls:path.join(dir,'calls.jsonl'),native:path.join(dir,'native.jsonl'),stateFile:path.join(directory,'state.json')};fixtureAtomic(process.env.CX_REMOTE_FIXTURE,config);fixtureAtomic(config.stateFile,state);fixtureAtomic(path.join(control,'view.json'),{});fs.writeFileSync(path.join(dir,'signal'),'baseline');
   f.world.remote=kind==='push'?base:head;f.world.draft=kind==='ready';f.world.async=options.async||'immediate';fixtureAtomic(config.world,{...f.world,saves:[]});
-  for(const cli of ['git','gh','codex']){const executable=path.join(bin,cli);fs.writeFileSync(executable,`#!/usr/bin/env node\nrequire(${JSON.stringify(__filename)}).remoteTransport(${JSON.stringify(cli)},process.argv.slice(2)).catch(error=>{console.error(error.message);process.exitCode=42;});\n`,{mode:0o700});const guard=spawnSync(executable,['--version'],{encoding:'utf8'});assert.equal(guard.status,0,guard.error?.message||guard.stderr);assert.match(guard.stdout,/remote-crash-fixture/);}
+  for(const cli of ['git','gh','codex']){const executable=path.join(bin,cli);fs.writeFileSync(executable,`#!/usr/bin/env node\nrequire(${JSON.stringify(__filename)}).remoteTransport(${JSON.stringify(cli)},process.argv.slice(2)).catch(error=>{console.error(error.message);process.exitCode=42;});\n`,{mode:0o700});const guard=spawnSync(executable,['--version'],{encoding:'utf8'});assert.equal(guard.status,0,guard.error?.message||guard.signal||guard.stderr);assert.match(guard.stdout,/remote-crash-fixture/);}
+  if(boundary==='review-only')return {config,state,read,lines,cleanup,runtime};
+  if(boundary==='wait'){
+   fs.writeFileSync(path.join(control,'wait'),'wait for publication');
+   return {config,state,read,lines,waitFor,cleanup,runtime};
+  }
   const hook=path.join(dir,'fault.cjs');fs.writeFileSync(hook,`const fs=require('node:fs'),rename=fs.renameSync;fs.renameSync=function(from,to){const result=rename.call(fs,from,to);if(to===${JSON.stringify(config.stateFile)}){const s=JSON.parse(fs.readFileSync(to)),g=s.github;const intent=${JSON.stringify(boundary)}==='intent'&&g?.intent?.kind===${JSON.stringify(kind)}&&!g.intent.pid;const confirmed=${JSON.stringify(boundary)}==='confirmed'&&!g?.intent&&g?.writes?.at(-1)?.kind===${JSON.stringify(kind)}&&g.writes.at(-1).outcome==='confirmed';const request=${JSON.stringify(boundary)}==='request'&&g?.intent?.kind==='merge'&&!!g.intent.request?.uuid;if(intent||confirmed||request)process.kill(process.pid,'SIGKILL');}return result;};`);
   const supervisorFile=path.join(dir,'subreaper.py');fs.writeFileSync(supervisorFile,`import ctypes,json,os,pathlib,subprocess,sys,time
 c=pathlib.Path(sys.argv[1])
@@ -146,8 +155,16 @@ while True:
  time.sleep(.01)
 `);
   supervisor=spawn('python3',[supervisorFile,control,process.execPath,'--require',hook,require.resolve('../container/cx-workflow'),'run',state.id],{stdio:'ignore'});supervisorExit=new Promise((resolve,reject)=>{supervisor.once('error',reject);supervisor.once('exit',code=>resolve(code));});supervisorExit.catch(()=>{});await waitFor(()=>fs.existsSync(path.join(control,'consumer.json')),'consumer startup');
-  if(boundary==='effect'){await waitFor(()=>fs.existsSync(path.join(control,kind+'.effect')),'remote effect');await killConsumer();}else await waitFor(()=>fs.existsSync(path.join(control,'exit.json')),'persisted kill boundary');
-  assert.equal(JSON.parse(fs.readFileSync(path.join(control,'exit.json'))).returncode,-9,'Actual consumer SIGKILL required');
+  const exited=()=>fs.existsSync(path.join(control,'exit.json'));
+  if(boundary==='effect'){
+   const effect=()=>fs.existsSync(path.join(control,kind+'.effect'));
+   await waitFor(()=>effect()||exited(),'remote effect');
+   assert(effect(),'Consumer exited before '+kind+' effect: '+String(read().error||'no recorded error').slice(0,512));
+   await killConsumer();
+  }else await waitFor(exited,'persisted kill boundary');
+  const current=read();
+  assert.equal(JSON.parse(fs.readFileSync(path.join(control,'exit.json'))).returncode,-9,
+   'Actual consumer SIGKILL required at '+kind+'/'+boundary+' ('+current.status+'): '+String(current.error||'no recorded error').slice(0,512));
   return {config,state,read,lines,git,waitFor,killConsumer,stopWatcher,stopChildren:async()=>{await stopChildren();supervisor=null;},cleanup,control,dir,runtime,view:value=>fixtureAtomic(path.join(control,'view.json'),value)};
  }catch(error){await cleanup();throw error;}
 }
@@ -156,12 +173,63 @@ async function stopRemoteRun(f,running){if(!running)return;const state=f.read();
 let passed=0,selectedGroup='all',currentGroup='baseline';async function test(name,fn){if(selectedGroup!=='all'&&selectedGroup!==currentGroup)return;await fn();console.log('PASS '+name);passed++;}
 module.exports={fixture,remoteTransport,remoteCrashFixture};
 if(require.main===module)(async()=>{
+// Simulated owners and their children must use only the fixture's workflow bindings.
+for(const key of Object.keys(process.env))if(key.startsWith('CX_WORKFLOW_'))delete process.env[key];
 const args=process.argv.slice(2);if(args.length){assert(args.length===2&&args[0]==='--group'&&['baseline','write-crash','merge-crash'].includes(args[1]),'Usage: node tests/workflow-github.cjs [--group baseline|write-crash|merge-crash]');selectedGroup=args[1];}
+await test('review-only publication checks the unchanged base before pushing',async()=>{
+ const f=await remoteCrashFixture('push','review-only');let running;
+ try{
+  running=f.runtime.run(f.state.id);
+  const result=await remoteResult(running,'review-only publication',30000);
+  assert.equal(result.status,'completed',result.error);
+  const rows=f.lines(f.config.native);
+  assert.match(rows[0].input,/first such approval triggers runtime checks/);
+  assert(rows[1].input.includes(JSON.stringify([{name:'probe',head:f.config.head,code:0}])));
+  assert.equal(result.accepted.head,f.config.head);assert(!result.implemented);
+  assert.equal(f.lines(f.config.calls).filter(row=>row.kind==='push').length,1);
+ }finally{try{await stopRemoteRun(f,running);}finally{await f.cleanup();}}
+});
+for(const kind of ['draft-pr','push','push-only'])await test('coordinator wait with '+kind,async()=>{
+ const f=await remoteCrashFixture(kind,'wait');let running;
+ try{
+  running=f.runtime.run(f.state.id);running.catch(()=>{});
+  await f.waitFor(()=>['blocked','waiting'].includes(f.read().status)&&!f.read().active,'wait decision');
+  const result=f.read(),prompt=f.lines(f.config.native)[0].input;
+  assert.match(prompt,/return approve for the exact local HEAD when local review and checks pass/);
+  assert.match(prompt,/Only after approve does CX push and then create a draft PR.*required CI.*fresh exact-HEAD review/);
+  assert.equal(result.status,kind==='draft-pr'?'blocked':'waiting');
+  if(kind==='draft-pr')assert.match(result.error,/wait before publication cannot progress.*publishes only after approve/);
+  assert.equal(f.lines(f.config.calls).filter(row=>row.method!=='GET').length,0);
+ }finally{try{await stopRemoteRun(f,running);}finally{await f.cleanup();}}
+});
 await test('schema requires explicit remote scope and prevents closing keywords',async()=>{const f=fixture();validateGitHub(f.state.brief);for(const text of ['Closes #25','fixes owner/repo#26','resolves https://github.com/owner/repo/issues/25'])assert(closingReferences(text));assert(!closingReferences('Refs #25'));assert.throws(()=>validateGitHub({...f.state.brief,github:{...f.state.brief.github,body:'Closes #25'}}),/Refs/);assert.throws(()=>validateGitHub({...f.state.brief,actions:[...f.state.brief.actions,'close-issue']}),/closure/);});
 await test('full-SHA checks, app identities and same-head attempts are authoritative',async()=>{const f=fixture();let snapshot=await f.backend.reconcile(f.state);assert(snapshot.checks.successful);const first=f.state.github.fingerprint;f.world.attempt=2;f.world.runStatus='queued';f.world.runConclusion=null;snapshot=await f.backend.reconcile(f.state);assert(!snapshot.checks.successful);assert.notEqual(f.state.github.fingerprint,first);assert.equal(snapshot.checks.actions[0].attempt,2);assert.equal(f.state.pending.length,1);f.consume();f.world.runStatus='completed';f.world.runConclusion='success';f.world.checkApp=20;snapshot=await f.backend.reconcile(f.state);assert(!snapshot.checks.successful);assert.equal(snapshot.checks.missing[0].appId,10);});
 await test('feedback edits and lost notifications reconcile durably without duplicate dispatch',async()=>{const f=fixture();await f.backend.reconcile(f.state);f.world.feedback=[{id:1,body:'UNTRUSTED FEEDBACK',updated_at:'time',user:{login:'owner'}}];await f.backend.reconcile(f.state);const count=f.state.pending.length;assert(count>=1);f.consume();await f.backend.reconcile(f.state);assert.equal(f.state.pending.length,0);f.world.feedback[0].body='Edited same-timestamp feedback';await f.backend.reconcile(f.state);assert(f.state.pending.some(x=>x.event.data.body==='Edited same-timestamp feedback'));});
 await test('only coordinator can accept or merge; newer heads invalidate review',async()=>{const f=fixture();await f.backend.reconcile(f.state);await assert.rejects(f.backend.advance(f.state,{head:a},{role:'implementer'}),/coordinator/);f.world.remote=c;await f.backend.reconcile(f.state);assert.equal(f.state.github.snapshot.head,c);assert(f.state.pending.length);assert(!f.state.accepted);await assert.rejects(f.backend.advance(f.state,{head:b},{role:'coordinator'}),/another head/);});
 await test('coordinator exact-head acceptance issues one rules-enforced merge, not issue closure',async()=>{const f=fixture();await f.backend.reconcile(f.state);assert(await f.approve());assert.equal(f.state.status,'completed');assert(f.world.merged);assert(!f.world.issueClosed);assert.equal(f.world.requests.filter(x=>x.method==='PUT').length,1);assert.equal(f.state.github.writes.at(-1).kind,'merge');assert.equal(f.state.github.merge.head,a);});
+for(const method of [undefined,'merge','squash','rebase'])await test('merge request uses reviewed PR metadata for '+(method||'default method'),async()=>{
+ const f=fixture();
+ if(method)f.state.brief.github.mergeMethod=method;
+ f.world.title='Improve Parser Diagnostics';
+ await f.backend.reconcile(f.state);
+ assert(await f.approve());
+ const {body}=f.world.requests.find(x=>x.method==='PUT');
+ assert.equal(body.merge_method,method||'merge');
+ if(method==='rebase'){
+  assert(!Object.hasOwn(body,'commit_title'));
+  assert(!Object.hasOwn(body,'commit_message'));
+ }else{
+  assert.equal(body.commit_title,method==='squash'?'Improve Parser Diagnostics (#7)':'Merge pull request #7: Improve Parser Diagnostics');
+  assert.equal(body.commit_message,`Reviewed head ${a}; CX workflow ${f.state.id}.`);
+ }
+});
+await test('automatic issue-closing references in a changed PR title prevent merge dispatch',async()=>{
+ const f=fixture();
+ await f.backend.reconcile(f.state);
+ f.world.title='Improve Parser Diagnostics (Fixes #25)';
+ await assert.rejects(f.approve(),/issue-closing/);
+ assert(!f.world.requests.some(x=>x.method==='PUT'));
+});
 await test('changed check generation or pending feedback during review blocks stale approval',async()=>{const f=fixture();await f.backend.reconcile(f.state);f.world.attempt=2;assert.equal(await f.approve(),false);assert(!f.world.merged);assert.equal(f.state.status,'ready');f.consume();await f.backend.reconcile(f.state);f.world.feedback=[{id:2,body:'Late finding',updated_at:'new'}];assert.equal(await f.approve(),false);assert(!f.world.merged);});
 await test('a rejected read names its request class and documented token permission, never the URL',async()=>{
   for(const [path,label] of [['/protection','branch-protection read rejected \\(403\\); needs Administration: read'],['/check-runs','check-runs read rejected \\(403\\); needs a classic token with repo scope or gh OAuth login; fine-grained tokens cannot call the Checks API'],['/status','commit-status read rejected \\(403\\); needs Commit statuses: read'],['/actions/runs','actions-runs read rejected \\(403\\); needs Actions: read']]){
@@ -256,11 +324,16 @@ await test('a known async failure after crash records rejection without another 
   await f.runtime.main(['recover',f.state.id,'--reconciled']);assert.equal(f.read().status,'ready');assert.equal(f.lines(f.config.native).length,1);assert.equal(f.lines(f.config.calls).filter(row=>row.kind==='merge').length,1);
  }finally{await stopRemoteRun(f,running);await f.cleanup();}
 });
-await test('cancel queued after SIGKILL prevents closure when the pending merge later confirms',async()=>{
+await test('direct cancellation after SIGKILL prevents closure when the pending merge later confirms',async()=>{
  const fs=require('node:fs'),path=require('node:path');const f=await remoteCrashFixture('close-issue','request',{async:'pending',pending:false});let running;
  try{
-  await f.runtime.main(['cancel',f.state.id]);assert(fs.existsSync(path.join(path.dirname(f.config.stateFile),'control.json')));await f.stopChildren();f.view({merged:true});await f.runtime.main(['recover',f.state.id,'--reconciled']);assert(f.read().github.merge);assert(fs.existsSync(path.join(path.dirname(f.config.stateFile),'control.json'))||f.read().cancelRequested);
-  running=f.runtime.run(f.state.id);const cancelled=await remoteResult(running,'cancel after crashed merge');running=null;assert.equal(cancelled.status,'cancelled');assert.equal(f.lines(f.config.calls).filter(row=>row.kind==='merge').length,1);assert.equal(f.lines(f.config.calls).filter(row=>row.kind==='close-issue').length,0);assert.equal(f.lines(f.config.native).length,1);assert(!JSON.parse(fs.readFileSync(f.config.world)).issueClosed);
+  await f.runtime.main(['cancel',f.state.id]);
+  assert(!fs.existsSync(path.join(path.dirname(f.config.stateFile),'control.json')));
+  assert.equal(f.read().status,'cancelled');assert(f.read().cancelRequested);
+  await f.stopChildren();f.view({merged:true});await f.runtime.main(['recover',f.state.id,'--reconciled']);
+  assert(f.read().github.merge);assert(f.read().cancelRequested);assert.equal(f.read().status,'cancelled');
+  await assert.rejects(f.runtime.run(f.state.id),/recovery|runnable/);
+  assert.equal(f.lines(f.config.calls).filter(row=>row.kind==='merge').length,1);assert.equal(f.lines(f.config.calls).filter(row=>row.kind==='close-issue').length,0);assert.equal(f.lines(f.config.native).length,1);assert(!JSON.parse(fs.readFileSync(f.config.world)).issueClosed);
  }finally{await stopRemoteRun(f,running);await f.cleanup();}
 });
 for(const action of ['pause','cancel'])for(const legacy of [false,true])await test((legacy?'legacy ':'')+'stopped '+action+' survives pending and confirmed merge recovery until explicit owner continuation',async()=>{
@@ -373,7 +446,7 @@ process.stdin.on('data',x=>input+=x);process.stdin.on('end',async()=>{
 const fs=require('node:fs');let input='';process.stdin.on('data',x=>input+=x);process.stdin.on('end',()=>{fs.appendFileSync(process.env.CX_TEST_NATIVE_CALLS,input+'\n');console.log(JSON.stringify({type:'thread.started',thread_id:${JSON.stringify(uuid)}}));console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:JSON.stringify({action:'approve',head:${JSON.stringify(head)},summary:'Exact head accepted',feedback:'',completeIssue:true})}}));});`,{mode:0o700});
  process.env.PATH=bin+path.delimiter+process.env.PATH;
  // Fail closed if this temporary directory cannot execute fixtures; never fall through to a real CLI.
- const guard=spawnSync(path.join(bin,'codex'),[],{input:'',encoding:'utf8'});assert.equal(guard.status,0,guard.error?.message||guard.stderr);fs.unlinkSync(process.env.CX_TEST_NATIVE_CALLS);
+ const guard=spawnSync(path.join(bin,'codex'),[],{input:'',encoding:'utf8'});assert.equal(guard.status,0,guard.error?.message||guard.signal||guard.stderr);fs.unlinkSync(process.env.CX_TEST_NATIVE_CALLS);
  fs.writeFileSync(stateFile,JSON.stringify(f.state));started=true;const first=running=runtime.run(f.state.id);
  if(quiet){
   for(let i=0;i<500;i++){await new Promise(r=>setTimeout(r,10));if(JSON.parse(fs.readFileSync(stateFile)).github?.snapshot)break;}
