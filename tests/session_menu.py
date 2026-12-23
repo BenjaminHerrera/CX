@@ -1143,6 +1143,40 @@ class WorkflowMenuTests(unittest.TestCase):
         menu.change_option(1)
         self.assertEqual(menu.rows, [])
 
+    def test_uncertain_ownership_blocks_resume_without_labelling_ordinary_sessions(self):
+        menu = self.menu
+        root = Path(self.temp.name)/'history/claude/cx-workflow-owned'
+        root.mkdir(parents=True, mode=0o700)
+        (root/(OTHER+'.json')).write_text('{}')
+        ordinary = menu.rows[1]
+        owned = dict(ordinary, id=OTHER, name='Worker')
+        menu.replace([ordinary, owned])
+
+        for marker in ('claim.starting', '.mutation'):
+            with self.subTest(marker=marker):
+                (root/marker).touch()
+                # The action must see a claim that appeared after the last filter pass.
+                menu.message = ''
+                menu.choose(ordinary, 'default')
+                self.assertIn('owned by workflow', menu.message)
+                self.assertIsNone(menu.queued)
+                menu.workflows_filter = 'Hide'
+                menu.apply_filters()
+                self.assertEqual(menu.rows, [ordinary])
+                self.assertEqual(menu.display_name(ordinary), 'Duplicate')
+                menu.workflows_filter = 'Only'
+                menu.apply_filters()
+                self.assertEqual(menu.rows, [owned])
+                self.assertEqual(menu.display_name(owned), '[CX-WORKFLOW] Worker')
+                (root/marker).unlink()
+
+        with patch.object(Path, 'iterdir', side_effect=OSError):
+            menu.apply_filters()
+            self.assertEqual(menu.rows, [])
+            menu.message = ''
+            menu.choose(ordinary, 'default')
+            self.assertIn('owned by workflow', menu.message)
+
     def test_workflow_dialog_labels_preserve_native_rename_and_ids(self):
         menu = self.menu
         menu.workflows = [dict(id=OTHER, platform='codex', title='Issue', status='completed',

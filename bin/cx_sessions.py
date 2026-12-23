@@ -10,7 +10,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from cx_screen import wcwidth
-from cx_workflows import read_projections, grouped, native_owned, mark_notice_read, registry_for, read_all_projections
+from cx_workflows import read_projections, grouped, displayed_claims, native_owned, mark_notice_read, registry_for, read_all_projections
 
 
 def clean(text):
@@ -146,8 +146,7 @@ class SessionMenu:
             sources.setdefault(self.key(row), row)
         if self.live_row:
             sources.setdefault(self.key(self.live_row), self.live_row)
-        claims = {}
-        self.workflow_keys = {key for key in sources if native_owned(self.data_home, *key, display_cache=claims)}
+        self.workflow_keys = displayed_claims(self.data_home, sources)
 
         def predicate(row):
             if self.workflows_filter != 'All' and self.is_workflow(row) != (self.workflows_filter == 'Only'):
