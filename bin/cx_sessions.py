@@ -10,11 +10,16 @@ import time
 import uuid
 from datetime import datetime, timezone
 from cx_screen import wcwidth
-from cx_workflows import read_projections, grouped, native_owned, mark_notice_read, registry_for, read_all_projections
+from cx_workflows import read_projections, grouped, displayed_claims, native_owned, mark_notice_read, registry_for, read_all_projections
 
 
 def clean(text):
     return re.sub(r'[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]', ' ', str(text))[:240]
+
+
+def workflow_name(name):
+    prefix = '[CX-WORKFLOW] '
+    return name if name.startswith(prefix) else prefix+name
 
 
 def fit(text, columns):
@@ -85,6 +90,8 @@ class SessionMenu:
         self.workflow_refreshed = 0
         self.workflows = []
         self.query, self.cli_filter, self.status_filter, self.sort = '', 'All', 'Active', 'Name'
+        self.workflows_filter = 'All'
+        self.workflow_keys = set()
         self.control = None
         self.dense = True
         self.include_internal = False
@@ -123,6 +130,13 @@ class SessionMenu:
         self.all_rows = rows
         self.apply_filters()
 
+    def is_workflow(self, row):
+        return row.get('kind') == 'workflow' or bool(row.get('workflow')) or self.key(row) in self.workflow_keys
+
+    def display_name(self, row, name=None):
+        name = row['name'] if name is None else name
+        return workflow_name(name) if self.is_workflow(row) else name
+
     def apply_filters(self):
         key = self.key(self.selected()) if self.selected() else None
         terms = self.query.casefold().split()
@@ -132,10 +146,24 @@ class SessionMenu:
             sources.setdefault(self.key(row), row)
         if self.live_row:
             sources.setdefault(self.key(self.live_row), self.live_row)
-        predicate = lambda row: ((self.cli_filter == 'All' or row['agent'] == self.cli_filter.lower())
-                and (self.status_filter == 'All' or bool(row.get('archived')) == (self.status_filter == 'Archived'))
-                and (self.include_internal or not row.get('internal'))
-                and all(term in ' '.join(str(row.get(field, '')) for field in ('name', 'agent', 'project', 'id', 'role', 'status')).casefold() for term in terms))
+        self.workflow_keys = displayed_claims(self.data_home, sources)
+
+        def predicate(row):
+            if self.workflows_filter != 'All' and self.is_workflow(row) != (self.workflows_filter == 'Only'):
+                return False
+            if self.cli_filter != 'All' and row['agent'] != self.cli_filter.lower():
+                return False
+            if self.status_filter != 'All' and bool(row.get('archived')) != (self.status_filter == 'Archived'):
+                return False
+            if not self.include_internal and row.get('internal'):
+                return False
+            if not terms:
+                return True
+            fields = ('agent', 'project', 'id', 'role', 'status')
+            text = ' '.join([self.display_name(row), *(str(row.get(field, '')) for field in fields)])
+            text = text.casefold()
+            return all(term in text for term in terms)
+
         sort_key = (lambda row: str(row['name']).casefold()) if self.sort == 'Name' else (lambda row: float(row.get('updated', 0)))
         rows = grouped(list(sources.values()), self.workflows, self.expanded_workflows, predicate, sort_key, self.sort == 'Updated')
         self.rows = rows
@@ -144,7 +172,8 @@ class SessionMenu:
     def change_option(self, direction):
         attribute, values = {'cli': ('cli_filter', ['All', 'Codex', 'Claude']),
                              'status': ('status_filter', ['Active', 'Archived', 'All']),
-                             'sort': ('sort', ['Updated', 'Name'])}[self.control]
+                             'sort': ('sort', ['Updated', 'Name']),
+                             'workflows': ('workflows_filter', ['All', 'Hide', 'Only'])}[self.control]
         setattr(self, attribute, values[(values.index(getattr(self, attribute))+direction) % len(values)])
         self.apply_filters()
 
@@ -668,7 +697,7 @@ class SessionMenu:
                 return
             if packet == b'\t':
                 self.mode = 'list'
-                controls = [None, 'cli', 'status', 'sort']
+                controls = [None, 'cli', 'status', 'sort', 'workflows']
                 self.control = controls[(controls.index(self.control)+1) % len(controls)]
                 self.draw()
                 return
@@ -846,14 +875,19 @@ class SessionMenu:
         agent, _, account = self.bridge.assistant_label.partition(' / ')
         context = dim(' Assistant: '+agent.title()+'    Account: '+(account or '—'))
         controls = []
-        for key, label, value in (('cli', 'CLI', self.cli_filter), ('status', 'Status', self.status_filter), ('sort', 'Sort', self.sort)):
+        options = [('cli', 'CLI', self.cli_filter), ('status', 'Status', self.status_filter),
+                   ('sort', 'Sort', self.sort), ('workflows', 'Workflows', self.workflows_filter)]
+        used = 1
+        for key, label, value in options:
             if width < 30 and key != (self.control or 'cli'):
                 continue
             text = f'{label}: {value}' if width >= 60 else value
             text = fit(text, max(0, width-1))
+            used += len(text)
             controls.append(('\033[4;36m'+text+'\033[0m') if self.control == key else text)
+        spacing = '    ' if used + 4*(len(controls)-1) <= width else ' '
         query = ' Search: '+self.query+('▏' if self.mode == 'search' else '') if self.query or self.mode == 'search' else ' / Type to search by name, project or ID'
-        lines = ['\033[1m'+fit(title, width)+'\033[0m', context, '', ' '+ '    '.join(controls),
+        lines = ['\033[1m'+fit(title, width)+'\033[0m', context, '', ' '+spacing.join(controls),
                  ('\033[36m'+fit(query, width)+'\033[0m') if self.mode == 'search' else dim(query), '']
         if height < 18:
             lines = [lines[0], lines[1], lines[3], lines[4]]
@@ -892,14 +926,14 @@ class SessionMenu:
             if width >= 32:
                 left_width = max(0, width-metadata_width-3)
                 marker = fit(marker, max(0, left_width-cell_width(prefix)))
-                name = prefix+fit(row['name'], max(0, left_width-cell_width(prefix+marker)))+marker
+                name = prefix+fit(self.display_name(row), max(0, left_width-cell_width(prefix+marker)))+marker
                 name += ' '*max(0, left_width-cell_width(name))+' │ '+right_align(metadata, metadata_width)
                 lines.append(paint(name))
             else:
                 # Stack the columns on small terminals instead of letting a
                 # long title consume or masquerade as the metadata column.
                 marker = fit(marker, max(0, width-cell_width(prefix)))
-                name = prefix+fit(row['name'], max(0, width-cell_width(prefix+marker)))+marker
+                name = prefix+fit(self.display_name(row), max(0, width-cell_width(prefix+marker)))+marker
                 lines += [paint(name), paint(right_align(metadata, width), faint=True)]
             if not self.dense:
                 lines += ([paint(fit('    '+row['project'], width), faint=True), ''] if width >= 32 else [''])
@@ -914,7 +948,7 @@ class SessionMenu:
             identity += ' · active'
         if self.mode == 'workflow':
             row = self.target
-            lines = ['\033[1m Workflow details\033[0m', '', fit(' '+row['name'], width), fit(' '+row['id'], width), fit(' Last reported status: '+str(row.get('status', row.get('workflow_status', 'unknown'))), width), fit(' '+str(row.get('summary', '')), width)] + ([fit(' Recovery: '+row['recovery'], width)] if row.get('recovery') else []) + [fit(' Parent delivery: '+row.get('delivery', 'awaiting-user-interaction'), width), fit(' Service liveness: unverified until control confirms owning instance', width)]
+            lines = ['\033[1m Workflow details\033[0m', '', fit(' '+workflow_name(row['name']), width), fit(' '+row['id'], width), fit(' Last reported status: '+str(row.get('status', row.get('workflow_status', 'unknown'))), width), fit(' '+str(row.get('summary', '')), width)] + ([fit(' Recovery: '+row['recovery'], width)] if row.get('recovery') else []) + [fit(' Parent delivery: '+row.get('delivery', 'awaiting-user-interaction'), width), fit(' Service liveness: unverified until control confirms owning instance', width)]
             if isinstance(row.get('parent_delivery'), dict):
                 delivery = row['parent_delivery']
                 target = delivery.get('sessionId') if delivery.get('platform') == 'claude' else delivery.get('threadId')
@@ -961,15 +995,15 @@ class SessionMenu:
                         lines += ['', ' Enlarge terminal to at least 40×14 to review.']
                         status = ' Authorization disabled · Esc cancel'
         elif self.mode == 'rename':
-            lines = ['\033[1m Rename session\033[0m', '', dim(' '+self.target['agent']+' · '+self.target['id']), '', fit(' Name: '+self.text+'▏', width)]
+            lines = ['\033[1m Rename session\033[0m', '', dim(' '+self.target['agent']+' · '+self.target['id']), '', fit(' Name: '+self.display_name(self.target, self.text)+'▏', width)]
             status = ' Enter save · Esc cancel · Ctrl-U clear'
         elif self.mode == 'delete':
-            lines = ['\033[1m Delete session?\033[0m', '', fit(' '+self.target['name'], width), '',
+            lines = ['\033[1m Delete session?\033[0m', '', fit(' '+self.display_name(self.target), width), '',
                      fit(' CLI: '+self.target['agent'], width), fit(' '+self.target['id'], width)]
             status = ' This cannot be undone.'
             identity = ' Shared by ALL accounts of this CLI.'
         elif self.mode == 'account':
-            lines = ['\033[1m Choose an account\033[0m', '', fit(' '+self.target['name'], width), '']
+            lines = ['\033[1m Choose an account\033[0m', '', fit(' '+self.display_name(self.target), width), '']
             lines += [fit(('  › ' if i == self.account_index else '    ')+name, width) for i, name in enumerate(self.account_rows)]
             status = ' ↑/↓ choose · Enter continue · Esc cancel' if self.account_rows else ' No configured account for this CLI. Esc cancels.'
         elif self.mode == 'search':

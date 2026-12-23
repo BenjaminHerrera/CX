@@ -71,7 +71,7 @@ terminals stack metadata on the following line. The
 selected row has a cyan `›` cursor; `*` marks the active conversation separately.
 Press `/` to search names, projects, CLIs or IDs. While searching, letters edit
 the query; Enter resumes, Esc finishes editing and Ctrl-U clears it. Use Tab to
-focus CLI/status/sort controls and Left/Right to change their values. Active
+focus CLI, Status, Sort or Workflows and Left/Right to change values. Active
 (non-archived) sessions are shown initially. Ctrl-O toggles comfortable/dense rows.
 Internal Codex subagent/reviewer threads are hidden by source metadata, not by
 name. F2 explicitly shows/hides them; no histories are deleted by filtering.

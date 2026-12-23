@@ -138,18 +138,39 @@ def grouped(native, projections, expanded, predicate, sort_key, reverse=False):
 
 
 def native_owned(data_home, agent, identity):
-    """Conservative runtime ownership check independent of the display projection."""
+    """Read ownership afresh for actions, refusing even when ownership is uncertain."""
     if not UUID.fullmatch(identity or '') or agent not in ('codex', 'claude'):
         return False
+    files, uncertain = _ownership_files(data_home, agent)
+    return uncertain or identity+'.json' in files
+
+
+def displayed_claims(data_home, keys):
+    """Only explicit ownership records establish membership for display."""
+    claims = set()
+    listings = {}
+    for agent, identity in keys:
+        if agent not in ('codex', 'claude') or not UUID.fullmatch(identity or ''):
+            continue
+        if agent not in listings:
+            listings[agent], _ = _ownership_files(data_home, agent)
+        if identity+'.json' in listings[agent]:
+            claims.add((agent, identity))
+    return claims
+
+
+def _ownership_files(data_home, agent):
     root = Path(data_home) / 'history' / agent / 'cx-workflow-owned'
     try:
         if not root.exists():
-            return False
-        if not private(root, True) or (root / '.mutation').exists():
-            return True
-        return any(file.name.endswith('.starting') or file.name == identity+'.json' for file in root.iterdir())
+            return set(), False
+        if not private(root, True):
+            return set(), True
+        mutating = (root / '.mutation').exists()
+        files = {file.name for file in root.iterdir()}
+        return files, mutating or any(name.endswith('.starting') for name in files)
     except OSError:
-        return True
+        return set(), True
 
 
 def mark_notice_read(directory, workflow):

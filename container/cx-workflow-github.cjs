@@ -4,7 +4,11 @@ const {createHash,randomUUID}=require('node:crypto');
 const digest=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const fullSha=value=>typeof value==='string'&&/^[a-f0-9]{40}$/.test(value);
 class GitHubError extends Error {
-  constructor(message,status){super(message);this.status=status;}
+  constructor(message,status,responseMessage){
+    super(message);this.status=status;
+    // Retain only the exact signal, never arbitrary server text.
+    this.branchNotProtected=status===404&&responseMessage==='Branch not protected';
+  }
 }
 function closingReferences(text){return /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+(?:[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)?#\d+|\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+https:\/\/github\.com\/[^\s]+\/issues\/\d+/i.test(text||'');}
 function validateGitHub(brief){
@@ -67,7 +71,7 @@ function createBackend({execute,git,save,journal,enqueue,redact=value=>value,req
     const tracked=method!=='GET'?{workflowId:writingState.id,onSpawn:pid=>{writingState.github.intent.pid=pid;save(writingState);}}:{};
     const response=await request(method,url,body,{signal,...tracked,...options});
     if(!response||!Number.isInteger(response.status))throw new GitHubError('GitHub response unavailable');
-    if(response.status<200||response.status>=300)throw new GitHubError(rejection(method,url,response.status),response.status);
+    if(response.status<200||response.status>=300)throw new GitHubError(rejection(method,url,response.status),response.status,response.body?.message);
     return response.body;
   }
   async function list(url,field){const rows=[];for(let page=1;page<=20;page++){
@@ -88,8 +92,16 @@ function createBackend({execute,git,save,journal,enqueue,redact=value=>value,req
   async function requirements(state,branch){
     const root=base(state),name=encodeURIComponent(branch),info=await api('GET',root+'/branches/'+name);
     const rules=await list(root+'/rules/branches/'+name);
-    let legacy=[];if(info.protected){const protection=await api('GET',root+'/branches/'+name+'/protection');const checks=protection.required_status_checks;
-      if(checks)legacy=checks.checks?.length?checks.checks.map(c=>({context:c.context,appId:c.app_id>0?c.app_id:null})):(checks.contexts||[]).map(context=>({context,appId:null}));}
+    let legacy=[];
+    if(info.protected){
+      // Rulesets alone can mark a branch protected without legacy protection.
+      const protection=await api('GET',root+'/branches/'+name+'/protection').catch(error=>{
+        if(error instanceof GitHubError&&error.branchNotProtected)return {};
+        throw error;
+      });
+      const checks=protection.required_status_checks;
+      if(checks)legacy=checks.checks?.length?checks.checks.map(c=>({context:c.context,appId:c.app_id>0?c.app_id:null})):(checks.contexts||[]).map(context=>({context,appId:null}));
+    }
     const configured=state.brief.github.requiredChecks.map(c=>typeof c==='string'?{context:c,appId:null}:{context:c.context,appId:c.appId||null});
     state.github.queueRequired=rules.some(rule=>rule.type==='merge_queue');
     const active=rules.filter(r=>r.type==='required_status_checks').flatMap(r=>(r.parameters?.required_status_checks||[]).map(c=>({context:c.context,appId:c.integration_id>0?c.integration_id:null})));
