@@ -424,7 +424,9 @@ re-evaluates full authoritative GitHub evidence before acceptance/merge. Workers
 cannot approve or merge through CX orchestration. Shell permissions remain shared.
 
 Required contexts combine the explicit brief, active repository/organization
-branch rules and legacy protection. App-bound checks must match their integration.
+branch rules and legacy protection. CX supports branches protected solely by
+rulesets and reads legacy protection settings only when present.
+App-bound checks must match their integration.
 Missing, queued, failed, neutral or skipped checks do not count as successful;
 latest observed Actions workflows on the head must also finish successfully.
 This conservative policy can wait on an optional failing workflow. Same-head

@@ -11,7 +11,7 @@ function fixture({existing=true,head=a}={}){
  function enqueue(s,event){if(s.seen.includes(event.deliveryId))return;s.seen.push(event.deliveryId);s.pending.push({key:event.deliveryId,event});}
  const git=(cwd,args)=>{switch(args[0]){case'branch':return'feature/task';case'rev-parse':return world.local;case'status':return world.dirty?'dirty':'';case'remote':return'https://github.com/owner/repo.git';case'merge-base':return'';case'log':return world.commitMessage;default:throw Error('Unexpected fixture git '+args);}};
  const response=(status,body)=>({status,body});
- async function request(method,url,body){world.requests.push({method,url,body});if(world.fail&&url.includes(world.fail.path))return response(world.fail.status,{});const pathname=url.split('?')[0];
+ async function request(method,url,body){world.requests.push({method,url,body});if(world.fail&&url.includes(world.fail.path))return response(world.fail.status,world.fail.body===undefined?{}:world.fail.body);const pathname=url.split('?')[0];
   if(method!=='GET')assert(world.saves.at(-1).github.intent,'write must be durable before transport');
   if(method==='GET'){
    if(pathname.endsWith('/git/ref/heads/feature%2Ftask'))return world.remote?response(200,{object:{sha:world.remote}}):response(404,{});
@@ -169,6 +169,24 @@ await test('a rejected read names its request class and documented token permiss
     assert.match(message,new RegExp('^GitHub '+label+'; reconcile permissions'));assert(!message.includes('owner/repo')&&!message.includes('/repos'),message);assert.equal(f.world.requests.filter(x=>x.method!=='GET').length,0);
   }
   const f=fixture();f.world.fail={path:'/protection',status:503};await assert.rejects(f.backend.reconcile(f.state),/^Error: GitHub branch-protection read rejected \(503\); reconcile/);
+});
+await test('ruleset-only protection retains configured and app-bound ruleset checks before merge',async()=>{
+  const f=fixture();
+  f.state.brief.github.requiredChecks=['ci'];
+  const transport=ghTransport(async()=>({code:1,out:'HTTP/2.0 404 Not Found\r\nContent-Type: application/json\r\n\r\n{"message":"Branch not protected"}'}));
+  f.world.fail={path:'/protection',...await transport('GET','/repos/owner/repo/branches/main/protection')};
+  const snapshot=await f.backend.reconcile(f.state);
+  assert.deepEqual(snapshot.checks.required,[{context:'ci',appId:10},{context:'ci',appId:null}]);
+  assert(await f.approve());
+  assert.equal(f.world.requests.filter(x=>x.method==='PUT').length,1);
+});
+await test('ambiguous protection 404s and other statuses block without writes',async()=>{
+  for(const [status,body] of [[404,{message:'Not Found'}],[404,null],[404,{message:'Branch not protected\n'}],[403,{message:'Branch not protected'}]]){
+    const f=fixture();f.world.fail={path:'/protection',status,body};
+    await assert.rejects(f.backend.reconcile(f.state),{message:'GitHub branch-protection read rejected ('+status+'); needs Administration: read; reconcile permissions, authentication or server state'});
+    assert.equal(f.world.requests.filter(x=>x.method!=='GET').length,0);
+  }
+  assert.throws(()=>parseResponse('HTTP/2.0 404 Not Found\r\n\r\nBranch not protected'),/Invalid GitHub JSON response/);
 });
 await test('auth, transient errors and inaccessible protection rules stop without writes',async()=>{for(const status of [401,403,429,503]){const f=fixture();f.world.fail={path:'/protection',status};await assert.rejects(f.backend.reconcile(f.state),new RegExp(String(status)));assert.equal(f.world.requests.filter(x=>x.method!=='GET').length,0);}});
 await test('publish creates one marked draft and waits for a new exact-head coordinator review',async()=>{const f=fixture({existing:false});await f.backend.reconcile(f.state);assert.equal(await f.approve(),false);assert.equal(f.world.pushes,1);assert(f.world.pr);assert(f.world.draft);assert(f.world.body.includes('cx-workflow:'+f.state.id));assert(!f.world.merged);f.consume();assert(await f.approve());assert(!f.world.draft);assert(f.world.merged);assert.equal(f.world.requests.filter(x=>x.method==='POST'&&x.url.endsWith('/pulls')).length,1);});

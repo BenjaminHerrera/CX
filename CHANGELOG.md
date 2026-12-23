@@ -5,6 +5,7 @@
 Planned for v2.4.0 (CX-25 issue workflows). The version and release heading are set
 during owner-authorized release preparation.
 
+- Support GitHub workflow base branches protected solely by rulesets.
 - Name a rejected GitHub read by its request class and the token permission
   GitHub documents for it, without the URL (for example `branch-protection read
   rejected (403); needs Administration: read`), and document the token each
