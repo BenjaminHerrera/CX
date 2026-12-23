@@ -10,6 +10,7 @@ outside the project. Required fields: `task` (stable owner task identity),
 `exclusions`, `constraints`, `acceptance`, `decisions`, `actions`.
 `actions` supports `implement`, `check` and, with a GitHub brief, `push`,
 `draft-pr`, `merge` and `close-issue`; optional top-level `checks` is an array of `{name, argv}` objects.
+Checks get only PATH, HOME, LANG, standard LC_* settings, TERM and private executable TMPDIR. Pass extra nonsecret settings via argv like `["env","MODE=test","node","test.js"]`.
 Optional `limits` accepts only `actionSeconds`, an integer from 60 through 3600
 that overrides both defaults (900 seconds for implementation and 300 for review).
 The host installation/source bundle includes `docs/WORKFLOWS.md`; it may not

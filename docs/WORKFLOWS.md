@@ -99,6 +99,19 @@ Existing project instructions are preserved. Rebuild the image for this feature;
 older Codex configurations should incorporate the short workflow guidance from
 `config/config.toml` or load the skill directly.
 
+### Check environment
+
+Brief checks inherit only `PATH`, `HOME`, `LANG`, standard Linux `LC_*` locale
+settings and `TERM` when set. CX supplies `TMPDIR` in private workflow storage
+outside the worktree (mode `0700`), so tests can run temporary executables even
+when `/tmp` is mounted `noexec`. Implementers and native dispatchers share that
+directory and retain their workflow controls. CX removes the directory on
+completion or cancellation once participants have stopped.
+
+Checks receive no inherited `CX_*` or credential variables. To supply an extra
+setting, use an argument array like `["env", "MODE=test", "node", "test.js"]`.
+Keep secrets out of briefs. Filtering variables does not restrict file access.
+
 ### Action Time Limits
 
 Each implementation turn defaults to 900 seconds, including native dispatch.

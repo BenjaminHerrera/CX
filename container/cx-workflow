@@ -322,11 +322,29 @@ function actionTiming(brief, role) {
     timeoutMessage: `Action runtime limit reached (${seconds} s); raise limits.actionSeconds with an authorized brief revision`
   };
 }
-async function execute(argv, {cwd, input = '', signal, timeout = 300000, timeoutMessage = 'Action runtime limit reached', onSpawn, onStdout, onInput, workflowId, outputLimit = LIMIT} = {}) {
+const checkVariables = [
+  'PATH', 'HOME', 'LANG', 'TERM', 'LC_ALL', 'LC_ADDRESS', 'LC_COLLATE', 'LC_CTYPE',
+  'LC_IDENTIFICATION', 'LC_MEASUREMENT', 'LC_MESSAGES', 'LC_MONETARY', 'LC_NAME',
+  'LC_NUMERIC', 'LC_PAPER', 'LC_TELEPHONE', 'LC_TIME'
+];
+function actionEnvironment(id, check) {
+  if (!id) return process.env;
+  const TMPDIR = path.join(location(id), 'tmp');
+  privateDir(TMPDIR);
+  if (!check) return {...process.env, CX_WORKFLOW_ID:id, TMPDIR};
+  const env = {TMPDIR};
+  for (const key of checkVariables) if (process.env[key] !== undefined) env[key] = process.env[key];
+  return env;
+}
+function removeWorkflowTemp(id) {
+  privateDir(location(id));
+  fs.rmSync(path.join(location(id), 'tmp'), {recursive:true, force:true});
+}
+async function execute(argv, {cwd, input = '', signal, timeout = 300000, timeoutMessage = 'Action runtime limit reached', onSpawn, onStdout, onInput, workflowId, check = false, outputLimit = LIMIT} = {}) {
   if(!Number.isSafeInteger(outputLimit)||outputLimit<1||outputLimit>NATIVE_STREAM_LIMIT)throw Error('Output limit must be bounded at 2 MiB or less');
   if(signal?.aborted)throw Error('Action interrupted; reconcile before recovery');
   return new Promise((resolve,reject)=>{
-    const child = spawn(argv[0], argv.slice(1), {cwd, env:{...process.env,...(workflowId?{CX_WORKFLOW_ID:workflowId}:{})}, detached:true, stdio:['pipe','pipe','pipe']});
+    const child = spawn(argv[0], argv.slice(1), {cwd, env:actionEnvironment(workflowId, check), detached:true, stdio:['pipe','pipe','pipe']});
     let out = '', size = 0, failure, killTimer, terminatingAt;
     const terminate = () => {
       if(terminatingAt)return;
@@ -664,6 +682,7 @@ function releaseTerminal(state) {
     state.status='needs-recovery';state.error='Native participants remain active; history ownership retained';return;
   }
   reconcileNativeStarts(state);const root=historyRoot(state);
+  removeWorkflowTemp(state.id);
   if(root)for(const row of state.sessions||[])if(row.id)workflowSessions.release({root,agent:row.agent,id:row.id,workflowId:state.id});
   for(const row of state.sessions||[])row.status=state.status==='completed'?'completed':'cancelled';
 }
@@ -796,7 +815,7 @@ async function run(id) {
           state.checks=[];
           if(state.implemented)for(const check of state.brief.checks || []) {
             const before=git(state.worktree,['rev-parse','HEAD']);
-            const result=await execute(check.argv,{cwd:state.worktree,signal:childController.signal,workflowId:state.id,onSpawn:pid=>{state.active.pid=pid;save(state);}});
+            const result=await execute(check.argv,{check:true,cwd:state.worktree,signal:childController.signal,workflowId:state.id,onSpawn:pid=>{state.active.pid=pid;save(state);}});
             state.checks.push({name:check.name,head:before,code:result.code});
           }
           const decision = await native(state,'coordinator',{head,base:state.base,report:state.report,checks:state.checks,events:delivered,decisions:state.decisions,...(backend?{github:state.github.snapshot,githubWrites:state.github.writes}:{} )},childController.signal);
@@ -972,6 +991,7 @@ async function main(args) {
       if(!fs.existsSync(state.worktree))throw Error('Missing worktree; reconcile interrupted initialization first');
       if(cleanupOnly){
         const root=historyRoot(state);
+        removeWorkflowTemp(state.id);
         if(root)workflowSessions.releaseStopped({root,workflowId:state.id,sessions:state.sessions||[]});
         for(const row of state.sessions||[])row.status=state.status;
         state.consumer=null;state.watcher=null;

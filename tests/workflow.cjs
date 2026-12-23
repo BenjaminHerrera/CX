@@ -24,7 +24,7 @@ if(process.argv.includes('--version')){console.log('codex-cli fixture');process.
 if(process.argv.includes('--help')){console.log('--json resume');process.exit();}
 let input='';process.stdin.on('data',x=>input+=x);process.stdin.on('end',()=>{
  const role=input.includes('role coordinator.')?'coordinator':'implementer';
- fs.appendFileSync(process.env.CX_FIXTURE_INPUT,JSON.stringify({role,args:process.argv.slice(2),input,account:process.env.CX_ACCOUNT,auth:process.env.CX_AUTH_MODE,platform:process.env.CX_AGENT,nativeHome:process.env.CODEX_HOME})+'\\n');
+ fs.appendFileSync(process.env.CX_FIXTURE_INPUT,JSON.stringify({role,workflowId:process.env.CX_WORKFLOW_ID,tmpdir:process.env.TMPDIR,args:process.argv.slice(2),input,account:process.env.CX_ACCOUNT,auth:process.env.CX_AUTH_MODE,platform:process.env.CX_AGENT,nativeHome:process.env.CODEX_HOME})+'\\n');
  if(process.env.CX_FIXTURE_MODE==='descendant' && role==='implementer'){require('node:child_process').spawn(process.execPath,['-e',"process.on('SIGTERM',()=>{});require('node:fs').writeFileSync(process.env.CX_FIXTURE_DESCENDANT,String(process.pid));setInterval(()=>{},1000)"],{stdio:'ignore'});setInterval(()=>{},1000);return;}
  if(process.env.CX_FIXTURE_MODE==='sleep' && role==='implementer'){setInterval(()=>{},1000);return;}
  if(process.env.CX_FIXTURE_MODE==='fail' && role==='implementer')process.exit(1);
@@ -76,6 +76,34 @@ await test('fresh implementer and resumed coordinator complete exact-SHA review'
  assert.deepEqual(rows.map(x=>x.role),['coordinator','implementer','coordinator']);
  assert(!rows[0].args.includes('resume'));assert(rows[2].args.includes('resume'));assert(!rows[1].args.includes('resume'));
  assert(rows[1].input.includes('PROJECT_DECISION'));assert(!rows[1].input.includes('UNRELATED_PARENT_HISTORY'));
+});
+await test('checks use a clean environment and share private executable temporary storage with the implementer',async()=>{
+ reset();
+ const probe=`
+  const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
+  const env=process.env;
+  assert(!Object.keys(env).some(key=>key.startsWith('CX_')));
+  assert.equal(env.GITHUB_TOKEN,undefined);
+  assert.equal(env.LC_MESSAGES,'C');
+  assert.equal(env.TMPDIR,process.argv[1]);
+  assert.equal(fs.statSync(env.TMPDIR).mode & 0o777,0o700);
+  const file=path.join(env.TMPDIR,'probe');
+  fs.writeFileSync(file,'#!/bin/sh\\nexit 0\\n',{mode:0o700});
+  require('node:child_process').execFileSync(file);
+  fs.symlinkSync(process.cwd(),path.join(env.TMPDIR,'project'));
+ `;
+ const state=fixture(),dir=path.join(storage,state.id),tmp=path.join(dir,'tmp');
+ state.brief={...baseBrief,checks:[{name:'environment',argv:[process.execPath,'-e',probe,tmp]}]};
+ fs.writeFileSync(path.join(dir,'state.json'),JSON.stringify(state));
+ const run=spawnSync(process.execPath,[require.resolve('../container/cx-workflow'),'run',state.id],
+  {env:{...process.env,GITHUB_TOKEN:'fixture-only',LC_MESSAGES:'C'},encoding:'utf8'});
+ assert.equal(run.status,0,run.stderr);
+ const result=JSON.parse(fs.readFileSync(path.join(dir,'state.json')));
+ assert.equal(result.checks[0].code,0);
+ assert.equal(result.status,'completed');
+ const worker=fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8').trim().split('\n').map(JSON.parse).find(row=>row.role==='implementer');
+ assert.equal(worker.workflowId,state.id);assert.equal(worker.tmpdir,tmp);
+ assert(!fs.existsSync(tmp));assert.equal(fs.readFileSync(path.join(repo,'README'),'utf8'),'fixture');
 });
 await test('all three correction rounds run, fourth verdict escalates',async()=>{
  reset('corrections');const result=await workflow.run(fixture().id);
