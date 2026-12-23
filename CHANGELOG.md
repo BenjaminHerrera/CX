@@ -5,6 +5,8 @@
 Planned for v2.4.0 (CX-25 issue workflows). The version and release heading are set
 during owner-authorized release preparation.
 
+- Recover interrupted workflow check groups with `--stop-leftovers`, refuse
+  new pauses during recovery and confirm successful host controls on one line.
 - Preserve service identity for host workflow controls and make pause and
   cancel take effect after a consumer crash.
 - Revise a stopped workflow from the host with `cx workflows revise` and

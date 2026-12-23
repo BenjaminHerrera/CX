@@ -298,6 +298,18 @@ function stopLeftovers(state) {
   for(let pid=process.pid,depth=0;pid>1&&depth<128;depth++){own.add(pid);pid=procStat(pid)?.ppid||0;}
   const comparable=!!launcher&&launcher.boot===self.boot&&launcher.namespace===self.namespace,occupant=comparable?procStat(launcher.pid):null,reused=!!occupant&&occupant.state!=='Z'&&occupant.start!==String(launcher.start);
   const related=pid=>{if(!comparable)return null;for(let current=pid,depth=0;current>1&&depth<128;depth++){const info=procStat(current);if(!info)return null;if(current===launcher.pid&&info.start===String(launcher.start))return 'ancestry';if(info.pgrp===launcher.pid||info.session===launcher.pid)return reused?'unverified':'generation';current=info.ppid;}return null;};
+  // Checks have a restricted environment. Their private TMPDIR identifies
+  // the workflow without passing CX_* variables into repository commands.
+  const group=state.active?.group;
+  let verifiedGroup=null;
+  const leaderInfo=group&&group.pid===state.active.pid&&group.pid>1?procStat(group.pid):null;
+  if(leaderInfo&&leaderInfo.state!=='Z'&&groupAlive(group.pid)){
+    const expected=group.check?'TMPDIR='+workflowTemp(state):marker;
+    if(own.has(group.pid)||leaderInfo.pgrp!==group.pid||
+       !parentDelivery.live(group)||environState(group.pid,expected)!=='marked')
+      throw Error('Cannot verify recorded worker group '+group.pid+'; reconcile before retry');
+    verifiedGroup=group.pid;
+  }
   const targets=[],skipped=[],seen=new Set();
   // A target can fork between the scan and its signal, so scan again after each
   // stop, for at most three rounds; anything still found is reported as remaining.
@@ -307,7 +319,9 @@ function stopLeftovers(state) {
     const info=owner===uid?procStat(pid):null;if(!info||info.state==='Z')continue;
     let status;try{status=environState(pid,marker);}catch(error){if(!['EACCES','EPERM'].includes(error.code))throw error;status='unknown';}
     if(status==='gone'||status==='foreign')continue;
-    const relation=status==='marked'?'marked':related(pid);
+    const leader=info.pgrp===verifiedGroup?procStat(verifiedGroup):null;
+    const member=info.pgrp===verifiedGroup&&(!leader||leader.start===group.start);
+    const relation=member?'worker-group':status==='marked'?'marked':related(pid);
     if(relation==='unverified'){if(skipped.length<16&&!skipped.some(row=>row.pid===pid))skipped.push({pid,start:info.start,reason:'launcher-pid-reused'});continue;}
     if(relation&&!seen.has(pid+':'+info.start))found.push({pid,start:info.start,reason:relation,signals:[]});
   }return found;};
@@ -424,6 +438,11 @@ function removeWorkflowTemp(state) {
   if (!fs.lstatSync(dir, {throwIfNoEntry:false})) return;
   privateDir(dir);
   fs.rmSync(dir, {recursive:true, force:true});
+}
+function recordGroup(state,pid,check=false) {
+  state.active.pid=pid;
+  const identity=pid&&parentDelivery.processIdentity(pid);
+  state.active.group=identity&&check?{...identity,check}:identity;
 }
 async function execute(argv, {cwd, input = '', signal, timeout = 300000, timeoutMessage = 'Action runtime limit reached', onSpawn, onStdout, onInput, workflowId, check = false, outputLimit = LIMIT} = {}) {
   if(!Number.isSafeInteger(outputLimit)||outputLimit<1||outputLimit>NATIVE_STREAM_LIMIT)throw Error('Output limit must be bounded at 2 MiB or less');
@@ -635,7 +654,7 @@ async function native(state, role, context, signal) {
         };
         stopWatch=followupWatch(spawnFile,()=>state.active.nativeSpawn.parentCompleted,childrenDone,()=>{cutoff=true;terminate();});
       }
-      state.active.pid=pid;if(spawnConfig){spawnConfig.launcher=parentDelivery.processIdentity(pid);if(!spawnConfig.launcher)throw Error('Native launch identity unavailable');atomic(spawnFile,spawnConfig);}save(state);},onStdout:chunk=>{
+      recordGroup(state,pid);if(spawnConfig){spawnConfig.launcher=state.active.group;if(!spawnConfig.launcher)throw Error('Native launch identity unavailable');atomic(spawnFile,spawnConfig);}save(state);},onStdout:chunk=>{
       if(claudePollError)throw claudePollError;
       if(claudeProtocol){claudeProtocol.feed(chunk);return;}
       if(cli!=='codex')return;stream+=chunk;
@@ -942,7 +961,7 @@ async function run(id) {
           state.checks=[];
           if(state.implemented)for(const check of state.brief.checks || []) {
             const before=git(state.worktree,['rev-parse','HEAD']);
-            const result=await execute(check.argv,{check:true,cwd:state.worktree,signal:childController.signal,workflowId:state.id,onSpawn:pid=>{state.active.pid=pid;save(state);}});
+            const result=await execute(check.argv,{check:true,cwd:state.worktree,signal:childController.signal,workflowId:state.id,onSpawn:pid=>{recordGroup(state,pid,true);save(state);}});
             state.checks.push({name:check.name,head:before,code:result.code});
           }
           const decision = await native(state,'coordinator',{head,base:state.base,report:state.report,checks:state.checks,events:delivered,decisions:state.decisions,...(backend?{github:state.github.snapshot,githubWrites:state.github.writes}:{} )},childController.signal);
@@ -1111,6 +1130,7 @@ async function main(args) {
     try {
       state=read(id);
       if(['completed','cancelled'].includes(state.status))throw Error('Terminal workflow cannot be changed');
+      if(command==='pause'&&state.status==='needs-recovery')throw Error('Workflow needs recovery; run recover --reconciled first');
       if(liveConsumer(lock,state)){
         if(command==='pause'&&fs.existsSync(control)&&JSON.parse(fs.readFileSync(control,'utf8')).action==='cancel')
           throw Error('Cancellation already pending');
@@ -1168,12 +1188,13 @@ async function main(args) {
         if(!fs.existsSync('/proc'))throw Error('Cannot verify stopped workflow processes for cleanup-only recovery');
         if(state.consumer){try{process.kill(state.consumer,0);throw Error('Recorded consumer is still alive');}catch(error){if(error.code!=='ESRCH')throw error;}}
       }else if(state.status==='completed'||state.status==='cancelled'&&!state.github?.intent)throw Error('Terminal workflows require explicit --cleanup-only recovery');
+      if(state.active?.pid&&groupAlive(state.active.pid))
+        throw Error('Recorded worker group '+state.active.pid+' is still alive; reconcile and use --stop-leftovers');
       if(fs.existsSync('/proc'))for(const entry of fs.readdirSync('/proc').filter(x=>/^\d+$/.test(x))){
         if(Number(entry)===process.pid)continue;
         try{const status=environState(entry,'CX_WORKFLOW_ID='+state.id);if(status==='marked')throw Object.assign(Error('Workflow child remains alive; reconcile process '+entry),{workflowBusy:true});if(status==='unknown')throw Object.assign(Error('Workflow process '+entry+' environment stays unreadable; reconcile it before recovery'),{workflowBusy:true});}catch(error){if(error.workflowBusy)throw error;}
       }
       if(state.watcher){try{process.kill(state.watcher,0);throw Error('Recorded watcher is still alive; stop and reconcile it first');}catch(error){if(error.code!=='ESRCH')throw error;}}
-      if(state.active?.pid && groupAlive(state.active.pid))throw Error('Recorded worker group is still alive; reconcile first');
       if(!fs.existsSync(state.worktree))throw Error('Missing worktree; reconcile interrupted initialization first');
       if(cleanupOnly){
         const root=historyRoot(state);

@@ -282,11 +282,19 @@ authorized brief revision followed by `resume`.
 Host controls use the service launcher to select the native adapter and
 environment. Recovery and revision still refuse changed account or profile
 bindings. A stopped service reports a completed or cancelled workflow as
-already terminal for pause, cancel and resume.
+already terminal for pause, cancel and resume. Successful host controls print
+one JSON line. Pause, cancel, resume, recover and cleanup confirm the operation
+and workflow ID. Revision reports the revision number and status before any
+optional resume. Use `status` to check progress after a request.
 
 Pause and cancel delegate only to a live consumer with the recorded process
 identity. After a crash the service clears that consumer's lock. If a stale
-lock remains, pause records the paused state directly. When no runtime
+lock remains, pause records the paused state directly unless the workflow
+needs recovery. In `needs-recovery`, a new pause is refused. Inspect the work
+and run `recover ID --reconciled` first. Recovery keeps a previously requested
+pause.
+
+When no runtime
 owns the workflow, for example after a crash, `cancel` also stops that workflow's
 leftover processes. Those are same-user processes that carry its marker, or that
 are related to the recorded native launcher by ancestry, process group or
@@ -296,8 +304,14 @@ before SIGKILL, after a bounded grace, and the reap is verified. A
 `leftovers-stopped` event records each PID, its reason, the signals sent and the
 outcome. Nothing is selected by name. Unrelated processes, dirty work, intents,
 commits and locks are untouched. `recover ID --reconciled --stop-leftovers` runs
-the same stop before recovery and can be combined with `--abandon-native`. An
-interrupted
+the same stop before recovery and can be combined with `--abandon-native`.
+If a consumer dies during a check or worker action, plain recovery identifies
+the live group and suggests `--stop-leftovers`. The runtime verifies the group
+leader's recorded PID, start time, boot, PID namespace and workflow marker
+(the private `TMPDIR` for restricted checks) before targeting the group.
+If identity cannot be verified, inspect and reconcile the remaining processes.
+
+An interrupted
 consumed spawn without confirmed completion stays `needs-recovery`; even explicit
 recovery refuses automatic resume/replay, preserving dirty work, claims and
 counters. Inspect/reconcile that native outcome before further dispatch. A saved

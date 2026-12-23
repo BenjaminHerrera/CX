@@ -410,7 +410,10 @@ def main():
     if sys.argv[1:2] == ['control']:
         if sys.argv[3] == 'revise':
             return control(sys.argv[2], 'revise', sys.argv[4], revision_options=sys.argv[5:])
-        return control(sys.argv[2], sys.argv[3], sys.argv[4], '--reconciled' in sys.argv[5:], '--cleanup-only' in sys.argv[5:], '--abandon-native' in sys.argv[5:], '--stop-leftovers' in sys.argv[5:])
+        result = control(sys.argv[2], sys.argv[3], sys.argv[4], '--reconciled' in sys.argv[5:], '--cleanup-only' in sys.argv[5:], '--abandon-native' in sys.argv[5:], '--stop-leftovers' in sys.argv[5:])
+        if result == 0 and sys.argv[3] in ('pause', 'cancel', 'resume', 'recover', 'cleanup'):
+            print(json.dumps(dict(id=sys.argv[4], operation=sys.argv[3], ok=True)))
+        return result
     args = sys.argv[1:]
     if args[:2] != ['docker', 'run']:
         raise ValueError('Expected launcher Docker arguments')

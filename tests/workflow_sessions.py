@@ -217,6 +217,14 @@ class WorkflowTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'identity'):
                     host.control(directory, 'events', B)
 
+    def test_host_control_success_line(self):
+        for operation in ('pause', 'cancel', 'resume', 'recover', 'cleanup'):
+            with self.subTest(operation=operation), patch.object(host, 'control', return_value=0), \
+                    patch.object(sys, 'argv', ['host', 'control', 'registry', operation, B]), \
+                    patch('sys.stdout', new_callable=io.StringIO) as output:
+                self.assertEqual(host.main(), 0)
+                self.assertEqual(output.getvalue().splitlines(), [json.dumps(dict(id=B, operation=operation, ok=True))])
+
     def test_failed_control_reports_bounded_redacted_error_without_dispatch(self):
         with tempfile.TemporaryDirectory() as directory:
             self.registry(directory)

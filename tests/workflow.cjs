@@ -197,6 +197,28 @@ await test('unlaunched correction recovery refuses missing/stale bindings and pr
   const revised=JSON.parse(fs.readFileSync(pausedFile));assert.equal(revised.revision,3);assert.equal(revised.next,'review');assert.equal(revised.dispatch,null);assert.equal(revised.corrections,3);assert.equal(revised.coordinator,coordinator);assert.deepEqual(revised.pending,paused.pending);assert.deepEqual(revised.seen,paused.seen);
  }finally{fs.unlinkSync(dirty);}
 });
+await test('recovery identifies and stops the recorded check group after consumer SIGKILL',async()=>{
+ reset();
+ const ready=path.join(temp,'check-ready');
+ const state=fixture({...baseBrief,checks:[{name:'slow',argv:['sh','-c','trap "" TERM; echo $$ > "$1"; sleep 60; true','sh',ready]}]});
+ const dir=path.join(storage,state.id),file=path.join(dir,'state.json'),read=()=>JSON.parse(fs.readFileSync(file));
+ const child=spawn(process.execPath,[require.resolve('../container/cx-workflow'),'run',state.id],{stdio:'ignore'});
+ const exited=new Promise(resolve=>child.once('exit',resolve));
+ try{
+  for(let n=0;n<250&&(!fs.existsSync(ready)||!read().active?.group?.check);n++)await new Promise(resolve=>setTimeout(resolve,20));
+  const pid=Number(fs.readFileSync(ready,'utf8'));assert.equal(read().active.pid,pid);
+  child.kill('SIGKILL');await exited;
+  const recover=['recover',state.id,'--reconciled'];
+  await assert.rejects(workflow.main(recover),new RegExp('group '+pid+'.*--stop-leftovers'));
+  const original=read(),stale=read();stale.active.group.start='0';fs.writeFileSync(file,JSON.stringify(stale));
+  await assert.rejects(workflow.main([...recover,'--stop-leftovers']),/Cannot verify recorded worker group/);
+  assert(workflow.groupAlive(pid));fs.writeFileSync(file,JSON.stringify(original));
+  await workflow.main([...recover,'--stop-leftovers']);
+  assert(!workflow.groupAlive(pid));assert.equal(read().status,'ready');
+  const event=fs.readFileSync(path.join(dir,'events.jsonl'),'utf8').trim().split('\n').map(JSON.parse).find(row=>row.kind==='leftovers-stopped');
+  assert.equal(event.remaining,0);assert.deepEqual(event.processes.find(row=>row.pid===pid).signals,['TERM','KILL']);
+ }finally{child.kill('SIGKILL');await exited;if(read().active?.group?.check&&workflow.groupAlive(read().active.pid))process.kill(-read().active.pid,'SIGKILL');}
+});
 await test('busy worker group prevents recovery',async()=>{
  const worker=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{detached:true,stdio:'ignore'});
  try{const state=fixture();state.status='needs-recovery';state.active={pid:worker.pid};fs.writeFileSync(path.join(storage,state.id,'state.json'),JSON.stringify(state));await assert.rejects(workflow.main(['recover',state.id,'--reconciled']),/alive/);}finally{worker.kill();}
@@ -510,7 +532,8 @@ await test('service inherits a SIGKILLed consumer shutdown guard before direct p
   assert.equal(fs.readFileSync(path.join(dir,'recovery.lock.held'),'utf8'),String(receipt.consumerPid));
   assert.equal(read().consumer,null);assert.match(read().error,/SIGKILL/);
   assert(!fs.readdirSync(dir).some(name=>name.startsWith('shutdown-')||['consumer.lock','recovery.lock'].includes(name)));
-  await workflow.main(['pause',state.id]);assert.equal(read().status,'paused');
+  await assert.rejects(workflow.main(['pause',state.id]),/Workflow needs recovery; run recover --reconciled first/);
+  assert.equal(read().status,'needs-recovery');
   await workflow.main(['cancel',state.id]);assert.equal(read().status,'cancelled');
  }finally{service.server.close();process.chdir(cwd);workflow.stopLeftovers(read());}
 });
