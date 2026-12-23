@@ -5,6 +5,8 @@
 Planned for v2.4.0 (CX-25 issue workflows). The version and release heading are set
 during owner-authorized release preparation.
 
+- Allow coordinators to approve existing work after CX runs the brief checks
+  and requests a fresh review of the same commit.
 - Recover detached workflow checks, honor worker check limits, show redacted
   failure output, allow push-only CI waits and preserve service containers
   for unresolved GitHub writes.

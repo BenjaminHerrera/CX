@@ -120,11 +120,16 @@ async function remoteCrashFixture(kind,boundary,options={}){
   const f=fixture({existing:kind!=='draft-pr'&&kind!=='push-only',head});state=f.state;Object.assign(state,{identity:runtime.captureIdentity('codex'),revision:3,base,worktree:repo,status:'ready',next:'review',active:null,corrections:2,decisions:'RETAIN_REMOTE_DECISIONS'});
   state.brief={...state.brief,task:'remote-'+state.id,objective:'Synthetic remote write recovery',repository:repo,base,platform:'codex',scope:['Synthetic remote operation'],exclusions:[],constraints:[],acceptance:['Fixture reviewed'],decisions:[],checks:[],watch:['file','--path',path.join(dir,'signal'),'--interval','10','--debounce','0']};
   if(kind==='push'||kind==='push-only')state.brief.actions=['implement','push'];if(kind==='draft-pr')state.brief.actions=['implement','push','draft-pr'];if(kind==='close-issue'){state.brief.actions.push('close-issue');state.brief.github.completeIssue=true;}
+  if(boundary==='review-only'){
+   state.implemented=false;state.base=state.brief.base=head;
+   state.brief.actions.push('check');state.brief.checks=[{name:'probe',argv:[process.execPath,'-e','process.exit(0)']}];
+  }
   runtime.validateBrief(state.brief);
   state.pending=[{key:'retained-observation',event:{event:'review',deliveryId:'retained-observation',data:{body:'RETAIN_REMOTE_CONTEXT'}}}];state.seen=['retained-observation'];if(options.pending===false){state.pending=[];state.seen=[];}
   const directory=path.join(home,state.id);fs.mkdirSync(directory,{mode:0o700});config={kind,boundary,repo,git:realGit,head,control,world:path.join(dir,'world.json'),calls:path.join(dir,'calls.jsonl'),native:path.join(dir,'native.jsonl'),stateFile:path.join(directory,'state.json')};fixtureAtomic(process.env.CX_REMOTE_FIXTURE,config);fixtureAtomic(config.stateFile,state);fixtureAtomic(path.join(control,'view.json'),{});fs.writeFileSync(path.join(dir,'signal'),'baseline');
   f.world.remote=kind==='push'?base:head;f.world.draft=kind==='ready';f.world.async=options.async||'immediate';fixtureAtomic(config.world,{...f.world,saves:[]});
   for(const cli of ['git','gh','codex']){const executable=path.join(bin,cli);fs.writeFileSync(executable,`#!/usr/bin/env node\nrequire(${JSON.stringify(__filename)}).remoteTransport(${JSON.stringify(cli)},process.argv.slice(2)).catch(error=>{console.error(error.message);process.exitCode=42;});\n`,{mode:0o700});const guard=spawnSync(executable,['--version'],{encoding:'utf8'});assert.equal(guard.status,0,guard.error?.message||guard.signal||guard.stderr);assert.match(guard.stdout,/remote-crash-fixture/);}
+  if(boundary==='review-only')return {config,state,read,lines,cleanup,runtime};
   if(boundary==='wait'){
    fs.writeFileSync(path.join(control,'wait'),'wait for publication');
    return {config,state,read,lines,waitFor,cleanup,runtime};
@@ -171,6 +176,19 @@ if(require.main===module)(async()=>{
 // Simulated owners and their children must use only the fixture's workflow bindings.
 for(const key of Object.keys(process.env))if(key.startsWith('CX_WORKFLOW_'))delete process.env[key];
 const args=process.argv.slice(2);if(args.length){assert(args.length===2&&args[0]==='--group'&&['baseline','write-crash','merge-crash'].includes(args[1]),'Usage: node tests/workflow-github.cjs [--group baseline|write-crash|merge-crash]');selectedGroup=args[1];}
+await test('review-only publication checks the unchanged base before pushing',async()=>{
+ const f=await remoteCrashFixture('push','review-only');let running;
+ try{
+  running=f.runtime.run(f.state.id);
+  const result=await remoteResult(running,'review-only publication',30000);
+  assert.equal(result.status,'completed',result.error);
+  const rows=f.lines(f.config.native);
+  assert.match(rows[0].input,/first such approval triggers runtime checks/);
+  assert(rows[1].input.includes(JSON.stringify([{name:'probe',head:f.config.head,code:0}])));
+  assert.equal(result.accepted.head,f.config.head);assert(!result.implemented);
+  assert.equal(f.lines(f.config.calls).filter(row=>row.kind==='push').length,1);
+ }finally{try{await stopRemoteRun(f,running);}finally{await f.cleanup();}}
+});
 for(const kind of ['draft-pr','push','push-only'])await test('coordinator wait with '+kind,async()=>{
  const f=await remoteCrashFixture(kind,'wait');let running;
  try{

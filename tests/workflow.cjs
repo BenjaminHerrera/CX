@@ -40,7 +40,7 @@ let input='';process.stdin.on('data',x=>input+=x);process.stdin.on('end',()=>{
  const count=Number(fs.existsSync(process.env.CX_FIXTURE_COUNT)?fs.readFileSync(process.env.CX_FIXTURE_COUNT):0);
  fs.writeFileSync(process.env.CX_FIXTURE_COUNT,String(count+1));
  if((process.env.CX_FIXTURE_MODE==='review-feedback'&&count===0)||(process.env.CX_FIXTURE_MODE==='approval-feedback'&&count===1))fs.appendFileSync(process.env.CX_FIXTURE_SPOOL,JSON.stringify({event:'review_comment',deliveryId:'arrived-during-review',data:{body:'PENDING_REVIEW_MARKER'}})+'\\n');
- const action=process.env.CX_FIXTURE_MODE==='blocked'?(count===0?'blocked':count===1?'implement':'approve'):count===0?'implement':process.env.CX_FIXTURE_MODE==='corrections'?'revise':process.env.CX_FIXTURE_MODE==='wait'&&count===1?'wait':'approve';
+ const action=process.env.CX_FIXTURE_MODE==='approve'?'approve':process.env.CX_FIXTURE_MODE==='blocked'?(count===0?'blocked':count===1?'implement':'approve'):count===0?'implement':process.env.CX_FIXTURE_MODE==='corrections'?'revise':process.env.CX_FIXTURE_MODE==='wait'&&count===1?'wait':'approve';
  const leak=process.env.CX_FIXTURE_MODE==='leak'?' '+process.env.CX_FIXTURE_LEAK:'';
  text=JSON.stringify({action,head,summary:leak?'Fixture verdict'+leak:action==='blocked'?'Scope change needs an owner decision: also refactor the parser':'Fixture verdict',feedback:leak?'Feedback'+leak:action==='blocked'?'Unresolved: widen scope to the parser refactor?':'Stay in accepted scope'});
  }
@@ -76,6 +76,29 @@ await test('fresh implementer and resumed coordinator complete exact-SHA review'
  assert.deepEqual(rows.map(x=>x.role),['coordinator','implementer','coordinator']);
  assert(!rows[0].args.includes('resume'));assert(rows[2].args.includes('resume'));assert(!rows[1].args.includes('resume'));
  assert(rows[1].input.includes('PROJECT_DECISION'));assert(!rows[1].input.includes('UNRELATED_PARENT_HISTORY'));
+});
+await test('review-only approval checks existing changes and resumes review even on failure',async()=>{
+ for(const code of [0,7]){
+  reset('approve');
+  const state=fixture({...baseBrief,checks:[{name:'probe',argv:[process.execPath,'-e','process.exit('+code+')']}]});
+  const previous=git(['branch','--show-current']);
+  git(['switch','--detach']);git(['commit','--allow-empty','-qm','Existing change']);
+  try{
+   const current=git(['rev-parse','HEAD']),result=await workflow.run(state.id);
+   const rows=fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8').trim().split('\n').map(JSON.parse);
+   assert.deepEqual(rows.map(x=>x.role),['coordinator','coordinator']);
+   assert(rows[1].args.includes('resume'));
+   assert.deepEqual(result.checks,[{name:'probe',head:current,code}]);
+   assert(rows[1].input.includes(JSON.stringify(result.checks)));
+   assert.equal(result.reviewOnlyHead,current);assert(!result.implemented);
+   if(code){assert(!result.accepted);assert.match(result.error,/checks/);}
+   else assert.equal(result.accepted.head,current);
+  }finally{git(['switch',previous]);}
+ }
+});
+await test('unchanged local base still requires implementation',async()=>{
+ reset('approve');const result=await workflow.run(fixture({...baseBrief,checks:[]}).id);
+ assert(!result.accepted);assert.match(result.error,/Implementation/);assert(!result.reviewOnlyHead);
 });
 await test('worker checks share runtime environment without evidence and require the worktree',()=>{
  const state=fixture(),dir=path.join(storage,state.id),file=path.join(dir,'state.json');

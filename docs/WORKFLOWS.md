@@ -499,6 +499,14 @@ creates a private local worktree; publishing targets the accepted branch.
 creates an attributable draft with a durable workflow marker. Workers cannot
 approve or merge through CX orchestration. Shell permissions remain shared.
 
+If no implementation is needed, return `approve` when the brief authorizes
+`push`, `draft-pr` or `merge`, or when HEAD differs from the accepted base.
+This first approval starts a review-only round. CX runs the brief checks and
+resumes the coordinator with the results for that exact commit. Failed checks
+can lead to implementation, revision or a blocked verdict. Acceptance requires
+a fresh approval of the same HEAD, passing checks and a clean worktree.
+Local workflows at the unchanged base still require an implementation round.
+
 When local review and checks pass, the coordinator returns `approve` for the
 exact local HEAD. Only then does CX push and create a draft PR, in that order
 and as authorized. CX waits for required CI and requests a fresh review of
