@@ -77,6 +77,18 @@ await test('fresh implementer and resumed coordinator complete exact-SHA review'
  assert(!rows[0].args.includes('resume'));assert(rows[2].args.includes('resume'));assert(!rows[1].args.includes('resume'));
  assert(rows[1].input.includes('PROJECT_DECISION'));assert(!rows[1].input.includes('UNRELATED_PARENT_HISTORY'));
 });
+await test('worker checks share runtime environment without evidence and require the worktree',()=>{
+ const state=fixture(),dir=path.join(storage,state.id),file=path.join(dir,'state.json');
+ state.worktree=path.join(dir,'worktree');fs.mkdirSync(state.worktree);state.tmpdir=workflow.shortTemp(state.id);
+ const probe="const env=process.env;if(env.TMPDIR!==process.argv[1]||env.GITHUB_TOKEN||Object.keys(env).some(k=>k.startsWith('CX_')))process.exit(3);console.log('private output')";
+ state.brief={...baseBrief,checks:[{name:'failed',argv:[process.execPath,'-e','process.exit(7)']},{name:'environment',argv:[process.execPath,'-e',probe,state.tmpdir]}]};
+ const before=JSON.stringify(state);fs.writeFileSync(file,before);
+ const checks=cwd=>spawnSync(process.execPath,[require.resolve('../container/cx-workflow'),'checks'],{cwd,env:{...process.env,CX_WORKFLOW_ID:state.id,GITHUB_TOKEN:'fixture-only'},encoding:'utf8'});
+ assert.match(checks(repo).stderr,/current workflow worktree/);
+ const result=checks(state.worktree);assert.equal(result.status,1);assert.equal(result.stdout,'"failed" exit 7\n"environment" exit 0\n',result.stderr);
+ assert.equal(fs.readFileSync(file,'utf8'),before);assert.deepEqual(fs.readdirSync(dir).sort(),['state.json','worktree']);
+ assert.match(workflow.prompt(state,'implementer',{}),/cx-workflow checks/);
+});
 await test('checks use a clean environment and share private executable temporary storage with the implementer',async()=>{
  reset();
  const probe=`

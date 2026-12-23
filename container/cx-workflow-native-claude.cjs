@@ -55,7 +55,7 @@ async function consume(file,event,{verifyCaller=native.caller}={}){
     if(typeof event.tool_name!=='string'||event.tool_name.length>256)throw Error('Claude tool identity unavailable');
     // Skill activation can register additional hooks. Activation/composition is
     // deliberately unsupported in this primitive, along with child follow-ups.
-    if(typeof event.tool_name==='string'&&(/(?:send_input|send_message|followup_task|interrupt_agent)/i.test(event.tool_name)||['Skill','SendMessage','TaskOutput','TaskStop'].includes(event.tool_name)))throw Error('Claude handoff cannot activate hooks or send child follow-ups');
+    if(typeof event.tool_name==='string'&&(/(?:send_input|send_message|followup_task|interrupt_agent)/i.test(event.tool_name)||['Skill','SendMessage','TaskOutput','TaskStop'].includes(event.tool_name)))throw Object.assign(Error('Claude handoff cannot activate hooks or send child follow-ups'),{check:event.tool_name==='Skill'?'guard':'follow-up'});
     if(config.batch){if(native.isSpawn(event.tool_name))await waitAudit(config,file,event.tool_use_id);return require('./cx-workflow-native-batch.cjs').pretool(config,file,event);}
     if(!native.isSpawn(event.tool_name))return;
     if(config.phase!=='implement'||event.tool_name!=='Agent'||event.agent_id!=null||event.parent_tool_use_id!=null||!id(event.tool_use_id)||native.digest(event.tool_input)!==config.argumentsDigest)throw Error('Claude spawn is outside the focused handoff');
@@ -78,10 +78,15 @@ async function consume(file,event,{verifyCaller=native.caller}={}){
   // SubagentStop is an observation, not foreground completion.
 }
 function observed(file){const config=configuration(file);session(config,file);const value=child(config,file);return {nativeId:value.nativeId,parentSession:value.parentSession,parentToolUseId:value.parentToolUseId,actionId:value.action};}
-function foregroundProof(file,event,result,slot){
+function foregroundChild(file,event,slot){
   const config=configuration(file);session(config,file);let start,stop;
   if(slot){const batch=require('./cx-workflow-native-batch.cjs'),value=batch.starts(config,file).find(row=>row.name===slot.name);if(!value)throw Error('Concurrent start missing');const {slot:ignored,...record}=value;start={...record,parentToolUseId:record.toolUseId};stop={...common.record(batch.target(file,slot,'stop')),parentToolUseId:record.toolUseId};}else{start=child(config,file);stop=child(config,file,'child-stop.json');}
-  if(!same(start,stop)||event?.type!=='user'||event.session_id!==config.coordinator||event.parent_tool_use_id!==null||event.tool_use_result?.agentId!==start.nativeId||event.tool_use_result.isAsync!==undefined&&event.tool_use_result.isAsync!==false||event.tool_use_result.status!==undefined&&event.tool_use_result.status!=='completed'||!Array.isArray(event.message?.content)||event.message.content.filter(block=>block.type==='tool_result'&&block.tool_use_id===start.parentToolUseId&&(block.is_error===undefined||block.is_error===false)).length!==1||result?.type!=='result'||result.subtype!=='success'||result.is_error!==false||result.session_id!==config.coordinator)throw Error('Claude foreground completion is unverified');
+  if(!same(start,stop)||event?.type!=='user'||event.session_id!==config.coordinator||event.parent_tool_use_id!==null||event.tool_use_result?.agentId!==start.nativeId||event.tool_use_result.isAsync!==undefined&&event.tool_use_result.isAsync!==false||event.tool_use_result.status!==undefined&&event.tool_use_result.status!=='completed'||!Array.isArray(event.message?.content)||event.message.content.filter(block=>block.type==='tool_result'&&block.tool_use_id===start.parentToolUseId&&(block.is_error===undefined||block.is_error===false)).length!==1)throw Error('Claude foreground completion is unverified');
+  return {start,config};
+}
+function foregroundProof(file,event,result,slot){
+  const {start,config}=foregroundChild(file,event,slot);
+  if(result?.type!=='result'||result.subtype!=='success'||result.is_error!==false||result.session_id!==config.coordinator)throw Error('Claude foreground completion is unverified');
   return {kind:'claude-foreground-agent',...(slot?{nativeId:start.nativeId,parentSession:config.coordinator,parentToolUseId:start.parentToolUseId,toolUseId:start.parentToolUseId,actionId:config.action}:observed(file)),generationDigest:start.generationDigest,argumentsDigest:start.argumentsDigest};
 }
 function audit(file,settings,listing,initialized){
@@ -150,5 +155,5 @@ function completion(state){
 }
 // Same bounded input and denial record as the Codex guard.
 function hook(file){return native.hook(file,consume);}
-module.exports={argumentsFor,hooks,consume,observed,foregroundProof,audit,protocol,completion};
+module.exports={argumentsFor,hooks,consume,observed,foregroundChild,foregroundProof,audit,protocol,completion};
 if(require.main===module){const [mode,file,...extra]=process.argv.slice(2);if(mode!=='hook'||!path.isAbsolute(file||'')||extra.length){process.stderr.write(native.DENIED+'\n');process.exitCode=2;}else hook(file).catch(()=>{process.stderr.write(native.DENIED+'\n');process.exitCode=2;});}

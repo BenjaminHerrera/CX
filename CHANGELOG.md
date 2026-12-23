@@ -5,6 +5,8 @@
 Planned for v2.4.0 (CX-25 issue workflows). The version and release heading are set
 during owner-authorized release preparation.
 
+- Bound native dispatcher waits after denied follow-ups and let workers run
+  `cx-workflow checks` without recording review evidence.
 - Record unexpected workflow consumer exits and bounded private logs, report
   container control errors and restart runnable consumers after host recovery.
 - Filter inherited variables for workflow checks and give checks, implementers

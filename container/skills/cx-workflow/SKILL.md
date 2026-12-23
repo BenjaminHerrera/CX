@@ -10,6 +10,11 @@ outside the project. Required fields: `task` (stable owner task identity),
 `exclusions`, `constraints`, `acceptance`, `decisions`, `actions`.
 `actions` supports `implement`, `check` and, with a GitHub brief, `push`,
 `draft-pr`, `merge` and `close-issue`; optional top-level `checks` is an array of `{name, argv}` objects.
+Workers can run `cx-workflow checks` from the workflow worktree root to
+reproduce the brief checks with the runtime environment and temporary directory.
+It reports names and exit codes without recording evidence, changing workflow
+state or granting authority. The checks themselves can still modify files.
+
 Checks get only PATH, HOME, LANG, standard LC_* settings, TERM and private executable TMPDIR. Pass extra nonsecret settings via argv like `["env","MODE=test","node","test.js"]`.
 Optional `limits` accepts only `actionSeconds`, an integer from 60 through 3600
 that overrides both defaults (900 seconds for implementation and 600 for review).
@@ -33,6 +38,13 @@ bypasses native permissions. The same coordinator dispatches one builtin child
 with exact focused input: Codex uses `fork_turns:"none"`; Claude uses foreground
 `Agent`, `subagent_type:"general-purpose"`, `run_in_background:false`. Program code
 verifies native identity/completion, runs checks, then resumes separate review.
+After native dispatch, only wait for the final results. Follow-up messages
+are denied. After a recorded denial and observed completion of all children,
+CX gives the parent 60 seconds to finish within the action limit. It then
+stops the stalled launcher and still requires full native completion proof.
+Missing proof requires recovery. Only the owner can authorize
+`--abandon-native` after reconciliation. CX never replays the call.
+
 One child is the default. Optional `workers.maxConcurrent:2` permits a coordinator
 implement/revise verdict with exactly two `assignments`: `{name,mode,files,instructions}`.
 Names are unique ASCII identifiers of at most 32 characters; mode is `implementation`

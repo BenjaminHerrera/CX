@@ -101,6 +101,11 @@ older Codex configurations should incorporate the short workflow guidance from
 
 ### Check environment
 
+Workers can run `cx-workflow checks` from the workflow worktree root to
+reproduce the brief checks with the runtime environment and temporary directory.
+It reports names and exit codes without recording evidence, changing workflow
+state or granting authority. The checks themselves can still modify files.
+
 Brief checks inherit only `PATH`, `HOME`, `LANG`, standard Linux `LC_*` locale
 settings and `TERM` when set. CX supplies `TMPDIR` in private workflow storage
 outside the worktree (mode `0700`), so tests can run temporary executables even
@@ -220,6 +225,13 @@ brief, revision, head and correction reservation, then fsyncs one immutable spaw
 intent. Forked/changed/recursive/duplicate calls and context-injecting follow-ups
 are refused. Native settings/model selection and filesystem permissions remain
 inherited; same-user application code is trusted, not isolated by this guard.
+
+After native dispatch, only wait for the final results. Follow-up messages
+are denied. After a recorded denial and observed completion of all children,
+CX gives the parent 60 seconds to finish within the action limit. It then
+stops the stalled launcher and still requires full native completion proof.
+Missing proof requires recovery. Only the owner can authorize
+`--abandon-native` after reconciliation. CX never replays the call.
 
 Codex 0.178.0 marks the `spawn_agent` message as encrypted. With the OpenAI
 service the coordinator's call can carry that message as opaque ciphertext, which
