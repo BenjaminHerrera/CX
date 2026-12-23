@@ -745,6 +745,8 @@ a temporary home without mounting shared session history or SQLite.
 
 ## Issue Workflow Preview
 
+On the host, use `cx workflows revise ID [PROJECT] --brief FILE --authorize [--resume]` to revise a stopped workflow with a running service.
+
 Inside a running CX container, use `cx-workflow --help`, `cx-workflow start --brief FILE --authorize --background`, `cx-workflow status ID`, `pause ID`, `resume ID`, `cancel ID` and `recover ID --reconciled`. See the [brief format, private state and limitations](WORKFLOWS.md). Local workflows produce reviewed artifacts; scoped GitHub workflows can publish drafts and perform coordinator-authorized merges with durable reconciliation.
 
 For optional Claude owner notifications, launch the managed interactive session

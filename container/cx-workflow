@@ -25,7 +25,7 @@ const usage = `Usage: cx-workflow validate --brief FILE
        cx-workflow list | status ID | events ID
        cx-workflow run ID | pause ID | resume ID | cancel ID
        cx-workflow recover ID --reconciled [--cleanup-only | [--stop-leftovers] [--abandon-native]]
-       cx-workflow revise ID --brief FILE --authorize
+       cx-workflow revise ID (--brief FILE | --brief-stdin) --authorize
        cx-workflow revision-ui ID preview|apply|template (bounded JSON stdin; managed Sessions)
 Run inside the selected CX account environment. State defaults to /cx-env/workflows
 (or CX_WORKFLOW_HOME). Recovery requires reconciliation of recorded actions and worktree.
@@ -166,9 +166,9 @@ function revisionUIBinding(state,request) {
       ['completed','cancelled'].includes(state.serviceRestart?.previousStatus)||state.sessions?.some(row=>['running','starting'].includes(row.status))||fs.existsSync(path.join(location(state.id),'control.json'))||markedChildren(state.id))throw Error('Sessions revision requires a paused, quiescent workflow');
   return {id:state.id,selected,profile:state.brief.profile||null,instance:service.instance,boot:service.boot,revision:state.revision,currentDigest:briefDigest(state.brief)};
 }
-async function readRevisionInput() {
-  const timer=setTimeout(()=>process.stdin.destroy(Error('Sessions revision input timeout')),10000);
-  try{const chunks=[];let size=0;for await(const chunk of process.stdin){size+=chunk.length;if(size>98304)throw Error('Sessions revision request too large');chunks.push(chunk);}
+async function readRevisionInput(limit=98304) {
+  const timer=setTimeout(()=>process.stdin.destroy(Error('Revision input timeout')),10000);
+  try{const chunks=[];let size=0;for await(const chunk of process.stdin){size+=chunk.length;if(size>limit)throw Error('Revision request too large');chunks.push(chunk);}
     const value=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(chunks)));if(!value||typeof value!=='object'||Array.isArray(value))throw Error('Invalid Sessions revision request');return value;
   }finally{clearTimeout(timer);}
 }
@@ -1054,11 +1054,14 @@ async function main(args) {
   }
   if(command==='revise') {
     assertIdentity(state);if(!rest.includes('--authorize'))throw Error('Brief revision requires explicit --authorize');
-    const index=rest.indexOf('--brief');if(index<0||!rest[index+1])throw Error('Provide --brief FILE');
-    const candidate=JSON.parse(fs.readFileSync(rest[index+1],'utf8'));
+    const stdin=rest.includes('--brief-stdin'),index=rest.indexOf('--brief');
+    if(stdin?index>=0:index<0||!rest[index+1])throw Error('Provide --brief FILE or --brief-stdin');
+    const candidate=stdin?await readRevisionInput(32768):JSON.parse(fs.readFileSync(rest[index+1],'utf8'));
     const fd=fs.openSync(lock,'wx',0o600);fs.writeFileSync(fd,String(process.pid));fs.closeSync(fd);
     try{state=read(id);assertIdentity(state);if(['completed','cancelled'].includes(state.status))throw Error('Terminal workflow cannot be revised');
-      const brief=revisionBrief(state,candidate);reviseState(state,brief);console.log(JSON.stringify(state,null,2));return;
+      if(stdin&&!['paused','blocked','needs-recovery','interrupted','ready'].includes(state.status))throw Error('Revision requires a stopped workflow');
+      const brief=revisionBrief(state,candidate);reviseState(state,brief);
+      console.log(stdin?JSON.stringify({id,revision:state.revision,status:state.status}):JSON.stringify(state,null,2));return;
     }finally{fs.unlinkSync(lock);}
   }
   if(command==='recover') {

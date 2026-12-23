@@ -464,6 +464,41 @@ await test('public pause/cancel finish owned descendant termination before retur
  }
  delete process.env.CX_FIXTURE_DESCENDANT;
 });
+await test('host revisions use bounded stdin, preserve the coordinator and resume only after success',async()=>{
+ const state=fixture(),file=path.join(storage,state.id,'state.json'),instance='a'.repeat(32),container='b'.repeat(64);
+ state.coordinator=randomUUID();state.status='paused';fs.writeFileSync(file,JSON.stringify(state));
+ fs.writeFileSync(path.join(temp,state.id+'.service.json'),JSON.stringify({id:state.id,instance,container:'cx-workflow-'+instance}),{mode:0o600});
+ const candidate=path.join(temp,'host brief.json'),calls=path.join(temp,'docker.args'),link=candidate+'.link';
+ fs.writeFileSync(path.join(bin,'docker'),`#!/bin/sh
+echo "$@" >> "$CALLS"
+if [ "$1" = inspect ]; then echo "${instance} true ${container}"; exit; fi
+if [ "$2" = -i ] && [ "$3" = "${container}" ]; then shift 5; exec node "$RUNTIME" "$@"; fi
+[ "$2" = "${container}" ] && [ "$5" = --resume ]
+`,{mode:0o700});
+ const run=(options=['--authorize','--resume'],source=candidate)=>spawnSync('python3',[path.resolve(__dirname,'../bin/cx-workflow-host.py'),'control',temp,'revise',state.id,'--brief',source,...options],
+  {encoding:'utf8',env:{...process.env,CALLS:calls,RUNTIME:require.resolve('../container/cx-workflow'),FIXTURE_SECRET:'fixture-private-value'}});
+ const valid={...baseBrief,objective:'Private revised objective'};
+ fs.writeFileSync(candidate,JSON.stringify(valid));fs.symlinkSync(candidate,link);
+ assert.match(run([]).stderr,/--authorize/);assert.notEqual(run(undefined,link).status,0);
+ for(const invalid of ['{','[]','{"bad":NaN}',JSON.stringify(valid)+' '.repeat(32768)]){
+  fs.writeFileSync(candidate,invalid);assert.match(run().stderr,/regular JSON brief/);
+ }
+ assert(!fs.existsSync(calls));
+ for(const [change,error] of [[{task:'other'},/cannot migrate/],[{objective:'fixture-private-value'},/credential value/]]){
+  fs.writeFileSync(candidate,JSON.stringify({...valid,...change}));assert.match(run().stderr,error);
+ }
+ fs.writeFileSync(candidate,JSON.stringify(valid));state.status='running';fs.writeFileSync(file,JSON.stringify(state));
+ assert.match(run().stderr,/requires a stopped workflow/);
+ state.status='paused';fs.writeFileSync(file,JSON.stringify(state));
+ const first=run(['--authorize']);assert.equal(first.status,0,first.stderr);
+ assert.deepEqual(JSON.parse(first.stdout),{id:state.id,revision:2,status:'paused'});
+ assert(!fs.readFileSync(calls,'utf8').includes('--resume'));
+ const second=run();assert.equal(second.status,0,second.stderr);
+ const updated=JSON.parse(fs.readFileSync(file));assert.equal(updated.revision,3);assert.equal(updated.coordinator,state.coordinator);
+ assert.equal(updated.brief.objective,valid.objective);
+ const args=fs.readFileSync(calls,'utf8');assert(!args.includes(valid.objective)&&!args.includes(candidate));assert.equal(args.match(/--resume/g).length,1);
+ fs.unlinkSync(path.join(bin,'docker'));
+});
 await test('explicit brief revisions retain context and pending intents while invalidating acceptance',async()=>{
  const brief={...baseBrief,actions:['implement','check','push','merge'],github:{repository:'owner/repo',branch:'feature/task',pr:7,requiredChecks:[]}};const state=fixture(brief);state.coordinator='11111111-1111-1111-1111-111111111111';state.github={intent:{id:'unknown-write',kind:'merge'},review:{head}};state.accepted={head};state.checks=[{name:'node',head,code:0}];state.pending=[{key:'feedback',event:{event:'review'}}];state.status='needs-recovery';fs.writeFileSync(path.join(storage,state.id,'state.json'),JSON.stringify(state));
  const revised={...brief,limits:{actionSeconds:1800},acceptance:['Clarified scope'],actions:['implement','check','push','merge']};const file=path.join(temp,'revision.json');fs.writeFileSync(file,JSON.stringify(revised));await assert.rejects(workflow.main(['revise',state.id,'--brief',file]),/authorize/);

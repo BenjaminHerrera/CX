@@ -774,6 +774,16 @@ no remote read, automatic recovery or resume. Read-only template export is an
 explicit create-only private host-file operation. No brief contents enter the
 status projection or notice outbox.
 
+From the host, run `cx workflows revise ID [PROJECT] --brief FILE --authorize`
+without launching an assistant session. Stop the workflow first and leave its
+service container running. PROJECT defaults to the current directory. Supply
+the complete revised brief as an owned regular UTF-8 JSON file on the host
+(no symlinks, maximum 32 KiB). Keep the original container repository path.
+CX sends the file through stdin and prints the ID, revision and status.
+Add `--resume` to continue after a successful revision that leaves the workflow
+paused. If resume fails, inspect status before taking further action. The
+revision remains applied.
+
 While stopped, use `cx-workflow revise ID --brief FILE --authorize` for an explicit
 owner-approved scope/acceptance/action revision. CX archives the previous brief,
 retains the issue's coordinator and pending events/write intents, increments the

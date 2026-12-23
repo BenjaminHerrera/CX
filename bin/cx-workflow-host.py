@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Host-owned workflow handoff. Reuses exact launcher mounts, never exports Docker access."""
+import argparse
 import json
 import os
 import stat
@@ -216,8 +217,8 @@ class Handler(socketserver.StreamRequestHandler):
         self.wfile.write((json.dumps(response)+'\n').encode())
 
 
-def run_control(command):
-    result = subprocess.run(command, capture_output=True, text=True, errors='replace', timeout=30)
+def run_control(command, candidate=None):
+    result = subprocess.run(command, input=candidate, capture_output=True, text=True, errors='replace', timeout=30)
     if result.returncode:
         detail = result.stderr or result.stdout or ''
         for key, value in os.environ.items():
@@ -227,6 +228,26 @@ def run_control(command):
         detail = ' '.join(''.join(c if c.isprintable() else ' ' for c in detail).split())[:480]
         message = 'Workflow control failed; inspect status before retry; no automatic replay'
         raise ValueError(message + (': ' + detail if detail else ''))
+    return result
+
+
+def revision_candidate(options):
+    parser = argparse.ArgumentParser(prog='cx workflows revise ID', allow_abbrev=False)
+    parser.add_argument('project', nargs='?')
+    parser.add_argument('--brief', required=True)
+    parser.add_argument('--authorize', action='store_true', required=True)
+    parser.add_argument('--resume', action='store_true')
+    args = parser.parse_args(options)
+    def invalid_constant(_):
+        raise ValueError()
+    try:
+        candidate = read_regular(args.brief, 32768)
+        value = json.loads(candidate, parse_constant=invalid_constant)
+        if not isinstance(value, dict):
+            raise ValueError()
+    except (OSError, ValueError, RecursionError):
+        raise ValueError('Expected an owned regular JSON brief (maximum 32768 bytes, no symlinks)') from None
+    return candidate, args.resume
 
 
 def stored_control(workflow, operation, container_id=None):
@@ -250,9 +271,11 @@ def stored_control(workflow, operation, container_id=None):
     return 0
 
 
-def control(registry, operation, workflow, reconciled=False, cleanup_only=False, abandon_native=False, stop_leftovers=False):
-    if not UUID.fullmatch(workflow) or operation not in ('status', 'events', 'cleanup', 'pause', 'cancel', 'resume', 'recover'):
+def control(registry, operation, workflow, reconciled=False, cleanup_only=False, abandon_native=False, stop_leftovers=False, revision_options=()):
+    if not UUID.fullmatch(workflow) or operation not in ('status', 'events', 'cleanup', 'pause', 'cancel', 'resume', 'recover', 'revise'):
         raise ValueError('Invalid workflow control')
+    if operation == 'revise':
+        candidate, resume = revision_candidate(revision_options)
     if cleanup_only and (operation != 'recover' or not reconciled):
         raise ValueError('Cleanup-only recovery requires recover --reconciled')
     if abandon_native and (operation != 'recover' or not reconciled or cleanup_only):
@@ -270,7 +293,7 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
     if row.get('id') != workflow or not re.fullmatch('[a-f0-9]{32}', row.get('instance', '')) or row.get('container') != 'cx-workflow-'+row['instance']:
         raise ValueError('Invalid workflow service identity')
     template = '{{index .Config.Labels "io.cx.workflow.instance"}} {{.State.Running}}'
-    if operation == 'cleanup':
+    if operation in ('cleanup', 'revise'):
         template += ' {{.Id}}'
     inspected = subprocess.run(['docker', 'inspect', '--format', template, row['container']], capture_output=True, text=True, timeout=10)
     if operation in ('status', 'events'):
@@ -279,6 +302,26 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
             return stored_control(workflow, operation)
     if inspected.returncode:
         raise ValueError('Workflow service unknown; preserve artifacts and inspect Docker before recovery')
+    if operation == 'revise':
+        running = re.fullmatch(row['instance']+r' true ([a-f0-9]{64})', inspected.stdout.strip())
+        if not running:
+            raise ValueError('Revision requires the matching running workflow service')
+        container = running.group(1)
+        result = run_control(['docker', 'exec', '-i', container, 'node', '/usr/local/bin/cx-workflow',
+                              'revise', workflow, '--brief-stdin', '--authorize'], candidate)
+        try:
+            response = json.loads(result.stdout[:512])
+            if (len(result.stdout) > 512 or not isinstance(response, dict) or response.get('id') != workflow
+                    or type(response.get('revision')) is not int or response.get('status') not in ('paused', 'needs-recovery')):
+                raise ValueError()
+        except (ValueError, RecursionError):
+            raise ValueError('Revision outcome unknown; inspect status before retry') from None
+        print(json.dumps(dict(id=workflow, revision=response['revision'], status=response['status'])), flush=True)
+        if resume:
+            if response['status'] != 'paused':
+                raise ValueError('Brief revised; recovery required before resume')
+            run_control(['docker', 'exec', container, 'node', '/usr/local/bin/cx-workflow-service.cjs', '--resume', workflow])
+        return 0
     if operation == 'cleanup':
         stopped = re.fullmatch(row['instance']+r' false ([a-f0-9]{64})', inspected.stdout.strip())
         if not stopped:
@@ -361,6 +404,8 @@ def main():
         print(json.dumps(dict(ok=result == 0)))
         return result
     if sys.argv[1:2] == ['control']:
+        if sys.argv[3] == 'revise':
+            return control(sys.argv[2], 'revise', sys.argv[4], revision_options=sys.argv[5:])
         return control(sys.argv[2], sys.argv[3], sys.argv[4], '--reconciled' in sys.argv[5:], '--cleanup-only' in sys.argv[5:], '--abandon-native' in sys.argv[5:], '--stop-leftovers' in sys.argv[5:])
     args = sys.argv[1:]
     if args[:2] != ['docker', 'run']:
