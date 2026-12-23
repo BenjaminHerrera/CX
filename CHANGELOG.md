@@ -6,7 +6,8 @@ Planned for v2.4.0 (CX-25 issue workflows). The version and release heading are 
 during owner-authorized release preparation.
 
 - Filter inherited variables for workflow checks and give checks, implementers
-  and native dispatchers a private executable temporary directory per workflow.
+  and native dispatchers a private executable temporary directory per workflow
+  with a short default path for Unix sockets.
 - Allow workflow briefs to set `limits.actionSeconds` for model turns. Implementation
   defaults to 15 minutes.
 - Explain how coordinator approval triggers GitHub publication, block waits

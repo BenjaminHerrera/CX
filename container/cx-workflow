@@ -53,7 +53,11 @@ function privateDir(dir) {
   const st = fs.lstatSync(dir);
   if (!st.isDirectory() || st.isSymbolicLink() || st.uid !== process.getuid() || (st.mode & 0o077)) throw Error('Workflow storage must be an owned private directory');
 }
-function read(id) { return JSON.parse(fs.readFileSync(path.join(location(id), 'state.json'), 'utf8')); }
+function read(id) {
+  const state = JSON.parse(fs.readFileSync(path.join(location(id), 'state.json'), 'utf8'));
+  if (state.id !== id) throw Error('Invalid workflow identity');
+  return state;
+}
 function atomic(file, value) {
   const temporary = file + '.' + randomUUID();
   const fd = fs.openSync(temporary, 'wx', 0o600);
@@ -327,18 +331,53 @@ const checkVariables = [
   'LC_IDENTIFICATION', 'LC_MEASUREMENT', 'LC_MESSAGES', 'LC_MONETARY', 'LC_NAME',
   'LC_NUMERIC', 'LC_PAPER', 'LC_TELEPHONE', 'LC_TIME'
 ];
+// Keep socket paths short on the executable volume and custom stores self-contained.
+function shortTemp(id) {
+  const parent = root() === '/cx-env/workflows' ? '/cx-env' : root();
+  const compact = id.replaceAll('-', '');
+  if (!/^[a-f0-9]{32}$/.test(compact)) throw Error('Invalid temporary directory identity');
+  return path.join(parent, 't', compact);
+}
+function workflowTemp(state) {
+  const legacy = path.join(location(state.id), 'tmp');
+  const short = shortTemp(state.id);
+  if (state.tmpdir === undefined) return legacy;
+  if (state.tmpdir !== short && state.tmpdir !== legacy) throw Error('Invalid recorded workflow temporary directory');
+  return state.tmpdir;
+}
+function prepareWorkflowTemp(state) {
+  if (state.tmpdir === undefined) {
+    const legacy = workflowTemp(state);
+    if (fs.lstatSync(legacy, {throwIfNoEntry:false})) {
+      state.tmpdir = legacy;
+    } else {
+      const dir = shortTemp(state.id);
+      privateDir(path.dirname(dir));
+      // Never adopt an existing directory for a newly assigned path.
+      fs.mkdirSync(dir, {mode:0o700});
+      state.tmpdir = dir;
+    }
+  }
+  const dir = workflowTemp(state);
+  privateDir(path.dirname(dir));
+  privateDir(dir);
+}
 function actionEnvironment(id, check) {
   if (!id) return process.env;
-  const TMPDIR = path.join(location(id), 'tmp');
+  const TMPDIR = workflowTemp(read(id));
+  privateDir(path.dirname(TMPDIR));
   privateDir(TMPDIR);
   if (!check) return {...process.env, CX_WORKFLOW_ID:id, TMPDIR};
   const env = {TMPDIR};
   for (const key of checkVariables) if (process.env[key] !== undefined) env[key] = process.env[key];
   return env;
 }
-function removeWorkflowTemp(id) {
-  privateDir(location(id));
-  fs.rmSync(path.join(location(id), 'tmp'), {recursive:true, force:true});
+function removeWorkflowTemp(state) {
+  const dir = workflowTemp(state);
+  privateDir(path.dirname(dir));
+  if (!fs.lstatSync(dir, {throwIfNoEntry:false})) return;
+  privateDir(dir);
+  fs.rmSync(dir, {recursive:true, force:true});
 }
 async function execute(argv, {cwd, input = '', signal, timeout = 300000, timeoutMessage = 'Action runtime limit reached', onSpawn, onStdout, onInput, workflowId, check = false, outputLimit = LIMIT} = {}) {
   if(!Number.isSafeInteger(outputLimit)||outputLimit<1||outputLimit>NATIVE_STREAM_LIMIT)throw Error('Output limit must be bounded at 2 MiB or less');
@@ -684,7 +723,7 @@ function releaseTerminal(state) {
     state.status='needs-recovery';state.error='Native participants remain active; history ownership retained';return;
   }
   reconcileNativeStarts(state);const root=historyRoot(state);
-  removeWorkflowTemp(state.id);
+  removeWorkflowTemp(state);
   if(root)for(const row of state.sessions||[])if(row.id)workflowSessions.release({root,agent:row.agent,id:row.id,workflowId:state.id});
   for(const row of state.sessions||[])row.status=state.status==='completed'?'completed':'cancelled';
 }
@@ -756,6 +795,7 @@ async function run(id) {
   const deadline = setTimeout(interrupt,3600000);
   const backendControl=setInterval(()=>{if(backend&&fs.existsSync(path.join(location(id),'control.json'))){stop.abort();childController?.abort();wake?.();}},200);
   try {
+    prepareWorkflowTemp(state);
     state.consumer = process.pid;save(state);
     if(state.brief.github){backend=createBackend({execute,git,save,journal,enqueue,redact,signal:stop.signal,shouldStop:()=>{if(fs.existsSync(path.join(location(id),'control.json'))){stop.abort();return true;}return false;}});backend.initialize(state);}
     drain();
@@ -1000,7 +1040,7 @@ async function main(args) {
       if(!fs.existsSync(state.worktree))throw Error('Missing worktree; reconcile interrupted initialization first');
       if(cleanupOnly){
         const root=historyRoot(state);
-        removeWorkflowTemp(state.id);
+        removeWorkflowTemp(state);
         if(root)workflowSessions.releaseStopped({root,workflowId:state.id,sessions:state.sessions||[]});
         for(const row of state.sessions||[])row.status=state.status;
         state.consumer=null;state.watcher=null;
@@ -1068,5 +1108,5 @@ async function main(args) {
   }
   throw Error('Unknown workflow command');
 }
-module.exports={actionTiming,nativeFailure,environState,stopLeftovers,batchArguments,captureIdentity,validateBrief,prompt,accept,enqueue,native,capabilities,execute,groupAlive,run,main,revisionUI,briefDigest};
+module.exports={shortTemp,actionTiming,nativeFailure,environState,stopLeftovers,batchArguments,captureIdentity,validateBrief,prompt,accept,enqueue,native,capabilities,execute,groupAlive,run,main,revisionUI,briefDigest};
 if(require.main===module)main(process.argv.slice(2)).catch(error=>{console.error('cx-workflow: '+(process.argv[2]==='revision-ui'?'Sessions revision unavailable; inspect/reconcile before a fresh preview':redact(error.message)));process.exitCode=1;});

@@ -160,6 +160,8 @@ async function stopRemoteRun(f,running){if(!running)return;const state=f.read();
 let passed=0,selectedGroup='all',currentGroup='baseline';async function test(name,fn){if(selectedGroup!=='all'&&selectedGroup!==currentGroup)return;await fn();console.log('PASS '+name);passed++;}
 module.exports={fixture,remoteTransport,remoteCrashFixture};
 if(require.main===module)(async()=>{
+// Simulated owners and their children must use only the fixture's workflow bindings.
+for(const key of Object.keys(process.env))if(key.startsWith('CX_WORKFLOW_'))delete process.env[key];
 const args=process.argv.slice(2);if(args.length){assert(args.length===2&&args[0]==='--group'&&['baseline','write-crash','merge-crash'].includes(args[1]),'Usage: node tests/workflow-github.cjs [--group baseline|write-crash|merge-crash]');selectedGroup=args[1];}
 for(const kind of ['draft-pr','push'])await test('coordinator wait '+(kind==='draft-pr'?'blocks before publication':'is preserved with an existing PR'),async()=>{
  const f=await remoteCrashFixture(kind,'wait');let running;

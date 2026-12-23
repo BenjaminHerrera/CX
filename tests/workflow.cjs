@@ -92,7 +92,13 @@ await test('checks use a clean environment and share private executable temporar
   require('node:child_process').execFileSync(file);
   fs.symlinkSync(process.cwd(),path.join(env.TMPDIR,'project'));
  `;
- const state=fixture(),dir=path.join(storage,state.id),tmp=path.join(dir,'tmp');
+ const state=fixture(),dir=path.join(storage,state.id),tmp=workflow.shortTemp(state.id);
+ delete process.env.CX_WORKFLOW_HOME;
+ try {
+  const production=workflow.shortTemp(state.id);
+  assert(production.startsWith('/cx-env/t/'));
+  assert(107-Buffer.byteLength(production)>=60);
+ } finally { process.env.CX_WORKFLOW_HOME=storage; }
  state.brief={...baseBrief,checks:[{name:'environment',argv:[process.execPath,'-e',probe,tmp]}]};
  fs.writeFileSync(path.join(dir,'state.json'),JSON.stringify(state));
  const run=spawnSync(process.execPath,[require.resolve('../container/cx-workflow'),'run',state.id],
@@ -102,8 +108,31 @@ await test('checks use a clean environment and share private executable temporar
  assert.equal(result.checks[0].code,0);
  assert.equal(result.status,'completed');
  const worker=fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8').trim().split('\n').map(JSON.parse).find(row=>row.role==='implementer');
+ assert.equal(result.tmpdir,tmp);
+ assert.equal(fs.statSync(path.dirname(tmp)).mode & 0o777,0o700);
  assert.equal(worker.workflowId,state.id);assert.equal(worker.tmpdir,tmp);
  assert(!fs.existsSync(tmp));assert.equal(fs.readFileSync(path.join(repo,'README'),'utf8'),'fixture');
+});
+await test('cleanup-only validates recorded temporary paths and supports legacy storage',async()=>{
+ const state=fixture(),dir=path.join(storage,state.id),tmp=workflow.shortTemp(state.id);
+ state.status='completed';
+ const cleanup=()=>{
+  fs.writeFileSync(path.join(dir,'state.json'),JSON.stringify(state));
+  return workflow.main(['recover',state.id,'--reconciled','--cleanup-only']);
+ };
+ state.tmpdir=repo;
+ await assert.rejects(cleanup(),/Invalid recorded/);
+ state.tmpdir=tmp;
+ fs.symlinkSync(repo,tmp);
+ await assert.rejects(cleanup(),/owned private directory/);
+ assert.equal(fs.readFileSync(path.join(repo,'README'),'utf8'),'fixture');
+ fs.unlinkSync(tmp);
+ fs.mkdirSync(tmp,{mode:0o700});
+ await cleanup();assert(!fs.existsSync(tmp));
+ delete state.tmpdir;
+ const legacy=path.join(dir,'tmp');
+ fs.mkdirSync(legacy,{mode:0o700});
+ await cleanup();assert(!fs.existsSync(legacy));
 });
 await test('all three correction rounds run, fourth verdict escalates',async()=>{
  reset('corrections');const result=await workflow.run(fixture().id);

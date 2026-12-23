@@ -105,8 +105,12 @@ Brief checks inherit only `PATH`, `HOME`, `LANG`, standard Linux `LC_*` locale
 settings and `TERM` when set. CX supplies `TMPDIR` in private workflow storage
 outside the worktree (mode `0700`), so tests can run temporary executables even
 when `/tmp` is mounted `noexec`. Implementers and native dispatchers share that
-directory and retain their workflow controls. CX removes the directory on
-completion or cancellation once participants have stopped.
+directory and retain their workflow controls. The default path is
+`/cx-env/t/<workflow UUID without hyphens>`, leaving 65 bytes for Unix socket
+paths. Custom workflow homes keep temporary storage under their own `t/`
+directory. CX records the path and removes it on completion or cancellation
+once participants have stopped. Cleanup-only recovery also handles older
+workflows with an existing `tmp/` directory under their workflow ID.
 
 Checks receive no inherited `CX_*` or credential variables. To supply an extra
 setting, use an argument array like `["env", "MODE=test", "node", "test.js"]`.
