@@ -928,8 +928,8 @@ matching nonblank prior boot. Repeated boots preserve that pause, and outcome
 recovery cannot release it. Unverified pause provenance or inconsistent control
 flags stop startup before changing service metadata or workflow state. If older
 boots have already erased every pause record, the service cannot reconstruct the
-owner's intent; explicitly re-establish `pause ID` before recovering if the workflow
-should remain paused.
+owner's intent. After reconciling the work, run `recover ID --reconciled` first.
+Then run `pause ID` before resuming work if the workflow should remain paused.
 From the host, use `cx workflows recover ID [PROJECT] --reconciled --cleanup-only`.
 The host forwards both flags when recovering the registered running service or
 restarting that same stopped service. Cleanup-only is refused for other controls
