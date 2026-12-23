@@ -158,18 +158,23 @@ in the workflow registry. Container output stays in `docker logs`. Host-side
 service sockets are bound by a short name inside their directory, so a long
 data home path does not exceed the operating system's socket path limit. Main-chat notifications are unavailable; inspect status explicitly.
 
-A service container keeps running after its workflow reaches `completed` or
-`cancelled`. It is idle (about 12 MiB, no model calls) and keeps host
-`cx workflows status|events` working, since those run inside it. It is started
-without `--rm` so that a stopped service can be restarted for recovery. Nothing
-stops a finished service automatically. When you no longer need host status for
-a workflow that `status` shows as `completed` or `cancelled`, remove its
-container with `docker rm -f cx-workflow-INSTANCE`. `INSTANCE` is the `instance`
-in `<id>.service.json` in the workflow registry, and `docker ps --filter
-label=io.cx.workflow.instance` lists them. Removal keeps the workflow's
-`state.json`, `events.jsonl` and worktree in the project's environment
-directory; host controls for that ID then report the service as unknown. Never
-remove the container of a workflow in any other state.
+After `completed` or `cancelled`, the service journals `service-exited` and
+exits cleanly once the consumer has exited, registered parent deliveries have
+drained and no watcher or GitHub intent remains. Without a registered parent,
+unread Sessions notices remain available in the store. Other workflow states
+keep the service available for controls and recovery.
+
+On the host, `cx workflows status ID [PROJECT]` and
+`cx workflows events ID [PROJECT]` read the saved state and journal directly
+when the container has stopped or been removed. Status includes
+`"service": "stopped"`. These reads require matching workflow identity and
+owned regular files (8 MiB state, 16 MiB journal maximum).
+
+Use `cx workflows cleanup ID [PROJECT]` to remove a stopped service container
+after completion or cancellation. CX checks the registered instance label and
+refuses running containers and nonterminal workflows. Cleanup preserves the
+workflow store, worktree and history. A removed container cannot be restarted
+for recovery.
 
 Runtime-owned waiting calls no models during quiet periods. Optional `watch`
 contains a read-only `cx-watch` source and argument array, for example

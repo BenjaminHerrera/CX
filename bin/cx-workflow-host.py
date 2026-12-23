@@ -229,8 +229,29 @@ def run_control(command):
         raise ValueError(message + (': ' + detail if detail else ''))
 
 
+def stored_control(workflow, operation, container_id=None):
+    store = os.environ.get('CX_WORKFLOW_HOST_STORE')
+    if not store:
+        raise ValueError('Workflow host mapping unavailable')
+    root = Path(store)/'workflows'/workflow
+    if root.resolve() != root.absolute():
+        raise ValueError('Unsafe workflow store path')
+    state = json.loads(read_regular(root/'state.json', 8*1024*1024))
+    if not isinstance(state, dict) or state.get('id') != workflow:
+        raise ValueError('Invalid stored workflow identity')
+    if operation == 'cleanup':
+        if state.get('status') not in ('completed', 'cancelled'):
+            raise ValueError('Cleanup requires a completed or cancelled workflow')
+        run_control(['docker', 'rm', container_id])
+    elif operation == 'events':
+        sys.stdout.write(read_regular(root/'events.jsonl', 16*1024*1024))
+    else:
+        print(json.dumps(dict(state, service='stopped'), indent=2))
+    return 0
+
+
 def control(registry, operation, workflow, reconciled=False, cleanup_only=False, abandon_native=False, stop_leftovers=False):
-    if not UUID.fullmatch(workflow) or operation not in ('status', 'events', 'pause', 'cancel', 'resume', 'recover'):
+    if not UUID.fullmatch(workflow) or operation not in ('status', 'events', 'cleanup', 'pause', 'cancel', 'resume', 'recover'):
         raise ValueError('Invalid workflow control')
     if cleanup_only and (operation != 'recover' or not reconciled):
         raise ValueError('Cleanup-only recovery requires recover --reconciled')
@@ -248,9 +269,21 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
     row = json.loads(file.read_text())
     if row.get('id') != workflow or not re.fullmatch('[a-f0-9]{32}', row.get('instance', '')) or row.get('container') != 'cx-workflow-'+row['instance']:
         raise ValueError('Invalid workflow service identity')
-    inspected = subprocess.run(['docker', 'inspect', '--format', '{{index .Config.Labels "io.cx.workflow.instance"}} {{.State.Running}}', row['container']], capture_output=True, text=True, timeout=10)
+    template = '{{index .Config.Labels "io.cx.workflow.instance"}} {{.State.Running}}'
+    if operation == 'cleanup':
+        template += ' {{.Id}}'
+    inspected = subprocess.run(['docker', 'inspect', '--format', template, row['container']], capture_output=True, text=True, timeout=10)
+    if operation in ('status', 'events'):
+        absent = inspected.returncode and re.search(r'No such (object|container):', inspected.stderr, re.I)
+        if absent or (not inspected.returncode and inspected.stdout.strip() == row['instance']+' false'):
+            return stored_control(workflow, operation)
     if inspected.returncode:
         raise ValueError('Workflow service unknown; preserve artifacts and inspect Docker before recovery')
+    if operation == 'cleanup':
+        stopped = re.fullmatch(row['instance']+r' false ([a-f0-9]{64})', inspected.stdout.strip())
+        if not stopped:
+            raise ValueError('Cleanup requires the matching stopped workflow container')
+        return stored_control(workflow, operation, stopped.group(1))
     if inspected.stdout.strip() == row['instance']+' false' and operation == 'recover' and reconciled:
         store = os.environ.get('CX_WORKFLOW_HOST_STORE')
         if not store:

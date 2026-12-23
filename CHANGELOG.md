@@ -5,6 +5,8 @@
 Planned for v2.4.0 (CX-25 issue workflows). The version and release heading are set
 during owner-authorized release preparation.
 
+- Stop finished idle workflow services, keep host status and events available,
+  and add `cx workflows cleanup` to remove stopped terminal containers.
 - Default GitHub workflows to regular merges and use the reviewed PR title
   for merge and squash commits.
 - Bound native dispatcher waits after denied follow-ups and let workers run

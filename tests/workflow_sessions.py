@@ -1,5 +1,6 @@
 """Offline workflow grouping, identity, privacy and detached-launch contract."""
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -179,6 +180,39 @@ class WorkflowTests(unittest.TestCase):
         file = Path(root)/(B+'.service.json')
         file.write_text(json.dumps(dict(schema=1, id=B, instance='a'*32, container='cx-workflow-'+'a'*32)))
         file.chmod(0o600)
+
+    def test_stopped_service_reads_and_cleanup(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, CX_WORKFLOW_HOST_STORE=directory):
+            self.registry(directory)
+            root = Path(directory)/'workflows'/B
+            root.mkdir(parents=True)
+            state, events = root/'state.json', root/'events.jsonl'
+            state.write_text(json.dumps(dict(id=B, status='cancelled')))
+            events.write_text('{"kind":"service-exited"}\n')
+            stopped = SimpleNamespace(returncode=0, stdout='a'*32+' false')
+            missing = SimpleNamespace(returncode=1, stderr='Error: No such object: cx-workflow-example')
+            for response in (stopped, missing):
+                with patch.object(host.subprocess, 'run', return_value=response), patch('sys.stdout', new_callable=io.StringIO) as output:
+                    host.control(directory, 'status', B)
+                    self.assertEqual(json.loads(output.getvalue())['service'], 'stopped')
+                    host.control(directory, 'events', B)
+                    self.assertTrue(output.getvalue().endswith(events.read_text()))
+            cid = 'b'*64
+            inspect = SimpleNamespace(returncode=0, stdout=stopped.stdout+' '+cid)
+            with patch.object(host.subprocess, 'run', side_effect=[inspect, SimpleNamespace(returncode=0)]) as run:
+                host.control(directory, 'cleanup', B)
+                self.assertEqual(run.call_args.args[0], ['docker', 'rm', cid])
+            self.assertTrue(state.exists() and events.exists())
+            for result, status in [('a'*32+' true', 'completed'), ('b'*32+' false', 'completed'), (stopped.stdout, 'paused')]:
+                state.write_text(json.dumps(dict(id=B, status=status)))
+                with patch.object(host.subprocess, 'run', return_value=SimpleNamespace(returncode=0, stdout=result+' '+cid)) as run:
+                    with self.assertRaises(ValueError):
+                        host.control(directory, 'cleanup', B)
+                    self.assertEqual(run.call_count, 1)
+            state.write_text(json.dumps(dict(id=A)))
+            with patch.object(host.subprocess, 'run', return_value=stopped):
+                with self.assertRaisesRegex(ValueError, 'identity'):
+                    host.control(directory, 'events', B)
 
     def test_failed_control_reports_bounded_redacted_error_without_dispatch(self):
         with tempfile.TemporaryDirectory() as directory:
