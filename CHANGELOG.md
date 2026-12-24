@@ -5,6 +5,10 @@
 Planned for v2.4.0 (CX-25 issue workflows). The version and release heading are set
 during owner-authorized release preparation.
 
+- Select owner-only shared environments across projects with `@shared/NAME`
+  and manage them with `cx-env shared` under an exclusive write lock.
+- Detect editable installs pointing at temporary worktrees with `cx-env doctor`
+  and after managed installs. Shared environments reject these references.
 - Share environment stores across clones by origin or name and inspect or
   adopt stores with `cx env which` and `cx env adopt`.
 - Share package downloads across projects and workflow services. Use

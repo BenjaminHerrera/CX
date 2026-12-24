@@ -340,6 +340,46 @@ an environment automatically. Use named environments for package installation.
 System directories are read-only, and `/tmp` in Codex sessions is `noexec`.
 Put executable tools in a named environment rather than `/tmp`.
 
+### Shared environments
+
+Sessions and workflow services mount the owner's shared store read-only at
+`/cx-env-shared`. Every project can read this store. Keep secrets out of it.
+To create or change an environment, first launch a trusted maintenance shell
+with `CX_ENV_SHARED_WRITE=1 cx --shell /path/to/project`. Inside it, run:
+
+```bash
+cx-env shared create tools -c conda-forge python
+cx-env shared install tools -c conda-forge pytest
+cx-env shared list
+cx-env use @shared/tools
+```
+
+Exit and launch normally. Use `CX_ENV_NAME=@shared/tools cx /another/project`
+to reuse the same prefix. The part after `@shared/` follows the project naming
+rules. Both directories are visible to Micromamba. Use `cx-env path @shared/tools`
+for the exact prefix when names coincide. Remove it with `cx-env shared remove tools`
+in a maintenance shell. Each change affects every dependent project. CX takes
+an exclusive, nonblocking lock during managed writes. Wait for other writers
+if the store is busy. Writable mode exposes the whole store to the session
+and its workflow services. Direct package-manager calls bypass the helper's lock.
+
+### Editable installs
+
+Use a virtualenv in the worktree for development dependencies:
+
+```bash
+python -m venv .venv
+.venv/bin/python -m pip install -e .
+```
+
+Keep `.venv/` out of Git. Run `cx-env doctor [NAME]` to inspect the selected
+or named environment, including `@shared/tools`. CX also checks after shared
+creation and installation and after `cx-env run` install or develop commands.
+References into `/workspace`, workflow worktrees or `/cx-env/t` can break when
+a checkout disappears. Project environments warn. Shared checks exit nonzero.
+The check runs after installation and cannot roll it back. Remove the reported
+packages before reuse. For installs outside the helper, run doctor manually.
+
 The included developer instructions ask the agent to explain persistent
 package changes and obtain approval unless you explicitly requested those
 changes. This is an instruction to the agent, not an enforced package-manager
@@ -357,6 +397,8 @@ permission gate. A human running shell commands controls those changes directly.
 | `CX_CODEX_HOME` | Unset | Explicit legacy Codex home; bypasses managed accounts/history |
 | `CX_ENV_STORE` | Unset | Named store override on the host |
 | `CX_ENV_HOME` | `~/.local/share/cx/environments` | Workspace environment stores |
+| `CX_ENV_SHARED_HOME` | `CX_ENV_HOME/shared` | Dedicated owner-only directory for shared environments |
+| `CX_ENV_SHARED_WRITE` | Unset | Set to `1` at launch to enable shared changes |
 | `CX_ENV_NAME` | Saved selection, else `default` | Session environment override |
 | `CX_CONFIG_DIR` | Package `config/` | Directory containing system `config.toml` |
 | `CX_SLURM_CONFIG` | `$XDG_CONFIG_HOME/cx/slurm-servers.json`, else `~/.config/cx/slurm-servers.json` | Host file holding shared directories keyed by SSH alias |

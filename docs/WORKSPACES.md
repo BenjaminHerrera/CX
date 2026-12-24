@@ -86,6 +86,12 @@ cx-env use tools
 cx-env run -- python --version
 ```
 
+To reuse a single environment across unrelated projects, select it in each
+with `cx-env use @shared/tools`. The selection stays in each project's store.
+See [shared environments](USAGE.md#shared-environments) for creation, write
+locking and the worktree-local virtualenv pattern. Run `cx-env doctor` before
+reusing environments built in a temporary checkout.
+
 This creates a persistent named environment for this workspace. Avoid
 Micromamba's base prefix. `cx-env use` sets future selection; it cannot change
 the parent shell's PATH. Use `cx-env run -- COMMAND` now, or restart CX to get

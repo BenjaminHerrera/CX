@@ -325,6 +325,12 @@ for (const [edition, launcher] of [['portable',path.join(fixture,'cx')],['instal
     const which=(dir,extra)=>invoke(['env','which',dir],extra).stdout;
     fs.mkdirSync(first);
     invoke([first]);
+    const shared=edition==='portable'?fixture+'/data/environments/shared':home+'/.local/share/cx/environments/shared';
+    contains(lastRun(),`src=${shared},dst=/cx-env-shared,readonly`);
+    assert.equal(fs.statSync(shared).mode&0o777,0o700);
+    invoke([first],{CX_ENV_NAME:'@shared/tools',CX_ENV_SHARED_WRITE:'1'});
+    assert.ok(lastRun().includes(`type=bind,src=${shared},dst=/cx-env-shared`));
+    contains(lastRun(),'CX_ENV_NAME=@shared/tools');
     const legacy=which(first);
     assert.match(legacy,/Rule: path/);
     for (const [dir,url] of [[first,'git@example.org:team/app.git'],[second,'https://user:fixture-password@EXAMPLE.org/team/app']]) {
@@ -405,6 +411,43 @@ check('cx-env selects environments, rejects invalid names, and preserves session
   const override={env:{...opts.env,CX_ENV_NAME:'other',CX_ENV_SESSION_OVERRIDE:'true'}};
   assert.equal(bash('container/cx-env',['active'],override).stdout.trim(),'other');
   assert.notEqual(bash('container/cx-env',['path','../bad'],{...opts,ok:false}).status,0);
+});
+check('shared selection, locked changes and editable guard',()=>{
+  const shared=path.join(temp,'shared'), store=path.join(temp,'project-env');
+  const base={...env,MAMBA_ROOT_PREFIX:store,CX_ENV_SHARED_HOME:shared};
+  const write={...base,CX_ENV_SHARED_WRITE:'1'};
+  for(const dir of [store,shared]) fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(mockBin,'micromamba'),'#!/bin/bash\nif [[ "$1" == create ]]; then mkdir -p "$4/conda-meta"; fi\n',{mode:0o755});
+  const helper=(args,settings=base,ok=true)=>bash('container/cx-env',args,{env:settings,ok});
+  for(const bad of ['base','../bad','@shared/foo','']) {
+    assert.notEqual(helper(['shared','create',bad],write,false).status,0);
+  }
+  assert.match(helper(['shared','create','tools'],base,false).stderr,/read-only/);
+  helper(['shared','create','tools'],write);
+  assert.match(helper(['shared','list']).stdout,/@shared\/tools/);
+  const locked=run('flock',[shared+'/.lock','bash',path.join(fixture,'container/cx-env'),'shared','install','tools','foo'],{env:write,ok:false});
+  assert.notEqual(locked.status,0);
+  assert.match(locked.stderr,/busy/);
+  const other=path.join(temp,'other-env');
+  fs.mkdirSync(other);
+  for(const root of [store,other]) {
+    const opts={...base,MAMBA_ROOT_PREFIX:root};
+    helper(['use','@shared/tools'],opts);
+    assert.equal(helper(['path'],opts).stdout.trim(),shared+'/envs/tools');
+  }
+  for(const root of [store,shared]) {
+    const site=path.join(root,'envs/tools/lib/python3.12/site-packages');
+    for(const sub of ['../../../conda-meta','demo-1.dist-info']) fs.mkdirSync(path.join(site,sub),{recursive:true});
+    fs.writeFileSync(path.join(site,'demo-1.dist-info/direct_url.json'),JSON.stringify({dir_info:{editable:true},url:'file:///cx-env/workflows/id/worktree/pkg%20dir'}));
+    fs.writeFileSync(path.join(site,'dev.pth'),'/workspace/main/src\n/cx-env/t/test\n');
+    const opts={...write,CX_ENV_NAME:root===store?'tools':'@shared/tools'};
+    for(const args of [['doctor'],['run','pip','install','-e','.']]) {
+      const result=helper(args,opts,false);
+      assert.equal(result.status,root===store?0:1);
+      assert.match(result.stderr,root===store?/WARNING/:/REFUSED/);
+      for(const term of ['demo-1','pkg dir','/workspace/main/src','/cx-env/t/test','worktree-local virtualenv']) assert.ok(result.stderr.includes(term));
+    }
+  }
 });
 check('clean releases exclude runtime data and run after extraction',()=>{
   // Plant workflow runtime data carrying credentials in an ignored checkout path;
