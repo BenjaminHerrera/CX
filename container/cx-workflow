@@ -70,7 +70,7 @@ function atomic(file, value) {
   const directory=fs.openSync(path.dirname(file),'r');try{fs.fsyncSync(directory);}finally{fs.closeSync(directory);}
 }
 function save(state) {
-  if (state.status === 'completed') delete state.error;
+  if (state.status === 'completed') state.error = null;
   if (state.preset) state.issueReport = parentDelivery.issueReport(state);
   state.updated = new Date().toISOString(); atomic(path.join(location(state.id), 'state.json'), state); workflowSessions.publish(state); }
 function journal(state, kind, data = {}) {
@@ -1064,6 +1064,16 @@ function resumeProvenCommit(state){
     commitAndFenceBatch(state,config,info.file,proven.proofs,proven.report);
   }
 }
+function finishImplementation(state) {
+  // Recovery can save the active action during reconciliation, then resume it again.
+  if (state.preset && state.preset.lastImplementation !== state.active.id) {
+    state.preset.rounds = (state.preset.rounds || 0) + 1;
+    state.preset.lastImplementation = state.active.id;
+  }
+  state.implemented = true;
+  state.next = 'review';
+  state.checks = [];
+}
 // A default (exec/print) implementer has no native child proof. Its completion
 // is proven when the native CLI exited 0 with a parsed successful final result,
 // the action was not interrupted, and this record was saved before any commit.
@@ -1432,8 +1442,7 @@ async function run(id) {
           // Ordinary native permissions often cannot commit in the linked worktree, so
           // after a proven completion the runtime commits what the writer left.
           recordRuntimeCommit(state,nativeBatch.runtimeCommit(state.worktree,{message:runtimeMessage(state)}),null);
-          if(state.preset) state.preset.rounds=(state.preset.rounds||0)+1;
-          state.implemented=true;state.next='review';state.checks=[];
+          finishImplementation(state);
         } else {
           state.checks=[];
           const reviewOnly=canReviewOnly(state,head) && state.reviewOnlyHead===head;
@@ -1774,12 +1783,15 @@ async function main(args) {
         let consumed=false;
         try{nativeSpawn.abandonable(state);consumed=true;}catch{}
         if(consumed)error.message='Consumed native worker without validated completion. Only the owner may use --abandon-native after verifying the generation has stopped. '+error.message;
-        if(reverifyError)error.message+='; read-only completion re-verification: '+String(reverifyError.message).slice(0,200);throw error;}if(nativeCompletion){state.implemented=true;state.report=nativeCompletion.report;
-        // A validated single-worker completion whose runtime commit was refused is committed now.
-        if(!state.active.nativeSpawn?.batch&&git(state.worktree,['status','--porcelain']))recordRuntimeCommit(state,nativeBatch.runtimeCommit(state.worktree,{message:runtimeMessage(state)}),null);}
-      // A recorded default implementer result whose runtime commit was refused is committed now.
-      const implemented=abandonment?null:implementerResult(state);
-      if(implemented){state.implemented=true;state.report=implemented.report;if(git(state.worktree,['status','--porcelain']))recordRuntimeCommit(state,nativeBatch.runtimeCommit(state.worktree,{message:runtimeMessage(state)}),null);}
+        if(reverifyError)error.message+='; read-only completion re-verification: '+String(reverifyError.message).slice(0,200);throw error;}
+      const implementation = nativeCompletion || (!abandonment && implementerResult(state));
+      if (implementation) {
+        state.report = implementation.report;
+        // Batch commits are fenced separately by resumeProvenCommit.
+        if (!state.active.nativeSpawn?.batch && git(state.worktree,['status','--porcelain']))
+          recordRuntimeCommit(state,nativeBatch.runtimeCommit(state.worktree,{message:runtimeMessage(state)}),null);
+        finishImplementation(state);
+      }
       const reserved=state.next==='implement'&&!state.active;
       if(reserved)assertImplementationDispatch(state);
       restoreOwnership(state);reconcileNativeStarts(state);for(const row of state.sessions||[])if(['running','starting'].includes(row.status))row.status='interrupted';state.watcher=null;

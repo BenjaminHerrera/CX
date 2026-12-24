@@ -164,6 +164,7 @@ if(process.env.MODE && fs.existsSync(process.env.POST)){
   }else if(prompt.includes('role implementer.')){
     if(mode==='loop' && round===2 && (!prompt.includes('F1') || !prompt.includes('failedCI')))throw Error('missing feedback');
     fs.appendFileSync(mode==='risk'?'auth.js':'out','id\\n');
+    if(process.env.RECOVER)require('node:child_process').execFileSync('git',['config','--unset','user.name']);
     text='private transcript';
   }else{
     if(process.argv.includes('resume')||prompt.includes('private transcript'))throw Error('context leak');
@@ -214,17 +215,31 @@ case " $* " in
   *) exec "${realGit}" "$@";;
 esac`,{mode:0o755});
     fs.writeFileSync(dir+'/npm','#!/bin/sh\ntest "$1" = test\n',{mode:0o755});
-    for (const mode of ['dry', 'ask', 'run','loop','ci','stall','risk','tiny']) {
+    for (const scenario of ['dry', 'ask', 'run','loop','recover','ci','stall','risk','tiny']) {
+      const mode = scenario === 'recover' ? 'loop' : scenario;
       const full = !['dry','ask','run'].includes(mode);
       const ask=mode==='ask'?'yes':'';
       const storage = fs.mkdtempSync(dir + '-storage-');
       try {
         const fixtureEnv = {HOME:dir,PATH:process.env.PATH,GH_PROMPT_DISABLED:'1',ASK:ask,MODE:full?mode:'',
           CX_WORKFLOW_HOME:storage,POST:storage+'/post'};
+        if (scenario === 'recover') fixtureEnv.RECOVER='1';
         execFileSync(process.execPath,[workflow,'issue',...args.filter(x=>x!=='--background' && ((!full&&mode!=='run')||x!=='--dry-run')), '--keep-sessions'],
           {env:fixtureEnv,timeout:15000});
         const id=fs.readdirSync(storage).find(x=>x.length===36);
-        const state=JSON.parse(fs.readFileSync(path.join(storage,id,'state.json')));
+        const readState=()=>JSON.parse(fs.readFileSync(path.join(storage,id,'state.json')));
+        let state=readState();
+        // Refuse each runtime commit after the worker result is durable.
+        if (scenario === 'recover') for (const round of [1,2]) {
+          assert.equal(state.status,'needs-recovery',state.error);
+          assert.match(state.error,/No Git author identity/);
+          git('config','user.name','Fixture');
+          const options={env:fixtureEnv,timeout:15000};
+          execFileSync(process.execPath,[workflow,'recover',id,'--reconciled'],options);
+          assert.equal(readState().preset.rounds,round);
+          execFileSync(process.execPath,[workflow,'run',id],options);
+          state=readState();
+        }
         if (full) {
           const reason=state.issueReport.decisionsNeeded[0] || state.error;
           if (['ci','risk','stall'].includes(mode)) assert.equal(state.status,'blocked',reason);
@@ -236,8 +251,9 @@ esac`,{mode:0o755});
             const rounds=mode==='loop'?2:1;
             const messages=fs.readFileSync(fixtureEnv.POST+'.reviews','utf8').trim().split('\n').map(JSON.parse);
             assert.equal(messages.length,rounds);
+            messages.forEach(({body},i)=>assert.equal(body.split('\n')[0],'[CX reviewer] round '+(i+1)));
             assert.equal(JSON.parse(fs.readFileSync(fixtureEnv.POST+'.pr')).draft,true);
-            assert.equal(state.error,undefined);
+            assert.equal(state.error,null);
             const pushes=fs.readFileSync(fixtureEnv.POST+'.pushes','utf8').trim().split('\n');
             assert.deepEqual(messages.map(x=>x.body.split('\n')[1]),pushes);
             assert.equal(new Set(messages.map(x=>x.body.split('\n')[1])).size,rounds);
