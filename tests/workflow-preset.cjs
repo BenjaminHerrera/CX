@@ -49,6 +49,25 @@ assert.deepEqual(derive(workflow), [{name: 'CI test 1', argv: ['node', 'test.js'
 for (const key of ['strategy', 'services', 'env', 'needs'])
   assert.deepEqual(derive(workflow.replace('    runs-on:', '    ' + key + ': {}\n    runs-on:')), []);
 assert.deepEqual(derive(workflow.replace('node test.js', 'node setup.js')), []);
+for (const [run, argv] of [
+  ['npm run test:unit', ['npm', 'run', 'test:unit']],
+  ['npm run test:integration:ci', ['npm', 'run', 'test:integration:ci']],
+  ['node scripts/run_tests.js', ['node', 'scripts/run_tests.js']],
+  ['python3 scripts/test_api.py', ['python3', 'scripts/test_api.py']],
+  ['node test.js # unit', ['node', 'test.js']],
+]) {
+  for (const paired of [false, true]) {
+    const steps = paired ? 'npm test\n      - run: ' + run : run;
+    const ciChecks = derive(workflow.replace('node test.js', steps));
+    const resolved = plan({offline: false, docs: false, ciChecks});
+    const tests = resolved.checks.filter(check => check.name !== 'diff');
+    assert.deepEqual(tests.map(check => check.argv), paired ? [['npm', 'test'], argv] : [argv]);
+    for (const check of tests) assert.equal(resolved.sources['check.' + check.name], 'ci');
+  }
+}
+for (const run of ['npm run test:$TARGET', 'npm run test:unit && echo done # unit',
+  'node scripts/run_tests.js ${{ secrets.KEY }}', 'node test.js#suffix'])
+  assert.deepEqual(derive(workflow.replace('node test.js', run)), []);
 const long = publicBrief({id:'fixture', preset:{plan:other}, brief:{...scope, objective:'x'.repeat(30000)}});
 assert.ok(Buffer.byteLength(long) < 49152);
 assert.equal(JSON.parse(long.split('```json\n')[1].split('\n```')[0]).objective.length, 30000);

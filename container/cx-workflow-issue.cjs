@@ -114,12 +114,12 @@ function ciCommands(text, required) {
     for (const step of steps.split(/^      - /m).slice(1)) {
       const fields = step.trimEnd().split(/\n        /);
       if (!fields.every(line => /^(?:name|run): /.test(line) && !line.includes('\n'))) continue;
-      const command = fields.find(line => line.startsWith('run: '))?.slice(5).trim();
-      if (!command || !/^[\w./-]+(?: +[\w./=-]+)*$/.test(command)) continue;
+      const command = fields.find(line => line.startsWith('run: '))?.slice(5).replace(/[ \t]#.*$/, '').trim();
+      if (!command || !/^[\w./-]+(?: +[\w./=:-]+)*$/.test(command)) continue;
       const argv = command.split(/ +/);
       const plain = argv.join(' ');
-      if (!/^(?:npm (?:test|run test)|node --test|python3? -m pytest|pytest|cargo test|go test|make test)(?: |$)/.test(plain) &&
-          !/^(?:(?:node|python3?|bash|sh) |\.\/)(?:[\w.-]+\/)*(?:[\w.-]+[.-])?tests?(?:[.-][\w.-]+)?(?: |$)/.test(plain)) continue;
+      if (!/^(?:npm (?:test|run test(?::[\w.-]+)*)|node --test|python3? -m pytest|pytest|cargo test|go test|make test)(?: |$)/.test(plain) &&
+          !/^(?:(?:node|python3?|bash|sh) |\.\/)(?:[\w.-]+\/)*(?:[\w.-]+[._-])?tests?(?:[._-][\w.-]+)?(?: |$)/.test(plain)) continue;
       checks.push({name: 'CI ' + name + ' ' + (checks.length + 1), argv});
     }
   }

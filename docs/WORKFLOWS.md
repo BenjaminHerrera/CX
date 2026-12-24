@@ -52,7 +52,8 @@ and issue closure after review and required checks. Sessions are archived on
 success. CX uses `feature/cx-NN-<slug>` for BenjaminHerrera/CX and
 `cx-workflow/NN-<slug>` elsewhere. Local checks use the offline script through
 `cx-env run --` when available, otherwise recognized test commands from
-required CI jobs. Plain test steps such as `run: node test.js` have source
+required CI jobs. Plain test steps such as `run: node test.js`, `run: npm run test:unit`
+and `run: node scripts/run_tests.js` have source
 `ci`. Discovery skips actions, shell expressions and steps that depend on
 secrets, services, matrix expansion or environment settings. If no local
 test is available, supply one with `--check 'unit=node test.js'` to continue.
