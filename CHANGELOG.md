@@ -5,6 +5,12 @@
 Planned for v2.4.0 (CX-25 issue workflows). The version and release heading are set
 during owner-authorized release preparation.
 
+- Run the CI offline checks locally or in a workflow with
+  `bash scripts/offline-checks.sh all` or select individual groups.
+- Retry reads for up to one minute when a PR still shows the previous
+  branch head after a confirmed push.
+- Report the current status and exit successfully when either resume
+  command finds an already-running workflow consumer.
 - Allow coordinators to approve existing work after CX runs the brief checks
   and requests a fresh review of the same commit.
 - Recover detached workflow checks, honor worker check limits, show redacted

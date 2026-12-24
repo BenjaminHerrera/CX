@@ -588,6 +588,13 @@ await test('service inherits a SIGKILLed consumer shutdown guard before direct p
  const service=require('../container/cx-workflow-service.cjs').startService({root:state.id,id:state.id,instance:'fixture',runtime});
  try{
   const receipt=await service.ready;assert(receipt.consumerStarted);
+  const duplicate=await require('../container/cx-workflow-service.cjs').request(path.join(state.id,'host-control.sock'),'fixture');
+  assert.deepEqual(duplicate,{alreadyRunning:true,status:read().status});
+  const direct=spawnSync(process.execPath,[require.resolve('../container/cx-workflow'),'resume',state.id],{encoding:'utf8'});
+  assert.equal(direct.status,0,direct.stderr);
+  assert.equal(direct.stdout.trim().split('\n').length,1);
+  assert.deepEqual(JSON.parse(direct.stdout),{id:state.id,operation:'resume',ok:true,...duplicate});
+  assert.equal(read().consumer,receipt.consumerPid);
   await workflow.main(['pause',state.id]);
   for(let n=0;n<350&&read().consumer;n++)await new Promise(resolve=>setTimeout(resolve,20));
   assert.equal(fs.readFileSync(path.join(dir,'recovery.lock.held'),'utf8'),String(receipt.consumerPid));
@@ -646,6 +653,10 @@ fi
 if [ "$2" = -i ] && [ "$3" = "${container}" ]; then shift; fi
 if [ "$3" = /usr/local/bin/cx-entrypoint ]; then shift 3; exec "$ENTRY" "$@"; fi
 if [ "$5" = --after-recovery ]; then exit 0; fi
+if [ "$5" = --resume ] && [ "$2" = "cx-workflow-${instance}" ]; then
+ echo '{"alreadyRunning":true,"status":"waiting"}'
+ exit 0
+fi
 [ "$2" = "${container}" ] && [ "$5" = --resume ]
 `,{mode:0o700});
  const run=(options=['--authorize','--resume'],source=candidate)=>spawnSync('python3',[path.resolve(__dirname,'../bin/cx-workflow-host.py'),'control',temp,'revise',state.id,'--brief',source,...options],
@@ -676,6 +687,11 @@ if [ "$5" = --after-recovery ]; then exit 0; fi
  const updated=JSON.parse(fs.readFileSync(file));assert.equal(updated.revision,3);assert.equal(updated.coordinator,state.coordinator);
  assert.equal(updated.brief.objective,valid.objective);
  const args=fs.readFileSync(calls,'utf8');assert(!args.includes(valid.objective)&&!args.includes(candidate));assert.equal(args.match(/--resume/g).length,1);
+ const resumed=spawnSync('python3',[path.resolve(__dirname,'../bin/cx-workflow-host.py'),'control',temp,'resume',state.id],
+  {encoding:'utf8',env:{...settings,CALLS:calls,ENTRY:entry}});
+ assert.equal(resumed.status,0,resumed.stderr);
+ assert.equal(resumed.stdout.trim().split('\n').length,1);
+ assert.deepEqual(JSON.parse(resumed.stdout),{id:state.id,operation:'resume',ok:true,alreadyRunning:true,status:'waiting'});
  fs.unlinkSync(path.join(bin,'docker'));
 });
 await test('explicit brief revisions retain context and pending intents while invalidating acceptance',async()=>{

@@ -101,6 +101,14 @@ older Codex configurations should incorporate the short workflow guidance from
 
 ### Check environment
 
+For CX repository work, the recommended brief check is
+`bash scripts/offline-checks.sh all`. Use
+`{"name":"Offline checks","argv":["bash","scripts/offline-checks.sh","all"]}`
+in the checks array. Setup requires tmux on PATH and may need registry access
+to install the locked MCP test dependencies. If tmux is missing, setup fails
+before running tests. Provision it outside the workflow. See the
+[development guide](DEVELOPMENT.md#local-setup) for focused groups.
+
 Workers can run `cx-workflow checks` from the workflow worktree root to
 reproduce the brief checks with the runtime environment and temporary directory.
 It reports names and exit codes without recording evidence, changing workflow
@@ -898,6 +906,13 @@ without replay. A known asynchronous merge request can resume program-owned
 result polling without another model approval. Missing request IDs or unknown
 outcomes remain blocked until established.
 A paused workflow without an uncertain active action can use `resume ID`.
+If the consumer is already running, both `cx workflows resume ID` and
+`cx-workflow resume ID` report `alreadyRunning` and the current status on one
+line and exit successfully without starting another consumer.
+
+After a confirmed push, CX allows the pull request API up to one minute to
+catch up when it reports the previous branch head. CX rechecks the branch and
+PR identities on every read. Other mismatches stop the workflow.
 Stopped pause/cancel requests persist through repeated recovery of pending remote
 outcomes. Learning that an already-requested merge completed does not reopen a
 cancelled workflow or release a pause. Recovery may confirm that outcome through
