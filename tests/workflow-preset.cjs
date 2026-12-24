@@ -150,6 +150,7 @@ const text=JSON.stringify(process.env.ASK ? {question:'Which output format?'} :
 const thread_id=require('node:crypto').randomUUID();
 fs.writeFileSync(process.env.POST+'.thread',thread_id);
 console.log(JSON.stringify({type:'thread.started',thread_id}));
+console.log(JSON.stringify({type:'turn.completed',usage:{input_tokens:18,output_tokens:4,cached_input_tokens:3}}));
 console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text}}));
 `, {mode:0o755});
     // Replace only the network watcher in a private runtime copy.
@@ -170,6 +171,9 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
         const state=JSON.parse(fs.readFileSync(path.join(storage,id,'state.json')));
         assert.equal(state.status, mode==='dry' ? 'paused' : 'blocked',state.error);
         assert.equal(state.implemented,undefined);
+        assert.ok(state.measurements.coordinator.wallMs >= 0);
+        assert.equal(state.measurements.coordinator.cached,mode==='run' ? null : 3);
+        assert.equal(state.issueReport.measurements.coordinator.input,mode==='run' ? null : 18);
         assert.match(state.issueReport.decisionsNeeded[0],ask ? /Which output/ :
           mode==='dry' ? /posted plan/ : /Which settings/);
         assert.equal(fs.existsSync(fixtureEnv.POST),!ask);

@@ -1241,14 +1241,14 @@ function changeRisk(state, head) {
 
 async function reviewIssue(state, backend, head, events, signal) {
   const p = state.preset;
+  const decision = (action, summary, feedback = '') => ({head, action, summary, feedback});
+  const risk = changeRisk(state,head);
+  if (risk.sensitive) return decision('blocked','How should CX review high-risk path ' + risk.sensitive + '?');
   const snapshot = await backend.publishRound(state, head);
   const ci = snapshot.checks;
   const context = {head, base: state.base, checks: state.checks, ci,
     issue: JSON.parse(fs.readFileSync(path.join(location(state.id),'issue.json'),'utf8')),
     brief: state.brief, ledger: p.ledger || [], diff: 'git diff ' + state.base + ' ' + head};
-  const decision = (action, summary, feedback = '') => ({head, action, summary, feedback});
-  const risk = changeRisk(state,head);
-  if (risk.sensitive) return decision('blocked','How should CX review high-risk path ' + risk.sensitive + '?');
   const failed = failedRequired(p,ci);
   if (failed) return decision('blocked','Three consecutive failures of ' + failed + '. How should CX proceed?');
   if (p.plan.stopAt === 'draft-pr') return decision('approve','Draft published');
