@@ -141,6 +141,23 @@ check('cache override is private, shared and cleared without following links',()
   assert.deepEqual(fs.readdirSync(cache),['.cx-package-cache']);
   assert.notEqual(bash('bin/cx',['cache','clear'],{env:{...env,CX_CACHE_HOME:fixture},ok:false}).status,0);
 });
+check('cache clear leaves unmanaged storage untouched when listing fails',()=>{
+  const cache=path.join(temp,'unmanaged'), tools=path.join(temp,'failed-listing');
+  fs.mkdirSync(cache);
+  fs.mkdirSync(tools);
+  fs.writeFileSync(path.join(cache,'keep'),'original');
+  fs.chmodSync(cache,0o750);
+  fs.writeFileSync(path.join(tools,'find'),`#!/bin/sh
+if [ "$1" = "$CX_CACHE_HOME" ] && [ "$2" = -mindepth ]; then exit 1; fi
+exec /usr/bin/find "$@"
+`,{mode:0o755});
+  const result=bash('bin/cx',['cache','clear'],{env:{...env,CX_CACHE_HOME:cache,PATH:`${tools}:${env.PATH}`},ok:false});
+  assert.notEqual(result.status,0);
+  assert.match(result.stderr,/Cannot inspect CX_CACHE_HOME/);
+  assert.equal(fs.statSync(cache).mode & 0o777,0o750);
+  assert.deepEqual(fs.readdirSync(cache),['keep']);
+  assert.equal(fs.readFileSync(path.join(cache,'keep'),'utf8'),'original');
+});
 check('exec works from the workspace browser without changing prompt arguments',()=>{
   for (const args of [['exec','task'], ['exec','--skip-git-repo-check','task'], ['--model','chosen','exec','task'], ['-c','developer_instructions="test"','exec','task']]) {
     reset(); bash('cx',[project,...args]); const invoked=lastRun();

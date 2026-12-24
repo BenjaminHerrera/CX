@@ -229,7 +229,7 @@ ENVIRONMENT_DOCKER_ARGS=()
 HOST_WORKSPACE_ENV=""
 
 prepare_cache() {
-    local requested="${CX_CACHE_HOME:-$DATA_HOME/cache}" protected marker
+    local requested="${CX_CACHE_HOME:-$DATA_HOME/cache}" protected marker first_entry
     HOST_CACHE="$(realpath -m -- "$requested")"
     [[ "$HOST_CACHE" != / && "$HOST_CACHE" != *,* && "$HOST_CACHE" == "$(realpath -ms -- "$requested")" ]] ||
         die "CX_CACHE_HOME must be a dedicated directory without symlinks or commas."
@@ -243,7 +243,9 @@ prepare_cache() {
     [[ -O "$HOST_CACHE" && ! -L "$HOST_CACHE" ]] || die "CX_CACHE_HOME must be owned by the current user."
     marker="$HOST_CACHE/.cx-package-cache"
     if [[ ! -d "$marker" ]]; then
-        [[ -z "$(find "$HOST_CACHE" -mindepth 1 -maxdepth 1 -print -quit)" || -d "$marker" ]] ||
+        first_entry="$(find "$HOST_CACHE" -mindepth 1 -maxdepth 1 -print -quit)" ||
+            die "Cannot inspect CX_CACHE_HOME."
+        [[ -z "$first_entry" || -d "$marker" ]] ||
             die "Refusing nonempty, unmanaged CX_CACHE_HOME."
         mkdir -p -- "$marker"
     fi
