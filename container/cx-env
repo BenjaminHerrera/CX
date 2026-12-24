@@ -265,6 +265,9 @@ case "$command" in
         name="$(effective_environment)"
         prefix="$(environment_path "$name")"
         [[ -d "${prefix}/conda-meta" ]] || die "environment does not exist: $name"
+        # Bash startup hooks in the child must use this selection even if
+        # cx-env use changed the saved environment after container startup.
+        export CX_ENV_NAME="$name" CX_ENV_PREFIX="$prefix" CX_ENV_AVAILABLE=true
         case " ${*} " in
             *" install "*|*" develop "*)
                 if [[ "$name" == @shared/* ]]; then lock_shared; fi

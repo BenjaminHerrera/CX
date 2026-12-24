@@ -135,6 +135,35 @@ class WorkflowTests(unittest.TestCase):
                                      MAMBA_ROOT_PREFIX=tmp+'/project', CX_ENV_SHARED_HOME=tmp+'/shared'))
                         self.assertEqual(output.strip(), str(prefix/'bin/probe31'))
 
+    def test_run_after_environment_switch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project, shared = Path(tmp)/'project', Path(tmp)/'shared'
+            old, new = project/'envs/tools', shared/'envs/tools'
+            for prefix in [old, new]:
+                (prefix/'conda-meta').mkdir(parents=True)
+                (prefix/'bin').mkdir()
+                (prefix/'bin/probe31').symlink_to('/bin/true')
+            # Simulate micromamba run -p PREFIX activating the requested environment.
+            runner = Path(tmp)/'micromamba'
+            runner.write_text("""#!/bin/sh
+[ "$1" = run ] && [ "$2" = -p ] || exit 1
+export CONDA_PREFIX="$3" PATH="$3/bin:$PATH"
+shift 3
+exec "$@"
+""")
+            runner.chmod(0o700)
+            env = dict(PATH=f'{old}/bin:{tmp}:/usr/bin', HOME=tmp,
+                       MAMBA_ROOT_PREFIX=str(project), CX_ENV_SHARED_HOME=str(shared),
+                       CX_ENV_NAME='tools', CX_ENV_PREFIX=str(old), CX_ENV_AVAILABLE='true',
+                       CX_ENV_SESSION_OVERRIDE='false', CONDA_PREFIX=str(old),
+                       BASH_ENV=str(ROOT/'container/cx-env-profile.sh'))
+            helper = ['bash', str(ROOT/'container/cx-env')]
+            subprocess.check_output([*helper, 'use', '@shared/tools'], env=env)
+            for flags in ['-c', '-lc']:
+                output = subprocess.check_output(
+                    [*helper, 'run', '--', 'bash', flags, 'command -v probe31'], text=True, env=env)
+                self.assertEqual(output.strip(), str(new/'bin/probe31'))
+
     def test_shared_writer_lifetime(self):
         with tempfile.TemporaryDirectory() as tmp:
             shared = Path(tmp)/'shared'
