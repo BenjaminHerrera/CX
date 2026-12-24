@@ -460,7 +460,9 @@ await test('stacked starts isolate ignored artifacts and require a clean idle ac
    try{await workflow.main(['start','--brief',briefFile,'--authorize']);}finally{console.log=output;}
    const folder=path.join(storage,result.id);
    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(folder,'state.json'))).reuse,result.reuse);
-   assert(fs.readFileSync(path.join(folder,'events.jsonl'),'utf8').split('\n').some(line=>line&&JSON.parse(line).kind==='worktree-reuse'));
+   const event=fs.readFileSync(path.join(folder,'events.jsonl'),'utf8').trim().split('\n').map(JSON.parse).find(row=>row.kind==='worktree-reuse');
+   assert(event);
+   assert.deepEqual(event.skipped,result.reuse.skipped);
    return result;
  }
  await assert.rejects(start({status:'running'}),/terminal/);

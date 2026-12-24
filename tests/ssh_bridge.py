@@ -76,6 +76,10 @@ class SessionTests(unittest.TestCase):
         self.pump(lambda: not bridge.pending)
         self.assertEqual(bridge.jobs[key]['exit_code'], 130)
         self.assertTrue(bridge.ready)
+        next_key = str(module.uuid.uuid4())
+        bridge.request(object(), dict(op='submit', command_id=next_key, command='pwd'))
+        self.pump(lambda: not bridge.pending)
+        self.assertIn(os.fsencode(self.home), bridge.jobs[next_key]['output'])
 
     def test_initial_handoff_opens_menu_after_successful_shell_setup(self):
         bridge = self.bridge
