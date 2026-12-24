@@ -1,7 +1,7 @@
 # Issue Workflows Preview
 
 `cx-workflow` runs a scoped local task in a private Git worktree with one native
-coordinator/reviewer conversation and one implementation worker at a time.
+persistent coordinator conversation and one implementation worker at a time.
 The runtime resumes that coordinator only; implementers receive a focused brief
 and accepted project decisions. The default uses independent native exec/print
 conversations. The [Codex native worker preview](#codex-native-worker-preview)
@@ -79,7 +79,22 @@ Use `--owner '{"closeIssue":false}'` for “don't close the issue” or
 `--owner '{"docs":false}'` for “skip the docs check”. The draft stop completes
 on a confirmed draft at the approved commit. The review stop (`--no-merge`)
 waits for CI and coordinator review. The merge stop leaves the issue open.
-The coordinator still performs review directly in this preview.
+After implementation CX publishes the draft. A fresh reviewer on the same CLI
+inspects each HEAD and runs temporary acceptance tests. Each round has one
+journaled PR comment. Only concrete wrong output, failing tests or cited rules
+block. The next reviewer receives a ledger of open, fixed-with-evidence and
+withdrawn findings. A fresh coordinator checks scope and each requirement after
+CI passes. For one low-risk file with up to ten changed lines, reviewer coverage
+evidence and green tests can qualify for automatic acceptance. The report records
+eligibility and use.
+
+Five rounds are allowed by default. A stalled second round, three distinct
+consecutive failures of one required check, or sensitive changes such as SSH,
+authentication, packaging or workflows require dispatcher input. Extend the
+sensitive path prefixes with `sensitivePaths` in `.cx/workflow.toml`.
+The journal records wall milliseconds and available input, output and cached
+token counts per model action. Role totals appear in status, JSON listings
+and watch. Missing counts stay unknown.
 
 ### Issue Reports
 
@@ -339,8 +354,8 @@ Configured checks run before each review after implementation. Acceptance requir
 a coordinator verdict for the exact current commit, a clean worktree and successful
 checks on that SHA. New heads invalidate prior evidence. The coordinator must
 inspect the actual diff and all acceptance criteria; implementer reports cannot
-approve themselves. Three correction rounds are allowed after the initial
-implementation; another rejected review blocks for an owner decision. Failures,
+approve themselves. Manual briefs allow three correction rounds by default after the initial
+implementation. Set `limits.correctionRounds` from 1 to 20 to override the limit. Failures,
 permission/auth/quota restrictions and malformed responses retain state for
 explicit recovery. Bounds are one live native action, no recursive dispatch,
 five minutes per native execution plus bounded metadata reads, one hour per

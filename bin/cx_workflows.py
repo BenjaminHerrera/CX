@@ -395,6 +395,13 @@ def workflow_summary(state, project):
     pr = (state.get('github') or brief.get('github') or {}).get('pr')
     report = state.get('issueReport')
     extra = {}
+    totals = state.get('measurements')
+    if isinstance(totals, dict):
+        extra['measurements'] = {
+            role: {key: values.get(key) if type(values.get(key)) is int else None
+                   for key in ('input', 'output', 'cached', 'wallMs')}
+            for role, values in totals.items()
+            if role in ('coordinator', 'implementer', 'reviewer') and isinstance(values, dict)}
     if isinstance(report, dict):
         counts = report.get('checks') or {}
         summary = dict(outcome=display_text(status, 32), pr=pr if type(pr) is int else None,

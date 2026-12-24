@@ -616,6 +616,8 @@ await test('watcher durable spool retains replay identity and repeated transitio
  const state=fixture();assert(workflow.enqueue(state,replayed[0]));assert(!workflow.enqueue(state,replayed[1]));
 });
 await test('action limits accept only integer seconds in the supported range',()=>{
+ for(const correctionRounds of [1,5,20])workflow.validateBrief({...baseBrief,limits:{correctionRounds}});
+ for(const correctionRounds of [0,21,1.5,'5'])assert.throws(()=>workflow.validateBrief({...baseBrief,limits:{correctionRounds}}),/correctionRounds/);
  for(const checkSeconds of [60,1800,7200])workflow.validateBrief({...baseBrief,limits:{checkSeconds}});
  for(const checkSeconds of [59,7201,60.5,'60',null,true])
   assert.throws(()=>workflow.validateBrief({...baseBrief,limits:{checkSeconds}}),/limits.checkSeconds/);

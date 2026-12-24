@@ -18,7 +18,7 @@ function validateSetting(source, key, value) {
   let ok = false;
   if (Object.hasOwn(choices, key)) ok = choices[key].includes(value);
   if (switches.includes(key)) ok = typeof value === 'boolean';
-  if (key === 'maxRounds') ok = Number.isSafeInteger(value) && value > 0;
+  if (key === 'maxRounds') ok = Number.isSafeInteger(value) && value > 0 && value <= 20;
   if (key === 'branch') ok = validText(value);
   if (lists.includes(key)) ok = Array.isArray(value) && value.every(validText);
   if (key === 'checks') {

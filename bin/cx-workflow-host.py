@@ -510,6 +510,13 @@ def view(operation, store, all_projects, as_json, identity):
         sizes = [max(map(len, column)) for column in zip(*table)]
         lines = [' '.join(value.ljust(size) for value, size in zip(record, sizes)).rstrip()
                  for record in table]
+        if operation == 'watch':
+            for row in rows:
+                if identity or row['running']:
+                    for role, values in row.get('measurements', {}).items():
+                        lines.append(row['shortId'] + ' ' + role + ' ' + ' '.join(
+                            key + '=' + ('unknown' if value is None else str(value))
+                            for key, value in values.items()))
         if identity:
             lines += ['Worker output'] + (tail[-max(1, height-5):] or ['No current output'])
         if live:

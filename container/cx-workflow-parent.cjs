@@ -46,6 +46,8 @@ function issueReport(state) {
   return {
     outcome: state.status, pr: github?.pr || null, mergeSha: github?.merge?.commit || null,
     rounds: state.preset.rounds || 0,
+    measurements: state.measurements || {},
+    smallChange: state.preset.smallChange || null,
     checks: {passed: checks.length - failed.length, failed: failed.length, ci: ci?.successful ?? null},
     failures: [...failed.map(row => clean(row.name)), ...(state.error ? [clean(state.error)] : [])],
     decisionsNeeded: question ? [question] : []
@@ -60,6 +62,7 @@ function reportBody(report, summary) {
       compact[key] = report[key].slice(0,1).map(text => utf8(text,limit));
     if (Buffer.byteLength(JSON.stringify(compact)) <= 500) break;
   }
+  if (Buffer.byteLength(JSON.stringify(compact)) > 500) delete compact.measurements;
   return JSON.stringify(compact);
 }
 

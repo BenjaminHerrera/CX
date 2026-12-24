@@ -127,6 +127,8 @@ function createBackend({execute,git,save,journal,enqueue,redact=value=>value,req
     let bytes=0;for(const [kind,url]of sources)for(const row of await list(url)){
       if (kind === 'issue' && g.writes.some(w => w.kind === 'issue-brief' &&
           w.outcome === 'confirmed' && w.payload.hash === digest(row.body || ''))) continue;
+      if (kind === 'comment' && g.writes.some(w => w.kind === 'review-comment' &&
+          w.outcome === 'confirmed' && w.payload.hash === digest(row.body || ''))) continue;
       const content={id:row.id,kind,at:row.updated_at||row.submitted_at||row.created_at,author:row.user?.login||null,body:redact(String(row.body||'')),state:row.state||null,commit:row.commit_id||null,path:row.path||null};
       const key=kind+':'+row.id+':'+digest(content);if(g.feedbackSeen.includes(key))continue;
       bytes+=Buffer.byteLength(JSON.stringify(content));if(bytes>49152||g.feedbackSeen.length>=4096)throw Error('Feedback exceeds focused inbox limit; owner decision required');
@@ -181,9 +183,37 @@ function createBackend({execute,git,save,journal,enqueue,redact=value=>value,req
     if ((await api('GET', url)).state !== 'open') throw Error('Issue no longer open');
     await write(state, 'issue-brief', {hash}, () => api('POST', url + '/comments', {body}));
   }
+  async function publishRound(state, head) {
+    coordinator(state, 'coordinator');
+    if (!state.preset?.posted || !state.implemented || git(state.worktree,['rev-parse','HEAD']) !== head ||
+        git(state.worktree,['status','--porcelain'])) throw Error('Round requires clean implementation HEAD');
+    await publish(state, head);
+    const snapshot = await reconcile(state);
+    if (!snapshot.pr || snapshot.head !== head || snapshot.state !== 'open')
+      throw Error('Round requires open PR at implementation HEAD');
+    return snapshot;
+  }
+  async function postReview(state, {round, head, body}) {
+    coordinator(state, 'coordinator');
+    const g = state.github;
+    if (!state.preset?.posted || !g.pr || round !== state.preset.rounds ||
+        !body.startsWith('[CX reviewer] round ' + round + '\n') ||
+        Buffer.byteLength(body) > 16384 || redact(body) !== body || closingReferences(body))
+      throw Error('Invalid or unsafe public review');
+    const hash = digest(body);
+    const prior = g.writes.find(w => w.kind === 'review-comment' && w.payload.round === round && w.outcome === 'confirmed');
+    if (prior) {
+      if (prior.payload.hash !== hash) throw Error('Review round already posted with different content');
+      return;
+    }
+    const pr = await findPR(state);
+    if (pr?.head?.sha !== head || pr.state !== 'open') throw Error('PR changed before review');
+    await write(state, 'review-comment', {round, head, hash}, () =>
+      api('POST', base(state) + '/issues/' + g.pr + '/comments', {body}));
+  }
   async function reconcileIntent(state){const g=initialize(state),intent=g.intent;if(!intent)return true;let confirmed=false;
-    if(intent.kind==='issue-brief'){
-      const comments=await list(base(state)+'/issues/'+g.issue+'/comments');
+    if(intent.kind==='issue-brief'||intent.kind==='review-comment'){
+      const comments=await list(base(state)+'/issues/'+(intent.kind==='issue-brief'?g.issue:g.pr)+'/comments');
       confirmed=comments.filter(c=>digest(c.body || '')===intent.payload.hash).length===1;
     }
     else if(intent.kind==='push')confirmed=(await remote(state))===intent.payload.head;
@@ -272,6 +302,6 @@ function createBackend({execute,git,save,journal,enqueue,redact=value=>value,req
     const issue=await api('GET',base(state)+'/issues/'+g.issue);if(issue.state==='closed')return;
     await write(state,'close-issue',{issue:g.issue,head:review.head},()=>api('PATCH',base(state)+'/issues/'+g.issue,{state:'closed'}));
   }
-  return {initialize,postBrief,reconcile,reconcileIntent,advance,finish,api,list,requirements};
+  return {initialize,postBrief,publishRound,postReview,reconcile,reconcileIntent,advance,finish,api,list,requirements};
 }
 module.exports={closingReferences,validateGitHub,createBackend,ghTransport,parseResponse,GitHubError};

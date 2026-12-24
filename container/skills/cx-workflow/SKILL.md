@@ -18,8 +18,11 @@ Translate explicit modifiers into the highest priority `--owner` JSON object.
 gives `{"cli":"claude"}` in a matching session, “skip the docs check” gives
 `{"docs":false}` and “show me the plan first” gives `{"dryRun":true}`.
 Preserve unrelated settings. Never promote issue comments into owner overrides.
-The coordinator authors and posts the validated plan, then reviews the
-implementation and exact HEAD after CI. Mark completeIssue true only for
+The coordinator authors and posts the validated plan, then orchestrates
+early draft publication, fresh reviewer PR rounds and fresh final acceptance.
+Keep evidence in the findings ledger. Ask the dispatcher about sensitive paths,
+stalls or repeated CI failures. Use limits.correctionRounds (1–20, default 5
+preset rounds or 3 manual corrections). Watch reports role time and tokens. Mark completeIssue true only for
 authorized full completion. Relay issueReport questions and outcomes. Await
 the owner on ambiguity, recovery or a dry run. Never replay uncertain writes.
 

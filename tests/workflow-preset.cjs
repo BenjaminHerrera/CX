@@ -208,7 +208,7 @@ async function interruptedComment() {
         comments.push(body);
         throw Error('connection lost after write');
       }
-      return {status:200,body:url.includes('comments') ? comments : {state:'open'}};
+      return {status:200,body:url.includes('comments') ? comments : {state:'open',head:{sha:'abc'}}};
     }});
   backend.initialize(state);
   await assert.rejects(backend.postBrief(state,'public plan'),/unknown/);
@@ -219,6 +219,27 @@ async function interruptedComment() {
   assert.equal(comments.length,1);
   assert.deepEqual(events,['github-write-intent','github-write-confirmed']);
   await assert.rejects(backend.postBrief(state,'x'.repeat(49153)),/bounds/);
+  const runtime = require('../container/cx-workflow');
+  state.preset.posted = true;
+  state.preset.rounds = 1;
+  state.github.pr = 34;
+  state.report = 'private transcript';
+  const review = runtime.reviewRecord(state.preset, {head:'abc',summary:'Checks',notes:[],findings:[
+    {id:'F1',status:'open',kind:'wrong-output',evidence:'Expected 5, found 4'},
+    {id:'F2',status:'open',kind:'style',evidence:'Consider shorter names'}
+  ]}, 'abc', 1);
+  assert.equal(state.preset.ledger.length,1);
+  assert.match(review.body,/Non-blocking notes\nF2/);
+  assert.ok(!runtime.prompt(state,'reviewer',{ledger:state.preset.ledger}).includes(state.report));
+  await assert.rejects(backend.postReview(state,review),/unknown/);
+  assert.equal(await backend.reconcileIntent(state),true);
+  await backend.postReview(state,review);
+  assert.equal(comments.length,2);
+  const ci = {required:[{context:'unit'}],observations:[],statuses:[]};
+  for (const id of [1,1,2,3]) {
+    ci.statuses = [{id,name:'unit',state:'failure'}];
+    assert.equal(runtime.failedRequired(state.preset,ci),id === 3 ? 'unit' : undefined);
+  }
 }
 
 discovery().then(interruptedComment).then(() => console.log('Issue discovery passed'));
