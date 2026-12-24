@@ -16,6 +16,58 @@ Use `Refs #25` for this work. A local workflow completes with reviewed artifacts
 a draft and merge only under its accepted scoped authority. This feature branch
 still does not establish completion or closure of the entire CX-25 issue.
 
+## Start From a GitHub Issue
+
+Inside the selected CX CLI session, run this from the repository root.
+
+```sh
+cx-workflow issue 33 --authorize --background --parent-current
+```
+
+Use `--project DIR` to select another checkout and `--repo OWNER/REPO` to
+verify its GitHub origin. The command resolves the latest default branch
+commit, reads the open issue and comments, and starts one coordinator. Its
+first turn writes a brief using the discussion, repository instructions and
+linked repository Markdown files at that commit. Ambiguous scope or missing
+testable acceptance criteria block publication and implementation. Inspect
+`cx-workflow status ID` for the question and use an authorized narrative
+revision to clarify scope before resuming.
+
+**Authorization includes a public issue comment** containing the validated
+brief, checks, plan and override sources. Keep commands and descriptions
+suitable for public posting. The private workflow record retains the brief
+and write journal. An uncertain post requires reconciliation. CX looks for
+the exact comment before continuing. With `--dry-run`, the workflow pauses
+after posting. Use `cx-workflow resume ID` only after the owner agrees.
+
+The default authorizes implementation, checks, push, draft PR, regular merge
+and issue closure after review and required checks. Sessions are archived on
+success. CX uses `feature/cx-NN-<slug>` for BenjaminHerrera/CX and
+`cx-workflow/NN-<slug>` elsewhere. Local checks use the offline script through
+`cx-env run --` when available, otherwise recognized test commands from
+required CI jobs. The docs check runs when available and the diff check
+always runs.
+
+### Issue Overrides
+
+Higher priority wins in this order.
+
+1. Explicit owner modifiers passed as JSON through `--owner`.
+2. Flags such as `--no-merge`, `--stop-at draft-pr|review|merge`,
+   `--cli codex|claude`, `--max-rounds N`, `--keep-sessions`,
+   `--check 'unit=npm test'` and `--dry-run`. Select the matching CLI session.
+3. Explicit issue process notes such as “don't merge” or a fenced
+   `cx-workflow` TOML block.
+4. Committed `.cx/workflow.toml` at the resolved base.
+5. Host TOML defaults selected by the absolute `CX_WORKFLOW_DEFAULTS` path.
+6. Built-in defaults.
+
+For example, set `maxRounds = 7` and `sensitivePaths = ["infra/"]` on separate
+lines in the project file. Checks accumulate by name. Only explicit owner
+or issue instructions can lift standing exclusions for releases, version
+changes, wiki publication, deployment, CI or repository settings and
+security-sensitive paths. Issue notes cannot supply executable commands.
+
 ## Start a Local Task
 
 Save a private JSON brief outside the project, for example:

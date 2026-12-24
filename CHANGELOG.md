@@ -5,6 +5,9 @@
 Planned for v2.4.0 (CX-25 issue workflows). The version and release heading are set
 during owner-authorized release preparation.
 
+- Start a container workflow from a GitHub issue with a coordinator-authored
+  brief and a journaled public plan comment.
+- Resolve issue workflow overrides and pause after posting with `--dry-run`.
 - Install, upgrade and uninstall CX through a symlinked `PREFIX/share/cx`.
 - Allow symlinked parents for the package cache and shared environment store
   while rejecting symlinks at the store itself.

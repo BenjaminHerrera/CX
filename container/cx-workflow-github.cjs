@@ -125,6 +125,8 @@ function createBackend({execute,git,save,journal,enqueue,redact=value=>value,req
     if(g.issue)sources.push(['issue',root+'/issues/'+g.issue+'/comments']);
     if(g.pr)sources.push(['comment',root+'/issues/'+g.pr+'/comments'],['review',root+'/pulls/'+g.pr+'/reviews'],['review-comment',root+'/pulls/'+g.pr+'/comments']);
     let bytes=0;for(const [kind,url]of sources)for(const row of await list(url)){
+      if (kind === 'issue' && g.writes.some(w => w.kind === 'issue-brief' &&
+          w.outcome === 'confirmed' && w.payload.hash === digest(row.body || ''))) continue;
       const content={id:row.id,kind,at:row.updated_at||row.submitted_at||row.created_at,author:row.user?.login||null,body:redact(String(row.body||'')),state:row.state||null,commit:row.commit_id||null,path:row.path||null};
       const key=kind+':'+row.id+':'+digest(content);if(g.feedbackSeen.includes(key))continue;
       bytes+=Buffer.byteLength(JSON.stringify(content));if(bytes>49152||g.feedbackSeen.length>=4096)throw Error('Feedback exceeds focused inbox limit; owner decision required');
@@ -166,8 +168,25 @@ function createBackend({execute,git,save,journal,enqueue,redact=value=>value,req
     }finally{writingState=null;}
     if(!await reconcileIntent(state)&&!(kind==='merge'&&g.intent?.request&&['pending','enqueued'].includes(g.intent.request.status)))throw Error('GitHub '+kind+' result unconfirmed; explicit recovery required');
   }
+  async function postBrief(state, body) {
+    coordinator(state, 'coordinator');
+    const g = state.github;
+    if (!state.preset?.authored || !g.issue || !state.authorizedAt || state.preset.posted)
+      throw Error('Issue brief posting requires an authorized preset');
+    if (Buffer.byteLength(body) > 49152 || redact(body) !== body)
+      throw Error('Public brief exceeds bounds or contains sensitive content');
+    const hash = digest(body);
+    if (g.writes.some(w => w.kind === 'issue-brief' && w.outcome === 'confirmed' && w.payload.hash === hash)) return;
+    const url = base(state) + '/issues/' + g.issue;
+    if ((await api('GET', url)).state !== 'open') throw Error('Issue no longer open');
+    await write(state, 'issue-brief', {hash}, () => api('POST', url + '/comments', {body}));
+  }
   async function reconcileIntent(state){const g=initialize(state),intent=g.intent;if(!intent)return true;let confirmed=false;
-    if(intent.kind==='push')confirmed=(await remote(state))===intent.payload.head;
+    if(intent.kind==='issue-brief'){
+      const comments=await list(base(state)+'/issues/'+g.issue+'/comments');
+      confirmed=comments.filter(c=>digest(c.body || '')===intent.payload.hash).length===1;
+    }
+    else if(intent.kind==='push')confirmed=(await remote(state))===intent.payload.head;
     else if(intent.kind==='draft-pr'){const pr=await findPR(state);confirmed=!!pr&&(pr.body||'').includes(marker(state))&&pr.head?.sha===intent.payload.head;}
     else if(intent.kind==='ready'){const pr=await findPR(state);confirmed=!!pr&&!pr.draft&&pr.head?.sha===intent.payload.head;}
     else if(intent.kind==='merge'){const pr=await findPR(state);confirmed=!!pr&&pr.merged&&pr.head?.sha===intent.payload.head&&fullSha(pr.merge_commit_sha);
@@ -246,6 +265,6 @@ function createBackend({execute,git,save,journal,enqueue,redact=value=>value,req
     const issue=await api('GET',base(state)+'/issues/'+g.issue);if(issue.state==='closed')return;
     await write(state,'close-issue',{issue:g.issue,head:review.head},()=>api('PATCH',base(state)+'/issues/'+g.issue,{state:'closed'}));
   }
-  return {initialize,reconcile,reconcileIntent,advance,finish,api,list,requirements};
+  return {initialize,postBrief,reconcile,reconcileIntent,advance,finish,api,list,requirements};
 }
 module.exports={closingReferences,validateGitHub,createBackend,ghTransport,parseResponse,GitHubError};

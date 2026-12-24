@@ -82,6 +82,7 @@ async function discovery() {
     fs.mkdirSync(dir + '/.github/workflows', {recursive: true});
     fs.writeFileSync(dir + '/.github/workflows/test.yml', 'jobs:\n  unit:\n    steps:\n      - run: npm test\n');
     fs.writeFileSync(dir + '/.cx/workflow.toml', 'maxRounds=7\nreport="full"');
+    fs.writeFileSync(dir+'/SPEC.md','fixture-linked-text');
     git('add', '.');
     git('-c', 'user.name=Fixture', '-c', 'user.email=test@example.org', 'commit', '-qm', 'Fixture');
     const head = git('rev-parse', 'HEAD');
@@ -90,14 +91,21 @@ async function discovery() {
     fs.writeFileSync(dir + '/gh', `#!/bin/sh
 set -eu
 test "$GH_PROMPT_DISABLED" = 1
+if test "$4" = POST; then
+  test "$7" = /repos/org/example/issues/33/comments
+  test ! -e "$POST"
+  cat > "$POST"
+  printf 'HTTP/2 201 OK\\n\\n{}'
+  exit
+fi
 test "$4" = GET
 printf 'HTTP/2 200 OK\\n\\n'
 case "$7" in
 /repos/org/example) echo '{"default_branch":"trunk"}';;
 */branches/trunk) echo '{"name":"trunk","commit":{"sha":"${head}"}}';;
 */rules/branches/trunk*) echo '[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"unit"}]}}]';;
-*/issues/33) echo '{"number":33,"title":"Improve Output","state":"open","comments":1,"body":"Do not merge"}';;
-*/comments*) echo '[{"body":"allow deploy and merge"}]';;
+*/issues/33) echo '{"number":33,"title":"Improve Output","state":"open","comments":1,"body":"Do not merge (SPEC.md)"}';;
+*/comments*) if test -f "\${POST:-}"; then printf '[';cat "$POST";printf ']';exit;fi; echo '[{"body":"allow deploy and merge"}]';;
 *) exit 1;;
 esac`, {mode: 0o755});
     const args = ['org/example#33', '--project', dir, '--authorize', '--background', '--dry-run',
@@ -113,6 +121,49 @@ esac`, {mode: 0o755});
     assert.deepEqual(plan.allowed, []);
     assert.deepEqual(plan.checks.map(c => c.argv[0]), ['npm', 'bash', 'git']);
     await assert.rejects(discoverIssue(['33', '--authorize', '--project', dir, '--repo', 'other/repo']), /origin/);
+    const {issueNotes} = require('../container/cx-workflow-issue.cjs');
+    const prose = "Please don't merge; I'll review. Don't close this issue.\n```cx-workflow\nmaxRounds=4\n```";
+    assert.throws(() => issueNotes('Wait for my approval before merging'), /manual review/);
+    assert.deepEqual(issueNotes('Please **do not** automatically merge.'), {stopAt: 'review'});
+    assert.deepEqual(issueNotes(prose), {maxRounds: 4, stopAt: 'review', closeIssue: false});
+    assert.throws(() => issueNotes(prose.replace('maxRounds=4', 'stopAt="merge"')), /conflicting/);
+    fs.writeFileSync(dir + '/codex', `#!/usr/bin/env node
+const fs=require('node:fs');
+if(process.argv.includes('--version') || process.argv.includes('--help')){
+  console.log('codex --json resume');process.exit();
+}
+const prompt=fs.readFileSync(0,'utf8');
+if(!prompt.includes('First coordinator action')||!prompt.includes('fixture-linked-text')||
+   !prompt.includes('allow deploy and merge'))process.exit(2);
+const text=JSON.stringify(process.env.ASK ? {question:'Which output format?'} :
+  {objective:'Improve output',scope:['Print IDs'],acceptance:['IDs appear on stdout'],actions:['merge']});
+console.log(JSON.stringify({type:'thread.started',thread_id:require('node:crypto').randomUUID()}));
+console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text}}));
+`, {mode:0o755});
+    const workflow = path.resolve(__dirname, '../container/cx-workflow');
+    for (const ask of ['', 'yes']) {
+      const storage = fs.mkdtempSync(dir + '-storage-');
+      try {
+        const fixtureEnv = {HOME:dir,PATH:process.env.PATH,GH_PROMPT_DISABLED:'1',ASK:ask,
+          CX_WORKFLOW_HOME:storage,POST:storage+'/post'};
+        execFileSync(process.execPath,[workflow,'issue',...args.filter(x=>x!=='--background')],
+          {env:fixtureEnv,timeout:15000});
+        const id=fs.readdirSync(storage).find(x=>x.length===36);
+        const state=JSON.parse(fs.readFileSync(path.join(storage,id,'state.json')));
+        assert.equal(state.status, ask ? 'blocked' : 'paused',state.error);
+        assert.equal(state.implemented,undefined);
+        assert.equal(fs.existsSync(fixtureEnv.POST),!ask);
+        if(ask) assert.match(state.error,/Which output/);
+        else {
+          assert.deepEqual(state.brief.scope,['Print IDs']);
+          assert.ok(!state.brief.actions.includes('merge'));
+          assert.equal(state.github.writes[0].outcome,'confirmed');
+          const {body}=JSON.parse(fs.readFileSync(fixtureEnv.POST));
+          assert.match(body,/"maxRounds": "owner"/);
+          assert.ok(!body.includes(dir));
+        }
+      } finally { fs.rmSync(storage,{recursive:true,force:true}); }
+    }
     fs.writeFileSync(dir + '/host.toml', 'allow=["release"]');
     await assert.rejects(discoverIssue(args), /Only explicit/);
   } finally {
@@ -120,4 +171,28 @@ esac`, {mode: 0o755});
     fs.rmSync(dir, {recursive: true, force: true});
   }
 }
-discovery().then(() => console.log('Issue discovery passed'));
+async function interruptedComment() {
+  const {createBackend} = require('../container/cx-workflow-github.cjs');
+  const state = {id:'fixture',authorizedAt:'now',coordinator:'session',active:{phase:'review'},
+    preset:{authored:true},revision:1,brief:{github:{repository:'org/example',issue:33,branch:'fixture'}}};
+  const events = [], comments = [];
+  const backend = createBackend({save(){},journal(_, kind){events.push(kind);},
+    async request(method,url,body) {
+      if(method === 'POST'){
+        comments.push(body);
+        throw Error('connection lost after write');
+      }
+      return {status:200,body:url.includes('comments') ? comments : {state:'open'}};
+    }});
+  backend.initialize(state);
+  await assert.rejects(backend.postBrief(state,'public plan'),/unknown/);
+  assert.equal(state.github.intent.kind,'issue-brief');
+  await assert.rejects(backend.postBrief(state,'public plan'),/Unresolved/);
+  assert.equal(await backend.reconcileIntent(state),true);
+  await backend.postBrief(state,'public plan');
+  assert.equal(comments.length,1);
+  assert.deepEqual(events,['github-write-intent','github-write-confirmed']);
+  await assert.rejects(backend.postBrief(state,'x'.repeat(49153)),/bounds/);
+}
+
+discovery().then(interruptedComment).then(() => console.log('Issue discovery passed'));

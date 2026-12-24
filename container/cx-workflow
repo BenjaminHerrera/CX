@@ -16,8 +16,10 @@ const nativeBatch=require('./cx-workflow-native-batch.cjs');
 const LIMIT = 256 * 1024;
 // Native JSON includes tool events as well as the final answer; keep a separate hard wire bound.
 const NATIVE_STREAM_LIMIT = 2 * 1024 * 1024;
+const preset = require('./cx-workflow-issue.cjs');
 const terminal = new Set(['completed', 'cancelled', 'blocked', 'needs-recovery']);
-const usage = `Usage: cx-workflow validate --brief FILE
+const usage = `Usage: cx-workflow issue NN [--repo OWNER/REPO] [--project DIR] [--dry-run] --authorize [--background]
+       cx-workflow validate --brief FILE
        cx-workflow start --brief FILE --authorize [--background] [--parent-target FILE | --parent-current]
        cx-workflow parent register ID (--target FILE | --current) --authorize
        cx-workflow parent run|status|stop ID | parent recover ID --reconciled
@@ -339,6 +341,12 @@ function revisionBrief(state, value, narrativeOnly=false) {
   return brief;
 }
 function reviseState(state,brief) {
+  if (state.preset && !state.preset.posted) {
+    if (state.status !== 'blocked' || state.preset.authored) throw Error('Issue planning must finish before revision');
+    revisionBrief(state, brief, true);
+    if (state.preset.plan.exclusions.some(item => !brief.exclusions.includes(item)))
+      throw Error('Issue clarification cannot remove resolved exclusions');
+  }
   const revisions=path.join(location(state.id),'revisions');privateDir(revisions);atomic(path.join(revisions,String(state.revision)+'.json'),{revision:state.revision,brief:state.brief,acceptance:state.accepted||null,at:state.updated});
   state.brief=brief;state.revision++;state.accepted=null;state.checks=[];delete state.reviewOnlyHead;if(state.github)state.github.review=null;
   state.status=state.active||state.github?.intent?'needs-recovery':'paused';state.next='review';state.dispatch=null;journal(state,'brief-revised',{revision:state.revision,authorization:'owner --authorize'});save(state);
@@ -727,6 +735,7 @@ function prompt(state, role, context) {
     instructions += `\nOriginal instruction source: ${source.path} (SHA256 ${source.digest}). Read through permitted native tools, honoring managed exclusions and permission policy; report a blocker if required instructions cannot be accessed.\n`;
   }
   if(Buffer.byteLength(instructions)>65536)throw Error('Applicable instructions exceed focused handoff limit');
+  if(context.authorIssue)return instructions + preset.authorPrompt(context.authorIssue, state.preset.plan);
   if(role==='dispatcher'){
     const claude=state.brief.platform==='claude';
     const wait='Follow-up messages to running children are unavailable and denied. After dispatch, only wait for final results. Workers can reproduce runtime checks with cx-workflow checks.';
@@ -977,6 +986,7 @@ async function native(state, role, context, signal) {
     participant.status=coordinating?'waiting':'completed';save(state);
     if(role==='coordinator'){
       let decision;try{decision=JSON.parse(text);}catch{throw Error('Invalid coordinator JSON response');}
+      if(context.authorIssue)return decision;
       if(!['implement','revise','wait','approve','blocked'].includes(decision.action)||!/^[a-f0-9]{40,64}$/.test(decision.head||'')||typeof decision.summary!=='string'||decision.summary.length>4000||typeof decision.feedback!=='string'||decision.feedback.length>8000)throw Error('Invalid coordinator decision');
       return decision;
     }
@@ -1131,15 +1141,55 @@ function enqueue(state, event) {
   const safe=JSON.parse(JSON.stringify(event),(field,value)=>typeof value==='string'?redact(value):value);
   state.seen.push(key);state.pending.push({key,event:safe});save(state);journal(state,'event-pending',{key});return true;
 }
+function correctionLimit(state) {
+  return state.preset ? state.preset.plan.maxRounds - 1 : 3;
+}
 function assertImplementationDispatch(state) {
   const dispatch=state.dispatch;
   assertNoGitLocks(state);
   if(!dispatch || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(dispatch.reviewAction||'') ||
       dispatch.head!==git(state.worktree,['rev-parse','HEAD']) || dispatch.revision!==state.revision ||
       !state.coordinator || dispatch.coordinator!==state.coordinator || dispatch.corrections!==state.corrections ||
-      !Number.isSafeInteger(dispatch.corrections) || dispatch.corrections<0 || dispatch.corrections>3 || state.github?.intent)
+      !Number.isSafeInteger(dispatch.corrections) || dispatch.corrections<0 || dispatch.corrections>correctionLimit(state) || state.github?.intent)
     throw Error('Implementation dispatch is missing or stale; owner reconciliation or brief revision is required');
 }
+async function prepareIssue(state, backend, signal) {
+  const {id, preset: progress} = state;
+  state.active = {id: randomUUID(), phase: 'review', head: state.base, events: []};
+  save(state);
+  journal(state, 'action-start', {...state.active, purpose: 'issue-brief'});
+  if (!progress.authored) {
+    const authorIssue = JSON.parse(fs.readFileSync(path.join(location(id), 'issue.json'), 'utf8'));
+    if (state.revision > 1) {
+      const {scope, objective, acceptance, decisions, exclusions, constraints} = state.brief;
+      authorIssue.ownerClarification = {scope, objective, acceptance, decisions, exclusions, constraints};
+      delete state.error;
+    }
+    const response = await native(state, 'coordinator', {authorIssue, head: state.base}, signal);
+    if (git(state.worktree, ['rev-parse','HEAD']) !== state.base || git(state.worktree, ['status','--porcelain']))
+      throw Error('Worktree changed during issue planning');
+    try {
+      state.brief = validateBrief(preset.authoredBrief(state.brief, response));
+    } catch (error) {
+      state.status = 'blocked';
+      state.error = redact(error.message).slice(0, 1000);
+      journal(state, 'issue-question', {question: state.error});
+      state.active = null;
+      save(state);
+      return;
+    }
+    progress.authored = true;
+    save(state);
+    journal(state, 'issue-authored', {digest: briefDigest(state.brief)});
+  }
+  await backend.postBrief(state, preset.publicBrief(state));
+  progress.posted = true;
+  if (progress.plan.dryRun) state.status = 'paused';
+  journal(state, 'action-complete', {id: state.active.id, status: state.status});
+  state.active = null;
+  save(state);
+}
+
 async function run(id) {
   if(fs.existsSync(path.join(location(id),'host-restart.json')))throw Error('Workflow service restarted; explicit recover --reconciled is required');
   assertIdentity(read(id));
@@ -1167,6 +1217,10 @@ async function run(id) {
     prepareWorkflowTemp(state);
     state.consumer = process.pid;state.consumerIdentity=parentDelivery.processIdentity();save(state);
     if(state.brief.github){backend=createBackend({execute,git,save,journal,enqueue,redact,signal:stop.signal,shouldStop:()=>{if(fs.existsSync(path.join(location(id),'control.json'))){stop.abort();return true;}return false;}});backend.initialize(state);}
+    if (state.preset && !state.preset.posted) {
+      await prepareIssue(state, backend, stop.signal);
+      if (state.status !== 'ready') return state;
+    }
     drain();
     const watchArgs=state.brief.watch||(backend?['github','--repo',state.github.repository,'--branch',state.github.branch,...(state.github.issue?['--issue',String(state.github.issue)]:[])]:null);
     if(watchArgs) {
@@ -1256,7 +1310,7 @@ async function run(id) {
             }else{state.status='waiting';state.next='review';}
           }
           else {
-            if(state.implemented && ++state.corrections > 3) {state.status='blocked';state.error='Correction round limit reached';}
+            if(state.implemented && ++state.corrections > correctionLimit(state)) {state.status='blocked';state.error='Correction round limit reached';}
             else {state.next='implement';state.status='ready';state.dispatch={reviewAction:state.active.id,head,revision:state.revision,coordinator:state.coordinator,corrections:state.corrections,...(decision.assignments!==undefined?{assignments:nativeBatch.assignments(decision.assignments,state.brief)}:{})};}
           }
         }
@@ -1356,11 +1410,24 @@ async function main(args) {
     const brief=validateBrief(JSON.parse(fs.readFileSync(args[index+1],'utf8')));
     console.log(JSON.stringify({brief,base:git(brief.repository,['rev-parse',brief.base+'^{commit}']),instructions:instructionSources(fs.realpathSync(brief.repository))},null,2));return;
   }
-  if(command==='start') {
+  if(command==='start' || command==='issue') {
     if(process.env.CX_WORKFLOW_ID)throw Error('Nested workflows are not supported');
     if(!args.includes('--authorize'))throw Error('Explicit --authorize is required; discussion does not launch workers');
-    const index=args.indexOf('--brief');if(index<0 || !args[index+1])throw Error('Provide --brief FILE');
-    const brief=validateBrief(JSON.parse(fs.readFileSync(args[index+1],'utf8')));
+    let issue, brief;
+    if (command === 'issue') {
+      issue = await preset.discoverIssue(args.slice(1));
+      if (Buffer.byteLength(JSON.stringify(issue.plan)) > 32768) throw Error('Issue plan too large');
+      const {background, parentTarget, parentCurrent} = issue.invocation;
+      args = [...(background ? ['--background'] : []), ...(parentCurrent ? ['--parent-current'] : []),
+        ...(parentTarget ? ['--parent-target', parentTarget] : [])];
+      brief = preset.initialBrief(issue);
+      if (process.env.CX_AGENT && process.env.CX_AGENT !== brief.platform)
+        throw Error('Select the resolved issue CLI before launch');
+      if (redactEnv(JSON.stringify(issue)) !== JSON.stringify(issue)) throw Error('Issue input contains a credential');
+    } else {
+      const index=args.indexOf('--brief');if(index<0 || !args[index+1])throw Error('Provide --brief FILE');
+      brief=validateBrief(JSON.parse(fs.readFileSync(args[index+1],'utf8')));
+    }
     const parentIndex=args.indexOf('--parent-target'),parentCurrent=args.includes('--parent-current');let parentTarget,parentPreflight;
     if(parentCurrent&&parentIndex>=0||args.filter(x=>x==='--parent-current').length>1)throw Error('Choose --parent-current or --parent-target FILE');
     if(parentCurrent||parentIndex>=0){if(!args.includes('--background')||parentIndex>=0&&!args[parentIndex+1])throw Error('Parent setup requires --background and --parent-current or --parent-target FILE');if(parentIndex>=0)parentTarget=parentDelivery.readTarget(args[parentIndex+1]);}
@@ -1386,6 +1453,10 @@ async function main(args) {
     try {
       const ownerFd=fs.openSync(ownership,'wx',0o600);fs.closeSync(ownerFd);
       privateDir(dir);fs.writeFileSync(ownership,identity);
+      if (issue) {
+        state.preset = {plan: issue.plan, authored: false, posted: false};
+        atomic(path.join(dir, 'issue.json'), issue.context);
+      }
       save(state);
       if(parentTarget||parentCurrent){try{await parentDelivery.register(state,parentTarget,captureIdentity,{authorize:true,current:parentCurrent,prepared:parentPreflight});}catch(error){state.status='needs-recovery';state.error='Parent setup refused before workflow dispatch: '+error.message;save(state);throw error;}}
       try {
