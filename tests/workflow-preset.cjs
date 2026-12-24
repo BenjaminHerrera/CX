@@ -77,6 +77,7 @@ async function discovery() {
     process.env = {...env, PATH: dir + ':' + env.PATH, CX_WORKFLOW_DEFAULTS: dir + '/host.toml'};
     const git = (...args) => execFileSync('git', args, {cwd: dir, encoding: 'utf8'}).trim();
     git('init', '-q', '-b', 'trunk');
+    git('config','user.name','Fixture'); git('config','user.email','test@example.org');
     git('remote', 'add', 'origin', 'https://github.com/org/example.git');
     fs.mkdirSync(dir + '/.cx');
     fs.mkdirSync(dir + '/.github/workflows', {recursive: true});
@@ -92,6 +93,10 @@ async function discovery() {
 set -eu
 test "$GH_PROMPT_DISABLED" = 1
 if test "$4" = POST; then
+  case "$7" in
+    */pulls) cat > "$POST.pr"; printf 'HTTP/2 201 OK\\n\\n{"number":34}'; exit;;
+    */issues/34/comments) cat >> "$POST.reviews"; echo >> "$POST.reviews"; printf 'HTTP/2 201 OK\\n\\n{}'; exit;;
+  esac
   test "$7" = /repos/org/example/issues/33/comments
   test ! -e "$POST"
   cat > "$POST"
@@ -100,11 +105,22 @@ if test "$4" = POST; then
 fi
 test "$4" = GET
 case "$7" in
-*/git/ref/heads/*) printf 'HTTP/2 404 Missing\\n\\n{}'; exit;;
+*/git/ref/heads/*) if test -f "$POST.sha"; then printf 'HTTP/2 200 OK\\n\\n{"object":{"sha":"%s"}}' "$(cat "$POST.sha")";exit;fi; printf 'HTTP/2 404 Missing\\n\\n{}'; exit;;
 esac
 printf 'HTTP/2 200 OK\\n\\n'
 case "$7" in
-*/pulls\\?*) echo '[]';;
+*/pulls\\?*) if test -f "$POST.pr";then printf '[{"number":34,';cut -c2- "$POST.pr";printf ']';else echo '[]';fi;;
+*/pulls/34) printf '{"number":34,"state":"open","draft":true,"head":{"sha":"%s","ref":"cx-workflow/33-improve-output","repo":{"full_name":"org/example"}},"base":{"ref":"trunk","sha":"${head}"},"body":' "$(cat "$POST.sha")"; node -p 'JSON.stringify(JSON.parse(require("fs").readFileSync(process.env.POST+".pr")).body)';echo '}';;
+*/issues/34/comments*) node -e 'let rows=process.env.MODE==="loop"?["Check spacing"]:[];try{rows.push(...require("fs").readFileSync(process.env.POST+".reviews","utf8").trim().split(String.fromCharCode(10)).map(x=>JSON.parse(x).body))}catch{} console.log(JSON.stringify(rows.map((body,id)=>({body,id}))))';;
+*/pulls/34/*|*/statuses*|*/reviews*) echo '[]';;
+*/status) printf '{"sha":"%s"}' "$(cat "$POST.sha")";;
+*/check-runs*) result=success
+  count=$(wc -l < "$POST.pushes")
+  if test "$MODE" = ci || (test "$MODE" = loop && test "$count" = 1);then result=failure;fi
+  status=completed
+  if test "$MODE" = loop && test "$count" = 2 && ! test -f "$POST.wait";then touch "$POST.wait"; status=in_progress;fi
+  printf '{"check_runs":[{"name":"unit","head_sha":"%s","id":%s,"status":"%s","conclusion":"%s"}]}' "$(cat "$POST.sha")" "$count" "$status" "$result";;
+*/actions/runs*) echo '{"workflow_runs":[]}';;
 /repos/org/example) echo '{"default_branch":"trunk"}';;
 */branches/trunk) echo '{"name":"trunk","commit":{"sha":"${head}"}}';;
 */rules/branches/trunk*) echo '[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"unit"}]}}]';;
@@ -137,6 +153,38 @@ if(process.argv.includes('--version') || process.argv.includes('--help')){
   console.log('codex --json resume');process.exit();
 }
 const prompt=fs.readFileSync(0,'utf8');
+if(process.env.MODE && fs.existsSync(process.env.POST)){
+  const mode=process.env.MODE, post=process.env.POST;
+  const head=require('node:child_process').execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim();
+  const round=(fs.existsSync("out")?fs.statSync("out").size/3:0)+(prompt.includes("role implementer.")?1:0);
+  let thread_id=require('node:crypto').randomUUID(),text;
+  if(prompt.includes('You own review')){
+    thread_id=fs.readFileSync(post+'.thread','utf8');
+    text=JSON.stringify({head,action:'implement',summary:'start',feedback:''});
+  }else if(prompt.includes('role implementer.')){
+    if(mode==='loop' && round===2 && (!prompt.includes('F1') || !prompt.includes('failedCI')))throw Error('missing feedback');
+    fs.appendFileSync(mode==='risk'?'auth.js':'out','id\\n');
+    text='private transcript';
+  }else{
+    if(process.argv.includes('resume')||prompt.includes('private transcript'))throw Error('context leak');
+    const context=JSON.parse(prompt.trim().split('\\n').at(-1));
+    if(context.head!==head)throw Error('stale head');
+    if(prompt.includes('Fresh reviewer')){
+      const findings=mode==='loop'?[round===1?{id:'F1',status:'open',kind:'wrong-output',evidence:'expected two IDs, got one'}:
+        {id:'F1',status:'fixed-with-evidence',kind:'passing-test',evidence:'two IDs printed'}]:[];
+      if(mode==='loop'&&round===2&&context.ledger[0].status!=='open')throw Error('missing ledger');
+      text=JSON.stringify({head,findings,summary:'results',notes:[],coverage:mode==='stall'?'incomplete':
+        {full:true,check:'CI unit 1',evidence:'IDs printed on stdout'}});
+    }else if(prompt.includes('Fresh coordinator acceptance')){
+      if(mode==='loop'&&!prompt.includes('Check spacing'))throw Error('missing PR feedback');
+      text=JSON.stringify({head,action:mode==='stall'?'revise':'approve',summary:'acceptance',feedback:'check output'});
+    }else throw Error('unexpected prompt');
+  }
+  console.log(JSON.stringify({type:'thread.started',thread_id}));
+  console.log(JSON.stringify({type:'turn.completed',usage:{input_tokens:5,output_tokens:2,cached_input_tokens:1}}));
+  console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text}}));
+  process.exit();
+}
 if(prompt.includes('You own review') && fs.existsSync(process.env.POST)){
   const text=JSON.stringify({action:'blocked',head:'${head}',summary:'Which settings may change?',feedback:''});
   console.log(JSON.stringify({type:'thread.started',thread_id:fs.readFileSync(process.env.POST+'.thread','utf8')}));
@@ -159,16 +207,48 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
       fs.copyFileSync(path.join(container,file), path.join(dir,file));
     fs.writeFileSync(dir+'/cx-watch','setInterval(()=>{},1000)');
     const workflow = dir+'/cx-workflow';
-    for (const mode of ['dry', 'ask', 'run']) {
+    const realGit = execFileSync('sh',['-c','command -v git'],{encoding:'utf8'}).trim();
+    fs.writeFileSync(dir+'/git',`#!/bin/sh
+case " $* " in
+  *" push "*) git -C "$2" rev-parse HEAD > "$POST.sha"; cat "$POST.sha" >> "$POST.pushes";;
+  *) exec "${realGit}" "$@";;
+esac`,{mode:0o755});
+    fs.writeFileSync(dir+'/npm','#!/bin/sh\ntest "$1" = test\n',{mode:0o755});
+    for (const mode of ['dry', 'ask', 'run','loop','ci','stall','risk','tiny']) {
+      const full = !['dry','ask','run'].includes(mode);
       const ask=mode==='ask'?'yes':'';
       const storage = fs.mkdtempSync(dir + '-storage-');
       try {
-        const fixtureEnv = {HOME:dir,PATH:process.env.PATH,GH_PROMPT_DISABLED:'1',ASK:ask,
+        const fixtureEnv = {HOME:dir,PATH:process.env.PATH,GH_PROMPT_DISABLED:'1',ASK:ask,MODE:full?mode:'',
           CX_WORKFLOW_HOME:storage,POST:storage+'/post'};
-        execFileSync(process.execPath,[workflow,'issue',...args.filter(x=>x!=='--background' && (mode!=='run'||x!=='--dry-run'))],
+        execFileSync(process.execPath,[workflow,'issue',...args.filter(x=>x!=='--background' && ((!full&&mode!=='run')||x!=='--dry-run')), '--keep-sessions'],
           {env:fixtureEnv,timeout:15000});
         const id=fs.readdirSync(storage).find(x=>x.length===36);
         const state=JSON.parse(fs.readFileSync(path.join(storage,id,'state.json')));
+        if (full) {
+          const reason=state.issueReport.decisionsNeeded[0] || state.error;
+          if (['ci','risk','stall'].includes(mode)) assert.equal(state.status,'blocked',reason);
+          if(mode==='risk')assert.match(reason,/high-risk/);
+          else if(mode==='ci')assert.match(reason,/Three consecutive failures of unit/);
+          else if(mode==='stall')assert.match(reason,/No new evidence/);
+          else {
+            assert.equal(state.status,'completed',reason);
+            const rounds=mode==='loop'?2:1;
+            const messages=fs.readFileSync(fixtureEnv.POST+'.reviews','utf8').trim().split('\n').map(JSON.parse);
+            assert.equal(messages.length,rounds);
+            assert.equal(JSON.parse(fs.readFileSync(fixtureEnv.POST+'.pr')).draft,true);
+            assert.equal(state.error,undefined);
+            const pushes=fs.readFileSync(fixtureEnv.POST+'.pushes','utf8').trim().split('\n');
+            assert.deepEqual(messages.map(x=>x.body.split('\n')[1]),pushes);
+            assert.equal(new Set(messages.map(x=>x.body.split('\n')[1])).size,rounds);
+            assert.equal(state.preset.smallChange.used,mode==='tiny');
+            assert.equal(state.issueReport.measurements.reviewer.input,rounds*5);
+            const audit=fs.readFileSync(path.join(storage,id,'events.jsonl'),'utf8').trim().split('\n').map(JSON.parse);
+            assert.equal(audit.filter(x=>x.purpose==='acceptance').length,rounds-1);
+            if(mode==='loop')assert.equal(state.preset.ledger[0].status,'fixed-with-evidence');
+          }
+          continue;
+        }
         assert.equal(state.status, mode==='dry' ? 'paused' : 'blocked',state.error);
         assert.equal(state.implemented,undefined);
         assert.ok(state.measurements.coordinator.wallMs >= 0);
@@ -240,9 +320,13 @@ async function interruptedComment() {
   await backend.postReview(state,review);
   assert.equal(comments.length,2);
   const ci = {required:[{context:'unit'}],observations:[],statuses:[]};
+  for (const [id,stateValue] of [[8,'failure'],[9,'failure'],[10,'success'],[11,'pending']]) {
+    ci.statuses = [{id,name:'unit',state:stateValue}];
+    assert.equal(runtime.failedRequired(state.preset,ci).stuck,undefined);
+  }
   for (const id of [1,1,2,3]) {
     ci.statuses = [{id,name:'unit',state:'failure'}];
-    assert.equal(runtime.failedRequired(state.preset,ci),id === 3 ? 'unit' : undefined);
+    assert.equal(runtime.failedRequired(state.preset,ci).stuck,id === 3 ? 'unit' : undefined);
   }
 }
 

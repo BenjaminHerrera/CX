@@ -84,9 +84,11 @@ inspects each HEAD and runs temporary acceptance tests. Each round has one
 journaled PR comment. Only concrete wrong output, failing tests or cited rules
 block. The next reviewer receives a ledger of open, fixed-with-evidence and
 withdrawn findings. A fresh coordinator checks scope and each requirement after
-CI passes. For one low-risk file with up to ten changed lines, reviewer coverage
-evidence and green tests can qualify for automatic acceptance. The report records
-eligibility and use.
+CI passes. For one low-risk file with up to ten changed lines, automatic acceptance
+requires explicit full coverage, a named passing runtime test and its observed
+assertions. PR feedback persists through waits and revisions and requires fresh
+acceptance. The report records eligibility and use. Pending CI waits for results.
+Failed checks go to the implementer for correction.
 
 Five rounds are allowed by default. A stalled second round, three distinct
 consecutive failures of one required check, or sensitive changes such as SSH,

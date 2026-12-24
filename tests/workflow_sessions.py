@@ -58,6 +58,7 @@ class WorkflowTests(unittest.TestCase):
                     state.update(updated='2026-02-01T00:00:00Z')
                 if identity == B:
                     state.update(status='ready', active=dict(id=C, phase='implement'),
+                                 measurements=dict(reviewer=dict(input=15, output=8, cached=None, wallMs=303)),
                                  sessions=[dict(actionId=C, id=A, role='implementer', status='running')])
                     output = dict(action=C, participant=A, text='stale\n'+'line\n'*25+'\x1b[2Jprogress password=hunter2 ghp_0123456789')
                     (path/'output.json').write_text(json.dumps(output))
@@ -66,6 +67,7 @@ class WorkflowTests(unittest.TestCase):
             rows = json.loads(run('list', str(project), '--json'))
             self.assertEqual([r['id'] for r in rows], [B, A])
             self.assertEqual(rows[0]['workerId'], A)
+            self.assertEqual(rows[0]['measurements']['reviewer'], dict(input=15, output=8, cached=None, wallMs=303))
             self.assertEqual(rows[1]['elapsedSeconds'], 3723)
             self.assertEqual(rows[1]['issueReport']['mergeSha'], 'a'*40)
             self.assertEqual([r['id'] for r in json.loads(run('list', '--all', '--json'))], [B, C, A])
@@ -73,6 +75,7 @@ class WorkflowTests(unittest.TestCase):
             self.assertNotIn('job-'+A[:8], run('watch'))
             self.assertIn('completed', run('watch', A))
             text = run('watch', B[:8], str(project))
+            self.assertIn('reviewer input=15 output=8 cached=unknown wallMs=303', text)
             self.assertEqual(text.count('implementer'), 1)
             self.assertIn('progress password=[REDACTED] [REDACTED]', text)
             self.assertNotRegex(text, 'stale|hunter2|ghp_|\x1b')
