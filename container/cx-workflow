@@ -1243,11 +1243,16 @@ function failedRequired(progress, ci) {
   return {failures, novel};
 }
 
+const remoteEntryPoints = new Set([
+  'container/mcp/server.mjs', 'container/cx-watch',
+  'bin/cx-watch-launch.py', 'bin/cx-slurm-setup.py',
+]);
+
 function changeRisk(state, head) {
   const files = git(state.worktree,['diff','--no-renames','--name-only','-z',state.base,head]).split('\0').filter(Boolean);
   const paths = Object.keys(state.preset.plan.sources).filter(key => key.startsWith('path.')).map(key => key.slice(5));
   const sensitive = files.find(file => /ssh|remote|replay|auth|secret|credential|token|password|\.env|workflow|^\.github\/|^scripts\/(package|offline-checks)\.sh/i.test(file) ||
-    paths.some(prefix => file.startsWith(prefix)));
+    remoteEntryPoints.has(file) || paths.some(prefix => file.startsWith(prefix)));
   const stats = git(state.worktree,['diff','--no-renames','--numstat',state.base,head]);
   const lines = stats.split('\n').reduce((sum,row) => {
     const [added,removed] = row.split('\t');

@@ -92,7 +92,8 @@ Failed checks go to the implementer for correction.
 
 Five rounds are allowed by default. A stalled second round, three distinct
 consecutive failures of one required check, or sensitive changes such as SSH,
-authentication, packaging or workflows require dispatcher input. Extend the
+authentication, packaging or workflows require dispatcher input. This includes
+the MCP server, remote watch client and host launcher, and Slurm setup. Extend the
 sensitive path prefixes with `sensitivePaths` in `.cx/workflow.toml`.
 The journal records wall milliseconds and available input, output and cached
 token counts per model action. Role totals appear in status, JSON listings

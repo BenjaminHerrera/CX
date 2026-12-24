@@ -82,7 +82,7 @@ async function discovery() {
     fs.mkdirSync(dir + '/.cx');
     fs.mkdirSync(dir + '/.github/workflows', {recursive: true});
     fs.writeFileSync(dir + '/.github/workflows/test.yml', 'jobs:\n  unit:\n    steps:\n      - run: npm test\n');
-    fs.writeFileSync(dir + '/.cx/workflow.toml', 'maxRounds=7\nreport="full"');
+    fs.writeFileSync(dir + '/.cx/workflow.toml', 'maxRounds=7\nreport="full"\nsensitivePaths=["private/"]');
     fs.writeFileSync(dir+'/SPEC.md','fixture-linked-text');
     git('add', '.');
     git('-c', 'user.name=Fixture', '-c', 'user.email=test@example.org', 'commit', '-qm', 'Fixture');
@@ -163,7 +163,9 @@ if(process.env.MODE && fs.existsSync(process.env.POST)){
     text=JSON.stringify({head,action:'implement',summary:'start',feedback:''});
   }else if(prompt.includes('role implementer.')){
     if(mode==='loop' && round===2 && (!prompt.includes('F1') || !prompt.includes('failedCI')))throw Error('missing feedback');
-    fs.appendFileSync(mode==='risk'?'auth.js':'out','id\\n');
+    const file=process.env.RISK_PATH || 'out';
+    fs.mkdirSync(require('node:path').dirname(file),{recursive:true});
+    fs.appendFileSync(file,'id\\n');
     if(process.env.RECOVER)require('node:child_process').execFileSync('git',['config','--unset','user.name']);
     text='private transcript';
   }else{
@@ -215,14 +217,17 @@ case " $* " in
   *) exec "${realGit}" "$@";;
 esac`,{mode:0o755});
     fs.writeFileSync(dir+'/npm','#!/bin/sh\ntest "$1" = test\n',{mode:0o755});
-    for (const scenario of ['dry', 'ask', 'run','loop','recover','ci','stall','risk','tiny']) {
-      const mode = scenario === 'recover' ? 'loop' : scenario;
+    const riskPaths = ['auth.js', 'container/mcp/server.mjs', 'container/cx-watch',
+      'bin/cx-watch-launch.py', 'bin/cx-slurm-setup.py', 'private/example.js'];
+    for (const scenario of ['dry', 'ask', 'run','loop','recover','ci','stall',...riskPaths,'tiny']) {
+      const mode = riskPaths.includes(scenario) ? 'risk' : scenario === 'recover' ? 'loop' : scenario;
       const full = !['dry','ask','run'].includes(mode);
       const ask=mode==='ask'?'yes':'';
       const storage = fs.mkdtempSync(dir + '-storage-');
       try {
         const fixtureEnv = {HOME:dir,PATH:process.env.PATH,GH_PROMPT_DISABLED:'1',ASK:ask,MODE:full?mode:'',
           CX_WORKFLOW_HOME:storage,POST:storage+'/post'};
+        if (mode === 'risk') fixtureEnv.RISK_PATH=scenario;
         if (scenario === 'recover') fixtureEnv.RECOVER='1';
         execFileSync(process.execPath,[workflow,'issue',...args.filter(x=>x!=='--background' && ((!full&&mode!=='run')||x!=='--dry-run')), '--keep-sessions'],
           {env:fixtureEnv,timeout:15000});
@@ -250,8 +255,12 @@ esac`,{mode:0o755});
         if (full) {
           const reason=state.issueReport.decisionsNeeded[0] || state.error;
           if (['ci','risk','stall'].includes(mode)) assert.equal(state.status,'blocked',reason);
-          if(mode==='risk')assert.match(reason,/high-risk/);
-          else if(mode==='ci')assert.match(reason,/Three consecutive failures of unit/);
+          if(mode==='risk') {
+            assert.equal(state.issueReport.decisionsNeeded[0], 'How should CX review high-risk path ' + scenario + '?');
+            assert.equal(fs.existsSync(fixtureEnv.POST+'.pushes'),false);
+            assert.equal(fs.existsSync(fixtureEnv.POST+'.pr'),false);
+            assert.ok(!state.preset.smallChange?.used);
+          } else if(mode==='ci')assert.match(reason,/Three consecutive failures of unit/);
           else if(mode==='stall')assert.match(reason,/No new evidence/);
           else {
             assert.equal(state.status,'completed',reason);
