@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -114,6 +114,9 @@ check('portable run mounts private data, writable project, and system configurat
   reset(); bash('cx',[project,'exec','a task with spaces']);
   const args=lastRun();
   contains(args,'COLORTERM');
+  contains(args,`src=${fixture}/data/cache,dst=/cx-cache`);
+  for(const value of ['PIP_CACHE_DIR=/cx-cache/pip','UV_CACHE_DIR=/cx-cache/uv','npm_config_cache=/cx-cache/npm','YARN_CACHE_FOLDER=/cx-cache/yarn','CONDA_PKGS_DIRS=/cx-cache/conda'])
+    assert.ok(args.includes(value));
   contains(args,`src=${project},dst=/workspace/main`);
   assert.equal(args[args.indexOf('--workdir')+1],'/workspace');
   assert.equal(args.includes(`type=bind,src=${project},dst=/workspace`),false);
@@ -124,6 +127,36 @@ check('portable run mounts private data, writable project, and system configurat
   assert.equal(args.includes('-t'),false);
   assert.ok(args.includes('-i'));
   assert.equal(args.at(-1),'a task with spaces');
+});
+check('cache override is private, shared and cleared without following links',()=>{
+  const cache=path.join(temp,'shared cache'), options={env:{...env,CX_CACHE_HOME:cache}};
+  assert.equal(bash('bin/cx',['cache','path'],options).stdout.trim(),cache);
+  assert.equal(fs.statSync(cache).mode & 0o777,0o700);
+  fs.symlinkSync(project,path.join(cache,'pip'));
+  fs.writeFileSync(path.join(cache,'download'),'cached');
+  bash('cx',[project,'exec','task'],options);
+  contains(lastRun(),`src=${cache},dst=/cx-cache`);
+  bash('bin/cx',['cache','clear'],options);
+  assert.ok(fs.existsSync(project));
+  assert.deepEqual(fs.readdirSync(cache),['.cx-package-cache']);
+  assert.notEqual(bash('bin/cx',['cache','clear'],{env:{...env,CX_CACHE_HOME:fixture},ok:false}).status,0);
+});
+check('cache clear leaves unmanaged storage untouched when listing fails',()=>{
+  const cache=path.join(temp,'unmanaged'), tools=path.join(temp,'failed-listing');
+  fs.mkdirSync(cache);
+  fs.mkdirSync(tools);
+  fs.writeFileSync(path.join(cache,'keep'),'original');
+  fs.chmodSync(cache,0o750);
+  fs.writeFileSync(path.join(tools,'find'),`#!/bin/sh
+if [ "$1" = "$CX_CACHE_HOME" ] && [ "$2" = -mindepth ]; then exit 1; fi
+exec /usr/bin/find "$@"
+`,{mode:0o755});
+  const result=bash('bin/cx',['cache','clear'],{env:{...env,CX_CACHE_HOME:cache,PATH:`${tools}:${env.PATH}`},ok:false});
+  assert.notEqual(result.status,0);
+  assert.match(result.stderr,/Cannot inspect CX_CACHE_HOME/);
+  assert.equal(fs.statSync(cache).mode & 0o777,0o750);
+  assert.deepEqual(fs.readdirSync(cache),['keep']);
+  assert.equal(fs.readFileSync(path.join(cache,'keep'),'utf8'),'original');
 });
 check('exec works from the workspace browser without changing prompt arguments',()=>{
   for (const args of [['exec','task'], ['exec','--skip-git-repo-check','task'], ['--model','chosen','exec','task'], ['-c','developer_instructions="test"','exec','task']]) {
@@ -282,8 +315,83 @@ check('installation works without Docker and uses installed data defaults',()=>{
   run('bash',[launcher,project],{env:{...env,CX_CODEX_HOME:path.join(home,'.codex')}}); const args=lastRun();
   contains(args,`src=${home}/.codex,dst=/codex-home`);
   contains(args,`src=${home}/.local/share/cx/environments/`);
+  contains(args,`src=${home}/.local/share/cx/data/cache,dst=/cx-cache`);
   contains(args,`src=${prefix}/share/cx/config,dst=/etc/codex,readonly`);
 });
+for (const [edition, launcher] of [['portable',path.join(fixture,'cx')],['installed',path.join(prefix,'bin/cx')]]) {
+  check(edition+' resolves, adopts and mounts stores without retaining origin credentials',()=>{
+    const first=path.join(temp,edition+' first'), second=path.join(temp,edition+' second');
+    const invoke=(args,extra={},ok=true)=>run('bash',[launcher,...args],{env:{...env,CX_CODEX_HOME:path.join(home,'.codex'),...extra},ok});
+    const which=(dir,extra)=>invoke(['env','which',dir],extra).stdout;
+    fs.mkdirSync(first);
+    invoke([first]);
+    const shared=edition==='portable'?fixture+'/data/environments/shared':home+'/.local/share/cx/environments/shared';
+    contains(lastRun(),`src=${shared},dst=/cx-env-shared,readonly`);
+    assert.equal(fs.statSync(shared).mode&0o777,0o700);
+    invoke([first],{CX_ENV_NAME:'@shared/tools',CX_ENV_SHARED_WRITE:'1'});
+    assert.ok(lastRun().includes(`type=bind,src=${shared},dst=/cx-env-shared`));
+    contains(lastRun(),'CX_ENV_NAME=@shared/tools');
+    for (const store of [shared,path.join(temp,edition+' extra','shared')]) {
+      const options=store===shared?{}:{CX_ENV_SHARED_HOME:store};
+      invoke([first],options);
+      contains(lastRun(),`src=${store},dst=/cx-env-shared,readonly`);
+      const file=path.join(store,'.cx-shared','probe');
+      fs.writeFileSync(file,'fixture');
+      for (const dir of [store,path.dirname(store),path.dirname(file)]) {
+        assert.match(invoke([first,'--add-dir',dir],options,false).stderr,/Refusing to expose/);
+      }
+      assert.match(invoke(['--shell','--add-file',file],options,false).stderr,/Refusing to expose/);
+    }
+    const legacy=which(first);
+    assert.match(legacy,/Rule: path/);
+    for (const [dir,url] of [[first,'git@example.org:team/app.git'],[second,'https://user:fixture-password@EXAMPLE.org/team/app']]) {
+      run('git',['init','-q',dir]);
+      run('git',['-C',dir,'remote','add','origin',url]);
+    }
+    assert.equal(which(first),legacy);
+    const automatic=which(second);
+    assert.match(automatic,/Rule: origin/);
+    assert.doesNotMatch(automatic,/fixture-password|example.org/i);
+    invoke([second]);
+    const mount='src='+automatic.match(/Path: (.*)/)[1]+',dst=/cx-env';
+    contains(lastRun(),mount);
+    const local=path.join(temp,edition+' local');
+    run('git',['init','-q',local]);
+    const resolveOrigin=url=>{
+      run('git',['-C',local,'config','remote.origin.url',url]);
+      const result=which(local);
+      assert.match(result,/Rule: origin/);
+      return result;
+    };
+    const stores=new Set();
+    for (const suffix of ['#one','#two','?one','?two']) {
+      const source=path.join(temp,'repo space'+suffix);
+      const store=resolveOrigin(source);
+      assert.equal(resolveOrigin('../repo space'+suffix),store);
+      assert.equal(resolveOrigin(pathToFileURL(source).href+'?query#fragment'),store);
+      stores.add(store);
+    }
+    assert.equal(stores.size,4);
+    const adopt=['env','adopt',first,'--repo','--keep-old'];
+    assert.match(invoke(adopt,{},false).stderr,/--use-existing/);
+    invoke([...adopt,'--use-existing']);
+    assert.equal(which(first),automatic.replace('Rule: origin','Rule: adopt'));
+    assert.ok(fs.existsSync(legacy.match(/Path: (.*)/)[1]));
+    fs.mkdirSync(path.join(first,'.cx'));
+    const config=path.join(first,'.cx/env');
+    fs.writeFileSync(config,'unknown=1\nstore = tools\n');
+    assert.match(invoke(['env','which',first]).stderr,/warning/);
+    assert.match(which(first),/named\+tools\nRule: \.cx\/env/);
+    assert.match(which(first,{CX_ENV_STORE:'override'}),/named\+override\nRule: CX_ENV_STORE/);
+    fs.writeFileSync(config,'store=../escape');
+    assert.notEqual(invoke(['env','which',first],{},false).status,0);
+    const third=path.join(temp,edition+' third');
+    fs.mkdirSync(third);
+    invoke([third]);
+    invoke(['env','adopt',third,'--store','tools','--keep-old']);
+    assert.match(which(third),/named\+tools\nRule: adopt/);
+  });
+}
 check('managed upgrades preserve configuration and create a program backup',()=>{
   const config=path.join(prefix,'share/cx/config/config.toml'); fs.appendFileSync(config,'\n# local customization\n');
   bash('install.sh',['--no-build','--prefix',prefix]);
@@ -314,6 +422,43 @@ check('cx-env selects environments, rejects invalid names, and preserves session
   const override={env:{...opts.env,CX_ENV_NAME:'other',CX_ENV_SESSION_OVERRIDE:'true'}};
   assert.equal(bash('container/cx-env',['active'],override).stdout.trim(),'other');
   assert.notEqual(bash('container/cx-env',['path','../bad'],{...opts,ok:false}).status,0);
+});
+check('shared selection, locked changes and editable guard',()=>{
+  const shared=path.join(temp,'shared'), store=path.join(temp,'project-env');
+  const base={...env,MAMBA_ROOT_PREFIX:store,CX_ENV_SHARED_HOME:shared};
+  const write={...base,CX_ENV_SHARED_WRITE:'1'};
+  for(const dir of [store,shared]) fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(mockBin,'micromamba'),'#!/bin/bash\nif [[ "$1" == create ]]; then mkdir -p "$4/conda-meta"; fi\n',{mode:0o755});
+  const helper=(args,settings=base,ok=true)=>bash('container/cx-env',args,{env:settings,ok});
+  for(const bad of ['base','../bad','@shared/foo','']) {
+    assert.notEqual(helper(['shared','create',bad],write,false).status,0);
+  }
+  assert.match(helper(['shared','create','tools'],base,false).stderr,/read-only/);
+  helper(['shared','create','tools'],write);
+  assert.match(helper(['shared','list']).stdout,/@shared\/tools/);
+  const locked=run('flock',[shared+'/.lock','bash',path.join(fixture,'container/cx-env'),'shared','install','tools','foo'],{env:write,ok:false});
+  assert.notEqual(locked.status,0);
+  assert.match(locked.stderr,/busy/);
+  const other=path.join(temp,'other-env');
+  fs.mkdirSync(other);
+  for(const root of [store,other]) {
+    const opts={...base,MAMBA_ROOT_PREFIX:root};
+    helper(['use','@shared/tools'],opts);
+    assert.equal(helper(['path'],opts).stdout.trim(),shared+'/envs/tools');
+  }
+  for(const root of [store,shared]) {
+    const site=path.join(root,'envs/tools/lib/python3.12/site-packages');
+    for(const sub of ['../../../conda-meta','demo-1.dist-info']) fs.mkdirSync(path.join(site,sub),{recursive:true});
+    fs.writeFileSync(path.join(site,'demo-1.dist-info/direct_url.json'),JSON.stringify({dir_info:{editable:true},url:'file:///cx-env/workflows/id/worktree/pkg%20dir'}));
+    fs.writeFileSync(path.join(site,'dev.pth'),'/workspace/main/src\n/cx-env/t/test\n');
+    const opts={...write,CX_ENV_NAME:root===store?'tools':'@shared/tools'};
+    for(const args of [['doctor'],['run','pip','install','-e','.']]) {
+      const result=helper(args,opts,false);
+      assert.equal(result.status,root===store?0:1);
+      assert.match(result.stderr,root===store?/WARNING/:/REFUSED/);
+      for(const term of ['demo-1','pkg dir','/workspace/main/src','/cx-env/t/test','worktree-local virtualenv']) assert.ok(result.stderr.includes(term));
+    }
+  }
 });
 check('clean releases exclude runtime data and run after extraction',()=>{
   // Plant workflow runtime data carrying credentials in an ignored checkout path;

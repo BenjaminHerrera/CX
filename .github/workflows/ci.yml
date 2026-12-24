@@ -34,90 +34,72 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --yes tmux
-          npm ci --prefix container/mcp --ignore-scripts
+          bash scripts/offline-checks.sh setup
       - name: Wrapper, installation, and package checks
-        run: node tests/smoke.mjs
+        run: bash scripts/offline-checks.sh smoke
       - name: Account Isolation and CLI Adapter Checks
-        run: |
-          node tests/accounts.mjs
-          node tests/codex-resume.mjs
-          node tests/session-menu.mjs
-          node tests/session-archive.mjs
-          python3 -B tests/session-routing.py
-          python3 -B tests/session_menu.py
-          node tests/sessions.mjs
-          node tests/import-sessions.mjs
+        run: bash scripts/offline-checks.sh accounts
       - name: Workflow Runtime Checks
         timeout-minutes: 3
-        run: node tests/workflow.cjs
+        run: bash scripts/offline-checks.sh workflow
       - name: Native Dispatch Authority
         timeout-minutes: 3
-        run: |
-          node tests/workflow-native-spawn.cjs
-          node tests/workflow-native-claude.cjs
-          node tests/workflow-native-batch.cjs
-          node tests/workflow-claude-membership.cjs
+        run: bash scripts/offline-checks.sh native-dispatch
       - name: Native Dispatch Fixture Checks
-        run: |
-          node tests/workflow-native-spawn-native.cjs
-          node tests/workflow-native-claude-native.cjs
-          node tests/workflow-native-spawn-native.cjs --check-fixtures
-          python3 -B tests/fixtures/workflow-native-dispatch-supervisor.py --check
+        run: bash scripts/offline-checks.sh native-fixtures
       - name: GitHub Workflow Checks
         timeout-minutes: 3
-        run: node tests/workflow-github.cjs --group baseline
+        run: bash scripts/offline-checks.sh github
       - name: GitHub Write Crash Recovery Checks
         timeout-minutes: 3
-        run: node tests/workflow-github.cjs --group write-crash
+        run: bash scripts/offline-checks.sh github-write
       - name: GitHub Merge Crash Recovery Checks
         timeout-minutes: 3
-        run: node tests/workflow-github.cjs --group merge-crash
+        run: bash scripts/offline-checks.sh github-merge
       - name: Workflow Ownership Checks
         timeout-minutes: 3
-        run: node tests/workflow-sessions.cjs
+        run: bash scripts/offline-checks.sh ownership
       - name: Workflow Sessions Integration Checks
         timeout-minutes: 3
-        run: node tests/workflow-sessions-integration.cjs
+        run: bash scripts/offline-checks.sh sessions
       - name: Workflow Parent Delivery Checks
         timeout-minutes: 3
-        run: node tests/workflow-parent.cjs
+        run: bash scripts/offline-checks.sh parent
       - name: Native Parent Delivery Opt-In Checks
         timeout-minutes: 3
-        run: node tests/workflow-parent-native.cjs
+        run: bash scripts/offline-checks.sh parent-native
       - name: Current Parent Binding Checks
         timeout-minutes: 3
-        run: node tests/workflow-parent-current.cjs
+        run: bash scripts/offline-checks.sh parent-current
       - name: Claude Parent Delivery Checks
         timeout-minutes: 3
-        run: node tests/workflow-parent-claude.cjs
+        run: bash scripts/offline-checks.sh parent-claude
       - name: Native Managed Claude Parent Opt-In Checks
         timeout-minutes: 3
-        run: node tests/workflow-parent-claude-managed-native.cjs
+        run: bash scripts/offline-checks.sh parent-claude-native
       - name: Managed Claude Parent Fixture Checks
         timeout-minutes: 3
-        run: node tests/workflow-parent-claude-managed-native.cjs --check-fixtures
+        run: bash scripts/offline-checks.sh parent-claude-fixtures
       - name: Codex Configuration Checks
         timeout-minutes: 3
-        run: node tests/codex-config.mjs
+        run: bash scripts/offline-checks.sh codex-config
       - name: Workflow Session Menu Checks
         timeout-minutes: 3
-        run: python3 -B tests/workflow_sessions.py
+        run: bash scripts/offline-checks.sh workflow-menu
       - name: Native Workflow Checks
         timeout-minutes: 3
-        run: node tests/workflow-native.cjs
+        run: bash scripts/offline-checks.sh native
       - name: Remote CLI checks
-        run: node tests/remote-client.mjs
+        run: bash scripts/offline-checks.sh remote
       - name: Watch checks
-        run: node --test tests/watch.cjs
+        run: bash scripts/offline-checks.sh watch
       - name: MCP checks
-        run: |
-          node tests/mcp.mjs
-          node tests/mcp-preflight.mjs
+        run: bash scripts/offline-checks.sh mcp
       - name: SSH bridge checks
-        run: python3 -B tests/ssh_bridge.py
+        run: bash scripts/offline-checks.sh ssh
       - name: Slurm setup checks
-        run: python3 -B tests/slurm_setup.py
+        run: bash scripts/offline-checks.sh slurm
       - name: Screen and native terminal checks
-        run: python3 -B tests/screens.py
+        run: bash scripts/offline-checks.sh screens
       - name: Whitespace checks
-        run: git diff --check
+        run: bash scripts/offline-checks.sh whitespace

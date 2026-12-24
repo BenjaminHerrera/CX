@@ -134,6 +134,10 @@ def main():
                 code = process.wait()
                 if persistent:
                     print(f'cx-watch-launch: docker exited with code {code}', file=sys.stderr, flush=True)
+                    workflow = os.environ.get('CX_WORKFLOW_EXIT_ID')
+                    if workflow and code == 0:
+                        subprocess.run([sys.executable, str(Path(__file__).with_name('cx-workflow-host.py')),
+                                        'after-exit', str(Path(directory).parent), workflow], stdin=subprocess.DEVNULL)
                 return code
             finally:
                 server.shutdown()

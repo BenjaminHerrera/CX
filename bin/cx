@@ -21,12 +21,17 @@ usage() {
     cat <<'EOF'
 Usage:
   cx [--agent codex|claude --account NAME] [directory] [native CLI arguments...]
+  cx env which [PROJECT]
+  cx env adopt [PROJECT] (--store NAME | --repo) --keep-old [--use-existing]
+  cx cache path|clear
   cx accounts list [--agent codex|claude]
   cx accounts add --agent codex|claude --account NAME --auth subscription|api-key
   cx accounts default --agent codex|claude --account NAME
   cx accounts remove NAME [--agent codex|claude]
   cx sessions remove ID [--agent codex|claude]
   cx sessions select [PROJECT] [--agent codex|claude --account NAME]
+  cx workflows list [PROJECT] [--all] [--json]
+  cx workflows watch [ID] [PROJECT]
   cx workflows revise ID [PROJECT] --brief FILE --authorize [--resume]
   cx workflows status|events|cleanup|pause|cancel|resume|recover ID [PROJECT] [--reconciled] [--cleanup-only | [--stop-leftovers] [--abandon-native]]
 
@@ -103,13 +108,17 @@ Environment:
   CX_CONFIG_DIR    System config folder, default: package/config
   CX_CODEX_VERSION Codex npm version used by --build/--rebuild, default: 0.178.0
   CX_CLAUDE_VERSION Claude npm version used by builds, default: 2.1.323
+  CX_CACHE_HOME    Shared package cache, default: CX_DATA_HOME/cache
   CX_DATA_HOME     Managed profiles/history, default: ~/.local/share/cx/data
                    Portable default: bundle/data
   CX_GH_TOKEN_FILE Readable host token file for gh in this assistant session.
   CX_IMAGE         Container image name
   CX_CODEX_HOME    Explicit legacy Codex home; bypasses managed accounts/history
   CX_ENV_HOME      Persistent environment storage, default: ~/.local/share/cx/environments
-  CX_ENV_NAME      Named environment override for this session
+  CX_ENV_STORE     Override the workspace store by name
+  CX_ENV_NAME      Named environment override (NAME or @shared/NAME)
+  CX_ENV_SHARED_HOME  Private shared store, default: CX_ENV_HOME/shared
+  CX_ENV_SHARED_WRITE Set to 1 to allow cx-env shared changes at launch
   CX_MEMORY        Container memory limit, default: 8g
   CX_CPUS          Container CPU limit, default: 4
   CX_PIDS          Container process limit, default: 1024
@@ -219,12 +228,205 @@ valid_environment_name() {
 
 validate_environment_name() {
     local name="$1"
-    valid_environment_name "$name" ||
+    valid_environment_name "${name#@shared/}" ||
         die "Invalid CX_ENV_NAME '$name'. Use 1-64 ASCII letters, digits, '.', '_', or '-'; 'base' is reserved."
 }
 
 ENVIRONMENT_DOCKER_ARGS=()
 HOST_WORKSPACE_ENV=""
+HOST_SHARED_STORE=""
+
+prepare_shared_store() {
+    local workspace="$1" home="$2" requested shared protected mode=",readonly"
+    requested="${CX_ENV_SHARED_HOME:-$home/shared}"
+    shared="$(realpath -m -- "$requested")"
+    [[ "$shared" != / && "$shared" != *,* && "$shared" == "$(realpath -ms -- "$requested")" ]] ||
+        die "CX_ENV_SHARED_HOME must be a dedicated directory without symlinks or commas."
+    if [[ "$shared" != "$home/shared" ]]; then
+        [[ "$shared" != "$home" && "$shared" != "$home/"* && "$home" != "$shared/"* ]] ||
+            die "Only shared/ may be used inside CX_ENV_HOME."
+    fi
+    for protected in "$workspace" "$HOST_CACHE" "$HOST_CODEX_HOME" "$HOME/.codex" "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"                      "$DATA_HOME"/{profiles,history,shell-home,workflows}; do
+        protected="$(realpath -m -- "$protected")"
+        [[ "$shared" != "$protected" && "$shared" != "$protected/"* && "$protected" != "$shared/"* ]] ||
+            die "CX_ENV_SHARED_HOME cannot overlap project, cache or account storage."
+    done
+    mkdir -p -m 700 -- "$shared"
+    [[ -O "$shared" && ! -L "$shared" ]] || die "Shared store must be owned by the current user."
+    if [[ ! -d "$shared/.cx-shared" ]]; then
+        local entry
+        entry="$(find "$shared" -mindepth 1 -maxdepth 1 -print -quit)" || die "Cannot inspect shared store."
+        [[ -z "$entry" || -d "$shared/.cx-shared" ]] || die "Refusing unmanaged shared store."
+        mkdir -p -- "$shared/.cx-shared"
+    fi
+    [[ ! -L "$shared/.cx-shared" ]] || die "Invalid shared store marker."
+    chmod 700 -- "$shared"
+    HOST_SHARED_STORE="$shared"
+    if [[ "${CX_ENV_SHARED_WRITE:-}" == 1 ]]; then
+        mode=""
+        ENVIRONMENT_DOCKER_ARGS+=(--env CX_ENV_SHARED_WRITE=1)
+    fi
+    ENVIRONMENT_DOCKER_ARGS+=(--mount "type=bind,src=$shared,dst=/cx-env-shared$mode")
+}
+
+prepare_cache() {
+    local requested="${CX_CACHE_HOME:-$DATA_HOME/cache}" protected marker first_entry
+    HOST_CACHE="$(realpath -m -- "$requested")"
+    [[ "$HOST_CACHE" != / && "$HOST_CACHE" != *,* && "$HOST_CACHE" == "$(realpath -ms -- "$requested")" ]] ||
+        die "CX_CACHE_HOME must be a dedicated directory without symlinks or commas."
+    for protected in "$@" "$HOST_ENV_HOME" "$HOST_CODEX_HOME" "$HOME/.codex" "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" \
+                     "$DATA_HOME"/{profiles,history,shell-home,workflows}; do
+        protected="$(realpath -m -- "$protected")"
+        [[ "$HOST_CACHE" != "$protected" && "$HOST_CACHE" != "$protected/"* && "$protected" != "$HOST_CACHE/"* ]] ||
+            die "CX_CACHE_HOME cannot overlap project, environment or account storage."
+    done
+    mkdir -p -- "$HOST_CACHE"
+    [[ -O "$HOST_CACHE" && ! -L "$HOST_CACHE" ]] || die "CX_CACHE_HOME must be owned by the current user."
+    marker="$HOST_CACHE/.cx-package-cache"
+    if [[ ! -d "$marker" ]]; then
+        first_entry="$(find "$HOST_CACHE" -mindepth 1 -maxdepth 1 -print -quit)" ||
+            die "Cannot inspect CX_CACHE_HOME."
+        [[ -z "$first_entry" || -d "$marker" ]] ||
+            die "Refusing nonempty, unmanaged CX_CACHE_HOME."
+        mkdir -p -- "$marker"
+    fi
+    [[ ! -L "$marker" && -O "$marker" ]] || die "Invalid CX_CACHE_HOME marker."
+    chmod 700 -- "$HOST_CACHE"
+}
+
+repository_store() {
+    local workspace="$1" url host path digest
+    [[ -e "$workspace/.git" ]] || return 1
+    url="$(git -C "$workspace" config --local --get remote.origin.url 2>/dev/null)" || return 1
+    # Never print the raw URL. Keep local origins distinct from network hosts.
+    if [[ "$url" =~ ^(https?|ssh|git|git\+ssh|file):// ]]; then
+        url="${url%%[?#]*}"
+    fi
+    if [[ "$url" =~ ^(https?|ssh|git|git\+ssh)://([^/]+)/(.+)$ ]]; then
+        host="${BASH_REMATCH[2]##*@}"
+        path="${BASH_REMATCH[3]}"
+    elif [[ "$url" == /* || "$url" == file:///* || "$url" == ./* || "$url" == ../* ]]; then
+        host=local+
+        path="$url"
+        if [[ "$url" == file:///* ]]; then
+            # Decode URL escapes once. Plain paths already contain literal bytes.
+            local remaining="${url#file://}" byte
+            path=""
+            while [[ "$remaining" =~ ^([^%]*)%([[:xdigit:]]{2})(.*)$ ]]; do
+                [[ "${BASH_REMATCH[2]}" != 00 ]] || return 1
+                printf -v byte '%b' "\x${BASH_REMATCH[2]}"
+                path+="${BASH_REMATCH[1]}$byte"
+                remaining="${BASH_REMATCH[3]}"
+            done
+            path+="$remaining"
+        fi
+        [[ "$path" == /* ]] || path="$workspace/$path"
+        path="$(realpath -m -- "$path")" || return 1
+    elif [[ "$url" != *://* && "$url" =~ ^([^/:]+):(.+)$ ]]; then
+        host="${BASH_REMATCH[1]##*@}"
+        path="${BASH_REMATCH[2]}"
+    else
+        return 1
+    fi
+    path="${path%/}"
+    path="${path%.git}"
+    [[ -n "$host" && -n "$path" ]] || return 1
+    digest="$(printf '%s/%s' "${host,,}" "$path" | sha256sum)" || return 1
+    printf 'repo+%s' "${digest%% *}"
+}
+
+resolve_store() {
+    local workspace="$1" environment_home="$2" purpose="$3" legacy="$4" hash="$5"
+    local config="$workspace/.cx/env" binding="$environment_home/adopt+$hash"
+    local name="${CX_ENV_STORE-}" line key origin="" target
+    local LC_ALL=C
+    STORE_RULE=CX_ENV_STORE
+    if [[ ! -v CX_ENV_STORE && ( -e "$config" || -L "$config" ) ]]; then
+        [[ -f "$config" && -r "$config" && ! -L "$config" && ! -L "$workspace/.cx" ]] ||
+            die "Expected a readable regular .cx/env file."
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            [[ "$line" =~ ^[[:space:]]*(#.*)?$ ]] && continue
+            [[ "$line" =~ ^[[:space:]]*([^=[:space:]]+)[[:space:]]*=(.*)$ ]] ||
+                die "Expected key=value in .cx/env."
+            key="${BASH_REMATCH[1]}"
+            if [[ "$key" != store ]]; then
+                printf 'cx: warning: ignoring unknown key in .cx/env\n' >&2
+                continue
+            fi
+            [[ "$STORE_RULE" != .cx/env ]] || die "Duplicate store in .cx/env."
+            STORE_RULE=.cx/env
+            read -r name <<<"${BASH_REMATCH[2]}"
+        done <"$config"
+    fi
+    if [[ -v CX_ENV_STORE || "$STORE_RULE" == .cx/env ]]; then
+        valid_environment_name "$name" || die "Invalid environment store name."
+        HOST_WORKSPACE_ENV="$environment_home/named+$name"
+        if [[ "$purpose" == adopt ]]; then
+            [[ "$adopt_target" == "named+$name" ]] || die "Adoption conflicts with $STORE_RULE."
+        fi
+    elif [[ "$purpose" != adopt ]]; then
+        if [[ -e "$binding" || -L "$binding" ]]; then
+            [[ -f "$binding" && -O "$binding" && ! -L "$binding" ]] || die "Unsafe store binding."
+            target="$(<"$binding")"
+            [[ "$target" =~ ^repo\+[0-9a-f]{64}$ ]] ||
+                { [[ "$target" == named+* ]] && valid_environment_name "${target#named+}"; } ||
+                die "Invalid store binding."
+            HOST_WORKSPACE_ENV="$environment_home/$target"
+            STORE_RULE=adopt
+            [[ -d "$HOST_WORKSPACE_ENV" ]] || die "Adopted store missing."
+        elif [[ ! -e "$legacy" && ! -L "$legacy" ]] && origin="$(repository_store "$workspace")"; then
+            HOST_WORKSPACE_ENV="$environment_home/$origin"
+            STORE_RULE=origin
+        else
+            HOST_WORKSPACE_ENV="$legacy"
+            STORE_RULE=path
+        fi
+    fi
+    if [[ "$purpose" == adopt ]]; then
+        [[ -d "$legacy" && -O "$legacy" && ! -L "$legacy" ]] || die "Expected an existing path store."
+        [[ ! -e "$binding" && ! -L "$binding" ]] || die "Path already adopted."
+        if [[ "$adopt_target" == repo ]]; then
+            adopt_target="$(repository_store "$workspace")" || die "Expected a supported Git origin."
+        fi
+        HOST_WORKSPACE_ENV="$environment_home/$adopt_target"
+        STORE_RULE=adopt
+        if [[ "$use_existing" == false ]]; then
+            mkdir -- "$HOST_WORKSPACE_ENV" || die "Cannot create target. For an existing store specify --use-existing."
+        fi
+    fi
+    [[ ! -L "$HOST_WORKSPACE_ENV" && ( ! -e "$HOST_WORKSPACE_ENV" ||
+        ( -d "$HOST_WORKSPACE_ENV" && -O "$HOST_WORKSPACE_ENV" ) ) ]] || die "Unsafe environment store."
+    if [[ "$purpose" == adopt ]]; then
+        private_directory "$HOST_WORKSPACE_ENV"
+        ( set -C; printf '%s\n' "$adopt_target" >"$binding" )
+        printf 'Kept old store: %s\n' "$legacy"
+    fi
+}
+
+environment_command() {
+    local operation="${1:-}" workspace="$PWD" adopt_target="" use_existing=false keep=false
+    [[ "$operation" == which || "$operation" == adopt ]] || die "Expected cx env which or adopt."
+    shift
+    if [[ $# -gt 0 && "$1" != --* ]]; then workspace="$1"; shift; fi
+    if [[ "$operation" == adopt ]]; then
+        while (($#)); do
+            case "$1" in
+                --store) [[ -z "$adopt_target" ]] && valid_environment_name "${2:-}" ||
+                    die "Expected one valid store name."; adopt_target="named+$2"; shift ;;
+                --repo) [[ -z "$adopt_target" ]] || die "Choose one target."; adopt_target=repo ;;
+                --keep-old) keep=true ;;
+                --use-existing) use_existing=true ;;
+                *) die "Unexpected adoption option." ;;
+            esac
+            shift
+        done
+        [[ "$keep" == true && -n "$adopt_target" ]] || die "Specify --store NAME or --repo and --keep-old."
+    fi
+    [[ $# == 0 ]] || die "Usage: cx env which [PROJECT]"
+    workspace="$(canonical_directory "$workspace")"
+    prepare_environment_mount "$workspace" "$operation"
+    printf 'Store: %s\nRule: %s\nPath: %s\n' "${HOST_WORKSPACE_ENV##*/}" "$STORE_RULE" "$HOST_WORKSPACE_ENV"
+}
 
 prepare_environment_mount() {
     # workflow-control mounts no credentials, so it needs no Codex home: a managed-only
@@ -239,7 +441,7 @@ prepare_environment_mount() {
         die "realpath is required to validate CX_ENV_HOME."
 
     environment_home="$(realpath -m -- "$HOST_ENV_HOME")"
-    [[ "$purpose" == workflow-control ]] || codex_home_path="$(canonical_directory "$HOST_CODEX_HOME")"
+    [[ "$purpose" == workflow-control ]] || codex_home_path="$(realpath -m -- "$HOST_CODEX_HOME")"
 
     [[ "$environment_home" != "/" ]] ||
         die "Refusing to use the host root for CX_ENV_HOME."
@@ -266,9 +468,9 @@ prepare_environment_mount() {
         fi
     done
 
-    mkdir -p -- "$environment_home"
-    chmod 700 -- "$environment_home"
-    environment_home="$(canonical_directory "$environment_home")"
+    if [[ "$purpose" != which ]]; then
+        private_directory "$environment_home"
+    fi
 
     workspace_name="${workspace##*/}"
     workspace_name="$(printf '%s' "$workspace_name" | sed 's/[^[:alnum:]_.-]/_/g')"
@@ -277,14 +479,19 @@ prepare_environment_mount() {
     workspace_hash="$(printf '%s' "$workspace" | sha256sum)"
     workspace_hash="${workspace_hash%% *}"
 
-    HOST_WORKSPACE_ENV="${environment_home}/${workspace_name}-${workspace_hash:0:16}"
-    mkdir -p -- "$HOST_WORKSPACE_ENV"
-    chmod 700 -- "$HOST_WORKSPACE_ENV"
+    resolve_store "$workspace" "$environment_home" "$purpose" \
+        "$environment_home/$workspace_name-${workspace_hash:0:16}" "$workspace_hash"
+    [[ "$purpose" != which && "$purpose" != adopt ]] || return 0
+    private_directory "$HOST_WORKSPACE_ENV"
 
-    metadata_file="${HOST_WORKSPACE_ENV}/workspace-path"
-    if [[ ! -f "$metadata_file" ]] || [[ "$(<"$metadata_file")" != "$workspace" ]]; then
-        printf '%s\n' "$workspace" >"$metadata_file"
-        chmod 600 -- "$metadata_file"
+    if [[ "$STORE_RULE" == path ]]; then
+        metadata_file="$HOST_WORKSPACE_ENV/workspace-path"
+        [[ ! -L "$metadata_file" ]] || die "Unsafe workspace metadata."
+        if [[ ! -e "$metadata_file" ]]; then
+            ( set -C; printf '%s\n' "$workspace" >"$metadata_file" )
+        elif [[ ! -f "$metadata_file" || "$(<"$metadata_file")" != "$workspace" ]]; then
+            die "Workspace path store collision."
+        fi
     fi
 
     local workflow_context workflow_registry
@@ -293,16 +500,31 @@ prepare_environment_mount() {
     workflow_registry="$DATA_HOME/workflows/$workflow_context"
     private_directory "$DATA_HOME/workflows"
     private_directory "$workflow_registry"
+    export CX_WORKFLOW_STORE_RULE="$STORE_RULE"
     export CX_WORKFLOW_CONTEXT="$workflow_context" CX_WORKFLOW_PROJECTION_DIR="$workflow_registry" CX_WORKFLOW_HOST_STORE="$HOST_WORKSPACE_ENV"
     ENVIRONMENT_DOCKER_ARGS=(
         --mount "type=bind,src=${workflow_registry},dst=/cx-workflows"
         --env CX_WORKFLOW_PROJECTION_DIR=/cx-workflows
         --env "CX_WORKFLOW_CONTEXT=$workflow_context"
+        --env "CX_WORKFLOW_CLEANUP=${CX_WORKFLOW_CLEANUP:-}"
         --env "CX_WORKFLOW_${AGENT^^}_HISTORY=/cx-history"
         --mount "type=bind,src=${HOST_WORKSPACE_ENV},dst=/cx-env"
         --env MAMBA_ROOT_PREFIX=/cx-env
         --env CX_WATCH_STATE_HOME=/cx-env/.cx-state
     )
+    if [[ "$purpose" != workflow-control ]]; then
+        # Workflow services clone these Docker mounts and settings.
+        prepare_cache "$workspace"
+        prepare_shared_store "$workspace" "$environment_home"
+        ENVIRONMENT_DOCKER_ARGS+=(
+            --mount "type=bind,src=${HOST_CACHE},dst=/cx-cache"
+            --env PIP_CACHE_DIR=/cx-cache/pip
+            --env UV_CACHE_DIR=/cx-cache/uv
+            --env npm_config_cache=/cx-cache/npm
+            --env YARN_CACHE_FOLDER=/cx-cache/yarn
+            --env CONDA_PKGS_DIRS=/cx-cache/conda
+        )
+    fi
     if [[ -n "$REQUESTED_ENV_NAME" ]]; then
         ENVIRONMENT_DOCKER_ARGS+=(--env "CX_ENV_NAME=${REQUESTED_ENV_NAME}")
     fi
@@ -1094,10 +1316,46 @@ menu_startup() {
 
 main() {
     umask 077
+    if [[ "${1:-}" == env ]]; then shift; environment_command "$@"; return; fi
+    if [[ "${1:-}" == cache ]]; then
+        [[ $# == 2 && ( "$2" == path || "$2" == clear ) ]] || die "Usage: cx cache path|clear"
+        check_data_home
+        prepare_cache
+        if [[ "$2" == path ]]; then
+            printf '%s\n' "$HOST_CACHE"
+        else
+            find "$HOST_CACHE" -xdev -mindepth 1 ! -name .cx-package-cache -delete
+        fi
+        return
+    fi
     if [[ "${1:-}" == accounts ]]; then shift; accounts_command "$@"; return; fi
     if [[ "${1:-}" == workflows ]]; then
         shift
         local operation="${1:-}" workflow_id="${2:-}" workflow_project="${3:-$PWD}"
+        if [[ "$operation" == list || "$operation" == watch ]]; then
+            shift
+            local all=false json=false project="" argument store
+            workflow_id=""
+            for argument in "$@"; do
+                if [[ "$operation" == list && "$argument" == --all ]]; then all=true
+                elif [[ "$operation" == list && "$argument" == --json ]]; then json=true
+                elif [[ "$argument" == -* || -n "$project" ]]; then die "Invalid workflow view arguments."
+                elif [[ "$operation" == watch && -z "$workflow_id" && "$argument" =~ ^[0-9a-f]{8}(-[0-9a-f-]+)?$ ]]; then
+                    workflow_id="$argument"
+                else project="$argument"
+                fi
+            done
+            if [[ "$all" == true ]]; then
+                [[ -z "$project" ]] || die "Choose PROJECT or --all."
+                store="$(realpath -m -- "$HOST_ENV_HOME")"
+                [[ "$store" != / ]] || die "Invalid environment home."
+            else
+                prepare_environment_mount "$(canonical_directory "${project:-$PWD}")" which
+                store="$HOST_WORKSPACE_ENV"
+            fi
+            python3 -B "$CX_ROOT/bin/cx-workflow-host.py" view "$operation" "$store" "$all" "$json" "$workflow_id"
+            return
+        fi
         [[ "$operation" == status || "$operation" == events || "$operation" == cleanup || "$operation" == pause || "$operation" == cancel || "$operation" == resume || "$operation" == recover || "$operation" == revise ]] || die "Usage: cx workflows status|events|cleanup|pause|cancel|resume|recover ID [PROJECT] [--reconciled] [--cleanup-only | [--stop-leftovers] [--abandon-native]]"
         check_data_home
         if [[ "$operation" == revise && "$workflow_project" == --* ]]; then workflow_project="$PWD"; fi

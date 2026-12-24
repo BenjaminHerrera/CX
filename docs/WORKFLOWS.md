@@ -44,6 +44,38 @@ Discuss and refine the brief first. Only explicit owner authorization permits
 the runtime runs in the foreground. `task` is a stable repository/task identity;
 a second start is refused. Use the existing workflow identity for continuation.
 The accepted brief, resolved base SHA and new identity are printed and persisted.
+
+To stack a task, add `"reuse": {"workflow": "<previous UUID>"}` to the new brief
+and set `base` to the previous accepted commit. Keep the source worktree or its automatic
+cleanup snapshot until the new start succeeds. The source must be completed or cancelled, idle, owned by
+you, in this project and repository, and clean in tracked files at that commit.
+CX copies Git-ignored files using reflinks where available, with independent
+file copies otherwise. Ordinary untracked files stay behind. CX preserves relative
+links inside the checkout. CX skips external and broken ignored links
+(including interpreter links) and CX test scratch directories. The reuse
+or cleanup journal records skipped counts by category. Build products with embedded absolute paths may still need
+rebuilding. Inspect `reuse` in status and
+`worktree-reuse` in events for the source and file count. To permit a fresh
+start if staging fails, set `"optional": true` inside `reuse`. CX records the
+fallback reason. Checkout conflicts still stop initialization.
+
+Set `"cleanup": "on-success"` to archive workflow conversations and remove
+the stopped service after acceptance (after confirmed merge if authorized).
+The default is `none`. Export `CX_WORKFLOW_CLEANUP=on-success` before launching
+cx to set a host default. The host accepts only `none` or `on-success`.
+Explicit brief values take precedence. Permanent conversation removal requires
+`"cleanup": "on-success-delete"` in the brief.
+Rebuild the image for these helpers. Failed, blocked, cancelled and uncertain
+workflows retain their resources.
+
+CX removes the clean workflow checkout and local branch only with publication
+evidence for the accepted commit. It first copies ignored files into the
+workflow's private `artifacts` directory so later stacked starts can still
+use `reuse`. Unsupported artifacts or an unpushed commit leave the checkout
+in place. Check `cleanup` in status for retained work and conversation outcomes,
+and `cleanup-service` in events for host removal. The workflow store, snapshot
+and journal persist. Inspect unverified outcomes before manual cleanup.
+
 Change `platform` to `claude` when the main session uses Claude. An optional
 `model` uses the selected profile's actual entitlement. Optional `sandbox` (Codex: `read-only`, `workspace-write`, `danger-full-access`)
 or `permissionMode` (Claude: `manual`, `acceptEdits`, `plan`, `dontAsk`) records
@@ -101,16 +133,24 @@ older Codex configurations should incorporate the short workflow guidance from
 
 ### Check environment
 
+For CX repository work, the recommended brief check is
+`bash scripts/offline-checks.sh all`. Use
+`{"name":"Offline checks","argv":["bash","scripts/offline-checks.sh","all"]}`
+in the checks array. Setup requires tmux on PATH and may need registry access
+to install the locked MCP test dependencies. If tmux is missing, setup fails
+before running tests. Provision it outside the workflow. See the
+[development guide](DEVELOPMENT.md#local-setup) for focused groups.
+
 Workers can run `cx-workflow checks` from the workflow worktree root to
 reproduce the brief checks with the runtime environment and temporary directory.
 It reports names and exit codes without recording evidence, changing workflow
 state or granting authority. The checks themselves can still modify files.
-Each worker check uses `limits.actionSeconds` or the 900-second implementation
-default. SIGINT and SIGTERM stop its process group. On a nonzero exit the worker
+Each runtime and worker check gets its own 1800-second limit by default. SIGINT and SIGTERM stop its process group. On a nonzero exit the worker
 also prints a short redacted tail of the check output to stderr.
 
 Brief checks inherit only `PATH`, `HOME`, `LANG`, standard Linux `LC_*` locale
-settings and `TERM` when set. CX supplies `TMPDIR` in private workflow storage
+settings, `TERM` and the package cache paths `PIP_CACHE_DIR`, `UV_CACHE_DIR`,
+`npm_config_cache`, `YARN_CACHE_FOLDER` and `CONDA_PKGS_DIRS` when set. CX supplies `TMPDIR` in private workflow storage
 outside the worktree (mode `0700`), so tests can run temporary executables even
 when `/tmp` is mounted `noexec`. Implementers and native dispatchers share that
 directory and retain their workflow controls. The default path is
@@ -129,7 +169,10 @@ Keep secrets out of briefs. Filtering variables does not restrict file access.
 Each implementation turn defaults to 900 seconds, including native dispatch.
 Each coordinator review turn defaults to 600 seconds. To override both, add
 `"limits": {"actionSeconds": 1200}` to the brief. The optional `limits` object
-accepts only `actionSeconds`, an integer from 60 through 3600. Checks, GitHub
+accepts `actionSeconds` (integer from 60 through 3600), `checkSeconds` (integer
+from 60 through 7200) or both. For example, `"limits": {"checkSeconds": 2400}`
+allows each brief check up to 40 minutes, including in `cx-workflow checks`.
+A worker running checks still has to finish within its model turn. GitHub
 requests and capability probes keep their separate time limits.
 
 If a turn times out, inspect the interrupted work before recovery. To raise the
@@ -168,6 +211,26 @@ a registered parent remain unread in Sessions until acknowledged. Registering
 a parent queues those notices for delivery. Losing the registration does not
 clear pending deliveries. Other workflow states
 keep the service available for controls and recovery.
+
+### List and Watch Workflows
+
+Run `cx workflows list [PROJECT] [--json]` on the host for the current or
+specified project. Use `cx workflows list --all` to include other stores under
+the same environment home. Running workflows appear first. JSON includes the full
+ID, project store, task, saved state, phase, worker role and ID, elapsed seconds,
+last check result and PR number. Running workflows come first, with the most
+recently updated first in each group. During review, watch shows the coordinator
+and its available messages for the current action. A saved running state can outlive a crashed
+service. These commands do not contact Docker or change the workflow.
+
+`cx workflows watch [ID] [PROJECT]` refreshes running workflows every two
+seconds. Supply a full ID or unique eight-character prefix to select one
+workflow in that project, including a finished one. Press **q** to return.
+Redirecting input or output produces one snapshot. The active action shows up
+to 20 lines from the latest 4,096 characters of redacted assistant messages
+as the native CLI emits them. Some CLIs buffer replies until completion or
+omit nested worker messages. Earlier workflows may have no output snapshot.
+Treat displayed text as private even after redaction.
 
 On the host, `cx workflows status ID [PROJECT]` and
 `cx workflows events ID [PROJECT]` read the saved state and journal directly
@@ -898,6 +961,13 @@ without replay. A known asynchronous merge request can resume program-owned
 result polling without another model approval. Missing request IDs or unknown
 outcomes remain blocked until established.
 A paused workflow without an uncertain active action can use `resume ID`.
+If the consumer is already running, both `cx workflows resume ID` and
+`cx-workflow resume ID` report `alreadyRunning` and the current status on one
+line and exit successfully without starting another consumer.
+
+After a confirmed push, CX allows the pull request API up to one minute to
+catch up when it reports the previous branch head. CX rechecks the branch and
+PR identities on every read. Other mismatches stop the workflow.
 Stopped pause/cancel requests persist through repeated recovery of pending remote
 outcomes. Learning that an already-requested merge completed does not reopen a
 cancelled workflow or release a pause. Recovery may confirm that outcome through

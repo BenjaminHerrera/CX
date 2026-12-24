@@ -236,10 +236,13 @@ prepare_account_mounts() {
 reject_private_overlap() {
     local requested="$1" kind="$2" secret
     local -a protected=("$DATA_HOME" "${CX_CODEX_HOME:-$HOME/.codex}" "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" "$HOME/.claude.json")
+    if [[ -n "${HOST_SHARED_STORE:-}" ]]; then
+        protected+=("$HOST_SHARED_STORE")
+    fi
     for secret in "${protected[@]}"; do
         secret="$(realpath -m -- "$secret")"
         if [[ "$requested" == "$secret" || "$requested" == "$secret/"* || ( "$kind" == directory && "$secret" == "$requested/"* ) ]]; then
-            die "Refusing to expose private account or credential storage: $requested"
+            die "Refusing to expose private account, credential or shared environment storage: $requested"
         fi
     done
 }

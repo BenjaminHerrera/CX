@@ -11,30 +11,22 @@ branches from the current `origin/main` and target PRs at `main`. The
 
 Use a Linux/WSL2 checkout with Bash 4+, GNU coreutils, Git, Node.js 24/npm, and
 Python 3.11+. Docker is needed for image/runtime checks, not offline suites.
-Optional test-only tmux enables independent native terminal checks; it is not
-a runtime requirement. Python rendering dependencies are bundled in `bin/vendor`.
+Python rendering dependencies are bundled in `bin/vendor`.
 
-```bash
-npm ci --prefix container/mcp --ignore-scripts
-node tests/smoke.mjs
-node scripts/docs.mjs --check
-node tests/accounts.mjs
-node tests/sessions.mjs
-node tests/session-menu.mjs
-python3 -B tests/session_menu.py
-node tests/import-sessions.mjs
-node tests/codex-resume.mjs
-node tests/remote-client.mjs
-node tests/mcp.mjs
-node tests/mcp-preflight.mjs
-python3 -B tests/ssh_bridge.py
-python3 -B tests/slurm_setup.py
-python3 -B tests/screens.py
-```
+The full CI mirror requires `tmux` on `PATH` for tests. CI installs it with
+`apt`. For CX sessions and workflows, select a `cx-env` environment that
+includes `tmux`, such as `tools`. Setup fails if it cannot find `tmux`.
+
+For this repository, use `bash scripts/offline-checks.sh all` as the recommended
+brief check. It runs setup and each Offline checks step in CI order. To focus
+on a step, run `bash scripts/offline-checks.sh setup` once, then replace
+`setup` with the group from the [CI workflow](../.github/workflows/ci.yml),
+such as `workflow` or `github`. Run `node scripts/docs.mjs --check` separately
+for handbook changes.
 
 Use an existing named development environment when working inside cx. Obtain
 permission before installing into a user's persistent environment; never use
-Micromamba base for project packages. The npm command above installs locked
+Micromamba base for project packages. Setup uses `npm ci` when needed to install locked
 SDK dependencies in the checkout only. Do not commit `node_modules`.
 
 To try the source launcher on a Docker host, use `./bin/cx --build`, then

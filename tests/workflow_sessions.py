@@ -27,6 +27,181 @@ C = '33333333-3333-4333-8333-333333333333'
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_workflow_views(self):
+        import pty
+        import select
+        import termios
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)/'env'
+            project = Path(tmp)/'project'
+            project.mkdir()
+            env = dict(os.environ, CX_ENV_HOME=str(home), CX_ENV_STORE='first', HOME=tmp)
+            cmd = [str(ROOT/'bin/cx'), 'workflows']
+
+            def run(*args):
+                return subprocess.check_output(cmd + list(args), cwd=project, env=env,
+                                               text=True, timeout=5, stdin=subprocess.DEVNULL)
+
+            self.assertEqual(json.loads(run('list', '--json')), [])
+            self.assertFalse(home.exists())
+            for store, identity in [('first', A), ('first', B), ('second', C)]:
+                path = home/('named+'+store)/'workflows'/identity
+                path.mkdir(parents=True)
+                state = dict(id=identity, brief=dict(task='job-'+identity[:8]),
+                             authorizedAt='2026-01-01T00:00:00Z', updated='2026-01-01T01:02:03Z',
+                             status='completed', checks=[dict(code=0)], github=dict(pr=23))
+                if identity == C:
+                    state.update(updated='2026-02-01T00:00:00Z')
+                if identity == B:
+                    state.update(status='ready', active=dict(id=C, phase='implement'),
+                                 sessions=[dict(actionId=C, id=A, role='implementer', status='running')])
+                    output = dict(action=C, participant=A, text='stale\n'+'line\n'*25+'\x1b[2Jprogress password=hunter2 ghp_0123456789')
+                    (path/'output.json').write_text(json.dumps(output))
+                (path/'state.json').write_text(json.dumps(state))
+            before = {p: p.stat().st_mtime_ns for p in home.rglob('*')}
+            rows = json.loads(run('list', str(project), '--json'))
+            self.assertEqual([r['id'] for r in rows], [B, A])
+            self.assertEqual(rows[0]['workerId'], A)
+            self.assertEqual(rows[1]['elapsedSeconds'], 3723)
+            self.assertEqual([r['id'] for r in json.loads(run('list', '--all', '--json'))], [B, C, A])
+            self.assertRegex(run('list'), r'pass\s+#23')
+            self.assertNotIn('job-'+A[:8], run('watch'))
+            self.assertIn('completed', run('watch', A))
+            text = run('watch', B[:8], str(project))
+            self.assertEqual(text.count('implementer'), 1)
+            self.assertIn('progress password=[REDACTED] [REDACTED]', text)
+            self.assertNotRegex(text, 'stale|hunter2|ghp_|\x1b')
+            self.assertEqual(before, {p: p.stat().st_mtime_ns for p in home.rglob('*')})
+            (home/'named+first'/'workflows'/B/'output.json').write_text(
+                json.dumps(dict(action=C, participant=C, text='dispatcher')))
+            self.assertIn('No current output', run('watch', B))
+            review = home/'named+first'/'workflows'/B/'state.json'
+            state = json.loads(review.read_text())
+            state.update(active=dict(id=C, phase='review'), coordinator=C, sessions=[])
+            review.write_text(json.dumps(state))
+            self.assertIn('coordinator/', run('list'))
+            self.assertIn('dispatcher', run('watch', B))
+            master, slave = pty.openpty()
+            try:
+                attrs = termios.tcgetattr(slave)
+                termios.tcsetwinsize(slave, (12, 90))
+                with subprocess.Popen(cmd+['watch'], cwd=project, env=env, stdin=slave, stdout=slave) as proc:
+                    try:
+                        self.assertTrue(select.select([master], [], [], 5)[0])
+                        data = os.read(master, 4096)
+                        if b'q quit' not in data:
+                            self.assertTrue(select.select([master], [], [], 5)[0])
+                            data += os.read(master, 4096)
+                        self.assertIn(b'q quit', data)
+                        termios.tcsetwinsize(slave, (8, 40))
+                        os.write(master, b'q')
+                        self.assertEqual(proc.wait(timeout=5), 0)
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+                self.assertEqual(termios.tcgetattr(slave), attrs)
+            finally:
+                os.close(master)
+                os.close(slave)
+
+    def test_shared_service_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            shared = Path(tmp)/'shared'
+            prefix = shared/'envs/tools'
+            (prefix/'conda-meta').mkdir(parents=True)
+            script = (ROOT/'container/cx-entrypoint').read_text().replace(
+                'exec /usr/bin/tini -- /usr/local/bin/cx-agent', 'exec env #')
+            for mode in ['--cx-session', '--cx-workflow-service']:
+                output = subprocess.check_output(['bash', '-c', script, 'entry', mode], text=True,
+                    env=dict(PATH='/usr/bin', CX_ENV_NAME='@shared/tools',
+                             MAMBA_ROOT_PREFIX=tmp, CX_ENV_SHARED_HOME=str(shared)))
+                self.assertIn(f'PATH={prefix}/bin:/usr/bin', output.splitlines())
+                self.assertIn(f'CONDA_ENVS_PATH={shared}/envs:{tmp}/envs', output.splitlines())
+
+    def test_assistant_shell_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = ROOT/'container/cx-env-profile.sh'
+            entry = (ROOT/'container/cx-entrypoint').read_text().replace('/etc/profile.d/cx-env.sh', str(profile))
+            entry = entry.replace('exec /usr/bin/tini -- /usr/local/bin/cx-agent', 'exec /bin/bash "$FLAGS" "command -v probe31" #')
+            for name in ['tools', '@shared/tools']:
+                prefix = Path(tmp)/('shared' if name.startswith('@') else 'project')/'envs/tools'
+                (prefix/'conda-meta').mkdir(parents=True)
+                (prefix/'bin').mkdir()
+                (prefix/'bin/probe31').symlink_to('/bin/true')
+                for mode in ['--cx-session', '--cx-workflow-service']:
+                    for flags in ['-lc', '-c']:
+                        output = subprocess.check_output(['bash', '-c', entry, 'entry', mode], text=True,
+                            env=dict(PATH='/usr/bin', CX_ENV_NAME=name, FLAGS=flags, HOME=tmp,
+                                     MAMBA_ROOT_PREFIX=tmp+'/project', CX_ENV_SHARED_HOME=tmp+'/shared'))
+                        self.assertEqual(output.strip(), str(prefix/'bin/probe31'))
+
+    def test_run_after_environment_switch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project, shared = Path(tmp)/'project', Path(tmp)/'shared'
+            old, new = project/'envs/tools', shared/'envs/tools'
+            for prefix in [old, new]:
+                (prefix/'conda-meta').mkdir(parents=True)
+                (prefix/'bin').mkdir()
+                (prefix/'bin/probe31').symlink_to('/bin/true')
+            # Simulate micromamba run -p PREFIX activating the requested environment.
+            runner = Path(tmp)/'micromamba'
+            runner.write_text("""#!/bin/sh
+[ "$1" = run ] && [ "$2" = -p ] || exit 1
+export CONDA_PREFIX="$3" PATH="$3/bin:$PATH"
+shift 3
+exec "$@"
+""")
+            runner.chmod(0o700)
+            env = dict(PATH=f'{old}/bin:{tmp}:/usr/bin', HOME=tmp,
+                       MAMBA_ROOT_PREFIX=str(project), CX_ENV_SHARED_HOME=str(shared),
+                       CX_ENV_NAME='tools', CX_ENV_PREFIX=str(old), CX_ENV_AVAILABLE='true',
+                       CX_ENV_SESSION_OVERRIDE='false', CONDA_PREFIX=str(old),
+                       BASH_ENV=str(ROOT/'container/cx-env-profile.sh'))
+            helper = ['bash', str(ROOT/'container/cx-env')]
+            subprocess.check_output([*helper, 'use', '@shared/tools'], env=env)
+            for flags in ['-c', '-lc']:
+                output = subprocess.check_output(
+                    [*helper, 'run', '--', 'bash', flags, 'command -v probe31'], text=True, env=env)
+                self.assertEqual(output.strip(), str(new/'bin/probe31'))
+
+    def test_shared_writer_lifetime(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            shared = Path(tmp)/'shared'
+            (shared/'envs/tools/conda-meta').mkdir(parents=True)
+            (Path(tmp)/'micromamba').symlink_to('/usr/bin/true')
+            base = dict(PATH=tmp+':/usr/bin', MAMBA_ROOT_PREFIX=tmp,
+                        CX_ENV_SHARED_HOME=str(shared), CX_ENV_NAME='@shared/tools')
+            write = dict(base, CX_ENV_SHARED_WRITE='1')
+            entry = (ROOT/'container/cx-entrypoint').read_text()
+            # Substitute a bounded command for the agent, retaining the
+            # entrypoint's exec and testing a child that closes inherited fds.
+            command = 'exec /usr/bin/tini -- /usr/local/bin/cx-agent'
+            probe = entry.replace(command, 'exec true #')
+            holder = entry.replace(command, 'exec python3 -c "$PROBE" #')
+            child = """
+import os, subprocess
+subprocess.run(['bash', os.environ['HELPER'], 'shared', 'install', 'tools', 'demo'],
+               check=True, close_fds=True)
+print('ready', flush=True)
+os.read(0, 1)
+"""
+            for mode in ['--cx-session', '--cx-workflow-service']:
+                with subprocess.Popen(['bash', '-c', holder, 'entry', mode],
+                                      env=dict(write, PROBE=child, HELPER=str(ROOT/'container/cx-env')),
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as owner:
+                    try:
+                        self.assertEqual(owner.stdout.readline(), 'ready\n')
+                        for contender in ['--cx-session', '--cx-workflow-service']:
+                            args = ['bash', '-c', probe, 'entry', contender]
+                            result = subprocess.run(args, env=write, capture_output=True, text=True, timeout=5)
+                            self.assertNotEqual(result.returncode, 0)
+                            self.assertIn('busy', result.stderr)
+                            subprocess.run(args, env=base, check=True, timeout=5)
+                    finally:
+                        owner.communicate('x', timeout=5)
+                self.assertEqual(owner.returncode, 0)
+                subprocess.run(args, env=write, check=True, timeout=5)
+
     def claude_projection(self):
         parent = dict(agent='claude', id=A, role='coordinator', status='waiting', actionId=C)
         child = dict(agent='claude', id=None, kind='claude-subagent', nativeId='ad89cc3343a1a13f5', parentSession=A, parentToolUseId='toolu_agent', role='implementer', status='interrupted', actionId=C)
@@ -52,10 +227,11 @@ class WorkflowTests(unittest.TestCase):
             self.assertNotIn('PRIVATE_PAYLOAD', json.dumps(projections))
             native = [dict(agent='claude', id=A, name='coordinator', updated=1), dict(agent='claude', id=C, name='manual', updated=1)]
             rows = grouped(native, projections, {B}, lambda row: True, lambda row: row['name'])
-            self.assertEqual([row['id'] for row in rows], [B, A, C])
+            self.assertEqual([row['id'] for row in rows], [B, A, C, C])
             self.assertEqual(rows[0]['sessions'][1], child)
             self.assertTrue(rows[1]['workflow_owned'])
-            self.assertNotIn('workflow_owned', rows[2])
+            self.assertTrue(rows[2]['view_only'])
+            self.assertNotIn('workflow_owned', rows[3])
             self.assertNotIn('kind', rows[2])
 
     def test_malformed_claude_native_agent_membership_is_not_downgraded_to_history(self):
@@ -165,12 +341,15 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(read_projections(directory, 'a'*64), [])
 
     def test_service_reuses_mounts_and_drops_foreground_terminal(self):
-        args = ['docker', 'run', '--rm', '-i', '-t', '--name', 'foreground', '--mount', 'type=bind,src=/path with spaces,dst=/cx-env', '--env', 'CX_AGENT=claude', 'image', '--cx-session', '--model', 'selected']
+        args = ['docker', 'run', '--rm', '-i', '-t', '--name', 'foreground', '--mount', 'type=bind,src=/shared,dst=/cx-env-shared,readonly', '--mount', 'type=bind,src=/cache,dst=/cx-cache', '--env', 'PIP_CACHE_DIR=/cx-cache/pip', '--mount', 'type=bind,src=/path with spaces,dst=/cx-env', '--env', 'CX_AGENT=claude', 'image', '--cx-session', '--model', 'selected']
         command = host.clone_command(args, 'service', 'a'*32, B)
         self.assertNotIn('--rm', command)
         self.assertNotIn('-t', command)
         self.assertNotIn('--cx-session', command)
         self.assertIn('type=bind,src=/path with spaces,dst=/cx-env', command)
+        self.assertIn('type=bind,src=/cache,dst=/cx-cache', command)
+        self.assertIn('type=bind,src=/shared,dst=/cx-env-shared,readonly', command)
+        self.assertIn('PIP_CACHE_DIR=/cx-cache/pip', command)
         self.assertIn('CX_AGENT=claude', command)
         self.assertNotIn('docker.sock', ' '.join(command))
         self.assertEqual(command[-2:], ['--cx-workflow-service', B])
@@ -206,6 +385,17 @@ class WorkflowTests(unittest.TestCase):
                 host.control(directory, 'cleanup', B)
                 self.assertEqual(run.call_args.args[0], ['docker', 'rm', cid])
             self.assertTrue(state.exists() and events.exists())
+            with patch.object(host.subprocess, 'run', side_effect=[inspect, SimpleNamespace(returncode=0)]) as run:
+                host.cleanup_after_exit(directory, B)
+                run.assert_not_called()
+                state.write_text(json.dumps(dict(id=B, status='completed', revision=1,
+                    brief=dict(cleanup='on-success'), accepted=dict(head='c'*40, revision=1),
+                    cleanup=dict(mode='on-success', finished=True))))
+                host.cleanup_after_exit(directory, B)
+                host.cleanup_after_exit(directory, B)
+                self.assertEqual(run.call_count, 2)
+                self.assertEqual(run.call_args.args[0], ['docker', 'rm', cid])
+                self.assertEqual(json.loads(events.read_text().splitlines()[-1])['outcome'], 'removed')
             for github in [{'intent': {'kind': 'push'}}, {'writes': [{'outcome': 'unknown'}]}]:
                 state.write_text(json.dumps(dict(id=B, status='cancelled', github=github)))
                 with patch.object(host.subprocess, 'run', return_value=inspect) as run:
@@ -224,7 +414,7 @@ class WorkflowTests(unittest.TestCase):
                     host.control(directory, 'events', B)
 
     def test_host_control_success_line(self):
-        for operation in ('pause', 'cancel', 'resume', 'recover', 'cleanup'):
+        for operation in ('pause', 'cancel', 'recover', 'cleanup'):
             with self.subTest(operation=operation), patch.object(host, 'control', return_value=0), \
                     patch.object(sys, 'argv', ['host', 'control', 'registry', operation, B]), \
                     patch('sys.stdout', new_callable=io.StringIO) as output:
@@ -246,12 +436,22 @@ class WorkflowTests(unittest.TestCase):
     def test_resume_uses_short_service_dispatch_not_long_running_runtime_exec(self):
         with tempfile.TemporaryDirectory() as directory:
             self.registry(directory)
-            with patch.object(host.subprocess, 'run', side_effect=[SimpleNamespace(returncode=0, stdout='a'*32+' true'), SimpleNamespace(returncode=0)]) as run:
-                self.assertEqual(host.control(directory, 'resume', B), 0)
-                command = run.call_args_list[1].args[0]
-                self.assertIn('/usr/local/bin/cx-workflow-service.cjs', command)
-                self.assertIn('--resume', command)
-                self.assertNotIn('/usr/local/bin/cx-workflow', command)
+            inspect = SimpleNamespace(returncode=0, stdout='a'*32+' true\n')
+            started = dict(accepted=True, consumerStarted=True, pid=123, instance='a'*32, boot=C)
+            running = dict(alreadyRunning=True, status='waiting')
+            for response, extra in ((started, {}), (running, running)):
+                service = SimpleNamespace(returncode=0, stdout=json.dumps(response)+'\n')
+                with self.subTest(response=response), patch.object(host.subprocess, 'run', side_effect=[inspect, service]) as run, \
+                        patch.object(sys, 'argv', ['host', 'control', directory, 'resume', B]), \
+                        patch('sys.stdout', new_callable=io.StringIO) as output:
+                    self.assertEqual(host.main(), 0)
+                    receipt = dict(id=B, operation='resume', ok=True, **extra)
+                    self.assertEqual(output.getvalue().splitlines(), [json.dumps(receipt)])
+                    self.assertEqual(run.call_count, 2)
+                    command = run.call_args_list[1].args[0]
+                    self.assertIn('/usr/local/bin/cx-workflow-service.cjs', command)
+                    self.assertEqual(command[-2:], ['--resume', B])
+                    self.assertNotIn('/usr/local/bin/cx-workflow', command)
 
     def test_recovery_restarts_only_same_registered_instance_and_requires_reconciled(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -445,6 +645,13 @@ sys.exit(int(os.environ.get('FIXTURE_DOCKER_CODE', '0')))
             receipt = json.loads((workflow/'host-service.json').read_text())
             row = json.loads((registry/(B+'.service.json')).read_text())
             self.assertEqual(receipt['instance'], row['instance'])
+            self.assertEqual(row['store'], host.store_identity(store))
+            with patch.dict(os.environ, CX_WORKFLOW_HOST_STORE=str(store)):
+                with patch.object(host.subprocess, 'run', return_value=SimpleNamespace(returncode=0, stdout=json.dumps(str(store)))):
+                    host.verify_store(row)
+                with patch.object(host.subprocess, 'run', return_value=SimpleNamespace(returncode=0, stdout='"/other"')):
+                    with self.assertRaisesRegex(ValueError, 'mount changed'):
+                        host.control(registry, 'recover', B, reconciled=True)
             self.assertTrue(receipt['watchReply'], 'The container reached the live watch socket')
             watch = registry/('watch-'+row['instance'])/'watch.sock'
             self.assertGreater(len(str(watch).encode()), 108)

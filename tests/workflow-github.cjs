@@ -22,7 +22,7 @@ function fixture({existing=true,head=a}={}){
    if(pathname.endsWith('/statuses'))return response(200,[]);
    if(pathname.endsWith('/check-runs'))return response(200,{check_runs:[{id:100,name:'ci',app:{id:world.checkApp},head_sha:world.remote,status:world.checkStatus,conclusion:world.checkConclusion,started_at:'2026-01-01T00:00:00Z'}]});
    if(pathname.endsWith('/actions/runs'))return response(200,{workflow_runs:[{id:50,workflow_id:1,run_attempt:world.attempt,head_sha:world.remote,status:world.runStatus,conclusion:world.runConclusion}]});
-   if(pathname.endsWith('/pulls/7'))return response(200,{number:7,node_id:'PR_fixture',html_url:'https://github.com/owner/repo/pull/7',head:{sha:world.remote,ref:'feature/task',repo:{full_name:'owner/repo'}},base:{ref:'main',sha:world.merged?c:b},body:world.body,title:world.title,draft:world.draft,state:world.merged?'closed':'open',merged:world.merged,merge_commit_sha:world.merged?c:null,mergeable_state:'clean'});
+   if(pathname.endsWith('/pulls/7'))return response(200,{number:7,node_id:'PR_fixture',html_url:'https://github.com/owner/repo/pull/7',head:{sha:world.prHeads?.shift()??world.remote,ref:'feature/task',repo:{full_name:'owner/repo'}},base:{ref:'main',sha:world.merged?c:b},body:world.body,title:world.title,draft:world.draft,state:world.merged?'closed':'open',merged:world.merged,merge_commit_sha:world.merged?c:null,mergeable_state:'clean'});
    if(pathname.endsWith('/pulls'))return response(200,world.pr?[{number:7,body:world.body}]:[]);
    if(pathname.endsWith('/issues/25'))return response(200,{state:world.issueClosed?'closed':'open'});
    if(pathname.includes('/merge-async/')){if(world.async==='merged')world.merged=true;return response(200,{status:world.async,details:{uuid,expected_head_sha:world.remote,bypass_rules:world.bypassRules===true}});}
@@ -257,6 +257,15 @@ await test('ambiguous protection 404s and other statuses block without writes',a
   assert.throws(()=>parseResponse('HTTP/2.0 404 Not Found\r\n\r\nBranch not protected'),/Invalid GitHub JSON response/);
 });
 await test('auth, transient errors and inaccessible protection rules stop without writes',async()=>{for(const status of [401,403,429,503]){const f=fixture();f.world.fail={path:'/protection',status};await assert.rejects(f.backend.reconcile(f.state),new RegExp(String(status)));assert.equal(f.world.requests.filter(x=>x.method!=='GET').length,0);}});
+await test('a confirmed push tolerates only the preceding PR head without replay',async()=>{
+ const f=fixture();await f.backend.reconcile(f.state);
+ f.world.local=c;f.world.prHeads=[a,a,c];
+ assert.equal(await f.approve(),false);
+ assert.equal(f.state.github.snapshot.head,c);assert.deepEqual(f.world.prHeads,[]);
+ f.world.prHeads=[b,c];
+ await assert.rejects(f.backend.reconcile(f.state),/identity.head disagree/);
+ assert.deepEqual(f.world.prHeads,[c]);assert.equal(f.world.pushes,1);
+});
 await test('publish creates one marked draft and waits for a new exact-head coordinator review',async()=>{const f=fixture({existing:false});await f.backend.reconcile(f.state);assert.equal(await f.approve(),false);assert.equal(f.world.pushes,1);assert(f.world.pr);assert(f.world.draft);assert(f.world.body.includes('cx-workflow:'+f.state.id));assert(!f.world.merged);f.consume();assert(await f.approve());assert(!f.world.draft);assert(f.world.merged);assert.equal(f.world.requests.filter(x=>x.method==='POST'&&x.url.endsWith('/pulls')).length,1);});
 await test('unknown push and PR outcomes reconcile without duplicate writes or replay',async()=>{const f=fixture({existing:false});await f.backend.reconcile(f.state);f.world.throwPush=true;await assert.rejects(f.approve(),/outcome unknown/);assert.equal(f.state.github.intent.kind,'push');assert.equal(f.world.pushes,1);assert(await f.backend.reconcileIntent(f.state));assert.equal(f.state.github.expectedRemote,a);assert.equal(f.world.pushes,1);const g=fixture({existing:false});await g.backend.reconcile(g.state);g.state.github.intent={id:uuid,kind:'draft-pr',payload:{head:a}};assert.equal(await g.backend.reconcileIntent(g.state),false);assert.equal(g.world.requests.filter(x=>x.method==='POST').length,0);g.world.remote=a;g.world.pr=true;g.world.body='<!-- cx-workflow:'+g.state.id+' -->';assert(await g.backend.reconcileIntent(g.state));});
 await test('lost draft creation response is confirmed once without replay',async()=>{const f=fixture({existing:false});await f.backend.reconcile(f.state);f.world.throwPR=true;await assert.rejects(f.approve(),/draft-pr outcome unknown/);assert.equal(f.state.github.intent.kind,'draft-pr');assert(f.world.pr);assert(await f.backend.reconcileIntent(f.state));assert.equal(f.world.requests.filter(x=>x.method==='POST'&&x.url.endsWith('/pulls')).length,1);});

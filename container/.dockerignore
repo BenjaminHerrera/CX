@@ -2,6 +2,7 @@
 *
 !Dockerfile
 !cx-entrypoint
+!cx-env-profile.sh
 !cx-env
 !cx-remote
 !cx-agent
@@ -22,6 +23,8 @@
 !skills/cx-workflow/SKILL.md
 !cx-workflow-github.cjs
 !cx-workflow-sessions.cjs
+!cx-session-menu.mjs
+!cx-sessions.mjs
 !cx-workflow-service.cjs
 !cx-workflow-parent.cjs
 !cx-workflow-native-spawn.cjs

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Host-owned workflow handoff. Reuses exact launcher mounts, never exports Docker access."""
 import argparse
+import hashlib
 import json
 import os
 import stat
@@ -99,6 +100,23 @@ def revision_ui(registry, workflow, request):
     return dict(ok=True, id=workflow, revision=response['revision'])
 
 
+def store_identity(store):
+    return hashlib.sha256(os.fsencode(store)).hexdigest()
+
+
+def verify_store(row):
+    if 'store' not in row:  # Existing path-only services predate explicit bindings.
+        return
+    store = os.environ.get('CX_WORKFLOW_HOST_STORE')
+    if not store or row['store'] != store_identity(store):
+        raise ValueError('Workflow environment store changed')
+    template = '{{range .Mounts}}{{if eq .Destination "/cx-env"}}{{json .Source}}{{end}}{{end}}'
+    mounted = subprocess.run(['docker', 'inspect', '--format', template, row['container']],
+                             capture_output=True, text=True, timeout=10)
+    if mounted.returncode or json.loads(mounted.stdout or 'null') != store:
+        raise ValueError('Workflow environment mount changed')
+
+
 def clone_command(arguments, name, instance, workflow):
     boundary = arguments.index('--cx-session')
     # Docker options precede the image, native arguments follow --cx-session.
@@ -180,14 +198,16 @@ class Handler(socketserver.StreamRequestHandler):
             except (OSError, ValueError):
                 selected = None  # Legacy/unmapped services retain all existing controls.
             with os.fdopen(fd, 'w') as output:
-                json.dump(dict(schema=1, id=workflow, instance=instance, container=name, owner=os.environ.get('CX_WORKFLOW_HOST_OWNER'), selected=selected), output)
+                json.dump(dict(schema=1, id=workflow, instance=instance, container=name,
+                               store=store_identity(self.server.store), rule=os.environ.get('CX_WORKFLOW_STORE_RULE'),
+                               owner=os.environ.get('CX_WORKFLOW_HOST_OWNER'), selected=selected), output)
             command = clone_command(self.server.arguments, name, instance, workflow)
             # The watch wrapper remains alive independently, owning its own batch SSH watches.
             watch_directory = self.server.registry/('watch-'+instance)
             log = service_log(self.server.registry, workflow)
             try:
                 launcher = subprocess.Popen([sys.executable, str(Path(__file__).with_name('cx-watch-launch.py'))]+command,
-                                            env=dict(os.environ, CX_WATCH_HOST_DIR=str(watch_directory)),
+                                            env=dict(os.environ, CX_WORKFLOW_EXIT_ID=workflow, CX_WATCH_HOST_DIR=str(watch_directory)),
                                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log,
                                             start_new_session=True, close_fds=True)
             finally:
@@ -279,6 +299,36 @@ def stored_control(workflow, operation, container_id=None):
     return 0
 
 
+def cleanup_after_exit(registry, workflow):
+    """Run only from the detached host launcher after docker run/start returns."""
+    if not UUID.fullmatch(workflow):
+        raise ValueError('Invalid workflow ID')
+    root = Path(os.environ['CX_WORKFLOW_HOST_STORE'])/'workflows'/workflow
+    if root.resolve() != root.absolute():
+        raise ValueError('Unsafe workflow store path')
+    state = json.loads(read_regular(root/'state.json', 8*1024*1024))
+    brief, cleanup = state.get('brief', {}), state.get('cleanup') or {}
+    accepted, github = state.get('accepted') or {}, state.get('github') or {}
+    if (state.get('id') != workflow or state.get('status') != 'completed'
+            or not cleanup.get('finished') or cleanup.get('mode') != brief.get('cleanup')
+            or brief.get('cleanup') not in ('on-success', 'on-success-delete')
+            or not accepted.get('head') or accepted.get('revision') != state.get('revision')
+            or any(state.get(key) for key in ('active', 'consumer', 'watcher', 'error', 'cancelRequested'))
+            or ('merge' in brief.get('actions', []) and (github.get('merge') or {}).get('head') != accepted['head'])):
+        return
+    try:
+        (root/'cleanup-service.started').touch(mode=0o600, exist_ok=False)
+    except FileExistsError:
+        return
+    try:
+        control(registry, 'cleanup', workflow)
+        outcome = 'removed'
+    except (ValueError, OSError, subprocess.SubprocessError):
+        outcome = 'unverified'
+    with os.fdopen(os.open(root/'events.jsonl', os.O_APPEND | os.O_NOFOLLOW | os.O_WRONLY), 'w') as events:
+        print(json.dumps(dict(kind='cleanup-service', outcome=outcome, at=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()))), file=events)
+
+
 def control(registry, operation, workflow, reconciled=False, cleanup_only=False, abandon_native=False, stop_leftovers=False, revision_options=()):
     if not UUID.fullmatch(workflow) or operation not in ('status', 'events', 'cleanup', 'pause', 'cancel', 'resume', 'recover', 'revise'):
         raise ValueError('Invalid workflow control')
@@ -300,6 +350,8 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
     row = json.loads(file.read_text())
     if row.get('id') != workflow or not re.fullmatch('[a-f0-9]{32}', row.get('instance', '')) or row.get('container') != 'cx-workflow-'+row['instance']:
         raise ValueError('Invalid workflow service identity')
+    if operation in ('recover', 'resume', 'revise'):
+        verify_store(row)
     template = '{{index .Config.Labels "io.cx.workflow.instance"}} {{.State.Running}}'
     if operation in ('cleanup', 'revise'):
         template += ' {{.Id}}'
@@ -344,7 +396,7 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
         # Restore the persistent watch socket before starting its existing bind mount.
         log = service_log(registry, workflow, append=True)
         try:
-            subprocess.Popen([sys.executable, str(Path(__file__).with_name('cx-watch-launch.py')), 'docker', 'start', '--attach', row['container']], env=dict(os.environ, CX_WATCH_HOST_DIR=str(Path(registry)/('watch-'+row['instance']))), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log, start_new_session=True)
+            subprocess.Popen([sys.executable, str(Path(__file__).with_name('cx-watch-launch.py')), 'docker', 'start', '--attach', row['container']], env=dict(os.environ, CX_WORKFLOW_EXIT_ID=workflow, CX_WATCH_HOST_DIR=str(Path(registry)/('watch-'+row['instance']))), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log, start_new_session=True)
         finally:
             os.close(log)
         deadline = time.monotonic()+10
@@ -374,13 +426,118 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
             command += ['--abandon-native']
     if operation == 'status' or operation == 'events':
         return subprocess.call(command)
-    run_control(command)
+    result = run_control(command)
+    if operation == 'resume':
+        response = json.loads(result.stdout or '{}')
+        receipt = dict(id=workflow, operation=operation, ok=True)
+        if response.get('alreadyRunning') is True:
+            receipt.update(alreadyRunning=True, status=response['status'])
+        print(json.dumps(receipt))
     if operation == 'recover' and not cleanup_only:
         run_control(['docker', 'exec', row['container'], 'node', '/usr/local/bin/cx-workflow-service.cjs', '--after-recovery', workflow])
     return 0
 
 
+def snapshots(store, all_projects, identity):
+    from cx_workflows import workflow_summary, output_lines
+
+    def directories(parent, pattern):
+        try:
+            if parent.resolve() != parent.absolute() or parent.stat().st_uid != os.getuid():
+                return
+            with os.scandir(parent) as entries:
+                for index, entry in enumerate(entries):
+                    if index >= 8192:
+                        raise ValueError('Too many workflow store entries to inspect')
+                    if pattern.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False):
+                        yield Path(entry.path)
+        except OSError:
+            return
+
+    stores = directories(store, re.compile(r'named\+.+|repo\+[a-f0-9]{64}|.+-[a-f0-9]{16}')) if all_projects else [store]
+    rows, tail = [], []
+    for index, project in enumerate(stores):
+        if index >= 256:
+            raise ValueError('Too many workflow stores, select a project')
+        for root in directories(project/'workflows', UUID):
+            if identity and not root.name.startswith(identity):
+                continue
+            try:
+                state = json.loads(read_regular(root/'state.json', 8*1024*1024))
+                if state['id'] != root.name:
+                    continue
+                row = workflow_summary(state, project.name)
+                rows.append(row)
+                if len(rows) > 1024:
+                    raise SystemExit('cx: too many workflows to display')
+                if identity:
+                    output = json.loads(read_regular(root/'output.json', 65536))
+                    tail = output_lines(output, (state.get('active') or {}).get('id'), row['workerId'])
+            except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+                continue
+    if identity and len(rows) != 1:
+        raise ValueError('Workflow ID missing or ambiguous')
+    rows.sort(key=lambda row: (row['project'], row['id']))
+    rows.sort(key=lambda row: (row['running'], row['updated']), reverse=True)
+    return rows, tail
+
+
+def view(operation, store, all_projects, as_json, identity):
+    from cx_workflows import duration
+    import select
+    import termios
+    import tty
+
+    live = operation == 'watch' and sys.stdin.isatty() and sys.stdout.isatty()
+
+    def render():
+        rows, tail = snapshots(Path(store), all_projects == 'true', identity)
+        if as_json == 'true':
+            print(json.dumps(rows))
+            return
+        width, height = os.get_terminal_size() if live else (512, 2048)
+        table = [['ID', 'TASK', 'STATE', 'PHASE', 'WORKER', 'ELAPSED', 'CHECK', 'PR', 'PROJECT']]
+        for row in rows:
+            if operation == 'watch' and not identity and not row['running']:
+                continue
+            worker = row['worker']
+            if row['workerId']:
+                worker += '/' + row['workerId'][:8]
+            task = row['task'][:max(6, width-70)]
+            table.append([row['shortId'], task, row['state'], row['phase'], worker,
+                          duration(row['elapsedSeconds']), row['lastCheck'] or '-',
+                          '#'+str(row['pr']) if row['pr'] else '-', row['project']])
+        sizes = [max(map(len, column)) for column in zip(*table)]
+        lines = [' '.join(value.ljust(size) for value, size in zip(record, sizes)).rstrip()
+                 for record in table]
+        if identity:
+            lines += ['Worker output'] + (tail[-max(1, height-5):] or ['No current output'])
+        if live:
+            lines = ['Workflows   q quit'] + lines[:max(0, height-2)]
+            print('\033[H\033[2J', end='')
+        print('\n'.join(line[:width] for line in lines), flush=True)
+
+    if not live:
+        return render()
+    fd = sys.stdin.fileno()
+    saved = termios.tcgetattr(fd)
+    try:
+        tty.setcbreak(fd)
+        print('\033[?1049h', end='')
+        while True:
+            render()
+            if select.select([fd], [], [], 2)[0] and os.read(fd, 1) in (b'q', b'Q', b''):
+                return
+    except KeyboardInterrupt:
+        pass
+    finally:
+        termios.tcsetattr(fd, termios.TCSANOW, saved)
+        print('\033[?1049l', end='', flush=True)
+
+
 def main():
+    if sys.argv[1:2] == ['view']:
+        return view(*sys.argv[2:])
     if sys.argv[1:2] == ['revision-ui']:
         data = sys.stdin.buffer.read(98305)
         if len(data) > 98304:
@@ -407,6 +564,9 @@ def main():
             except (OSError, ValueError):
                 continue
         return 0
+    if sys.argv[1:2] == ['after-exit']:
+        cleanup_after_exit(sys.argv[2], sys.argv[3])
+        return 0
     if sys.argv[1:2] == ['control-ui']:
         result = control(sys.argv[2], sys.argv[3], sys.argv[4])
         print(json.dumps(dict(ok=result == 0)))
@@ -415,7 +575,7 @@ def main():
         if sys.argv[3] == 'revise':
             return control(sys.argv[2], 'revise', sys.argv[4], revision_options=sys.argv[5:])
         result = control(sys.argv[2], sys.argv[3], sys.argv[4], '--reconciled' in sys.argv[5:], '--cleanup-only' in sys.argv[5:], '--abandon-native' in sys.argv[5:], '--stop-leftovers' in sys.argv[5:])
-        if result == 0 and sys.argv[3] in ('pause', 'cancel', 'resume', 'recover', 'cleanup'):
+        if result == 0 and sys.argv[3] in ('pause', 'cancel', 'recover', 'cleanup'):
             print(json.dumps(dict(id=sys.argv[4], operation=sys.argv[3], ok=True)))
         return result
     args = sys.argv[1:]

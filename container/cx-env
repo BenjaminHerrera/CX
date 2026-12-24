@@ -3,17 +3,25 @@ set -Eeuo pipefail
 
 readonly environment_root="${MAMBA_ROOT_PREFIX:-/cx-env}"
 
+readonly shared_root="${CX_ENV_SHARED_HOME:-/cx-env-shared}"
+
 usage() {
     cat <<'EOF'
 Usage:
   cx-env active
   cx-env list
+  cx-env shared list
+  cx-env shared create NAME [PACKAGE...]
+  cx-env shared install NAME PACKAGE...
+  cx-env shared remove NAME
+  cx-env doctor [NAME]
   cx-env path [NAME]
   cx-env use NAME
   cx-env run [--] COMMAND [ARG...]
 
 The CX_ENV_NAME environment variable overrides the persistent selection for
-the current container session.
+the current container session. Select shared names as @shared/NAME.
+Launch with CX_ENV_SHARED_WRITE=1 for shared changes.
 EOF
 }
 
@@ -23,7 +31,7 @@ die() {
 }
 
 valid_environment_name() {
-    local name="$1"
+    local name="${1#@shared/}"
     [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ && "$name" != "base" ]]
 }
 
@@ -73,7 +81,82 @@ effective_environment() {
 
 environment_path() {
     local name="$1"
+    if [[ "$name" == @shared/* ]]; then
+        printf '%s/envs/%s\n' "$shared_root" "${name#@shared/}"
+        return
+    fi
     printf '%s/envs/%s\n' "$environment_root" "$name"
+}
+
+lock_shared() {
+    [[ "${CX_ENV_SHARED_WRITE:-}" == 1 ]] ||
+        die "shared environments are read-only; launch with CX_ENV_SHARED_WRITE=1"
+    # The container entrypoint holds the store lock across exec. Serialize
+    # helper commands inside that container separately, even if the CLI
+    # closed inherited descriptors. Standalone invocations take both locks.
+    if [[ ! /proc/${CX_ENV_SHARED_OWNER:-1}/fd/9 -ef "$shared_root/.lock" ]]; then
+        exec 8>>"$shared_root/.lock"
+        flock -n 8 || die "shared environment store is busy; retry later"
+    fi
+    exec 9>>"$shared_root/.command.lock"
+    flock -n 9 || die "shared environment store is busy; retry later"
+}
+
+inspect_environment() {
+    # Use the image interpreter without executing site hooks from the environment.
+    /usr/bin/python3 -IS - "$1" "$2" <<'PY'
+import json
+import os
+from pathlib import Path
+import sys
+from urllib.parse import unquote, urlsplit
+
+name, prefix = sys.argv[1:]
+shared = name.startswith("@shared/")
+roots = [Path("/workspace"), Path("/cx-env/t"), Path("/cx-env/workflows")]
+if os.getenv("CX_WORKFLOW_HOME"):
+    roots.append(Path(os.environ["CX_WORKFLOW_HOME"]))
+issues = set()
+
+
+def inspect(distribution, target, site):
+    path = site / target
+    for candidate in (Path(os.path.abspath(path)), path.resolve()):
+        if any(candidate == root or root in candidate.parents for root in roots):
+            issues.add((distribution, str(candidate)))
+            break
+
+
+for site in Path(prefix).glob("lib*/python*/site-packages"):
+    for metadata in site.glob("*.dist-info/direct_url.json"):
+        data = json.loads(metadata.read_text())
+        if data.get("dir_info", {}).get("editable") is True:
+            url = urlsplit(data["url"])
+            if url.scheme == "file":
+                inspect(metadata.parent.name[:-10], unquote(url.path), site)
+    for pattern in ("*.pth", "*.egg-link"):
+        for file in site.glob(pattern):
+            for line in file.read_text(errors="replace").splitlines():
+                if line.strip() and not line.startswith(("#", "import ", "import\t")):
+                    inspect(file.stem, line.strip(), site)
+                if pattern == "*.egg-link":
+                    break
+
+for distribution, target in sorted(issues):
+    level = "REFUSED" if shared else "WARNING"
+    print(f"cx-env: {level}: {name}: editable install {distribution} -> {target}", file=sys.stderr)
+if issues:
+    print("Remove these references and use a worktree-local virtualenv.", file=sys.stderr)
+    if shared:
+        sys.exit(1)
+PY
+}
+
+install_checked() {
+    local status=0
+    "$@" || status=$?
+    inspect_environment "$name" "$prefix" || return 1
+    return "$status"
 }
 
 command="${1:-}"
@@ -82,6 +165,36 @@ command="${1:-}"
     exit 2
 }
 shift
+
+list_root="$environment_root"
+label=""
+if [[ "$command" == shared ]]; then
+    command="${1:-}"
+    (($#)) || die "shared requires create, install, remove or list"
+    shift
+    case "$command" in
+        list) list_root="$shared_root"; label="@shared/" ;;
+        create|install|remove)
+            name="@shared/${1:-}"
+            validate_environment_name "$name"
+            shift
+            prefix="$(environment_path "$name")"
+            lock_shared
+            if [[ "$command" == create ]]; then
+                [[ ! -e "$prefix" ]] || die "environment already exists: $name"
+            else
+                [[ -d "$prefix/conda-meta" ]] || die "environment does not exist: $name"
+            fi
+            if [[ "$command" == remove ]]; then
+                (($# == 0)) || die "remove takes only NAME"
+                exec micromamba env remove -y -p "$prefix"
+            fi
+            install_checked micromamba "$command" -y -p "$prefix" "$@"
+            exit
+            ;;
+        *) die "unknown shared command: $command" ;;
+    esac
+fi
 
 case "$command" in
     active)
@@ -93,10 +206,10 @@ case "$command" in
         active_name="$(effective_environment)"
         printf '%-24s %-8s %s\n' NAME ACTIVE PATH
         found=false
-        for prefix in "${environment_root}"/envs/*; do
+        for prefix in "$list_root"/envs/*; do
             [[ -d "${prefix}/conda-meta" ]] || continue
             found=true
-            name="${prefix##*/}"
+            name="$label${prefix##*/}"
             marker=""
             [[ "$name" != "$active_name" ]] || marker="*"
             printf '%-24s %-8s %s\n' "$name" "$marker" "$prefix"
@@ -136,6 +249,14 @@ case "$command" in
             printf 'cx-env: use `cx-env run -- COMMAND` in this session\n'
         fi
         ;;
+    doctor)
+        (($# <= 1)) || die "doctor accepts at most one environment name"
+        name="${1:-$(effective_environment)}"
+        validate_environment_name "$name"
+        prefix="$(environment_path "$name")"
+        [[ -d "$prefix/conda-meta" ]] || die "environment does not exist: $name"
+        inspect_environment "$name" "$prefix"
+        ;;
     run)
         if [[ "${1:-}" == "--" ]]; then
             shift
@@ -144,7 +265,16 @@ case "$command" in
         name="$(effective_environment)"
         prefix="$(environment_path "$name")"
         [[ -d "${prefix}/conda-meta" ]] || die "environment does not exist: $name"
-        exec micromamba run -n "$name" "$@"
+        # Bash startup hooks in the child must use this selection even if
+        # cx-env use changed the saved environment after container startup.
+        export CX_ENV_NAME="$name" CX_ENV_PREFIX="$prefix" CX_ENV_AVAILABLE=true
+        case " ${*} " in
+            *" install "*|*" develop "*)
+                if [[ "$name" == @shared/* ]]; then lock_shared; fi
+                install_checked micromamba run -p "$prefix" "$@"
+                ;;
+            *) exec micromamba run -p "$prefix" "$@" ;;
+        esac
         ;;
     -h|--help|help)
         usage

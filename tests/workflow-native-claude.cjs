@@ -65,6 +65,39 @@ function foreground(f,nativeId){return {event:{type:'user',session_id:coordinato
   await check('missing startup, stale launcher and malformed/oversized callbacks refuse',()=>{const f=fixture();assert.equal(call(f,f.event).status,2);startup(f);assert.equal(call(f,f.event,{CX_WORKFLOW_ID:'other'}).status,2);f.config.launcher.start='0';f.save();assert.equal(call(f,f.event).status,2);for(const input of ['{','x'.repeat(131073)])assert.equal(call(f,input).status,2);assert(!fs.existsSync(f.intent));});
   await check('changed action, brief, correction, phase, head or identity cannot consume',async()=>{for(const mutate of [f=>f.state.active.id=randomUUID(),f=>f.state.revision++,f=>f.state.corrections++,f=>f.state.brief.task='changed',f=>f.state.identity.selected='other',f=>f.config.phase='review',f=>f.state.active.head='a'.repeat(40)]){const f=await admitted(fixture());mutate(f);f.save();assert.equal(call(f,f.event).status,2);assert(!fs.existsSync(f.intent));}});
   await check('HEAD and stop markers are checked after composition verification',async()=>{for(const marker of ['control.json','host-restart.json']){const f=await admitted(fixture()),target=path.join(f.config.workflowDirectory,marker);common.atomic(target,{});assert.equal(call(f,f.event).status,2);assert(!fs.existsSync(f.intent));fs.unlinkSync(target);}const f=await admitted(fixture());git(['-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qm','Changed','--allow-empty']);assert.equal(call(f,f.event).status,2);assert(!fs.existsSync(f.intent));});
+  await check('watch isolates native assistant output by action and parent tool use',async()=>{
+    const f=await admitted(fixture());recoverable(f);
+    assert.equal(call(f,f.event).status,0);
+    started(f);
+    const {nativeId,parentToolUseId}=claude.observed(f.file);
+    const children=[{nativeId,toolUseId:parentToolUseId},{nativeId:'sibling',toolUseId:'second'}];
+    f.state.active.nativeSpawn={batch:true,children};
+    const publish=require('../container/cx-workflow').nativeOutput(f.state,f.state.sessions[0],true);
+    const say=(parent_tool_use_id,text,extra={})=>publish({type:'assistant',session_id:coordinator,
+      parent_tool_use_id,message:{content:[{type:'text',text},{type:'thinking',text:'private'}]},...extra});
+    say(parentToolUseId,'x'.repeat(5000));
+    say('second','other');
+    say(parentToolUseId,'first sk-PRIVATE123456');
+    say(null,'dispatcher');
+    say('second','mismatch',{agent_id:nativeId});
+    say('unknown','unmatched');
+    say(parentToolUseId,'foreign',{session_id:randomUUID()});
+    const reader=spawnSync('python3',['-B','-c',`
+import sys,json
+sys.path.insert(0,sys.argv[1])
+from cx_workflows import output_lines
+with open(sys.argv[2]) as stream:
+    snapshot=json.load(stream)
+action,child=sys.argv[3:]
+assert output_lines(snapshot,action,child)[-1]=='first [REDACTED]'
+assert output_lines(snapshot,action,'sibling')==['other']
+assert not output_lines(snapshot,'stale',child)
+assert not output_lines(snapshot,action,'missing')
+assert len(snapshot['children'][0]['text'])<=4096
+`,path.resolve(__dirname,'../bin'),path.join(root,workflow,'output.json'),f.config.action,nativeId],{encoding:'utf8'});
+    assert.equal(reader.status,0,reader.stderr);
+    stopped(f,nativeId);
+  });
   await check('lifecycle records require the exact consumed intent and native child',async()=>{const f=await admitted(fixture());assert.equal(call(f,{...f.base,hook_event_name:'SubagentStart',agent_type:'general-purpose',agent_id:'a_native'}).status,2);assert.equal(call(f,f.event).status,0);for(const fields of [{agent_type:'Explore'},{agent_id:['bad']},{parent_tool_use_id:'foreign'}])assert.equal(call(f,{...f.base,hook_event_name:'SubagentStart',agent_type:'general-purpose',agent_id:'a_native',...fields}).status,2);const child=started(f);assert.equal(call(f,{...f.base,hook_event_name:'SubagentStart',agent_type:'general-purpose',agent_id:'another'}).status,2);assert.equal(call(f,{...f.base,hook_event_name:'SubagentStop',agent_type:'general-purpose',agent_id:'another'}).status,2);stopped(f,child);assert.deepEqual(claude.observed(f.file),{nativeId:child,parentSession:coordinator,parentToolUseId:f.event.tool_use_id,actionId:f.config.action});assert(!fs.readFileSync(path.join(f.directory,'child-stop.json'),'utf8').includes('PRIVATE_NATIVE_PAYLOAD'));});
   await check('a partial lifecycle publication is retained and cannot be silently replaced',async()=>{const f=await admitted(fixture());assert.equal(call(f,f.event).status,0);fs.writeFileSync(path.join(f.directory,'child-start.json.lock'),'');assert.equal(call(f,{...f.base,hook_event_name:'SubagentStart',agent_type:'general-purpose',agent_id:'a_native'}).status,2);assert(!fs.existsSync(path.join(f.directory,'child-start.json')));assert(fs.existsSync(path.join(f.directory,'child-start.json.lock')));});
   await check('SubagentStop alone never proves foreground completion or retains native payload',async()=>{const f=await admitted(fixture());assert.equal(call(f,f.event).status,0);const child=started(f);stopped(f,child);assert.throws(()=>claude.foregroundProof(f.file));const proof=foreground(f,child),expected=claude.foregroundProof(f.file,proof.event,proof.result);assert.equal(expected.kind,'claude-foreground-agent');assert(!JSON.stringify(expected).includes('PRIVATE_NATIVE_PAYLOAD'));for(const change of [p=>p.event.parent_tool_use_id='nested',p=>p.event.session_id=randomUUID(),p=>p.event.tool_use_result.agentId='other',p=>p.event.message.content[0].tool_use_id='other',p=>p.event.message.content[0].is_error=true,p=>p.event.message.content[0].is_error='false',p=>p.event.tool_use_result.isAsync=true,p=>p.event.tool_use_result.status='async_launched',p=>p.result.is_error=true,p=>p.result.subtype='error',p=>p.result.session_id=randomUUID()]){const p=structuredClone(proof);change(p);assert.throws(()=>claude.foregroundProof(f.file,p.event,p.result));}});

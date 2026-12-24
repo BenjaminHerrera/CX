@@ -132,9 +132,23 @@ function createBackend({execute,git,save,journal,enqueue,redact=value=>value,req
     }
     return digest(g.feedbackSeen);
   }
-  async function reconcile(state){const g=initialize(state),pr=await findPR(state),head=await remote(state);
-    if(pr&&(closingReferences(pr.body)||closingReferences(pr.title)))throw Error('PR contains automatic issue-closing references; remove them before CX merge');
-    if(pr&&(pr.head?.repo?.full_name!==g.repository||pr.head?.ref!==g.branch||pr.base?.ref!==g.baseBranch||pr.head.sha!==head))throw Error('PR and authorized branch identity/head disagree');
+  async function reconcile(state){
+    const g=initialize(state),push=g.writes.at(-1);
+    let pr,head;
+    // The pulls API can lag the ref immediately after our confirmed push.
+    // Repeat only reads, rechecking both identities and the ref each time.
+    for(let delay=500;;delay=Math.min(8000,delay*2)){
+      pr=await findPR(state);head=await remote(state);
+      if(!pr)break;
+      if(closingReferences(pr.body)||closingReferences(pr.title))throw Error('PR contains automatic issue-closing references; remove them before CX merge');
+      const matches=pr.head?.repo?.full_name===g.repository&&pr.head?.ref===g.branch&&pr.base?.ref===g.baseBranch;
+      if(matches&&pr.head.sha===head)break;
+      const remaining=Date.parse(push?.confirmedAt)+60000-Date.now();
+      if(!matches||push?.kind!=='push'||push.outcome!=='confirmed'||!push.payload.before||
+         push.payload.before!==pr.head.sha||push.payload.head!==head||g.expectedRemote!==head||
+         !(remaining>0&&remaining<=60000))throw Error('PR and authorized branch identity/head disagree');
+      await require('node:timers/promises').setTimeout(Math.min(delay,remaining),undefined,{signal});
+    }
     const required=await requirements(state,g.baseBranch);const evidence=head?await checks(state,head,required):null;
     const feedbackGeneration=await feedback(state);
     if(pr&&Buffer.byteLength(pr.body||'')>32768)throw Error('PR body exceeds focused metadata limit');

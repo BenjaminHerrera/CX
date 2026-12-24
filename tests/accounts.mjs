@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // Account selection, mount boundaries and adapters; no providers or credentials.
+import {tmpdir} from 'node:os';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -7,7 +8,7 @@ import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
-const temp=fs.mkdtempSync(path.join(root,'.cx-test-accounts-'));
+const temp=fs.mkdtempSync(path.join(tmpdir(),'.cx-test-accounts-'));
 const home=path.join(temp,'host home'), data=path.join(temp,'private data'), project=path.join(temp,'project'), bin=path.join(temp,'bin'), log=path.join(temp,'calls');
 for(const dir of [home,project,bin]) fs.mkdirSync(dir,{recursive:true});
 const env=Object.fromEntries(Object.entries(process.env).filter(([k])=>!k.startsWith('CX_')&&!/^(CODEX|CLAUDE|ANTHROPIC|OPENAI)/.test(k)));

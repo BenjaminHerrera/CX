@@ -5,6 +5,36 @@
 Planned for v2.4.0 (CX-25 issue workflows). The version and release heading are set
 during owner-authorized release preparation.
 
+- Recover tracked SSH cancellations at the Bash prompt and report unknown
+  outcomes after five seconds without confirmation.
+- Keep project and shared environments on PATH in Codex and Claude command
+  shells for sessions and workflows.
+- Keep account and routing test scratch outside the checkout and record
+  skipped scratch and external ignored links during workflow reuse.
+- Use `cx workflows list` to see workflows sorted by activity with running
+  tasks first and `cx workflows watch` to see the active review role and
+  available output. Expand workflow trees in Sessions to view worker output
+  without resuming conversations.
+- Opt into successful workflow cleanup to archive conversations and remove
+  stopped services and clean published checkouts while preserving reusable artifacts.
+- Reuse ignored build artifacts from an accepted workflow at the same commit
+  in a new, independent worktree with the optional `reuse` brief field.
+- Select owner-only shared environments across projects with `@shared/NAME`
+  and manage them with `cx-env shared` under an exclusive write lock.
+- Detect editable installs pointing at temporary worktrees with `cx-env doctor`
+  and after managed installs. Shared environments reject these references.
+- Share environment stores across clones by origin or name and inspect or
+  adopt stores with `cx env which` and `cx env adopt`.
+- Share package downloads across projects and workflow services. Use
+  `CX_CACHE_HOME` to choose storage and `cx cache path` or `cx cache clear` to manage it.
+- Give each workflow check 1800 seconds by default and support
+  `limits.checkSeconds` for both runtime and worker checks.
+- Run the CI offline checks locally or in a workflow with
+  `bash scripts/offline-checks.sh all` or select individual groups.
+- Retry reads for up to one minute when a PR still shows the previous
+  branch head after a confirmed push.
+- Report the current status and exit successfully when either resume
+  command finds an already-running workflow consumer.
 - Allow coordinators to approve existing work after CX runs the brief checks
   and requests a fresh review of the same commit.
 - Recover detached workflow checks, honor worker check limits, show redacted

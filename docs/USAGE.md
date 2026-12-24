@@ -249,6 +249,26 @@ other paths to the same data. Missing entries are not mounted; files created
 at those paths during the session will be visible. Prefer keeping secrets
 outside shared directories. See [the access model](ARCHITECTURE.md).
 
+## Share package downloads
+
+Sessions and workflow services reuse one owner-only package cache across
+projects. The installed default is `~/.local/share/cx/data/cache`. Portable
+bundles use `data/cache` inside the bundle. Both follow `CX_DATA_HOME`.
+Set `CX_CACHE_HOME` to a dedicated empty host directory to override either
+default. CX refuses symlinks, foreign ownership and unmanaged nonempty paths.
+
+Run `cx cache path` on the host to initialize and print the directory.
+Stop package operations in all sessions and workflows before running
+`cx cache clear`. It deletes cached contents in place and retains the directory
+and its management marker. A failed clear may leave some downloads behind.
+Use `./cx cache path` and `./cx cache clear` for portable bundles.
+
+All projects sharing a cache can read and modify its contents. Use separate
+overrides for projects with different trust requirements. Keep credentials
+and private registry URLs with embedded tokens out of the cache. In SSH mode
+only local container tools use this mount. CX creates no remote cache.
+See the [mount table](ARCHITECTURE.md) for tool settings.
+
 ## Choose persistent development environments
 
 Inside `cx --shell` or a Codex session, the helper is named **cx-env**:
@@ -259,8 +279,37 @@ cx-env list
 cx-env path
 ```
 
-Each canonical primary workspace path gets its own Micromamba root, mounted
-at `/cx-env`. The default environment name is `default`; the name can be
+On the host, inspect where a project will mount its Micromamba root at
+`/cx-env` before starting a session.
+
+```bash
+cx env which /path/to/project
+CX_ENV_STORE=app cx /path/to/project
+```
+
+The host override wins. To share across clones by default, commit a plain
+`.cx/env` containing `store = app`. Names follow the environment name rules
+below. Unknown keys produce a warning. Otherwise CX honors an explicit
+adoption, keeps an existing path store, or shares by Git origin for fresh
+paths. Projects without a supported origin fall back to their path.
+Only share between trusted checkouts. Each can modify packages, the active
+selection and workflow data used by the others.
+
+To switch an existing path store, first finish its workflows. Run one of
+these commands on the host, omitting PROJECT for the current directory.
+
+```bash
+cx env adopt PROJECT --store app --keep-old
+cx env adopt PROJECT --repo --keep-old --use-existing
+```
+
+`--keep-old` is required. The old directory stays intact and CX records
+the new target for this path. Nothing is moved or merged. A new target
+starts empty. If the target already exists, inspect it before opting in
+with `--use-existing`. A conflicting override or project file must be
+removed first. Use the same store when controlling a workflow later.
+
+The default environment name is `default`; the name can be
 selected before an environment exists. Creation is explicit:
 
 ```bash
@@ -273,7 +322,9 @@ cx-env run -- python --version
 `cx-env use` changes the selection for future container sessions. It cannot
 change the parent shell's PATH. `cx-env run -- COMMAND` uses the newly selected
 environment in the current session. After restarting cx, its entrypoint adds
-the selected environment's `bin` directory to PATH automatically.
+the selected environment's `bin` directory to PATH automatically. Codex and
+Claude command shells retain this selection across Bash login in sessions,
+workflow coordinators and workers. Rebuild the image to install the login hook.
 
 You can temporarily select an environment from the host:
 
@@ -291,6 +342,49 @@ an environment automatically. Use named environments for package installation.
 System directories are read-only, and `/tmp` in Codex sessions is `noexec`.
 Put executable tools in a named environment rather than `/tmp`.
 
+### Shared environments
+
+Sessions and workflow services mount the owner's shared store read-only at
+`/cx-env-shared`. Every project can read this store. Keep secrets out of it.
+To create or change an environment, first launch a trusted maintenance shell
+from your project directory with `CX_ENV_SHARED_WRITE=1 cx --shell`. Inside it, run:
+
+```bash
+cx-env shared create tools -c conda-forge python
+cx-env shared install tools -c conda-forge pytest
+cx-env shared list
+cx-env use @shared/tools
+```
+
+Exit and launch normally. Use `CX_ENV_NAME=@shared/tools cx /another/project`
+to reuse the same prefix. The part after `@shared/` follows the project naming
+rules. Both directories are visible to Micromamba. Use `cx-env path @shared/tools`
+for the exact prefix when names coincide. Remove it with `cx-env shared remove tools`
+in a maintenance shell. Each change affects every dependent project. CX refuses
+extra file or directory mounts that overlap the shared store, including its
+ancestors. A writable session or workflow service holds an exclusive lock
+until it exits, including during direct package-manager use. A second writer
+fails immediately. Launch workflows from a normal read-only session since a
+service inherits the launch mode and would compete with a writable parent.
+Readers can still run and may observe changes in progress.
+
+### Editable installs
+
+Use a virtualenv in the worktree for development dependencies:
+
+```bash
+python -m venv .venv
+.venv/bin/python -m pip install -e .
+```
+
+Keep `.venv/` out of Git. Run `cx-env doctor [NAME]` to inspect the selected
+or named environment, including `@shared/tools`. CX also checks after shared
+creation and installation and after `cx-env run` install or develop commands.
+References into `/workspace`, workflow worktrees or `/cx-env/t` can break when
+a checkout disappears. Project environments warn. Shared checks exit nonzero.
+The check runs after installation and cannot roll it back. Remove the reported
+packages before reuse. For installs outside the helper, run doctor manually.
+
 The included developer instructions ask the agent to explain persistent
 package changes and obtain approval unless you explicitly requested those
 changes. This is an instruction to the agent, not an enforced package-manager
@@ -306,7 +400,10 @@ permission gate. A human running shell commands controls those changes directly.
 | `CX_DATA_HOME` | `~/.local/share/cx/data` | Managed profiles, shared native history and automation default |
 | `CX_GH_TOKEN_FILE` | Unset | Host token file mounted read-only for `gh` in assistant containers. See [GitHub CLI access](ACCOUNTS.md#github-cli-access). |
 | `CX_CODEX_HOME` | Unset | Explicit legacy Codex home; bypasses managed accounts/history |
+| `CX_ENV_STORE` | Unset | Named store override on the host |
 | `CX_ENV_HOME` | `~/.local/share/cx/environments` | Workspace environment stores |
+| `CX_ENV_SHARED_HOME` | `CX_ENV_HOME/shared` | Dedicated owner-only directory for shared environments |
+| `CX_ENV_SHARED_WRITE` | Unset | Set to `1` at launch to enable shared changes |
 | `CX_ENV_NAME` | Saved selection, else `default` | Session environment override |
 | `CX_CONFIG_DIR` | Package `config/` | Directory containing system `config.toml` |
 | `CX_SLURM_CONFIG` | `$XDG_CONFIG_HOME/cx/slurm-servers.json`, else `~/.config/cx/slurm-servers.json` | Host file holding shared directories keyed by SSH alias |
@@ -493,7 +590,9 @@ and tool-call timeouts. It does not survive exiting cx. States are `running`,
 includes the actual exit code. SSH disconnect leaves unfinished work unknown;
 reconnecting never replays it. Tool-call cancellation alone does not interrupt
 remote work; use `ssh_cancel` explicitly. If Ctrl-C does not produce completion
-framing, the shell stays busy; use Ctrl-] r and manual recovery/reconnection.
+framing within five seconds for a regular tracked command, CX marks it unknown.
+Use Ctrl-] r to confirm the remote prompt is idle before Ctrl-] c or reconnect.
+Do not automatically repeat the command.
 
 Each command keeps the latest 1 MiB of output; retain up to 32 finished records.
 Poll retrieves up to 64 KiB per call using `next_cursor`. Truncation and expired

@@ -108,6 +108,11 @@ function recoverable(){const runtime=require('../container/cx-workflow');process
           native.consume(file,event,{verifyCaller:()=>{}});
           emit({type:'thread.started',thread_id:config.coordinator});
           for(const tool of ['spawn_agent','wait'])emit({type:'item.completed',item:{type:'collab_tool_call',tool,status:'completed',sender_thread_id:config.coordinator,receiver_thread_ids:[process.env.CX_STALL_CHILD]}});
+          const message=(thread_id,text)=>emit({type:'item.completed',thread_id,item:{type:'agent_message',text}});
+          message(process.env.CX_STALL_CHILD,'worker sk-PRIVATE123456');
+          message(config.coordinator,'dispatcher');
+          message(undefined,'unknown');
+          message(require('node:crypto').randomUUID(),'foreign');
           event.tool_name='send_message';
           try{native.check(event,config);}catch(error){native.recordDenial(file,event,error);}
           setTimeout(()=>process.exit(2),10000);
@@ -129,6 +134,8 @@ function recoverable(){const runtime=require('../container/cx-workflow');process
           if(proven){
             await runtime.native(state,'dispatcher',context);
             assert.equal(native.completion(state).child,child);
+            const snapshot=JSON.parse(fs.readFileSync(path.join(root,workflow,'output.json')));
+            assert.deepEqual(snapshot,{action:config.action,children:[{participant:child,text:'worker [REDACTED]\n'}]});
           }else{
             state.dispatch={reviewAction:randomUUID(),head:config.head,revision:1,coordinator,corrections:2};
             state.next='implement';state.active=null;save();

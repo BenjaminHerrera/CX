@@ -33,6 +33,9 @@ printf 'PASS: image CLIs match the pinned versions: %s, %s\n' "$image_codex" "$i
 docker run --rm -i --network none --user "$(id -u):$(id -g)" -e HOME=/tmp/cx-skill-home \
     --entrypoint /bin/bash "$image" -s <<'CHECK' || { printf 'verify: the packaged cx-workflow skill is not readable or installed for the runtime user.\n' >&2; exit 1; }
 set -Eeuo pipefail
+mkdir -p /tmp/tools/bin
+ln -s /bin/true /tmp/tools/bin/probe31
+CX_ENV_AVAILABLE=true CX_ENV_PREFIX=/tmp/tools bash -lc 'test "$(command -v probe31)" = /tmp/tools/bin/probe31'
 skill=/opt/cx/skills/cx-workflow/SKILL.md
 for directory in /opt/cx /opt/cx/skills /opt/cx/skills/cx-workflow; do test -x "$directory"; done
 grep -q '^name: cx-workflow$' "$skill"

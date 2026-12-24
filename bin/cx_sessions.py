@@ -10,6 +10,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from cx_screen import wcwidth
+from cx_workflows import participant_tail, duration, elapsed_seconds
 from cx_workflows import read_projections, grouped, displayed_claims, native_owned, mark_notice_read, registry_for, read_all_projections
 
 
@@ -121,6 +122,8 @@ class SessionMenu:
                     self.active = (agent, value.lower())
 
     def key(self, row):
+        if row.get('view_only'):
+            return 'participant:'+row['workflow'], row['id']
         return ('workflow:'+row['agent']+':'+str(row.get('workflow_context', '')) if row.get('kind') == 'workflow' else row['agent']), row['id']
 
     def selected(self):
@@ -135,6 +138,8 @@ class SessionMenu:
 
     def display_name(self, row, name=None):
         name = row['name'] if name is None else name
+        if row.get('task') and name != row['task']:
+            name = row['task']+' · '+name
         return workflow_name(name) if self.is_workflow(row) else name
 
     def apply_filters(self):
@@ -155,17 +160,17 @@ class SessionMenu:
                 return False
             if self.status_filter != 'All' and bool(row.get('archived')) != (self.status_filter == 'Archived'):
                 return False
-            if not self.include_internal and row.get('internal'):
+            if not self.include_internal and row.get('internal') and not row.get('workflow'):
                 return False
             if not terms:
                 return True
-            fields = ('agent', 'project', 'id', 'role', 'status')
+            fields = ('agent', 'project', 'id', 'role', 'status', 'task', 'phase', 'workflow_status')
             text = ' '.join([self.display_name(row), *(str(row.get(field, '')) for field in fields)])
             text = text.casefold()
             return all(term in text for term in terms)
 
         sort_key = (lambda row: str(row['name']).casefold()) if self.sort == 'Name' else (lambda row: float(row.get('updated', 0)))
-        rows = grouped(list(sources.values()), self.workflows, self.expanded_workflows, predicate, sort_key, self.sort == 'Updated')
+        rows = grouped(list(sources.values()), self.workflows, self.expanded_workflows, predicate, sort_key, self.sort == 'Updated', bool(terms))
         self.rows = rows
         self.cursor = next((i for i, row in enumerate(rows) if self.key(row) == key), min(self.cursor, max(0, len(rows)-1)))
 
@@ -180,6 +185,11 @@ class SessionMenu:
     def activate_selected(self):
         row = self.selected()
         if not row:
+            return
+        if row.get('details'):
+            row = row['details']
+        elif row.get('view_only'):
+            self.mode, self.target = 'tail', dict(row)
             return
         if row.get('kind') == 'workflow' or row.get('workflow_owned') or native_owned(self.data_home, row['agent'], row['id']):
             self.mode, self.target = 'workflow', dict(row)
@@ -268,9 +278,14 @@ class SessionMenu:
                 self.workflows = workflows
                 self.apply_filters()
                 if self.mode == 'workflow' and self.target.get('kind') == 'workflow':
-                    refreshed = next((row for row in self.rows if row.get('kind') == 'workflow' and row['id'] == self.target['id'] and row.get('workflow_context') == self.target.get('workflow_context')), None)
+                    headers = (row.get('details', row) for row in self.rows)
+                    refreshed = next((row for row in headers if row.get('kind') == 'workflow'
+                                      and row['id'] == self.target['id']
+                                      and row.get('workflow_context') == self.target.get('workflow_context')), None)
                     if refreshed:
                         self.target = dict(refreshed)
+                self.draw()
+            elif self.mode == 'tail' or self.workflows and self.mode == 'list':
                 self.draw()
         if not self.worker:
             return
@@ -732,6 +747,9 @@ class SessionMenu:
                 self.queued = None
                 self.close()
                 return
+        elif self.mode == 'tail':
+            if packet in (b'q', b'\r', b'\n'):
+                self.mode = 'list'
         elif self.mode == 'workflow':
             if packet in (b'p', b'c') and not self.worker and self.target.get('kind') == 'workflow':
                 self.request('workflow-pause' if packet == b'p' else 'workflow-cancel', id=self.target['id'], context=self.target.get('workflow_context'))
@@ -819,17 +837,18 @@ class SessionMenu:
         elif not self.worker and packet == b'n':
             self.new_conversation()
         elif not self.worker and row:
-            if row.get('kind') == 'workflow':
-                if packet == b' ':
-                    if row['id'] in self.expanded_workflows:
-                        self.expanded_workflows.remove(row['id'])
-                    else:
-                        self.expanded_workflows.add(row['id'])
-                    self.apply_filters()
-                elif packet in (b'\r', b'\n'):
-                    self.activate_selected()
+            if 'tree' in row and packet in (b' ', b'+', b'-'):
+                tree = row['tree']
+                if packet == b'-' or packet == b' ' and tree in self.expanded_workflows:
+                    self.expanded_workflows.discard(tree)
                 else:
-                    self.message = 'Workflow: Enter details · Space expand/collapse. History operations apply to stopped native children.'
+                    self.expanded_workflows.add(tree)
+                self.apply_filters()
+                self.draw()
+                return
+            if row.get('kind') == 'workflow' or row.get('view_only'):
+                if packet in (b'\r', b'\n'):
+                    self.activate_selected()
                 self.draw()
                 return
             if row.get('workflow_owned') and packet in (b'a', b'u', b'd', b'\x1b[3~'):
@@ -893,10 +912,10 @@ class SessionMenu:
             lines = [lines[0], lines[1], lines[3], lines[4]]
         now = time.time()
         def metadata_text(row):
-            if row.get('kind') == 'workflow':
-                return row['agent']+' · last reported '+clean(row['status'])
-            if row.get('workflow'):
-                return clean(row.get('role'))+' · '+clean(row.get('workflow_status'))
+            if 'tree' in row or row.get('kind') == 'workflow' or row.get('workflow'):
+                elapsed = duration(elapsed_seconds(row.get('started'), row.get('ended')))
+                return ' · '.join(clean(x) for x in (row.get('role'), row.get('phase'),
+                                   row.get('workflow_status') or row.get('status'), elapsed) if x)
             updated = relative_time(row['updated'], now=now)
             if width < 32:
                 updated = updated.replace('just now', 'now').replace(' ago', '').split(',')[0]
@@ -918,7 +937,9 @@ class SessionMenu:
                 tag += ' [running]'
             metadata = metadata_text(row)
             marker = active+tag
-            prefix = f' {cursor} '
+            prefix = f' {cursor} '+'  '*row.get('depth', 0)
+            if 'tree' in row:
+                prefix += '− ' if self.query or row['tree'] in self.expanded_workflows else '+ '
             color = '135;206;250' if row['agent'] == 'codex' else '217;119;87'
             def paint(text, faint=False):
                 return ('\033[38;2;'+color+'m'+('\033[1m' if chosen else '')+
@@ -946,7 +967,12 @@ class SessionMenu:
         identity = f" {selected['agent']} · {selected['id']}" if selected else ''
         if selected and self.key(selected) == self.active:
             identity += ' · active'
-        if self.mode == 'workflow':
+        if self.mode == 'tail':
+            tail = participant_tail(self.data_home, self.target, self.workflows)
+            lines = [fit(' Worker output · '+self.target['id'], width)]
+            lines += [fit(line, width) for line in tail[-max(1, height-6):]] or [' No current output']
+            status = ' Read only · q or Esc back'
+        elif self.mode == 'workflow':
             row = self.target
             lines = ['\033[1m Workflow details\033[0m', '', fit(' '+workflow_name(row['name']), width), fit(' '+row['id'], width), fit(' Last reported status: '+str(row.get('status', row.get('workflow_status', 'unknown'))), width), fit(' '+str(row.get('summary', '')), width)] + ([fit(' Recovery: '+row['recovery'], width)] if row.get('recovery') else []) + [fit(' Parent delivery: '+row.get('delivery', 'awaiting-user-interaction'), width), fit(' Service liveness: unverified until control confirms owning instance', width)]
             if isinstance(row.get('parent_delivery'), dict):
@@ -1015,7 +1041,12 @@ class SessionMenu:
         # action lines. The list never scrolls through the header or footer.
         body_height = max(0, height-5)
         lines = lines[:body_height]+['']*max(0, body_height-len(lines))
-        if self.mode.startswith('revision-'):
+        if self.mode == 'tail':
+            hints, secondary = '', ''
+        elif self.mode == 'list' and selected and (selected.get('view_only') or 'tree' in selected):
+            hints = ' Enter watch output' if selected.get('view_only') else ' Space toggle · + expand · - collapse'
+            secondary = ' Tab/←→ filters · / search · Esc/q close'
+        elif self.mode.startswith('revision-'):
             hints, secondary = ' Esc cancel · no automatic resume or retry', ''
         elif self.mode in ('rename', 'delete', 'account'):
             hints = ' y confirm · n/Esc cancel' if self.mode == 'delete' else status

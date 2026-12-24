@@ -4,7 +4,7 @@ set -Eeuo pipefail
 readonly environment_root="${MAMBA_ROOT_PREFIX:-/cx-env}"
 
 valid_environment_name() {
-    local name="$1"
+    local name="${1#@shared/}"
     [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ && "$name" != "base" ]]
 }
 
@@ -41,6 +41,23 @@ if ! valid_environment_name "$selected_environment"; then
 fi
 
 environment_prefix="${environment_root}/envs/${selected_environment}"
+shared_root="${CX_ENV_SHARED_HOME:-/cx-env-shared}"
+# Keep the descriptor open across exec in tini, including detached services.
+# A second writer must fail before any shell or package manager starts.
+if [[ "${CX_ENV_SHARED_WRITE:-}" == 1 ]]; then
+    exec 9>>"$shared_root/.lock"
+    if ! flock -n 9; then
+        printf 'cx: shared environment store is busy; exit the writable session or service first\n' >&2
+        exit 1
+    fi
+    export CX_ENV_SHARED_OWNER="$$"
+fi
+
+# Micromamba 2.9 prepends each CONDA_ENVS_PATH entry in turn.
+export CONDA_ENVS_PATH="$shared_root/envs:$environment_root/envs"
+if [[ "$selected_environment" == @shared/* ]]; then
+    environment_prefix="$shared_root/envs/${selected_environment#@shared/}"
+fi
 environment_available=false
 
 if [[ -d "${environment_prefix}/conda-meta" ]]; then
@@ -55,6 +72,9 @@ export MAMBA_ROOT_PREFIX="$environment_root"
 export CX_ENV_NAME="$selected_environment"
 export CX_ENV_PREFIX="$environment_prefix"
 export CX_ENV_AVAILABLE="$environment_available"
+if [[ "$environment_available" == true && -z "${BASH_ENV:-}" ]]; then
+    export BASH_ENV=/etc/profile.d/cx-env.sh
+fi
 export CX_ENV_SESSION_OVERRIDE="$session_override"
 
 if [[ "${1:-}" == --cx-workflow-control ]]; then

@@ -139,6 +139,10 @@ busy result and Sessions refuses to switch conversations. The running
 conversation and its unsent draft stay intact; switch after the command finishes.
 Workflow-owned conversations cannot be archived, restored or deleted from Sessions.
 
+After successful [workflow cleanup](WORKFLOWS.md), use Archived or All to
+find the coordinator and implementers. Expand the group to restore a conversation.
+The explicit `on-success-delete` mode requests deletion and prevents restoration.
+
 ## Archive and Retrieve
 
 Press `a` on a stopped conversation to move it from Active into Archived.
@@ -207,14 +211,20 @@ and search still apply. Search for `[CX-WORKFLOW]` to match the display label
 on task titles and native session names. Renaming a session edits its native
 name without adding the label to history.
 
-Authorized issue and local task workflows appear as a single task row when the
-selected data root has private workflow projection registries. Discovery spans
-workspace contexts so workers remain grouped when you open another project. Enter opens bounded details;
-Space expands or collapses native coordinator and worker rows. Completed worker
-conversations remain members of their task group. Searching a worker can reveal
-its parent. CLI and full native UUID determine membership; similar names and
-UUIDs from another CLI remain independent. A worker with no known native UUID
-appears only in details and cannot be resumed.
+Sessions groups workflows across projects in the selected data root. Each tree
+starts collapsed to one line. The starting session stays at the top when CX
+recorded its ID and it is visible in the same archive view. Otherwise a task
+header takes its place. Coordinators appear two spaces in and workers four.
+After successful cleanup, find the tree under Archived. Rows show the phase,
+reported state and workflow elapsed time when available.
+
+On the top row, Space toggles the tree, + expands and - collapses. Search
+reveals matching workers with their parents. Enter on a task header or
+coordinator opens details. Enter on a worker opens a read-only view that
+refreshes about every two seconds. It shows bounded, redacted assistant text
+for that participant in the current action. Some native children provide no
+separate output. Press q or Esc to return. Worker rows never resume a session
+or forward keystrokes. The starting session retains its usual controls.
 
 Optional Claude parent notifications expose `submitted`, `response-observed`
 and finite expiry separately from Codex's completed-turn `received` evidence.

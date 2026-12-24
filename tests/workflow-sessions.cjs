@@ -56,7 +56,7 @@ try {
   const stateFile=path.join(serviceRoot,'state.json');
   fs.writeFileSync(stateFile,JSON.stringify({id:workflowId,brief:{task:'Service fixture',platform:'codex'},status:'ready'}));
   const calls=[],children=[];
-  const spawnChild=(exe,args)=>{calls.push(args);const child=new EventEmitter();child.pid=123;
+  const spawnChild=(exe,args)=>{calls.push(args);const child=new EventEmitter();child.pid=123;child.exitCode=null;child.signalCode=null;
     child.stdout=new (require('node:stream').PassThrough)();
     child.stderr=new (require('node:stream').PassThrough)();
     children.push(child);fs.writeFileSync(stateFile,JSON.stringify({id:workflowId,brief:{task:'Service fixture',platform:'codex'},status:'running',consumer:123}));fs.writeFileSync(path.join(serviceRoot,'consumer.lock'),'123');return child;};
@@ -88,7 +88,8 @@ try {
   assert.equal((await recovered()).consumerStarted,false);assert.equal(calls.length,1);
   const response=await serviceApi.request(path.join(serviceRoot,'host-control.sock'),'instance');
   assert.equal(response.accepted,true);assert.equal(calls[1][1],'resume');
-  assert.match((await serviceApi.request(path.join(serviceRoot,'host-control.sock'),'instance')).error,/already running/);
+  assert.deepEqual(await serviceApi.request(path.join(serviceRoot,'host-control.sock'),'instance'),{alreadyRunning:true,status:'running'});
+  assert.equal(calls.length,2);
   fs.writeFileSync(stateFile,JSON.stringify({...saved(),consumer:null,status:'paused'}));
   children[1].emit('exit',0,null);assert.equal(saved().status,'paused');
   fs.writeFileSync(stateFile,JSON.stringify({id:workflowId,brief:{task:'Service fixture',platform:'codex'},status:'ready'}));

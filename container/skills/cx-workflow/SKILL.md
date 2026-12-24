@@ -3,6 +3,10 @@ name: cx-workflow
 description: Run a scoped, explicitly authorized local issue through the CX persistent coordinator and implementer workflow. Use when the owner says start or implement a clear task, or asks to inspect, pause, cancel or recover existing CX workflows.
 ---
 
+Brief cleanup defaults to none. Use on-success to archive sessions and clean published work, or on-success-delete for explicit deletion.
+
+Use host `cx workflows list [PROJECT] [--all] [--json]` or `cx workflows watch [ID] [PROJECT]` for read-only progress.
+
 Finished idle services exit automatically. Host `cx workflows status ID [PROJECT]`
 and `cx workflows events ID [PROJECT]` still read stored records. Use host
 `cx workflows cleanup ID [PROJECT]` to remove a stopped completed or cancelled
@@ -15,13 +19,14 @@ outside the project. Required fields: `task` (stable owner task identity),
 `exclusions`, `constraints`, `acceptance`, `decisions`, `actions`.
 `actions` supports `implement`, `check` and, with a GitHub brief, `push`,
 `draft-pr`, `merge` and `close-issue`; optional top-level `checks` is an array of `{name, argv}` objects.
+Optional `reuse: {workflow: "<UUID>", optional: false}` copies ignored files from a clean idle terminal worktree at its accepted HEAD matching the new base.
 Workers can run `cx-workflow checks` from the workflow worktree root to
 reproduce the brief checks with the runtime environment and temporary directory.
 It reports names and exit codes without recording evidence, changing workflow
 state or granting authority. The checks themselves can still modify files.
 
-Checks get only PATH, HOME, LANG, standard LC_* settings, TERM and private executable TMPDIR. Pass extra nonsecret settings via argv like `["env","MODE=test","node","test.js"]`.
-Optional `limits` accepts only `actionSeconds`, an integer from 60 through 3600
+Checks get only PATH, HOME, LANG, standard LC_* settings, TERM, package cache paths and private executable TMPDIR. Pass extra nonsecret settings via argv like `["env","MODE=test","node","test.js"]`.
+Optional `limits` accepts `checkSeconds` (60–7200 integer seconds per runtime or worker check, default 1800) and/or `actionSeconds`, an integer from 60 through 3600
 that overrides both defaults (900 seconds for implementation and 600 for review).
 The host installation/source bundle includes `docs/WORKFLOWS.md`; it may not
 be mounted in this container. This skill and `cx-workflow --help` are sufficient

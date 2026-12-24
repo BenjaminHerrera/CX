@@ -6,6 +6,12 @@ CX's assistant runs locally in Docker. Optional SSH mode connects its commands
 to a Bash shell on your server. It uses host OpenSSH configuration and keeps
 the remote shell state between commands.
 
+When a tracked command waits for input, `ssh_cancel` sends Ctrl-C once.
+Bash can report exit 130 at the next prompt. If no completion arrives in
+five seconds, CX marks the command unknown and blocks further submissions.
+Use Ctrl-] r to verify the shell is idle before Ctrl-] c, or reconnect.
+Inspect any partial effects before deciding what to do. CX never retries it.
+
 ## Connect with an Existing Alias
 
 First verify that ordinary `ssh my-server` works from your host. SSH mode needs

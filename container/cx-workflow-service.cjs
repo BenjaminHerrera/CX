@@ -89,8 +89,12 @@ function startService({root,id,instance,spawnChild=spawn,runtime='/usr/local/bin
   }
   let child=null;
   async function run(afterRecovery=false){
-    if(child)throw Error('Workflow consumer already running');
     const state=JSON.parse(fs.readFileSync(path.join(root,'state.json'),'utf8'));
+    if(child){
+      if(!afterRecovery&&metadata.consumerStarted&&state.consumer===child.pid&&child.exitCode===null&&child.signalCode===null)
+        return {alreadyRunning:true,status:state.status};
+      throw Error('Workflow consumer ownership transition in progress');
+    }
     if(afterRecovery&&!runnableAfterRecovery(state))
       return {consumerStarted:false,status:state.status};
     if(!['ready','waiting','paused','waiting-for-user'].includes(state.status)||fs.existsSync(path.join(root,'host-restart.json')))throw Error('Explicit recovery required before dispatch');

@@ -49,8 +49,12 @@ const starts=(cli,s)=>{const dir=path.join(history(cli),'cx-workflow-owned');ret
 const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function quiet(fn){const log=console.log;console.log=()=>{};try{return await fn();}finally{console.log=log;}}
 async function restartService(s,instance){
- const service=require('../container/cx-workflow-service.cjs').startService({root:path.join(home,s.id),id:s.id,instance,spawnChild(){throw Error('A restarted workflow must remain idle');}});
- try{await service.ready;return JSON.parse(fs.readFileSync(file(s)));}finally{await new Promise(resolve=>service.server.close(resolve));}
+ // Keep host-control.sock within the Unix socket limit under a workflow TMPDIR.
+ const cwd=process.cwd();process.chdir(home);
+ try{
+  const service=require('../container/cx-workflow-service.cjs').startService({root:s.id,id:s.id,instance,spawnChild(){throw Error('A restarted workflow must remain idle');}});
+  try{await service.ready;return JSON.parse(fs.readFileSync(file(s)));}finally{await new Promise(resolve=>service.server.close(resolve));}
+ }finally{process.chdir(cwd);}
 }
 async function assertLiveWorkerBlocksRecovery(interrupted){
  const refusal=new RegExp(`Workflow child remains alive|Recorded worker group ${interrupted.active.pid} is still alive.*--stop-leftovers`);

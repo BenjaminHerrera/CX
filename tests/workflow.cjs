@@ -7,7 +7,7 @@ const {spawnSync,spawn}=require('node:child_process');
 const {randomUUID}=require('node:crypto');
 // Hermetic identity: the developer's selected platform/account/native homes must
 // not change fixture results. Individual tests set these explicitly when needed.
-for(const name of ['CX_AGENT','CX_ACCOUNT','CX_AUTH_MODE','CX_DATA_HOME','CODEX_HOME','CODEX_SQLITE_HOME','CLAUDE_CONFIG_DIR','CX_WORKFLOW_ID','CX_WORKFLOW_CONTEXT','CX_WORKFLOW_CODEX_HISTORY','CX_WORKFLOW_CLAUDE_HISTORY','CX_WORKFLOW_PROJECTION_DIR','CX_WORKFLOW_NATIVE_ADAPTER','CX_WORKFLOW_HOST_SOCKET'])delete process.env[name];
+for(const name of ['CX_WORKFLOW_CLEANUP','CX_AGENT','CX_ACCOUNT','CX_AUTH_MODE','CX_DATA_HOME','CODEX_HOME','CODEX_SQLITE_HOME','CLAUDE_CONFIG_DIR','CX_WORKFLOW_ID','CX_WORKFLOW_CONTEXT','CX_WORKFLOW_CODEX_HISTORY','CX_WORKFLOW_CLAUDE_HISTORY','CX_WORKFLOW_PROJECTION_DIR','CX_WORKFLOW_NATIVE_ADAPTER','CX_WORKFLOW_HOST_SOCKET'])delete process.env[name];
 const workflow=require('../container/cx-workflow');
 const temp=fs.mkdtempSync(path.join(process.env.CX_TEST_TMP || os.tmpdir(),'cx-workflow-test-'));
 const storage=path.join(temp,'state');fs.mkdirSync(storage,{mode:0o700});
@@ -117,7 +117,7 @@ await test('worker checks share runtime environment without evidence and require
 await test('worker checks apply the brief runtime limit',()=>{
  const state=fixture(),dir=path.join(storage,state.id);
  state.worktree=path.join(dir,'worktree');fs.mkdirSync(state.worktree);
- state.brief.limits={actionSeconds:123};
+ state.brief.limits={actionSeconds:60,checkSeconds:123};
  fs.writeFileSync(path.join(dir,'state.json'),JSON.stringify(state));
  const script=`
   const timer=global.setTimeout;
@@ -126,7 +126,7 @@ await test('worker checks apply the brief runtime limit',()=>{
  `;
  const result=spawnSync(process.execPath,['-e',script,require.resolve('../container/cx-workflow')],{
   cwd:state.worktree,env:{...process.env,CX_WORKFLOW_ID:state.id},encoding:'utf8'});
- assert.match(result.stderr,/runtime limit reached \(123 s\)/);
+ assert.match(result.stderr,/Check "node" runtime limit reached \(123 s\); raise limits\.checkSeconds/);
 });
 await test('checks use a clean environment and share private executable temporary storage with the implementer',async()=>{
  reset();
@@ -136,6 +136,7 @@ await test('checks use a clean environment and share private executable temporar
   assert(!Object.keys(env).some(key=>key.startsWith('CX_')));
   assert.equal(env.GITHUB_TOKEN,undefined);
   assert.equal(env.LC_MESSAGES,'C');
+  assert.equal(env.PIP_CACHE_DIR,'/cx-cache/pip');
   assert.equal(env.TMPDIR,process.argv[1]);
   assert.equal(fs.statSync(env.TMPDIR).mode & 0o777,0o700);
   const file=path.join(env.TMPDIR,'probe');
@@ -153,7 +154,7 @@ await test('checks use a clean environment and share private executable temporar
  state.brief={...baseBrief,checks:[{name:'environment',argv:[process.execPath,'-e',probe,tmp]}]};
  fs.writeFileSync(path.join(dir,'state.json'),JSON.stringify(state));
  const run=spawnSync(process.execPath,[require.resolve('../container/cx-workflow'),'run',state.id],
-  {env:{...process.env,GITHUB_TOKEN:'fixture-only',LC_MESSAGES:'C',CX_WORKFLOW_SHUTDOWN_ID:randomUUID(),CX_WORKFLOW_SERVICE_INSTANCE:'instance',CX_WORKFLOW_HOST_SOCKET:'socket'},encoding:'utf8'});
+  {env:{...process.env,GITHUB_TOKEN:'fixture-only',LC_MESSAGES:'C',PIP_CACHE_DIR:'/cx-cache/pip',CX_WORKFLOW_SHUTDOWN_ID:randomUUID(),CX_WORKFLOW_SERVICE_INSTANCE:'instance',CX_WORKFLOW_HOST_SOCKET:'socket'},encoding:'utf8'});
  assert.equal(run.status,0,run.stderr);
  const result=JSON.parse(fs.readFileSync(path.join(dir,'state.json')));
  assert.equal(result.checks[0].code,0);
@@ -427,11 +428,161 @@ await test('planted credentials never reach workflow state, events, journals, re
   // A raw event from a source that does not redact (any non-cx-watch caller of enqueue).
   assert(workflow.enqueue(state,{event:'changed',deliveryId:'raw-'+suffix,data:{output:'raw '+planted.join(' ')}}));
   const result=await workflow.run(state.id);assert.equal(result.status,'completed',result.error);assert(result.report.includes('[REDACTED]'));
+  const output=JSON.parse(fs.readFileSync(path.join(storage,state.id,'output.json'),'utf8'));
+  assert(output.text.includes('[REDACTED]')&&output.text.length<=4096);
   const scanned=[],walk=dir=>{for(const entry of fs.readdirSync(dir,{withFileTypes:true})){const full=path.join(dir,entry.name);if(entry.isDirectory())walk(full);else scanned.push([full,fs.readFileSync(full,'utf8')]);}};walk(path.join(storage,state.id));
   assert(scanned.some(([file])=>file.endsWith('state.json'))&&scanned.some(([file])=>file.endsWith('events.jsonl'))&&scanned.some(([file])=>file.endsWith('watch-events.jsonl')));
   for(const [file,text] of scanned)for(const value of [...planted,'PlantedKey'+suffix])assert(!text.includes(value),value+' leaked into '+path.relative(storage,file));
   const prompts=fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8');for(const value of [...planted,'PlantedKey'+suffix])assert(!prompts.includes(value),value+' reached a native prompt');
  }finally{saved===undefined?delete process.env.FIXTURE_ACCESS_TOKEN:process.env.FIXTURE_ACCESS_TOKEN=saved;delete process.env.CX_FIXTURE_LEAK;}
+});
+await test('stacked starts isolate ignored artifacts and require a clean idle accepted source',async()=>{
+ const source=fixture(),dir=path.join(storage,source.id),file=path.join(dir,'state.json');
+ const tree=path.join(dir,'worktree'),reuse={workflow:source.id};
+ for(const invalid of [null,{workflow:'bad'},{...reuse,optional:'yes'},{...reuse,option:true}])
+   assert.throws(()=>workflow.validateBrief({...baseBrief,reuse:invalid}),/reuse/);
+ git(['worktree','add','-b','cx-workflow/'+source.id,tree,head]);
+ Object.assign(source,{worktree:tree,status:'completed',accepted:{head,revision:1}});
+ fs.appendFileSync(path.join(repo,'.git/info/exclude'),'\nbuild/\n.cx-test-*/\n');
+ fs.mkdirSync(path.join(tree,'build'));
+ const artifact=path.join(tree,'build/output');
+ fs.writeFileSync(artifact,'cached');
+ fs.symlinkSync('output',path.join(tree,'build/link'));
+ fs.symlinkSync(process.execPath,path.join(tree,'build/runtime'));
+ fs.writeFileSync(path.join(tree,'untracked'),'private');
+ async function start(change={},optional=false){
+   reset();
+   fs.writeFileSync(file,JSON.stringify({...source,...change}));
+   const briefFile=path.join(temp,'stacked.json');
+   fs.writeFileSync(briefFile,JSON.stringify({...baseBrief,task:source.cleanup?'snapshot':optional?'fallback':'stacked',reuse:{...reuse,optional}}));
+   let result;
+   const output=console.log;console.log=text=>{result=JSON.parse(text);};
+   try{await workflow.main(['start','--brief',briefFile,'--authorize']);}finally{console.log=output;}
+   const folder=path.join(storage,result.id);
+   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(folder,'state.json'))).reuse,result.reuse);
+   const event=fs.readFileSync(path.join(folder,'events.jsonl'),'utf8').trim().split('\n').map(JSON.parse).find(row=>row.kind==='worktree-reuse');
+   assert(event);
+   assert.deepEqual(event.skipped,result.reuse.skipped);
+   return result;
+ }
+ await assert.rejects(start({status:'running'}),/terminal/);
+ await assert.rejects(start({consumer:123}),/idle/);
+ const lock=path.join(dir,'consumer.lock');
+ fs.writeFileSync(lock,'123');
+ await assert.rejects(start(),/busy/);
+ assert.equal(fs.readFileSync(lock,'utf8'),'123');
+ fs.unlinkSync(lock);
+ const external=path.join(tree,'build/external');
+ fs.symlinkSync(repo,external);
+ fs.mkdirSync(path.join(tree,'.cx-test-routing-old'));
+ fs.writeFileSync(path.join(tree,'.cx-test-routing-old/log'),'scratch');
+ await assert.rejects(start({accepted:{head:'0'.repeat(40),revision:1}}),/accepted HEAD/);
+ await assert.rejects(start({identity:{...source.identity,workflowContext:'other'}}),/project/);
+ await assert.rejects(start({brief:{...baseBrief,repository:temp}}),/repository/);
+ fs.writeFileSync(path.join(tree,'README'),'dirty');
+ await assert.rejects(start(),/dirty/);
+ const fallback=await start({},true);
+ assert.match(fallback.reuse.reason,/dirty/);
+ assert(!fs.existsSync(path.join(fallback.worktree,'build')));
+ fs.writeFileSync(path.join(tree,'README'),'fixture');
+ const result=await start();
+ assert.deepEqual(result.reuse,{...reuse,outcome:'copied',files:2,skipped:{links:2,scratch:1}});
+ assert(!fs.existsSync(path.join(result.worktree,'untracked')));
+ for(const name of ['build/runtime','build/external','.cx-test-routing-old'])assert(!fs.existsSync(path.join(result.worktree,name)));
+ const link=path.join(result.worktree,'build/link');
+ assert.equal(fs.readFileSync(link,'utf8'),'cached');
+ fs.writeFileSync(link,'changed');
+ assert.equal(fs.readFileSync(artifact,'utf8'),'cached');
+ fs.unlinkSync(path.join(tree,'untracked'));
+ source.brief={...source.brief,cleanup:'on-success'};
+ source.github={expectedRemote:head};
+ workflow.cleanupSuccess(source);
+ assert.equal(source.cleanup.branch,'removed',source.cleanup.reason);
+ assert(!fs.existsSync(tree));
+ const stacked=await start();
+ assert.equal(fs.readFileSync(path.join(stacked.worktree,'build/link'),'utf8'),'cached');
+});
+await test('cleanup requires successful publication for Git removal and archives only owned sessions once',async()=>{
+ assert.throws(()=>workflow.validateBrief({...baseBrief,cleanup:'always'}),/cleanup/);
+ const state=fixture({...baseBrief,cleanup:'on-success',platform:'claude'});
+ state.accepted={head,revision:1};
+ for(const status of ['blocked','needs-recovery','cancelled','running']){
+   workflow.cleanupSuccess({...state,status});
+   assert(!fs.existsSync(path.join(storage,state.id,'artifacts')));
+ }
+ state.status='completed';
+ for(const github of [{intent:{}},{writes:[{outcome:'unknown'}]}]){
+   const unsafe={...state,github};workflow.cleanupSuccess(unsafe);assert(!unsafe.cleanup);
+ }
+ const history=path.join(temp,'archive-history'),dir=path.join(history,'projects','fixture');
+ fs.mkdirSync(dir,{recursive:true});
+ const id=randomUUID(),other=randomUUID();
+ for(const key of [id,other])fs.writeFileSync(path.join(dir,key+'.jsonl'),'{}\n');
+ state.sessions=[{agent:'claude',id}];
+ process.env.CX_WORKFLOW_CLAUDE_HISTORY=history;
+ try{workflow.cleanupSuccess(state);workflow.cleanupSuccess(state);}
+ finally{delete process.env.CX_WORKFLOW_CLAUDE_HISTORY;}
+ assert.match(state.cleanup.reason,/confirmed push/);
+ assert.equal(state.cleanup.branch,'kept');
+ assert.deepEqual(fs.readdirSync(path.join(history,'cx-archive')),[id+'.json']);
+ assert.equal(fs.readFileSync(path.join(storage,state.id,'events.jsonl'),'utf8').match(/cleanup-finished/g).length,1);
+});
+await test('permanent cleanup requires explicit brief authorization',async()=>{
+ try{
+   process.env.CX_WORKFLOW_CLEANUP='on-success-delete';
+   assert.throws(()=>workflow.validateBrief({...baseBrief}),/CX_WORKFLOW_CLEANUP/);
+   assert.equal(workflow.validateBrief({...baseBrief,cleanup:'none'}).cleanup,'none');
+   process.env.CX_WORKFLOW_CLEANUP='on-success';
+   assert.equal(workflow.validateBrief({...baseBrief}).cleanup,'on-success');
+   assert.equal(workflow.validateBrief({...baseBrief,cleanup:'on-success-delete'}).cleanup,'on-success-delete');
+ }finally{delete process.env.CX_WORKFLOW_CLEANUP;}
+});
+await test('managed Codex cleanup archives and deletes exact IDs with separate helper homes',async()=>{
+ const history=path.join(temp,'managed-history'),home=path.join(temp,'managed-home'),tools=path.join(temp,'history-bin');
+ const id=randomUUID(),other=randomUUID(),file='rollout-2026-01-01T00-00-00-'+id+'.jsonl';
+ for(const dir of [history,home,tools])fs.mkdirSync(dir);
+ for(const name of ['sessions','archived_sessions','thread-writer-locks','history.jsonl','session_index.jsonl']){
+   const target=path.join(history,name);
+   if(name.endsWith('.jsonl'))fs.writeFileSync(target,'');else fs.mkdirSync(target);
+   fs.symlinkSync(target,path.join(home,name));
+ }
+ fs.writeFileSync(path.join(history,'sessions',file),JSON.stringify({type:'session_meta',payload:{id}})+'\n');
+ const log=path.join(tools,'calls');
+ fs.writeFileSync(path.join(tools,'codex'),`#!/usr/bin/env node
+const fs=require('node:fs'),path=require('node:path'),home=process.env.CODEX_HOME;
+const thread={id:'${id}',path:path.join(home,'sessions','${file}')};
+require('node:readline').createInterface({input:process.stdin}).on('line',line=>{
+ const {id,method,params}=JSON.parse(line);
+ if(id===undefined)return;
+ let result={};
+ if(method==='thread/list')result={data:params.archived?[]:[thread]};
+ if(method==='thread/read')result={thread:fs.existsSync(path.join(__dirname,'wrong'))?{...thread,id:'${other}'}:thread};
+ if(['thread/archive','thread/delete'].includes(method))
+   fs.appendFileSync(path.join(__dirname,'calls'),JSON.stringify([method,params.threadId,home])+'\\n');
+ console.log(JSON.stringify({id,result}));
+});
+`,{mode:0o700});
+ const original=process.env.PATH;
+ process.env.PATH=tools+':'+original;
+ process.env.CODEX_HOME=home;process.env.CX_WORKFLOW_CODEX_HISTORY=history;
+ try{
+   for(const [cleanup,outcome] of [['on-success','archive'],['on-success-delete','remove'],['on-success-delete','unverified']]){
+     if(outcome==='unverified')fs.writeFileSync(path.join(tools,'wrong'),'');
+     const state=fixture({...baseBrief,cleanup});
+     Object.assign(state,{status:'completed',accepted:{head,revision:1},sessions:[{agent:'codex',id}]});
+     workflow.cleanupSuccess(state);
+     assert.deepEqual(state.cleanup.sessions,[{id,outcome}]);
+     const last=JSON.parse(fs.readFileSync(path.join(storage,state.id,'events.jsonl'),'utf8').trim().split('\n').at(-1));
+     assert.equal(last.unverified,outcome==='unverified'?1:0);
+   }
+   const calls=fs.readFileSync(log,'utf8').trim().split('\n').map(line=>JSON.parse(line));
+   assert.deepEqual(calls.map(call=>call.slice(0,2)),[['thread/archive',id],['thread/delete',id]]);
+   assert.equal(calls[0][2],home);
+   assert(!fs.existsSync(calls[1][2]));
+   assert(fs.existsSync(path.join(home,'sessions',file)));
+ }finally{
+   process.env.PATH=original;delete process.env.CODEX_HOME;delete process.env.CX_WORKFLOW_CODEX_HISTORY;
+ }
 });
 await test('task ownership prevents duplicate coordinator starts',async()=>{
  reset();const briefFile=path.join(temp,'brief.json');fs.writeFileSync(briefFile,JSON.stringify({...baseBrief,task:'unique-start'}));
@@ -465,6 +616,10 @@ await test('watcher durable spool retains replay identity and repeated transitio
  const state=fixture();assert(workflow.enqueue(state,replayed[0]));assert(!workflow.enqueue(state,replayed[1]));
 });
 await test('action limits accept only integer seconds in the supported range',()=>{
+ for(const checkSeconds of [60,1800,7200])workflow.validateBrief({...baseBrief,limits:{checkSeconds}});
+ for(const checkSeconds of [59,7201,60.5,'60',null,true])
+  assert.throws(()=>workflow.validateBrief({...baseBrief,limits:{checkSeconds}}),/limits.checkSeconds/);
+ assert.equal(workflow.checkTiming({...baseBrief,limits:{actionSeconds:60}},baseBrief.checks[0]).timeout,1800000);
  for(const actionSeconds of [60,1200,3600])workflow.validateBrief({...baseBrief,limits:{actionSeconds}});
  for(const limits of [null,[],60,{}, {actionSeconds:60,extra:true},...[59,3601,60.5,'60',null,true].map(actionSeconds=>({actionSeconds}))])
   assert.throws(()=>workflow.validateBrief({...baseBrief,limits}),/limits/);
@@ -504,12 +659,14 @@ await test('pending feedback remains for the coordinator across implementer disp
  delete process.env.CX_FIXTURE_SPOOL;
 });
 await test('public controls bind the selected account, auth mode and platform before mutation',async()=>{
- const keys=['CX_AGENT','CX_ACCOUNT','CX_AUTH_MODE','CODEX_HOME','HOME'];const original=Object.fromEntries(keys.map(key=>[key,process.env[key]]));
+ const keys=['CX_AGENT','CX_ACCOUNT','CX_AUTH_MODE','CODEX_HOME','HOME','CODEX_THREAD_ID'];const original=Object.fromEntries(keys.map(key=>[key,process.env[key]]));
  try{
  process.env.CX_AGENT='codex';process.env.CX_ACCOUNT='account-a';process.env.CX_AUTH_MODE='subscription';
+ process.env.CODEX_THREAD_ID='12345678-1234-4234-8234-123456789abc';
  reset('wait');const briefFile=path.join(temp,'bound-brief.json');fs.writeFileSync(briefFile,JSON.stringify({...baseBrief,task:'bound-account'}));
  const output=console.log;let authorized;console.log=text=>{const value=JSON.parse(text);if(value.id)authorized=value;};try{await workflow.main(['start','--brief',briefFile,'--authorize']);}finally{console.log=output;}
  const id=authorized.id,file=path.join(storage,id,'state.json');const initial=fs.readFileSync(file,'utf8');const inputs=fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8');const bound=JSON.parse(initial);
+ assert.equal(bound.startingSession,process.env.CODEX_THREAD_ID);
  assert.equal(bound.identity.account,'account-a');assert.equal(bound.identity.authMode,'subscription');assert.equal(bound.status,'waiting-for-user');
  for(const [key,changed] of [['CX_ACCOUNT','account-b'],['CX_AUTH_MODE','api-key'],['CX_AGENT','claude'],['CODEX_HOME','/different-native-home'],['HOME','/different-home']]){
  const before=process.env[key];process.env[key]=changed;
@@ -588,6 +745,13 @@ await test('service inherits a SIGKILLed consumer shutdown guard before direct p
  const service=require('../container/cx-workflow-service.cjs').startService({root:state.id,id:state.id,instance:'fixture',runtime});
  try{
   const receipt=await service.ready;assert(receipt.consumerStarted);
+  const duplicate=await require('../container/cx-workflow-service.cjs').request(path.join(state.id,'host-control.sock'),'fixture');
+  assert.deepEqual(duplicate,{alreadyRunning:true,status:read().status});
+  const direct=spawnSync(process.execPath,[require.resolve('../container/cx-workflow'),'resume',state.id],{encoding:'utf8'});
+  assert.equal(direct.status,0,direct.stderr);
+  assert.equal(direct.stdout.trim().split('\n').length,1);
+  assert.deepEqual(JSON.parse(direct.stdout),{id:state.id,operation:'resume',ok:true,...duplicate});
+  assert.equal(read().consumer,receipt.consumerPid);
   await workflow.main(['pause',state.id]);
   for(let n=0;n<350&&read().consumer;n++)await new Promise(resolve=>setTimeout(resolve,20));
   assert.equal(fs.readFileSync(path.join(dir,'recovery.lock.held'),'utf8'),String(receipt.consumerPid));
@@ -646,6 +810,10 @@ fi
 if [ "$2" = -i ] && [ "$3" = "${container}" ]; then shift; fi
 if [ "$3" = /usr/local/bin/cx-entrypoint ]; then shift 3; exec "$ENTRY" "$@"; fi
 if [ "$5" = --after-recovery ]; then exit 0; fi
+if [ "$5" = --resume ] && [ "$2" = "cx-workflow-${instance}" ]; then
+ echo '{"alreadyRunning":true,"status":"waiting"}'
+ exit 0
+fi
 [ "$2" = "${container}" ] && [ "$5" = --resume ]
 `,{mode:0o700});
  const run=(options=['--authorize','--resume'],source=candidate)=>spawnSync('python3',[path.resolve(__dirname,'../bin/cx-workflow-host.py'),'control',temp,'revise',state.id,'--brief',source,...options],
@@ -676,6 +844,11 @@ if [ "$5" = --after-recovery ]; then exit 0; fi
  const updated=JSON.parse(fs.readFileSync(file));assert.equal(updated.revision,3);assert.equal(updated.coordinator,state.coordinator);
  assert.equal(updated.brief.objective,valid.objective);
  const args=fs.readFileSync(calls,'utf8');assert(!args.includes(valid.objective)&&!args.includes(candidate));assert.equal(args.match(/--resume/g).length,1);
+ const resumed=spawnSync('python3',[path.resolve(__dirname,'../bin/cx-workflow-host.py'),'control',temp,'resume',state.id],
+  {encoding:'utf8',env:{...settings,CALLS:calls,ENTRY:entry}});
+ assert.equal(resumed.status,0,resumed.stderr);
+ assert.equal(resumed.stdout.trim().split('\n').length,1);
+ assert.deepEqual(JSON.parse(resumed.stdout),{id:state.id,operation:'resume',ok:true,alreadyRunning:true,status:'waiting'});
  fs.unlinkSync(path.join(bin,'docker'));
 });
 await test('explicit brief revisions retain context and pending intents while invalidating acceptance',async()=>{
