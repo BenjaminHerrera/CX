@@ -5,6 +5,13 @@
 Planned for v2.4.0 (CX-25 issue workflows). The version and release heading are set
 during owner-authorized release preparation.
 
+- Install, upgrade and uninstall CX through a symlinked `PREFIX/share/cx`.
+- Allow symlinked parents for the package cache and shared environment store
+  while rejecting symlinks at the store itself.
+- Keep the newest three managed program backups by default and configure
+  retention with `install.sh --keep-backups N` or `--keep-backups all`.
+- Show elapsed workflow time and coordinator task names in Sessions and
+  label unnamed unfinished workflows as stale.
 - Recover tracked SSH cancellations at the Bash prompt and report unknown
   outcomes after five seconds without confirmation.
 - Keep project and shared environments on PATH in Codex and Claude command

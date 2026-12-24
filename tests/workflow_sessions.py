@@ -1,4 +1,5 @@
 """Offline workflow grouping, identity, privacy and detached-launch contract."""
+import hashlib
 import importlib.util
 import io
 import json
@@ -17,7 +18,7 @@ from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/'bin'))
-from cx_workflows import grouped, read_projections, native_owned
+from cx_workflows import grouped, read_projections, native_owned, read_all_projections, elapsed_seconds, workflow_summary
 spec = importlib.util.spec_from_file_location('host', ROOT/'bin/cx-workflow-host.py')
 host = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(host)
@@ -257,6 +258,36 @@ os.read(0, 1)
                     value['sessions'].append(duplicate)
                 file.write_text(json.dumps(value))
                 self.assertEqual(read_projections(directory, 'a'*64), [])
+
+    def test_legacy_tree_timing_and_task_names(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CX_ENV_HOME=tmp):
+            store = Path(tmp)/'named+one'
+            data = Path(tmp)/'data'
+            context = hashlib.sha256(os.fsencode(data)+bytes(1)+os.fsencode(store)).hexdigest()
+            registry = data/'workflows'/context
+            root = store/'workflows'/B
+            for directory in (registry, root):
+                directory.mkdir(parents=True, mode=0o700)
+                directory.parent.chmod(0o700)
+            sessions = [dict(agent='codex', id=A, role='coordinator'),
+                        dict(agent='codex', id=C, role='implementer')]
+            projection = dict(schema=1, id=B, platform='codex', context=context, title='Task',
+                              updated=100, status='completed', sessions=sessions)
+            for path, value in [(registry/(B+'.json'), projection),
+                                (root/'state.json', dict(id=B, updated='2026-02-01T01:02:03Z')),
+                                (root/'events.jsonl', dict(at='2026-02-01T00:00:00Z', kind='authorized'))]:
+                path.write_text(json.dumps(value))
+                path.chmod(0o600)
+            native = [dict(agent='codex', id=A, name='Untitled Session [11111111]')]
+            rows = grouped(native, read_all_projections(data), {B}, lambda row: True, lambda row: row['name'])
+            self.assertEqual([elapsed_seconds(r['started'], r['ended']) for r in rows], [3723]*3)
+            self.assertEqual(rows[1]['name'], 'Task')
+            for status in ('ready', 'paused', 'needs-recovery'):
+                projection.update(title='', status=status)
+                rows = grouped(native, [projection], {B}, lambda row: True, lambda row: row['name'])
+                self.assertEqual(rows[0]['status'], 'stale')
+                self.assertIn(B[:8], rows[0]['name'])
+                self.assertFalse(workflow_summary(dict(id=B, status=status, consumer=True), 'project')['running'])
 
     def test_groups_keep_cli_identity_and_worker_churn_out_of_ordinary_list(self):
         native = [dict(agent='codex', id=A, name='worker', updated=1), dict(agent='claude', id=A, name='manual', updated=1)]

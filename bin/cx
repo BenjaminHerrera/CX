@@ -236,12 +236,19 @@ ENVIRONMENT_DOCKER_ARGS=()
 HOST_WORKSPACE_ENV=""
 HOST_SHARED_STORE=""
 
+store_path() {
+    local requested="$1"
+    while [[ "$requested" == */ && "$requested" != / ]]; do requested="${requested%/}"; done
+    [[ ! -L "$requested" ]] || die "$2 must not be a symlink."
+    realpath -m -- "$requested"
+}
+
 prepare_shared_store() {
     local workspace="$1" home="$2" requested shared protected mode=",readonly"
     requested="${CX_ENV_SHARED_HOME:-$home/shared}"
-    shared="$(realpath -m -- "$requested")"
-    [[ "$shared" != / && "$shared" != *,* && "$shared" == "$(realpath -ms -- "$requested")" ]] ||
-        die "CX_ENV_SHARED_HOME must be a dedicated directory without symlinks or commas."
+    shared="$(store_path "$requested" CX_ENV_SHARED_HOME)"
+    [[ "$shared" != / && "$shared" != *,* ]] ||
+        die "CX_ENV_SHARED_HOME must be a dedicated directory without commas."
     if [[ "$shared" != "$home/shared" ]]; then
         [[ "$shared" != "$home" && "$shared" != "$home/"* && "$home" != "$shared/"* ]] ||
             die "Only shared/ may be used inside CX_ENV_HOME."
@@ -271,9 +278,9 @@ prepare_shared_store() {
 
 prepare_cache() {
     local requested="${CX_CACHE_HOME:-$DATA_HOME/cache}" protected marker first_entry
-    HOST_CACHE="$(realpath -m -- "$requested")"
-    [[ "$HOST_CACHE" != / && "$HOST_CACHE" != *,* && "$HOST_CACHE" == "$(realpath -ms -- "$requested")" ]] ||
-        die "CX_CACHE_HOME must be a dedicated directory without symlinks or commas."
+    HOST_CACHE="$(store_path "$requested" CX_CACHE_HOME)"
+    [[ "$HOST_CACHE" != / && "$HOST_CACHE" != *,* ]] ||
+        die "CX_CACHE_HOME must be a dedicated directory without commas."
     for protected in "$@" "$HOST_ENV_HOME" "$HOST_CODEX_HOME" "$HOME/.codex" "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" \
                      "$DATA_HOME"/{profiles,history,shell-home,workflows}; do
         protected="$(realpath -m -- "$protected")"

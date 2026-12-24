@@ -87,6 +87,16 @@ prefix. Add that prefix's `bin` directory to PATH. Prefix selection changes
 environment paths stay under your home directory. Override `CX_DATA_HOME`
 and `CX_ENV_HOME` if desired. Explicit `CX_CODEX_HOME` selects legacy Codex mode.
 
+You can symlink `~/.local/share/cx` to a private directory on another drive
+before installing. Keep the target mounted during use, upgrades and removal.
+The package cache and shared environment store can have symlinked parents.
+The store directories themselves must be real directories owned by you.
+
+Each successful installation keeps the newest three managed program backups.
+Use `./install.sh --keep-backups 5` to change the count for that installation
+or `./install.sh --keep-backups all` to skip pruning. Zero is invalid.
+Only installer-named directories containing a marked program qualify.
+
 Use `./install.sh --no-build` to copy the program without accessing Docker or
 networks. Then run `cx --build` when Docker is available. The installer never
 installs dependencies on the host.

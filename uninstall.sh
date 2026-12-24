@@ -13,10 +13,11 @@ prefix="$(realpath -m -- "$prefix")"
 [[ "$prefix" != / ]] || exit 1
 program="$prefix/share/cx/program"
 launcher="$prefix/bin/cx"
+expected="$(realpath -m -- "$program")/bin/cx"
 [[ -d "$program" && ! -L "$program" && -f "$program/.cx-managed" ]] || {
     printf 'uninstall: no managed installation at %s\n' "$program" >&2; exit 1;
 }
-if [[ -L "$launcher" && "$(realpath -m -- "$launcher")" == "$program/bin/cx" ]]; then
+if [[ -L "$launcher" && "$(realpath -m -- "$launcher")" == "$expected" ]]; then
     rm -- "$launcher"
 fi
 rm -rf -- "$program"

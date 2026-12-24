@@ -303,6 +303,62 @@ check('installer refuses unrelated existing launchers',()=>{
   assert.notEqual(bash('install.sh',['--no-build','--prefix',prefix],{ok:false}).status,0);
   assert.equal(fs.readFileSync(launcher,'utf8'),'original');
 });
+check('linked install root supports upgrades and store parents but refuses linked stores',()=>{
+  const user=path.join(temp,'linked home'), prefix=path.join(user,'.local'), data=path.join(temp,'another drive');
+  fs.mkdirSync(path.join(prefix,'share'),{recursive:true});
+  fs.mkdirSync(data);
+  fs.symlinkSync(data,path.join(prefix,'share/cx'));
+  const options={env:{...env,HOME:user,CX_CODEX_HOME:path.join(user,'.codex')}};
+  const install=(...args)=>bash('install.sh',['--no-build',...args],options);
+  install();
+  install();
+  const launcher=path.join(prefix,'bin/cx');
+  run('bash',[launcher,project],options);
+  contains(lastRun(),`src=${data}/data/cache,dst=/cx-cache`);
+  contains(lastRun(),`src=${data}/environments/shared,dst=/cx-env-shared,readonly`);
+  run('bash',[launcher,project],{env:{...options.env,
+    CX_CACHE_HOME:path.join(prefix,'share/cx/data/cache'),
+    CX_ENV_SHARED_HOME:path.join(prefix,'share/cx/environments/shared')}});
+  contains(lastRun(),`src=${data}/data/cache,dst=/cx-cache`);
+  contains(lastRun(),`src=${data}/environments/shared,dst=/cx-env-shared,readonly`);
+  for (const key of ['CX_CACHE_HOME','CX_ENV_SHARED_HOME']) {
+    const link=path.join(data,key);
+    fs.symlinkSync(path.join(data,'missing'),link);
+    const rejected=run('bash',[launcher,project],{ok:false,env:{...options.env,[key]:link+'/'}});
+    assert.notEqual(rejected.status,0);
+    assert.match(rejected.stderr,/must not be a symlink/);
+  }
+  bash('uninstall.sh',[],options);
+  assert.equal(fs.readdirSync(path.dirname(launcher)).includes('cx'),false);
+  fs.mkdirSync(path.join(data,'program'));
+  assert.notEqual(bash('install.sh',['--no-build'],{...options,ok:false}).status,0);
+});
+check('backup retention counts only real installer backups with real managed programs',()=>{
+  const prefix=path.join(temp,'retention'), root=path.join(prefix,'share/cx');
+  const install=(...args)=>bash('install.sh',['--no-build','--prefix',prefix,...args]);
+  install();
+  const backup=n=>path.join(root,'backup-2020010'+n+'-120000.abc123');
+  for (const dir of [backup(1),backup(2),backup(3),backup(4),path.join(root,'backup-other')]) {
+    fs.mkdirSync(path.join(dir,'program'),{recursive:true});
+    if (dir!==backup(1)) fs.writeFileSync(path.join(dir,'program/.cx-managed'),'old');
+  }
+  fs.symlinkSync(backup(4),backup(5));
+  fs.mkdirSync(backup(6));
+  fs.symlinkSync(path.join(backup(4),'program'),path.join(backup(6),'program'));
+  for (const value of ['0','-1','bad']) {
+    assert.equal(bash('install.sh',['--no-build','--prefix',prefix,'--keep-backups',value],{ok:false}).status,2);
+  }
+  install('--keep-backups','all');
+  assert.ok(fs.existsSync(backup(2)));
+  install();
+  assert.ok(!fs.existsSync(backup(3)) && fs.existsSync(backup(4)));
+  install('--keep-backups','1');
+  assert.ok(!fs.existsSync(backup(4)));
+  assert.equal(fs.readdirSync(root).filter(name=>name.startsWith('backup-')).length,5);
+  assert.ok(fs.lstatSync(backup(5)).isSymbolicLink());
+  assert.ok(fs.lstatSync(path.join(backup(6),'program')).isSymbolicLink());
+  assert.ok(fs.existsSync(backup(1)) && fs.existsSync(path.join(root,'backup-other')));
+});
 const prefix=path.join(temp,'install prefix');
 check('installation works without Docker and uses installed data defaults',()=>{
   reset(); bash('install.sh',['--no-build','--prefix',prefix]); assert.equal(calls().length,0);

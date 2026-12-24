@@ -4,25 +4,34 @@ set -Eeuo pipefail
 package_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 prefix="${HOME}/.local"
 build=true
+keep_backups=3
 usage() {
     cat <<'HELP'
-Usage: ./install.sh [--prefix DIRECTORY] [--no-build]
+Usage: ./install.sh [--prefix DIRECTORY] [--no-build] [--keep-backups N|all]
 
 Installs cx into PREFIX/bin and PREFIX/share/cx (default: ~/.local).
 Builds the Docker image by default. --no-build copies the program only.
 Existing managed installations are backed up; configuration is preserved.
+Keep the newest 3 managed backups by default. Specify a positive count or use all to disable pruning.
 An unrelated existing PREFIX/bin/cx is never overwritten.
 HELP
 }
 while (($#)); do
     case "$1" in
         --prefix) (($# >= 2)) || { usage >&2; exit 2; }; prefix="$2"; shift 2 ;;
+        --keep-backups)
+            [[ ${2:-} == all || ${2:-} =~ ^[1-9][0-9]*$ ]] || {
+                printf 'install: --keep-backups requires a positive integer or all\n' >&2
+                exit 2
+            }
+            keep_backups="$2"
+            shift 2 ;;
         --no-build) build=false; shift ;;
         -h|--help) usage; exit 0 ;;
         *) printf 'install: unknown option: %s\n' "$1" >&2; exit 2 ;;
     esac
 done
-for tool in realpath install cp ln mktemp; do
+for tool in realpath install cp ln mktemp stat sort; do
     command -v "$tool" >/dev/null || { printf 'install: missing %s\n' "$tool" >&2; exit 1; }
 done
 prefix="$(realpath -m -- "$prefix")"
@@ -30,8 +39,9 @@ prefix="$(realpath -m -- "$prefix")"
 install_root="$prefix/share/cx"
 program="$install_root/program"
 launcher="$prefix/bin/cx"
+expected="$(realpath -m -- "$program")/bin/cx"
 if [[ -e "$launcher" || -L "$launcher" ]]; then
-    if [[ ! -L "$launcher" || "$(realpath -m -- "$launcher")" != "$program/bin/cx" || ! -f "$program/.cx-managed" ]]; then
+    if [[ ! -L "$launcher" || "$(realpath -m -- "$launcher")" != "$expected" || ! -f "$program/.cx-managed" ]]; then
         printf 'install: %s already exists and is not managed by this installer.\nMove it aside first; see docs/INSTALL.md for migration.\n' "$launcher" >&2
         exit 1
     fi
@@ -41,6 +51,28 @@ if [[ -e "$program" || -L "$program" ]]; then
         printf 'install: refusing to replace unmanaged %s\n' "$program" >&2; exit 1;
     }
 fi
+managed_backup() {
+    [[ ${1##*/} =~ ^backup-[0-9]{8}-[0-9]{6}\.[a-zA-Z0-9]{6}$ &&
+       -d "$1" && ! -L "$1" && -d "$1/program" && ! -L "$1/program" &&
+       -f "$1/program/.cx-managed" && ! -L "$1/program/.cx-managed" ]]
+}
+
+prune_backups() {
+    local candidate name count=0
+    local -x LC_ALL=C
+    # Rank by timestamp, using directory modification time for same-second upgrades.
+    for candidate in "$install_root"/backup-*; do
+        managed_backup "$candidate" || continue
+        name="${candidate##*/}"
+        stat -c "${name:7:15} %y $name" -- "$candidate"
+    done | sort -r | while read -r _ _ _ _ name; do
+        count=$((count+1))
+        [[ ${#keep_backups} -le ${#count} && count -gt keep_backups ]] || continue
+        candidate="$install_root/$name"
+        if managed_backup "$candidate"; then rm -rf -- "$candidate"; fi
+    done
+}
+
 # Build before changing the installed program, so failed builds leave it usable.
 if [[ "$build" == true ]]; then "$package_root/bin/cx" --build; fi
 mkdir -p -- "$prefix/bin" "$install_root/config"
@@ -65,6 +97,7 @@ if [[ -d "$program" ]]; then
 fi
 mv -- "$staging" "$program"
 ln -sfn -- ../share/cx/program/bin/cx "$launcher"
+if [[ "$keep_backups" != all ]]; then prune_backups; fi
 printf 'Installed cx %s at %s\n' "$(cat "$program/VERSION")" "$launcher"
 case ":$PATH:" in
     *":$prefix/bin:"*) ;;
