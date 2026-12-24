@@ -61,7 +61,7 @@ function resolvePreset({repository, issue, title, base, baseBranch, platform,
           if (source !== 'preset' && ['offline', 'docs', 'diff'].includes(check.name))
             throw Error('Cannot replace a built-in check');
           checks.set(check.name, {name: check.name, argv: check.argv});
-          sources['check.' + check.name] = source;
+          sources['check.' + check.name] = source === 'preset' && !offline ? 'ci' : source;
         }
       } else if (key === 'sensitivePaths') {
         for (const path of value) paths.set(path, source);
@@ -86,6 +86,7 @@ function resolvePreset({repository, issue, title, base, baseBranch, platform,
     title, body: 'Refs #' + issue, mergeMethod: 'merge', completeIssue, requiredChecks};
   validateGitHub({actions, github});
   if (github.branch === baseBranch) throw Error('Issue branch must differ from the base branch');
+  if (!checks.size) throw Error('Which local test command should run? Supply a check with --check name=command.');
   if (settings.docs) {
     checks.set('docs', {name: 'docs', argv: ['node', 'scripts/docs.mjs', '--check']});
     sources['check.docs'] = sources.docs;

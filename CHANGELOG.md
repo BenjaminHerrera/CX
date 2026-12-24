@@ -5,6 +5,9 @@
 Planned for v2.4.0 (CX-25 issue workflows). The version and release heading are set
 during owner-authorized release preparation.
 
+- Derive local tests from simple required CI steps and ask when no test is available.
+- Summarize the issue brief above the expandable JSON plan.
+- Show current HEAD check failures and progress in workflow listings and watch.
 - Open issue drafts early and post evidence-backed fresh reviewer rounds.
 - Check acceptance separately and record the small-change exception.
 - Ask about sensitive changes, stalls and repeated required CI failures.

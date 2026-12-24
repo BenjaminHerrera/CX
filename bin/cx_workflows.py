@@ -391,7 +391,19 @@ def workflow_summary(state, project):
     elif active.get('phase') == 'implement':
         role = role or ('coordinator' if active.get('nativeSpawn') else 'implementer')
     checks = state.get('checks') or []
-    code = checks[-1].get('code') if checks else state.get('lastCheckCode', 'none')
+    head = active.get('head') or state.get('currentHead') or (state.get('accepted') or {}).get('head')
+    if not head and checks:
+        head = checks[-1].get('head')
+    required = [check['name'] for check in brief.get('checks') or []]
+    results = {check.get('name'): check.get('code') for check in checks if check.get('head') == head}
+    failed = next((name for name in required if name in results and results[name] != 0), None)
+    last_check = '-'
+    if failed:
+        last_check = 'fail:' + display_text(failed, 120)
+    elif running and active.get('checkRunning'):
+        last_check = 'running'
+    elif head and required and all(results.get(name) == 0 for name in required):
+        last_check = 'pass'
     pr = (state.get('github') or brief.get('github') or {}).get('pr')
     report = state.get('issueReport')
     extra = {}
@@ -419,5 +431,5 @@ def workflow_summary(state, project):
                 running=running, worker=display_text(role or '-') if running else '-',
                 workerId=display_text(identity, 128) if running and identity else None,
                 elapsedSeconds=elapsed_seconds(state.get('authorizedAt'), None if running else state.get('updated')),
-                lastCheck=None if code == 'none' else 'pass' if code == 0 else 'fail',
+                lastCheck=last_check,
                 pr=pr if type(pr) is int else None)

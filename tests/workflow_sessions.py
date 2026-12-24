@@ -50,14 +50,17 @@ class WorkflowTests(unittest.TestCase):
                 path.mkdir(parents=True)
                 state = dict(id=identity, brief=dict(task='job-'+identity[:8]),
                              authorizedAt='2026-01-01T00:00:00Z', updated='2026-01-01T01:02:03Z',
-                             status='completed', checks=[dict(code=0)], github=dict(pr=23))
+                             status='completed', currentHead='abc', github=dict(pr=23),
+                             checks=[dict(name='tests', head='abc', code=0), dict(name='diff', head='abc', code=0)])
+                state['brief']['checks'] = [dict(name='tests'), dict(name='diff')]
                 if identity == A:
                     state.update(issueReport=dict(outcome='completed', rounds=2, pr=23, mergeSha='a'*40,
                                                   checks=dict(passed=1), failures=[], decisionsNeeded=[]))
                 if identity == C:
                     state.update(updated='2026-02-01T00:00:00Z')
                 if identity == B:
-                    state.update(status='ready', active=dict(id=C, phase='implement'),
+                    state['checks'][0]['code'] = 1
+                    state.update(status='ready', active=dict(id=C, phase='implement', head='abc'),
                                  measurements=dict(reviewer=dict(input=15, output=8, cached=None, wallMs=303)),
                                  sessions=[dict(actionId=C, id=A, role='implementer', status='running')])
                     output = dict(action=C, participant=A, text='stale\n'+'line\n'*25+'\x1b[2Jprogress password=hunter2 ghp_0123456789')
@@ -71,6 +74,9 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(rows[1]['elapsedSeconds'], 3723)
             self.assertEqual(rows[1]['issueReport']['mergeSha'], 'a'*40)
             self.assertEqual([r['id'] for r in json.loads(run('list', '--all', '--json'))], [B, C, A])
+            self.assertEqual(rows[0]['lastCheck'], 'fail:tests')
+            self.assertIn('fail:tests', run('list'))
+            self.assertIn('fail:tests', run('watch'))
             self.assertRegex(run('list'), r'pass\s+#23')
             self.assertNotIn('job-'+A[:8], run('watch'))
             self.assertIn('completed', run('watch', A))
@@ -265,6 +271,23 @@ os.read(0, 1)
                     value['sessions'].append(duplicate)
                 file.write_text(json.dumps(value))
                 self.assertEqual(read_projections(directory, 'a'*64), [])
+
+    def test_check_progress(self):
+        state = dict(id=B, status='running', active=dict(head='new'), lastCheckCode=0,
+                     brief=dict(task='test', checks=[dict(name='unit'), dict(name='diff')]),
+                     checks=[dict(head='old', name='unit', code=1)])
+        def result():
+            return workflow_summary(state, 'project')['lastCheck']
+        self.assertEqual(result(), '-')
+        state['active']['checkRunning'] = True
+        self.assertEqual(result(), 'running')
+        state['checks'].append(dict(head='new', name='unit', code=1))
+        self.assertEqual(result(), 'fail:unit')
+        state['checks'].append(dict(head='new', name='unit', code=0))
+        del state['active']['checkRunning']
+        self.assertEqual(result(), '-')
+        state['checks'].append(dict(head='new', name='diff', code=0))
+        self.assertEqual(result(), 'pass')
 
     def test_legacy_tree_timing_and_task_names(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CX_ENV_HOME=tmp):

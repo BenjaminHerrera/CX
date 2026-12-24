@@ -52,8 +52,15 @@ and issue closure after review and required checks. Sessions are archived on
 success. CX uses `feature/cx-NN-<slug>` for BenjaminHerrera/CX and
 `cx-workflow/NN-<slug>` elsewhere. Local checks use the offline script through
 `cx-env run --` when available, otherwise recognized test commands from
-required CI jobs. The docs check runs when available and the diff check
-always runs.
+required CI jobs. Plain test steps such as `run: node test.js` have source
+`ci`. Discovery skips actions, shell expressions and steps that depend on
+secrets, services, matrix expansion or environment settings. If no local
+test is available, supply one with `--check 'unit=node test.js'` to continue.
+The docs check runs when available and the diff check always runs.
+
+The issue comment summarizes the objective, acceptance criteria, actions,
+checks, stop rules and override sources. Expand **Full brief (JSON)** to
+inspect the complete plan.
 
 ### Issue Overrides
 
@@ -314,7 +321,11 @@ Run `cx workflows list [PROJECT] [--json]` on the host for the current or
 specified project. Use `cx workflows list --all` to include other stores under
 the same environment home. Running workflows appear first. JSON includes the full
 ID, project store, task, saved state, phase, worker role and ID, elapsed seconds,
-last check result and PR number. Running workflows come first, with the most
+check result and PR number. List and watch show the latest local results for
+the recorded HEAD in `CHECK` (JSON `lastCheck`). A failed required check shows
+`fail:<name>` even during fixes. Otherwise the value is `running` during checks,
+`pass` after all required checks pass, or `-` before results are available.
+Running workflows come first, with the most
 recently updated first in each group. During review, watch shows the coordinator
 and its available messages for the current action. A saved running state can outlive a crashed
 service. These commands do not contact Docker or change the workflow.

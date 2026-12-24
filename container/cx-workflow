@@ -1072,6 +1072,7 @@ function finishImplementation(state) {
   }
   state.implemented = true;
   state.next = 'review';
+  state.currentHead = git(state.worktree, ['rev-parse', 'HEAD']);
   state.checks = [];
 }
 // A default (exec/print) implementer has no native child proof. Its completion
@@ -1433,6 +1434,7 @@ async function run(id) {
       }
       // Consume a committed reservation with the action intent, before any native process starts.
       let assignments;if(phase==='implement'){assertImplementationDispatch(state);delete state.reviewOnlyHead;delete state.nativeAbandonment;assignments=nativeBatch.assignments(state.dispatch.assignments,state.brief);state.dispatch=null;}
+      state.currentHead = head;
       state.active = {id:randomUUID(),phase,head,...(assignments?{assignments}:{}),eventKeys:delivered.map(x=>x.key),events:delivered};
       save(state);journal(state,'action-start',state.active);
       childController = new AbortController();
@@ -1454,9 +1456,11 @@ async function run(id) {
           if(!reviewOnly)delete state.reviewOnlyHead;
           if(state.implemented || reviewOnly)for(const check of state.brief.checks || []) {
             const before=git(state.worktree,['rev-parse','HEAD']);
+            state.active.checkRunning = true;
             const result=await execute(check.argv,{...checkTiming(state.brief,check),check:true,cwd:state.worktree,signal:childController.signal,workflowId:state.id,onSpawn:pid=>{recordGroup(state,pid,true);save(state);}});
             state.checks.push({name:check.name,head:before,code:result.code});
-            state.lastCheckCode=result.code;
+            delete state.active.checkRunning;
+            save(state);
           }
           const decision = state.preset && state.implemented
             ? await reviewIssue(state,backend,head,childController.signal)

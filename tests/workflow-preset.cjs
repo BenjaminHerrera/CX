@@ -25,6 +25,33 @@ const ciChecks = [{name: 'unit', argv: ['node', 'unit.js']}];
 const other = plan({repository: 'org/example', offline: false, docs: false, ciChecks});
 assert.equal(other.github.branch, 'cx-workflow/33-add-issue-presets');
 assert.deepEqual(other.checks.map(c => c.name), ['unit', 'diff']);
+assert.equal(other.sources['check.unit'], 'ci');
+assert.throws(() => plan({offline: false}), /Which local test command/);
+const {ciCommands, publicBrief} = require('../container/cx-workflow-issue.cjs');
+const workflow = `jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: node test.js
+      - name: Extra
+        run: npm test
+        env:
+          TOKEN: secret
+      - run: npm test && echo done
+      - run: node test.js $UNKNOWN
+  optional:
+    steps:
+      - run: npm test
+`;
+const derive = text => ciCommands(text, [{context: 'test'}]);
+assert.deepEqual(derive(workflow), [{name: 'CI test 1', argv: ['node', 'test.js']}]);
+for (const key of ['strategy', 'services', 'env', 'needs'])
+  assert.deepEqual(derive(workflow.replace('    runs-on:', '    ' + key + ': {}\n    runs-on:')), []);
+assert.deepEqual(derive(workflow.replace('node test.js', 'node setup.js')), []);
+const long = publicBrief({id:'fixture', preset:{plan:other}, brief:{...scope, objective:'x'.repeat(30000)}});
+assert.ok(Buffer.byteLength(long) < 49152);
+assert.equal(JSON.parse(long.split('```json\n')[1].split('\n```')[0]).objective.length, 30000);
 const layers = {};
 for (const [index, key] of ['host', 'project', 'processNotes', 'flags', 'owner'].entries()) {
   layers[key] = {maxRounds: 6 + index};
@@ -297,6 +324,10 @@ esac`,{mode:0o755});
           assert.ok(!state.brief.actions.includes('merge'));
           assert.equal(state.github.writes[0].outcome,'confirmed');
           const {body}=JSON.parse(fs.readFileSync(fixtureEnv.POST));
+          assert.match(body, /Objective.*Improve output[\s\S]*Acceptance criteria.*IDs appear on stdout/);
+          assert.match(body, /Actions.*implement[\s\S]*Checks.*CI unit 1 .*npm test \(ci\)/);
+          assert.match(body, /Stop rules.*10 rounds[\s\S]*Overrides.*maxRounds=10 \(owner\)/);
+          assert.match(body, /<details>[\s\S]*```json[\s\S]*<\/details>\n<!-- cx-brief:.* -->$/);
           assert.match(body,/"maxRounds": "owner"/);
           assert.ok(!body.includes(dir));
         }

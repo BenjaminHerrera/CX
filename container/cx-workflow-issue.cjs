@@ -102,12 +102,26 @@ function issueNotes(body) {
 // workflow shell, setup, deployment or expression-bearing steps into the plan.
 function ciCommands(text, required) {
   const checks = [];
-  for (const job of text.split(/^jobs:\s*$/m)[1]?.split(/(?=^  [\w-]+:\s*$)/m) || []) {
+  text = text.replaceAll('\r\n', '\n').replace(/^ *(?:#.*)?\n/gm, '');
+  if (/^(?:env|defaults):/m.test(text)) return checks;
+  const jobs = text.split(/^jobs: *$/m)[1]?.split(/^\S/m)[0] || '';
+  for (const job of jobs.split(/(?=^  [\w-]+: *$)/m)) {
     const id = job.match(/^  ([\w-]+):/m)?.[1];
-    const name = job.match(/^    name: ([\w .-]+)$/m)?.[1] || id;
-    if (!id || !required.some(c => c.context === name) || /^    (?:strategy|if|defaults):/m.test(job)) continue;
-    for (const [, command] of job.matchAll(/^      (?:- |  )run: ((?:npm test|node --test|python3? -m pytest|pytest|cargo test|go test)(?: [\w./*-]+)*)$/gm))
-      checks.push({name: 'CI ' + name + ' ' + (checks.length + 1), argv: command.split(' ')});
+    const name = job.match(/^    name: (.+)$/m)?.[1]?.trim() || id;
+    if (!id || !required.some(c => c.context === name) ||
+        /^    (?:strategy|if|defaults|env|services|container|needs|environment|uses):/m.test(job)) continue;
+    const steps = job.split(/^    steps: *$/m)[1]?.split(/^    \S/m)[0] || '';
+    for (const step of steps.split(/^      - /m).slice(1)) {
+      const fields = step.trimEnd().split(/\n        /);
+      if (!fields.every(line => /^(?:name|run): /.test(line) && !line.includes('\n'))) continue;
+      const command = fields.find(line => line.startsWith('run: '))?.slice(5).trim();
+      if (!command || !/^[\w./-]+(?: +[\w./=-]+)*$/.test(command)) continue;
+      const argv = command.split(/ +/);
+      const plain = argv.join(' ');
+      if (!/^(?:npm (?:test|run test)|node --test|python3? -m pytest|pytest|cargo test|go test|make test)(?: |$)/.test(plain) &&
+          !/^(?:(?:node|python3?|bash|sh) |\.\/)(?:[\w.-]+\/)*(?:[\w.-]+[.-])?tests?(?:[.-][\w.-]+)?(?: |$)/.test(plain)) continue;
+      checks.push({name: 'CI ' + name + ' ' + (checks.length + 1), argv});
+    }
   }
   return checks;
 }
@@ -205,9 +219,34 @@ function authoredBrief(initial, response) {
 
 function publicBrief(state) {
   const {objective, scope, acceptance, constraints, decisions, exclusions, base} = state.brief;
-  const body = JSON.stringify({objective, scope, acceptance, constraints, decisions, exclusions,
-    base, plan: state.preset.plan}, null, 2).replaceAll('`', '\\u0060');
-  return '### CX Issue Brief\n\n```json\n' + body + '\n```\n<!-- cx-brief:' + state.id + ' -->';
+  const {plan} = state.preset;
+  const data = {objective, scope, acceptance, constraints, decisions, exclusions, base, plan};
+  const overrides = Object.entries(plan.sources).filter(([, source]) => source !== 'preset')
+    .map(([key, source]) => {
+      const value = key === 'cli' ? plan.platform : key === 'branch' ? plan.github.branch : plan[key];
+      return key + (value === undefined ? '' : '=' + value) + ' (' + source + ')';
+    });
+  const summary = [
+    ['Objective', objective],
+    ['Acceptance criteria', acceptance.join(' • ')],
+    ['Actions', plan.actions.join(', ')],
+    ['Checks', plan.checks.map(c => c.name + ' — ' + c.argv.join(' ') + ' (' + plan.sources['check.' + c.name] + ')').join(', ')],
+    ['Stop rules', (plan.dryRun ? 'Pause after posting' : plan.stopAt) + ', up to ' + plan.maxRounds +
+      ' rounds. Ask about sensitive paths, stalls or repeated CI failures.'],
+    ['Overrides', overrides.join(', ') || 'None'],
+  ].map(([label, value]) => {
+    const line = value.replace(/\s+/g, ' ').replace(/[<>&`*_\[\]\\]/g, '\\$&');
+    return '- **' + label + '** — ' + (line.length > 400 ? line.slice(0, 399) + '…' : line);
+  }).join('\n');
+  const render = indent => '### CX Issue Brief\n\n' + summary +
+    '\n\n<details>\n<summary>Full brief (JSON)</summary>\n\n```json\n' +
+    JSON.stringify(data, null, indent).replaceAll('`', '\\u0060') +
+    '\n```\n\n</details>\n<!-- cx-brief:' + state.id + ' -->';
+  const body = render(2);
+  if (Buffer.byteLength(body) <= 49152) return body;
+  const compact = render(0);
+  if (Buffer.byteLength(compact) > 49152) throw Error('Public brief exceeds bounds');
+  return compact;
 }
 
-module.exports = {parseIssue, discoverIssue, initialBrief, authorPrompt, authoredBrief, publicBrief, issueNotes};
+module.exports = {ciCommands, parseIssue, discoverIssue, initialBrief, authorPrompt, authoredBrief, publicBrief, issueNotes};
