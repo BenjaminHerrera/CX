@@ -345,7 +345,7 @@ Put executable tools in a named environment rather than `/tmp`.
 Sessions and workflow services mount the owner's shared store read-only at
 `/cx-env-shared`. Every project can read this store. Keep secrets out of it.
 To create or change an environment, first launch a trusted maintenance shell
-with `CX_ENV_SHARED_WRITE=1 cx --shell /path/to/project`. Inside it, run:
+from your project directory with `CX_ENV_SHARED_WRITE=1 cx --shell`. Inside it, run:
 
 ```bash
 cx-env shared create tools -c conda-forge python
@@ -358,10 +358,13 @@ Exit and launch normally. Use `CX_ENV_NAME=@shared/tools cx /another/project`
 to reuse the same prefix. The part after `@shared/` follows the project naming
 rules. Both directories are visible to Micromamba. Use `cx-env path @shared/tools`
 for the exact prefix when names coincide. Remove it with `cx-env shared remove tools`
-in a maintenance shell. Each change affects every dependent project. CX takes
-an exclusive, nonblocking lock during managed writes. Wait for other writers
-if the store is busy. Writable mode exposes the whole store to the session
-and its workflow services. Direct package-manager calls bypass the helper's lock.
+in a maintenance shell. Each change affects every dependent project. CX refuses
+extra file or directory mounts that overlap the shared store, including its
+ancestors. A writable session or workflow service holds an exclusive lock
+until it exits, including during direct package-manager use. A second writer
+fails immediately. Launch workflows from a normal read-only session since a
+service inherits the launch mode and would compete with a writable parent.
+Readers can still run and may observe changes in progress.
 
 ### Editable installs
 

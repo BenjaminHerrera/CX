@@ -42,6 +42,17 @@ fi
 
 environment_prefix="${environment_root}/envs/${selected_environment}"
 shared_root="${CX_ENV_SHARED_HOME:-/cx-env-shared}"
+# Keep the descriptor open across exec in tini, including detached services.
+# A second writer must fail before any shell or package manager starts.
+if [[ "${CX_ENV_SHARED_WRITE:-}" == 1 ]]; then
+    exec 9>>"$shared_root/.lock"
+    if ! flock -n 9; then
+        printf 'cx: shared environment store is busy; exit the writable session or service first\n' >&2
+        exit 1
+    fi
+    export CX_ENV_SHARED_OWNER="$$"
+fi
+
 # Micromamba 2.9 prepends each CONDA_ENVS_PATH entry in turn.
 export CONDA_ENVS_PATH="$shared_root/envs:$environment_root/envs"
 if [[ "$selected_environment" == @shared/* ]]; then

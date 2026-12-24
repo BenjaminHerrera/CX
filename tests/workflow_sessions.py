@@ -41,6 +41,44 @@ class WorkflowTests(unittest.TestCase):
                 self.assertIn(f'PATH={prefix}/bin:/usr/bin', output.splitlines())
                 self.assertIn(f'CONDA_ENVS_PATH={shared}/envs:{tmp}/envs', output.splitlines())
 
+    def test_shared_writer_lifetime(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            shared = Path(tmp)/'shared'
+            (shared/'envs/tools/conda-meta').mkdir(parents=True)
+            (Path(tmp)/'micromamba').symlink_to('/usr/bin/true')
+            base = dict(PATH=tmp+':/usr/bin', MAMBA_ROOT_PREFIX=tmp,
+                        CX_ENV_SHARED_HOME=str(shared), CX_ENV_NAME='@shared/tools')
+            write = dict(base, CX_ENV_SHARED_WRITE='1')
+            entry = (ROOT/'container/cx-entrypoint').read_text()
+            # Substitute a bounded command for the agent, retaining the
+            # entrypoint's exec and testing a child that closes inherited fds.
+            command = 'exec /usr/bin/tini -- /usr/local/bin/cx-agent'
+            probe = entry.replace(command, 'exec true #')
+            holder = entry.replace(command, 'exec python3 -c "$PROBE" #')
+            child = """
+import os, subprocess
+subprocess.run(['bash', os.environ['HELPER'], 'shared', 'install', 'tools', 'demo'],
+               check=True, close_fds=True)
+print('ready', flush=True)
+os.read(0, 1)
+"""
+            for mode in ['--cx-session', '--cx-workflow-service']:
+                with subprocess.Popen(['bash', '-c', holder, 'entry', mode],
+                                      env=dict(write, PROBE=child, HELPER=str(ROOT/'container/cx-env')),
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as owner:
+                    try:
+                        self.assertEqual(owner.stdout.readline(), 'ready\n')
+                        for contender in ['--cx-session', '--cx-workflow-service']:
+                            args = ['bash', '-c', probe, 'entry', contender]
+                            result = subprocess.run(args, env=write, capture_output=True, text=True, timeout=5)
+                            self.assertNotEqual(result.returncode, 0)
+                            self.assertIn('busy', result.stderr)
+                            subprocess.run(args, env=base, check=True, timeout=5)
+                    finally:
+                        owner.communicate('x', timeout=5)
+                self.assertEqual(owner.returncode, 0)
+                subprocess.run(args, env=write, check=True, timeout=5)
+
     def claude_projection(self):
         parent = dict(agent='claude', id=A, role='coordinator', status='waiting', actionId=C)
         child = dict(agent='claude', id=None, kind='claude-subagent', nativeId='ad89cc3343a1a13f5', parentSession=A, parentToolUseId='toolu_agent', role='implementer', status='interrupted', actionId=C)

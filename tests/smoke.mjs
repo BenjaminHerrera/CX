@@ -331,6 +331,17 @@ for (const [edition, launcher] of [['portable',path.join(fixture,'cx')],['instal
     invoke([first],{CX_ENV_NAME:'@shared/tools',CX_ENV_SHARED_WRITE:'1'});
     assert.ok(lastRun().includes(`type=bind,src=${shared},dst=/cx-env-shared`));
     contains(lastRun(),'CX_ENV_NAME=@shared/tools');
+    for (const store of [shared,path.join(temp,edition+' extra','shared')]) {
+      const options=store===shared?{}:{CX_ENV_SHARED_HOME:store};
+      invoke([first],options);
+      contains(lastRun(),`src=${store},dst=/cx-env-shared,readonly`);
+      const file=path.join(store,'.cx-shared','probe');
+      fs.writeFileSync(file,'fixture');
+      for (const dir of [store,path.dirname(store),path.dirname(file)]) {
+        assert.match(invoke([first,'--add-dir',dir],options,false).stderr,/Refusing to expose/);
+      }
+      assert.match(invoke(['--shell','--add-file',file],options,false).stderr,/Refusing to expose/);
+    }
     const legacy=which(first);
     assert.match(legacy,/Rule: path/);
     for (const [dir,url] of [[first,'git@example.org:team/app.git'],[second,'https://user:fixture-password@EXAMPLE.org/team/app']]) {

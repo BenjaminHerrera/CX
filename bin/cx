@@ -232,6 +232,7 @@ validate_environment_name() {
 
 ENVIRONMENT_DOCKER_ARGS=()
 HOST_WORKSPACE_ENV=""
+HOST_SHARED_STORE=""
 
 prepare_shared_store() {
     local workspace="$1" home="$2" requested shared protected mode=",readonly"
@@ -258,6 +259,7 @@ prepare_shared_store() {
     fi
     [[ ! -L "$shared/.cx-shared" ]] || die "Invalid shared store marker."
     chmod 700 -- "$shared"
+    HOST_SHARED_STORE="$shared"
     if [[ "${CX_ENV_SHARED_WRITE:-}" == 1 ]]; then
         mode=""
         ENVIRONMENT_DOCKER_ARGS+=(--env CX_ENV_SHARED_WRITE=1)

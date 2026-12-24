@@ -143,7 +143,7 @@ SSH supervision runs on the host; development environments live in `/cx-env`.
 | `/codex-home` or `/claude-home` | Selected private profile | Persistent selected-account credentials, settings and caches |
 | `/cx-history` | Selected CLI history | Shared native history and resume metadata |
 | `/cx-cache` | `CX_CACHE_HOME` or `CX_DATA_HOME/cache` | Shared package downloads, writable across projects |
-| `/cx-env-shared` | `CX_ENV_SHARED_HOME`, default `CX_ENV_HOME/shared` | Owner-only environments in sessions and workflow services, read-only unless launched with `CX_ENV_SHARED_WRITE=1` |
+| `/cx-env-shared` | `CX_ENV_SHARED_HOME`, default `CX_ENV_HOME/shared` | Owner-only environments in sessions and workflow services, read-only by default. `CX_ENV_SHARED_WRITE=1` requires an exclusive lock for the container lifetime. Overlapping extra mounts are refused |
 | `/cx-env` | Workspace subfolder of `CX_ENV_HOME` | Persistent environments and selection |
 | `/etc/codex` | Package configuration directory | Read-only system configuration |
 | `/cx-ssh/bridge.sock` | Private host socket, SSH mode only | Serialized command requests and output |

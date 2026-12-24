@@ -91,7 +91,14 @@ environment_path() {
 lock_shared() {
     [[ "${CX_ENV_SHARED_WRITE:-}" == 1 ]] ||
         die "shared environments are read-only; launch with CX_ENV_SHARED_WRITE=1"
-    exec 9>>"$shared_root/.lock"
+    # The container entrypoint holds the store lock across exec. Serialize
+    # helper commands inside that container separately, even if the CLI
+    # closed inherited descriptors. Standalone invocations take both locks.
+    if [[ ! /proc/${CX_ENV_SHARED_OWNER:-1}/fd/9 -ef "$shared_root/.lock" ]]; then
+        exec 8>>"$shared_root/.lock"
+        flock -n 8 || die "shared environment store is busy; retry later"
+    fi
+    exec 9>>"$shared_root/.command.lock"
     flock -n 9 || die "shared environment store is busy; retry later"
 }
 
