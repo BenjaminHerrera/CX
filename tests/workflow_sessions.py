@@ -224,7 +224,7 @@ class WorkflowTests(unittest.TestCase):
                     host.control(directory, 'events', B)
 
     def test_host_control_success_line(self):
-        for operation in ('pause', 'cancel', 'resume', 'recover', 'cleanup'):
+        for operation in ('pause', 'cancel', 'recover', 'cleanup'):
             with self.subTest(operation=operation), patch.object(host, 'control', return_value=0), \
                     patch.object(sys, 'argv', ['host', 'control', 'registry', operation, B]), \
                     patch('sys.stdout', new_callable=io.StringIO) as output:
@@ -246,12 +246,22 @@ class WorkflowTests(unittest.TestCase):
     def test_resume_uses_short_service_dispatch_not_long_running_runtime_exec(self):
         with tempfile.TemporaryDirectory() as directory:
             self.registry(directory)
-            with patch.object(host.subprocess, 'run', side_effect=[SimpleNamespace(returncode=0, stdout='a'*32+' true'), SimpleNamespace(returncode=0)]) as run:
-                self.assertEqual(host.control(directory, 'resume', B), 0)
-                command = run.call_args_list[1].args[0]
-                self.assertIn('/usr/local/bin/cx-workflow-service.cjs', command)
-                self.assertIn('--resume', command)
-                self.assertNotIn('/usr/local/bin/cx-workflow', command)
+            inspect = SimpleNamespace(returncode=0, stdout='a'*32+' true\n')
+            started = dict(accepted=True, consumerStarted=True, pid=123, instance='a'*32, boot=C)
+            running = dict(alreadyRunning=True, status='waiting')
+            for response, extra in ((started, {}), (running, running)):
+                service = SimpleNamespace(returncode=0, stdout=json.dumps(response)+'\n')
+                with self.subTest(response=response), patch.object(host.subprocess, 'run', side_effect=[inspect, service]) as run, \
+                        patch.object(sys, 'argv', ['host', 'control', directory, 'resume', B]), \
+                        patch('sys.stdout', new_callable=io.StringIO) as output:
+                    self.assertEqual(host.main(), 0)
+                    receipt = dict(id=B, operation='resume', ok=True, **extra)
+                    self.assertEqual(output.getvalue().splitlines(), [json.dumps(receipt)])
+                    self.assertEqual(run.call_count, 2)
+                    command = run.call_args_list[1].args[0]
+                    self.assertIn('/usr/local/bin/cx-workflow-service.cjs', command)
+                    self.assertEqual(command[-2:], ['--resume', B])
+                    self.assertNotIn('/usr/local/bin/cx-workflow', command)
 
     def test_recovery_restarts_only_same_registered_instance_and_requires_reconciled(self):
         with tempfile.TemporaryDirectory() as directory:
