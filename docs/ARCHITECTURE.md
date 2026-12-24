@@ -142,10 +142,20 @@ SSH supervision runs on the host; development environments live in `/cx-env`.
 | `/workspace/remote` | Optional host SSHFS mount | Read-only by default; rw edits affect the server |
 | `/codex-home` or `/claude-home` | Selected private profile | Persistent selected-account credentials, settings and caches |
 | `/cx-history` | Selected CLI history | Shared native history and resume metadata |
+| `/cx-cache` | `CX_CACHE_HOME` or `CX_DATA_HOME/cache` | Shared package downloads, writable across projects |
 | `/cx-env` | Workspace subfolder of `CX_ENV_HOME` | Persistent environments and selection |
 | `/etc/codex` | Package configuration directory | Read-only system configuration |
 | `/cx-ssh/bridge.sock` | Private host socket, SSH mode only | Serialized command requests and output |
 | `/home/codex`, `/tmp` | Container tmpfs | Discarded when the container exits |
+
+The launcher mounts the host user's mode `0700` cache in sessions. Workflow
+services copy the same mount and environment. The launcher sets
+`PIP_CACHE_DIR=/cx-cache/pip`, `UV_CACHE_DIR=/cx-cache/uv`,
+`npm_config_cache=/cx-cache/npm`, `YARN_CACHE_FOLDER=/cx-cache/yarn` and
+`CONDA_PKGS_DIRS=/cx-cache/conda` for Micromamba and conda.
+These five settings also reach checks. Cargo keeps its temporary home because
+`CARGO_HOME` can contain credentials and configuration alongside registry and
+Git data. Use [cx cache clear](USAGE.md#share-package-downloads) on the host.
 
 Local environment stores are keyed by a sanitized project basename and the
 first 16 hexadecimal digits of SHA-256 of its canonical absolute path.

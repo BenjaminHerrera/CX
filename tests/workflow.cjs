@@ -117,7 +117,7 @@ await test('worker checks share runtime environment without evidence and require
 await test('worker checks apply the brief runtime limit',()=>{
  const state=fixture(),dir=path.join(storage,state.id);
  state.worktree=path.join(dir,'worktree');fs.mkdirSync(state.worktree);
- state.brief.limits={actionSeconds:123};
+ state.brief.limits={actionSeconds:60,checkSeconds:123};
  fs.writeFileSync(path.join(dir,'state.json'),JSON.stringify(state));
  const script=`
   const timer=global.setTimeout;
@@ -126,7 +126,7 @@ await test('worker checks apply the brief runtime limit',()=>{
  `;
  const result=spawnSync(process.execPath,['-e',script,require.resolve('../container/cx-workflow')],{
   cwd:state.worktree,env:{...process.env,CX_WORKFLOW_ID:state.id},encoding:'utf8'});
- assert.match(result.stderr,/runtime limit reached \(123 s\)/);
+ assert.match(result.stderr,/Check "node" runtime limit reached \(123 s\); raise limits\.checkSeconds/);
 });
 await test('checks use a clean environment and share private executable temporary storage with the implementer',async()=>{
  reset();
@@ -136,6 +136,7 @@ await test('checks use a clean environment and share private executable temporar
   assert(!Object.keys(env).some(key=>key.startsWith('CX_')));
   assert.equal(env.GITHUB_TOKEN,undefined);
   assert.equal(env.LC_MESSAGES,'C');
+  assert.equal(env.PIP_CACHE_DIR,'/cx-cache/pip');
   assert.equal(env.TMPDIR,process.argv[1]);
   assert.equal(fs.statSync(env.TMPDIR).mode & 0o777,0o700);
   const file=path.join(env.TMPDIR,'probe');
@@ -153,7 +154,7 @@ await test('checks use a clean environment and share private executable temporar
  state.brief={...baseBrief,checks:[{name:'environment',argv:[process.execPath,'-e',probe,tmp]}]};
  fs.writeFileSync(path.join(dir,'state.json'),JSON.stringify(state));
  const run=spawnSync(process.execPath,[require.resolve('../container/cx-workflow'),'run',state.id],
-  {env:{...process.env,GITHUB_TOKEN:'fixture-only',LC_MESSAGES:'C',CX_WORKFLOW_SHUTDOWN_ID:randomUUID(),CX_WORKFLOW_SERVICE_INSTANCE:'instance',CX_WORKFLOW_HOST_SOCKET:'socket'},encoding:'utf8'});
+  {env:{...process.env,GITHUB_TOKEN:'fixture-only',LC_MESSAGES:'C',PIP_CACHE_DIR:'/cx-cache/pip',CX_WORKFLOW_SHUTDOWN_ID:randomUUID(),CX_WORKFLOW_SERVICE_INSTANCE:'instance',CX_WORKFLOW_HOST_SOCKET:'socket'},encoding:'utf8'});
  assert.equal(run.status,0,run.stderr);
  const result=JSON.parse(fs.readFileSync(path.join(dir,'state.json')));
  assert.equal(result.checks[0].code,0);
@@ -465,6 +466,10 @@ await test('watcher durable spool retains replay identity and repeated transitio
  const state=fixture();assert(workflow.enqueue(state,replayed[0]));assert(!workflow.enqueue(state,replayed[1]));
 });
 await test('action limits accept only integer seconds in the supported range',()=>{
+ for(const checkSeconds of [60,1800,7200])workflow.validateBrief({...baseBrief,limits:{checkSeconds}});
+ for(const checkSeconds of [59,7201,60.5,'60',null,true])
+  assert.throws(()=>workflow.validateBrief({...baseBrief,limits:{checkSeconds}}),/limits.checkSeconds/);
+ assert.equal(workflow.checkTiming({...baseBrief,limits:{actionSeconds:60}},baseBrief.checks[0]).timeout,1800000);
  for(const actionSeconds of [60,1200,3600])workflow.validateBrief({...baseBrief,limits:{actionSeconds}});
  for(const limits of [null,[],60,{}, {actionSeconds:60,extra:true},...[59,3601,60.5,'60',null,true].map(actionSeconds=>({actionSeconds}))])
   assert.throws(()=>workflow.validateBrief({...baseBrief,limits}),/limits/);

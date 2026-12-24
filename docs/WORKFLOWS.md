@@ -113,12 +113,12 @@ Workers can run `cx-workflow checks` from the workflow worktree root to
 reproduce the brief checks with the runtime environment and temporary directory.
 It reports names and exit codes without recording evidence, changing workflow
 state or granting authority. The checks themselves can still modify files.
-Each worker check uses `limits.actionSeconds` or the 900-second implementation
-default. SIGINT and SIGTERM stop its process group. On a nonzero exit the worker
+Each runtime and worker check gets its own 1800-second limit by default. SIGINT and SIGTERM stop its process group. On a nonzero exit the worker
 also prints a short redacted tail of the check output to stderr.
 
 Brief checks inherit only `PATH`, `HOME`, `LANG`, standard Linux `LC_*` locale
-settings and `TERM` when set. CX supplies `TMPDIR` in private workflow storage
+settings, `TERM` and the package cache paths `PIP_CACHE_DIR`, `UV_CACHE_DIR`,
+`npm_config_cache`, `YARN_CACHE_FOLDER` and `CONDA_PKGS_DIRS` when set. CX supplies `TMPDIR` in private workflow storage
 outside the worktree (mode `0700`), so tests can run temporary executables even
 when `/tmp` is mounted `noexec`. Implementers and native dispatchers share that
 directory and retain their workflow controls. The default path is
@@ -137,7 +137,10 @@ Keep secrets out of briefs. Filtering variables does not restrict file access.
 Each implementation turn defaults to 900 seconds, including native dispatch.
 Each coordinator review turn defaults to 600 seconds. To override both, add
 `"limits": {"actionSeconds": 1200}` to the brief. The optional `limits` object
-accepts only `actionSeconds`, an integer from 60 through 3600. Checks, GitHub
+accepts `actionSeconds` (integer from 60 through 3600), `checkSeconds` (integer
+from 60 through 7200) or both. For example, `"limits": {"checkSeconds": 2400}`
+allows each brief check up to 40 minutes, including in `cx-workflow checks`.
+A worker running checks still has to finish within its model turn. GitHub
 requests and capability probes keep their separate time limits.
 
 If a turn times out, inspect the interrupted work before recovery. To raise the

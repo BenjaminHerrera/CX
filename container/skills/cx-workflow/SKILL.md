@@ -20,8 +20,8 @@ reproduce the brief checks with the runtime environment and temporary directory.
 It reports names and exit codes without recording evidence, changing workflow
 state or granting authority. The checks themselves can still modify files.
 
-Checks get only PATH, HOME, LANG, standard LC_* settings, TERM and private executable TMPDIR. Pass extra nonsecret settings via argv like `["env","MODE=test","node","test.js"]`.
-Optional `limits` accepts only `actionSeconds`, an integer from 60 through 3600
+Checks get only PATH, HOME, LANG, standard LC_* settings, TERM, package cache paths and private executable TMPDIR. Pass extra nonsecret settings via argv like `["env","MODE=test","node","test.js"]`.
+Optional `limits` accepts `checkSeconds` (60–7200 integer seconds per runtime or worker check, default 1800) and/or `actionSeconds`, an integer from 60 through 3600
 that overrides both defaults (900 seconds for implementation and 600 for review).
 The host installation/source bundle includes `docs/WORKFLOWS.md`; it may not
 be mounted in this container. This skill and `cx-workflow --help` are sufficient

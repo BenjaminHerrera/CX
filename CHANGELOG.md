@@ -5,6 +5,10 @@
 Planned for v2.4.0 (CX-25 issue workflows). The version and release heading are set
 during owner-authorized release preparation.
 
+- Share package downloads across projects and workflow services. Use
+  `CX_CACHE_HOME` to choose storage and `cx cache path` or `cx cache clear` to manage it.
+- Give each workflow check 1800 seconds by default and support
+  `limits.checkSeconds` for both runtime and worker checks.
 - Run the CI offline checks locally or in a workflow with
   `bash scripts/offline-checks.sh all` or select individual groups.
 - Retry reads for up to one minute when a PR still shows the previous

@@ -88,10 +88,14 @@ function validateBrief(brief) {
   nativeSpawn.validate(brief);
   const {limits} = brief;
   if (limits !== undefined) {
-    if (!limits || typeof limits !== 'object' || Array.isArray(limits) || Object.keys(limits).some(key => key !== 'actionSeconds'))
-      throw Error('Brief limits must be an object containing only actionSeconds');
-    if (!Number.isInteger(limits.actionSeconds) || limits.actionSeconds < 60 || limits.actionSeconds > 3600)
-      throw Error('limits.actionSeconds must be an integer from 60 through 3600');
+    const maxima = {actionSeconds: 3600, checkSeconds: 7200};
+    if (!limits || typeof limits !== 'object' || Array.isArray(limits) || !Object.keys(limits).length)
+      throw Error('Brief limits must specify actionSeconds or checkSeconds');
+    for (const [key, seconds] of Object.entries(limits)) {
+      if (!Object.hasOwn(maxima, key)) throw Error('Brief limits accept only actionSeconds and checkSeconds');
+      if (!Number.isInteger(seconds) || seconds < 60 || seconds > maxima[key])
+        throw Error(`limits.${key} must be an integer from 60 through ${maxima[key]}`);
+    }
   }
   if (process.env.CX_AGENT && brief.platform !== process.env.CX_AGENT) throw Error('Workers must use the selected platform');
   if(brief.platform!=='codex' && brief.sandbox!==undefined || brief.platform!=='claude' && brief.permissionMode!==undefined)throw Error('Permission policy does not match platform');
@@ -392,7 +396,15 @@ function actionTiming(brief, role) {
     timeoutMessage: `Action runtime limit reached (${seconds} s); raise limits.actionSeconds with an authorized brief revision`
   };
 }
+function checkTiming(brief, check) {
+  const seconds = brief.limits?.checkSeconds ?? 1800;
+  return {
+    timeout: seconds * 1000,
+    timeoutMessage: `Check ${JSON.stringify(redact(check.name).slice(0,120))} runtime limit reached (${seconds} s); raise limits.checkSeconds with an authorized brief revision`
+  };
+}
 const checkVariables = [
+  'PIP_CACHE_DIR', 'UV_CACHE_DIR', 'npm_config_cache', 'YARN_CACHE_FOLDER', 'CONDA_PKGS_DIRS',
   'PATH', 'HOME', 'LANG', 'TERM', 'LC_ALL', 'LC_ADDRESS', 'LC_COLLATE', 'LC_CTYPE',
   'LC_IDENTIFICATION', 'LC_MEASUREMENT', 'LC_MESSAGES', 'LC_MONETARY', 'LC_NAME',
   'LC_NUMERIC', 'LC_PAPER', 'LC_TELEPHONE', 'LC_TIME'
@@ -979,7 +991,7 @@ async function run(id) {
           if(!reviewOnly)delete state.reviewOnlyHead;
           if(state.implemented || reviewOnly)for(const check of state.brief.checks || []) {
             const before=git(state.worktree,['rev-parse','HEAD']);
-            const result=await execute(check.argv,{check:true,cwd:state.worktree,signal:childController.signal,workflowId:state.id,onSpawn:pid=>{recordGroup(state,pid,true);save(state);}});
+            const result=await execute(check.argv,{...checkTiming(state.brief,check),check:true,cwd:state.worktree,signal:childController.signal,workflowId:state.id,onSpawn:pid=>{recordGroup(state,pid,true);save(state);}});
             state.checks.push({name:check.name,head:before,code:result.code});
           }
           const decision = await native(state,'coordinator',{head,base:state.base,reviewOnly,report:state.report,checks:state.checks,events:delivered,decisions:state.decisions,...(backend?{github:state.github.snapshot,githubWrites:state.github.writes}:{} )},childController.signal);
@@ -1075,7 +1087,7 @@ async function main(args) {
     process.on('SIGINT',interrupt);
     try{
       for(const check of checks){
-        const result=await execute(check.argv,{...actionTiming(state.brief,'implementer'),check:true,cwd,workflowId:worker,signal:controller.signal});
+        const result=await execute(check.argv,{...checkTiming(state.brief,check),check:true,cwd,workflowId:worker,signal:controller.signal});
         console.log(JSON.stringify(redact(check.name).slice(0,120))+' exit '+(result.code??'signal'));
         if(result.code!==0){
           process.exitCode=1;
@@ -1311,5 +1323,5 @@ async function main(args) {
   }
   throw Error('Unknown workflow command');
 }
-module.exports={withShutdownGuard,redact,shortTemp,actionTiming,nativeFailure,environState,stopLeftovers,batchArguments,captureIdentity,validateBrief,prompt,accept,enqueue,native,capabilities,execute,groupAlive,run,main,revisionUI,briefDigest};
+module.exports={withShutdownGuard,redact,shortTemp,actionTiming,checkTiming,nativeFailure,environState,stopLeftovers,batchArguments,captureIdentity,validateBrief,prompt,accept,enqueue,native,capabilities,execute,groupAlive,run,main,revisionUI,briefDigest};
 if(require.main===module)main(process.argv.slice(2)).catch(error=>{console.error('cx-workflow: '+(process.argv[2]==='revision-ui'?'Sessions revision unavailable; inspect/reconcile before a fresh preview':redact(error.message)));process.exitCode=1;});

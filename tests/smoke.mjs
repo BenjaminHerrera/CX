@@ -114,6 +114,9 @@ check('portable run mounts private data, writable project, and system configurat
   reset(); bash('cx',[project,'exec','a task with spaces']);
   const args=lastRun();
   contains(args,'COLORTERM');
+  contains(args,`src=${fixture}/data/cache,dst=/cx-cache`);
+  for(const value of ['PIP_CACHE_DIR=/cx-cache/pip','UV_CACHE_DIR=/cx-cache/uv','npm_config_cache=/cx-cache/npm','YARN_CACHE_FOLDER=/cx-cache/yarn','CONDA_PKGS_DIRS=/cx-cache/conda'])
+    assert.ok(args.includes(value));
   contains(args,`src=${project},dst=/workspace/main`);
   assert.equal(args[args.indexOf('--workdir')+1],'/workspace');
   assert.equal(args.includes(`type=bind,src=${project},dst=/workspace`),false);
@@ -124,6 +127,19 @@ check('portable run mounts private data, writable project, and system configurat
   assert.equal(args.includes('-t'),false);
   assert.ok(args.includes('-i'));
   assert.equal(args.at(-1),'a task with spaces');
+});
+check('cache override is private, shared and cleared without following links',()=>{
+  const cache=path.join(temp,'shared cache'), options={env:{...env,CX_CACHE_HOME:cache}};
+  assert.equal(bash('bin/cx',['cache','path'],options).stdout.trim(),cache);
+  assert.equal(fs.statSync(cache).mode & 0o777,0o700);
+  fs.symlinkSync(project,path.join(cache,'pip'));
+  fs.writeFileSync(path.join(cache,'download'),'cached');
+  bash('cx',[project,'exec','task'],options);
+  contains(lastRun(),`src=${cache},dst=/cx-cache`);
+  bash('bin/cx',['cache','clear'],options);
+  assert.ok(fs.existsSync(project));
+  assert.deepEqual(fs.readdirSync(cache),['.cx-package-cache']);
+  assert.notEqual(bash('bin/cx',['cache','clear'],{env:{...env,CX_CACHE_HOME:fixture},ok:false}).status,0);
 });
 check('exec works from the workspace browser without changing prompt arguments',()=>{
   for (const args of [['exec','task'], ['exec','--skip-git-repo-check','task'], ['--model','chosen','exec','task'], ['-c','developer_instructions="test"','exec','task']]) {
@@ -282,6 +298,7 @@ check('installation works without Docker and uses installed data defaults',()=>{
   run('bash',[launcher,project],{env:{...env,CX_CODEX_HOME:path.join(home,'.codex')}}); const args=lastRun();
   contains(args,`src=${home}/.codex,dst=/codex-home`);
   contains(args,`src=${home}/.local/share/cx/environments/`);
+  contains(args,`src=${home}/.local/share/cx/data/cache,dst=/cx-cache`);
   contains(args,`src=${prefix}/share/cx/config,dst=/etc/codex,readonly`);
 });
 check('managed upgrades preserve configuration and create a program backup',()=>{

@@ -165,12 +165,14 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(read_projections(directory, 'a'*64), [])
 
     def test_service_reuses_mounts_and_drops_foreground_terminal(self):
-        args = ['docker', 'run', '--rm', '-i', '-t', '--name', 'foreground', '--mount', 'type=bind,src=/path with spaces,dst=/cx-env', '--env', 'CX_AGENT=claude', 'image', '--cx-session', '--model', 'selected']
+        args = ['docker', 'run', '--rm', '-i', '-t', '--name', 'foreground', '--mount', 'type=bind,src=/cache,dst=/cx-cache', '--env', 'PIP_CACHE_DIR=/cx-cache/pip', '--mount', 'type=bind,src=/path with spaces,dst=/cx-env', '--env', 'CX_AGENT=claude', 'image', '--cx-session', '--model', 'selected']
         command = host.clone_command(args, 'service', 'a'*32, B)
         self.assertNotIn('--rm', command)
         self.assertNotIn('-t', command)
         self.assertNotIn('--cx-session', command)
         self.assertIn('type=bind,src=/path with spaces,dst=/cx-env', command)
+        self.assertIn('type=bind,src=/cache,dst=/cx-cache', command)
+        self.assertIn('PIP_CACHE_DIR=/cx-cache/pip', command)
         self.assertIn('CX_AGENT=claude', command)
         self.assertNotIn('docker.sock', ' '.join(command))
         self.assertEqual(command[-2:], ['--cx-workflow-service', B])

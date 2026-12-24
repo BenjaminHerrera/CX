@@ -249,6 +249,26 @@ other paths to the same data. Missing entries are not mounted; files created
 at those paths during the session will be visible. Prefer keeping secrets
 outside shared directories. See [the access model](ARCHITECTURE.md).
 
+## Share package downloads
+
+Sessions and workflow services reuse one owner-only package cache across
+projects. The installed default is `~/.local/share/cx/data/cache`. Portable
+bundles use `data/cache` inside the bundle. Both follow `CX_DATA_HOME`.
+Set `CX_CACHE_HOME` to a dedicated empty host directory to override either
+default. CX refuses symlinks, foreign ownership and unmanaged nonempty paths.
+
+Run `cx cache path` on the host to initialize and print the directory.
+Stop package operations in all sessions and workflows before running
+`cx cache clear`. It deletes cached contents in place and retains the directory
+and its management marker. A failed clear may leave some downloads behind.
+Use `./cx cache path` and `./cx cache clear` for portable bundles.
+
+All projects sharing a cache can read and modify its contents. Use separate
+overrides for projects with different trust requirements. Keep credentials
+and private registry URLs with embedded tokens out of the cache. In SSH mode
+only local container tools use this mount. CX creates no remote cache.
+See the [mount table](ARCHITECTURE.md) for tool settings.
+
 ## Choose persistent development environments
 
 Inside `cx --shell` or a Codex session, the helper is named **cx-env**:

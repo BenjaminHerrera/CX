@@ -21,6 +21,7 @@ usage() {
     cat <<'EOF'
 Usage:
   cx [--agent codex|claude --account NAME] [directory] [native CLI arguments...]
+  cx cache path|clear
   cx accounts list [--agent codex|claude]
   cx accounts add --agent codex|claude --account NAME --auth subscription|api-key
   cx accounts default --agent codex|claude --account NAME
@@ -103,6 +104,7 @@ Environment:
   CX_CONFIG_DIR    System config folder, default: package/config
   CX_CODEX_VERSION Codex npm version used by --build/--rebuild, default: 0.178.0
   CX_CLAUDE_VERSION Claude npm version used by builds, default: 2.1.323
+  CX_CACHE_HOME    Shared package cache, default: CX_DATA_HOME/cache
   CX_DATA_HOME     Managed profiles/history, default: ~/.local/share/cx/data
                    Portable default: bundle/data
   CX_GH_TOKEN_FILE Readable host token file for gh in this assistant session.
@@ -226,6 +228,29 @@ validate_environment_name() {
 ENVIRONMENT_DOCKER_ARGS=()
 HOST_WORKSPACE_ENV=""
 
+prepare_cache() {
+    local requested="${CX_CACHE_HOME:-$DATA_HOME/cache}" protected marker
+    HOST_CACHE="$(realpath -m -- "$requested")"
+    [[ "$HOST_CACHE" != / && "$HOST_CACHE" != *,* && "$HOST_CACHE" == "$(realpath -ms -- "$requested")" ]] ||
+        die "CX_CACHE_HOME must be a dedicated directory without symlinks or commas."
+    for protected in "$@" "$HOST_ENV_HOME" "$HOST_CODEX_HOME" "$HOME/.codex" "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" \
+                     "$DATA_HOME"/{profiles,history,shell-home,workflows}; do
+        protected="$(realpath -m -- "$protected")"
+        [[ "$HOST_CACHE" != "$protected" && "$HOST_CACHE" != "$protected/"* && "$protected" != "$HOST_CACHE/"* ]] ||
+            die "CX_CACHE_HOME cannot overlap project, environment or account storage."
+    done
+    mkdir -p -- "$HOST_CACHE"
+    [[ -O "$HOST_CACHE" && ! -L "$HOST_CACHE" ]] || die "CX_CACHE_HOME must be owned by the current user."
+    marker="$HOST_CACHE/.cx-package-cache"
+    if [[ ! -d "$marker" ]]; then
+        [[ -z "$(find "$HOST_CACHE" -mindepth 1 -maxdepth 1 -print -quit)" || -d "$marker" ]] ||
+            die "Refusing nonempty, unmanaged CX_CACHE_HOME."
+        mkdir -p -- "$marker"
+    fi
+    [[ ! -L "$marker" && -O "$marker" ]] || die "Invalid CX_CACHE_HOME marker."
+    chmod 700 -- "$HOST_CACHE"
+}
+
 prepare_environment_mount() {
     # workflow-control mounts no credentials, so it needs no Codex home: a managed-only
     # or fresh install may never have had the legacy ~/.codex.
@@ -303,6 +328,18 @@ prepare_environment_mount() {
         --env MAMBA_ROOT_PREFIX=/cx-env
         --env CX_WATCH_STATE_HOME=/cx-env/.cx-state
     )
+    if [[ "$purpose" != workflow-control ]]; then
+        # Workflow services clone these Docker mounts and settings.
+        prepare_cache "$workspace"
+        ENVIRONMENT_DOCKER_ARGS+=(
+            --mount "type=bind,src=${HOST_CACHE},dst=/cx-cache"
+            --env PIP_CACHE_DIR=/cx-cache/pip
+            --env UV_CACHE_DIR=/cx-cache/uv
+            --env npm_config_cache=/cx-cache/npm
+            --env YARN_CACHE_FOLDER=/cx-cache/yarn
+            --env CONDA_PKGS_DIRS=/cx-cache/conda
+        )
+    fi
     if [[ -n "$REQUESTED_ENV_NAME" ]]; then
         ENVIRONMENT_DOCKER_ARGS+=(--env "CX_ENV_NAME=${REQUESTED_ENV_NAME}")
     fi
@@ -1094,6 +1131,17 @@ menu_startup() {
 
 main() {
     umask 077
+    if [[ "${1:-}" == cache ]]; then
+        [[ $# == 2 && ( "$2" == path || "$2" == clear ) ]] || die "Usage: cx cache path|clear"
+        check_data_home
+        prepare_cache
+        if [[ "$2" == path ]]; then
+            printf '%s\n' "$HOST_CACHE"
+        else
+            find "$HOST_CACHE" -xdev -mindepth 1 ! -name .cx-package-cache -delete
+        fi
+        return
+    fi
     if [[ "${1:-}" == accounts ]]; then shift; accounts_command "$@"; return; fi
     if [[ "${1:-}" == workflows ]]; then
         shift
