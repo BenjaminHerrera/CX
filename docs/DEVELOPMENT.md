@@ -11,8 +11,11 @@ branches from the current `origin/main` and target PRs at `main`. The
 
 Use a Linux/WSL2 checkout with Bash 4+, GNU coreutils, Git, Node.js 24/npm, and
 Python 3.11+. Docker is needed for image/runtime checks, not offline suites.
-The full CI mirror requires test-only tmux. Python rendering dependencies are
-bundled in `bin/vendor`.
+Python rendering dependencies are bundled in `bin/vendor`.
+
+The full CI mirror requires `tmux` on `PATH` for tests. CI installs it with
+`apt`. For CX sessions and workflows, select a `cx-env` environment that
+includes `tmux`, such as `tools`. Setup fails if it cannot find `tmux`.
 
 For this repository, use `bash scripts/offline-checks.sh all` as the recommended
 brief check. It runs setup and each Offline checks step in CI order. To focus
