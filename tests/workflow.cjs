@@ -434,6 +434,62 @@ await test('planted credentials never reach workflow state, events, journals, re
   const prompts=fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8');for(const value of [...planted,'PlantedKey'+suffix])assert(!prompts.includes(value),value+' reached a native prompt');
  }finally{saved===undefined?delete process.env.FIXTURE_ACCESS_TOKEN:process.env.FIXTURE_ACCESS_TOKEN=saved;delete process.env.CX_FIXTURE_LEAK;}
 });
+await test('stacked starts isolate ignored artifacts and require a clean idle accepted source',async()=>{
+ const source=fixture(),dir=path.join(storage,source.id),file=path.join(dir,'state.json');
+ const tree=path.join(dir,'worktree'),reuse={workflow:source.id};
+ for(const invalid of [null,{workflow:'bad'},{...reuse,optional:'yes'},{...reuse,option:true}])
+   assert.throws(()=>workflow.validateBrief({...baseBrief,reuse:invalid}),/reuse/);
+ git(['worktree','add','-b','cx-workflow/'+source.id,tree,head]);
+ Object.assign(source,{worktree:tree,status:'completed',accepted:{head,revision:1}});
+ fs.appendFileSync(path.join(repo,'.git/info/exclude'),'\nbuild/\n');
+ fs.mkdirSync(path.join(tree,'build'));
+ const artifact=path.join(tree,'build/output');
+ fs.writeFileSync(artifact,'cached');
+ fs.symlinkSync('output',path.join(tree,'build/link'));
+ fs.symlinkSync(process.execPath,path.join(tree,'build/runtime'));
+ fs.writeFileSync(path.join(tree,'untracked'),'private');
+ async function start(change={},optional=false){
+   reset();
+   fs.writeFileSync(file,JSON.stringify({...source,...change}));
+   const briefFile=path.join(temp,'stacked.json');
+   fs.writeFileSync(briefFile,JSON.stringify({...baseBrief,task:optional?'fallback':'stacked',reuse:{...reuse,optional}}));
+   let result;
+   const output=console.log;console.log=text=>{result=JSON.parse(text);};
+   try{await workflow.main(['start','--brief',briefFile,'--authorize']);}finally{console.log=output;}
+   const folder=path.join(storage,result.id);
+   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(folder,'state.json'))).reuse,result.reuse);
+   assert(fs.readFileSync(path.join(folder,'events.jsonl'),'utf8').split('\n').some(line=>line&&JSON.parse(line).kind==='worktree-reuse'));
+   return result;
+ }
+ await assert.rejects(start({status:'running'}),/terminal/);
+ await assert.rejects(start({consumer:123}),/idle/);
+ const lock=path.join(dir,'consumer.lock');
+ fs.writeFileSync(lock,'123');
+ await assert.rejects(start(),/busy/);
+ assert.equal(fs.readFileSync(lock,'utf8'),'123');
+ fs.unlinkSync(lock);
+ const external=path.join(tree,'build/external');
+ fs.symlinkSync(repo,external);
+ await assert.rejects(start(),/symbolic link/);
+ fs.unlinkSync(external);
+ await assert.rejects(start({accepted:{head:'0'.repeat(40),revision:1}}),/accepted HEAD/);
+ await assert.rejects(start({identity:{...source.identity,workflowContext:'other'}}),/project/);
+ await assert.rejects(start({brief:{...baseBrief,repository:temp}}),/repository/);
+ fs.writeFileSync(path.join(tree,'README'),'dirty');
+ await assert.rejects(start(),/dirty/);
+ const fallback=await start({},true);
+ assert.match(fallback.reuse.reason,/dirty/);
+ assert(!fs.existsSync(path.join(fallback.worktree,'build')));
+ fs.writeFileSync(path.join(tree,'README'),'fixture');
+ const result=await start();
+ assert.deepEqual(result.reuse,{...reuse,outcome:'copied',files:3});
+ assert(!fs.existsSync(path.join(result.worktree,'untracked')));
+ assert.equal(fs.realpathSync(path.join(result.worktree,'build/runtime')),fs.realpathSync(process.execPath));
+ const link=path.join(result.worktree,'build/link');
+ assert.equal(fs.readFileSync(link,'utf8'),'cached');
+ fs.writeFileSync(link,'changed');
+ assert.equal(fs.readFileSync(artifact,'utf8'),'cached');
+});
 await test('task ownership prevents duplicate coordinator starts',async()=>{
  reset();const briefFile=path.join(temp,'brief.json');fs.writeFileSync(briefFile,JSON.stringify({...baseBrief,task:'unique-start'}));
  const output=console.log;console.log=()=>{};try{await workflow.main(['start','--brief',briefFile,'--authorize']);await assert.rejects(workflow.main(['start','--brief',briefFile,'--authorize']),/already owned/);}finally{console.log=output;}

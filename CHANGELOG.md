@@ -5,6 +5,8 @@
 Planned for v2.4.0 (CX-25 issue workflows). The version and release heading are set
 during owner-authorized release preparation.
 
+- Reuse ignored build artifacts from an accepted workflow at the same commit
+  in a new, independent worktree with the optional `reuse` brief field.
 - Select owner-only shared environments across projects with `@shared/NAME`
   and manage them with `cx-env shared` under an exclusive write lock.
 - Detect editable installs pointing at temporary worktrees with `cx-env doctor`

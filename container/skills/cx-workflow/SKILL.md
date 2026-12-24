@@ -15,6 +15,7 @@ outside the project. Required fields: `task` (stable owner task identity),
 `exclusions`, `constraints`, `acceptance`, `decisions`, `actions`.
 `actions` supports `implement`, `check` and, with a GitHub brief, `push`,
 `draft-pr`, `merge` and `close-issue`; optional top-level `checks` is an array of `{name, argv}` objects.
+Optional `reuse: {workflow: "<UUID>", optional: false}` copies ignored files from a clean idle terminal worktree at its accepted HEAD matching the new base.
 Workers can run `cx-workflow checks` from the workflow worktree root to
 reproduce the brief checks with the runtime environment and temporary directory.
 It reports names and exit codes without recording evidence, changing workflow

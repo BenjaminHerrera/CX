@@ -75,7 +75,106 @@ function git(cwd, args) {
   if (result.status !== 0) throw Error('Git operation failed: ' + args[0]);
   return result.stdout.trim();
 }
+// Stage outside both checkouts before claiming the new task. A refused request
+// can be corrected and retried, and optional fallback never imports a partial copy.
+function prepareReuse(brief, base, common) {
+  const {workflow, optional} = brief.reuse;
+  const dir = location(workflow), lock = path.join(dir,'consumer.lock');
+  let stage;
+  try {
+    const owned = (file, directory=false) => {
+      const stat = fs.lstatSync(file);
+      if (stat.uid !== process.getuid() || !(directory ? stat.isDirectory() : stat.isFile()))
+        throw Error('Expected owned workflow files and directories');
+    };
+    owned(dir,true);
+    owned(path.join(dir,'state.json'));
+    try { fs.writeFileSync(lock,String(process.pid),{flag:'wx',mode:0o600}); }
+    catch (error) { if (error.code === 'EEXIST') throw Error('Source workflow is busy'); throw error; }
+    try {
+      const source = read(workflow), tree = path.join(dir,'worktree');
+      if (!['completed','cancelled'].includes(source.status) || source.active || source.consumer ||
+          source.watcher || source.github?.intent || markedChildren(source) ||
+          source.github?.writes?.some(row=>!['confirmed','rejected'].includes(row.outcome)) ||
+          ['recovery.lock','host-restart.json','control.json'].some(name=>fs.existsSync(path.join(dir,name))))
+        throw Error('Source workflow must be terminal and idle');
+      if (source.identity?.workflowContext !== (process.env.CX_WORKFLOW_CONTEXT || null) ||
+          source.brief.repository !== brief.repository || source.worktree !== tree)
+        throw Error('Source project or repository differs');
+      owned(tree,true);
+      owned(path.join(tree,'.git'));
+      if (fs.realpathSync(path.resolve(tree,git(tree,['rev-parse','--git-common-dir']))) !== common ||
+          git(tree,['symbolic-ref','HEAD']) !== 'refs/heads/cx-workflow/'+workflow)
+        throw Error('Source worktree repository or branch differs');
+      assertNoGitLocks(source);
+      if (source.accepted?.head !== base || source.accepted.revision !== source.revision ||
+          git(tree,['rev-parse','HEAD']) !== base)
+        throw Error('Source accepted HEAD must equal the requested base');
+      if (git(tree,['status','--porcelain','--untracked-files=no','--ignore-submodules=none']))
+        throw Error('Source tracked files are dirty');
+
+      const files = spawnSync('git',['-C',tree,'ls-files','-z','--others','--ignored','--exclude-standard'],
+        {maxBuffer:64*1024*1024});
+      if (files.status !== 0) throw Error('Cannot enumerate ignored files within the 64 MiB path limit');
+      stage = fs.mkdtempSync(path.join(root(),'.reuse-'));
+      let count = 0;
+      for (const name of new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(files.stdout).split('\0')) {
+        if (!name) continue;
+        if (name.split('/').some(part=>!part || ['.','..','.git'].includes(part)))
+          throw Error('Unsafe ignored path or nested repository');
+        const from = path.join(tree,name), to = path.join(stage,name);
+        const stat = fs.lstatSync(from);
+        fs.mkdirSync(path.dirname(to),{recursive:true});
+        if (stat.isSymbolicLink()) {
+          const target = fs.readlinkSync(from), resolved = fs.realpathSync(from);
+          if (!path.isAbsolute(target) && path.resolve(path.dirname(from),target).startsWith(tree+path.sep) &&
+              resolved.startsWith(fs.realpathSync(tree)+path.sep)) {
+            fs.symlinkSync(target,to);
+          } else {
+            // Virtual environments commonly link to an installed interpreter.
+            // Never import a directory link or depend on another workflow.
+            const executable = fs.statSync(resolved);
+            if (resolved.startsWith(fs.realpathSync(root())+path.sep) ||
+                !executable.isFile() || !(executable.mode & 0o111))
+              throw Error('Ignored symbolic link points outside the source worktree');
+            fs.symlinkSync(resolved,to);
+          }
+        } else {
+          if (!stat.isFile()) throw Error('Unsupported ignored file type');
+          fs.copyFileSync(from,to,fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE);
+        }
+        count++;
+      }
+      return {stage, result:{workflow,outcome:'copied',files:count}};
+    } finally { fs.unlinkSync(lock); }
+  } catch (error) {
+    if (stage) fs.rmSync(stage,{recursive:true});
+    const reason = error.code ? 'Source or artifact unavailable ('+error.code+')' : error.message;
+    if (!optional) throw Error('Workflow reuse refused: '+reason);
+    return {result:{workflow,outcome:'fallback',reason}};
+  }
+}
+
+// Only merge into real directories. Never follow a checkout symlink or
+// overwrite a file produced by checkout, including a post-checkout hook.
+function installReuse(stage, tree) {
+  for (const name of fs.readdirSync(stage)) {
+    const from = path.join(stage,name), to = path.join(tree,name);
+    const existing = fs.lstatSync(to,{throwIfNoEntry:false});
+    if (!existing) fs.renameSync(from,to);
+    else if (existing.isDirectory() && fs.lstatSync(from).isDirectory()) installReuse(from,to);
+    else throw Error('Workflow reuse conflicts with checkout');
+  }
+  fs.rmdirSync(stage);
+}
+
 function validateBrief(brief) {
+  const {reuse} = brief;
+  if (reuse !== undefined && (!reuse || typeof reuse.workflow !== 'string' ||
+      !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(reuse.workflow) ||
+      (reuse.optional !== undefined && typeof reuse.optional !== 'boolean') ||
+      Object.keys(reuse).some(key=>!['workflow','optional'].includes(key))))
+    throw Error('Brief reuse requires a workflow UUID and optional boolean');
   for (const name of ['task','objective','repository','base']) if (typeof brief[name] !== 'string' || !brief[name].trim()) throw Error('Brief requires ' + name);
   for (const name of ['scope','exclusions','constraints','acceptance','decisions','actions']) {
     if (!Array.isArray(brief[name]) || brief[name].some(x => typeof x !== 'string')) throw Error('Brief requires string array ' + name);
@@ -143,6 +242,7 @@ function revisionBrief(state, value, narrativeOnly=false) {
   for(const key of ['task','repository','base','platform','profile'])if((brief[key]??null)!==(state.brief[key]??null))throw Error('Revision cannot migrate task/base/platform/profile identity');
   for(const key of ['repository','branch','baseBranch','pr','issue'])if((brief.github?.[key]??null)!==(state.brief.github?.[key]??null))throw Error('Revision cannot retarget GitHub identity');
   if(!!brief.github!==!!state.brief.github)throw Error('Revision cannot migrate local/GitHub identity');
+  if(canonical(brief.reuse)!==canonical(state.brief.reuse))throw Error('Revision cannot change workflow reuse');
   if(narrativeOnly){
     const protectedFields=value=>Object.fromEntries(Object.entries(value).filter(([key])=>!narrativeFields.includes(key)));
     if(canonical(protectedFields(brief))!==canonical(protectedFields(state.brief)))throw Error('Sessions revisions can change narrative fields only');
@@ -1138,13 +1238,26 @@ async function main(args) {
     const common=fs.realpathSync(path.resolve(brief.repository,git(brief.repository,['rev-parse','--git-common-dir'])));
     const ownership=path.join(root(),'task-'+createHash('sha256').update(common+'\0'+brief.task).digest('hex'));
     if(fs.existsSync(ownership))throw Error('Task already owned by workflow '+fs.readFileSync(ownership,'utf8'));
-    const ownerFd=fs.openSync(ownership,'wx',0o600);fs.closeSync(ownerFd);
-    const identity=randomUUID(),dir=location(identity);privateDir(dir);fs.writeFileSync(ownership,identity);
-    const worktree=path.join(dir,'worktree');
+    const reuse=brief.reuse && prepareReuse(brief,base,common);
+    const identity=randomUUID(),dir=location(identity),worktree=path.join(dir,'worktree');
     const state={id:identity,identity:captureIdentity(brief.platform,brief.profile || null),revision:1,authorizedAt:new Date().toISOString(),brief,instructions,base,worktree,status:'initializing',next:'review',coordinator:null,decisions:'',corrections:0,pending:[],seen:[],active:null,capabilities:detected};
-    save(state);
-    if(parentTarget||parentCurrent){try{await parentDelivery.register(state,parentTarget,captureIdentity,{authorize:true,current:parentCurrent,prepared:parentPreflight});}catch(error){state.status='needs-recovery';state.error='Parent setup refused before workflow dispatch: '+error.message;save(state);throw error;}}
-    try{git(brief.repository,['worktree','add','-b','cx-workflow/'+identity,worktree,base]);state.status='ready';}catch(error){state.status='needs-recovery';state.error=error.message;save(state);throw error;}
+    try {
+      const ownerFd=fs.openSync(ownership,'wx',0o600);fs.closeSync(ownerFd);
+      privateDir(dir);fs.writeFileSync(ownership,identity);
+      save(state);
+      if(parentTarget||parentCurrent){try{await parentDelivery.register(state,parentTarget,captureIdentity,{authorize:true,current:parentCurrent,prepared:parentPreflight});}catch(error){state.status='needs-recovery';state.error='Parent setup refused before workflow dispatch: '+error.message;save(state);throw error;}}
+      try {
+        git(brief.repository,['worktree','add','-b','cx-workflow/'+identity,worktree,base]);
+        if(reuse){
+          if(reuse.stage)installReuse(reuse.stage,worktree);
+          state.reuse=reuse.result;
+          journal(state,'worktree-reuse',state.reuse);
+        }
+        state.status='ready';
+      } catch(error) {
+        state.status='needs-recovery';state.error=error.message;save(state);throw error;
+      }
+    } finally { if(reuse?.stage)fs.rmSync(reuse.stage,{recursive:true,force:true}); }
     state.capabilities.background=args.includes('--background')?(process.env.CX_WORKFLOW_HOST_SOCKET?'independent-host-service':'container-bound-process'):'foreground-process';
     save(state);journal(state,'authorized',{revision:1,base});console.log(JSON.stringify(state,null,2));
     if(parentTarget||parentCurrent)console.log(JSON.stringify({parentReceiver:parentDelivery.launch(identity,__filename)}));

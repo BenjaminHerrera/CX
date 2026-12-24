@@ -44,6 +44,21 @@ Discuss and refine the brief first. Only explicit owner authorization permits
 the runtime runs in the foreground. `task` is a stable repository/task identity;
 a second start is refused. Use the existing workflow identity for continuation.
 The accepted brief, resolved base SHA and new identity are printed and persisted.
+
+To stack a task, add `"reuse": {"workflow": "<previous UUID>"}` to the new brief
+and set `base` to the previous accepted commit. Keep the source worktree until
+the new start succeeds. The source must be completed or cancelled, idle, owned by
+you, in this project and repository, and clean in tracked files at that commit.
+CX copies Git-ignored files using reflinks where available, with independent
+file copies otherwise. Ordinary untracked files stay behind. CX preserves relative
+links inside the checkout and links to external executable files, such as
+virtual environment interpreters. Other external links and broken links
+prevent reuse. Build products with embedded absolute paths may still need
+rebuilding. Inspect `reuse` in status and
+`worktree-reuse` in events for the source and file count. To permit a fresh
+start if staging fails, set `"optional": true` inside `reuse`. CX records the
+fallback reason. Checkout conflicts still stop initialization.
+
 Change `platform` to `claude` when the main session uses Claude. An optional
 `model` uses the selected profile's actual entitlement. Optional `sandbox` (Codex: `read-only`, `workspace-write`, `danger-full-access`)
 or `permissionMode` (Claude: `manual`, `acceptEdits`, `plan`, `dontAsk`) records
