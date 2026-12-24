@@ -89,8 +89,8 @@ function createBackend({execute,git,save,journal,enqueue,redact=value=>value,req
     const owned=rows.filter(row=>(row.body||'').includes(marker(state)));if(owned.length>1)throw Error('Multiple workflow PRs require owner reconciliation');
     if(owned.length){g.pr=owned[0].number;save(state);return api('GET',base(state)+'/pulls/'+g.pr);}return null;
   }
-  async function requirements(state,branch){
-    const root=base(state),name=encodeURIComponent(branch),info=await api('GET',root+'/branches/'+name);
+  async function requirements(state,branch,branchInfo){
+    const root=base(state),name=encodeURIComponent(branch),info=branchInfo??await api('GET',root+'/branches/'+name);
     const rules=await list(root+'/rules/branches/'+name);
     let legacy=[];
     if(info.protected){
@@ -246,6 +246,6 @@ function createBackend({execute,git,save,journal,enqueue,redact=value=>value,req
     const issue=await api('GET',base(state)+'/issues/'+g.issue);if(issue.state==='closed')return;
     await write(state,'close-issue',{issue:g.issue,head:review.head},()=>api('PATCH',base(state)+'/issues/'+g.issue,{state:'closed'}));
   }
-  return {initialize,reconcile,reconcileIntent,advance,finish,api,list};
+  return {initialize,reconcile,reconcileIntent,advance,finish,api,list,requirements};
 }
 module.exports={closingReferences,validateGitHub,createBackend,ghTransport,parseResponse,GitHubError};

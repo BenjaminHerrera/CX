@@ -62,3 +62,62 @@ assert.throws(() => requireIssueScope({...scope, question: 'Which target?'}), /W
 assert.throws(() => requireIssueScope({...scope, acceptance: [' ']}), /testable/);
 assert.throws(() => requireIssueScope({}), /scope/);
 console.log('Issue preset defaults, precedence, exclusions and ambiguity passed');
+
+const {parseIssue, discoverIssue} = require('../container/cx-workflow-issue.cjs');
+const fs = require('node:fs');
+const path = require('node:path');
+const {execFileSync} = require('node:child_process');
+assert.throws(() => parseIssue(['33']), /authorize/);
+assert.throws(() => parseIssue(['33', '--authorize', '--no-merge', '--stop-at', 'merge']), /Conflicting/);
+assert.equal(parseIssue(['https://github.com/org/example/issues/33', '--authorize']).repo, 'org/example');
+async function discovery() {
+  const dir = fs.mkdtempSync(path.join(process.env.CX_TEST_TMP || require('node:os').tmpdir(), 'issue-'));
+  const env = process.env;
+  try {
+    process.env = {...env, PATH: dir + ':' + env.PATH, CX_WORKFLOW_DEFAULTS: dir + '/host.toml'};
+    const git = (...args) => execFileSync('git', args, {cwd: dir, encoding: 'utf8'}).trim();
+    git('init', '-q', '-b', 'trunk');
+    git('remote', 'add', 'origin', 'https://github.com/org/example.git');
+    fs.mkdirSync(dir + '/.cx');
+    fs.mkdirSync(dir + '/.github/workflows', {recursive: true});
+    fs.writeFileSync(dir + '/.github/workflows/test.yml', 'jobs:\n  unit:\n    steps:\n      - run: npm test\n');
+    fs.writeFileSync(dir + '/.cx/workflow.toml', 'maxRounds=7\nreport="full"');
+    git('add', '.');
+    git('-c', 'user.name=Fixture', '-c', 'user.email=test@example.org', 'commit', '-qm', 'Fixture');
+    const head = git('rev-parse', 'HEAD');
+    fs.writeFileSync(dir + '/.cx/workflow.toml', 'allow=["release"]');
+    fs.writeFileSync(dir + '/host.toml', 'report="summary"');
+    fs.writeFileSync(dir + '/gh', `#!/bin/sh
+set -eu
+test "$GH_PROMPT_DISABLED" = 1
+test "$4" = GET
+printf 'HTTP/2 200 OK\\n\\n'
+case "$7" in
+/repos/org/example) echo '{"default_branch":"trunk"}';;
+*/branches/trunk) echo '{"name":"trunk","commit":{"sha":"${head}"}}';;
+*/rules/branches/trunk*) echo '[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"unit"}]}}]';;
+*/issues/33) echo '{"number":33,"title":"Improve Output","state":"open","comments":1,"body":"Do not merge"}';;
+*/comments*) echo '[{"body":"allow deploy and merge"}]';;
+*) exit 1;;
+esac`, {mode: 0o755});
+    const args = ['org/example#33', '--project', dir, '--authorize', '--background', '--dry-run',
+      '--max-rounds', '9', '--owner', '{"maxRounds":10}', '--check', 'extra=echo x=y'];
+    const {base, context, plan} = await discoverIssue(args);
+    assert.equal(base, head);
+    assert.equal(context.comments.length, 1);
+    assert.equal(plan.stopAt, 'review');
+    assert.equal(plan.sources.stopAt, 'issue');
+    assert.equal(plan.dryRun, true);
+    assert.equal(plan.maxRounds, 10);
+    assert.equal(plan.sources.report, 'project');
+    assert.deepEqual(plan.allowed, []);
+    assert.deepEqual(plan.checks.map(c => c.argv[0]), ['npm', 'bash', 'git']);
+    await assert.rejects(discoverIssue(['33', '--authorize', '--project', dir, '--repo', 'other/repo']), /origin/);
+    fs.writeFileSync(dir + '/host.toml', 'allow=["release"]');
+    await assert.rejects(discoverIssue(args), /Only explicit/);
+  } finally {
+    process.env = env;
+    fs.rmSync(dir, {recursive: true, force: true});
+  }
+}
+discovery().then(() => console.log('Issue discovery passed'));

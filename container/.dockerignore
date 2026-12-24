@@ -23,6 +23,7 @@
 !skills/cx-workflow/SKILL.md
 !cx-workflow-github.cjs
 !cx-workflow-preset.cjs
+!cx-workflow-issue.cjs
 !cx-workflow-sessions.cjs
 !cx-session-menu.mjs
 !cx-sessions.mjs
