@@ -222,3 +222,51 @@ def read_all_projections(data_home):
         return rows
     except OSError:
         return []
+
+
+def elapsed_seconds(start, end=None):
+    from datetime import datetime, timezone
+    try:
+        finish = datetime.fromisoformat(end) if end else datetime.now(timezone.utc)
+        return max(0, int((finish - datetime.fromisoformat(start)).total_seconds()))
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def duration(seconds):
+    if seconds is None:
+        return '-'
+    return f'{seconds//3600:d}:{seconds//60%60:02d}:{seconds%60:02d}'
+
+
+def display_text(value, limit=100):
+    # Runtime output is already redacted. Repeat its patterns for older stores
+    # and remove terminal escapes before rendering any host-local text.
+    value = ''.join(c for c in str(value) if c.isprintable())
+    value = re.sub(r'sk-[\w-]{8,}|gh[pousr]_[a-z0-9]{8,}|github_pat_\w{8,}|bearer\s+\S+',
+                   '[REDACTED]', value, flags=re.I)
+    value = re.sub(r'((?:api[_-]?key|access[_-]?token|password|secret)\s*[:=]\s*)\S+',
+                   r'\1[REDACTED]', value, flags=re.I)
+    return value[:limit]
+
+
+def workflow_summary(state, project):
+    active = state.get('active') or {}
+    status = state['status']
+    running = status in ('running', 'waiting', 'initializing') or (
+        status == 'ready' and bool(active or state.get('consumer')))
+    workers = [s for s in state.get('sessions', []) if active and
+               s.get('actionId') == active.get('id') and s.get('status') in ('starting', 'running')]
+    worker = workers[-1] if running and workers else {}
+    identity = worker.get('id') or worker.get('nativeId') or active.get('session')
+    checks = state.get('checks') or []
+    code = checks[-1].get('code') if checks else state.get('lastCheckCode', 'none')
+    pr = (state.get('github') or state['brief'].get('github') or {}).get('pr')
+    return dict(project=display_text(project), id=state['id'], shortId=state['id'][:8],
+                task=display_text(state['brief']['task']), state=display_text(status, 32),
+                phase=display_text(active.get('phase') or state.get('next') or '-', 32),
+                running=running, worker=display_text(worker.get('role') or '-') if running else '-',
+                workerId=display_text(identity, 128) if running and identity else None,
+                elapsedSeconds=elapsed_seconds(state.get('authorizedAt'), None if running else state.get('updated')),
+                lastCheck=None if code == 'none' else 'pass' if code == 0 else 'fail',
+                pr=pr if type(pr) is int else None)

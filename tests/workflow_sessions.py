@@ -27,6 +27,72 @@ C = '33333333-3333-4333-8333-333333333333'
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_workflow_views(self):
+        import pty
+        import select
+        import termios
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)/'env'
+            project = Path(tmp)/'project'
+            project.mkdir()
+            env = dict(os.environ, CX_ENV_HOME=str(home), CX_ENV_STORE='first', HOME=tmp)
+            cmd = [str(ROOT/'bin/cx'), 'workflows']
+
+            def run(*args):
+                return subprocess.check_output(cmd + list(args), cwd=project, env=env,
+                                               text=True, timeout=5, stdin=subprocess.DEVNULL)
+
+            self.assertEqual(json.loads(run('list', '--json')), [])
+            self.assertFalse(home.exists())
+            for store, identity in [('first', A), ('first', B), ('second', C)]:
+                path = home/('named+'+store)/'workflows'/identity
+                path.mkdir(parents=True)
+                state = dict(id=identity, brief=dict(task='job-'+identity[:8]),
+                             authorizedAt='2026-01-01T00:00:00Z', updated='2026-01-01T01:02:03Z',
+                             status='completed', checks=[dict(code=0)], github=dict(pr=23))
+                if identity == B:
+                    state.update(status='ready', active=dict(id=C, phase='implement'),
+                                 sessions=[dict(actionId=C, id=A, role='implementer', status='running')])
+                    output = dict(action=C, text='stale\n'+'line\n'*25+'\x1b[2Jprogress password=hunter2 ghp_0123456789')
+                    (path/'output.json').write_text(json.dumps(output))
+                (path/'state.json').write_text(json.dumps(state))
+            before = {p: p.stat().st_mtime_ns for p in home.rglob('*')}
+            rows = json.loads(run('list', str(project), '--json'))
+            self.assertEqual([r['id'] for r in rows], [B, A])
+            self.assertEqual(rows[0]['workerId'], A)
+            self.assertEqual(rows[1]['elapsedSeconds'], 3723)
+            self.assertEqual(len(json.loads(run('list', '--all', '--json'))), 3)
+            self.assertRegex(run('list'), r'pass\s+#23')
+            self.assertNotIn('job-'+A[:8], run('watch'))
+            self.assertIn('completed', run('watch', A))
+            text = run('watch', B[:8], str(project))
+            self.assertEqual(text.count('implementer'), 1)
+            self.assertIn('progress password=[REDACTED] [REDACTED]', text)
+            self.assertNotRegex(text, 'stale|hunter2|ghp_|\x1b')
+            self.assertEqual(before, {p: p.stat().st_mtime_ns for p in home.rglob('*')})
+            master, slave = pty.openpty()
+            try:
+                attrs = termios.tcgetattr(slave)
+                termios.tcsetwinsize(slave, (12, 90))
+                with subprocess.Popen(cmd+['watch'], cwd=project, env=env, stdin=slave, stdout=slave) as proc:
+                    try:
+                        self.assertTrue(select.select([master], [], [], 5)[0])
+                        data = os.read(master, 4096)
+                        if b'q quit' not in data:
+                            self.assertTrue(select.select([master], [], [], 5)[0])
+                            data += os.read(master, 4096)
+                        self.assertIn(b'q quit', data)
+                        termios.tcsetwinsize(slave, (8, 40))
+                        os.write(master, b'q')
+                        self.assertEqual(proc.wait(timeout=5), 0)
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+                self.assertEqual(termios.tcgetattr(slave), attrs)
+            finally:
+                os.close(master)
+                os.close(slave)
+
     def test_shared_service_path(self):
         with tempfile.TemporaryDirectory() as tmp:
             shared = Path(tmp)/'shared'

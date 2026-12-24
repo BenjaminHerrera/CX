@@ -428,6 +428,8 @@ await test('planted credentials never reach workflow state, events, journals, re
   // A raw event from a source that does not redact (any non-cx-watch caller of enqueue).
   assert(workflow.enqueue(state,{event:'changed',deliveryId:'raw-'+suffix,data:{output:'raw '+planted.join(' ')}}));
   const result=await workflow.run(state.id);assert.equal(result.status,'completed',result.error);assert(result.report.includes('[REDACTED]'));
+  const output=JSON.parse(fs.readFileSync(path.join(storage,state.id,'output.json'),'utf8'));
+  assert(output.text.includes('[REDACTED]')&&output.text.length<=4096);
   const scanned=[],walk=dir=>{for(const entry of fs.readdirSync(dir,{withFileTypes:true})){const full=path.join(dir,entry.name);if(entry.isDirectory())walk(full);else scanned.push([full,fs.readFileSync(full,'utf8')]);}};walk(path.join(storage,state.id));
   assert(scanned.some(([file])=>file.endsWith('state.json'))&&scanned.some(([file])=>file.endsWith('events.jsonl'))&&scanned.some(([file])=>file.endsWith('watch-events.jsonl')));
   for(const [file,text] of scanned)for(const value of [...planted,'PlantedKey'+suffix])assert(!text.includes(value),value+' leaked into '+path.relative(storage,file));

@@ -212,6 +212,24 @@ a parent queues those notices for delivery. Losing the registration does not
 clear pending deliveries. Other workflow states
 keep the service available for controls and recovery.
 
+### List and Watch Workflows
+
+Run `cx workflows list [PROJECT] [--json]` on the host for the current or
+specified project. Use `cx workflows list --all` to include other stores under
+the same environment home. Running workflows appear first. JSON includes the full
+ID, project store, task, saved state, phase, worker role and ID, elapsed seconds,
+last check result and PR number. A saved running state can outlive a crashed
+service. These commands do not contact Docker or change the workflow.
+
+`cx workflows watch [ID] [PROJECT]` refreshes running workflows every two
+seconds. Supply a full ID or unique eight-character prefix to select one
+workflow in that project, including a finished one. Press **q** to return.
+Redirecting input or output produces one snapshot. The active action shows up
+to 20 lines from the latest 4,096 characters of redacted assistant messages
+as the native CLI emits them. Some CLIs buffer replies until completion or
+omit nested worker messages. Earlier workflows may have no output snapshot.
+Treat displayed text as private even after redaction.
+
 On the host, `cx workflows status ID [PROJECT]` and
 `cx workflows events ID [PROJECT]` read the saved state and journal directly
 when the container has stopped or been removed. Status includes

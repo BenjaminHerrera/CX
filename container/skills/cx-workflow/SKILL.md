@@ -5,6 +5,8 @@ description: Run a scoped, explicitly authorized local issue through the CX pers
 
 Brief cleanup defaults to none. Use on-success to archive sessions and clean published work, or on-success-delete for explicit deletion.
 
+Use host `cx workflows list [PROJECT] [--all] [--json]` or `cx workflows watch [ID] [PROJECT]` for read-only progress.
+
 Finished idle services exit automatically. Host `cx workflows status ID [PROJECT]`
 and `cx workflows events ID [PROJECT]` still read stored records. Use host
 `cx workflows cleanup ID [PROJECT]` to remove a stopped completed or cancelled

@@ -438,7 +438,105 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
     return 0
 
 
+def snapshots(store, all_projects, identity):
+    from cx_workflows import workflow_summary, display_text
+
+    def directories(parent, pattern):
+        try:
+            if parent.resolve() != parent.absolute() or parent.stat().st_uid != os.getuid():
+                return
+            with os.scandir(parent) as entries:
+                for index, entry in enumerate(entries):
+                    if index >= 8192:
+                        raise ValueError('Too many workflow store entries to inspect')
+                    if pattern.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False):
+                        yield Path(entry.path)
+        except OSError:
+            return
+
+    stores = directories(store, re.compile(r'named\+.+|repo\+[a-f0-9]{64}|.+-[a-f0-9]{16}')) if all_projects else [store]
+    rows, tail = [], []
+    for index, project in enumerate(stores):
+        if index >= 256:
+            raise ValueError('Too many workflow stores, select a project')
+        for root in directories(project/'workflows', UUID):
+            if identity and not root.name.startswith(identity):
+                continue
+            try:
+                state = json.loads(read_regular(root/'state.json', 8*1024*1024))
+                if state['id'] != root.name:
+                    continue
+                row = workflow_summary(state, project.name)
+                rows.append(row)
+                if len(rows) > 1024:
+                    raise SystemExit('cx: too many workflows to display')
+                if identity:
+                    output = json.loads(read_regular(root/'output.json', 32768))
+                    if output.get('action') and output['action'] == (state.get('active') or {}).get('id'):
+                        tail = [display_text(line, 512) for line in output['text'].splitlines()[-20:]]
+            except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+                continue
+    if identity and len(rows) != 1:
+        raise ValueError('Workflow ID missing or ambiguous')
+    return sorted(rows, key=lambda r: (not r['running'], r['project'], r['id'])), tail
+
+
+def view(operation, store, all_projects, as_json, identity):
+    from cx_workflows import duration
+    import select
+    import termios
+    import tty
+
+    live = operation == 'watch' and sys.stdin.isatty() and sys.stdout.isatty()
+
+    def render():
+        rows, tail = snapshots(Path(store), all_projects == 'true', identity)
+        if as_json == 'true':
+            print(json.dumps(rows))
+            return
+        width, height = os.get_terminal_size() if live else (512, 2048)
+        table = [['ID', 'TASK', 'STATE', 'PHASE', 'WORKER', 'ELAPSED', 'CHECK', 'PR', 'PROJECT']]
+        for row in rows:
+            if operation == 'watch' and not identity and not row['running']:
+                continue
+            worker = row['worker']
+            if row['workerId']:
+                worker += '/' + row['workerId'][:8]
+            task = row['task'][:max(6, width-70)]
+            table.append([row['shortId'], task, row['state'], row['phase'], worker,
+                          duration(row['elapsedSeconds']), row['lastCheck'] or '-',
+                          '#'+str(row['pr']) if row['pr'] else '-', row['project']])
+        sizes = [max(map(len, column)) for column in zip(*table)]
+        lines = [' '.join(value.ljust(size) for value, size in zip(record, sizes)).rstrip()
+                 for record in table]
+        if identity:
+            lines += ['Worker output'] + (tail[-max(1, height-5):] or ['No current output'])
+        if live:
+            lines = ['Workflows   q quit'] + lines[:max(0, height-2)]
+            print('\033[H\033[2J', end='')
+        print('\n'.join(line[:width] for line in lines), flush=True)
+
+    if not live:
+        return render()
+    fd = sys.stdin.fileno()
+    saved = termios.tcgetattr(fd)
+    try:
+        tty.setcbreak(fd)
+        print('\033[?1049h', end='')
+        while True:
+            render()
+            if select.select([fd], [], [], 2)[0] and os.read(fd, 1) in (b'q', b'Q', b''):
+                return
+    except KeyboardInterrupt:
+        pass
+    finally:
+        termios.tcsetattr(fd, termios.TCSANOW, saved)
+        print('\033[?1049l', end='', flush=True)
+
+
 def main():
+    if sys.argv[1:2] == ['view']:
+        return view(*sys.argv[2:])
     if sys.argv[1:2] == ['revision-ui']:
         data = sys.stdin.buffer.read(98305)
         if len(data) > 98304:
