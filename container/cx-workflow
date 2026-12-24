@@ -70,7 +70,7 @@ function atomic(file, value) {
   const directory=fs.openSync(path.dirname(file),'r');try{fs.fsyncSync(directory);}finally{fs.closeSync(directory);}
 }
 function save(state) {
-  if (state.status === 'completed') state.error = null;
+  if (state.status === 'completed' && Object.hasOwn(state, 'error')) state.error = null;
   if (state.preset) state.issueReport = parentDelivery.issueReport(state);
   state.updated = new Date().toISOString(); atomic(path.join(location(state.id), 'state.json'), state); workflowSessions.publish(state); }
 function journal(state, kind, data = {}) {

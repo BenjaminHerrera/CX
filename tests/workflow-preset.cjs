@@ -236,7 +236,14 @@ esac`,{mode:0o755});
           git('config','user.name','Fixture');
           const options={env:fixtureEnv,timeout:15000};
           execFileSync(process.execPath,[workflow,'recover',id,'--reconciled'],options);
-          assert.equal(readState().preset.rounds,round);
+          const recovered=readState();
+          assert.equal(recovered.preset.rounds,round);
+          assert.equal(recovered.error,null);
+          if (round === 2) {
+            // Simulate an older workflow that retained a stale error on resume.
+            recovered.error='Correction round limit reached';
+            fs.writeFileSync(path.join(storage,id,'state.json'),JSON.stringify(recovered));
+          }
           execFileSync(process.execPath,[workflow,'run',id],options);
           state=readState();
         }
@@ -253,7 +260,9 @@ esac`,{mode:0o755});
             assert.equal(messages.length,rounds);
             messages.forEach(({body},i)=>assert.equal(body.split('\n')[0],'[CX reviewer] round '+(i+1)));
             assert.equal(JSON.parse(fs.readFileSync(fixtureEnv.POST+'.pr')).draft,true);
-            assert.equal(state.error,null);
+            if (scenario === 'recover') assert.equal(state.error,null);
+            else assert.equal(Object.hasOwn(state,'error'),false);
+            assert.deepEqual(state.issueReport.failures,[]);
             const pushes=fs.readFileSync(fixtureEnv.POST+'.pushes','utf8').trim().split('\n');
             assert.deepEqual(messages.map(x=>x.body.split('\n')[1]),pushes);
             assert.equal(new Set(messages.map(x=>x.body.split('\n')[1])).size,rounds);
