@@ -55,14 +55,36 @@ function issueReport(state) {
 }
 
 function reportBody(report, summary) {
-  // Preserve JSON and every field within the native transport budget.
   const compact = {...report};
-  for (const limit of summary ? [90, 48] : [180, 90, 48]) {
-    for (const key of ['decisionsNeeded','failures'])
-      compact[key] = report[key].slice(0,1).map(text => utf8(text,limit));
-    if (Buffer.byteLength(JSON.stringify(compact)) <= 500) break;
+  const fits = () => Buffer.byteLength(JSON.stringify(compact)) <= 500;
+  const limit = summary ? 90 : 180;
+  const keys = ['decisionsNeeded','failures'];
+  function excerpt(key, text, size) {
+    const prefix = utf8(text,size);
+    if (!prefix) return [];
+    return [prefix === text ? text : prefix + (key === 'decisionsNeeded' ? '…?' : '…')];
   }
-  if (Buffer.byteLength(JSON.stringify(compact)) > 500) delete compact.measurements;
+  for (const key of keys)
+    compact[key] = excerpt(key,report[key][0] || '',limit);
+  if (fits()) return JSON.stringify(compact);
+
+  // Share the column names across roles. Missing CLI counters remain JSON null.
+  const columns = ['input','output','cached','wallMs'];
+  compact.measurements = {columns};
+  for (const [role,total] of Object.entries(report.measurements))
+    compact.measurements[role] = columns.map(key => total[key] ?? null);
+
+  // Budget escaped JSON bytes, prioritizing the question over repeated error text.
+  compact.failures = [];
+  compact.decisionsNeeded = [];
+  for (const key of keys) {
+    const text = report[key][0];
+    if (!text) continue;
+    for (let size = limit; size >= 0; size--) {
+      compact[key] = excerpt(key,text,size);
+      if (fits()) break;
+    }
+  }
   return JSON.stringify(compact);
 }
 
