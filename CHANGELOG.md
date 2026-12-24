@@ -7,14 +7,14 @@ during owner-authorized release preparation.
 
 - Recover tracked SSH cancellations at the Bash prompt and report unknown
   outcomes after five seconds without confirmation.
-- Sort workflow lists by activity with running tasks first and show the
-  active review role and available output in watch.
 - Keep project and shared environments on PATH in Codex and Claude command
   shells for sessions and workflows.
 - Keep account and routing test scratch outside the checkout and record
   skipped scratch and external ignored links during workflow reuse.
-- List and watch workflows with `cx workflows` and expand workflow trees in
-  Sessions to view worker output without resuming conversations.
+- Use `cx workflows list` to see workflows sorted by activity with running
+  tasks first and `cx workflows watch` to see the active review role and
+  available output. Expand workflow trees in Sessions to view worker output
+  without resuming conversations.
 - Opt into successful workflow cleanup to archive conversations and remove
   stopped services and clean published checkouts while preserving reusable artifacts.
 - Reuse ignored build artifacts from an accepted workflow at the same commit
