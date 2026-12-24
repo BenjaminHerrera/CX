@@ -1,0 +1,119 @@
+'use strict';
+
+const {validateGitHub} = require('./cx-workflow-github.cjs');
+
+const standing = ['release', 'version change', 'wiki publication', 'deploy',
+  'CI settings', 'repository settings', 'security-sensitive paths'];
+const choices = {
+  cli: ['codex', 'claude'],
+  cleanup: ['none', 'on-success'],
+  stopAt: ['draft-pr', 'review', 'merge', 'complete'],
+  report: ['summary', 'full'],
+};
+const switches = ['dryRun', 'closeIssue', 'docs'];
+const lists = ['allow', 'exclude', 'sensitivePaths'];
+const validText = value => typeof value === 'string' && value.trim() && !/[\x00-\x1f]/.test(value);
+
+function validateSetting(source, key, value) {
+  let ok = false;
+  if (Object.hasOwn(choices, key)) ok = choices[key].includes(value);
+  if (switches.includes(key)) ok = typeof value === 'boolean';
+  if (key === 'maxRounds') ok = Number.isSafeInteger(value) && value > 0;
+  if (key === 'branch') ok = validText(value);
+  if (lists.includes(key)) ok = Array.isArray(value) && value.every(validText);
+  if (key === 'checks') {
+    ok = Array.isArray(value) && value.every(c => validText(c?.name) && c.name.length <= 120 &&
+      Array.isArray(c.argv) && c.argv.length && c.argv.every(x => typeof x === 'string' && !x.includes('\0')) &&
+      validText(c.argv[0])) && new Set(value.map(c => c.name)).size === value.length;
+    // An issue's prose cannot supply executable commands.
+    if (source === 'issue') throw Error('Ask the owner to supply issue checks explicitly');
+  }
+  if (!ok) throw Error('Unknown or invalid ' + source + ' preset setting ' + key);
+  if (key === 'allow' && value.length && !['owner', 'issue'].includes(source))
+    throw Error('Only explicit owner or issue instructions can lift standing exclusions');
+  if (key === 'allow' && value.some(item => !standing.includes(item)))
+    throw Error('Unknown standing exclusion');
+}
+
+// Inputs are normalized by the dispatcher. Only explicit issue process notes
+// belong in processNotes, never linked material or comment suggestions.
+function resolvePreset({repository, issue, title, base, baseBranch, platform,
+  offline = false, docs = false, ciChecks = [], requiredChecks = [],
+  host = {}, project = {}, processNotes = {}, flags = {}, owner = {}}) {
+  if (!validText(title) || !validText(repository) || !validText(baseBranch) ||
+      !Number.isSafeInteger(issue) || issue < 1 || typeof base !== 'string' || !/^[a-f0-9]{40}$/.test(base))
+    throw Error('Which issue, repository and resolved base should be used?');
+  const slug = title.toLowerCase().replace(/^cx-\d+\s*[:–—-]?\s*/, '')
+    .replace(/[^a-z0-9]+/g, '-').slice(0, 64).replace(/^-|-$/g, '') || 'issue';
+  const prefix = repository.toLowerCase() === 'benjaminherrera/cx' ? 'feature/cx-' : 'cx-workflow/';
+  const defaults = {cli: platform, cleanup: 'on-success', maxRounds: 5, stopAt: 'complete',
+    dryRun: false, closeIssue: true, docs, report: 'full', branch: prefix + issue + '-' + slug,
+    checks: offline ? [{name: 'offline', argv: ['cx-env', 'run', '--', 'bash', 'scripts/offline-checks.sh', 'all']}] : ciChecks};
+  const settings = {}, sources = {}, checks = new Map(), restrictions = new Map(), paths = new Map();
+  for (const item of standing) restrictions.set(item, {excluded: true, source: 'preset'});
+  // Fold low to high. Checks merge by name and sensitive paths accumulate.
+  for (const [source, layer] of Object.entries({preset: defaults, host, project, issue: processNotes, flags, owner})) {
+    if (!layer || typeof layer !== 'object' || Array.isArray(layer)) throw Error('Invalid preset layer ' + source);
+    for (const [key, value] of Object.entries(layer)) {
+      validateSetting(source, key, value);
+      if (key === 'checks') {
+        for (const check of value) {
+          if (source !== 'preset' && ['offline', 'docs', 'diff'].includes(check.name))
+            throw Error('Cannot replace a built-in check');
+          checks.set(check.name, {name: check.name, argv: check.argv});
+          sources['check.' + check.name] = source;
+        }
+      } else if (key === 'sensitivePaths') {
+        for (const path of value) paths.set(path, source);
+      } else if (key === 'allow' || key === 'exclude') {
+        for (const item of value) {
+          if (layer.allow?.includes(item) && layer.exclude?.includes(item))
+            throw Error('Conflicting exclusions in ' + source);
+          restrictions.set(item, {excluded: key === 'exclude', source});
+        }
+      } else {
+        settings[key] = value;
+        sources[key] = source;
+      }
+    }
+  }
+  const {cli, cleanup, maxRounds, stopAt, dryRun, report, branch} = settings;
+  const actions = ['implement', 'check', 'push', 'draft-pr'];
+  if (['merge', 'complete'].includes(stopAt)) actions.push('merge');
+  const completeIssue = stopAt === 'complete' && settings.closeIssue;
+  if (completeIssue) actions.push('close-issue');
+  const github = {repository, issue, baseBranch, branch: branch.replaceAll('{issue}', issue).replaceAll('{slug}', slug),
+    title, body: 'Refs #' + issue, mergeMethod: 'merge', completeIssue, requiredChecks};
+  validateGitHub({actions, github});
+  if (github.branch === baseBranch) throw Error('Issue branch must differ from the base branch');
+  if (settings.docs) {
+    checks.set('docs', {name: 'docs', argv: ['node', 'scripts/docs.mjs', '--check']});
+    sources['check.docs'] = sources.docs;
+  }
+  checks.set('diff', {name: 'diff', argv: ['git', 'diff', '--check', base, 'HEAD']});
+  sources['check.diff'] = 'preset';
+  const exclusions = [], allowed = [];
+  for (const [item, {excluded, source}] of restrictions) {
+    (excluded ? exclusions : allowed).push(item);
+    sources['restriction.' + item] = source;
+  }
+  for (const [path, source] of paths) {
+    exclusions.push('Sensitive path ' + path);
+    sources['path.' + path] = source;
+  }
+  return {platform: cli, cleanup, dryRun, maxRounds, stopAt, report, github, actions,
+    checks: [...checks.values()], exclusions, allowed, sources};
+}
+
+// The coordinator assesses testability. Missing or uncertain evidence blocks
+// publication and dispatch even if a partial scope was extracted.
+function requireIssueScope({scope, acceptance, question}) {
+  if (question !== undefined && question !== null && question !== '')
+    throw Error(validText(question) ? question : 'Can you clarify the issue?');
+  for (const [items, prompt] of [[scope, 'What changes are in scope?'],
+    [acceptance, 'What testable acceptance criteria should the implementation meet?']]) {
+    if (!Array.isArray(items) || !items.length || !items.every(validText)) throw Error(prompt);
+  }
+}
+
+module.exports = {resolvePreset, requireIssueScope};
