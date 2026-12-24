@@ -452,7 +452,7 @@ await test('stacked starts isolate ignored artifacts and require a clean idle ac
    reset();
    fs.writeFileSync(file,JSON.stringify({...source,...change}));
    const briefFile=path.join(temp,'stacked.json');
-   fs.writeFileSync(briefFile,JSON.stringify({...baseBrief,task:optional?'fallback':'stacked',reuse:{...reuse,optional}}));
+   fs.writeFileSync(briefFile,JSON.stringify({...baseBrief,task:source.cleanup?'snapshot':optional?'fallback':'stacked',reuse:{...reuse,optional}}));
    let result;
    const output=console.log;console.log=text=>{result=JSON.parse(text);};
    try{await workflow.main(['start','--brief',briefFile,'--authorize']);}finally{console.log=output;}
@@ -489,6 +489,39 @@ await test('stacked starts isolate ignored artifacts and require a clean idle ac
  assert.equal(fs.readFileSync(link,'utf8'),'cached');
  fs.writeFileSync(link,'changed');
  assert.equal(fs.readFileSync(artifact,'utf8'),'cached');
+ fs.unlinkSync(path.join(tree,'untracked'));
+ source.brief={...source.brief,cleanup:'on-success'};
+ source.github={expectedRemote:head};
+ workflow.cleanupSuccess(source);
+ assert.equal(source.cleanup.branch,'removed',source.cleanup.reason);
+ assert(!fs.existsSync(tree));
+ const stacked=await start();
+ assert.equal(fs.readFileSync(path.join(stacked.worktree,'build/link'),'utf8'),'cached');
+});
+await test('cleanup requires successful publication for Git removal and archives only owned sessions once',async()=>{
+ assert.throws(()=>workflow.validateBrief({...baseBrief,cleanup:'always'}),/cleanup/);
+ const state=fixture({...baseBrief,cleanup:'on-success',platform:'claude'});
+ state.accepted={head,revision:1};
+ for(const status of ['blocked','needs-recovery','cancelled','running']){
+   workflow.cleanupSuccess({...state,status});
+   assert(!fs.existsSync(path.join(storage,state.id,'artifacts')));
+ }
+ state.status='completed';
+ for(const github of [{intent:{}},{writes:[{outcome:'unknown'}]}]){
+   const unsafe={...state,github};workflow.cleanupSuccess(unsafe);assert(!unsafe.cleanup);
+ }
+ const history=path.join(temp,'archive-history'),dir=path.join(history,'projects','fixture');
+ fs.mkdirSync(dir,{recursive:true});
+ const id=randomUUID(),other=randomUUID();
+ for(const key of [id,other])fs.writeFileSync(path.join(dir,key+'.jsonl'),'{}\n');
+ state.sessions=[{agent:'claude',id}];
+ process.env.CX_WORKFLOW_CLAUDE_HISTORY=history;
+ try{workflow.cleanupSuccess(state);workflow.cleanupSuccess(state);}
+ finally{delete process.env.CX_WORKFLOW_CLAUDE_HISTORY;}
+ assert.match(state.cleanup.reason,/confirmed push/);
+ assert.equal(state.cleanup.branch,'kept');
+ assert.deepEqual(fs.readdirSync(path.join(history,'cx-archive')),[id+'.json']);
+ assert.equal(fs.readFileSync(path.join(storage,state.id,'events.jsonl'),'utf8').match(/cleanup-finished/g).length,1);
 });
 await test('task ownership prevents duplicate coordinator starts',async()=>{
  reset();const briefFile=path.join(temp,'brief.json');fs.writeFileSync(briefFile,JSON.stringify({...baseBrief,task:'unique-start'}));

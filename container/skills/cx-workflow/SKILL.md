@@ -3,6 +3,8 @@ name: cx-workflow
 description: Run a scoped, explicitly authorized local issue through the CX persistent coordinator and implementer workflow. Use when the owner says start or implement a clear task, or asks to inspect, pause, cancel or recover existing CX workflows.
 ---
 
+Brief cleanup defaults to none. Use on-success to archive sessions and clean published work, or on-success-delete for explicit deletion.
+
 Finished idle services exit automatically. Host `cx workflows status ID [PROJECT]`
 and `cx workflows events ID [PROJECT]` still read stored records. Use host
 `cx workflows cleanup ID [PROJECT]` to remove a stopped completed or cancelled

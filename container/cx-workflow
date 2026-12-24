@@ -30,6 +30,7 @@ const usage = `Usage: cx-workflow validate --brief FILE
 Run inside the selected CX account environment. State defaults to /cx-env/workflows
 (or CX_WORKFLOW_HOME). Recovery requires reconciliation of recorded actions and worktree.
 Supports local tasks and scoped GitHub draft/review/check/merge workflows.
+Optional cleanup: none (default), on-success or on-success-delete.
 Managed Sessions group participants and show bounded unread notices.
 Opt-in Codex 0.178.0 / Claude 2.1.323 native worker previews: brief workers contain
 dispatch:"native" and hookAuthorization:"authorize". One fresh native child by default;
@@ -75,6 +76,102 @@ function git(cwd, args) {
   if (result.status !== 0) throw Error('Git operation failed: ' + args[0]);
   return result.stdout.trim();
 }
+function cleanupTree(state) {
+  const {id,worktree:tree,brief:{repository},accepted:{head},github}=state;
+  if (!(github?.merge?.head===head || github?.expectedRemote===head ||
+        github?.writes?.some(write=>write.kind==='push'&&write.outcome==='confirmed'&&write.payload?.head===head)))
+    throw Error('No confirmed push or merge for accepted HEAD');
+  const ref='refs/heads/cx-workflow/'+id;
+  const common=cwd=>fs.realpathSync(path.resolve(cwd,git(cwd,['rev-parse','--git-common-dir'])));
+  const repo=common(repository);
+  if(tree!==path.join(location(id),'worktree') || fs.realpathSync(tree)!==tree ||
+      fs.statSync(tree).uid!==process.getuid() || common(tree)!==repo ||
+      git(tree,['symbolic-ref','HEAD'])!==ref || git(tree,['rev-parse','HEAD'])!==head)
+    throw Error('Workflow checkout identity or HEAD changed');
+  assertNoGitLocks(state);
+  if(git(tree,['status','--porcelain','--ignore-submodules=none','--untracked-files=all']))
+    throw Error('Dirty worktree');
+  const snapshot=path.join(location(id),'artifacts');
+  fs.mkdirSync(snapshot,{mode:0o700});
+  const files=copyIgnored(tree,snapshot);
+  state.cleanup.snapshot={head,common:repo,files};
+  save(state);
+  git(repository,['worktree','remove',tree]);
+  state.cleanup.worktree='removed';
+  git(repository,['-c','core.hooksPath=/dev/null','update-ref','-d',ref,head]);
+  state.cleanup.branch='removed';
+}
+
+// Called under the consumer lock after native writers and their claims are gone.
+function cleanupSuccess(state) {
+  const {brief,accepted,github}=state;
+  if(!['on-success','on-success-delete'].includes(brief.cleanup)||state.cleanup||
+     state.status!=='completed'||!accepted?.head||accepted.revision!==state.revision||
+     state.active||state.consumer||state.watcher||state.cancelRequested||state.error||
+     github?.intent||github?.writes?.some(write=>!['confirmed','rejected'].includes(write.outcome))||
+     (brief.actions.includes('merge')&&github?.merge?.head!==accepted.head))return;
+  const cleanup=state.cleanup={mode:brief.cleanup,worktree:'kept',branch:'kept',sessions:[]};
+  journal(state,'cleanup-started',{mode:brief.cleanup});
+  save(state);
+  try { cleanupTree(state); }
+  catch(error){cleanup.reason=error.code||redact(error.message).slice(0,180);}
+  const op=brief.cleanup==='on-success-delete'?'remove':'archive';
+  const root=historyRoot(state);
+  for(const id of new Set((state.sessions||[]).filter(row=>row.agent===brief.platform&&row.id).map(row=>row.id))){
+    const env={PATH:process.env.PATH,HOME:process.env.HOME,
+      ['CX_SESSION_'+brief.platform.toUpperCase()+'_HISTORY']:root||'',
+      CX_SESSION_CODEX_HOME:process.env.CODEX_HOME||''};
+    const result=root&&spawnSync(process.execPath,[path.join(__dirname,'cx-session-menu.mjs')],{
+      input:JSON.stringify({op,id,agent:brief.platform}),env,timeout:30000,maxBuffer:65536});
+    cleanup.sessions.push({id,outcome:result?.status===0?op:'unverified'});
+  }
+  cleanup.finished=true;
+  journal(state,'cleanup-finished',{worktree:cleanup.worktree,branch:cleanup.branch,reason:cleanup.reason,
+    sessions:cleanup.sessions.length,unverified:cleanup.sessions.filter(row=>row.outcome==='unverified').length});
+}
+
+function copyIgnored(tree,stage,snapshot=false){
+  let names;
+  if(snapshot){
+    names=fs.readdirSync(tree,{recursive:true,withFileTypes:true}).filter(entry=>!entry.isDirectory())
+      .map(entry=>path.relative(tree,path.join(entry.parentPath,entry.name)));
+  }else{
+    const files = spawnSync('git',['-C',tree,'ls-files','-z','--others','--ignored','--exclude-standard'],
+      {maxBuffer:64*1024*1024});
+    if (files.status !== 0) throw Error('Cannot enumerate ignored files within the 64 MiB path limit');
+    names=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(files.stdout).split('\0');
+  }
+  let count=0;
+  for (const name of names) {
+    if (!name) continue;
+    if (name.split('/').some(part=>!part || ['.','..','.git'].includes(part)))
+      throw Error('Unsafe ignored path or nested repository');
+    const from = path.join(tree,name), to = path.join(stage,name);
+    const stat = fs.lstatSync(from);
+    fs.mkdirSync(path.dirname(to),{recursive:true});
+    if (stat.isSymbolicLink()) {
+      const target = fs.readlinkSync(from), resolved = fs.realpathSync(from);
+      if (!path.isAbsolute(target) && path.resolve(path.dirname(from),target).startsWith(tree+path.sep) &&
+          resolved.startsWith(fs.realpathSync(tree)+path.sep)) {
+        fs.symlinkSync(target,to);
+      } else {
+        // Virtual environments commonly link to an installed interpreter.
+        // Never import a directory link or depend on another workflow.
+        const executable = fs.statSync(resolved);
+        if (resolved.startsWith(fs.realpathSync(root())+path.sep) ||
+            !executable.isFile() || !(executable.mode & 0o111))
+          throw Error('Ignored symbolic link points outside the source worktree');
+        fs.symlinkSync(resolved,to);
+      }
+    } else {
+      if (!stat.isFile()) throw Error('Unsupported ignored file type');
+      fs.copyFileSync(from,to,fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE);
+    }
+    count++;
+  }
+  return count;
+}
+
 // Stage outside both checkouts before claiming the new task. A refused request
 // can be corrected and retried, and optional fallback never imports a partial copy.
 function prepareReuse(brief, base, common) {
@@ -101,6 +198,17 @@ function prepareReuse(brief, base, common) {
       if (source.identity?.workflowContext !== (process.env.CX_WORKFLOW_CONTEXT || null) ||
           source.brief.repository !== brief.repository || source.worktree !== tree)
         throw Error('Source project or repository differs');
+      const snapshot=source.cleanup?.snapshot;
+      if(snapshot && !fs.existsSync(tree)){
+        const artifacts=path.join(dir,'artifacts');
+        owned(artifacts,true);
+        if(snapshot.common!==common||snapshot.head!==base||source.accepted?.head!==base||
+           source.accepted.revision!==source.revision)throw Error('Artifact snapshot repository or HEAD differs');
+        stage=fs.mkdtempSync(path.join(root(),'.reuse-'));
+        const files=copyIgnored(artifacts,stage,true);
+        if(files!==snapshot.files)throw Error('Artifact snapshot changed');
+        return {stage,result:{workflow,outcome:'copied',files}};
+      }
       owned(tree,true);
       owned(path.join(tree,'.git'));
       if (fs.realpathSync(path.resolve(tree,git(tree,['rev-parse','--git-common-dir']))) !== common ||
@@ -113,38 +221,8 @@ function prepareReuse(brief, base, common) {
       if (git(tree,['status','--porcelain','--untracked-files=no','--ignore-submodules=none']))
         throw Error('Source tracked files are dirty');
 
-      const files = spawnSync('git',['-C',tree,'ls-files','-z','--others','--ignored','--exclude-standard'],
-        {maxBuffer:64*1024*1024});
-      if (files.status !== 0) throw Error('Cannot enumerate ignored files within the 64 MiB path limit');
       stage = fs.mkdtempSync(path.join(root(),'.reuse-'));
-      let count = 0;
-      for (const name of new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(files.stdout).split('\0')) {
-        if (!name) continue;
-        if (name.split('/').some(part=>!part || ['.','..','.git'].includes(part)))
-          throw Error('Unsafe ignored path or nested repository');
-        const from = path.join(tree,name), to = path.join(stage,name);
-        const stat = fs.lstatSync(from);
-        fs.mkdirSync(path.dirname(to),{recursive:true});
-        if (stat.isSymbolicLink()) {
-          const target = fs.readlinkSync(from), resolved = fs.realpathSync(from);
-          if (!path.isAbsolute(target) && path.resolve(path.dirname(from),target).startsWith(tree+path.sep) &&
-              resolved.startsWith(fs.realpathSync(tree)+path.sep)) {
-            fs.symlinkSync(target,to);
-          } else {
-            // Virtual environments commonly link to an installed interpreter.
-            // Never import a directory link or depend on another workflow.
-            const executable = fs.statSync(resolved);
-            if (resolved.startsWith(fs.realpathSync(root())+path.sep) ||
-                !executable.isFile() || !(executable.mode & 0o111))
-              throw Error('Ignored symbolic link points outside the source worktree');
-            fs.symlinkSync(resolved,to);
-          }
-        } else {
-          if (!stat.isFile()) throw Error('Unsupported ignored file type');
-          fs.copyFileSync(from,to,fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE);
-        }
-        count++;
-      }
+      const count=copyIgnored(tree,stage);
       return {stage, result:{workflow,outcome:'copied',files:count}};
     } finally { fs.unlinkSync(lock); }
   } catch (error) {
@@ -169,6 +247,9 @@ function installReuse(stage, tree) {
 }
 
 function validateBrief(brief) {
+  if(brief.cleanup===undefined && process.env.CX_WORKFLOW_CLEANUP)brief.cleanup=process.env.CX_WORKFLOW_CLEANUP;
+  if(brief.cleanup!==undefined&&!['none','on-success','on-success-delete'].includes(brief.cleanup))
+    throw Error('Invalid workflow cleanup mode');
   const {reuse} = brief;
   if (reuse !== undefined && (!reuse || typeof reuse.workflow !== 'string' ||
       !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(reuse.workflow) ||
@@ -1165,7 +1246,7 @@ async function run(id) {
         fs.unlinkSync(control);
       }
       state.watcher=null;state.consumer=null;delete state.consumerIdentity;finishOwnership(state);
-      try{save(state);}finally{fs.unlinkSync(lock);}
+      try{save(state);cleanupSuccess(state);if(state.cleanup)save(state);}finally{fs.unlinkSync(lock);}
     });
     process.removeListener('SIGTERM',interrupt);process.removeListener('SIGINT',interrupt);
   }
@@ -1436,5 +1517,5 @@ async function main(args) {
   }
   throw Error('Unknown workflow command');
 }
-module.exports={withShutdownGuard,redact,shortTemp,actionTiming,checkTiming,nativeFailure,environState,stopLeftovers,batchArguments,captureIdentity,validateBrief,prompt,accept,enqueue,native,capabilities,execute,groupAlive,run,main,revisionUI,briefDigest};
+module.exports={cleanupSuccess,withShutdownGuard,redact,shortTemp,actionTiming,checkTiming,nativeFailure,environState,stopLeftovers,batchArguments,captureIdentity,validateBrief,prompt,accept,enqueue,native,capabilities,execute,groupAlive,run,main,revisionUI,briefDigest};
 if(require.main===module)main(process.argv.slice(2)).catch(error=>{console.error('cx-workflow: '+(process.argv[2]==='revision-ui'?'Sessions revision unavailable; inspect/reconcile before a fresh preview':redact(error.message)));process.exitCode=1;});

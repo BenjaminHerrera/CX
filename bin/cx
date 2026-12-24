@@ -504,6 +504,7 @@ prepare_environment_mount() {
         --mount "type=bind,src=${workflow_registry},dst=/cx-workflows"
         --env CX_WORKFLOW_PROJECTION_DIR=/cx-workflows
         --env "CX_WORKFLOW_CONTEXT=$workflow_context"
+        --env "CX_WORKFLOW_CLEANUP=${CX_WORKFLOW_CLEANUP:-}"
         --env "CX_WORKFLOW_${AGENT^^}_HISTORY=/cx-history"
         --mount "type=bind,src=${HOST_WORKSPACE_ENV},dst=/cx-env"
         --env MAMBA_ROOT_PREFIX=/cx-env

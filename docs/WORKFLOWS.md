@@ -46,8 +46,8 @@ a second start is refused. Use the existing workflow identity for continuation.
 The accepted brief, resolved base SHA and new identity are printed and persisted.
 
 To stack a task, add `"reuse": {"workflow": "<previous UUID>"}` to the new brief
-and set `base` to the previous accepted commit. Keep the source worktree until
-the new start succeeds. The source must be completed or cancelled, idle, owned by
+and set `base` to the previous accepted commit. Keep the source worktree or its automatic
+cleanup snapshot until the new start succeeds. The source must be completed or cancelled, idle, owned by
 you, in this project and repository, and clean in tracked files at that commit.
 CX copies Git-ignored files using reflinks where available, with independent
 file copies otherwise. Ordinary untracked files stay behind. CX preserves relative
@@ -58,6 +58,22 @@ rebuilding. Inspect `reuse` in status and
 `worktree-reuse` in events for the source and file count. To permit a fresh
 start if staging fails, set `"optional": true` inside `reuse`. CX records the
 fallback reason. Checkout conflicts still stop initialization.
+
+Set `"cleanup": "on-success"` to archive workflow conversations and remove
+the stopped service after acceptance (after confirmed merge if authorized).
+The default is `none`. Export `CX_WORKFLOW_CLEANUP=on-success` before launching
+cx to set a host default. Explicit brief values take precedence.
+`on-success-delete` requests permanent conversation removal instead of archiving.
+Rebuild the image for these helpers. Failed, blocked, cancelled and uncertain
+workflows retain their resources.
+
+CX removes the clean workflow checkout and local branch only with publication
+evidence for the accepted commit. It first copies ignored files into the
+workflow's private `artifacts` directory so later stacked starts can still
+use `reuse`. Unsupported artifacts or an unpushed commit leave the checkout
+in place. Check `cleanup` in status for retained work and conversation outcomes,
+and `cleanup-service` in events for host removal. The workflow store, snapshot
+and journal persist. Inspect unverified outcomes before manual cleanup.
 
 Change `platform` to `claude` when the main session uses Claude. An optional
 `model` uses the selected profile's actual entitlement. Optional `sandbox` (Codex: `read-only`, `workspace-write`, `danger-full-access`)

@@ -139,6 +139,10 @@ busy result and Sessions refuses to switch conversations. The running
 conversation and its unsent draft stay intact; switch after the command finishes.
 Workflow-owned conversations cannot be archived, restored or deleted from Sessions.
 
+After successful [workflow cleanup](WORKFLOWS.md), use Archived or All to
+find the coordinator and implementers. Expand the group to restore a conversation.
+The explicit `on-success-delete` mode requests deletion and prevents restoration.
+
 ## Archive and Retrieve
 
 Press `a` on a stopped conversation to move it from Active into Archived.

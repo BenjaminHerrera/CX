@@ -207,7 +207,7 @@ class Handler(socketserver.StreamRequestHandler):
             log = service_log(self.server.registry, workflow)
             try:
                 launcher = subprocess.Popen([sys.executable, str(Path(__file__).with_name('cx-watch-launch.py'))]+command,
-                                            env=dict(os.environ, CX_WATCH_HOST_DIR=str(watch_directory)),
+                                            env=dict(os.environ, CX_WORKFLOW_EXIT_ID=workflow, CX_WATCH_HOST_DIR=str(watch_directory)),
                                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log,
                                             start_new_session=True, close_fds=True)
             finally:
@@ -299,6 +299,36 @@ def stored_control(workflow, operation, container_id=None):
     return 0
 
 
+def cleanup_after_exit(registry, workflow):
+    """Run only from the detached host launcher after docker run/start returns."""
+    if not UUID.fullmatch(workflow):
+        raise ValueError('Invalid workflow ID')
+    root = Path(os.environ['CX_WORKFLOW_HOST_STORE'])/'workflows'/workflow
+    if root.resolve() != root.absolute():
+        raise ValueError('Unsafe workflow store path')
+    state = json.loads(read_regular(root/'state.json', 8*1024*1024))
+    brief, cleanup = state.get('brief', {}), state.get('cleanup') or {}
+    accepted, github = state.get('accepted') or {}, state.get('github') or {}
+    if (state.get('id') != workflow or state.get('status') != 'completed'
+            or not cleanup.get('finished') or cleanup.get('mode') != brief.get('cleanup')
+            or brief.get('cleanup') not in ('on-success', 'on-success-delete')
+            or not accepted.get('head') or accepted.get('revision') != state.get('revision')
+            or any(state.get(key) for key in ('active', 'consumer', 'watcher', 'error', 'cancelRequested'))
+            or ('merge' in brief.get('actions', []) and (github.get('merge') or {}).get('head') != accepted['head'])):
+        return
+    try:
+        (root/'cleanup-service.started').touch(mode=0o600, exist_ok=False)
+    except FileExistsError:
+        return
+    try:
+        control(registry, 'cleanup', workflow)
+        outcome = 'removed'
+    except (ValueError, OSError, subprocess.SubprocessError):
+        outcome = 'unverified'
+    with os.fdopen(os.open(root/'events.jsonl', os.O_APPEND | os.O_NOFOLLOW | os.O_WRONLY), 'w') as events:
+        print(json.dumps(dict(kind='cleanup-service', outcome=outcome, at=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()))), file=events)
+
+
 def control(registry, operation, workflow, reconciled=False, cleanup_only=False, abandon_native=False, stop_leftovers=False, revision_options=()):
     if not UUID.fullmatch(workflow) or operation not in ('status', 'events', 'cleanup', 'pause', 'cancel', 'resume', 'recover', 'revise'):
         raise ValueError('Invalid workflow control')
@@ -366,7 +396,7 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
         # Restore the persistent watch socket before starting its existing bind mount.
         log = service_log(registry, workflow, append=True)
         try:
-            subprocess.Popen([sys.executable, str(Path(__file__).with_name('cx-watch-launch.py')), 'docker', 'start', '--attach', row['container']], env=dict(os.environ, CX_WATCH_HOST_DIR=str(Path(registry)/('watch-'+row['instance']))), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log, start_new_session=True)
+            subprocess.Popen([sys.executable, str(Path(__file__).with_name('cx-watch-launch.py')), 'docker', 'start', '--attach', row['container']], env=dict(os.environ, CX_WORKFLOW_EXIT_ID=workflow, CX_WATCH_HOST_DIR=str(Path(registry)/('watch-'+row['instance']))), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log, start_new_session=True)
         finally:
             os.close(log)
         deadline = time.monotonic()+10
@@ -434,6 +464,9 @@ def main():
                 subprocess.Popen([sys.executable, __file__, 'control', str(directory), 'pause', row['id']], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
             except (OSError, ValueError):
                 continue
+        return 0
+    if sys.argv[1:2] == ['after-exit']:
+        cleanup_after_exit(sys.argv[2], sys.argv[3])
         return 0
     if sys.argv[1:2] == ['control-ui']:
         result = control(sys.argv[2], sys.argv[3], sys.argv[4])

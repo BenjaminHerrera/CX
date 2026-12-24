@@ -261,6 +261,17 @@ os.read(0, 1)
                 host.control(directory, 'cleanup', B)
                 self.assertEqual(run.call_args.args[0], ['docker', 'rm', cid])
             self.assertTrue(state.exists() and events.exists())
+            with patch.object(host.subprocess, 'run', side_effect=[inspect, SimpleNamespace(returncode=0)]) as run:
+                host.cleanup_after_exit(directory, B)
+                run.assert_not_called()
+                state.write_text(json.dumps(dict(id=B, status='completed', revision=1,
+                    brief=dict(cleanup='on-success'), accepted=dict(head='c'*40, revision=1),
+                    cleanup=dict(mode='on-success', finished=True))))
+                host.cleanup_after_exit(directory, B)
+                host.cleanup_after_exit(directory, B)
+                self.assertEqual(run.call_count, 2)
+                self.assertEqual(run.call_args.args[0], ['docker', 'rm', cid])
+                self.assertEqual(json.loads(events.read_text().splitlines()[-1])['outcome'], 'removed')
             for github in [{'intent': {'kind': 'push'}}, {'writes': [{'outcome': 'unknown'}]}]:
                 state.write_text(json.dumps(dict(id=B, status='cancelled', github=github)))
                 with patch.object(host.subprocess, 'run', return_value=inspect) as run:
