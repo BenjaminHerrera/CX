@@ -166,6 +166,8 @@ SHA-256, with `workspace-path` recording the source. For fresh paths,
 identifies a network Git origin. Scheme, credentials, query, fragment,
 trailing slash and `.git` are discarded. Local absolute, dot-relative and
 `file:///` origins use a canonical local source path in a separate namespace.
+Plain paths preserve literal `#` and `?` characters. In file URLs, encode them
+as `%23` and `%3F` to select the same store.
 Without a supported origin, CX uses the workspace path.
 The plus sign separates these keys from legacy basenames.
 Workflow services inherit the exact session mount. New registry entries

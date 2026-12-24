@@ -261,13 +261,27 @@ repository_store() {
     [[ -e "$workspace/.git" ]] || return 1
     url="$(git -C "$workspace" config --local --get remote.origin.url 2>/dev/null)" || return 1
     # Never print the raw URL. Keep local origins distinct from network hosts.
-    url="${url%%[?#]*}"
+    if [[ "$url" =~ ^(https?|ssh|git|git\+ssh|file):// ]]; then
+        url="${url%%[?#]*}"
+    fi
     if [[ "$url" =~ ^(https?|ssh|git|git\+ssh)://([^/]+)/(.+)$ ]]; then
         host="${BASH_REMATCH[2]##*@}"
         path="${BASH_REMATCH[3]}"
     elif [[ "$url" == /* || "$url" == file:///* || "$url" == ./* || "$url" == ../* ]]; then
         host=local+
-        path="${url#file://}"
+        path="$url"
+        if [[ "$url" == file:///* ]]; then
+            # Decode URL escapes once. Plain paths already contain literal bytes.
+            local remaining="${url#file://}" byte
+            path=""
+            while [[ "$remaining" =~ ^([^%]*)%([[:xdigit:]]{2})(.*)$ ]]; do
+                [[ "${BASH_REMATCH[2]}" != 00 ]] || return 1
+                printf -v byte '%b' "\x${BASH_REMATCH[2]}"
+                path+="${BASH_REMATCH[1]}$byte"
+                remaining="${BASH_REMATCH[3]}"
+            done
+            path+="$remaining"
+        fi
         [[ "$path" == /* ]] || path="$workspace/$path"
         path="$(realpath -m -- "$path")" || return 1
     elif [[ "$url" != *://* && "$url" =~ ^([^/:]+):(.+)$ ]]; then

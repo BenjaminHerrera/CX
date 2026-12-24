@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -338,6 +338,23 @@ for (const [edition, launcher] of [['portable',path.join(fixture,'cx')],['instal
     invoke([second]);
     const mount='src='+automatic.match(/Path: (.*)/)[1]+',dst=/cx-env';
     contains(lastRun(),mount);
+    const local=path.join(temp,edition+' local');
+    run('git',['init','-q',local]);
+    const resolveOrigin=url=>{
+      run('git',['-C',local,'config','remote.origin.url',url]);
+      const result=which(local);
+      assert.match(result,/Rule: origin/);
+      return result;
+    };
+    const stores=new Set();
+    for (const suffix of ['#one','#two','?one','?two']) {
+      const source=path.join(temp,'repo space'+suffix);
+      const store=resolveOrigin(source);
+      assert.equal(resolveOrigin('../repo space'+suffix),store);
+      assert.equal(resolveOrigin(pathToFileURL(source).href+'?query#fragment'),store);
+      stores.add(store);
+    }
+    assert.equal(stores.size,4);
     const adopt=['env','adopt',first,'--repo','--keep-old'];
     assert.match(invoke(adopt,{},false).stderr,/--use-existing/);
     invoke([...adopt,'--use-existing']);
