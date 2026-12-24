@@ -439,7 +439,7 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
 
 
 def snapshots(store, all_projects, identity):
-    from cx_workflows import workflow_summary, display_text
+    from cx_workflows import workflow_summary, output_lines
 
     def directories(parent, pattern):
         try:
@@ -472,8 +472,7 @@ def snapshots(store, all_projects, identity):
                     raise SystemExit('cx: too many workflows to display')
                 if identity:
                     output = json.loads(read_regular(root/'output.json', 32768))
-                    if output.get('action') and output['action'] == (state.get('active') or {}).get('id'):
-                        tail = [display_text(line, 512) for line in output['text'].splitlines()[-20:]]
+                    tail = output_lines(output, (state.get('active') or {}).get('id'), row['workerId'])
             except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
                 continue
     if identity and len(rows) != 1:

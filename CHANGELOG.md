@@ -5,6 +5,8 @@
 Planned for v2.4.0 (CX-25 issue workflows). The version and release heading are set
 during owner-authorized release preparation.
 
+- List and watch workflows with `cx workflows` and expand workflow trees in
+  Sessions to view worker output without resuming conversations.
 - Opt into successful workflow cleanup to archive conversations and remove
   stopped services and clean published checkouts while preserving reusable artifacts.
 - Reuse ignored build artifacts from an accepted workflow at the same commit

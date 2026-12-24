@@ -110,31 +110,88 @@ def read_projections(directory, context):
         return []
 
 
-def grouped(native, projections, expanded, predicate, sort_key, reverse=False):
+def grouped(native, projections, expanded, predicate, sort_key, reverse=False, searching=False):
     sources = {(r['agent'], r['id']): r for r in native if r.get('kind') != 'workflow'}
-    membership = set()
-    groups = []
+    membership = {(s['agent'], s['id']) for w in projections for s in w['sessions'] if s.get('id')}
+    groups = {}
     for workflow in projections:
+        agent, wid = workflow['platform'], workflow['id']
+        context = workflow.get('context')
+        archived = workflow.get('archived') is True
+        status = workflow['status']
+        common = dict(phase=display_text(workflow.get('phase', ''), 32),
+                      started=workflow.get('authorizedAt'),
+                      ended=workflow.get('reportedAt') if status in ('completed', 'cancelled') else None)
+        header = dict(kind='workflow', archived=archived, agent=agent, id=wid,
+                      name=workflow.get('title', wid), project='', updated=workflow.get('updated', 0),
+                      status=status, summary=workflow.get('summary', ''), recovery=workflow.get('recovery', ''),
+                      sessions=workflow['sessions'], delivery=workflow.get('delivery', 'awaiting-user-interaction'),
+                      parent_delivery=workflow.get('parent'), unread=workflow.get('unread', False),
+                      notice=workflow.get('notice'), workflow_context=context, **common)
         children = []
         for session in workflow['sessions']:
-            if session.get('id') is None:
+            identity = session.get('id') or session.get('nativeId')
+            role = session.get('role', '')
+            source = sources.get((agent, session.get('id')))
+            if not identity and not session.get('actionId'):
                 continue
-            key = session['agent'], session['id']
-            membership.add(key)
-            if key in sources:
-                child = dict(sources[key], workflow_owned=workflow['status'] not in ('completed', 'cancelled'), workflow=workflow['id'], role=session.get('role', ''), workflow_status=session.get('status', ''), workflow_context=workflow.get('context'))
-                children.append(child)
-        parent = dict(kind='workflow', archived=workflow.get('archived') is True, agent=workflow['platform'], id=workflow['id'], name=workflow.get('title', workflow['id']), project='', updated=workflow.get('updated', 0), status=workflow['status'], summary=workflow.get('summary', ''), recovery=workflow.get('recovery', ''), sessions=workflow['sessions'], delivery=workflow.get('delivery', 'awaiting-user-interaction'), parent_delivery=workflow.get('parent'), unread=workflow.get('unread', False), notice=workflow.get('notice'), workflow_context=workflow.get('context'))
-        if predicate(parent) or any(predicate(child) for child in children):
-            groups.append((parent, children))
-    groups += [(row, []) for key, row in sources.items() if key not in membership and predicate(row)]
-    groups.sort(key=lambda group: sort_key(group[0]), reverse=reverse)
+            placeholder = dict(agent=agent, id=identity or session['actionId'], name=role+' '+str(identity or '')[:8],
+                               updated=header['updated'], project='')
+            child = dict(source or placeholder, workflow_owned=status not in ('completed', 'cancelled'),
+                         workflow=wid, role=role, workflow_status=session.get('status', status),
+                         workflow_context=context, archived=archived, depth=1 if role == 'coordinator' else 2,
+                         view_only=not source or role in ('implementer', 'reviewer', 'subagent', 'worker'),
+                         participant=identity, **common)
+            if role == 'coordinator':
+                child['details'] = header
+                child['unread'] = header['unread']
+                child['task'] = header['name']
+            children.append(child)
+        if not predicate(header) and not any(map(predicate, children)):
+            continue
+        starter = agent, workflow.get('startingSession')
+        owner = sources.get(starter) if isinstance(starter[1], str) and starter not in membership else None
+        if owner and bool(owner.get('archived')) == archived and any(c['depth'] == 1 for c in children):
+            root = dict(owner, tree=starter, workflow_status=status, **common)
+            root, branch = groups.setdefault(starter, (root, []))
+            root['unread'] = root.get('unread') or header['unread']
+            branch.extend(sorted(children, key=lambda c: c['depth']))
+        else:
+            header['tree'] = wid
+            groups[context, wid, 'workflow'] = header, sorted(children, key=lambda c: c['depth'])
+    for key, row in sources.items():
+        if key not in membership and key not in groups and predicate(row):
+            groups[key] = row, []
     result = []
-    for parent, children in groups:
+    for parent, children in sorted(groups.values(), key=lambda pair: sort_key(pair[0]), reverse=reverse):
         result.append(parent)
-        if parent.get('kind') == 'workflow' and parent['id'] in expanded:
-            result += sorted(children, key=sort_key, reverse=reverse)
+        if searching or parent.get('tree') in expanded:
+            result.extend(children)
     return result
+
+
+def output_lines(output, action, participant):
+    if (not action or not participant or not isinstance(output, dict) or
+            output.get('action') != action or output.get('participant') != participant or
+            not isinstance(output.get('text'), str)):
+        return []
+    return [display_text(line, 512) for line in output['text'].splitlines()[-20:]]
+
+
+def participant_tail(data_home, row, workflows):
+    context = row.get('workflow_context')
+    root = registry_for(data_home, context)
+    workflow = next((w for w in workflows if w.get('context') == context and w['id'] == row['workflow']), None)
+    if not root or not workflow or not UUID.fullmatch(row['workflow']):
+        return []
+    try:
+        path = root/(row['workflow']+'.tail')
+        if private(path):
+            with path.open('rb') as stream:
+                return output_lines(json.loads(stream.read(32768)), workflow.get('action'), row['participant'])
+    except (OSError, ValueError, RecursionError):
+        pass
+    return []
 
 
 def native_owned(data_home, agent, identity):

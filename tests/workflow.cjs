@@ -657,12 +657,14 @@ await test('pending feedback remains for the coordinator across implementer disp
  delete process.env.CX_FIXTURE_SPOOL;
 });
 await test('public controls bind the selected account, auth mode and platform before mutation',async()=>{
- const keys=['CX_AGENT','CX_ACCOUNT','CX_AUTH_MODE','CODEX_HOME','HOME'];const original=Object.fromEntries(keys.map(key=>[key,process.env[key]]));
+ const keys=['CX_AGENT','CX_ACCOUNT','CX_AUTH_MODE','CODEX_HOME','HOME','CODEX_THREAD_ID'];const original=Object.fromEntries(keys.map(key=>[key,process.env[key]]));
  try{
  process.env.CX_AGENT='codex';process.env.CX_ACCOUNT='account-a';process.env.CX_AUTH_MODE='subscription';
+ process.env.CODEX_THREAD_ID='12345678-1234-4234-8234-123456789abc';
  reset('wait');const briefFile=path.join(temp,'bound-brief.json');fs.writeFileSync(briefFile,JSON.stringify({...baseBrief,task:'bound-account'}));
  const output=console.log;let authorized;console.log=text=>{const value=JSON.parse(text);if(value.id)authorized=value;};try{await workflow.main(['start','--brief',briefFile,'--authorize']);}finally{console.log=output;}
  const id=authorized.id,file=path.join(storage,id,'state.json');const initial=fs.readFileSync(file,'utf8');const inputs=fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8');const bound=JSON.parse(initial);
+ assert.equal(bound.startingSession,process.env.CODEX_THREAD_ID);
  assert.equal(bound.identity.account,'account-a');assert.equal(bound.identity.authMode,'subscription');assert.equal(bound.status,'waiting-for-user');
  for(const [key,changed] of [['CX_ACCOUNT','account-b'],['CX_AUTH_MODE','api-key'],['CX_AGENT','claude'],['CODEX_HOME','/different-native-home'],['HOME','/different-home']]){
  const before=process.env[key];process.env[key]=changed;

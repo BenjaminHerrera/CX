@@ -1196,6 +1196,51 @@ class WorkflowMenuTests(unittest.TestCase):
         menu.handle(b'\r')
         menu.request.assert_called_once_with('rename', agent='codex', id=ID, value='計画')
 
+    def test_workflow_tree_owner_search_archive_and_read_only_tail(self):
+        menu = self.menu
+        worker = '33333333-3333-4333-8333-333333333333'
+        context = 'a'*64
+        root = Path(self.temp.name)/'workflows'
+        root.mkdir(mode=0o700)
+        root = root/context
+        root.mkdir(mode=0o700)
+        workflow = dict(id=OTHER, context=context, action=OTHER, platform='codex', startingSession=ID,
+                        title='Task', status='ready', phase='implement', sessions=[
+                            dict(agent='codex', id=OTHER, role='coordinator'),
+                            dict(agent='codex', id=worker, role='implementer', status='running')])
+        menu.workflows = [workflow]
+        menu.workflows_filter = 'Only'
+        menu.replace([*menu.rows, dict(menu.rows[0], id=worker, name='needle')])
+        self.assertEqual([row['id'] for row in menu.rows], [ID])
+        for key, count in [(b'+', 3), (b'-', 1), (b' ', 3), (b' ', 1)]:
+            menu.handle(key)
+            self.assertEqual(len(menu.rows), count)
+        menu.query = 'needle'
+        menu.apply_filters()
+        self.assertEqual([row.get('depth', 0) for row in menu.rows], [0, 1, 2])
+        display = self.bridge.terminal.display
+        display.resize(30, 23)
+        menu.cursor = 2
+        menu.draw()
+        self.assertIn(' ›     [CX-', '\n'.join(display.pane(menu.owner).screen.display))
+        path = root/(OTHER+'.tail')
+        path.write_text(json.dumps(dict(action=OTHER, participant=worker, text='progress')))
+        path.chmod(0o600)
+        menu.request.reset_mock()
+        menu.handle(b'\r')
+        self.assertEqual(menu.mode, 'tail')
+        self.assertIn('progress', '\n'.join(display.pane(menu.owner).screen.display))
+        menu.handle(b'd')
+        menu.handle(b'q')
+        menu.request.assert_not_called()
+        workflow['archived'] = True
+        menu.apply_filters()
+        self.assertFalse(menu.rows)
+        menu.status_filter = 'Archived'
+        menu.apply_filters()
+        self.assertEqual([r.get('depth', 0) for r in menu.rows], [0, 1, 2])
+        self.assertTrue(all(r.get('archived') for r in menu.rows))
+
     def test_group_enter_and_owned_child_never_resume(self):
         self.menu.workflows = [dict(id=OTHER, platform='codex', title='Issue', status='waiting', sessions=[dict(agent='codex', id=ID, role='coordinator', status='waiting')])]
         self.menu.replace(self.menu.rows)

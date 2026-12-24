@@ -53,7 +53,7 @@ class WorkflowTests(unittest.TestCase):
                 if identity == B:
                     state.update(status='ready', active=dict(id=C, phase='implement'),
                                  sessions=[dict(actionId=C, id=A, role='implementer', status='running')])
-                    output = dict(action=C, text='stale\n'+'line\n'*25+'\x1b[2Jprogress password=hunter2 ghp_0123456789')
+                    output = dict(action=C, participant=A, text='stale\n'+'line\n'*25+'\x1b[2Jprogress password=hunter2 ghp_0123456789')
                     (path/'output.json').write_text(json.dumps(output))
                 (path/'state.json').write_text(json.dumps(state))
             before = {p: p.stat().st_mtime_ns for p in home.rglob('*')}
@@ -70,6 +70,9 @@ class WorkflowTests(unittest.TestCase):
             self.assertIn('progress password=[REDACTED] [REDACTED]', text)
             self.assertNotRegex(text, 'stale|hunter2|ghp_|\x1b')
             self.assertEqual(before, {p: p.stat().st_mtime_ns for p in home.rglob('*')})
+            (home/'named+first'/'workflows'/B/'output.json').write_text(
+                json.dumps(dict(action=C, participant=C, text='dispatcher')))
+            self.assertIn('No current output', run('watch', B))
             master, slave = pty.openpty()
             try:
                 attrs = termios.tcgetattr(slave)
@@ -170,10 +173,11 @@ os.read(0, 1)
             self.assertNotIn('PRIVATE_PAYLOAD', json.dumps(projections))
             native = [dict(agent='claude', id=A, name='coordinator', updated=1), dict(agent='claude', id=C, name='manual', updated=1)]
             rows = grouped(native, projections, {B}, lambda row: True, lambda row: row['name'])
-            self.assertEqual([row['id'] for row in rows], [B, A, C])
+            self.assertEqual([row['id'] for row in rows], [B, A, C, C])
             self.assertEqual(rows[0]['sessions'][1], child)
             self.assertTrue(rows[1]['workflow_owned'])
-            self.assertNotIn('workflow_owned', rows[2])
+            self.assertTrue(rows[2]['view_only'])
+            self.assertNotIn('workflow_owned', rows[3])
             self.assertNotIn('kind', rows[2])
 
     def test_malformed_claude_native_agent_membership_is_not_downgraded_to_history(self):
