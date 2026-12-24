@@ -18,7 +18,14 @@ still does not establish completion or closure of the entire CX-25 issue.
 
 ## Start From a GitHub Issue
 
-Inside the selected CX CLI session, run this from the repository root.
+“Implement #33, use cx-workflow” authorizes the preset described below.
+From the host, `cx workflows issue 33 --project DIR --authorize` starts a
+background service with the managed automation default. Select a specific
+account with `--cli codex --account NAME` or the Claude equivalent. Configure
+GitHub access as for other managed workflows. The host has no parent chat.
+
+Inside an eligible CX owner session, run this from the repository root.
+Omit `--parent-current` for manual status delivery.
 
 ```sh
 cx-workflow issue 33 --authorize --background --parent-current
@@ -67,6 +74,25 @@ lines in the project file. Checks accumulate by name. Only explicit owner
 or issue instructions can lift standing exclusions for releases, version
 changes, wiki publication, deployment, CI or repository settings and
 security-sensitive paths. Issue notes cannot supply executable commands.
+
+Use `--owner '{"closeIssue":false}'` for “don't close the issue” or
+`--owner '{"docs":false}'` for “skip the docs check”. The draft stop completes
+on a confirmed draft at the approved commit. The review stop (`--no-merge`)
+waits for CI and coordinator review. The merge stop leaves the issue open.
+The coordinator still performs review directly in this preview.
+
+### Issue Reports
+
+Read `issueReport` with `cx workflows status ID [PROJECT]` or
+`cx workflows list [PROJECT] --json`. It includes outcome, PR number,
+confirmed merge SHA, completed implementation rounds, latest local check
+counts, CI success, failures and decisions needed. Blocked work and recovery
+include a question. Reconcile uncertain writes before recovery.
+
+Use the parent delivery options below to send bounded JSON notices to the
+dispatching session. Notices include the first failure and question, shortened
+to fit the transport. Check status for details. A dry run asks before work
+begins. Without a registered parent, inspect status or Sessions manually.
 
 ## Start a Local Task
 

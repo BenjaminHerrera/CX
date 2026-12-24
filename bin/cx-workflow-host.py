@@ -118,7 +118,7 @@ def verify_store(row):
 
 
 def clone_command(arguments, name, instance, workflow):
-    boundary = arguments.index('--cx-session')
+    boundary = next(i for i, arg in enumerate(arguments) if arg in ('--cx-session', '--cx-workflow-control'))
     # Docker options precede the image, native arguments follow --cx-session.
     head = arguments[:boundary-1]
     result = []

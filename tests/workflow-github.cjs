@@ -266,6 +266,16 @@ await test('a confirmed push tolerates only the preceding PR head without replay
  await assert.rejects(f.backend.reconcile(f.state),/identity.head disagree/);
  assert.deepEqual(f.world.prHeads,[c]);assert.equal(f.world.pushes,1);
 });
+for (const stopAt of ['draft-pr','review']) await test('issue stop at '+stopAt,async()=>{
+  const f=fixture({existing:false});
+  f.state.preset={plan:{stopAt}};
+  f.state.brief.actions.pop();
+  await f.backend.reconcile(f.state);
+  assert.equal(await f.approve(),stopAt==='draft-pr');
+  if(stopAt==='review'){f.consume();assert(await f.approve());assert(f.state.github.review);}
+  assert.equal(f.state.status,'completed');
+  assert(f.world.draft && !f.world.merged);
+});
 await test('publish creates one marked draft and waits for a new exact-head coordinator review',async()=>{const f=fixture({existing:false});await f.backend.reconcile(f.state);assert.equal(await f.approve(),false);assert.equal(f.world.pushes,1);assert(f.world.pr);assert(f.world.draft);assert(f.world.body.includes('cx-workflow:'+f.state.id));assert(!f.world.merged);f.consume();assert(await f.approve());assert(!f.world.draft);assert(f.world.merged);assert.equal(f.world.requests.filter(x=>x.method==='POST'&&x.url.endsWith('/pulls')).length,1);});
 await test('unknown push and PR outcomes reconcile without duplicate writes or replay',async()=>{const f=fixture({existing:false});await f.backend.reconcile(f.state);f.world.throwPush=true;await assert.rejects(f.approve(),/outcome unknown/);assert.equal(f.state.github.intent.kind,'push');assert.equal(f.world.pushes,1);assert(await f.backend.reconcileIntent(f.state));assert.equal(f.state.github.expectedRemote,a);assert.equal(f.world.pushes,1);const g=fixture({existing:false});await g.backend.reconcile(g.state);g.state.github.intent={id:uuid,kind:'draft-pr',payload:{head:a}};assert.equal(await g.backend.reconcileIntent(g.state),false);assert.equal(g.world.requests.filter(x=>x.method==='POST').length,0);g.world.remote=a;g.world.pr=true;g.world.body='<!-- cx-workflow:'+g.state.id+' -->';assert(await g.backend.reconcileIntent(g.state));});
 await test('lost draft creation response is confirmed once without replay',async()=>{const f=fixture({existing:false});await f.backend.reconcile(f.state);f.world.throwPR=true;await assert.rejects(f.approve(),/draft-pr outcome unknown/);assert.equal(f.state.github.intent.kind,'draft-pr');assert(f.world.pr);assert(await f.backend.reconcileIntent(f.state));assert.equal(f.world.requests.filter(x=>x.method==='POST'&&x.url.endsWith('/pulls')).length,1);});

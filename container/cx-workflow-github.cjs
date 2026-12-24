@@ -220,6 +220,13 @@ function createBackend({execute,git,save,journal,enqueue,redact=value=>value,req
     // Local acceptance is recorded before publishing, and is invalidated by new remote evidence.
     localAccept(state,decision,decision.head);state.status='waiting';save(state);
     await publish(state,decision.head);await reconcile(state);
+    if (state.preset?.plan.stopAt === 'draft-pr') {
+      if (!g.pr || !g.snapshot.draft || g.snapshot.head !== decision.head)
+        throw Error('Expected a confirmed draft PR at the approved head');
+      state.status = 'completed';
+      save(state);
+      return true;
+    }
     if(g.snapshot.head!==decision.head||state.pending.length||!g.snapshot.checks?.successful){state.accepted=null;state.next='review';save(state);return false;}
     if(before!==g.fingerprint){state.accepted=null;state.next='review';save(state);return false;}
     g.review={head:decision.head,revision:state.revision,coordinator:state.coordinator,fingerprint:g.fingerprint,checkGeneration:g.snapshot.checks.generation,feedbackGeneration:g.snapshot.feedbackGeneration,completeIssue:decision.completeIssue===true,at:new Date().toISOString()};state.accepted={...state.accepted,github:g.review};save(state);

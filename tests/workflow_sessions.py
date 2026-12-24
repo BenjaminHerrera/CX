@@ -51,6 +51,9 @@ class WorkflowTests(unittest.TestCase):
                 state = dict(id=identity, brief=dict(task='job-'+identity[:8]),
                              authorizedAt='2026-01-01T00:00:00Z', updated='2026-01-01T01:02:03Z',
                              status='completed', checks=[dict(code=0)], github=dict(pr=23))
+                if identity == A:
+                    state.update(issueReport=dict(outcome='completed', rounds=2, pr=23, mergeSha='a'*40,
+                                                  checks=dict(passed=1), failures=[], decisionsNeeded=[]))
                 if identity == C:
                     state.update(updated='2026-02-01T00:00:00Z')
                 if identity == B:
@@ -64,6 +67,7 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual([r['id'] for r in rows], [B, A])
             self.assertEqual(rows[0]['workerId'], A)
             self.assertEqual(rows[1]['elapsedSeconds'], 3723)
+            self.assertEqual(rows[1]['issueReport']['mergeSha'], 'a'*40)
             self.assertEqual([r['id'] for r in json.loads(run('list', '--all', '--json'))], [B, C, A])
             self.assertRegex(run('list'), r'pass\s+#23')
             self.assertNotIn('job-'+A[:8], run('watch'))

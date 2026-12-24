@@ -5,6 +5,9 @@
 Planned for v2.4.0 (CX-25 issue workflows). The version and release heading are set
 during owner-authorized release preparation.
 
+- Start a managed host workflow with `cx workflows issue NN --authorize`.
+- Receive structured issue reports and questions through parent notices,
+  workflow status and JSON listings.
 - Start a container workflow from a GitHub issue with a coordinator-authored
   brief and a journaled public plan comment.
 - Resolve issue workflow overrides and pause after posting with `--dry-run`.

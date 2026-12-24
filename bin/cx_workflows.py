@@ -393,7 +393,19 @@ def workflow_summary(state, project):
     checks = state.get('checks') or []
     code = checks[-1].get('code') if checks else state.get('lastCheckCode', 'none')
     pr = (state.get('github') or brief.get('github') or {}).get('pr')
-    return dict(project=display_text(project), id=state['id'], shortId=state['id'][:8],
+    report = state.get('issueReport')
+    extra = {}
+    if isinstance(report, dict):
+        counts = report.get('checks') or {}
+        summary = dict(outcome=display_text(status, 32), pr=pr if type(pr) is int else None,
+                       mergeSha=display_text(report['mergeSha'], 64) if report.get('mergeSha') else None,
+                       rounds=report.get('rounds') if type(report.get('rounds')) is int else 0,
+                       checks={key: counts.get(key) if type(counts.get(key)) in (bool, int) else None
+                               for key in ('passed', 'failed', 'ci')})
+        for key in ('failures', 'decisionsNeeded'):
+            summary[key] = [display_text(item, 240) for item in report.get(key, [])[:32]]
+        extra['issueReport'] = summary
+    return dict(**extra, project=display_text(project), id=state['id'], shortId=state['id'][:8],
                 task=task or 'Unknown workflow '+state['id'][:8], state=display_text(status, 32),
                 phase=display_text(active.get('phase') or state.get('next') or '-', 32),
                 updated=display_text(state.get('updated') or state.get('authorizedAt') or '', 40),

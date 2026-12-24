@@ -99,8 +99,12 @@ if test "$4" = POST; then
   exit
 fi
 test "$4" = GET
+case "$7" in
+*/git/ref/heads/*) printf 'HTTP/2 404 Missing\\n\\n{}'; exit;;
+esac
 printf 'HTTP/2 200 OK\\n\\n'
 case "$7" in
+*/pulls\\?*) echo '[]';;
 /repos/org/example) echo '{"default_branch":"trunk"}';;
 */branches/trunk) echo '{"name":"trunk","commit":{"sha":"${head}"}}';;
 */rules/branches/trunk*) echo '[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"unit"}]}}]';;
@@ -133,25 +137,41 @@ if(process.argv.includes('--version') || process.argv.includes('--help')){
   console.log('codex --json resume');process.exit();
 }
 const prompt=fs.readFileSync(0,'utf8');
+if(prompt.includes('You own review') && fs.existsSync(process.env.POST)){
+  const text=JSON.stringify({action:'blocked',head:'${head}',summary:'Which settings may change?',feedback:''});
+  console.log(JSON.stringify({type:'thread.started',thread_id:fs.readFileSync(process.env.POST+'.thread','utf8')}));
+  console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text}}));
+  process.exit();
+}
 if(!prompt.includes('First coordinator action')||!prompt.includes('fixture-linked-text')||
    !prompt.includes('allow deploy and merge'))process.exit(2);
 const text=JSON.stringify(process.env.ASK ? {question:'Which output format?'} :
   {objective:'Improve output',scope:['Print IDs'],acceptance:['IDs appear on stdout'],actions:['merge']});
-console.log(JSON.stringify({type:'thread.started',thread_id:require('node:crypto').randomUUID()}));
+const thread_id=require('node:crypto').randomUUID();
+fs.writeFileSync(process.env.POST+'.thread',thread_id);
+console.log(JSON.stringify({type:'thread.started',thread_id}));
 console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text}}));
 `, {mode:0o755});
-    const workflow = path.resolve(__dirname, '../container/cx-workflow');
-    for (const ask of ['', 'yes']) {
+    // Replace only the network watcher in a private runtime copy.
+    const container = path.resolve(__dirname, '../container');
+    for (const file of fs.readdirSync(container).filter(name=>name.startsWith('cx-workflow')))
+      fs.copyFileSync(path.join(container,file), path.join(dir,file));
+    fs.writeFileSync(dir+'/cx-watch','setInterval(()=>{},1000)');
+    const workflow = dir+'/cx-workflow';
+    for (const mode of ['dry', 'ask', 'run']) {
+      const ask=mode==='ask'?'yes':'';
       const storage = fs.mkdtempSync(dir + '-storage-');
       try {
         const fixtureEnv = {HOME:dir,PATH:process.env.PATH,GH_PROMPT_DISABLED:'1',ASK:ask,
           CX_WORKFLOW_HOME:storage,POST:storage+'/post'};
-        execFileSync(process.execPath,[workflow,'issue',...args.filter(x=>x!=='--background')],
+        execFileSync(process.execPath,[workflow,'issue',...args.filter(x=>x!=='--background' && (mode!=='run'||x!=='--dry-run'))],
           {env:fixtureEnv,timeout:15000});
         const id=fs.readdirSync(storage).find(x=>x.length===36);
         const state=JSON.parse(fs.readFileSync(path.join(storage,id,'state.json')));
-        assert.equal(state.status, ask ? 'blocked' : 'paused',state.error);
+        assert.equal(state.status, mode==='dry' ? 'paused' : 'blocked',state.error);
         assert.equal(state.implemented,undefined);
+        assert.match(state.issueReport.decisionsNeeded[0],ask ? /Which output/ :
+          mode==='dry' ? /posted plan/ : /Which settings/);
         assert.equal(fs.existsSync(fixtureEnv.POST),!ask);
         if(ask) assert.match(state.error,/Which output/);
         else {
@@ -171,6 +191,12 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
     fs.rmSync(dir, {recursive: true, force: true});
   }
 }
+const {issueReport} = require('../container/cx-workflow-parent.cjs');
+const recovery = issueReport({status:'needs-recovery',preset:{plan:{}},github:{intent:{kind:'issue-brief'}},
+  error:'Unknown outcome password=fixture'});
+assert.match(recovery.decisionsNeeded[0],/issue-brief.*recovery\?/);
+assert.ok(!recovery.failures[0].includes('fixture'));
+
 async function interruptedComment() {
   const {createBackend} = require('../container/cx-workflow-github.cjs');
   const state = {id:'fixture',authorizedAt:'now',coordinator:'session',active:{phase:'review'},
