@@ -778,6 +778,55 @@ function followupWatch(file,parentDone,childrenDone,stop,grace=60000,interval=30
   },interval);
   return ()=>{closed=true;clearInterval(poll);clearTimeout(deadline);};
 }
+// Bind display text to the action and the children admitted by native start
+// observation. Dispatcher prose and unlabelled events cannot stand in for a child.
+function nativeOutput(state,participant,dispatch){
+  const action=state.active.id,tails=new Map();
+  function publish(id,message){
+    if(!id||typeof message!=='string'||!message)return;
+    const text=((tails.get(id)||'')+redact(message)+'\n').slice(-4096);
+    tails.set(id,text);
+    const output=dispatch?{action,children:Array.from(tails,([participant,text])=>({participant,text}))}
+                         :{action,participant:id,text};
+    try{
+      atomic(path.join(location(state.id),'output.json'),output);
+      const registry=state.identity?.projectionHome;
+      if(registry)atomic(path.join(registry,state.id+'.tail'),output);
+    }
+    catch{} // A display failure must not interrupt a native action.
+  }
+  return event=>{
+    if(state.active?.id!==action||participant.actionId!==action)return;
+    const spawn=state.active.nativeSpawn;
+    const children=dispatch?(spawn?.children||[{nativeId:spawn?.child,toolUseId:spawn?.toolUseId}]):[];
+    function child(field,value){
+      if(!value||typeof value!=='string')return;
+      const matches=children.filter(row=>row[field]===value);
+      if(matches.length===1&&matches[0].nativeId!==participant.id)return matches[0].nativeId;
+    }
+    if(state.brief.platform==='claude'){
+      if(event.session_id!==participant.id)return;
+      if(!dispatch&&event.type==='result')return publish(participant.id,event.result);
+      if(event.type!=='assistant'||!Array.isArray(event.message?.content))return;
+      const id=dispatch?child('toolUseId',event.parent_tool_use_id):participant.id;
+      if(!id||(!dispatch&&event.parent_tool_use_id!=null)||(event.agent_id!=null&&event.agent_id!==id))return;
+      for(const block of event.message.content)if(block?.type==='text')publish(id,block.text);
+    }else if(event.type==='item.completed'){
+      const item=event.item;
+      if(item?.type==='agent_message'){
+        const thread=event.thread_id??item.thread_id;
+        if(item.thread_id!=null&&item.thread_id!==thread)return;
+        if(dispatch)publish(child('nativeId',thread),item.text);
+        else if(thread==null||thread===participant.id)publish(participant.id,item.text);
+      }else if(dispatch&&item?.type==='collab_tool_call'&&item.sender_thread_id===participant.id&&item.status==='completed'){
+        for(const {nativeId} of children){
+          const result=item.agents_states?.[nativeId];
+          if(result?.status==='completed')publish(child('nativeId',nativeId),result.message);
+        }
+      }
+    }
+  };
+}
 async function native(state, role, context, signal) {
   assertIdentity(state);
   const coordinating=['coordinator','dispatcher'].includes(role),cli=state.brief.platform,resume=coordinating&&state.coordinator;
@@ -786,20 +835,7 @@ async function native(state, role, context, signal) {
   let closeStart=root&&cli==='codex'?workflowSessions.beginNative({root,workflowId:state.id,actionId:state.active.id}):null;
   const batchMembers=new Map(),batchResults=new Map();let batchPending=Promise.resolve(),observeBatch;
   let stopWatch,cutoff=false;
-  // Publish only assistant text, never native protocol records, tool I/O or reasoning.
-  let tail='';
-  function showMessage(message){
-    if(typeof message!=='string'||!message)return;
-    tail=(tail+redact(message)+'\n').slice(-4096);
-    if(!participant.id)return;
-    const output={action:state.active.id,participant:participant.id,text:tail};
-    try{
-      atomic(path.join(location(state.id),'output.json'),output);
-      const registry=state.identity?.projectionHome;
-      if(registry)atomic(path.join(registry,state.id+'.tail'),output);
-    }
-    catch{} // A display failure must not interrupt a native action.
-  }
+  const showOutput=nativeOutput(state,participant,role==='dispatcher');
   let stream='',observed=null,spawnFile,spawnConfig,spawnChild,claudeProtocol,childTimer,claudeToolResult,claudeResult,claudePollError,claudeFail;
   const observe=id=>{
     if(!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(id||''))throw Error('Native session identity unavailable');
@@ -857,9 +893,7 @@ async function native(state, role, context, signal) {
         };
         claudeProtocol=nativeClaude.protocol({file:spawnFile,input:prompt(state,role,context),onEvent:event=>{
           observeChild();
-          if(event.type==='assistant'&&!event.parent_tool_use_id&&Array.isArray(event.message?.content)){
-            for(const block of event.message.content)if(block.type==='text')showMessage(block.text);
-          }
+          showOutput(event);
           if(event.type==='system'&&event.subtype==='init'&&event.parent_tool_use_id===null)observe(event.session_id);
           if(role==='dispatcher'&&event.type==='user'&&event.parent_tool_use_id===null&&event.tool_use_result?.agentId){if(spawnConfig.batch){const key=event.tool_use_result.agentId;if(batchResults.has(key))throw Error('Duplicate concurrent foreground result');batchResults.set(key,event);}else{if(claudeToolResult)throw Error('Multiple Claude foreground child results');claudeToolResult=event;}}
           if(event.type==='result'){if(claudeResult)throw Error('Multiple Claude parent results');claudeResult=event;observe(event.session_id);if(role==='dispatcher'&&event.subtype==='success'&&event.is_error===false){state.active.nativeSpawn.parentCompleted=true;state.active.nativeSpawn.waitObserved=spawnConfig.batch?batchResults.size===2:!!claudeToolResult;save(state);}}
@@ -888,7 +922,7 @@ async function native(state, role, context, signal) {
       if(cli!=='codex')return;stream+=chunk;
       while(stream.includes('\n')){const end=stream.indexOf('\n'),line=stream.slice(0,end);stream=stream.slice(end+1);if(!line)continue;
         let event;try{event=JSON.parse(line);}catch{throw Error('Invalid native session event');}
-        if(event.type==='item.completed'&&event.item?.type==='agent_message')showMessage(event.item.text);
+        showOutput(event);
         if(event.type==='thread.started')observe(event.thread_id);
         if(role==='dispatcher'&&event.type==='item.completed'&&event.item?.type==='collab_tool_call'){
           const item=event.item;if(item.sender_thread_id!==state.coordinator)throw Error('Native dispatch sender changed');
@@ -914,7 +948,7 @@ async function native(state, role, context, signal) {
     if(cli==='codex'){
       for(const line of response.out.split('\n').filter(Boolean)){const item=JSON.parse(line);if(item.type==='thread.started')session=item.thread_id;if(item.type==='item.completed'&&item.item?.type==='agent_message')text=item.item.text;if(item.type==='turn.failed'||item.type==='error')throw Error('Native turn failed');}
       if(!observed)observe(session);
-    }else{const result=claudeProtocol?claudeResult:JSON.parse(response.out);if(!result||result.is_error||claudeProtocol&&(result.type!=='result'||result.subtype!=='success'||result.is_error!==false))throw Error('Native turn failed');observe(result.session_id);text=result.result;if(!claudeProtocol)showMessage(text);}
+    }else{const result=claudeProtocol?claudeResult:JSON.parse(response.out);if(!result||result.is_error||claudeProtocol&&(result.type!=='result'||result.subtype!=='success'||result.is_error!==false))throw Error('Native turn failed');observe(result.session_id);text=result.result;if(!claudeProtocol)showOutput(result);}
     if(role==='dispatcher'){
       // On a forced Codex exit only the stable native history can establish
       // parent completion. Do not set parentCompleted until all proofs pass.
@@ -1546,5 +1580,5 @@ async function main(args) {
   }
   throw Error('Unknown workflow command');
 }
-module.exports={cleanupSuccess,withShutdownGuard,redact,shortTemp,actionTiming,checkTiming,nativeFailure,environState,stopLeftovers,batchArguments,captureIdentity,validateBrief,prompt,accept,enqueue,native,capabilities,execute,groupAlive,run,main,revisionUI,briefDigest};
+module.exports={nativeOutput,cleanupSuccess,withShutdownGuard,redact,shortTemp,actionTiming,checkTiming,nativeFailure,environState,stopLeftovers,batchArguments,captureIdentity,validateBrief,prompt,accept,enqueue,native,capabilities,execute,groupAlive,run,main,revisionUI,briefDigest};
 if(require.main===module)main(process.argv.slice(2)).catch(error=>{console.error('cx-workflow: '+(process.argv[2]==='revision-ui'?'Sessions revision unavailable; inspect/reconcile before a fresh preview':redact(error.message)));process.exitCode=1;});

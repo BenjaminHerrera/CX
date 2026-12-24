@@ -471,7 +471,7 @@ def snapshots(store, all_projects, identity):
                 if len(rows) > 1024:
                     raise SystemExit('cx: too many workflows to display')
                 if identity:
-                    output = json.loads(read_regular(root/'output.json', 32768))
+                    output = json.loads(read_regular(root/'output.json', 65536))
                     tail = output_lines(output, (state.get('active') or {}).get('id'), row['workerId'])
             except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
                 continue

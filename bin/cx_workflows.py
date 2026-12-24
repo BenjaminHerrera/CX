@@ -171,10 +171,15 @@ def grouped(native, projections, expanded, predicate, sort_key, reverse=False, s
 
 
 def output_lines(output, action, participant):
-    if (not action or not participant or not isinstance(output, dict) or
-            output.get('action') != action or output.get('participant') != participant or
-            not isinstance(output.get('text'), str)):
+    if not action or not participant or not isinstance(output, dict) or output.get('action') != action:
         return []
+    children = output.get('children', [output])
+    if not isinstance(children, list) or len(children) > 2:
+        return []
+    matches = [row for row in children if isinstance(row, dict) and row.get('participant') == participant]
+    if len(matches) != 1 or not isinstance(matches[0].get('text'), str):
+        return []
+    output = matches[0]
     return [display_text(line, 512) for line in output['text'].splitlines()[-20:]]
 
 
@@ -188,7 +193,7 @@ def participant_tail(data_home, row, workflows):
         path = root/(row['workflow']+'.tail')
         if private(path):
             with path.open('rb') as stream:
-                return output_lines(json.loads(stream.read(32768)), workflow.get('action'), row['participant'])
+                return output_lines(json.loads(stream.read(65536)), workflow.get('action'), row['participant'])
     except (OSError, ValueError, RecursionError):
         pass
     return []
