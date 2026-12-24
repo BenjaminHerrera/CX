@@ -119,8 +119,10 @@ function cleanupSuccess(state) {
   const root=historyRoot(state);
   for(const id of new Set((state.sessions||[]).filter(row=>row.agent===brief.platform&&row.id).map(row=>row.id))){
     const env={PATH:process.env.PATH,HOME:process.env.HOME,
-      ['CX_SESSION_'+brief.platform.toUpperCase()+'_HISTORY']:root||'',
-      CX_SESSION_CODEX_HOME:process.env.CODEX_HOME||''};
+      ['CX_SESSION_'+brief.platform.toUpperCase()+'_HISTORY']:root||''};
+    // Archive uses stable rollout paths. For deletion the menu creates and
+    // disposes an empty home before linking the managed history itself.
+    if(op==='archive'&&brief.platform==='codex')env.CX_SESSION_CODEX_HOME=process.env.CODEX_HOME||'';
     const result=root&&spawnSync(process.execPath,[path.join(__dirname,'cx-session-menu.mjs')],{
       input:JSON.stringify({op,id,agent:brief.platform}),env,timeout:30000,maxBuffer:65536});
     cleanup.sessions.push({id,outcome:result?.status===0?op:'unverified'});
@@ -247,7 +249,11 @@ function installReuse(stage, tree) {
 }
 
 function validateBrief(brief) {
-  if(brief.cleanup===undefined && process.env.CX_WORKFLOW_CLEANUP)brief.cleanup=process.env.CX_WORKFLOW_CLEANUP;
+  if(brief.cleanup===undefined && process.env.CX_WORKFLOW_CLEANUP){
+    if(!['none','on-success'].includes(process.env.CX_WORKFLOW_CLEANUP))
+      throw Error('CX_WORKFLOW_CLEANUP accepts only none or on-success. Deletion requires an explicit brief setting.');
+    brief.cleanup=process.env.CX_WORKFLOW_CLEANUP;
+  }
   if(brief.cleanup!==undefined&&!['none','on-success','on-success-delete'].includes(brief.cleanup))
     throw Error('Invalid workflow cleanup mode');
   const {reuse} = brief;

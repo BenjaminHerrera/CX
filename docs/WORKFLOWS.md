@@ -62,8 +62,9 @@ fallback reason. Checkout conflicts still stop initialization.
 Set `"cleanup": "on-success"` to archive workflow conversations and remove
 the stopped service after acceptance (after confirmed merge if authorized).
 The default is `none`. Export `CX_WORKFLOW_CLEANUP=on-success` before launching
-cx to set a host default. Explicit brief values take precedence.
-`on-success-delete` requests permanent conversation removal instead of archiving.
+cx to set a host default. The host accepts only `none` or `on-success`.
+Explicit brief values take precedence. Permanent conversation removal requires
+`"cleanup": "on-success-delete"` in the brief.
 Rebuild the image for these helpers. Failed, blocked, cancelled and uncertain
 workflows retain their resources.
 

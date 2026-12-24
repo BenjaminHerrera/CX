@@ -7,7 +7,7 @@ const {spawnSync,spawn}=require('node:child_process');
 const {randomUUID}=require('node:crypto');
 // Hermetic identity: the developer's selected platform/account/native homes must
 // not change fixture results. Individual tests set these explicitly when needed.
-for(const name of ['CX_AGENT','CX_ACCOUNT','CX_AUTH_MODE','CX_DATA_HOME','CODEX_HOME','CODEX_SQLITE_HOME','CLAUDE_CONFIG_DIR','CX_WORKFLOW_ID','CX_WORKFLOW_CONTEXT','CX_WORKFLOW_CODEX_HISTORY','CX_WORKFLOW_CLAUDE_HISTORY','CX_WORKFLOW_PROJECTION_DIR','CX_WORKFLOW_NATIVE_ADAPTER','CX_WORKFLOW_HOST_SOCKET'])delete process.env[name];
+for(const name of ['CX_WORKFLOW_CLEANUP','CX_AGENT','CX_ACCOUNT','CX_AUTH_MODE','CX_DATA_HOME','CODEX_HOME','CODEX_SQLITE_HOME','CLAUDE_CONFIG_DIR','CX_WORKFLOW_ID','CX_WORKFLOW_CONTEXT','CX_WORKFLOW_CODEX_HISTORY','CX_WORKFLOW_CLAUDE_HISTORY','CX_WORKFLOW_PROJECTION_DIR','CX_WORKFLOW_NATIVE_ADAPTER','CX_WORKFLOW_HOST_SOCKET'])delete process.env[name];
 const workflow=require('../container/cx-workflow');
 const temp=fs.mkdtempSync(path.join(process.env.CX_TEST_TMP || os.tmpdir(),'cx-workflow-test-'));
 const storage=path.join(temp,'state');fs.mkdirSync(storage,{mode:0o700});
@@ -522,6 +522,63 @@ await test('cleanup requires successful publication for Git removal and archives
  assert.equal(state.cleanup.branch,'kept');
  assert.deepEqual(fs.readdirSync(path.join(history,'cx-archive')),[id+'.json']);
  assert.equal(fs.readFileSync(path.join(storage,state.id,'events.jsonl'),'utf8').match(/cleanup-finished/g).length,1);
+});
+await test('permanent cleanup requires explicit brief authorization',async()=>{
+ try{
+   process.env.CX_WORKFLOW_CLEANUP='on-success-delete';
+   assert.throws(()=>workflow.validateBrief({...baseBrief}),/CX_WORKFLOW_CLEANUP/);
+   assert.equal(workflow.validateBrief({...baseBrief,cleanup:'none'}).cleanup,'none');
+   process.env.CX_WORKFLOW_CLEANUP='on-success';
+   assert.equal(workflow.validateBrief({...baseBrief}).cleanup,'on-success');
+   assert.equal(workflow.validateBrief({...baseBrief,cleanup:'on-success-delete'}).cleanup,'on-success-delete');
+ }finally{delete process.env.CX_WORKFLOW_CLEANUP;}
+});
+await test('managed Codex cleanup archives and deletes exact IDs with separate helper homes',async()=>{
+ const history=path.join(temp,'managed-history'),home=path.join(temp,'managed-home'),tools=path.join(temp,'history-bin');
+ const id=randomUUID(),other=randomUUID(),file='rollout-2026-01-01T00-00-00-'+id+'.jsonl';
+ for(const dir of [history,home,tools])fs.mkdirSync(dir);
+ for(const name of ['sessions','archived_sessions','thread-writer-locks','history.jsonl','session_index.jsonl']){
+   const target=path.join(history,name);
+   if(name.endsWith('.jsonl'))fs.writeFileSync(target,'');else fs.mkdirSync(target);
+   fs.symlinkSync(target,path.join(home,name));
+ }
+ fs.writeFileSync(path.join(history,'sessions',file),JSON.stringify({type:'session_meta',payload:{id}})+'\n');
+ const log=path.join(tools,'calls');
+ fs.writeFileSync(path.join(tools,'codex'),`#!/usr/bin/env node
+const fs=require('node:fs'),path=require('node:path'),home=process.env.CODEX_HOME;
+const thread={id:'${id}',path:path.join(home,'sessions','${file}')};
+require('node:readline').createInterface({input:process.stdin}).on('line',line=>{
+ const {id,method,params}=JSON.parse(line);
+ if(id===undefined)return;
+ let result={};
+ if(method==='thread/list')result={data:params.archived?[]:[thread]};
+ if(method==='thread/read')result={thread:fs.existsSync(path.join(__dirname,'wrong'))?{...thread,id:'${other}'}:thread};
+ if(['thread/archive','thread/delete'].includes(method))
+   fs.appendFileSync(path.join(__dirname,'calls'),JSON.stringify([method,params.threadId,home])+'\\n');
+ console.log(JSON.stringify({id,result}));
+});
+`,{mode:0o700});
+ const original=process.env.PATH;
+ process.env.PATH=tools+':'+original;
+ process.env.CODEX_HOME=home;process.env.CX_WORKFLOW_CODEX_HISTORY=history;
+ try{
+   for(const [cleanup,outcome] of [['on-success','archive'],['on-success-delete','remove'],['on-success-delete','unverified']]){
+     if(outcome==='unverified')fs.writeFileSync(path.join(tools,'wrong'),'');
+     const state=fixture({...baseBrief,cleanup});
+     Object.assign(state,{status:'completed',accepted:{head,revision:1},sessions:[{agent:'codex',id}]});
+     workflow.cleanupSuccess(state);
+     assert.deepEqual(state.cleanup.sessions,[{id,outcome}]);
+     const last=JSON.parse(fs.readFileSync(path.join(storage,state.id,'events.jsonl'),'utf8').trim().split('\n').at(-1));
+     assert.equal(last.unverified,outcome==='unverified'?1:0);
+   }
+   const calls=fs.readFileSync(log,'utf8').trim().split('\n').map(line=>JSON.parse(line));
+   assert.deepEqual(calls.map(call=>call.slice(0,2)),[['thread/archive',id],['thread/delete',id]]);
+   assert.equal(calls[0][2],home);
+   assert(!fs.existsSync(calls[1][2]));
+   assert(fs.existsSync(path.join(home,'sessions',file)));
+ }finally{
+   process.env.PATH=original;delete process.env.CODEX_HOME;delete process.env.CX_WORKFLOW_CODEX_HISTORY;
+ }
 });
 await test('task ownership prevents duplicate coordinator starts',async()=>{
  reset();const briefFile=path.join(temp,'brief.json');fs.writeFileSync(briefFile,JSON.stringify({...baseBrief,task:'unique-start'}));
