@@ -111,6 +111,10 @@ CX_ENV_NAME=tools cx "$HOME/projects/app"
 
 Installed data defaults to `~/.local/share/cx/data`; environments default to
 `~/.local/share/cx/environments`. Portable mode uses `bundle/data` and
-`bundle/data/environments`. Workspace environment associations use the host
-project's canonical absolute path. Moving that project selects a different
-environment store; moving only the portable bundle does not.
+`bundle/data/environments`. Within one environment home, new clones with the
+same network origin share a store. Commit `store = app` in `.cx/env` or
+launch both paths with `CX_ENV_STORE=app` to share by name, including
+after moving a checkout. Check each path with `cx env which PROJECT`.
+Existing path stores stay selected unless overridden or explicitly
+adopted with `cx env adopt PROJECT --repo --keep-old`.
+See [usage](USAGE.md) for existing targets and sharing precautions.

@@ -157,9 +157,20 @@ These five settings also reach checks. Cargo keeps its temporary home because
 `CARGO_HOME` can contain credentials and configuration alongside registry and
 Git data. Use [cx cache clear](USAGE.md#share-package-downloads) on the host.
 
-Local environment stores are keyed by a sanitized project basename and the
-first 16 hexadecimal digits of SHA-256 of its canonical absolute path.
-`workspace-path` records the source path, `active` stores the selected name,
+Under `CX_ENV_HOME`, `CX_ENV_STORE` then `.cx/env` select `named+NAME`.
+A host adoption record (`adopt+` plus the full canonical path SHA-256)
+pins a target ahead of automatic lookup. Existing path directories keep
+their sanitized basename and first 16 hex digits of the canonical path
+SHA-256, with `workspace-path` recording the source. For fresh paths,
+`repo+` plus SHA-256 of lowercase host and case-sensitive repository path
+identifies a network Git origin. Scheme, credentials, query, fragment,
+trailing slash and `.git` are discarded. Local absolute, dot-relative and
+`file:///` origins use a canonical local source path in a separate namespace.
+Without a supported origin, CX uses the workspace path.
+The plus sign separates these keys from legacy basenames.
+Workflow services inherit the exact session mount. New registry entries
+record the selection rule and path digest, checked against the resolved store and Docker
+mount before recovery or resume. In each store, `active` holds the selection,
 and `envs/` holds Micromamba environments. A new environment is never created
 automatically. SSH host selection does not create a separate remote
 Micromamba store or install packages on the server.

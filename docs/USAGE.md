@@ -279,8 +279,37 @@ cx-env list
 cx-env path
 ```
 
-Each canonical primary workspace path gets its own Micromamba root, mounted
-at `/cx-env`. The default environment name is `default`; the name can be
+On the host, inspect where a project will mount its Micromamba root at
+`/cx-env` before starting a session.
+
+```bash
+cx env which /path/to/project
+CX_ENV_STORE=app cx /path/to/project
+```
+
+The host override wins. To share across clones by default, commit a plain
+`.cx/env` containing `store = app`. Names follow the environment name rules
+below. Unknown keys produce a warning. Otherwise CX honors an explicit
+adoption, keeps an existing path store, or shares by Git origin for fresh
+paths. Projects without a supported origin fall back to their path.
+Only share between trusted checkouts. Each can modify packages, the active
+selection and workflow data used by the others.
+
+To switch an existing path store, first finish its workflows. Run one of
+these commands on the host, omitting PROJECT for the current directory.
+
+```bash
+cx env adopt PROJECT --store app --keep-old
+cx env adopt PROJECT --repo --keep-old --use-existing
+```
+
+`--keep-old` is required. The old directory stays intact and CX records
+the new target for this path. Nothing is moved or merged. A new target
+starts empty. If the target already exists, inspect it before opting in
+with `--use-existing`. A conflicting override or project file must be
+removed first. Use the same store when controlling a workflow later.
+
+The default environment name is `default`; the name can be
 selected before an environment exists. Creation is explicit:
 
 ```bash
@@ -326,6 +355,7 @@ permission gate. A human running shell commands controls those changes directly.
 | `CX_DATA_HOME` | `~/.local/share/cx/data` | Managed profiles, shared native history and automation default |
 | `CX_GH_TOKEN_FILE` | Unset | Host token file mounted read-only for `gh` in assistant containers. See [GitHub CLI access](ACCOUNTS.md#github-cli-access). |
 | `CX_CODEX_HOME` | Unset | Explicit legacy Codex home; bypasses managed accounts/history |
+| `CX_ENV_STORE` | Unset | Named store override on the host |
 | `CX_ENV_HOME` | `~/.local/share/cx/environments` | Workspace environment stores |
 | `CX_ENV_NAME` | Saved selection, else `default` | Session environment override |
 | `CX_CONFIG_DIR` | Package `config/` | Directory containing system `config.toml` |

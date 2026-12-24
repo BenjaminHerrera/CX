@@ -318,6 +318,46 @@ check('installation works without Docker and uses installed data defaults',()=>{
   contains(args,`src=${home}/.local/share/cx/data/cache,dst=/cx-cache`);
   contains(args,`src=${prefix}/share/cx/config,dst=/etc/codex,readonly`);
 });
+for (const [edition, launcher] of [['portable',path.join(fixture,'cx')],['installed',path.join(prefix,'bin/cx')]]) {
+  check(edition+' resolves, adopts and mounts stores without retaining origin credentials',()=>{
+    const first=path.join(temp,edition+' first'), second=path.join(temp,edition+' second');
+    const invoke=(args,extra={},ok=true)=>run('bash',[launcher,...args],{env:{...env,CX_CODEX_HOME:path.join(home,'.codex'),...extra},ok});
+    const which=(dir,extra)=>invoke(['env','which',dir],extra).stdout;
+    fs.mkdirSync(first);
+    invoke([first]);
+    const legacy=which(first);
+    assert.match(legacy,/Rule: path/);
+    for (const [dir,url] of [[first,'git@example.org:team/app.git'],[second,'https://user:fixture-password@EXAMPLE.org/team/app']]) {
+      run('git',['init','-q',dir]);
+      run('git',['-C',dir,'remote','add','origin',url]);
+    }
+    assert.equal(which(first),legacy);
+    const automatic=which(second);
+    assert.match(automatic,/Rule: origin/);
+    assert.doesNotMatch(automatic,/fixture-password|example.org/i);
+    invoke([second]);
+    const mount='src='+automatic.match(/Path: (.*)/)[1]+',dst=/cx-env';
+    contains(lastRun(),mount);
+    const adopt=['env','adopt',first,'--repo','--keep-old'];
+    assert.match(invoke(adopt,{},false).stderr,/--use-existing/);
+    invoke([...adopt,'--use-existing']);
+    assert.equal(which(first),automatic.replace('Rule: origin','Rule: adopt'));
+    assert.ok(fs.existsSync(legacy.match(/Path: (.*)/)[1]));
+    fs.mkdirSync(path.join(first,'.cx'));
+    const config=path.join(first,'.cx/env');
+    fs.writeFileSync(config,'unknown=1\nstore = tools\n');
+    assert.match(invoke(['env','which',first]).stderr,/warning/);
+    assert.match(which(first),/named\+tools\nRule: \.cx\/env/);
+    assert.match(which(first,{CX_ENV_STORE:'override'}),/named\+override\nRule: CX_ENV_STORE/);
+    fs.writeFileSync(config,'store=../escape');
+    assert.notEqual(invoke(['env','which',first],{},false).status,0);
+    const third=path.join(temp,edition+' third');
+    fs.mkdirSync(third);
+    invoke([third]);
+    invoke(['env','adopt',third,'--store','tools','--keep-old']);
+    assert.match(which(third),/named\+tools\nRule: adopt/);
+  });
+}
 check('managed upgrades preserve configuration and create a program backup',()=>{
   const config=path.join(prefix,'share/cx/config/config.toml'); fs.appendFileSync(config,'\n# local customization\n');
   bash('install.sh',['--no-build','--prefix',prefix]);

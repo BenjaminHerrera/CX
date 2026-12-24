@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Host-owned workflow handoff. Reuses exact launcher mounts, never exports Docker access."""
 import argparse
+import hashlib
 import json
 import os
 import stat
@@ -99,6 +100,23 @@ def revision_ui(registry, workflow, request):
     return dict(ok=True, id=workflow, revision=response['revision'])
 
 
+def store_identity(store):
+    return hashlib.sha256(os.fsencode(store)).hexdigest()
+
+
+def verify_store(row):
+    if 'store' not in row:  # Existing path-only services predate explicit bindings.
+        return
+    store = os.environ.get('CX_WORKFLOW_HOST_STORE')
+    if not store or row['store'] != store_identity(store):
+        raise ValueError('Workflow environment store changed')
+    template = '{{range .Mounts}}{{if eq .Destination "/cx-env"}}{{json .Source}}{{end}}{{end}}'
+    mounted = subprocess.run(['docker', 'inspect', '--format', template, row['container']],
+                             capture_output=True, text=True, timeout=10)
+    if mounted.returncode or json.loads(mounted.stdout or 'null') != store:
+        raise ValueError('Workflow environment mount changed')
+
+
 def clone_command(arguments, name, instance, workflow):
     boundary = arguments.index('--cx-session')
     # Docker options precede the image, native arguments follow --cx-session.
@@ -180,7 +198,9 @@ class Handler(socketserver.StreamRequestHandler):
             except (OSError, ValueError):
                 selected = None  # Legacy/unmapped services retain all existing controls.
             with os.fdopen(fd, 'w') as output:
-                json.dump(dict(schema=1, id=workflow, instance=instance, container=name, owner=os.environ.get('CX_WORKFLOW_HOST_OWNER'), selected=selected), output)
+                json.dump(dict(schema=1, id=workflow, instance=instance, container=name,
+                               store=store_identity(self.server.store), rule=os.environ.get('CX_WORKFLOW_STORE_RULE'),
+                               owner=os.environ.get('CX_WORKFLOW_HOST_OWNER'), selected=selected), output)
             command = clone_command(self.server.arguments, name, instance, workflow)
             # The watch wrapper remains alive independently, owning its own batch SSH watches.
             watch_directory = self.server.registry/('watch-'+instance)
@@ -300,6 +320,8 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
     row = json.loads(file.read_text())
     if row.get('id') != workflow or not re.fullmatch('[a-f0-9]{32}', row.get('instance', '')) or row.get('container') != 'cx-workflow-'+row['instance']:
         raise ValueError('Invalid workflow service identity')
+    if operation in ('recover', 'resume', 'revise'):
+        verify_store(row)
     template = '{{index .Config.Labels "io.cx.workflow.instance"}} {{.State.Running}}'
     if operation in ('cleanup', 'revise'):
         template += ' {{.Id}}'

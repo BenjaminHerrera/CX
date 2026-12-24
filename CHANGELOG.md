@@ -5,6 +5,8 @@
 Planned for v2.4.0 (CX-25 issue workflows). The version and release heading are set
 during owner-authorized release preparation.
 
+- Share environment stores across clones by origin or name and inspect or
+  adopt stores with `cx env which` and `cx env adopt`.
 - Share package downloads across projects and workflow services. Use
   `CX_CACHE_HOME` to choose storage and `cx cache path` or `cx cache clear` to manage it.
 - Give each workflow check 1800 seconds by default and support

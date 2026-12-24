@@ -457,6 +457,13 @@ sys.exit(int(os.environ.get('FIXTURE_DOCKER_CODE', '0')))
             receipt = json.loads((workflow/'host-service.json').read_text())
             row = json.loads((registry/(B+'.service.json')).read_text())
             self.assertEqual(receipt['instance'], row['instance'])
+            self.assertEqual(row['store'], host.store_identity(store))
+            with patch.dict(os.environ, CX_WORKFLOW_HOST_STORE=str(store)):
+                with patch.object(host.subprocess, 'run', return_value=SimpleNamespace(returncode=0, stdout=json.dumps(str(store)))):
+                    host.verify_store(row)
+                with patch.object(host.subprocess, 'run', return_value=SimpleNamespace(returncode=0, stdout='"/other"')):
+                    with self.assertRaisesRegex(ValueError, 'mount changed'):
+                        host.control(registry, 'recover', B, reconciled=True)
             self.assertTrue(receipt['watchReply'], 'The container reached the live watch socket')
             watch = registry/('watch-'+row['instance'])/'watch.sock'
             self.assertGreater(len(str(watch).encode()), 108)
