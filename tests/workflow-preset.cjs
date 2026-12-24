@@ -140,7 +140,14 @@ set -eu
 test "$GH_PROMPT_DISABLED" = 1
 if test "$4" = POST; then
   case "$7" in
-    */pulls) cat > "$POST.pr"; printf 'HTTP/2 201 OK\\n\\n{"number":34}'; exit;;
+    */pulls)
+      test -s "$POST.sha"
+      if test "$MODE" = rejected; then
+        cat > "$POST.rejected"
+        printf 'HTTP/2 422 Invalid\\n\\n{"message":"Validation Failed","errors":[{"message":"No commits between trunk and task"}]}'
+        exit 1
+      fi
+      cat > "$POST.pr"; printf 'HTTP/2 201 OK\\n\\n{"number":34}'; exit;;
     */issues/34/comments) cat >> "$POST.reviews"; echo >> "$POST.reviews"; printf 'HTTP/2 201 OK\\n\\n{}'; exit;;
   esac
   test "$7" = /repos/org/example/issues/33/comments
@@ -211,7 +218,8 @@ if(process.env.MODE && fs.existsSync(process.env.POST)){
     if(mode==='loop' && round===2 && (!prompt.includes('F1') || !prompt.includes('failedCI')))throw Error('missing feedback');
     const file=process.env.RISK_PATH || 'out';
     fs.mkdirSync(require('node:path').dirname(file),{recursive:true});
-    fs.appendFileSync(file,'id\\n');
+    if(mode==='rejected' && round===2 && !prompt.includes('no commits between'))throw Error('missing 422 feedback');
+    if(mode!=='empty' && !(mode==='rejected' && round===2))fs.appendFileSync(file,'id\\n');
     if(process.env.RECOVER)require('node:child_process').execFileSync('git',['config','--unset','user.name']);
     text='private transcript';
   }else{
@@ -265,7 +273,7 @@ esac`,{mode:0o755});
     fs.writeFileSync(dir+'/npm','#!/bin/sh\ntest "$1" = test\n',{mode:0o755});
     const riskPaths = ['auth.js', 'container/mcp/server.mjs', 'container/cx-watch',
       'bin/cx-watch-launch.py', 'bin/cx-slurm-setup.py', 'private/example.js'];
-    for (const scenario of ['dry', 'ask', 'run','loop','recover','ci','stall',...riskPaths,'tiny']) {
+    for (const scenario of ['dry', 'ask', 'run','empty','rejected','loop','recover','ci','stall',...riskPaths,'tiny']) {
       const mode = riskPaths.includes(scenario) ? 'risk' : scenario === 'recover' ? 'loop' : scenario;
       const full = !['dry','ask','run'].includes(mode);
       const ask=mode==='ask'?'yes':'';
@@ -301,7 +309,19 @@ esac`,{mode:0o755});
         if (full) {
           const reason=state.issueReport.decisionsNeeded[0] || state.error;
           if (['ci','risk','stall'].includes(mode)) assert.equal(state.status,'blocked',reason);
-          if(mode==='risk') {
+          if(mode==='empty'||mode==='rejected') {
+            assert.equal(state.status,'blocked',reason);
+            assert.match(reason,/no new commit/);
+            assert.equal(state.preset.rounds,mode==='empty'?1:2);
+            assert(!state.github.intent);
+            assert.deepEqual(state.github.writes.map(w=>[w.kind,w.outcome]),[
+              ['issue-brief','confirmed'],
+              ...(mode==='empty'?[]:[['push','confirmed'],['draft-pr','rejected']])
+            ]);
+            assert.equal(fs.existsSync(fixtureEnv.POST+'.pushes'),mode==='rejected');
+            assert.equal(fs.existsSync(fixtureEnv.POST+'.pr'),false);
+            assert.equal(fs.existsSync(fixtureEnv.POST+'.reviews'),false);
+          } else if(mode==='risk') {
             assert.equal(state.issueReport.decisionsNeeded[0], 'How should CX review high-risk path ' + scenario + '?');
             assert.equal(fs.existsSync(fixtureEnv.POST+'.pushes'),false);
             assert.equal(fs.existsSync(fixtureEnv.POST+'.pr'),false);
@@ -319,6 +339,8 @@ esac`,{mode:0o755});
             else assert.equal(Object.hasOwn(state,'error'),false);
             assert.deepEqual(state.issueReport.failures,[]);
             const pushes=fs.readFileSync(fixtureEnv.POST+'.pushes','utf8').trim().split('\n');
+            assert(!pushes.includes(head));
+            assert.deepEqual(state.github.writes.slice(0,3).map(w=>w.kind),['issue-brief','push','draft-pr']);
             assert.deepEqual(messages.map(x=>x.body.split('\n')[1]),pushes);
             assert.equal(new Set(messages.map(x=>x.body.split('\n')[1])).size,rounds);
             assert.equal(state.preset.smallChange.used,mode==='tiny');

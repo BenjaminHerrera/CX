@@ -5,6 +5,8 @@
 Planned for v2.4.0 (CX-25 issue workflows). The version and release heading are set
 during owner-authorized release preparation.
 
+- Require a commit beyond the workflow base before pushing or opening a draft PR
+  and return issue presets to implementation when GitHub reports no commits.
 - Derive local tests from simple required CI steps and ask when no test is available.
 - Summarize the issue brief above the expandable JSON plan.
 - Show current HEAD check failures and progress in workflow listings and watch.

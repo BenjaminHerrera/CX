@@ -7,7 +7,7 @@ const {spawn, spawnSync} = require('node:child_process');
 const {randomUUID, createHash} = require('node:crypto');
 const {createInterface} = require('node:readline');
 process.umask(0o077);
-const {validateGitHub,createBackend}=require('./cx-workflow-github.cjs');
+const {validateGitHub,createBackend,NoCommitsError}=require('./cx-workflow-github.cjs');
 const workflowSessions=require('./cx-workflow-sessions.cjs');
 const parentDelivery=require('./cx-workflow-parent.cjs');
 const nativeSpawn=require('./cx-workflow-native-spawn.cjs');
@@ -1069,6 +1069,7 @@ function finishImplementation(state) {
   if (state.preset && state.preset.lastImplementation !== state.active.id) {
     state.preset.rounds = (state.preset.rounds || 0) + 1;
     state.preset.lastImplementation = state.active.id;
+    state.preset.roundStartHead = state.active.head;
   }
   state.implemented = true;
   state.next = 'review';
@@ -1265,9 +1266,16 @@ function changeRisk(state, head) {
 async function reviewIssue(state, backend, head, signal) {
   const p = state.preset;
   const decision = (action, summary, feedback = '') => ({head, action, summary, feedback});
+  if (head === state.base || head === p.roundStartHead)
+    return decision('blocked','Implementation produced no new commit. What should CX implement before publication?');
   const risk = changeRisk(state,head);
   if (risk.sensitive) return decision('blocked','How should CX review high-risk path ' + risk.sensitive + '?');
-  const snapshot = await backend.publishRound(state, head);
+  let snapshot;
+  try { snapshot = await backend.publishRound(state, head); }
+  catch (error) {
+    if (!(error instanceof NoCommitsError)) throw error;
+    return decision('revise',error.message,error.message);
+  }
   const ci = snapshot.checks;
   const context = {head, base: state.base, checks: state.checks, ci,
     issue: JSON.parse(fs.readFileSync(path.join(location(state.id),'issue.json'),'utf8')),
@@ -1476,7 +1484,13 @@ async function run(id) {
             else if(canReviewOnly(state,head) && !reviewOnly){
               state.reviewOnlyHead=head;state.status='ready';state.next='review';
             }
-            else if(backend)await backend.advance(state,decision,{role:'coordinator',localAccept:accept});
+            else if(backend){
+              try { await backend.advance(state,decision,{role:'coordinator',localAccept:accept}); }
+              catch (error) {
+                if (!(error instanceof NoCommitsError)) throw error;
+                state.accepted=null;state.status='blocked';state.error=error.message;
+              }
+            }
             else accept(state,decision,head);
           }
           else if(decision.action==='blocked')state.status='blocked';

@@ -3,11 +3,15 @@
 const {createHash,randomUUID}=require('node:crypto');
 const digest=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const fullSha=value=>typeof value==='string'&&/^[a-f0-9]{40}$/.test(value);
+class NoCommitsError extends Error {}
 class GitHubError extends Error {
-  constructor(message,status,responseMessage){
+  constructor(message,status,response){
     super(message);this.status=status;
     // Retain only the exact signal, never arbitrary server text.
-    this.branchNotProtected=status===404&&responseMessage==='Branch not protected';
+    this.branchNotProtected=status===404&&response?.message==='Branch not protected';
+    const noCommits = text => typeof text === 'string' && /^No commits between\b/i.test(text);
+    this.noCommits = status === 422 && (noCommits(response?.message) ||
+      (Array.isArray(response?.errors) && response.errors.some(row => noCommits(row?.message ?? row))));
   }
 }
 function closingReferences(text){return /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+(?:[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)?#\d+|\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+https:\/\/github\.com\/[^\s]+\/issues\/\d+/i.test(text||'');}
@@ -71,7 +75,7 @@ function createBackend({execute,git,save,journal,enqueue,redact=value=>value,req
     const tracked=method!=='GET'?{workflowId:writingState.id,onSpawn:pid=>{writingState.github.intent.pid=pid;save(writingState);}}:{};
     const response=await request(method,url,body,{signal,...tracked,...options});
     if(!response||!Number.isInteger(response.status))throw new GitHubError('GitHub response unavailable');
-    if(response.status<200||response.status>=300)throw new GitHubError(rejection(method,url,response.status),response.status,response.body?.message);
+    if(response.status<200||response.status>=300)throw new GitHubError(rejection(method,url,response.status),response.status,response.body);
     return response.body;
   }
   async function list(url,field){const rows=[];for(let page=1;page<=20;page++){
@@ -165,7 +169,10 @@ function createBackend({execute,git,save,journal,enqueue,redact=value=>value,req
   async function write(state,kind,payload,operation){if(signal?.aborted||shouldStop())throw Error('Workflow stopped before remote write');const g=state.github;if(g.intent)throw Error('Unresolved GitHub write intent; explicit recovery required');
     g.intent={id:randomUUID(),kind,payload,revision:state.revision,at:new Date().toISOString(),role:'coordinator',coordinator:state.coordinator};save(state);journal(state,'github-write-intent',g.intent);
     writingState=state;try{await operation();}catch(error){
-      if([400,401,403,404,422,429].includes(error.status)){g.writes.push({...g.intent,outcome:'rejected',status:error.status});g.intent=null;save(state);journal(state,'github-write-rejected',{kind,status:error.status});throw Error('GitHub '+kind+' rejected ('+error.status+'); owner decision required');}
+      if([400,401,403,404,422,429].includes(error.status)){g.writes.push({...g.intent,outcome:'rejected',status:error.status});g.intent=null;save(state);journal(state,'github-write-rejected',{kind,status:error.status});
+        if(kind==='draft-pr' && error.noCommits)
+          throw new NoCommitsError('GitHub found no commits between the target and draft branches (422). Add an implementation commit before publishing again.');
+        throw Error('GitHub '+kind+' rejected ('+error.status+'); owner decision required');}
       throw Error('GitHub '+kind+' outcome unknown; explicit reconciliation required, never replay');
     }finally{writingState=null;}
     if(!await reconcileIntent(state)&&!(kind==='merge'&&g.intent?.request&&['pending','enqueued'].includes(g.intent.request.status)))throw Error('GitHub '+kind+' result unconfirmed; explicit recovery required');
@@ -235,11 +242,16 @@ function createBackend({execute,git,save,journal,enqueue,redact=value=>value,req
     g.writes.push({...intent,outcome:'confirmed',confirmedAt:new Date().toISOString()});if(g.writes.length>64)throw Error('Write audit capacity exhausted');g.intent=null;save(state);journal(state,'github-write-confirmed',{id:intent.id,kind:intent.kind});return true;
   }
   async function publish(state,head){const g=state.github;const actual=await remote(state);if(actual!==g.expectedRemote)throw Error('Remote branch advanced outside this workflow; owner reconciliation required');
+    const createDraft = !g.pr && state.brief.actions.includes('draft-pr');
+    if (actual !== head || createDraft) {
+      if (head === state.base) throw new NoCommitsError('Publication requires a commit beyond the accepted base. What should CX implement?');
+      git(state.worktree,['merge-base','--is-ancestor',state.base,head]);
+    }
     if(actual!==head){requireAction(state,'push');if(actual)git(state.worktree,['merge-base','--is-ancestor',actual,head]);
       const url=git(state.worktree,['remote','get-url','origin']);const allowed=['https://github.com/'+g.repository,'https://github.com/'+g.repository+'.git','git@github.com:'+g.repository+'.git'];if(!allowed.includes(url))throw Error('Origin differs from authorized GitHub repository');
       await write(state,'push',{head,before:actual},()=>execute(['git','-C',state.worktree,'-c','credential.helper=','-c','credential.helper=!gh auth git-credential','push','--porcelain','origin',head+':refs/heads/'+g.branch],{signal,workflowId:state.id,onSpawn:pid=>{g.intent.pid=pid;save(state);}}).then(r=>{if(r.code)throw Error('Push failed');}));g.expectedRemote=head;save(state);
     }
-    if(!g.pr&&state.brief.actions.includes('draft-pr')){requireAction(state,'draft-pr');const body=state.brief.github.body+'\n\n'+marker(state)+'\nCoordinator: '+state.coordinator+'; brief revision '+state.revision+'.';
+    if(createDraft){requireAction(state,'draft-pr');const body=state.brief.github.body+'\n\n'+marker(state)+'\nCoordinator: '+state.coordinator+'; brief revision '+state.revision+'.';
       await write(state,'draft-pr',{head},()=>api('POST',base(state)+'/pulls',{title:state.brief.github.title,body,head:g.branch,base:g.baseBranch,draft:true}));}
   }
   async function advance(state,decision,{role='implementer',localAccept}={}){
@@ -304,4 +316,4 @@ function createBackend({execute,git,save,journal,enqueue,redact=value=>value,req
   }
   return {initialize,postBrief,publishRound,postReview,reconcile,reconcileIntent,advance,finish,api,list,requirements};
 }
-module.exports={closingReferences,validateGitHub,createBackend,ghTransport,parseResponse,GitHubError};
+module.exports={closingReferences,validateGitHub,createBackend,ghTransport,parseResponse,GitHubError,NoCommitsError};

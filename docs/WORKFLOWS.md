@@ -87,7 +87,14 @@ Use `--owner '{"closeIssue":false}'` for “don't close the issue” or
 `--owner '{"docs":false}'` for “skip the docs check”. The draft stop completes
 on a confirmed draft at the approved commit. The review stop (`--no-merge`)
 waits for CI and coordinator review. The merge stop leaves the issue open.
-After implementation CX publishes the draft. A fresh reviewer on the same CLI
+CX pushes and opens the draft after the first implementation round that
+adds a commit beyond the accepted base. If any round leaves HEAD unchanged,
+CX stops and asks what to implement before publishing. If GitHub rejects
+the draft with HTTP 422 because there are no commits between branches, CX
+records the rejection and sends the implementer back for a new commit within
+the correction limit.
+
+A fresh reviewer on the same CLI
 inspects each HEAD and runs temporary acceptance tests. Each round has one
 journaled PR comment. Only concrete wrong output, failing tests or cited rules
 block. The next reviewer receives a ledger of open, fixed-with-evidence and
@@ -667,7 +674,10 @@ no app binding is appropriate. For an existing PR, specify `pr` instead of
 new-draft title/body, and choose a base containing its current head. Start still
 creates a private local worktree; publishing targets the accepted branch.
 `push` permits only a fast-forward to the authorized origin/ref. `draft-pr`
-creates an attributable draft with a durable workflow marker. Workers cannot
+creates an attributable draft with a durable workflow marker. Both actions
+require a HEAD descended from and ahead of the accepted base, including on
+later pushes. A manual brief that tries to publish at the base or receives
+GitHub’s “No commits between” rejection stops as `blocked`. Workers cannot
 approve or merge through CX orchestration. Shell permissions remain shared.
 
 If no implementation is needed, return `approve` when the brief authorizes

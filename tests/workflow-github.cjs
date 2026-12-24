@@ -11,7 +11,7 @@ function fixture({existing=true,head=a}={}){
  function enqueue(s,event){if(s.seen.includes(event.deliveryId))return;s.seen.push(event.deliveryId);s.pending.push({key:event.deliveryId,event});}
  const git=(cwd,args)=>{switch(args[0]){case'branch':return'feature/task';case'rev-parse':return world.local;case'status':return world.dirty?'dirty':'';case'remote':return'https://github.com/owner/repo.git';case'merge-base':return'';case'log':return world.commitMessage;default:throw Error('Unexpected fixture git '+args);}};
  const response=(status,body)=>({status,body});
- async function request(method,url,body){world.requests.push({method,url,body});if(world.fail&&url.includes(world.fail.path))return response(world.fail.status,world.fail.body===undefined?{}:world.fail.body);const pathname=url.split('?')[0];
+ async function request(method,url,body){world.requests.push({method,url,body});if(world.fail&&(!world.fail.method||method===world.fail.method)&&url.includes(world.fail.path))return response(world.fail.status,world.fail.body===undefined?{}:world.fail.body);const pathname=url.split('?')[0];
   if(method!=='GET')assert(world.saves.at(-1).github.intent,'write must be durable before transport');
   if(method==='GET'){
    if(pathname.endsWith('/git/ref/heads/feature%2Ftask'))return world.remote?response(200,{object:{sha:world.remote}}):response(404,{});
@@ -176,17 +176,18 @@ if(require.main===module)(async()=>{
 // Simulated owners and their children must use only the fixture's workflow bindings.
 for(const key of Object.keys(process.env))if(key.startsWith('CX_WORKFLOW_'))delete process.env[key];
 const args=process.argv.slice(2);if(args.length){assert(args.length===2&&args[0]==='--group'&&['baseline','write-crash','merge-crash'].includes(args[1]),'Usage: node tests/workflow-github.cjs [--group baseline|write-crash|merge-crash]');selectedGroup=args[1];}
-await test('review-only publication checks the unchanged base before pushing',async()=>{
+await test('review-only publication checks the unchanged base but refuses to push it',async()=>{
  const f=await remoteCrashFixture('push','review-only');let running;
  try{
   running=f.runtime.run(f.state.id);
   const result=await remoteResult(running,'review-only publication',30000);
-  assert.equal(result.status,'completed',result.error);
+  assert.equal(result.status,'blocked',result.error);
+  assert.match(result.error,/commit beyond the accepted base/);
   const rows=f.lines(f.config.native);
   assert.match(rows[0].input,/first such approval triggers runtime checks/);
   assert(rows[1].input.includes(JSON.stringify([{name:'probe',head:f.config.head,code:0}])));
-  assert.equal(result.accepted.head,f.config.head);assert(!result.implemented);
-  assert.equal(f.lines(f.config.calls).filter(row=>row.kind==='push').length,1);
+  assert(!result.accepted);assert(!result.implemented);
+  assert.equal(f.lines(f.config.calls).filter(row=>row.kind==='push').length,0);
  }finally{try{await stopRemoteRun(f,running);}finally{await f.cleanup();}}
 });
 for(const kind of ['draft-pr','push','push-only'])await test('coordinator wait with '+kind,async()=>{
@@ -277,6 +278,19 @@ for (const stopAt of ['draft-pr','review']) await test('issue stop at '+stopAt,a
   assert(f.world.draft && !f.world.merged);
 });
 await test('publish creates one marked draft and waits for a new exact-head coordinator review',async()=>{const f=fixture({existing:false});await f.backend.reconcile(f.state);assert.equal(await f.approve(),false);assert.equal(f.world.pushes,1);assert(f.world.pr);assert(f.world.draft);assert(f.world.body.includes('cx-workflow:'+f.state.id));assert(!f.world.merged);f.consume();assert(await f.approve());assert(!f.world.draft);assert(f.world.merged);assert.equal(f.world.requests.filter(x=>x.method==='POST'&&x.url.endsWith('/pulls')).length,1);});
+await test('an existing branch at base cannot become a draft',async()=>{
+ const f=fixture({existing:false,head:b});
+ f.world.remote=b;
+ await f.backend.reconcile(f.state);
+ await assert.rejects(f.approve(),/commit beyond the accepted base/);
+ assert.equal(f.state.github.writes.length,0);
+});
+await test('other draft 422 responses retain rejection handling',async()=>{
+ const f=fixture({existing:false});
+ await f.backend.reconcile(f.state);
+ f.world.fail={method:'POST',path:'/pulls',status:422,body:{errors:[{message:'Already exists'}]}};
+ await assert.rejects(f.approve(),/draft-pr rejected .*owner decision required/);
+});
 await test('unknown push and PR outcomes reconcile without duplicate writes or replay',async()=>{const f=fixture({existing:false});await f.backend.reconcile(f.state);f.world.throwPush=true;await assert.rejects(f.approve(),/outcome unknown/);assert.equal(f.state.github.intent.kind,'push');assert.equal(f.world.pushes,1);assert(await f.backend.reconcileIntent(f.state));assert.equal(f.state.github.expectedRemote,a);assert.equal(f.world.pushes,1);const g=fixture({existing:false});await g.backend.reconcile(g.state);g.state.github.intent={id:uuid,kind:'draft-pr',payload:{head:a}};assert.equal(await g.backend.reconcileIntent(g.state),false);assert.equal(g.world.requests.filter(x=>x.method==='POST').length,0);g.world.remote=a;g.world.pr=true;g.world.body='<!-- cx-workflow:'+g.state.id+' -->';assert(await g.backend.reconcileIntent(g.state));});
 await test('lost draft creation response is confirmed once without replay',async()=>{const f=fixture({existing:false});await f.backend.reconcile(f.state);f.world.throwPR=true;await assert.rejects(f.approve(),/draft-pr outcome unknown/);assert.equal(f.state.github.intent.kind,'draft-pr');assert(f.world.pr);assert(await f.backend.reconcileIntent(f.state));assert.equal(f.world.requests.filter(x=>x.method==='POST'&&x.url.endsWith('/pulls')).length,1);});
 await test('repeated metadata A to B to A remains deliverable and revision changes revoke approval',async()=>{const f=fixture();await f.backend.reconcile(f.state);f.world.remote=c;await f.backend.reconcile(f.state);f.consume();f.world.remote=a;await f.backend.reconcile(f.state);assert(f.state.pending.length);f.consume();f.world.async='pending';await f.approve();const review=f.state.github.review;f.state.active=null;f.state.revision++;f.world.merged=true;assert.equal(await f.backend.finish(f.state,{role:'coordinator'}),false);assert.equal(f.state.status,'blocked');assert(!f.world.issueClosed);assert.equal(review.revision,1);});
