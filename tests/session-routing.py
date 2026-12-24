@@ -18,7 +18,7 @@ ID = '11111111-1111-4111-8111-111111111111'
 
 class RoutingTests(unittest.TestCase):
     def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory(prefix='.cx-test-routing-', dir=ROOT)
+        self.temporary = tempfile.TemporaryDirectory(prefix='.cx-test-routing-')
         self.addCleanup(self.temporary.cleanup)
         self.addCleanup(self.close)
         self.root = Path(self.temporary.name)

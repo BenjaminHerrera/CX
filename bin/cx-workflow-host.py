@@ -477,7 +477,9 @@ def snapshots(store, all_projects, identity):
                 continue
     if identity and len(rows) != 1:
         raise ValueError('Workflow ID missing or ambiguous')
-    return sorted(rows, key=lambda r: (not r['running'], r['project'], r['id'])), tail
+    rows.sort(key=lambda row: (row['project'], row['id']))
+    rows.sort(key=lambda row: (row['running'], row['updated']), reverse=True)
+    return rows, tail
 
 
 def view(operation, store, all_projects, as_json, identity):

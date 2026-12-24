@@ -321,13 +321,20 @@ def workflow_summary(state, project):
                s.get('actionId') == active.get('id') and s.get('status') in ('starting', 'running')]
     worker = workers[-1] if running and workers else {}
     identity = worker.get('id') or worker.get('nativeId') or active.get('session')
+    role = worker.get('role') or active.get('role')
+    if active.get('phase') == 'review':
+        role = role or 'coordinator'
+        identity = identity or state.get('coordinator')
+    elif active.get('phase') == 'implement':
+        role = role or ('coordinator' if active.get('nativeSpawn') else 'implementer')
     checks = state.get('checks') or []
     code = checks[-1].get('code') if checks else state.get('lastCheckCode', 'none')
     pr = (state.get('github') or state['brief'].get('github') or {}).get('pr')
     return dict(project=display_text(project), id=state['id'], shortId=state['id'][:8],
                 task=display_text(state['brief']['task']), state=display_text(status, 32),
                 phase=display_text(active.get('phase') or state.get('next') or '-', 32),
-                running=running, worker=display_text(worker.get('role') or '-') if running else '-',
+                updated=display_text(state.get('updated') or state.get('authorizedAt') or '', 40),
+                running=running, worker=display_text(role or '-') if running else '-',
                 workerId=display_text(identity, 128) if running and identity else None,
                 elapsedSeconds=elapsed_seconds(state.get('authorizedAt'), None if running else state.get('updated')),
                 lastCheck=None if code == 'none' else 'pass' if code == 0 else 'fail',

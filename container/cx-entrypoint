@@ -72,6 +72,9 @@ export MAMBA_ROOT_PREFIX="$environment_root"
 export CX_ENV_NAME="$selected_environment"
 export CX_ENV_PREFIX="$environment_prefix"
 export CX_ENV_AVAILABLE="$environment_available"
+if [[ "$environment_available" == true && -z "${BASH_ENV:-}" ]]; then
+    export BASH_ENV=/etc/profile.d/cx-env.sh
+fi
 export CX_ENV_SESSION_OVERRIDE="$session_override"
 
 if [[ "${1:-}" == --cx-workflow-control ]]; then

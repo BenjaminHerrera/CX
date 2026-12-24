@@ -2,6 +2,7 @@
 *
 !Dockerfile
 !cx-entrypoint
+!cx-env-profile.sh
 !cx-env
 !cx-remote
 !cx-agent

@@ -50,6 +50,8 @@ class WorkflowTests(unittest.TestCase):
                 state = dict(id=identity, brief=dict(task='job-'+identity[:8]),
                              authorizedAt='2026-01-01T00:00:00Z', updated='2026-01-01T01:02:03Z',
                              status='completed', checks=[dict(code=0)], github=dict(pr=23))
+                if identity == C:
+                    state.update(updated='2026-02-01T00:00:00Z')
                 if identity == B:
                     state.update(status='ready', active=dict(id=C, phase='implement'),
                                  sessions=[dict(actionId=C, id=A, role='implementer', status='running')])
@@ -61,7 +63,7 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual([r['id'] for r in rows], [B, A])
             self.assertEqual(rows[0]['workerId'], A)
             self.assertEqual(rows[1]['elapsedSeconds'], 3723)
-            self.assertEqual(len(json.loads(run('list', '--all', '--json'))), 3)
+            self.assertEqual([r['id'] for r in json.loads(run('list', '--all', '--json'))], [B, C, A])
             self.assertRegex(run('list'), r'pass\s+#23')
             self.assertNotIn('job-'+A[:8], run('watch'))
             self.assertIn('completed', run('watch', A))
@@ -73,6 +75,12 @@ class WorkflowTests(unittest.TestCase):
             (home/'named+first'/'workflows'/B/'output.json').write_text(
                 json.dumps(dict(action=C, participant=C, text='dispatcher')))
             self.assertIn('No current output', run('watch', B))
+            review = home/'named+first'/'workflows'/B/'state.json'
+            state = json.loads(review.read_text())
+            state.update(active=dict(id=C, phase='review'), coordinator=C, sessions=[])
+            review.write_text(json.dumps(state))
+            self.assertIn('coordinator/', run('list'))
+            self.assertIn('dispatcher', run('watch', B))
             master, slave = pty.openpty()
             try:
                 attrs = termios.tcgetattr(slave)
@@ -109,6 +117,23 @@ class WorkflowTests(unittest.TestCase):
                              MAMBA_ROOT_PREFIX=tmp, CX_ENV_SHARED_HOME=str(shared)))
                 self.assertIn(f'PATH={prefix}/bin:/usr/bin', output.splitlines())
                 self.assertIn(f'CONDA_ENVS_PATH={shared}/envs:{tmp}/envs', output.splitlines())
+
+    def test_assistant_shell_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = ROOT/'container/cx-env-profile.sh'
+            entry = (ROOT/'container/cx-entrypoint').read_text().replace('/etc/profile.d/cx-env.sh', str(profile))
+            entry = entry.replace('exec /usr/bin/tini -- /usr/local/bin/cx-agent', 'exec /bin/bash "$FLAGS" "command -v probe31" #')
+            for name in ['tools', '@shared/tools']:
+                prefix = Path(tmp)/('shared' if name.startswith('@') else 'project')/'envs/tools'
+                (prefix/'conda-meta').mkdir(parents=True)
+                (prefix/'bin').mkdir()
+                (prefix/'bin/probe31').symlink_to('/bin/true')
+                for mode in ['--cx-session', '--cx-workflow-service']:
+                    for flags in ['-lc', '-c']:
+                        output = subprocess.check_output(['bash', '-c', entry, 'entry', mode], text=True,
+                            env=dict(PATH='/usr/bin', CX_ENV_NAME=name, FLAGS=flags, HOME=tmp,
+                                     MAMBA_ROOT_PREFIX=tmp+'/project', CX_ENV_SHARED_HOME=tmp+'/shared'))
+                        self.assertEqual(output.strip(), str(prefix/'bin/probe31'))
 
     def test_shared_writer_lifetime(self):
         with tempfile.TemporaryDirectory() as tmp:

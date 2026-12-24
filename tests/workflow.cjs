@@ -443,7 +443,7 @@ await test('stacked starts isolate ignored artifacts and require a clean idle ac
    assert.throws(()=>workflow.validateBrief({...baseBrief,reuse:invalid}),/reuse/);
  git(['worktree','add','-b','cx-workflow/'+source.id,tree,head]);
  Object.assign(source,{worktree:tree,status:'completed',accepted:{head,revision:1}});
- fs.appendFileSync(path.join(repo,'.git/info/exclude'),'\nbuild/\n');
+ fs.appendFileSync(path.join(repo,'.git/info/exclude'),'\nbuild/\n.cx-test-*/\n');
  fs.mkdirSync(path.join(tree,'build'));
  const artifact=path.join(tree,'build/output');
  fs.writeFileSync(artifact,'cached');
@@ -472,8 +472,8 @@ await test('stacked starts isolate ignored artifacts and require a clean idle ac
  fs.unlinkSync(lock);
  const external=path.join(tree,'build/external');
  fs.symlinkSync(repo,external);
- await assert.rejects(start(),/symbolic link/);
- fs.unlinkSync(external);
+ fs.mkdirSync(path.join(tree,'.cx-test-routing-old'));
+ fs.writeFileSync(path.join(tree,'.cx-test-routing-old/log'),'scratch');
  await assert.rejects(start({accepted:{head:'0'.repeat(40),revision:1}}),/accepted HEAD/);
  await assert.rejects(start({identity:{...source.identity,workflowContext:'other'}}),/project/);
  await assert.rejects(start({brief:{...baseBrief,repository:temp}}),/repository/);
@@ -484,9 +484,9 @@ await test('stacked starts isolate ignored artifacts and require a clean idle ac
  assert(!fs.existsSync(path.join(fallback.worktree,'build')));
  fs.writeFileSync(path.join(tree,'README'),'fixture');
  const result=await start();
- assert.deepEqual(result.reuse,{...reuse,outcome:'copied',files:3});
+ assert.deepEqual(result.reuse,{...reuse,outcome:'copied',files:2,skipped:{links:2,scratch:1}});
  assert(!fs.existsSync(path.join(result.worktree,'untracked')));
- assert.equal(fs.realpathSync(path.join(result.worktree,'build/runtime')),fs.realpathSync(process.execPath));
+ for(const name of ['build/runtime','build/external','.cx-test-routing-old'])assert(!fs.existsSync(path.join(result.worktree,name)));
  const link=path.join(result.worktree,'build/link');
  assert.equal(fs.readFileSync(link,'utf8'),'cached');
  fs.writeFileSync(link,'changed');

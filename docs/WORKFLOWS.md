@@ -51,9 +51,9 @@ cleanup snapshot until the new start succeeds. The source must be completed or c
 you, in this project and repository, and clean in tracked files at that commit.
 CX copies Git-ignored files using reflinks where available, with independent
 file copies otherwise. Ordinary untracked files stay behind. CX preserves relative
-links inside the checkout and links to external executable files, such as
-virtual environment interpreters. Other external links and broken links
-prevent reuse. Build products with embedded absolute paths may still need
+links inside the checkout. CX skips external and broken ignored links
+(including interpreter links) and CX test scratch directories. The reuse
+or cleanup journal records skipped counts by category. Build products with embedded absolute paths may still need
 rebuilding. Inspect `reuse` in status and
 `worktree-reuse` in events for the source and file count. To permit a fresh
 start if staging fails, set `"optional": true` inside `reuse`. CX records the
@@ -218,7 +218,9 @@ Run `cx workflows list [PROJECT] [--json]` on the host for the current or
 specified project. Use `cx workflows list --all` to include other stores under
 the same environment home. Running workflows appear first. JSON includes the full
 ID, project store, task, saved state, phase, worker role and ID, elapsed seconds,
-last check result and PR number. A saved running state can outlive a crashed
+last check result and PR number. Running workflows come first, with the most
+recently updated first in each group. During review, watch shows the coordinator
+and its available messages for the current action. A saved running state can outlive a crashed
 service. These commands do not contact Docker or change the workflow.
 
 `cx workflows watch [ID] [PROJECT]` refreshes running workflows every two

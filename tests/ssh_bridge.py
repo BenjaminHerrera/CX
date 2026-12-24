@@ -66,6 +66,17 @@ class SessionTests(unittest.TestCase):
             if ready:
                 self.bridge.output(os.read(self.bridge.remote[0], 65536))
 
+    def test_cancel_blocking_read(self):
+        bridge = self.bridge
+        bridge.send = Mock()
+        key = str(module.uuid.uuid4())
+        bridge.request(object(), dict(op='submit', command_id=key, command='read -rp "Username: " answer'))
+        self.pump(lambda: b'Username: ' in bridge.jobs[key]['output'])
+        bridge.request(object(), dict(op='cancel', command_id=key))
+        self.pump(lambda: not bridge.pending)
+        self.assertEqual(bridge.jobs[key]['exit_code'], 130)
+        self.assertTrue(bridge.ready)
+
     def test_initial_handoff_opens_menu_after_successful_shell_setup(self):
         bridge = self.bridge
         bridge.menu = Mock(opened=False)
@@ -858,6 +869,15 @@ class TrackedCommandTests(unittest.TestCase):
         result = self.call('poll', command_id=key)
         self.assertEqual(result['state'], 'unknown')
         self.assertIsNone(result['exit_code'])
+
+    def test_missing_cancel_frame_disables_shell(self):
+        key = self.start()
+        self.call('cancel', command_id=key)
+        self.bridge.pending['cancel_deadline'] = 0
+        self.bridge.expire_cancel()
+        self.assertFalse(self.bridge.pending)
+        self.assertFalse(self.bridge.ready)
+        self.assertEqual(self.call('poll', command_id=key)['state'], 'unknown')
 
     def test_cancellation_is_once_and_does_not_fabricate_completion(self):
         key = self.start()

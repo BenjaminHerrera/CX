@@ -93,8 +93,9 @@ function cleanupTree(state) {
     throw Error('Dirty worktree');
   const snapshot=path.join(location(id),'artifacts');
   fs.mkdirSync(snapshot,{mode:0o700});
-  const files=copyIgnored(tree,snapshot);
-  state.cleanup.snapshot={head,common:repo,files};
+  const copied=copyIgnored(tree,snapshot);
+  if(copied.skipped)journal(state,'artifact-skips',copied.skipped);
+  state.cleanup.snapshot={head,common:repo,...copied};
   save(state);
   git(repository,['worktree','remove',tree]);
   state.cleanup.worktree='removed';
@@ -144,34 +145,31 @@ function copyIgnored(tree,stage,snapshot=false){
     names=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(files.stdout).split('\0');
   }
   let count=0;
+  const skipped={scratch:0,links:0};
   for (const name of names) {
     if (!name) continue;
+    if (/^\.cx-(?:test-|live\.)/.test(name)){skipped.scratch++;continue;}
     if (name.split('/').some(part=>!part || ['.','..','.git'].includes(part)))
       throw Error('Unsafe ignored path or nested repository');
     const from = path.join(tree,name), to = path.join(stage,name);
     const stat = fs.lstatSync(from);
     fs.mkdirSync(path.dirname(to),{recursive:true});
     if (stat.isSymbolicLink()) {
-      const target = fs.readlinkSync(from), resolved = fs.realpathSync(from);
-      if (!path.isAbsolute(target) && path.resolve(path.dirname(from),target).startsWith(tree+path.sep) &&
-          resolved.startsWith(fs.realpathSync(tree)+path.sep)) {
-        fs.symlinkSync(target,to);
-      } else {
-        // Virtual environments commonly link to an installed interpreter.
-        // Never import a directory link or depend on another workflow.
-        const executable = fs.statSync(resolved);
-        if (resolved.startsWith(fs.realpathSync(root())+path.sep) ||
-            !executable.isFile() || !(executable.mode & 0o111))
-          throw Error('Ignored symbolic link points outside the source worktree');
-        fs.symlinkSync(resolved,to);
+      const target = fs.readlinkSync(from);
+      let internal=false;
+      if (!path.isAbsolute(target) && path.resolve(path.dirname(from),target).startsWith(tree+path.sep)){
+        try { internal=fs.realpathSync(from).startsWith(fs.realpathSync(tree)+path.sep); }
+        catch(error){if(!['ENOENT','ENOTDIR','ELOOP'].includes(error.code))throw error;}
       }
+      if(!internal){skipped.links++;continue;}
+      fs.symlinkSync(target,to);
     } else {
       if (!stat.isFile()) throw Error('Unsupported ignored file type');
       fs.copyFileSync(from,to,fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE);
     }
     count++;
   }
-  return count;
+  return {files:count,...(skipped.links||skipped.scratch?{skipped}:{})};
 }
 
 // Stage outside both checkouts before claiming the new task. A refused request
@@ -207,9 +205,9 @@ function prepareReuse(brief, base, common) {
         if(snapshot.common!==common||snapshot.head!==base||source.accepted?.head!==base||
            source.accepted.revision!==source.revision)throw Error('Artifact snapshot repository or HEAD differs');
         stage=fs.mkdtempSync(path.join(root(),'.reuse-'));
-        const files=copyIgnored(artifacts,stage,true);
-        if(files!==snapshot.files)throw Error('Artifact snapshot changed');
-        return {stage,result:{workflow,outcome:'copied',files}};
+        const copied=copyIgnored(artifacts,stage,true);
+        if(copied.files+(copied.skipped?.links||0)+(copied.skipped?.scratch||0)!==snapshot.files)throw Error('Artifact snapshot changed');
+        return {stage,result:{workflow,outcome:'copied',...copied}};
       }
       owned(tree,true);
       owned(path.join(tree,'.git'));
@@ -224,8 +222,8 @@ function prepareReuse(brief, base, common) {
         throw Error('Source tracked files are dirty');
 
       stage = fs.mkdtempSync(path.join(root(),'.reuse-'));
-      const count=copyIgnored(tree,stage);
-      return {stage, result:{workflow,outcome:'copied',files:count}};
+      const copied=copyIgnored(tree,stage);
+      return {stage, result:{workflow,outcome:'copied',...copied}};
     } finally { fs.unlinkSync(lock); }
   } catch (error) {
     if (stage) fs.rmSync(stage,{recursive:true});

@@ -44,6 +44,7 @@ RUN apt-get update \
     && rm -f /tmp/micromamba /tmp/micromamba.sha256 \
     && rm -rf /var/lib/apt/lists/*
 
+COPY --chown=0:0 --chmod=0644 cx-env-profile.sh /etc/profile.d/cx-env.sh
 COPY cx-entrypoint cx-env cx-remote cx-agent cx-codex-resume.mjs cx-codex-config.mjs cx-claude-config.mjs /usr/local/bin/
 COPY --chown=0:0 --chmod=0755 cx-gh /usr/local/bin/gh
 COPY --chown=0:0 --chmod=0755 cx-watch cx-workflow /usr/local/bin/

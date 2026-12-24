@@ -322,7 +322,9 @@ cx-env run -- python --version
 `cx-env use` changes the selection for future container sessions. It cannot
 change the parent shell's PATH. `cx-env run -- COMMAND` uses the newly selected
 environment in the current session. After restarting cx, its entrypoint adds
-the selected environment's `bin` directory to PATH automatically.
+the selected environment's `bin` directory to PATH automatically. Codex and
+Claude command shells retain this selection across Bash login in sessions,
+workflow coordinators and workers. Rebuild the image to install the login hook.
 
 You can temporarily select an environment from the host:
 
@@ -588,7 +590,9 @@ and tool-call timeouts. It does not survive exiting cx. States are `running`,
 includes the actual exit code. SSH disconnect leaves unfinished work unknown;
 reconnecting never replays it. Tool-call cancellation alone does not interrupt
 remote work; use `ssh_cancel` explicitly. If Ctrl-C does not produce completion
-framing, the shell stays busy; use Ctrl-] r and manual recovery/reconnection.
+framing within five seconds for a regular tracked command, CX marks it unknown.
+Use Ctrl-] r to confirm the remote prompt is idle before Ctrl-] c or reconnect.
+Do not automatically repeat the command.
 
 Each command keeps the latest 1 MiB of output; retain up to 32 finished records.
 Poll retrieves up to 64 KiB per call using `next_cursor`. Truncation and expired
