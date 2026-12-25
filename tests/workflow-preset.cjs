@@ -7,6 +7,16 @@ const input = {repository: 'BenjaminHerrera/CX', issue: 33, title: 'CX-33: Add I
   baseBranch: 'main', base: 'a'.repeat(40), platform: process.env.CX_AGENT || 'codex', offline: true, docs: true};
 const plan = extra => resolvePreset({...input, ...extra});
 const initial = plan();
+for (const platform of ['codex', 'claude']) {
+  const resolved = plan({platform});
+  const brief = require('../container/cx-workflow-issue.cjs').initialBrief({plan:resolved, invocation:{project:'/repo'},base:input.base});
+  assert.deepEqual(brief.workers, {dispatch:'native', hookAuthorization:'authorize'});
+  assert.equal(platform === 'codex' ? brief.sandbox : brief.permissionMode,
+    platform === 'codex' ? 'danger-full-access' : 'acceptEdits');
+  assert.equal(resolved.sources.hookAuthorization,'preset');
+}
+assert.throws(() => plan({processNotes:{sandbox:'danger-full-access'}}), /permissions/);
+assert.equal(plan({platform:'codex',host:{sandbox:'read-only'},owner:{sandbox:'workspace-write'}}).sources.sandbox,'owner');
 assert.equal(initial.github.branch, 'feature/cx-33-add-issue-presets');
 assert.equal(initial.github.body, 'Refs #33');
 assert.equal(initial.github.mergeMethod, 'merge');
@@ -182,7 +192,7 @@ case "$7" in
 *) exit 1;;
 esac`, {mode: 0o755});
     const args = ['org/example#33', '--project', dir, '--authorize', '--background', '--dry-run',
-      '--max-rounds', '9', '--owner', '{"maxRounds":10}', '--check', 'extra=echo x=y'];
+      '--max-rounds', '9', '--owner', '{"maxRounds":10,"dispatch":"independent"}', '--check', 'extra=echo x=y'];
     const {base, context, plan} = await discoverIssue(args);
     assert.equal(base, head);
     assert.equal(context.comments.length, 1);
@@ -203,9 +213,19 @@ esac`, {mode: 0o755});
     fs.writeFileSync(dir + '/codex', `#!/usr/bin/env node
 const fs=require('node:fs');
 if(process.argv.includes('--version') || process.argv.includes('--help')){
-  console.log('codex --json resume');process.exit();
+  console.log('codex --json resume --config');process.exit();
 }
 const prompt=fs.readFileSync(0,'utf8');
+if(!process.argv.includes('sandbox_mode="danger-full-access"'))process.exit(3);
+if(prompt.startsWith('CX execution preflight')){
+  const thread_id=require('node:crypto').randomUUID();
+  fs.writeFileSync(process.env.POST+'.thread',thread_id);
+  const text=process.env.DENY?'DENIED':require('node:child_process').execSync(prompt.split(String.fromCharCode(10)).pop(),{encoding:'utf8'}).slice(0,64);
+  console.log(JSON.stringify({type:'thread.started',thread_id}));
+  console.log(JSON.stringify({type:'turn.completed',usage:{input_tokens:0,output_tokens:0,cached_input_tokens:0}}));
+  console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text}}));
+  process.exit();
+}
 if(process.env.MODE && fs.existsSync(process.env.POST)){
   const mode=process.env.MODE, post=process.env.POST;
   const head=require('node:child_process').execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim();
@@ -252,8 +272,7 @@ if(!prompt.includes('First coordinator action')||!prompt.includes('fixture-linke
    !prompt.includes('allow deploy and merge'))process.exit(2);
 const text=JSON.stringify(process.env.ASK ? {question:'Which output format?'} :
   {objective:'Improve output',scope:['Print IDs'],acceptance:['IDs appear on stdout'],actions:['merge']});
-const thread_id=require('node:crypto').randomUUID();
-fs.writeFileSync(process.env.POST+'.thread',thread_id);
+const thread_id=fs.readFileSync(process.env.POST+'.thread','utf8');
 console.log(JSON.stringify({type:'thread.started',thread_id}));
 console.log(JSON.stringify({type:'turn.completed',usage:{input_tokens:18,output_tokens:4,cached_input_tokens:3}}));
 console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text}}));
@@ -273,6 +292,55 @@ esac`,{mode:0o755});
     fs.writeFileSync(dir+'/npm','#!/bin/sh\ntest "$1" = test\n',{mode:0o755});
     const riskPaths = ['auth.js', 'container/mcp/server.mjs', 'container/cx-watch',
       'bin/cx-watch-launch.py', 'bin/cx-slurm-setup.py', 'private/example.js'];
+    {
+      const storage = fs.mkdtempSync(dir + '-restart-');
+      try {
+        const env = {HOME:dir,PATH:process.env.PATH,CX_WORKFLOW_HOME:storage,POST:storage+'/post',DENY:'1'};
+        const launch = (...flags) => execFileSync(process.execPath,[workflow,'issue',
+          ...args.filter(x=>x!=='--background'),...flags],{env,stdio:'pipe',timeout:15000});
+        launch();
+        const owner = path.join(storage,fs.readdirSync(storage).find(x=>x.startsWith('task-')));
+        const current = () => fs.readFileSync(owner,'utf8');
+        const previous = current();
+        const file = path.join(storage,previous,'state.json');
+        const state = JSON.parse(fs.readFileSync(file));
+        assert.match(state.error,/preflight failed/);
+        assert.ok(!fs.existsSync(env.POST));
+        assert.throws(()=>launch(),/already owned/);
+        for (const status of ['ready','needs-recovery','cancelled']) {
+          state.status=status;
+          state.github.intent=status==='cancelled'?{kind:'push'}:null;
+          fs.writeFileSync(file,JSON.stringify(state));
+          assert.throws(()=>launch('--restart'),/Restart requires/);
+          assert.equal(current(),previous);
+        }
+        state.github.intent=null;
+        fs.writeFileSync(file,JSON.stringify(state));
+        launch('--restart');
+        assert.notEqual(current(),previous);
+        const next=JSON.parse(fs.readFileSync(path.join(storage,current(),'state.json')));
+        assert.equal(next.restartOf,previous);
+        assert.equal(next.brief.github.branch,state.brief.github.branch);
+        assert.ok(fs.existsSync(state.worktree));
+        next.status='failed';
+        fs.writeFileSync(path.join(storage,current(),'state.json'),JSON.stringify(next));
+        fs.writeFileSync(dir+'/claude', `#!/usr/bin/env node
+const args=process.argv;
+if(args.includes('--version') || args.includes('--help')){
+  console.log('--print --output-format --resume --session-id --permission-mode acceptEdits');process.exit();
+}
+if(args[args.indexOf('--permission-mode')+1]!=='acceptEdits' ||
+   !require('node:fs').readFileSync(0,'utf8').startsWith('CX execution preflight'))process.exit(2);
+console.log(JSON.stringify({session_id:args[args.indexOf('--session-id')+1],result:'DENIED'}));
+`,{mode:0o755});
+        env.CX_AGENT='claude';
+        launch('--restart');
+        const failedRestart=JSON.parse(fs.readFileSync(path.join(storage,current(),'state.json')));
+        assert.equal(failedRestart.restartOf,next.id);
+        assert.match(failedRestart.error,/preflight failed/);
+        assert.ok(!fs.existsSync(env.POST));
+      } finally { fs.rmSync(storage,{recursive:true,force:true}); }
+    }
     for (const scenario of ['dry', 'ask', 'run','empty','rejected','loop','recover','ci','stall',...riskPaths,'tiny']) {
       const mode = riskPaths.includes(scenario) ? 'risk' : scenario === 'recover' ? 'loop' : scenario;
       const full = !['dry','ask','run'].includes(mode);

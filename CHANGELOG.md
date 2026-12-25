@@ -5,6 +5,10 @@
 Planned for v2.4.0 (CX-25 issue workflows). The version and release heading are set
 during owner-authorized release preparation.
 
+- Resolve issue preset CLI permissions and native worker hooks, show their
+  sources and verify shell execution before posting the plan.
+- Restart cancelled or failed issue presets explicitly with `--restart`,
+  linking the new workflow to its predecessor and preserving its checkout.
 - Require a commit beyond the workflow base before pushing or opening a draft PR
   and return issue presets to implementation when GitHub reports no commits.
 - Derive local tests from simple required CI steps and ask when no test is available.

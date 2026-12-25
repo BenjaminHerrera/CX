@@ -11,7 +11,7 @@ function parseIssue(args) {
   const options = {};
   for (const name of ['repo', 'project', 'stop-at', 'cli', 'max-rounds', 'owner', 'parent-target'])
     options[name] = {type: 'string'};
-  for (const name of ['authorize', 'background', 'no-merge', 'keep-sessions', 'dry-run', 'parent-current'])
+  for (const name of ['authorize', 'restart', 'background', 'no-merge', 'keep-sessions', 'dry-run', 'parent-current'])
     options[name] = {type: 'boolean'};
   options.check = {type: 'string', multiple: true};
   const {values: v, positionals, tokens} = parseArgs({args, options, allowPositionals: true, tokens: true});
@@ -47,7 +47,7 @@ function parseIssue(args) {
   // The dispatching session maps only explicit owner modifiers to this object.
   const owner = v.owner ? JSON.parse(v.owner) : {};
   return {issue: +match[2], repo: v.repo || match[1], project: path.resolve(v.project || '.'),
-    background: !!v.background, parentTarget: v['parent-target'], parentCurrent: !!v['parent-current'], flags, owner};
+    restart: !!v.restart, background: !!v.background, parentTarget: v['parent-target'], parentCurrent: !!v['parent-current'], flags, owner};
 }
 
 function run(cwd, argv, input = '') {
@@ -195,6 +195,8 @@ async function discoverIssue(args) {
 function initialBrief({plan, invocation, base}) {
   const {platform, actions, checks, github, cleanup, exclusions} = plan;
   return {task: 'issue-' + github.issue, repository: invocation.project, base,
+    ...(plan.workers ? {workers: plan.workers} : {}),
+    ...(platform === 'codex' ? {sandbox: plan.sandbox} : {permissionMode: plan.permissionMode}),
     platform, actions, checks, github, cleanup, exclusions, limits: {correctionRounds: plan.maxRounds}, objective: github.title,
     scope: [], acceptance: [], constraints: [], decisions: []};
 }
@@ -229,6 +231,9 @@ function publicBrief(state) {
   const summary = [
     ['Objective', objective],
     ['Acceptance criteria', acceptance.join(' • ')],
+    ['Execution', [plan.platform === 'codex' ? 'sandbox' : 'permissionMode', 'dispatch',
+      ...(plan.workers ? ['hookAuthorization'] : [])].map(key =>
+      key + '=' + (plan[key] ?? plan.workers[key]) + ' (' + plan.sources[key] + ')').join(', ')],
     ['Actions', plan.actions.join(', ')],
     ['Checks', plan.checks.map(c => c.name + ' — ' + c.argv.join(' ') + ' (' + plan.sources['check.' + c.name] + ')').join(', ')],
     ['Stop rules', (plan.dryRun ? 'Pause after posting' : plan.stopAt) + ', up to ' + plan.maxRounds +

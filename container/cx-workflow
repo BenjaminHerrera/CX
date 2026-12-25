@@ -18,7 +18,7 @@ const LIMIT = 256 * 1024;
 const NATIVE_STREAM_LIMIT = 2 * 1024 * 1024;
 const preset = require('./cx-workflow-issue.cjs');
 const terminal = new Set(['completed', 'cancelled', 'blocked', 'needs-recovery']);
-const usage = `Usage: cx-workflow issue NN [--repo OWNER/REPO] [--project DIR] [--dry-run] --authorize [--background]
+const usage = `Usage: cx-workflow issue NN [--repo OWNER/REPO] [--project DIR] [--dry-run] [--restart] --authorize [--background]
        cx-workflow validate --brief FILE
        cx-workflow start --brief FILE --authorize [--background] [--parent-target FILE | --parent-current]
        cx-workflow parent register ID (--target FILE | --current) --authorize
@@ -34,7 +34,10 @@ Run inside the selected CX account environment. State defaults to /cx-env/workfl
 Supports local tasks and scoped GitHub draft/review/check/merge workflows.
 Optional cleanup: none (default), on-success or on-success-delete.
 Managed Sessions group participants and show bounded unread notices.
-Opt-in Codex 0.178.0 / Claude 2.1.323 native worker previews: brief workers contain
+Issue presets check shell execution before posting and default to native workers
+with Codex danger-full-access or Claude acceptEdits. Use --restart only after
+cancellation or failure with reconciled writes and the same publication branch.
+Codex 0.178.0 / Claude 2.1.323 native worker previews: brief workers contain
 dispatch:"native" and hookAuthorization:"authorize". One fresh native child by default;
 optional maxConcurrent:2 permits two disjoint assignments with at most one writer;
 unresolved consumed spawns retain work and block automatic recovery.
@@ -733,6 +736,9 @@ function instructionSources(repository) {
 }
 function batchArguments(state,context){const adapter=state.brief.platform==='claude'?nativeClaude:nativeSpawn;return state.active.assignments.map(assignment=>({name:assignment.name,args:adapter.argumentsFor(prompt(state,'implementer',{head:context.head,feedback:assignment.instructions,decisions:context.decisions,assignment}),state.active.id,assignment.name)}));}
 function prompt(state, role, context) {
+  if (context.probe) return 'CX execution preflight. Use the shell once to run this read-only command. ' +
+    'Return only its 64-character digest or DENIED on failure. Never edit, dispatch or use network tools.\n' +
+    'printf %s ' + context.probe + ' | sha256sum';
   let instructions='';
   const managed=process.env.CX_SSH_INSTRUCTIONS||'';if(Buffer.byteLength(managed)>16384||redactEnv(managed)!==managed)throw Error('Managed workflow instructions exceed bounds or contain a credential');
   if(managed)instructions+='\nManaged CX SSH context (shared serialized transport, not an inherited remote shell):\n'+managed+'\n';
@@ -943,7 +949,7 @@ async function nativeTurn(state, role, context, signal, usage) {
         if(role==='dispatcher'&&!spawnConfig.batch)childTimer=setInterval(()=>{try{if(!spawnChild)observeChild();}catch(error){claudePollError ||= error;claudeFail?.(error);}},25);
       }
     }
-    const response=await execute(args,{...actionTiming(state.brief,role),cwd:state.worktree,input:prompt(state,role,context),signal,workflowId:state.id,outputLimit:NATIVE_STREAM_LIMIT,...((claudeProtocol||spawnConfig?.batch)?{onInput:(stdin,fail)=>{claudeFail=fail;if(claudeProtocol)claudeProtocol.start(stdin,fail);else stdin.end(prompt(state,role,context));}}:{}),onSpawn:(pid,terminate)=>{
+    const response=await execute(args,{...(context.probe ? {timeout:60000,timeoutMessage:'Issue execution preflight timed out'} : actionTiming(state.brief,role)),cwd:state.worktree,input:prompt(state,role,context),signal,workflowId:state.id,outputLimit:NATIVE_STREAM_LIMIT,...((claudeProtocol||spawnConfig?.batch)?{onInput:(stdin,fail)=>{claudeFail=fail;if(claudeProtocol)claudeProtocol.start(stdin,fail);else stdin.end(prompt(state,role,context));}}:{}),onSpawn:(pid,terminate)=>{
       if(role==='dispatcher'){
         const childrenDone=async()=>{
           for(const slot of spawnConfig.batch?.slots||[null]){
@@ -1018,6 +1024,7 @@ async function nativeTurn(state, role, context, signal, usage) {
       }
     }
     participant.status=coordinating?'waiting':'completed';save(state);
+    if(context.probe)return String(text || '').trim();
     if(role==='reviewer')return JSON.parse(text);
     if(role==='coordinator'||role==='acceptance'){
       let decision;try{decision=JSON.parse(text);}catch{throw Error('Invalid coordinator JSON response');}
@@ -1329,6 +1336,21 @@ function assertImplementationDispatch(state) {
 }
 async function prepareIssue(state, backend, signal) {
   const {id, preset: progress} = state;
+  if (!progress.authored) {
+    const probe = randomUUID();
+    state.active = {id: randomUUID(), phase: 'review', head: state.base, events: []};
+    save(state);
+    journal(state, 'action-start', {...state.active, purpose: 'execution-preflight'});
+    const digest = await native(state, 'coordinator', {probe, head: state.base}, signal);
+    if (digest !== createHash('sha256').update(probe).digest('hex') ||
+        git(state.worktree, ['rev-parse','HEAD']) !== state.base || git(state.worktree, ['status','--porcelain'])) {
+      state.status = 'blocked';
+      state.error = 'Issue execution preflight failed. Check shell permissions and worktree before retrying.';
+      state.active = null;
+      save(state);
+      return;
+    }
+  }
   state.active = {id: randomUUID(), phase: 'review', head: state.base, events: []};
   save(state);
   journal(state, 'action-start', {...state.active, purpose: 'issue-brief'});
@@ -1643,7 +1665,8 @@ async function main(args) {
     const base=git(brief.repository,['rev-parse',brief.base+'^{commit}']);
     const common=fs.realpathSync(path.resolve(brief.repository,git(brief.repository,['rev-parse','--git-common-dir'])));
     const ownership=path.join(root(),'task-'+createHash('sha256').update(common+'\0'+brief.task).digest('hex'));
-    if(fs.existsSync(ownership))throw Error('Task already owned by workflow '+fs.readFileSync(ownership,'utf8'));
+    if (issue?.invocation.restart && !fs.existsSync(ownership)) throw Error('No previous issue workflow to restart');
+    if(!issue?.invocation.restart && fs.existsSync(ownership))throw Error('Task already owned by workflow '+fs.readFileSync(ownership,'utf8'));
     const reuse=brief.reuse && prepareReuse(brief,base,common);
     const identity=randomUUID(),dir=location(identity),worktree=path.join(dir,'worktree');
     const state={id:identity,identity:captureIdentity(brief.platform,brief.profile || null),revision:1,authorizedAt:new Date().toISOString(),brief,instructions,base,worktree,status:'initializing',next:'review',coordinator:null,decisions:'',corrections:0,pending:[],seen:[],active:null,capabilities:detected};
@@ -1652,13 +1675,37 @@ async function main(args) {
       parentPreflight?.owner?.session||process.env.CLAUDE_CODE_SESSION_ID;
     if(nativeSpawn.UUID.test(starter||''))state.startingSession=starter.toLowerCase();
     try {
-      const ownerFd=fs.openSync(ownership,'wx',0o600);fs.closeSync(ownerFd);
-      privateDir(dir);fs.writeFileSync(ownership,identity);
-      if (issue) {
-        state.preset = {plan: issue.plan, authored: false, posted: false};
-        atomic(path.join(dir, 'issue.json'), issue.context);
+      const previous = issue?.invocation.restart ? fs.readFileSync(ownership,'utf8') : null;
+      const initialize = () => {
+        privateDir(dir);
+        if (issue) {
+          state.preset = {plan: issue.plan, authored: false, posted: false};
+          atomic(path.join(dir, 'issue.json'), issue.context);
+        }
+        save(state);
+      };
+      if (previous) {
+        const lock = path.join(location(previous),'consumer.lock');
+        fs.writeFileSync(lock,String(process.pid),{flag:'wx',mode:0o600});
+        try {
+          const prior = read(previous);
+          if (fs.readFileSync(ownership,'utf8') !== previous || !prior.preset ||
+              prior.brief.task !== brief.task || prior.brief.github.repository !== brief.github.repository ||
+              prior.brief.github.issue !== brief.github.issue || prior.brief.github.branch !== brief.github.branch ||
+              !['cancelled','failed'].includes(prior.status) || prior.consumer || prior.watcher ||
+              prior.github?.intent || prior.github?.writes?.some(w => !['confirmed','rejected'].includes(w.outcome)) ||
+              groupAlive(prior.active?.pid,prior))
+            throw Error('Restart requires a stopped cancelled or failed issue with the same branch and reconciled writes');
+          state.restartOf = previous;
+          initialize();
+          const replacement = ownership + '.' + identity;
+          fs.writeFileSync(replacement,identity,{flag:'wx',mode:0o600});
+          fs.renameSync(replacement,ownership);
+        } finally { fs.unlinkSync(lock); }
+      } else {
+        fs.writeFileSync(ownership,identity,{flag:'wx',mode:0o600});
+        initialize();
       }
-      save(state);
       if(parentTarget||parentCurrent){try{await parentDelivery.register(state,parentTarget,captureIdentity,{authorize:true,current:parentCurrent,prepared:parentPreflight});}catch(error){state.status='needs-recovery';state.error='Parent setup refused before workflow dispatch: '+error.message;save(state);throw error;}}
       try {
         git(brief.repository,['worktree','add','-b','cx-workflow/'+identity,worktree,base]);

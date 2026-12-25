@@ -6,6 +6,9 @@ const standing = ['release', 'version change', 'wiki publication', 'deploy',
   'CI settings', 'repository settings', 'security-sensitive paths'];
 const choices = {
   cli: ['codex', 'claude'],
+  sandbox: ['read-only', 'workspace-write', 'danger-full-access'],
+  permissionMode: ['manual', 'acceptEdits', 'plan', 'dontAsk'],
+  dispatch: ['native', 'independent'],
   cleanup: ['none', 'on-success'],
   stopAt: ['draft-pr', 'review', 'merge', 'complete'],
   report: ['summary', 'full'],
@@ -15,6 +18,8 @@ const lists = ['allow', 'exclude', 'sensitivePaths'];
 const validText = value => typeof value === 'string' && value.trim() && !/[\x00-\x1f]/.test(value);
 
 function validateSetting(source, key, value) {
+  if (source === 'issue' && ['sandbox', 'permissionMode', 'dispatch'].includes(key))
+    throw Error('Issue text cannot set execution permissions');
   let ok = false;
   if (Object.hasOwn(choices, key)) ok = choices[key].includes(value);
   if (switches.includes(key)) ok = typeof value === 'boolean';
@@ -46,7 +51,7 @@ function resolvePreset({repository, issue, title, base, baseBranch, platform,
   const slug = title.toLowerCase().replace(/^cx-\d+\s*[:–—-]?\s*/, '')
     .replace(/[^a-z0-9]+/g, '-').slice(0, 64).replace(/^-|-$/g, '') || 'issue';
   const prefix = repository.toLowerCase() === 'benjaminherrera/cx' ? 'feature/cx-' : 'cx-workflow/';
-  const defaults = {cli: platform, cleanup: 'on-success', maxRounds: 5, stopAt: 'complete',
+  const defaults = {cli: platform, dispatch: 'native', cleanup: 'on-success', maxRounds: 5, stopAt: 'complete',
     dryRun: false, closeIssue: true, docs, report: 'full', branch: prefix + issue + '-' + slug,
     checks: offline ? [{name: 'offline', argv: ['cx-env', 'run', '--', 'bash', 'scripts/offline-checks.sh', 'all']}] : ciChecks};
   const settings = {}, sources = {}, checks = new Map(), restrictions = new Map(), paths = new Map();
@@ -78,6 +83,15 @@ function resolvePreset({repository, issue, title, base, baseBranch, platform,
     }
   }
   const {cli, cleanup, maxRounds, stopAt, dryRun, report, branch} = settings;
+  const policy = cli === 'codex' ? 'sandbox' : 'permissionMode';
+  if (settings[cli === 'codex' ? 'permissionMode' : 'sandbox'])
+    throw Error('Execution policy does not match the selected CLI');
+  sources[policy] ??= 'preset';
+  const execution = {[policy]: settings[policy] ?? (cli === 'codex' ? 'danger-full-access' : 'acceptEdits')};
+  if (settings.dispatch === 'native') {
+    execution.workers = {dispatch: 'native', hookAuthorization: 'authorize'};
+    sources.hookAuthorization = sources.dispatch;
+  }
   const actions = ['implement', 'check', 'push', 'draft-pr'];
   if (['merge', 'complete'].includes(stopAt)) actions.push('merge');
   const completeIssue = stopAt === 'complete' && settings.closeIssue;
@@ -102,7 +116,7 @@ function resolvePreset({repository, issue, title, base, baseBranch, platform,
     exclusions.push('Sensitive path ' + path);
     sources['path.' + path] = source;
   }
-  return {platform: cli, cleanup, dryRun, maxRounds, stopAt, report, github, actions,
+  return {platform: cli, ...execution, dispatch: settings.dispatch, cleanup, dryRun, maxRounds, stopAt, report, github, actions,
     checks: [...checks.values()], exclusions, allowed, sources};
 }
 

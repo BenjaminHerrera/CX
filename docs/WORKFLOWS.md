@@ -63,6 +63,23 @@ The issue comment summarizes the objective, acceptance criteria, actions,
 checks, stop rules and override sources. Expand **Full brief (JSON)** to
 inspect the complete plan.
 
+The issue preset uses the CX container as the Codex isolation boundary
+(`sandbox = "danger-full-access"`). Claude uses `permissionMode = "acceptEdits"`
+and still needs shell permission in the selected profile. Both use native
+dispatch with authorized workflow hooks. The plan records these settings and
+their sources. Before reading the issue in the first coordinator turn, the
+service checks shell execution with a one-minute read-only digest challenge.
+A missing or incorrect digest stops planning before any GitHub write.
+
+Use `cx-workflow issue NN --authorize --restart --background` to replace a
+cancelled or failed preset for the same issue. Cancel a blocked run first.
+Active runs, recovery states and unresolved GitHub writes prevent restart.
+The new workflow records `restartOf`, preserves the prior worktree and starts
+a fresh local branch at the discovered base. Keep the same GitHub branch
+name (use the `branch` override if the title changed). CX reuses that name
+without deleting or force-pushing an existing branch. Reconcile divergent
+published commits before restarting.
+
 ### Issue Overrides
 
 Higher priority wins in this order.
@@ -76,6 +93,11 @@ Higher priority wins in this order.
 4. Committed `.cx/workflow.toml` at the resolved base.
 5. Host TOML defaults selected by the absolute `CX_WORKFLOW_DEFAULTS` path.
 6. Built-in defaults.
+
+Owner JSON and project or host TOML can set the matching `sandbox` or
+`permissionMode` from the manual brief choices below and `dispatch` to
+`"independent"` (omit worker hooks) or `"native"` (authorize them).
+Issue text cannot change these execution permissions.
 
 For example, set `maxRounds = 7` and `sensitivePaths = ["infra/"]` on separate
 lines in the project file. Checks accumulate by name. Only explicit owner
