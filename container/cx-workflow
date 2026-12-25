@@ -19,6 +19,8 @@ const NATIVE_STREAM_LIMIT = 2 * 1024 * 1024;
 const preset = require('./cx-workflow-issue.cjs');
 const terminal = new Set(['completed', 'cancelled', 'failed', 'blocked', 'needs-recovery']);
 const usage = `Usage: cx-workflow issue NN [--repo OWNER/REPO] [--project DIR] [--dry-run] [--restart] --authorize [--background]
+       cx-workflow issues NN NN... [--parallel --max N] --dry-run --authorize
+       cx-workflow issues --resume ID --authorize
        cx-workflow validate --brief FILE
        cx-workflow start --brief FILE --authorize [--background] [--parent-target FILE | --parent-current]
        cx-workflow parent register ID (--target FILE | --current) --authorize
@@ -1597,7 +1599,64 @@ async function run(id) {
   }
   return state;
 }
+async function issueBatch(args) {
+  if (process.env.CX_WORKFLOW_ID) throw Error('Nested workflows are not supported');
+  let batch;
+  if (args[0] === '--resume') {
+    if (args.length !== 3 || args[2] !== '--authorize') throw Error('Use --resume ID --authorize');
+    location(args[1]); // Validate before constructing any storage paths.
+  } else {
+    const options = preset.parseIssue(args, true);
+    if (!options.dryRun || options.background) throw Error('Batch planning requires foreground --dry-run');
+    if (redact(JSON.stringify(options)) !== JSON.stringify(options)) throw Error('Sensitive batch options');
+    const items = [];
+    for (const n of options.issues) items.push(await preset.discoverIssue([String(n), ...options.shared], true));
+    const {plan, invocation, base} = items[0];
+    if (items.some(item => item.plan.platform !== plan.platform)) throw Error('Mixed batch platforms');
+    batch = {...options, id: randomUUID(), revision: 1, authorizedAt: new Date().toISOString(),
+      identity: captureIdentity(plan.platform), brief: {platform: plan.platform, repository: fs.realpathSync(invocation.project)},
+      base, plan: preset.dispatchPlan(items), status: 'posting',
+      github: {repository: plan.github.repository, intent: null, writes: []}};
+  }
+  const id = batch?.id || args[1];
+  const home = path.join(root(), 'batches'), dir = path.join(home, id);
+  privateDir(root());
+  privateDir(home);
+  privateDir(dir);
+  const file = path.join(dir, 'state.json');
+  // The open file description stays locked across all awaits and is released
+  // by the kernel even after SIGKILL, including across PID namespaces.
+  const lock = fs.openSync(path.join(dir, 'consumer.lock'), 'a', 0o600);
+  try {
+    if (spawnSync('flock', ['-n', '3'], {stdio: ['ignore','ignore','ignore',lock]}).status !== 0)
+      throw Error('Unable to acquire exclusive batch lock');
+    batch ??= JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (batch.id !== id) throw Error('Invalid batch identity');
+    assertIdentity(batch);
+    const relative = path.relative(batch.brief.repository, fs.realpathSync(root()));
+    if (!relative || !relative.startsWith('../')) throw Error('Workflow storage must be outside the project');
+    const saveBatch = state => { state.updated = new Date().toISOString(); atomic(file, state); };
+    saveBatch(batch);
+    console.error('Batch ' + id);
+    if (batch.parallel) console.error('Running sequentially until the parallel batch scheduler is available.');
+    const backend = createBackend({
+      execute: (argv, options) => execute(['env', 'GH_PROMPT_DISABLED=1', 'GH_HOST=github.com', ...argv],
+        {...options, workflowId: undefined, cwd: batch.brief.repository}),
+      save: saveBatch, redact,
+      journal: (_, kind, data) => fs.appendFileSync(path.join(dir, 'events.jsonl'),
+        JSON.stringify({at: new Date().toISOString(), kind, ...data}) + '\n', {mode: 0o600})
+    });
+    if (batch.status === 'posting') {
+      for (const row of batch.plan) await backend.postDispatchPlan(batch, row.issue, preset.batchComment(batch, row));
+      batch.status = 'planned';
+      saveBatch(batch);
+    }
+    console.log(JSON.stringify({id, status: batch.status, plan: batch.plan}, null, 2));
+  } finally { fs.closeSync(lock); }
+}
+
 async function main(args) {
+  if (args[0] === 'issues') return issueBatch(args.slice(1));
   const [command,id,...rest] = args;
   if(process.env.CX_WORKFLOW_ID&&['run','revise','revision-ui','resume','recover','parent'].includes(command))throw Error('Workflow workers cannot authorize owner controls');
   if(!command || ['--help','-h'].includes(command)){console.log(usage);return;}

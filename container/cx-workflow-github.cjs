@@ -224,6 +224,23 @@ function createBackend({execute,git,save,journal,enqueue,redact=value=>value,req
     }finally{writingState=null;}
     if(!await reconcileIntent(state)&&!(kind==='merge'&&g.intent?.request&&['pending','enqueued'].includes(g.intent.request.status)))throw Error('GitHub '+kind+' result unconfirmed; explicit recovery required');
   }
+  async function postDispatchPlan(state, issue, body) {
+    const g = state.github, hash = digest(body);
+    if (!state.authorizedAt || !state.plan.some(row => row.issue === issue) ||
+        Buffer.byteLength(body) > 4096 || redact(body) !== body)
+      throw Error('Invalid public dispatch plan');
+    if (g.intent && !await reconcileIntent(state))
+      throw Error('Unconfirmed dispatch plan comment, reconcile before continuing');
+    const previous = g.writes.find(w => w.payload.issue === issue);
+    if (previous) {
+      if (previous.outcome === 'confirmed' && previous.payload.hash === hash) return;
+      throw Error('Dispatch plan changed or was rejected, owner decision required');
+    }
+    g.issue = issue;
+    const url = base(state) + '/issues/' + issue;
+    if ((await api('GET', url)).state !== 'open') throw Error('Issue no longer open');
+    await write(state, 'dispatch-plan', {issue, hash}, () => api('POST', url + '/comments', {body}));
+  }
   async function postBrief(state, body) {
     coordinator(state, 'coordinator');
     const g = state.github;
@@ -266,8 +283,8 @@ function createBackend({execute,git,save,journal,enqueue,redact=value=>value,req
       api('POST', base(state) + '/issues/' + g.pr + '/comments', {body}));
   }
   async function reconcileIntent(state){const g=initialize(state),intent=g.intent;if(!intent)return true;let confirmed=false;
-    if(intent.kind==='issue-brief'||intent.kind==='review-comment'){
-      const comments=await list(base(state)+'/issues/'+(intent.kind==='issue-brief'?g.issue:g.pr)+'/comments');
+    if(['issue-brief','review-comment','dispatch-plan'].includes(intent.kind)){
+      const comments=await list(base(state)+'/issues/'+(intent.kind==='review-comment'?g.pr:g.issue)+'/comments');
       confirmed=comments.filter(c=>digest(c.body || '')===intent.payload.hash).length===1;
     }
     else if(intent.kind==='push')confirmed=(await remote(state))===intent.payload.head;
@@ -361,6 +378,6 @@ function createBackend({execute,git,save,journal,enqueue,redact=value=>value,req
     const issue=await api('GET',base(state)+'/issues/'+g.issue);if(issue.state==='closed')return;
     await write(state,'close-issue',{issue:g.issue,head:review.head},()=>api('PATCH',base(state)+'/issues/'+g.issue,{state:'closed'}));
   }
-  return {initialize,postBrief,publishRound,postReview,reconcile,reconcileIntent,advance,finish,api,list,requirements};
+  return {initialize,postDispatchPlan,postBrief,publishRound,postReview,reconcile,reconcileIntent,advance,finish,api,list,requirements};
 }
 module.exports={closingReferences,validateGitHub,createBackend,ghTransport,parseResponse,GitHubError,NoCommitsError};

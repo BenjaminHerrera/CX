@@ -148,6 +148,23 @@ async function discovery() {
     fs.writeFileSync(dir + '/gh', `#!/bin/sh
 set -eu
 test "$GH_PROMPT_DISABLED" = 1
+if test "\${BATCH:-}" = 1; then
+  case "$7" in
+    */issues/*/comments*)
+      file="$POST.$(echo "$7" | cut -d/ -f6)"
+      if test "$4" = POST; then
+        test ! -f "$file"
+        cat > "$file"
+        if test "\${LOSE_REPLY:-}" = 1; then exit 1; fi
+        printf 'HTTP/2 201 OK\\n\\n{}'; exit
+      fi
+      printf 'HTTP/2 200 OK\\n\\n['
+      if test -f "$file"; then cat "$file"; fi
+      echo ']'; exit;;
+    */issues/40) printf 'HTTP/2 200 OK\\n\\n{"number":40,"title":"Fix test.yml","state":"open","comments":0,"body":"Depends on #41"}'; exit;;
+    */issues/41) printf 'HTTP/2 200 OK\\n\\n{"number":41,"title":"Edit .github/workflows/test.yml","state":"open","comments":0}'; exit;;
+  esac
+fi
 if test "$4" = POST; then
   case "$7" in
     */pulls)
@@ -285,6 +302,31 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
       fs.copyFileSync(path.join(container,file), path.join(dir,file));
     fs.writeFileSync(dir+'/cx-watch','setInterval(()=>{},1000)');
     const workflow = dir+'/cx-workflow';
+    {
+      const store = fs.mkdtempSync(dir + '-batch-');
+      try {
+        const env = {PATH:process.env.PATH, HOME:dir, GH_PROMPT_DISABLED:'1', CX_WORKFLOW_HOME:store, POST:dir+'/plan', BATCH:'1', LOSE_REPLY:'1'};
+        const launch = (...args) => require('node:child_process').spawnSync(process.execPath,
+          [workflow, 'issues', ...args, '--authorize'], {cwd:dir, encoding:'utf8', env, timeout:15000});
+        const lost = launch('40','41','--dry-run');
+        assert.match(lost.stderr, /outcome unknown/);
+        const [id] = fs.readdirSync(store+'/batches');
+        const state = () => JSON.parse(fs.readFileSync(store+'/batches/'+id+'/state.json'));
+        assert.equal(state().github.intent.payload.issue, 41);
+        assert.equal(fs.existsSync(env.POST+'.40'), false);
+        env.LOSE_REPLY = '0';
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const resumed = launch('--resume', id);
+          assert.equal(resumed.status, 0, resumed.stderr);
+          assert.equal(state().status, 'planned');
+          assert.deepEqual(state().plan.map(row => row.issue), [41,40]);
+          assert.deepEqual(state().plan[1].overlaps, [41]);
+          assert.deepEqual(state().plan[1].dependencies, [41]);
+          assert.equal(state().github.writes.length, 2);
+          assert.deepEqual(fs.readdirSync(store), ['batches']);
+        }
+      } finally { fs.rmSync(store,{recursive:true,force:true}); }
+    }
     const realGit = execFileSync('sh',['-c','command -v git'],{encoding:'utf8'}).trim();
     fs.writeFileSync(dir+'/git',`#!/bin/sh
 case " $* " in

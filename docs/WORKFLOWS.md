@@ -16,6 +16,24 @@ Use `Refs #25` for this work. A local workflow completes with reviewed artifacts
 a draft and merge only under its accepted scoped authority. This feature branch
 still does not establish completion or closure of the entire CX-25 issue.
 
+## Plan Multiple Issues
+
+From the repository root, run `cx-workflow issues 40 41 42 --dry-run --authorize`
+to post a public dispatch plan on each issue. This dry run starts no issue
+workflows. Use 2–20 distinct numbers from the same repository. The planner
+orders issues by in-batch dependencies from body text, unchecked tasks and
+GitHub blockers. It estimates overlap using file references and tracked paths.
+Review the plan for missing or ambiguous references. Overlap only affects
+ordering. Dependencies require a successful merge.
+
+The dispatcher prints a batch ID before posting. Use
+`cx-workflow issues --resume ID --authorize` under the same account after
+interruption. It verifies uncertain comments against GitHub before continuing
+and refuses to replay missing or ambiguous writes. Batch records live under
+`batches/ID` in the private workflow home. The dispatcher uses Linux `flock`
+to exclude a second writer. Plans are sequential even when `--parallel` is
+requested. Parallel scheduling is pending.
+
 ## Start From a GitHub Issue
 
 “Implement #33, use cx-workflow” authorizes the preset described below.

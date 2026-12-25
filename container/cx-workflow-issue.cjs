@@ -7,13 +7,14 @@ const {spawnSync} = require('node:child_process');
 const {createBackend} = require('./cx-workflow-github.cjs');
 const {resolvePreset, requireIssueScope} = require('./cx-workflow-preset.cjs');
 
-function parseIssue(args) {
+function parseIssue(args, batch = false) {
   const options = {};
   for (const name of ['repo', 'project', 'stop-at', 'cli', 'max-rounds', 'owner', 'parent-target'])
     options[name] = {type: 'string'};
   for (const name of ['authorize', 'restart', 'background', 'no-merge', 'keep-sessions', 'dry-run', 'parent-current'])
     options[name] = {type: 'boolean'};
   options.check = {type: 'string', multiple: true};
+  if (batch) { options.parallel = {type: 'boolean'}; options.max = {type: 'string'}; }
   const {values: v, positionals, tokens} = parseArgs({args, options, allowPositionals: true, tokens: true});
   if (!v.authorize) throw Error('Issue preset requires --authorize');
   const seen = new Set();
@@ -21,6 +22,18 @@ function parseIssue(args) {
     if (token.kind !== 'option' || token.name === 'check') continue;
     if (seen.has(token.name) || token.value === '') throw Error('Duplicate or empty option --' + token.name);
     seen.add(token.name);
+  }
+  if (batch) {
+    if (positionals.length < 2 || positionals.length > 20 || new Set(positionals).size !== positionals.length ||
+        positionals.some(n => !/^[1-9]\d*$/.test(n) || !Number.isSafeInteger(+n)))
+      throw Error('Provide 2–20 distinct issue numbers');
+    if (v.max && (!v.parallel || !/^(?:[1-9]|1\d|20)$/.test(v.max)))
+      throw Error('Use --max 1–20 with --parallel');
+    if (v.restart || v['parent-current'] || v['parent-target']) throw Error('Unsupported batch option');
+    const shared = tokens.filter(t => t.kind === 'option' && !['parallel','max','background'].includes(t.name))
+      .map(t => t.rawName + (t.value === undefined ? '' : '=' + t.value));
+    return {issues: positionals.map(Number), shared, parallel: !!v.parallel, max: Number(v.max || 2),
+      background: !!v.background, dryRun: !!v['dry-run']};
   }
   const match = /^(?:(?:https:\/\/github\.com\/)?([\w.-]+\/[\w.-]+)(?:\/issues\/|#)|#?)([1-9]\d*)$/.exec(positionals[0]);
   if (positionals.length !== 1 || !match || !Number.isSafeInteger(+match[2])) throw Error('Expected one issue number or reference');
@@ -126,7 +139,7 @@ function ciCommands(text, required) {
   return checks;
 }
 
-async function discoverIssue(args) {
+async function discoverIssue(args, batch = false) {
   const invocation = parseIssue(args);
   const {project, issue, repo, owner, flags} = invocation;
   function git(...args) {
@@ -188,6 +201,11 @@ async function discoverIssue(args) {
     platform: process.env.CX_AGENT || 'codex', offline, docs: files.includes(docs), requiredChecks, ciChecks,
     host: hostDefaults(), project: files.includes(config) ? readToml(read(config)) : {},
     processNotes: issueNotes(context.body), flags, owner});
+  if (batch && item.issue_dependencies_summary?.blocked_by) {
+    const links = await backend.list(target + '/dependencies/blocked_by');
+    context.blockers = links.filter(link => link.repository_url?.toLowerCase() ===
+      ('https://api.github.com' + root).toLowerCase()).map(link => link.number);
+  }
   return {invocation, base, context, plan};
 }
 
@@ -254,4 +272,66 @@ function publicBrief(state) {
   return compact;
 }
 
-module.exports = {ciCommands, parseIssue, discoverIssue, initialBrief, authorPrompt, authoredBrief, publicBrief, issueNotes};
+// Only order issues explicitly included by the owner. Overlap constrains
+// scheduling, but never makes success of the earlier issue a prerequisite.
+function dispatchPlan(items) {
+  const {base, invocation: {project}, plan: {github: {repository}}} = items[0];
+  const scan = run(project, ['git', 'ls-tree', '-r', '--name-only', base]);
+  if (scan.code) throw Error('Cannot scan repository paths');
+  const names = new Map();
+  for (const file of scan.out.trimEnd().split('\n')) {
+    const key = path.basename(file).toLowerCase();
+    if (!names.has(key)) names.set(key, new Set());
+    names.get(key).add(file.toLowerCase());
+  }
+  const issues = new Set(items.map(item => item.invocation.issue));
+  const files = new Map();
+  const pending = items.map(({context, invocation: {issue}, plan}) => {
+    if (plan.github.repository !== repository) throw Error('Batch repository changed');
+    const text = (context.title + '\n' + context.body).toLowerCase();
+    const deps = new Set(context.blockers);
+    for (const line of text.split('\n')) {
+      const clause = /(?:\bdepends on\b|\bblocked by\b|^\s*[-*] \[ \])\s*:?\s*(.*)/.exec(line);
+      if (!clause) continue;
+      for (const [, repo, n] of clause[1].matchAll(/(?<![\w/.-])(?:(?:https:\/\/github\.com\/)?([\w.-]+\/[\w.-]+))?(?:#|\/issues\/)(\d+)\b/g))
+        if (!repo || repo === repository.toLowerCase()) deps.add(Number(n));
+    }
+    const paths = new Set();
+    for (const token of text.match(/[\w.-]+(?:\/[\w.-]+)*/g) || []) {
+      const name = token.replace(/^\.\//, '').replace(/\.$/, '');
+      if (names.has(name)) paths.add(name);
+      else if (name.includes('/') || /\w\.\w/.test(name)) paths.add(name);
+    }
+    files.set(issue, paths);
+    return {issue, dependencies: [...deps].filter(n => issues.has(n)), stopAt: plan.stopAt,
+      workflowId: null, outcome: 'pending'};
+  });
+  const order = [];
+  while (pending.length) {
+    const index = pending.findIndex(row => row.dependencies.every(n => order.some(r => r.issue === n)));
+    if (index < 0) throw Error('Circular issue dependencies');
+    const [row] = pending.splice(index, 1);
+    const paths = files.get(row.issue);
+    row.overlaps = order.filter(other => {
+      const prior = files.get(other.issue);
+      const matches = (a, b) => [...a].some(file => b.has(file) || b.has(path.basename(file)) && names.get(path.basename(file))?.has(file));
+      return matches(paths, prior) || matches(prior, paths);
+    }).map(r => r.issue);
+    order.push(row);
+  }
+  return order;
+}
+
+function batchComment(batch, row) {
+  const refs = numbers => numbers.map(n => '#' + n).join(', ');
+  return [
+    'CX dispatch plan for #' + row.issue + ' · ' + (batch.dryRun ? 'plan only' : 'stop at ' + row.stopAt),
+    'Sequential (limit 1): ' + refs(batch.plan.map(r => r.issue)) + '.',
+    row.dependencies.length && 'Requires merge of ' + refs(row.dependencies) + ' or this issue is skipped.',
+    row.overlaps.length && 'Waits for likely file overlap with ' + refs(row.overlaps) + '.',
+    'Merge order: first ready after dependencies, subject to each preset’s gates.',
+    '<!-- cx-batch:' + batch.id + ' -->'
+  ].filter(Boolean).join('\n\n');
+}
+
+module.exports = {dispatchPlan, batchComment, ciCommands, parseIssue, discoverIssue, initialBrief, authorPrompt, authoredBrief, publicBrief, issueNotes};
