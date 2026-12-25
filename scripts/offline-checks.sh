@@ -122,7 +122,7 @@ fi
 if group discord; then
   # Independent groups. Each one uses its own local Discord.
   pids=()
-  for suite in Conversations Reliability Menu Commands Parts Frames; do
+  for suite in Conversations Reliability Outages Restarts Menu Commands Parts Frames; do
     python3 -B tests/discord_bot.py "$suite" &
     pids+=($!)
   done

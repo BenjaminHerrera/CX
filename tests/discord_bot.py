@@ -369,6 +369,90 @@ class Reliability(Case):
         self.assertEqual([p['prompt'] for p in self.lines('prompts')], ['hello', 'slow work', 'quick one'])
         self.assertEqual(sum('outcome is unknown' in t for t in self.discord.texts(channel)), 1)
 
+
+class Outages(Case):
+    async def test_one_unreadable_channel_does_not_stop_the_others(self):
+        bot = await self.begin()
+        closed, healthy = await self.talk(bot), await self.talk(bot, 'hello too')
+        for channel in (closed, healthy):
+            await self.quiet(bot, channel)
+        bot.store.state['channels'][closed]['recover'] = dict(sent=time.time())
+        bot.store.save()
+        await self.end(bot)
+        self.discord.failures[f'(GET|POST) /channels/{closed}/messages'] = [403] * 50
+        bot = await self.begin()
+        self.discord.write(healthy, 'still working?')
+        await self.until(lambda: 'Echo: still working?' in self.discord.texts(healthy))
+
+    async def test_a_post_that_always_fails_does_not_block_the_channel(self):
+        bot = await self.begin()
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        stuck, module.STUCK = module.STUCK, .5
+        original = self.discord.answer
+
+        async def broken(method, target, headers, body):
+            if method == 'POST' and b'Echo: poison' in body and b'reply.md' not in body:
+                return 500, dict(message='Internal', code=0), {}
+            return await original(method, target, headers, body)
+
+        self.discord.answer = broken
+        try:
+            self.discord.write(channel, 'poison')
+            await self.until(lambda: self.find(channel, 'could not show this part'))
+            self.discord.write(channel, 'next one')
+            await self.until(lambda: 'Echo: next one' in self.discord.texts(channel))
+        finally:
+            module.STUCK, self.discord.answer = stuck, original
+
+    async def test_a_failed_catch_up_keeps_the_prompt(self):
+        bot = await self.begin()
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        await bot.talks[channel].close()
+        identity, now = bot.store.state['channels'][channel]['id'], time.time()
+        self.launch(4000001, int(now), int(now) + 9, conversation=identity)
+        long = 'x' * 1000
+        (self.home / 'messages.json').write_text(json.dumps([dict(id=str(i), role='user', text=f'desk {i} {long}', at=now + 2 + i) for i in range(3)]))
+        patience, module.PATIENCE = module.PATIENCE, .2
+        original, posts = self.discord.answer, []
+
+        async def failing(method, target, headers, body):
+            if method == 'POST' and b'desk 1' in body:
+                return 503, dict(message='Unavailable', code=0), {}
+            return await original(method, target, headers, body)
+
+        self.discord.answer = failing
+        try:
+            self.discord.write(channel, 'the prompt')
+            await self.until(lambda: 'Echo: the prompt' in self.discord.texts(channel))
+        finally:
+            module.PATIENCE, self.discord.answer = patience, original
+        self.assertFalse(self.find(channel, 'was not sent'))
+        # The rest follows with the next opening, and nothing appears twice.
+        await self.quiet(bot, channel)
+        await bot.talks[channel].close()
+        self.discord.write(channel, 'the next prompt')
+        await self.until(lambda: 'Echo: the next prompt' in self.discord.texts(channel))
+        texts = '\n'.join(self.discord.texts(channel))
+        self.assertEqual([texts.count(f'desk {i}') for i in range(3)], [1, 1, 1])
+
+    async def test_a_channel_that_cannot_be_deleted_stays_usable(self):
+        bot = await self.begin()
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        patience, module.PATIENCE = module.PATIENCE, .2
+        self.discord.failures[f'DELETE /channels/{channel}'] = [503] * 200
+        try:
+            self.discord.command(channel, 'close')
+            await asyncio.sleep(1.5)
+        finally:
+            module.PATIENCE = patience
+        self.discord.failures.clear()
+        self.assertIn(channel, bot.store.state['channels'])
+        self.discord.write(channel, 'still here')
+        await self.until(lambda: 'Echo: still here' in self.discord.texts(channel))
+
     async def test_an_outage_delays_replies_and_questions(self):
         bot = await self.begin()
         channel = await self.talk(bot)
@@ -448,6 +532,22 @@ class Reliability(Case):
         await self.until(lambda: self.find(channel, 'cannot read forwarded messages'))
         self.assertEqual(len(self.lines('prompts')), 1)
 
+
+class Restarts(Case):
+    async def test_a_long_reply_is_recovered_in_full(self):
+        bot = await self.begin()
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        reply = 'Beginning. ' + 'word ' * 700 + '\n\n```diff\n' + '+ line\n' * 400 + '```\n\nThe very end.'
+        (self.home / 'messages.json').write_text(json.dumps([dict(id='1', role='assistant', text=reply, at=time.time() + 5)]))
+        bot.store.state['channels'][channel]['pending'] = {'1': dict(content='x', attachments=[], at=time.time(), state='answered')}
+        bot.store.save()
+        await self.end(bot, crash=True)
+        bot = await self.begin()
+        await self.until(lambda: self.find(channel, 'The very end.'))
+        self.assertTrue(any(m.get('files') for m in self.discord.messages[channel]))
+        self.assertEqual(next(r for r in self.lines('history') if r['op'] == 'messages')['size'], 200000)
+
     async def test_missed_messages_come_before_live_ones(self):
         bot = await self.begin()
         channel = await self.talk(bot)
@@ -465,9 +565,9 @@ class Reliability(Case):
         original = bot.missed
 
         async def slowly():
-            self.discord.write(channel, 'live again')
-            await asyncio.sleep(.3)
             await original()
+            self.discord.write(channel, 'live again')  # After the older messages were read.
+            await asyncio.sleep(.3)
 
         bot.missed = slowly
         sockets, self.discord.sockets = self.discord.sockets, []
@@ -873,6 +973,36 @@ class Menu(Case):
         self.assertLess(shown, texts.index('Echo: and now?'))
         self.assertFalse(any(t.endswith('\nold') for t in texts))
 
+    async def test_messages_from_the_computer_appear_once(self):
+        bot = await self.begin()
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        record = bot.store.state['channels'][channel]
+        record['shown'] = 1
+        self.discord.write(channel, 'one more')
+        await self.until(lambda: 'Echo: one more' in self.discord.texts(channel))
+        await self.quiet(bot, channel)
+        self.assertGreater(record['shown'], time.time() - 5)  # What was said here is not from the computer.
+        await bot.talks[channel].close()
+        now = time.time()
+        (self.home / 'messages.json').write_text(json.dumps([dict(id=str(i), role='user', text=f'desk {i}.', at=now + i) for i in range(1, 30)]))
+        await asyncio.gather(bot.catch_up(channel), bot.catch_up(channel))
+        texts = '\n'.join(self.discord.texts(channel))
+        self.assertEqual([texts.count(f'desk {i}.') for i in (9, 10, 29)], [0, 1, 1])
+        self.assertEqual(texts.count('Continued on your computer'), 1)
+        self.assertIn('(the last 20 messages)', texts)
+        self.assertEqual(self.discord.buttons(self.find(channel, 'Continued on your computer'))[0]['label'], 'Load earlier')
+
+    async def test_a_topic_update_does_not_send_the_name(self):
+        bot = await self.begin()
+        channel = await self.talk(bot, title='Stable Name')
+        await self.quiet(bot, channel)
+        await self.until(lambda: not bot.store.state['channels'][channel].get('untitled') and not bot.renames)
+        before = len(self.discord.requests)
+        await bot.label(channel)
+        sent = [value for method, path, value in self.discord.requests[before:] if (method, path) == ('PATCH', f'/channels/{channel}')]
+        self.assertEqual([set(value) for value in sent], [{'topic'}])
+
     async def test_unknown_terminals_make_a_match_uncertain(self):
         now = time.time()
         self.launch(4000001, int(now - 900), None, self.home / 'other')  # Killed hard: no end.
@@ -1118,9 +1248,12 @@ class Parts(unittest.TestCase):
             note('reused', started=time.time() - 9999)
             note('gone', pid=2 ** 22 + 1)
             note('ended', ended=time.time())
+            note('before-the-restart', started=conversation.boot_time() - 1000, project='/old')
             (Path(folder) / 'launch-broken.json').write_text('{"agent": ')
             found = conversation.launches(folder)
-            self.assertEqual((len(found), sum(item['running'] for item in found)), (4, 1))
+            self.assertEqual((len(found), sum(item['running'] for item in found)), (5, 1))
+            old = next(item for item in found if item['project'] == '/old')
+            self.assertEqual(old['until'], conversation.boot_time())  # A restart ends every terminal.
             surely, possibly = conversation.terminals(found, 'claude', 'x', '/p', time.time() + 1, 0)
             self.assertEqual((len(surely), len(possibly)), (0, 1))
             self.assertEqual(conversation.terminals(found, 'claude', 'x', '/p', time.time() + 1, time.time())[1], [])
@@ -1301,8 +1434,11 @@ class Commands(Case):
         self.assertIn('Discord can no longer reach', (await self.cx('stop'))[1])
         self.assertIn('not running', (await self.cx('status'))[1])
         self.assertIn('when the bot is connected again', (await self.cx('remove', 'demo'))[1])
+        file = self.data / 'discord' / 'config.json'  # An edited file does not get around the check.
+        file.write_text(json.dumps(dict(json.loads(file.read_text()), projects=[dict(name='sneaky', path=str(self.token.parent))])))
         self.assertEqual((await self.cx('start'))[0], 0)
         self.assertNotIn(channel, self.discord.channels)
+        self.assertIn('Projects: none', (await self.cx('status'))[1])
         self.assertIn('the bot has stopped', (await self.cx('logs'))[1])
         self.assertNotIn(TOKEN, (await self.cx('logs'))[1])
 

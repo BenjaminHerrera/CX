@@ -144,30 +144,37 @@ class ConversationFile:
                 self.path.unlink(missing_ok=True)
 
 
+def boot_time():
+    with contextlib.suppress(OSError, ValueError, StopIteration):
+        return next(int(line.split()[1]) for line in Path('/proc/stat').read_text().splitlines() if line.startswith('btime '))
+    return 0
+
+
 def process_start(pid):
     """When a process started, or None if it does not exist or is not ours."""
     try:
         if os.stat(f'/proc/{pid}').st_uid != os.getuid():
             return None
         fields = Path(f'/proc/{pid}/stat').read_text().rpartition(')')[2].split()
-        boot = next(int(line.split()[1]) for line in Path('/proc/stat').read_text().splitlines() if line.startswith('btime '))
-        return boot + int(fields[19]) / os.sysconf('SC_CLK_TCK')
-    except (OSError, ValueError, IndexError, StopIteration):
+        return boot_time() + int(fields[19]) / os.sysconf('SC_CLK_TCK')
+    except (OSError, ValueError, IndexError):
         return None
 
 
 def launches(root):
     """Terminal sessions that the launcher noted, with the time that they ran."""
-    found = []
+    found, boot = [], boot_time()
     for file in Path(root).glob('launch-*.json'):
         with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
             item = json.loads(file.read_text()[:65536])
             began = None if item['ended'] else process_start(int(item['pid']))
             # The launcher starts before its note. A later process reuses the ID.
             running = began is not None and began <= item['started'] + 2
-            # Without an end, the launcher was killed hard. When it ended is unknown.
+            # Without an end, the launcher was killed hard. It ended at an unknown time,
+            # but not after the computer restarted.
+            unknown = boot if item['started'] < boot else item['started'] + 7 * 86400
             found.append(dict(agent=item['agent'], project=item['project'], account=item['account'], pid=int(item['pid']), started=item['started'],
-                              conversation=item.get('conversation'), running=running, known=running or bool(item['ended']), until=item['ended'] or (time.time() if running else item['started'] + 7 * 86400)))
+                              conversation=item.get('conversation'), running=running, known=running or bool(item['ended']), until=item['ended'] or (time.time() if running else unknown)))
     return found
 
 

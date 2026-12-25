@@ -230,9 +230,9 @@ export function claudeMessage(entry,id) {
   if(!text||/^<(?:command-|local-command|task-notification|bash-)/.test(text)||text==='[Request interrupted by user]')return null;
   return {id:String(entry.uuid??''),role:entry.type,text,at:Date.parse(entry.timestamp)/1000||0};
 }
-export async function readMessages({agent,id,limit=20,skip=0,claudeRoot,client}) {
+export async function readMessages({agent,id,limit=20,skip=0,size=MESSAGE_LIMIT,claudeRoot,client}) {
   if(!validId(id)||!['codex','claude'].includes(agent))throw Error('Invalid session identity.');
-  if(!Number.isInteger(limit)||limit<1||limit>50||!Number.isInteger(skip)||skip<0||skip>5000)throw Error('Invalid message range.');
+  if(!Number.isInteger(limit)||limit<1||limit>50||!Number.isInteger(skip)||skip<0||skip>5000||!Number.isInteger(size)||size<1||size>200000)throw Error('Invalid message range.');
   id=id.toLowerCase();
   const need=limit+skip,found=[];let more=false;
   if(agent==='claude') {
@@ -263,7 +263,7 @@ export async function readMessages({agent,id,limit=20,skip=0,claudeRoot,client})
     if(found.length>need)found.splice(0,found.length-need);
   }
   const end=Math.max(0,found.length-skip);
-  return {more,rows:found.slice(0,end).map(row=>row.text.length>MESSAGE_LIMIT?{...row,text:row.text.slice(0,MESSAGE_LIMIT),cut:true}:row)};
+  return {more,rows:found.slice(0,end).map(row=>row.text.length>size?{...row,text:row.text.slice(0,size),cut:true}:row)};
 }
 
 async function main() {

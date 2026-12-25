@@ -31,6 +31,7 @@ SLOTS = 48                 # 50 channels per category, minus the menu and one sp
 IDLE_CLOSE = 600
 STOP_WAIT = 10             # Then the assistant is ended
 PATIENCE = 45              # For posts that somebody waits for
+STUCK = 300                # Then a post that only gets server errors is given up
 NONCE_VALID = 60           # Discord recognizes a repeated post for a few minutes
 OFFLINE_LIMIT = 900        # Older messages need a confirmation after downtime
 PAGE = 10
@@ -250,8 +251,10 @@ class Talk:
                 self._unlock()
             await self._check_terminals()
             if record.get('id') and self.bot.used_elsewhere(record):
-                with contextlib.suppress(DriverError):  # Show it before the reply to a new message.
+                try:  # Show it before the reply to a new message, but never lose that message for it.
                     await self.bot.catch_up(self.channel)
+                except (DriverError, DiscordError, ConnectionError, RateLimited, Uncertain, OSError) as error:
+                    self.bot.log(f'the work on the computer could not be shown: {type(error).__name__}')
             driver = DRIVERS[record['agent']](self.bot.cx, record['project'], record['account'], self._emit,
                                               identity=record.get('id'), environment=self.bot.environment, log=self.bot.log)
             await self._lock(driver.identity)
@@ -304,6 +307,7 @@ class Talk:
                     await self._emit('done', dict(status='interrupted'))
                 if self.channel in self.bot.store.state['channels']:
                     self.record.pop('process', None)
+                    self.record['own'] = time.time()  # The CLI may write to its history when it ends.
                     self.bot.store.save()
             self._unlock()
 
@@ -559,21 +563,7 @@ class Talk:
         if not self.held:
             return
         content, self.held = self.held[0], None
-        content = redact(content, self.bot.secrets)
-        parts, files = text.messages(content)
-        posts = [(part, []) for part in parts] or [('📎', [])]
-        posts[-1] = (posts[-1][0], files[:10])
-        posts += [('📎', files[index:index + 10]) for index in range(10, len(files), 10)]
-        for index, (part, attached) in enumerate(posts):
-            quiet = silent or index < len(posts) - 1
-            try:
-                await self.bot.post(self.channel, part, files=attached or None, silent=quiet, forever=True)
-            except DiscordError as error:
-                if error.status != 400:
-                    raise
-                # Discord refuses this text. Show it as a file instead of losing it.
-                self.bot.log(f'Discord refused a reply: {error}')
-                await self.bot.post(self.channel, '📎 Discord could not show this part of the reply.', files=[('reply.md', part.encode())], silent=quiet, forever=True)
+        await self.bot.reply(self.channel, content, silent)
         if not silent:
             self.spoke = True
 
@@ -728,13 +718,16 @@ class Bot:
         A nonce protects a repeated post for a few minutes. After a longer
         outage the channel itself shows whether the first attempt arrived.
         """
-        began, delay = time.time(), self.rest.pause
+        began, delay, errors = time.time(), self.rest.pause, None
         while True:
             try:
                 return await attempt()
             except (ConnectionError, Uncertain, RateLimited, DiscordError) as error:
                 if isinstance(error, DiscordError) and error.status < 500:
                     raise  # Discord understood the request and refuses it.
+                errors = (errors or time.time()) if isinstance(error, DiscordError) else None
+                if errors and time.time() - errors > STUCK and await self.reachable():
+                    raise  # Discord works. Only this request fails, and others wait behind it.
                 if self.closing or not forever and time.time() - began > PATIENCE:
                     raise
                 await asyncio.sleep(error.retry_after if isinstance(error, RateLimited) else delay)
@@ -744,6 +737,12 @@ class Bot:
                         found = await delivered(began)
                         if found:
                             return found
+
+    async def reachable(self):
+        with contextlib.suppress(ConnectionError, Uncertain, RateLimited, DiscordError):
+            await self.rest.request('GET', '/gateway/bot')
+            return True
+        return False
 
     async def post(self, channel, content, *, components=(), embeds=(), files=None, silent=False, forever=False):
         body = dict(content=content, components=list(components), embeds=list(embeds), allowed_mentions=dict(parse=[]),
@@ -761,6 +760,23 @@ class Bot:
             return None
 
         return await self.patiently(lambda: self.rest.request('POST', f'/channels/{channel}/messages', body, files=files), forever, delivered)
+
+    async def reply(self, channel, content, silent=False):
+        """Post an assistant's text in as many parts and files as it needs."""
+        parts, files = text.messages(redact(content, self.secrets))
+        posts = [(part, []) for part in parts] or [('📎', [])]
+        posts[-1] = (posts[-1][0], files[:10])
+        posts += [('📎', files[index:index + 10]) for index in range(10, len(files), 10)]
+        for index, (part, attached) in enumerate(posts):
+            quiet = silent or index < len(posts) - 1
+            try:
+                await self.post(channel, part, files=attached or None, silent=quiet, forever=True)
+            except DiscordError as error:
+                if error.status in (403, 404):
+                    raise
+                # Discord refuses this text. Show it as a file instead of losing it.
+                self.log(f'Discord refused a reply: {error}')
+                await self.post(channel, '📎 Discord could not show this part of the reply.', files=[('reply.md', part.encode())], silent=quiet)
 
     async def edit(self, channel, message, content='', components=(), embeds=(), forever=False):
         body = dict(content=content, components=list(components), embeds=list(embeds), allowed_mentions=dict(parse=[]))
@@ -864,6 +880,8 @@ class Bot:
 
     def used_elsewhere(self, record):
         """Whether a terminal may have continued a conversation since Discord last showed it."""
+        if 'behind' in record:
+            return True
         last = ConversationFile(self.data_home, record['agent'], record['id']).read()
         return last.get('holder') == 'terminal' and last.get('opened', 0) >= record.get('shown', 0) or any(
             item['agent'] == record['agent'] and item['project'] == record['project'] and item['conversation'] in (None, record['id'])
@@ -1031,7 +1049,7 @@ class Bot:
                     left.pop('background')
                 if left.get('sent'):
                     await self.post(channel, '⚠️ **CX restarted while it worked on your last message.** The outcome is unknown, so I did not send it again.')
-                    since = left.pop('sent')
+                    since = min(left.pop('sent'), left.pop('answered', time.time()))
                     self.store.save()
                     if record.get('id'):
                         self.spawn(self.catch_up(channel, since=since, title='💾 **Saved before the restart:**'))
@@ -1044,7 +1062,15 @@ class Bot:
                 if entry['state'] == 'queued' and channel in self.talks:
                     self.talks[channel].inputs.put_nowait(identity)
 
-        await asyncio.gather(*(one(channel, record) for channel, record in list(self.store.state['channels'].items())))
+        async def guarded(channel, record):
+            try:
+                await one(channel, record)
+            except DiscordError as error:
+                if error.status >= 500:
+                    raise
+                self.log(f'a channel could not be recovered: {error}')
+
+        await asyncio.gather(*(guarded(channel, record) for channel, record in list(self.store.state['channels'].items())))
 
     async def missed(self):
         """After a new gateway session, read what the owner wrote in the meantime."""
@@ -1060,8 +1086,11 @@ class Bot:
             except DiscordError as error:
                 if error.status == 404:
                     await self.forget(channel)
-                    continue
-                raise
+                elif error.status >= 500:
+                    raise
+                else:  # One channel must not stop the others.
+                    self.log(f'a channel cannot be read: {error}')
+                continue
             for item in sorted(found, key=lambda message: int(message['id'])):
                 self.message(dict(item, guild_id=self.guild), old=True)
 
@@ -1173,8 +1202,11 @@ class Bot:
         talk = self.talks.get(channel)
         if talk:
             await talk.close(force=True)
-        with contextlib.suppress(DiscordError):
-            await self.rest.request('DELETE', f'/channels/{channel}')
+        try:
+            await self.patiently(lambda: self.rest.request('DELETE', f'/channels/{channel}'), False)
+        except DiscordError as error:
+            if error.status not in (403, 404):
+                raise  # It still exists. Keep it, so that it can be removed later.
         await self.forget(channel)
 
     async def forget(self, channel):
@@ -1207,9 +1239,9 @@ class Bot:
         await self.show_messages(channel, rows)
         return found
 
-    async def show_messages(self, channel, rows):
+    async def show_messages(self, channel, rows, posted=lambda at: None):
         """Several short messages share one post, so that a revival stays quick."""
-        batch = ''
+        batch, last = '', 0
         for item in rows:
             when = f' · <t:{int(item["at"])}:f>' if item.get('at') else ''
             body = text.convert(redact(item['text'], self.secrets))[0]
@@ -1218,10 +1250,13 @@ class Bot:
             entry = ('🧑 **You**' if item['role'] == 'user' else '🤖 **Assistant**') + when + '\n' + body
             if batch and len(batch) + len(entry) > 1900:
                 await self.post(channel, batch, silent=True)
+                posted(last)
                 batch = ''
             batch += ('\n\n' if batch else '') + entry
+            last = item.get('at') or last
         if batch:
             await self.post(channel, batch, silent=True)
+            posted(last)
 
     async def catch_up(self, channel, since=None, title='💻 **Continued on your computer:**'):
         """Show what was added since Discord last showed this conversation."""
@@ -1232,18 +1267,37 @@ class Bot:
         record = self.store.state['channels'].get(channel)
         if not record or not self.allowed(record['project']):
             return
-        saved, since = since is not None, since if since is not None else record.get('shown', record.get('used', 0)) + 1
-        now = time.time()
-        rows = [item for item in (await self.history('messages', agent=record['agent'], id=record['id'], limit=20))['rows']
-                if item['at'] >= since and not (saved and item['role'] == 'user')]
-        if rows and saved:  # Part of it may have been posted before the restart.
-            posted = '\n'.join(message.get('content') or '' for message in await self.rest.request(
+        saved, now = since is not None, time.time()
+        if not saved:
+            # Kept until everything is posted, so that an interruption neither repeats nor skips a message.
+            record.setdefault('behind', record.get('shown', record.get('used', 0)))
+            since = record['behind'] + .001
+
+        def posted(at):
+            if not saved:
+                record['behind'] = max(record.get('behind', 0), at)
+            record['used'] = max(record.get('used', 0), at)
+            self.store.save()
+
+        found = await self.history('messages', agent=record['agent'], id=record['id'], limit=20, **(dict(size=200000) if saved else {}))
+        rows = [item for item in found['rows'] if item['at'] >= since]
+        if saved:
+            # The reply to a prompt from here. Part of it may have been posted before the restart.
+            before = '\n'.join(message.get('content') or '' for message in await self.rest.request(
                 'GET', f'/channels/{channel}/messages', query=dict(limit=50)))
-            rows = [item for item in rows if text.convert(redact(item['text'], self.secrets))[0][:300] not in posted]
-        if rows:
-            await self.post(channel, title, silent=not saved)
-            await self.show_messages(channel, rows)
-        record['shown'], record['used'] = max(record.get('shown', 0), now), max(record.get('used', 0), *[item['at'] for item in rows], 0)
+            rows = [item for item in rows if item['role'] != 'user' and text.convert(redact(item['text'], self.secrets))[0][:300] not in before]
+            if rows:
+                await self.post(channel, title)
+            for item in rows:
+                await self.reply(channel, item['text'], silent=True)
+        elif rows:
+            more = found.get('more') and len(rows) == len(found['rows'])
+            await self.post(channel, title + (f' (the last {len(rows)} messages)' if more else ''), silent=True,
+                            components=[row(button('Load earlier', f'earlier:{len(rows)}'))] if more else [])
+            await self.show_messages(channel, rows, posted)
+        if not saved:
+            record.pop('behind', None)
+            record['shown'] = max(record.get('shown', 0), now, *[item['at'] for item in rows])
         self.store.save()
 
     # Titles
@@ -1303,10 +1357,12 @@ class Bot:
                 topic = self.topic(record['agent'], record['project'], record['account'], record.get('title'))
                 record['name'] = name
                 self.store.save()
-                if name != record.get('seen'):
+                # Without a new name, leave it out. The owner may be changing it right now.
+                changed = name != record.get('seen')
+                if changed:
                     self.sent_names.setdefault(channel, []).append(name)
                 try:
-                    await self.rest.request('PATCH', f'/channels/{channel}', dict(name=name, topic=topic), max_wait=1)
+                    await self.rest.request('PATCH', f'/channels/{channel}', dict(topic=topic, **(dict(name=name) if changed else {})), max_wait=1)
                 except (RateLimited, ConnectionError, Uncertain) as error:
                     await asyncio.sleep(error.retry_after + 1 if isinstance(error, RateLimited) else 15)
                     self.renames[channel] = True
