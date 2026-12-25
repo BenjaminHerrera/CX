@@ -580,11 +580,17 @@ function localConsumer(lock,state) {
 }
 function claimConsumer(id, mode='writer') {
   const lock=path.join(location(id),'consumer.lock');
+  const replaceMarker=pid=>{
+    const temporary=lock+'.'+randomUUID();
+    fs.writeFileSync(temporary,String(pid),{flag:'wx',mode:0o600});
+    fs.renameSync(temporary,lock);
+  };
   const fd=lifetime(id);
   if(fd===null)throw busyConsumer(read(id));
   try {
     const state=read(id), owner=state.consumerIdentity;
     const restarted=mode==='recover' && workflowSessions.reconcileRestart(state);
+    let previous;
     if(!restarted){
       if(foreignConsumer(state)&&!owner.flock)throw busyConsumer(state);
       if(owner?.flock && fs.existsSync(lock)){
@@ -592,14 +598,22 @@ function claimConsumer(id, mode='writer') {
         if(!Number.isSafeInteger(pid)||pid<1||pid!==owner.pid||pid!==state.consumer)
           throw Error('Unverified consumer lock');
         if(!foreignConsumer(state)&&localConsumer(lock,state))throw busyConsumer(state);
-        fs.unlinkSync(lock);
+        previous=pid;
       } else if(mode!=='writer' && fs.existsSync(lock)){
         if(localConsumer(lock,state))throw busyConsumer(state);
         fs.unlinkSync(lock);
       }
     }
-    fs.writeFileSync(lock,String(process.pid),{flag:'wx',mode:0o600});
-    return {restarted,release(){try{fs.unlinkSync(lock);}finally{fs.closeSync(fd);}}};
+    if(previous)replaceMarker(process.pid);
+    else fs.writeFileSync(lock,String(process.pid),{flag:'wx',mode:0o600});
+    return {restarted,release(){
+      try {
+        // A refused operation may leave the old identity on disk. Host
+        // recovery still needs its matching marker after we drop the flock.
+        if(previous && read(id).consumerIdentity?.pid===previous)replaceMarker(previous);
+        else fs.unlinkSync(lock);
+      } finally {fs.closeSync(fd);}
+    }};
   } catch(error){fs.closeSync(fd);throw error;}
 }
 function clearForeignPids(state) {

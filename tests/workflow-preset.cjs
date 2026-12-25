@@ -768,8 +768,8 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
         assert.throws(gone,/instance changed/);
         assert.equal(read().status,'needs-recovery');
         fs.writeFileSync(marker,JSON.stringify({instance}));
-        const waiting={...read(),status:'waiting',consumer:process.pid,
-          consumerIdentity:{pid:process.pid,namespace:'pid:[foreign]',flock:true}};
+        const waiting={...read(),status:'waiting',active:null,consumer:process.pid,
+          consumerIdentity:{...require('../container/cx-workflow-parent.cjs').processIdentity(),namespace:'pid:[foreign]',flock:true}};
         fs.writeFileSync(path.join(storage,id,'state.json'),JSON.stringify(waiting));
         fs.writeFileSync(path.join(storage,id,'consumer.lock'),String(process.pid));
         const control=path.join(storage,id,'control.json');
@@ -777,6 +777,8 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
         assert.throws(gone,/Unresolved workflow marker/);
         assert.equal(fs.readFileSync(path.join(storage,id,'consumer.lock'),'utf8'),String(process.pid));
         fs.unlinkSync(control);
+        assert.throws(()=>invoke('resume',id),/Workflow cannot resume/);
+        assert.equal(fs.readFileSync(path.join(storage,id,'consumer.lock'),'utf8'),String(process.pid));
         gone();
         assert.equal(read().status,'cancelled');
         assert.equal(read().containerGone.intent.kind,'issue-brief');

@@ -36,6 +36,7 @@ async function createFixture(boundary){
  const git=args=>{const result=cp.spawnSync(GIT,['-C',repo,...args],{encoding:'utf8',timeout:5000,env:config.environment});assert.equal(result.status,0,result.stderr||result.error?.message);return result.stdout.trim();};
  git(['init','-q']);git(['config','user.name','Fixture']);git(['config','user.email','fixture@example.invalid']);fs.writeFileSync(path.join(repo,'source'),'baseline\n');git(['add','.']);git(['commit','-qm','Fixture']);config.head=git(['rev-parse','HEAD']);
  fs.symlinkSync(GIT,path.join(directory,'bin/git'));fs.symlinkSync(process.execPath,path.join(directory,'bin/node'));
+ fs.symlinkSync(executable('flock'),path.join(directory,'bin/flock'));
  fs.writeFileSync(config.fakeCodex,'#!/usr/bin/env node\nrequire('+JSON.stringify(path.join(FIXTURES,'workflow-joint-native.cjs'))+');\n',{mode:0o700});
  for(const name of ['gh','claude'])fs.writeFileSync(path.join(directory,'bin',name),'#!/usr/bin/env node\nrequire("node:fs").appendFileSync('+JSON.stringify(path.join(directory,'unexpected-transport'))+', '+JSON.stringify(name+'\n')+');process.exit(42);\n',{mode:0o700});
  atomic(config.policy,{action:'wait',hold:false});fs.writeFileSync(config.watched,'baseline\n');atomic(config.configFile,config);
