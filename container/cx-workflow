@@ -1235,7 +1235,10 @@ function failedRequired(progress, ci) {
     if (!appId) rows.push(...ci.statuses.filter(row => row.name === context));
     for (const row of rows) {
       const outcome = row.state || (row.status === 'completed' && row.conclusion);
-      const key = JSON.stringify([context,row.appId || null,!!row.state]);
+      // A successful push must not reset the failure streak of a same-name PR job.
+      const identity = [context,row.appId || null,!!row.state];
+      if (ci.source === 'actions') identity.push(row.workflow,row.event);
+      const key = JSON.stringify(identity);
       const record = counters[key] ||= {seen:[], count:0};
       if (!outcome || outcome === 'pending') continue;
       if (outcome !== 'success') failures.push(row);

@@ -112,24 +112,31 @@ function createBackend({execute,git,save,journal,enqueue,redact=value=>value,req
     const active=rules.filter(r=>r.type==='required_status_checks').flatMap(r=>(r.parameters?.required_status_checks||[]).map(c=>({context:c.context,appId:c.integration_id>0?c.integration_id:null})));
     return [...new Map([...configured,...legacy,...active].map(c=>[JSON.stringify(c),c])).values()].sort((a,b)=>JSON.stringify(a).localeCompare(JSON.stringify(b)));
   }
-  async function actionsJobs(root,head,runs,required){
-    const latest=new Map(),jobs=[];
+  function latestActions(head,runs,byEvent){
+    const latest=new Map();
     for(const run of runs){
       if(run.head_sha!==head)throw Error('Actions run returned another head');
-      if(!['pull_request','push'].includes(run.event))continue;
-      if(!Number.isSafeInteger(run.id)||!Number.isSafeInteger(run.workflow_id))throw Error('Invalid Actions run identity');
-      const key=run.workflow_id+':'+run.event;
-      if(!latest.has(key)||latest.get(key).id<run.id)latest.set(key,run);
+      const key=byEvent?run.workflow_id+':'+run.event:run.workflow_id;
+      const previous=latest.get(key),attempt=run.run_attempt||1;
+      if(!previous||run.id>previous.id||run.id===previous.id&&attempt>previous.attempt)
+        latest.set(key,{id:run.id,workflow:run.workflow_id,attempt,status:run.status,conclusion:run.conclusion,
+          ...(byEvent?{event:run.event}:{})});
     }
-    for(const run of latest.values()){
+    return [...latest.values()].sort((a,b)=>a.id-b.id);
+  }
+  async function actionsJobs(root,head,actions,required){
+    const jobs=[];
+    for(const run of actions){
+      if(!['pull_request','push'].includes(run.event))continue;
+      if(!Number.isSafeInteger(run.id)||!Number.isSafeInteger(run.workflow))throw Error('Invalid Actions run identity');
       for(const job of await list(root+'/actions/runs/'+run.id+'/jobs?filter=latest','jobs')){
         if(job.head_sha!==head||job.run_id!==run.id||!Number.isSafeInteger(job.id))
           throw Error('Actions job does not match the exact head and run');
         if(!required.some(check=>check.context===job.name))continue;
         // Feed the same completed/pending observations to merge and failure counting.
         const pending=['pending','queued','in_progress'].includes(job.status);
-        jobs.push({id:job.id,name:job.name,head_sha:head,app:{id:15368},
-          status:pending?job.status:'completed',started_at:job.started_at,completed_at:job.completed_at,
+        jobs.push({id:job.id,name:job.name,appId:15368,workflow:run.workflow,event:run.event,
+          status:pending?job.status:'completed',updated:job.completed_at||job.started_at,
           conclusion:pending?null:job.status==='completed'&&job.conclusion==='success'?'success':'failure'});
       }
     }
@@ -138,7 +145,7 @@ function createBackend({execute,git,save,journal,enqueue,redact=value=>value,req
   async function checks(state,head,required){
     const root=base(state);const status=await api('GET',root+'/commits/'+head+'/status');if(status.sha!==head)throw Error('Commit status returned another head');
     const statuses=await list(root+'/commits/'+head+'/statuses');
-    let source='checks',checkRuns,runs;
+    let source='checks',checkRuns=[],actions,observations;
     try{checkRuns=await list(root+'/commits/'+head+'/check-runs?filter=latest','check_runs');}
     catch(error){
       if(error.status!==403)throw error;
@@ -147,16 +154,17 @@ function createBackend({execute,git,save,journal,enqueue,redact=value=>value,req
       source='actions';
     }
     try{
-      runs=await list(root+'/actions/runs?head_sha='+head,'workflow_runs');
-      if(source==='actions')checkRuns=await actionsJobs(root,head,runs,required);
+      const runs=await list(root+'/actions/runs?head_sha='+head,'workflow_runs');
+      actions=latestActions(head,runs,source==='actions');
+      if(source==='actions')observations=await actionsJobs(root,head,actions,required);
     }catch(error){
       if(source==='actions')throw Error('GitHub Checks API rejected (403), Actions fallback failed: '+error.message);
       throw error;
     }
     const latest=new Map();for(const row of checkRuns){if(row.head_sha!==head)throw Error('Check run returned another head');const key=row.name+'\0'+row.app?.id;const previous=latest.get(key);if(!previous||row.id>previous.id)latest.set(key,{id:row.id,name:row.name,appId:row.app?.id||null,status:row.status,conclusion:row.conclusion,updated:row.completed_at||row.started_at});}
     const latestStatuses=new Map();for(const row of statuses){if(!latestStatuses.has(row.context))latestStatuses.set(row.context,{id:row.id,name:row.context,state:row.state,updated:row.updated_at});}
-    const latestRuns=new Map();for(const row of runs){if(row.head_sha!==head)throw Error('Actions run returned another head');const previous=latestRuns.get(row.workflow_id);if(!previous||row.id>previous.id||row.id===previous.id&&(row.run_attempt||1)>previous.attempt)latestRuns.set(row.workflow_id,{id:row.id,workflow:row.workflow_id,attempt:row.run_attempt||1,status:row.status,conclusion:row.conclusion});}
-    const observations=[...latest.values()].sort((a,b)=>a.id-b.id),commits=[...latestStatuses.values()].sort((a,b)=>a.id-b.id),actions=[...latestRuns.values()].sort((a,b)=>a.id-b.id);
+    observations=(observations??[...latest.values()]).sort((a,b)=>a.id-b.id);
+    const commits=[...latestStatuses.values()].sort((a,b)=>a.id-b.id);
     const missing=[];for(const check of required){const candidates=observations.filter(r=>r.name===check.context&&(!check.appId||r.appId===check.appId));const commit=!check.appId?latestStatuses.get(check.context):null;
       if(!candidates.length&&!commit||candidates.some(c=>c.status!=='completed'||c.conclusion!=='success')||commit&&commit.state!=='success')missing.push(check);}
     const successful=missing.length===0&&actions.every(run=>run.status==='completed'&&run.conclusion==='success');

@@ -21,9 +21,10 @@ function fixture({existing=true,head=a}={}){
    if(pathname.endsWith('/status'))return response(200,{sha:world.remote,state:'success'});
    if(pathname.endsWith('/statuses'))return response(200,[]);
    if(pathname.endsWith('/check-runs')&&world.denied)return response(403,{});
+   if(pathname.endsWith('/actions/runs/51/jobs'))return response(200,{jobs:[{id:201,name:'ci',head_sha:world.remote,run_id:51,status:'completed',conclusion:'success'}]});
    if(pathname.endsWith('/actions/runs/50/jobs'))return response(200,{jobs:[{id:101,name:'ci',head_sha:world.remote,run_id:50,status:'completed',conclusion:'success',...world.job}]});
    if(pathname.endsWith('/check-runs'))return response(200,{check_runs:[{id:100,name:'ci',app:{id:world.checkApp},head_sha:world.remote,status:world.checkStatus,conclusion:world.checkConclusion,started_at:'2026-01-01T00:00:00Z'}]});
-   if(pathname.endsWith('/actions/runs'))return response(200,{workflow_runs:[{id:50,workflow_id:1,event:world.event||"pull_request",run_attempt:world.attempt,head_sha:world.remote,status:world.runStatus,conclusion:world.runConclusion}]});
+   if(pathname.endsWith('/actions/runs'))return response(200,{workflow_runs:[...(world.withPush?[{id:51,workflow_id:1,event:"push",head_sha:world.remote,status:"completed",conclusion:"success"}]:[]),{id:50,workflow_id:1,event:world.event||"pull_request",run_attempt:world.attempt,head_sha:world.remote,status:world.runStatus,conclusion:world.runConclusion}]});
    if(pathname.endsWith('/pulls/7'))return response(200,{number:7,node_id:'PR_fixture',html_url:'https://github.com/owner/repo/pull/7',head:{sha:world.prHeads?.shift()??world.remote,ref:'feature/task',repo:{full_name:'owner/repo'}},base:{ref:'main',sha:world.merged?c:b},body:world.body,title:world.title,draft:world.draft,state:world.merged?'closed':'open',merged:world.merged,merge_commit_sha:world.merged?c:null,mergeable_state:'clean'});
    if(pathname.endsWith('/pulls'))return response(200,world.pr?[{number:7,body:world.body}]:[]);
    if(pathname.endsWith('/issues/25'))return response(200,{state:world.issueClosed?'closed':'open'});
@@ -236,6 +237,28 @@ await test('Actions fallback gates pending, unmatched and unrelated jobs without
    assert(!checks.successful);
    assert.deepEqual(require('../container/cx-workflow').failedRequired({},checks).failures,[]);
    assert.equal(await f.approve(),false);
+ }
+});
+await test('a newer successful push cannot mask a failed or pending PR job',async()=>{
+ for(const status of ['completed','in_progress']){
+   const f=actionsFixture(),progress={},failed=status==='completed';
+   f.world.withPush=true;
+   f.world.runStatus=status;
+   f.world.runConclusion=failed?'failure':null;
+   f.world.job={status,conclusion:f.world.runConclusion};
+   const {checks}=await f.backend.reconcile(f.state);
+   assert.deepEqual(checks.actions.map(run=>run.id),[50,51]);
+   assert.deepEqual(checks.observations.map(job=>job.id),[101,201]);
+   assert(!checks.successful);
+   assert.deepEqual(checks.missing,checks.required);
+   for(const first of [true,false]){
+     const result=require('../container/cx-workflow').failedRequired(progress,checks);
+     assert.equal(result.novel,failed&&first);
+     assert.equal(Object.values(progress.ciFailures).reduce((sum,row)=>sum+row.count,0),failed?1:0);
+   }
+   f.consume();
+   assert.equal(await f.approve(),false);
+   assert(!f.world.merged);
  }
 });
 await test('failed push jobs count once per job and stop after three failures',async()=>{
