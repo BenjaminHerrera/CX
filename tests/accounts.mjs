@@ -51,6 +51,16 @@ check('metadata creation, listing and defaults require no Docker or login',()=>{
   assert.equal(fs.statSync(data).mode&0o777,0o700);
   assert.equal(fs.readFileSync(path.join(data,'profiles/codex/beta/auth-mode'),'utf8'),'api-key\n');
 });
+check('issue launcher selects managed CLI and preserves preset arguments',()=>{
+  const args=['workflows','issue','33','--project',project,'--cli','codex','--account','alpha','--check','unit=echo test'];
+  assert.notEqual(run(args).status,0);
+  ok([...args,'--authorize']);
+  const docker=last();
+  assert.ok(docker.includes('CX_AGENT=codex'));
+  assert.deepEqual(docker.slice(docker.indexOf('--cx-workflow-control')),
+    ['--cx-workflow-control','issue','--project','/workspace/main','33','--cli','codex','--check','unit=echo test','--authorize','--background']);
+  clear();
+});
 check('removal infers either CLI and preserves shared history and other profiles',()=>{
   clear();
   for(const agent of ['codex','claude']){

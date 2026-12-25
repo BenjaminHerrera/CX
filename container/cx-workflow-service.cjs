@@ -62,7 +62,7 @@ function startService({root,id,instance,spawnChild=spawn,runtime='/usr/local/bin
   const restarted=fs.existsSync(marker);
   const previous=restarted?JSON.parse(fs.readFileSync(marker,'utf8')):null;
   if(restarted&&(!previous||typeof previous!=='object'||Array.isArray(previous)||previous.instance!==instance))throw Error('Service instance mismatch');
-  const terminal=status=>['completed','cancelled'].includes(status);
+  const terminal=status=>['completed','cancelled','failed'].includes(status);
   let state,prior;
   if(restarted){
     state=JSON.parse(fs.readFileSync(path.join(root,'state.json'),'utf8'));

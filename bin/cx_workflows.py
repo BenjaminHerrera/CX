@@ -1,4 +1,5 @@
 """Bounded host-only workflow projection reader; no native RPC or model calls."""
+import hashlib
 import json
 import math
 import os
@@ -64,6 +65,8 @@ def read_projections(directory, context):
                 row = json.loads(file.read_text())
                 if not isinstance(row, dict) or row.get('schema') != 1 or row.get('context') != context or row.get('id') != file.stem or row.get('platform') not in ('codex', 'claude'):
                     continue
+                if row.get('title') is None:
+                    row['title'] = ''
                 if not isinstance(row.get('status'), str) or len(row['status']) > 240 or not isinstance(row.get('title'), str) or len(row['title']) > 240 or not isinstance(row.get('updated'), (int, float)) or not math.isfinite(row['updated']):
                     continue
                 if any(not isinstance(row.get(field, ''), str) or len(row.get(field, '')) > 240 for field in ('summary', 'delivery', 'recovery')):
@@ -118,12 +121,17 @@ def grouped(native, projections, expanded, predicate, sort_key, reverse=False, s
         agent, wid = workflow['platform'], workflow['id']
         context = workflow.get('context')
         archived = workflow.get('archived') is True
+        title = (workflow.get('title') or '').strip()
         status = workflow['status']
+        stale = not title and status not in ('completed', 'cancelled', 'failed')
+        if stale:
+            status = 'stale'
         common = dict(phase=display_text(workflow.get('phase', ''), 32),
                       started=workflow.get('authorizedAt'),
-                      ended=workflow.get('reportedAt') if status in ('completed', 'cancelled') else None)
+                      ended=(workflow.get('reportedAt') or workflow.get('updated')) if status in (
+                          'completed', 'cancelled', 'failed', 'paused', 'needs-recovery', 'stale') else None)
         header = dict(kind='workflow', archived=archived, agent=agent, id=wid,
-                      name=workflow.get('title', wid), project='', updated=workflow.get('updated', 0),
+                      name=title or 'Unknown workflow '+wid[:8], project='', updated=workflow.get('updated', 0),
                       status=status, summary=workflow.get('summary', ''), recovery=workflow.get('recovery', ''),
                       sessions=workflow['sessions'], delivery=workflow.get('delivery', 'awaiting-user-interaction'),
                       parent_delivery=workflow.get('parent'), unread=workflow.get('unread', False),
@@ -137,21 +145,21 @@ def grouped(native, projections, expanded, predicate, sort_key, reverse=False, s
                 continue
             placeholder = dict(agent=agent, id=identity or session['actionId'], name=role+' '+str(identity or '')[:8],
                                updated=header['updated'], project='')
-            child = dict(source or placeholder, workflow_owned=status not in ('completed', 'cancelled'),
-                         workflow=wid, role=role, workflow_status=session.get('status', status),
+            child = dict(source or placeholder, workflow_owned=status not in ('completed', 'cancelled', 'failed'),
+                         workflow=wid, role=role, workflow_status=status if stale else session.get('status', status),
                          workflow_context=context, archived=archived, depth=1 if role == 'coordinator' else 2,
                          view_only=not source or role in ('implementer', 'reviewer', 'subagent', 'worker'),
                          participant=identity, **common)
             if role == 'coordinator':
                 child['details'] = header
                 child['unread'] = header['unread']
-                child['task'] = header['name']
+                child['name'] = child['task'] = header['name']
             children.append(child)
         if not predicate(header) and not any(map(predicate, children)):
             continue
         starter = agent, workflow.get('startingSession')
         owner = sources.get(starter) if isinstance(starter[1], str) and starter not in membership else None
-        if owner and bool(owner.get('archived')) == archived and any(c['depth'] == 1 for c in children):
+        if owner and not stale and bool(owner.get('archived')) == archived and any(c['depth'] == 1 for c in children):
             root = dict(owner, tree=starter, workflow_status=status, **common)
             root, branch = groups.setdefault(starter, (root, []))
             root['unread'] = root.get('unread') or header['unread']
@@ -268,6 +276,48 @@ def registry_for(data_home, context):
         return None
 
 
+def legacy_timing(row, store):
+    """Backfill old projections only from the matching private host store."""
+    root = store/'workflows'/row['id']
+    try:
+        if not private(root.parent, True) or not private(root, True):
+            return
+        path = root/'state.json'
+        if path.exists() and private(path) and path.stat().st_size <= 8*1024*1024:
+            state = json.loads(path.read_text())
+            if state.get('id') != row['id']:
+                return
+            row['authorizedAt'] = state.get('authorizedAt')
+            row['reportedAt'] = state.get('updated')
+        if not row.get('authorizedAt') and private(root/'events.jsonl'):
+            with (root/'events.jsonl').open('rb') as journal:
+                row['authorizedAt'] = json.loads(journal.readline(65536)).get('at')
+    except (OSError, ValueError, AttributeError, RecursionError):
+        pass
+
+
+def backfill_timing(data_home, rows):
+    pending = {}
+    for row in rows:
+        if not row.get('authorizedAt'):
+            pending.setdefault(row['context'], []).append(row)
+    if not pending:
+        return
+    try:
+        home = Path(os.environ.get('CX_ENV_HOME') or Path.home()/'.local/share/cx/environments').resolve()
+        with os.scandir(home) as entries:
+            for index, entry in enumerate(entries):
+                if index >= 8192 or not pending:
+                    break
+                # Match the launcher's opaque context without trusting paths in projections.
+                context = hashlib.sha256(os.fsencode(data_home)+b'\0'+os.fsencode(entry.path)).hexdigest()
+                if context in pending and entry.is_dir(follow_symlinks=False):
+                    for row in pending.pop(context):
+                        legacy_timing(row, Path(entry.path))
+    except (OSError, RuntimeError):
+        pass
+
+
 def read_all_projections(data_home):
     parent = Path(data_home)/'workflows'
     try:
@@ -281,6 +331,7 @@ def read_all_projections(data_home):
                 rows.extend(read_projections(root, context)[:256-len(rows)])
             if len(rows) >= 256:
                 break
+        backfill_timing(data_home, rows)
         return rows
     except OSError:
         return []
@@ -288,10 +339,18 @@ def read_all_projections(data_home):
 
 def elapsed_seconds(start, end=None):
     from datetime import datetime, timezone
+
+    def timestamp(value):
+        if type(value) in (float, int):
+            return datetime.fromtimestamp(value, timezone.utc)
+        if isinstance(value, str) and value.endswith('Z'):
+            value = value[:-1]+'+00:00'
+        return datetime.fromisoformat(value)
+
     try:
-        finish = datetime.fromisoformat(end) if end else datetime.now(timezone.utc)
-        return max(0, int((finish - datetime.fromisoformat(start)).total_seconds()))
-    except (TypeError, ValueError, OverflowError):
+        finish = timestamp(end) if end is not None else datetime.now(timezone.utc)
+        return max(0, int((finish - timestamp(start)).total_seconds()))
+    except (TypeError, ValueError, OverflowError, OSError):
         return None
 
 
@@ -315,6 +374,10 @@ def display_text(value, limit=100):
 def workflow_summary(state, project):
     active = state.get('active') or {}
     status = state['status']
+    brief = state.get('brief') or {}
+    task = display_text(brief.get('task') or '').strip()
+    if not task and status not in ('completed', 'cancelled', 'failed'):
+        status = 'stale'
     running = status in ('running', 'waiting', 'initializing') or (
         status == 'ready' and bool(active or state.get('consumer')))
     workers = [s for s in state.get('sessions', []) if active and
@@ -328,14 +391,45 @@ def workflow_summary(state, project):
     elif active.get('phase') == 'implement':
         role = role or ('coordinator' if active.get('nativeSpawn') else 'implementer')
     checks = state.get('checks') or []
-    code = checks[-1].get('code') if checks else state.get('lastCheckCode', 'none')
-    pr = (state.get('github') or state['brief'].get('github') or {}).get('pr')
-    return dict(project=display_text(project), id=state['id'], shortId=state['id'][:8],
-                task=display_text(state['brief']['task']), state=display_text(status, 32),
+    head = active.get('head') or state.get('currentHead') or (state.get('accepted') or {}).get('head')
+    if not head and checks:
+        head = checks[-1].get('head')
+    required = [check['name'] for check in brief.get('checks') or []]
+    results = {check.get('name'): check.get('code') for check in checks if check.get('head') == head}
+    failed = next((name for name in required if name in results and results[name] != 0), None)
+    last_check = '-'
+    if failed:
+        last_check = 'fail:' + display_text(failed, 120)
+    elif running and active.get('checkRunning'):
+        last_check = 'running'
+    elif head and required and all(results.get(name) == 0 for name in required):
+        last_check = 'pass'
+    pr = (state.get('github') or brief.get('github') or {}).get('pr')
+    report = state.get('issueReport')
+    extra = {}
+    totals = state.get('measurements')
+    if isinstance(totals, dict):
+        extra['measurements'] = {
+            role: {key: values.get(key) if type(values.get(key)) is int else None
+                   for key in ('input', 'output', 'cached', 'wallMs')}
+            for role, values in totals.items()
+            if role in ('coordinator', 'implementer', 'reviewer') and isinstance(values, dict)}
+    if isinstance(report, dict):
+        counts = report.get('checks') or {}
+        summary = dict(outcome=display_text(status, 32), pr=pr if type(pr) is int else None,
+                       mergeSha=display_text(report['mergeSha'], 64) if report.get('mergeSha') else None,
+                       rounds=report.get('rounds') if type(report.get('rounds')) is int else 0,
+                       checks={key: counts.get(key) if type(counts.get(key)) in (bool, int) else None
+                               for key in ('passed', 'failed', 'ci')})
+        for key in ('failures', 'decisionsNeeded'):
+            summary[key] = [display_text(item, 240) for item in report.get(key, [])[:32]]
+        extra['issueReport'] = summary
+    return dict(**extra, project=display_text(project), id=state['id'], shortId=state['id'][:8],
+                task=task or 'Unknown workflow '+state['id'][:8], state=display_text(status, 32),
                 phase=display_text(active.get('phase') or state.get('next') or '-', 32),
                 updated=display_text(state.get('updated') or state.get('authorizedAt') or '', 40),
                 running=running, worker=display_text(role or '-') if running else '-',
                 workerId=display_text(identity, 128) if running and identity else None,
                 elapsedSeconds=elapsed_seconds(state.get('authorizedAt'), None if running else state.get('updated')),
-                lastCheck=None if code == 'none' else 'pass' if code == 0 else 'fail',
+                lastCheck=last_check,
                 pr=pr if type(pr) is int else None)

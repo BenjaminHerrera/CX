@@ -1,7 +1,7 @@
 # Issue Workflows Preview
 
 `cx-workflow` runs a scoped local task in a private Git worktree with one native
-coordinator/reviewer conversation and one implementation worker at a time.
+persistent coordinator conversation and one implementation worker at a time.
 The runtime resumes that coordinator only; implementers receive a focused brief
 and accepted project decisions. The default uses independent native exec/print
 conversations. The [Codex native worker preview](#codex-native-worker-preview)
@@ -15,6 +15,146 @@ provide bounded unread notices; these do not prove an idle parent model turn.
 Use `Refs #25` for this work. A local workflow completes with reviewed artifacts; a GitHub workflow can publish
 a draft and merge only under its accepted scoped authority. This feature branch
 still does not establish completion or closure of the entire CX-25 issue.
+
+## Start From a GitHub Issue
+
+“Implement #33, use cx-workflow” authorizes the preset described below.
+From the host, `cx workflows issue 33 --project DIR --authorize` starts a
+background service with the managed automation default. Select a specific
+account with `--cli codex --account NAME` or the Claude equivalent. Configure
+GitHub access as for other managed workflows. The host has no parent chat.
+
+Inside an eligible CX owner session, run this from the repository root.
+Omit `--parent-current` for manual status delivery.
+
+```sh
+cx-workflow issue 33 --authorize --background --parent-current
+```
+
+Use `--project DIR` to select another checkout and `--repo OWNER/REPO` to
+verify its GitHub origin. The command resolves the latest default branch
+commit, reads the open issue and comments, and starts one coordinator. Its
+first turn writes a brief using the discussion, repository instructions and
+linked repository Markdown files at that commit. Ambiguous scope or missing
+testable acceptance criteria block publication and implementation. Inspect
+`cx-workflow status ID` for the question and use an authorized narrative
+revision to clarify scope before resuming.
+
+**Authorization includes a public issue comment** containing the validated
+brief, checks, plan and override sources. Keep commands and descriptions
+suitable for public posting. The private workflow record retains the brief
+and write journal. An uncertain post requires reconciliation. CX looks for
+the exact comment before continuing. With `--dry-run`, the workflow pauses
+after posting. Use `cx-workflow resume ID` only after the owner agrees.
+
+The default authorizes implementation, checks, push, draft PR, regular merge
+and issue closure after review and required checks. Sessions are archived on
+success. CX uses `feature/cx-NN-<slug>` for BenjaminHerrera/CX and
+`cx-workflow/NN-<slug>` elsewhere. Local checks use the offline script through
+`cx-env run --` when available, otherwise recognized test commands from
+required CI jobs. Plain test steps such as `run: node test.js`, `run: npm run test:unit`
+and `run: node scripts/run_tests.js` have source
+`ci`. Discovery skips actions, shell expressions and steps that depend on
+secrets, services, matrix expansion or environment settings. If no local
+test is available, supply one with `--check 'unit=node test.js'` to continue.
+The docs check runs when available and the diff check always runs.
+
+The issue comment summarizes the objective, acceptance criteria, actions,
+checks, stop rules and override sources. Expand **Full brief (JSON)** to
+inspect the complete plan.
+
+The issue preset uses the CX container as the Codex isolation boundary
+(`sandbox = "danger-full-access"`). Claude uses `permissionMode = "acceptEdits"`
+and still needs shell permission in the selected profile. Both use native
+dispatch with authorized workflow hooks. The plan records these settings and
+their sources. Before reading the issue in the first coordinator turn, the
+service checks shell execution with a one-minute read-only digest challenge.
+A completed probe with a missing or incorrect digest ends the workflow as
+`failed` before any GitHub write. An interrupted probe or unresolved native
+action requires explicit recovery, even after cancellation.
+
+Use `cx-workflow issue NN --authorize --restart --background` to replace a
+cancelled or failed preset for the same issue. Cancel a blocked run first.
+Active runs, recovery states and unresolved GitHub writes prevent restart.
+The new workflow records `restartOf`, preserves the prior worktree and starts
+a fresh local branch at the discovered base. Keep the same GitHub branch
+name (use the `branch` override if the title changed). CX reuses that name
+without deleting or force-pushing an existing branch. Reconcile divergent
+published commits before restarting.
+
+### Issue Overrides
+
+Higher priority wins in this order.
+
+1. Explicit owner modifiers passed as JSON through `--owner`.
+2. Flags such as `--no-merge`, `--stop-at draft-pr|review|merge`,
+   `--cli codex|claude`, `--max-rounds N`, `--keep-sessions`,
+   `--check 'unit=npm test'` and `--dry-run`. Select the matching CLI session.
+3. Explicit issue process notes such as “don't merge” or a fenced
+   `cx-workflow` TOML block.
+4. Committed `.cx/workflow.toml` at the resolved base.
+5. Host TOML defaults selected by the absolute `CX_WORKFLOW_DEFAULTS` path.
+6. Built-in defaults.
+
+Owner JSON and project or host TOML can set the matching `sandbox` or
+`permissionMode` from the manual brief choices below and `dispatch` to
+`"independent"` (omit worker hooks) or `"native"` (authorize them).
+Issue text cannot change these execution permissions.
+
+For example, set `maxRounds = 7` and `sensitivePaths = ["infra/"]` on separate
+lines in the project file. Checks accumulate by name. Only explicit owner
+or issue instructions can lift standing exclusions for releases, version
+changes, wiki publication, deployment, CI or repository settings and
+security-sensitive paths. Issue notes cannot supply executable commands.
+
+Use `--owner '{"closeIssue":false}'` for “don't close the issue” or
+`--owner '{"docs":false}'` for “skip the docs check”. The draft stop completes
+on a confirmed draft at the approved commit. The review stop (`--no-merge`)
+waits for CI and coordinator review. The merge stop leaves the issue open.
+CX pushes and opens the draft after the first implementation round that
+adds a commit beyond the accepted base. If any round leaves HEAD unchanged,
+CX stops and asks what to implement before publishing. If GitHub rejects
+the draft with HTTP 422 because there are no commits between branches, CX
+records the rejection and sends the implementer back for a new commit within
+the correction limit.
+
+A fresh reviewer on the same CLI
+inspects each HEAD and runs temporary acceptance tests. Each round has one
+journaled PR comment. Only concrete wrong output, failing tests or cited rules
+block. The next reviewer receives a ledger of open, fixed-with-evidence and
+withdrawn findings. A fresh coordinator checks scope and each requirement after
+CI passes. For one low-risk file with up to ten changed lines, automatic acceptance
+requires explicit full coverage, a named passing runtime test and its observed
+assertions. PR feedback persists through waits and revisions and requires fresh
+acceptance. The report records eligibility and use. Pending CI waits for results.
+Failed checks go to the implementer for correction.
+
+Five rounds are allowed by default. A stalled second round, three distinct
+consecutive failures of one required check, or sensitive changes such as SSH,
+authentication, packaging or workflows require dispatcher input. This includes
+the MCP server, remote watch client and host launcher, and Slurm setup. Extend the
+sensitive path prefixes with `sensitivePaths` in `.cx/workflow.toml`.
+The journal records wall milliseconds and available input, output and cached
+token counts per model action. Role totals appear in status, JSON listings
+and watch. Missing counts stay unknown.
+
+### Issue Reports
+
+Read `issueReport` with `cx workflows status ID [PROJECT]` or
+`cx workflows list [PROJECT] --json`. It includes outcome, PR number,
+confirmed merge SHA, completed implementation rounds, latest local check
+counts, CI success, failures and decisions needed. Blocked work and recovery
+include a question. Reconcile uncertain writes before recovery.
+
+At completion, `report` contains the serialized `issueReport` with the outcome,
+merge SHA, required checks and API source (`checks` or `actions`), rounds,
+measurements by role, cleanup outcomes and outstanding questions. Read status
+for full details when the parent notice is shortened.
+
+Use the parent delivery options below to send bounded JSON notices to the
+dispatching session. Notices include the first failure and question, shortened
+to fit the transport. Check status for details. A dry run asks before work
+begins. Without a registered parent, inspect status or Sessions manually.
 
 ## Start a Local Task
 
@@ -204,7 +344,7 @@ in the workflow registry. Container output stays in `docker logs`. Host-side
 service sockets are bound by a short name inside their directory, so a long
 data home path does not exceed the operating system's socket path limit. Main-chat notifications are unavailable; inspect status explicitly.
 
-After `completed` or `cancelled`, the service journals `service-exited` and
+After `completed`, `cancelled` or `failed`, the service journals `service-exited` and
 exits cleanly once the consumer has exited, no parent notices or outbox entries
 await delivery and no watcher or GitHub intent remains. Notices created without
 a registered parent remain unread in Sessions until acknowledged. Registering
@@ -218,7 +358,11 @@ Run `cx workflows list [PROJECT] [--json]` on the host for the current or
 specified project. Use `cx workflows list --all` to include other stores under
 the same environment home. Running workflows appear first. JSON includes the full
 ID, project store, task, saved state, phase, worker role and ID, elapsed seconds,
-last check result and PR number. Running workflows come first, with the most
+check result and PR number. List and watch show the latest local results for
+the recorded HEAD in `CHECK` (JSON `lastCheck`). A failed required check shows
+`fail:<name>` even during fixes. Otherwise the value is `running` during checks,
+`pass` after all required checks pass, or `-` before results are available.
+Running workflows come first, with the most
 recently updated first in each group. During review, watch shows the coordinator
 and its available messages for the current action. A saved running state can outlive a crashed
 service. These commands do not contact Docker or change the workflow.
@@ -243,7 +387,16 @@ after completion or cancellation. CX checks the registered instance label and
 refuses running containers and nonterminal workflows. An unresolved GitHub
 intent or uncertain write also prevents cleanup because reconciliation requires
 the container. Cleanup preserves the workflow store, worktree and history.
-A removed container cannot be restarted for recovery.
+A removed container cannot be restarted for recovery. If cancellation leaves
+a preset in `needs-recovery`, inspect status and events. Verify that workers
+stopped and independently reconcile every remote write, including pending
+GitHub requests. Never repeat a write whose outcome is unknown. Only then run
+`cx workflows recover ID [PROJECT] --reconciled --container-gone` on the host.
+This confirms reconciliation in the journal and cancels the run, preserving
+the checkout, history and interrupted action in storage. CX requires a matching
+store and service record and an explicit missing-container response from Docker.
+Busy locks, pending controls and unresolved native dispatch can prevent this
+operation. After cancellation, use the issue preset's `--restart` for a new run.
 
 A push-only workflow can wait for CI once CX confirms publication of the
 reviewed commit, even without a PR.
@@ -261,8 +414,8 @@ Configured checks run before each review after implementation. Acceptance requir
 a coordinator verdict for the exact current commit, a clean worktree and successful
 checks on that SHA. New heads invalidate prior evidence. The coordinator must
 inspect the actual diff and all acceptance criteria; implementer reports cannot
-approve themselves. Three correction rounds are allowed after the initial
-implementation; another rejected review blocks for an owner decision. Failures,
+approve themselves. Manual briefs allow three correction rounds by default after the initial
+implementation. Set `limits.correctionRounds` from 1 to 20 to override the limit. Failures,
 permission/auth/quota restrictions and malformed responses retain state for
 explicit recovery. Bounds are one live native action, no recursive dispatch,
 five minutes per native execution plus bounded metadata reads, one hour per
@@ -351,14 +504,18 @@ authorized brief revision followed by `resume`.
 
 Host controls use the service launcher to select the native adapter and
 environment. Recovery and revision still refuse changed account or profile
-bindings. A stopped service reports a completed or cancelled workflow as
+bindings. A stopped service reports a completed, cancelled or failed workflow as
 already terminal for pause, cancel and resume. Successful host controls print
 one JSON line. Pause, cancel, resume, recover and cleanup confirm the operation
 and workflow ID. Revision reports the revision number and status before any
 optional resume. Use `status` to check progress after a request.
 
 Pause and cancel delegate only to a live consumer with the recorded process
-identity. After a crash the service clears that consumer's lock. If a stale
+identity. For a live consumer, `cancel` returns a JSON receipt with
+`pending: true`. Exit code zero confirms the request was queued. Check
+`cx workflows status ID` for the outcome. Interrupted actions or unresolved
+GitHub writes can leave the workflow in `needs-recovery`. Only a confirmed
+cancellation returns `ok: true`. After a crash the service clears that consumer's lock. If a stale
 lock remains, pause records the paused state directly unless the workflow
 needs recovery. In `needs-recovery`, a new pause is refused. Inspect the work
 and run `recover ID --reconciled` first. Recovery keeps a previously requested
@@ -559,7 +716,10 @@ no app binding is appropriate. For an existing PR, specify `pr` instead of
 new-draft title/body, and choose a base containing its current head. Start still
 creates a private local worktree; publishing targets the accepted branch.
 `push` permits only a fast-forward to the authorized origin/ref. `draft-pr`
-creates an attributable draft with a durable workflow marker. Workers cannot
+creates an attributable draft with a durable workflow marker. Both actions
+require a HEAD descended from and ahead of the accepted base, including on
+later pushes. A manual brief that tries to publish at the base or receives
+GitHub’s “No commits between” rejection stops as `blocked`. Workers cannot
 approve or merge through CX orchestration. Shell permissions remain shared.
 
 If no implementation is needed, return `approve` when the brief authorizes
@@ -624,14 +784,16 @@ the issue remains open. Release/deployment authority is never part of these acti
 ### GitHub Token Permissions
 
 GitHub workflows use the token from `CX_GH_TOKEN_FILE` (see
-[GitHub CLI access](ACCOUNTS.md#github-cli-access)). Every evaluation reads check
-runs, and GitHub's fine-grained personal access tokens
-[cannot call the Checks API](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens#fine-grained-personal-access-tokens-limitations).
-Use a classic token with the `repo` scope, adding `workflow` if the work can change
-`.github/workflows` files, or the OAuth token of a `gh auth login` session
-(`gh auth token`), which has those scopes by default. On a public repository a
-fine-grained token can read check runs, commit statuses and Actions runs without
-those permissions.
+[GitHub CLI access](ACCOUNTS.md#github-cli-access)).
+CX tries the Checks API first. If a fine-grained token receives HTTP 403 on a
+private repository, CX can use **Actions: read** when all required checks are
+bound to GitHub Actions (app ID 15368). It matches job names exactly in the
+latest push and pull request runs for the head SHA. Missing jobs block approval.
+The snapshot, events and issue report identify the source as `checks` or `actions`.
+
+For other apps or unbound contexts, use a classic token with the `repo` scope
+or a GitHub CLI OAuth login with Checks access. Include the `workflow` scope
+when changing workflow files.
 
 For reference, these are the repository permissions each part of a workflow uses,
 as GitHub names them for fine-grained tokens:
@@ -642,8 +804,8 @@ as GitHub names them for fine-grained tokens:
 | | branch rules | Metadata: read |
 | | legacy protection, when the base branch is protected | Administration: read |
 | | commit statuses | Commit statuses: read |
-| | check runs | Checks API (classic or OAuth token only) |
-| | Actions runs | Actions: read |
+| | check runs | Checks API or eligible fallback above |
+| | Actions runs and fallback jobs | Actions: read |
 | | pull requests, reviews and review comments | Pull requests: read |
 | | issue comments | Issues: read |
 | `push` | `git push` | Contents: write, plus Workflows: write for workflow files |
@@ -669,7 +831,7 @@ Managed launchers explicitly map native history roots with
 `CX_WORKFLOW_CODEX_HISTORY` or `CX_WORKFLOW_CLAUDE_HISTORY`. CX never guesses a
 history root from a profile path. Active, waiting, paused, blocked and recoverable
 participants remain owned: direct archive/delete and menu mutations refuse them.
-Only safely stopped completed/cancelled workflows release exact claims. Shared
+Only safely stopped completed, cancelled or failed workflows release exact claims. Shared
 history-gate contention during cleanup records `needs-recovery`, retains ownership
 and releases the consumer lease so explicit recovery can proceed. Dirty worktrees,
 drafts and unrelated histories are preserved.
@@ -974,7 +1136,7 @@ cancelled workflow or release a pause. Recovery may confirm that outcome through
 GET, but cannot issue a new closure write. Only explicit `resume` releases a pause;
 cancellation remains terminal once its outstanding intent is reconciled.
 
-If a process stops after saving `completed` or `cancelled` but before releasing
+If a process stops after saving `completed`, `cancelled` or `failed` but before releasing
 history claims, inspect its state and use
 `recover ID --reconciled --cleanup-only`. This explicit mode verifies the same
 identity, stopped consumer/watcher/children, existing worktree and history mutation
@@ -987,7 +1149,7 @@ review. Repeating successful cleanup is safe. Ordinary recovery still handles
 cancelled workflows with remote intents through read-only outcome reconciliation;
 resolve those intents before requesting cleanup-only recovery.
 
-Same-instance service restarts preserve `completed` and `cancelled` outcomes,
+Same-instance service restarts preserve `completed`, `cancelled` and `failed` outcomes,
 including repeated restarts before or after cleanup. They remain idle and require
 explicit cleanup instead of reopening review. A terminal outcome recorded by an
 older service is retained only when its recorded boot matches the previous

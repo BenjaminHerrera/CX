@@ -174,6 +174,9 @@ the new bundle's image. Do not replace saved data with an empty directory or
 publish a used bundle. Workspace environments remain keyed by project path.
 
 Installed program backups live under `PREFIX/share/cx/backup-*/program`.
+Upgrades prune older managed backups, keeping the latest three by default.
+Pass `--keep-backups N` with a positive integer or `--keep-backups all`
+on each upgrade to change that policy.
 Use the [rollback instructions](INSTALL.md#rollback-and-portable-updates) to
 restore matching program and image versions. Reverting code alone does not
 undo history, project, environment or server changes made while running it.

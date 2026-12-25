@@ -1,4 +1,5 @@
 """Offline workflow grouping, identity, privacy and detached-launch contract."""
+import hashlib
 import importlib.util
 import io
 import json
@@ -17,7 +18,7 @@ from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/'bin'))
-from cx_workflows import grouped, read_projections, native_owned
+from cx_workflows import grouped, read_projections, native_owned, read_all_projections, elapsed_seconds, workflow_summary
 spec = importlib.util.spec_from_file_location('host', ROOT/'bin/cx-workflow-host.py')
 host = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(host)
@@ -49,11 +50,18 @@ class WorkflowTests(unittest.TestCase):
                 path.mkdir(parents=True)
                 state = dict(id=identity, brief=dict(task='job-'+identity[:8]),
                              authorizedAt='2026-01-01T00:00:00Z', updated='2026-01-01T01:02:03Z',
-                             status='completed', checks=[dict(code=0)], github=dict(pr=23))
+                             status='completed', currentHead='abc', github=dict(pr=23),
+                             checks=[dict(name='tests', head='abc', code=0), dict(name='diff', head='abc', code=0)])
+                state['brief']['checks'] = [dict(name='tests'), dict(name='diff')]
+                if identity == A:
+                    state.update(issueReport=dict(outcome='completed', rounds=2, pr=23, mergeSha='a'*40,
+                                                  checks=dict(passed=1), failures=[], decisionsNeeded=[]))
                 if identity == C:
                     state.update(updated='2026-02-01T00:00:00Z')
                 if identity == B:
-                    state.update(status='ready', active=dict(id=C, phase='implement'),
+                    state['checks'][0]['code'] = 1
+                    state.update(status='ready', active=dict(id=C, phase='implement', head='abc'),
+                                 measurements=dict(reviewer=dict(input=15, output=8, cached=None, wallMs=303)),
                                  sessions=[dict(actionId=C, id=A, role='implementer', status='running')])
                     output = dict(action=C, participant=A, text='stale\n'+'line\n'*25+'\x1b[2Jprogress password=hunter2 ghp_0123456789')
                     (path/'output.json').write_text(json.dumps(output))
@@ -62,12 +70,18 @@ class WorkflowTests(unittest.TestCase):
             rows = json.loads(run('list', str(project), '--json'))
             self.assertEqual([r['id'] for r in rows], [B, A])
             self.assertEqual(rows[0]['workerId'], A)
+            self.assertEqual(rows[0]['measurements']['reviewer'], dict(input=15, output=8, cached=None, wallMs=303))
             self.assertEqual(rows[1]['elapsedSeconds'], 3723)
+            self.assertEqual(rows[1]['issueReport']['mergeSha'], 'a'*40)
             self.assertEqual([r['id'] for r in json.loads(run('list', '--all', '--json'))], [B, C, A])
+            self.assertEqual(rows[0]['lastCheck'], 'fail:tests')
+            self.assertIn('fail:tests', run('list'))
+            self.assertIn('fail:tests', run('watch'))
             self.assertRegex(run('list'), r'pass\s+#23')
             self.assertNotIn('job-'+A[:8], run('watch'))
             self.assertIn('completed', run('watch', A))
             text = run('watch', B[:8], str(project))
+            self.assertIn('reviewer input=15 output=8 cached=unknown wallMs=303', text)
             self.assertEqual(text.count('implementer'), 1)
             self.assertIn('progress password=[REDACTED] [REDACTED]', text)
             self.assertNotRegex(text, 'stale|hunter2|ghp_|\x1b')
@@ -257,6 +271,53 @@ os.read(0, 1)
                     value['sessions'].append(duplicate)
                 file.write_text(json.dumps(value))
                 self.assertEqual(read_projections(directory, 'a'*64), [])
+
+    def test_check_progress(self):
+        state = dict(id=B, status='running', active=dict(head='new'), lastCheckCode=0,
+                     brief=dict(task='test', checks=[dict(name='unit'), dict(name='diff')]),
+                     checks=[dict(head='old', name='unit', code=1)])
+        def result():
+            return workflow_summary(state, 'project')['lastCheck']
+        self.assertEqual(result(), '-')
+        state['active']['checkRunning'] = True
+        self.assertEqual(result(), 'running')
+        state['checks'].append(dict(head='new', name='unit', code=1))
+        self.assertEqual(result(), 'fail:unit')
+        state['checks'].append(dict(head='new', name='unit', code=0))
+        del state['active']['checkRunning']
+        self.assertEqual(result(), '-')
+        state['checks'].append(dict(head='new', name='diff', code=0))
+        self.assertEqual(result(), 'pass')
+
+    def test_legacy_tree_timing_and_task_names(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CX_ENV_HOME=tmp):
+            store = Path(tmp)/'named+one'
+            data = Path(tmp)/'data'
+            context = hashlib.sha256(os.fsencode(data)+bytes(1)+os.fsencode(store)).hexdigest()
+            registry = data/'workflows'/context
+            root = store/'workflows'/B
+            for directory in (registry, root):
+                directory.mkdir(parents=True, mode=0o700)
+                directory.parent.chmod(0o700)
+            sessions = [dict(agent='codex', id=A, role='coordinator'),
+                        dict(agent='codex', id=C, role='implementer')]
+            projection = dict(schema=1, id=B, platform='codex', context=context, title='Task',
+                              updated=100, status='completed', sessions=sessions)
+            for path, value in [(registry/(B+'.json'), projection),
+                                (root/'state.json', dict(id=B, updated='2026-02-01T01:02:03Z')),
+                                (root/'events.jsonl', dict(at='2026-02-01T00:00:00Z', kind='authorized'))]:
+                path.write_text(json.dumps(value))
+                path.chmod(0o600)
+            native = [dict(agent='codex', id=A, name='Untitled Session [11111111]')]
+            rows = grouped(native, read_all_projections(data), {B}, lambda row: True, lambda row: row['name'])
+            self.assertEqual([elapsed_seconds(r['started'], r['ended']) for r in rows], [3723]*3)
+            self.assertEqual(rows[1]['name'], 'Task')
+            for status in ('ready', 'paused', 'needs-recovery'):
+                projection.update(title='', status=status)
+                rows = grouped(native, [projection], {B}, lambda row: True, lambda row: row['name'])
+                self.assertEqual(rows[0]['status'], 'stale')
+                self.assertIn(B[:8], rows[0]['name'])
+                self.assertFalse(workflow_summary(dict(id=B, status=status, consumer=True), 'project')['running'])
 
     def test_groups_keep_cli_identity_and_worker_churn_out_of_ordinary_list(self):
         native = [dict(agent='codex', id=A, name='worker', updated=1), dict(agent='claude', id=A, name='manual', updated=1)]

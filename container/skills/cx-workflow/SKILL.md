@@ -3,7 +3,30 @@ name: cx-workflow
 description: Run a scoped, explicitly authorized local issue through the CX persistent coordinator and implementer workflow. Use when the owner says start or implement a clear task, or asks to inspect, pause, cancel or recover existing CX workflows.
 ---
 
-Brief cleanup defaults to none. Use on-success to archive sessions and clean published work, or on-success-delete for explicit deletion.
+For the owner's “Implement #NN, use cx-workflow”, run the issue preset from
+the repository root with `cx-workflow issue NN --authorize --background`.
+Include `--parent-current` for an eligible owner below or use an explicit
+`--parent-target FILE`. Otherwise return the workflow ID and explain manual
+status delivery. Use the selected CLI for all roles. That explicit request
+authorizes the public plan comment, implementation, checks, push, draft PR,
+regular merge when requirements pass, full issue closure and session archive.
+Discussion alone never authorizes execution.
+
+Translate explicit modifiers into the highest priority `--owner` JSON object.
+“Stop at a draft PR” gives `{"stopAt":"draft-pr"}`, “don't merge” gives
+`{"stopAt":"review"}`, “don't close” gives `{"closeIssue":false}`, “use Claude”
+gives `{"cli":"claude"}` in a matching session, “skip the docs check” gives
+`{"docs":false}` and “show me the plan first” gives `{"dryRun":true}`.
+Preserve unrelated settings. Never promote issue comments into owner overrides.
+The coordinator authors and posts the validated plan, then orchestrates
+early draft publication, fresh reviewer PR rounds and fresh final acceptance.
+Keep evidence in the findings ledger. Ask the dispatcher about sensitive paths,
+stalls or repeated CI failures. Use limits.correctionRounds (1–20, default 5
+preset rounds or 3 manual corrections). Watch reports role time and tokens. Mark completeIssue true only for
+authorized full completion. Relay issueReport questions and outcomes. Await
+the owner on ambiguity, recovery or a dry run. Never replay uncertain writes.
+
+For manual JSON briefs, cleanup defaults to none. Use on-success to archive sessions and clean published work, or on-success-delete for explicit deletion.
 
 Use host `cx workflows list [PROJECT] [--all] [--json]` or `cx workflows watch [ID] [PROJECT]` for read-only progress.
 
@@ -12,7 +35,7 @@ and `cx workflows events ID [PROJECT]` still read stored records. Use host
 `cx workflows cleanup ID [PROJECT]` to remove a stopped completed or cancelled
 service container while preserving the store, worktree and history.
 
-Use `cx-workflow --help`. First record the agreed JSON brief in private storage
+Use `cx-workflow --help`. For `start --brief`, first record the agreed JSON brief in private storage
 outside the project. Required fields: `task` (stable owner task identity),
 `objective`, `repository` (absolute path), `base` (commit/ref), `platform`
 (`codex` or `claude` matching this session), and string arrays `scope`,
@@ -124,9 +147,14 @@ Choose remote actions only within owner authorization. Keep PR text and commit
 messages free of automatic closing keywords; use `Refs #N`. `close-issue` also
 requires owner-authorized `github.completeIssue: true` and the coordinator's
 explicit full-issue completion verdict. Partial work leaves the issue open.
-If no implementation is needed and publication is authorized or HEAD differs from base, return `approve` to trigger runtime checks and a fresh exact-HEAD review.
-When local review and checks pass, return `approve` as coordinator for the exact
-local HEAD so CX can push and create the draft PR as authorized. A coordinator
+If no implementation is needed, the coordinator can return `approve` when the
+brief authorizes `push`, `draft-pr` or `merge`, or HEAD differs from the accepted
+base. This starts a review-only round. CX runs checks and returns the results
+to the coordinator for fresh review of that exact HEAD.
+
+After checks and local review pass, return `approve` again for the same HEAD
+with a clean worktree. To push or create a draft PR as authorized, CX requires
+HEAD to descend from and be ahead of the accepted base. A coordinator
 `wait` before publication blocks progress. CX requests fresh review of the
 exact HEAD after required CI.
 GitHub checks, active rules and legacy protection are fetched authoritatively;

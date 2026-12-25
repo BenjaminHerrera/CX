@@ -30,10 +30,11 @@ Usage:
   cx accounts remove NAME [--agent codex|claude]
   cx sessions remove ID [--agent codex|claude]
   cx sessions select [PROJECT] [--agent codex|claude --account NAME]
+  cx workflows issue NN [--project DIR] [--cli CLI --account NAME] [preset flags] --authorize [--background]
   cx workflows list [PROJECT] [--all] [--json]
   cx workflows watch [ID] [PROJECT]
   cx workflows revise ID [PROJECT] --brief FILE --authorize [--resume]
-  cx workflows status|events|cleanup|pause|cancel|resume|recover ID [PROJECT] [--reconciled] [--cleanup-only | [--stop-leftovers] [--abandon-native]]
+  cx workflows status|events|cleanup|pause|cancel|resume|recover ID [PROJECT] [--reconciled] [--container-gone | --cleanup-only | [--stop-leftovers] [--abandon-native]]
 
 Examples:
   cx .
@@ -236,12 +237,19 @@ ENVIRONMENT_DOCKER_ARGS=()
 HOST_WORKSPACE_ENV=""
 HOST_SHARED_STORE=""
 
+store_path() {
+    local requested="$1"
+    while [[ "$requested" == */ && "$requested" != / ]]; do requested="${requested%/}"; done
+    [[ ! -L "$requested" ]] || die "$2 must not be a symlink."
+    realpath -m -- "$requested"
+}
+
 prepare_shared_store() {
     local workspace="$1" home="$2" requested shared protected mode=",readonly"
     requested="${CX_ENV_SHARED_HOME:-$home/shared}"
-    shared="$(realpath -m -- "$requested")"
-    [[ "$shared" != / && "$shared" != *,* && "$shared" == "$(realpath -ms -- "$requested")" ]] ||
-        die "CX_ENV_SHARED_HOME must be a dedicated directory without symlinks or commas."
+    shared="$(store_path "$requested" CX_ENV_SHARED_HOME)"
+    [[ "$shared" != / && "$shared" != *,* ]] ||
+        die "CX_ENV_SHARED_HOME must be a dedicated directory without commas."
     if [[ "$shared" != "$home/shared" ]]; then
         [[ "$shared" != "$home" && "$shared" != "$home/"* && "$home" != "$shared/"* ]] ||
             die "Only shared/ may be used inside CX_ENV_HOME."
@@ -271,9 +279,9 @@ prepare_shared_store() {
 
 prepare_cache() {
     local requested="${CX_CACHE_HOME:-$DATA_HOME/cache}" protected marker first_entry
-    HOST_CACHE="$(realpath -m -- "$requested")"
-    [[ "$HOST_CACHE" != / && "$HOST_CACHE" != *,* && "$HOST_CACHE" == "$(realpath -ms -- "$requested")" ]] ||
-        die "CX_CACHE_HOME must be a dedicated directory without symlinks or commas."
+    HOST_CACHE="$(store_path "$requested" CX_CACHE_HOME)"
+    [[ "$HOST_CACHE" != / && "$HOST_CACHE" != *,* ]] ||
+        die "CX_CACHE_HOME must be a dedicated directory without commas."
     for protected in "$@" "$HOST_ENV_HOME" "$HOST_CODEX_HOME" "$HOME/.codex" "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" \
                      "$DATA_HOME"/{profiles,history,shell-home,workflows}; do
         protected="$(realpath -m -- "$protected")"
@@ -828,7 +836,14 @@ run_container() {
 
     prepare_environment_mount "$workspace"
     prepare_workspace_mounts "$workspace" "$@"
-    if [[ "$AGENT" == codex ]]; then prepare_browser_exec; fi
+    if [[ "$launch_mode" == --cx-workflow-control ]]; then
+        CODEX_ARGS=(issue --project /workspace/main "${issue_args[@]}")
+        if [[ -n "${CX_WORKFLOW_DEFAULTS:-}" ]]; then
+            [[ "$CX_WORKFLOW_DEFAULTS" == /* && -f "$CX_WORKFLOW_DEFAULTS" && ! -L "$CX_WORKFLOW_DEFAULTS" &&
+               "$CX_WORKFLOW_DEFAULTS" != *,* && "$CX_WORKFLOW_DEFAULTS" != *\"* ]] || die "Expected an absolute regular workflow defaults file."
+            github_mount+=(--mount "type=bind,src=$CX_WORKFLOW_DEFAULTS,dst=/cx-workflow.toml,readonly" --env CX_WORKFLOW_DEFAULTS=/cx-workflow.toml)
+        fi
+    elif [[ "$AGENT" == codex ]]; then prepare_browser_exec; fi
     if [[ "$AGENT" == claude && "$uid" == 0 ]]; then
         die "Claude permission bypass requires a non-root host UID."
     fi
@@ -905,7 +920,7 @@ run_container() {
         --env TERM="${TERM:-xterm-256color}" \
         --env COLORTERM \
         "$IMAGE" \
-        --cx-session \
+        "$launch_mode" \
         "${CODEX_ARGS[@]}"; then
         docker_status=0
     else
@@ -1329,6 +1344,32 @@ main() {
         return
     fi
     if [[ "${1:-}" == accounts ]]; then shift; accounts_command "$@"; return; fi
+    local launch_mode=--cx-session
+    local -a issue_args=()
+    if [[ "${1:-}" == workflows && "${2:-}" == issue ]]; then
+        shift 2
+        local issue_project="" issue_cli="" issue_account="" authorized=false background=false
+        while (($#)); do
+            case "$1" in
+                --project) [[ -z "$issue_project" && -d "${2:-}" ]] || die "Expected one project directory."
+                    issue_project="$2"; shift 2; continue ;;
+                --account) [[ -z "$issue_account" && -n "${2:-}" ]] || die "Expected one account."
+                    issue_account="$2"; shift 2; continue ;;
+                --cli) issue_cli="${2:-}" ;;
+                --authorize) authorized=true ;;
+                --background) background=true ;;
+                --parent-*|--project=*|--account=*) die "Use --project DIR and --account NAME. Parent delivery requires a running owner session." ;;
+            esac
+            issue_args+=("$1"); shift
+        done
+        [[ "$authorized" == true ]] || die "Issue workflows require --authorize."
+        [[ "$background" == true ]] || issue_args+=(--background)
+        command -v python3 >/dev/null || die "Host issue workflows require Python 3."
+        launch_mode=--cx-workflow-control
+        set -- "$(canonical_directory "${issue_project:-$PWD}")"
+        [[ -z "$issue_cli" ]] || set -- "$@" --agent "$issue_cli"
+        [[ -z "$issue_account" ]] || set -- "$@" --account "$issue_account"
+    fi
     if [[ "${1:-}" == workflows ]]; then
         shift
         local operation="${1:-}" workflow_id="${2:-}" workflow_project="${3:-$PWD}"
@@ -1356,10 +1397,10 @@ main() {
             python3 -B "$CX_ROOT/bin/cx-workflow-host.py" view "$operation" "$store" "$all" "$json" "$workflow_id"
             return
         fi
-        [[ "$operation" == status || "$operation" == events || "$operation" == cleanup || "$operation" == pause || "$operation" == cancel || "$operation" == resume || "$operation" == recover || "$operation" == revise ]] || die "Usage: cx workflows status|events|cleanup|pause|cancel|resume|recover ID [PROJECT] [--reconciled] [--cleanup-only | [--stop-leftovers] [--abandon-native]]"
+        [[ "$operation" == status || "$operation" == events || "$operation" == cleanup || "$operation" == pause || "$operation" == cancel || "$operation" == resume || "$operation" == recover || "$operation" == revise ]] || die "Usage: cx workflows status|events|cleanup|pause|cancel|resume|recover ID [PROJECT] [--reconciled] [--container-gone | --cleanup-only | [--stop-leftovers] [--abandon-native]]"
         check_data_home
         if [[ "$operation" == revise && "$workflow_project" == --* ]]; then workflow_project="$PWD"; fi
-        [[ "$workflow_project" != --reconciled && "$workflow_project" != --cleanup-only && "$workflow_project" != --abandon-native && "$workflow_project" != --stop-leftovers ]] || workflow_project="$PWD"
+        [[ "$workflow_project" != --reconciled && "$workflow_project" != --container-gone && "$workflow_project" != --cleanup-only && "$workflow_project" != --abandon-native && "$workflow_project" != --stop-leftovers ]] || workflow_project="$PWD"
         prepare_environment_mount "$(canonical_directory "$workflow_project")" workflow-control
         python3 "$CX_ROOT/bin/cx-workflow-host.py" control "$CX_WORKFLOW_PROJECTION_DIR" "$operation" "$workflow_id" "${@:3}"
         return
@@ -1391,7 +1432,12 @@ main() {
         return
     fi
     if [[ "${1:-}" != --shell ]]; then
-        select_account
+        if [[ "$launch_mode" == --cx-workflow-control ]]; then
+            select_account </dev/null
+            [[ "$LEGACY_ACCOUNT" == false ]] || die "Host issue workflows require a managed account."
+        else
+            select_account
+        fi
         [[ "$LEGACY_ACCOUNT" == true ]] || private_directory "$HOST_CODEX_HOME"
         ensure_codex_home
         prepare_account_mounts
@@ -1423,6 +1469,7 @@ main() {
     local workspace
     workspace="$(canonical_directory "$target")"
     validate_workspace "$workspace"
+    if [[ "$launch_mode" == --cx-workflow-control ]]; then run_container "$workspace"; return; fi
     local ssh_host="" remote_dir="" saw_ssh=false saw_dir=false parse_remote=true mount_mode="" ssh_mcp=1 parent_runtime_explicit=false
     local -a forwarded=()
     while (($#)); do

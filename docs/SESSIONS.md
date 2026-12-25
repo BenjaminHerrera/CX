@@ -216,7 +216,12 @@ starts collapsed to one line. The starting session stays at the top when CX
 recorded its ID and it is visible in the same archive view. Otherwise a task
 header takes its place. Coordinators appear two spaces in and workers four.
 After successful cleanup, find the tree under Archived. Rows show the phase,
-reported state and workflow elapsed time when available.
+reported state and elapsed workflow time in hours, minutes and seconds.
+Coordinators use the task name. Each participant shows the same workflow
+clock, measured from authorization or the first recorded event. Paused,
+recoverable and finished workflows stop at the last report. A dash means
+timing records are unavailable. Unnamed unfinished groups appear as stale
+with a short workflow ID and do not count as running.
 
 On the top row, Space toggles the tree, + expands and - collapses. Search
 reveals matching workers with their parents. Enter on a task header or

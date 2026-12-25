@@ -47,6 +47,7 @@ if group accounts; then
 fi
 
 if group workflow; then
+  node tests/workflow-preset.cjs
   node tests/workflow.cjs
 fi
 

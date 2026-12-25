@@ -5,6 +5,15 @@ issue and PR titles, rule/ruleset names, workflow/job display names, and release
 titles. Preserve product spelling and keep matching configuration references
 consistent when renaming a display name.
 
+## Workflow Token Access
+
+On private repositories, give fine-grained tokens **Actions: read** for
+workflow runs and jobs. When the Checks API returns 403, CX can verify
+required job names on the exact head only if every required check specifies
+GitHub Actions (app ID 15368). Other configurations need Checks access.
+See [workflow token permissions](WORKFLOWS.md#github-token-permissions)
+for the remaining permissions.
+
 ## Repository files
 
 - `.github/ISSUE_TEMPLATE/`: structured bug, feature, and question forms.

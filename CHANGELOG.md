@@ -5,6 +5,40 @@
 Planned for v2.4.0 (CX-25 issue workflows). The version and release heading are set
 during owner-authorized release preparation.
 
+- Explain pending cancellations and blocked restarts, and allow owners to
+  reconcile and cancel workflows whose service container is missing.
+- Build final issue reports from terminal checks, merge and cleanup evidence
+  with rounds, role measurements and outstanding questions.
+- Verify required GitHub Actions checks through exact-head jobs when the
+  Checks API returns 403 on private repositories.
+- Resolve issue preset CLI permissions and native worker hooks, show their
+  sources and verify shell execution before posting the plan.
+- Restart cancelled or failed issue presets explicitly with `--restart`,
+  linking the new workflow to its predecessor and preserving its checkout.
+- Require a commit beyond the workflow base before pushing or opening a draft PR
+  and return issue presets to implementation when GitHub reports no commits.
+- Derive local tests from simple required CI steps and ask when no test is available.
+- Summarize the issue brief above the expandable JSON plan.
+- Show current HEAD check failures and progress in workflow listings and watch.
+- Open issue drafts early and post evidence-backed fresh reviewer rounds.
+- Check acceptance separately and record the small-change exception.
+- Ask about sensitive changes, stalls and repeated required CI failures.
+- Configure workflow correction limits.
+- Clear stale workflow errors on completion.
+- Track model action time and available tokens by role.
+- Start a managed host workflow with `cx workflows issue NN --authorize`.
+- Receive structured issue reports and questions through parent notices,
+  workflow status and JSON listings.
+- Start a container workflow from a GitHub issue with a coordinator-authored
+  brief and a journaled public plan comment.
+- Resolve issue workflow overrides and pause after posting with `--dry-run`.
+- Install, upgrade and uninstall CX through a symlinked `PREFIX/share/cx`.
+- Allow symlinked parents for the package cache and shared environment store
+  while rejecting symlinks at the store itself.
+- Keep the newest three managed program backups by default and configure
+  retention with `install.sh --keep-backups N` or `--keep-backups all`.
+- Show elapsed workflow time and coordinator task names in Sessions and
+  label unnamed unfinished workflows as stale.
 - Recover tracked SSH cancellations at the Bash prompt and report unknown
   outcomes after five seconds without confirmation.
 - Keep project and shared environments on PATH in Codex and Claude command
