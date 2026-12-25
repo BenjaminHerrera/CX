@@ -617,6 +617,7 @@ The assistant requests an allocation only if you ask for one.
 | `cx discord add PROJECT [--name NAME] [--agent CLI] [--account NAME]` | Allow a project in Discord |
 | `cx discord remove PROJECT\|NAME` | Take a project and its channels out of Discord |
 | `cx discord projects`, `logs` | List the projects or show the last service messages |
+| `cx discord appearance [--name NAME] [--picture FILE] [--banner FILE] [--about TEXT]` | [Change how the bot looks](DISCORD.md#change-how-the-bot-looks) |
 
 <a id="issue-workflows"></a>
 <a id="issue-workflow-preview"></a>

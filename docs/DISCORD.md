@@ -37,8 +37,8 @@ two-factor login: whoever controls it can give commands to your computer.
    ```
 
    Setup asks for the token without showing it and checks the settings. If the bot
-   is not in your server yet, it prints a link to add it. Then it asks for your
-   first project.
+   is not in your server yet, it prints a link to add it. Then it offers to
+   [dress the bot](#change-how-the-bot-looks) and asks for your first project.
 
 5. Start the bot and open the **menu** channel in Discord:
 
@@ -60,6 +60,24 @@ loginctl enable-linger   # also run while you are not signed in
 ```
 
 This needs systemd. `cx discord disable` stops the bot and the automatic start.
+
+<a id="change-how-the-bot-looks"></a>
+
+### Change How the Bot Looks
+
+A new bot has no picture. Setup can give it a name, the CX logo, a banner and a
+description, or use a picture of your own. Change it later with:
+
+```bash
+cx discord appearance                          # the CX look
+cx discord appearance --name "My Helper" --picture ~/me.png
+```
+
+`--banner FILE` and `--about TEXT` change the profile. Discord accepts PNG, JPG and
+GIF, and only a few name changes per hour.
+
+The line under the bot's name shows what happens now, for example
+*1 waiting for you · 2 working*. A yellow moon means that something waits for you.
 
 <a id="choose-the-projects"></a>
 

@@ -363,6 +363,10 @@ class WebSocket:
             pass
 
 
+def presence(status, words):
+    return dict(since=None, afk=False, status=status, activities=[dict(name='Custom Status', type=4, state=words[:128])])
+
+
 class Gateway:
     """Keeps one session. Discord replays missed events in order after a resume."""
 
@@ -374,6 +378,7 @@ class Gateway:
         self.stopping = False
         self.connected = False
         self.backoff = 1.0
+        self.presence = presence('online', 'Ready')
 
     async def run(self):
         while not self.stopping:
@@ -422,7 +427,7 @@ class Gateway:
                 self.sequence = None
                 await socket.send(dict(op=2, d=dict(
                     token=self._token, intents=INTENTS,
-                    properties=dict(os='linux', browser='cx', device='cx'))))
+                    properties=dict(os='linux', browser='cx', device='cx'), presence=self.presence)))
             while True:
                 packet = json.loads(await socket.receive())
                 op = packet.get('op')
@@ -473,6 +478,13 @@ class Gateway:
             except OSError:
                 return
             await asyncio.sleep(interval)
+
+    async def show_presence(self, status, words):
+        """The line under the bot's name. A new session starts with the last one."""
+        self.presence = presence(status, words)
+        if self.connected and self.socket:
+            with contextlib.suppress(OSError):
+                await self.socket.send(dict(op=3, d=self.presence))
 
     async def stop(self):
         self.stopping = True

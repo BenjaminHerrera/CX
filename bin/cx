@@ -31,7 +31,7 @@ Usage:
   cx sessions remove ID [--agent codex|claude]
   cx sessions select [PROJECT] [--agent codex|claude --account NAME]
   cx discord setup|start|stop|status|enable|disable|logs
-  cx discord add PROJECT | remove PROJECT | projects
+  cx discord add PROJECT | remove PROJECT | projects | appearance
   cx workflows issue NN [--project DIR] [--cli CLI --account NAME] [preset flags] --authorize [--background]
   cx workflows issues NN NN... [--project DIR] [--cli CLI --account NAME] [preset flags] --authorize [--background]
   cx workflows issues --resume ID [--project DIR] [--cli CLI --account NAME] --authorize [--background]

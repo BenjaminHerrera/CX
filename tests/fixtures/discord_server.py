@@ -25,6 +25,7 @@ class Discord:
         self.lost_replies = set()
         self.outage = False
         self.archived = set()
+        self.profile, self.presence = dict(username='New Bot'), []
 
     def snowflake(self, at=None):
         self.count += 1
@@ -113,10 +114,13 @@ class Discord:
         if parts[0] == 'applications' and method == 'PUT':
             self.commands = value
             return 200, value
+        if method == 'PATCH' and path in ('/applications/@me', '/users/@me'):
+            self.profile.update(value)
+            return 200, dict(id=BOT, username=self.profile['username'])
         if path == '/applications/@me':
-            return 200, dict(id=APPLICATION, name='Test Bot', flags=1 << 19, bot_public=False, owner=dict(id=OWNER, username='owner'))
+            return 200, dict(icon=self.profile.get('icon'), id=APPLICATION, name='Test Bot', flags=1 << 19, bot_public=False, owner=dict(id=OWNER, username='owner'))
         if path == '/users/@me':
-            return 200, dict(id=BOT)
+            return 200, dict(id=BOT, username=self.profile['username'])
         if path == '/users/@me/guilds':
             return 200, [dict(id=GUILD, name='Private')]
         if parts[0] == 'guilds' and parts[2] == 'members':
@@ -205,7 +209,10 @@ class Discord:
                 packet = json.loads(payload)
                 if packet['op'] == 1:
                     self.frame(writer, dict(op=11))
+                elif packet['op'] == 3:
+                    self.presence.append(packet['d'])
                 elif packet['op'] == 2:
+                    self.presence.append(packet['d'].get('presence'))
                     self.identified += 1
                     assert packet['d']['token'] == TOKEN and packet['d']['intents'] == 33281
                     self.sockets = [writer]

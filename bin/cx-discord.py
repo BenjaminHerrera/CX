@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """cx discord: set up, start and control the Discord bot on this computer."""
 import asyncio
+import base64
 import contextlib
 import fcntl
 import getpass
@@ -29,6 +30,8 @@ USAGE = '''Usage: cx discord COMMAND
                             Allow a project in Discord
   remove PROJECT|NAME       Take a project out of Discord
   projects                  List the allowed projects
+  appearance [--name NAME] [--picture FILE] [--banner FILE] [--about TEXT]
+                            Change how the bot looks. Without options: the CX look
   logs                      Show the last messages of the service'''
 # Manage Channels, View, Send, Embed, Attach, History, Manage Threads, Create
 # Public Threads, Send in Threads
@@ -232,6 +235,7 @@ def setup(where, arguments):
     config.update(application=application['id'], guild=guild['id'], owner=owner['id'])
     config.setdefault('projects', [])
     print(f'Server: {guild["name"]}. Only the Discord user {owner.get("username")} can use the bot.\n')
+    ask_look(token, dressed=bool((application.get('bot') or {}).get('avatar') or application.get('icon')))
     if not config['projects']:
         chosen = ask('Project to use in Discord', os.getcwd())
         add_project(config, where['root'].parent, chosen)
@@ -241,6 +245,109 @@ def setup(where, arguments):
     save(where, config)
     print('\nYour prompts, the replies and any code in them pass through Discord. Leave out projects that must not leave this computer.\n'
           'Ready. Start the bot with: cx discord start')
+
+
+# Appearance
+
+ART = ROOT / 'docs' / 'assets'
+LOOK = dict(name='CX', picture=ART / 'discord-avatar.png', banner=ART / 'discord-banner.png',
+            about='Your CX conversations, on your phone.\nThis private bot runs on its owner\'s computer.')
+
+
+def image(path):
+    """Read a picture for Discord, which accepts PNG, JPG and GIF."""
+    path = Path(path).expanduser()
+    try:
+        data = path.read_bytes() if path.stat().st_size <= 8 * 1024 * 1024 else None
+    except OSError:
+        raise Problem(f'Cannot read the picture: {path}') from None
+    if data is None:
+        raise Problem(f'The picture is larger than 8 MB: {path}')
+    for start, kind in ((b'\x89PNG\r\n\x1a\n', 'png'), (b'\xff\xd8\xff', 'jpeg'), (b'GIF8', 'gif')):
+        if data.startswith(start):
+            return f'data:image/{kind};base64,' + base64.b64encode(data).decode()
+    raise Problem(f'Discord accepts only PNG, JPG and GIF: {path}')
+
+
+def check_name(name):
+    name = ' '.join(name.split())
+    if not 2 <= len(name) <= 32 or any(part in name.lower() for part in ('@', '#', ':', '```', 'discord')) or name.lower() in ('everyone', 'here'):
+        raise Problem('Use a name of 2 to 32 characters without @, #, : or the word "discord"')
+    return name
+
+
+async def dress(token, look):
+    """Change the profile step by step. Returns what Discord refused, with its reason."""
+    from cx_discord_net import DiscordError, RateLimited
+    changes = []
+    if look.get('name'):
+        changes.append(('name', '/users/@me', dict(username=look['name'])))
+    if look.get('picture'):
+        picture = image(look['picture'])
+        changes += [('picture', '/users/@me', dict(avatar=picture)), ('app icon', '/applications/@me', dict(icon=picture))]
+    if look.get('banner'):
+        changes.append(('banner', '/users/@me', dict(banner=image(look['banner']))))
+    if look.get('about') is not None:
+        changes.append(('description', '/applications/@me', dict(description=look['about'][:400])))
+    client, refused = rest(token), []
+    try:
+        me = await client.request('GET', '/users/@me')
+        for what, path, body in changes:
+            if body.get('username') == me.get('username') and 'username' in body:
+                continue  # Discord allows few name changes.
+            try:
+                await client.request('PATCH', path, body, max_wait=10)
+            except (DiscordError, RateLimited, ConnectionError) as error:
+                refused.append(f'{what}: {error}')
+    finally:
+        client.close()
+    return refused
+
+
+def change_look(token, look):
+    refused = asyncio.run(dress(token, look))
+    if refused:
+        print('Discord did not accept everything:\n' + ''.join(f'  - {item}\n' for item in refused) +
+              'Try again later with: cx discord appearance')
+    else:
+        print('The bot has its new look. Discord can take a minute to show it.')
+    return not refused
+
+
+def appearance(where, arguments):
+    look, index = {}, 0
+    while index < len(arguments):
+        if arguments[index] not in ('--name', '--picture', '--banner', '--about') or index + 1 >= len(arguments):
+            raise Problem('Usage: cx discord appearance [--name NAME] [--picture FILE] [--banner FILE] [--about TEXT]')
+        look[arguments[index][2:]] = arguments[index + 1]
+        index += 2
+    look = look or dict(LOOK)
+    if look.get('name'):
+        look['name'] = check_name(look['name'])
+    if not change_look(read_token(), look):
+        raise Problem('Some changes are missing')
+
+
+def ask_look(token, dressed):
+    """Part of the setup. A bot that already has a picture is left alone by default."""
+    print('Your bot can have the CX look: a name, a picture, a banner and a description.')
+    if not ask('Set it up now? (yes/no)', 'no' if dressed else 'yes').lower().startswith('y'):
+        print('You can do it later with: cx discord appearance\n')
+        return
+    look = dict(LOOK)
+    while True:
+        try:
+            look['name'] = check_name(ask('Name of the bot', LOOK['name']))
+            chosen = ask('Picture: a PNG, JPG or GIF file, or Enter for the CX logo')
+            if chosen:
+                look['picture'] = chosen
+                image(chosen)
+            break
+        except Problem as problem:
+            print(problem)
+            look = dict(LOOK)
+    change_look(token, look)
+    print()
 
 
 # Projects
@@ -353,6 +460,7 @@ async def serve(where, data_home):
     store, client = Store(where['root']), rest(token)
     bot = Bot(CX, data_home, client, config, store, known_secrets=known_secrets(data_home, token), log=log, cdn=os.environ.get('CX_DISCORD_CDN'))
     gateway = Gateway(token, client, bot.event, log)
+    bot.show_presence = gateway.show_presence
     ending = asyncio.Event()
     loop = asyncio.get_running_loop()
     for number in (signal.SIGTERM, signal.SIGINT):
@@ -390,7 +498,7 @@ async def serve(where, data_home):
     server = await asyncio.start_unix_server(control, f'/proc/self/fd/{here}/control.sock')
     log(f'cx {version()} bot starts with {len(config["projects"])} project(s)')
     tasks = [asyncio.create_task(work, name=name) for name, work in dict(
-        gateway=gateway.run(), menu=bot.menu_loop(), sweep=bot.sweep_loop(), look=bot.look_loop(), workflows=bot.workflow_loop(),
+        gateway=gateway.run(), menu=bot.menu_loop(), sweep=bot.sweep_loop(), look=bot.look_loop(), presence=bot.presence_loop(), workflows=bot.workflow_loop(),
         failed=bot.failed.wait(), ending=ending.wait()).items()]
     code = 0
     try:
@@ -584,7 +692,7 @@ def main(arguments):
     if not data_home.startswith('/'):
         raise Problem('Run this through: cx discord')
     where = paths(data_home)
-    simple = dict(setup=setup, add=add, remove=remove, projects=projects)
+    simple = dict(setup=setup, add=add, remove=remove, projects=projects, appearance=appearance)
     service = dict(run=run, start=start, stop=stop, status=status, enable=enable, disable=disable, logs=logs, release=release)
     if command in simple:
         simple[command](where, rest_arguments)

@@ -40,7 +40,7 @@ STUCK = 300                # Then a post that only gets server errors is given u
 NONCE_VALID = 60           # Discord recognizes a repeated post for a few minutes
 OFFLINE_LIMIT = 900        # Older messages need a confirmation after downtime
 PAGE = 6                   # Fits on a phone with a blank line between entries
-BLUE, GREEN, AMBER, RED, GREY = 0x5865F2, 0x3BA55D, 0xFAA61A, 0xED4245, 0x747F8D
+BLUE, GREEN, AMBER, RED, GREY = 0x7DD3FC, 0x34D399, 0xFBBF24, 0xF87171, 0x64748B
 MARK = dict(working='🟢', asking='🟡', open='🔵', closed='⚪', archived='📦')
 DISCORD_EPOCH = 1420070400000
 IMAGES = {'image/png', 'image/jpeg', 'image/gif', 'image/webp'}
@@ -1650,6 +1650,7 @@ class Bot:
         return '\n'.join(lines)[:1900] or 'Nothing is running.'
 
     workflows = ()
+    show_presence = None
 
     async def on_menu(self, act, action):
         if action == 'open':
@@ -2228,6 +2229,25 @@ class Bot:
                 await self.look_for_work()
             except (DriverError, DiscordError, RateLimited, Uncertain, ConnectionError, OSError) as error:
                 self.log(f'work on the computer not shown yet: {type(error).__name__}')
+
+    def activity(self):
+        """(status, words) for the line under the bot's name. It never contains titles."""
+        states = [talk.state() for talk in self.talks.values()]
+        waiting, working = states.count('asking'), states.count('working')
+        issues = sum(bool(item.get('running')) for item in self.workflows)
+        words = [words for count, words in ((waiting, f'{waiting} waiting for you'), (working, f'{working} working'),
+                                          (issues, f'{issues} issue' + ('s' if issues != 1 else '') + ' in progress')) if count]
+        return 'idle' if waiting else 'online', ' · '.join(words) or 'Ready'
+
+    async def presence_loop(self):
+        await self.ready.wait()
+        shown = ('online', 'Ready')
+        while True:
+            await asyncio.sleep(5)  # Discord allows five changes in twenty seconds.
+            current = self.activity()
+            if current != shown:
+                await self.show_presence(*current)
+                shown = current
 
     async def sweep_loop(self):
         await self.ready.wait()

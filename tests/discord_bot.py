@@ -1,9 +1,11 @@
 """The Discord bot against a local Discord with made-up IDs. No network, no accounts."""
 import asyncio
+import base64
 import faulthandler
 import json
 import os
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -245,6 +247,27 @@ class Conversations(Case):
         await self.until(lambda: self.lines('steered') == ['also check this'])
         self.discord.press(channel, 'stop:' + channel)
         await self.until(lambda: any(t.startswith('⏹️ Stopped') for t in self.discord.texts(channel)))
+
+    async def test_the_status_says_what_happens(self):
+        bot = await self.begin()
+        bot.show_presence = bot.gateway.show_presence
+        first = self.discord.presence[0]
+        self.assertEqual((first['status'], first['activities'][0]['type'], first['activities'][0]['state']), ('online', 4, 'Ready'))
+        self.assertEqual(bot.activity(), ('online', 'Ready'))
+        one = await self.talk(bot, 'ask a question', title='Private Title')
+        await self.until(lambda: bot.open_question(one))
+        two = await self.talk(bot, 'slow work', agent='codex')
+        await self.until(lambda: self.find(two, 'sleep 60'))
+        bot.workflows = [dict(running=True), dict(running=False)]
+        self.assertEqual(bot.activity(), ('idle', '1 waiting for you · 1 working · 1 issue in progress'))
+        await bot.show_presence(*bot.activity())
+        await self.until(lambda: self.discord.presence[-1]['status'] == 'idle')
+        self.assertNotIn('Private Title', json.dumps(self.discord.presence))
+        # A new session starts with the current words.
+        bot.gateway.session = None
+        self.discord.drop()
+        await self.until(lambda: self.discord.identified == 2)
+        self.assertIn('waiting for you', self.discord.presence[-1]['activities'][0]['state'])
 
     async def test_agents_get_threads(self):
         bot = await self.begin()
@@ -1501,6 +1524,9 @@ class Commands(Case):
         (program / 'bin' / 'cx').write_text(f'#!/bin/sh\nexec {sys.executable} {ROOT}/tests/fixtures/discord-cx.py "$@"\n')
         (program / 'bin' / 'cx').chmod(0o755)
         (program / 'VERSION').write_text('9.9.9\n')
+        (program / 'docs' / 'assets').mkdir(parents=True)
+        for file in (ROOT / 'docs' / 'assets').glob('discord-*.png'):
+            (program / 'docs' / 'assets' / file.name).write_bytes(file.read_bytes())
         docker = program / 'docker'
         docker.write_text('#!/bin/sh\n')
         docker.chmod(0o755)
@@ -1553,8 +1579,16 @@ class Commands(Case):
         self.assertEqual(code, 2, shown)
         self.assertIn('lacks permissions', shown)
         self.discord.permissions = (1 << 52) - 1
-        code, shown = await self.type(('already saved', 'yes'), ('Project to use', str(self.project)), ('List their titles', 'no'))
+        code, shown = await self.type(('already saved', 'yes'), ('Set it up now', 'yes'), ('Name of the bot', 'my discord bot'), ('Use a name of', 'Helper'),
+                                      ('Enter for the CX logo', ''), ('Project to use', str(self.project)), ('List their titles', 'no'))
         self.assertEqual(code, 0, shown)
+        profile = self.discord.profile
+        self.assertEqual(profile['username'], 'Helper')
+        for part, size in (('avatar', (512, 512)), ('icon', (512, 512)), ('banner', (1500, 600))):
+            kind, data = profile[part].split(',')
+            self.assertEqual(kind, 'data:image/png;base64')
+            self.assertEqual(struct.unpack('>II', base64.b64decode(data)[16:24]), size)
+        self.assertIn('on your phone', profile['description'])
         self.assertNotIn(TOKEN, shown)
         config = json.loads((self.data / 'discord' / 'config.json').read_text())
         self.assertEqual((config['guild'], config['owner'], config['unknown'], config['projects'][0]['path']), (GUILD, OWNER, False, str(self.project)))
@@ -1600,6 +1634,26 @@ class Commands(Case):
         self.assertIn('Projects: none', (await self.cx('status'))[1])
         self.assertIn('the bot has stopped', (await self.cx('logs'))[1])
         self.assertNotIn(TOKEN, (await self.cx('logs'))[1])
+
+    async def test_appearance_can_change_later(self):
+        self.token.write_text(TOKEN)
+        self.token.chmod(0o600)
+        photo, text_file = self.home / 'me.jpg', self.home / 'notes.png'
+        photo.write_bytes(b'\xff\xd8\xff' + b'x' * 50)
+        text_file.write_text('not a picture')
+        self.assertEqual((await self.cx('appearance', '--picture', photo))[0], 0)
+        self.assertTrue(self.discord.profile['avatar'].startswith('data:image/jpeg;base64,'))
+        self.assertEqual((self.discord.profile['username'], self.discord.profile.get('banner')), ('New Bot', None))  # Only what was asked for.
+        for arguments, words in ((('--picture', text_file), 'only PNG, JPG and GIF'), (('--picture', self.home / 'none.png'), 'Cannot read'),
+                                 (('--name', 'x'), '2 to 32 characters'), (('--colour', 'red'), 'Usage')):
+            code, shown = await self.cx('appearance', *arguments)
+            self.assertEqual((code, words in shown), (2, True), shown)
+        self.discord.failures['PATCH /users/@me'] = [400]  # Such as too many name changes.
+        code, shown = await self.cx('appearance')
+        self.assertEqual(code, 2)
+        self.assertIn('name: Discord error 400', shown)
+        self.assertIn('on your phone', self.discord.profile['description'])  # The rest is applied.
+        self.assertNotIn(TOKEN, shown)
 
     async def test_projects_that_hold_secrets_are_refused(self):
         (self.data / 'discord').mkdir(mode=0o700)
