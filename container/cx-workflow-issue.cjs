@@ -355,11 +355,11 @@ async function schedule(batch, {limit = batch.max, save, launch, stopping, overl
           save(batch);
         }
       }
-      const ready = [...pending].find(row => row.workflowId) || [...pending].find(row =>
-        !row.dependencies.some(waiting) && !row.overlaps.some(waiting));
+      const eligible = row => !row.dependencies.some(waiting) && !row.overlaps.some(waiting);
+      const ready = [...pending].find(row => row.workflowId && eligible(row)) || [...pending].find(eligible);
       if (ready && active.size < limit) {
         const unmet = ready.dependencies.filter(n => rows.get(n).outcome !== 'merged');
-        if (!ready.workflowId && (unmet.length || batch.budgetReached)) {
+        if (unmet.length || (!ready.workflowId && batch.budgetReached)) {
           pending.delete(ready);
           Object.assign(ready, {outcome:'skipped', finished:new Date().toISOString()},
             unmet.length ? {unmerged:unmet} : {reason:'token budget reached'});

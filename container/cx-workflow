@@ -367,6 +367,7 @@ function reviseState(state,brief) {
   }
   const revisions=path.join(location(state.id),'revisions');privateDir(revisions);atomic(path.join(revisions,String(state.revision)+'.json'),{revision:state.revision,brief:state.brief,acceptance:state.accepted||null,at:state.updated});
   if (state.runLimitPause) { delete state.runLimitPause; delete state.error; }
+  if (state.batchId) { state.batchRevisionPending = true; delete state.error; }
   state.brief=brief;state.revision++;state.accepted=null;state.checks=[];delete state.reviewOnlyHead;if(state.github)state.github.review=null;
   state.status=state.active||state.github?.intent?'needs-recovery':'paused';state.next='review';state.dispatch=null;journal(state,'brief-revised',{revision:state.revision,authorization:'owner --authorize'});save(state);
 }
@@ -1489,7 +1490,20 @@ async function run(id, requestMerge) {
   const lock = path.join(location(id),'consumer.lock');
   const fd = fs.openSync(lock,'wx',0o600);fs.writeFileSync(fd,String(process.pid));fs.closeSync(fd);
   let state;
-  try {state=read(id);assertIdentity(state);if(state.active || !['ready','waiting'].includes(state.status) || state.watcher)throw Error('Workflow requires explicit recovery or is not runnable');if(state.next==='implement')assertImplementationDispatch(state);}
+  try {
+    state=read(id);
+    assertIdentity(state);
+    if (state.batchId && state.brief.github && !requestMerge) throw Error('Resume through the batch scheduler');
+    if (requestMerge && batchPause(state)) {
+      state.status = state.runLimitPause || 'ready';
+      delete state.runLimitPause;
+      delete state.error;
+    }
+    if(state.active || !['ready','waiting'].includes(state.status) || state.watcher)
+      throw Error('Workflow requires explicit recovery or is not runnable');
+    if(state.next==='implement')assertImplementationDispatch(state);
+    delete state.batchRevisionPending;
+  }
   catch(error){fs.unlinkSync(lock);throw error;}
   let watcher, wake, watchFailure, childController,githubDirty=true,lastGitHubRead=0,backend;
   let generation;
@@ -1527,7 +1541,7 @@ async function run(id, requestMerge) {
     recordStop('deadline');
     state.runLimitPause = state.status;
     state.status = 'paused';
-    state.error = `Reached limits.runSeconds (${runSeconds} s). Resume for a fresh run or raise limits.runSeconds with an authorized brief revision.`;
+    state.error = `Reached limits.runSeconds (${runSeconds} s). Resume ${state.batchId ? 'with cx-workflow issues --resume '+state.batchId+' --authorize ' : ''}for a fresh run or raise limits.runSeconds with an authorized brief revision.`;
     journal(state,'error',{message:state.error});
     return true;
   };
@@ -1781,6 +1795,59 @@ function mergeScheduler(batch, stopping) {
   return request;
 }
 
+function batchPause(state) {
+  return state.status === 'paused' && !state.cancelRequested &&
+    (state.batchRevisionPending || ['ready','waiting'].includes(state.runLimitPause));
+}
+
+// Only the holder of the batch lock writes the plan and notification history.
+// A host operation can settle a child while another issue is still running.
+function refreshBatch(batch, resume = false) {
+  let changed = false, admitted = false;
+  for (const row of batch.plan) {
+    if (!row.workflowId || row.reservation || ['running','pending','merged'].includes(row.outcome)) continue;
+    const child = read(row.workflowId);
+    if (child.batchId !== batch.id || child.brief.github.issue !== row.issue)
+      throw Error('Batch child mismatch');
+    const runnable = batchPause(child) || ['ready','waiting'].includes(child.status);
+    if (resume && runnable) {
+      row.outcome = 'pending';
+      delete row.finished;
+      delete row.reportKey;
+      admitted = changed = true;
+    } else if (['paused','cancelled','ready','waiting','needs-recovery'].includes(child.status) &&
+               child.status !== row.outcome && (row.outcome !== 'needs-recovery' || child.status === 'cancelled' ||
+                 child.status !== row.status && row.status === 'needs-recovery')) {
+      row.outcome = child.status;
+      changed = true;
+    }
+    if (row.status !== child.status) {
+      row.status = child.status;
+      delete row.error;
+      changed = true;
+    }
+  }
+  if (admitted) {
+    for (const row of batch.plan) {
+      if (row.outcome === 'skipped' && row.unmerged?.every(n =>
+          ['pending','merged'].includes(batch.plan.find(other => other.issue === n).outcome))) {
+        row.outcome = 'pending';
+        delete row.unmerged;
+        delete row.finished;
+      }
+    }
+    delete batch.finished;
+    batch.status = 'running';
+  }
+  return changed;
+}
+
+function persistBatch(batch) {
+  parentDelivery.recordBatchReport(batch, read);
+  batch.updated = new Date().toISOString();
+  atomic(path.join(root(),'batches',batch.id,'state.json'), batch);
+}
+
 async function dispatchChild(batch, row, saveBatch, stopping, requestMerge) {
   delete row.finished;
   try {
@@ -1805,7 +1872,7 @@ async function dispatchChild(batch, row, saveBatch, stopping, requestMerge) {
           .some(name => fs.existsSync(path.join(location(state.id), name)))) {
       row.outcome = 'needs-recovery';
     } else {
-      if (['ready', 'waiting'].includes(state.status)) {
+      if (['ready', 'waiting'].includes(state.status) || batchPause(state)) {
         row.outcome = 'running';
         result = await run(state.id, requestMerge);
       }
@@ -1921,11 +1988,9 @@ async function issueBatch(args, restart) {
     batch.service = process.env.CX_BATCH_SERVICE;
     const relative = path.relative(batch.brief.repository, fs.realpathSync(root()));
     if (!relative || !relative.startsWith('../')) throw Error('Workflow storage must be outside the project');
-    const saveBatch = state => {
-      parentDelivery.recordBatchReport(state, read);
-      state.updated = new Date().toISOString();
-      atomic(file, state);
-    };
+    const saveBatch = persistBatch;
+    if (args[0] === '--resume' && !restart && !batch.dryRun &&
+        !['posting','cancelled'].includes(batch.status)) refreshBatch(batch, true);
     saveBatch(batch);
     if (parentCurrent || parentTarget) {
       const reg = await parentDelivery.register(batch,parentTarget,captureIdentity,{authorize:true,current:parentCurrent});
@@ -2032,6 +2097,8 @@ async function issueBatch(args, restart) {
       const cancelled = () => stopping || fs.existsSync(cancellation);
       process.on('SIGTERM', interrupt);
       process.on('SIGINT', interrupt);
+      const refresh = () => { if (refreshBatch(batch)) saveBatch(batch); };
+      const controls = setInterval(refresh, 1000);
       try {
         if (batch.parallel) {
           const requestMerge = mergeScheduler(batch, cancelled);
@@ -2050,6 +2117,8 @@ async function issueBatch(args, restart) {
         }
       }
       finally {
+        clearInterval(controls);
+        refresh();
         process.removeListener('SIGTERM', interrupt);
         process.removeListener('SIGINT', interrupt);
       }
@@ -2077,7 +2146,11 @@ async function main(args, dispatch) {
           (lock === null && (!batch.service || batch.service !== process.env.CX_BATCH_SERVICE)) ||
           !batch.plan.some(row => row.workflowId === child.id && row.issue === child.brief.github.issue))
         throw Error('Batch service or child changed');
-      return await main(args.slice(3));
+      try { return await main(args.slice(3)); }
+      finally {
+        if (lock !== null && !['status','events'].includes(operation) && refreshBatch(batch))
+          persistBatch(batch);
+      }
     } finally { if (lock !== null) fs.closeSync(lock); }
   }
   if (args[0] === 'issues') return issueBatch(args.slice(1));
@@ -2475,6 +2548,7 @@ async function main(args, dispatch) {
   }
   if(command==='resume') {
     assertIdentity(state);
+    if(state.batchId)throw Error('Resume through the batch scheduler');
     if(fs.existsSync(path.join(location(id),'host-restart.json')))throw Error('Workflow service restarted; explicit recover --reconciled is required');
     if(liveConsumer(lock,state,false)){
       console.log(JSON.stringify({id,operation:'resume',ok:true,alreadyRunning:true,status:state.status}));

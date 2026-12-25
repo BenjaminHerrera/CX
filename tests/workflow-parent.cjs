@@ -119,6 +119,24 @@ async function main(){
      assert.match(f.queue()[1].body,/#41 needs input .*Which file\?/);
      assert.match(f.queue()[1].body,/Total 14 tokens 80ms 4 rounds/);
      assert.equal(parent.ledger(batch.id).received.length,2);
+     for (const [index,row] of batch.plan.entries()) {
+       const dir=path.join(process.env.CX_WORKFLOW_HOME,row.workflowId);
+       fs.mkdirSync(dir,{mode:0o700});
+       parent.atomic(path.join(dir,'state.json'),{...children[index],id:row.workflowId,revision:1,
+         status:row.outcome,identity:batch.identity,brief:{...children[index].brief,platform:'codex'}});
+     }
+     await runtime.main(['batch-control',batch.id,'stopped','cancel',batch.plan[1].workflowId]);
+     const updated=f.read();
+     assert.equal(updated.plan[1].outcome,'cancelled');
+     assert.match(updated.report.issues.join(' '),/#41 cancelled/);
+     assert.equal(updated.reportChanges.length,3);
+     for(let attempt=0;attempt<2;attempt++){
+       const receiver=spawn(process.execPath,[require.resolve('../container/cx-workflow'),'parent','run',batch.id],
+         {stdio:'ignore',timeout:10000});
+       assert.equal(await new Promise(resolve=>receiver.once('exit',resolve)),0);
+     }
+     assert.equal(f.queue().length,3);
+     assert.match(f.queue()[2].body,/#41 cancelled/);
    } finally {await f.close();}
  });
  await test('issue report reaches the registered parent with verified receipt',async()=>{

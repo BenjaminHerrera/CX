@@ -56,7 +56,9 @@ Use `cx-workflow status ID` for the full report. Parent controls take the
 batch ID. After interruption, inspect `cx-workflow parent status ID` and
 follow the parent recovery instructions before restarting the receiver with
 `cx-workflow parent run ID`. Resuming the scheduler preserves the queue and
-delivery history. An uncertain send requires reconciliation.
+delivery history. If the receiver has exited when you change a child, use
+`cx-workflow parent run ID` again to drain new notices. An uncertain send
+requires reconciliation.
 
 Use the child workflow ID and project with `cx workflows status`, `events`,
 `cancel`, `revise`, `recover` and `cleanup`. While the launcher runs, host
@@ -463,9 +465,11 @@ Each run defaults to 12 hours. Set `limits.runSeconds` to an integer from
 60 through 604800 (seven days). When time runs out, CX finishes the active
 action under its existing limits and pauses before starting more work.
 A review action includes its checks and verdict. Completed and blocked
-outcomes stand. Use `cx-workflow resume ID` to start a fresh interval or
-revise the limit with owner authorization. Each batch child gets its own
-interval. Dispatch and scheduling have no overall deadline.
+outcomes stand. Use `cx-workflow resume ID` for a standalone workflow. For
+a batch, use `cx-workflow issues --resume BATCH_ID --authorize` even if
+the scheduler finished. This gives each expired child a fresh interval,
+resumes revised or recovered work and leaves unchanged blocked children
+stopped. Dispatch and scheduling have no overall deadline.
 
 ## Lifecycle and Evidence
 

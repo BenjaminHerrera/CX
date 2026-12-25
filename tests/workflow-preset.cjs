@@ -868,6 +868,37 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
         assert.match(state.issueReport.decisionsNeeded[0],ask ? /Which output/ :
           mode==='dry' ? /posted plan/ : /Which settings/);
         assert.equal(fs.existsSync(fixtureEnv.POST),!ask);
+        if (mode === 'run') {
+          // Adopt this blocked fixture into a finished scheduler checkpoint.
+          const batchId = require('node:crypto').randomUUID();
+          const batchDir = path.join(storage,'batches',batchId);
+          fs.mkdirSync(batchDir,{recursive:true,mode:0o700});
+          const row = {issue:33,workflowId:id,outcome:'blocked',dependencies:[],overlaps:[]};
+          const batch = {id:batchId,identity:state.identity,brief:state.brief,status:'finished',
+            github:{repository:state.github.repository},parallel:true,max:2,plan:[row]};
+          state.batchId=batchId;
+          fs.writeFileSync(path.join(storage,id,'state.json'),JSON.stringify(state));
+          fs.writeFileSync(path.join(batchDir,'state.json'),JSON.stringify(batch));
+          const invoke = (...argv) => execFileSync(process.execPath,[workflow,...argv],
+            {env:fixtureEnv,timeout:15000,encoding:'utf8'});
+          const resume = () => JSON.parse(invoke('issues','--resume',batchId,'--authorize')).plan[0];
+          assert.equal(resume().outcome,'blocked');
+          fs.writeFileSync(storage+'/revision',JSON.stringify({...state.brief,objective:'Clarified output'}));
+          invoke('batch-control',batchId,'stopped','revise',id,'--brief',storage+'/revision','--authorize');
+          assert.equal(readState().status,'paused');
+          const timer = storage+'/clock.cjs';
+          fs.writeFileSync(timer,'let n=0;global.performance={now:()=>n++*43200001};');
+          fixtureEnv.NODE_OPTIONS='--require='+timer;
+          assert.equal(resume().outcome,'paused');
+          assert.match(readState().error,/issues --resume/);
+          delete fixtureEnv.NODE_OPTIONS;
+          assert.equal(resume().outcome,'blocked');
+          assert.equal(readState().revision,2);
+          assert.equal(readState().github.writes.length,state.github.writes.length);
+          const before=fs.readFileSync(path.join(storage,id,'events.jsonl'),'utf8');
+          assert.equal(resume().outcome,'blocked');
+          assert.equal(fs.readFileSync(path.join(storage,id,'events.jsonl'),'utf8'),before);
+        }
         if(ask) assert.match(state.error,/Which output/);
         else {
           assert.deepEqual(state.brief.scope,['Print IDs']);
