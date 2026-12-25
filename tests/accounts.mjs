@@ -13,10 +13,33 @@ const home=path.join(temp,'host home'), data=path.join(temp,'private data'), pro
 for(const dir of [home,project,bin]) fs.mkdirSync(dir,{recursive:true});
 const env=Object.fromEntries(Object.entries(process.env).filter(([k])=>!k.startsWith('CX_')&&!/^(CODEX|CLAUDE|ANTHROPIC|OPENAI)/.test(k)));
 Object.assign(env,{HOME:home,CX_DATA_HOME:data,PATH:`${bin}:${process.env.PATH}`,CX_TEST_LOG:log,CX_TEST_LAUNCHER:path.join(root,'bin/cx'),CX_TEST_PROJECT:project});
+const batchId='11111111-1111-4111-8111-111111111111';
+const schedulerFixture=`
+import fcntl, json, pathlib, sys, time
+directory, identity, service, stop, fail = sys.argv[1:]
+directory = pathlib.Path(directory)
+directory.mkdir(parents=True, exist_ok=True)
+with (directory/'consumer.lock').open('a') as lock:
+    if not fail:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    state = dict(id=identity, service=service, status='running', plan=[dict(issue=i, outcome='queued') for i in (40,41)])
+    (directory/'state.json').write_text(json.dumps(state))
+    print('Batch', identity, file=sys.stderr, flush=True)
+    deadline = time.monotonic() + 20
+    while not fail and time.monotonic() < deadline and not pathlib.Path(stop).exists():
+        time.sleep(.02)
+`;
 fs.writeFileSync(path.join(bin,'docker'),`#!/usr/bin/env node
 const fs=require('node:fs');const args=process.argv.slice(2);
 fs.appendFileSync(process.env.CX_TEST_LOG,JSON.stringify(args)+'\\n');
-if(args.includes('--cx-workflow-control')&&args.includes('issues'))console.error('Batch 11111111-1111-4111-8111-111111111111');
+if(args.includes('--cx-workflow-control')&&args.includes('CX_BATCH_FOREGROUND=1')){
+  const store=args.find(a=>a.endsWith(',dst=/cx-env')).split('src=')[1].split(',')[0];
+  const service=args.find(a=>a.startsWith('CX_BATCH_SERVICE=')).split('=')[1];
+  const result=require('node:child_process').spawnSync('python3',['-c',${JSON.stringify(schedulerFixture)},
+    store+'/workflows/batches/${batchId}','${batchId}',service,process.env.CX_TEST_STOP,
+    process.env.CX_TEST_FAIL_START||''],{stdio:'inherit'});
+  process.exit(result.status??1);
+}
 if(args[0]==='ps'){
   if(process.env.CX_TEST_DOCKER_PS_FAIL)process.exit(1);
   if(process.env.CX_TEST_CONTAINER_STATE)console.log('a'.repeat(64));
@@ -63,14 +86,36 @@ check('issue launcher selects managed CLI and preserves preset arguments',()=>{
   clear();
 });
 check('batch launcher detaches the host, resumes in the same project and renders totals',()=>{
-  const id='11111111-1111-4111-8111-111111111111',child='22222222-2222-4222-8222-222222222222';
+  const id=batchId,child='22222222-2222-4222-8222-222222222222';
   const args=['workflows','issues','--project',project,'--cli','codex','--account','alpha'];
-  const started=ok([...args,'40','41','--background','--authorize']);
-  assert.equal(JSON.parse(started.stdout).id,id);
-  const docker=last();
-  assert.ok(docker.includes('CX_AGENT=codex'));
-  assert.deepEqual(docker.slice(docker.indexOf('--cx-workflow-control')),
-    ['--cx-workflow-control','issues','--project','/workspace/main','40','41','--authorize','--cli','codex']);
+  const restart=['workflows','issue','40','--project',project,'--cli','codex','--account','alpha','--restart'];
+  for(const command of [[...args,'40','41'],restart]){
+    const stop=path.join(temp,'stop-'+command[1]);
+    let lock;
+    try {
+      const started=ok([...command,'--background','--authorize'],{CX_TEST_STOP:stop});
+      const docker=last();
+      const mount=docker.find(a=>a.endsWith(',dst=/cx-env')).split('src=')[1].split(',')[0];
+      lock=path.join(mount,'workflows','batches',id,'consumer.lock');
+      assert.equal(JSON.parse(started.stdout).id,id);
+      assert.ok(docker.includes('CX_AGENT=codex'));
+      assert.ok(docker.includes('CX_BATCH_FOREGROUND=1'));
+      const expected=command===restart
+        ? ['issue','--project','/workspace/main','40','--cli','codex','--restart','--authorize','--background']
+        : ['issues','--project','/workspace/main','40','41','--authorize','--cli','codex'];
+      assert.deepEqual(docker.slice(docker.indexOf('--cx-workflow-control')),['--cx-workflow-control',...expected]);
+      assert.equal(spawnSync('flock',['-n','-E','42',lock,'true']).status,42);
+      assert.equal(JSON.parse(ok(['workflows','status',id]).stdout).status,'running');
+    } finally {
+      fs.writeFileSync(stop,'');
+      if(lock)assert.equal(spawnSync('flock',['-w','5',lock,'true']).status,0);
+    }
+  }
+  const failed=run([...restart,'--background','--authorize'],{CX_TEST_FAIL_START:'1'});
+  assert.notEqual(failed.status,0);
+  assert.match(failed.stderr,/Scheduler startup unconfirmed/);
+  assert.ok(failed.stderr.includes('cx workflows issues --resume '+id+' --authorize --background'));
+  assert.equal(JSON.parse(ok(['workflows','status',id]).stdout).status,'stopped');
   ok([...args,'--resume',id,'--authorize']);
   assert.deepEqual(last().slice(-4),['issues','--resume',id,'--authorize']);
   const store=last().find(a=>a.endsWith(',dst=/cx-env')).split('src=')[1].split(',')[0]+'/workflows';
