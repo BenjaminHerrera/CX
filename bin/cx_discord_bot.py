@@ -27,9 +27,9 @@ from cx_discord_net import DiscordError, Fatal, RateLimited, Uncertain
 from cx_workflows import displayed_claims
 
 EPHEMERAL, SILENT, NO_PREVIEW = 1 << 6, 1 << 12, 1 << 2
-CATEGORY = 'CX'
+CATEGORY = '🤖 CX'
 MENU, BOARD = '🔒-menu', '🔒-workflows'  # The lock marks channels that never expire.
-PLAIN = {'menu': MENU, 'workflows': BOARD}  # Names from an earlier version
+PLAIN = {'CX': CATEGORY, 'menu': MENU, 'workflows': BOARD}  # Names from an earlier version
 EXPIRY = 7 * 86400
 SLOTS = 48                 # 50 channels per category, minus the menu and the workflows
 IDLE_CLOSE = 600
@@ -935,7 +935,7 @@ class Bot:
                        dict(id=self.owner, type=1, allow=str(1 << 10 | 1 << 11 | 1 << 16 | 1 << 38), deny='0'),
                        dict(id=self.user, type=1, allow=str(1 << 4 | 1 << 10 | 1 << 11 | 1 << 14 | 1 << 15 | 1 << 16 | 1 << 34 | 1 << 35 | 1 << 38), deny='0')]
             if state.get('category') not in channels:
-                mine = next((item for item in channels.values() if item['type'] == 4 and item['name'] == CATEGORY and self.private(item)), None)
+                mine = next((item for item in channels.values() if item['type'] == 4 and PLAIN.get(item['name'], item['name']) == CATEGORY and self.private(item)), None)
                 if not mine:
                     mine = await self.create_channel(dict(name=CATEGORY, type=4, permission_overwrites=private))
                 state['category'] = mine['id']
@@ -951,7 +951,7 @@ class Bot:
                 self.drop_board()
                 mine = next((item for item in channels.values() if item.get('parent_id') == state['category'] and PLAIN.get(item['name'], item['name']) == BOARD), None)
                 state['board'] = mine['id'] if mine else None  # Created with the first workflow.
-            for identity in (state['menu'], state.get('board')):
+            for identity in (state['category'], state['menu'], state.get('board')):
                 name = PLAIN.get((channels.get(identity) or {}).get('name'))
                 if name:  # A name that the owner chose stays.
                     self.spawn(self.patiently(lambda identity=identity, name=name: self.rest.request('PATCH', f'/channels/{identity}', dict(name=name)), True))

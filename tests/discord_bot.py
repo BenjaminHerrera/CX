@@ -989,12 +989,15 @@ class Menu(Case):
         menu, board = bot.store.state['menu'], await bot.board()
         self.assertEqual([self.discord.channels[c]['name'] for c in (menu, board)], ['🔒-menu', '🔒-workflows'])
         await self.end(bot)
+        category = bot.store.state['category']
+        self.assertEqual(self.discord.channels[category]['name'], '🤖 CX')
+        self.discord.channels[category]['name'] = 'CX'
         self.discord.channels[menu]['name'], self.discord.channels[board]['name'] = 'menu', 'my-own-name'
-        for name in ('menu', 'board'):  # An installation that lost its state finds the old channel.
-            bot.store.state[name] = None if name == 'menu' else board
+        bot.store.state.update(category=None, menu=None)  # An installation that lost its state finds the old channels.
         bot.store.save()
         bot = await self.begin()
-        await self.until(lambda: self.discord.channels[menu]['name'] == '🔒-menu')
+        await self.until(lambda: (self.discord.channels[category]['name'], self.discord.channels[menu]['name']) == ('🤖 CX', '🔒-menu'))
+        self.assertEqual(bot.store.state['category'], category)
         self.assertEqual((bot.store.state['menu'], self.discord.channels[board]['name']), (menu, 'my-own-name'))
         self.assertEqual(sum(c['type'] == 0 for c in self.discord.channels.values()), 2)
 
