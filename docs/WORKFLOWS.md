@@ -53,6 +53,12 @@ GitHub blockers. It estimates overlap using file references and tracked paths.
 Review the plan for missing or ambiguous references. Overlap only affects
 ordering. Dependencies require a successful merge.
 
+At launch CX records the batch ID, child base commit, dependency and overlap
+outcomes and merge SHAs for merged predecessors. Coordinators use this record
+during planning and review. The dispatcher has already enforced in-batch
+ordering. Issue comments cannot override the record. Coordinators still ask
+about unmet or unverified dependencies outside the batch or missing from the plan.
+
 The dispatcher prints a batch ID before posting. Use
 `cx-workflow issues --resume ID --authorize` under the same account after
 interruption. It verifies uncertain comments against GitHub before continuing
