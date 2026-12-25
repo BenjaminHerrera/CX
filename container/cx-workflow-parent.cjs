@@ -131,7 +131,9 @@ function recordBatchReport(batch, load) {
     const settled = !['running','pending','interrupted'].includes(row.outcome);
     const waiting = !settled && child?.status === 'waiting';
     const stalled = waiting && child.wait?.stalled;
-    const outcome = settled ? row.outcome : waiting ? (stalled ? 'stalled' : 'waiting') :
+    const completed = row.outcome==='merged' && child?.status==='completed' &&
+      child.brief.actions?.includes('close-issue');
+    const outcome = completed ? 'completed' : settled ? row.outcome : waiting ? (stalled ? 'stalled' : 'waiting') :
       child?.active?.phase === 'review' ? 'in review' : row.outcome;
     const sha = child?.github?.merge?.commit;
     const question = child?.issueReport?.decisionsNeeded?.[0];

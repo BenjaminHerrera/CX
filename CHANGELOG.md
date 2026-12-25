@@ -5,6 +5,8 @@
 Planned for v2.4.0 (CX-25 issue workflows). The version and release heading are set
 during owner-authorized release preparation.
 
+- Close issues after a confirmed merge even when GitHub briefly reports the PR
+  as open. Resume affected workflows and batches without repeating review.
 - Continue idle batch issues on resume after a normal service stop and
   report which issues still need reconciliation.
 - Show why workflows are waiting in status, list, watch and batch reports.

@@ -3,6 +3,29 @@
 const {createHash,randomUUID}=require('node:crypto');
 const digest=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const fullSha=value=>typeof value==='string'&&/^[a-f0-9]{40}$/.test(value);
+const mergeBlocked='Merge confirmed; new evidence needs review before any issue closure';
+function fingerprintOf({head,title,body,state,base,checks,feedbackGeneration}) {
+  return digest({head,title,body,state,base,checks:checks?.generation,feedbackGeneration});
+}
+function matchesReview(state,review,data) {
+  if (!data || data.head!==review.head || typeof data.title!=='string' || typeof data.body!=='string' ||
+      !review.checkGeneration || data.checks?.generation!==review.checkGeneration ||
+      !review.feedbackGeneration || data.feedbackGeneration!==review.feedbackGeneration) return false;
+  if (review.contentHash) return digest([data.title,data.body])===review.contentHash;
+  // Legacy reviews committed to both fields in the open PR fingerprint.
+  // Reconstruct it using the reviewed base, never the post-merge branch tip.
+  return fingerprintOf({...data,state:'open',base:state.reviewBase||state.base})===review.fingerprint;
+}
+function closureReview(state) {
+  const g=state.github;
+  if (state.status!=='blocked' || state.error!==mergeBlocked || state.active || state.cancelRequested ||
+      !fullSha(g?.merge?.commit) || g.merge.pr!==g.pr || g.intent || !state.coordinator ||
+      !state.brief.actions.includes('close-issue') || !state.pending.length) return;
+  const write=g.writes.at(-1), review=write?.payload?.review;
+  if (write?.kind==='merge' && write.outcome==='confirmed' && review?.completeIssue &&
+      write.payload.head===review.head && review.head===g.merge.head && review.coordinator===state.coordinator && review.revision===state.revision &&
+      state.pending.every(({event})=>event.event==='metadata' && matchesReview(state,review,event.data))) return review;
+}
 function waitFor(state,reason) {
   state.status='waiting';
   state.waitReason=reason.slice(0,1000);
@@ -305,7 +328,7 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
       delete g.behindReads;
     // Older consumers persisted a wait for pull.base.sha to change.
     delete g.staleBase;
-    const fingerprint=digest({head,title:snapshot.title,body:snapshot.body,state:snapshot.state,base:snapshot.base,checks:evidence?.generation,feedbackGeneration});
+    const fingerprint=fingerprintOf(snapshot);
     if(g.snapshot&&g.fingerprint!==fingerprint){state.accepted=null;g.review=null;delete g.mergeRequest;g.snapshotSequence=(g.snapshotSequence||0)+1;enqueue(state,{source:'github',target:g.repository,event:'metadata',deliveryId:'metadata:'+g.snapshotSequence+':'+fingerprint,data:snapshot});}
     if(g.expectedRemote===undefined)g.expectedRemote=head;
     if(evidence&&evidence.generation!==g.snapshot?.checks?.generation)
@@ -327,7 +350,12 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
       g.intent.commentId = result.id;
       save(state);
     }
-    if(!await reconcileIntent(state)&&!(kind==='merge'&&g.intent?.request&&['pending','enqueued'].includes(g.intent.request.status)))throw Error('GitHub '+kind+' result unconfirmed; explicit recovery required');
+    if(await reconcileIntent(state)) return;
+    // Async status can say merged before the PR supplies proof of the commit.
+    const request=g.intent?.request;
+    if(kind==='merge' && request && (['pending','enqueued'].includes(request.status) ||
+        (request.uuid && request.status==='merged'))) return;
+    throw Error('GitHub '+kind+' result unconfirmed; explicit recovery required');
   }
   const validId = id => Number.isSafeInteger(id) && id > 0;
   function commentMarker(state, kind, payload) {
@@ -477,22 +505,38 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     }
     if(g.snapshot.head!==decision.head||state.pending.length||!g.snapshot.checks?.successful){waitFor(state,pendingRequirements(state)||'Fresh review of published head');state.accepted=null;state.next='review';save(state);return false;}
     if(before!==g.fingerprint){state.accepted=null;state.next='review';save(state);return false;}
-    g.review={head:decision.head,revision:state.revision,coordinator:state.coordinator,fingerprint:g.fingerprint,checkGeneration:g.snapshot.checks.generation,feedbackGeneration:g.snapshot.feedbackGeneration,completeIssue:decision.completeIssue===true,at:new Date().toISOString()};state.accepted={...state.accepted,github:g.review};save(state);
+    g.review={head:decision.head,revision:state.revision,coordinator:state.coordinator,fingerprint:g.fingerprint,contentHash:digest([g.snapshot.title,g.snapshot.body]),checkGeneration:g.snapshot.checks.generation,feedbackGeneration:g.snapshot.feedbackGeneration,completeIssue:decision.completeIssue===true,at:new Date().toISOString()};state.accepted={...state.accepted,github:g.review};save(state);
     if(!state.brief.actions.includes('merge')){state.status='completed';save(state);return true;}
     if(g.snapshot.draft){await write(state,'ready',{head:decision.head},()=>api('POST','graphql',{query:'mutation($id:ID!){markPullRequestReadyForReview(input:{pullRequestId:$id}){pullRequest{id isDraft}}}',variables:{id:g.snapshot.nodeId}}));}
     return finish(state,{role});
   }
+  async function completeMerge(state,review) {
+    const g=state.github;
+    // Confirmation is durable even if a subsequent PR read still says open.
+    const unchanged=review.revision===state.revision && review.head===git(state.worktree,['rev-parse','HEAD']) &&
+      matchesReview(state,review,g.snapshot);
+    if(unchanged) state.pending=state.pending.filter(({event})=>
+      event.event!=='metadata' || !matchesReview(state,review,event.data));
+    if(!unchanged || state.pending.length) {
+      state.status='blocked';state.error=mergeBlocked;save(state);return false;
+    }
+    g.review=review;
+    state.accepted={head:review.head,revision:review.revision,coordinator:review.coordinator,github:review};
+    await closeIssue(state,review);
+    delete state.error;
+    state.status=state.cancelRequested?'cancelled':'completed';save(state);return true;
+  }
+  async function resumeClosure(state) {
+    const review=closureReview(state);
+    if(!review) throw Error('Missing confirmed merge review');
+    requireAction(state,'merge');
+    await reconcile(state);
+    await completeMerge(state,review);
+  }
   async function finish(state,{role='implementer',authority}={}){
     coordinator(state,role);requireAction(state,'merge');const g=state.github,review=g.review||g.intent?.payload?.review;if(g.intent){if(g.intent.kind!=='merge')throw Error('Unreconciled GitHub write blocks merge');if(!await reconcileIntent(state)){await reconcile(state);waitFor(state,'GitHub asynchronous merge confirmation');save(state);return false;}}if(!review)return false;
     await reconcile(state);
-    if(g.snapshot.merged&&g.merge?.head===review.head){
-      // Merging advances the base SHA itself. That expected metadata transition does not
-      // invalidate the decision which authorized the already-confirmed transaction.
-      const unchanged=review.revision===state.revision&&g.snapshot.head===review.head&&git(state.worktree,['rev-parse','HEAD'])===review.head&&g.snapshot.checks?.generation===review.checkGeneration&&g.snapshot.feedbackGeneration===review.feedbackGeneration;
-      if(unchanged)state.pending=state.pending.filter(item=>!(item.event.event==='metadata'&&item.event.data?.merged&&item.event.data?.head===review.head&&item.event.data?.checks?.generation===review.checkGeneration));
-      if(!unchanged||state.pending.length){state.status='blocked';state.error='Merge confirmed; new evidence needs review before any issue closure';save(state);return false;}
-      g.review=review;state.accepted={head:review.head,revision:review.revision,coordinator:review.coordinator,github:review};await closeIssue(state,review);state.status=state.cancelRequested?'cancelled':'completed';save(state);return true;
-    }
+    if(g.merge?.head===review.head) return completeMerge(state,review);
     if(!g.review||state.pending.length||review.revision!==state.revision||review.coordinator!==state.coordinator||review.head!==g.snapshot.head||review.head!==git(state.worktree,['rev-parse','HEAD'])||review.fingerprint!==g.fingerprint||!g.snapshot.checks?.successful){state.accepted=null;state.status='ready';state.next='review';save(state);return false;}
     if(git(state.worktree,['status','--porcelain']))throw Error('Merge requires a clean reviewed worktree');
     if(g.snapshot.merged){await closeIssue(state,review);state.status='completed';save(state);return true;}
@@ -568,6 +612,6 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     const issue=await api('GET',base(state)+'/issues/'+g.issue);if(issue.state==='closed')return;
     await write(state,'close-issue',{issue:g.issue,head:review.head},()=>api('PATCH',base(state)+'/issues/'+g.issue,{state:'closed'}));
   }
-  return {initialize,postDispatchPlan,postBrief,publishRound,postReview,reconcile,reconcileIntent,advance,finish,api,list,requirements};
+  return {initialize,resumeClosure,postDispatchPlan,postBrief,publishRound,postReview,reconcile,reconcileIntent,advance,finish,api,list,requirements};
 }
-module.exports={waitFor,pendingRequirements,closingReferences,validateGitHub,createBackend,ghTransport,parseResponse,GitHubError,NoCommitsError};
+module.exports={closureReview,waitFor,pendingRequirements,closingReferences,validateGitHub,createBackend,ghTransport,parseResponse,GitHubError,NoCommitsError};

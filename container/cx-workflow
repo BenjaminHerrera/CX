@@ -7,7 +7,7 @@ const {spawn, spawnSync} = require('node:child_process');
 const {randomUUID, createHash} = require('node:crypto');
 const {createInterface} = require('node:readline');
 process.umask(0o077);
-const {waitFor,pendingRequirements,validateGitHub,createBackend,NoCommitsError}=require('./cx-workflow-github.cjs');
+const {closureReview,waitFor,pendingRequirements,validateGitHub,createBackend,NoCommitsError}=require('./cx-workflow-github.cjs');
 const workflowSessions=require('./cx-workflow-sessions.cjs');
 const parentDelivery=require('./cx-workflow-parent.cjs');
 const nativeSpawn=require('./cx-workflow-native-spawn.cjs');
@@ -1639,7 +1639,7 @@ function continueIdle(state) {
   journal(state,'batch-idle-resume',{checkpoint:stop.id,head:stop.evidence.head});
 }
 
-async function run(id, requestMerge) {
+async function run(id, requestMerge, resumeClosure = false) {
   if(fs.existsSync(path.join(location(id),'host-restart.json')))throw Error('Workflow service restarted; explicit recover --reconciled is required');
   assertIdentity(read(id));
   privateDir(root());privateDir(location(id));
@@ -1661,7 +1661,9 @@ async function run(id, requestMerge) {
       delete state.runLimitPause;
       delete state.error;
     }
-    if(state.active || !['ready','waiting'].includes(state.status) || state.watcher)
+    if (resumeClosure && (!closureReview(state) || state.consumer || state.consumerIdentity))
+      throw Error('Workflow cannot resume issue closure');
+    if(state.active || (!resumeClosure && !['ready','waiting'].includes(state.status)) || state.watcher)
       throw Error('Workflow requires explicit recovery or is not runnable');
     if(state.next==='implement')assertImplementationDispatch(state);
     delete state.batchRevisionPending;
@@ -1719,6 +1721,10 @@ async function run(id, requestMerge) {
     prepareWorkflowTemp(state);
     state.consumer = process.pid;state.consumerIdentity=parentDelivery.processIdentity();save(state);
     if(state.brief.github){backend=createBackend({requestMerge,execute,git,save,journal,enqueue,redact,signal:stop.signal,shouldStop:()=>{if(fs.existsSync(path.join(location(id),'control.json'))){stop.abort();return true;}return false;}});backend.initialize(state);}
+    if (resumeClosure) {
+      await backend.resumeClosure(state);
+      return state;
+    }
     if (state.preset && !state.preset.posted) {
       await prepareIssue(state, backend, stop.signal);
       if (state.status !== 'ready') return state;
@@ -1747,8 +1753,9 @@ async function run(id, requestMerge) {
       }
       // Mergeability can change silently while GitHub computes the merge
       // commit or catches up with a push. Recheck even without a watcher.
-      const retryMerge = backend && state.status === 'waiting' && state.github.review &&
-        !state.github.intent && [null,'unknown','behind'].includes(state.github.snapshot?.mergeable);
+      const pollingMerge = state.github?.intent?.kind==='merge' && state.github.intent.request;
+      const retryMerge = backend && state.status === 'waiting' && (pollingMerge ||
+        (state.github.review && !state.github.intent && [null,'unknown','behind'].includes(state.github.snapshot?.mergeable)));
       if (!retryMerge) mergePollDelay = 1000;
       if(backend&&(githubDirty||Date.now()-lastGitHubRead>=(retryMerge?mergePollDelay:120000))){
         if (retryMerge) mergePollDelay = Math.min(120000,mergePollDelay*2);
@@ -1768,7 +1775,7 @@ async function run(id, requestMerge) {
       if(watchFailure&&!(backend&&['merged','closed'].includes(state.github.watchEnd))) throw Error('Watcher stopped or event delivery failed; reconcile event source');
       if(state.status==='waiting' && !state.pending.length) {
         checkWait(state);
-        if((!watcher&&!backend)||watchFailure) {state.status='waiting-for-user';break;}
+        if((!watcher&&!backend)||(watchFailure&&!pollingMerge)) {state.status='waiting-for-user';break;}
         await new Promise(resolve=>{wake=resolve;const timer=setTimeout(()=>{wake=undefined;resolve();},500);timer.unref();});continue;
       }
       if(backend&&state.github.intent?.kind==='merge'){
@@ -2011,7 +2018,7 @@ function batchPause(state) {
 function refreshBatch(batch, resume = false) {
   let changed = false, admitted = false;
   for (const row of batch.plan) {
-    if (!row.workflowId || row.reservation || ['running','pending','merged'].includes(row.outcome)) continue;
+    if (!row.workflowId || row.reservation || ['running','pending'].includes(row.outcome) || (row.outcome==='merged' && !resume)) continue;
     let child;
     try { child = read(row.workflowId); }
     catch (error) {
@@ -2029,7 +2036,9 @@ function refreshBatch(batch, resume = false) {
       delete row.recovery;
       changed = true;
     }
-    const runnable = child.status === 'interrupted' || batchPause(child) || ['ready','waiting'].includes(child.status);
+    const closure = closureReview(child);
+    if (row.outcome==='merged' && !closure) continue;
+    const runnable = closure || child.status === 'interrupted' || batchPause(child) || ['ready','waiting'].includes(child.status);
     if (resume && runnable) {
       row.outcome = 'pending';
       delete row.finished;
@@ -2097,9 +2106,10 @@ async function dispatchChild(batch, row, saveBatch, stopping, requestMerge) {
           .some(name => fs.existsSync(path.join(location(state.id), name)))) {
       row.outcome = 'needs-recovery';
     } else {
-      if (['ready', 'waiting', 'interrupted'].includes(state.status) || batchPause(state)) {
+      const closure = !!closureReview(state);
+      if (closure || ['ready', 'waiting', 'interrupted'].includes(state.status) || batchPause(state)) {
         row.outcome = 'running';
-        result = await run(state.id, requestMerge);
+        result = await run(state.id, requestMerge, closure);
       }
       row.outcome = ['initializing', 'needs-recovery'].includes(result.status) ||
         (result.status === 'interrupted' && !result.idleStop) ? 'needs-recovery' :
@@ -2824,6 +2834,9 @@ async function main(args, dispatch) {
     if(liveConsumer(lock,state,false)){
       console.log(JSON.stringify({id,operation:'resume',ok:true,alreadyRunning:true,status:state.status}));
       return;
+    }
+    if (closureReview(state)) {
+      console.log(JSON.stringify(await run(id,undefined,true),null,2));return;
     }
     const fd=fs.openSync(lock,'wx',0o600);fs.writeFileSync(fd,String(process.pid));fs.closeSync(fd);
     try {

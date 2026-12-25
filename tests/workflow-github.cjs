@@ -29,7 +29,7 @@ function fixture({existing=true,head=a,requestMerge,checkpoint}={}){
    if(pathname.endsWith('/pulls/'+(state.brief.github.pr||7)))return response(200,{number:state.brief.github.pr||7,node_id:'PR_fixture',html_url:'https://github.com/owner/repo/pull/'+(state.brief.github.pr||7),head:{sha:world.prHeads?.shift()??world.remote,ref:state.brief.github.branch,repo:{full_name:'owner/repo'}},base:{ref:'main',sha:world.merged?(world.commit||c):(world.prBase||b)},body:world.body,title:world.title,draft:world.draft,state:world.merged?'closed':'open',merged:world.merged,merge_commit_sha:world.merged?(world.commit||c):null,mergeable_state:world.mergeable??(world.strict && (world.tip||b)!==(world.includesTip||world.prBase||b)?'behind':'clean')});
    if(pathname.endsWith('/pulls'))return response(200,world.pr?[{number:7,body:world.body}]:[]);
    if(pathname.endsWith('/issues/25'))return response(200,{state:world.issueClosed?'closed':'open'});
-   if(pathname.includes('/merge-async/')){if(world.async==='merged')world.merged=true;return response(200,{status:world.async,details:{uuid,expected_head_sha:world.remote,bypass_rules:world.bypassRules===true}});}
+   if(pathname.includes('/merge-async/')){if(world.async==='merged')world.merged=true;return response(200,{status:world.async,details:{uuid,expected_head_sha:world.expectedHead||world.remote,bypass_rules:world.bypassRules===true}});}
    if(pathname.endsWith('/issues/7/comments'))return response(200,world.feedback);
    if(pathname.endsWith('/comments')||pathname.endsWith('/reviews'))return response(200,[]);
   }else{
@@ -912,6 +912,32 @@ await test('other draft 422 responses retain rejection handling',async()=>{
 await test('unknown push and PR outcomes reconcile without duplicate writes or replay',async()=>{const f=fixture({existing:false});await f.backend.reconcile(f.state);f.world.throwPush=true;await assert.rejects(f.approve(),/outcome unknown/);assert.equal(f.state.github.intent.kind,'push');assert.equal(f.world.pushes,1);assert(await f.backend.reconcileIntent(f.state));assert.equal(f.state.github.expectedRemote,a);assert.equal(f.world.pushes,1);const g=fixture({existing:false});await g.backend.reconcile(g.state);g.state.github.intent={id:uuid,kind:'draft-pr',payload:{head:a}};assert.equal(await g.backend.reconcileIntent(g.state),false);assert.equal(g.world.requests.filter(x=>x.method==='POST').length,0);g.world.remote=a;g.world.pr=true;g.world.body='<!-- cx-workflow:'+g.state.id+' -->';assert(await g.backend.reconcileIntent(g.state));});
 await test('lost draft creation response is confirmed once without replay',async()=>{const f=fixture({existing:false});await f.backend.reconcile(f.state);f.world.throwPR=true;await assert.rejects(f.approve(),/draft-pr outcome unknown/);assert.equal(f.state.github.intent.kind,'draft-pr');assert(f.world.pr);assert(await f.backend.reconcileIntent(f.state));assert.equal(f.world.requests.filter(x=>x.method==='POST'&&x.url.endsWith('/pulls')).length,1);});
 await test('repeated metadata A to B to A remains deliverable and revision changes revoke approval',async()=>{const f=fixture();await f.backend.reconcile(f.state);f.world.remote=c;await f.backend.reconcile(f.state);f.consume();f.world.remote=a;await f.backend.reconcile(f.state);assert(f.state.pending.length);f.consume();f.world.async='pending';await f.approve();const review=f.state.github.review;f.state.active=null;f.state.revision++;f.world.merged=true;assert.equal(await f.backend.finish(f.state,{role:'coordinator'}),false);assert.equal(f.state.status,'blocked');assert(!f.world.issueClosed);assert.equal(review.revision,1);});
+await test('a live merge tip with a stale open PR supersedes only unchanged metadata',async()=>{
+ for(const change of [{},{title:'Edited'},{body:'Edited'},{remote:c},{attempt:2},{feedback:[{id:9,body:'New comment'}]}]){
+  const f=fixture(),{state,backend,world}=f;
+  state.brief.actions.push('close-issue');state.brief.github.completeIssue=true;
+  world.async='pending';await backend.reconcile(state);await f.approve();state.active=null;
+  const before={...world};
+  Object.assign(world,{tip:c,mergeable:'unknown',expectedHead:a},change);
+  const finish=()=>backend.finish(state,{role:'coordinator'});
+  assert.equal(await finish(),false);
+  assert(state.pending.some(({event})=>event.data.base===c && event.data.state==='open'));
+  // Even a transient edit must block after GitHub returns the original values.
+  Object.assign(world,before,{merged:true,tip:c});
+  const clean=!Object.keys(change).length;
+  assert.equal(await finish(),clean);
+  assert.equal(world.issueClosed,clean);
+  if(!clean)assert.match(state.error,/new evidence/);
+ }
+});
+await test('an open read after durable confirmation cannot restart merge or review',async()=>{
+ const f=fixture({checkpoint:(state,world)=>{
+  if(state.github?.merge){world.merged=false;world.mergeable='unknown';world.tip=c;}
+ }});
+ f.state.brief.actions.push('close-issue');f.state.brief.github.completeIssue=true;
+ await f.backend.reconcile(f.state);assert(await f.approve());assert(f.world.issueClosed);
+ assert.deepEqual(f.world.requests.filter(row=>row.method!=='GET').map(row=>row.method),['PUT','PATCH']);
+});
 await test('unknown merge result and asynchronous pending state never count as merged',async()=>{const f=fixture();await f.backend.reconcile(f.state);f.world.throwMerge=true;await assert.rejects(f.approve(),/outcome unknown/);assert(f.state.github.intent);assert(await f.backend.reconcileIntent(f.state));assert.equal(f.state.github.merge.commit,c);assert.equal(f.world.requests.filter(x=>x.method==='PUT').length,1);const g=fixture();await g.backend.reconcile(g.state);g.world.async='pending';assert.equal(await g.approve(),false);assert.equal(g.state.status,'waiting');assert(!g.world.merged);assert(g.state.github.intent);g.state.active=null;assert.equal(await g.backend.finish(g.state,{role:'coordinator'}),false);assert.equal(g.world.requests.filter(x=>x.method==='PUT').length,1);g.world.merged=true;assert(await g.backend.finish(g.state,{role:'coordinator'}));assert.equal(g.world.requests.filter(x=>x.method==='PUT').length,1);});
 await test('merge queue and automatic closing commit messages are blocked',async()=>{const f=fixture();await f.backend.reconcile(f.state);f.world.queue=true;await assert.rejects(f.approve(),/queue/);assert(!f.world.merged);const g=fixture();await g.backend.reconcile(g.state);g.world.commitMessage='Fixes #99';await assert.rejects(g.approve(),/closing/);assert(!g.world.merged);});
 await test('full issue closure needs explicit accepted scope and coordinator completion evidence',async()=>{const f=fixture();f.state.brief.actions.push('close-issue');f.state.brief.github.completeIssue=true;await f.backend.reconcile(f.state);assert(await f.approve());assert(f.world.issueClosed);assert.equal(f.state.github.writes.at(-1).kind,'close-issue');const g=fixture();g.state.brief.actions.push('close-issue');g.state.brief.github.completeIssue=true;await g.backend.reconcile(g.state);await assert.rejects(g.backend.advance(g.state,{head:a,completeIssue:false},{role:'coordinator',localAccept(s){s.accepted={head:a};}}),/Full issue/);assert(!g.world.issueClosed);});
@@ -963,6 +989,40 @@ await test('SIGKILL before async request identity stays unknown until exact merg
   const intent=f.read().github.intent;assert(!intent.request);await f.stopChildren();const count=f.lines(f.config.calls).filter(row=>row.method!=='GET').length;
   for(const view of [{},{remote:c},{fail:{path:'/pulls/7',status:403}}]){f.view(view);await assert.rejects(f.runtime.main(['recover',f.state.id,'--reconciled']),/unresolved|403/);assert.equal(f.read().github.intent.id,intent.id);assert(!f.read().github.intent.request);assert.equal(f.lines(f.config.calls).filter(row=>row.method!=='GET').length,count);}
   f.view({merged:true});await f.runtime.main(['recover',f.state.id,'--reconciled']);const recovered=f.read();assert.equal(recovered.github.intent,null);assert.equal(recovered.github.merge.head,f.config.head);assert.equal(recovered.github.writes.filter(row=>row.id===intent.id).length,1);assert.equal(f.lines(f.config.native).length,1);assert.equal(f.lines(f.config.calls).filter(row=>row.kind==='merge').length,1);assert(!JSON.parse(fs.readFileSync(f.config.world)).issueClosed);
+ }finally{await f.cleanup();}
+});
+for(const batch of [false,true])await test('resume legacy blocked merge closure '+(batch?'in batch':'alone'),async()=>{
+ const fs=require('node:fs'),path=require('node:path');
+ const f=await remoteCrashFixture('close-issue','request',{async:'pending',pending:false});
+ try{
+  await f.stopChildren();
+  f.view({merged:true,tip:c});
+  await f.runtime.main(['recover',f.state.id,'--reconciled']);
+  const child=f.read(),g=child.github;
+  const old={...g.snapshot,base:c,state:'open',merged:false,mergeable:'unknown'};
+  delete g.writes.at(-1).payload.review.contentHash;
+  child.status='blocked';child.error='Merge confirmed; new evidence needs review before any issue closure';
+  child.pending=[{event:{event:'metadata',data:old}}];
+  child.accepted=g.review=null;
+  const id=randomUUID(),dir=path.join(process.env.CX_WORKFLOW_HOME,'batches',id);
+  if(batch){
+   fs.mkdirSync(dir,{recursive:true,mode:0o700});child.batchId=id;
+   fixtureAtomic(path.join(dir,'state.json'),{id,identity:child.identity,brief:child.brief,status:'finished',
+    github:{repository:g.repository},plan:[{issue:25,workflowId:child.id,status:'blocked',outcome:'merged',dependencies:[],overlaps:[]}]});
+  }
+  fixtureAtomic(f.config.stateFile,child);
+  const start=f.lines(f.config.calls).length;
+  await remoteResult(f.runtime.main(batch?['issues','--resume',id,'--authorize']:['resume',child.id]),'resume closure');
+  assert.equal(f.read().status,'completed',f.read().error);
+  if(batch){
+   const result=JSON.parse(fs.readFileSync(path.join(dir,'state.json')));
+   assert.equal(result.plan[0].status,'completed');
+   assert.match(result.report.issues[0],/^#25 completed/);
+  }
+  const calls=f.lines(f.config.calls).slice(start);
+  assert(calls.some(row=>row.url.endsWith('/pulls/7')));
+  assert.deepEqual(calls.filter(row=>row.method!=='GET').map(row=>row.kind),['close-issue']);
+  assert.equal(f.lines(f.config.native).length,1);
  }finally{await f.cleanup();}
 });
 await test('batch deadline preserves acknowledged merge polling across explicit resume',async()=>{
