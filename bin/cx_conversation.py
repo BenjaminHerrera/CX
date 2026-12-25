@@ -139,7 +139,7 @@ def end_container(pid, started=None, grace=10):
         for name in names.split():
             found = re.fullmatch(rf'cx-([0-9]+)-{int(pid)}', name)
             if found and (started is None or abs(int(found[1]) - started) < 120):
-                subprocess.run(['docker', 'stop', '--time', str(grace), name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=grace + 30)
+                subprocess.run(['docker', 'stop', '-t', str(grace), name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=grace + 30)
                 return True
     return False
 

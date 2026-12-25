@@ -509,7 +509,7 @@ class Parts(unittest.TestCase):
                 self.assertFalse(end_container(8, 1000))
             finally:
                 os.environ['PATH'] = path
-            self.assertEqual([line for line in (Path(folder) / 'calls').read_text().splitlines() if line.startswith('stop')], ['stop --time 10 cx-1000-7'])
+            self.assertEqual([line for line in (Path(folder) / 'calls').read_text().splitlines() if line.startswith('stop')], ['stop -t 10 cx-1000-7'])
 
     def test_messages_fit_and_keep_code_blocks(self):
         sample = 'intro\n\n```py\n' + '\n'.join(f'x{i} = {i}' for i in range(150)) + '\n```\n\n' + 'word ' * 900
