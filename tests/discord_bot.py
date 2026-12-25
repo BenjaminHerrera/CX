@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 import uuid
 from pathlib import Path
 
@@ -1303,6 +1304,9 @@ class Handover(Case):
 
     async def test_unknown_terminals_make_a_match_uncertain(self):
         now = time.time()
+        started = mock.patch.object(conversation, 'boot_time', return_value=int(now - 10000))  # A restart would end the terminals.
+        started.start()
+        self.addCleanup(started.stop)
         self.launch(4000001, int(now - 900), None, self.home / 'other')  # Killed hard: no end.
         self.launch(4000002, int(now - 800), int(now - 100))
         self.rows(dict(id=self.ONE, name='Whose Is It', created=now - 500), dict(id=self.TWO, name='Before Both', created=now - 5000))
