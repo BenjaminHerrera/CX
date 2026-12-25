@@ -978,6 +978,15 @@ class Menu(Case):
         self.assertLess(shown, texts.index('Echo: and now?'))
         self.assertFalse(any(t.endswith('\nold') for t in texts))
 
+    async def test_copies_name_each_speaker_once_in_a_row(self):
+        bot = await self.begin()
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        await bot.show_messages(channel, [dict(role=role, text=words, at=1000) for role, words in (
+            ('user', 'one'), ('assistant', 'two'), ('assistant', 'three'), ('user', 'four'))])
+        self.assertEqual(self.discord.texts(channel)[-1].replace(' · <t:1000:f>', ''),
+                         '🧑 **You**\none\n\n🤖 **Assistant**\ntwo\n\nthree\n\n🧑 **You**\nfour')
+
     async def test_closing_a_terminal_shows_its_work(self):
         bot = await self.begin()
         channel = await self.talk(bot)

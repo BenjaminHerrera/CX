@@ -1256,7 +1256,7 @@ class Bot:
 
     async def show_messages(self, channel, rows, posted=lambda at: None):
         """Several short messages share one post, so that a revival stays quick."""
-        batch, last = '', 0
+        batch, last, speaker = '', 0, None
 
         async def flush():
             await self.post(channel, '', embeds=[copy_box(batch)], silent=True)
@@ -1268,10 +1268,12 @@ class Bot:
             if len(body) > 1200 or item.get('cut'):
                 body = text.split(body, 1200)[0] + ' …'
             entry = ('🧑 **You**' if item['role'] == 'user' else '🤖 **Assistant**') + when + '\n' + body
+            follows = item['role'] == speaker  # One name for everything that someone says in a row.
             if batch and len(batch) + len(entry) > 3500:
                 await flush()
                 batch = ''
-            batch += ('\n\n' if batch else '') + entry
+            batch += ('\n\n' if batch else '') + (body if batch and follows else entry)
+            speaker = item['role']
             last = item.get('at') or last
         if batch:
             await flush()
