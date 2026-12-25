@@ -82,9 +82,28 @@ class ConversationFile:
         finally:
             os.close(fd)
 
+    def note(self, project, account, launch):
+        """Record the terminal session in which a new conversation began."""
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with contextlib.suppress(FileExistsError):
+            fd = self._open(os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+            os.write(fd, json.dumps(dict(holder='terminal', project=project, account=account, launch=launch), ensure_ascii=False).encode() + b'\n')
+            os.close(fd)
+
+    def terminal(self):
+        """The running terminal session in which this conversation began, if any.
+
+        That terminal could not lock it, because the ID did not exist yet.
+        """
+        launch = self.read().get('launch') or {}
+        found = next((item for item in launches(self.root) if item['pid'] == launch.get('pid') and item['started'] == launch.get('started')), None)
+        return found if found and found['running'] else None
+
     def locked(self):
         """Whether any process has the conversation open now."""
         if self.fd is not None:
+            return True
+        if self.terminal():
             return True
         try:
             fd = self._open(os.O_RDWR)
@@ -102,6 +121,9 @@ class ConversationFile:
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         if self.root.is_symlink():
             raise ValueError('Unsafe conversation directory')
+        running = self.terminal() if holder == 'discord' else None
+        if running:
+            raise Busy(dict(holder='terminal', pid=running['pid'], opened=running['started']))
         fd = self._open(os.O_RDWR | os.O_CREAT)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -122,6 +144,26 @@ class ConversationFile:
         if self.fd is not None:
             os.close(self.fd)
             self.fd = None
+
+
+def launches(root):
+    """Terminal sessions that the launcher noted, with the time that they ran."""
+    found = []
+    for file in Path(root).glob('launch-*.json'):
+        with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+            item = json.loads(file.read_text()[:65536])
+            running = not item['ended'] and Path(f'/proc/{int(item["pid"])}').exists() and Path(f'/proc/{int(item["pid"])}').stat().st_uid == os.getuid()
+            # Without an end, the launcher was killed. Its sessions are not matched.
+            found.append(dict(item, running=running, until=item['ended'] or (time.time() if running else item['started'])))
+    return found
+
+
+def match_launch(found, agent, created):
+    """The one terminal session that was running when a conversation began."""
+    ran = [item for item in found if item['agent'] == agent and item['started'] - 1 <= created <= item['until'] + 1]
+    if len({(item['project'], item['account']) for item in ran}) != 1:
+        return None
+    return max(ran, key=lambda item: (item['running'], item['started']))
 
 
 class DriverError(Exception):
@@ -216,32 +258,33 @@ class Driver:
             self.errors.append(re.sub(r'\x1b\[[0-9;?]*[A-Za-z]', '', line.decode('utf-8', 'replace')).strip())
 
     async def _read(self):
-        try:
-            while True:
+        while True:
+            try:
+                line = await self.process.stdout.readline()
+            except ValueError:
+                self.log('skipped an oversized message from the assistant')
+                continue
+            if not line:
+                break
+            try:
+                value = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(value, dict):
                 try:
-                    line = await self.process.stdout.readline()
-                except ValueError:
-                    self.log('skipped an oversized message from the assistant')
-                    continue
-                if not line:
-                    break
-                try:
-                    value = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(value, dict):
                     await self.message(value)
-        finally:
-            with contextlib.suppress(ProcessLookupError):
-                await self.process.wait()
-            self.ended()
-            interrupted, self.active, self.background = self.active, False, 0
-            for key in list(self.asks):
-                self.asks.pop(key)
-                await self.emit('ask-ended', dict(key=key))
-            if interrupted and not self.closing:
-                await self.emit('done', dict(status='failed', error='The assistant ended before it finished'))
-            await self.emit('exit', dict(error=None if self.closing else self.failure() or 'The assistant ended'))
+                except (KeyError, TypeError, ValueError, AttributeError) as error:
+                    self.log(f'skipped an unexpected message from the assistant ({type(error).__name__})')
+        with contextlib.suppress(ProcessLookupError):
+            await self.process.wait()
+        self.ended()
+        interrupted, self.active, self.background = self.active, False, 0
+        for key in list(self.asks):
+            self.asks.pop(key)
+            await self.emit('ask-ended', dict(key=key))
+        if interrupted and not self.closing:
+            await self.emit('done', dict(status='failed', error='The assistant ended before it finished'))
+        await self.emit('exit', dict(error=None if self.closing else self.failure() or 'The assistant ended'))
 
     def ended(self):
         """Release anything that waits for a reply from the process."""

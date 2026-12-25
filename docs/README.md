@@ -16,6 +16,7 @@ release.
 | [Installation](INSTALL.md) | Releases, portable bundles, other drives, build options and removal |
 | [Upgrade and Back Up](UPGRADING.md) | Upgrade, back up your data and roll back |
 | [Sessions](SESSIONS.md) | Find, resume, rename, archive and switch between conversations |
+| [CX on Your Phone](DISCORD.md) | Use your conversations from Discord with your own bot |
 | [Accounts and History](ACCOUNTS.md) | Logins, API keys, shared conversations and GitHub access |
 | [Workspaces and Environments](WORKSPACES.md) | Share files, hide paths and keep development tools |
 | [Import Native Sessions](IMPORTING.md) | Copy conversations from your normal Codex or Claude installation |

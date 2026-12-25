@@ -12,6 +12,7 @@ import socket
 import stat
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -390,6 +391,10 @@ async def serve(where, data_home):
         client.close()
         os.close(here)
         log('the bot has stopped')
+        # Everything is saved and closed. Nothing may keep the process alive.
+        guard = threading.Timer(20, os._exit, (code,))
+        guard.daemon = True
+        guard.start()
     return code
 
 

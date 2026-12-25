@@ -833,7 +833,7 @@ conversation_argument() {
 hold_conversation() {
     # Terminals share the lock with each other. The Discord bot needs it alone,
     # so only one side can write to a conversation. It ends with this process.
-    local workspace="$1" identity directory file project
+    local workspace="$1" identity directory file
     shift
     [[ "$launch_mode" == --cx-session && "$LEGACY_ACCOUNT" == false && "${CX_CONVERSATION_LOCKED:-}" != 1 ]] || return 0
     command -v flock >/dev/null || return 0
@@ -851,11 +851,30 @@ hold_conversation() {
             die "This conversation is working in Discord. Wait until it finishes or stop it there, then open it again."
         fi
     fi
-    project="${workspace//\\/\\\\}"
-    project="${project//\"/\\\"}"
-    [[ ! "$project" =~ [[:cntrl:]] ]] || return 0
+    [[ ! "$workspace" =~ [[:cntrl:]] ]] || return 0
     printf '{"holder":"terminal","project":"%s","account":"%s","pid":%s,"opened":%s}\n' \
-        "$project" "$ACCOUNT" "$$" "$(date +%s)" >"$file"
+        "$(json_text "$workspace")" "$ACCOUNT" "$$" "$(date +%s)" >"$file"
+}
+
+json_text() {
+    local value="${1//\\/\\\\}"
+    printf '%s' "${value//\"/\\\"}"
+}
+
+note_launch() {
+    # A new conversation gets its ID inside the container. This note lets the
+    # Discord bot find the project of a conversation by the time it started.
+    local workspace="$1" ended="${2:-}" directory="$DATA_HOME/conversations"
+    [[ "$launch_mode" == --cx-session && "$LEGACY_ACCOUNT" == false && "${CX_CONVERSATION_LOCKED:-}" != 1 ]] || return 0
+    [[ ! "$workspace" =~ [[:cntrl:]] ]] || return 0
+    if [[ -z "$ended" ]]; then
+        private_directory "$directory"
+        find "$directory" -maxdepth 1 -name 'launch-*.json' -mtime +30 -delete 2>/dev/null || true
+        LAUNCH_STARTED="$(date +%s)"
+    fi
+    printf '{"agent":"%s","project":"%s","account":"%s","pid":%s,"started":%s,"ended":%s}\n' \
+        "$AGENT" "$(json_text "$workspace")" "$ACCOUNT" "$$" "$LAUNCH_STARTED" "${ended:-null}" \
+        >"$directory/launch-$$-$LAUNCH_STARTED.json"
 }
 
 run_container() {
@@ -943,6 +962,7 @@ run_container() {
             die "Claude history deletion is in progress; retry launch after it completes."
         fi
     fi
+    note_launch "$workspace"
     if run_with_watch run --rm "${DOCKER_TERMINAL_ARGS[@]}" \
         "${ssh_args[@]}" \
         "${github_mount[@]}" \
@@ -978,6 +998,7 @@ run_container() {
         docker_status=$?
     fi
 
+    note_launch "$workspace" "$(date +%s)"
     # Leave a conservative marker after a forced/crashed launcher; clear only
     # after Docker has returned normally, including a native nonzero exit.
     [[ -z "$writer_lease" ]] || rm -f -- "$writer_lease"

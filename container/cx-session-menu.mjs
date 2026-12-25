@@ -128,7 +128,7 @@ export async function listSessions({codexRoot,claudeRoot,client,includeInternal=
         ...(!includeInternal?{sourceKinds:['cli','vscode','exec','appServer','unknown']}:{})});
       if(!Array.isArray(page?.data))throw Error('Invalid native history page.');
       for(const row of page.data)if(validId(row.id)&&(includeInternal||!internalSource(row.source)))
-        add({agent:'codex',id:row.id.toLowerCase(),name:name(codexRoot,row),project:clean(row.cwd),updated:row.updatedAt??0,archived,internal:internalSource(row.source)});
+        add({agent:'codex',id:row.id.toLowerCase(),name:name(codexRoot,row),project:clean(row.cwd),updated:row.updatedAt??0,created:row.createdAt??null,archived,internal:internalSource(row.source)});
       cursor=page.nextCursor;
       if(cursor && seen.has(cursor))throw Error('Native history pagination repeated a cursor.');
       seen.add(cursor);
@@ -149,9 +149,10 @@ export async function listSessions({codexRoot,claudeRoot,client,includeInternal=
         const entry=index.entries?.find(x=>x.sessionId?.toLowerCase()===id.toLowerCase());
         // Only explicit native titles count. Summaries and first/last messages
         // are intentionally never used as names. Avoid reading conversation text.
-        let title=entry?.customTitle;
+        let title=entry?.customTitle,created=null;
         for await (const line of createInterface({input:fs.createReadStream(source),crlfDelay:Infinity})) {
           // Native /rename persists a title metadata record, not a chat preview.
+          if(created===null){const at=Date.parse(line.match(/"timestamp":"([^"]{1,40})"/)?.[1]);if(at)created=at/1000;}
           if(!line.includes('"custom-title"'))continue;
           try {const meta=JSON.parse(line);if(meta.type==='custom-title'&&meta.sessionId?.toLowerCase()===id.toLowerCase())title=meta.customTitle;}catch {}
         }
@@ -159,7 +160,7 @@ export async function listSessions({codexRoot,claudeRoot,client,includeInternal=
         const archive=names(claudeRoot,id,'cx-archive');
         const archiveState=fs.existsSync(archive.file)?JSON.parse(fs.readFileSync(archive.file,'utf8')):{archived:false};
         if(typeof archiveState.archived!=='boolean')throw Error('Invalid Claude archive metadata.');
-        const row={agent:'claude',id:id.toLowerCase(),name:title,project:clean(entry?.projectPath??index.originalPath??dir),updated:stat.mtimeMs/1000,archived:archiveState.archived};
+        const row={agent:'claude',id:id.toLowerCase(),name:title,project:clean(entry?.projectPath??index.originalPath??dir),updated:stat.mtimeMs/1000,created,archived:archiveState.archived};
         row.name=name(claudeRoot,row);
         add(row);
       }

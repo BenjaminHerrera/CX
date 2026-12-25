@@ -1,5 +1,6 @@
 """The Discord bot against a local Discord with made-up IDs. No network, no accounts."""
 import asyncio
+import faulthandler
 import json
 import os
 import sys
@@ -22,7 +23,7 @@ SECRET = 'a-known-secret-value'
 
 class Case(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        self.folder = tempfile.TemporaryDirectory()
+        self.folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.home = Path(self.folder.name)
         self.project = self.home / 'demo'
         self.project.mkdir()
@@ -304,6 +305,30 @@ class Reliability(Case):
         self.discord.write(channel, 'still there?')
         await self.until(lambda: 'Echo: still there?' in self.discord.texts(channel))
 
+    async def test_stopping_starts_nothing_new(self):
+        bot = await self.begin()
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        talk = bot.talks[channel]
+        await talk.close()
+        original, begun = talk.ensure, asyncio.Event()
+
+        async def slowly():
+            begun.set()
+            await original()
+
+        talk.ensure = slowly
+        self.discord.write(channel, 'one')
+        self.discord.write(channel, 'two')
+        await begun.wait()
+        await self.end(bot)
+        self.assertIsNone(talk.driver)
+        self.assertFalse(ConversationFile(self.data, 'claude', bot.store.state['channels'][channel]['id']).locked())
+        self.assertTrue(all(task.done() or task.cancelling() for task in talk.tasks))
+        prompts = len(self.lines('prompts'))
+        await asyncio.sleep(.5)
+        self.assertEqual(len(self.lines('prompts')), prompts)
+
     async def test_stopping_cuts_open_requests(self):
         silent = await asyncio.start_server(lambda reader, writer: asyncio.sleep(60), '127.0.0.1', 0)
         rest = net.Rest(TOKEN, base=f'http://127.0.0.1:{silent.sockets[0].getsockname()[1]}')
@@ -367,6 +392,35 @@ class Menu(Case):
         self.assertIn(channel, (await self.until(lambda: self.answer(again)))['data']['content'])
         self.assertEqual(len(bot.store.state['channels']), 1)
 
+    async def test_new_terminal_conversations_find_their_project(self):
+        now, folder = time.time(), self.data / 'conversations'
+        folder.mkdir(mode=0o700)
+
+        def launch(pid, started, ended, project=self.project, agent='claude'):
+            (folder / f'launch-{pid}-{started}.json').write_text(json.dumps(dict(agent=agent, project=str(project), account='work', pid=pid, started=started, ended=ended)))
+
+        launch(1001, int(now - 5000), int(now - 4000))
+        launch(1002, int(now - 3000), int(now - 2000))
+        launch(1003, int(now - 2500), int(now - 1500), self.home / 'other')
+        launch(os.getpid(), int(now - 500), None)
+        third, fourth = str(uuid.uuid4()), str(uuid.uuid4())
+        self.rows(dict(id=self.ONE, name='Clear Match', created=now - 4500), dict(id=self.TWO, name='Two Terminals', created=now - 2200),
+                  dict(id=third, name='Before CX Knew', created=now - 90000), dict(id=fourth, name='Still Open', created=now - 100))
+        bot = await self.begin()
+        await self.until(lambda: bot.rows)
+        self.assertEqual({item['name'] for item in bot.rows}, {'Clear Match', 'Still Open'})
+        self.assertEqual(bot.hidden, 2)
+        ended = []
+        bot.end_terminal = lambda pid, started: (ended.append((pid, started)), launch(os.getpid(), int(now - 500), int(time.time())))
+        self.discord.press(bot.store.state['menu'], 'menu:open', ['claude:' + fourth])
+        channel = await self.until(lambda: next(iter(bot.store.state['channels']), None))
+        self.discord.write(channel, 'continue here')
+        await self.until(lambda: any('open on your computer' in t for t in self.discord.texts(channel)))
+        self.assertEqual(self.lines('prompts'), [])
+        self.discord.press(channel, 'takeover:' + channel)
+        await self.until(lambda: 'Echo: continue here' in self.discord.texts(channel))
+        self.assertEqual(ended, [(os.getpid(), int(now - 500))])
+
     async def test_expiry_keeps_the_conversation(self):
         bot = await self.begin()
         old, pinned, fresh = [await self.talk(bot, title=title) for title in ('Old', 'Pinned', 'Fresh')]
@@ -408,6 +462,7 @@ class Menu(Case):
         await self.quiet(bot, channel)
         self.discord.route('PATCH', f'/channels/{channel}', {}, dict(name='second-title'), {})
         await self.until(lambda: any(r.get('value') == 'Second title' for r in self.lines('history')))
+        await self.until(lambda: json.loads((self.home / 'rows.json').read_text())[0]['name'] == 'Second title')
         rows = json.loads((self.home / 'rows.json').read_text())
         rows[0]['name'] = 'Third Title: Final!'
         (self.home / 'rows.json').write_text(json.dumps(rows))
@@ -585,4 +640,5 @@ class Frames(unittest.IsolatedAsyncioTestCase):
 
 
 if __name__ == '__main__':
+    faulthandler.dump_traceback_later(100, exit=True)
     unittest.main()

@@ -838,8 +838,14 @@ check('a terminal holds its conversation and records the project',()=>{
   const held=spawnSync('flock',['-x',file,'bash',launcher,...pair('claude','work','--resume',id)],{cwd:project,env,encoding:'utf8'});
   assert.notEqual(held.status,0);assert.match(held.stderr,/working in Discord/);
   assert.equal(last(),undefined);
-  ok(pair('claude','work','--print','hello'));  // Without an ID there is nothing to lock.
-  assert.equal(fs.readdirSync(path.join(data,'conversations')).filter(name=>name.endsWith('.json')).length,2);
+  const launches=()=>fs.readdirSync(path.join(data,'conversations')).filter(name=>name.startsWith('launch-')).sort();
+  for(const name of launches())fs.unlinkSync(path.join(data,'conversations',name));
+  const quoted=path.join(temp,'a "quoted" \\ name');fs.mkdirSync(quoted);
+  ok(['--agent','claude',quoted,'--account','work','--print','hello']);  // Without an ID there is nothing to lock,
+  assert.equal(fs.readdirSync(path.join(data,'conversations')).filter(name=>/^(claude|codex)-.*json$/.test(name)).length,2);
+  const [note]=launches().map(name=>JSON.parse(fs.readFileSync(path.join(data,'conversations',name),'utf8')));  // but the time is noted.
+  assert.deepEqual([note.agent,note.project,note.account],['claude',quoted,'work']);
+  assert.ok(note.started<=note.ended&&note.ended-note.started<60);
 });
 console.log(`\n${checks} account/adapter checks passed; no live provider authentication.`);
 } finally {fs.rmSync(temp,{recursive:true,force:true});}

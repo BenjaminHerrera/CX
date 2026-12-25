@@ -20,7 +20,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import cx_discord_text as text
-from cx_conversation import Busy, ConversationFile, DRIVERS, DriverError, end_container, redact, shorten
+from cx_conversation import Busy, ConversationFile, DRIVERS, DriverError, end_container, launches, match_launch, redact, shorten
 from cx_discord_net import DiscordError, Fatal, RateLimited, Uncertain
 from cx_workflows import displayed_claims
 
@@ -191,6 +191,7 @@ class Talk:
         self.threads = {}
         self.typing = 0.0
         self.failed = -60.0
+        self.gone = False
         self.tasks = [asyncio.create_task(self._inputs()), asyncio.create_task(self._events())]
 
     @property
@@ -210,8 +211,13 @@ class Talk:
 
     async def ensure(self):
         async with self.opening:
+            if self.gone:
+                raise DriverError('The channel is closed')
             if self.driver and self.driver.alive and not self.driver.closing:
                 return
+            if self.driver:  # It died, and its exit is not handled yet.
+                self.driver = None
+                self._unlock()
             record = self.record
             known = record.get('id')
             driver = DRIVERS[record['agent']](self.bot.cx, record['project'], record['account'], self._emit,
@@ -252,15 +258,25 @@ class Talk:
             self._unlock()
 
     async def shutdown(self):
+        """Stop taking work first. Otherwise a waiting message could start an assistant again."""
+        self.gone = True
+        inputs, events = self.tasks
+        if inputs is not asyncio.current_task():
+            inputs.cancel()
+            self.inputs.put_nowait(None)  # Python 3.11 can lose a cancellation. This ends the loop too.
+            await asyncio.wait([inputs], timeout=60)
         await self.close(force=True)
-        for task in self.tasks:
-            task.cancel()
+        if events is not asyncio.current_task():
+            events.cancel()
+            self.events.put_nowait((None, None))
 
     # Messages from the owner
 
     async def _inputs(self):
         while True:
             work = await self.inputs.get()
+            if work is None or self.gone:
+                return
             try:
                 await work()
             except asyncio.CancelledError:
@@ -327,6 +343,8 @@ class Talk:
                 kind, data = await asyncio.wait_for(self.events.get(), timeout)
             except asyncio.TimeoutError:
                 kind, data = 'tick', {}
+            if kind is None:
+                return
             try:
                 await self._event(kind, data)
             except asyncio.CancelledError:
@@ -587,11 +605,17 @@ class Bot:
             found = []
         owned = displayed_claims(self.data_home, [(item['agent'], item['id']) for item in found])
         paths = {item['path'] for item in self.projects()}
-        rows, hidden = [], 0
+        rows, hidden, ran = [], 0, launches(self.data_home / 'conversations')
         for item in found:
             if (item['agent'], item['id']) in owned:
                 continue
-            record = ConversationFile(self.data_home, item['agent'], item['id']).read()
+            file = ConversationFile(self.data_home, item['agent'], item['id'])
+            record = file.read()
+            if not record and item.get('created'):
+                launch = match_launch(ran, item['agent'], item['created'])
+                if launch:
+                    file.note(launch['project'], launch['account'], dict(pid=launch['pid'], started=launch['started']))
+                    record = file.read()
             path = record.get('project')
             if path not in paths and not (path is None and self.config.get('unknown')):
                 hidden += 1
@@ -1390,7 +1414,9 @@ class Bot:
         record = self.store.state['channels'][channel]
         await act.update('💻 Ending the session on your computer…')
         lock = ConversationFile(self.data_home, record['agent'], record['id'])
-        holder = lock.read()
+        running, holder = lock.terminal(), lock.read()
+        if running:
+            holder = dict(holder='terminal', pid=running['pid'], opened=running['started'])
         if lock.locked() and holder.get('holder') == 'terminal' and isinstance(holder.get('pid'), int):
             await asyncio.to_thread(self.end_terminal, holder['pid'], holder.get('opened'))
         for _ in range(40):
