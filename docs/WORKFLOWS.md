@@ -56,10 +56,15 @@ ordering. Dependencies require a successful merge.
 The dispatcher prints a batch ID before posting. Use
 `cx-workflow issues --resume ID --authorize` under the same account after
 interruption. It verifies uncertain comments against GitHub before continuing
-and refuses to replay missing or ambiguous writes. It checks saved child IDs
-before continuing. An unresolved child lock, active action or uncertain
-write stops dispatch until reconciled. Inspect children marked `needs-recovery` individually
-using `cx-workflow status ID` and follow the workflow recovery procedure.
+and refuses to replay missing or ambiguous writes. If dispatch stopped before
+saving the first child state, resume reuses the reserved workflow ID only
+when task ownership and the remaining files are consistent with initialization.
+Missing state without a reservation or conflicting evidence requires manual
+reconciliation. An interrupted child, unresolved lock, active action or
+uncertain write stops dispatch before it decides dependent issues. Inspect
+the child with `cx-workflow status ID` and follow the workflow recovery
+procedure. Then resume the batch again. It reads the recovered child state
+before continuing.
 Batch records live under
 `batches/ID` in the private workflow home. The dispatcher uses Linux `flock`
 to exclude a second writer. Plans are sequential even when `--parallel` is

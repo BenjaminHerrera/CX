@@ -1604,14 +1604,16 @@ async function dispatchSequential(batch, saveBatch, stopping) {
   saveBatch(batch);
   for (const row of batch.plan) {
     if (stopping()) return;
-    if (row.outcome !== 'pending' && row.outcome !== 'running' && row.outcome !== 'needs-recovery') continue;
+    if (!['pending', 'running', 'needs-recovery', 'interrupted'].includes(row.outcome)) continue;
+    delete row.finished;
     const unmet = row.dependencies.filter(n => batch.plan.find(other => other.issue === n).outcome !== 'merged');
     if (unmet.length) {
       row.outcome = 'skipped';
       row.unmerged = unmet;
     } else {
       try {
-        if (!row.workflowId) {
+        if (!row.workflowId || (row.reservation &&
+            !fs.lstatSync(path.join(location(row.workflowId), 'state.json'), {throwIfNoEntry:false}))) {
           // Discovery runs again against the current default branch, using the
           // original absolute checkout even when resumed from another directory.
           await main(['issue', String(row.issue), ...batch.shared], {batch, row, saveBatch});
@@ -1621,6 +1623,7 @@ async function dispatchSequential(batch, saveBatch, stopping) {
         assertIdentity(state);
         if (state.batchId !== batch.id || state.brief.github.issue !== row.issue)
           throw Error('Batch child mismatch');
+        delete row.reservation;
         // Only enter the normal runner from a quiescent, runnable checkpoint.
         // Never recover an interrupted action or an uncertain write here.
         let result = state;
@@ -1631,7 +1634,7 @@ async function dispatchSequential(batch, saveBatch, stopping) {
           row.outcome = 'needs-recovery';
         } else {
           if (['ready', 'waiting'].includes(state.status)) result = await run(state.id);
-          row.outcome = ['initializing', 'needs-recovery'].includes(result.status) ? 'needs-recovery' :
+          row.outcome = ['initializing', 'interrupted', 'needs-recovery'].includes(result.status) ? 'needs-recovery' :
             result.github?.merge?.commit ? 'merged' : result.status;
           row.status = result.status;
         }
@@ -1829,13 +1832,32 @@ async function main(args, dispatch) {
     const common=fs.realpathSync(path.resolve(brief.repository,git(brief.repository,['rev-parse','--git-common-dir'])));
     const ownership=path.join(root(),'task-'+createHash('sha256').update(common+'\0'+brief.task).digest('hex'));
     if (issue?.invocation.restart && !fs.existsSync(ownership)) throw Error('No previous issue workflow to restart');
-    if(!issue?.invocation.restart && fs.existsSync(ownership))throw Error('Task already owned by workflow '+fs.readFileSync(ownership,'utf8'));
+    const reservation = dispatch?.row.reservation;
+    if (reservation && (reservation !== path.basename(ownership) || !dispatch.row.workflowId))
+      throw Error('Batch launch reservation mismatch');
+    const claimed = fs.lstatSync(ownership, {throwIfNoEntry:false});
+    if (!issue?.invocation.restart && claimed) {
+      if (!claimed.isFile()) throw Error('Invalid task ownership file');
+      const owner = fs.readFileSync(ownership,'utf8');
+      if (!reservation || owner !== dispatch.row.workflowId)
+        throw Error('Task already owned by workflow ' + owner);
+    }
     const reuse=brief.reuse && prepareReuse(brief,base,common);
-    const identity=randomUUID(),dir=location(identity),worktree=path.join(dir,'worktree');
+    const identity=dispatch?.row.workflowId || randomUUID(),dir=location(identity),worktree=path.join(dir,'worktree');
     const state={id:identity,identity:captureIdentity(brief.platform,brief.profile || null),revision:1,authorizedAt:new Date().toISOString(),brief,instructions,base,worktree,status:'initializing',next:'review',coordinator:null,decisions:'',corrections:0,pending:[],seen:[],active:null,capabilities:detected};
     if (dispatch) {
       state.batchId = dispatch.batch.id;
-      Object.assign(dispatch.row, {workflowId: identity, base, outcome: 'running', started: state.authorizedAt});
+      // Only initialization files may precede the first durable state. Never
+      // recreate a missing state over evidence of a runner or a worktree.
+      if (fs.lstatSync(dir, {throwIfNoEntry:false})) {
+        privateDir(dir);
+        if (!reservation || !claimed || fs.readdirSync(dir, {withFileTypes:true}).some(entry =>
+          !entry.isFile() || (entry.name !== 'issue.json' &&
+            !/^(issue|state)\.json\.[a-f0-9-]{36}$/.test(entry.name))))
+          throw Error('Ambiguous batch child initialization');
+      }
+      Object.assign(dispatch.row, {workflowId: identity, reservation: path.basename(ownership),
+        base, outcome: 'running', started: state.authorizedAt});
       dispatch.saveBatch(dispatch.batch);
     }
     state.startingSession = dispatch ? dispatch.batch.startingSession :
@@ -1879,8 +1901,12 @@ async function main(args, dispatch) {
           fs.renameSync(replacement,ownership);
         } finally { fs.unlinkSync(lock); }
       } else {
-        fs.writeFileSync(ownership,identity,{flag:'wx',mode:0o600});
+        if (!claimed) fs.writeFileSync(ownership,identity,{flag:'wx',mode:0o600});
         initialize();
+        if (dispatch) {
+          delete dispatch.row.reservation;
+          dispatch.saveBatch(dispatch.batch);
+        }
       }
       if(parentTarget||parentCurrent){try{await parentDelivery.register(state,parentTarget,captureIdentity,{authorize:true,current:parentCurrent,prepared:parentPreflight});}catch(error){state.status='needs-recovery';state.error='Parent setup refused before workflow dispatch: '+error.message;save(state);throw error;}}
       try {

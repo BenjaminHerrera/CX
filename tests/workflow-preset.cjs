@@ -349,11 +349,58 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
         const pending = fs.readdirSync(store+'/batches').find(key => key !== id);
         env.CODEX_THREAD_ID = require('node:crypto').randomUUID();
         env.LOSE_REPLY = '0';
+        // Stop the disposable dispatcher at each side of the ownership claim.
+        const original = fs.readFileSync(workflow, 'utf8');
+        const batchFile = store + '/batches/' + pending + '/state.json';
+        const checkpoint = () => JSON.parse(fs.readFileSync(batchFile));
+        let reserved;
+        for (const boundary of ['dispatch.saveBatch(dispatch.batch);', "atomic(path.join(dir, 'issue.json'), issue.context);"]) {
+          fs.writeFileSync(workflow, original.replace(boundary, boundary + ' process.exit(73);'));
+          assert.equal(launch('--resume', pending).status, 73);
+          const {workflowId, reservation} = checkpoint().plan[0];
+          assert.ok(workflowId && reservation);
+          reserved ??= workflowId;
+          assert.equal(workflowId, reserved);
+          assert.equal(fs.existsSync(path.join(store, workflowId, 'state.json')), false);
+          if (boundary.startsWith('dispatch')) {
+            assert.equal(fs.existsSync(path.join(store, reservation)), false);
+          } else {
+            assert.equal(fs.readFileSync(path.join(store, reservation), 'utf8'), workflowId);
+          }
+        }
+        const childFile = path.join(store, reserved, 'state.json');
+        const evidence = path.join(store, reserved, 'events.jsonl');
+        fs.writeFileSync(workflow, original);
+        const claim = path.join(store, checkpoint().plan[0].reservation);
+        fs.writeFileSync(claim, caller);
+        assert.equal(JSON.parse(launch('--resume', pending).stdout).status, 'needs-recovery');
+        assert.equal(fs.readFileSync(claim, 'utf8'), caller);
+        fs.writeFileSync(claim, reserved);
+        fs.writeFileSync(evidence, 'unknown');
+        assert.equal(JSON.parse(launch('--resume', pending).stdout).status, 'needs-recovery');
+        fs.unlinkSync(evidence);
+        // Simulate a quiescent interrupted return, then individual recovery.
+        fs.writeFileSync(workflow, original.replace('result = await run(state.id);',
+          "{ result = await run(state.id); result.status='interrupted'; save(result); }"));
+        const stopped = JSON.parse(launch('--resume', pending).stdout);
+        fs.writeFileSync(workflow, original);
+        assert.equal(stopped.status, 'needs-recovery');
+        assert.equal(stopped.plan[0].finished, undefined);
+        assert.equal(stopped.plan[0].workflowId, reserved);
+        assert.equal(stopped.plan[0].reservation, undefined);
+        assert.deepEqual(JSON.parse(launch('--resume', pending).stdout).plan.map(row => row.outcome),
+          ['needs-recovery', 'pending', 'pending']);
+        const recovered = JSON.parse(fs.readFileSync(childFile));
+        assert.equal(recovered.status, 'interrupted');
+        recovered.status = 'failed';
+        fs.writeFileSync(childFile, JSON.stringify(recovered));
         const dispatched = launch('--resume', pending);
         assert.equal(dispatched.status, 0, dispatched.stderr);
         assert.doesNotMatch(dispatched.stderr, /parallel/);
         const result = JSON.parse(dispatched.stdout);
         const [first, dependent, independent] = result.plan;
+        assert.equal(first.workflowId, reserved);
+        assert.equal(checkpoint().github.writes.length, 3);
         assert.equal(first.outcome, 'failed', dispatched.stdout);
         assert.equal(dependent.outcome, 'skipped');
         assert.equal(dependent.workflowId, null);

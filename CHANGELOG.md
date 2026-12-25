@@ -12,7 +12,8 @@ during owner-authorized release preparation.
 - Launch and resume issue batches from the host and inspect outcomes, skipped
   prerequisites, rounds, tokens and time with `list --batch` or `watch --batch`.
 - Run issue batches sequentially from fresh default-branch commits, resume
-  saved dispatches and skip dependents of unmerged issues.
+  unfinished launches with the same workflow ID and wait for interrupted
+  children to recover before skipping dependents of unmerged issues.
 - Plan multiple issues with dependency and file overlap detection, resumable
   public comments and a dry run.
 - Explain pending cancellations and blocked restarts, and allow owners to
