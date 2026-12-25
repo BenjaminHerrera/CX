@@ -1,3 +1,5 @@
+// Fixtures must never appear in the Sessions list of the CX session running this suite.
+delete process.env.CX_WORKFLOW_PROJECTION_DIR; delete process.env.CX_WORKFLOW_CONTEXT;
 // Actual source adapter/current-owner tool, native default daemon and embedded negative.
 const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),http=require('node:http'),assert=require('node:assert/strict');
 const {spawn,spawnSync}=require('node:child_process'),{randomUUID}=require('node:crypto');

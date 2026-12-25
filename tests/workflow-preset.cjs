@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 'use strict';
+// Fixtures must never appear in the Sessions list of the CX session running this suite.
+delete process.env.CX_WORKFLOW_PROJECTION_DIR; delete process.env.CX_WORKFLOW_CONTEXT;
 const assert = require('node:assert/strict');
 const {resolvePreset, requireIssueScope} = require('../container/cx-workflow-preset.cjs');
 const {validateBrief} = require('../container/cx-workflow');

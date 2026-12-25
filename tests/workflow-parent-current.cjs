@@ -1,3 +1,5 @@
+// Fixtures must never appear in the Sessions list of the CX session running this suite.
+delete process.env.CX_WORKFLOW_PROJECTION_DIR; delete process.env.CX_WORKFLOW_CONTEXT;
 // Fake native metadata and real local peer/RPC controls; no native CLI/provider or real profile.
 const fs=require('node:fs'),path=require('node:path'),assert=require('node:assert/strict'),net=require('node:net'),cp=require('node:child_process');
 const {randomUUID,createHash}=require('node:crypto'),{fixture}=require('./workflow-parent.cjs');

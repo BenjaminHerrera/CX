@@ -1,3 +1,5 @@
+// Fixtures must never appear in the Sessions list of the CX session running this suite.
+delete process.env.CX_WORKFLOW_PROJECTION_DIR; delete process.env.CX_WORKFLOW_CONTEXT;
 // Actual Codex TUI/queue against a disposable loopback provider; no live account.
 const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),os=require('node:os'),http=require('node:http');
 const {spawn,spawnSync}=require('node:child_process'),{randomUUID}=require('node:crypto');

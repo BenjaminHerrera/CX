@@ -1,3 +1,5 @@
+// Fixtures must never appear in the Sessions list of the CX session running this suite.
+delete process.env.CX_WORKFLOW_PROJECTION_DIR; delete process.env.CX_WORKFLOW_CONTEXT;
 // Offline callback/protocol checks. No native CLI, model or provider requests.
 const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),assert=require('node:assert/strict');
 const {spawnSync,spawn}=require('node:child_process'),{randomUUID}=require('node:crypto');
