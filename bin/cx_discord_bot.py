@@ -1214,8 +1214,9 @@ class Bot:
                  f'💻 Computer: {socket.gethostname()}',
                  f'🤖 {AGENTS[agent]}, account {record["account"]}']
         if identity:
-            lines += [f'🆔 {identity}', 'Continue it on the computer:',
-                      f'cx {shlex.quote(project)} --agent {agent} --account {record["account"]} -- {"resume" if agent == "codex" else "--resume"} {identity}']
+            command = f'cx {shlex.quote(project)} --agent {agent} --account {record["account"]} -- {"resume" if agent == "codex" else "--resume"} {identity}'
+            fence = '``' if '`' in command else '`'
+            lines += [f'🆔 {identity}', 'Continue it on the computer:', fence + command + fence]
         return redact('\n'.join(text.plain(line, 400) for line in lines), self.secrets)[:1024]
 
     async def describe(self, channel):

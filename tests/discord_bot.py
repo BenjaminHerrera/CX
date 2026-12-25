@@ -1034,7 +1034,7 @@ class Menu(Case):
             await self.until(lambda: identity in (self.discord.channels[channel]['topic'] or ''))
             topic = self.discord.channels[channel]['topic']
             self.assertEqual(topic.split('\n')[0], 'Where Am I')
-            for part in (str(self.project), socket.gethostname(), f'account work', f'cx {self.project} --agent {agent} --account work -- {resume} {identity}'):
+            for part in (str(self.project), socket.gethostname(), f'account work', f'\n`cx {self.project} --agent {agent} --account work -- {resume} {identity}`'):
                 self.assertIn(part, topic)
         # A channel from an earlier version gets it with the next start.
         self.discord.channels[channel]['topic'] = 'old'
