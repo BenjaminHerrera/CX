@@ -4,7 +4,7 @@
 
 <a id="250"></a>
 
-## 📱 2.5.0 — DATE
+## 📱 2.5.0 — 2026-12-25
 
 Use CX from your phone. Your own private Discord bot shows your conversations,
 answers in seconds and hands them back to your computer when you return.
