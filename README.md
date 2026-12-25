@@ -125,6 +125,24 @@ Or ask in a conversation: *"Implement #42, use `cx-workflow`."*
 stop after the plan, or `--stop-at draft-pr` to merge yourself. See
 [Issue Workflows](docs/WORKFLOWS.md) for permissions, limits and recovery.
 
+<a id="cx-on-your-phone"></a>
+
+## 📱 Take It with You
+
+<p align="center">
+  <img src="docs/assets/discord-banner.svg" alt="A terminal and a phone that show the same conversation" width="760">
+</p>
+
+```bash
+cx discord setup     # connect your own Discord bot
+cx discord start
+```
+
+Start a conversation at your desk, answer its questions on the train and finish it
+in the terminal. Each open conversation is a Discord channel, and buttons answer
+questions, stop work or approve a step. Only you can use the bot, and it reaches
+only the projects that you choose. See [CX on Your Phone](docs/DISCORD.md).
+
 <a id="find-your-guide"></a>
 
 ## 📚 Find Your Guide

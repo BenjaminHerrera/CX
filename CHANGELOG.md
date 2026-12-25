@@ -2,24 +2,43 @@
 
 # 📜 Changelog
 
-<a id="unreleased"></a>
+<a id="250"></a>
 
-## 🚧 Unreleased
+## 📱 2.5.0 — DATE
+
+Use CX from your phone. Your own private Discord bot shows your conversations,
+answers in seconds and hands them back to your computer when you return.
 
 ### ✨ New
 
-- Use CX from your phone through your own private Discord bot. Every open
-  conversation has a channel, and a menu lists the rest. Answer questions, stop
-  work, rename, archive and start issue workflows. Set it up with
-  `cx discord setup`. See [CX on Your Phone](docs/DISCORD.md).
-- Switch between phone and computer in the same conversation. Only one side can
-  have it open: a terminal gets an idle conversation back from Discord, and
-  Discord can take over from a terminal.
+**CX on your phone**
+
+- Connect your own bot with `cx discord setup`. It checks the settings in Discord,
+  prints the link that adds the bot to your server, and offers it a name and a
+  picture. See [CX on Your Phone](docs/DISCORD.md).
+- Every open conversation has its own channel. A menu lists all others: search,
+  open, rename, archive or delete them, or start a new one. Renaming a channel
+  renames the conversation in CX.
+- Answer questions and approvals with buttons, add instructions while the assistant
+  works, stop it, and send or receive files. The work of subagents appears in threads.
+- Move between phone and computer in the same conversation. Only one side has it open
+  at a time. Work from the computer appears in the channel afterwards.
+- Start an issue workflow with `/workflow` and follow it on one card with its pull
+  request, **Pause** and **Cancel**.
+- Only you can use the bot, and only for projects that you add with `cx discord add`.
+  Nothing connects to Discord until you set it up.
 
 ### 🔧 Changed
 
+- The image contains Codex CLI 0.180.0 and Claude Code 2.1.358.
 - CX records the project and account of the conversations that you open in
   `data/conversations/`.
+
+### 🚧 Known Limitations
+
+- Messages, replies and the code in them pass through Discord and are stored there.
+  Leave out projects that must not leave your computer.
+- The computer that runs the bot must be on and connected.
 
 <a id="241"></a>
 
