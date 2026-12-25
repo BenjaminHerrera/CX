@@ -24,11 +24,10 @@ cleanup() {
 trap cleanup EXIT
 if [[ "$build" == true ]]; then
     image="local/cx-mcp-permissions:$(id -u)-$$"
-    mkdir -p "$fixture/context/mcp"
-    for file in Dockerfile .dockerignore cx-entrypoint cx-env cx-remote cx-agent cx-gh cx-codex-resume.mjs cx-claude-config.mjs cx-claude-trust.mjs cx-guidance.txt mcp/package.json mcp/package-lock.json mcp/server.mjs; do
-        cp -- "$root/container/$file" "$fixture/context/$file"
-    done
-    chmod 0600 "$fixture/context/mcp/"*
+    # container/.dockerignore decides which of these files the build may use.
+    cp -R -- "$root/container" "$fixture/context"
+    rm -rf -- "$fixture/context/mcp/node_modules"
+    chmod 0600 "$fixture/context/mcp/"*.*
     owned_image=true
     docker build --build-arg "CODEX_VERSION=${CX_CODEX_VERSION:-0.180.0}" \
         --build-arg "CLAUDE_VERSION=${CX_CLAUDE_VERSION:-2.1.358}" -t "$image" "$fixture/context"
