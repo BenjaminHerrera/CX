@@ -49,8 +49,8 @@ installs. CX is now available under the MIT license.
 
 - The image pins Codex CLI 0.178.0 instead of installing `latest`, and includes
   Python 3. Rebuild the image when you upgrade.
-- Codex no longer offers to update itself inside CX. Rebuild the image to change
-  its version.
+- New installations turn off Codex's offer to update itself, which cannot work in
+  the read-only image. Rebuild the image to change its version.
 - The installer keeps the three newest program backups. Change this with
   `./install.sh --keep-backups N` or `--keep-backups all`.
 - Project and shared environments stay on `PATH` in Codex and Claude command

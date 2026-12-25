@@ -163,12 +163,12 @@ cd dist
 sha256sum -c SHA256SUMS
 ```
 
-For version 2.3.0 the outputs are:
+For version 2.4.0 the outputs are:
 
 ```text
 dist/
-├── cx-2.3.0-install.tar.gz
-├── cx-2.3.0-portable.tar.gz
+├── cx-2.4.0-install.tar.gz
+├── cx-2.4.0-portable.tar.gz
 └── SHA256SUMS
 ```
 

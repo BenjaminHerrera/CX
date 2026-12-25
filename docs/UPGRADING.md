@@ -50,8 +50,13 @@ Your projects, accounts, conversations and environments stay where they are.
   (`user.name` and `user.email`) and GitHub access. See
   [Issue Workflows](WORKFLOWS.md).
 
-Your settings in `config/config.toml` are kept. Compare them with the new
-release's file if you want its updated default instructions.
+Your settings in `~/.local/share/cx/config/config.toml` are kept. Two defaults
+there are new. Compare your file with the new release's `config/config.toml` if
+you want them:
+
+- `check_for_update_on_startup = false` stops Codex from offering an update when
+  it starts. Decline that offer. It cannot work inside CX.
+- The default instructions now mention issue workflows.
 
 <a id="portable-updates-and-rollback"></a>
 

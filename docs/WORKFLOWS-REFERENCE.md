@@ -18,8 +18,9 @@ Commands on your computer start with `cx workflows`. Inside a CX session, use
 and `cx-workflow --help` prints the syntax. CX installs the `cx-workflow` skill
 in every account, so that the assistants know these commands too.
 
-- **IDs.** Commands need the full ID. Only `cx workflows watch` accepts the
-  first eight characters.
+- **IDs.** Commands need the full ID. To look at a run, the first eight
+  characters are enough: `cx workflows watch ID` and `list` or `watch` with
+  `--batch ID`.
 - **Project.** `cx workflows` commands use the current directory unless you add
   the project path. The project has to be the one in which the workflow was
   started.
