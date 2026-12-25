@@ -569,6 +569,21 @@ os.read(0, 1)
                     with host.removed_consumer(root):
                         pass
 
+    def test_background_start_shows_why_it_failed(self):
+        def launch(lines, code):
+            def popen(argv, **options):
+                os.write(options['stdout'].fileno(), lines.encode())
+                return SimpleNamespace(poll=lambda: code, returncode=code)
+            return popen
+        with tempfile.TemporaryDirectory() as directory:
+            for lines, code, expected in (
+                    ('note\ncx-workflow: Expected an open issue\n', 1, r'^Start failed: Expected an open issue \(log: .*batch-.*\.log\)$'),
+                    ('unknown failure\n', 1, 'Scheduler startup unconfirmed'),
+                    ('Batch '+C+'\ncx-workflow: Broken\n', 1, 'startup unconfirmed.*--resume '+C)):
+                with self.subTest(lines=lines), patch.object(host.subprocess, 'Popen', side_effect=launch(lines, code)):
+                    with self.assertRaisesRegex(ValueError, expected):
+                        host.background_batch(directory, directory, 'issues', ['17', '18', '--authorize'])
+
     def test_unknown_workflow_id_reports_the_project_registry(self):
         with tempfile.TemporaryDirectory() as directory:
             with patch.object(host.subprocess, 'run') as run:

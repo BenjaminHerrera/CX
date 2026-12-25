@@ -800,6 +800,12 @@ def background_batch(home, store, command, args):
                             return 0
                         break
                     time.sleep(.1)
+        if not identity and not standalone and process.poll():
+            # The launcher ended before it named a batch. Show its own reason.
+            with open(log.name, encoding='utf-8', errors='replace') as output:
+                reasons = [line.strip() for line in output.read(1024*1024).splitlines() if line.startswith(('cx-workflow: ', 'cx: '))]
+            if reasons:
+                raise ValueError('Start failed: ' + reasons[-1].split(': ', 1)[1][:600] + ' (log: ' + log.name + ')')
         hint = '. After reconciliation use ' + resume_command(identity) if identity else ''
         raise ValueError('Scheduler startup unconfirmed. Inspect before retrying ' + log.name + hint)
 
