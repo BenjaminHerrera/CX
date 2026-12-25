@@ -119,6 +119,10 @@ if group workflow-menu; then
   python3 -B tests/workflow_sessions.py
 fi
 
+if group discord; then
+  python3 -B tests/discord_bot.py
+fi
+
 if group native; then
   node tests/workflow-native.cjs
 fi

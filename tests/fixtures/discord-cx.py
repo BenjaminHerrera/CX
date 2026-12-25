@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""Stands in for the cx launcher and both assistants. Records every prompt."""
+import json, os, sys, threading, time, uuid
+home = os.environ['CX_TEST_HOME']
+arguments = sys.argv[1:]
+
+def record(name, value):
+    with open(os.path.join(home, name), 'a') as target:
+        target.write(json.dumps(value) + '\n')
+
+def rows():
+    try:
+        with open(os.path.join(home, 'rows.json')) as source:
+            return json.load(source)
+    except FileNotFoundError:
+        return []
+
+def keep(value):
+    temporary = os.path.join(home, f'rows.{os.getpid()}')
+    with open(temporary, 'w') as target:
+        json.dump(value, target)
+    os.replace(temporary, os.path.join(home, 'rows.json'))
+
+if arguments[:2] == ['accounts', 'list']:
+    print('codex\twork\tsubscription\nclaude\twork\tsubscription'); sys.exit()
+if arguments[:2] == ['workflows', 'list']:
+    try:
+        print(open(os.path.join(home, 'workflows.json')).read())
+    except FileNotFoundError:
+        print('[]')
+    sys.exit()
+if arguments[:1] == ['workflows']:
+    record('workflow-commands', arguments); print(json.dumps(dict(id='aaaaaaaa-0000-4000-8000-000000000001', started=True))); sys.exit()
+if arguments[:2] == ['sessions', 'menu-backend']:
+    request = json.loads(sys.stdin.readline()); record('history', request); saved = rows()
+    if request['op'] == 'list':
+        print(json.dumps(dict(rows=saved))); sys.exit()
+    if request['op'] == 'messages':
+        found = json.load(open(os.path.join(home, 'messages.json'))) if os.path.exists(os.path.join(home, 'messages.json')) else []
+        end = len(found) - request.get('skip', 0); first = max(0, end - request['limit'])
+        print(json.dumps(dict(more=first > 0, rows=found[first:end]))); sys.exit()
+    row = next((r for r in saved if r['id'] == request['id']), None)
+    if not row:
+        print(json.dumps(dict(error='Session no longer exists; refresh the menu.'))); sys.exit(1)
+    if request['op'] == 'rename': row['name'] = request['value']
+    if request['op'] in ('archive', 'restore'): row['archived'] = request['op'] == 'archive'
+    if request['op'] == 'remove': saved.remove(row)
+    keep(saved); print(json.dumps(dict(ok=True))); sys.exit()
+
+project, agent, native = arguments[0], arguments[2], arguments[6:]
+if os.path.exists(os.path.join(home, 'refuse')):
+    print('cx: The image is missing. Run cx --build.', file=sys.stderr); sys.exit(1)
+lock = threading.Lock()
+def send(value):
+    with lock:
+        print(json.dumps(value), flush=True)
+def save(identity):
+    saved = rows()
+    if not any(r['id'] == identity for r in saved):
+        saved.append(dict(agent=agent, id=identity, name=f'Untitled Session [{identity[:8]}]', project='/workspace', updated=time.time(), archived=False)); keep(saved)
+stopped = threading.Event()
+waiting = {}
+
+def turn(prompt, identity, say, step, ask, done, agents):
+    record('prompts', dict(agent=agent, id=identity, prompt=prompt, project=project)); save(identity); stopped.clear()
+    if 'question' in prompt:
+        say('You chose ' + ask() + '.')
+    elif 'slow' in prompt:
+        step('sleep 60')
+        say('Stopped.' if stopped.wait(20) else 'Slept.')
+        return done('interrupted' if stopped.is_set() else 'completed')
+    elif 'crash' in prompt:
+        os._exit(3)
+    elif 'agents' in prompt:
+        agents()
+    elif 'secret' in prompt:
+        say('The token is ghp_' + 'a' * 36 + ' and ' + os.environ.get('CX_TEST_SECRET', ''))
+    elif 'long' in prompt:
+        say('intro\n\n```diff\n' + '+ line\n' * 500 + '```\n\n' + 'word ' * 900)
+    else:
+        step('npm test'); say('First part.'); step('Read a.js'); say('Echo: ' + prompt)
+    done('completed')
+
+if agent == 'claude':
+    identity = native[native.index('--resume') + 1] if '--resume' in native else native[native.index('--session-id') + 1]
+    def ask():
+        key = str(uuid.uuid4()); waiting[key] = [threading.Event(), None]
+        send(dict(type='control_request', request_id=key, request=dict(subtype='can_use_tool', tool_name='AskUserQuestion', input=dict(questions=[
+            dict(question='Tea or coffee?', header='Drink', multiSelect=False, options=[dict(label='Tea', description='Hot'), dict(label='Coffee', description='Strong')])]))))
+        waiting[key][0].wait(20); return ', '.join((waiting[key][1] or {}).get('updatedInput', {}).get('answers', {}).values())
+    def block(value, parent=None): send(dict(type='assistant', parent_tool_use_id=parent, message=dict(content=[value])))
+    def agents():
+        block(dict(type='tool_use', id='agent-1', name='Task', input=dict(description='Check the docs')))
+        block(dict(type='tool_use', id='x', name='Read', input=dict(file_path='/workspace/main/README.md')), 'agent-1')
+        block(dict(type='text', text='The docs are fine.'), 'agent-1')
+        send(dict(type='user', message=dict(content=[dict(type='tool_result', tool_use_id='agent-1', content='ok')]))); block(dict(type='text', text='All checked.'))
+    def work(prompt):
+        send(dict(type='system', subtype='init', session_id=identity))
+        turn(prompt, identity, lambda t: block(dict(type='text', text=t)), lambda s: block(dict(type='tool_use', id='y', name='Bash', input=dict(command=s))), ask,
+             lambda status: send(dict(type='result', subtype='success', is_error=False, result='')), agents)
+    for line in sys.stdin:
+        value = json.loads(line)
+        if value['type'] == 'control_request':
+            if value['request']['subtype'] == 'interrupt': stopped.set()
+            send(dict(type='control_response', response=dict(subtype='success', request_id=value['request_id'], response={})))
+        elif value['type'] == 'control_response':
+            item = waiting.get(value['response']['request_id'])
+            if item: item[1] = value['response']['response']; item[0].set()
+        else:
+            threading.Thread(target=work, args=(value['message']['content'][0]['text'],), daemon=True).start()
+else:
+    state = dict(id=None, turn=0)
+    def ask():
+        waiting['7'] = [threading.Event(), None]
+        send(dict(id=7, method='item/commandExecution/requestApproval', params=dict(threadId=state['id'], turnId='t', itemId='i', command='rm -rf build', reason='Clean the build')))
+        waiting['7'][0].wait(20); return (waiting['7'][1] or {}).get('decision', '')
+    def work(prompt):
+        item = lambda kind, value: send(dict(method='item/' + kind, params=dict(threadId=state['id'], item=value)))
+        turn(prompt, state['id'], lambda t: item('completed', dict(type='agentMessage', id='m', text=t, questions=None)),
+             lambda s: item('started', dict(type='commandExecution', id='c', command=f"/usr/bin/bash -lc '{s}'")), ask,
+             lambda status: send(dict(method='turn/completed', params=dict(threadId=state['id'], turn=dict(id='turn', status=status)))), lambda: None)
+    for line in sys.stdin:
+        value = json.loads(line); method = value.get('method')
+        if method is None:
+            waiting[str(value['id'])][1] = value.get('result'); waiting[str(value['id'])][0].set()
+        elif method in ('thread/start', 'thread/resume'):
+            state['id'] = (value['params'].get('threadId') or str(uuid.uuid4())); send(dict(id=value['id'], result=dict(thread=dict(id=state['id']))))
+        elif method == 'turn/start':
+            send(dict(id=value['id'], result=dict(turn=dict(id='turn')))); send(dict(method='turn/started', params=dict(threadId=state['id'], turn=dict(id='turn'))))
+            threading.Thread(target=work, args=(value['params']['input'][0]['text'],), daemon=True).start()
+        elif method == 'turn/steer':
+            record('steered', value['params']['input'][0]['text']); send(dict(id=value['id'], result=dict(turnId='turn')))
+        elif method == 'turn/interrupt':
+            stopped.set(); send(dict(id=value['id'], result=None))
+        elif 'id' in value:
+            send(dict(id=value['id'], result={}))

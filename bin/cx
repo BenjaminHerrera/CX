@@ -815,6 +815,49 @@ prepare_browser_exec() {
     done
 }
 
+conversation_argument() {
+    # Print the conversation ID that these native arguments open, if any.
+    local previous="" argument uuid='^[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}$'
+    for argument in "$@"; do
+        case "$AGENT:$previous" in
+            claude:--resume|claude:-r|claude:--session-id|codex:resume)
+                if [[ "$argument" =~ $uuid ]]; then printf '%s\n' "${argument,,}"; return; fi ;;
+        esac
+        if [[ "$AGENT" == claude && "$argument" =~ ^--(resume|session-id)=(.*)$ && "${BASH_REMATCH[2]}" =~ $uuid ]]; then
+            printf '%s\n' "${BASH_REMATCH[0],,}"; return
+        fi
+        previous="$argument"
+    done
+}
+
+hold_conversation() {
+    # Terminals share the lock with each other. The Discord bot needs it alone,
+    # so only one side can write to a conversation. It ends with this process.
+    local workspace="$1" identity directory file project
+    shift
+    [[ "$launch_mode" == --cx-session && "$LEGACY_ACCOUNT" == false && "${CX_CONVERSATION_LOCKED:-}" != 1 ]] || return 0
+    command -v flock >/dev/null || return 0
+    identity="$(conversation_argument "$@")"
+    [[ -n "$identity" ]] || return 0
+    directory="$DATA_HOME/conversations"
+    file="$directory/$AGENT-$identity.json"
+    private_directory "$directory"
+    [[ ! -L "$file" && ( ! -e "$file" || -f "$file" ) ]] || die "Unsafe conversation record: $file"
+    exec {CONVERSATION_FD}<>"$file"
+    if ! flock -s -n "$CONVERSATION_FD"; then
+        # The bot closes an idle conversation at once and keeps a working one.
+        if ! { command -v python3 >/dev/null && python3 -B "$CX_ROOT/bin/cx-discord.py" release "$DATA_HOME" "$AGENT" "$identity" &&
+               flock -s -w 20 "$CONVERSATION_FD"; }; then
+            die "This conversation is working in Discord. Wait until it finishes or stop it there, then open it again."
+        fi
+    fi
+    project="${workspace//\\/\\\\}"
+    project="${project//\"/\\\"}"
+    [[ ! "$project" =~ [[:cntrl:]] ]] || return 0
+    printf '{"holder":"terminal","project":"%s","account":"%s","pid":%s,"opened":%s}\n' \
+        "$project" "$ACCOUNT" "$$" "$(date +%s)" >"$file"
+}
+
 run_container() {
     local workspace="$1"
     shift
@@ -853,6 +896,8 @@ run_container() {
     if [[ "$AGENT" == claude && "$uid" == 0 ]]; then
         die "Claude permission bypass requires a non-root host UID."
     fi
+
+    hold_conversation "$workspace" "${CODEX_ARGS[@]}"
 
     # --cx-shell performs the image's environment setup without adding a -c
     # override to Codex; the mounted system config supplies those instructions.
@@ -1350,6 +1395,13 @@ main() {
         return
     fi
     if [[ "${1:-}" == accounts ]]; then shift; accounts_command "$@"; return; fi
+    if [[ "${1:-}" == discord ]]; then
+        shift
+        command -v python3 >/dev/null || die "The Discord bot requires Python 3.11 or newer on the host."
+        check_data_home
+        if (($# == 0)); then set -- help; fi
+        exec python3 -B "$CX_ROOT/bin/cx-discord.py" "$1" "$DATA_HOME" "${@:2}"
+    fi
     local launch_mode=--cx-session
     local -a issue_args=()
     if [[ "${1:-}" == --cx-batch-control ]]; then

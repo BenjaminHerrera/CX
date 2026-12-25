@@ -229,6 +229,22 @@ class Driver:
         self.process.stdin.write(json.dumps(value, ensure_ascii=False).encode() + b'\n')
         await self.process.stdin.drain()
 
+    async def prompt(self, text, images=()):
+        """Register the turn first: the process can end at any moment after it."""
+        first = not self.active
+        await self.begin()
+        try:
+            await self.deliver(text, images)
+        except (DriverError, OSError, asyncio.TimeoutError) as error:
+            if not first:
+                raise
+            if self.active:
+                await self.finish('failed', 'CX does not know whether the assistant got your message. Check the conversation before '
+                                  'you send it again. ' + (self.failure() or str(error)))
+
+    async def deliver(self, text, images):
+        raise NotImplementedError
+
     async def begin(self):
         self.last_used = time.monotonic()
         if not self.active:
@@ -314,12 +330,11 @@ class ClaudeDriver(Driver):
         await self.control(dict(subtype='initialize', hooks=None), 85)
         await self.emit('ready', dict(id=self.identity))
 
-    async def prompt(self, text, images=()):
+    async def deliver(self, text, images):
         content = [dict(type='text', text=text)] if text else []
         content += [dict(type='image', source=dict(type='base64', media_type=kind, data=data)) for kind, data in images]
         self.interrupted = False
         await self.send(dict(type='user', message=dict(role='user', content=content)))
-        await self.begin()
 
     async def interrupt(self):
         self.interrupted = True
@@ -469,12 +484,23 @@ class CodexDriver(Driver):
         self.identity = found
         await self.emit('ready', dict(id=found))
 
-    async def prompt(self, text, images=()):
+    async def deliver(self, text, images):
         given = [dict(type='text', text=text, text_elements=[])] if text else []
         given += [dict(type='image', url=f'data:{kind};base64,{data}') for kind, data in images]
+        await self._input(given)
+
+    async def _input(self, given):
+        """Add to the running turn, as in the terminal, or start the next one."""
+        turn = self.turn
+        if turn:
+            try:
+                await self.rpc('turn/steer', dict(threadId=self.identity, input=given, expectedTurnId=turn))
+                return
+            except DriverError:
+                if self.turn == turn:  # Refused, although the turn still runs.
+                    raise
         result = await self.rpc('turn/start', dict(threadId=self.identity, input=given))
-        self.turn = result['turn']['id']
-        await self.begin()
+        self.turn = self.turn or result['turn']['id']
 
     async def interrupt(self):
         if self.turn:
@@ -500,6 +526,9 @@ class CodexDriver(Driver):
             await self.begin()
         elif method == 'turn/completed' and not child:
             turn, self.turn = params['turn'], None
+            for key in [key for key in self.asks if not key.startswith('message:')]:
+                self.asks.pop(key)
+                await self.emit('ask-ended', dict(key=key))
             await self.finish(dict(completed='completed', interrupted='interrupted').get(turn.get('status'), 'failed'),
                               shorten((turn.get('error') or {}).get('message') or '', 600) or None)
         elif method == 'item/started':
@@ -508,7 +537,16 @@ class CodexDriver(Driver):
                 await self.emit('step', dict(text=step, agent=child))
         elif method == 'item/completed':
             item = params.get('item') or {}
-            if item.get('type') == 'agentMessage' and item.get('text', '').strip():
+            questions = item.get('questions') if item.get('type') == 'agentMessage' else None
+            if questions and not child:
+                # Codex asks in a message and accepts the answer as new input.
+                key = 'message:' + str(item['id'])
+                self.asks[key] = dict(questions=questions)
+                await self.emit('ask', dict(key=key, kind='question', questions=[
+                    dict(id=str(index), header='', question=question['title'], many=False,
+                         options=[dict(label=option, description='') for option in question.get('options') or []])
+                    for index, question in enumerate(questions)]))
+            elif item.get('type') == 'agentMessage' and item.get('text', '').strip():
                 await self.emit('text', dict(text=item['text'], agent=child))
         elif method == 'thread/started' and child is None:
             started = params.get('thread') or {}
@@ -551,6 +589,11 @@ class CodexDriver(Driver):
         if request is None:
             raise DriverError('This request is no longer open')
         self.last_used = time.monotonic()
+        if 'id' not in request:
+            lines = [(question['title'] + '\n' if len(request['questions']) > 1 else '') + ', '.join(answers.get(str(index), []))
+                     for index, question in enumerate(request['questions'])]
+            await self._input([dict(type='text', text='\n\n'.join(lines), text_elements=[])])
+            return
         await self.send(dict(id=request['id'], result=dict(answers={name: dict(answers=chosen) for name, chosen in answers.items()})))
 
     async def decide(self, key, allow, note=''):

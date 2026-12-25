@@ -1,0 +1,570 @@
+#!/usr/bin/env python3
+"""cx discord: set up, start and control the Discord bot on this computer."""
+import asyncio
+import contextlib
+import fcntl
+import getpass
+import json
+import os
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+ROOT = Path(__file__).resolve().parent.parent
+CX = ROOT / 'bin' / 'cx'
+USAGE = '''Usage: cx discord COMMAND
+
+  setup                     Connect your own bot. Asks for its token
+  start | stop | status     Control the bot on this computer
+  enable | disable          Start the bot when the computer starts (systemd)
+  add PROJECT [--name NAME] [--agent codex|claude] [--account NAME]
+                            Allow a project in Discord
+  remove PROJECT|NAME       Take a project out of Discord
+  projects                  List the allowed projects
+  logs                      Show the last messages of the service'''
+# Manage Channels, View, Send, Embed, Attach, History, Manage Threads, Create
+# Public Threads, Send in Threads, Manage Roles (for the private category)
+PERMISSIONS = sum(1 << bit for bit in (4, 10, 11, 14, 15, 16, 28, 34, 35, 38))
+
+
+class Problem(Exception):
+    pass
+
+
+def paths(data_home):
+    root = Path(data_home) / 'discord'
+    return dict(root=root, config=root / 'config.json', log=root / 'service.log', lock=root / 'service.lock', socket=root / 'control.sock')
+
+
+def token_file():
+    return Path(os.environ.get('CX_DISCORD_TOKEN_FILE') or Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'cx' / 'discord-token')
+
+
+def read_private(path, limit=65536):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise Problem(f'{path} must be a regular file that only you can read. Run: chmod 600 {path}')
+        return os.read(fd, limit).decode().strip()
+    finally:
+        os.close(fd)
+
+
+def read_token():
+    try:
+        value = read_private(token_file(), 512)
+    except FileNotFoundError:
+        raise Problem('No bot token yet. Run: cx discord setup') from None
+    if not value or any(c.isspace() for c in value):
+        raise Problem(f'{token_file()} does not contain a bot token. Run: cx discord setup')
+    return value
+
+
+def write_private(path, value):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    temporary = path.with_name(f'.{path.name}.{os.getpid()}')
+    with open(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w') as target:
+        target.write(value)
+    os.replace(temporary, path)
+
+
+def load(where):
+    try:
+        value = json.loads(where['config'].read_text())
+    except FileNotFoundError:
+        raise Problem('The bot is not set up yet. Run: cx discord setup') from None
+    if not isinstance(value, dict) or not all(str(value.get(key, '')).isdigit() for key in ('application', 'guild', 'owner')):
+        raise Problem('The bot settings are incomplete. Run: cx discord setup')
+    return value
+
+
+def save(where, config):
+    where['root'].mkdir(mode=0o700, parents=True, exist_ok=True)
+    write_private(where['config'], json.dumps(config, ensure_ascii=False, indent=1) + '\n')
+
+
+def version():
+    return (ROOT / 'VERSION').read_text().strip()
+
+
+def rest(token):
+    from cx_discord_net import API, Rest
+    return Rest(token, version(), os.environ.get('CX_DISCORD_API') or API)
+
+
+def call(where, op, timeout=30, **values):
+    """Ask the running service. Returns None when it does not run."""
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(timeout)
+        # A socket path is limited to about 100 bytes, so connect by directory.
+        fd = None
+        try:
+            fd = os.open(where['root'], os.O_RDONLY | os.O_DIRECTORY)
+            client.connect(f'/proc/self/fd/{fd}/control.sock')
+        except (FileNotFoundError, ConnectionRefusedError, NotADirectoryError):
+            return None
+        finally:
+            if fd is not None:
+                os.close(fd)
+        client.sendall(json.dumps(dict(values, op=op)).encode() + b'\n')
+        data = b''
+        while not data.endswith(b'\n'):
+            chunk = client.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+    return json.loads(data) if data else None
+
+
+# Setup
+
+def ask(prompt, default=''):
+    answer = input(f'{prompt}{f" [{default}]" if default else ""}: ').strip()
+    return answer or default
+
+
+async def inspect(token):
+    """Everything setup needs to know. Discord tells the IDs, so nobody copies them."""
+    client = rest(token)
+    try:
+        application = await client.request('GET', '/applications/@me')
+        servers = await client.request('GET', '/users/@me/guilds')
+    finally:
+        client.close()
+    return application, servers
+
+
+async def permissions(token, guild):
+    client = rest(token)
+    try:
+        me = await client.request('GET', '/users/@me')
+        member = await client.request('GET', f'/guilds/{guild}/members/{me["id"]}')
+        roles = await client.request('GET', f'/guilds/{guild}/roles')
+    finally:
+        client.close()
+    value = 0
+    for role in roles:
+        if role['id'] == str(guild) or role['id'] in member.get('roles', []):
+            value |= int(role['permissions'])
+    return value
+
+
+def invite(application):
+    return f'https://discord.com/oauth2/authorize?client_id={application}&scope=bot+applications.commands&permissions={PERMISSIONS}'
+
+
+def check_application(application):
+    """Problems with the settings in the developer portal, with their fix."""
+    problems = []
+    if not int(application.get('flags') or 0) & (1 << 18 | 1 << 19):
+        problems.append('Turn on "Message Content Intent" on the Bot page.')
+    if application.get('bot_public'):
+        problems.append('Turn off "Public Bot" on the Bot page, so that nobody else can add your bot.')
+    return problems
+
+
+def setup(where, arguments):
+    from cx_discord_net import DiscordError, Fatal
+    if arguments:
+        raise Problem('Usage: cx discord setup')
+    if not sys.stdin.isatty():
+        raise Problem('Setup needs a terminal')
+    print('This connects your own Discord bot to CX on this computer.\n\n'
+          '  1. Open https://discord.com/developers/applications and choose New Application.\n'
+          '  2. On the Bot page, turn on "Message Content Intent" and turn off "Public Bot".\n'
+          '  3. Choose "Reset Token" and copy the token.\n')
+    token = ''
+    if token_file().exists():
+        with contextlib.suppress(Problem):
+            token = read_token() if ask('Use the token that is already saved? (yes/no)', 'yes').lower().startswith('y') else ''
+    while True:
+        token = token or getpass.getpass('Bot token (hidden): ').strip()
+        try:
+            application, servers = asyncio.run(inspect(token))
+        except Fatal:
+            print('Discord does not accept this token. Copy it again.')
+        except (DiscordError, ConnectionError) as error:
+            raise Problem(str(error)) from None
+        else:
+            problems = check_application(application)
+            if not problems:
+                break
+            print('\nChange this in the developer portal first:\n' + ''.join(f'  - {item}\n' for item in problems))
+            input('Press Enter to check again. ')
+            continue
+        token = ''
+    write_private(token_file(), token)
+    print(f'Connected to the bot "{application["name"]}". The token is saved in {token_file()}.\n')
+    while not servers:
+        print(f'Add the bot to your private server with this link:\n  {invite(application["id"])}\n')
+        input('Press Enter when it is there. ')
+        _, servers = asyncio.run(inspect(token))
+    guild = servers[0]
+    if len(servers) > 1:
+        for index, server in enumerate(servers, 1):
+            print(f'  {index}. {server["name"]}')
+        choice = ask('Which server should it use?', '1')
+        if not choice.isdigit() or not 1 <= int(choice) <= len(servers):
+            raise Problem('Choose one of the numbers')
+        guild = servers[int(choice) - 1]
+    missing = PERMISSIONS & ~asyncio.run(permissions(token, guild['id']))
+    if missing:
+        raise Problem(f'The bot lacks permissions in "{guild["name"]}". Open this link, choose the same server and run setup again:\n  {invite(application["id"])}')
+    owner = application.get('owner') or {}
+    if application.get('team'):
+        identity = ask('This application belongs to a team. Your Discord user ID')
+        if not identity.isdigit():
+            raise Problem('Expected a user ID, which is a long number')
+        owner = dict(id=identity, username=identity)
+    try:
+        config = load(where)
+    except Problem:
+        config = {}
+    config.update(application=application['id'], guild=guild['id'], owner=owner['id'])
+    config.setdefault('projects', [])
+    print(f'Server: {guild["name"]}. Only the Discord user {owner.get("username")} can use the bot.\n')
+    if not config['projects']:
+        chosen = ask('Project to use in Discord', os.getcwd())
+        add_project(config, chosen)
+    if 'unknown' not in config:
+        print('\nCX does not know the project of conversations that you had before this version.')
+        config['unknown'] = ask('List their titles in Discord too? (yes/no)', 'no').lower().startswith('y')
+    save(where, config)
+    print('\nYour prompts, the replies and any code in them pass through Discord. Leave out projects that must not leave this computer.\n'
+          'Ready. Start the bot with: cx discord start')
+
+
+# Projects
+
+def add_project(config, given, name=None, agent=None, account=None):
+    path = Path(given).expanduser()
+    if not path.is_dir():
+        raise Problem(f'Not a directory: {given}')
+    path = str(path.resolve())
+    if path == '/' or path == str(Path.home()):
+        raise Problem('Choose a project directory, not your home directory')
+    projects = [item for item in config.get('projects', []) if item['path'] != path]
+    name = name or Path(path).name
+    if any(item['name'] == name for item in projects):
+        raise Problem(f'The name "{name}" is already used. Choose another one with --name')
+    entry = dict(name=name[:60], path=path)
+    if agent:
+        entry['agent'] = agent
+    if account:
+        entry['account'] = account
+    config['projects'] = sorted([*projects, entry], key=lambda item: item['name'].lower())
+    return entry
+
+
+def add(where, arguments):
+    values, options = [], {}
+    index = 0
+    while index < len(arguments):
+        if arguments[index] in ('--name', '--agent', '--account') and index + 1 < len(arguments):
+            options[arguments[index][2:]] = arguments[index + 1]
+            index += 2
+        else:
+            values.append(arguments[index])
+            index += 1
+    if len(values) != 1 or values[0].startswith('-') or options.get('agent') not in (None, 'codex', 'claude'):
+        raise Problem('Usage: cx discord add PROJECT [--name NAME] [--agent codex|claude] [--account NAME]')
+    config = load(where)
+    entry = add_project(config, values[0], **options)
+    save(where, config)
+    call(where, 'reload')
+    print(f'Added {entry["name"]} ({entry["path"]}).')
+
+
+def remove(where, arguments):
+    if len(arguments) != 1:
+        raise Problem('Usage: cx discord remove PROJECT|NAME')
+    config = load(where)
+    path = str(Path(arguments[0]).expanduser().resolve())
+    kept = [item for item in config['projects'] if arguments[0] != item['name'] and path != item['path']]
+    if len(kept) == len(config['projects']):
+        raise Problem(f'Not in the list: {arguments[0]}')
+    config['projects'] = kept
+    save(where, config)
+    call(where, 'reload', timeout=60)
+    print('Removed. Its conversations stay in CX, and their channels are gone from Discord.')
+
+
+def projects(where, arguments):
+    entries = load(where)['projects']
+    for item in entries:
+        print(f'{item["name"]}\t{item["path"]}' + (f'\t{item.get("agent") or "any"} {item.get("account") or ""}'.rstrip() if item.get('agent') or item.get('account') else ''))
+    if not entries:
+        print('No projects yet. Add one with: cx discord add PROJECT')
+
+
+# Service
+
+def known_secrets(data_home, token):
+    """Values that must never appear in a message, wherever they come from."""
+    found = {token}
+    for name in ('GH_TOKEN', 'GITHUB_TOKEN', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY'):
+        if os.environ.get(name):
+            found.add(os.environ[name])
+    files = [Path(os.environ['CX_GH_TOKEN_FILE'])] if os.environ.get('CX_GH_TOKEN_FILE') else []
+    files += sorted((Path(data_home) / 'profiles').glob('claude/*/api-key'))
+    for file in files:
+        with contextlib.suppress(OSError, UnicodeDecodeError):
+            found.add(file.read_text()[:4096].strip())
+    return tuple(value for value in found if value)
+
+
+async def serve(where, data_home):
+    from cx_discord_bot import Bot, Store
+    from cx_discord_net import Fatal, Gateway
+
+    def log(message):
+        print(time.strftime('%Y-%m-%d %H:%M:%S ') + ' '.join(str(message).split())[:600], flush=True)
+
+    config, token = load(where), read_token()
+    store, client = Store(where['root']), rest(token)
+    bot = Bot(CX, data_home, client, config, store, known_secrets=known_secrets(data_home, token), log=log, cdn=os.environ.get('CX_DISCORD_CDN'))
+    gateway = Gateway(token, client, bot.event, log)
+    ending = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for number in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(number, ending.set)
+
+    async def control(reader, writer):
+        answer = dict(ok=False)
+        try:
+            request = json.loads(await asyncio.wait_for(reader.readline(), 5))
+            op = request.get('op')
+            if op == 'status':
+                answer = dict(ok=True, connected=gateway.connected, ready=bot.ready.is_set(), pid=os.getpid(), version=version(), **bot.status())
+            elif op == 'stop':
+                ending.set()
+                answer = dict(ok=True)
+            elif op == 'reload':
+                config.update(load(where))
+                paths_now = {item['path'] for item in config['projects']}
+                for channel, record in list(store.state['channels'].items()):
+                    if record['project'] not in paths_now:
+                        await bot.remove_channel(channel)
+                bot.spawn(bot.refresh())
+                answer = dict(ok=True)
+            elif op == 'release':
+                answer = dict(ok=await bot.release(str(request.get('agent')), str(request.get('id'))))
+        except (ValueError, OSError, asyncio.TimeoutError, Problem) as error:
+            log(f'control request failed: {type(error).__name__}')
+        with contextlib.suppress(OSError):
+            writer.write(json.dumps(answer).encode() + b'\n')
+            await writer.drain()
+        writer.close()
+
+    where['socket'].unlink(missing_ok=True)
+    here = os.open(where['root'], os.O_RDONLY | os.O_DIRECTORY)
+    server = await asyncio.start_unix_server(control, f'/proc/self/fd/{here}/control.sock')
+    log(f'cx {version()} bot starts with {len(config["projects"])} project(s)')
+    tasks = [asyncio.create_task(work, name=name) for name, work in dict(
+        gateway=gateway.run(), menu=bot.menu_loop(), sweep=bot.sweep_loop(), workflows=bot.workflow_loop(),
+        failed=bot.failed.wait(), ending=ending.wait()).items()]
+    code = 0
+    try:
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            error = bot.failure if task.get_name() == 'failed' else task.exception()
+            if error:
+                code = 1
+                log(f'stopped: {error}' if isinstance(error, Fatal) else f'stopped after an internal error in {task.get_name()}: {type(error).__name__}: {error}')
+    finally:
+        server.close()
+        where['socket'].unlink(missing_ok=True)
+        await gateway.stop()
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(bot.shutdown(), 60)
+        for task in tasks:
+            task.cancel()
+        client.close()
+        os.close(here)
+        log('the bot has stopped')
+    return code
+
+
+def run(where, arguments, data_home):
+    """The service itself. start and systemd call this."""
+    where['root'].mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock = open(os.open(where['lock'], os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600), 'w')
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise Problem('The bot already runs on this computer') from None
+    return asyncio.run(serve(where, data_home))
+
+
+def tail(where, count):
+    try:
+        return where['log'].read_text(errors='replace').splitlines()[-count:]
+    except FileNotFoundError:
+        return []
+
+
+def start(where, arguments, data_home):
+    load(where)
+    read_token()
+    if call(where, 'status'):
+        print('The bot is already running.')
+        return 0
+    if not shutil.which('docker'):
+        raise Problem('Docker is required to run conversations')
+    with contextlib.suppress(FileNotFoundError):
+        if where['log'].stat().st_size > 5 * 1024 * 1024:
+            os.replace(where['log'], where['log'].with_suffix('.1.log'))
+    with open(os.open(where['log'], os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), 'a') as log:
+        process = subprocess.Popen([sys.executable, '-B', str(Path(__file__).resolve()), 'run', str(data_home)],
+                                   stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, cwd='/')
+    deadline = time.monotonic() + 45
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise Problem('The bot could not start:\n  ' + '\n  '.join(tail(where, 4)))
+        state = call(where, 'status')
+        if state and state.get('ready'):
+            print('The bot is running. Open the "menu" channel in Discord.')
+            return 0
+        time.sleep(.2)
+    print('The bot is starting, but is not connected yet. Check: cx discord status')
+    return 1
+
+
+def stop(where, arguments, data_home):
+    if not call(where, 'stop'):
+        print('The bot is not running.')
+        return 0
+    deadline = time.monotonic() + 70
+    while time.monotonic() < deadline:
+        with open(os.open(where['lock'], os.O_RDWR | os.O_CREAT, 0o600), 'w') as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                print('The bot has stopped. Discord can no longer reach this computer.')
+                return 0
+            except BlockingIOError:
+                time.sleep(.2)
+    raise Problem('The bot is still stopping. Check: cx discord status')
+
+
+def status(where, arguments, data_home):
+    state = call(where, 'status')
+    if not state:
+        print('The bot is not running.')
+        last = tail(where, 2)
+        if last:
+            print('Last messages:\n  ' + '\n  '.join(last))
+        return 1
+    print(f'{"Connected" if state["connected"] else "Not connected, retrying"} (cx {state["version"]}, process {state["pid"]})')
+    print(f'Channels: {state["channels"]} open, {state["working"]} working')
+    print(f'Projects: {", ".join(state["projects"]) or "none"}')
+    print(f'Conversations: {state["conversations"]} listed, {state["hidden"]} hidden from other projects')
+    return 0
+
+
+UNIT = '''[Unit]
+Description=CX Discord bot
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+ExecStart={python} -B {script} run {data}
+{environment}Restart=on-failure
+RestartSec=30
+RestartPreventExitStatus=2
+
+[Install]
+WantedBy=default.target
+'''
+
+
+def quoted(value):
+    value = str(value)
+    if any(ord(c) < 32 for c in value):
+        raise Problem('A path contains a control character')
+    return '"' + value.replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%').replace('$', '$$') + '"'
+
+
+def unit_file():
+    return Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'systemd' / 'user' / 'cx-discord.service'
+
+
+def enable(where, arguments, data_home):
+    load(where)
+    read_token()
+    if not shutil.which('systemctl'):
+        raise Problem('This computer has no systemd. Start the bot with: cx discord start')
+    names = ('CX_DATA_HOME', 'CX_ENV_HOME', 'CX_CACHE_HOME', 'CX_IMAGE', 'CX_GH_TOKEN_FILE', 'CX_DISCORD_TOKEN_FILE', 'PATH')
+    environment = ''.join(f'Environment={quoted(f"{name}={os.environ[name]}")}\n' for name in names if os.environ.get(name))
+    unit = unit_file()
+    unit.parent.mkdir(parents=True, exist_ok=True)
+    unit.write_text(UNIT.format(python=quoted(sys.executable), script=quoted(Path(__file__).resolve()), data=quoted(data_home), environment=environment))
+    if call(where, 'status'):
+        stop(where, [], data_home)
+    for command in (['daemon-reload'], ['enable', '--now', unit.name]):
+        result = subprocess.run(['systemctl', '--user', *command], capture_output=True, text=True)
+        if result.returncode:
+            raise Problem('systemd refused: ' + (result.stderr.strip().split('\n')[-1] or 'unknown error'))
+    print('The bot starts with your user session from now on.\nTo start it without signing in, also run: loginctl enable-linger')
+    return 0
+
+
+def disable(where, arguments, data_home):
+    unit = unit_file()
+    if not unit.exists():
+        print('The automatic start is not enabled.')
+        return 0
+    subprocess.run(['systemctl', '--user', 'disable', '--now', unit.name], capture_output=True)
+    unit.unlink()
+    subprocess.run(['systemctl', '--user', 'daemon-reload'], capture_output=True)
+    print('The bot is stopped and no longer starts by itself.')
+    return 0
+
+
+def logs(where, arguments, data_home):
+    print('\n'.join(tail(where, 60)) or 'No messages yet.')
+    return 0
+
+
+def release(where, arguments, data_home):
+    """Used by the launcher before a terminal opens a conversation."""
+    state = call(where, 'release', timeout=40, agent=arguments[0], id=arguments[1])
+    return 0 if state and state.get('ok') else 1
+
+
+def main(arguments):
+    if not arguments or arguments[0] in ('-h', '--help', 'help'):
+        print(USAGE)
+        return 0
+    if sys.version_info < (3, 11):
+        raise Problem('The Discord bot needs Python 3.11 or newer')
+    command, data_home, rest_arguments = arguments[0], arguments[1] if len(arguments) > 1 else '', arguments[2:]
+    if not data_home.startswith('/'):
+        raise Problem('Run this through: cx discord')
+    where = paths(data_home)
+    simple = dict(setup=setup, add=add, remove=remove, projects=projects)
+    service = dict(run=run, start=start, stop=stop, status=status, enable=enable, disable=disable, logs=logs, release=release)
+    if command in simple:
+        simple[command](where, rest_arguments)
+        return 0
+    if command in service:
+        return service[command](where, rest_arguments, data_home)
+    raise Problem(f'Unknown command: {command}\n\n{USAGE}')
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Problem as problem:
+        print(f'cx: {problem}', file=sys.stderr)
+        sys.exit(2)
+    except (KeyboardInterrupt, EOFError):
+        print(file=sys.stderr)
+        sys.exit(130)
