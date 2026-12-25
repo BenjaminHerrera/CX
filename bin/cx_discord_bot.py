@@ -27,9 +27,9 @@ from cx_discord_net import DiscordError, Fatal, RateLimited, Uncertain
 from cx_workflows import displayed_claims
 
 EPHEMERAL, SILENT, NO_PREVIEW = 1 << 6, 1 << 12, 1 << 2
-CATEGORY, MENU = 'CX', 'menu'
+CATEGORY, MENU, BOARD = 'CX', 'menu', 'workflows'
 EXPIRY = 7 * 86400
-SLOTS = 48                 # 50 channels per category, minus the menu and one spare
+SLOTS = 48                 # 50 channels per category, minus the menu and the workflows
 IDLE_CLOSE = 600
 STOP_WAIT = 10             # Then the assistant is ended
 LOOK = 5                   # How soon work on the computer appears
@@ -670,7 +670,8 @@ class Bot:
         self.ready, self.recovered = asyncio.Event(), asyncio.Event()
         self.trouble = ''
         self.closing, self.starting = False, None
-        self.open_lock = asyncio.Lock()
+        self.open_lock, self.board_lock = asyncio.Lock(), asyncio.Lock()
+        self.menu_buried = False
         self.caught_up, self.buffer, self.catching = False, [], {}
         self.set_aside()
         self.failure = None
@@ -944,6 +945,11 @@ class Bot:
                                                           topic='Your CX conversations. Pick one to open it, or start a new one.'))
                 state.update(menu=mine['id'], menu_message=None)
                 self.store.save()
+            if state.get('board') not in channels:
+                self.drop_board()
+                mine = next((item for item in channels.values() if item.get('parent_id') == state['category'] and item['name'] == BOARD), None)
+                state['board'] = mine['id'] if mine else None  # Created with the first workflow.
+            await self.tidy_menu()
             for channel, record in list(state['channels'].items()):
                 if channel not in channels:
                     await self.forget(channel)
@@ -957,6 +963,37 @@ class Bot:
                     if (channels[channel].get('topic') or '') != self.topic(record):
                         self.spawn(self.label(channel))
             self.menu_changed()
+
+    async def tidy_menu(self):
+        """The menu channel holds the menu and nothing else. Only the bot's own posts are removed."""
+        state = self.store.state
+        for card in state['workflows'].values():
+            if card.get('channel') == state['menu']:  # From an earlier version. It moves to its own channel.
+                card.update(channel=None, message=None, shown=None, ended=False)
+        for message in await self.rest.request('GET', f'/channels/{state["menu"]}/messages', query=dict(limit=100)):
+            if str((message.get('author') or {}).get('id')) == self.user and message['id'] != state.get('menu_message'):
+                with contextlib.suppress(DiscordError):
+                    await self.rest.request('DELETE', f'/channels/{state["menu"]}/messages/{message["id"]}')
+        self.store.save()
+
+    def drop_board(self):
+        """The workflow channel is gone. Cards of running workflows come back in a new one."""
+        state = self.store.state
+        for card in state['workflows'].values():
+            if card.get('channel') == state.get('board'):
+                card.update(channel=None, message=None, shown=None)
+        state['board'] = None
+        self.store.save()
+
+    async def board(self):
+        """The channel with one card per workflow."""
+        state = self.store.state
+        async with self.board_lock:
+            if not state.get('board'):
+                state['board'] = (await self.create_channel(dict(name=BOARD, type=0, parent_id=state['category'], position=1, topic=(
+                    'One card per issue workflow. Each card is updated in place.'))))['id']
+                self.store.save()
+        return state['board']
 
     def private(self, channel):
         """Whether everyone else is kept out. A category that is merely named CX is not ours."""
@@ -1005,6 +1042,9 @@ class Bot:
                 self.starting.cancel()
             self.starting = self.spawn(self.started())
         elif name == 'MESSAGE_CREATE':
+            if str(data.get('channel_id')) == self.store.state.get('menu') and str((data.get('author') or {}).get('id')) != self.user:
+                self.menu_buried = True  # Someone wrote there. The menu moves below it.
+                self.menu_changed()
             self.message(data)
         elif name == 'INTERACTION_CREATE':
             self.spawn(self.interaction(Interaction(self, data)))
@@ -1015,6 +1055,8 @@ class Bot:
             if identity in self.store.state['channels']:
                 self.store.audit('channel-deleted', self.owner, channel=identity)
                 self.spawn(self.forget(identity))
+            elif identity == self.store.state.get('board'):
+                self.drop_board()
             elif identity in (self.store.state.get('category'), self.store.state.get('menu')) and self.ready.is_set():
                 self.spawn(self.prepare())
         elif name == 'MESSAGE_DELETE' and str(data.get('id')) == self.store.state.get('menu_message'):
@@ -1215,8 +1257,7 @@ class Bot:
                  f'🤖 {AGENTS[agent]}, account {record["account"]}']
         if identity:
             command = f'cx {shlex.quote(project)} --agent {agent} --account {record["account"]} -- {"resume" if agent == "codex" else "--resume"} {identity}'
-            fence = '``' if '`' in command else '`'
-            lines += [f'🆔 {identity}', 'Continue it on the computer:', fence + command + fence]
+            lines += [f'🆔 {identity}', 'Continue it on the computer:', command]
         return redact('\n'.join(text.plain(line, 400) for line in lines), self.secrets)[:1024]
 
     async def describe(self, channel):
@@ -1483,6 +1524,11 @@ class Bot:
 
     async def draw_menu(self):
         state, value = self.store.state, self.menu()
+        if self.menu_buried and state.get('menu') and state.get('menu_message'):
+            with contextlib.suppress(DiscordError):
+                await self.rest.request('DELETE', f'/channels/{state["menu"]}/messages/{state["menu_message"]}')
+            state['menu_message'] = None
+        self.menu_buried = False
         if not state.get('menu') or value == self.menu_shown and state.get('menu_message'):
             return
         if state.get('menu_message') and await self.edit(state['menu'], state['menu_message'], **value) is None:
@@ -2032,10 +2078,10 @@ class Bot:
             raise DriverError(shorten((errors.strip() or output.strip()).split('\n')[-1].removeprefix('cx: '), 500) or 'The workflow did not start')
         found = re.search(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', output)
         if found:
-            self.store.state['workflows'][found[0]] = dict(channel=act.channel, message=None)
+            self.store.state['workflows'][found[0]] = dict(origin=act.channel, channel=None, message=None)
             self.store.save()
         self.workflows_due.set()
-        await act.reply(f'🤖 cx-workflow works on issue #{issue}. A card in this channel shows the progress.')
+        await act.reply(f'🤖 cx-workflow works on issue #{issue}. <#{await self.board()}> shows the progress, and I tell you here when it ends.')
 
     async def poll_workflows(self):
         """One card per workflow. It is edited in place and notifies at the end."""
@@ -2054,7 +2100,7 @@ class Bot:
             if card is None:
                 if not item.get('running'):
                     continue
-                card = cards[item['id']] = dict(channel=self.store.state['menu'], message=None)
+                card = cards[item['id']] = dict(channel=None, message=None)
             if card.get('ended') and not item.get('running'):
                 continue
             await self.draw_workflow(item, card)
@@ -2098,10 +2144,12 @@ class Bot:
         if card.get('message') and await self.edit(card['channel'], card['message'], '', controls, [embed]) is None:
             card['message'] = None
         if not card.get('message'):
-            channel = card['channel'] if card['channel'] in self.store.state['channels'] else self.store.state['menu']
+            channel = await self.board()
             card.update(channel=channel, message=(await self.post(channel, '', embeds=[embed], components=controls, silent=True))['id'])
         if (finished or stuck) and card.get('told') != state:
-            await self.post(card['channel'], f'{mark} **{text.escape(text.plain(task, 150))}:** {words}')
+            # Tell it where the work was asked for. The card itself never notifies.
+            origin = card.get('origin') if card.get('origin') in self.store.state['channels'] else card['channel']
+            await self.post(origin, f'{mark} **{text.escape(text.plain(task, 150))}:** {words}' + (f'\n<#{card["channel"]}>' if origin != card['channel'] else ''))
             card['told'] = state
         card.update(shown=key, ended=finished)
 

@@ -25,6 +25,13 @@ SECRET = 'a-known-secret-value'
 
 
 class Case(unittest.IsolatedAsyncioTestCase):
+    ONE, TWO = '11111111-0000-4000-8000-000000000001', '22222222-0000-4000-8000-000000000002'
+
+    def known(self, identity, project=None, holder='terminal'):
+        lock = ConversationFile(self.data, 'claude', identity)
+        lock.acquire(holder, project or self.project, 'work')
+        return lock
+
     async def asyncSetUp(self):
         self.folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.home = Path(self.folder.name)
@@ -868,13 +875,6 @@ class Endings(Case):
 
 
 class Menu(Case):
-    ONE, TWO = '11111111-0000-4000-8000-000000000001', '22222222-0000-4000-8000-000000000002'
-
-    def known(self, identity, project=None, holder='terminal'):
-        lock = ConversationFile(self.data, 'claude', identity)
-        lock.acquire(holder, project or self.project, 'work')
-        return lock
-
     async def test_revive_hides_other_projects_and_loads_history(self):
         self.rows(dict(id=self.ONE, name='Old Plan'), dict(id=self.TWO, name='Private Things'), dict(id=str(uuid.uuid4()), name='Unknown Place'))
         self.known(self.ONE).release()
@@ -905,80 +905,6 @@ class Menu(Case):
         self.assertIn(channel, (await self.until(lambda: self.answer(again)))['data']['content'])
         self.assertEqual(len(bot.store.state['channels']), 1)
 
-    async def test_new_terminal_conversations_find_their_project(self):
-        now = time.time()
-        self.launch(1001, int(now - 5000), int(now - 4000))
-        self.launch(1002, int(now - 3000), int(now - 2000))
-        self.launch(1003, int(now - 2500), int(now - 1500), self.home / 'other')
-        running = self.launch(started=int(now - 500))
-        third, fourth = str(uuid.uuid4()), str(uuid.uuid4())
-        self.rows(dict(id=self.ONE, name='Clear Match', created=now - 4500), dict(id=self.TWO, name='Two Projects', created=now - 2200),
-                  dict(id=third, name='Before CX Knew', created=now - 90000), dict(id=fourth, name='Still Open', created=now - 100))
-        bot = await self.begin()
-        await self.until(lambda: bot.rows)
-        self.assertEqual({item['name'] for item in bot.rows}, {'Clear Match', 'Still Open'})
-        self.assertEqual(bot.hidden, 2)
-        ended = []
-        bot.end_terminal = lambda pid, started: (ended.append((pid, started)), self.launch(pid, started, int(time.time())))
-        self.discord.press(bot.store.state['menu'], 'menu:open', ['claude:' + fourth])
-        channel = await self.until(lambda: next(iter(bot.store.state['channels']), None))
-        self.discord.write(channel, 'continue here')
-        await self.until(lambda: self.find(channel, 'may be open on your computer'))
-        self.assertEqual(self.lines('prompts'), [])
-        self.tap(channel, 'may be open', 'Take over')
-        await self.until(lambda: 'Echo: continue here' in self.discord.texts(channel))
-        self.assertEqual(ended, [running])
-
-    async def test_several_terminals_are_never_guessed(self):
-        now = time.time()
-        self.launch(started=int(now - 500))
-        self.launch(started=int(now - 400))
-        self.rows(dict(id=self.ONE, name='Shared', created=now - 300))
-        bot = await self.begin()
-        bot.end_terminal = lambda *_: self.fail('No terminal may be ended')
-        await self.until(lambda: bot.rows)
-        self.discord.press(bot.store.state['menu'], 'menu:open', ['claude:' + self.ONE])
-        channel = await self.until(lambda: next(iter(bot.store.state['channels']), None))
-        self.discord.write(channel, 'one')
-        self.discord.write(channel, 'two')
-        card = await self.until(lambda: self.find(channel, 'one of 2 terminals'))
-        self.assertEqual([b['label'] for b in self.discord.buttons(card)], ['Continue here', 'Leave it'])
-        await self.until(lambda: self.find(channel, 'This message waits too'))
-        self.discord.press(channel, 'takeover:' + channel)  # From an older card. It ends none of them.
-        await self.until(lambda: sum('one of 2 terminals' in t for t in self.discord.texts(channel)) == 2)
-        self.tap(channel, 'one of 2 terminals', 'Continue here')
-        await self.until(lambda: 'Echo: two' in self.discord.texts(channel))
-        self.assertEqual([p['prompt'] for p in self.lines('prompts')], ['one', 'two'])
-        # A change that came from Discord does not raise the question again,
-        await self.quiet(bot, channel)
-        await bot.talks[channel].close()
-        self.discord.write(channel, 'three')
-        await self.until(lambda: 'Echo: three' in self.discord.texts(channel))
-        # but a later change on the computer does.
-        await self.quiet(bot, channel)
-        await bot.talks[channel].close()
-        self.rows(dict(id=self.ONE, name='Shared', created=now - 300, updated=time.time() + 30))
-        self.discord.write(channel, 'four')
-        await self.until(lambda: sum('one of 2 terminals' in t for t in self.discord.texts(channel)) == 3)
-        self.assertEqual([p['prompt'] for p in self.lines('prompts')], ['one', 'two', 'three'])
-
-    async def test_work_on_the_computer_is_shown_before_the_reply(self):
-        bot = await self.begin()
-        channel = await self.talk(bot)
-        await self.quiet(bot, channel)
-        self.assertTrue(await bot.release('claude', bot.store.state['channels'][channel]['id']))
-        identity = bot.store.state['channels'][channel]['id']
-        await asyncio.sleep(1.1)
-        self.known(identity).release()
-        self.launch(4000001, int(time.time()), int(time.time()) + 1, conversation=identity)
-        (self.home / 'messages.json').write_text(json.dumps([dict(id='1', role='user', text='old', at=time.time() - 500), dict(id='2', role='user', text='typed at the desk', at=time.time() + 1)]))
-        self.discord.write(channel, 'and now?')
-        await self.until(lambda: 'Echo: and now?' in self.discord.texts(channel))
-        texts = self.discord.texts(channel)
-        shown = next(i for i, t in enumerate(texts) if 'typed at the desk' in t)
-        self.assertLess(shown, texts.index('Echo: and now?'))
-        self.assertFalse(any(t.endswith('\nold') for t in texts))
-
     async def test_copies_name_each_speaker_once_in_a_row(self):
         bot = await self.begin()
         channel = await self.talk(bot)
@@ -987,43 +913,6 @@ class Menu(Case):
             ('user', 'one'), ('assistant', 'two'), ('assistant', 'three'), ('user', 'four'))])
         self.assertEqual(self.discord.texts(channel)[-1].replace(' · <t:1000:f>', ''),
                          '🧑 **You**\none\n\n🤖 **Assistant**\ntwo\n\nthree\n\n🧑 **You**\nfour')
-
-    async def test_closing_a_terminal_shows_its_work(self):
-        bot = await self.begin()
-        channel = await self.talk(bot)
-        await self.quiet(bot, channel)
-        identity, now = bot.store.state['channels'][channel]['id'], int(time.time())
-        self.assertTrue(await bot.release('claude', identity))
-        terminal = self.launch(started=now, conversation=identity)
-        (self.home / 'messages.json').write_text(json.dumps([dict(id='1', role='user', text='typed at the desk', at=now + 1)]))
-        bot.store.state['channels'][channel]['shown'] = now
-        await bot.look_for_work()  # Still open: nothing yet.
-        self.assertFalse(self.find(channel, 'Continued on your computer'))
-        self.launch(*terminal, ended=now + 2, conversation=identity)
-        await bot.look_for_work()
-        await bot.look_for_work()
-        texts = '\n'.join(self.discord.texts(channel))
-        self.assertEqual([texts.count('typed at the desk'), texts.count('Continued on your computer')], [1, 1])
-
-    async def test_messages_from_the_computer_appear_once(self):
-        bot = await self.begin()
-        channel = await self.talk(bot)
-        await self.quiet(bot, channel)
-        record = bot.store.state['channels'][channel]
-        record['shown'] = 1
-        self.discord.write(channel, 'one more')
-        await self.until(lambda: 'Echo: one more' in self.discord.texts(channel))
-        await self.quiet(bot, channel)
-        self.assertGreater(record['shown'], time.time() - 5)  # What was said here is not from the computer.
-        await bot.talks[channel].close()
-        now = time.time()
-        (self.home / 'messages.json').write_text(json.dumps([dict(id=str(i), role='user', text=f'desk {i}.', at=now + i) for i in range(1, 30)]))
-        await asyncio.gather(bot.catch_up(channel), bot.catch_up(channel))
-        texts = '\n'.join(self.discord.texts(channel))
-        self.assertEqual([texts.count(f'desk {i}.') for i in (9, 10, 29)], [0, 1, 1])
-        self.assertEqual(texts.count('Continued on your computer'), 1)
-        self.assertIn('(the last 20 messages)', texts)
-        self.assertEqual(self.discord.buttons(self.find(channel, 'Continued on your computer'))[0]['label'], 'Load earlier')
 
     async def test_the_description_says_where_a_conversation_is(self):
         bot = await self.begin()
@@ -1034,7 +923,7 @@ class Menu(Case):
             await self.until(lambda: identity in (self.discord.channels[channel]['topic'] or ''))
             topic = self.discord.channels[channel]['topic']
             self.assertEqual(topic.split('\n')[0], 'Where Am I')
-            for part in (str(self.project), socket.gethostname(), f'account work', f'\n`cx {self.project} --agent {agent} --account work -- {resume} {identity}`'):
+            for part in (str(self.project), socket.gethostname(), f'account work', f'\ncx {self.project} --agent {agent} --account work -- {resume} {identity}'):
                 self.assertIn(part, topic)
         # A channel from an earlier version gets it with the next start.
         self.discord.channels[channel]['topic'] = 'old'
@@ -1051,16 +940,6 @@ class Menu(Case):
         await bot.label(channel)
         sent = [value for method, path, value in self.discord.requests[before:] if (method, path) == ('PATCH', f'/channels/{channel}')]
         self.assertEqual([set(value) for value in sent], [{'topic'}])
-
-    async def test_unknown_terminals_make_a_match_uncertain(self):
-        now = time.time()
-        self.launch(4000001, int(now - 900), None, self.home / 'other')  # Killed hard: no end.
-        self.launch(4000002, int(now - 800), int(now - 100))
-        self.rows(dict(id=self.ONE, name='Whose Is It', created=now - 500), dict(id=self.TWO, name='Before Both', created=now - 5000))
-        self.known(self.TWO).release()
-        bot = await self.begin()
-        await self.until(lambda: bot.rows)
-        self.assertEqual([item['name'] for item in bot.rows], ['Before Both'])
 
     async def test_a_removed_project_cannot_be_opened_from_an_old_menu(self):
         self.rows(dict(id=self.ONE, name='Plan'))
@@ -1219,6 +1098,131 @@ class Menu(Case):
         self.discord.press(menu, 'erase:' + value)
         await self.until(lambda: json.loads((self.home / 'rows.json').read_text()) == [])
 
+
+class Handover(Case):
+    """Terminals, the computer and workflows."""
+
+    async def test_new_terminal_conversations_find_their_project(self):
+        now = time.time()
+        self.launch(1001, int(now - 5000), int(now - 4000))
+        self.launch(1002, int(now - 3000), int(now - 2000))
+        self.launch(1003, int(now - 2500), int(now - 1500), self.home / 'other')
+        running = self.launch(started=int(now - 500))
+        third, fourth = str(uuid.uuid4()), str(uuid.uuid4())
+        self.rows(dict(id=self.ONE, name='Clear Match', created=now - 4500), dict(id=self.TWO, name='Two Projects', created=now - 2200),
+                  dict(id=third, name='Before CX Knew', created=now - 90000), dict(id=fourth, name='Still Open', created=now - 100))
+        bot = await self.begin()
+        await self.until(lambda: bot.rows)
+        self.assertEqual({item['name'] for item in bot.rows}, {'Clear Match', 'Still Open'})
+        self.assertEqual(bot.hidden, 2)
+        ended = []
+        bot.end_terminal = lambda pid, started: (ended.append((pid, started)), self.launch(pid, started, int(time.time())))
+        self.discord.press(bot.store.state['menu'], 'menu:open', ['claude:' + fourth])
+        channel = await self.until(lambda: next(iter(bot.store.state['channels']), None))
+        self.discord.write(channel, 'continue here')
+        await self.until(lambda: self.find(channel, 'may be open on your computer'))
+        self.assertEqual(self.lines('prompts'), [])
+        self.tap(channel, 'may be open', 'Take over')
+        await self.until(lambda: 'Echo: continue here' in self.discord.texts(channel))
+        self.assertEqual(ended, [running])
+
+    async def test_several_terminals_are_never_guessed(self):
+        now = time.time()
+        self.launch(started=int(now - 500))
+        self.launch(started=int(now - 400))
+        self.rows(dict(id=self.ONE, name='Shared', created=now - 300))
+        bot = await self.begin()
+        bot.end_terminal = lambda *_: self.fail('No terminal may be ended')
+        await self.until(lambda: bot.rows)
+        self.discord.press(bot.store.state['menu'], 'menu:open', ['claude:' + self.ONE])
+        channel = await self.until(lambda: next(iter(bot.store.state['channels']), None))
+        self.discord.write(channel, 'one')
+        self.discord.write(channel, 'two')
+        card = await self.until(lambda: self.find(channel, 'one of 2 terminals'))
+        self.assertEqual([b['label'] for b in self.discord.buttons(card)], ['Continue here', 'Leave it'])
+        await self.until(lambda: self.find(channel, 'This message waits too'))
+        self.discord.press(channel, 'takeover:' + channel)  # From an older card. It ends none of them.
+        await self.until(lambda: sum('one of 2 terminals' in t for t in self.discord.texts(channel)) == 2)
+        self.tap(channel, 'one of 2 terminals', 'Continue here')
+        await self.until(lambda: 'Echo: two' in self.discord.texts(channel))
+        self.assertEqual([p['prompt'] for p in self.lines('prompts')], ['one', 'two'])
+        # A change that came from Discord does not raise the question again,
+        await self.quiet(bot, channel)
+        await bot.talks[channel].close()
+        self.discord.write(channel, 'three')
+        await self.until(lambda: 'Echo: three' in self.discord.texts(channel))
+        # but a later change on the computer does.
+        await self.quiet(bot, channel)
+        await bot.talks[channel].close()
+        self.rows(dict(id=self.ONE, name='Shared', created=now - 300, updated=time.time() + 30))
+        self.discord.write(channel, 'four')
+        await self.until(lambda: sum('one of 2 terminals' in t for t in self.discord.texts(channel)) == 3)
+        self.assertEqual([p['prompt'] for p in self.lines('prompts')], ['one', 'two', 'three'])
+
+    async def test_work_on_the_computer_is_shown_before_the_reply(self):
+        bot = await self.begin()
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        self.assertTrue(await bot.release('claude', bot.store.state['channels'][channel]['id']))
+        identity = bot.store.state['channels'][channel]['id']
+        await asyncio.sleep(1.1)
+        self.known(identity).release()
+        self.launch(4000001, int(time.time()), int(time.time()) + 1, conversation=identity)
+        (self.home / 'messages.json').write_text(json.dumps([dict(id='1', role='user', text='old', at=time.time() - 500), dict(id='2', role='user', text='typed at the desk', at=time.time() + 1)]))
+        self.discord.write(channel, 'and now?')
+        await self.until(lambda: 'Echo: and now?' in self.discord.texts(channel))
+        texts = self.discord.texts(channel)
+        shown = next(i for i, t in enumerate(texts) if 'typed at the desk' in t)
+        self.assertLess(shown, texts.index('Echo: and now?'))
+        self.assertFalse(any(t.endswith('\nold') for t in texts))
+
+    async def test_closing_a_terminal_shows_its_work(self):
+        bot = await self.begin()
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        identity, now = bot.store.state['channels'][channel]['id'], int(time.time())
+        self.assertTrue(await bot.release('claude', identity))
+        terminal = self.launch(started=now, conversation=identity)
+        (self.home / 'messages.json').write_text(json.dumps([dict(id='1', role='user', text='typed at the desk', at=now + 1)]))
+        bot.store.state['channels'][channel]['shown'] = now
+        await bot.look_for_work()  # Still open: nothing yet.
+        self.assertFalse(self.find(channel, 'Continued on your computer'))
+        self.launch(*terminal, ended=now + 2, conversation=identity)
+        await bot.look_for_work()
+        await bot.look_for_work()
+        texts = '\n'.join(self.discord.texts(channel))
+        self.assertEqual([texts.count('typed at the desk'), texts.count('Continued on your computer')], [1, 1])
+
+    async def test_messages_from_the_computer_appear_once(self):
+        bot = await self.begin()
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        record = bot.store.state['channels'][channel]
+        record['shown'] = 1
+        self.discord.write(channel, 'one more')
+        await self.until(lambda: 'Echo: one more' in self.discord.texts(channel))
+        await self.quiet(bot, channel)
+        self.assertGreater(record['shown'], time.time() - 5)  # What was said here is not from the computer.
+        await bot.talks[channel].close()
+        now = time.time()
+        (self.home / 'messages.json').write_text(json.dumps([dict(id=str(i), role='user', text=f'desk {i}.', at=now + i) for i in range(1, 30)]))
+        await asyncio.gather(bot.catch_up(channel), bot.catch_up(channel))
+        texts = '\n'.join(self.discord.texts(channel))
+        self.assertEqual([texts.count(f'desk {i}.') for i in (9, 10, 29)], [0, 1, 1])
+        self.assertEqual(texts.count('Continued on your computer'), 1)
+        self.assertIn('(the last 20 messages)', texts)
+        self.assertEqual(self.discord.buttons(self.find(channel, 'Continued on your computer'))[0]['label'], 'Load earlier')
+
+    async def test_unknown_terminals_make_a_match_uncertain(self):
+        now = time.time()
+        self.launch(4000001, int(now - 900), None, self.home / 'other')  # Killed hard: no end.
+        self.launch(4000002, int(now - 800), int(now - 100))
+        self.rows(dict(id=self.ONE, name='Whose Is It', created=now - 500), dict(id=self.TWO, name='Before Both', created=now - 5000))
+        self.known(self.TWO).release()
+        bot = await self.begin()
+        await self.until(lambda: bot.rows)
+        self.assertEqual([item['name'] for item in bot.rows], ['Before Both'])
+
     async def test_one_side_at_a_time(self):
         self.rows(dict(id=self.ONE, name='Shared'))
         terminal = self.known(self.ONE)
@@ -1272,7 +1276,9 @@ class Menu(Case):
         item = dict(id=identity, shortId=identity[:8], task='issue-42', state='running', running=True, worker='implementer', elapsedSeconds=65, pr=7, lastCheck='pass')
         (self.home / 'workflows.json').write_text(json.dumps([item]))
         await bot.poll_workflows()
-        card = next(m for m in self.discord.messages[channel] if m.get('embeds') and m['embeds'][0].get('title'))
+        board = bot.store.state['board']
+        self.assertEqual((self.discord.channels[board]['name'], self.discord.channels[board]['parent_id']), ('workflows', bot.store.state['category']))
+        card = next(m for m in self.discord.messages[board] if m.get('embeds') and m['embeds'][0].get('title'))
         self.assertIn('Issue #42', card['embeds'][0]['title'])
         self.assertIn('Writing the change', card['embeds'][0]['description'])
         self.assertRegex(json.dumps(card['embeds']), r'"Started", "value": "<t:\d+:R>"')  # Discord counts it up.
@@ -1281,14 +1287,48 @@ class Menu(Case):
         await bot.poll_workflows()
         self.assertFalse(any(method == 'PATCH' for method, _, _ in self.discord.requests[edits:]))
         self.assertIn('[#7](https://github.com/owner/demo.app/pull/7)', json.dumps(card['embeds']))
-        self.discord.press(channel, 'flow:pause:' + identity)
+        self.discord.press(board, 'flow:pause:' + identity)
         await self.until(lambda: any(c[1] == 'pause' for c in self.lines('workflow-commands')))
         (self.home / 'workflows.json').write_text(json.dumps([dict(item, state='completed', running=False, issueReport=dict(mergeSha='abcdef1234', rounds=2))]))
         await bot.poll_workflows()
         await bot.poll_workflows()
         self.assertIn('Merged as `abcdef1`', card['embeds'][0]['description'])
         self.assertEqual(card['components'], [])
+        # The conversation that asked for it gets one message, and the card stays quiet.
         self.assertEqual(sum('Finished' in t for t in self.discord.texts(channel)), 1)
+        self.assertEqual(sum('Finished' in t for t in self.discord.texts(board)), 0)
+
+    async def test_many_workflows_leave_the_menu_alone(self):
+        self.rows(dict(id=self.ONE, name='Plan'))
+        self.known(self.ONE).release()
+        items = [dict(id=str(uuid.uuid4()), shortId=str(n), task=f'issue-{n}', state='running', running=True, worker='implementer', elapsedSeconds=5) for n in range(8)]
+        (self.home / 'workflows.json').write_text(json.dumps(items))
+        bot = await self.begin()
+        state = bot.store.state
+        await self.until(lambda: bot.rows and 'Plan' in json.dumps(self.discord.messages[state['menu']]))
+        await bot.poll_workflows()
+        self.assertEqual(len(self.discord.messages[state['menu']]), 1)
+        self.assertEqual(len(self.discord.messages[state['board']]), 8)
+        # Started on the computer: the end is told in the workflow channel.
+        (self.home / 'workflows.json').write_text(json.dumps([dict(item, state='completed', running=False) for item in items[:1]] + items[1:]))
+        await bot.poll_workflows()
+        self.assertEqual(sum('Finished' in t for t in self.discord.texts(state['board'])), 1)
+        # The menu stays the last message, also when somebody writes there.
+        note = self.discord.write(state['menu'], 'hello menu')
+        await self.until(lambda: self.discord.messages[state['menu']][-1]['id'] != note['id'])
+        self.assertEqual(len(self.discord.messages[state['menu']]), 2)
+        self.assertIn('Plan', json.dumps(self.discord.messages[state['menu']][-1]))
+        # An earlier version left its cards in the menu. They move, and the owner's message stays.
+        await bot.post(state['menu'], 'old notice')
+        card = state['workflows'][items[0]['id']]
+        card.update(channel=state['menu'], message='1')
+        await self.end(bot)
+        self.discord.channels.pop(state['board'])
+        bot = await self.begin()
+        await bot.poll_workflows()
+        self.assertEqual([m['content'] for m in self.discord.messages[state['menu']]].count('old notice'), 0)
+        self.assertTrue(self.find(state['menu'], 'hello menu'))
+        self.assertEqual(len([m for m in self.discord.messages[bot.store.state['board']] if m.get('embeds')]), 8)
 
 
 class Parts(unittest.TestCase):

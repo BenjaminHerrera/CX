@@ -188,11 +188,11 @@ conversation for good, use the menu.
 ## 🤖 Follow Issue Workflows
 
 Use `/workflow 42`, or ask the assistant to implement the issue with
-`cx-workflow`. One message shows the state, the pull request and the time.
-**Pause** and **Cancel** control the workflow. You get a notification when it ends
-or needs you.
+`cx-workflow`. The **workflows** channel has one card per issue with the state, the
+pull request and the time. **Pause** and **Cancel** control the workflow.
 
-Workflows that you started on your computer appear in the menu channel.
+You get a notification when it ends or needs you: in the conversation where you
+used `/workflow`, or in the workflows channel if you started it elsewhere.
 
 <a id="when-something-goes-wrong"></a>
 
