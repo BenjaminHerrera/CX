@@ -128,8 +128,12 @@ class Discord:
         if parts[0] == 'guilds' and parts[2] == 'channels':
             if method == 'GET':
                 return 200, list(self.channels.values())
+            if method == 'PATCH':
+                for item in value:
+                    self.channels[item['id']]['position'] = item['position']
+                return 204, None
             channel = dict(id=self.snowflake(), name=value['name'], type=value['type'], parent_id=value.get('parent_id'), topic=value.get('topic'),
-                           permission_overwrites=value.get('permission_overwrites'))
+                           permission_overwrites=value.get('permission_overwrites'), position=value.get('position', len(self.channels)))
             self.channels[channel['id']] = channel
             self.messages[channel['id']] = []
             self.dispatch('CHANNEL_CREATE', dict(channel, guild_id=GUILD))

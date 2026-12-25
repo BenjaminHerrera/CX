@@ -964,6 +964,26 @@ class Menu(Case):
         await self.begin()
         await self.until(lambda: json.loads((self.home / 'rows.json').read_text())[0]['name'] == 'After the change')
 
+    async def test_fixed_channels_come_first(self):
+        bot = await self.begin()
+        one, two = await self.talk(bot, title='One'), await self.talk(bot, title='Two')
+        self.discord.channels[two]['position'], self.discord.channels[one]['position'] = 1, 2
+        await bot.board()
+
+        def order():
+            inside = [c for c in self.discord.channels.values() if c.get('parent_id') == bot.store.state['category'] and c['type'] == 0]
+            return [c['name'] for c in sorted(inside, key=lambda c: (c['position'], int(c['id'])))]
+
+        await self.until(lambda: order() == ['🔒-menu', '🔒-workflows', 'two', 'one'])
+        await self.until(lambda: bot.store.state.get('placed'))
+        self.discord.channels[bot.store.state['board']]['position'] = 9  # The owner moves it. It stays there.
+        for channel in (one, two):
+            await self.quiet(bot, channel)
+        await self.end(bot)
+        bot = await self.begin()
+        await asyncio.sleep(.2)
+        self.assertEqual(order()[-1], '🔒-workflows')
+
     async def test_fixed_channels_have_a_lock(self):
         bot = await self.begin()
         menu, board = bot.store.state['menu'], await bot.board()

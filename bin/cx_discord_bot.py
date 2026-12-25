@@ -956,6 +956,7 @@ class Bot:
                 if name:  # A name that the owner chose stays.
                     self.spawn(self.patiently(lambda identity=identity, name=name: self.rest.request('PATCH', f'/channels/{identity}', dict(name=name)), True))
             await self.tidy_menu()
+            self.spawn(self.place_fixed())
             for channel, record in list(state['channels'].items()):
                 if channel not in channels:
                     await self.forget(channel)
@@ -969,6 +970,19 @@ class Bot:
                     if (channels[channel].get('topic') or '') != self.topic(record):
                         self.spawn(self.label(channel))
             self.menu_changed()
+
+    async def place_fixed(self):
+        """Put the fixed channels first, once. After that, the owner decides about the order."""
+        state = self.store.state
+        fixed = [identity for identity in (state['menu'], state.get('board')) if identity]
+        if state.get('placed') == fixed:
+            return
+        children = [item for item in await self.rest.request('GET', f'/guilds/{self.guild}/channels') if item.get('parent_id') == state['category']]
+        rest = sorted((item for item in children if item['id'] not in fixed), key=lambda item: (item.get('position', 0), int(item['id'])))
+        order = fixed + [item['id'] for item in rest]
+        await self.rest.request('PATCH', f'/guilds/{self.guild}/channels', [dict(id=identity, position=index) for index, identity in enumerate(order)])
+        state['placed'] = fixed
+        self.store.save()
 
     async def tidy_menu(self):
         """The menu channel holds the menu and nothing else. Only the bot's own posts are removed."""
@@ -999,6 +1013,7 @@ class Bot:
                 state['board'] = (await self.create_channel(dict(name=BOARD, type=0, parent_id=state['category'], position=1, topic=(
                     'One card per issue workflow. Each card is updated in place.'))))['id']
                 self.store.save()
+                self.spawn(self.place_fixed())
         return state['board']
 
     def private(self, channel):
