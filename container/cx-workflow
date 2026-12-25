@@ -1396,7 +1396,7 @@ async function prepareIssue(state, backend, signal) {
   save(state);
 }
 
-async function run(id) {
+async function run(id, requestMerge) {
   if(fs.existsSync(path.join(location(id),'host-restart.json')))throw Error('Workflow service restarted; explicit recover --reconciled is required');
   assertIdentity(read(id));
   privateDir(root());privateDir(location(id));
@@ -1436,7 +1436,7 @@ async function run(id) {
   try {
     prepareWorkflowTemp(state);
     state.consumer = process.pid;state.consumerIdentity=parentDelivery.processIdentity();save(state);
-    if(state.brief.github){backend=createBackend({execute,git,save,journal,enqueue,redact,signal:stop.signal,shouldStop:()=>{if(fs.existsSync(path.join(location(id),'control.json'))){stop.abort();return true;}return false;}});backend.initialize(state);}
+    if(state.brief.github){backend=createBackend({requestMerge,execute,git,save,journal,enqueue,redact,signal:stop.signal,shouldStop:()=>{if(fs.existsSync(path.join(location(id),'control.json'))){stop.abort();return true;}return false;}});backend.initialize(state);}
     if (state.preset && !state.preset.posted) {
       await prepareIssue(state, backend, stop.signal);
       if (state.status !== 'ready') return state;
@@ -1613,7 +1613,61 @@ async function run(id) {
   }
   return state;
 }
-async function dispatchChild(batch, row, saveBatch, stopping) {
+// The kernel releases the lease on process death. The last owner stays
+// durable so a pending server-side transaction outlives the lease.
+async function withMergeLease(repository, id, merge, batch) {
+  const key = createHash('sha256').update(repository.toLowerCase()).digest('hex');
+  const file = path.join(root(), 'merge-' + key);
+  const fd = fs.openSync(file + '.lock', 'a', 0o600);
+  try {
+    const lock = spawnSync('flock', ['-n', '3'], {stdio:['ignore','ignore','ignore',fd]});
+    if (lock.status === 1) return null;
+    if (lock.status !== 0) throw Error('Cannot acquire repository merge lock');
+    if (fs.existsSync(file)) {
+      const owner = read(JSON.parse(fs.readFileSync(file, 'utf8')).id);
+      if (owner.github?.intent?.kind === 'merge') {
+        // A child lock file alone survives SIGKILL. Require a live batch
+        // consumer as well, or direct the owner to explicit reconciliation.
+        const live = owner.batchId === batch?.id
+          ? batch?.plan.some(row => row.workflowId === owner.id && row.outcome === 'running')
+          : /^[a-f0-9-]{36}$/.test(owner.batchId) && spawnSync('flock',
+              ['-n','-E','75',path.join(root(),'batches',owner.batchId,'consumer.lock'),'true'],
+              {stdio:'ignore'}).status === 75;
+        if (!live || !owner.github.intent.request || owner.status === 'needs-recovery' ||
+            !fs.existsSync(path.join(location(owner.id),'consumer.lock')))
+          throw Error('Reconcile pending repository merge for ' + owner.id);
+        return null;
+      }
+    }
+    atomic(file, {id});
+    return await merge();
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function mergeScheduler(batch, stopping) {
+  let tail = Promise.resolve();
+  return (state, merge, signal) => {
+    const row = batch.plan.find(item => item.workflowId === state.id);
+    if (!row || state.batchId !== batch.id || state.github.repository !== batch.github.repository ||
+        row.dependencies.some(n => !batch.plan.some(other => other.issue === n && other.outcome === 'merged')))
+      throw Error('Ineligible batch merge request');
+    const task = tail.then(async () => {
+      while (!stopping() && !signal?.aborted) {
+        if (fs.existsSync(path.join(location(state.id),'control.json'))) return false;
+        const result = await withMergeLease(batch.github.repository, state.id, merge, batch);
+        if (result !== null) return result;
+        await new Promise(resolve => setTimeout(resolve, 500));
+      }
+      return false;
+    });
+    tail = task.catch(() => {});
+    return task;
+  };
+}
+
+async function dispatchChild(batch, row, saveBatch, stopping, requestMerge) {
   delete row.finished;
   try {
     if (!row.workflowId || (row.reservation &&
@@ -1637,7 +1691,7 @@ async function dispatchChild(batch, row, saveBatch, stopping) {
           .some(name => fs.existsSync(path.join(location(state.id), name)))) {
       row.outcome = 'needs-recovery';
     } else {
-      if (['ready', 'waiting'].includes(state.status)) result = await run(state.id);
+      if (['ready', 'waiting'].includes(state.status)) result = await run(state.id, requestMerge);
       row.outcome = ['initializing', 'interrupted', 'needs-recovery'].includes(result.status) ? 'needs-recovery' :
         result.github?.merge?.commit ? 'merged' : result.status;
       row.status = result.status;
@@ -1672,7 +1726,7 @@ async function dispatchSequential(batch, saveBatch, stopping) {
       row.outcome = 'skipped';
       row.unmerged = unmet;
     } else {
-      await dispatchChild(batch, row, saveBatch, stopping);
+      await dispatchChild(batch, row, saveBatch, stopping, mergeScheduler(batch, stopping));
       if (stopping()) return;
     }
     if (row.outcome === 'needs-recovery') {
@@ -1773,11 +1827,12 @@ async function issueBatch(args) {
       process.on('SIGINT', interrupt);
       try {
         if (batch.parallel) {
+          const requestMerge = mergeScheduler(batch, () => stopping);
           await preset.schedule(batch, {
-            // Keep publication serialized until batch merge arbitration is available.
+            // Keep publication serialized until branch catch-up is available.
             limit: 1,
             save: saveBatch, stopping: () => stopping, tokens: measuredTokens,
-            launch: row => dispatchChild(batch, row, saveBatch, () => stopping),
+            launch: row => dispatchChild(batch, row, saveBatch, () => stopping, requestMerge),
             overloaded: () => os.loadavg()[0] >= os.cpus().length,
             wait: () => new Promise(resolve => setTimeout(resolve, 2000))
           });
@@ -2158,5 +2213,5 @@ async function main(args, dispatch) {
   }
   throw Error('Unknown workflow command');
 }
-module.exports={failedRequired,reviewRecord,reviewIssue,nativeOutput,cleanupSuccess,withShutdownGuard,redact,shortTemp,actionTiming,checkTiming,nativeFailure,environState,stopLeftovers,batchArguments,captureIdentity,validateBrief,prompt,accept,enqueue,native,capabilities,execute,groupAlive,run,main,revisionUI,briefDigest};
+module.exports={withMergeLease,mergeScheduler,failedRequired,reviewRecord,reviewIssue,nativeOutput,cleanupSuccess,withShutdownGuard,redact,shortTemp,actionTiming,checkTiming,nativeFailure,environState,stopLeftovers,batchArguments,captureIdentity,validateBrief,prompt,accept,enqueue,native,capabilities,execute,groupAlive,run,main,revisionUI,briefDigest};
 if(require.main===module)main(process.argv.slice(2)).catch(error=>{console.error('cx-workflow: '+(process.argv[2]==='revision-ui'?'Sessions revision unavailable; inspect/reconcile before a fresh preview':redact(error.message)));process.exitCode=1;});

@@ -69,11 +69,18 @@ Batch records live under
 `batches/ID` in the private workflow home. The dispatcher uses Linux `flock`
 to exclude a second writer.
 
+For batch PRs the coordinator requests a regular merge after acceptance.
+Resume through the batch dispatcher to grant a merge. It checks the
+reviewed head, required checks and current default branch under a repository
+lock shared by batches in the same workflow home. If another merge has an
+unknown outcome, reconcile the workflow named in the error before resuming.
+A stale branch also stops the merge.
+
 ### Parallel Dispatch Preview
 
 `cx-workflow issues 40 41 42 --parallel --max 2 --budget 200000 --authorize`
 saves the requested concurrency and token limit with the plan. The current
-preview still limits execution to one child until batch merge coordination
+preview still limits execution to one child until branch catch-up
 is available. Without `--parallel`, dispatch remains sequential with the
 recovery behavior above.
 

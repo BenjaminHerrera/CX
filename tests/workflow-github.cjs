@@ -4,7 +4,7 @@ const assert=require('node:assert/strict');
 const {createBackend,validateGitHub,parseResponse,ghTransport,closingReferences}=require('../container/cx-workflow-github.cjs');
 const {randomUUID}=require('node:crypto');
 const a='a'.repeat(40),b='b'.repeat(40),c='c'.repeat(40),uuid='11111111-1111-1111-1111-111111111111';
-function fixture({existing=true,head=a}={}){
+function fixture({existing=true,head=a,requestMerge}={}){
  const state={id:randomUUID(),revision:1,base:b,coordinator:uuid,active:{phase:'review'},worktree:'/fixture',implemented:true,pending:[],seen:[],checks:[],brief:{actions:['implement','check','push','draft-pr','merge'],github:{repository:'owner/repo',branch:'feature/task',baseBranch:'main',pr:existing?7:undefined,issue:25,title:'Fix the Parser',body:'Refs #25',requiredChecks:[{context:'ci',appId:10}]}}};
  const world={remote:existing?head:null,local:head,pr:existing,title:'Fix the Parser',body:'Refs #25',draft:false,merged:false,attempt:1,runStatus:'completed',runConclusion:'success',checkStatus:'completed',checkConclusion:'success',checkApp:10,feedback:[],requiredApp:10,queue:false,async:'immediate',issueClosed:false,requests:[],saves:[],fail:null,pushes:0,commitMessage:'Refs #25'};
  const save=()=>world.saves.push(structuredClone(state));
@@ -17,7 +17,8 @@ function fixture({existing=true,head=a}={}){
    if(pathname.endsWith('/git/ref/heads/feature%2Ftask'))return world.remote?response(200,{object:{sha:world.remote}}):response(404,{});
    if(pathname.endsWith('/branches/main/protection'))return response(200,{required_status_checks:{checks:[{context:'ci',app_id:world.requiredApp}]}});
    if(pathname.endsWith('/rules/branches/main'))return response(200,[{type:'required_status_checks',parameters:{required_status_checks:[{context:'ci',integration_id:world.requiredApp}]}},...(world.queue?[{type:'merge_queue'}]:[])]);
-   if(pathname.endsWith('/branches/main'))return response(200,{protected:true});
+   if(pathname==='/repos/owner/repo')return response(200,{default_branch:'main'});
+   if(pathname.endsWith('/branches/main'))return response(200,{name:'main',commit:{sha:world.tip||b},protected:true});
    if(pathname.endsWith('/status'))return response(200,{sha:world.remote,state:'success'});
    if(pathname.endsWith('/statuses'))return response(200,[]);
    if(pathname.endsWith('/check-runs')&&world.denied)return response(403,{});
@@ -40,7 +41,7 @@ function fixture({existing=true,head=a}={}){
   throw Error('Unexpected fake GitHub operation '+method+' '+url);
  }
  const execute=async()=>{assert(state.github.intent);world.pushes++;world.remote=world.local;if(world.throwPush)throw Error('lost push response');return {code:0,out:''};};
- const backend=createBackend({request,execute,git,save,journal(s,kind,data){(world.events||=[]).push({kind,data});},enqueue,redact:text=>text});
+ const backend=createBackend({requestMerge,request,execute,git,save,journal(s,kind,data){(world.events||=[]).push({kind,data});},enqueue,redact:text=>text});
  const approve=()=>backend.advance(state,{head:world.local,completeIssue:state.brief.github.completeIssue===true},{role:'coordinator',localAccept(s,d,h){assert.equal(d.head,h);assert(!s.pending.length);s.accepted={head:h,revision:s.revision,coordinator:s.coordinator};s.status='completed';}});
  const consume=()=>{state.pending=[];state.active={phase:'review'};};
  return {state,world,backend,approve,consume,request};
@@ -180,6 +181,53 @@ if(require.main===module)(async()=>{
 // Simulated owners and their children must use only the fixture's workflow bindings.
 for(const key of Object.keys(process.env))if(key.startsWith('CX_WORKFLOW_'))delete process.env[key];
 const args=process.argv.slice(2);if(args.length){assert(args.length===2&&args[0]==='--group'&&['baseline','write-crash','merge-crash'].includes(args[1]),'Usage: node tests/workflow-github.cjs [--group baseline|write-crash|merge-crash]');selectedGroup=args[1];}
+await test('batch merges need a durable request, scheduler grant and current base',async()=>{
+ for(const mode of ['standalone','stale','changed','current']){
+  const f=fixture({requestMerge:mode==='standalone'?undefined:async(state,merge)=>{
+   assert.equal(f.world.saves.at(-1).github.mergeRequest.head,a);
+   assert(!f.world.merged);
+   if(mode==='stale')f.world.tip=c;
+   if(mode==='changed')f.world.checkConclusion='failure';
+   return merge();
+  }});
+  f.state.batchId=randomUUID();
+  await f.backend.reconcile(f.state);
+  if(mode==='standalone')await assert.rejects(f.approve(),/batch scheduler/);
+  else if(mode==='stale')await assert.rejects(f.approve(),/stale default/);
+  else await f.approve();
+  assert.equal(f.world.merged,mode==='current');
+ }
+});
+await test('repository lease survives contention and fences an interrupted merge intent',async()=>{
+ const fs=require('node:fs'),path=require('node:path'),{spawnSync}=require('node:child_process');
+ const runtime=require('../container/cx-workflow');
+ const home=fs.mkdtempSync(path.join(require('node:os').tmpdir(),'cx-lease-'));
+ const prior=process.env.CX_WORKFLOW_HOME;
+ process.env.CX_WORKFLOW_HOME=home;
+ try{
+  const id=randomUUID(), repo='owner/repo', state={id,github:{}};
+  fs.mkdirSync(path.join(home,id));
+  const save=()=>fixtureAtomic(path.join(home,id,'state.json'),state);
+  save();
+  const code=`require(${JSON.stringify(require.resolve('../container/cx-workflow'))})
+    .withMergeLease('Owner/Repo','${id}',async()=>process.kill(process.pid,'SIGKILL'))
+    .then(result=>process.exitCode=result===null?0:1)`;
+  const compete=()=>spawnSync(process.execPath,['-e',code],{timeout:5000});
+  await runtime.withMergeLease(repo,id,async()=>{assert.equal(compete().status,0);return true;});
+  assert.equal(compete().signal,'SIGKILL');
+  assert.equal(await runtime.withMergeLease(repo,id,async()=>true),true);
+  state.github.intent={kind:'merge'};
+  save();
+  await assert.rejects(runtime.withMergeLease(repo,id,async()=>assert.fail()),/Reconcile pending/);
+  state.github.intent=null;
+  save();
+  assert.equal(await runtime.withMergeLease(repo,id,async()=>true),true);
+ }finally{
+  if(prior===undefined)delete process.env.CX_WORKFLOW_HOME;
+  else process.env.CX_WORKFLOW_HOME=prior;
+  fs.rmSync(home,{recursive:true,force:true});
+ }
+});
 await test('review-only publication checks the unchanged base but refuses to push it',async()=>{
  const f=await remoteCrashFixture('push','review-only');let running;
  try{

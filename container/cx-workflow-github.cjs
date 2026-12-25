@@ -68,8 +68,9 @@ function requestClass(method,url){
   return {name:'read',permission:null};
 }
 function rejection(method,url,status){const {name,permission}=requestClass(method,url);return 'GitHub '+name+' rejected ('+status+')'+([403,404].includes(status)&&permission?'; needs '+permission:'')+'; reconcile permissions, authentication or server state';}
-function createBackend({execute,git,save,journal,enqueue,redact=value=>value,request=ghTransport(execute),signal,shouldStop=()=>false}){
+function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=value=>value,request=ghTransport(execute),signal,shouldStop=()=>false}){
   let writingState;
+  const grant = Symbol('batch merge grant');
   async function api(method,url,body,options={}){
     if(signal?.aborted||shouldStop())throw Error('Workflow stopped before GitHub request');
     if(method!=='GET'&&!writingState)throw Error('GitHub writes require a durable coordinator intent');
@@ -207,7 +208,7 @@ function createBackend({execute,git,save,journal,enqueue,redact=value=>value,req
     if(pr&&Buffer.byteLength(pr.body||'')>32768)throw Error('PR body exceeds focused metadata limit');
     const snapshot={head,title:pr?.title||null,body:pr?redact(pr.body||''):null,pr:g.pr,url:pr?.html_url||null,base:pr?.base?.sha||null,draft:pr?.draft??null,merged:!!pr?.merged,mergeCommit:pr?.merge_commit_sha||null,state:pr?.state||null,mergeable:pr?.mergeable_state||null,nodeId:pr?.node_id||null,checks:evidence,feedbackGeneration};
     const fingerprint=digest({head,title:snapshot.title,body:snapshot.body,state:snapshot.state,base:snapshot.base,checks:evidence?.generation,feedbackGeneration});
-    if(g.snapshot&&g.fingerprint!==fingerprint){state.accepted=null;g.review=null;g.snapshotSequence=(g.snapshotSequence||0)+1;enqueue(state,{source:'github',target:g.repository,event:'metadata',deliveryId:'metadata:'+g.snapshotSequence+':'+fingerprint,data:snapshot});}
+    if(g.snapshot&&g.fingerprint!==fingerprint){state.accepted=null;g.review=null;delete g.mergeRequest;g.snapshotSequence=(g.snapshotSequence||0)+1;enqueue(state,{source:'github',target:g.repository,event:'metadata',deliveryId:'metadata:'+g.snapshotSequence+':'+fingerprint,data:snapshot});}
     if(g.expectedRemote===undefined)g.expectedRemote=head;
     if(evidence&&evidence.generation!==g.snapshot?.checks?.generation)
       journal(state,'github-checks',{head,source:evidence.source,successful:evidence.successful});
@@ -340,7 +341,7 @@ function createBackend({execute,git,save,journal,enqueue,redact=value=>value,req
     if(g.snapshot.draft){await write(state,'ready',{head:decision.head},()=>api('POST','graphql',{query:'mutation($id:ID!){markPullRequestReadyForReview(input:{pullRequestId:$id}){pullRequest{id isDraft}}}',variables:{id:g.snapshot.nodeId}}));}
     return finish(state,{role});
   }
-  async function finish(state,{role='implementer'}={}){
+  async function finish(state,{role='implementer',authority}={}){
     coordinator(state,role);requireAction(state,'merge');const g=state.github,review=g.review||g.intent?.payload?.review;if(g.intent){if(g.intent.kind!=='merge')throw Error('Unreconciled GitHub write blocks merge');if(!await reconcileIntent(state)){await reconcile(state);state.status='waiting';save(state);return false;}}if(!review)return false;
     await reconcile(state);
     if(g.snapshot.merged&&g.merge?.head===review.head){
@@ -358,6 +359,32 @@ function createBackend({execute,git,save,journal,enqueue,redact=value=>value,req
     if(g.snapshot.state!=='open'||g.snapshot.draft||g.snapshot.mergeable!=='clean'){state.status='waiting';save(state);return false;}
     if(closingReferences(git(state.worktree,['log','--format=%B',state.base+'..'+review.head])))throw Error('Implementation commits contain automatic issue-closing references');
     const method=state.brief.github.mergeMethod||'merge';
+    if (state.batchId) {
+      if (method !== 'merge') throw Error('Batch workflows require regular merges');
+      if (authority !== grant) {
+        if (!requestMerge) throw Error('Resume the batch scheduler to merge this workflow');
+        const request = g.mergeRequest = {head:review.head, revision:state.revision,
+          fingerprint:review.fingerprint, pr:g.pr, at:review.at};
+        state.status = 'waiting';
+        save(state);
+        // Re-enter all exact-head gates under the scheduler's repository lease.
+        return requestMerge(state, async () => {
+          if (request !== g.mergeRequest || review !== g.review)
+            throw Error('Batch review changed while waiting for merge');
+          return finish(state, {role, authority:grant});
+        }, signal);
+      }
+      const repository = await api('GET', base(state));
+      if (repository.default_branch !== g.baseBranch) throw Error('Default branch changed');
+      const branch = await api('GET', base(state)+'/branches/'+encodeURIComponent(g.baseBranch));
+      const tip = branch.commit?.sha;
+      if (branch.name !== g.baseBranch || !fullSha(tip) || tip !== g.snapshot.base)
+        throw Error('Batch merge refused stale default branch');
+      git(state.worktree,['merge-base','--is-ancestor',tip,review.head]);
+      if (state.pending.length || g.review !== review) {
+        state.status='ready';state.next='review';save(state);return false;
+      }
+    }
     const payload={sha:review.head,merge_method:method,merge_action:'direct_merge',bypass_rules:false};
     if(method!=='rebase'){
       const title=g.snapshot.title;
