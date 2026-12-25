@@ -315,6 +315,13 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
         assert.equal(state().github.intent.payload.issue, 41);
         assert.equal(fs.existsSync(env.POST+'.40'), false);
         env.LOSE_REPLY = '0';
+        const comment = env.POST + '.41';
+        fs.renameSync(comment, comment + '.hidden');
+        assert.match(launch('--resume', id).stderr, /Unconfirmed dispatch plan/);
+        assert.equal(fs.existsSync(comment), false);
+        assert.equal(state().github.intent.payload.issue, 41);
+        fs.renameSync(comment + '.hidden', comment);
+        assert.match(launch('--resume', id, '--parallel').stderr, /Use --resume/);
         for (let attempt = 0; attempt < 2; attempt++) {
           const resumed = launch('--resume', id);
           assert.equal(resumed.status, 0, resumed.stderr);

@@ -325,7 +325,7 @@ function dispatchPlan(items) {
 function batchComment(batch, row) {
   const refs = numbers => numbers.map(n => '#' + n).join(', ');
   return [
-    'CX dispatch plan for #' + row.issue + ' · ' + (batch.dryRun ? 'plan only' : 'stop at ' + row.stopAt),
+    'CX dispatch plan for #' + row.issue + ' · ' + (batch.dryRun ? 'plan only · ' : '') + 'stop at ' + row.stopAt,
     'Sequential (limit 1): ' + refs(batch.plan.map(r => r.issue)) + '.',
     row.dependencies.length && 'Requires merge of ' + refs(row.dependencies) + ' or this issue is skipped.',
     row.overlaps.length && 'Waits for likely file overlap with ' + refs(row.overlaps) + '.',
