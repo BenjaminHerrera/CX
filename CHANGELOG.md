@@ -2,6 +2,25 @@
 
 # 📜 Changelog
 
+<a id="unreleased"></a>
+
+## 🚧 Unreleased
+
+### ✨ New
+
+- Use CX from your phone through your own private Discord bot. Every open
+  conversation has a channel, and a menu lists the rest. Answer questions, stop
+  work, rename, archive and start issue workflows. Set it up with
+  `cx discord setup`. See [CX on Your Phone](docs/DISCORD.md).
+- Switch between phone and computer in the same conversation. Only one side can
+  have it open: a terminal gets an idle conversation back from Discord, and
+  Discord can take over from a terminal.
+
+### 🔧 Changed
+
+- CX records the project and account of the conversations that you open in
+  `data/conversations/`.
+
 <a id="240"></a>
 
 ## 🚀 2.4.0 — 2026-12-25

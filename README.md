@@ -37,6 +37,7 @@ uses Slurm, or takes a GitHub issue all the way to a merged pull request.
 | 💬 **One menu for every conversation** | Name, search, archive, resume and switch between Codex and Claude sessions. |
 | 👤 **Separate accounts** | Keep personal and work logins apart, each with its own settings. |
 | 🤖 **From issue to merge** | Hand over a GitHub issue. One agent implements it, another reviews it, and CX merges after your checks pass. |
+| 📱 **CX on your phone** | Continue conversations from Discord with your own private bot. |
 | 🌐 **Remote servers** | Run commands over SSH, browse server files and use Slurm CPU or GPU sessions. |
 | 🔧 **Tools that stay** | Install tools once per project, or share environments and downloads across projects. |
 
@@ -132,6 +133,7 @@ stop after the plan, or `--stop-at draft-pr` to merge yourself. See
 |---|---|
 | Install CX and run a first session | [Getting Started](docs/GETTING-STARTED.md) |
 | Find, archive, resume or rename conversations | [Sessions](docs/SESSIONS.md) |
+| Use CX from your phone | [CX on Your Phone](docs/DISCORD.md) |
 | Bring in existing Codex or Claude conversations | [Import Native Sessions](docs/IMPORTING.md) |
 | Share files and keep tools between runs | [Workspaces and Environments](docs/WORKSPACES.md) |
 | Work on a server | [SSH and Remote Files](docs/SSH.md) |

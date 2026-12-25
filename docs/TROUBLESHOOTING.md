@@ -279,6 +279,23 @@ and use `srun` or your site's method. See
 | `No workflow … in this project's registry` | Use the full ID, and run the command from the project where the workflow started. If a conversation started it, use `cx-workflow` in a session of that project |
 | The workflow stopped when you exited CX | CX pauses workflows that you started from a conversation. Resume them with `cx workflows resume ID /path/to/project` |
 
+<a id="discord-bot"></a>
+
+## 📱 Discord Bot
+
+Run `cx discord status` and `cx discord logs` first.
+
+| Symptom | What to do |
+|---|---|
+| The bot stops with *Discord rejected the bot token* | Reset the token in the developer portal and run `cx discord setup` |
+| The menu hides your conversations | Add their project with `cx discord add PROJECT`. Open an older conversation once in a terminal so that CX learns its project |
+| The terminal says *This conversation is working in Discord* | Wait until it finishes or tap **Stop** there |
+| A new channel name does not appear | Discord limits renames. The bot applies the last one as soon as Discord allows it |
+| The bot stops when you sign out | Run `loginctl enable-linger` and `cx discord enable` |
+
+See [CX on Your Phone](DISCORD.md#when-something-goes-wrong) for the messages in
+Discord.
+
 <a id="ask-for-help"></a>
 
 ## 🆘 Ask for Help
