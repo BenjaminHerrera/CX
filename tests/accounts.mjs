@@ -131,6 +131,25 @@ check('batch launcher detaches the host, resumes in the same project and renders
   const killedState=JSON.parse(fs.readFileSync(path.join(store,killed,'state.json')));
   assert.ok(killedState.consumer && !killedState.idleStop);
   assert.ok(fs.existsSync(path.join(store,killed,'consumer.lock')));
+  const idle=JSON.parse(fs.readFileSync(path.join(store,'batches',id,'state.json'))).plan[0].workflowId;
+  const dir=path.join(store,idle),tree=path.join(dir,'worktree'),context=path.join(dir,'issue.json');
+  const before=fs.readFileSync(path.join(dir,'state.json'),'utf8');
+  const refused=()=>{
+    const result=resume('continue');
+    assert.equal(result.status,0,result.stderr);
+    assert.ok(result.stderr.includes('cx workflows recover '+idle+' --reconciled'),result.stderr);
+    assert.doesNotMatch(result.stderr,/Continued idle issue/);
+    assert.equal(fs.readFileSync(path.join(dir,'state.json'),'utf8'),before);
+    assert.doesNotMatch(fs.readFileSync(path.join(dir,'events.jsonl'),'utf8'),/batch-idle-resume/);
+  };
+  fs.renameSync(context,context+'.saved');
+  refused();
+  fs.renameSync(context+'.saved',context);
+  fs.renameSync(tree,tree+'.moved');
+  fs.symlinkSync(tree+'.moved',tree);
+  refused();
+  fs.unlinkSync(tree);
+  fs.renameSync(tree+'.moved',tree);
   const continued=resume('continue');
   assert.equal(continued.status,0,continued.stderr);
   assert.match(continued.stderr,/Continued idle issue #40/);

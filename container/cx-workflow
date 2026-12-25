@@ -1558,6 +1558,32 @@ async function catchUp(state, signal, executeGit = execute) {
   save(state);
 }
 
+function presetEvidence(state) {
+  const {id,worktree:tree,brief:{repository,task}} = state;
+  const dir = location(id);
+  const common = cwd => fs.realpathSync(path.resolve(cwd,git(cwd,['rev-parse','--git-common-dir'])));
+  const repo = common(repository);
+  const ownership = path.join(root(),'task-'+createHash('sha256').update(repo+'\0'+task).digest('hex'));
+  if (!fs.lstatSync(ownership).isFile() || fs.readFileSync(ownership,'utf8') !== id ||
+      tree !== path.join(dir,'worktree') || fs.realpathSync(tree) !== tree ||
+      !fs.lstatSync(path.join(tree,'.git')).isFile() || common(tree) !== repo ||
+      git(tree,['symbolic-ref','HEAD']) !== 'refs/heads/cx-workflow/'+id ||
+      !git(repository,['worktree','list','--porcelain','-z']).split('\0').includes('worktree '+tree))
+    throw Error('Issue checkout ownership changed');
+
+  const file = path.join(dir,'issue.json');
+  const stat = fs.lstatSync(file);
+  if (!stat.isFile() || stat.size > 256*1024) throw Error('Invalid issue file');
+  const context = JSON.parse(fs.readFileSync(file,'utf8'));
+  if (typeof context?.title !== 'string' || !context.title.trim() || typeof context.body !== 'string' ||
+      !Array.isArray(context.comments) || context.comments.some(c => typeof c?.body !== 'string') ||
+      !context.documents || typeof context.documents !== 'object' || Array.isArray(context.documents) ||
+      Object.values(context.documents).some(text => typeof text !== 'string') ||
+      (context.blockers !== undefined && (!Array.isArray(context.blockers) || !context.blockers.every(Number.isSafeInteger))))
+    throw Error('Invalid issue context');
+  return parentDelivery.hash(JSON.stringify(context));
+}
+
 // A signal alone is not a checkpoint. Only a drained runner can seal one.
 function idleEvidence(state) {
   const g = state.github;
@@ -1566,19 +1592,12 @@ function idleEvidence(state) {
       g.writes.some(write => !['confirmed','rejected'].includes(write.outcome)) ||
       state.sessions?.some(row => ['running','starting'].includes(row.status)) || markedChildren(state))
     throw Error('Workflow has unresolved work');
+  const issue = state.preset && presetEvidence(state);
   assertNoGitLocks(state);
   const head = git(state.worktree,['rev-parse','HEAD']);
   if (head !== (state.currentHead || state.accepted?.head || state.base) ||
       git(state.worktree,['status','--porcelain','--untracked-files=all']))
     throw Error('Worktree changed');
-  if (state.preset) {
-    const repository = state.brief.repository;
-    const common = fs.realpathSync(path.resolve(repository,git(repository,['rev-parse','--git-common-dir'])));
-    const ownership = path.join(root(),'task-'+createHash('sha256').update(common+'\0'+state.brief.task).digest('hex'));
-    if (!fs.lstatSync(ownership).isFile() || fs.readFileSync(ownership,'utf8') !== state.id ||
-        state.worktree !== path.join(location(state.id),'worktree'))
-      throw Error('Issue ownership changed');
-  }
   const claims = [];
   const history = historyRoot(state);
   if (history) {
@@ -1594,7 +1613,7 @@ function idleEvidence(state) {
     }
     if (expected.size) throw Error('Missing native claim');
   }
-  return {head,branch:git(state.worktree,['branch','--show-current']),revision:state.revision,
+  return {...(issue && {issue}),head,branch:git(state.worktree,['branch','--show-current']),revision:state.revision,
     digest:parentDelivery.hash(JSON.stringify([state.batchId,state.worktree,state.sessions,claims,state.accepted,g.review]))};
 }
 

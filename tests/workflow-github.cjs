@@ -236,6 +236,15 @@ async function hostBatch(args,mode){
   await f.backend.reconcile(state);
   state.pending=[];
   fs.mkdirSync(path.join(store,state.id),{mode:0o700});
+  if(mode==='stop'){
+   state.worktree=path.join(store,state.id,'worktree');
+   git('worktree','add','-q','-b','cx-workflow/'+state.id,state.worktree,head);
+   state.preset={posted:true,plan:{sources:{}}};
+   state.brief.task='issue-40';
+   const ownership=require('node:crypto').createHash('sha256').update(path.join(repo,'.git')+'\0'+state.brief.task).digest('hex');
+   fs.writeFileSync(path.join(store,'task-'+ownership),state.id);
+   fixtureAtomic(path.join(store,state.id,'issue.json'),{title:'Fixture',body:'',comments:[],documents:{}});
+  }
   fixtureAtomic(path.join(store,state.id,'state.json'),state);
   batch.plan.push({issue,workflowId:state.id,outcome:'waiting',dependencies:[],overlaps:[]});
   fixtureAtomic(batchFile,batch);
