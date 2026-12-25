@@ -1,8 +1,10 @@
-# Changelog
+<a id="changelog"></a>
+
+# 📜 Changelog
 
 <a id="240"></a>
 
-## 🚀 2.4.0 — RELEASE_DATE
+## 🚀 2.4.0 — 2026-12-25
 
 Hand a GitHub issue to CX and get back a reviewed, merged pull request. This
 release adds issue workflows, shared environments and downloads, and safer
@@ -55,6 +57,9 @@ installs. CX is now available under the MIT license.
   `./install.sh --keep-backups N` or `--keep-backups all`.
 - Project and shared environments stay on `PATH` in Codex and Claude command
   shells.
+- Every guide in the [handbook](docs/README.md) is rewritten around what you want
+  to do. Issue workflows have a guide and a separate reference. Links to older
+  sections still work.
 
 ### 🐛 Fixed
 
@@ -88,7 +93,9 @@ installs. CX is now available under the MIT license.
 - Plan and usage limits of your Codex or Claude account still apply. Parallel
   runs use them up faster.
 
-## 2.3.0 — 2026-12-04
+<a id="230--2026-12-04"></a>
+
+## 📦 2.3.0 — 2026-12-04
 
 - Add CX-22 session archiving and retrieval. Use `a` to archive
   stopped conversations, `u` to restore only, and Enter to restore and resume.
@@ -105,7 +112,9 @@ installs. CX is now available under the MIT license.
   SSH, in installed and portable editions through owner-reported acceptance.
   See the [CX-22 validation record](docs/MAINTAINING.md#cx-22-archive-and-routing-validation).
 
-## 2.2.1 — 2026-11-24
+<a id="221--2026-11-24"></a>
+
+## 📦 2.2.1 — 2026-11-24
 
 - Match ordinary fresh Claude sessions to their history rows using a native
   session UUID, so switching back restores the running process and draft.
@@ -114,7 +123,9 @@ installs. CX is now available under the MIT license.
   Claude assistant is open. Remove the selected row from CX immediately, queue
   disk cleanup until Claude writers exit, and preserve updates to shared indexes.
 
-## 2.2.0 — 2026-11-23
+<a id="220--2026-11-23"></a>
+
+## 📦 2.2.0 — 2026-11-23
 
 - Teach Codex and Claude startup prompts when and how to use `cx-watch`,
   including independent remote polling, background monitors and restart state.
@@ -150,7 +161,9 @@ installs. CX is now available under the MIT license.
   authentication. See [GitHub CLI setup](docs/ACCOUNTS.md#github-cli-access)
   and [PR #19](https://github.com/BenjaminHerrera/CX/pull/19).
 
-## 2.1.3 — 2026-11-21
+<a id="213--2026-11-21"></a>
+
+## 📦 2.1.3 — 2026-11-21
 
 - Fix [CX-15](https://github.com/BenjaminHerrera/CX/issues/15) by keeping Codex
   history paths stable across Sessions launches. Repair old menu paths when
@@ -159,7 +172,9 @@ installs. CX is now available under the MIT license.
   remain visible. Verified that the same conversation appears across two fresh
   Sessions helper containers on the Docker host.
 
-## 2.1.2 — 2026-11-21
+<a id="212--2026-11-21"></a>
+
+## 📦 2.1.2 — 2026-11-21
 
 - Fix [CX-13](https://github.com/BenjaminHerrera/CX/issues/13) by making the
   root-owned SSH MCP adapter readable by the session user, even when source
@@ -171,13 +186,17 @@ installs. CX is now available under the MIT license.
   native `ssh_status` calls through Codex and Claude against a simulated bridge.
   See the [CX-13 validation record](docs/MAINTAINING.md#cx-13-validation-target-v212).
 
-## 2.1.1 — 2026-11-16
+<a id="211--2026-11-16"></a>
+
+## 📦 2.1.1 — 2026-11-16
 
 - Size the Sessions metadata column to the longest metadata in the filtered
   list, reducing excess padding while keeping separators aligned across pages.
   Narrow layouts still reserve room for session names.
 
-## 2.1.0 — 2026-11-16
+<a id="210--2026-11-16"></a>
+
+## 📦 2.1.0 — 2026-11-16
 
 - Style Help Menu after the alias reference, with a yellow banner, section rules,
   shortcut badges with one space on each side and aligned descriptions. List
@@ -189,7 +208,9 @@ installs. CX is now available under the MIT license.
 - Standardize headers as VIEW[/account]  --  Ctrl-] ?: Help Menu. Move other
   shortcut hints into help and show notices/history offsets separately.
 
-## 2.0.1 — 2026-11-16
+<a id="201--2026-11-16"></a>
+
+## 📦 2.0.1 — 2026-11-16
 
 - Switch Sessions immediately on Enter while preserving the previous assistant
   process, saved screen and draft; restore running sessions without replaying
@@ -269,7 +290,9 @@ installs. CX is now available under the MIT license.
 - Document manual GitHub protection setup; remove the one-time setup script
   and ruleset payload from the repository and distribution archives.
 
-## 1.2.1 — 2026-11-09
+<a id="121--2026-11-09"></a>
+
+## 📦 1.2.1 — 2026-11-09
 
 - Add `cx --setup-slurm SSH_ALIAS --shared-dir /path` for per-server shared
   tracker directories and remote hook installation. Save settings separately
@@ -293,7 +316,9 @@ installs. CX is now available under the MIT license.
 cx. The image must be rebuilt for the new MCP tools. See
 [upgrade instructions](docs/INSTALL.md#upgrading-to-121).
 
-## 1.2.0 — 2026-11-09
+<a id="120--2026-11-09"></a>
+
+## 📦 1.2.0 — 2026-11-09
 
 - Add automatic, session-only cx_ssh MCP registration for --ssh sessions,
   with --no-ssh-mcp opt-out and explicit missing-adapter/conflict errors.
@@ -310,7 +335,9 @@ cx. The image must be rebuilt for the new MCP tools. See
 Automatic MCP requires the new image; older images can use --no-ssh-mcp.
 See [upgrade instructions](docs/INSTALL.md#upgrading-to-120).
 
-## 1.1.4 — 2026-11-08
+<a id="114--2026-11-08"></a>
+
+## 📦 1.1.4 — 2026-11-08
 
 - Restore wheel scrolling in SSH mode. Route wheel events to mouse-aware
   applications or browse up to 2,000 saved terminal lines per normal/alternate
@@ -333,7 +360,9 @@ and restart SSH-mode sessions. The existing 1.1.0 image remains compatible.
 Selection now uses Shift-drag while wheel capture is on. See
 [upgrade instructions](docs/INSTALL.md#upgrading-to-120).
 
-## 1.1.3 — 2026-11-08
+<a id="113--2026-11-08"></a>
+
+## 📦 1.1.3 — 2026-11-08
 
 - Keep native drag-to-select available in SSH mode, including after switching
   sessions. Disable application mouse capture and discard late mouse reports
@@ -348,7 +377,9 @@ Selection now uses Shift-drag while wheel capture is on. See
 and restart SSH-mode sessions. The existing 1.1.0 image remains compatible.
 See [upgrade instructions](docs/INSTALL.md#upgrading-to-120).
 
-## 1.1.2 — 2026-11-08
+<a id="112--2026-11-08"></a>
+
+## 📦 1.1.2 — 2026-11-08
 
 - Give SSH and Codex independent saved terminal screens, cursors, alternate
   buffers, and scroll regions. Background output updates only its own screen;
@@ -369,7 +400,9 @@ See [upgrade instructions](docs/INSTALL.md#upgrading-to-120).
 sessions. The 1.1.0 image remains compatible; older installations still need
 the workspace/image migration. See [upgrade instructions](docs/INSTALL.md#upgrading-to-120).
 
-## 1.1.1 — 2026-11-08
+<a id="111--2026-11-08"></a>
+
+## 📦 1.1.1 — 2026-11-08
 
 - Fixed Ctrl-] r sending `stty echo` into password/MFA or other interactive
   input. Switching between established terminals now changes input routing
@@ -391,7 +424,9 @@ project paths, and environment stores are preserved. Older installations
 still need the 1.1.0 image/layout migration. See
 [upgrade instructions](docs/INSTALL.md#upgrading-to-120).
 
-## 1.1.0 — 2026-11-06
+<a id="110--2026-11-06"></a>
+
+## 📦 1.1.0 — 2026-11-06
 
 - Added optional host SSH sessions using existing SSH configuration, keys,
   agents, and interactive authentication/MFA. Terminal handoff preserves a
@@ -415,7 +450,9 @@ old container paths. Existing installed system configuration is preserved;
 compare it with the new defaults. Credentials, environments, and host project
 paths are unchanged. See [upgrade instructions](docs/INSTALL.md#workspace-migration-from-10x).
 
-## 1.0.0
+<a id="100"></a>
+
+## 📦 1.0.0
 
 Based on the externally supplied cx launcher, Dockerfile, cx-entrypoint,
 cx-env, and cx-config/config.toml.
