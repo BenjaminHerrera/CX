@@ -8,7 +8,7 @@ reproducible user problem and explain the resulting behavior.
 
 ## 💬 Issues and Proposals
 
-Search existing issues and read [troubleshooting](docs/USAGE.md#troubleshooting).
+Search existing issues and read [troubleshooting](docs/TROUBLESHOOTING.md).
 Use the bug form for failures, the feature form for proposals, or the question
 form for help. Include versions and relevant environment details. Redact personal
 paths, credentials, and sensitive output. Vulnerabilities follow [SECURITY.md](SECURITY.md).

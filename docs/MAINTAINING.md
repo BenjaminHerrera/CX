@@ -67,8 +67,8 @@ establish live Docker, SFTP, SSHFS, or authentication compatibility.
 Use `CX_NATIVE_HISTORY=1 CX_NATIVE_CLAUDE=/path/to/claude node tests/native-history.mjs`
 for real native storage, selected-auth resume and concurrent distinct conversation
 checks against a loopback simulator. This suite does not establish live account
-login, provider compatibility or Docker mount behavior. See [account verification
-and open gates](ACCOUNTS.md#verification-and-open-gates). Recheck compatible CLI
+login, provider compatibility or Docker mount behavior. See [supported
+versions](ACCOUNTS.md#supported-versions). Recheck compatible CLI
 versions when changing either version override or storage topology.
 
 The image pins both CLIs: `ARG CODEX_VERSION=0.178.0` and

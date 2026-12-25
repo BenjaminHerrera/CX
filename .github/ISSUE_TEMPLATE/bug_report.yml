@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Search existing issues and read docs/USAGE.md troubleshooting first.
+        Search existing issues and read docs/TROUBLESHOOTING.md first.
         Redact secrets, private paths, hostnames, and account details. Security reports follow SECURITY.md.
   - type: input
     id: versions

@@ -1,524 +1,414 @@
-# CLI Accounts and Shared History
+<a id="cli-accounts-and-shared-history"></a>
 
-[Handbook home](README.md) · [First account](GETTING-STARTED.md#choose-your-first-account) · [Session walkthrough](SESSIONS.md) · [Import walkthrough](IMPORTING.md)
+# 👤 Accounts and Shared History
 
-This reference explains authentication, storage, native compatibility and
-maintenance details. Use the linked walkthroughs for everyday tasks.
+[Handbook home](README.md) · [Getting Started](GETTING-STARTED.md#choose-your-first-account) · [Sessions](SESSIONS.md) · [Command Reference](USAGE.md)
 
-cx runs Codex and Claude Code from one image. Rebuild after upgrading:
+An **account** in CX is a private profile for one CLI, Codex or Claude Code, on
+your computer. A **session** is a conversation. All accounts of the same CLI share
+their conversations.
+
+| Item | Belongs to |
+|---|---|
+| Login, settings, plugins and caches | One account |
+| Conversations, their names and archive state | All accounts of that CLI |
+| Development environments | The [project](WORKSPACES.md), for every account |
+
+<a id="add-an-account"></a>
+
+## 🚀 Add an Account
+
+Run this on your computer, outside CX:
 
 ```bash
-cx --rebuild
 cx accounts add --agent codex --account personal --auth subscription
-cx accounts add --agent claude --account work --auth subscription
 cx --agent codex --account personal --login
+
+cx accounts add --agent claude --account work --auth subscription
 cx --agent claude --account work --login
-cx --agent claude --account work /path/to/project
 ```
 
-Creation records a name and authentication mode. It does not sign in, copy
-credentials, or import existing native homes. Names contain 1–64 ASCII letters,
-digits, dots, underscores or hyphens and start with a letter or digit. The same
-name may exist once per CLI. `cx accounts list` shows names and modes, never
-secrets; `--agent` filters the list. Adding an existing name fails.
+`accounts add` creates an empty profile. It does not sign in, and it does not
+copy anything from `~/.codex` or `~/.claude`.
 
-## Import Existing Native Sessions
+A name has 1 to 64 ASCII letters, digits, dots, underscores or hyphens, and
+starts with a letter or digit. Codex and Claude can each have an account with
+the same name.
 
-From a source checkout or extracted release, run this on the host with Node 24:
+### Account Commands
+
+| Command | Effect |
+|---|---|
+| `cx accounts list [--agent CLI]` | Show the CLI, name and login type of each account. Never shows secrets |
+| `cx accounts add --agent CLI --account NAME --auth subscription\|api-key` | Create an account. Fails if it exists |
+| `cx accounts default --agent CLI --account NAME` | Choose the account for scripts |
+| `cx accounts remove NAME [--agent CLI]` | [Delete an account](#remove-an-account) and keep its conversations |
+
+`CLI` is `codex` or `claude`. These commands do not need Docker.
+
+<a id="authentication"></a>
+
+<a id="sign-in-and-out"></a>
+
+## 🔑 Sign In and Out
+
+| Command | Effect |
+|---|---|
+| `cx --agent CLI --account NAME --login` | Sign in |
+| `cx --agent CLI --account NAME --auth-status` | Show whether the account is signed in |
+| `cx --agent CLI --account NAME --logout` | Sign out |
+
+Each command affects only the selected account. The type you chose with `--auth`
+decides how the login works:
+
+| `--auth` | Codex | Claude Code |
+|---|---|---|
+| `subscription` | Codex device login | Claude's own login |
+| `api-key` | Reads the key from standard input | Asks for the key in a hidden prompt. Needs a terminal |
+
+For a Codex API key, use a pipe or a private file:
 
 ```bash
-# Stop native Codex/Claude and CX sessions before either command.
-node scripts/import-sessions.mjs --dry-run
-node scripts/import-sessions.mjs
+cx --agent codex --account work-api --login < /private/path/key-file
 ```
 
-The script copies file-backed native conversations into CX's shared history.
-It leaves originals in place and does not import credentials, settings, plugins,
-private caches, Claude project memory, account profiles or automation defaults.
-Sign in to a CX account separately. This needs no Docker, provider access or
-additional npm packages. Installed editions also include the standalone script
-at `PREFIX/share/cx/program/bin/cx-import-sessions.mjs` (default prefix `~/.local`).
+- **Complete the provider's login yourself.** Never put a key in a command
+  argument, a prompt or a repository file.
+- **Claude API keys** are stored in the account's private directory with mode
+  0600. `--logout` deletes the stored key.
+- **Provider variables on your computer are not used.** CX does not pass on
+  `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` or similar variables.
 
-Defaults are `CODEX_HOME` or `~/.codex`, `CLAUDE_CONFIG_DIR` or `~/.claude`, and
-`CX_DATA_HOME` or `~/.local/share/cx/data`. For portable mode, **explicitly point
-at the bundle's `data/` directory**. Override paths or import just one CLI:
+To check that both providers can be reached, run
+[`cx test_connection`](USAGE.md#test-both-provider-connections).
+
+<a id="selection-and-automation"></a>
+
+<a id="choose-an-account"></a>
+
+## 👤 Choose an Account
+
+**In a terminal**, CX shows a numbered list unless you give both `--agent` and
+`--account`. One of the two shortens the list. Enter a number, or `q` to cancel.
+The list appears even if you have one account or a saved default.
+
+**In scripts and redirected commands**, give both options or save a default:
 
 ```bash
-node scripts/import-sessions.mjs --agent codex --codex-home /backup/.codex \
-  --data-home /path/to/portable-cx/data --dry-run
-node scripts/import-sessions.mjs --agent claude --claude-home /backup/.claude
+cx --agent claude --account work . exec "Explain the failures"
+
+cx accounts default --agent codex --account personal
+cx . exec "Run the tests"
 ```
 
-Codex imports active and archived rollouts (including Zstandard-compressed
-files), plus matching `history.jsonl` and `session_index.jsonl` rows. Claude
-imports project transcripts, their session/subagent folders and matching
-`sessions-index.json` entries; imported index paths point at CX's shared mount.
-IDs, transcript bytes, original project paths and account attribution stay
-unchanged. These remain native conversations within their original CLI; no
-Codex/Claude conversion or provider ownership bypass occurs.
+If you give only one option, it has to match the default. CX never switches to
+another CLI or account by itself. To clear the default, delete the file
+`automation-default` in your [data directory](#storage-and-isolation).
 
-Identical content is skipped, including an existing Codex rollout in a different
-archive location or compression format. Existing CX names/index entries win.
-A different version of the same session causes the default import to stop
-before publishing files. `--on-conflict skip` keeps those CX sessions and imports
-the rest; dependent Codex fork histories are also skipped when their source
-ancestor conflicts. No overwrite option is provided. Symlinked history entries,
-overlapping native/CX roots, malformed indexes and missing ancestor rollouts
-are refused. New files/directories use private permissions.
+The options can stand before or after the project directory. Claude Code has an
+`--agent` option of its own. To use it, see
+[Pass Options to the CLI](USAGE.md#pass-options-to-the-cli).
 
-SQLite databases are **never copied or merged**. Legacy and paginated Codex
-sessions are supported when their durable rollouts and ancestor history are
-available. SQLite history records alone do not make a session unimportable:
-native Codex rebuilds its history projections from rollouts when resuming.
-The importer checks private state/WAL snapshots, complete JSONL records,
-paginated ordinals, current rollout references, cached byte checkpoints and
-ancestor prefix lengths before
-copying. These checks use decompressed byte lengths for compressed rollouts.
+<a id="shared-codex-resume-picker"></a>
 
-If a backing file is missing or shorter than its cached history, the default
-import stops before publishing any files and reports the affected IDs. Restore
-the complete rollouts, or explicitly import only recoverable conversations:
+<a id="continue-a-conversation-with-another-account"></a>
+
+## 💬 Continue a Conversation With Another Account
+
+Open [Sessions](SESSIONS.md) with the account you want to use, highlight a
+conversation and press Enter. If it belongs to the other CLI, CX asks for an
+account of that CLI.
+
+- **Conversations keep their CLI.** CX does not convert between Codex and Claude.
+- **Use different conversations in parallel.** Several accounts can work at the
+  same time, but do not open one conversation twice.
+- **The provider can refuse.** Codex can reject a conversation that belongs to
+  another ChatGPT account. CX shows the error and does not bypass the check.
+
+You can also resume from the command line:
+
+| Command | Result |
+|---|---|
+| `cx PROJECT resume` (Codex), `cx PROJECT --resume` (Claude) | Opens Sessions |
+| `cx PROJECT resume ID` (Codex), `cx PROJECT --resume ID` (Claude) | Resumes that conversation directly |
+| `cx PROJECT resume --last` (Codex), `cx PROJECT --continue` (Claude) | Uses the CLI's own choice |
+
+If you combine Codex `resume` with an option that Sessions does not handle, such
+as `--oss`, CX shows a numbered list with 20 conversations per page instead.
+Enter a number, `n` or `p` to change pages, or `q` to cancel. The list contains
+conversations of all accounts for the current directory. Add `--all` for every
+directory and `--include-non-interactive` for scripted runs.
+
+Inside a Codex session, `/resume` is Codex's own list. It can leave out
+conversations of other accounts. Use Sessions to find them.
+
+<a id="session-names-and-menu-safety"></a>
+
+### Conversation Names
+
+Press `r` in Sessions to name a conversation. A name has up to 200 characters
+and is visible to every account of that CLI.
+
+- A name from CX has priority over the CLI's own title. It stays the same after
+  new messages, restarts and imports.
+- CX never takes a name from chat text. A conversation without a name or title
+  shows as `Untitled Session [short-id]`.
+- Renaming does not change the conversation. For Codex, CX also sets Codex's own
+  title. Claude's title stays as it is.
+- The project shown can be `/workspace`, because that is where the assistant ran.
+
+Listing, renaming, archiving and deleting run in a separate container without
+network access, logins or project files.
+
+<a id="github-cli-access"></a>
+
+<a id="use-github-inside-cx"></a>
+
+## 🔑 Use GitHub Inside CX
+
+The GitHub CLI `gh` is part of the image. To sign it in, save a token in a
+private file outside your projects and start CX with its path:
 
 ```bash
-node scripts/import-sessions.mjs --skip-unavailable --dry-run
-node scripts/import-sessions.mjs --skip-unavailable
+chmod 600 ~/.config/cx/github-token
+CX_GH_TOKEN_FILE="$HOME/.config/cx/github-token" cx /path/to/project
 ```
 
-Skipped sessions and dependent fork histories are reported individually; their
-source data is left untouched. Unknown transcript formats and malformed JSON still
-fail instead of being guessed. SQLite-only display settings, such as paginated
-thread names and pins that are absent from exported indexes, are not migrated.
-Existing CX sessions with SQLite history but missing backing rollouts are
-treated as conflicts; incoming files cannot silently replace that history.
+Then check it from inside the session:
 
-A separate database location is read from `CODEX_SQLITE_HOME`, or from
-`--codex-sqlite-home DIR`. When `--codex-home` is explicit, the SQLite default is
-that selected home. Existing CX SQLite metadata is left to native discovery;
-Codex 0.169.0 discovery in an initialized store and reconstruction of paginated
-user/assistant history on native resume are tested with plain and compressed
-rollouts. Provider account restrictions still apply.
+```bash
+gh api user --jq .login
+```
 
-Keep all writers stopped for the whole import. The script stages copies, checks
-for changes and holds a lock against other imports; it does not lock native or
-CX clients. An interrupted publish can leave a subset imported; with writers
-stopped, rerun to finish safely. A killed process can leave `.import-sessions.lock`
-and a private `.import-sessions-*` staging directory in the chosen data root.
-Confirm the importer has exited before removing its leftover lock/staging files.
+- **What the assistant can do** depends on the token's permissions. Grant only
+  what your task needs. Issue workflows list theirs in
+  [GitHub token permissions](WORKFLOWS.md#github-token-permissions).
+- **Where it applies:** every assistant of that CX launch, including those opened
+  from Sessions and in SSH mode. `cx --shell` and remote servers do not get it.
+- **The file** must contain one token and nothing else. Its path cannot contain
+  commas or quotes. CX mounts it read-only and does not copy it.
+- **Any code in the session can read the token.** Use it only for sessions you
+  trust, and keep it out of prompts and output.
+- **`gh auth` commands are disabled** in such a session, except
+  `gh auth git-credential`, which Git can use as a credential helper.
 
-Reopen CX after importing. Original project paths may differ from `/workspace`;
-use Codex `resume --all` or Claude's explicit `--resume SESSION_ID` when the
-native picker filters by project. Native account restrictions still apply.
+Without a token, CX works as usual, but `gh` is not signed in. `GH_TOKEN` and
+`GITHUB_TOKEN` on your computer are not passed on. Your `~/.ssh` and
+`~/.gitconfig` are not mounted either, so set `user.name` and `user.email` in the
+repository if the assistant should commit.
 
-## Remove an Account
+| Error from `gh` | Meaning |
+|---|---|
+| 401 | GitHub rejected the token |
+| 403 or 404 | The token may lack a permission or access to the repository |
 
-Close sessions using the profile, then run on the host:
+<a id="remove-an-account"></a>
+
+## 🧹 Remove an Account
+
+Close the account's sessions, then run:
 
 ```bash
 cx accounts remove work
-# If the name exists under both CLIs, select which one to remove:
-cx accounts remove work --agent claude
+cx accounts remove work --agent claude     # if both CLIs have this name
 ```
 
-The command deletes the selected profile's locally stored credentials, settings,
-plugins and caches. Shared conversation history and other profiles are preserved.
-A matching automation default is cleared; a default for another profile is kept.
-`--account work` is also accepted instead of the positional name. Missing or
-ambiguous names fail without deleting a profile. Symlinked profile directories
-are refused. Removal works without Docker or provider access, does not stop
-running sessions, and does not invoke provider logout or revoke remote tokens.
-Use the profile's `--logout` action first if you also want native logout.
+This deletes the account's login, settings, plugins and caches from your
+computer. Conversations and other accounts stay. If the account was the default
+for scripts, the default is cleared.
 
-## Remove a Session
+It does not sign out at the provider or revoke tokens. Run `--logout` first if
+you want that. CX refuses to remove a profile directory that is a symlink.
 
-Stop all sessions for the affected CLI, then run on the host:
+<a id="remove-a-session"></a>
+
+<a id="delete-a-conversation"></a>
+
+## 🧹 Delete a Conversation
+
+**Deleting is permanent and affects every account of that CLI.** To hide a
+conversation instead, [archive it](SESSIONS.md#archive-and-retrieve).
+
+In Sessions, highlight the conversation, press `d`, check the name, CLI and ID,
+and press `y`. Or stop the CLI's sessions and use the full ID:
 
 ```bash
 cx sessions remove 01234567-89ab-cdef-0123-456789abcdef
 cx sessions remove 01234567-89ab-cdef-0123-456789abcdef --agent claude
 ```
 
-Use the full UUID from the CLI's session information or transcript filename.
-The updated CX Codex resume picker also shows full IDs; rebuild the image to
-update that picker. Shortened IDs and paths are refused. CX discovers the CLI
-automatically; if the same UUID exists under both CLIs, `--agent` is required.
+Sessions shows the full ID of the highlighted row at the bottom. `--agent` is
+needed only if both CLIs have the same ID. The command needs Docker and the CX
+image, but no login.
 
-Deletion is permanent and affects **all CX accounts sharing that CLI's history**.
-Back up `CX_DATA_HOME/history` with writers stopped first if you need recovery.
-Codex uses native `thread/delete` to remove transcripts, SQLite metadata and
-spawned descendants, plus matching shared history/index rows. Native reference
-and writer checks remain in effect. Claude removal deletes the matching project
-transcripts, their session/subagent folders and matching session-index entries.
-Other conversations, account profiles, project files and shared project memory
-are preserved. Private profile logs/caches and provider-side data are outside
-this command's scope.
+| CLI | What is deleted |
+|---|---|
+| Codex | The conversation, the conversations its agents created, and their history and index entries |
+| Claude | The conversation, its subagent files, and its index entries, CX name and archive state |
 
-Sessions menu deletion uses the same stable Codex home as history listing.
-Each fresh maintenance container recreates its shared history links before
-resolving the stored transcript path. This avoids missing-path errors such as
-`ENOENT: no such file or directory, lstat '/codex-home/sessions'` when deleting
-a conversation that was listed by an earlier helper container.
+Other conversations, accounts, project files and Claude's project memory stay.
+Logs in an account's private directory and data at the provider are not deleted.
+To be able to undo a deletion, stop CX and copy the `history` directory first.
 
-The command needs Docker and an existing CX image, but no login, network access,
-host Node/Python, or account selection. It mounts only managed shared history
-and read-only maintenance code. Installed, portable and `CX_DATA_HOME` paths
-are supported; explicit legacy `CX_CODEX_HOME` is refused. It does not stop
-running sessions. Avoid concurrent writers throughout deletion.
+### If Deletion Is Delayed or Refused
 
-Symlinked history and invalid Claude index files are refused. Codex deletion
-requires the native `thread/delete` API (tested with 0.169.0); unsupported images
-fail rather than falling back to database edits. Multiple `state_*.sqlite`
-versions are refused because their relationship records may disagree: back up
-the history and retain the state database used by your installed Codex version
-before retrying. A failure during native deletion or file updates can leave a
-partial result. Inspect the history and error before taking further action;
-CX never retries an uncertain deletion automatically.
+| Situation | What happens, and what to do |
+|---|---|
+| The conversation is running | Sessions refuses. Exit its assistant first |
+| It belongs to an issue workflow | CX refuses until the [workflow](WORKFLOWS.md) has ended and released it |
+| Another Claude assistant is running | CX hides the conversation at once and deletes the files after all Claude assistants have exited. Until then, Claude's own list can still show it. Do not resume it |
+| CX was killed and Claude still counts as running | CX clears the leftover entry in `history/claude/cx-live` once the process is gone and no container uses the history. If it cannot confirm this, the deletion stays queued |
+| A Claude deletion was interrupted | A `cx-delete-lock` directory can remain in `history/claude`. It blocks further deletions and new Claude sessions, and CX never removes it. Check that no CX process or container is running, then remove it yourself |
+| "Multiple Codex state database versions found" | Back up the history and keep only the `state_*.sqlite` file that your Codex version uses |
+| The deletion failed halfway | Part of the data can be gone. Read the error and check Sessions. CX does not try again by itself |
 
-## Selection and Automation
+A Claude or Codex that you run outside CX on the same data is not covered by
+these checks. Stop it before you delete anything.
 
-Every interactive launch without a complete `--agent`/`--account` pair shows a
-numbered picker, even if only one account exists or an automation default is set.
-`--agent` filters the picker; `q`, EOF, or Ctrl-C cancels. Selection options may
-precede or follow the workspace. No account is created implicitly.
+<a id="import-existing-native-sessions"></a>
 
-Scripts and redirected launches require a complete pair or a saved default:
+<a id="import-conversations-from-outside-cx"></a>
+
+## 📥 Import Conversations From Outside CX
+
+[Import Native Sessions](IMPORTING.md) shows the steps. This section lists every
+option and rule. The script needs Node 24 on your computer. It does not need
+Docker, a login or other packages.
 
 ```bash
-cx accounts default --agent codex --account personal
-cx . exec "Run the tests"
-cx --agent claude . --account work exec "Explain the failures"
-printf '%s\n' 'Summarize main/' | cx --agent claude --account work . exec -
+# From a checkout or an extracted release. Stop Codex, Claude and CX first.
+node scripts/import-sessions.mjs --dry-run
+node scripts/import-sessions.mjs
 ```
 
-Partial noninteractive selection must match the default; it never silently
-selects a different CLI/account. Remove `automation-default` under `CX_DATA_HOME`
-to clear it. Help, wrapper version, doctor, builds, Slurm setup, and `--shell`
-do not select an account. Shells expose a separate empty persistent home rather
-than managed account credentials; explicit legacy mode retains its home mount.
+An installed CX has the same script at
+`PREFIX/share/cx/program/bin/cx-import-sessions.mjs`, where `PREFIX` is
+`~/.local` by default.
 
-`exec` maps to Codex `exec` or Claude `--print`, preserving stdin, output, and
-exit status. Native options stay native: `--profile` still belongs to Codex.
-The wrapper stops parsing at `--` and consumes that delimiter before invoking the
-native CLI. For Claude's own named subagent option, use
-`cx --agent claude --account work . -- --agent reviewer`. The native CLI receives
-`--agent reviewer` as an option. To pass a native end-of-options delimiter as well,
-use `-- --`, for example `cx --agent claude --account work . -- -- "--agent literal"`
-to treat `--agent literal` as prompt text. Pass native conversation
-resume options, for example:
+| Option | Default | Effect |
+|---|---|---|
+| `--dry-run` | Off | Show what would be imported and change nothing |
+| `--agent codex\|claude\|all` | `all` | Import from one CLI or both |
+| `--data-home DIR` | `CX_DATA_HOME`, else `~/.local/share/cx/data` | Destination. For a portable bundle, use its `data` directory |
+| `--codex-home DIR` | `CODEX_HOME`, else `~/.codex` | Codex source |
+| `--claude-home DIR` | `CLAUDE_CONFIG_DIR`, else `~/.claude` | Claude source |
+| `--codex-sqlite-home DIR` | The directory given with `--codex-home`, else `CODEX_SQLITE_HOME`, else the Codex source | Where Codex keeps its databases |
+| `--on-conflict error\|skip` | `error` | `error` stops if CX has a different version of a conversation. `skip` keeps the CX version and imports the rest |
+| `--skip-unavailable` | Off | Leave out conversations whose files are missing or incomplete |
 
-```bash
-cx --agent codex --account personal . resume
-cx --agent claude --account work . --resume
-cx --agent claude --account work . exec --resume SESSION_ID "Continue"
-```
+**What is copied:** active and archived Codex conversations, also compressed
+ones, with their history and index entries. For Claude, the transcripts with
+their session and subagent folders and index entries. IDs, content and original
+project paths stay the same.
 
-## Authentication
+**What is not copied:** logins, settings, plugins, caches, Claude's project
+memory and SQLite databases. Codex rebuilds its database from the conversation
+files when you resume. Names and pins that exist only in the database are lost.
 
-`--login`, `--auth-status`, and `--logout` route only to the selected profile.
-Subscription profiles use Codex device authentication or Claude's native login.
-Complete the provider's login yourself. Profiles with `--auth api-key` use
-Codex's native `login --with-api-key` stdin flow or Claude's hidden terminal
-prompt. Codex accepts a securely supplied pipe; Claude deliberately requires a
-terminal. Do not put keys in command arguments or repository files.
+**Rules:**
 
-Claude API keys are stored with mode 0600 inside the selected private home and
-loaded into its process environment. Logout removes that key and invokes native
-logout. Subscription profiles never load the saved API-key file. Native credential
-refresh/logout can replace files atomically because the whole selected home is
-mounted. Host provider authentication variables are not forwarded into Docker;
-the adapter also clears inherited provider keys/tokens before choosing auth.
+- Your originals are never changed.
+- Files that CX already has are skipped, so you can repeat an import. Existing
+  names and index entries in CX stay.
+- There is no option to overwrite a conversation in CX.
+- By default, one missing or incomplete file stops the import before anything is
+  copied. CX lists the affected IDs. Restore the files, or use
+  `--skip-unavailable`. Conversations that were forked from a skipped one are
+  skipped as well.
+- Symlinks in the history, overlapping source and destination directories, and
+  damaged indexes are refused.
+- Keep Codex, Claude and CX stopped until the import ends. The script blocks a
+  second import, but it cannot block the CLIs.
 
-## Storage and Isolation
+If an import is interrupted, run it again. If it reports another active import,
+check that none is running, then delete `.import-sessions.lock` and any
+`.import-sessions-*` directory in the data directory.
 
-Installed data defaults to `~/.local/share/cx/data`; portable data defaults to
-`bundle/data`. Set `CX_DATA_HOME` for another location. `CX_ENV_HOME` remains the
-separate environment store. Profiles and shared history have private host
-permissions:
+Imported conversations keep their old project path. If a CLI's own list hides
+them, use Sessions, `resume --all` in Codex, or the conversation's ID.
+
+<a id="claude-project-context-and-compatibility"></a>
+
+<a id="how-claude-reads-your-project"></a>
+
+## 📁 How Claude Reads Your Project
+
+Both CLIs start in `/workspace`, one level above your project in
+`/workspace/main`. CX makes sure that Claude still finds the project's files:
+
+| Project file | How Claude gets it |
+|---|---|
+| `CLAUDE.md` | Claude reads it directly |
+| `AGENTS.md` and `.claude/AGENTS.md` | CX adds them as imports. Text that `CLAUDE.md` already imports is not loaded twice |
+| `.claude/settings.json` and `.claude/settings.local.json` | Used as project settings with their normal priority |
+| `.mcp.json` | Its MCP servers are added to those of your account |
+
+CX creates the links and imports for this inside the container only. It does not
+change your project. It also adds a short description of the container to Claude's
+prompt, and a link to the `cx-workflow` skill to the account's skills, for both
+CLIs. An existing skill with that name is kept.
+
+<a id="storage-and-isolation"></a>
+
+<a id="where-accounts-are-stored"></a>
+
+## 💾 Where Accounts Are Stored
+
+The data directory is `~/.local/share/cx/data`, or `data/` in a portable bundle.
+Set `CX_DATA_HOME` to use another one.
 
 ```text
 data/
 ├── profiles/{codex,claude}/NAME/
-│   ├── auth-mode
-│   └── home/                  # credentials, settings, plugins and caches
-├── history/codex/             # sessions, archives, index/history and SQLite
-├── history/claude/projects/   # native transcripts and project metadata
-└── automation-default        # CLI and account names only
+│   ├── auth-mode              subscription or api-key
+│   └── home/                  login, settings, plugins and caches
+├── history/codex/             Codex conversations, indexes and databases
+├── history/claude/            Claude conversations and project memory
+├── cache/                     shared package downloads
+└── automation-default         the account for scripts
 ```
 
-Only the selected `home/` mounts at `/codex-home` or `/claude-home`. Only that
-CLI's history mounts at `/cx-history`. No parent profile directory or other
-account home is mounted. Workspace/additional mounts cannot overlap managed
-data or native credential directories, including through symlink aliases.
-Accounts isolate mounted authentication/configuration, not Unix host users or
-conversation content. Everyone using these profiles can read the shared history.
+- **One account at a time is visible.** A session sees its own `home/` directory
+  at `/codex-home` or `/claude-home`, and the shared history of its CLI at
+  `/cx-history`. It does not see other accounts.
+- **Accounts are not a barrier between people.** Everyone who can use these
+  accounts can read all shared conversations of that CLI.
+- **CX refuses risky directories.** You cannot use or share a directory that
+  contains, or is inside, the data directory, `~/.codex` or `~/.claude`. This also
+  applies through symlinks.
+- **Settings:** edit `home/config.toml` for Codex and `home/settings.json` for
+  Claude.
+- **Links in `home/`** such as `sessions` or `projects` point to a path inside the
+  container. Back up `history/` itself. CX stops if it finds a real file or
+  directory in their place and does not overwrite it.
 
-Codex homes link `sessions`, `archived_sessions`, `thread-writer-locks`,
-`history.jsonl`, and `session_index.jsonl` to the shared mount. `CODEX_SQLITE_HOME`
-selects its shared `sqlite/` directory, including WAL sidecars. Claude homes link
-their native `projects/` directory, including transcript indexes, subagent
-transcripts, and project memory, to the shared mount. Claude's configuration and
-credentials remain under private `CLAUDE_CONFIG_DIR=/claude-home`. History links
-are container paths; use the host's `history/` tree for backups. Unexpected
-existing history paths fail instead of being moved or overwritten.
+See [Back Up Your Data](UPGRADING.md#keep-the-right-data) for backups.
 
-Different accounts can run **distinct** conversations concurrently. Supported
-resume operations use the selected account's credentials and remain subject to
-native account ownership restrictions (see below). No cross-CLI conversion, account attribution
-rewriting, raw database merging, provider-policy bypass, or simultaneous editing
-of one conversation is provided. Native cleanup/archive/delete actions can affect
-the shared history; use the CLI's normal controls and back up the history tree
-with all writers stopped.
+### Use Your Own Codex Directory
 
-An explicitly set `CX_CODEX_HOME` selects legacy Codex mode with no managed
-picker/history sharing. It cannot be combined with managed `--account` or Claude.
-Existing `~/.codex`, `~/.claude`, and `~/.claude.json` are left untouched. To retain
-an older portable home, explicitly set `CX_CODEX_HOME=/path/to/bundle/data/codex`.
-
-## Claude Project Context and Compatibility
-
-Both CLIs start at `/workspace`, preserving `main/`, `cx-external/`, `remote/`,
-ignore masks, added files, environment selection, and resource limits. Claude
-adds `main/` and enables native additional-directory instruction discovery. Its
-project/local settings are linked into ephemeral `/workspace/.claude` so native
-source precedence and managed restrictions apply. Additional-directory discovery
-loads `CLAUDE.md` but omits `AGENTS.md`. An ephemeral `.claude/CLAUDE.md` therefore
-imports `main/AGENTS.md` and `main/.claude/AGENTS.md` when present. Native memory
-loading resolves relative imports from the original file, applies exclusions and
-managed-only settings, and deduplicates files already imported or symlinked from
-`CLAUDE.md`. Both instruction files can load together without duplicate content.
-Project MCP is passed through native `--mcp-config`; user MCP remains enabled.
-The wrapper writes only the container's ephemeral import file, never project
-files or copies of their instruction text.
-
-Claude receives the common cx guidance as an addition to its default prompt.
-`--system-prompt-snapshot off` ensures resume renders current session guidance.
-The image pins Claude **2.1.323** and Codex **0.178.0** and accepts
-`CX_CLAUDE_VERSION` and `CX_CODEX_VERSION` overrides at build time. Managed Codex history
-requires Codex 0.169.0 or later; older versions fail before launching a session. Automatic and manual Claude
-self-updates are disabled. Incompatible images fail with a rebuild instruction.
-Claude permission bypass requires a non-root invoking UID. Claude SSH/MCP/Slurm integration reuses the existing bridge and requires the
-live validation tracked by [CX-2](https://github.com/BenjaminHerrera/CX/issues/2). Codex SSH uses
-the selected profile and retains its existing transport and authentication rules.
-
-### Shared Codex Resume Picker
-
-Codex **0.169.0** scopes its native picker to the current ChatGPT account and
-workspace for account-scoped conversations. This does not necessarily prevent
-resuming the conversation directly by ID: the user confirmed direct cross-account
-subscription resume works on their installation, although the second account's
-native picker omits the session. The earlier blanket claim that cross-account
-subscription resume was blocked was incorrect.
-
-For managed accounts, interactive `cx ... resume` now opens cx's shared-history
-picker. It calls Codex's supported `thread/list` API with `currentAccountOnly:false`,
-displays 20 recent conversations per page, and passes the selected UUID to native
-`codex resume`. Enter a number to choose, `n`/`p` to change pages, or `q` to cancel.
-The listing helper never resumes a thread or submits a model request. Native Codex
-retains the selected credentials, permissions, ownership checks and exit status.
+If you set `CX_CODEX_HOME`, CX uses that directory as the Codex home. This turns
+off accounts, shared history and Sessions, and it does not work with Claude or
+`--account`. CX never touches your normal `~/.codex` unless you select it this way.
 
 ```bash
-cx --agent codex --account second /path/to/project resume
-cx --agent codex --account second /path/to/project resume --all
-cx --agent codex --account second /path/to/project resume SESSION_ID
+CX_CODEX_HOME="$HOME/.codex-cx" cx --login
+CX_CODEX_HOME="$HOME/.codex-cx" cx /path/to/project
 ```
 
-The picker filters by Codex's current directory unless `--all` is supplied. Include
-`--include-non-interactive` to show scripted sessions too. Explicit IDs, `--last`,
-remote connections, unrecognized picker options, noninteractive launches, and
-legacy `CX_CODEX_HOME` sessions retain native behavior. The in-session `/resume`
-command also remains the native picker. A failed listing reports an error without
-starting a conversation. Cancellation never starts native resume. Rebuild the
-image to include the new helper.
+`cx --shell` can also read this directory while the variable is set. Old portable
+bundles kept their Codex home in `data/codex`. You can select it the same way.
 
-Some installations enable Codex's native resume ownership check. In that case,
-the shared picker can show a conversation that native `codex resume` then rejects
-as belonging to a different identity. cx preserves that rejection; it never removes
-creator tags, disables the check or impersonates another client to resume.
+<a id="verification-and-open-gates"></a>
 
-The earlier loopback test used custom-provider/API-style fixture credentials and
-an unfiltered storage query; it did not establish subscription-picker behavior.
-A separate native regression uses synthetic ChatGPT identities and immutable
-account-scoped rollout fixtures. It verifies native filtered discovery, cx shared
-discovery through the real listing helper, and rejection when the native ownership
-check is enabled. Run it without Claude or real provider accounts:
+<a id="supported-versions"></a>
 
-```bash
-CX_NATIVE_HISTORY=1 node tests/codex-account-history.mjs
-```
+## 🚧 Supported Versions
 
-Upstream references for the tested version: [native resume picker](https://github.com/openai/codex/blob/rust-v0.169.0/codex-rs/tui/src/resume_picker.rs),
-[local account filtering](https://github.com/openai/codex/blob/rust-v0.169.0/codex-rs/thread-store/src/local_history_account.rs),
-and [resume ownership check](https://github.com/openai/codex/blob/rust-v0.169.0/codex-rs/app-server/src/request_processors/thread_resume_account.rs).
-
-Storage/flag references: [Codex configuration source](https://github.com/openai/codex/blob/main/codex-rs/core/src/config/mod.rs),
-[Claude environment variables](https://code.claude.com/docs/en/env-vars),
-[Claude CLI reference](https://code.claude.com/docs/en/cli-reference), and
-[Claude settings precedence](https://code.claude.com/docs/en/settings).
-
-## Verification and Open Gates
-
-`node tests/accounts.mjs` covers metadata, defaults, PTY selection/filtering and
-cancellation, forwarding, auth routing, refresh/logout isolation, mount boundaries,
-legacy compatibility, and task stdin/output/status using fake Docker/native CLIs.
-The existing smoke suite additionally verifies legacy installs and both archives.
-`node tests/sessions.mjs` covers removal, cross-CLI collisions, history/index
-cleanup and refusal of unsafe paths. `CX_NATIVE_HISTORY=1 node tests/sessions.mjs`
-also verifies deletion with a real installed Codex binary, temporary transcripts
-and SQLite databases, without provider login or model requests.
-`node tests/codex-resume.mjs` covers shared-picker parsing, paging, cancellation,
-early terminal input and native CLI handoff, including preserved account checks
-and exit status.
-
-For actual binaries, without provider credentials or model requests:
-
-```bash
-CX_NATIVE_HISTORY=1 CX_NATIVE_CLAUDE=/path/to/claude node tests/native-history.mjs
-```
-
-On 2026-11-15, Codex **0.169.0** passed shared-storage discovery/resume with
-custom-provider/API-style fixture credentials and concurrent distinct conversation
-writes against a loopback model simulator. Claude **2.1.323** passed corresponding
-native discovery/resume checks with fixture API credentials. These tests validate
-storage/transport compatibility, not subscription account policy; they do not
-establish cross-account Codex subscription resume.
-
-The native regression suite also verifies startup instructions for AGENTS-only
-projects, both instruction files, explicit imports, symlinks, `.claude/AGENTS.md`,
-native exclusions and managed-only memory settings, including projects with
-spaces in their paths. It checks that each instruction appears once in the model
-request and that startup does not edit the project. An escaped `--agent` is tested
-with an actual native agent definition, rather than just checking forwarded args.
-
-The user reported successful host validation with Codex **0.169.0** and Claude
-**2.1.323**: `scripts/verify-docker.sh --build` passed for installed and portable
-editions, including mounts, masking, host writes and persistent storage. Native
-subscription login and status checks passed for both CLIs across separate
-containers. Live sessions and interactive same-account resume pickers also
-passed for both CLIs. These are user-reported host results; the host checkout
-SHA was not supplied. The user subsequently confirmed direct resume by session
-ID under a second, different ChatGPT account succeeds. After the picker update
-and rebuild instructions, the user also confirmed the other account's session
-is visible in the new cx shared-history picker and that selecting it successfully
-continues the conversation using the second account. Codex concurrent distinct
-conversations and logout isolation also passed: both accounts operated independently,
-and logging out the second profile left the first authenticated.
-
-Live API-key login/persistence checks are **skipped at the user's request** because
-API keys are unavailable. They remain unverified, rather than passed; automated
-API-key routing coverage still applies.
-
-Live Claude cross-account discovery/resume, concurrency between different accounts,
-and logout isolation between different accounts are **skipped** because the user
-has no second account with Claude Code access. These remain unverified by live
-accounts; fixture coverage remains available.
-
-Actual automatic subscription credential refresh remains **unverified** for both
-CLIs. Direct cross-account Codex subscription resume and the shared picker passed
-on the user's installation; availability elsewhere depends on native account
-restrictions. Native tmux checks are skipped where tmux is unavailable. Do not
-interpret simulator success or a requested skip as a live pass. CX-1 stays open
-and the PR stays draft until explicitly approved for a status change or merge.
-
-
-## Session Names and Menu Safety
-
-`cx sessions select [PROJECT]` and **Ctrl-] s** open the same named menu for both
-CLIs. It lists native project/time/UUID context, never chat snippets as names.
-The resume-style layout includes `/` search, Tab/Left/Right controls for CLI,
-active/archived status and updated/name sorting, plus Ctrl-O row density.
-Guardian reviews and other Codex subagent threads are hidden by default. F2
-opts into those internal records and labels them explicitly. This uses native
-source filtering plus source metadata checks; a real conversation named
-"Guardian review" remains visible. Filtering changes visibility only.
-Codex uses paginated `thread/list` for active and archived histories, covering
-native plain and compressed histories. The history-only helper uses the same
-`/codex-home` path as assistant containers, with its own credential-free tmpfs.
-When it finds a stale path from an older Sessions helper, it repairs only the
-cached rollout path in the shared database after matching the full thread ID
-in the managed transcript's filename and metadata. The repair skips missing
-or mismatched transcripts and leaves native deletion to Codex. Claude reads explicit `custom-title`
-metadata or an index's `customTitle`; summaries and message previews are ignored.
-An unnamed row is `Untitled Session [short-id]`. Native project paths may be the
-container's `/workspace` rather than the host project's original path.
-
-Rename writes a separate `history/CLI/cx-names/UUID.json` file, with mode 0600 and
-an atomic replacement per ID. These explicit CX names take precedence over native
-titles and subsequent imports/messages. Codex also uses native `thread/name/set`;
-Claude has no offline naming API, so CX does not edit its transcript. Shared
-history makes these names visible to every account of that CLI. Equal UUIDs in
-the two CLIs have independent names. No transcript filenames, ownership or chat
-content are rewritten by CX. Removal uses the existing native/reference-aware
-backend and never falls back to database merging.
-
-Each supervisor holds active selection in its own process. Resume by an explicit
-UUID is marked active immediately. Ordinary fresh Claude launches receive a
-native `--session-id` UUID before startup, so their history rows match the
-saved running processes. Native pickers, continue modes, and launches whose
-identity is unknown keep a temporary running row. CX never guesses
-active identity from the newest message, which could belong to another instance.
-The current CLI/account is always shown; moving the cursor changes neither.
-Native account checks can reject a resume even though the shared history is visible.
-
-Deletion confirmation identifies the name, CLI and full UUID and warns that all
-accounts of that CLI share the result. The current selected session cannot be
-deleted while its assistant is open. Native Codex writer/reference checks remain
-in force. Claude has no corresponding offline deletion API: each managed Claude
-interactive or exec/print launch creates a `history/claude/cx-live/INSTANCE.json`
-lease. While another Claude writer is open, confirmed deletion hides the row
-from CX and records an exact UUID request in `history/claude/cx-pending-delete/`.
-Transcripts and shared indexes stay on disk until all Claude writers exit.
-Cleanup then rereads the current indexes and preserves updates made by other
-sessions. Requests survive crashes and are also processed during the next
-session maintenance call. Failed cleanup keeps the request for a later attempt.
-Claude's native history can still show queued conversations until cleanup
-finishes. Avoid resuming them while deletion is queued.
-An atomic `cx-delete-lock` directory also prevents new managed Claude writers
-from starting during deletion. Unmanaged/legacy clients are outside this guard;
-stop them before deletion too.
-
-A crashed/killed supervisor can leave a writer lease. On Linux/WSL hosts, session
-maintenance clears a well-formed lease only when its host PID is gone and Docker
-inspection confirms no active container has a writable mount overlapping that
-Claude history. The deletion gate prevents new managed Claude writers during
-this check. Active PIDs, malformed/symlinked leases, container inspection errors,
-and unknown container states retain the markers and keep deletion blocked.
-
-An interrupted deletion can also leave a `cx-delete-lock` gate. CX never clears
-that gate automatically or retries an uncertain mutation. If recovery remains
-blocked, inspect the corresponding host processes, CX/Docker instances and
-maintenance processes before manually removing stale markers or a stale gate.
-Menu backend containers have networking disabled and mount histories plus read-only tools,
-without account homes, project files or provider credentials. Install/portable
-and custom `CX_DATA_HOME` use the same paths relative to their selected data root.
-Legacy `CX_CODEX_HOME` keeps native sessions and does not offer this menu.
-
-
-## GitHub CLI Access
-
-Rebuild the CX image after updating either the installed or portable edition
-to add `gh`. Store a GitHub token in a private host file outside repositories
-and other mounted workspace directories. Give the file mode 0600 and grant the
-token only the GitHub permissions needed for your task.
-
-```bash
-CX_GH_TOKEN_FILE="$HOME/.config/cx/github-token" cx /path/to/project --agent codex --account personal
-CX_GH_TOKEN_FILE="$HOME/.config/cx/github-token" cx /path/to/project --agent claude --account work
-```
-
-From either assistant container, `gh api user --jq .login` checks GitHub
-authentication and prints the account name. Repository, issue and PR operations
-use the token's permissions. A 401 indicates rejected credentials. A 403 or
-404 can indicate that the token lacks permission or repository access. GitHub
-workflows also read check runs, which fine-grained tokens cannot do; see
-[GitHub token permissions](WORKFLOWS.md#github-token-permissions).
-
-The file is mounted read-only in assistant containers launched by that CX
-invocation, including sessions opened through its Sessions menu and SSH-mode
-assistants. The token is supplied to the `gh` process. CX keeps it out of
-launcher arguments and profile storage. A token supplied this way disables
-interactive GitHub CLI authentication commands. Treat the token file as
-accessible to code running inside the assistant container and only supply it
-to sessions you trust. Keep its contents out of prompts and tool output.
-
-CX still starts without a token. If a GitHub command needs authentication,
-restart CX with `CX_GH_TOKEN_FILE`. Host `GH_TOKEN` and `GITHUB_TOKEN` alone
-are not forwarded by the launcher.
+- The image contains Codex CLI 0.178.0 and Claude Code 2.1.323. You can
+  [build it with other versions](INSTALL.md#build-options).
+- Shared Codex conversations need Codex 0.169.0 or later. CX refuses to start an
+  older version.
+- If a Claude version lacks an option that CX needs, CX stops with an instruction
+  to rebuild the image.
+- Claude Code does not run as root in CX.
+- The CLIs do not update themselves inside CX.
