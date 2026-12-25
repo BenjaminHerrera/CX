@@ -23,7 +23,8 @@ during owner-authorized release preparation.
 - Open issue drafts early and post evidence-backed fresh reviewer rounds.
 - Check acceptance separately and record the small-change exception.
 - Ask about sensitive changes, stalls and repeated required CI failures.
-- Configure correction limits and clear stale errors on completion.
+- Configure workflow correction limits.
+- Clear stale workflow errors on completion.
 - Track model action time and available tokens by role.
 - Start a managed host workflow with `cx workflows issue NN --authorize`.
 - Receive structured issue reports and questions through parent notices,

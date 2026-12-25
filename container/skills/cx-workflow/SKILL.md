@@ -147,9 +147,14 @@ Choose remote actions only within owner authorization. Keep PR text and commit
 messages free of automatic closing keywords; use `Refs #N`. `close-issue` also
 requires owner-authorized `github.completeIssue: true` and the coordinator's
 explicit full-issue completion verdict. Partial work leaves the issue open.
-If no implementation is needed and publication is authorized or HEAD differs from base, return `approve` to trigger runtime checks and a fresh exact-HEAD review.
-When local review and checks pass, return `approve` as coordinator for the exact
-local HEAD so CX can push and create the draft PR as authorized. A coordinator
+If no implementation is needed, the coordinator can return `approve` when the
+brief authorizes `push`, `draft-pr` or `merge`, or HEAD differs from the accepted
+base. This starts a review-only round. CX runs checks and returns the results
+to the coordinator for fresh review of that exact HEAD.
+
+After checks and local review pass, return `approve` again for the same HEAD
+with a clean worktree. To push or create a draft PR as authorized, CX requires
+HEAD to descend from and be ahead of the accepted base. A coordinator
 `wait` before publication blocks progress. CX requests fresh review of the
 exact HEAD after required CI.
 GitHub checks, active rules and legacy protection are fetched authoritatively;
