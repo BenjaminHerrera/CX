@@ -52,8 +52,8 @@ function ghTransport(execute){
   return async(method,endpoint,body,options={})=>{
     const args=['gh','api','--include','--method',method,'-H','Accept: application/vnd.github+json',...(endpoint.includes('/merge-async')?['-H','X-GitHub-Api-Version: 2026-03-10']:[]),endpoint];
     // gh 2.23 rewrites literal Unicode escape text in JSON. Explicit gzip
-    // keeps REST reads binary until we decode them under the same output cap.
-    if(method==='GET')args.push('-H','Accept-Encoding: gzip');
+    // protects reads and echoed write bodies until bounded decompression.
+    args.push('-H','Accept-Encoding: gzip');
     if(body!==undefined)args.push('--input','-');
     const response=await execute(args,{...options,binary:true,timeout:30000,input:body===undefined?'':JSON.stringify(body)});
     const result=parseResponse(response.out);

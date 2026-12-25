@@ -982,8 +982,9 @@ async function interruptedComment() {
   const state = {id:'fixture',authorizedAt:'now',coordinator:'session',active:{phase:'review'},
     preset:{authored:true},revision:1,brief:{github:{repository:'org/example',issue:33,branch:'fixture'}}};
   const {publicBrief} = require('../container/cx-workflow-issue.cjs');
-  const brief = publicBrief({...state,preset:{plan:initial},brief:{objective:'````example',acceptance:[]}});
-  assert.ok(brief.includes('\n`````json\n') && !brief.includes('\\u0060'));
+  const escapes = ' \\u0060 \\u00XX';
+  const brief = publicBrief({...state,preset:{plan:initial},brief:{objective:'````example'+escapes,acceptance:[]}});
+  assert.ok(brief.includes('\n`````json\n') && !brief.includes('\\u0060example'));
   const {ghTransport,parseResponse} = require('../container/cx-workflow-github.cjs');
   const gzip = text => Buffer.concat([Buffer.from('HTTP/2 200 OK\r\nContent-Encoding: gzip\r\n\r\n'),
     require('node:zlib').gzipSync(text)]);
@@ -994,24 +995,33 @@ async function interruptedComment() {
   });
   assert.deepEqual((await transport('GET','/issues/1')).body,payload);
   assert.throws(()=>parseResponse(gzip('x'.repeat(262145))),/oversized/);
-  const saved = [];
+  const saved = [], posts = [];
   const direct = createBackend({save(s){if(s.github.intent?.commentId)saved.push(s.github.intent.commentId);},
-    journal(){}, async request(method,url,data) {
+    journal(){}, async execute(argv,opts) {
+      const method = argv[argv.indexOf('--method')+1];
+      assert.ok(opts.binary);
       if(method==='POST'){
-        assert.ok(data.body.includes('`'));
-        return {status:201,body:{id:51+saved.length,body:data.body.replaceAll('\\u0060','\\`')}};
+        const {body} = JSON.parse(opts.input);
+        posts.push(body);
+        const echo = JSON.stringify({id:50+posts.length,body});
+        // An unprotected gh response can turn literal escape text into invalid JSON.
+        if (!argv.includes('Accept-Encoding: gzip'))
+          return {code:0,out:Buffer.from('HTTP/2 201 Created\r\n\r\n'+echo.replaceAll('\\\\u00','\\u00'))};
+        return {code:0,out:gzip(echo)};
       }
-      assert.ok(!url.includes('/comments'));
-      return {status:200,body:{id:17,state:'open',head:{sha:'abc'}}};
+      assert.ok(!argv.some(arg=>arg.endsWith('/comments') || arg.includes('/comments?')));
+      return {code:0,out:gzip(JSON.stringify({id:17,state:'open',head:{sha:'abc'}}))};
     }});
   const fresh = structuredClone(state);
   direct.initialize(fresh);
   await direct.postBrief(fresh,brief);
   fresh.preset = {posted:true,rounds:1};
   fresh.github.pr = 34;
-  await direct.postReview(fresh,{head:'abc',round:1,body:'[CX reviewer] round 1\nabc\n`code` \\u0060'});
+  await direct.postReview(fresh,{head:'abc',round:1,body:'[CX reviewer] round 1\nabc\n`code`'+escapes});
   fresh.plan = [{issue:44}];
-  await direct.postDispatchPlan(fresh,44,'`plan` \\u0060\n<!-- cx-batch:fixture -->');
+  await direct.postDispatchPlan(fresh,44,'`plan`'+escapes+'\n<!-- cx-batch:fixture -->');
+  assert.equal(posts.length,3);
+  assert.ok(posts.every(body=>body.includes('\\u0060') && body.includes('\\u00XX') && body.includes('`')));
   assert.deepEqual(saved,[51,52,53]);
   assert.deepEqual(fresh.github.writes.map(w=>w.commentId),saved);
   const events = [], comments = [];
