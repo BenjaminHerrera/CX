@@ -40,6 +40,11 @@ Your projects, accounts, conversations and environments stay where they are.
 - **Newer assistants.** The image contains Codex CLI 0.180.0 and Claude Code 2.1.358.
   If you set `CX_CODEX_VERSION` or `CX_CLAUDE_VERSION` for an earlier release,
   remove them to get these versions.
+- **Codex can approve steps by itself in one mode.** CX gives Codex full access
+  inside the container, and that stays the same. Only if you start Codex with
+  `--sandbox workspace-write` does the new version let an automatic reviewer decide
+  about steps that leave the sandbox. To decide yourself, add
+  `approvals_reviewer = "user"` to `config.toml`.
 - **Issue workflows keep the version that they started with.** Let running ones
   finish before you upgrade, or [start them again](WORKFLOWS.md#start-over-after-an-upgrade).
 - **The Discord bot is optional.** Nothing connects to Discord until you run
