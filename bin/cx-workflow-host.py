@@ -761,6 +761,21 @@ def background_batch(home, store, command, args):
         raise ValueError('Scheduler startup unconfirmed. Inspect before retrying ' + log.name + hint)
 
 
+def batch_identity(store, value):
+    """Resolve the short batch ID shown in Sessions and listings. Views only."""
+    if UUID.fullmatch(value):
+        return value
+    if not re.fullmatch(r'[0-9a-f]{8}[0-9a-f-]*', value):
+        raise ValueError('Expected a batch ID, or at least its first eight characters')
+    root = Path(store)/'workflows'/'batches'
+    matches = [entry.name for entry in root.iterdir()
+               if UUID.fullmatch(entry.name) and entry.name.startswith(value)] if root.is_dir() else []
+    if len(matches) != 1:
+        raise ValueError('Several batches start with '+value+'. Use the full ID' if matches else
+                         'No batch in this project starts with '+value)
+    return matches[0]
+
+
 def batch_snapshot(store, identity):
     from cx_workflows import display_text, workflow_summary
 
@@ -862,7 +877,7 @@ def view(operation, store, all_projects, as_json, identity, batch=''):
 
     def render():
         if batch:
-            snapshot = batch_snapshot(store, batch)
+            snapshot = batch_snapshot(store, batch_identity(store, batch))
             if as_json == 'true':
                 print(json.dumps(snapshot))
                 return
