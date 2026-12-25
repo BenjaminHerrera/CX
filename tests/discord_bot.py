@@ -236,7 +236,8 @@ class Reliability(Case):
         self.discord.write(channel, 'slow work')
         await self.until(lambda: any('sleep 60' in t for t in self.discord.texts(channel)))
         await self.end(bot, crash=True)
-        (self.home / 'messages.json').write_text(json.dumps([dict(id='1', role='user', text='slow work', at=time.time()), dict(id='2', role='assistant', text='Saved part', at=time.time() + 1)]))
+        (self.home / 'messages.json').write_text(json.dumps([dict(id='1', role='user', text='slow work', at=time.time()), dict(id='2', role='assistant', text='Saved part', at=time.time() + 1),
+                                                                 dict(id='3', role='assistant', text='Echo: hello', at=time.time() + 1)]))
         self.discord.write(channel, 'sent while offline')
         self.discord.write(channel, 'sent long ago', at=time.time() - 3600)
         old = self.discord.messages[channel].pop()
@@ -246,6 +247,7 @@ class Reliability(Case):
         self.assertIn('The outcome is unknown, so I did not send it again.', shown)
         await self.until(lambda: any('Saved part' in t for t in self.discord.texts(channel)))
         self.assertTrue(any('Interrupted by a restart' in t for t in self.discord.texts(channel)))
+        self.assertEqual(sum('Echo: hello' in t for t in self.discord.texts(channel)), 1)  # Already shown before.
         self.assertEqual([p['prompt'] for p in self.lines('prompts')], ['hello', 'slow work', 'sent while offline'])
         self.assertTrue(old)
 

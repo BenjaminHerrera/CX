@@ -910,6 +910,10 @@ class Bot:
         self.store.save()
         rows = [item for item in (await self.history('messages', agent=record['agent'], id=record['id'], limit=20))['rows']
                 if item['at'] >= since and not (assistant_only and item['role'] == 'user')]
+        if rows and assistant_only:  # Part of it may have been posted before the restart.
+            shown = '\n'.join(message.get('content') or '' for message in await self.rest.request(
+                'GET', f'/channels/{channel}/messages', query=dict(limit=50)))
+            rows = [item for item in rows if text.convert(redact(item['text'], self.secrets))[0][:300] not in shown]
         if rows:
             await self.post(channel, '💾 **Saved before the restart:**' if assistant_only else '💻 **Continued on your computer:**', silent=True)
             await self.show_messages(channel, rows)
