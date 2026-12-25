@@ -19,8 +19,8 @@ const NATIVE_STREAM_LIMIT = 2 * 1024 * 1024;
 const preset = require('./cx-workflow-issue.cjs');
 const terminal = new Set(['completed', 'cancelled', 'failed', 'blocked', 'needs-recovery']);
 const usage = `Usage: cx-workflow issue NN [--repo OWNER/REPO] [--project DIR] [--dry-run] [--restart] --authorize [--background]
-       cx-workflow issues NN NN... [--parallel --max N] --dry-run --authorize
-       cx-workflow issues --resume ID --authorize
+       cx-workflow issues NN NN... [--parallel --max N] [--dry-run] --authorize [--background]
+       cx-workflow issues --resume ID --authorize [--background]
        cx-workflow validate --brief FILE
        cx-workflow start --brief FILE --authorize [--background] [--parent-target FILE | --parent-current]
        cx-workflow parent register ID (--target FILE | --current) --authorize
@@ -1599,20 +1599,72 @@ async function run(id) {
   }
   return state;
 }
+async function dispatchSequential(batch, saveBatch, stopping) {
+  batch.status = 'running';
+  saveBatch(batch);
+  for (const row of batch.plan) {
+    if (stopping()) return;
+    if (row.outcome !== 'pending' && row.outcome !== 'running') continue;
+    const unmet = row.dependencies.filter(n => batch.plan.find(other => other.issue === n).outcome !== 'merged');
+    if (unmet.length) {
+      row.outcome = 'skipped';
+      row.unmerged = unmet;
+    } else {
+      try {
+        if (!row.workflowId) {
+          // Discovery runs again against the current default branch, using the
+          // original absolute checkout even when resumed from another directory.
+          await main(['issue', String(row.issue), ...batch.shared], {batch, row, saveBatch});
+        }
+        if (stopping()) return;
+        const state = read(row.workflowId);
+        assertIdentity(state);
+        if (state.batchId !== batch.id || state.brief.github.issue !== row.issue)
+          throw Error('Batch child mismatch');
+        // Only enter the normal runner from a quiescent, runnable checkpoint.
+        // Never recover an interrupted action or an uncertain write here.
+        let result = state;
+        if (state.active || state.github?.intent || state.consumer || state.watcher ||
+            fs.existsSync(path.join(location(state.id), 'consumer.lock'))) {
+          row.outcome = 'needs-recovery';
+        } else {
+          if (['ready', 'waiting'].includes(state.status)) result = await run(state.id);
+          row.outcome = result.github?.merge?.commit ? 'merged' :
+            result.status === 'initializing' ? 'needs-recovery' : result.status;
+          row.status = result.status;
+        }
+      } catch (error) {
+        row.outcome = row.workflowId ? 'needs-recovery' : 'failed';
+        row.error = redact(String(error.message)).slice(0, 240);
+      }
+    }
+    row.finished = new Date().toISOString();
+    saveBatch(batch);
+  }
+  batch.status = 'finished';
+  batch.finished = new Date().toISOString();
+  saveBatch(batch);
+}
+
 async function issueBatch(args) {
   if (process.env.CX_WORKFLOW_ID) throw Error('Nested workflows are not supported');
-  let batch;
+  let batch, background;
   if (args[0] === '--resume') {
+    background = args.includes('--background');
+    if (background) args.splice(args.indexOf('--background'), 1);
     if (args.length !== 3 || args[2] !== '--authorize') throw Error('Use --resume ID --authorize');
     location(args[1]); // Validate before constructing any storage paths.
   } else {
     const options = preset.parseIssue(args, true);
-    if (!options.dryRun || options.background) throw Error('Batch planning requires foreground --dry-run');
+    background = options.background;
     if (redact(JSON.stringify(options)) !== JSON.stringify(options)) throw Error('Sensitive batch options');
     const items = [];
     for (const n of options.issues) items.push(await preset.discoverIssue([String(n), ...options.shared], true));
     const {plan, invocation, base} = items[0];
     if (items.some(item => item.plan.platform !== plan.platform)) throw Error('Mixed batch platforms');
+    if (invocation.owner.dryRun === true) options.dryRun = true;
+    options.shared = options.shared.filter(arg => !arg.startsWith('--project='));
+    options.shared.push('--project=' + fs.realpathSync(invocation.project));
     batch = {...options, id: randomUUID(), revision: 1, authorizedAt: new Date().toISOString(),
       identity: captureIdentity(plan.platform), brief: {platform: plan.platform, repository: fs.realpathSync(invocation.project)},
       base, plan: preset.dispatchPlan(items), status: 'posting',
@@ -1626,7 +1678,7 @@ async function issueBatch(args) {
   const file = path.join(dir, 'state.json');
   // The open file description stays locked across all awaits and is released
   // by the kernel even after SIGKILL, including across PID namespaces.
-  const lock = fs.openSync(path.join(dir, 'consumer.lock'), 'a', 0o600);
+  let lock = fs.openSync(path.join(dir, 'consumer.lock'), 'a', 0o600);
   try {
     if (spawnSync('flock', ['-n', '3'], {stdio: ['ignore','ignore','ignore',lock]}).status !== 0)
       throw Error('Unable to acquire exclusive batch lock');
@@ -1639,6 +1691,19 @@ async function issueBatch(args) {
     saveBatch(batch);
     console.error('Batch ' + id);
     if (batch.parallel) console.error('Running sequentially until the parallel batch scheduler is available.');
+    if (background) {
+      // Release before handing the durable record to the detached consumer.
+      fs.closeSync(lock);
+      lock = null;
+      const log = fs.openSync(path.join(dir, 'consumer.log'), 'a', 0o600);
+      try {
+        const child = spawn(process.execPath, [__filename, 'issues', '--resume', id, '--authorize'],
+          {detached:true, stdio:['ignore', log, log]});
+        child.unref();
+      } finally { fs.closeSync(log); }
+      console.log(JSON.stringify({id, background:'container-bound-process'}));
+      return;
+    }
     const backend = createBackend({
       execute: (argv, options) => execute(['env', 'GH_PROMPT_DISABLED=1', 'GH_HOST=github.com', ...argv],
         {...options, workflowId: undefined, cwd: batch.brief.repository}),
@@ -1651,11 +1716,23 @@ async function issueBatch(args) {
       batch.status = 'planned';
       saveBatch(batch);
     }
+    if (!batch.dryRun && batch.status !== 'finished') {
+      // The child runner handles shutdown itself. Stop the outer loop too.
+      let stopping = false;
+      const interrupt = () => { stopping = true; };
+      process.on('SIGTERM', interrupt);
+      process.on('SIGINT', interrupt);
+      try { await dispatchSequential(batch, saveBatch, () => stopping); }
+      finally {
+        process.removeListener('SIGTERM', interrupt);
+        process.removeListener('SIGINT', interrupt);
+      }
+    }
     console.log(JSON.stringify({id, status: batch.status, plan: batch.plan}, null, 2));
-  } finally { fs.closeSync(lock); }
+  } finally { if (lock !== null) fs.closeSync(lock); }
 }
 
-async function main(args) {
+async function main(args, dispatch) {
   if (args[0] === 'issues') return issueBatch(args.slice(1));
   const [command,id,...rest] = args;
   if(process.env.CX_WORKFLOW_ID&&['run','revise','revision-ui','resume','recover','parent'].includes(command))throw Error('Workflow workers cannot authorize owner controls');
@@ -1709,6 +1786,9 @@ async function main(args) {
     let issue, brief;
     if (command === 'issue') {
       issue = await preset.discoverIssue(args.slice(1));
+      if (dispatch && (issue.plan.github.repository !== dispatch.batch.github.repository ||
+          issue.plan.platform !== dispatch.batch.brief.platform || issue.plan.stopAt !== dispatch.row.stopAt))
+        throw Error('Issue repository, platform or stop rule changed since planning');
       if (Buffer.byteLength(JSON.stringify(issue.plan)) > 32768) throw Error('Issue plan too large');
       const {background, parentTarget, parentCurrent} = issue.invocation;
       args = [...(background ? ['--background'] : []), ...(parentCurrent ? ['--parent-current'] : []),
@@ -1740,6 +1820,11 @@ async function main(args) {
     const reuse=brief.reuse && prepareReuse(brief,base,common);
     const identity=randomUUID(),dir=location(identity),worktree=path.join(dir,'worktree');
     const state={id:identity,identity:captureIdentity(brief.platform,brief.profile || null),revision:1,authorizedAt:new Date().toISOString(),brief,instructions,base,worktree,status:'initializing',next:'review',coordinator:null,decisions:'',corrections:0,pending:[],seen:[],active:null,capabilities:detected};
+    if (dispatch) {
+      state.batchId = dispatch.batch.id;
+      Object.assign(dispatch.row, {workflowId: identity, base, outcome: 'running', started: state.authorizedAt});
+      dispatch.saveBatch(dispatch.batch);
+    }
     // Display ancestry only. A delivery target can differ from the caller.
     const starter=brief.platform==='codex'?process.env.CODEX_THREAD_ID:
       parentPreflight?.owner?.session||process.env.CLAUDE_CODE_SESSION_ID;
@@ -1800,7 +1885,9 @@ async function main(args) {
       }
     } finally { if(reuse?.stage)fs.rmSync(reuse.stage,{recursive:true,force:true}); }
     state.capabilities.background=args.includes('--background')?(process.env.CX_WORKFLOW_HOST_SOCKET?'independent-host-service':'container-bound-process'):'foreground-process';
-    save(state);journal(state,'authorized',{revision:1,base});console.log(JSON.stringify(state,null,2));
+    save(state);journal(state,'authorized',{revision:1,base});
+    if (dispatch) return;
+    console.log(JSON.stringify(state,null,2));
     if(parentTarget||parentCurrent)console.log(JSON.stringify({parentReceiver:parentDelivery.launch(identity,__filename)}));
     if(args.includes('--background')) {
       if(process.env.CX_WORKFLOW_HOST_SOCKET){

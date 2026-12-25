@@ -18,9 +18,18 @@ still does not establish completion or closure of the entire CX-25 issue.
 
 ## Plan Multiple Issues
 
-From the repository root, run `cx-workflow issues 40 41 42 --dry-run --authorize`
-to post a public dispatch plan on each issue. This dry run starts no issue
-workflows. Use 2–20 distinct numbers from the same repository. The planner
+From the repository root, run `cx-workflow issues 40 41 42 --authorize` to
+post a public dispatch plan on each issue and run the issue presets in order.
+Add `--dry-run` to stop after posting the plan. Add `--background` to detach
+the dispatcher inside this container. It stops when the container stops.
+The log is in `batches/ID/consumer.log` under the workflow home.
+
+Each launch reads the latest default branch and resolves the issue preset
+again. Shared modifiers such as `--no-merge` and `--stop-at draft-pr` apply
+to every issue. If an issue fails, blocks or stops before merging, CX skips
+its dependents and continues independent work.
+
+Use 2–20 distinct numbers from the same repository. The planner
 orders issues by in-batch dependencies from body text, unchecked tasks and
 GitHub blockers. It estimates overlap using file references and tracked paths.
 Review the plan for missing or ambiguous references. Overlap only affects
@@ -29,7 +38,10 @@ ordering. Dependencies require a successful merge.
 The dispatcher prints a batch ID before posting. Use
 `cx-workflow issues --resume ID --authorize` under the same account after
 interruption. It verifies uncertain comments against GitHub before continuing
-and refuses to replay missing or ambiguous writes. Batch records live under
+and refuses to replay missing or ambiguous writes. It checks saved child IDs
+before continuing. Inspect children marked `needs-recovery` individually
+using `cx-workflow status ID` and follow the workflow recovery procedure.
+Batch records live under
 `batches/ID` in the private workflow home. The dispatcher uses Linux `flock`
 to exclude a second writer. Plans are sequential even when `--parallel` is
 requested. Parallel scheduling is pending.

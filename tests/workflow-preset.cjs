@@ -149,7 +149,11 @@ async function discovery() {
 set -eu
 test "$GH_PROMPT_DISABLED" = 1
 if test "\${BATCH:-}" = 1; then
+  count=0
+  test ! -f "$POST.$(echo "$7" | cut -d/ -f6)" || count=1
   case "$7" in
+    */branches/trunk) if test -f "$POST.started"; then printf 'HTTP/2 200 OK\\n\\n{"name":"trunk","commit":{"sha":"%s"}}' "$NEW_HEAD"; exit; fi;;
+    */issues/42) printf 'HTTP/2 200 OK\\n\\n{"number":42,"title":"Edit test.yml","state":"open","comments":%s}' "$count"; exit;;
     */issues/*/comments*)
       file="$POST.$(echo "$7" | cut -d/ -f6)"
       if test "$4" = POST; then
@@ -161,8 +165,8 @@ if test "\${BATCH:-}" = 1; then
       printf 'HTTP/2 200 OK\\n\\n['
       if test -f "$file"; then cat "$file"; fi
       echo ']'; exit;;
-    */issues/40) printf 'HTTP/2 200 OK\\n\\n{"number":40,"title":"Fix test.yml","state":"open","comments":0,"body":"Depends on #41"}'; exit;;
-    */issues/41) printf 'HTTP/2 200 OK\\n\\n{"number":41,"title":"Edit .github/workflows/test.yml","state":"open","comments":0}'; exit;;
+    */issues/40) printf 'HTTP/2 200 OK\\n\\n{"number":40,"title":"Fix test.yml","state":"open","comments":%s,"body":"Depends on #41"}' "$count"; exit;;
+    */issues/41) printf 'HTTP/2 200 OK\\n\\n{"number":41,"title":"Edit .github/workflows/test.yml","state":"open","comments":%s}' "$count"; exit;;
   esac
 fi
 if test "$4" = POST; then
@@ -237,6 +241,7 @@ const prompt=fs.readFileSync(0,'utf8');
 if(!process.argv.includes('sandbox_mode="danger-full-access"'))process.exit(3);
 if(process.env.CRASH)process.exit(3);
 if(prompt.startsWith('CX execution preflight')){
+  if(process.env.BATCH)fs.appendFileSync(process.env.POST+'.started','x');
   const thread_id=require('node:crypto').randomUUID();
   fs.writeFileSync(process.env.POST+'.thread',thread_id);
   const text=process.env.DENY?'DENIED':require('node:child_process').execSync(prompt.split(String.fromCharCode(10)).pop(),{encoding:'utf8'}).slice(0,64);
@@ -308,7 +313,8 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
         const env = {PATH:process.env.PATH, HOME:dir, GH_PROMPT_DISABLED:'1', CX_WORKFLOW_HOME:store, POST:dir+'/plan', BATCH:'1', LOSE_REPLY:'1'};
         const launch = (...args) => require('node:child_process').spawnSync(process.execPath,
           [workflow, 'issues', ...args, '--authorize'], {cwd:dir, encoding:'utf8', env, timeout:15000});
-        const lost = launch('40','41','--dry-run');
+        const lost = launch('40','41','--dry-run','--parallel');
+        assert.match(lost.stderr, /Running sequentially/);
         assert.match(lost.stderr, /outcome unknown/);
         const [id] = fs.readdirSync(store+'/batches');
         const state = () => JSON.parse(fs.readFileSync(store+'/batches/'+id+'/state.json'));
@@ -332,6 +338,31 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
           assert.equal(state().github.writes.length, 2);
           assert.deepEqual(fs.readdirSync(store), ['batches']);
         }
+        env.POST = dir + '/dispatch';
+        env.DENY = '1';
+        env.NEW_HEAD = git('commit-tree', head + '^{tree}', '-p', head, '-m', 'Updated');
+        const dispatched = launch('40','41','42','--no-merge','--owner','{"dispatch":"independent"}');
+        assert.equal(dispatched.status, 0, dispatched.stderr);
+        assert.doesNotMatch(dispatched.stderr, /parallel/);
+        const result = JSON.parse(dispatched.stdout);
+        const [first, dependent, independent] = result.plan;
+        assert.equal(first.outcome, 'failed', dispatched.stdout);
+        assert.equal(dependent.outcome, 'skipped');
+        assert.equal(dependent.workflowId, null);
+        assert.equal(independent.outcome, 'failed');
+        assert.equal(first.base, head);
+        assert.equal(independent.base, env.NEW_HEAD);
+        assert.deepEqual(independent.overlaps, [41,40]);
+        assert.ok(result.plan.every(row => row.stopAt === 'review'));
+        const file = store + '/batches/' + result.id + '/state.json';
+        const saved = JSON.parse(fs.readFileSync(file));
+        saved.status = 'running';
+        saved.plan[2].outcome = 'running';
+        fs.writeFileSync(file, JSON.stringify(saved));
+        const resumed = launch('--resume', result.id);
+        assert.equal(resumed.status, 0, resumed.stderr);
+        assert.equal(JSON.parse(resumed.stdout).plan[2].workflowId, independent.workflowId);
+        assert.equal(fs.readFileSync(env.POST+'.started','utf8'), 'xx');
       } finally { fs.rmSync(store,{recursive:true,force:true}); }
     }
     const realGit = execFileSync('sh',['-c','command -v git'],{encoding:'utf8'}).trim();
