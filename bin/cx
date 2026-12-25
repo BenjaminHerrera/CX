@@ -1311,7 +1311,7 @@ sessions_command() {
         session_id="${SELECTION_ARGS[0]}"
         [[ "$session_id" =~ ^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$ ]] || die "Use the full session UUID."
     else
-        (($# == 0)) || die "Unexpected menu backend arguments."
+        ((${#SELECTION_ARGS[@]} == 0)) || die "Unexpected menu backend arguments."
     fi
     [[ -z "${CX_CODEX_HOME:-}" ]] || die "Session removal supports managed history only. Unset CX_CODEX_HOME first."
     check_data_home

@@ -804,6 +804,8 @@ def background_batch(home, store, command, args):
             # The launcher ended before it named a batch. Show its own reason.
             with open(log.name, encoding='utf-8', errors='replace') as output:
                 reasons = [line.strip() for line in output.read(1024*1024).splitlines() if line.startswith(('cx-workflow: ', 'cx: '))]
+            # The launcher may add notes of its own after the reason.
+            reasons = [line for line in reasons if line.startswith('cx-workflow: ')] or reasons
             if reasons:
                 raise ValueError('Start failed: ' + reasons[-1].split(': ', 1)[1][:600] + ' (log: ' + log.name + ')')
         hint = '. After reconciliation use ' + resume_command(identity) if identity else ''

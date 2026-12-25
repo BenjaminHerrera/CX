@@ -578,6 +578,8 @@ os.read(0, 1)
         with tempfile.TemporaryDirectory() as directory:
             for lines, code, expected in (
                     ('note\ncx-workflow: Expected an open issue\n', 1, r'^Start failed: Expected an open issue \(log: .*batch-.*\.log\)$'),
+                    ('cx-workflow: Expected an open issue\ncx: Claude cleanup remains queued\n', 1, '^Start failed: Expected an open issue'),
+                    ('cx: Docker is not running\n', 1, '^Start failed: Docker is not running'),
                     ('unknown failure\n', 1, 'Scheduler startup unconfirmed'),
                     ('Batch '+C+'\ncx-workflow: Broken\n', 1, 'startup unconfirmed.*--resume '+C)):
                 with self.subTest(lines=lines), patch.object(host.subprocess, 'Popen', side_effect=launch(lines, code)):

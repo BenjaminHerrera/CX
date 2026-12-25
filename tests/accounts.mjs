@@ -872,6 +872,15 @@ check('launch notes survive a signal and never stop a session',()=>{
   const [note]=launches().map(name=>JSON.parse(fs.readFileSync(path.join(data,'conversations',name),'utf8')));  // but the time is noted.
   assert.deepEqual([note.agent,note.project,note.account],['claude',quoted,'work']);
   assert.ok(note.started<=note.ended&&note.ended-note.started<60);
+check('a finished Claude session cleans up queued deletions',()=>{
+  const pending=path.join(data,'history/claude/cx-pending-delete');
+  fs.mkdirSync(pending,{recursive:true});fs.writeFileSync(path.join(pending,'request.json'),'{}');
+  clear();
+  const done=ok(pair('claude','work','--print','hello'));
+  assert.ok(last().includes('/opt/cx-session-tools/cx-sessions.mjs')&&last().includes('cleanup'));
+  assert.doesNotMatch(done.stderr,/cleanup remains queued/);
+  assert.notEqual(run(['sessions','cleanup-claude','unexpected']).status,0);
+  fs.rmSync(pending,{recursive:true});
 });
 console.log(`\n${checks} account/adapter checks passed; no live provider authentication.`);
 } finally {fs.rmSync(temp,{recursive:true,force:true});}

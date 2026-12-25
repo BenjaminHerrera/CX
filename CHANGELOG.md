@@ -21,6 +21,21 @@
 - CX records the project and account of the conversations that you open in
   `data/conversations/`.
 
+<a id="241"></a>
+
+## 📦 2.4.1 — 2026-12-25
+
+### 🐛 Fixed
+
+- An issue workflow no longer stops when a reviewer or coordinator puts its answer
+  in a code block. This happened with Claude. A workflow keeps the version that it
+  started with, so start the issue again if one stopped with *is not valid JSON*.
+  See [Start Over After an Upgrade](docs/WORKFLOWS.md#start-over-after-an-upgrade).
+- When an issue workflow cannot start in the background, CX shows the reason of the
+  workflow, not a later note about another task.
+- CX removes the files of deleted Claude conversations as soon as the last Claude
+  session ends. Before, it did so only when you opened Sessions.
+
 <a id="240"></a>
 
 ## 🚀 2.4.0 — 2026-12-25
