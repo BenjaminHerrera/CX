@@ -1181,9 +1181,11 @@ async function nativeTurn(state, role, context, signal, usage) {
     }
     participant.status=coordinating?'waiting':'completed';save(state);
     if(context.probe)return String(text || '').trim();
-    if(role==='reviewer')return JSON.parse(text);
+    if(role==='reviewer'){
+      try{return answerJson(text);}catch{throw Error('Invalid reviewer JSON response');}
+    }
     if(role==='coordinator'||role==='acceptance'){
-      let decision;try{decision=JSON.parse(text);}catch{throw Error('Invalid coordinator JSON response');}
+      let decision;try{decision=answerJson(text);}catch{throw Error('Invalid coordinator JSON response');}
       if(context.authorIssue)return decision;
       if(!['implement','revise','wait','approve','blocked'].includes(decision.action)||!/^[a-f0-9]{40,64}$/.test(decision.head||'')||typeof decision.summary!=='string'||decision.summary.length>4000||typeof decision.feedback!=='string'||decision.feedback.length>8000)throw Error('Invalid coordinator decision');
       return decision;
@@ -1415,6 +1417,18 @@ const remoteEntryPoints = new Set([
   'container/mcp/server.mjs', 'container/cx-watch',
   'bin/cx-watch-launch.py', 'bin/cx-slurm-setup.py',
 ]);
+
+// Models sometimes wrap the requested JSON in one code block, with or without a
+// sentence around it. Two blocks are ambiguous and stay an error.
+function answerJson(text) {
+  text = String(text || '').trim();
+  try { return JSON.parse(text); }
+  catch (error) {
+    const blocks = [...text.matchAll(/^```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```[ \t]*$/gmi)];
+    if (blocks.length !== 1) throw error;
+    return JSON.parse(blocks[0][1]);
+  }
+}
 
 function changeRisk(state, head) {
   const files = git(state.worktree,['diff','--no-renames','--name-only','-z',(state.reviewBase || state.base),head]).split('\0').filter(Boolean);
@@ -2973,5 +2987,5 @@ async function main(args, dispatch) {
   }
   throw Error('Unknown workflow command');
 }
-module.exports={trackWait,batchContext,catchUp,withMergeLease,mergeScheduler,failedRequired,reviewRecord,reviewIssue,nativeOutput,cleanupSuccess,withShutdownGuard,redact,shortTemp,actionTiming,checkTiming,nativeFailure,environState,stopLeftovers,batchArguments,captureIdentity,validateBrief,prompt,accept,enqueue,native,capabilities,execute,groupAlive,run,main,revisionUI,briefDigest};
+module.exports={answerJson,trackWait,batchContext,catchUp,withMergeLease,mergeScheduler,failedRequired,reviewRecord,reviewIssue,nativeOutput,cleanupSuccess,withShutdownGuard,redact,shortTemp,actionTiming,checkTiming,nativeFailure,environState,stopLeftovers,batchArguments,captureIdentity,validateBrief,prompt,accept,enqueue,native,capabilities,execute,groupAlive,run,main,revisionUI,briefDigest};
 if(require.main===module)main(process.argv.slice(2)).catch(error=>{console.error('cx-workflow: '+(process.argv[2]==='revision-ui'?'Sessions revision unavailable; inspect/reconcile before a fresh preview':redact(error.message)));process.exitCode=1;});

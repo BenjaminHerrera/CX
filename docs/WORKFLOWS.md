@@ -415,6 +415,18 @@ that the worker is gone. Restart your computer, then run the command again.
 If it opened a PR, close the PR and delete its branch on GitHub. Keep the title
 of the issue. Then run `cx workflows issue 42 --restart --authorize`.
 
+<a id="start-over-after-an-upgrade"></a>
+
+**After an upgrade,** a workflow keeps the version of CX that it started with. If a
+fix in the new version concerns a workflow that stopped, start it over:
+
+```bash
+cx workflows cancel ID PROJECT
+cx workflows recover ID PROJECT --reconciled   # only for needs-recovery
+gh pr close PR_NUMBER --delete-branch
+cx workflows issue 42 --restart --project PROJECT --authorize
+```
+
 **To take over,** use the local branch `cx-workflow/ID` in your project. It has
 the commits of the workflow. Push it under a name of your own, then cancel the
 workflow:

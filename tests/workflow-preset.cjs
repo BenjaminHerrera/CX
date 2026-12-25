@@ -1094,6 +1094,11 @@ async function interruptedComment() {
   assert.equal(state.preset.ledger.length,1);
   assert.match(review.body,/Non-blocking notes\nF2/);
   assert.ok(!runtime.prompt(state,'reviewer',{ledger:state.preset.ledger}).includes(state.report));
+  // Models sometimes wrap the requested JSON in one code block.
+  const answer={head:'a',findings:[{text:'Use ```js blocks``` here'}]},json=JSON.stringify(answer);
+  const wrapped=[json,'\n'+json+'\n','```json\n'+json+'\n```','```\n'+JSON.stringify(answer,null,2)+'\n```','Here is my review:\n\n```json\r\n'+json+'\r\n```\n\nDone.'];
+  for(const text of wrapped)assert.deepEqual(runtime.answerJson(text),answer);
+  for(const text of ['','No findings.','```json\n{broken\n```','```json\n'+json+'\n```\n```json\n'+json+'\n```'])assert.throws(()=>runtime.answerJson(text),SyntaxError);
   await assert.rejects(backend.postReview(state,review),/unknown/);
   assert.equal(await backend.reconcileIntent(state),true);
   await backend.postReview(state,review);

@@ -818,5 +818,15 @@ check('Claude SSH checks configs after native option values and preserves argume
     assert.notEqual(unknown.status,0);assert.match(unknown.stderr,/Cannot validate Claude option/);
   } finally {fs.unlinkSync(config);}
 });
+check('a finished Claude session cleans up queued deletions',()=>{
+  const pending=path.join(data,'history/claude/cx-pending-delete');
+  fs.mkdirSync(pending,{recursive:true});fs.writeFileSync(path.join(pending,'request.json'),'{}');
+  clear();
+  const done=ok(pair('claude','work','--print','hello'));
+  assert.ok(last().includes('/opt/cx-session-tools/cx-sessions.mjs')&&last().includes('cleanup'));
+  assert.doesNotMatch(done.stderr,/cleanup remains queued/);
+  assert.notEqual(run(['sessions','cleanup-claude','unexpected']).status,0);
+  fs.rmSync(pending,{recursive:true});
+});
 console.log(`\n${checks} account/adapter checks passed; no live provider authentication.`);
 } finally {fs.rmSync(temp,{recursive:true,force:true});}
