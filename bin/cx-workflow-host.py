@@ -375,7 +375,8 @@ def stored_control(workflow, operation, container_id=None):
         if github.get('intent') is not None or any(
                 write.get('outcome') not in ('confirmed', 'rejected') for write in github.get('writes', [])):
             raise ValueError('Unresolved GitHub intent or uncertain write requires this container for reconciliation')
-        run_control(['docker', 'rm', container_id])
+        if container_id:
+            run_control(['docker', 'rm', container_id])
     elif operation == 'events':
         sys.stdout.write(read_regular(root/'events.jsonl', 16*1024*1024))
     else:
@@ -413,6 +414,66 @@ def cleanup_after_exit(registry, workflow):
         print(json.dumps(dict(kind='cleanup-service', outcome=outcome, at=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()))), file=events)
 
 
+def batch_command(workflow, operation):
+    store = os.environ.get('CX_WORKFLOW_HOST_STORE')
+    if not store:
+        return None
+    root = Path(store)/'workflows'
+
+    def record(directory):
+        if directory.resolve() != directory.absolute():
+            raise ValueError('Unsafe batch store path')
+        return json.loads(read_regular(directory/'state.json', 8*1024*1024))
+
+    try:
+        child = record(root/workflow)
+    except FileNotFoundError:
+        return None
+    identity = child.get('batchId')
+    if not identity:
+        return None
+    if not UUID.fullmatch(identity) or child['id'] != workflow:
+        raise ValueError('Invalid batch child identity')
+    batch = record(root/'batches'/identity)
+    selected = batch['identity']
+    agent, account = selected['platform'], selected['account']
+    if (batch['id'] != identity or agent not in ('codex', 'claude')
+            or not re.fullmatch('[A-Za-z0-9][A-Za-z0-9._-]{0,63}', account or '')
+            or selected['workflowContext'] != os.environ['CX_WORKFLOW_CONTEXT']
+            or any(selected[key] != child['identity'][key] for key in
+                   ('workflowContext', 'account', 'platform', 'selectedPlatform', 'authMode'))
+            or batch['brief']['repository'] != child['brief']['repository']
+            or batch['github']['repository'] != child['brief']['github']['repository']
+            or [item['issue'] for item in batch['plan'] if item.get('workflowId') == workflow]
+               != [child['brief']['github']['issue']]):
+        raise ValueError('Batch project, account or child mismatch')
+    if operation not in ('status', 'events', 'cleanup', 'cancel', 'revise', 'recover'):
+        raise ValueError('Resume through the batch scheduler')
+    if operation == 'cleanup':
+        return []  # Shared --rm launcher has no per-child container.
+    service = batch.get('service')
+    if service is not None:
+        if not re.fullmatch(r'cx-[0-9]+-[0-9]+/[a-f0-9]{32}', service):
+            raise ValueError('Invalid batch service')
+        name, instance = service.split('/')
+        row = dict(container=name, store=store_identity(store))
+        template = '{{index .Config.Labels "io.cx.batch.instance"}} {{.State.Running}} {{.Id}}'
+        result = subprocess.run(['docker','inspect','--format',template,name], capture_output=True, text=True, timeout=10)
+        if not missing_container(result, row):
+            match = re.fullmatch(instance+r' (true|false) ([a-f0-9]{64})', result.stdout.strip())
+            if result.returncode or not match:
+                raise ValueError('Batch service identity unknown')
+            if match[1] == 'true':
+                row['container'] = match[2]
+                verify_store(row)
+                return ['docker','exec',*(['-i'] if operation == 'revise' else []),match[2],
+                        '/usr/local/bin/cx-entrypoint','--cx-workflow-control','batch-control',identity,'live']
+    if operation in ('status','events'):
+        return []
+    return [str(Path(__file__).with_name('cx')), '--cx-batch-control', os.environ['CX_WORKFLOW_HOST_PROJECT'],
+            agent, account, identity, 'stopped']
+
+
 def control(registry, operation, workflow, reconciled=False, cleanup_only=False, abandon_native=False, stop_leftovers=False, revision_options=(), container_gone=False):
     if not UUID.fullmatch(workflow) or operation not in ('status', 'events', 'cleanup', 'pause', 'cancel', 'resume', 'recover', 'revise'):
         raise ValueError('Invalid workflow control')
@@ -427,10 +488,19 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
     if stop_leftovers and (operation != 'recover' or not reconciled or cleanup_only):
         raise ValueError('Stopping leftovers requires recover --reconciled without --cleanup-only')
     file = Path(registry) / (workflow+'.service.json')
+    batch = None
     try:
         st = file.lstat()
     except FileNotFoundError:
-        raise ValueError('No workflow '+workflow+" in this project's registry; check the ID and run from, or pass, the project it was started in") from None
+        batch = batch_command(workflow, operation)
+        if batch is None:
+            raise ValueError('No workflow '+workflow+" in this project's registry; check the ID and run from, or pass, the project it was started in") from None
+        if container_gone or (operation == 'revise' and resume):
+            raise ValueError('Use batch recovery or revision without --container-gone or --resume')
+        if not batch:
+            return stored_control(workflow, operation)
+        return execute_control(batch, operation, workflow, reconciled, cleanup_only, abandon_native,
+                               stop_leftovers, candidate if operation == 'revise' else None)
     if not file.is_file() or file.is_symlink() or st.st_uid != os.getuid() or st.st_mode & 0o077 or st.st_size > 4096:
         raise ValueError('Unsafe workflow service registry')
     row = json.loads(file.read_text())
@@ -464,21 +534,9 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
         if not running:
             raise ValueError('Revision requires the matching running workflow service')
         container = running.group(1)
-        result = run_control(['docker', 'exec', '-i', container, '/usr/local/bin/cx-entrypoint', '--cx-workflow-control',
-                              'revise', workflow, '--brief-stdin', '--authorize'], candidate)
-        try:
-            response = json.loads(result.stdout[:512])
-            if (len(result.stdout) > 512 or not isinstance(response, dict) or response.get('id') != workflow
-                    or type(response.get('revision')) is not int or response.get('status') not in ('paused', 'needs-recovery')):
-                raise ValueError()
-        except (ValueError, RecursionError):
-            raise ValueError('Revision outcome unknown; inspect status before retry') from None
-        print(json.dumps(dict(id=workflow, revision=response['revision'], status=response['status'])), flush=True)
-        if resume:
-            if response['status'] != 'paused':
-                raise ValueError('Brief revised; recovery required before resume')
-            run_control(['docker', 'exec', container, 'node', '/usr/local/bin/cx-workflow-service.cjs', '--resume', workflow])
-        return 0
+        prefix = ['docker', 'exec', '-i', container, '/usr/local/bin/cx-entrypoint', '--cx-workflow-control']
+        return execute_control(prefix, operation, workflow, reconciled, cleanup_only, abandon_native,
+                               stop_leftovers, candidate, container, resume)
     if operation == 'cleanup':
         stopped = re.fullmatch(row['instance']+r' false ([a-f0-9]{64})', inspected.stdout.strip())
         if not stopped:
@@ -508,9 +566,31 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
             raise ValueError('Same workflow container restart unconfirmed; inspect before retry')
     elif inspected.stdout.strip() != row['instance']+' true':
         raise ValueError('Workflow service stopped; inspect worktree/events then recover --reconciled')
-    command = ['docker', 'exec', row['container'], '/usr/local/bin/cx-entrypoint', '--cx-workflow-control', operation, workflow]
+    prefix = ['docker', 'exec', row['container'], '/usr/local/bin/cx-entrypoint', '--cx-workflow-control']
+    return execute_control(prefix, operation, workflow, reconciled, cleanup_only, abandon_native,
+                           stop_leftovers, container=row['container'])
+
+
+def execute_control(prefix, operation, workflow, reconciled, cleanup_only, abandon_native,
+                    stop_leftovers, candidate=None, container=None, resume=False):
+    command = prefix + [operation, workflow]
+    if operation == 'revise':
+        result = run_control(command + ['--brief-stdin', '--authorize'], candidate)
+        try:
+            response = json.loads(result.stdout[:512])
+            if (len(result.stdout) > 512 or not isinstance(response, dict) or response.get('id') != workflow
+                    or type(response.get('revision')) is not int or response.get('status') not in ('paused', 'needs-recovery')):
+                raise ValueError()
+        except (ValueError, RecursionError):
+            raise ValueError('Revision outcome unknown; inspect status before retry') from None
+        print(json.dumps(dict(id=workflow, revision=response['revision'], status=response['status'])), flush=True)
+        if resume:
+            if response['status'] != 'paused':
+                raise ValueError('Brief revised; recovery required before resume')
+            run_control(['docker', 'exec', container, 'node', '/usr/local/bin/cx-workflow-service.cjs', '--resume', workflow])
+        return 0
     if operation == 'resume':
-        command = ['docker', 'exec', row['container'], 'node', '/usr/local/bin/cx-workflow-service.cjs', '--resume', workflow]
+        command = ['docker', 'exec', container, 'node', '/usr/local/bin/cx-workflow-service.cjs', '--resume', workflow]
     if operation == 'recover':
         if not reconciled:
             raise ValueError('Recovery requires explicit --reconciled after inspecting actions and external outcomes')
@@ -544,8 +624,8 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
         if response.get('alreadyRunning') is True:
             receipt.update(alreadyRunning=True, status=response['status'])
         print(json.dumps(receipt))
-    if operation == 'recover' and not cleanup_only:
-        run_control(['docker', 'exec', row['container'], 'node', '/usr/local/bin/cx-workflow-service.cjs', '--after-recovery', workflow])
+    if container and operation == 'recover' and not cleanup_only:
+        run_control(['docker', 'exec', container, 'node', '/usr/local/bin/cx-workflow-service.cjs', '--after-recovery', workflow])
     return 0
 
 
@@ -823,6 +903,10 @@ def main():
             server.registry = Path(os.environ['CX_WORKFLOW_PROJECTION_DIR'])
             threading.Thread(target=server.serve_forever, daemon=True).start()
             mount = ['--mount', 'type=bind,src='+directory+',dst=/cx-workflow-host,readonly', '--env', 'CX_WORKFLOW_HOST_SOCKET=/cx-workflow-host/control.sock']
+            if '--name' in args:
+                instance = uuid.uuid4().hex
+                name = args[args.index('--name')+1]
+                mount += ['--label', 'io.cx.batch.instance='+instance, '--env', 'CX_BATCH_SERVICE='+name+'/'+instance]
             try:
                 return subprocess.call([sys.executable, str(Path(__file__).with_name('cx-watch-launch.py'))]+args[:2]+mount+args[2:])
             finally:

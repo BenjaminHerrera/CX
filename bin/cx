@@ -1348,6 +1348,12 @@ main() {
     if [[ "${1:-}" == accounts ]]; then shift; accounts_command "$@"; return; fi
     local launch_mode=--cx-session
     local -a issue_args=()
+    if [[ "${1:-}" == --cx-batch-control ]]; then
+        local issue_command=batch-control
+        launch_mode=--cx-workflow-control
+        issue_args=("${@:5}")
+        set -- "$2" --agent "$3" --account "$4"
+    fi
     if [[ "${1:-}" == workflows && ( "${2:-}" == issue || "${2:-}" == issues ) ]]; then
         local issue_command="$2"
         shift 2
@@ -1424,6 +1430,7 @@ main() {
         if [[ "$operation" == revise && "$workflow_project" == --* ]]; then workflow_project="$PWD"; fi
         [[ "$workflow_project" != --reconciled && "$workflow_project" != --container-gone && "$workflow_project" != --cleanup-only && "$workflow_project" != --abandon-native && "$workflow_project" != --stop-leftovers ]] || workflow_project="$PWD"
         prepare_environment_mount "$(canonical_directory "$workflow_project")" workflow-control
+        export CX_WORKFLOW_HOST_PROJECT="$(canonical_directory "$workflow_project")"
         python3 "$CX_ROOT/bin/cx-workflow-host.py" control "$CX_WORKFLOW_PROJECTION_DIR" "$operation" "$workflow_id" "${@:3}"
         return
     fi

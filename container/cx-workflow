@@ -1905,6 +1905,7 @@ async function issueBatch(args, restart) {
     batch ??= JSON.parse(fs.readFileSync(file, 'utf8'));
     if (batch.id !== id) throw Error('Invalid batch identity');
     assertIdentity(batch);
+    batch.service = process.env.CX_BATCH_SERVICE;
     const relative = path.relative(batch.brief.repository, fs.realpathSync(root()));
     if (!relative || !relative.startsWith('../')) throw Error('Workflow storage must be outside the project');
     const saveBatch = state => { state.updated = new Date().toISOString(); atomic(file, state); };
@@ -2036,6 +2037,26 @@ async function issueBatch(args, restart) {
 }
 
 async function main(args, dispatch) {
+  if (args[0] === 'batch-control') {
+    const [,batchId,mode,operation,workflow] = args;
+    location(batchId);
+    if (!['cancel','revise','recover','status','events'].includes(operation)) throw Error('Invalid batch operation');
+    const dir = path.join(root(),'batches',batchId);
+    const lock = mode === 'stopped' ? fs.openSync(path.join(dir,'consumer.lock'),'a',0o600) : null;
+    try {
+      if (lock !== null && spawnSync('flock',['-n','3'],{stdio:['ignore','ignore','ignore',lock]}).status !== 0)
+        throw Error('Batch is active. Inspect the owning service before retrying');
+      const batch = JSON.parse(fs.readFileSync(path.join(dir,'state.json'),'utf8'));
+      const child = read(workflow);
+      assertIdentity(batch);
+      assertIdentity(child);
+      if (batch.id !== batchId || child.batchId !== batchId ||
+          (lock === null && (!batch.service || batch.service !== process.env.CX_BATCH_SERVICE)) ||
+          !batch.plan.some(row => row.workflowId === child.id && row.issue === child.brief.github.issue))
+        throw Error('Batch service or child changed');
+      return await main(args.slice(3));
+    } finally { if (lock !== null) fs.closeSync(lock); }
+  }
   if (args[0] === 'issues') return issueBatch(args.slice(1));
   const originalArgs = args;
   const [command,id,...rest] = args;

@@ -42,6 +42,15 @@ issue and overall. Input, output and cached tokens are separate. `wallMs`
 sums role durations in milliseconds. Unknown measurements appear as `?`
 or JSON `null`. Press `q` to exit a live watch.
 
+Use the child workflow ID and project with `cx workflows status`, `events`,
+`cancel`, `revise`, `recover` and `cleanup`. While the launcher runs, host
+controls use its container. After exit, status and events read saved records.
+Changes use a temporary launcher with the original managed account and take
+the batch lock. Cleanup checks terminal state and leaves the shared container
+to Docker for automatic removal. After revision or recovery, resume through
+`cx-workflow issues --resume ID --authorize` with the batch ID. Individual
+`revise --resume` and `recover --container-gone` are unavailable for children.
+
 Each launch reads the latest default branch and resolves the issue preset
 again. Shared modifiers such as `--no-merge` and `--stop-at draft-pr` apply
 to every issue. If an issue fails, blocks or stops before merging, CX skips

@@ -5,6 +5,8 @@
 Planned for v2.4.0 (CX-25 issue workflows). The version and release heading are set
 during owner-authorized release preparation.
 
+- Route host status, events, cancel, revise, recover and cleanup commands for
+  batch children through their shared launcher or saved project and account.
 - Give batch coordinators the dispatcher’s dependency and overlap results,
   merge SHAs and starting commit during planning and review.
 - Pause workflows between actions at a configurable 12-hour default run limit.
