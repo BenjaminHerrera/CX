@@ -3,6 +3,7 @@ import asyncio
 import faulthandler
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -536,17 +537,20 @@ class Menu(Case):
         await self.until(lambda: not bot.cards)
 
     async def test_workflow_cards(self):
+        subprocess.run('git init -q . && git remote add origin git@github.com:owner/demo.app.git', shell=True, cwd=self.project, check=True)
         bot = await self.begin()
         channel = await self.talk(bot)
         await self.quiet(bot, channel)
         self.discord.command(channel, 'workflow', issue=42)
         identity = await self.until(lambda: next(iter(bot.store.state['workflows']), None))
         self.assertEqual(self.lines('workflow-commands')[0][:3], ['workflows', 'issue', '42'])
-        item = dict(id=identity, shortId=identity[:8], task='Add a Button', state='running', running=True, worker='implementer', elapsedSeconds=65, pr=7, lastCheck='pass')
+        item = dict(id=identity, shortId=identity[:8], task='issue-42', state='running', running=True, worker='implementer', elapsedSeconds=65, pr=7, lastCheck='pass')
         (self.home / 'workflows.json').write_text(json.dumps([item]))
         await bot.poll_workflows()
         card = next(m for m in self.discord.messages[channel] if m.get('embeds'))
-        self.assertIn('Add a Button', card['embeds'][0]['title'])
+        self.assertIn('Issue #42', card['embeds'][0]['title'])
+        self.assertIn('Writing the change', card['embeds'][0]['description'])
+        self.assertIn('[#7](https://github.com/owner/demo.app/pull/7)', json.dumps(card['embeds']))
         self.discord.press(channel, 'flow:pause:' + identity)
         await self.until(lambda: any(c[1] == 'pause' for c in self.lines('workflow-commands')))
         (self.home / 'workflows.json').write_text(json.dumps([dict(item, state='completed', running=False, issueReport=dict(mergeSha='abcdef1234', rounds=2))]))
@@ -554,7 +558,7 @@ class Menu(Case):
         await bot.poll_workflows()
         self.assertIn('Merged as `abcdef1`', card['embeds'][0]['description'])
         self.assertEqual(card['components'], [])
-        self.assertEqual(sum('completed' in t for t in self.discord.texts(channel)), 1)
+        self.assertEqual(sum('Finished' in t for t in self.discord.texts(channel)), 1)
 
 
 class Parts(unittest.TestCase):

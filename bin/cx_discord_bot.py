@@ -74,6 +74,21 @@ def modal(identity, title, fields):
         for name, label, long, required, limit, value, hint in fields]))
 
 
+def workflow_words(item):
+    """What a workflow does now, in words that need no knowledge of its states."""
+    state, worker = item['state'], item.get('worker')
+    fixed = dict(completed='Finished', cancelled='Cancelled', failed='Failed', paused='Paused',
+                 blocked='Stopped. It needs your decision', stale='No news from this workflow. Check it on your computer')
+    fixed['waiting-for-user'] = 'It needs your decision'
+    fixed['needs-recovery'] = 'Interrupted. Check it on your computer before you continue'
+    if state in fixed:
+        return fixed[state]
+    if state == 'waiting':
+        return 'Waiting for checks or reviews on GitHub'
+    return dict(implementer='Writing the change', reviewer='Reviewing the change',
+                coordinator='Checking the result' if item.get('phase') == 'review' else 'Planning').get(worker, 'Preparing the next step')
+
+
 class Store:
     """Private files: config from the computer, state and audit log from the bot."""
 
@@ -402,6 +417,7 @@ class Talk:
 
     async def _done(self, data):
         elapsed = time.time() - (self.started or time.time())
+        self.bot.workflows_due.set()  # The assistant may have started one.
         await self._flush(silent=False)
         record = self.record
         record.pop('inflight', None)
@@ -506,6 +522,8 @@ class Bot:
         self.failure = None
         self.failed = asyncio.Event()
         self.menu_due = asyncio.Event()
+        self.workflows_due = asyncio.Event()
+        self.origins = {}
         self.menu_shown = None
         self.listed = 0.0
         self.renames = {}
@@ -1166,7 +1184,7 @@ class Bot:
     def summary(self):
         lines = [f'{MARK[talk.state()]} <#{channel}>' + (f' · {text.duration(time.time() - talk.started)}' if talk.started else '')
                  for channel, talk in self.talks.items() if talk.busy]
-        lines += [f'🤖 {text.escape(text.plain(item["task"], 80))} · {item["state"]}' for item in self.workflows if item.get('running')]
+        lines += [f'🤖 {text.escape(text.plain(item["task"], 80))} · {workflow_words(item)}' for item in self.workflows if item.get('running')]
         return '\n'.join(lines)[:1900] or 'Nothing is running.'
 
     workflows = ()
@@ -1596,6 +1614,7 @@ class Bot:
         if found:
             self.store.state['workflows'][found[0]] = dict(channel=act.channel, message=None)
             self.store.save()
+        self.workflows_due.set()
         await act.reply(f'🤖 cx-workflow works on issue #{issue}. A card in this channel shows the progress.')
 
     async def poll_workflows(self):
@@ -1626,15 +1645,19 @@ class Bot:
     async def draw_workflow(self, item, card):
         state = item['state']
         finished = state in ('completed', 'cancelled', 'failed')
-        stuck = state in ('needs-recovery', 'blocked', 'paused', 'stale')
+        stuck = state in ('needs-recovery', 'blocked', 'waiting-for-user', 'paused', 'stale')
         color, mark = (GREEN, '✅') if state == 'completed' else (RED, '❌') if state == 'failed' else (GREY, '⏹️') if state == 'cancelled' else (AMBER, '⚠️') if stuck else (BLUE, '🤖')
         report = item.get('issueReport') or {}
-        lines = [f'**{text.escape(state)}**' + (f' · {text.escape(item["worker"])} is working' if item.get('worker') not in (None, '-') else '')]
+        named = re.fullmatch(r'issue-([0-9]+)', item['task'])
+        task = f'Issue #{named[1]}' if named else redact(item['task'], self.secrets)
+        words = workflow_words(item)
+        lines = [f'**{words}**']
         if item.get('waitReason'):
             lines.append(text.escape(redact(item['waitReason'], self.secrets)))
         lines += ['• ' + text.escape(redact(entry, self.secrets)) for entry in (report.get('decisionsNeeded') or [])[:3] + (report.get('failures') or [])[:3]]
         if report.get('mergeSha'):
-            lines.append(f'Merged as `{report["mergeSha"][:7]}` after {report.get("rounds", 0)} rounds')
+            rounds = report.get('rounds') or 1
+            lines.append(f'Merged as `{report["mergeSha"][:7]}` after {rounds} round' + ('s' if rounds != 1 else ''))
         body = '\n'.join(lines)
         key = json.dumps([state, body, item.get('pr'), item.get('lastCheck'), int(item.get('elapsedSeconds') or 0) // 60 if not finished else 0])
         if card.get('shown') == key:
@@ -1642,8 +1665,9 @@ class Bot:
         fields = [dict(name='Project', value=text.escape(self.project_name(item['path'])), inline=True),
                   dict(name='Time', value=text.duration(item.get('elapsedSeconds') or 0), inline=True)]
         if item.get('pr'):
-            fields.append(dict(name='Pull request', value=f'#{item["pr"]}', inline=True))
-        embed = dict(title=text.plain(f'{mark} {redact(item["task"], self.secrets)}', 250), description=body[:3000], color=color, fields=fields, footer=dict(text='Workflow ' + item['shortId']))
+            origin = await self.origin(item['path'])
+            fields.append(dict(name='Pull request', value=f'[#{item["pr"]}]({origin}/pull/{item["pr"]})' if origin else f'#{item["pr"]}', inline=True))
+        embed = dict(title=text.plain(f'{mark} {task}', 250), description=body[:3000], color=color, fields=fields, footer=dict(text='Workflow ' + item['shortId']))
         controls = [] if finished else [row(*([button('Resume', 'flow:resume:' + item['id'], 1)] if state == 'paused' else [button('Pause', 'flow:pause:' + item['id'])]),
                                             button('Cancel', 'flow:cancel:' + item['id'], 4))]
         if card.get('message') and await self.edit(card['channel'], card['message'], '', controls, [embed]) is None:
@@ -1652,9 +1676,20 @@ class Bot:
             channel = card['channel'] if card['channel'] in self.store.state['channels'] else self.store.state['menu']
             card.update(channel=channel, message=(await self.post(channel, '', embeds=[embed], components=controls, silent=True))['id'])
         if (finished or stuck) and card.get('told') != state:
-            await self.post(card['channel'], f'{mark} **{text.escape(text.plain(redact(item["task"], self.secrets), 150))}**: {text.escape(state)}')
+            await self.post(card['channel'], f'{mark} **{text.escape(text.plain(task, 150))}:** {words}')
             card['told'] = state
         card.update(shown=key, ended=finished)
+
+    async def origin(self, path):
+        """The GitHub address of a project, for links."""
+        if path not in self.origins:
+            def read():
+                with contextlib.suppress(OSError, subprocess.SubprocessError):
+                    return subprocess.run(['git', '-C', path, 'config', '--get', 'remote.origin.url'], capture_output=True, text=True, timeout=10).stdout
+                return ''
+            found = re.search(r'github\.com[:/]([A-Za-z0-9-]+/[A-Za-z0-9._-]+?)(?:\.git)?/?\s*$', await asyncio.to_thread(read))
+            self.origins[path] = 'https://github.com/' + found[1] if found else ''
+        return self.origins[path]
 
     async def on_flow(self, act, value):
         operation, _, identity = value.partition(':')
@@ -1697,7 +1732,9 @@ class Bot:
                 await self.poll_workflows()
             except (DriverError, DiscordError, RateLimited, Uncertain, ConnectionError, OSError) as error:
                 self.log(f'workflows not updated: {redact(str(error), self.secrets)}')
-            await asyncio.sleep(10 if any(item.get('running') for item in self.workflows) else 45)
+            self.workflows_due.clear()
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self.workflows_due.wait(), 10 if any(item.get('running') for item in self.workflows) else 45)
 
     async def release(self, agent, identity):
         """Give an idle conversation back to a terminal. Refuse a working one."""
