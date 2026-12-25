@@ -67,6 +67,7 @@ class Case(unittest.IsolatedAsyncioTestCase):
                 if talk.lock:
                     talk.lock.release()
             self.discord.drop()
+        bot.rest.close()
 
     async def until(self, check, limit=15):
         end = time.monotonic() + limit
@@ -300,6 +301,19 @@ class Reliability(Case):
         await self.until(lambda: any('The assistant ended.' in t for t in self.discord.texts(channel)))
         self.discord.write(channel, 'still there?')
         await self.until(lambda: 'Echo: still there?' in self.discord.texts(channel))
+
+    async def test_stopping_cuts_open_requests(self):
+        silent = await asyncio.start_server(lambda reader, writer: asyncio.sleep(60), '127.0.0.1', 0)
+        rest = net.Rest(TOKEN, base=f'http://127.0.0.1:{silent.sockets[0].getsockname()[1]}')
+        request = asyncio.create_task(rest.request('GET', '/gateway/bot'))
+        await self.until(lambda: rest.open)
+        await asyncio.sleep(.1)
+        began = time.monotonic()
+        rest.close()
+        with self.assertRaises(ConnectionError):
+            await request
+        self.assertLess(time.monotonic() - began, 3)
+        silent.close()
 
     async def test_rejected_token_and_intents_stop_the_bot(self):
         for code in (4004, 4014):

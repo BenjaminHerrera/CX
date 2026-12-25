@@ -6,11 +6,13 @@ reaches an argument list, a log line, an error message or a container.
 """
 import asyncio
 import base64
+import contextlib
 import hashlib
 import http.client
 import json
 import os
 import random
+import socket
 import ssl
 import struct
 import time
@@ -70,7 +72,8 @@ class Rest:
         self.agent = f'DiscordBot (cx, {version})'
         self.clock = clock
         self.locks, self.buckets, self.blocked = {}, {}, {}
-        self.pool, self.global_until = [], 0.0
+        self.pool, self.open, self.closed = [], set(), False
+        self.global_until = 0.0
         self.invalid = []
         self.tls = ssl.create_default_context() if self.base.startswith('https') else None
 
@@ -86,6 +89,9 @@ class Rest:
         connection = self.pool.pop() if reused else self._connection()
         try:
             for attempt in (0, 1):
+                self.open.add(connection)
+                if self.closed:
+                    raise ConnectionAbortedError('The bot stops')
                 try:
                     connection.request(method, urlsplit(self.base).path + path, body=body, headers=headers)
                     response = connection.getresponse()
@@ -94,6 +100,7 @@ class Rest:
                 except (http.client.RemoteDisconnected, BrokenPipeError, ConnectionResetError):
                     # A pooled connection that Discord closed while idle. Only a
                     # request that is safe to repeat may use a new connection.
+                    self.open.discard(connection)
                     connection.close()
                     if attempt or not reused or not repeat:
                         raise
@@ -108,6 +115,8 @@ class Rest:
         except BaseException:
             connection.close()
             raise
+        finally:
+            self.open.discard(connection)
 
     def _count_invalid(self):
         now = self.clock()
@@ -161,7 +170,7 @@ class Rest:
                 except (OSError, http.client.HTTPException) as error:
                     if not repeat:
                         raise Uncertain('No reply from Discord. The request may have taken effect') from error
-                    if attempt == attempts - 1:
+                    if attempt == attempts - 1 or self.closed:
                         raise ConnectionError('Discord cannot be reached') from None
                     await asyncio.sleep(min(2 ** attempt, 15) * random.uniform(.5, 1))
                     continue
@@ -203,8 +212,14 @@ class Rest:
         raise ConnectionError('Discord cannot be reached')
 
     def close(self):
+        """Also cut requests that still wait for a reply, so that stopping is quick."""
+        self.closed = True
         while self.pool:
             self.pool.pop().close()
+        for connection in list(self.open):
+            if connection.sock:
+                with contextlib.suppress(OSError):
+                    connection.sock.shutdown(socket.SHUT_RDWR)
 
 
 def number(value, default=0.0):
