@@ -126,6 +126,8 @@ Environment:
   CX_CPUS          Container CPU limit, default: 4
   CX_PIDS          Container process limit, default: 1024
   CX_SLURM_CONFIG  Host file for per-SSH-alias Slurm settings, default: ~/.config/cx/slurm-servers.json
+  CX_WORKFLOW_DEFAULTS  Absolute path of a file with issue workflow defaults
+  CX_WORKFLOW_CLEANUP   Default cleanup of finished workflows
 
 Documentation:
   https://github.com/BenjaminHerrera/CX/wiki
@@ -157,10 +159,12 @@ Additional files:
   /workspace/main. --shell also accepts --add-file. Use in-place writes for
   individual file mounts; replacing or deleting the mountpoint is unsupported.
 
-Issue workflows (inside a running CX container):
-  cx-workflow --help        Scoped local tasks with durable review and recovery
+Issue workflows:
+  cx workflows issue 42 --authorize                 One GitHub issue, from the host
+  cx workflows issues 42 43 --parallel --authorize  Several issues at the same time
+  cx-workflow --help        The same and local tasks, inside a CX session
   cx --agent claude . --claude-parent-runtime 3600  Opt-in finite owner reminders
-  See docs/WORKFLOWS.md. Scoped GitHub workflows and grouped Sessions controls are supported.
+  See docs/WORKFLOWS.md for permissions, limits and recovery.
 
 Persistent environments:
   Each primary workspace receives a private Micromamba root at /cx-env. Use
