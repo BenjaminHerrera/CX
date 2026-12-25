@@ -12,7 +12,8 @@ Each open conversation has its own channel. A **menu** channel lists all
 conversations of the projects you allow.
 
 > **What Discord can see.** Your messages, the replies and any code in them pass
-> through Discord and are stored there. They are not end-to-end encrypted. Do
+> through Discord and are stored there, and so are the folder names of your projects
+> and the name of your computer. They are not end-to-end encrypted. Do
 > not add projects that must not leave your computer.
 
 <a id="set-up-the-bot"></a>
@@ -135,6 +136,10 @@ its work.
 | `/archive` | Archive the conversation and remove the channel |
 | `/workflow ISSUE` | Start an [issue workflow](WORKFLOWS.md) |
 | `/status`, `/refresh` | Show running work or refresh the menu |
+
+The channel description shows the title, the project folder, the computer, the
+assistant with its account, the conversation ID and the command to continue the
+conversation in a terminal.
 
 You can also rename the channel itself. Channel names have no capital letters, so
 use `/rename` for an exact title. Discord limits how often a channel can change

@@ -3,6 +3,7 @@ import asyncio
 import faulthandler
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -1023,6 +1024,23 @@ class Menu(Case):
         self.assertEqual(texts.count('Continued on your computer'), 1)
         self.assertIn('(the last 20 messages)', texts)
         self.assertEqual(self.discord.buttons(self.find(channel, 'Continued on your computer'))[0]['label'], 'Load earlier')
+
+    async def test_the_description_says_where_a_conversation_is(self):
+        bot = await self.begin()
+        for agent, resume in (('claude', '--resume'), ('codex', 'resume')):
+            channel = await self.talk(bot, f'hello {agent}', agent=agent, title='Where Am I')
+            await self.quiet(bot, channel)
+            identity = bot.store.state['channels'][channel]['id']
+            await self.until(lambda: identity in (self.discord.channels[channel]['topic'] or ''))
+            topic = self.discord.channels[channel]['topic']
+            self.assertEqual(topic.split('\n')[0], 'Where Am I')
+            for part in (str(self.project), socket.gethostname(), f'account work', f'cx {self.project} --agent {agent} --account work -- {resume} {identity}'):
+                self.assertIn(part, topic)
+        # A channel from an earlier version gets it with the next start.
+        self.discord.channels[channel]['topic'] = 'old'
+        await self.end(bot)
+        await self.begin()
+        await self.until(lambda: self.discord.channels[channel]['topic'] == topic)
 
     async def test_a_topic_update_does_not_send_the_name(self):
         bot = await self.begin()

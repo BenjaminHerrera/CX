@@ -12,7 +12,9 @@ import json
 import os
 import re
 import secrets
+import shlex
 import signal
+import socket
 import subprocess
 import time
 import urllib.request
@@ -274,6 +276,8 @@ class Talk:
                 self._unlock()
                 raise
             self.driver = driver
+            if record.get('id') != driver.identity:
+                self.bot.spawn(self.bot.describe(self.channel))  # Now the ID is known.
             record.update(id=driver.identity, process=dict(pid=driver.process.pid, at=int(driver.started)))
             self.bot.store.save()
 
@@ -950,6 +954,8 @@ class Bot:
                     if 'seen' in record:
                         self.renamed(channel, channels[channel]['name'])  # Perhaps while the bot was not running.
                     record['seen'] = channels[channel]['name']
+                    if (channels[channel].get('topic') or '') != self.topic(record):
+                        self.spawn(self.label(channel))
             self.menu_changed()
 
     def private(self, channel):
@@ -1191,7 +1197,7 @@ class Bot:
                 return existing, False
         await self.make_room()
         name = text.slug(title) if title else f'{text.slug(self.project_name(project))[:60]}-{(identity or secrets.token_hex(4))[:4]}'
-        created = await self.create_channel(dict(name=name, type=0, parent_id=self.store.state['category'], topic=self.topic(agent, project, account, title)))
+        created = await self.create_channel(dict(name=name, type=0, parent_id=self.store.state['category'], topic=self.topic(dict(agent=agent, project=project, account=account, title=title, id=identity))))
         channel = created['id']
         channels[channel] = dict(agent=agent, id=identity, project=project, account=account, title=title, name=created['name'],
                                  seen=created['name'], used=time.time(), shown=time.time(), last=channel, untitled=not identity, pending={})
@@ -1200,8 +1206,21 @@ class Bot:
         self.menu_changed()
         return channel, True
 
-    def topic(self, agent, project, account, title):
-        return text.plain(' · '.join(part for part in (title or 'Untitled', self.project_name(project), f'{AGENTS[agent]} ({account})') if part), 1000)
+    def topic(self, record):
+        """The channel description: where the conversation is and how to continue it there."""
+        agent, project, identity = record['agent'], record['project'], record.get('id')
+        lines = [record.get('title') or 'Untitled conversation',
+                 f'📁 {self.project_name(project)}: {project}',
+                 f'💻 Computer: {socket.gethostname()}',
+                 f'🤖 {AGENTS[agent]}, account {record["account"]}']
+        if identity:
+            lines += [f'🆔 {identity}', 'Continue it on the computer:',
+                      f'cx {shlex.quote(project)} --agent {agent} --account {record["account"]} -- {"resume" if agent == "codex" else "--resume"} {identity}']
+        return redact('\n'.join(text.plain(line, 400) for line in lines), self.secrets)[:1024]
+
+    async def describe(self, channel):
+        await asyncio.sleep(0)  # The caller stores the ID first.
+        await self.label(channel)
 
     async def make_room(self):
         channels = self.store.state['channels']
@@ -1374,7 +1393,7 @@ class Bot:
                 if not record:
                     return
                 name = text.slug(record['title']) if record.get('title') else record['name']
-                topic = self.topic(record['agent'], record['project'], record['account'], record.get('title'))
+                topic = self.topic(record)
                 record['name'] = name
                 self.store.save()
                 # Without a new name, leave it out. The owner may be changing it right now.
