@@ -108,6 +108,7 @@ case "$agent" in
                 [[ "$selection_status" == 3 ]] || exit "$selection_status"
             fi
         fi
+        # Add no -c here: it selects embedded mode, which --parent-current cannot use.
         exec codex --sandbox danger-full-access "${NATIVE_ARGS[@]}" ;;
     claude)
         command -v claude >/dev/null || fail 'Claude is missing from the image; run cx --rebuild.'

@@ -1,81 +1,126 @@
-# Slurm Setup
+<a id="slurm-setup"></a>
 
-[Handbook home](README.md) · [SSH walkthrough](SSH.md) · [Interactive tool reference](USAGE.md#interactive-cpu-and-gpu-sessions)
+# 📅 Slurm Setup
 
-CX can enter your server's `cpu` and `gpu` Bash functions and then execute
-commands inside the allocated shell. It does not supply site-specific resource
-requests. Keep your server's approved allocation functions and options.
+[Handbook home](README.md) · [SSH and Remote Files](SSH.md) · [Slurm Reference](USAGE.md#interactive-cpu-and-gpu-sessions)
 
-## Configure Each SSH Alias
+CX can start an interactive CPU or GPU allocation on your cluster and run
+commands inside it. It uses the `cpu` and `gpu` Bash functions of your server.
+CX does not provide these functions and does not choose resources for you.
 
-Choose a private absolute directory on storage accessible from **both login
-and compute nodes**, then run on the host:
+<a id="check-your-server"></a>
+
+## 🩺 Check Your Server
+
+You need:
+
+- An SSH alias that already works with [SSH mode](SSH.md).
+- A Bash function named `cpu` or `gpu` that is loaded when you log in. It has to
+  start an interactive Bash shell inside a Slurm allocation, for example through
+  your site's `salloc` or `srun` command.
+- A directory that **both the login nodes and the compute nodes** can use, and a
+  `~/.bashrc` that both of them load.
+
+<a id="configure-each-ssh-alias"></a>
+
+<a id="set-up-an-alias"></a>
+
+## 🚀 Set Up an Alias
+
+Run this once per SSH alias, in a terminal on your computer. Use an absolute path
+in the shared storage of the server:
 
 ```bash
 cx --setup-slurm my-cluster --shared-dir /shared/myuser/cx
 ```
 
-Complete the displayed SSH authentication yourself. Setup does not allocate a
-job or require Docker. It installs the managed remote startup hook, registers
-the root and saves the location separately for that exact SSH alias.
+Log in when SSH asks. The setup does not start a job and does not need Docker.
+It creates the directory and adds a small hook to your shell startup on the
+server. The hook tells CX when an allocation is ready. It does nothing outside
+Slurm.
 
 | Location | Purpose |
 |---|---|
-| Host `~/.config/cx/slurm-servers.json` | Per-alias server roots and optional job-ID patterns |
-| Remote chosen root's `interactive/` | Allocation rendezvous files |
-| Remote `~/.bashrc.d/cx-interactive.sh` | Managed compute-shell readiness hook |
-| Remote `~/.config/cx/slurm-roots` | Roots the shared hook checks |
+| Your computer: `~/.config/cx/slurm-servers.json` | The shared directory of each alias |
+| Server: `SHARED_DIR/interactive/` | Small files that CX uses to recognize an allocation |
+| Server: `~/.bashrc.d/cx-interactive.sh` | The hook |
+| Server: `~/.config/cx/slurm-roots` | The shared directories that the hook checks |
+| Server: `~/.bashrc` | One added line that loads the hook. CX saves a backup first |
 
-Host `XDG_CONFIG_HOME` and `CX_SLURM_CONFIG` can change the registry location.
-The server directory is not a container path and is not automatically mounted.
-Repeat setup for each alias or to change its root. Existing managed hooks are
-updated; unrecognized hooks are not overwritten.
+- The shared directory has to belong to you, and it cannot be a symlink.
+- Run the command again to change the directory or to update the hook. CX stops
+  if it finds a hook file that it does not recognize.
+- `XDG_CONFIG_HOME` or `CX_SLURM_CONFIG` changes the location on your computer.
 
-For a site-specific allocation message, configure a regex with one numeric
-capture group:
+### If CX Does Not Recognize the Job ID
+
+CX reads the job ID from the usual messages, such as
+`Granted job allocation 123` or `salloc: job 123`. If your cluster prints
+something else, add a pattern with exactly one group for the number:
 
 ```bash
 cx --setup-slurm my-cluster --shared-dir /shared/myuser/cx \
   --job-id-pattern 'Allocation #([0-9]+)'
 ```
 
-## Start an Allocation from CX
+CX keeps the pattern when you run the setup again without this option. Use
+`--job-id-pattern ''` to remove it.
 
-```bash
-cx /path/to/local/project --ssh my-cluster --remote-dir /remote/projects/app
-```
+<a id="start-an-allocation-from-cx"></a>
 
-Complete login and press Ctrl-] c at the remote Bash prompt. Explicitly ask
-for the allocation you need, using options appropriate to your site. For example:
+<a id="use-an-allocation"></a>
 
-> Use my server's cpu function with the resource options I supplied. Wait for
-> CX's interactive readiness confirmation, then report the job ID, hostname
-> and working directory before running my workload.
+## 📅 Use an Allocation
 
-The assistant uses `ssh_interactive_start`, polls until `interactive_ready`,
-then uses `ssh_interactive_exec` for commands within that same shell. It closes
-the interactive session with `ssh_interactive_close` when finished.
+1. Start CX in SSH mode, log in and open a conversation:
 
-## Check Readiness and Location
+   ```bash
+   cx /path/to/local/project --ssh my-cluster --remote-dir /remote/projects/app
+   ```
+2. Ask for the allocation, with the options that your function accepts. For
+   example:
 
-CX requires both the observed Slurm job ID and a matching startup-hook token.
-A queue message or shell prompt alone is not readiness. The job ID is fixed
-after confirmation so later command output cannot redirect the session.
+   > Run `gpu --time=01:00:00` on the server. When it is ready, tell me the job
+   > ID, the hostname and the working directory. Then run the training test.
+3. The assistant waits until the allocation is ready and runs its commands
+   there. Directory changes and loaded modules stay until it closes the
+   allocation.
+4. Tell the assistant to close the allocation when you are done.
 
-Readiness does **not** prove the shell is on a compute node: some `salloc`
-workflows leave it on the login host. Check `hostname` and use the site's
-approved `srun` or equivalent workflow when needed. The remote Bash startup
-path must source the managed hook on the allocated shell too.
+The assistant asks for resources only when you tell it to. It runs one command
+at a time. Put long commands in a script, because one command has to stay below
+about 2,500 characters.
 
-## Finish or Recover
+<a id="check-readiness-and-location"></a>
 
-Poll existing command IDs to collect output and status. Use close to leave a
-ready allocation; cancellation requests Ctrl-C for queued or active work.
-After manual SSH input, CX requires another matching hook marker before
-automated nested commands continue.
+<a id="check-where-commands-run"></a>
 
-An idle ready allocation can survive a clean assistant session switch.
-Unfinished commands block that switch. The SSHFS view continues to show the
-original login host/path throughout. Interruptions can leave rendezvous files;
-inspect the job and scheduler state before cleaning them up. Do not replay an
-uncertain workload or assume a disconnect cancelled its job.
+## 🩺 Check Where Commands Run
+
+CX treats an allocation as ready when the job ID matches the signal of the hook.
+A message from the queue or a shell prompt is not enough.
+
+> **Ready does not mean that you are on a compute node.** With some `salloc`
+> setups, the shell stays on the login node. Let the assistant check `hostname`
+> first, and use `srun` or your site's method if needed.
+
+Files mounted with `--ssh-mount` still come from the login node.
+
+<a id="finish-or-recover"></a>
+
+## 🧹 Finish or Recover
+
+| Situation | What to do |
+|---|---|
+| The work is done | Ask the assistant to close the allocation. It has to be idle |
+| The job is still waiting in the queue | Ask the assistant to cancel it |
+| A command inside the allocation has to stop | Ask the assistant to cancel the command. The allocation stays open |
+| You used the SSH terminal yourself | Press Enter at the prompt inside the allocation, then **Ctrl-] c**. CX needs a new signal from the hook |
+| You want to change the conversation | Wait until no command runs. The allocation stays open |
+| The connection was lost | Check the job on the server, for example with `squeue --me`. Do not start the work again before you know its state |
+
+A lost connection does not always end the job. It can also leave small files in
+`SHARED_DIR/interactive/`. Delete them only when no allocation uses them.
+
+If an allocation never becomes ready, see
+[Troubleshooting](TROUBLESHOOTING.md#a-slurm-allocation-never-becomes-ready).

@@ -1,11 +1,15 @@
-# GitHub maintenance
+<a id="github-maintenance"></a>
+
+# 🔧 GitHub Maintenance
 
 Use [standard English title case](DEVELOPMENT.md#github-titles-and-names) for
 issue and PR titles, rule/ruleset names, workflow/job display names, and release
 titles. Preserve product spelling and keep matching configuration references
 consistent when renaming a display name.
 
-## Workflow Token Access
+<a id="workflow-token-access"></a>
+
+## 🔑 Workflow Token Access
 
 On private repositories, give fine-grained tokens **Actions: read** for
 workflow runs and jobs. When the Checks API returns 403, CX can verify
@@ -14,7 +18,9 @@ GitHub Actions (app ID 15368). Other configurations need Checks access.
 See [workflow token permissions](WORKFLOWS.md#github-token-permissions)
 for the remaining permissions.
 
-## Repository files
+<a id="repository-files"></a>
+
+## 📁 Repository Files
 
 - `.github/ISSUE_TEMPLATE/`: structured bug, feature, and question forms.
 - `.github/PULL_REQUEST_TEMPLATE.md`: problem, behavior, validation, and compatibility.
@@ -28,7 +34,9 @@ repository secrets or live account access. It uses `pull_request`, not
 `pull_request_target`, so fork code does not run with elevated repository access.
 It validates fixtures and archives, not live Docker, SSHFS, MFA, or real Slurm.
 
-## Repository settings
+<a id="repository-settings"></a>
+
+## 🔧 Repository Settings
 
 The following require a repository administrator. Adding files does not apply
 these settings automatically:
@@ -44,8 +52,8 @@ these settings automatically:
 4. Restrict force pushes and deletion on `main`. Keep workflow token permissions
    read-only unless a specific reviewed workflow requires more.
 5. Choose merge options and optionally delete merged branches automatically.
-6. Choose a project license before describing cx as open source or granting
-   redistribution rights. Preserve all bundled dependency notices.
+6. Keep the root [LICENSE](../LICENSE) (MIT) unmodified so GitHub recognizes it.
+   Preserve all bundled dependency notices.
 
 No CODEOWNERS file is assigned by default. Add one only after actual reviewers
 agree to ownership and review responsibilities.
@@ -67,7 +75,9 @@ Verify the result under **Settings → Rules → Rulesets** and at
 <https://github.com/BenjaminHerrera/CX/rules>. Private vulnerability reporting is
 a separate setting.
 
-## Triage
+<a id="triage"></a>
+
+## 🩺 Triage
 
 Confirm the version, environment, reproduction, impact, and appropriate component.
 Ask for minimal redacted output instead of entire credential/config directories.
@@ -81,7 +91,9 @@ permissions, authentication, cleanup, dependencies, and package contents closely
 Record live checks separately from fixture coverage. Do not publish claims of
 site or terminal compatibility based only on offline tests.
 
-## Wiki Publication
+<a id="wiki-publication"></a>
+
+## 📚 Wiki Publication
 
 The [handbook](README.md) is canonical. Wiki pages, sidebar and footer are
 generated from repository Markdown by `scripts/docs.mjs`; fix source pages in a
@@ -125,11 +137,14 @@ scripts, wiki content or source control. CI's smoke suite checks the handbook
 and generates wiki previews from both extracted editions with read-only
 repository permissions. It does not publish the wiki or store a publishing token.
 
-## Release checklist
+<a id="release-checklist"></a>
+
+## 🚀 Release Checklist
 
 1. Review the diff and working tree. Confirm intended scope and license status.
-2. Run relevant offline suites and applicable live checks. Document unverified
-   environments and skipped checks in release notes.
+2. Run relevant offline suites and applicable live checks. Build the image and
+   run `scripts/verify-native.sh`: CI has no Codex or Claude, so it skips these
+   suites. Document unverified environments and skipped checks in release notes.
 3. Set `VERSION`, update the MCP package version/lockfile when applicable, move
    `Unreleased` notes into a dated release, and update current-version examples.
 4. Run `./scripts/package.sh`, then `(cd dist && sha256sum -c SHA256SUMS)`.

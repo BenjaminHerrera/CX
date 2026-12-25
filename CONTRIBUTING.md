@@ -1,12 +1,16 @@
-# Contributing to cx
+<a id="contributing-to-cx"></a>
+
+# 🤝 Contributing to CX
 
 Start with the [documentation index](docs/README.md) and
 [development guide](docs/DEVELOPMENT.md). Keep contributions focused on a
 reproducible user problem and explain the resulting behavior.
 
-## Issues and proposals
+<a id="issues-and-proposals"></a>
 
-Search existing issues and read [troubleshooting](docs/USAGE.md#troubleshooting).
+## 💬 Issues and Proposals
+
+Search existing issues and read [troubleshooting](docs/TROUBLESHOOTING.md).
 Use the bug form for failures, the feature form for proposals, or the question
 form for help. Include versions and relevant environment details. Redact personal
 paths, credentials, and sensitive output. Vulnerabilities follow [SECURITY.md](SECURITY.md).
@@ -15,7 +19,9 @@ Discuss substantial changes in an issue before implementing them. Small fixes
 and documentation improvements can go directly to a PR. Support and review are
 best effort; no response-time commitment is implied.
 
-## Development workflow
+<a id="development-workflow"></a>
+
+## 💻 Development Workflow
 
 1. Fork the repository and branch from the latest `origin/main`.
    Target implementation and documentation PRs at `main`. The former `v2`
@@ -39,7 +45,9 @@ for GitHub issue/PR titles and other human-facing GitHub names.
 Avoid unrelated reformatting. Never commit runtime data, credentials, generated
 archives, `node_modules`, or local environments.
 
-## Review and merge
+<a id="review-and-merge"></a>
+
+## 🔄 Review and Merge
 
 Use draft PRs for unfinished work. Reviewers check behavior, tests, documentation,
 access boundaries, and installation/package compatibility. Address feedback in
@@ -52,9 +60,10 @@ packaging need an explicit explanation of failure behavior. Never replay
 commands with unknown outcomes or request secrets in issue reports. Live Slurm
 allocations require explicit task authorization, not just a test checklist.
 
-## Licensing and conduct
+<a id="licensing-and-conduct"></a>
 
-cx has no project distribution license yet. Do not assume an open-source license
-or relicense code on the owner's behalf. Retain third-party notices and describe
-new dependencies and their licenses in your PR. Submit only code you have
-permission to share. Follow [community conduct](CODE_OF_CONDUCT.md).
+## 📄 License and Conduct
+
+CX is released under the [MIT license](LICENSE), and contributions are accepted
+under the same license. Retain third-party notices and describe new dependencies
+and their licenses in your PR. Submit only code you have permission to share. Follow [community conduct](CODE_OF_CONDUCT.md).

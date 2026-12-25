@@ -538,6 +538,52 @@ os.read(0, 1)
                 self.assertEqual(run.call_args_list[3].args[0][-2:], ['--after-recovery', B])
                 self.assertEqual(run.call_args_list[2].args[0][-3:], ['recover', B, '--reconciled'])
 
+    def test_recovery_that_finishes_a_cancellation_accepts_the_ended_service(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.registry(directory)
+            state = Path(directory)/'workflows'/B/'state.json'
+            state.parent.mkdir(parents=True, exist_ok=True)
+            inspect = SimpleNamespace(returncode=0, stdout='a'*32+' true')
+            gone = SimpleNamespace(returncode=1, stdout='', stderr='container is not running')
+            for status, accepted in (('cancelled', True), ('completed', True), ('ready', False), ('needs-recovery', False), (None, False)):
+                state.unlink(missing_ok=True)
+                if status:
+                    state.write_text(json.dumps(dict(id=B, status=status)))
+                    state.chmod(0o600)
+                with self.subTest(status=status), patch.dict(os.environ, CX_WORKFLOW_HOST_STORE=directory), \
+                        patch.object(host.subprocess, 'run', side_effect=[inspect, SimpleNamespace(returncode=0, stdout=''), gone]):
+                    if accepted:
+                        self.assertEqual(host.control(directory, 'recover', B, reconciled=True), 0)
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'Workflow control failed'):
+                            host.control(directory, 'recover', B, reconciled=True)
+
+    def test_container_gone_names_a_run_that_is_still_alive(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)/B
+            root.mkdir()
+            with open(root/'consumer.flock', 'w') as held:
+                os.chmod(root/'consumer.flock', 0o600)
+                host.fcntl.flock(held, host.fcntl.LOCK_EX)
+                with self.assertRaisesRegex(ValueError, 'Workflow '+B+' is still running.*cx-workflow cancel '+B):
+                    with host.removed_consumer(root):
+                        pass
+
+    def test_background_start_shows_why_it_failed(self):
+        def launch(lines, code):
+            def popen(argv, **options):
+                os.write(options['stdout'].fileno(), lines.encode())
+                return SimpleNamespace(poll=lambda: code, returncode=code)
+            return popen
+        with tempfile.TemporaryDirectory() as directory:
+            for lines, code, expected in (
+                    ('note\ncx-workflow: Expected an open issue\n', 1, r'^Start failed: Expected an open issue \(log: .*batch-.*\.log\)$'),
+                    ('unknown failure\n', 1, 'Scheduler startup unconfirmed'),
+                    ('Batch '+C+'\ncx-workflow: Broken\n', 1, 'startup unconfirmed.*--resume '+C)):
+                with self.subTest(lines=lines), patch.object(host.subprocess, 'Popen', side_effect=launch(lines, code)):
+                    with self.assertRaisesRegex(ValueError, expected):
+                        host.background_batch(directory, directory, 'issues', ['17', '18', '--authorize'])
+
     def test_unknown_workflow_id_reports_the_project_registry(self):
         with tempfile.TemporaryDirectory() as directory:
             with patch.object(host.subprocess, 'run') as run:

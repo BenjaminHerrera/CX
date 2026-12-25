@@ -31,14 +31,15 @@ function processIdentity(pid=process.pid){try{const stat=fs.readFileSync('/proc/
 function live(identity){if(!identity||!Number.isSafeInteger(identity.pid)||!identity.start||!identity.boot||!identity.namespace)throw Error('Unverified parent process identity');const self=processIdentity();if(identity.boot===self.boot&&identity.namespace!==self.namespace)throw Error('Parent process namespace is unavailable; reconcile in its original context');const current=processIdentity(identity.pid);return !!current&&!current.zombie&&current.start===identity.start&&current.namespace===identity.namespace&&current.boot===identity.boot;}
 function lock(file){const fd=fs.openSync(file,'wx',0o600);try{fs.writeFileSync(fd,JSON.stringify(processIdentity()));fs.fsyncSync(fd);}finally{fs.closeSync(fd);}return ()=>fs.unlinkSync(file);}
 function clearStale(file){if(fs.existsSync(file)){if(live(record(file)))throw Error('Parent delivery owner is still alive');fs.unlinkSync(file);}}
-function clean(value){return String(value||'').replace(/(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,}|bearer\s+\S+)/gi,'[redacted]').replace(/((?:api[_-]?key|access[_-]?token|password|secret)\s*[:=]\s*)\S+/gi,'$1[redacted]').replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g,' ').slice(0,240);}
+function clean(value, limit=240){return String(value||'').replace(/(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,}|bearer\s+\S+)/gi,'[redacted]').replace(/((?:api[_-]?key|access[_-]?token|password|secret)\s*[:=]\s*)\S+/gi,'$1[redacted]').replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g,' ').slice(0,limit);}
 function utf8(value,limit){while(Buffer.byteLength(value)>limit)value=value.slice(0,-1);return value.replace(/[\uD800-\uDBFF]$/,'');}
 function issueReport(state) {
   const github = state.github, checks = state.checks || [];
   const failed = checks.filter(row => row.code !== 0);
   const ci = github?.snapshot?.checks;
   const cleanup = state.cleanup;
-  const reason = clean(state.error || state.decisions);
+  const summary = state.error || state.decisions;
+  const reason = clean(summary, /^Approve sensitive paths /.test(summary) ? 32768 : 240);
   let question = null;
   if (state.status === 'needs-recovery') {
     const action = github?.intent?.kind || state.active?.phase || 'workflow';
@@ -51,6 +52,7 @@ function issueReport(state) {
   return {
     ...(state.status === 'waiting' && state.waitReason ? {waitReason:clean(state.waitReason)} : {}),
     outcome: state.status, pr: github?.pr || null, mergeSha: github?.merge?.commit || null,
+    ...(state.brief?.approvedSensitivePaths?.length && {approvedSensitivePaths:state.brief.approvedSensitivePaths}),
     rounds: state.preset?.rounds || 0,
     measurements: state.measurements || {},
     smallChange: state.preset?.smallChange || null,
@@ -72,6 +74,7 @@ function reportBody(report, summary) {
   delete compact.checks.required;
   delete compact.checks.missing;
   delete compact.cleanup;
+  delete compact.approvedSensitivePaths;
   const fits = () => Buffer.byteLength(JSON.stringify(compact)) <= 500;
   const limit = summary ? 90 : 180;
   const keys = ['decisionsNeeded','failures'];

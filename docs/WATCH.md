@@ -1,127 +1,178 @@
-# Watch for Changes
+<a id="watch-for-changes"></a>
 
-Rebuild the CX image before using `cx-watch` from Codex, Claude, or a CX
-container shell. The watcher polls in the background and writes an event only
-when something changes. Use `cx-watch --help` for command options.
+# 👀 Watch for Changes
 
-The default Codex instructions and Claude startup prompt explain when to use
-the watcher, how to select a source, and how to preserve state across monitor
-restarts. SSH launches also append the current watcher guidance when the host
-retains an older configuration. Rebuild the image and start a new assistant
-session to load the updated guidance. For local Codex installations that keep
-an older customized `config.toml`, merge the watcher paragraph from the current
-default configuration into `developer_instructions` as well.
+[Handbook home](README.md) · [Issue Workflows](WORKFLOWS.md) · [GitHub CLI Access](ACCOUNTS.md#github-cli-access)
 
-The owner confirmed the requested integration test passed before authorizing
-the CX-18 merge. See the [validation record](MAINTAINING.md#cx-18-watcher-and-session-maintenance-validation)
-for automated coverage and the distinction between owner and container checks.
+`cx-watch` waits for something to happen: a review, a CI result, a file or the
+output of a command. It checks in the background and prints a line only when
+something changes, so that the assistant does not spend turns on asking again.
 
-## Follow a Pull Request and CI
+<a id="ask-your-assistant"></a>
+<a id="workflow-event-consumers"></a>
 
-Start the following command in the harness's background monitor. It follows the
-first matching PR and any other open PRs that reference the same issue with a
-closing keyword. It also follows comments on the issue.
+## 🚀 Ask Your Assistant
+
+The assistant knows `cx-watch`. Say what you are waiting for:
+
+> Watch PR 42 and tell me when CI finishes or someone comments.
+
+> Wait until results.json exists in my project directory on my-cluster, then
+> summarize it.
+
+If the assistant can watch the output of a background command, it reacts to
+events by itself. Otherwise it checks when you ask. A watcher cannot wake a
+conversation that you have closed.
+
+[Issue workflows](WORKFLOWS.md) start their own watchers. You do not need one for
+them.
+
+All commands below run **inside CX**, in the assistant's container or in
+`cx --shell`. `cx-watch --help` lists every option.
+
+<a id="follow-a-pull-request-and-ci"></a>
+
+## 👀 Follow a Pull Request and CI
 
 ```bash
-cx-watch github --repo OWNER/REPO --closes 18 --issue 18 \
-  --until merged --json --max-runtime 1700
+cx-watch github --repo OWNER/REPO --pr 42 --until-ci done
 ```
 
-CI events summarize Actions workflows and jobs for each head. Check runs are
-included when the token can read them. Add `--until-ci done` to end when CI
-reaches its conclusion. Use `--branch BRANCH` to match a PR's head branch, or
-`--pr NUMBER` to follow a known PR. Each selector is repeatable.
+Choose at least one thing to follow. You can repeat and combine these options:
 
-| GitHub data | Read permission for a fine-grained token |
+| Option | Follows |
 |---|---|
-| Repository and PR metadata | Metadata, Pull requests |
-| PR reviews and inline comments | Pull requests |
-| Issue and PR conversation comments | Issues or Pull requests as applicable |
-| Workflow runs and jobs | Actions |
-| Additional check runs | Checks, optional |
+| `--pr N` | This pull request: commits, state, comments, reviews and CI |
+| `--branch NAME` | Open pull requests from this branch |
+| `--closes N` | Open pull requests whose text closes issue N, such as "Fixes #18" |
+| `--issue N` | State and comments of this issue |
 
-Credential lookup uses `--token-file`, then `GH_TOKEN` or `GITHUB_TOKEN`,
-then a single regular file named like `*token*` directly under
-`/workspace/cx-external/`. If none exists, CX uses the credential supplied via
-`CX_GH_TOKEN_FILE` or falls back to `gh auth token`. Use `--token-file` to
-select among multiple matching files. `--verbose` reports the source name and
-HTTP status codes on stderr. GitHub uses GET requests, conditional ETags during
-a running watch, and backoff for rate-limit and transient responses.
-Every source's output, the workflow spool and saved watch state redact secret
-environment values (names ending in `TOKEN`, `SECRET`, `PASSWORD` or `API_KEY`) and
-token-shaped strings such as `sk-…`, `ghp_…`, bearer tokens and `key=…` values.
+`--branch` and `--closes` also find pull requests that are opened later. By
+default, the watch ends when a pull request is merged or closed. Use
+`--until merged`, `--until closed` or `--until-ci done` to choose the end.
 
-## Wait for a Remote Result
+### GitHub Token
 
-Use an alias from the host's OpenSSH configuration. Local and SSH-mode CX
-sessions can watch any configured alias. The host launcher provides a private
-socket for independent batch SSH polls. Host Python 3 and OpenSSH are required.
-Start this command in the background monitor.
+`cx-watch` only reads from GitHub. It uses the first token that it finds:
 
-```bash
-cx-watch file --host ALIAS --path /remote/project/results.json \
-  --until-match '^exists ' --json --max-runtime 1700
-```
+1. The file given with `--token-file PATH`
+2. `GH_TOKEN`, then `GITHUB_TOKEN`
+3. A single file in `/workspace/cx-external/` with `token` in its name. If there
+   are several, choose one with `--token-file`
+4. The file that you gave CX with `CX_GH_TOKEN_FILE`
+5. The login of `gh`
 
-To track output from a read-only command, use `cx-watch remote --host ALIAS
---cmd 'your read-only command'`. Each poll uses a separate batch SSH channel
-for the requested alias and can run while the interactive shell is busy.
-OpenSSH uses the host's existing configuration and can reuse the authenticated
-CX connection for the current alias or the requested alias's configured control socket. Remote commands start in the remote login directory. Remote
-file watches use GNU `stat`, `tail`, and `head`. Remote commands use the
-server's `timeout` utility. If batch authentication requires interaction,
-complete login in CX before restarting the watch.
+A fine-grained token needs these read permissions:
 
-Use `local --cmd` for a command in the local container. Use `file --path`
-without a host for local file metadata. Add `--grep REGEX` to emit matching
-lines added after the baseline. For file watches, `--until-match` accepts
-the new text, the event name, or `exists PATH` / `missing PATH`.
-Command watches compare the exit code and both output streams, and match
-against at most the first 128 KiB of each stream per poll. File content reads
-are bounded to 128 KiB per poll. A very long line can be split or omitted.
+| To follow | Permission |
+|---|---|
+| Pull requests, reviews and their comments | Metadata, Pull requests |
+| Comments on issues | Issues |
+| Any pull request, because its CI is always included | Actions |
 
-## Output and Restarts
+`cx-watch` also includes check runs from other apps if the token can read them.
 
-The first successful poll emits one `baseline` line. For GitHub,
-`--since ISO_TIMESTAMP` emits activity after the given time on that first
-poll. Subsequent polls are quiet until something changes. Events include
-`pr_opened`, `head`, `state`, `review`, `review_comment`, `comment`, `ci`,
-`changed`, `appeared`, `disappeared`, and `line`. CI emits at most one
-pending event and one final event for each observed set of workflow runs and
-attempts. A rerun on the same head starts another cycle. Changed conclusions
-and additional workflows also produce an updated aggregate event. A transient failure emits one
-`warn` per streak, followed by `recovered` when polling succeeds again.
+<a id="wait-for-a-remote-result"></a>
 
-Text output is one UTC timestamp, source, target, event, and key/value fields
-per line. JSON lines have `time`, `source`, `target`, `event`, and `data`.
-Events of the same kind for one target coalesce within the 20-second default
-debounce window. Grouped activity includes an item count and up to 40
-details. A satisfied stop condition or max runtime emits a final `end` and
-exits 0. A fatal error emits `error` and returns a nonzero status.
-`--once` polls once and flushes changes immediately. `--heartbeat SECONDS`
-adds optional heartbeat events.
+<a id="wait-for-a-file-or-command"></a>
 
-Set the harness to restart the command before its monitor expires, typically
-around 30 minutes. Use the same watch arguments and state path each time.
-State defaults to `$XDG_STATE_HOME/cx-watch/` when set, the CX workspace's
-persistent state directory in an ordinary container session, or
-`~/.local/state/cx-watch/` outside CX. Set `--state PATH` explicitly when the
-monitor needs to share a state location across sessions. Use one monitor
-process per state file. Inspect or reset the saved state with:
+## 🌐 Wait for a File or Command
 
 ```bash
-cx-watch state show --state PATH
-cx-watch state clear --state PATH
+# A file on a server
+cx-watch file --host my-server --path /remote/project/results.json --until-match '^exists '
+
+# New lines in a local log
+cx-watch file --path /workspace/main/build.log --grep 'ERROR|DONE'
+
+# The output of a command on a server, or in the container
+cx-watch remote --host my-server --cmd 'squeue --me'
+cx-watch local --cmd 'git -C /workspace/main status --short'
 ```
 
+- **Use commands that only read.** They run again at every check.
+- **`file`** reports when the file appears, changes or disappears. `--grep`
+  prints new lines that match.
+- **`remote` and `local`** report when the exit code or the output changes.
+- **`--until-match REGEX`** ends the watch when the output, a new line or the file
+  state matches. The file state is `exists PATH` or `missing PATH`.
 
-## Workflow Event Consumers
+### Servers
 
-The [issue workflow preview](WORKFLOWS.md) runs a real consumer that resumes its native coordinator when cx-watch emits an external change. Quiet periods cause no model turns. A runtime-only private spool (`CX_WATCH_SPOOL`) records events durably before queue removal; standalone watchers retain their interface. A detached watcher by itself still does not wake an assistant.
+`my-server` is an alias from the SSH configuration on your computer. This works
+in local and in SSH mode. Each check uses its own connection, so it also works
+while the server shell is busy. It starts in your home directory on the server
+and does not see the modules or the Slurm allocation of that shell.
 
-Owner-conversation notification is separate. Eligible Codex owners can register
-the documented native target; managed Claude owners can select
-[finite delivery at launch](WORKFLOWS.md#managed-claude-owner-delivery). A watcher
-event, emitted hook message or Sessions read does not establish native receipt.
-Claude submission/response observations remain distinct from Codex completed-turn
-receipts; unavailable owners retain notices for explicit interaction/recovery.
+The connection cannot ask for a password or MFA code. If your server needs one,
+start `cx --ssh my-server`, log in, and watch from that session. The server
+needs the usual GNU tools, including `timeout` and `stat`.
+
+<a id="output-and-restarts"></a>
+
+<a id="read-the-output"></a>
+
+## 💻 Read the Output
+
+The first line is a `baseline` with the current state. After that, `cx-watch` is
+silent until something changes:
+
+| Event | Meaning |
+|---|---|
+| `pr_opened`, `head`, `state` | A pull request was found, got new commits or changed its state |
+| `review`, `review_comment`, `comment` | Someone wrote on GitHub. Long texts are shortened |
+| `ci` | CI started or finished for a commit. A rerun counts as a new start |
+| `appeared`, `changed`, `disappeared`, `line` | A file or an output changed |
+| `warn`, `recovered` | A check failed and will be repeated / checks work again |
+| `end`, `error` | The watch ended as planned / stopped with an error |
+
+`--json` prints one JSON object per line, with `time`, `source`, `target`,
+`event` and `data`. Known tokens and values that look like secrets are replaced
+with `[redacted]`.
+
+<a id="common-options"></a>
+
+## 🔧 Common Options
+
+| Option | Effect | Default |
+|---|---|---|
+| `--interval SECONDS` | Time between checks, at least 10 | 60 for GitHub, otherwise 30 |
+| `--debounce SECONDS` | Combine changes of the same kind for this long | 20 |
+| `--max-runtime SECONDS` | End after this time | No limit |
+| `--once` | Check once and exit | Off |
+| `--heartbeat SECONDS` | Print a regular sign of life | Off |
+| `--since TIME` | Also report GitHub activity after this ISO time | Off |
+| `--cmd-timeout SECONDS` | Limit for one command or remote file check, 1 to 3600 | 30 |
+| `--state PATH` | Where to remember what was already reported | See below |
+| `--verbose` | Print diagnostics to stderr | Off |
+
+`cx-watch` exits with 0 when the watch ended as planned or reached
+`--max-runtime`, 1 after an error, 2 for wrong options and 130 when interrupted.
+
+### Restart a Watch
+
+`cx-watch` remembers what it has reported. Start it again with the same
+arguments, and it continues without repeating old events. Many assistants stop a
+background command after about 30 minutes. `--max-runtime 1700` ends the watch
+shortly before that, so that the assistant can start it again.
+
+In CX, the state is stored with the environments of your project. Run only one
+watch per state. To look at it or start over, repeat the arguments of the watch:
+
+```bash
+cx-watch state show github --repo OWNER/REPO --pr 42
+cx-watch state clear github --repo OWNER/REPO --pr 42
+```
+
+If you chose the file with `--state PATH`, use `cx-watch state show --state PATH`.
+
+<a id="limits"></a>
+
+## 🚧 Limits
+
+- `--until-match` searches the first 128 KiB of each output stream. A file check
+  reads at most 128 KiB of new text at a time. Very long lines can be split or
+  left out.
+- An event contains at most 400 characters of command output, 80 characters of a
+  comment and 40 combined items.
+- Eight server checks can run at the same time. More of them wait and try again.

@@ -1,4 +1,6 @@
-# Getting help
+<a id="getting-help"></a>
+
+# 🆘 Getting Help
 
 Start with the [handbook](docs/README.md), [GitHub Wiki](https://github.com/BenjaminHerrera/CX/wiki), and
 [troubleshooting](docs/TROUBLESHOOTING.md). `cx --help`, `cx --version`,

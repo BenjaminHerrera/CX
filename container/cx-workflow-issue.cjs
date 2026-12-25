@@ -4,8 +4,15 @@ const fs = require('node:fs');
 const path = require('node:path');
 const {parseArgs} = require('node:util');
 const {spawnSync} = require('node:child_process');
-const {createBackend} = require('./cx-workflow-github.cjs');
+const {createBackend, githubTransport} = require('./cx-workflow-github.cjs');
 const {resolvePreset, requireIssueScope} = require('./cx-workflow-preset.cjs');
+
+function validateApprovals(paths) {
+  if (paths === undefined) return;
+  if (!Array.isArray(paths) || paths.some(file => typeof file !== 'string' ||
+      /[\x00-\x1f\x7f*?\\]/.test(file) || file.split('/').some(part => !part || part === '.' || part === '..')))
+    throw Error('approvedSensitivePaths requires exact repository-relative paths');
+}
 
 function parseIssue(args, batch = false) {
   const options = {};
@@ -13,13 +20,16 @@ function parseIssue(args, batch = false) {
     options[name] = {type: 'string'};
   for (const name of ['authorize', 'restart', 'background', 'no-merge', 'keep-sessions', 'dry-run', 'parent-current'])
     options[name] = {type: 'boolean'};
+  options['approve-sensitive-path'] = {type:'string', multiple:true};
   options.check = {type: 'string', multiple: true};
   if (batch) { options['ignore-overlap'] = {type:'boolean'}; options.parallel = {type: 'boolean'}; options.max = {type: 'string'}; options.budget = {type: 'string'}; }
   const {values: v, positionals, tokens} = parseArgs({args, options, allowPositionals: true, tokens: true});
   if (!v.authorize) throw Error('Issue preset requires --authorize');
+  const approvedSensitivePaths = v['approve-sensitive-path'];
+  validateApprovals(approvedSensitivePaths);
   const seen = new Set();
   for (const token of tokens) {
-    if (token.kind !== 'option' || token.name === 'check') continue;
+    if (token.kind !== 'option' || ['check','approve-sensitive-path'].includes(token.name)) continue;
     if (seen.has(token.name) || token.value === '') throw Error('Duplicate or empty option --' + token.name);
     seen.add(token.name);
   }
@@ -65,7 +75,7 @@ function parseIssue(args, batch = false) {
   });
   // The dispatching session maps only explicit owner modifiers to this object.
   const owner = v.owner ? JSON.parse(v.owner) : {};
-  return {issue: +match[2], repo: v.repo || match[1], project: path.resolve(v.project || '.'),
+  return {approvedSensitivePaths, issue: +match[2], repo: v.repo || match[1], project: path.resolve(v.project || '.'),
     restart: !!v.restart, background: !!v.background, parentTarget: v['parent-target'], parentCurrent: !!v['parent-current'], flags, owner};
 }
 
@@ -163,10 +173,8 @@ async function discoverIssue(args, batch = false, inherited) {
     return result.out;
   }
   if (fs.realpathSync(project) !== git('rev-parse', '--show-toplevel').trim()) throw Error('Select the repository root');
-  const origin = git('remote', 'get-url', 'origin').trim();
-  const repository = /^(?:https:\/\/github\.com\/|git@github\.com:)([\w-]+\/[\w-][\w.-]*?)(?:\.git)?$/.exec(origin)?.[1];
-  if (!repository || (repo && repo.toLowerCase() !== repository.toLowerCase()) ||
-      git('remote', 'get-url', '--push', '--all', 'origin').trim() !== origin)
+  const {repository, url, options} = githubTransport(args => git(...args), undefined, true);
+  if (repo && repo.toLowerCase() !== repository.toLowerCase())
     throw Error('Issue target must match the GitHub origin and push URL');
   const backend = createBackend({execute: argv => run(project, argv)});
   const root = '/repos/' + repository;
@@ -186,8 +194,8 @@ async function discoverIssue(args, batch = false, inherited) {
   const requiredChecks = (await backend.requirements({github: {repository}, brief: {github: {requiredChecks: []}}},
     baseBranch, branch)).map(c => c.appId ? c : c.context);
   if (run(project, ['git', 'cat-file', '-e', base + '^{commit}']).code)
-    git('-c', 'credential.helper=', '-c', 'credential.helper=!gh auth git-credential',
-      'fetch', '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules', 'origin', base);
+    git(...options,
+      'fetch', '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules', url, base);
   const config = '.cx/workflow.toml', script = 'scripts/offline-checks.sh', docs = 'scripts/docs.mjs';
   const files = git('ls-tree', '-r', base, '--', config, script, docs, '.github/workflows').trimEnd()
     .split('\n').filter(Boolean).map(line => {
@@ -216,6 +224,24 @@ async function discoverIssue(args, batch = false, inherited) {
     platform: process.env.CX_AGENT || 'codex', offline, docs: files.includes(docs), requiredChecks, ciChecks,
     host: hostDefaults(), project: files.includes(config) ? readToml(read(config)) : {},
     processNotes: issueNotes(context.body), flags, owner});
+  if (invocation.approvedSensitivePaths) plan.approvedSensitivePaths = invocation.approvedSensitivePaths;
+  // A leftover branch from an earlier run would stop this one at its first push.
+  const work = plan.github.branch;
+  let leftover = true;
+  try {
+    await backend.api('GET', root + '/git/ref/heads/' + encodeURIComponent(work));
+  } catch (error) {
+    if (error.status !== 404) throw error;
+    leftover = false;
+  }
+  if (leftover) {
+    const pulls = await backend.list(root + '/pulls?state=open&head=' +
+      encodeURIComponent(repository.split('/')[0] + ':' + work));
+    const open = pulls.filter(pull => pull.head?.ref === work).map(pull => 'PR #' + pull.number);
+    throw Error('Branch ' + work + ' already exists on GitHub' + (open.length ? ' with open ' + open.join(', ') : '') +
+      '. ' + (open.length ? 'Merge or close the pull request' : 'Check that nobody needs its commits') +
+      ' and delete the branch, then start issue #' + issue + ' again');
+  }
   if (batch && item.issue_dependencies_summary?.blocked_by) {
     const links = await backend.list(target + '/dependencies/blocked_by');
     context.blockers = links.filter(link => link.repository_url?.toLowerCase() ===
@@ -228,6 +254,7 @@ async function discoverIssue(args, batch = false, inherited) {
 function initialBrief({plan, invocation, base}) {
   const {platform, actions, checks, github, cleanup, exclusions} = plan;
   return {task: 'issue-' + github.issue, repository: invocation.project, base,
+    ...(plan.approvedSensitivePaths && {approvedSensitivePaths:plan.approvedSensitivePaths}),
     ...(plan.workers ? {workers: plan.workers} : {}),
     ...(platform === 'codex' ? {sandbox: plan.sandbox} : {permissionMode: plan.permissionMode}),
     platform, actions, checks, github, cleanup, exclusions, limits: {correctionRounds: plan.maxRounds,
@@ -268,6 +295,7 @@ function publicBrief(state) {
     ['Execution', [plan.platform === 'codex' ? 'sandbox' : 'permissionMode', 'dispatch',
       ...(plan.workers ? ['hookAuthorization'] : [])].map(key =>
       key + '=' + (plan[key] ?? plan.workers[key]) + ' (' + plan.sources[key] + ')').join(', ')],
+    ...(plan.approvedSensitivePaths?.length ? [['Approved sensitive paths', JSON.stringify(plan.approvedSensitivePaths)]] : []),
     ['Actions', plan.actions.join(', ')],
     ['Checks', plan.checks.map(c => c.name + ' — ' + c.argv.join(' ') + ' (' + plan.sources['check.' + c.name] + ')').join(', ')],
     ['Stop rules', (plan.dryRun ? 'Pause after posting' : plan.stopAt) + ', up to ' + plan.maxRounds +
@@ -435,4 +463,4 @@ function batchComment(batch, row) {
   ].filter(Boolean).join('\n\n');
 }
 
-module.exports = {schedule, dispatchPlan, batchComment, ciCommands, parseIssue, discoverIssue, initialBrief, authorPrompt, authoredBrief, publicBrief, issueNotes};
+module.exports = {validateApprovals, schedule, dispatchPlan, batchComment, ciCommands, parseIssue, discoverIssue, initialBrief, authorPrompt, authoredBrief, publicBrief, issueNotes};

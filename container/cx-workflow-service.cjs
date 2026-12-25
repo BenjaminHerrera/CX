@@ -6,6 +6,7 @@ const net = require('node:net');
 const {randomUUID} = require('node:crypto');
 const {persist,publish}=require('./cx-workflow-sessions.cjs');
 const {redact,withShutdownGuard}=require('./cx-workflow');
+const {closureReview}=require('./cx-workflow-github.cjs');
 const LOG_LIMIT=256*1024;
 
 // Redact whole lines, including secrets split across pipe reads. Discard an
@@ -88,7 +89,8 @@ function startService({root,id,instance,spawnChild=spawn,runtime='/usr/local/bin
     persist(path.join(root,'state.json'),state);publish(state);
   }
   let child=null;
-  async function run(afterRecovery=false){
+  async function run(request){
+    const afterRecovery=request==='after-recovery';
     const state=JSON.parse(fs.readFileSync(path.join(root,'state.json'),'utf8'));
     if(child){
       if(!afterRecovery&&metadata.consumerStarted&&state.consumer===child.pid&&child.exitCode===null&&child.signalCode===null)
@@ -97,8 +99,9 @@ function startService({root,id,instance,spawnChild=spawn,runtime='/usr/local/bin
     }
     if(afterRecovery&&!runnableAfterRecovery(state))
       return {consumerStarted:false,status:state.status};
-    if(!['ready','waiting','paused','waiting-for-user'].includes(state.status)||fs.existsSync(path.join(root,'host-restart.json')))throw Error('Explicit recovery required before dispatch');
-    const operation=['paused','waiting-for-user'].includes(state.status)?'resume':'run';
+    const closure=request==='resume' && !state.consumer && !state.consumerIdentity && !state.watcher && closureReview(state);
+    if((!closure && !['ready','waiting','paused','waiting-for-user'].includes(state.status))||fs.existsSync(path.join(root,'host-restart.json')))throw Error('Explicit recovery required before dispatch');
+    const operation=closure || ['paused','waiting-for-user'].includes(state.status)?'resume':'run';
     const launch=randomUUID();
     const current=spawnChild(process.execPath,[runtime,operation,id],{stdio:['ignore','pipe','pipe'],env:{...process.env,CX_WORKFLOW_SHUTDOWN_ID:launch}});
     capture(root,current.stdout);capture(root,current.stderr);
@@ -154,7 +157,7 @@ function startService({root,id,instance,spawnChild=spawn,runtime='/usr/local/bin
   const server=net.createServer({allowHalfOpen:true},socket=>{
     let data='';socket.setTimeout(15000,()=>socket.destroy());
     socket.on('data',chunk=>{data+=chunk;if(data.length>4096)socket.destroy();});
-    socket.on('end',async()=>{let result;try{const req=JSON.parse(data);if(!['resume','after-recovery'].includes(req.op)||req.instance!==instance)throw Error('Invalid service request');result=await run(req.op==='after-recovery');}catch(error){result={error:error.message};}socket.end(JSON.stringify(result)+'\n');});
+    socket.on('end',async()=>{let result;try{const req=JSON.parse(data);if(!['resume','after-recovery'].includes(req.op)||req.instance!==instance)throw Error('Invalid service request');result=await run(req.op);}catch(error){result={error:error.message};}socket.end(JSON.stringify(result)+'\n');});
   });
   // Cancellation can also be requested after a paused consumer has gone.
   // Keep checking while a separate parent receiver drains its durable queue.

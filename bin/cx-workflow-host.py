@@ -108,7 +108,7 @@ def store_identity(store):
 
 
 MISSING = ('Workflow service container missing. After verifying all remote writes and stopped workers, '
-           'use recover ID --reconciled --container-gone to cancel')
+           'for waiting or needs-recovery use cx workflows recover ID --reconciled --container-gone to cancel. For other active states use cx-workflow cancel ID inside CX')
 
 
 def missing_container(result, row):
@@ -303,15 +303,44 @@ def recovery_guard(lock):
         lock.unlink()
 
 
+@contextmanager
+def removed_consumer(root):
+    fd = os.open(root/'consumer.flock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            raise ValueError('Unsafe consumer lifetime lock')
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError('Workflow '+root.name+' is still running, so its container is not gone. Use cx-workflow cancel '
+                             +root.name+' inside CX') from None
+        state = json.loads(read_regular(root/'state.json', 8*1024*1024))
+        owner = state.get('consumerIdentity') or {}
+        lock = root/'consumer.lock'
+        if owner or state.get('consumer') or os.path.lexists(lock):
+            if (owner.get('flock') is not True or owner.get('pid') != state.get('consumer')
+                    or read_regular(lock, 64) != str(owner['pid'])):
+                raise ValueError('Unverified consumer lock')
+            # Keep the original PID marker until cancellation commits.
+            yield
+            lock.unlink()
+        else:
+            with recovery_guard(lock):
+                yield
+    finally:
+        os.close(fd)
+
+
 def cancel_removed(root, row):
     marker = json.loads(read_regular(root/'host-service.json', 4096))
     if marker.get('instance') != row['instance']:
         raise ValueError('Workflow service instance changed')
     # Serialize with runtime writers and issue --restart. Never steal a lock.
-    with recovery_guard(root/'recovery.lock'), recovery_guard(root/'consumer.lock'):
+    with recovery_guard(root/'recovery.lock'), removed_consumer(root):
         state = json.loads(read_regular(root/'state.json', 8*1024*1024))
-        if state.get('id') != row['id'] or state.get('status') != 'needs-recovery':
-            raise ValueError('Missing-container cancellation requires the registered needs-recovery workflow')
+        if state.get('id') != row['id'] or state.get('status') not in ('waiting', 'needs-recovery'):
+            raise ValueError('Missing-container cancellation requires a waiting or needs-recovery workflow')
         for name in ('control.json', 'host-restart.json'):
             if os.path.lexists(root/name):
                 raise ValueError('Unresolved workflow marker: '+name)
@@ -504,7 +533,7 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
             return 0
         batch = batch_command(workflow, operation)
         if batch is None:
-            raise ValueError('No workflow '+workflow+" in this project's registry; check the ID and run from, or pass, the project it was started in") from None
+            raise ValueError('No workflow '+workflow+" in this project's registry; check the ID and run from, or pass, the project it was started in. If it was started inside a CX session, use cx-workflow in a session of that project") from None
         if container_gone or (operation == 'revise' and resume):
             raise ValueError('Use batch recovery or revision without --container-gone or --resume')
         if not batch:
@@ -581,6 +610,15 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
                            stop_leftovers, container=row['container'])
 
 
+def ended(workflow):
+    store = os.environ.get('CX_WORKFLOW_HOST_STORE')
+    try:
+        state = json.loads(read_regular(Path(store)/'workflows'/workflow/'state.json', 8*1024*1024))
+        return state['id'] == workflow and state['status'] in ('completed', 'cancelled')
+    except (OSError, TypeError, ValueError, KeyError, RecursionError):
+        return False
+
+
 def execute_control(prefix, operation, workflow, reconciled, cleanup_only, abandon_native,
                     stop_leftovers, candidate=None, container=None, resume=False):
     command = prefix + [operation, workflow]
@@ -635,7 +673,12 @@ def execute_control(prefix, operation, workflow, reconciled, cleanup_only, aband
             receipt.update(alreadyRunning=True, status=response['status'])
         print(json.dumps(receipt))
     if container and operation == 'recover' and not cleanup_only:
-        run_control(['docker', 'exec', container, 'node', '/usr/local/bin/cx-workflow-service.cjs', '--after-recovery', workflow])
+        try:
+            run_control(['docker', 'exec', container, 'node', '/usr/local/bin/cx-workflow-service.cjs', '--after-recovery', workflow])
+        except ValueError:
+            # A recovery that finishes a cancellation also ends the service.
+            if not ended(workflow):
+                raise
     return 0
 
 
@@ -757,8 +800,29 @@ def background_batch(home, store, command, args):
                             return 0
                         break
                     time.sleep(.1)
+        if not identity and not standalone and process.poll():
+            # The launcher ended before it named a batch. Show its own reason.
+            with open(log.name, encoding='utf-8', errors='replace') as output:
+                reasons = [line.strip() for line in output.read(1024*1024).splitlines() if line.startswith(('cx-workflow: ', 'cx: '))]
+            if reasons:
+                raise ValueError('Start failed: ' + reasons[-1].split(': ', 1)[1][:600] + ' (log: ' + log.name + ')')
         hint = '. After reconciliation use ' + resume_command(identity) if identity else ''
         raise ValueError('Scheduler startup unconfirmed. Inspect before retrying ' + log.name + hint)
+
+
+def batch_identity(store, value):
+    """Resolve the short batch ID shown in Sessions and listings. Views only."""
+    if UUID.fullmatch(value):
+        return value
+    if not re.fullmatch(r'[0-9a-f]{8}[0-9a-f-]*', value):
+        raise ValueError('Expected a batch ID, or at least its first eight characters')
+    root = Path(store)/'workflows'/'batches'
+    matches = [entry.name for entry in root.iterdir()
+               if UUID.fullmatch(entry.name) and entry.name.startswith(value)] if root.is_dir() else []
+    if len(matches) != 1:
+        raise ValueError('Several batches start with '+value+'. Use the full ID' if matches else
+                         'No batch in this project starts with '+value)
+    return matches[0]
 
 
 def batch_snapshot(store, identity):
@@ -862,7 +926,7 @@ def view(operation, store, all_projects, as_json, identity, batch=''):
 
     def render():
         if batch:
-            snapshot = batch_snapshot(store, batch)
+            snapshot = batch_snapshot(store, batch_identity(store, batch))
             if as_json == 'true':
                 print(json.dumps(snapshot))
                 return

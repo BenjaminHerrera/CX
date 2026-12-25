@@ -175,6 +175,12 @@ check('batch launcher detaches the host, resumes in the same project and renders
   assert.equal(view.issues[0].question,'Which path?');
   assert.deepEqual(JSON.parse(ok(['workflows','status',id]).stdout),view);
   assert.equal(view.budgetReached,true);
+  assert.deepEqual(JSON.parse(ok(['workflows','list','--batch',id.slice(0,8),'--json']).stdout),view);
+  assert.match(run(['workflows','list','--batch','ffffffff']).stderr,/No batch in this project starts with ffffffff/);
+  assert.match(run(['workflows','list','--batch','nope']).stderr,/first eight characters/);
+  const twin=id.slice(0,8)+'-0000-4000-8000-000000000000';fs.mkdirSync(path.join(store,'batches',twin));
+  assert.match(run(['workflows','list','--batch',id.slice(0,8)]).stderr,/Several batches start with/);
+  fs.rmdirSync(path.join(store,'batches',twin));
   const watch=ok(['workflows','watch','--batch',id]).stdout;
   assert.match(watch,/#41 skipped - unmerged #40/);
   assert.match(watch,/Token budget 13 reached/);

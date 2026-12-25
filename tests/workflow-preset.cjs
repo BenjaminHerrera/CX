@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 'use strict';
+// Fixtures must never appear in the Sessions list of the CX session running this suite.
+delete process.env.CX_WORKFLOW_PROJECTION_DIR; delete process.env.CX_WORKFLOW_CONTEXT;
 const assert = require('node:assert/strict');
 const {resolvePreset, requireIssueScope} = require('../container/cx-workflow-preset.cjs');
 const {validateBrief} = require('../container/cx-workflow');
@@ -272,6 +274,16 @@ require(${JSON.stringify(require.resolve('./preset-gh.cjs'))})(${JSON.stringify(
     assert.deepEqual(plan.allowed, []);
     assert.deepEqual(plan.checks.map(c => c.argv[0]), ['npm', 'bash', 'git']);
     await assert.rejects(discoverIssue(['33', '--authorize', '--project', dir, '--repo', 'other/repo']), /origin/);
+    {
+      const post=dir+'/leftover',saved=process.env.POST;process.env.POST=post;
+      fs.writeFileSync(post+'.sha','b'.repeat(40));
+      await assert.rejects(discoverIssue(args),/^Error: Branch \S+ already exists on GitHub\. .*delete the branch, then start issue #33 again$/);
+      fs.writeFileSync(post+'.pr','{}');
+      await assert.rejects(discoverIssue(args),/with open PR #34\. Merge or close the pull request and delete the branch/);
+      for(const end of ['.sha','.pr'])fs.unlinkSync(post+end);
+      assert.equal((await discoverIssue(args)).base,head);
+      if(saved===undefined)delete process.env.POST;else process.env.POST=saved;
+    }
     const {issueNotes} = require('../container/cx-workflow-issue.cjs');
     const prose = "Please don't merge; I'll review. Don't close this issue.\n```cx-workflow\nmaxRounds=4\n```";
     assert.throws(() => issueNotes('Wait for my approval before merging'), /manual review/);
@@ -319,6 +331,13 @@ if(process.env.MODE && fs.existsSync(process.env.POST)){
   }else if(prompt.includes('role implementer.')){
     if(mode==='loop' && round===2 && (!prompt.includes('F1') || !prompt.includes('failedCI')))throw Error('missing feedback');
     const file=process.env.RISK_PATH || 'out';
+    if(file==='auth.js') {
+      fs.writeFileSync('secrets.yaml','test');
+      fs.mkdirSync('docs',{recursive:true});
+      fs.mkdirSync('src',{recursive:true});
+      fs.writeFileSync('docs/authors.md','test');
+      fs.writeFileSync('src/tokenizer-notes.md','test');
+    }
     fs.mkdirSync(require('node:path').dirname(file),{recursive:true});
     if(mode==='rejected' && round===2 && !prompt.includes('no commits between'))throw Error('missing 422 feedback');
     if(mode!=='empty' && !(mode==='rejected' && round===2))fs.appendFileSync(file,'id\\n');
@@ -459,7 +478,14 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
         const old = {id:72,user:{id:17},body:'Old \\u0060 brief\n<!-- cx-brief:' + reserved + ' -->'};
         fs.writeFileSync(discussion,JSON.stringify(old));
         recovered.github.intent = {kind:'issue-brief',id:'legacy',payload:{hash:'unmatched'}};
-        fs.writeFileSync(childFile,JSON.stringify(recovered));
+        const foreign = {...require('../container/cx-workflow-parent.cjs').processIdentity(),namespace:'pid:[foreign]'};
+        const consumerLock = path.join(store,reserved,'consumer.lock');
+        fs.writeFileSync(consumerLock,String(foreign.pid));
+        fs.writeFileSync(childFile,JSON.stringify({...recovered,consumer:foreign.pid,consumerIdentity:foreign}));
+        assert.match(launch('--resume',pending).stderr,/PID namespace/);
+        foreign.flock=true;
+        fs.writeFileSync(childFile,JSON.stringify({...recovered,consumer:foreign.pid,consumerIdentity:foreign}));
+        assert(launch('--resume',pending).stderr.includes('cx workflows recover '+reserved+' --reconciled'));
         execFileSync(process.execPath,[workflow,'batch-control',pending,'stopped','recover',reserved,'--reconciled'],
           {cwd:dir,env,stdio:'pipe',timeout:15000});
         assert.equal(JSON.parse(fs.readFileSync(childFile)).github.writes.at(-1).commentId,72);
@@ -593,7 +619,11 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
         Object.assign(child.github,{pr:100,snapshot:{state:'open',base:updated},review:{head:implementation},mergeRequest:{}});
         child.brief.limits = {correctionRounds:2};
         Object.assign(child.preset,{rounds:1,review:{head:implementation}});
-        const fetch = async () => ({code:0});
+        const fetch = async argv => {
+          assert.equal(argv.at(-2),'https://github.com/org/example.git');
+          assert(argv.includes('credential.helper=!gh auth git-credential'));
+          return {code:0};
+        };
         await runtime.catchUp(child,undefined,fetch);
         assert.equal(local('rev-parse','HEAD^2'),updated);
         assert.equal(child.status,'ready');
@@ -748,6 +778,17 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
         assert.throws(gone,/instance changed/);
         assert.equal(read().status,'needs-recovery');
         fs.writeFileSync(marker,JSON.stringify({instance}));
+        const waiting={...read(),status:'waiting',active:null,consumer:process.pid,
+          consumerIdentity:{...require('../container/cx-workflow-parent.cjs').processIdentity(),namespace:'pid:[foreign]',flock:true}};
+        fs.writeFileSync(path.join(storage,id,'state.json'),JSON.stringify(waiting));
+        fs.writeFileSync(path.join(storage,id,'consumer.lock'),String(process.pid));
+        const control=path.join(storage,id,'control.json');
+        fs.writeFileSync(control,'{}');
+        assert.throws(gone,/Unresolved workflow marker/);
+        assert.equal(fs.readFileSync(path.join(storage,id,'consumer.lock'),'utf8'),String(process.pid));
+        fs.unlinkSync(control);
+        assert.throws(()=>invoke('resume',id),/Workflow cannot resume/);
+        assert.equal(fs.readFileSync(path.join(storage,id,'consumer.lock'),'utf8'),String(process.pid));
         gone();
         assert.equal(read().status,'cancelled');
         assert.equal(read().containerGone.intent.kind,'issue-brief');
@@ -769,7 +810,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
           CX_WORKFLOW_HOME:storage,POST:storage+'/post'};
         if (mode === 'risk') fixtureEnv.RISK_PATH=scenario;
         if (scenario === 'recover') fixtureEnv.RECOVER='1';
-        execFileSync(process.execPath,[workflow,'issue',...args.filter(x=>x!=='--background' && ((!full&&mode!=='run')||x!=='--dry-run')), '--keep-sessions'],
+        execFileSync(process.execPath,[workflow,'issue',...(scenario==='auth.js'?['--approve-sensitive-path','secrets.yaml']:[]),...args.filter(x=>x!=='--background' && ((!full&&mode!=='run')||x!=='--dry-run')), '--keep-sessions'],
           {env:fixtureEnv,timeout:15000});
         const id=fs.readdirSync(storage).find(x=>x.length===36);
         const readState=()=>JSON.parse(fs.readFileSync(path.join(storage,id,'state.json')));
@@ -808,10 +849,30 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
             assert.equal(fs.existsSync(fixtureEnv.POST+'.pr'),false);
             assert.equal(fs.existsSync(fixtureEnv.POST+'.reviews'),false);
           } else if(mode==='risk') {
-            assert.equal(state.issueReport.decisionsNeeded[0], 'How should CX review high-risk path ' + scenario + '?');
+            assert.ok(reason.startsWith('Approve sensitive paths ' + JSON.stringify([scenario]) + '?'),reason);
+            assert.ok(reason.includes('cx workflows revise '+id+' --brief ~/brief.json --authorize --resume'));
             assert.equal(fs.existsSync(fixtureEnv.POST+'.pushes'),false);
             assert.equal(fs.existsSync(fixtureEnv.POST+'.pr'),false);
             assert.ok(!state.preset.smallChange?.used);
+            if (scenario === 'auth.js') {
+              assert.deepEqual(state.issueReport.approvedSensitivePaths,['secrets.yaml']);
+              const revise = [workflow,'revise',id,'--brief-stdin','--authorize'];
+              const input = JSON.stringify({...state.brief,approvedSensitivePaths:['auth.js']});
+              const denied = require('node:child_process').spawnSync(process.execPath,revise,
+                {input,env:{...fixtureEnv,CX_WORKFLOW_ID:id}});
+              assert.match(String(denied.stderr),/workers cannot authorize/);
+              execFileSync(process.execPath,revise,{input,env:fixtureEnv});
+              const resume = () => execFileSync(process.execPath,[workflow,'resume',id],{env:fixtureEnv,timeout:15000});
+              resume();
+              assert.ok(readState().issueReport.decisionsNeeded[0].includes('["secrets.yaml"]'));
+              const approvedSensitivePaths = ['auth.js','secrets.yaml'];
+              execFileSync(process.execPath,revise,{input:JSON.stringify({...state.brief,approvedSensitivePaths}),env:fixtureEnv});
+              resume();
+              const done = readState();
+              assert.equal(done.status,'completed',done.error);
+              assert.deepEqual(done.preset.plan.approvedSensitivePaths,approvedSensitivePaths);
+              assert.deepEqual(done.issueReport.approvedSensitivePaths,approvedSensitivePaths);
+            }
           } else if(mode==='ci')assert.match(reason,/Three consecutive failures of unit/);
           else if(mode==='stall')assert.match(reason,/No new evidence/);
           else {
@@ -895,6 +956,34 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
         }
       } finally { fs.rmSync(storage,{recursive:true,force:true}); }
     }
+    for (const file of ['../auth.ts','/auth.ts','auth/*','auth/','./auth.ts']) {
+      assert.throws(() => parseIssue(['33','--authorize','--approve-sensitive-path',file]), /exact repository-relative/);
+    }
+    assert.deepEqual(parseIssue(['33','--authorize','--approve-sensitive-path','auth.ts',
+      '--approve-sensitive-path','ssh_config']).approvedSensitivePaths,['auth.ts','ssh_config']);
+    // Recompute risk after a later commit adds sensitive files to an approved change.
+    const riskState = {id:'fixture',worktree:dir,base:git('rev-parse','HEAD'),brief:{approvedSensitivePaths:['auth.ts']},
+      preset:{plan:{sources:{}}}};
+    fs.writeFileSync(dir+'/auth.ts','test');
+    git('add','auth.ts');
+    git('commit','-qm','Approved File');
+    riskState.brief.approvedSensitivePaths=[];
+    const added = ['authentication.py','authorization.rb','oauth.py','authService.ts','AuthController.java',
+      'src/auth/login.js','auth.ts','sshClient.ts','sshd_config','ssh_config','tokenStore.ts','access_token.go',
+      'passwordReset.ts','passwd.c','SecretManager.kt','secrets.yaml','credentials.json','.env','.env.local',
+      '.envrc','.github/workflows/ci.yml','workflowRunner.ts','remote.py','replay.ts','scripts/package.sh',
+      'authenticate.js','Authenticator.java','authorize.ts','authorized_keys','authn.go','authz.go','sshkey.ts',
+      'openssh.py','OAuth2Client.ts','CertificateAuthority.java'].sort();
+    const allowed = ['docs/authors.md','AUTHORS','author.ts','src/tokenizer.ts','src/tokenizer-notes.md',
+      'co-authored.md','authorship.txt'];
+    for(const file of [...added,...allowed])fs.mkdirSync(path.dirname(dir+'/'+file),{recursive:true});
+    fs.mkdirSync(dir+'/src/auth',{recursive:true});
+    for (const file of [...added,...allowed]) fs.writeFileSync(dir+'/'+file,'test');
+    git('add','-f',...added,...allowed);
+    git('commit','-qm','Additional Files');
+    const stop = await require('../container/cx-workflow').reviewIssue(riskState,{},git('rev-parse','HEAD'));
+    assert.equal(stop.action,'blocked');
+    assert.ok(stop.summary.includes(JSON.stringify(added)),stop.summary);
     fs.writeFileSync(dir + '/host.toml', 'allow=["release"]');
     await assert.rejects(discoverIssue(args), /Only explicit/);
   } finally {

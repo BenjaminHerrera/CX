@@ -1,8 +1,11 @@
-# Troubleshooting
+<a id="troubleshooting"></a>
 
-[Handbook home](README.md) · [Command reference](USAGE.md#troubleshooting) · [Get help](../SUPPORT.md)
+# 🩺 Troubleshooting
 
-Start in your **host terminal**, outside CX:
+[Handbook home](README.md) · [Command Reference](USAGE.md) · [Get help](../SUPPORT.md)
+
+Find your symptom below. Start with these checks in a terminal on your computer,
+outside CX:
 
 ```bash
 cx --version
@@ -11,86 +14,283 @@ docker info
 python3 --version
 ```
 
-`--doctor` reports paths and prerequisites without signing in or creating
-account data. Interactive managed sessions need Python 3.11+; redirected tasks
-do not. Shell commands typed inside a CX shell cannot fix host Docker access.
+`cx --doctor` shows the paths that CX uses and what is missing. It changes
+nothing and does not check your logins.
 
-## Installation or Account Selection
-
-| Symptom | Check |
+| Problem with… | Go to |
 |---|---|
-| `cx: command not found` | Add `PREFIX/bin` to host PATH; default `~/.local/bin` |
-| Docker unavailable | Start the local daemon; check host/WSL integration and `docker info` as your user |
-| `adapter_permission`, `adapter_load`, `adapter_handshake` or `adapter_timeout` before SSH assistant launch | Read the bounded diagnostic, update the source and rebuild the image in either edition; use `--no-ssh-mcp` temporarily. See [MCP rebuild guidance](INSTALL.md#cx-13-mcp-adapter-rebuild-target-v212). Do not replay uncertain remote work. |
-| Image missing or adapter incompatible | Build/rebuild the image from the updated checkout, then restart CX |
-| GitHub CLI is missing or cannot authenticate | Rebuild the image and restart the assistant with a readable `CX_GH_TOKEN_FILE`. Check the credential with `gh api user --jq .login`. See [GitHub CLI access](ACCOUNTS.md#github-cli-access). |
-| No profiles in the picker | Run `cx accounts list`; create a profile and log in explicitly |
-| Noninteractive launch asks for an account | Supply both `--agent` and `--account`, or save an automation default |
-| Sessions missing in legacy mode | An explicit `CX_CODEX_HOME` disables managed accounts and the menu |
-| Sign-in changes affected the wrong account | Check the complete CLI/account pair used with `--login`, `--logout` or `--auth-status` |
+| Installing, upgrading or starting CX | [Installation and Image](#installation-and-image) |
+| Logins, accounts or GitHub access | [Accounts and Connection](#accounts-and-connection) |
+| The conversation menu | [Sessions](#sessions) |
+| Keys, scrolling or copying text | [Terminal](#terminal) |
+| Missing files or tools | [Files and Environments](#files-and-environments) |
+| Servers | [SSH and Remote Files](#ssh-and-remote-files) |
+| CPU and GPU allocations | [Slurm](#slurm) |
+| Issue workflows | [Workflows](#workflows) |
 
-Native `~/.codex` and `~/.claude` logins are not imported automatically. A
-shared conversation can still be subject to native account ownership checks.
-Host provider-key variables are not automatically passed into the container;
-use the [account authentication flow](ACCOUNTS.md#authentication).
+<a id="installation-or-account-selection"></a>
+<a id="installation-and-image"></a>
 
-## Session Menu or Switching
+## 📦 Installation and Image
+
+### The Installer Says "Already Exists and Is Not Managed by This Installer"
+
+The installer found a `cx` command that does not belong to a working CX
+installation. It never overwrites it. See what it is:
+
+```bash
+ls -l ~/.local/bin/cx
+```
+
+| What you see | What to do |
+|---|---|
+| Another program or your own script | Move it aside: `mv ~/.local/bin/cx ~/.local/bin/cx.original` |
+| A link to `../share/cx/program/bin/cx`, and `~/.local/share/cx` is on another drive | Mount the drive. Versions before 2.4.0 also stop here when the drive is mounted. Use the installer of 2.4.0 or later |
+| The same link, but you deleted `~/.local/share/cx/program` | Remove the link: `rm ~/.local/bin/cx` |
+
+Then run `./install.sh` again. If you use `--prefix DIR`, look in `DIR/bin` and
+`DIR/share/cx` instead.
+
+### The Image Is Outdated After an Upgrade
+
+CX consists of a program on your computer and a Docker image. If only the
+program was upgraded, you can see one of these signs:
+
+- `Image lacks …` or `Image … does not exist`
+- The SSH adapter does not start
+- `cx-watch`, `cx-workflow` or `gh` is not found inside CX
+- Codex or Claude has an older version than expected
+
+Build the image and start a new session. Sessions that are already running keep
+the old image:
+
+```bash
+cx --build       # portable: ./cx --build
+```
+
+If the versions are still old, use `cx --rebuild`. To check them, run
+`cx --shell`, then `codex --version` and `claude --version`. CX 2.4.0 includes
+Codex CLI 0.178.0 and Claude Code 2.1.323. `cx --doctor` only checks that an
+image exists, not that it is current. If you set `CX_IMAGE`, build with the same
+value.
+
+### Other Installation Problems
 
 | Symptom | What to do |
 |---|---|
-| Enter selected a row but nothing switched | Read the menu’s reason; finish tracked remote work or return from SSH focus with Ctrl-] c, then retry |
-| Switch blocked in SSH mode | Return to assistant focus with Ctrl-] c and resolve authentication or unfinished remote work |
-| Expected conversation absent | Clear search, change CLI/status filters, and use F2 for internal reviewer/subagent records |
-| No active `*` on a new chat | Native/new identity is not guessed from recent activity; explicit UUID selection establishes known identity |
-| Resume failed | Read the saved error, verify CLI/account access, then reopen Sessions; CX does not retry automatically |
-| Claude removal blocked | Update CX and restart its supervisor. Idle rows can be removed while another Claude runs, with disk cleanup queued until all Claude writers exit. Dead leases recover after host PID and Docker checks. Failed cleanup stays queued for the next maintenance call |
-| Import rejected SQLite history | Use the updated importer; complete paginated rollouts are supported. Read specific missing/truncated-file diagnostics |
+| `cx: command not found` | Add `~/.local/bin`, or `DIR/bin` for a custom prefix, to your `PATH` |
+| `Docker is not running or your user cannot access it` | Start Docker and run `docker info` as your normal user. In WSL2, check the Docker Desktop integration |
+| `refusing to replace unmanaged …/program` | This directory was not created by the installer. Move it aside and install again |
+| `Interactive session menus require Python 3.11 or newer` | Install a newer Python. Tasks with `exec` work without it |
+| The container stops when a task needs much memory | Raise the limits when you start CX, for example `CX_MEMORY=16g`. The defaults are 8 GB, 4 CPUs (`CX_CPUS`) and 1024 processes (`CX_PIDS`) |
 
-See [Sessions](SESSIONS.md) for keys and deletion rules, and
-[Import Native Sessions](IMPORTING.md) for deliberate skip/conflict options.
+<a id="accounts-and-connection"></a>
+<a id="provider-connection-check"></a>
 
-## Text Selection, Scrolling or Stray Input
+## 🔑 Accounts and Connection
 
-The managed local and SSH screens use wheel capture. Hold **Shift while
-dragging**, then copy with the terminal shortcut; in Windows Terminal that is
-usually Ctrl+Shift+C. **Ctrl-] m** toggles capture for plain drag selection.
-**Ctrl-] b** returns to live output from the saved history view.
+To find out whether the login or the network is the problem, run:
 
-For garbled output or unexpected terminal sequences, update the wrapper,
-exit old CX sessions and restart. If the host display remains garbled, run
-`reset` outside CX. Complete passwords and MFA directly in the SSH screen;
-do the initial Ctrl-] c handoff only after reaching a Bash prompt. Report your
-terminal application and local/SSH mode when filing an input/rendering issue.
+```bash
+cx test_connection
+```
 
-## Paths, Environments and Remote Work
+It checks one Codex and one Claude account. For each, it starts the assistant,
+checks the login and sends one short request. This can count toward your usage.
+
+| Result | What to do |
+|---|---|
+| `no managed profile` | Create an account with `cx accounts add`. Ignore this for an assistant that you do not use |
+| `multiple profiles` | Choose one with `cx accounts default --agent CLI --account NAME`. Scripts use this account too |
+| `authentication unavailable` or `credentials rejected or expired` | Sign in again with `cx --agent CLI --account NAME --login` |
+| `network, DNS or TLS failure` or `request timed out` | Check your connection. CX does not pass the proxy settings of your terminal to the container |
+| `provider rejected the request or rate-limited it` | Check the limits of your account and try later |
 
 | Symptom | What to do |
 |---|---|
-| Cannot find the host project path in CX | Use `/workspace/main`; see the [path map](WORKSPACES.md#know-which-directory-you-are-using) |
-| Individually mounted file cannot be replaced | Write in place or use `--add-dir` for its parent |
-| Permission denied on a mount | Check host UID/GID ownership and rootless/remapped Docker configuration |
-| Environment change did not affect PATH | Use `cx-env run -- COMMAND` now, or restart; check `CX_ENV_NAME` overrides |
-| Environment disappeared after moving a project | Stores use the canonical absolute project path; recreate from an environment export |
-| A program cannot run under `/tmp` | Assistant `/tmp` is `noexec`; keep executable tools in a named environment |
-| SSHFS failed | Check host FUSE/SSHFS, server SFTP and `user_allow_other`; use an absolute remote directory |
-| Remote file view disconnected | Restart CX; reconnecting the shell does not repair the mount |
-| `cpu`/`gpu` never becomes ready | Check per-alias setup, shared storage, Bash startup hook and matching Slurm job ID/token |
-| Ready allocation is on the login node | Inspect `hostname`; use the site's approved compute-shell launch method |
+| `No matching accounts` | Create an account first. CX does not use your normal `~/.codex` or `~/.claude` login |
+| `Noninteractive use requires --agent and --account` | Name both, or save a default with `cx accounts default` |
+| The Codex sign-in does not finish | Check that your ChatGPT account or workspace allows device login |
+| Codex reports that no keyring is available | Add `cli_auth_credentials_store = "file"` to `~/.local/share/cx/data/profiles/codex/NAME/home/config.toml`, if your organization allows it. Then sign in again |
+| An API key from your terminal is ignored | CX does not pass it on. Use an [API key account](ACCOUNTS.md#authentication) |
+| The wrong account was signed in or out | Check both `--agent` and `--account`. Each command changes only that account |
+| `gh` cannot sign in | Start CX with `CX_GH_TOKEN_FILE`, then check with `gh api user --jq .login`. See [GitHub CLI Access](ACCOUNTS.md#github-cli-access) |
 
-Never rerun remote work merely because it timed out. Poll the existing command
-ID or inspect the original shell/job to establish its outcome first.
+<a id="session-menu-or-switching"></a>
+<a id="sessions"></a>
 
-## Ask for Help
+## 💬 Sessions
 
-Use the [issue forms](https://github.com/BenjaminHerrera/CX/issues/new/choose).
-Include the command, expected/actual result, CX/native CLI versions, host OS,
-terminal and local/SSH/Slurm mode. Redact output. Do not attach account homes,
-SSH keys, MFA codes, full portable data trees or unreviewed conversation files.
+| Symptom | What to do |
+|---|---|
+| `Switch refused` | In SSH mode, finish the login or wait for the running command. Press **Ctrl-] c**, then try again |
+| A conversation is missing | Clear the search. Set CLI, Status and Workflows to **All**. Press **F2** for internal Codex threads. The installed and the portable edition have separate conversations |
+| Resuming fails | Read the message. Then try the account that started the conversation. CX does not try again by itself |
+| **Ctrl-] s** does nothing | You use `CX_CODEX_HOME`, which has no menu. Unset it and [add an account](GETTING-STARTED.md#choose-your-first-account) |
+| `Exit the running assistant before…` | The conversation runs in the background. Open it, exit the assistant and try again |
+| `Conversation owned by workflow` | The workflow is not finished. Open its details to see the status |
+| A deleted Claude conversation still appears in Claude | CX deletes the files when all Claude assistants have exited |
+| `History operation timed out` or `outcome unknown` | Press **f** to refresh and look at the list before you repeat the action |
 
+### Claude Reports "History Deletion Is in Progress"
 
-## Provider Connection Check
+A deletion is running, or an earlier one was interrupted. Wait a moment and try
+again. If the message stays:
 
-Use `cx test_connection` to distinguish CLI startup, authentication and
-provider reachability for your managed profiles. Resolve a missing or ambiguous
-profile with `cx accounts add` or `cx accounts default`. For credentials that
-have expired, sign in to that profile again. See [connection check behavior](USAGE.md#test-both-provider-connections).
+1. Exit all CX sessions.
+2. Check with `docker ps` that no CX container is running.
+3. Remove the empty lock directory:
+
+   ```bash
+   rmdir ~/.local/share/cx/data/history/claude/cx-delete-lock
+   ```
+
+For a portable bundle, use its `data/` directory instead of
+`~/.local/share/cx/data`. CX never removes this lock by itself. If a crash left other markers, CX clears
+them once it has checked that no Claude assistant is running.
+
+<a id="text-selection-scrolling-or-stray-input"></a>
+<a id="terminal"></a>
+
+## 💻 Terminal
+
+| Symptom | What to do |
+|---|---|
+| Dragging does not select text | Hold **Shift** while you drag, then copy with your terminal's shortcut, such as Ctrl+Shift+C in Windows Terminal. Or press **Ctrl-] m** first |
+| The wheel does not scroll | Press **Ctrl-] m** to turn wheel scrolling on |
+| The screen does not follow new output | You scrolled up. Press **Ctrl-] b** |
+| Strange characters appear | Exit all CX sessions and start again. If your terminal stays garbled, run `reset` outside CX |
+
+If the problem returns, [report it](#ask-for-help) with the name of your terminal
+and whether you use local or SSH mode.
+
+<a id="paths-environments-and-remote-work"></a>
+<a id="files-and-environments"></a>
+
+## 📁 Files and Environments
+
+| Symptom | What to do |
+|---|---|
+| CX opened another directory and sent the path as a message | The path does not exist. CX then opens the current directory and treats the text as a prompt. Check the spelling |
+| Your project path does not exist inside CX | Use `/workspace/main`. See [Know Your Directories](WORKSPACES.md#know-which-directory-you-are-using) |
+| `Refusing to expose private account…` | The directory contains your logins or CX data. Open only the project directory |
+| A path with a comma is refused | Rename it or use another path. Spaces work |
+| A single shared file cannot be saved | Edit it in place, or share its directory with `--add-dir` |
+| `Permission denied` in your project | Check who owns the files. Rootless Docker and user namespaces can need extra permissions |
+| A new environment is not on the `PATH` | Use `cx-env run -- COMMAND`, or start a new session. Check whether `CX_ENV_NAME` is set |
+| Tools are gone after you moved a project | A project without a Git `origin` has an environment store for its path. Compare the stores with `cx env which`. See [Know Where Environments Belong](WORKSPACES.md#know-where-environments-belong) |
+| `shared environment store is busy` | Another session can change shared environments. Exit it first |
+| A program in `/tmp` does not start, or `/usr` is read-only | This is intended. Install tools into a [named environment](WORKSPACES.md#keep-development-tools-between-runs) |
+| A service on your computer or in your private network is not reachable | The container has its own network. `localhost` inside CX is the container |
+
+<a id="ssh-and-remote-files"></a>
+
+## 🌐 SSH and Remote Files
+
+> Never run a server command again only because it timed out or was interrupted.
+> Check first what it did.
+
+### The SSH Terminal Is Stuck After a Cancelled Command
+
+CX sends Ctrl-C once when the assistant cancels a command. If the server does not
+confirm within five seconds, CX marks the result as unknown and blocks new
+commands. Your check unlocks the terminal:
+
+1. Press **Ctrl-] r** to show the SSH terminal.
+2. Press Enter. An idle shell shows a new prompt. If a program still runs, stop
+   it, for example with Ctrl-C.
+3. **Only when you see an idle prompt,** press **Ctrl-] c**. CX prepares the shell
+   again and returns to the assistant. If you set `--remote-dir`, the shell is
+   back in that directory.
+
+Do not press **Ctrl-] c** while a program still runs. CX would type its setup
+command into that program.
+
+If the prompt does not come back, close the connection: press Enter, then type
+`~.` in the SSH terminal. Press **Ctrl-] r** to log in again, then **Ctrl-] c** at
+the prompt.
+
+### The SSH Adapter Does Not Start
+
+CX checks its SSH adapter before the assistant starts. The message contains
+`adapter_missing`, `adapter_permission`, `adapter_load`, `adapter_handshake` or
+`adapter_timeout`. The image is usually older than the program:
+
+```bash
+cx --rebuild     # portable: ./cx --rebuild
+```
+
+After `adapter_timeout`, try once more first, because a busy computer can be the
+reason. If you cannot rebuild now, start CX with `--ssh HOST --no-ssh-mcp`. The
+assistant then uses `cx-remote`. Slurm allocations do not work this way.
+
+If the message says that `cx_ssh` is reserved, one of your own MCP servers uses
+this name. Rename it in the file that the message shows.
+
+### Other SSH Problems
+
+| Symptom | What to do |
+|---|---|
+| The login fails | Check that `ssh my-server` works in a normal terminal. Enter passwords and MFA codes only on the SSH screen |
+| CX stays on the SSH screen after the login | Press **Ctrl-] c** at the prompt |
+| `Shell setup failed` | Check that `--remote-dir` exists and is an absolute path. If your login shell is not Bash, type `bash` first, then press **Ctrl-] c** |
+| Commands are answered with `busy` | Another command runs, or you use the SSH terminal. Wait, or press **Ctrl-] c** |
+| `SSH closed` | Press **Ctrl-] r**, log in, then **Ctrl-] c**. The new shell has lost its modules and variables |
+| `SSHFS mount failed` | Check SSHFS and FUSE on your computer, SFTP on the server and `user_allow_other` in `/etc/fuse.conf`. See [For SSH and Remote Files](INSTALL.md#optional-ssh-prerequisites) |
+| Files in `/workspace/remote` hang or disappear | Restart CX. A reconnected shell does not repair the mount |
+| Files in `/workspace/remote` cannot be changed | The mount is read-only. Use `--ssh-mount=rw` |
+| `Could not unmount …` when CX exits | Run `fusermount3 -u` with the path from the message, then delete the directory |
+
+<a id="slurm"></a>
+
+## 📅 Slurm
+
+### A Slurm Allocation Never Becomes Ready
+
+1. Check with `squeue --me` on the server whether the job still waits in the
+   queue.
+2. If CX reports `not_configured`, run [`cx --setup-slurm`](SLURM.md#configure-each-ssh-alias)
+   for exactly the alias that you use with `--ssh`.
+3. Press **Ctrl-] r** and then Enter at the prompt inside the allocation. Look for
+   a line that starts with `__CX_READY_`:
+
+| Result | Reason and fix |
+|---|---|
+| The line appears | CX did not recognize the job ID in your cluster's messages. Set a [pattern](SLURM.md#if-cx-does-not-recognize-the-job-id) |
+| No line, and `echo $SLURM_JOB_ID` is empty | Your `cpu` or `gpu` function does not start a shell inside the allocation |
+| No line, but the job ID is set | The compute node does not load `~/.bashrc`, or it cannot read the shared directory |
+
+Press **Ctrl-] c** to return.
+
+### Commands Run on the Login Node
+
+A ready allocation can still have its shell on the login node. Check `hostname`
+and use `srun` or your site's method. See
+[Check Where Commands Run](SLURM.md#check-readiness-and-location).
+
+<a id="workflows"></a>
+
+## 🤖 Workflows
+
+| Symptom | What to do |
+|---|---|
+| The status is `blocked` or `waiting-for-user` | The workflow needs your decision. Read the reason in the details in Sessions, or with `cx workflows status ID /path/to/project` |
+| The status is `needs-recovery` | Do not start the work again. Check what was done, then follow [Issue Workflows](WORKFLOWS.md) |
+| `No workflow … in this project's registry` | Use the full ID, and run the command from the project where the workflow started. If a conversation started it, use `cx-workflow` in a session of that project |
+| The workflow stopped when you exited CX | CX pauses workflows that you started from a conversation. Resume them with `cx workflows resume ID /path/to/project` |
+
+<a id="ask-for-help"></a>
+
+## 🆘 Ask for Help
+
+Open an [issue](https://github.com/BenjaminHerrera/CX/issues/new/choose) and
+include:
+
+- The command, what you expected and what happened
+- The output of `cx --version` and `cx --doctor`
+- Your operating system and terminal
+- Whether you use local mode, SSH or Slurm
+
+Remove private data from the output first. Never attach account directories, SSH
+keys, MFA codes, the `data/` directory of a portable bundle, or conversations that
+you have not read through.

@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 809 362" width="809" height="362" role="img" aria-label="The CX Sessions menu with five example conversations">
+<title>The CX Sessions menu with five example conversations</title>
+<rect width="809" height="362" rx="12" fill="#0b1220"/>
+<circle cx="22" cy="18" r="6" fill="#f87171"/><circle cx="42" cy="18" r="6" fill="#fbbf24"/><circle cx="62" cy="18" r="6" fill="#34d399"/>
+<g font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="14" xml:space="preserve">
+<rect x="18.0" y="47.0" width="772.8" height="20" fill="#60a5fa"/>
+<text x="26.4" y="62.0" textLength="277.2" lengthAdjust="spacingAndGlyphs" fill="#ffffff" font-weight="700">Sessions  --  Ctrl-] ?: Help Menu</text>
+<text x="26.4" y="82.0" textLength="210.0" lengthAdjust="spacingAndGlyphs" fill="#d6deeb" font-weight="700">Resume a previous session</text>
+<text x="26.4" y="102.0" textLength="285.6" lengthAdjust="spacingAndGlyphs" fill="#d6deeb">Assistant: Codex    Account: smoke</text>
+<text x="26.4" y="122.0" textLength="520.8" lengthAdjust="spacingAndGlyphs" fill="#d6deeb">CLI: All    Status: Active    Sort: Updated    Workflows: Hide</text>
+<text x="26.4" y="142.0" textLength="327.6" lengthAdjust="spacingAndGlyphs" fill="#d6deeb">/ Type to search by name, project or ID</text>
+<text x="26.4" y="162.0" textLength="764.4" lengthAdjust="spacingAndGlyphs" fill="#d97757" font-weight="700">› Review the API error messages                                           │ claude · 7m ago</text>
+<text x="43.2" y="182.0" textLength="747.6" lengthAdjust="spacingAndGlyphs" fill="#d97757">Write the release notes                                                 │ claude · 7m ago</text>
+<text x="43.2" y="202.0" textLength="747.6" lengthAdjust="spacingAndGlyphs" fill="#87cefa">Speed up the image search                                               │  codex · 7m ago</text>
+<text x="43.2" y="222.0" textLength="747.6" lengthAdjust="spacingAndGlyphs" fill="#87cefa">Add dark mode                                                           │  codex · 7m ago</text>
+<text x="43.2" y="242.0" textLength="747.6" lengthAdjust="spacingAndGlyphs" fill="#87cefa">Fix the login timeout                                                   │  codex · 7m ago</text>
+<text x="18.0" y="262.0" textLength="764.4" lengthAdjust="spacingAndGlyphs" fill="#d6deeb">──────────────────────────────────────────────────────────────────────────────────── 1 / 98</text>
+<text x="26.4" y="282.0" textLength="378.0" lengthAdjust="spacingAndGlyphs" fill="#d6deeb">claude · ef29d762-0f2e-4b7a-afcb-26df9d0dbbc8</text>
+<text x="26.4" y="302.0" textLength="436.8" lengthAdjust="spacingAndGlyphs" fill="#d6deeb">Active: native/new session · Internal threads hidden</text>
+<text x="26.4" y="322.0" textLength="739.2" lengthAdjust="spacingAndGlyphs" fill="#d6deeb">Enter resume/restore · n new · a archive · u restore · r rename · d delete · Esc/q close</text>
+<text x="26.4" y="342.0" textLength="613.2" lengthAdjust="spacingAndGlyphs" fill="#d6deeb">↑↓/PgUp/PgDn browse · Tab/←→ filters · ^O dense · F2 internal · f refresh</text>
+</g></svg>

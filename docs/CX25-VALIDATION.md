@@ -1045,7 +1045,7 @@ host OS and architecture. Supply `cx-workflow status`/`events` output without
 secrets, and name who ran the step.
 
 - **L1 Docker-host editions.** Run `./scripts/verify-docker.sh --build`, then
-  [Owner Docker and SSH Checks](MAINTAINING.md#owner-docker-and-ssh-checks)
+  [Owner Docker and SSH Checks](VALIDATION.md#owner-docker-and-ssh-checks)
   steps 1-3 for both editions. In each, run `cx-workflow validate --brief FILE`
   and an authorized local task from the [workflow guide](WORKFLOWS.md#start-a-local-task)
   to completion. Report the Docker version, the image ID and the image's CLI

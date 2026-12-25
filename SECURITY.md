@@ -1,6 +1,10 @@
-# Security policy
+<a id="security-policy"></a>
 
-## Reporting vulnerabilities
+# 🔒 Security Policy
+
+<a id="reporting-vulnerabilities"></a>
+
+## 🔒 Report a Vulnerability
 
 Do not post exploit details or secrets in public issues. Use GitHub's
 **Security → Report a vulnerability** when private reporting is enabled on this
@@ -13,7 +17,9 @@ and a minimal reproduction with disposable data. Responses and fixes are best
 effort; no response deadline is promised. Fixes target the current release;
 older versions have no backport guarantee.
 
-## Access model
+<a id="access-model"></a>
+
+## 📁 What the Assistant Can Reach
 
 Read [access boundaries](docs/ARCHITECTURE.md#access-boundaries). Writable mounts
 affect original files. Persisted Codex credentials/settings are accessible in

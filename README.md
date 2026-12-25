@@ -1,99 +1,174 @@
-# cx — Codex and Claude Code in Docker
+<p align="center">
+  <img src="docs/assets/banner.svg" alt="CX: Codex and Claude Code in Docker, with your projects, accounts and servers" width="900">
+</p>
 
-Use either CLI with a local project, named accounts and persistent development
-environments. Browse conversations in a terminal session menu, or connect to an
-SSH server for remote commands, file access and Slurm CPU/GPU sessions.
+<p align="center">
+  <a href="https://github.com/BenjaminHerrera/CX/releases/latest"><img src="https://img.shields.io/github/v/release/BenjaminHerrera/CX?label=release" alt="Latest release"></a>
+  <a href="https://github.com/BenjaminHerrera/CX/actions/workflows/ci.yml"><img src="https://github.com/BenjaminHerrera/CX/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
+</p>
 
-[**User Handbook**](docs/README.md) · [**GitHub Wiki**](https://github.com/BenjaminHerrera/CX/wiki) ·
-[Command Reference](docs/USAGE.md) · [Changelog](CHANGELOG.md) ·
-[Issues](https://github.com/BenjaminHerrera/CX/issues/new/choose)
+<p align="center">
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="docs/README.md">User Handbook</a> ·
+  <a href="docs/USAGE.md">Command Reference</a> ·
+  <a href="CHANGELOG.md">Changelog</a> ·
+  <a href="https://github.com/BenjaminHerrera/CX/issues/new/choose">Report a Problem</a>
+</p>
 
-## Quick Start
+CX runs Codex or Claude Code in a Docker container on your own computer. The
+assistant works on the project you give it and keeps its tools, accounts and
+conversations between runs. When you need more, it connects to an SSH server,
+uses Slurm, or takes a GitHub issue all the way to a merged pull request.
 
-Use Linux or WSL2, a local Docker daemon, Bash 4+, host Python 3.11+ and an
-account for your chosen CLI. Run on your host, outside CX:
+<p align="center">
+  <img src="docs/assets/sessions.svg" alt="The Sessions menu lists Codex and Claude conversations together" width="760">
+  <br>
+  <sub>The Sessions menu, with example conversations</sub>
+</p>
+
+<a id="features"></a>
+
+## ✨ Features
+
+| | |
+|---|---|
+| 📦 **Contained by default** | The assistant sees the directories you share, not your whole home directory. |
+| 💬 **One menu for every conversation** | Name, search, archive, resume and switch between Codex and Claude sessions. |
+| 👤 **Separate accounts** | Keep personal and work logins apart, each with its own settings. |
+| 🤖 **From issue to merge** | Hand over a GitHub issue. One agent implements it, another reviews it, and CX merges after your checks pass. |
+| 🌐 **Remote servers** | Run commands over SSH, browse server files and use Slurm CPU or GPU sessions. |
+| 🔧 **Tools that stay** | Install tools once per project, or share environments and downloads across projects. |
+
+<a id="quick-start"></a>
+
+## 🚀 Quick Start
+
+You need Linux or WSL2, Docker, Bash 4+, Python 3.11+ and a Codex or Claude
+account. Run these commands on your computer, outside CX:
 
 ```bash
 git clone https://github.com/BenjaminHerrera/CX.git
 cd CX
 ./install.sh
-export PATH="$HOME/.local/bin:$PATH"
+export PATH="$HOME/.local/bin:$PATH"     # add this line to ~/.bashrc as well
 cx --doctor
+```
+
+Add an account, sign in and open a project:
+
+```bash
 cx accounts add --agent codex --account personal --auth subscription
 cx --agent codex --account personal --login
 cx /path/to/project
 ```
 
-Complete the displayed provider sign-in. Add the PATH export to your Bash
-startup file for future terminals. For Claude, create a profile with
-`--agent claude --account work`, use the same pair with `--login`, then launch
-with that pair or select it in the account picker. The
-[Getting Started guide](docs/GETTING-STARTED.md) walks through both choices.
+For Claude Code, use `--agent claude`. The
+[Getting Started guide](docs/GETTING-STARTED.md) covers both, and
+[Upgrade and Back Up](docs/UPGRADING.md) covers existing installations.
 
-The `v2` integration is now on `main`. Use `main` for installs and new work;
-the package version is **2.3.0**. Archive and restore conversations from Sessions,
-which now opens automatically for normal managed local and SSH launches.
-Download the [v2.3.0 release](https://github.com/BenjaminHerrera/CX/releases/tag/v2.3.0)
-or install from source. Update the program and rebuild the image; see
-[upgrading](docs/UPGRADING.md) for the steps.
+<a id="everyday-use"></a>
 
-## Everyday Use
+## 💻 Everyday Use
 
 ```bash
-cx .                                      # Choose a CLI/account and open this project
-cx sessions select .                      # Start at the conversation menu
-cx . --add-dir ../shared                   # Share another local directory
-cx . --add-file "$HOME/notes.md"            # Share one writable file
-cx --agent codex --account personal . exec "Run the tests"
-cx . --ssh my-server --remote-dir /remote/projects/app --ssh-mount
+cx .                                   # open this project
+cx sessions select .                   # start at the conversation menu
+cx . --add-dir ../shared               # share another directory
+cx . --add-file ~/notes.md             # share one file
+cx . exec "Run the tests"              # run one task and exit
+cx . --ssh my-server --remote-dir /remote/app --ssh-mount
 ```
 
-Inside an interactive session, press **Ctrl-]**, then **s** for Sessions.
-Use arrows to highlight a named conversation, `a` to archive, `u` to restore,
-`r` to rename, or `d` to delete with confirmation. Enter restores/resumes the
-selected conversation; previous assistants retain their saved process and draft.
-Press `n` to start a new conversation. [Sessions](docs/SESSIONS.md) explains filters, account
-changes, shared-history deletion and all shortcuts.
+Inside a session, press **Ctrl-]**, let go, then press a key:
+
+| Key | Opens |
+|---|---|
+| **s** | Sessions: resume, rename, archive or start a conversation |
+| **r** / **c** | The SSH terminal / back to the assistant |
+| **?** | Help with every shortcut |
+
+Your files are where the assistant expects them:
 
 ```text
 /workspace/
-├── main/          selected local project
-├── cx-external/   additional local files and directories
-└── remote/        optional SSHFS view
+├── main/          your project
+├── cx-external/   other files and directories you shared
+└── remote/        server files, if you mounted them
 ```
 
-Edits to writable mounts update the original files. Accounts isolate credentials
-and settings; conversations are shared among accounts of the same CLI. Codex
-and Claude histories remain separate, and native ownership restrictions apply.
+<a id="issue-workflows"></a>
 
-## Find Your Guide
+## 🤖 Hand Over an Issue
 
-| Task | Guide |
+```bash
+cx workflows issue 42 --authorize                       # one issue
+cx workflows issues 42 43 44 --authorize                # several, one after another
+cx workflows issues 42 43 44 --parallel --max 2 --authorize
+```
+
+Or ask in a conversation: *"Implement #42, use `cx-workflow`."*
+
+1. A **coordinator** reads the issue and posts its plan.
+2. An **implementer** makes the change in a separate worktree and opens a draft PR.
+3. A **reviewer** with fresh context checks each round on the PR.
+4. CX merges after acceptance and passing checks, closes the issue and reports back.
+
+<p align="center">
+  <img src="docs/assets/workflows.svg" alt="Two parallel issue workflows, one expanded to show its coordinator, implementer and reviewer" width="760">
+  <br>
+  <sub>Two issues from a parallel run. Each one took under four minutes on a small test repository</sub>
+</p>
+
+`--authorize` allows CX to push, merge and close the issue. Add `--dry-run` to
+stop after the plan, or `--stop-at draft-pr` to merge yourself. See
+[Issue Workflows](docs/WORKFLOWS.md) for permissions, limits and recovery.
+
+<a id="find-your-guide"></a>
+
+## 📚 Find Your Guide
+
+| I want to… | Guide |
 |---|---|
-| Install, sign in and run a first session | [Getting Started](docs/GETTING-STARTED.md) |
-| Archive, restore, resume, rename or delete conversations | [Sessions](docs/SESSIONS.md) |
-| Bring ordinary Codex/Claude conversations into CX | [Import Native Sessions](docs/IMPORTING.md) |
+| Install CX and run a first session | [Getting Started](docs/GETTING-STARTED.md) |
+| Find, archive, resume or rename conversations | [Sessions](docs/SESSIONS.md) |
+| Bring in existing Codex or Claude conversations | [Import Native Sessions](docs/IMPORTING.md) |
 | Share files and keep tools between runs | [Workspaces and Environments](docs/WORKSPACES.md) |
-| Use an SSH alias and browse server files | [SSH and Remote Files](docs/SSH.md) |
-| Configure `cpu`/`gpu` allocation bridging | [Slurm Setup](docs/SLURM.md) |
-| Update, back up or recover an installation | [Upgrade and Back Up](docs/UPGRADING.md) |
-| Diagnose a problem or request help | [Troubleshooting](docs/TROUBLESHOOTING.md) |
+| Work on a server | [SSH and Remote Files](docs/SSH.md) |
+| Use Slurm CPU or GPU sessions | [Slurm Setup](docs/SLURM.md) |
+| Let CX implement GitHub issues | [Issue Workflows](docs/WORKFLOWS.md) |
+| Wait for CI, reviews or files | [Watch for Changes](docs/WATCH.md) |
+| Upgrade, back up or recover | [Upgrade and Back Up](docs/UPGRADING.md) |
+| Fix a problem | [Troubleshooting](docs/TROUBLESHOOTING.md) |
 
-## Access and Contributing
+<a id="access-and-contributing"></a>
 
-CX is an independent wrapper, not an official OpenAI or Anthropic product.
-It uses the invoking user's UID; Claude permission bypass needs a non-root
-user. Writable files, account settings and environments can be changed by the
-assistant. SSH commands use the remote account's permissions even with a
-read-only file mount. Read the [access model](docs/ARCHITECTURE.md#access-boundaries).
+## 🔒 Know What You Share
 
-See [Contributing](CONTRIBUTING.md), [Development](docs/DEVELOPMENT.md),
-[Support](SUPPORT.md), [Security](SECURITY.md) and [Code of Conduct](CODE_OF_CONDUCT.md).
-Live platform/provider limitations are recorded in the handbook; offline tests
-do not establish every terminal, server or scheduler configuration.
+The assistant can change every writable file, account setting and environment
+you give it. Over SSH, it has the permissions of your account on that server,
+even when files are mounted read-only. Read the
+[access model](docs/ARCHITECTURE.md#access-boundaries) before you share
+sensitive data, and report vulnerabilities through the
+[security policy](SECURITY.md).
 
-## License Status
+CX is an independent project, not an official OpenAI or Anthropic product. You
+use your own Codex or Claude account, and its limits apply.
 
-The original CX code has **no distribution license**. Public availability does
-not grant an open-source license. Bundled dependencies retain their
-[upstream licenses](bin/vendor/README.md).
+<a id="contributing"></a>
+
+## 🤝 Contributing
+
+Bug reports, ideas and pull requests are welcome. Start with
+[Contributing](CONTRIBUTING.md) and [Development](docs/DEVELOPMENT.md), and see
+[Support](SUPPORT.md) for questions. Everyone follows the
+[Code of Conduct](CODE_OF_CONDUCT.md).
+
+<a id="license-status"></a>
+<a id="license"></a>
+
+## 📄 License
+
+CX is released under the [MIT license](LICENSE). Bundled libraries keep their own
+licenses: `pyte` is LGPL v3 and `wcwidth` is MIT. See the
+[third-party notices](bin/vendor/README.md).

@@ -1,322 +1,101 @@
-# Changelog
+<a id="changelog"></a>
 
-## Unreleased
+# 📜 Changelog
 
-Planned for v2.4.0 (CX-25 issue workflows). The version and release heading are set
-during owner-authorized release preparation.
+<a id="240"></a>
 
-- Close issues after a confirmed merge even when GitHub briefly reports the PR
-  as open. Resume affected workflows and batches without repeating review.
-- Continue idle batch issues on resume after a normal service stop and
-  report which issues still need reconciliation.
-- Show why workflows are waiting in status, list, watch and batch reports.
-  Queue one notice per wait after a configurable delay without progress
-  (15 minutes by default).
-- Preserve GitHub error statuses during first pushes and permission checks,
-  and use smaller pages for workflow and watch requests.
-- Catch up workflow PRs using the current base branch tip when GitHub
-  reports an older PR base or marks the branch behind.
-- Confirm GitHub comments by ID and recover lost replies or older briefs
-  containing backticks without posting a duplicate.
-- Keep the batch scheduler alive after a host issue restart and show the
-  resume command for stopped batches and their affected children.
-- Exclude test commands and read-only references from overlap estimates,
-  name shared files in plans and support an explicit `--ignore-overlap` override.
-- Resume revised, recovered and time-limited children through the batch
-  scheduler and refresh combined reports after host controls.
-- Send combined batch reports to an opted-in dispatching session and show
-  outcomes, input questions and usage totals in host status and list.
-- Route host status, events, cancel, revise, recover and cleanup commands for
-  batch children through their shared launcher or saved project and account.
-- Give batch coordinators the dispatcher’s dependency and overlap results,
-  merge SHAs and starting commit during planning and review.
-- Pause workflows between actions at a configurable 12-hour default run limit.
-  Each batch child gets its own limit, with no deadline for the whole batch.
-- Route batch merge requests through a repository lock and recheck the
-  default branch before submitting each SHA-bound merge. Release the lock
-  while waiting for GitHub to refresh a stale PR base.
-- Run independent batch children concurrently within configured limits, defer starts under load and support
-  an optional measured token budget.
-- Merge updated default branches into active batch PRs and repeat checks
-  and review after each clean update without spending a correction round.
-- Request cancellation for a whole batch and retain membership on restart.
-- Let unrelated issues continue when a parallel batch child needs recovery.
-- Record runner stop signals, deadlines and pause or cancel requests with
-  timestamps in the workflow journal.
-- Group batch workflows under the original dispatching session across
-  resumes and support batch ID searches in Sessions.
-- Generate final reports for manual workflows from confirmed outcomes and
-  retain the implementation handoff separately.
-- Launch and resume issue batches from the host and inspect outcomes, skipped
-  prerequisites, rounds, tokens and time with `list --batch` or `watch --batch`.
-- Run issue batches sequentially from fresh default-branch commits, resume
-  unfinished launches with the same workflow ID and wait for interrupted
-  children to recover before skipping dependents of unmerged issues.
-- Plan multiple issues with dependency and file overlap detection, resumable
-  public comments and a dry run.
-- Explain pending cancellations and blocked restarts, and allow owners to
-  reconcile and cancel workflows whose service container is missing.
-- Build final issue reports from terminal checks, merge and cleanup evidence
-  with rounds, role measurements and outstanding questions.
-- Verify required GitHub Actions checks through exact-head jobs when the
-  Checks API returns 403 on private repositories.
-- Resolve issue preset CLI permissions and native worker hooks, show their
-  sources and verify shell execution before posting the plan.
-- Restart cancelled or failed issue presets explicitly with `--restart`,
-  linking the new workflow to its predecessor and preserving its checkout.
-- Require a commit beyond the workflow base for issue preset pushes and draft
-  PRs, and return presets to implementation when GitHub reports no commits.
-  Manual workflows can publish an unchanged reviewed HEAD when local Git
-  confirms it contains commits absent from the live base branch.
-- Derive local tests from simple required CI steps and ask when no test is available.
-- Summarize the issue brief above the expandable JSON plan.
-- Show current HEAD check failures and progress in workflow listings and watch.
-- Open issue drafts early and post evidence-backed fresh reviewer rounds.
-- Check acceptance separately and record the small-change exception.
-- Ask about sensitive changes, stalls and repeated required CI failures.
-- Configure workflow correction limits.
-- Clear stale workflow errors on completion.
-- Track model action time and available tokens by role.
-- Start a managed host workflow with `cx workflows issue NN --authorize`.
-- Receive structured issue reports and questions through parent notices,
-  workflow status and JSON listings.
-- Start a container workflow from a GitHub issue with a coordinator-authored
-  brief and a journaled public plan comment.
-- Resolve issue workflow overrides and pause after posting with `--dry-run`.
-- Install, upgrade and uninstall CX through a symlinked `PREFIX/share/cx`.
-- Allow symlinked parents for the package cache and shared environment store
-  while rejecting symlinks at the store itself.
-- Keep the newest three managed program backups by default and configure
-  retention with `install.sh --keep-backups N` or `--keep-backups all`.
-- Show elapsed workflow time and coordinator task names in Sessions and
-  label unnamed unfinished workflows as stale.
-- Recover tracked SSH cancellations at the Bash prompt and report unknown
-  outcomes after five seconds without confirmation.
-- Keep project and shared environments on PATH in Codex and Claude command
-  shells for sessions and workflows.
-- Keep account and routing test scratch outside the checkout and record
-  skipped scratch and external ignored links during workflow reuse.
-- Use `cx workflows list` to see workflows sorted by activity with running
-  tasks first and `cx workflows watch` to see the active review role and
-  available output. Expand workflow trees in Sessions to view worker output
-  without resuming conversations.
-- Opt into successful workflow cleanup to archive conversations and remove
-  stopped services and clean published checkouts while preserving reusable artifacts.
-- Reuse ignored build artifacts from an accepted workflow at the same commit
-  in a new, independent worktree with the optional `reuse` brief field.
-- Select owner-only shared environments across projects with `@shared/NAME`
-  and manage them with `cx-env shared` under an exclusive write lock.
-- Detect editable installs pointing at temporary worktrees with `cx-env doctor`
-  and after managed installs. Shared environments reject these references.
-- Share environment stores across clones by origin or name and inspect or
-  adopt stores with `cx env which` and `cx env adopt`.
-- Share package downloads across projects and workflow services. Use
-  `CX_CACHE_HOME` to choose storage and `cx cache path` or `cx cache clear` to manage it.
-- Give each workflow check 1800 seconds by default and support
-  `limits.checkSeconds` for both runtime and worker checks.
-- Run the CI offline checks locally or in a workflow with
-  `bash scripts/offline-checks.sh all` or select individual groups.
-- Retry reads for up to one minute when a PR still shows the previous
-  branch head after a confirmed push.
-- Report the current status and exit successfully when either resume
-  command finds an already-running workflow consumer.
-- Allow coordinators to approve existing work after CX runs the brief checks
-  and requests a fresh review of the same commit.
-- Recover detached workflow checks, honor worker check limits, show redacted
-  failure output, allow push-only CI waits and preserve service containers
-  for unresolved GitHub writes.
-- Recover interrupted workflow check groups with `--stop-leftovers`, refuse
-  new pauses during recovery and confirm successful host controls on one line.
-- Preserve service identity for host workflow controls and make pause and
-  cancel take effect after a consumer crash.
-- Revise a stopped workflow from the host with `cx workflows revise` and
-  optionally resume it without launching a separate assistant session.
-- Stop finished idle workflow services, keep host status and events available,
-  and add `cx workflows cleanup` to remove stopped terminal containers.
-- Default GitHub workflows to regular merges and use the reviewed PR title
-  for merge and squash commits.
-- Bound native dispatcher waits after denied follow-ups and let workers run
-  `cx-workflow checks` without recording review evidence.
-- Record unexpected workflow consumer exits and bounded private logs, report
-  container control errors and restart runnable consumers after host recovery.
-- Filter inherited variables for workflow checks and give checks, implementers
-  and native dispatchers a private executable temporary directory per workflow
-  with a short default path for Unix sockets.
-- Allow workflow briefs to set `limits.actionSeconds` for model turns. Implementation
-  defaults to 15 minutes.
-- Explain how coordinator approval triggers GitHub publication, block waits
-  that cannot start publication and raise the default review limit to 10 minutes.
-- Add a Workflows filter to the Sessions menu (`All` by default, `Hide`, or
-  `Only`). The menu prefixes workflow sessions with `[CX-WORKFLOW]` without
-  changing their saved names.
-- Support GitHub workflow base branches protected solely by rulesets.
-- Name a rejected GitHub read by its request class and the token permission
-  GitHub documents for it, without the URL (for example `branch-protection read
-  rejected (403); needs Administration: read`), and document the token each
-  GitHub workflow action needs. Fine-grained tokens cannot read check runs, so
-  GitHub workflows need a classic `repo` token or a `gh auth login` token.
-- Document that a workflow's service container stays running, idle, after the
-  workflow finishes, and how to remove it.
-- Accept a Codex native worker spawn whose `message` the OpenAI service returns as
-  opaque ciphertext (Codex 0.178.0 marks it `encrypted`). The guard admits only
-  the exact authorized task name and `fork_turns` with no other argument, consumes
-  the single-use intent, and records the delivered form and ciphertext digest in
-  the intent and completion proof. Every such live dispatch was previously denied.
-- Record each native guard denial in a bounded `hook-denied.json` (the failing
-  check name and tool, never tool input) and name it in the workflow error,
-  `status` (`nativeDenial`) and a `native-hook-denied` event.
-- Create the image's `/opt/cx/skills` directories at mode 0755: they were created
-  0644 by `COPY --chmod`, so the runtime user could not read the packaged
-  `cx-workflow` skill. `verify-docker.sh` now checks, as the runtime user, that the
-  skill is readable and installed into both CLIs' profiles.
-- Start `--background` workflow services under long data home paths: host
-  sockets are bound by a short name inside their directory instead of a full
-  path that can exceed the AF_UNIX limit. Keep a host handoff error in the
-  printed message and `handoff.json` (`outcome: "host-error"`), and log each
-  service launcher's startup failures and container exit code to a private,
-  bounded `<id>.service.log`.
-- Pin the image's Codex CLI to 0.178.0 (previously `latest`), the version the
-  native-worker previews require, and check offline that the Dockerfile pins,
-  build defaults and native gates agree. `verify-docker.sh` checks the built
-  image's CLI versions.
-- Redact secret environment values and token-shaped strings from workflow
-  events, the watcher spool and watch state, and the Sessions projection.
-- Escalate native usage-limit and authentication failures with a bounded reason,
-  keeping work and counters and never retrying, and redact token-shaped strings
-  from runtime errors and reports.
-- Commit what an implementer (the default exec/print implementer or a native
-  worker) leaves uncommitted from the CX runtime after a proven completion: owned paths only, staged explicitly, with hooks disabled and
-  the repository's configured identity. Ordinary Claude and Codex permissions
-  cannot commit in a linked worktree, and CX does not widen them.
-- Rescan for leftover processes forked during a stop, for up to three rounds.
-- Retry a refused runtime commit on ordinary recovery for a proven completion:
-  a default implementer's result record and batch proofs are saved before the
-  commit.
-- Let `cancel` and `recover --reconciled --stop-leftovers` stop a crashed
-  workflow's own leftover processes, verified by marker or launcher relation
-  and start time, with SIGTERM then SIGKILL, a verified reap and a journal entry.
-- Re-read empty /proc environments in workflow process scans instead of treating
-  a process mid-exec as unmarked, and let explicit recovery re-verify a Codex
-  native completion read-only when its turn evidence lagged.
-- Let a started batch worker use ordinary tools without waiting for its sibling's
-  creation. A slow second spawn previously denied the writer's own commit after
-  3.5 seconds. A later sibling's creation guard now audits the writer's history.
-- Add owner-only `recover --reconciled --abandon-native` for consumed native
-  worker intents without a validated completion. It requires a verified reap of
-  the native generation, refuses beside GitHub intents, never replays or refunds,
-  journals one event, retains commits, dirty work and Git locks, and returns to
-  coordinator review. Git locks block new dispatch and appear in status and
-  Sessions details.
-- Fix native batch ownership checks to audit merge changes against every parent
-  and preserve exact filename bytes through NUL-delimited Git records.
-- Read batch ownership history from real commit objects. Replace refs and
-  commit-graph files are ignored; grafts and shallow boundaries inside the
-  audited range are refused.
+## 🚀 2.4.0 — 2026-12-25
 
-- Add optional two-worker native batches with focused assignments, disjoint file
-  ownership and at most one writer in the issue worktree. Join both native
-  completions, verify committed Git changes against ownership, then run checks
-  and separate coordinator review. Unknown batches retain all intents for
-  reconciliation without replay or correction refunds; one worker stays default.
+Hand a GitHub issue to CX and get back a reviewed, merged pull request. This
+release adds issue workflows, shared environments and downloads, and safer
+installs. CX is now available under the MIT license.
 
-- Add an opt-in Claude 2.1.323 foreground native worker preview. Audit effective
-  native hooks before prompt admission and each Agent call, retain one durable
-  spawn intent, join native lifecycle with the foreground result, and run checks
-  before separate coordinator review. Preserve native permissions and unknown
-  outcomes without replay. Custom agents and Skill activation are unsupported.
+### ✨ New
 
-- Add workflow membership and Sessions details for Claude native subagents:
-  retain their typed agent ID, coordinator UUID and tool invocation without
-  treating an agent ID as a resumable conversation or history mutation target.
+**Issue workflows**
 
-- Add an opt-in Codex 0.178.0 native worker preview. Authorize its invocation-only
-  spawn guard in the accepted brief; dispatch one no-history child from the same
-  coordinator, verify native lineage/completed turns, run checks and review
-  separately. Retain unresolved spawns without replay or correction refunds.
+- Start work on an issue with `cx workflows issue NN --authorize`, or ask your
+  assistant to "implement #NN, use `cx-workflow`". A coordinator writes the
+  brief, an implementer makes the change in its own worktree, and a separate
+  reviewer checks it with fresh context.
+- Follow every round on GitHub: a plan comment on the issue, an early draft PR
+  and review comments with evidence. CX merges after acceptance and required
+  checks, closes the issue and reports back to the session that started it.
+- Run several issues with `cx workflows issues NN NN`. They run one after
+  another by default. Add `--parallel --max N` to run independent issues at the
+  same time. CX orders dependent or overlapping issues, merges one PR at a
+  time and brings open PRs up to date when the default branch moves.
+- Preview the plan with `--dry-run`, stop at a draft PR with
+  `--stop-at draft-pr`, and override checks and limits per run.
+- CX asks instead of guessing when an issue is unclear, a change is sensitive
+  or progress stalls. Uncertain GitHub writes are never repeated automatically.
+- Watch progress with `cx workflows list` and `cx workflows watch`. Stop,
+  revise, recover, restart or clean up a run from the host.
 
-- Add opt-in managed Claude owner notifications with an explicit finite launch
-  runtime. Bind the actual native session and selected profile, retain durable
-  notice attempts, and distinguish submission and response observation from
-  Codex completed-turn receipts. Expiry and unknown outcomes retain pending work.
-  Recovered offers stay armed until matching native submission evidence arrives.
+**Sessions**
 
-- Add file-based narrative brief revision in Sessions for paused workflows in the
-  current managed project/account. Review every diff page, then explicitly
-  authorize against the original service, revision and brief digests. Keep the
-  workflow paused and refuse stale previews or uncertain writes without replay.
+- See workflows as a tree under the conversation that started them, with
+  elapsed time, current role and worker output. Filter them with the Workflows
+  setting (`All`, `Hide` or `Only`).
 
-- Add optional `--parent-current` / `parent register --current` for eligible
-  Linux Codex 0.178.0 default-daemon owner turns. Verify the exact native process,
-  package, protected socket and peer before attaching, preserve that binding
-  through delivery/recovery, and refuse unavailable contexts without starting a
-  daemon. Rebuilt images include Python3 for the stdlib peer verifier.
+**Environments and downloads**
 
-- Keep parent notification transports separate from native implementation
-  participants so delivery does not invalidate cancellation or completion, or
-  retain participant histories. Uncertain notification sends still require
-  exact process reconciliation and are never replayed automatically.
+- Share package downloads across projects. Choose the location with
+  `CX_CACHE_HOME` and manage it with `cx cache path` and `cx cache clear`.
+- Share named environments across projects with `@shared/NAME` and
+  `cx-env shared`. Clones of the same repository can share one environment store;
+  inspect or adopt stores with `cx env which` and `cx env adopt`.
+- Find editable installs that point at temporary worktrees with `cx-env doctor`.
 
-- Add opt-in durable parent delivery for an explicitly registered local Unix
-  Codex remote TUI. Retain unreceived notices independently of Sessions reads,
-  wait through parent turns without model polling and verify exact native input
-  receipts. Automatic app discovery remains unavailable.
+### 🔧 Changed
 
-- Preserve legacy pauses before service restart normalization and across repeated
-  same-instance boots. Verify older pause provenance before changing state, and
-  require explicit resume after pending or confirmed merge recovery.
+- The image pins Codex CLI 0.178.0 instead of installing `latest`, and includes
+  Python 3. Rebuild the image when you upgrade.
+- New installations turn off Codex's offer to update itself, which cannot work in
+  the read-only image. Rebuild the image to change its version.
+- The installer keeps the three newest program backups. Change this with
+  `./install.sh --keep-backups N` or `--keep-backups all`.
+- Project and shared environments stay on `PATH` in Codex and Claude command
+  shells.
+- Every guide in the [handbook](docs/README.md) is rewritten around what you want
+  to do. Issue workflows have a guide and a separate reference. Links to older
+  sections still work.
 
-- Keep stopped pending-merge workflows paused or cancelled through repeated outcome
-  recovery. Require explicit resume to release a pause and prevent later merge
-  confirmation from reopening cancellation or closing its issue, including older
-  stopped-state snapshots without explicit control flags.
+### 🐛 Fixed
 
-- Add offline SIGKILL coverage for selected GitHub write/confirmation windows,
-  asynchronous outcome reconciliation and stale issue-closure authority, with
-  exact owned-child cleanup and no replay of uncertain writes.
+- Install, upgrade and uninstall work when `PREFIX/share/cx` is a symlink, for
+  example to a larger drive. The package cache and shared environment store
+  also accept symlinked parent directories.
+- Cancelling a tracked SSH command recovers at the Bash prompt. If CX cannot
+  confirm the result within five seconds, it reports the outcome as unknown.
+- `cx-watch` reads GitHub in smaller pages and keeps GitHub's error status.
 
-- Preserve a committed, unlaunched workflow correction through explicit recovery
-  without charging another round; bind dispatch to its reviewed head, brief,
-  coordinator and counter, and refuse stale or missing reservations. Record fresh
-  Claude coordinator UUIDs before launch so recovery resumes their own context.
+### 🔒 Security
 
-- Preserve completed/cancelled workflow outcomes across repeated same-instance
-  service restarts and forward explicit cleanup-only recovery from the host.
+- Workflow events, watch state, errors and reports redact secret environment
+  values and token-shaped strings.
+- Workflow checks run with a filtered environment and a private temporary
+  directory.
 
-- Add explicit cleanup-only recovery for stopped completed/cancelled workflows
-  interrupted before history claim release, preserving acceptance and work without
-  dispatching native actions or replaying remote writes.
+### 📄 License
 
-- Bound native workflow JSON streams separately at 2 MiB so tool transcripts
-  can accompany a bounded final answer; ordinary command/GitHub output stays
-  capped at 256 KiB and oversized native turns retain explicit recovery state.
-  Successful recovery clears the current diagnostic while preserving its audit history.
+- CX is released under the [MIT license](LICENSE). Bundled libraries keep their
+  own licenses: `pyte` is LGPL v3 and `wcwidth` is MIT.
 
-- Connect workflow core to managed Sessions: stream/claim native identities,
-  protect owned history, publish bounded participant notices, hand off background
-  tasks to the independent host service and require verified restart recovery.
+### 🚧 Known Limitations
 
-- Add scoped GitHub workflow publishing, marked draft PRs, full-head/app-bound
-  checks and run-attempt reconciliation, coordinator-only asynchronous merge
-  with rules enforced, durable no-replay writes and full-issue closure gates.
-  Add explicit owner-authorized brief revisions; merge queues remain blocked.
+- Issue workflows were tested on GitHub.com with Codex CLI 0.178.0 and Claude
+  Code 2.1.323, for single issues and parallel batches. Resuming a batch after
+  its service stopped was tested live with Codex only.
+- GitHub merge queues are not supported. CX stops before merging.
+- If a run is interrupted while a worker is active, CX keeps the work and asks
+  the owner to decide how to continue.
+- Plan and usage limits of your Codex or Claude account still apply. Parallel
+  runs use them up faster.
 
-- Add the CX-25 local issue workflow preview: accepted briefs, isolated worktrees,
-  persistent native coordinator review, fresh implementers, bounded corrections,
-  durable watcher delivery and explicit recovery. Include managed skills for both
-  CLIs. Preserve pending coordinator feedback through implementation, complete
-  process-group shutdown before pause/cancel and bind continuation to the selected
-  account/auth/native profile context. Live subscription and host validation gates remain open.
+<a id="230--2026-12-04"></a>
 
-### CX-25 Sessions and Host Runtime Integration
-
-- Group issue/local-task coordinators and workers in Sessions using exact native
-  identities, bounded details, and explicit pause/cancel controls.
-- Protect workflow-owned native history independently of display projections and
-  hand authorized background workflows to separately owned host containers.
-- Keep recovery explicit and report unverified parent-turn delivery honestly.
-
-
-## 2.3.0 — 2026-12-04
+## 📦 2.3.0 — 2026-12-04
 
 - Add CX-22 session archiving and retrieval. Use `a` to archive
   stopped conversations, `u` to restore only, and Enter to restore and resume.
@@ -333,7 +112,9 @@ during owner-authorized release preparation.
   SSH, in installed and portable editions through owner-reported acceptance.
   See the [CX-22 validation record](docs/MAINTAINING.md#cx-22-archive-and-routing-validation).
 
-## 2.2.1 — 2026-11-24
+<a id="221--2026-11-24"></a>
+
+## 📦 2.2.1 — 2026-11-24
 
 - Match ordinary fresh Claude sessions to their history rows using a native
   session UUID, so switching back restores the running process and draft.
@@ -342,7 +123,9 @@ during owner-authorized release preparation.
   Claude assistant is open. Remove the selected row from CX immediately, queue
   disk cleanup until Claude writers exit, and preserve updates to shared indexes.
 
-## 2.2.0 — 2026-11-23
+<a id="220--2026-11-23"></a>
+
+## 📦 2.2.0 — 2026-11-23
 
 - Teach Codex and Claude startup prompts when and how to use `cx-watch`,
   including independent remote polling, background monitors and restart state.
@@ -378,7 +161,9 @@ during owner-authorized release preparation.
   authentication. See [GitHub CLI setup](docs/ACCOUNTS.md#github-cli-access)
   and [PR #19](https://github.com/BenjaminHerrera/CX/pull/19).
 
-## 2.1.3 — 2026-11-21
+<a id="213--2026-11-21"></a>
+
+## 📦 2.1.3 — 2026-11-21
 
 - Fix [CX-15](https://github.com/BenjaminHerrera/CX/issues/15) by keeping Codex
   history paths stable across Sessions launches. Repair old menu paths when
@@ -387,7 +172,9 @@ during owner-authorized release preparation.
   remain visible. Verified that the same conversation appears across two fresh
   Sessions helper containers on the Docker host.
 
-## 2.1.2 — 2026-11-21
+<a id="212--2026-11-21"></a>
+
+## 📦 2.1.2 — 2026-11-21
 
 - Fix [CX-13](https://github.com/BenjaminHerrera/CX/issues/13) by making the
   root-owned SSH MCP adapter readable by the session user, even when source
@@ -399,13 +186,17 @@ during owner-authorized release preparation.
   native `ssh_status` calls through Codex and Claude against a simulated bridge.
   See the [CX-13 validation record](docs/MAINTAINING.md#cx-13-validation-target-v212).
 
-## 2.1.1 — 2026-11-16
+<a id="211--2026-11-16"></a>
+
+## 📦 2.1.1 — 2026-11-16
 
 - Size the Sessions metadata column to the longest metadata in the filtered
   list, reducing excess padding while keeping separators aligned across pages.
   Narrow layouts still reserve room for session names.
 
-## 2.1.0 — 2026-11-16
+<a id="210--2026-11-16"></a>
+
+## 📦 2.1.0 — 2026-11-16
 
 - Style Help Menu after the alias reference, with a yellow banner, section rules,
   shortcut badges with one space on each side and aligned descriptions. List
@@ -417,7 +208,9 @@ during owner-authorized release preparation.
 - Standardize headers as VIEW[/account]  --  Ctrl-] ?: Help Menu. Move other
   shortcut hints into help and show notices/history offsets separately.
 
-## 2.0.1 — 2026-11-16
+<a id="201--2026-11-16"></a>
+
+## 📦 2.0.1 — 2026-11-16
 
 - Switch Sessions immediately on Enter while preserving the previous assistant
   process, saved screen and draft; restore running sessions without replaying
@@ -497,7 +290,9 @@ during owner-authorized release preparation.
 - Document manual GitHub protection setup; remove the one-time setup script
   and ruleset payload from the repository and distribution archives.
 
-## 1.2.1 — 2026-11-09
+<a id="121--2026-11-09"></a>
+
+## 📦 1.2.1 — 2026-11-09
 
 - Add `cx --setup-slurm SSH_ALIAS --shared-dir /path` for per-server shared
   tracker directories and remote hook installation. Save settings separately
@@ -521,7 +316,9 @@ during owner-authorized release preparation.
 cx. The image must be rebuilt for the new MCP tools. See
 [upgrade instructions](docs/INSTALL.md#upgrading-to-121).
 
-## 1.2.0 — 2026-11-09
+<a id="120--2026-11-09"></a>
+
+## 📦 1.2.0 — 2026-11-09
 
 - Add automatic, session-only cx_ssh MCP registration for --ssh sessions,
   with --no-ssh-mcp opt-out and explicit missing-adapter/conflict errors.
@@ -538,7 +335,9 @@ cx. The image must be rebuilt for the new MCP tools. See
 Automatic MCP requires the new image; older images can use --no-ssh-mcp.
 See [upgrade instructions](docs/INSTALL.md#upgrading-to-120).
 
-## 1.1.4 — 2026-11-08
+<a id="114--2026-11-08"></a>
+
+## 📦 1.1.4 — 2026-11-08
 
 - Restore wheel scrolling in SSH mode. Route wheel events to mouse-aware
   applications or browse up to 2,000 saved terminal lines per normal/alternate
@@ -561,7 +360,9 @@ and restart SSH-mode sessions. The existing 1.1.0 image remains compatible.
 Selection now uses Shift-drag while wheel capture is on. See
 [upgrade instructions](docs/INSTALL.md#upgrading-to-120).
 
-## 1.1.3 — 2026-11-08
+<a id="113--2026-11-08"></a>
+
+## 📦 1.1.3 — 2026-11-08
 
 - Keep native drag-to-select available in SSH mode, including after switching
   sessions. Disable application mouse capture and discard late mouse reports
@@ -576,7 +377,9 @@ Selection now uses Shift-drag while wheel capture is on. See
 and restart SSH-mode sessions. The existing 1.1.0 image remains compatible.
 See [upgrade instructions](docs/INSTALL.md#upgrading-to-120).
 
-## 1.1.2 — 2026-11-08
+<a id="112--2026-11-08"></a>
+
+## 📦 1.1.2 — 2026-11-08
 
 - Give SSH and Codex independent saved terminal screens, cursors, alternate
   buffers, and scroll regions. Background output updates only its own screen;
@@ -597,7 +400,9 @@ See [upgrade instructions](docs/INSTALL.md#upgrading-to-120).
 sessions. The 1.1.0 image remains compatible; older installations still need
 the workspace/image migration. See [upgrade instructions](docs/INSTALL.md#upgrading-to-120).
 
-## 1.1.1 — 2026-11-08
+<a id="111--2026-11-08"></a>
+
+## 📦 1.1.1 — 2026-11-08
 
 - Fixed Ctrl-] r sending `stty echo` into password/MFA or other interactive
   input. Switching between established terminals now changes input routing
@@ -619,7 +424,9 @@ project paths, and environment stores are preserved. Older installations
 still need the 1.1.0 image/layout migration. See
 [upgrade instructions](docs/INSTALL.md#upgrading-to-120).
 
-## 1.1.0 — 2026-11-06
+<a id="110--2026-11-06"></a>
+
+## 📦 1.1.0 — 2026-11-06
 
 - Added optional host SSH sessions using existing SSH configuration, keys,
   agents, and interactive authentication/MFA. Terminal handoff preserves a
@@ -643,7 +450,9 @@ old container paths. Existing installed system configuration is preserved;
 compare it with the new defaults. Credentials, environments, and host project
 paths are unchanged. See [upgrade instructions](docs/INSTALL.md#workspace-migration-from-10x).
 
-## 1.0.0
+<a id="100"></a>
+
+## 📦 1.0.0
 
 Based on the externally supplied cx launcher, Dockerfile, cx-entrypoint,
 cx-env, and cx-config/config.toml.

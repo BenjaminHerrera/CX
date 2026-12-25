@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 'use strict';
+// Fixtures must never appear in the Sessions list of the CX session running this suite.
+delete process.env.CX_WORKFLOW_PROJECTION_DIR; delete process.env.CX_WORKFLOW_CONTEXT;
 const assert=require('node:assert/strict');
 const {createBackend,validateGitHub,parseResponse,ghTransport,closingReferences}=require('../container/cx-workflow-github.cjs');
 const {randomUUID}=require('node:crypto');
@@ -9,7 +11,7 @@ function fixture({existing=true,head=a,requestMerge,checkpoint,localGit}={}){
  const world={remote:existing?head:null,local:head,pr:existing,title:'Fix the Parser',body:'Refs #25',draft:false,merged:false,attempt:1,runStatus:'completed',runConclusion:'success',checkStatus:'completed',checkConclusion:'success',checkApp:10,feedback:[],requiredApp:10,queue:false,async:'immediate',issueClosed:false,requests:[],saves:[],fail:null,pushes:0,commitMessage:'Refs #25'};
  const save=()=>{world.saves.push(structuredClone(state));checkpoint?.(state,world);};
  function enqueue(s,event){if(s.seen.includes(event.deliveryId))return;s.seen.push(event.deliveryId);s.pending.push({key:event.deliveryId,event});}
- const git=(cwd,args)=>{switch(args[0]){case'branch':return'feature/task';case'rev-parse':return world.local;case'status':return world.dirty?'dirty':'';case'remote':return'https://github.com/owner/repo.git';case'merge-base':return'';case'log':return world.commitMessage;default:throw Error('Unexpected fixture git '+args);}};
+ const git=(cwd,args)=>{switch(args[0]){case'branch':return'feature/task';case'rev-parse':return world.local;case'status':return world.dirty?'dirty':'';case'config':return'remote.origin.url\nhttps://github.com/owner/repo.git\0';case'merge-base':return'';case'log':return world.commitMessage;default:throw Error('Unexpected fixture git '+args);}};
  const response=(status,body)=>({status,body});
  async function request(method,url,body){world.requests.push({method,url,body});if(world.fail&&(!world.fail.method||method===world.fail.method)&&url.includes(world.fail.path))return response(world.fail.status,world.fail.body===undefined?{}:world.fail.body);const pathname=url.split('?')[0];
   if(method!=='GET')assert(world.saves.at(-1).github.intent,'write must be durable before transport');
@@ -40,7 +42,7 @@ function fixture({existing=true,head=a,requestMerge,checkpoint,localGit}={}){
   }
   throw Error('Unexpected fake GitHub operation '+method+' '+url);
  }
- const execute=async()=>{assert(state.github.intent);world.pushes++;world.includesTip=state.reviewBase;world.remote=world.local;if(world.pendingPush){world.checkStatus='in_progress';world.checkConclusion=null;}if(world.throwPush)throw Error('lost push response');return {code:0,out:''};};
+ const execute=async argv=>{assert.equal(argv.at(-2),'https://github.com/owner/repo.git');world.pushArgs=argv;assert(state.github.intent);world.pushes++;world.includesTip=state.reviewBase;world.remote=world.local;if(world.pendingPush){world.checkStatus='in_progress';world.checkConclusion=null;}if(world.throwPush)throw Error('lost push response');return {code:0,out:''};};
  const backend=createBackend({requestMerge,request,execute,git:localGit||git,save,journal(s,kind,data){(world.events||=[]).push({kind,data});},enqueue,redact:text=>text});
  const approve=()=>backend.advance(state,{head:world.local,completeIssue:state.brief.github.completeIssue===true},{role:'coordinator',localAccept(s,d,h){assert.equal(d.head,h);assert(!s.pending.length);s.accepted={head:h,revision:s.revision,coordinator:s.coordinator};s.status='completed';}});
  const consume=()=>{state.pending=[];state.active={phase:'review'};};
@@ -77,8 +79,8 @@ async function remoteTransport(cli,args){
  const config=JSON.parse(fs.readFileSync(process.env.CX_REMOTE_FIXTURE)),read=()=>JSON.parse(fs.readFileSync(config.stateFile));
  if(cli==='git'&&!args.includes('push')){
   const local=args[0]==='-C'?args.slice(2):args;if(args[0]==='-C')assert.equal(args[1],config.repo);
-  assert(['rev-parse','branch','status','remote','merge-base','log'].includes(local[0]),'Only enumerated local git operations may reach real git');
-  const allowed={ 'rev-parse':local.length===2&&local[1]==='HEAD',branch:local.join(' ')==='branch --show-current',status:local.join(' ')==='status --porcelain',remote:local.join(' ')==='remote get-url origin','merge-base':local.length===4&&local[1]==='--is-ancestor',log:local.length===3&&local[1]==='--format=%B'};
+  assert(['rev-parse','branch','status','config','merge-base','log'].includes(local[0]),'Only enumerated local git operations may reach real git');
+  const allowed={ 'rev-parse':local.length===2&&local[1]==='HEAD',branch:local.join(' ')==='branch --show-current',status:local.join(' ')==='status --porcelain',config:local.length===4&&local[1]==='--null'&&local[2]==='--get-regexp','merge-base':local.length===4&&local[1]==='--is-ancestor',log:local.length===3&&local[1]==='--format=%B'};
   assert(allowed[local[0]],'Unexpected local git arguments');const result=spawnSync(config.git,args,{cwd:config.repo,encoding:'utf8'});process.stdout.write(result.stdout||'');process.stderr.write(result.stderr||'');process.exitCode=result.status??42;return;
  }
  let input='';for await(const chunk of process.stdin)input+=chunk;
@@ -93,7 +95,7 @@ async function remoteTransport(cli,args){
  const f=fixture({head:config.head});Object.assign(f.world,world);f.state.id=state.id;f.state.github=state.github;f.world.saves=[state];
  let method,url,kind,result;
  if(cli==='git'){
-  assert.deepEqual(args,['-C',config.repo,'-c','credential.helper=','-c','credential.helper=!gh auth git-credential','push','--porcelain','origin',config.head+':refs/heads/feature/task']);
+  assert.deepEqual(args,['-C',config.repo,'-c','url.https://github.com/owner/repo.git.insteadOf=https://github.com/owner/repo.git','-c','url.https://github.com/owner/repo.git.pushInsteadOf=https://github.com/owner/repo.git','-c','credential.helper=','-c','credential.helper=!gh auth git-credential','push','--porcelain','https://github.com/owner/repo.git',config.head+':refs/heads/feature/task']);
   method='PUSH';url='fixture:origin';kind='push';assert.equal(state.github.intent.kind,kind);f.world.remote=config.head;f.world.pushes++;result={status:200,body:{}};
  }else{
   assert.equal(cli,'gh');assert.equal(args[0],'api');assert(args.includes('--include'));assert(!args.includes('--slurp'));
@@ -429,7 +431,19 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
   assert.equal(stopped.active,null);
   assert.equal(JSON.parse(fs.readFileSync(batchFile)).plan[1].outcome,'needs-recovery');
   await resume();
-  fixtureAtomic(file(other),clean);
+  const owner={...require('../container/cx-workflow-parent.cjs').processIdentity(),namespace:'pid:[foreign]',flock:true};
+  const waiting={...clean,consumer:owner.pid,consumerIdentity:owner,watcher:owner.pid};
+  assert.equal(waiting.status,'waiting');
+  for(const changed of [{status:'interrupted'},{active:{phase:'review'}},
+    {github:{...clean.github,intent:{kind:'push'}}},
+    {github:{...clean.github,writes:[{kind:'push',outcome:'unknown'}]}}]){
+   fs.writeFileSync(path.join(store,other,'consumer.lock'),String(owner.pid));
+   fixtureAtomic(file(other),{...waiting,...changed});
+   await resume();
+   assert.equal(JSON.parse(fs.readFileSync(batchFile)).plan[1].outcome,'needs-recovery');
+  }
+  fs.writeFileSync(path.join(store,other,'consumer.lock'),String(owner.pid));
+  fixtureAtomic(file(other),waiting);
   await resume();
   assert.equal(fs.readFileSync(events,'utf8').split('batch-idle-resume').length,3);
   for(const [key,{world}] of children){
@@ -916,6 +930,31 @@ await test('manual publication at the accepted head requires commits absent from
   });
   const [base,head,merged]=commits;
   localGit(['checkout','-q','--detach',head]);
+  localGit(['config','url.ssh://example.invalid/.insteadOf','https://github.com/']);
+  localGit(['config','url.ssh://example.invalid/.pushInsteadOf','https://github.com/']);
+  for(const prefix of ['git@github.com:','ssh://git@github.com/','https://github.com/']){
+   for(const suffix of ['', '.git']){
+    const origin=prefix+'owner/repo'+suffix;
+    localGit(['remote','set-url','origin',origin]);
+    const f=fixture({existing:false,head,localGit:(_,args)=>localGit(args)});
+    f.state.base=head;f.world.tip=base;
+    await f.backend.reconcile(f.state);
+    await f.approve();
+    assert.equal(f.world.pushes,1);
+    const url='https://github.com/owner/repo.git';
+    const options=f.world.pushArgs.slice(3,f.world.pushArgs.indexOf('push'));
+    assert.equal(localGit([...options,'ls-remote','--get-url',url]),url);
+    if(origin===url)assert.equal(localGit([...options,'remote','get-url','--push','origin']),url);
+    assert.equal(localGit(['config','remote.origin.url']),origin);
+   }
+  }
+  localGit(['config','url.ssh://example.invalid/.insteadOf','https://github.com/owner/repo.git']);
+  const conflict=fixture({existing:false,head,localGit:(_,args)=>localGit(args)});
+  conflict.state.base=head;conflict.world.tip=base;
+  await conflict.backend.reconcile(conflict.state);
+  await assert.rejects(conflict.approve(),/Conflicting Git URL rewrite/);
+  assert.equal(conflict.state.github.writes.length,0);
+  localGit(['config','--unset','url.ssh://example.invalid/.insteadOf']);
   for(const [tip,error] of [[base,null],[merged,/already contains/],[c,/Cannot verify publication/]]){
    const f=fixture({existing:false,head,localGit:(_,args)=>localGit(args)});
    f.state.base=head;
@@ -1050,6 +1089,25 @@ for(const batch of [false,true])await test('resume legacy blocked merge closure 
   }
   fixtureAtomic(f.config.stateFile,child);
   const start=f.lines(f.config.calls).length;
+  if(!batch){
+   const service=require('../container/cx-workflow-service.cjs'),cwd=process.cwd();
+   process.chdir(f.dir);
+   const root=path.relative(f.dir,path.dirname(f.config.stateFile)),calls=[];
+   const host=service.startService({root,id:child.id,instance:'closure',spawnChild(_,args){
+    calls.push(args.slice(1));throw Error('Captured fixture dispatch');
+   }});
+   try{
+    await host.ready;
+    const resume=()=>service.request(path.join(root,'host-control.sock'),'closure');
+    fixtureAtomic(f.config.stateFile,{...child,error:'Unrelated block'});
+    assert.match((await resume()).error,/recovery/);
+    fixtureAtomic(f.config.stateFile,{...child,pending:[]});
+    assert.match((await resume()).error,/recovery/);
+    fixtureAtomic(f.config.stateFile,child);
+    assert.match((await resume()).error,/Captured fixture dispatch/);
+    assert.deepEqual(calls,[['resume',child.id]]);
+   }finally{await new Promise(resolve=>host.server.close(resolve));process.chdir(cwd);}
+  }
   await remoteResult(f.runtime.main(batch?['issues','--resume',id,'--authorize']:['resume',child.id]),'resume closure');
   assert.equal(f.read().status,'completed',f.read().error);
   if(batch){

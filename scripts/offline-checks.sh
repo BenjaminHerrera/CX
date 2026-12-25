@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# Keep fixture workflows out of the Sessions list of a surrounding CX session.
+unset CX_WORKFLOW_PROJECTION_DIR CX_WORKFLOW_CONTEXT
 
 # Keep the CI steps in this order. Stop at the first failed command.
 if (( $# != 1 )); then

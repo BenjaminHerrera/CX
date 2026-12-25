@@ -1,209 +1,137 @@
-# Upgrade and Back Up
+<a id="upgrade-and-back-up"></a>
 
-[Handbook home](README.md) · [Installation reference](INSTALL.md#updates)
+# 🔄 Upgrade and Back Up
 
-## Upgrade to v2.3.0
+[Handbook home](README.md) · [Installation](INSTALL.md) · [Changelog](../CHANGELOG.md)
 
-v2.3.0 adds archive/restore actions for both CLIs and routes normal managed
-local and SSH interactive launches to Sessions. Update the host program and
-rebuild the image together, then restart CX to load the supervisor, history
-helper and MCP version updates. Press `n` to start fresh, `a` to archive,
-`u` to restore only, or Enter to restore and resume. Codex uses native archive
-operations; Claude archive metadata controls CX visibility while preserving
-native transcripts and indexes. See [Archive and Retrieve](SESSIONS.md#archive-and-retrieve).
+An upgrade replaces the program on your computer and rebuilds the Docker image.
+Your projects, accounts, conversations and environments stay where they are.
 
-## Update from an Earlier CX Checkout
+<a id="upgrade-to-v240"></a>
+<a id="upgrade-to-v230"></a>
+<a id="update-from-an-earlier-cx-checkout"></a>
 
-The multi-CLI and session-menu work formerly developed on `v2` is now merged
-into `main`. New installations and upgrades should use `main`. The branch name
-did not itself assign a semantic release number. The current package version
-is **2.3.0**. Download the [v2.3.0 release](https://github.com/BenjaminHerrera/CX/releases/tag/v2.3.0) or
-install from source.
+## 🚀 Upgrade to 2.4.0
 
-1. Exit running CX sessions and stop other writers before moving/backing up data.
-2. Back up the private paths below. Keep backups out of Git and release archives.
-3. Update a clean host checkout and run the installer:
+1. Exit every running CX session.
+2. [Back up your data](#keep-the-right-data) if you have not done so recently.
+3. Update and install. From a Git checkout:
 
-```bash
-git switch main
-git pull --ff-only
-./install.sh
-cx --version
-# Expected: cx 2.3.0
-cx --doctor
-```
+   ```bash
+   git switch main
+   git pull --ff-only
+   ./install.sh
+   ```
 
-Commit or preserve local edits before pulling. If you installed with a custom
-prefix, repeat `./install.sh --prefix /your/prefix`. The installer builds the
-image, preserves installed system configuration, and backs up the old program.
-Restart CX afterwards. Host files and image contents are separate updates;
-`./install.sh --no-build` updates only the host program. Build the image before
-using features that require updated container adapters. `cx --rebuild` also
-refreshes cached image layers and CLI packages.
+   From a release, extract `cx-2.4.0-install.tar.gz` and run `./install.sh`
+   inside it. If you installed with `--prefix`, use the same prefix again.
+4. Check the result and start a new session:
 
-Version 2.2.1 fixes Claude session switching and queues disk cleanup when
-deleting a conversation while another Claude assistant is open. Update the host
-program and restart CX. Queued conversations disappear from CX immediately;
-physical cleanup waits for all Claude writers to exit. See
-[Sessions](SESSIONS.md#rename-or-delete).
+   ```bash
+   cx --version     # cx 2.4.0
+   cx --doctor
+   ```
 
-Version 2.2.0 needs both the updated host program and rebuilt image for
-`cx-watch`, its SSH transport, GitHub CLI access, and the refreshed CLI prompts.
-Start a new session after upgrading. The installer preserves your configuration;
-for local Codex, merge the watcher paragraph from the current default
-`config/config.toml` into an older `developer_instructions` value. SSH launches
-append the current watcher guidance automatically. See
-[Watch for Changes](WATCH.md) and the [2.2.0 changelog](../CHANGELOG.md#220--2026-11-23).
+**What to know about this release:**
 
-## SSH Handoff and Provider Checks From Main
+- **The image has to be rebuilt.** `./install.sh` does this. If you use
+  `./install.sh --no-build`, run `cx --build` afterwards.
+- **Codex CLI is pinned to 0.178.0.** Earlier images installed the latest version
+  at build time. Set `CX_CODEX_VERSION` before building to choose another one.
+  Native workflow workers then refuse to start.
+- **Old program backups are removed.** Each upgrade now keeps the three newest
+  `backup-*` directories in `PREFIX/share/cx`. To keep more, run
+  `./install.sh --keep-backups N` or `--keep-backups all`. These backups contain
+  program files only, never your data.
+- **CX can live on another drive.** `~/.local/share/cx` may be a symlink. If an
+  earlier installer stopped with "already exists and is not managed by this
+  installer" for this reason, run the new one again.
+- **Issue workflows are new.** They need a Git identity in each repository
+  (`user.name` and `user.email`) and GitHub access. See
+  [Issue Workflows](WORKFLOWS.md).
 
-Update the host program and start a new CX session to use automatic SSH
-handoff and `cx test_connection`. Both changes work with a compatible existing
-CX image. If you are also adding GitHub CLI support, follow the rebuild steps
-below. See the [SSH startup flow](SSH.md#connect-with-an-existing-alias) and
-the [provider check](USAGE.md#test-both-provider-connections).
+Your settings in `~/.local/share/cx/config/config.toml` are kept. Two defaults
+there are new. Compare your file with the new release's `config/config.toml` if
+you want them:
 
-## GitHub CLI Access From Main
+- `check_for_update_on_startup = false` stops Codex from offering an update when
+  it starts. Decline that offer. It cannot work inside CX.
+- The default instructions now mention issue workflows.
 
-To use `gh` from Codex or Claude, update the host program and rebuild the
-image. The installer builds the image by default. If you updated with
-`./install.sh --no-build`, run `cx --rebuild`. For a portable bundle, run
-`./cx --rebuild` from the updated bundle. Then start a new assistant session
-with a [GitHub token file](ACCOUNTS.md#github-cli-access).
+<a id="portable-updates-and-rollback"></a>
 
-## CX-15 Codex Sessions History Fix in v2.1.3
+## 🎒 Upgrade a Portable Bundle
 
-After updating, open Sessions to restore entries whose old temporary menu path
-still has a matching transcript in managed history. The helper checks the full
-session ID in the filename and transcript before repairing the cached path.
-Entries with missing or mismatched transcripts are left alone. Upgrading from
-2.1.2 can use `./install.sh --no-build` because the menu helper ships with the
-launcher.
+1. Stop every session that uses the bundle.
+2. Extract the new bundle outside your project.
+3. Move your private `data/` directory into it, and copy over any changes you
+   made to `config/config.toml`.
+4. Run `./cx --build` in the new bundle.
 
-## CX-13 MCP Startup Fix in v2.1.2
+Never replace saved data with an empty directory, and never share a used bundle:
+its `data/` directory contains your logins and conversations.
 
-The CX-13 MCP startup fix is merged into `main` in
-[PR #14](https://github.com/BenjaminHerrera/CX/pull/14), targeting v2.1.2.
-Rebuild the Docker image in either edition, not only the host launcher.
-This differs from the host-only metadata layout fix in 2.1.1. See
-[MCP rebuild guidance](INSTALL.md#cx-13-mcp-adapter-rebuild-target-v212)
-for installed/portable commands, permission/load diagnostics and the temporary
-`--no-ssh-mcp` fallback. The owner confirmed that the Docker verification script
-passed; [validation details](MAINTAINING.md#cx-13-validation-target-v212)
-record the Docker results and native MCP calls against a simulated bridge.
+<a id="keep-the-right-data"></a>
 
-## Changes in 2.1.1
+## 💾 Back Up Your Data
 
-Sessions metadata now uses the longest metadata string in the filtered list
-instead of a fixed-width column. This reduces empty space, keeps separators
-aligned across pages, and recalculates when filters or terminal width change.
-Narrow terminals retain space for names and the existing stacked layout.
-Update the host program and restart CX; this layout fix needs no image rebuild
-or data migration.
-
-## Changes in 2.1.0
-
-Every CX header now offers **Ctrl-] ?: Help Menu**. Press Ctrl-], release it,
-then press ?. Help uses a yellow banner, shortcut badges with one space on
-both sides and aligned definitions. It lists keybindings only, including
-controls for the current Sessions modal. Esc restores the previous view,
-draft, scroll position, filters and editing state. Bare ? and pasted text
-remain ordinary input. Help does not authenticate, reconnect or interrupt work.
-
-Headers use `VIEW[/account]  --  Ctrl-] ?: Help Menu`; history offsets and
-operational notices appear separately in the footer or view body. The help
-banner is yellow; leaving help restores the prior blue or green banner.
-
-Update installed/portable program files and restart CX to load the new host
-help module. No new runtime dependency or data migration is required. Users
-already running the 2.0.1 image do not need to rebuild solely for this host UI
-change; rebuild to refresh its MCP version metadata or when upgrading older
-adapters. Source archives do not include a prebuilt Docker image.
-
-## Changes in 2.0.1
-
-Enter in Sessions now switches immediately while keeping the previous assistant
-alive. Select its `[running]` row to restore its process, screen and draft.
-Background work can continue, and Ctrl-] q exits CX and stops all its saved
-assistants. The menu defaults to name sorting and compact rows, aligns its
-metadata column, and colors Codex rows light blue and Claude rows orange.
-SSH authentication and active-command safety gates still apply. See
-[Sessions](SESSIONS.md) for lifecycle details and temporary rows for unknown IDs.
-
-Reinstall or update portable program files and restart CX to load these host
-menu changes. Rebuild the image when upgrading from older 1.x adapters; no
-credentials or histories are migrated automatically. Live-check limitations
-remain recorded in the [validation notes](README.md#validation-and-versions).
-
-## Keep the Right Data
-
-| Content | Default installed location |
+| Data | Default location |
 |---|---|
-| Account credentials, shared histories and CX session names | `~/.local/share/cx/data` |
-| Persistent workspace environments | `~/.local/share/cx/environments` |
-| Preserved system configuration | `~/.local/share/cx/config` |
-| Per-alias Slurm registry | `~/.config/cx/slurm-servers.json` |
-| Projects and standalone added files | Their original host paths |
-| Server files and Slurm shared roots | Their original remote paths |
+| Accounts, conversations and session names | `~/.local/share/cx/data` |
+| Development environments and workflow records | `~/.local/share/cx/environments` |
+| Your CX configuration | `~/.local/share/cx/config` |
+| Slurm settings per server | `~/.config/cx/slurm-servers.json` |
+| Projects and shared files | Where you keep them |
+| Files on servers | On the server |
 
-Honor `CX_DATA_HOME`, `CX_ENV_HOME`, `CX_CONFIG_DIR`, `XDG_CONFIG_HOME` and
-`CX_SLURM_CONFIG` overrides when locating your data. Copy complete private
-trees with writers stopped, preserving permissions and SQLite sidecars. An
-installer program backup is not a backup of conversation history or projects.
+If you set `CX_DATA_HOME`, `CX_ENV_HOME`, `CX_CONFIG_DIR`, `XDG_CONFIG_HOME` or
+`CX_SLURM_CONFIG`, use those locations instead. Stop CX before you copy, copy
+whole directories, and keep file permissions. Store backups privately: they
+contain your logins.
 
-## Migrate Older Account Homes
+<a id="roll-back"></a>
 
-Managed profiles start fresh and need their own login. To copy ordinary native
-histories, follow [Import Native Sessions](IMPORTING.md). The importer does not
-copy credentials.
+## ⏪ Roll Back
 
-An explicit `CX_CODEX_HOME` keeps legacy Codex behavior and bypasses managed
-accounts and Sessions. To adopt managed mode, unset it, create a profile and
-sign in. The old native directory remains in place. Source/destination overlap
-rules still apply if you later import from it.
+The installer saves the previous program in
+`PREFIX/share/cx/backup-TIMESTAMP.SUFFIX/program`. To return to it, move the
+current `program` directory aside and move the saved one into its place. Then
+run `cx --build`, so that the image matches the program again.
 
-For Slurm, rerun `cx --setup-slurm ALIAS --shared-dir /shared/your/cx` for each
-alias needing the managed remote hook or a different shared root. Setup does
-not request an allocation.
+Going back does not undo changes made to projects, conversations, environments
+or servers in the meantime.
 
-## Portable Updates and Rollback
+<a id="ssh-handoff-and-provider-checks-from-main"></a>
+<a id="github-cli-access-from-main"></a>
+<a id="cx-15-codex-sessions-history-fix-in-v213"></a>
+<a id="cx-13-mcp-startup-fix-in-v212"></a>
+<a id="changes-in-211"></a>
+<a id="changes-in-210"></a>
+<a id="changes-in-201"></a>
+<a id="issue-workflow-preview"></a>
 
-Extract a fresh portable bundle outside your project. With sessions stopped,
-transfer its private `data/` and merge intentional config changes, then build
-the new bundle's image. Do not replace saved data with an empty directory or
-publish a used bundle. Workspace environments remain keyed by project path.
+## 📜 Coming From an Older Version
 
-Installed program backups live under `PREFIX/share/cx/backup-*/program`.
-Upgrades prune older managed backups, keeping the latest three by default.
-Pass `--keep-backups N` with a positive integer or `--keep-backups all`
-on each upgrade to change that policy.
-Use the [rollback instructions](INSTALL.md#rollback-and-portable-updates) to
-restore matching program and image versions. Reverting code alone does not
-undo history, project, environment or server changes made while running it.
+Follow the steps above. These notes apply in addition:
 
+| Upgrading from | Also do this |
+|---|---|
+| 2.2.x or earlier | Nothing extra. Sessions now opens first; press `n` for a new conversation |
+| 2.1.x or earlier | For `gh` inside CX, add a [GitHub token file](ACCOUNTS.md#github-cli-access). If you changed `developer_instructions`, merge in the watcher paragraph from the new `config/config.toml` |
+| 2.1.2 or earlier | Open Sessions once. It repairs Codex entries whose saved path is outdated |
+| 1.x | Rerun `cx --setup-slurm ALIAS --shared-dir /shared/path/cx` for each Slurm server |
+| 1.0.x | Update scripts for the [new workspace paths](INSTALL.md#workspace-migration-from-10x) |
 
-## Issue Workflow Preview
+The [changelog](../CHANGELOG.md) lists every change by version.
 
-When upgrading an existing preview:
-- Rebuild the image. It now pins Codex 0.178.0 (previously `latest`) alongside
-  Claude 2.1.323, the exact versions the native-worker previews and
-  current-parent delivery accept. An image with another Codex version refuses
-  native workers. `CX_CODEX_VERSION` still overrides the build, outside those
-  previews.
-- `--background` services now start under long data home paths, including the
-  default `~/.local/share/cx/data`. A failed handoff saves the host's error in
-  `handoff.json`; each service's host launcher logs to `<id>.service.log` in the
-  workflow registry.
-- Implementers, default and native workers alike, may now leave changes
-  uncommitted: after a proven completion, the CX runtime commits them without running hooks, using the repository's
-  configured `user.name` and `user.email`. Configure an identity in repositories
-  used with workflows.
-- `recover ID --reconciled` adds `--stop-leftovers` (stop a crashed workflow's own
-  processes) and `--abandon-native` (end an unresolved native worker without
-  replay). `cancel` also stops a crashed workflow's leftovers.
-- Native usage-limit and authentication failures stop in `needs-recovery` with an
-  `escalation` record; recover after resolving them.
-- Stored workflow text, events, the watcher spool and the Sessions projection
-  now redact token-shaped strings.
+<a id="migrate-older-account-homes"></a>
 
-Rebuild the image for `cx-workflow` and its managed skill. New native profile launches discover the skill without project instruction edits. Preserve private `/cx-env/workflows` (or `CX_WORKFLOW_HOME`) alongside worktrees when backing up. Restart requires explicit recovery; it never silently replays an action. Existing native permissions still apply; the workflow does not bypass approvals. See [workflow setup](WORKFLOWS.md).
+## 👤 Move Older Account Data
+
+CX accounts start empty and need their own login. To copy conversations from
+your normal Codex or Claude installation, follow
+[Import Native Sessions](IMPORTING.md). It does not copy logins.
+
+If you set `CX_CODEX_HOME`, CX uses that directory directly and skips accounts
+and Sessions. To switch to CX accounts, unset it, add an account and sign in.
+The old directory stays in place.

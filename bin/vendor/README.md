@@ -19,5 +19,5 @@ Wrapper integration and screen handling are in `bin/cx_screen.py`; the
 libraries themselves are unmodified and replaceable independently. To update,
 copy the new pure Python sources and notices, update this version table and
 the release file list, and run the offline screen and bridge suites. Release
-manifests cover each bundled file. The wrapper's own distribution license
-remains a separate source-owner decision.
+manifests cover each bundled file. CX itself is released under the
+[MIT license](../../LICENSE), which does not replace the licenses listed here.

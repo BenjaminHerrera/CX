@@ -97,5 +97,6 @@ environment_instructions+=" The effective environment is named ${selected_enviro
 readonly environment_instructions
 
 exec /usr/bin/tini -- codex \
+    -c check_for_update_on_startup=false \
     -c "developer_instructions=${environment_instructions}" \
     "$@"
