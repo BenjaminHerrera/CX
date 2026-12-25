@@ -146,6 +146,11 @@ confirmed merge SHA, completed implementation rounds, latest local check
 counts, CI success, failures and decisions needed. Blocked work and recovery
 include a question. Reconcile uncertain writes before recovery.
 
+At completion, `report` contains the serialized `issueReport` with the outcome,
+merge SHA, required checks and API source (`checks` or `actions`), rounds,
+measurements by role, cleanup outcomes and outstanding questions. Read status
+for full details when the parent notice is shortened.
+
 Use the parent delivery options below to send bounded JSON notices to the
 dispatching session. Notices include the first failure and question, shortened
 to fit the transport. Check status for details. A dry run asks before work
@@ -382,7 +387,16 @@ after completion or cancellation. CX checks the registered instance label and
 refuses running containers and nonterminal workflows. An unresolved GitHub
 intent or uncertain write also prevents cleanup because reconciliation requires
 the container. Cleanup preserves the workflow store, worktree and history.
-A removed container cannot be restarted for recovery.
+A removed container cannot be restarted for recovery. If cancellation leaves
+a preset in `needs-recovery`, inspect status and events. Verify that workers
+stopped and independently reconcile every remote write, including pending
+GitHub requests. Never repeat a write whose outcome is unknown. Only then run
+`cx workflows recover ID [PROJECT] --reconciled --container-gone` on the host.
+This confirms reconciliation in the journal and cancels the run, preserving
+the checkout, history and interrupted action in storage. CX requires a matching
+store and service record and an explicit missing-container response from Docker.
+Busy locks, pending controls and unresolved native dispatch can prevent this
+operation. After cancellation, use the issue preset's `--restart` for a new run.
 
 A push-only workflow can wait for CI once CX confirms publication of the
 reviewed commit, even without a PR.

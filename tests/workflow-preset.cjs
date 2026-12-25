@@ -243,7 +243,7 @@ if(process.env.MODE && fs.existsSync(process.env.POST)){
     if(mode==='rejected' && round===2 && !prompt.includes('no commits between'))throw Error('missing 422 feedback');
     if(mode!=='empty' && !(mode==='rejected' && round===2))fs.appendFileSync(file,'id\\n');
     if(process.env.RECOVER)require('node:child_process').execFileSync('git',['config','--unset','user.name']);
-    text='private transcript';
+    text='private transcript. GitHub CI remains unverified';
   }else{
     if(process.argv.includes('resume')||prompt.includes('private transcript'))throw Error('context leak');
     const context=JSON.parse(prompt.trim().split('\\n').at(-1));
@@ -295,7 +295,9 @@ esac`,{mode:0o755});
     const riskPaths = ['auth.js', 'container/mcp/server.mjs', 'container/cx-watch',
       'bin/cx-watch-launch.py', 'bin/cx-slurm-setup.py', 'private/example.js'];
     {
-      const storage = fs.mkdtempSync(dir + '-restart-');
+      const store = fs.mkdtempSync(dir + '-restart-');
+      const storage = path.join(store,'workflows');
+      fs.mkdirSync(storage);
       try {
         const env = {GH_PROMPT_DISABLED:'1',HOME:dir,PATH:process.env.PATH,CX_WORKFLOW_HOME:storage,POST:storage+'/post',DENY:'1'};
         // Stub Codex app-server metadata only in the disposable runtime copy.
@@ -374,7 +376,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
         assert.equal(read().status,'needs-recovery');
         assert.ok(read().active.nativeSpawn);
         assert.throws(()=>launch('--restart'),/Restart requires/);
-        invoke('cancel',current());
+        assert.throws(()=>invoke('cancel',current()),/remains needs-recovery/);
         assert.equal(read().status,'needs-recovery');
         assert.throws(()=>launch('--restart'),/Restart requires/);
         invoke('recover',current(),'--reconciled');
@@ -384,9 +386,38 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
         env.LOSE_REPLY='1';
         launch('--restart');
         assert.equal(read().github.intent.kind,'issue-brief');
-        invoke('cancel',current());
-        assert.throws(()=>launch('--restart'),/Restart requires/);
-      } finally { fs.rmSync(storage,{recursive:true,force:true}); }
+        assert.throws(()=>invoke('cancel',current()),/remains needs-recovery/);
+        assert.throws(()=>launch('--restart'),/Restart requires.*needs-recovery/);
+        const id=current(), instance='a'.repeat(32), container='cx-workflow-'+instance;
+        const registry=path.join(store,id+'.service.json');
+        fs.writeFileSync(registry,JSON.stringify({id,instance,container,
+          store:require('node:crypto').createHash('sha256').update(store).digest('hex')}),{mode:0o600});
+        const marker=path.join(storage,id,'host-service.json');
+        fs.writeFileSync(marker,JSON.stringify({instance}));
+        fs.writeFileSync(store+'/docker','#!/bin/sh\necho "$INSPECT" >&2\nexit 1\n',{mode:0o755});
+        const hostEnv={...env,PATH:store+':'+env.PATH,CX_WORKFLOW_HOST_STORE:store,INSPECT:'Docker unavailable'};
+        const recover=(...flags)=>execFileSync('python3',[path.resolve(__dirname,'../bin/cx-workflow-host.py'),
+          'control',store,'recover',id,...flags],{env:hostEnv,stdio:'pipe'});
+        const gone=()=>recover('--reconciled','--container-gone');
+        assert.throws(gone,/did not confirm/);
+        hostEnv.INSPECT='Error: No such object: '+container;
+        assert.throws(()=>recover('--reconciled','--cleanup-only'),/service container missing/);
+        assert.throws(()=>recover('--container-gone'),/--reconciled/);
+        assert.throws(()=>recover('--reconciled','--container-gone','--cleanup-only'),/without other/);
+        fs.writeFileSync(marker,JSON.stringify({instance:'b'.repeat(32)}));
+        assert.throws(gone,/instance changed/);
+        assert.equal(read().status,'needs-recovery');
+        fs.writeFileSync(marker,JSON.stringify({instance}));
+        gone();
+        assert.equal(read().status,'cancelled');
+        assert.equal(read().containerGone.intent.kind,'issue-brief');
+        const journal=fs.readFileSync(path.join(storage,id,'events.jsonl'),'utf8').trim().split('\n');
+        assert.equal(JSON.parse(journal.at(-1)).remoteWritesReconciledByOwner,true);
+        delete env.LOSE_REPLY;
+        env.POST=storage+'/new-run';
+        launch('--restart');
+        assert.equal(read().restartOf,id);
+      } finally { fs.rmSync(store,{recursive:true,force:true}); }
     }
     for (const scenario of ['dry', 'ask', 'run','empty','rejected','loop','recover','ci','stall',...riskPaths,'tiny']) {
       const mode = riskPaths.includes(scenario) ? 'risk' : scenario === 'recover' ? 'loop' : scenario;
@@ -453,6 +484,10 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
             if (scenario === 'recover') assert.equal(state.error,null);
             else assert.equal(Object.hasOwn(state,'error'),false);
             assert.deepEqual(state.issueReport.failures,[]);
+            assert.deepEqual(JSON.parse(state.report),state.issueReport);
+            assert(!state.report.includes('CI remains unverified'));
+            assert.equal(state.issueReport.checks.source,'checks');
+            assert.deepEqual(state.issueReport.checks.required,state.github.snapshot.checks.required);
             const pushes=fs.readFileSync(fixtureEnv.POST+'.pushes','utf8').trim().split('\n');
             assert(!pushes.includes(head));
             assert.deepEqual(state.github.writes.slice(0,3).map(w=>w.kind),['issue-brief','push','draft-pr']);
@@ -497,6 +532,17 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
   }
 }
 const {issueReport} = require('../container/cx-workflow-parent.cjs');
+const merged = issueReport({status:'completed',preset:{plan:{},rounds:2},
+  report:'GitHub CI remains unverified',github:{merge:{commit:'b'.repeat(40)},
+    snapshot:{checks:{successful:true,source:'actions',required:[{context:'CI'}]}}},
+  cleanup:{mode:'on-success',finished:true,worktree:'removed',branch:'removed',sessions:[{outcome:'archive'}]}});
+assert.equal(merged.mergeSha,'b'.repeat(40));
+assert.equal(merged.checks.source,'actions');
+assert.equal(merged.checks.ci,true);
+assert.deepEqual(merged.checks.required,[{context:'CI'}]);
+assert.equal(merged.cleanup.worktree,'removed');
+assert.equal(merged.cleanup.unverified,0);
+assert.deepEqual(merged.decisionsNeeded,[]);
 const recovery = issueReport({status:'needs-recovery',preset:{plan:{}},github:{intent:{kind:'issue-brief'}},
   error:'Unknown outcome password=fixture'});
 assert.match(recovery.decisionsNeeded[0],/issue-brief.*recovery\?/);

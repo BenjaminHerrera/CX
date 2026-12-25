@@ -34,7 +34,7 @@ Usage:
   cx workflows list [PROJECT] [--all] [--json]
   cx workflows watch [ID] [PROJECT]
   cx workflows revise ID [PROJECT] --brief FILE --authorize [--resume]
-  cx workflows status|events|cleanup|pause|cancel|resume|recover ID [PROJECT] [--reconciled] [--cleanup-only | [--stop-leftovers] [--abandon-native]]
+  cx workflows status|events|cleanup|pause|cancel|resume|recover ID [PROJECT] [--reconciled] [--container-gone | --cleanup-only | [--stop-leftovers] [--abandon-native]]
 
 Examples:
   cx .
@@ -1397,10 +1397,10 @@ main() {
             python3 -B "$CX_ROOT/bin/cx-workflow-host.py" view "$operation" "$store" "$all" "$json" "$workflow_id"
             return
         fi
-        [[ "$operation" == status || "$operation" == events || "$operation" == cleanup || "$operation" == pause || "$operation" == cancel || "$operation" == resume || "$operation" == recover || "$operation" == revise ]] || die "Usage: cx workflows status|events|cleanup|pause|cancel|resume|recover ID [PROJECT] [--reconciled] [--cleanup-only | [--stop-leftovers] [--abandon-native]]"
+        [[ "$operation" == status || "$operation" == events || "$operation" == cleanup || "$operation" == pause || "$operation" == cancel || "$operation" == resume || "$operation" == recover || "$operation" == revise ]] || die "Usage: cx workflows status|events|cleanup|pause|cancel|resume|recover ID [PROJECT] [--reconciled] [--container-gone | --cleanup-only | [--stop-leftovers] [--abandon-native]]"
         check_data_home
         if [[ "$operation" == revise && "$workflow_project" == --* ]]; then workflow_project="$PWD"; fi
-        [[ "$workflow_project" != --reconciled && "$workflow_project" != --cleanup-only && "$workflow_project" != --abandon-native && "$workflow_project" != --stop-leftovers ]] || workflow_project="$PWD"
+        [[ "$workflow_project" != --reconciled && "$workflow_project" != --container-gone && "$workflow_project" != --cleanup-only && "$workflow_project" != --abandon-native && "$workflow_project" != --stop-leftovers ]] || workflow_project="$PWD"
         prepare_environment_mount "$(canonical_directory "$workflow_project")" workflow-control
         python3 "$CX_ROOT/bin/cx-workflow-host.py" control "$CX_WORKFLOW_PROJECTION_DIR" "$operation" "$workflow_id" "${@:3}"
         return

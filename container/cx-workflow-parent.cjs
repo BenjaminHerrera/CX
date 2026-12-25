@@ -33,6 +33,7 @@ function issueReport(state) {
   const github = state.github, checks = state.checks || [];
   const failed = checks.filter(row => row.code !== 0);
   const ci = github?.snapshot?.checks;
+  const cleanup = state.cleanup;
   const reason = clean(state.error || state.decisions);
   let question = null;
   if (state.status === 'needs-recovery') {
@@ -48,14 +49,24 @@ function issueReport(state) {
     rounds: state.preset.rounds || 0,
     measurements: state.measurements || {},
     smallChange: state.preset.smallChange || null,
-    checks: {passed: checks.length - failed.length, failed: failed.length, ci: ci?.successful ?? null, ...(ci?.source ? {source: ci.source} : {})},
+    ...(cleanup ? {cleanup:{mode:cleanup.mode,finished:!!cleanup.finished,worktree:cleanup.worktree,
+      branch:cleanup.branch,sessions:cleanup.sessions.length,
+      unverified:cleanup.sessions.filter(row=>row.outcome==='unverified').length,
+      ...(cleanup.reason ? {reason:clean(cleanup.reason)} : {})}} :
+      state.brief?.cleanup ? {cleanup:{mode:state.brief.cleanup,finished:false}} : {}),
+    checks: {passed: checks.length - failed.length, failed: failed.length, ci: ci?.successful ?? null, ...(ci?.source ? {source: ci.source} : {}),
+      ...(ci?.required ? {required:ci.required,missing:ci.missing || []} : {})},
     failures: [...failed.map(row => clean(row.name)), ...(state.error ? [clean(state.error)] : [])],
     decisionsNeeded: question ? [question] : []
   };
 }
 
 function reportBody(report, summary) {
-  const compact = {...report};
+  const compact = {...report,checks:{...report.checks}};
+  // Keep the full context list and cleanup details in status.
+  delete compact.checks.required;
+  delete compact.checks.missing;
+  delete compact.cleanup;
   const fits = () => Buffer.byteLength(JSON.stringify(compact)) <= 500;
   const limit = summary ? 90 : 180;
   const keys = ['decisionsNeeded','failures'];

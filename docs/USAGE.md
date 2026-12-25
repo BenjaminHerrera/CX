@@ -848,6 +848,10 @@ Use `cx workflows issue NN --project DIR --authorize` for the
 [issue preset](WORKFLOWS.md#start-from-a-github-issue). This authorizes public
 posting, merge and closure by default. Add `--dry-run` to pause after posting.
 
+If Docker removed a service in `needs-recovery`, first verify all workers stopped
+and reconcile remote writes. Then use
+`cx workflows recover ID [PROJECT] --reconciled --container-gone` to cancel it.
+
 On the host, use `cx workflows revise ID [PROJECT] --brief FILE --authorize [--resume]` to revise a stopped workflow with a running service.
 
 Inside a running CX container, use `cx-workflow --help`, `cx-workflow start --brief FILE --authorize --background`, `cx-workflow status ID`, `pause ID`, `resume ID`, `cancel ID` and `recover ID --reconciled`. See the [brief format, private state and limitations](WORKFLOWS.md). Local workflows produce reviewed artifacts; scoped GitHub workflows can publish drafts and perform coordinator-authorized merges with durable reconciliation.

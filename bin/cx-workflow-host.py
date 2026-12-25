@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Host-owned workflow handoff. Reuses exact launcher mounts, never exports Docker access."""
 import argparse
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -104,16 +105,32 @@ def store_identity(store):
     return hashlib.sha256(os.fsencode(store)).hexdigest()
 
 
-def verify_store(row):
+MISSING = ('Workflow service container missing. After verifying all remote writes and stopped workers, '
+           'use recover ID --reconciled --container-gone to cancel')
+
+
+def missing_container(result, row):
+    return result.returncode == 1 and re.fullmatch(
+        r'(?:Error(?: response from daemon)?: )?No such (?:object|container): ' + re.escape(row['container']),
+        result.stderr.strip(), re.I)
+
+
+def verify_store(row, container_gone=False):
     if 'store' not in row:  # Existing path-only services predate explicit bindings.
         return
     store = os.environ.get('CX_WORKFLOW_HOST_STORE')
     if not store or row['store'] != store_identity(store):
         raise ValueError('Workflow environment store changed')
+    if container_gone:
+        return
     template = '{{range .Mounts}}{{if eq .Destination "/cx-env"}}{{json .Source}}{{end}}{{end}}'
     mounted = subprocess.run(['docker', 'inspect', '--format', template, row['container']],
                              capture_output=True, text=True, timeout=10)
-    if mounted.returncode or json.loads(mounted.stdout or 'null') != store:
+    if mounted.returncode:
+        if missing_container(mounted, row):
+            raise ValueError(MISSING)
+        raise ValueError('Cannot inspect workflow mount. Check Docker before recovery')
+    if json.loads(mounted.stdout or 'null') != store:
         raise ValueError('Workflow environment mount changed')
 
 
@@ -270,6 +287,64 @@ def revision_candidate(options):
     return candidate, args.resume
 
 
+def cancel_removed(root, row):
+    marker = json.loads(read_regular(root/'host-service.json', 4096))
+    if marker.get('instance') != row['instance']:
+        raise ValueError('Workflow service instance changed')
+    # Serialize with runtime writers and issue --restart. Never steal a lock.
+    lock = root/'consumer.lock'
+    fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    try:
+        with os.fdopen(fd, 'w') as guard:
+            guard.write(str(os.getpid()))
+        state = json.loads(read_regular(root/'state.json', 8*1024*1024))
+        if state.get('id') != row['id'] or state.get('status') != 'needs-recovery':
+            raise ValueError('Missing-container cancellation requires the registered needs-recovery workflow')
+        for name in ('recovery.lock', 'control.json', 'host-restart.json'):
+            if os.path.lexists(root/name):
+                raise ValueError('Unresolved workflow marker: '+name)
+        active = state.get('active') or {}
+        if active.get('nativeSpawn'):
+            action = active.get('id', '')
+            if not UUID.fullmatch(action) or any((root/('native-'+action)).glob('*-intent.json*')):
+                raise ValueError('Native dispatch requires separate reconciliation')
+        github = state.get('github') or {}
+        at = datetime.now(timezone.utc).isoformat()
+        confirmation = dict(at=at, instance=row['instance'], remoteWritesReconciledByOwner=True,
+                            intent=github.get('intent'), active=state.get('active'),
+                            uncertainWrites=[w for w in github.get('writes', [])
+                                             if w.get('outcome') not in ('confirmed', 'rejected')])
+        github['intent'] = None
+        github['writes'] = [w for w in github.get('writes', []) if w not in confirmation['uncertainWrites']]
+        state.update(status='cancelled', consumer=None, watcher=None, active=None, error=None,
+                     cancelRequested=True, requestedControl='cancel', updated=at, containerGone=confirmation)
+        state.pop('consumerIdentity', None)
+        if state.get('preset'):
+            report = state.setdefault('issueReport', {})
+            report.update(outcome='cancelled', decisionsNeeded=[], failures=[])
+            state['report'] = json.dumps(report)
+        with tempfile.NamedTemporaryFile(dir=root, delete=False, mode='w') as output:
+            json.dump(state, output)
+            output.flush()
+            os.fsync(output.fileno())
+        try:
+            flags = os.O_APPEND | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            with os.fdopen(os.open(root/'events.jsonl', flags), 'w') as events:
+                st = os.fstat(events.fileno())
+                if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1:
+                    raise ValueError('Unsafe workflow journal')
+                events.write(json.dumps(dict(kind='container-gone-reconciled', at=at,
+                                             instance=row['instance'], remoteWritesReconciledByOwner=True))+'\n')
+                events.flush()
+                os.fsync(events.fileno())
+            os.replace(output.name, root/'state.json')
+        finally:
+            Path(output.name).unlink(missing_ok=True)
+    finally:
+        lock.unlink()
+    return 0
+
+
 def stored_control(workflow, operation, container_id=None):
     store = os.environ.get('CX_WORKFLOW_HOST_STORE')
     if not store:
@@ -329,11 +404,13 @@ def cleanup_after_exit(registry, workflow):
         print(json.dumps(dict(kind='cleanup-service', outcome=outcome, at=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()))), file=events)
 
 
-def control(registry, operation, workflow, reconciled=False, cleanup_only=False, abandon_native=False, stop_leftovers=False, revision_options=()):
+def control(registry, operation, workflow, reconciled=False, cleanup_only=False, abandon_native=False, stop_leftovers=False, revision_options=(), container_gone=False):
     if not UUID.fullmatch(workflow) or operation not in ('status', 'events', 'cleanup', 'pause', 'cancel', 'resume', 'recover', 'revise'):
         raise ValueError('Invalid workflow control')
     if operation == 'revise':
         candidate, resume = revision_candidate(revision_options)
+    if container_gone and (operation != 'recover' or not reconciled or cleanup_only or abandon_native or stop_leftovers):
+        raise ValueError('Use recover --reconciled --container-gone without other recovery options')
     if cleanup_only and (operation != 'recover' or not reconciled):
         raise ValueError('Cleanup-only recovery requires recover --reconciled')
     if abandon_native and (operation != 'recover' or not reconciled or cleanup_only):
@@ -351,11 +428,22 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
     if row.get('id') != workflow or not re.fullmatch('[a-f0-9]{32}', row.get('instance', '')) or row.get('container') != 'cx-workflow-'+row['instance']:
         raise ValueError('Invalid workflow service identity')
     if operation in ('recover', 'resume', 'revise'):
-        verify_store(row)
+        verify_store(row, container_gone)
+    if container_gone and 'store' not in row:
+        raise ValueError('Missing workflow environment store binding')
     template = '{{index .Config.Labels "io.cx.workflow.instance"}} {{.State.Running}}'
     if operation in ('cleanup', 'revise'):
         template += ' {{.Id}}'
     inspected = subprocess.run(['docker', 'inspect', '--format', template, row['container']], capture_output=True, text=True, timeout=10)
+    if container_gone:
+        if not missing_container(inspected, row):
+            raise ValueError('Docker did not confirm the service container is missing')
+        root = Path(os.environ['CX_WORKFLOW_HOST_STORE'])/'workflows'/workflow
+        if root.resolve() != root.absolute():
+            raise ValueError('Unsafe workflow store path')
+        return cancel_removed(root, row)
+    if missing_container(inspected, row) and operation not in ('status', 'events'):
+        raise ValueError(MISSING)
     if operation in ('status', 'events', 'pause', 'cancel', 'resume'):
         absent = inspected.returncode and re.search(r'No such (object|container):', inspected.stderr, re.I)
         if absent or (not inspected.returncode and inspected.stdout.strip() == row['instance']+' false'):
@@ -581,7 +669,7 @@ def main():
     if sys.argv[1:2] == ['control']:
         if sys.argv[3] == 'revise':
             return control(sys.argv[2], 'revise', sys.argv[4], revision_options=sys.argv[5:])
-        result = control(sys.argv[2], sys.argv[3], sys.argv[4], '--reconciled' in sys.argv[5:], '--cleanup-only' in sys.argv[5:], '--abandon-native' in sys.argv[5:], '--stop-leftovers' in sys.argv[5:])
+        result = control(sys.argv[2], sys.argv[3], sys.argv[4], '--reconciled' in sys.argv[5:], '--cleanup-only' in sys.argv[5:], '--abandon-native' in sys.argv[5:], '--stop-leftovers' in sys.argv[5:], container_gone='--container-gone' in sys.argv[5:])
         if result == 0 and sys.argv[3] in ('pause', 'cancel', 'recover', 'cleanup'):
             print(json.dumps(dict(id=sys.argv[4], operation=sys.argv[3], ok=True)))
         return result

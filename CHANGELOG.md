@@ -5,6 +5,10 @@
 Planned for v2.4.0 (CX-25 issue workflows). The version and release heading are set
 during owner-authorized release preparation.
 
+- Explain pending cancellations and blocked restarts, and allow owners to
+  reconcile and cancel workflows whose service container is missing.
+- Build final issue reports from terminal checks, merge and cleanup evidence
+  with rounds, role measurements and outstanding questions.
 - Verify required GitHub Actions checks through exact-head jobs when the
   Checks API returns 403 on private repositories.
 - Resolve issue preset CLI permissions and native worker hooks, show their

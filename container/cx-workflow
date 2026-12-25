@@ -74,7 +74,11 @@ function atomic(file, value) {
 }
 function save(state) {
   if (state.status === 'completed' && Object.hasOwn(state, 'error')) state.error = null;
-  if (state.preset) state.issueReport = parentDelivery.issueReport(state);
+  if (state.preset) {
+    state.issueReport = parentDelivery.issueReport(state);
+    if (['completed','failed','cancelled'].includes(state.status))
+      state.report = JSON.stringify(state.issueReport);
+  }
   state.updated = new Date().toISOString(); atomic(path.join(location(state.id), 'state.json'), state); workflowSessions.publish(state); }
 function journal(state, kind, data = {}) {
   fs.appendFileSync(path.join(location(state.id), 'events.jsonl'), JSON.stringify({at:new Date().toISOString(), kind, ...data}) + '\n', {mode:0o600});
@@ -1693,17 +1697,26 @@ async function main(args) {
       };
       if (previous) {
         const lock = path.join(location(previous),'consumer.lock');
-        fs.writeFileSync(lock,String(process.pid),{flag:'wx',mode:0o600});
+        const refuse = reason => {throw Error('Restart requires '+reason);};
+        try {fs.writeFileSync(lock,String(process.pid),{flag:'wx',mode:0o600});}
+        catch(error){if(error.code==='EEXIST')refuse('release of consumer.lock');throw error;}
         try {
           const prior = read(previous);
-          if (fs.readFileSync(ownership,'utf8') !== previous || !prior.preset ||
-              prior.brief.task !== brief.task || prior.brief.github.repository !== brief.github.repository ||
-              prior.brief.github.issue !== brief.github.issue || prior.brief.github.branch !== brief.github.branch ||
-              !['cancelled','failed'].includes(prior.status) || prior.consumer || prior.watcher ||
-              prior.github?.intent || prior.github?.writes?.some(w => !['confirmed','rejected'].includes(w.outcome)) ||
-              prior.active || ['host-restart.json','recovery.lock','control.json'].some(name =>
-                fs.existsSync(path.join(location(previous),name))) || markedChildren(prior))
-            throw Error('Restart requires a stopped cancelled or failed issue with the same branch and reconciled writes');
+          if (fs.readFileSync(ownership,'utf8') !== previous) refuse('unchanged task ownership');
+          if (!prior.preset) refuse('a previous issue preset');
+          if (prior.brief.task !== brief.task) refuse('the same task');
+          for (const key of ['repository','issue','branch'])
+            if (prior.brief.github[key] !== brief.github[key]) refuse('the same '+key);
+          if (!['cancelled','failed'].includes(prior.status))
+            refuse('cancelled or failed status. Previous workflow is '+prior.status);
+          for (const key of ['consumer','watcher','active'])
+            if (prior[key]) refuse('a stopped workflow. Still present: '+key);
+          if (prior.github?.intent) refuse('reconciliation of the GitHub intent');
+          if (prior.github?.writes?.some(w => !['confirmed','rejected'].includes(w.outcome)))
+            refuse('reconciliation of uncertain GitHub writes');
+          for (const name of ['host-restart.json','recovery.lock','control.json'])
+            if (fs.existsSync(path.join(location(previous),name))) refuse('resolution of '+name);
+          if (markedChildren(prior)) refuse('verified termination of workflow children');
           state.restartOf = previous;
           initialize();
           const replacement = ownership + '.' + identity;
@@ -1779,6 +1792,8 @@ async function main(args) {
         }
         save(state);
         fs.rmSync(control,{force:true});
+        if(command==='cancel' && state.status!=='cancelled')
+          throw Error('Cancellation pending. Workflow remains '+state.status+' because interrupted actions or ownership require reconciliation. Inspect status and events before recover --reconciled');
       }finally{fs.unlinkSync(lock);}
     }finally{fs.unlinkSync(guard);}
     return;
@@ -1796,6 +1811,7 @@ async function main(args) {
     }finally{fs.unlinkSync(lock);}
   }
   if(command==='recover') {
+    if(rest.includes('--container-gone'))throw Error('--container-gone requires host cx workflows recover');
     assertIdentity(state);
     if(!rest.includes('--reconciled'))throw Error('Inspect actions/worktree/events and reconcile unknown outcomes before --reconciled');
     const recoveryLock=path.join(location(id),'recovery.lock');
