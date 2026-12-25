@@ -12,6 +12,8 @@
   in a code block. This happened with Claude. A workflow keeps the version that it
   started with, so start the issue again if one stopped with *is not valid JSON*.
   See [Start Over After an Upgrade](docs/WORKFLOWS.md#start-over-after-an-upgrade).
+- When an issue workflow cannot start in the background, CX shows the reason of the
+  workflow, not a later note about another task.
 
 <a id="240"></a>
 
