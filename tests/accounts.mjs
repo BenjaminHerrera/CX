@@ -63,6 +63,7 @@ if(args.includes('/opt/cx-session-tools/cx-session-menu.mjs'))console.log('{"row
 if(args[0]==='run'&&process.env.CX_TEST_CONVERSATION)
   // Can Discord (exclusive) and a second terminal (shared) open it now?
   fs.writeFileSync(process.env.CX_TEST_CONVERSATION+'.seen',['-x','-s'].map(mode=>require('node:child_process').spawnSync('flock',['-n',mode,process.env.CX_TEST_CONVERSATION,'true']).status).join());
+if(args[0]==='run'&&process.env.CX_TEST_SLOW)require('node:child_process').spawnSync('sleep',['1']);
 if(args[0]==='run'&&process.env.CX_TEST_EXIT)process.exit(Number(process.env.CX_TEST_EXIT));
 if(args[0]==='run'&&process.env.CX_TEST_LIVE_DIR&&!fs.readdirSync(process.env.CX_TEST_LIVE_DIR).length)process.exit(77);
 `,{mode:0o755});
@@ -825,6 +826,31 @@ check('a terminal holds its conversation and records the project',()=>{
   const id='ABCDEF12-1111-4111-8111-111111111111',file=path.join(data,'conversations','claude-'+id.toLowerCase()+'.json');
   const seen=()=>fs.readFileSync(file+'.seen','utf8');
   ok(pair('claude','work','--resume',id),{CX_TEST_CONVERSATION:file});
+check('launch notes survive a signal and never stop a session',()=>{
+  const folder=path.join(data,'conversations'),notes=()=>fs.readdirSync(folder).filter(name=>name.startsWith('launch-'));
+  for(const name of notes())fs.unlinkSync(path.join(folder,name));
+  const id='abcdef12-1111-4111-8111-111111111111';
+  // Leaving CX with Ctrl-] q sends this signal to the launcher.
+  const script='"$@" & child=$!; for i in $(seq 100); do ls "$FOLDER"/launch-* >/dev/null 2>&1 && break; sleep .05; done; sleep .2; cat "$FOLDER"/launch-*; kill -TERM $child; wait $child; echo "status $?"; sleep .1; cat "$FOLDER"/launch-*';
+  const ended=spawnSync('bash',['-c',script,'x','bash',launcher,...pair('claude','work','--resume',id)],{cwd:project,env:{...env,FOLDER:folder,CX_TEST_SLOW:'1'},encoding:'utf8'});
+  const [before,status,after]=ended.stdout.trim().split('\n');
+  assert.equal(JSON.parse(before).ended,null);assert.equal(JSON.parse(before).conversation,id);
+  assert.equal(status,'status 143');assert.ok(JSON.parse(after).ended>=JSON.parse(after).started);
+  // A killed launcher leaves its writer lease on purpose. Start clean for the rest.
+  for(const name of fs.readdirSync(path.join(data,'history/claude/cx-live')))fs.unlinkSync(path.join(data,'history/claude/cx-live',name));
+  // The status of the session stays, also when nothing can be noted.
+  assert.equal(run(pair('claude','work','--resume',id),{CX_TEST_EXIT:'7'}).status,7);
+  fs.renameSync(folder,folder+'.kept');
+  for(const block of [()=>fs.writeFileSync(folder,''),()=>fs.symlinkSync(folder+'.kept',folder),()=>fs.mkdirSync(folder,{mode:0o500})]){
+    block();
+    try {
+      assert.equal(run(pair('claude','work','--resume',id),{CX_TEST_EXIT:'7'}).status,7);
+      assert.equal(ok(pair('codex','alpha','exec','hello')).status,0);
+      assert.deepEqual(fs.readdirSync(path.join(data,'history/claude/cx-live')),[]);
+    } finally {fs.rmSync(folder,{recursive:true,force:true});}
+  }
+  fs.renameSync(folder+'.kept',folder);
+});
   assert.equal(seen(),'1,0');  // Not for Discord, but for another terminal.
   const record=JSON.parse(fs.readFileSync(file,'utf8'));
   assert.deepEqual([record.holder,record.project,record.account],['terminal',project,'work']);

@@ -48,6 +48,8 @@ if arguments[:2] == ['sessions', 'menu-backend']:
     keep(saved); print(json.dumps(dict(ok=True))); sys.exit()
 
 project, agent, native = arguments[0], arguments[2], arguments[6:]
+if os.path.exists(os.path.join(home, 'slow-start')):
+    record('starts', os.getpid()); time.sleep(1.5)
 if os.path.exists(os.path.join(home, 'refuse')):
     print('cx: The image is missing. Run cx --build.', file=sys.stderr); sys.exit(1)
 lock = threading.Lock()
@@ -69,6 +71,12 @@ def turn(prompt, identity, say, step, ask, done, agents):
         step('sleep 60')
         say('Stopped.' if stopped.wait(20) else 'Slept.')
         return done('interrupted' if stopped.is_set() else 'completed')
+    elif 'stubborn' in prompt:
+        step('ignore everything'); time.sleep(30)
+    elif 'background' in prompt:
+        say('Started a server.'); done('completed'); send(dict(type='system', subtype='background_tasks_changed', tasks=[dict(task_id='1')])); return
+    elif 'files' in prompt:
+        say('\n\n'.join('```txt\n' + str(i) * 1600 + '\n```' for i in range(13)))
     elif 'crash' in prompt:
         os._exit(3)
     elif 'agents' in prompt:

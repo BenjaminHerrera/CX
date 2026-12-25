@@ -76,9 +76,12 @@ Without `--agent` and `--account` you choose them for each new conversation.
 Removing a project also removes its channels. The conversations stay in CX.
 
 The menu hides conversations of all other projects and says how many it hides.
-CX records the project of a conversation when you open it in a terminal. It does
-not know the project of older conversations. Setup asks whether to list them too.
-If you say yes, you choose the project when you open one.
+CX knows the project of every conversation that you start or open in a terminal from
+this version on. It does not know the project of older ones. Setup asks whether to
+list them too. If you say yes, you choose the project when you open one.
+
+You cannot add your home directory, or a directory with the tokens and accounts of
+CX.
 
 <a id="use-the-menu"></a>
 
@@ -102,15 +105,16 @@ Write a message, as in the terminal. You can add images up to 5 MB and text file
 up to 512 KB. A message that you send while the assistant works reaches it during
 its work.
 
-- **Progress.** One message shows the current step. **Stop** ends the work and
-  **Details** lists the steps.
+- **Progress.** One message shows the current step. **Details** lists the steps.
+- **Stop.** The assistant stops and keeps the conversation. If it does not react
+  within 10 seconds, CX ends it. Your next message starts it again.
 - **Notifications.** Discord notifies you about the final reply, a question or an
   error. Everything else is silent.
 - **Questions.** Tap an answer or type your own. Each button works once.
 - **Long output.** Long code blocks and very long replies arrive as files.
 - **Agents.** Each agent of the assistant works in its own thread.
-- **Background work.** If the assistant leaves something running, it reports back
-  when that ends.
+- **Background work.** If the assistant leaves something running, the message says
+  so and has a button to stop it. The assistant reports back when it ends.
 
 | Command | Does |
 |---|---|
@@ -144,9 +148,12 @@ A conversation is open in one place at a time.
   closes it if it is idle or waits for your answer. While the assistant works, CX
   refuses to open it.
 
-The channel shows what you added on the computer. CX cannot see a conversation
-that you open with `/resume` or `/clear` inside the assistant. Use Sessions to
-switch.
+The channel shows what you added on the computer.
+
+Inside a terminal you can switch to another conversation, for example with `/resume`.
+CX cannot see which one. If a conversation changed while such a terminal was
+running, the bot asks before it continues. With several terminals it does not guess
+which one to end.
 
 <a id="channels-expire"></a>
 
@@ -187,12 +194,14 @@ cx discord logs
 | The bot is offline | Run `cx discord status`, then `cx discord start` |
 | *Turn on Message Content Intent* | Change it on the Bot page, then start the bot |
 | *CX restarted while it worked on your last message* | Read what was saved. Send the message again only if it had no effect |
-| *You sent this while CX was offline* | The message is older than 15 minutes. Tap **Run it** or **Ignore** |
+| *You sent this while CX was offline* | The message is older than 15 minutes. Tap **Run it** or **Ignore**. Newer messages run by themselves, in order |
+| *This conversation may be open on your computer* | Tap **It is not open** if you are sure. Otherwise tap **Take over** |
 | *This conversation is open on your computer* | Tap **Take over** or close it there |
 | *The assistant could not start* | Your message was not sent. The reason follows. Sign in or build the image on your computer |
 
 CX never sends a message twice by itself. If it cannot know whether the assistant
-got a message, it says so.
+got a message, it says so. If Discord cannot be reached, replies and questions wait
+until it can.
 
 Sign in to accounts, SSH hosts and services on your computer. The bot does not ask
 for passwords or codes.
@@ -210,6 +219,8 @@ for passwords or codes.
   command line or a log.
 - Known secrets and text that looks like a token are removed before posting. This
   cannot catch everything.
+- Mentions in replies have no effect. A link whose text looks like another address
+  shows its real target.
 - `~/.local/share/cx/data/discord/audit.jsonl` records each prompt, command and
   button with its time, without the text.
 - `cx discord stop` ends the access at once. You can also remove the bot from your

@@ -36,6 +36,14 @@ def table(lines):
     return result
 
 
+def honest_link(match):
+    """Show the target of a link whose text looks like another address."""
+    label, target = match[1], match[2]
+    looks = re.search(r'https?://|www\.|\b[a-z0-9-]+\.(?:com|org|net|io|dev|app|gov|edu|ai|co)\b', label, re.I)
+    host = lambda value: re.sub(r'^https?://', '', value.strip('` ')).split('/')[0].removeprefix('www.').lower()
+    return f'{label} (<{target}>)' if looks and host(label) != host(target) else match[0]
+
+
 def convert(text):
     """Return Discord Markdown and the code blocks that are too long to show."""
     lines, output, files = text.replace('\r', '').split('\n'), [], []
@@ -70,7 +78,8 @@ def convert(text):
         elif re.fullmatch(r' {0,3}(?:-{3,}|\*{3,}|_{3,})\s*', line):
             line = ''
         # The container path of the project means nothing on a phone.
-        output.append(re.sub(r'(?<![\w/.-])/workspace/main/(?=[\w.])', '', line))
+        line = re.sub(r'(?<![\w/.-])/workspace/main/(?=[\w.])', '', line)
+        output.append(re.sub(r'\[([^\]\n]+)\]\((https?://[^)\s]+)\)', honest_link, line))
         index += 1
     return re.sub(r'\n{3,}', '\n\n', '\n'.join(output)).strip(), files
 

@@ -21,7 +21,10 @@ class Discord:
         self.limits, self.failures = {}, {}
         self.nonces, self.count = {}, 0
         self.session = 'session-1'
+        self.permissions = (1 << 52) - 1
         self.lost_replies = set()
+        self.outage = False
+        self.archived = set()
 
     def snowflake(self, at=None):
         self.count += 1
@@ -49,6 +52,9 @@ class Discord:
                     return
                 method, target, _ = first.split(' ')
                 body = await reader.readexactly(int(headers.get('content-length', 0)))
+                if self.outage:
+                    writer.transport.abort()
+                    return
                 status, value, extra = await self.answer(method, target, headers, body)
                 if status is None:  # Lose the reply after the request took effect.
                     writer.close()
@@ -104,9 +110,21 @@ class Discord:
         if parts[0] == 'webhooks':
             self.followups.setdefault(parts[2], []).append(value)
             return 200, dict(id='1')
-        if parts[0] == 'applications':
+        if parts[0] == 'applications' and method == 'PUT':
             self.commands = value
             return 200, value
+        if path == '/applications/@me':
+            return 200, dict(id=APPLICATION, name='Test Bot', flags=1 << 19, bot_public=False, owner=dict(id=OWNER, username='owner'))
+        if path == '/users/@me':
+            return 200, dict(id=BOT)
+        if path == '/users/@me/guilds':
+            return 200, [dict(id=GUILD, name='Private')]
+        if parts[0] == 'guilds' and parts[2] == 'members':
+            return 200, dict(roles=['501'])
+        if parts[0] == 'guilds' and parts[2] == 'roles':
+            return 200, [dict(id=GUILD, permissions='0'), dict(id='501', permissions=str(self.permissions)), dict(id='502', permissions='8')]
+        if parts[0] == 'guilds' and parts[2:] == ['threads', 'active']:
+            return 200, dict(threads=[c for c in self.channels.values() if c['type'] == 11])
         if parts[0] == 'guilds' and parts[2] == 'channels':
             if method == 'GET':
                 return 200, list(self.channels.values())
@@ -142,14 +160,15 @@ class Discord:
                     return 400, dict(message='Invalid Form Body', code=50035)
                 if value.get('enforce_nonce') and value['nonce'] in self.nonces:
                     return 200, self.nonces[value['nonce']]
-                message = dict(value, id=self.snowflake(), author=dict(id=BOT, bot=True), channel_id=parts[1], files=files)
+                message = dict(value, id=self.snowflake(), author=dict(id=BOT, bot=True), channel_id=parts[1], files=files,
+                               attachments=[dict(filename=name) for name in files])
                 self.nonces[value.get('nonce')] = {k: v for k, v in message.items() if k != 'files'}
                 found.append(message)
                 self.dispatch('MESSAGE_CREATE', dict({k: v for k, v in message.items() if k != 'files'}, guild_id=GUILD, type=0))
                 return 200, self.nonces[value.get('nonce')]
             if method == 'GET':
-                after = int(query.get('after', 0))
-                return 200, [{k: v for k, v in m.items() if k != 'files'} for m in reversed(found) if int(m['id']) > after][:int(query.get('limit', 50))]
+                before = int(query.get('before', 1 << 70))
+                return 200, [{k: v for k, v in m.items() if k != 'files'} for m in reversed(found) if int(m['id']) < before][:int(query.get('limit', 50))]
             message = next((m for m in found if m['id'] == parts[3]), None)
             if not message:
                 return missing

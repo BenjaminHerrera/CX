@@ -234,7 +234,7 @@ def setup(where, arguments):
     print(f'Server: {guild["name"]}. Only the Discord user {owner.get("username")} can use the bot.\n')
     if not config['projects']:
         chosen = ask('Project to use in Discord', os.getcwd())
-        add_project(config, chosen)
+        add_project(config, where['root'].parent, chosen)
     if 'unknown' not in config:
         print('\nCX does not know the project of conversations that you had before this version.')
         config['unknown'] = ask('List their titles in Discord too? (yes/no)', 'no').lower().startswith('y')
@@ -245,13 +245,15 @@ def setup(where, arguments):
 
 # Projects
 
-def add_project(config, given, name=None, agent=None, account=None):
+def add_project(config, data_home, given, name=None, agent=None, account=None):
     path = Path(given).expanduser()
     if not path.is_dir():
         raise Problem(f'Not a directory: {given}')
     path = str(path.resolve())
-    if path == '/' or path == str(Path.home()):
-        raise Problem('Choose a project directory, not your home directory')
+    # The assistant can read everything in a project. Keep tokens and accounts out of it.
+    for private in (Path.home(), token_file(), Path(data_home)):
+        if private.resolve().is_relative_to(path) or private != Path.home() and Path(path).is_relative_to(private.resolve()):
+            raise Problem('Choose a project directory. This one contains your home directory, or tokens and accounts of CX')
     projects = [item for item in config.get('projects', []) if item['path'] != path]
     name = name or Path(path).name
     if any(item['name'] == name for item in projects):
@@ -278,7 +280,7 @@ def add(where, arguments):
     if len(values) != 1 or values[0].startswith('-') or options.get('agent') not in (None, 'codex', 'claude'):
         raise Problem('Usage: cx discord add PROJECT [--name NAME] [--agent codex|claude] [--account NAME]')
     config = load(where)
-    entry = add_project(config, values[0], **options)
+    entry = add_project(config, where['root'].parent, values[0], **options)
     save(where, config)
     call(where, 'reload')
     print(f'Added {entry["name"]} ({entry["path"]}).')
@@ -294,8 +296,13 @@ def remove(where, arguments):
         raise Problem(f'Not in the list: {arguments[0]}')
     config['projects'] = kept
     save(where, config)
-    call(where, 'reload', timeout=60)
-    print('Removed. Its conversations stay in CX, and their channels are gone from Discord.')
+    try:
+        answer = call(where, 'reload', timeout=60)
+    except OSError:
+        answer = dict(ok=False)
+    print('Removed. Discord can no longer use it. Its conversations stay in CX.')
+    if not answer or not answer.get('ok'):
+        print('Its channels disappear when the bot is connected again.')
 
 
 def projects(where, arguments):
@@ -324,7 +331,8 @@ def known_secrets(data_home, token):
 
 async def serve(where, data_home):
     from cx_discord_bot import Bot, Store
-    from cx_discord_net import Fatal, Gateway
+    from cx_conversation import DriverError
+    from cx_discord_net import DiscordError, Fatal, Gateway, RateLimited, Uncertain
 
     def log(message):
         print(time.strftime('%Y-%m-%d %H:%M:%S ') + ' '.join(str(message).split())[:600], flush=True)
@@ -358,7 +366,7 @@ async def serve(where, data_home):
                 answer = dict(ok=True)
             elif op == 'release':
                 answer = dict(ok=await bot.release(str(request.get('agent')), str(request.get('id'))))
-        except (ValueError, OSError, asyncio.TimeoutError, Problem) as error:
+        except (ValueError, OSError, asyncio.TimeoutError, Problem, DiscordError, RateLimited, Uncertain, DriverError) as error:
             log(f'control request failed: {type(error).__name__}')
         with contextlib.suppress(OSError):
             writer.write(json.dumps(answer).encode() + b'\n')
@@ -378,7 +386,7 @@ async def serve(where, data_home):
         for task in done:
             error = bot.failure if task.get_name() == 'failed' else task.exception()
             if error:
-                code = 1
+                code = 2 if isinstance(error, Fatal) else 1  # systemd does not repeat a start that needs the owner.
                 log(f'stopped: {error}' if isinstance(error, Fatal) else f'stopped after an internal error in {task.get_name()}: {type(error).__name__}: {error}')
     finally:
         server.close()
@@ -468,7 +476,10 @@ def status(where, arguments, data_home):
         if last:
             print('Last messages:\n  ' + '\n  '.join(last))
         return 1
-    print(f'{"Connected" if state["connected"] else "Not connected, retrying"} (cx {state["version"]}, process {state["pid"]})')
+    words = 'Not connected, retrying' if not state['connected'] else 'Connected' if state['ready'] and not state.get('trouble') else 'Connected, but not ready yet'
+    print(f'{words} (cx {state["version"]}, process {state["pid"]})')
+    if state.get('trouble'):
+        print(f'Problem: {state["trouble"]}')
     print(f'Channels: {state["channels"]} open, {state["working"]} working')
     print(f'Projects: {", ".join(state["projects"]) or "none"}')
     print(f'Conversations: {state["conversations"]} listed, {state["hidden"]} hidden from other projects')
@@ -495,7 +506,11 @@ def quoted(value):
     value = str(value)
     if any(ord(c) < 32 for c in value):
         raise Problem('A path contains a control character')
-    return '"' + value.replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%').replace('$', '$$') + '"'
+    return '"' + value.replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%') + '"'
+
+
+def command_word(value):
+    return quoted(value).replace('$', '$$')  # Only ExecStart expands variables.
 
 
 def unit_file():
@@ -507,11 +522,13 @@ def enable(where, arguments, data_home):
     read_token()
     if not shutil.which('systemctl'):
         raise Problem('This computer has no systemd. Start the bot with: cx discord start')
-    names = ('CX_DATA_HOME', 'CX_ENV_HOME', 'CX_CACHE_HOME', 'CX_IMAGE', 'CX_GH_TOKEN_FILE', 'CX_DISCORD_TOKEN_FILE', 'PATH')
+    # Settings only. The unit file is readable by others, so secrets never go into it.
+    names = ('CX_DATA_HOME', 'CX_ENV_HOME', 'CX_CACHE_HOME', 'CX_IMAGE', 'CX_MEMORY', 'CX_CPUS', 'CX_PIDS', 'CX_WORKFLOW_DEFAULTS', 'CX_GH_TOKEN_FILE',
+             'CX_DISCORD_TOKEN_FILE', 'DOCKER_HOST', 'DOCKER_CONTEXT', 'DOCKER_CONFIG', 'XDG_CONFIG_HOME', 'PATH')
     environment = ''.join(f'Environment={quoted(f"{name}={os.environ[name]}")}\n' for name in names if os.environ.get(name))
     unit = unit_file()
     unit.parent.mkdir(parents=True, exist_ok=True)
-    unit.write_text(UNIT.format(python=quoted(sys.executable), script=quoted(Path(__file__).resolve()), data=quoted(data_home), environment=environment))
+    unit.write_text(UNIT.format(python=command_word(sys.executable), script=command_word(Path(__file__).resolve()), data=command_word(data_home), environment=environment))
     if call(where, 'status'):
         stop(where, [], data_home)
     for command in (['daemon-reload'], ['enable', '--now', unit.name]):

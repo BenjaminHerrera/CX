@@ -20,7 +20,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import cx_discord_text as text
-from cx_conversation import Busy, ConversationFile, DRIVERS, DriverError, end_container, launches, match_launch, redact, shorten
+from cx_conversation import Busy, ConversationFile, DRIVERS, DriverError, end_container, launches, match_launch, redact, shorten, terminals
 from cx_discord_net import DiscordError, Fatal, RateLimited, Uncertain
 from cx_workflows import displayed_claims
 
@@ -29,6 +29,7 @@ CATEGORY, MENU = 'CX', 'menu'
 EXPIRY = 7 * 86400
 SLOTS = 48                 # 50 channels per category, minus the menu and one spare
 IDLE_CLOSE = 600
+STOP_WAIT = 10             # Then the assistant is ended
 OFFLINE_LIMIT = 900        # Older messages need a confirmation after downtime
 PAGE = 10
 BLUE, GREEN, AMBER, RED, GREY = 0x5865F2, 0x3BA55D, 0xFAA61A, 0xED4245, 0x747F8D
@@ -214,6 +215,15 @@ class Talk:
         return self.bot.store.state['channels'][self.channel]
 
     @property
+    def pending(self):
+        """Messages that are accepted and not finished: queued, held or sent."""
+        return self.record.setdefault('pending', {})
+
+    def settle(self, identity):
+        if self.pending.pop(identity, None) is not None:
+            self.bot.store.save()
+
+    @property
     def busy(self):
         return bool(self.driver and self.driver.busy) or self.opening.locked()
 
@@ -228,21 +238,23 @@ class Talk:
         async with self.opening:
             if self.gone:
                 raise DriverError('The channel is closed')
+            record = self.record
+            if not self.bot.allowed(record['project']):
+                raise DriverError('This project is no longer allowed in Discord. Add it again on your computer')
             if self.driver and self.driver.alive and not self.driver.closing:
                 return
             if self.driver:  # It died, and its exit is not handled yet.
                 self.driver = None
                 self._unlock()
-            record = self.record
-            known = record.get('id')
+            await self._check_terminals()
             driver = DRIVERS[record['agent']](self.bot.cx, record['project'], record['account'], self._emit,
-                                              identity=known, environment=self.bot.environment, log=self.bot.log)
-            if driver.identity:  # Claude also knows the ID of a new conversation.
-                self._lock(driver.identity)
+                                              identity=record.get('id'), environment=self.bot.environment, log=self.bot.log)
+            await self._lock(driver.identity)
             try:
-                await driver.start()
-                if not self.lock:
-                    self._lock(driver.identity)
+                # The launcher keeps the lock too, in case the bot is killed.
+                await driver.start(keep=[self.lock.fd])
+                if self.lock.path.name.startswith('.new-'):
+                    self.lock.adopt(driver.identity)
             except BaseException:
                 await driver.close(force=True)
                 self._unlock()
@@ -251,10 +263,27 @@ class Talk:
             record.update(id=driver.identity, process=dict(pid=driver.process.pid, at=int(driver.started)))
             self.bot.store.save()
 
-    def _lock(self, identity):
+    async def _check_terminals(self):
+        """Refuse when a terminal has the conversation open, or may have it open."""
+        record = self.record
+        surely, possibly = await self.bot.terminals(record)
+        cleared = [tuple(item) for item in record.get('cleared') or []]
+        possibly = [item for item in possibly if (item['pid'], item['started']) not in cleared]
+        if surely or possibly:
+            raise Busy(dict(holder='terminal', surely=surely, possibly=possibly))
+
+    async def _lock(self, identity):
         record = self.record
         lock = ConversationFile(self.bot.data_home, record['agent'], identity)
-        lock.acquire('discord', record['project'], record['account'])
+        for attempt in range(21):
+            try:
+                lock.acquire('discord', record['project'], record['account'])
+                break
+            except Busy as busy:
+                # A container that this bot has just ended lets go a moment later.
+                if busy.record.get('holder') != 'discord' or attempt == 20:
+                    raise
+                await asyncio.sleep(.25)
         self.lock = lock
 
     def _unlock(self):
@@ -266,7 +295,10 @@ class Talk:
         async with self.opening:
             driver, self.driver = self.driver, None
             if driver:
+                active = driver.active
                 await driver.close(force=force)
+                if active:
+                    self.events.put_nowait(('done', dict(status='interrupted')))
                 if self.channel in self.bot.store.state['channels']:
                     self.record.pop('process', None)
                     self.bot.store.save()
@@ -279,7 +311,7 @@ class Talk:
         if inputs is not asyncio.current_task():
             inputs.cancel()
             self.inputs.put_nowait(None)  # Python 3.11 can lose a cancellation. This ends the loop too.
-            await asyncio.wait([inputs], timeout=60)
+            await asyncio.wait([inputs], timeout=40)
         await self.close(force=True)
         if events is not asyncio.current_task():
             events.cancel()
@@ -287,13 +319,20 @@ class Talk:
 
     # Messages from the owner
 
+    def accept(self, identity, content, attachments=(), **details):
+        """Save a message before anything else happens with it."""
+        self.pending[identity] = dict(details, content=content, attachments=list(attachments), at=time.time(), state='queued')
+        self.bot.store.save()
+        self.inputs.put_nowait(identity)
+
     async def _inputs(self):
+        await self.bot.recovered.wait()
         while True:
-            work = await self.inputs.get()
-            if work is None or self.gone:
+            identity = await self.inputs.get()
+            if identity is None or self.gone:
                 return
             try:
-                await work()
+                await self.handle(identity)
             except asyncio.CancelledError:
                 raise
             except Fatal as error:
@@ -301,46 +340,108 @@ class Talk:
             except Exception as error:  # One bad message must not end the channel.
                 self.bot.log(f'conversation error: {type(error).__name__}: {error}')
                 with contextlib.suppress(Exception):
-                    await self.say(f'⚠️ {text.plain(redact(str(error), self.bot.secrets), 500) or type(error).__name__}')
+                    self.settle(identity)
+                    await self.say(f'⚠️ Your message was not sent. {text.plain(redact(str(error), self.bot.secrets), 500) or type(error).__name__}')
 
-    async def prompt(self, message, content, images):
-        record = self.record
+    async def handle(self, identity):
+        entry = self.pending.get(identity)
+        if not entry or entry['state'] != 'queued':
+            return
+        content, images, problems = await self.bot.attachments(entry)
+        if problems:
+            await self.say('⚠️ ' + '\n'.join(problems))
+        if not content and not images:
+            self.settle(identity)
+            return
+        if not entry.get('confirmed') and time.time() - sent_at(identity) > OFFLINE_LIMIT:
+            entry['state'] = 'held'
+            self.bot.store.save()
+            await self.say('🕒 You sent this while CX was offline:\n> ' + text.escape(text.plain(content or 'an image', 300)) + '\nShould I run it now?',
+                           [row(button('Run it', f'run:{self.channel}:{identity}', 1), button('Ignore', f'leave:{self.channel}:{identity}'))])
+            return
+        self.bot.store.audit('prompt', self.bot.owner, channel=self.channel, message=identity, characters=len(content), images=len(images))
+        if entry.pop('echo', False):  # Discord does not show what was typed in a form.
+            self.bot.store.save()
+            await self.say('🧑 **You**\n' + text.split(content, 1900)[0], silent=True)
+        await self.prompt(identity, content, images)
+
+    async def prompt(self, identity, content, images):
+        record, entry = self.record, self.pending[identity]
         ask = self.bot.open_question(self.channel)
         if ask and content and not images:
+            self.settle(identity)
             await self.bot.answer_with_text(ask, content)
             return
-        record.update(inflight=dict(message=message, at=time.time()), used=time.time())
-        record.pop('waiting', None)
-        self.bot.store.save()
+        record['used'] = time.time()
         await self.type()
         try:
             await self.ensure()
         except Busy as busy:
-            record.pop('inflight', None)
-            record['waiting'] = dict(content=content, message=message)
+            waiting = any(item['state'] == 'held' and item.get('reason') == 'busy' for item in self.pending.values())
+            entry.update(state='held', reason='busy')
             self.bot.store.save()
-            if busy.record.get('holder') == 'discord':
-                await self.say('⚠️ Another copy of the bot has this conversation open.')
-                return
-            await self.say('💻 **This conversation is open on your computer.**\nTake over to continue here. That ends the session on the '
-                           'computer: work in progress stops, and text that was not sent is lost.',
-                           [row(button('Take over', 'takeover:' + self.channel, 1), button('Leave it', 'leave:' + self.channel))])
+            await self._explain_busy(busy.record, waiting)
             return
         except (DriverError, OSError) as error:
-            record.pop('inflight', None)
-            self.bot.store.save()
+            self.settle(identity)
             await self.say('⚠️ **The assistant could not start.** Your message was not sent.\n' + text.escape(redact(str(error), self.bot.secrets))[:900])
             return
+        # From here on the assistant may have it. It is never sent again.
+        entry['state'] = 'sent'
+        self.bot.store.save()
         try:
             await self.driver.prompt(content, images)
-        except (DriverError, ConnectionError, asyncio.TimeoutError) as error:
+        except (DriverError, OSError, asyncio.TimeoutError) as error:
+            self.settle(identity)
             await self.say('⚠️ The assistant did not accept your message while it works.\n' + text.escape(redact(str(error), self.bot.secrets))[:900])
 
+    async def _explain_busy(self, holder, waiting):
+        leave = button('Leave it', f'leave:{self.channel}:busy')
+        surely, possibly = holder.get('surely') or [], holder.get('possibly') or []
+        if waiting:
+            await self.say('💻 The conversation is still open on your computer. This message waits too.', silent=True)
+        elif holder.get('holder') == 'discord':
+            await self.say('⚠️ Another copy of the bot has this conversation open. Your message waits.',
+                           [row(button('Try again', 'takeover:' + self.channel, 1), leave)])
+        elif not surely and len(possibly) > 1:
+            await self.say(f'💻 **This conversation may be open in one of {len(possibly)} terminals on your computer.**\nI cannot tell which one, so I end none of them. '
+                           'Close it there. If it is not open, continue here.',
+                           [row(button('Continue here', 'anyway:' + self.channel, 1), leave)])
+        else:
+            await self.say(f'💻 **This conversation {"is" if not possibly else "may be"} open on your computer.**\nTake over to continue here. That ends the '
+                           'session on the computer: work in progress stops, and text that was not sent is lost.',
+                           [row(button('Take over', 'takeover:' + self.channel, 1), *([button('It is not open', 'anyway:' + self.channel)] if possibly else []), leave)])
+
+    def release_held(self, identity=None):
+        """Queue held messages again after the owner confirmed them."""
+        count = 0
+        for key, entry in list(self.pending.items()):
+            if entry['state'] == 'held' and (key == identity or identity is None and entry.get('reason') == 'busy'):
+                entry.update(state='queued', confirmed=True)
+                entry.pop('reason', None)
+                self.inputs.put_nowait(key)
+                count += 1
+        if count:
+            self.bot.store.save()
+        return count
+
     async def stop(self):
-        if self.driver and self.driver.busy:
-            await self.driver.interrupt()
-            return True
-        return False
+        """Ask the assistant to stop, and end it when it does not react."""
+        driver = self.driver
+        if not driver or not driver.busy:
+            return
+        if driver.active or driver.asks:
+            with contextlib.suppress(DriverError, OSError, asyncio.TimeoutError):
+                await asyncio.wait_for(driver.interrupt(), STOP_WAIT)
+            for _ in range(int(STOP_WAIT * 4)):
+                if not driver.active:
+                    return
+                await asyncio.sleep(.25)
+            await self.close(force=True)
+            await self.say('⏹️ The assistant did not react, so I ended it. Your next message starts it again.')
+        else:
+            await self.close(force=True)
+            await self.say('⏹️ The background work was ended.')
 
     # Output from the assistant
 
@@ -368,24 +469,25 @@ class Talk:
                 self.bot.fail(error)
             except Exception as error:
                 self.bot.log(f'could not post to Discord: {type(error).__name__}: {error}')
+            self.bot.menu_changed()
 
     async def _event(self, kind, data):
         if kind == 'tick':
             if self.held and time.monotonic() >= self.held[1]:
                 await self._flush(silent=True)
-            await self._status()
+            await self._progress()
         elif kind == 'working':
             self.started, self.steps, self.turn = time.time(), [], secrets.token_hex(4)
             self.spoke, self.failed = False, -60.0
             await self.type()
-            await self._status(fresh=True)
+            await self._new_status()
         elif kind == 'step':
             if data.get('agent'):
                 await self.bot.agent_step(self, data['agent'], data['text'])
             else:
                 await self._flush(silent=True)
                 self.steps.append((time.time(), data['text']))
-                await self._status()
+                await self._progress()
         elif kind == 'text':
             if data.get('agent'):
                 await self.bot.agent_text(self, data['agent'], data['text'])
@@ -395,41 +497,49 @@ class Talk:
                 self.held = (data['text'], time.monotonic() + 2)
         elif kind == 'agent':
             await self.bot.agent_state(self, data)
+        elif kind == 'background':
+            if not data['count']:
+                await self._background_ended()
         elif kind == 'ask':
             await self._flush(silent=True)
             await self.bot.show_ask(self, data)
-            await self._status(force=True)
+            await self._progress(force=True)
         elif kind == 'ask-ended':
             await self.bot.end_ask(self.channel, data['key'])
         elif kind == 'done':
             await self._done(data)
         elif kind == 'exit':
-            if data.get('error') and not (self.driver and self.driver.closing):
-                self.bot.log('assistant ended: ' + redact(data['error'], self.bot.secrets))
-                if time.monotonic() - self.failed > 5:
-                    await self.say('⚠️ The assistant ended. If you just sent a message, it may not have been read. Your next message starts it again.')
-            for thread in list(self.threads):
-                await self.bot.agent_state(self, dict(agent=thread, name='', state='ended'))
-            if self.driver and not self.driver.alive:
-                self.driver = None
-                self._unlock()
-        self.bot.menu_changed()
+            await self._exited(data)
+
+    async def _exited(self, data):
+        if self.driver and not self.driver.alive:
+            self.driver = None
+            self._unlock()
+        if data.get('error'):
+            self.bot.log('assistant ended: ' + redact(data['error'], self.bot.secrets))
+            if time.monotonic() - self.failed > 5 and not self.gone:
+                await self.say('⚠️ The assistant ended. If you just sent a message, it may not have been read. Your next message starts it again.')
+        await self._background_ended()
+        for thread in list(self.threads):
+            await self.bot.agent_state(self, dict(agent=thread, name='', state='ended'))
 
     async def _done(self, data):
         elapsed = time.time() - (self.started or time.time())
         self.bot.workflows_due.set()  # The assistant may have started one.
-        await self._flush(silent=False)
+        # Save first: whatever happens to the posts, this turn is over.
         record = self.record
-        record.pop('inflight', None)
-        record['used'] = time.time()
+        for identity in [identity for identity, entry in self.pending.items() if entry['state'] == 'sent']:
+            self.pending.pop(identity)
+        record['used'] = record['own'] = time.time()
         self.bot.store.save()
+        self.started = None
+        await self._flush(silent=False)
         if data['status'] == 'failed':
             self.failed = time.monotonic()
             await self.say('❌ **The assistant stopped with an error.**\n' + text.escape(redact(data.get('error') or 'No details were given.', self.bot.secrets))[:1200])
         elif not self.spoke and elapsed > 5 and data['status'] == 'completed':
             await self.say('✅ Finished.')
-        await self._status(final=data['status'], elapsed=elapsed)
-        self.started = None
+        await self._final_status(data['status'], elapsed)
         if record.get('title') and record.get('untitled') and record.get('id'):
             await self.bot.sync_title(self.channel)
         if not any(self.bot.channel_of(item) == self.channel for item in self.bot.rows):
@@ -439,69 +549,97 @@ class Talk:
         if not self.held:
             return
         content, self.held = self.held[0], None
-        parts, files = text.messages(redact(content, self.bot.secrets))
-        for index, part in enumerate(parts or ['📎']):
-            last = index == len(parts or ['📎']) - 1
-            await self.bot.post(self.channel, part, files=files[:10] if last else None, silent=silent or not last)
+        content = redact(content, self.bot.secrets)
+        parts, files = text.messages(content)
+        posts = [(part, []) for part in parts] or [('📎', [])]
+        posts[-1] = (posts[-1][0], files[:10])
+        posts += [('📎', files[index:index + 10]) for index in range(10, len(files), 10)]
+        for index, (part, attached) in enumerate(posts):
+            quiet = silent or index < len(posts) - 1
+            try:
+                await self.bot.post(self.channel, part, files=attached or None, silent=quiet, forever=True)
+            except DiscordError as error:
+                if error.status != 400:
+                    raise
+                # Discord refuses this text. Show it as a file instead of losing it.
+                self.bot.log(f'Discord refused a reply: {error}')
+                await self.bot.post(self.channel, '📎 Discord could not show this part of the reply.', files=[('reply.md', part.encode())], silent=quiet, forever=True)
         if not silent:
             self.spoke = True
 
     async def say(self, content, components=(), silent=False):
-        return await self.bot.post(self.channel, content, components=components, silent=silent)
+        return await self.bot.post(self.channel, content, components=components, silent=silent, forever=True)
 
     async def type(self):
         if time.monotonic() - self.typing > 8:
             self.typing = time.monotonic()
             with contextlib.suppress(DiscordError, Uncertain, RateLimited, ConnectionError):
-                await self.bot.rest.request('POST', f'/channels/{self.channel}/typing', max_wait=1)
+                await self.bot.rest.request('POST', f'/channels/{self.channel}/typing', max_wait=1, attempts=1)
 
-    async def _status(self, fresh=False, final=None, elapsed=0, force=False):
-        """One message per turn that shows what happens now."""
-        record = self.record
-        if final:
-            if not record.get('status'):
-                return
-            quick = elapsed < 20 and not self.steps and final == 'completed'
-            message = record.pop('status')
-            self.bot.store.save()
-            if quick:
-                with contextlib.suppress(DiscordError):
-                    await self.bot.rest.request('DELETE', f'/channels/{self.channel}/messages/{message}')
-                return
-            words = dict(completed='✅ Done', interrupted='⏹️ Stopped', failed='❌ Failed')[final]
-            count = f' · {len(self.steps)} step' + ('s' if len(self.steps) != 1 else '') if self.steps else ''
-            self.bot.remember_steps(self.turn, self.steps)
-            await self.bot.edit(self.channel, message, f'{words} after {text.duration(elapsed)}{count}',
-                                [row(button('Details', 'details:' + self.turn))] if self.steps else [])
-            return
-        if not self.started:
-            return
-        now = time.time()
-        step = self.steps[-1][1] if self.steps else ''
+    # One message per turn shows what happens now.
+
+    def _status(self):
         waiting = bool(self.driver and self.driver.asks)
-        content = ('🟡 Waiting for your answer' if waiting else '⏳ Working') + ' · ' + text.duration(now - self.started)
+        step = self.steps[-1][1] if self.steps else ''
+        content = ('🟡 Waiting for your answer' if waiting else '⏳ Working') + ' · ' + text.duration(time.time() - self.started)
         if step and not waiting:
             content += '\n> ' + text.escape(redact(step, self.bot.secrets))
-        controls = [row(button('Stop', 'stop:' + self.channel, 4), *([button('Details', 'details:' + self.turn)] if self.steps else []))]
         self.bot.remember_steps(self.turn, self.steps)
-        if fresh or not record.get('status'):
-            if record.get('status') and not fresh:
-                return
-            if record.get('status'):
-                await self.bot.edit(self.channel, record.pop('status'), '✅ Done', [])
-            posted = await self.bot.post(self.channel, content, components=controls, silent=True)
-            if posted:
-                record['status'] = posted['id']
-                self.bot.store.save()
-            self.status_shown, self.status_at = step, time.monotonic()
+        self.status_shown, self.status_at = step, time.monotonic()
+        return content, [row(button('Stop', 'stop:' + self.channel, 4), *([button('Details', 'details:' + self.turn)] if self.steps else []))]
+
+    async def _new_status(self):
+        old = self.record.pop('status', None)
+        if old:
+            await self.bot.edit(self.channel, old, '✅ Done', [], forever=True)
+        content, controls = self._status()
+        posted = await self.bot.post(self.channel, content, components=controls, silent=True, forever=True)
+        self.record['status'] = posted['id']
+        self.bot.store.save()
+
+    async def _progress(self, force=False):
+        """Update the status now and then. A missed update does not matter."""
+        message = self.record.get('status')
+        if not self.started or not message:
             return
         # Quick for the first steps, slower for long work, to stay below the limits.
-        pause = 3 if now - self.started < 60 else 10
+        pause = 3 if time.time() - self.started < 60 else 10
+        step = self.steps[-1][1] if self.steps else ''
         if not force and time.monotonic() - self.status_at < (pause if step != self.status_shown else 15):
             return
-        self.status_shown, self.status_at = step, time.monotonic()
-        await self.bot.edit(self.channel, record['status'], content, controls)
+        content, controls = self._status()
+        with contextlib.suppress(DiscordError, Uncertain, RateLimited, ConnectionError):
+            await self.bot.edit(self.channel, message, content, controls)
         await self.type()
+
+    async def _final_status(self, final, elapsed):
+        message = self.record.pop('status', None)
+        self.bot.store.save()
+        if not message:
+            return
+        background = self.driver.background if self.driver else 0
+        if elapsed < 20 and not self.steps and final == 'completed' and not background:
+            with contextlib.suppress(DiscordError, Uncertain, RateLimited, ConnectionError):
+                await self.bot.rest.request('DELETE', f'/channels/{self.channel}/messages/{message}')
+                return
+        words = dict(completed='✅ Done', interrupted='⏹️ Stopped', failed='❌ Failed')[final] + f' after {text.duration(elapsed)}'
+        if self.steps:
+            words += f' · {len(self.steps)} step' + ('s' if len(self.steps) != 1 else '')
+        self.bot.remember_steps(self.turn, self.steps)
+        details = [button('Details', 'details:' + self.turn)] if self.steps else []
+        if background:
+            self.record['background'] = dict(message=message, words=words, turn=self.turn if self.steps else None)
+            self.bot.store.save()
+            words += '\n🔄 Something still runs in the background.'
+            details = [button('Stop it', 'stop:' + self.channel, 4), *details]
+        await self.bot.edit(self.channel, message, words, [row(*details)] if details else [], forever=True)
+
+    async def _background_ended(self):
+        note = self.record.pop('background', None) if self.channel in self.bot.store.state['channels'] else None
+        if note:
+            self.bot.store.save()
+            await self.bot.edit(self.channel, note['message'], note['words'],
+                                [row(button('Details', 'details:' + note['turn']))] if note['turn'] else [], forever=True)
 
 
 class Bot:
@@ -518,7 +656,11 @@ class Bot:
         self.view = dict(page=0, archived=False, query='')
         self.history_lock, self.setup_lock = asyncio.Lock(), asyncio.Lock()
         self.jobs = set()
-        self.ready = asyncio.Event()
+        self.ready, self.recovered = asyncio.Event(), asyncio.Event()
+        self.trouble = ''
+        self.closing, self.starting = False, None
+        self.open_lock = asyncio.Lock()
+        self.set_aside()
         self.failure = None
         self.failed = asyncio.Event()
         self.menu_due = asyncio.Event()
@@ -526,11 +668,28 @@ class Bot:
         self.origins = {}
         self.menu_shown = None
         self.listed = 0.0
-        self.renames = {}
+        self.renames, self.sent_names = {}, {}
         self.hidden = 0
         self.accounts = []
 
+    def set_aside(self):
+        """Separate what a previous run left behind from anything that arrives now."""
+        for record in self.store.state['channels'].values():
+            left = record.setdefault('recover', {})
+            for name in ('status', 'process', 'background'):
+                if name in record:
+                    left[name] = record.pop(name)
+            pending = record.setdefault('pending', {})
+            sent = [entry['at'] for identity, entry in list(pending.items()) if entry['state'] == 'sent' and pending.pop(identity)]
+            if sent:
+                left['sent'] = min(sent + ([left['sent']] if left.get('sent') else []))
+            if not left:
+                record.pop('recover')
+
     # Small helpers
+
+    def allowed(self, project):
+        return any(item['path'] == project for item in self.projects())
 
     def fail(self, error):
         self.failure = self.failure or error
@@ -551,17 +710,49 @@ class Bot:
         job.add_done_callback(self.jobs.discard)
         return job
 
-    async def post(self, channel, content, *, components=(), embeds=(), files=None, silent=False):
+    async def patiently(self, attempt, forever, delivered=None):
+        """Repeat a request that is safe to repeat until Discord answers.
+
+        A nonce protects a repeated post for a few minutes. After a longer
+        outage the channel itself shows whether the first attempt arrived.
+        """
+        began, delay = time.time(), self.rest.pause
+        while True:
+            try:
+                return await attempt()
+            except (ConnectionError, Uncertain, RateLimited) as error:
+                if self.closing or not forever and time.time() - began > 45:
+                    raise
+                await asyncio.sleep(error.retry_after if isinstance(error, RateLimited) else delay)
+                delay = min(delay * 2, 20 * self.rest.pause)
+                if delivered and time.time() - began > 60:
+                    with contextlib.suppress(ConnectionError, Uncertain, RateLimited):
+                        found = await delivered(began)
+                        if found:
+                            return found
+
+    async def post(self, channel, content, *, components=(), embeds=(), files=None, silent=False, forever=False):
         body = dict(content=content, components=list(components), embeds=list(embeds), allowed_mentions=dict(parse=[]),
                     flags=NO_PREVIEW | (SILENT if silent else 0), nonce=secrets.token_hex(12), enforce_nonce=True)
         if embeds:
             body['flags'] &= ~NO_PREVIEW
-        return await self.rest.request('POST', f'/channels/{channel}/messages', body, files=files)
 
-    async def edit(self, channel, message, content='', components=(), embeds=()):
+        async def delivered(began):
+            for message in await self.rest.request('GET', f'/channels/{channel}/messages', query=dict(limit=20)):
+                if (str((message.get('author') or {}).get('id')) == self.user and sent_at(message['id']) > began - 5
+                        and (message.get('content') or '').strip() == content.strip()
+                        and len(message.get('attachments') or []) == len(files or ())
+                        and [item.get('title') for item in message.get('embeds') or []] == [item.get('title') for item in embeds]):
+                    return message
+            return None
+
+        return await self.patiently(lambda: self.rest.request('POST', f'/channels/{channel}/messages', body, files=files), forever, delivered)
+
+    async def edit(self, channel, message, content='', components=(), embeds=(), forever=False):
+        body = dict(content=content, components=list(components), embeds=list(embeds), allowed_mentions=dict(parse=[]))
         try:
-            return await self.rest.request('PATCH', f'/channels/{channel}/messages/{message}', dict(
-                content=content, components=list(components), embeds=list(embeds), allowed_mentions=dict(parse=[])))
+            request = lambda: self.rest.request('PATCH', f'/channels/{channel}/messages/{message}', body)
+            return await (self.patiently(request, True) if forever else request())
         except DiscordError as error:
             if error.status != 404:
                 raise
@@ -632,7 +823,7 @@ class Bot:
             if not record and item.get('created'):
                 launch = match_launch(ran, item['agent'], item['created'])
                 if launch:
-                    file.note(launch['project'], launch['account'], dict(pid=launch['pid'], started=launch['started']))
+                    file.note(launch['project'], launch['account'])
                     record = file.read()
             path = record.get('project')
             if path not in paths and not (path is None and self.config.get('unknown')):
@@ -657,6 +848,18 @@ class Bot:
                 self.spawn(self.catch_up(channel, current['updated']))
         self.menu_changed()
 
+    async def terminals(self, record):
+        """Terminals on this computer that surely or possibly have a conversation open."""
+        if not record.get('id'):
+            return [], []
+        found = launches(self.data_home / 'conversations')
+        open_ended = any(item['running'] and item['agent'] == record['agent'] and item['project'] == record['project']
+                         and item['conversation'] is None for item in found)
+        if open_ended:
+            await self.refresh()  # Only a fresh list tells what that terminal may have changed.
+        updated = next((item['updated'] for item in self.rows if item['agent'] == record['agent'] and item['id'] == record['id']), 0)
+        return terminals(found, record['agent'], record['id'], record['project'], updated, record.get('own', 0))
+
     # Server setup
 
     async def prepare(self):
@@ -668,7 +871,7 @@ class Bot:
                        dict(id=self.owner, type=1, allow=str(1 << 10 | 1 << 11 | 1 << 16 | 1 << 38), deny='0'),
                        dict(id=self.user, type=1, allow=str(1 << 4 | 1 << 10 | 1 << 11 | 1 << 14 | 1 << 15 | 1 << 16 | 1 << 34 | 1 << 35 | 1 << 38), deny='0')]
             if state.get('category') not in channels:
-                mine = next((item for item in channels.values() if item['type'] == 4 and item['name'] == CATEGORY), None)
+                mine = next((item for item in channels.values() if item['type'] == 4 and item['name'] == CATEGORY and self.private(item)), None)
                 if not mine:
                     mine = await self.create_channel(dict(name=CATEGORY, type=4, permission_overwrites=private))
                 state['category'] = mine['id']
@@ -680,12 +883,20 @@ class Bot:
                                                           topic='Your CX conversations. Pick one to open it, or start a new one.'))
                 state.update(menu=mine['id'], menu_message=None)
                 self.store.save()
-            for channel in list(state['channels']):
+            for channel, record in list(state['channels'].items()):
                 if channel not in channels:
                     await self.forget(channel)
+                elif not self.allowed(record['project']):  # Removed while the bot was not running.
+                    await self.remove_channel(channel)
                 elif channel not in self.talks:
+                    record['seen'] = channels[channel]['name']
                     self.talks[channel] = Talk(self, channel)
             self.menu_changed()
+
+    def private(self, channel):
+        """Whether everyone else is kept out. A category that is merely named CX is not ours."""
+        rule = next((item for item in channel.get('permission_overwrites') or [] if str(item.get('id')) == self.guild), {})
+        return bool(int(rule.get('deny') or 0) & 1 << 10)
 
     async def create_channel(self, body):
         """A lost reply must not leave two channels: look for the result first."""
@@ -724,7 +935,9 @@ class Bot:
     async def event(self, name, data):
         if name == 'READY':
             self.user = str(data['user']['id'])
-            self.spawn(self.started())
+            if self.starting:
+                self.starting.cancel()
+            self.starting = self.spawn(self.started())
         elif name == 'MESSAGE_CREATE':
             self.message(data)
         elif name == 'INTERACTION_CREATE':
@@ -744,43 +957,78 @@ class Bot:
             self.menu_changed()
 
     async def started(self):
-        await self.prepare()
-        if not self.ready.is_set():
-            await self.register_commands()
-            await self.load_accounts()
-            await self.recover()
-        await self.missed()
+        """Runs after each new gateway session, and repeats until it succeeds."""
+        first, delay = not self.ready.is_set(), 2 * self.rest.pause
+        while not self.closing:
+            try:
+                await self.prepare()
+                if first:
+                    try:
+                        await self.register_commands()
+                    except DiscordError as error:
+                        self.log(f'the slash commands are not available: {error}')  # The menu does the same.
+                    await self.load_accounts()
+                    await self.recover()
+                await self.missed()
+                break
+            except (DiscordError, ConnectionError, RateLimited, Uncertain, DriverError, OSError) as error:
+                self.trouble = text.plain(redact(str(error), self.secrets), 300)
+                self.log(f'not ready yet: {self.trouble}')
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 60)
+        self.trouble = ''
+        self.recovered.set()
         self.ready.set()
         await self.refresh()
 
     async def recover(self):
-        """Close what a previous run left open. Never repeat a prompt."""
-        for channel, record in list(self.store.state['channels'].items()):
-            status, inflight, process = (record.pop(name, None) for name in ('status', 'inflight', 'process'))
-            if status or inflight or process:
+        """Close what a previous run left open. Never repeat a prompt that an assistant may have."""
+        async def one(channel, record):
+            left = record.get('recover')
+            if left:
+                # Each step is dropped when it is done, so that a repeat does not post twice.
+                process = left.get('process')
+                if process and await asyncio.to_thread(end_container, process['pid'], process['at'], 3):
+                    self.log('ended an assistant that a previous run left behind')
+                left.pop('process', None)
+                if left.get('status'):
+                    await self.edit(channel, left['status'], '⚠️ Interrupted by a restart of the bot', [])
+                    left.pop('status')
+                if left.get('background'):
+                    await self.edit(channel, left['background']['message'], left['background']['words'], [])
+                    left.pop('background')
+                if left.get('sent'):
+                    await self.post(channel, '⚠️ **CX restarted while it worked on your last message.** The outcome is unknown, so I did not send it again.')
+                    since = left.pop('sent')
+                    self.store.save()
+                    if record.get('id'):
+                        self.spawn(self.catch_up(channel, time.time(), since=since, assistant_only=True))
+                record.pop('recover', None)
                 self.store.save()
-            if process and await asyncio.to_thread(end_container, process['pid'], process['at'], 3):
-                self.log('ended an assistant that a previous run left behind')
-            if status:
-                await self.edit(channel, status, '⚠️ Interrupted by a restart of the bot', [])
-            if inflight:
-                await self.post(channel, '⚠️ **CX restarted while it worked on your last message.** The outcome is unknown, so I did not send it again.')
-                if record.get('id'):
-                    self.spawn(self.catch_up(channel, time.time(), since=inflight['at'], assistant_only=True))
+            # These never reached an assistant.
+            for identity, entry in list(record.get('pending', {}).items()):
+                if entry['state'] == 'queued':
+                    self.talks[channel].inputs.put_nowait(identity)
+
+        await asyncio.gather(*(one(channel, record) for channel, record in list(self.store.state['channels'].items())))
 
     async def missed(self):
-        """After a new gateway session, read what arrived in the meantime."""
+        """After a new gateway session, read what the owner wrote in the meantime."""
         for channel, record in list(self.store.state['channels'].items()):
-            last = record.get('last')
-            if not last:
-                continue
+            last, before, found = int(record.get('last') or 0), None, []
             try:
-                found = await self.rest.request('GET', f'/channels/{channel}/messages', query=dict(after=last, limit=100))
+                for _ in range(20):  # The bot's own posts count as well.
+                    page = await self.rest.request('GET', f'/channels/{channel}/messages', query=dict(limit=100, **(dict(before=before) if before else {})))
+                    found += [item for item in page if int(item['id']) > last]
+                    if len(page) < 100 or int(page[-1]['id']) <= last:
+                        break
+                    before = page[-1]['id']
             except DiscordError as error:
                 if error.status == 404:
                     await self.forget(channel)
-                continue
-            for item in sorted(found or [], key=lambda message: int(message['id'])):
+                    continue
+                raise
+            for item in sorted(found, key=lambda message: int(message['id'])):
                 self.message(dict(item, guild_id=self.guild))
 
     def message(self, data):
@@ -789,30 +1037,17 @@ class Bot:
         if (str(data.get('guild_id')) != self.guild or str(author.get('id')) != self.owner or author.get('bot')
                 or data.get('webhook_id') or data.get('type', 0) not in (0, 19)):
             return
-        record = self.store.state['channels'].get(channel)
-        if record is None or int(identity) <= int(record.get('last') or 0):
+        record, talk = self.store.state['channels'].get(channel), self.talks.get(channel)
+        if record is None or talk is None or int(identity) <= int(record.get('last') or 0):
             return
         # From here on a replay of the same event is recognized.
         record['last'] = identity
-        self.store.save()
-        talk = self.talks.get(channel) or self.talks.setdefault(channel, Talk(self, channel))
-        talk.inputs.put_nowait(lambda: self.receive(talk, data))
-
-    async def receive(self, talk, data):
-        identity = str(data['id'])
-        content, images, problems = await self.attachments(data)
-        if problems:
-            await talk.say('⚠️ ' + '\n'.join(problems))
-        if not content and not images:
-            return
-        self.store.audit('prompt', self.owner, channel=talk.channel, message=identity, characters=len(content), images=len(images))
-        if time.time() - sent_at(identity) > OFFLINE_LIMIT:
-            talk.record['waiting'] = dict(content=content, message=identity)
+        if data.get('message_snapshots') and not data.get('content'):
             self.store.save()
-            await talk.say('🕒 You sent this while CX was offline:\n> ' + text.escape(text.plain(content, 300)) + '\nShould I run it now?',
-                           [row(button('Run it', 'run:' + talk.channel, 1), button('Ignore', 'leave:' + talk.channel))])
+            self.spawn(talk.say('⚠️ I cannot read forwarded messages. Copy the text into a message.'))
             return
-        await talk.prompt(identity, content, images)
+        talk.accept(identity, (data.get('content') or '').strip(), [
+            {key: item.get(key) for key in ('filename', 'size', 'content_type', 'url')} for item in (data.get('attachments') or [])[:10]])
 
     async def attachments(self, data):
         content, images, problems = (data.get('content') or '').strip(), [], []
@@ -860,8 +1095,12 @@ class Bot:
 
     # Channels
 
-    async def open_channel(self, agent, project, account, *, identity=None, title='', since=None):
+    async def open_channel(self, agent, project, account, *, identity=None, title=''):
         """Return the channel for a conversation, and create it when needed."""
+        async with self.open_lock:  # Two quick taps must not create two channels.
+            return await self._open_channel(agent, project, account, identity, title)
+
+    async def _open_channel(self, agent, project, account, identity, title):
         channels = self.store.state['channels']
         if identity:
             existing = next((channel for channel, record in channels.items() if record['agent'] == agent and record.get('id') == identity), None)
@@ -872,7 +1111,7 @@ class Bot:
         created = await self.create_channel(dict(name=name, type=0, parent_id=self.store.state['category'], topic=self.topic(agent, project, account, title)))
         channel = created['id']
         channels[channel] = dict(agent=agent, id=identity, project=project, account=account, title=title, name=created['name'],
-                                 used=time.time(), last=channel, untitled=not identity)
+                                 seen=created['name'], used=time.time(), last=channel, untitled=not identity, pending={})
         self.store.save()
         self.talks[channel] = Talk(self, channel)
         self.menu_changed()
@@ -948,7 +1187,7 @@ class Bot:
     async def catch_up(self, channel, updated, since=None, assistant_only=False):
         """Show what was added on the computer since the last use here."""
         record = self.store.state['channels'].get(channel)
-        if not record or record.get('syncing'):
+        if not record:
             return
         since = since or record.get('used', 0) + 1
         record['used'] = max(record.get('used', 0), updated)
@@ -966,10 +1205,19 @@ class Bot:
     # Titles
 
     def renamed(self, channel, name):
+        """Tell a rename by the owner from the echo of the bot's own updates."""
         record = self.store.state['channels'].get(channel)
-        if not record or name == record.get('name'):
+        if not record:
             return
-        record['name'] = name
+        own = self.sent_names.get(channel) or []
+        if name in own:
+            del own[:own.index(name) + 1]
+            record['seen'] = name
+            self.store.save()
+            return
+        if name == record.get('seen'):  # Something else changed, such as the topic.
+            return
+        record['seen'] = record['name'] = name
         if name != text.slug(record.get('title') or ''):
             record.update(title=text.title_from(name), untitled=True)
             self.store.audit('rename', self.owner, channel=channel)
@@ -1011,10 +1259,12 @@ class Bot:
                 topic = self.topic(record['agent'], record['project'], record['account'], record.get('title'))
                 record['name'] = name
                 self.store.save()
+                if name != record.get('seen'):
+                    self.sent_names.setdefault(channel, []).append(name)
                 try:
                     await self.rest.request('PATCH', f'/channels/{channel}', dict(name=name, topic=topic), max_wait=1)
-                except RateLimited as limited:
-                    await asyncio.sleep(limited.retry_after + 1)
+                except (RateLimited, ConnectionError, Uncertain) as error:
+                    await asyncio.sleep(error.retry_after + 1 if isinstance(error, RateLimited) else 15)
                     self.renames[channel] = True
                 except DiscordError as error:
                     if error.status != 404:
@@ -1242,13 +1492,7 @@ class Bot:
         prompt, title = act.field('prompt'), act.field('title')
         await act.defer()
         channel, _ = await self.open_channel(agent, project['path'], account, title=title)
-        talk = self.talks[channel]
-
-        async def first():
-            await self.post(channel, '🧑 **You**\n' + text.split(prompt, 1900)[0], silent=True)
-            await talk.prompt(act.id, prompt, [])
-
-        talk.inputs.put_nowait(first)  # Before anything that is typed in the new channel.
+        self.talks[channel].accept(act.id, prompt, echo=True)  # Before anything that is typed in the new channel.
         await act.reply(f'➡️ <#{channel}>')
 
     async def on_search(self, act, _value):
@@ -1413,41 +1657,53 @@ class Bot:
 
     # Take over from the computer
 
-    async def on_leave(self, act, channel):
-        record = self.store.state['channels'].get(channel)
-        if record:
-            record.pop('waiting', None)
-            self.store.save()
-        await act.update('Left as it is. Your message was not sent.')
+    async def on_leave(self, act, value):
+        channel, _, identity = value.partition(':')
+        talk = self.talks.get(channel)
+        if talk:
+            for key, entry in list(talk.pending.items()):
+                if entry['state'] == 'held' and (key == identity or identity == 'busy' and entry.get('reason') == 'busy'):
+                    talk.settle(key)
+        await act.update('Left as it is. Nothing was sent.')
 
-    async def on_run(self, act, channel):
-        await act.update('▶️ Running it now.')
-        self.send_waiting(channel)
+    async def on_run(self, act, value):
+        channel, _, identity = value.partition(':')
+        talk = self.talks.get(channel)
+        entry = talk.pending.get(identity) if talk else None
+        if not entry or entry['state'] != 'held':
+            await act.update('This message was already handled.')
+            return
+        await act.update('▶️ Running it now:\n> ' + text.escape(text.plain(redact(entry['content'], self.secrets) or 'an image', 300)))
+        talk.release_held(identity)
 
-    def send_waiting(self, channel):
-        record, talk = self.store.state['channels'].get(channel), self.talks.get(channel)
-        waiting = record.pop('waiting', None) if record else None
-        if waiting and talk:
-            self.store.save()
-            talk.inputs.put_nowait(lambda: talk.prompt(waiting['message'], waiting['content'], []))
+    async def on_anyway(self, act, channel):
+        """The owner knows that no terminal has the conversation open."""
+        record, talk = self.store.state['channels'][channel], self.talks[channel]
+        surely, possibly = await self.terminals(record)
+        if surely:
+            raise DriverError('A terminal has this conversation open. Close it there, or take over')
+        record['cleared'] = [[item['pid'], item['started']] for item in possibly]
+        self.store.save()
+        await act.update('✅ Continuing here.')
+        talk.release_held()
 
     async def on_takeover(self, act, channel):
-        record = self.store.state['channels'][channel]
+        record, talk = self.store.state['channels'][channel], self.talks[channel]
         await act.update('💻 Ending the session on your computer…')
+        surely, possibly = await self.terminals(record)
+        chosen = surely or (possibly if len(possibly) == 1 else [])
+        for item in chosen:
+            await asyncio.to_thread(self.end_terminal, item['pid'], item['started'])
         lock = ConversationFile(self.data_home, record['agent'], record['id'])
-        running, holder = lock.terminal(), lock.read()
-        if running:
-            holder = dict(holder='terminal', pid=running['pid'], opened=running['started'])
-        if lock.locked() and holder.get('holder') == 'terminal' and isinstance(holder.get('pid'), int):
-            await asyncio.to_thread(self.end_terminal, holder['pid'], holder.get('opened'))
         for _ in range(40):
-            if not lock.locked():
+            running = {(item['pid'], item['started']) for item in launches(self.data_home / 'conversations') if item['running']}
+            if not lock.locked() and not any((item['pid'], item['started']) in running for item in chosen):
                 await self.post(channel, '✅ You have the conversation here now.', silent=True)
-                self.send_waiting(channel)
+                talk.release_held()
                 return
             await asyncio.sleep(.5)
         await self.post(channel, '⚠️ The conversation is still open on your computer. Your message was not sent.',
-                        components=[row(button('Try again', 'takeover:' + channel, 1), button('Leave it', 'leave:' + channel))])
+                        components=[row(button('Try again', 'takeover:' + channel, 1), button('Leave it', f'leave:{channel}:busy'))])
 
     end_terminal = staticmethod(end_container)
 
@@ -1462,7 +1718,7 @@ class Bot:
         token = secrets.token_hex(6)
         card = self.cards[token] = dict(data, channel=talk.channel, answers={}, message=None, closed=False)
         content, components = self.draw_ask(token, card)
-        posted = await self.post(talk.channel, content, components=components)
+        posted = await self.post(talk.channel, content, components=components, forever=True)
         card['message'] = posted['id'] if posted else None
 
     def draw_ask(self, token, card):
@@ -1484,10 +1740,10 @@ class Bot:
             if not question['options']:
                 continue
             if single and not question['many'] and len(question['options']) <= 5:
-                components.append(row(*(button(choice['label'], f'pick:{token}:{index}:{number}', 1) for number, choice in enumerate(question['options']))))
+                components.append(row(*(button(redact(choice['label'], self.secrets), f'pick:{token}:{index}:{number}', 1) for number, choice in enumerate(question['options']))))
             elif not chosen:
-                components.append(select(f'pick:{token}:{index}', text.plain(question['header'] or question['question'], 100), [
-                    option(choice['label'], str(number), choice['description']) for number, choice in enumerate(question['options'][:25])], question['many']))
+                components.append(select(f'pick:{token}:{index}', text.plain(redact(question['header'] or question['question'], self.secrets), 100), [
+                    option(redact(choice['label'], self.secrets), str(number), redact(choice['description'], self.secrets)) for number, choice in enumerate(question['options'][:25])], question['many']))
         components.append(row(button('Other answer', f'other:{token}', 2, '✏️')))
         if single:
             lines.append('-# You can also just type your answer.')
@@ -1524,18 +1780,27 @@ class Bot:
         """Send the answer once, when every question has one."""
         card, talk = self.card(token)
         complete = all(card['answers'].get(question['id']) for question in card['questions'])
-        if complete:
-            card['closed'] = True
-            self.cards.pop(token, None)
         content, components = self.draw_ask(token, card)
-        if complete:
-            content, components = content.replace('\n-# You can also just type your answer.', ''), []
-        if act:
+        if not complete:
             await act.update(content, components)
-        elif card['message']:
-            await self.edit(card['channel'], card['message'], content, components)
-        if complete:
-            await talk.driver.answer(card['key'], card['answers'])
+            return
+        card['closed'] = True
+        self.cards.pop(token, None)
+        content = content.replace('\n-# You can also just type your answer.', '')
+        await self.conclude(act, card, content, talk.driver.answer(card['key'], card['answers']) if talk.driver else None)
+
+    async def conclude(self, act, card, content, delivery):
+        """Show a result only after the assistant has it. Discord wants a reaction within 3 seconds."""
+        if act:
+            await act.acknowledge()
+        try:
+            if delivery is None:
+                raise DriverError('The assistant is not running')
+            await asyncio.wait_for(delivery, 30)
+        except (DriverError, OSError, asyncio.TimeoutError) as error:
+            content = content[:1500] + '\n⚠️ The assistant did not get this answer. ' + text.escape(text.plain(redact(str(error), self.secrets), 200))
+        if card['message']:
+            await self.edit(card['channel'], card['message'], content, [], forever=True)
 
     async def answer_with_text(self, token, content):
         card, _ = self.card(token)
@@ -1552,10 +1817,9 @@ class Bot:
         card, talk = self.card(token)
         card['closed'] = True
         self.cards.pop(token, None)
-        self.store.audit('approval', act.user, allow=allow, title=card['title'], channel=card['channel'])
-        content, _ = self.draw_ask(token, card)
-        await act.update(content[:1900] + ('\n✅ Allowed once' if allow else '\n⛔ Denied'))
-        await talk.driver.decide(card['key'], allow)
+        self.store.audit('approval', act.user, allow=allow, title=redact(card['title'], self.secrets), channel=card['channel'])
+        content = self.draw_ask(token, card)[0][:1700] + ('\n✅ Allowed once' if allow else '\n⛔ Denied')
+        await self.conclude(act, card, content, talk.driver.decide(card['key'], allow) if talk.driver else None)
 
     async def end_ask(self, channel, key):
         for token, card in list(self.cards.items()):
@@ -1563,15 +1827,22 @@ class Bot:
                 card['closed'] = True
                 self.cards.pop(token)
                 if card['message']:
-                    await self.edit(channel, card['message'], self.draw_ask(token, card)[0][:1900] + '\n-# No longer open', [])
+                    await self.edit(channel, card['message'], self.draw_ask(token, card)[0][:1900] + '\n-# No longer open', [], forever=True)
 
     # Agents in threads
 
     async def agent_state(self, talk, data):
         agent = data['agent']
         if data['state'] == 'started' and agent not in talk.threads:
-            created = await self.rest.request('POST', f'/channels/{talk.channel}/threads',
-                                              dict(name=text.plain('🤖 ' + data['name'], 100), type=11, auto_archive_duration=60), repeat=False)
+            name = text.plain('🤖 ' + redact(data['name'], self.secrets), 100)
+            try:
+                created = await self.rest.request('POST', f'/channels/{talk.channel}/threads', dict(name=name, type=11, auto_archive_duration=60))
+            except Uncertain:  # Look for the result before another attempt.
+                used = {thread['id'] for thread in talk.threads.values()}
+                active = (await self.rest.request('GET', f'/guilds/{self.guild}/threads/active'))['threads']
+                created = next((item for item in active if item.get('parent_id') == talk.channel and item['name'] == name and item['id'] not in used), None)
+                if not created:
+                    raise
             talk.threads[agent] = dict(id=created['id'], steps=[], message=None, shown=0.0)
         elif data['state'] == 'ended' and agent in talk.threads:
             thread = talk.threads.pop(agent)
@@ -1711,7 +1982,7 @@ class Bot:
             talk = self.talks.get(channel)
             if talk and talk.driver and not talk.busy and time.monotonic() - talk.driver.last_used > IDLE_CLOSE:
                 await talk.close()
-            if not record.get('pinned') and now - record.get('used', now) > EXPIRY and not (talk and talk.busy) and not record.get('waiting'):
+            if not record.get('pinned') and now - record.get('used', now) > EXPIRY and not (talk and talk.busy) and not record.get('pending'):
                 self.log('removed a channel after a week without use')
                 await self.remove_channel(channel)
 
@@ -1746,24 +2017,40 @@ class Bot:
                     return False
                 if talk:
                     await talk.close(force=waiting)
-                    await self.post(channel, '💻 Open on your computer now.', silent=True)
+                    self.spawn(self.post(channel, '💻 Open on your computer now.', silent=True))
                 return True
         return True
 
     def status(self):
         return dict(channels=len(self.store.state['channels']), working=sum(talk.busy for talk in self.talks.values()),
-                    projects=[item['name'] for item in self.projects()], conversations=len(self.rows), hidden=self.hidden)
+                    projects=[item['name'] for item in self.projects()], conversations=len(self.rows), hidden=self.hidden, trouble=self.trouble)
 
     async def shutdown(self):
+        """Close every conversation at the same time. Queued messages stay for the next start."""
+        self.closing = True
         for job in list(self.jobs):
             job.cancel()
-        for channel, talk in list(self.talks.items()):
-            record = self.store.state['channels'].get(channel) or {}
-            if record.get('status'):
-                with contextlib.suppress(Exception):
-                    await self.edit(channel, record.pop('status'), '⏹️ Stopped because the bot was stopped', [])
-            if record.pop('inflight', None):
-                with contextlib.suppress(Exception):
-                    await self.post(channel, '⏹️ The bot was stopped while it worked on your last message.')
+
+        async def one(channel, talk):
             await talk.shutdown()
+            record = self.store.state['channels'].get(channel)
+            if not record:
+                return
+            status, background = record.pop('status', None), record.pop('background', None)
+            pending = record.get('pending') or {}
+            sent = [identity for identity, entry in pending.items() if entry['state'] == 'sent']
+            for identity in sent:
+                pending.pop(identity)
+            waiting = sum(entry['state'] == 'queued' for entry in pending.values())
+            self.store.save()
+            with contextlib.suppress(Exception):
+                if status:
+                    await self.edit(channel, status, '⏹️ Stopped because the bot was stopped', [])
+                if background:
+                    await self.edit(channel, background['message'], background['words'], [])
+                if sent or waiting:
+                    await self.post(channel, ' '.join(['⏹️ The bot was stopped' + (' while it worked on your last message.' if sent else '.'),
+                                                       *(['Messages that it did not start yet run after the next start.'] if waiting else [])]))
+
+        await asyncio.gather(*(one(channel, talk) for channel, talk in list(self.talks.items())), return_exceptions=True)
         self.store.save()

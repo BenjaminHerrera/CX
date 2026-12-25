@@ -75,6 +75,7 @@ class Rest:
         self.pool, self.open, self.closed = [], set(), False
         self.global_until = 0.0
         self.invalid = []
+        self.pause = 1.0
         self.tls = ssl.create_default_context() if self.base.startswith('https') else None
 
     def _connection(self):
@@ -172,7 +173,7 @@ class Rest:
                         raise Uncertain('No reply from Discord. The request may have taken effect') from error
                     if attempt == attempts - 1 or self.closed:
                         raise ConnectionError('Discord cannot be reached') from None
-                    await asyncio.sleep(min(2 ** attempt, 15) * random.uniform(.5, 1))
+                    await asyncio.sleep(self.pause * min(2 ** attempt, 15) * random.uniform(.5, 1))
                     continue
                 bucket = reply.get('x-ratelimit-bucket')
                 if bucket:
@@ -203,7 +204,7 @@ class Rest:
                     if not repeat:
                         raise Uncertain(f'Discord answered {status}. The request may have taken effect')
                     if attempt < attempts - 1:
-                        await asyncio.sleep(min(2 ** attempt, 15) * random.uniform(.5, 1))
+                        await asyncio.sleep(self.pause * min(2 ** attempt, 15) * random.uniform(.5, 1))
                         continue
                 if status >= 400:
                     detail = value if isinstance(value, dict) else {}

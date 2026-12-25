@@ -45,15 +45,17 @@ class Busy(Exception):
 class ConversationFile:
     """One small file per conversation: a kernel lock plus where it belongs.
 
-    The lock disappears with its process. The record stays, because native
-    history only knows the path inside the container, not the project.
+    The lock disappears with the last process that holds the open file. The
+    record stays, because native history only knows the path inside the
+    container, not the project.
     """
 
-    def __init__(self, data_home, agent, identity):
-        if agent not in ('codex', 'claude') or not UUID.fullmatch(identity):
+    def __init__(self, data_home, agent, identity=None):
+        if agent not in ('codex', 'claude') or identity is not None and not UUID.fullmatch(identity):
             raise ValueError('Expected a CLI and a full conversation ID')
-        self.root = Path(data_home) / 'conversations'
-        self.path = self.root / f'{agent}-{identity}.json'
+        self.root, self.agent = Path(data_home) / 'conversations', agent
+        # A new Codex conversation has no ID yet. Its lock starts under another name.
+        self.path = self.root / (f'{agent}-{identity}.json' if identity else f'.new-{uuid.uuid4()}')
         self.fd = None
 
     def _open(self, flags):
@@ -72,6 +74,11 @@ class ConversationFile:
                 return value
         return {}
 
+    def _directory(self):
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if self.root.is_symlink():
+            raise ValueError('Unsafe conversation directory')
+
     def read(self):
         try:
             fd = self._open(os.O_RDONLY)
@@ -82,28 +89,17 @@ class ConversationFile:
         finally:
             os.close(fd)
 
-    def note(self, project, account, launch):
-        """Record the terminal session in which a new conversation began."""
-        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    def note(self, project, account):
+        """Remember the project of a conversation that has no record yet."""
+        self._directory()
         with contextlib.suppress(FileExistsError):
             fd = self._open(os.O_WRONLY | os.O_CREAT | os.O_EXCL)
-            os.write(fd, json.dumps(dict(holder='terminal', project=project, account=account, launch=launch), ensure_ascii=False).encode() + b'\n')
+            os.write(fd, json.dumps(dict(holder='terminal', project=project, account=account), ensure_ascii=False).encode() + b'\n')
             os.close(fd)
 
-    def terminal(self):
-        """The running terminal session in which this conversation began, if any.
-
-        That terminal could not lock it, because the ID did not exist yet.
-        """
-        launch = self.read().get('launch') or {}
-        found = next((item for item in launches(self.root) if item['pid'] == launch.get('pid') and item['started'] == launch.get('started')), None)
-        return found if found and found['running'] else None
-
     def locked(self):
-        """Whether any process has the conversation open now."""
+        """Whether any process holds the lock now."""
         if self.fd is not None:
-            return True
-        if self.terminal():
             return True
         try:
             fd = self._open(os.O_RDWR)
@@ -118,12 +114,7 @@ class ConversationFile:
             os.close(fd)
 
     def acquire(self, holder, project, account):
-        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if self.root.is_symlink():
-            raise ValueError('Unsafe conversation directory')
-        running = self.terminal() if holder == 'discord' else None
-        if running:
-            raise Busy(dict(holder='terminal', pid=running['pid'], opened=running['started']))
+        self._directory()
         fd = self._open(os.O_RDWR | os.O_CREAT)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -134,16 +125,35 @@ class ConversationFile:
         except BaseException:
             os.close(fd)
             raise
-        data = json.dumps(dict(self._load(fd), holder=holder, project=str(project), account=account,
-                               pid=os.getpid(), opened=int(time.time())), ensure_ascii=False).encode() + b'\n'
+        data = json.dumps(dict(holder=holder, project=str(project), account=account, opened=int(time.time())), ensure_ascii=False).encode() + b'\n'
         os.pwrite(fd, data, 0)
         os.ftruncate(fd, len(data))
         self.fd = fd
+
+    def adopt(self, identity):
+        """Give the lock of a new conversation its final name. The lock is kept."""
+        target = self.root / f'{self.agent}-{identity}.json'
+        os.replace(self.path, target)
+        self.path = target
 
     def release(self):
         if self.fd is not None:
             os.close(self.fd)
             self.fd = None
+            if self.path.name.startswith('.new-'):
+                self.path.unlink(missing_ok=True)
+
+
+def process_start(pid):
+    """When a process started, or None if it does not exist or is not ours."""
+    try:
+        if os.stat(f'/proc/{pid}').st_uid != os.getuid():
+            return None
+        fields = Path(f'/proc/{pid}/stat').read_text().rpartition(')')[2].split()
+        boot = next(int(line.split()[1]) for line in Path('/proc/stat').read_text().splitlines() if line.startswith('btime '))
+        return boot + int(fields[19]) / os.sysconf('SC_CLK_TCK')
+    except (OSError, ValueError, IndexError, StopIteration):
+        return None
 
 
 def launches(root):
@@ -152,18 +162,33 @@ def launches(root):
     for file in Path(root).glob('launch-*.json'):
         with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
             item = json.loads(file.read_text()[:65536])
-            running = not item['ended'] and Path(f'/proc/{int(item["pid"])}').exists() and Path(f'/proc/{int(item["pid"])}').stat().st_uid == os.getuid()
-            # Without an end, the launcher was killed. Its sessions are not matched.
-            found.append(dict(item, running=running, until=item['ended'] or (time.time() if running else item['started'])))
+            began = None if item['ended'] else process_start(int(item['pid']))
+            # The launcher starts before its note. A later process reuses the ID.
+            running = began is not None and began <= item['started'] + 2
+            # Without an end, the launcher was killed hard. Nothing is matched to it.
+            found.append(dict(agent=item['agent'], project=item['project'], account=item['account'], pid=int(item['pid']), started=item['started'],
+                              conversation=item.get('conversation'), running=running, until=item['ended'] or (time.time() if running else item['started'])))
     return found
 
 
 def match_launch(found, agent, created):
-    """The one terminal session that was running when a conversation began."""
+    """Where a conversation began, if every terminal that ran then agrees."""
     ran = [item for item in found if item['agent'] == agent and item['started'] - 1 <= created <= item['until'] + 1]
-    if len({(item['project'], item['account']) for item in ran}) != 1:
-        return None
-    return max(ran, key=lambda item: (item['running'], item['started']))
+    return ran[0] if len({(item['project'], item['account']) for item in ran}) == 1 else None
+
+
+def terminals(found, agent, identity, project, updated, own):
+    """Running terminals that have a conversation open: (surely, possibly).
+
+    A terminal can open other conversations than the one it started with. It is
+    possible when the conversation changed while that terminal ran, and the last
+    change did not come from Discord.
+    """
+    running = [item for item in found if item['running'] and item['agent'] == agent]
+    surely = [item for item in running if item['conversation'] == identity]
+    possibly = [item for item in running if item['conversation'] is None and item['project'] == project
+                and item['started'] <= updated + 1] if updated > own + 5 else []
+    return surely, possibly
 
 
 class DriverError(Exception):
@@ -224,14 +249,15 @@ class Driver:
     def arguments(self):
         raise NotImplementedError
 
-    async def start(self, timeout=90):
+    async def start(self, timeout=90, keep=()):
+        """keep: descriptors that the launcher holds as long as the container runs."""
         environment = dict(self.environment, CX_CONVERSATION_LOCKED='1')
         for name in ('CX_SESSION_MENU', 'CX_SESSION_SUPERVISED', 'CX_SESSION_CHILD', 'CX_SESSION_OPEN', 'CX_SESSION_ROUTE'):
             environment.pop(name, None)
         self.process = await asyncio.create_subprocess_exec(
             self.cx, self.project, '--agent', self.agent, '--account', self.account, '--', *self.arguments(),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            env=environment, start_new_session=True, limit=LINE_LIMIT)
+            env=environment, start_new_session=True, limit=LINE_LIMIT, pass_fds=tuple(keep))
         self.started = time.time()
         self.tasks = [asyncio.create_task(self._read()), asyncio.create_task(self._read_errors())]
         try:
@@ -506,8 +532,7 @@ class CodexDriver(Driver):
         self.resuming = self.identity is not None
         self.next = 0
         self.replies = {}
-        self.turn = None
-        self.phases = {}
+        self.turn = self.ended_turn = None
         self.names = {}
 
     def arguments(self):
@@ -557,7 +582,9 @@ class CodexDriver(Driver):
                 if self.turn == turn:  # Refused, although the turn still runs.
                     raise
         result = await self.rpc('turn/start', dict(threadId=self.identity, input=given))
-        self.turn = self.turn or result['turn']['id']
+        # The turn can already be over when this reply is handled.
+        if result['turn']['id'] != self.ended_turn:
+            self.turn = self.turn or result['turn']['id']
 
     async def interrupt(self):
         if self.turn:
@@ -583,6 +610,7 @@ class CodexDriver(Driver):
             await self.begin()
         elif method == 'turn/completed' and not child:
             turn, self.turn = params['turn'], None
+            self.ended_turn = turn.get('id')
             for key in [key for key in self.asks if not key.startswith('message:')]:
                 self.asks.pop(key)
                 await self.emit('ask-ended', dict(key=key))

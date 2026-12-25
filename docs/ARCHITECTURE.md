@@ -329,15 +329,18 @@ service makes outgoing connections only. A private Unix socket in
 user. The token stays in the memory of the service and is never passed on.
 
 **Input.** The bot drops every event that does not come from the configured user in
-the configured server. It saves the ID of a message before it handles it, so a
-replayed event has no effect. It saves an accepted prompt before the assistant
-gets it. After a crash it reports an unknown outcome and never repeats the prompt.
-Messages that are older than 15 minutes need a confirmation.
+the configured server. It saves each message with its ID in `state.json` before it
+handles it. A message is `queued`, `held` until the owner confirms it, or `sent`.
+It becomes `sent` before the assistant gets it. After a restart, queued messages
+run in order, and sent ones are reported as unknown and never repeated. Input waits
+until the recovery of a previous run is done. Messages that are older than 15
+minutes need a confirmation. A replayed event has no effect.
 
-**Output.** Posts carry a nonce that Discord enforces, so a retry after a lost reply
-does not create a second message. Creating a channel or a thread has no such
-protection. The bot looks for the result before it reports a failure. Known secret
-values and token-shaped text are replaced before each post.
+**Output.** Replies and questions are retried in order until Discord has them. Posts
+carry a nonce that Discord enforces for a few minutes. After a longer outage the bot
+looks into the channel before it posts again. Creating a channel or a thread has no
+nonce, so the bot looks for the result after a lost reply. Known secret values and
+token-shaped text are replaced before each post.
 
 **Conversations.** An open conversation runs in one container that the normal
 launcher starts, with the same mounts, account, limits and permissions as in a
@@ -346,12 +349,18 @@ stays for 10 minutes after the last use. Background work and open questions keep
 it longer.
 
 **Ownership.** `data/conversations/AGENT-ID.json` holds a kernel lock and records
-project and account. Terminals share the lock, and the bot needs it alone. A
-terminal asks the bot to release an idle conversation. `Take over` stops exactly the
-container of the terminal that holds it. The ID of a new conversation does not
-exist when its terminal starts, so the launcher also notes the time of each
-session in `launch-PID-TIME.json`. The bot assigns a new conversation to a project
-only if one session matches its start.
+project and account. Terminals share the lock, and the bot needs it alone. The
+launcher of the bot's container holds it too, so it outlives a killed bot. A
+terminal asks the bot to release an idle conversation.
+
+The launcher also notes each terminal session with its time, project and
+conversation ID in `launch-PID-TIME.json`. A new conversation has no ID yet when
+its terminal starts. The bot assigns it to a project if all sessions that ran then
+agree. A terminal without an ID may have any conversation of its project open. The
+bot treats a conversation as possibly open if it changed while that terminal ran
+and the last change did not come from Discord. `Take over` ends only terminals that
+surely have the conversation, or the only possible one. These notes are optional: if
+CX cannot write them, sessions work as before.
 
 <a id="background-watch-transport"></a>
 
