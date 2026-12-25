@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const {parseArgs} = require('node:util');
 const {spawnSync} = require('node:child_process');
-const {createBackend} = require('./cx-workflow-github.cjs');
+const {createBackend, githubTransport} = require('./cx-workflow-github.cjs');
 const {resolvePreset, requireIssueScope} = require('./cx-workflow-preset.cjs');
 
 function parseIssue(args, batch = false) {
@@ -163,10 +163,8 @@ async function discoverIssue(args, batch = false, inherited) {
     return result.out;
   }
   if (fs.realpathSync(project) !== git('rev-parse', '--show-toplevel').trim()) throw Error('Select the repository root');
-  const origin = git('remote', 'get-url', 'origin').trim();
-  const repository = /^(?:https:\/\/github\.com\/|git@github\.com:)([\w-]+\/[\w-][\w.-]*?)(?:\.git)?$/.exec(origin)?.[1];
-  if (!repository || (repo && repo.toLowerCase() !== repository.toLowerCase()) ||
-      git('remote', 'get-url', '--push', '--all', 'origin').trim() !== origin)
+  const {repository, url, options} = githubTransport(args => git(...args), undefined, true);
+  if (repo && repo.toLowerCase() !== repository.toLowerCase())
     throw Error('Issue target must match the GitHub origin and push URL');
   const backend = createBackend({execute: argv => run(project, argv)});
   const root = '/repos/' + repository;
@@ -186,8 +184,8 @@ async function discoverIssue(args, batch = false, inherited) {
   const requiredChecks = (await backend.requirements({github: {repository}, brief: {github: {requiredChecks: []}}},
     baseBranch, branch)).map(c => c.appId ? c : c.context);
   if (run(project, ['git', 'cat-file', '-e', base + '^{commit}']).code)
-    git('-c', 'credential.helper=', '-c', 'credential.helper=!gh auth git-credential',
-      'fetch', '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules', 'origin', base);
+    git(...options,
+      'fetch', '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules', url, base);
   const config = '.cx/workflow.toml', script = 'scripts/offline-checks.sh', docs = 'scripts/docs.mjs';
   const files = git('ls-tree', '-r', base, '--', config, script, docs, '.github/workflows').trimEnd()
     .split('\n').filter(Boolean).map(line => {

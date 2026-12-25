@@ -602,7 +602,11 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
         Object.assign(child.github,{pr:100,snapshot:{state:'open',base:updated},review:{head:implementation},mergeRequest:{}});
         child.brief.limits = {correctionRounds:2};
         Object.assign(child.preset,{rounds:1,review:{head:implementation}});
-        const fetch = async () => ({code:0});
+        const fetch = async argv => {
+          assert.equal(argv.at(-2),'https://github.com/org/example.git');
+          assert(argv.includes('credential.helper=!gh auth git-credential'));
+          return {code:0};
+        };
         await runtime.catchUp(child,undefined,fetch);
         assert.equal(local('rev-parse','HEAD^2'),updated);
         assert.equal(child.status,'ready');

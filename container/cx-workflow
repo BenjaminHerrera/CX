@@ -7,7 +7,7 @@ const {spawn, spawnSync} = require('node:child_process');
 const {randomUUID, createHash} = require('node:crypto');
 const {createInterface} = require('node:readline');
 process.umask(0o077);
-const {closureReview,waitFor,pendingRequirements,validateGitHub,createBackend,NoCommitsError}=require('./cx-workflow-github.cjs');
+const {githubTransport,closureReview,waitFor,pendingRequirements,validateGitHub,createBackend,NoCommitsError}=require('./cx-workflow-github.cjs');
 const workflowSessions=require('./cx-workflow-sessions.cjs');
 const parentDelivery=require('./cx-workflow-parent.cjs');
 const nativeSpawn=require('./cx-workflow-native-spawn.cjs');
@@ -1523,12 +1523,9 @@ async function catchUp(state, signal, executeGit = execute) {
     save(state);
     return;
   }
-  const origin = git(state.worktree,['remote','get-url','origin']);
-  if (!['https://github.com/','git@github.com:'].flatMap(prefix =>
-      [prefix + g.repository, prefix + g.repository + '.git']).includes(origin))
-    throw Error('PR origin changed');
-  const result = await executeGit(['git','-c','credential.helper=','-c','credential.helper=!gh auth git-credential',
-    'fetch','--no-tags','--no-write-fetch-head','origin',tip],
+  const {url,options} = githubTransport(args=>git(state.worktree,args),g.repository);
+  const result = await executeGit(['git',...options,
+    'fetch','--no-tags','--no-write-fetch-head','--no-recurse-submodules',url,tip],
     {cwd:state.worktree, signal, workflowId:state.id});
   if (result.code) throw Error('Cannot fetch PR base');
   if (state.batchId || state.preset || state.reviewBase)

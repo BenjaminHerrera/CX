@@ -4,6 +4,25 @@ const {createHash,randomUUID}=require('node:crypto');
 const digest=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const fullSha=value=>typeof value==='string'&&/^[a-f0-9]{40}$/.test(value);
 const mergeBlocked='Merge confirmed; new evidence needs review before any issue closure';
+// Read raw URLs so user rewrite rules cannot make a different origin look authorized.
+function githubTransport(git, expected, checkPush=false) {
+  const rows=git(['config','--null','--get-regexp','^(remote[.]origin[.](url|pushurl)|url[.].*[.](push)?insteadof)$'])
+    .split('\0').filter(Boolean).map(row=>row.split('\n'));
+  const origins=rows.filter(([key])=>key==='remote.origin.url');
+  const origin=origins[0]?.[1];
+  const repository=/^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([\w-]+\/[\w-][\w.-]*?)(?:\.git)?$/.exec(origin)?.[1];
+  const pushes=rows.filter(([key])=>key==='remote.origin.pushurl');
+  if (!repository || origins.length!==1 || origins[0].length!==2 || (expected && expected!==repository) ||
+      (checkPush && (pushes.length>1 || pushes.some(row=>row.length!==2 || row[1]!==origin))))
+    throw Error('GitHub origin or push URL differs from authorized repository');
+  const url='https://github.com/'+repository+'.git';
+  // Git picks the longest matching prefix. Refuse ties before recording a write.
+  if (rows.some(([key,value])=>key.startsWith('url.') && value===url))
+    throw Error('Conflicting Git URL rewrite for authorized repository');
+  const options=['-c','url.'+url+'.insteadOf='+url,'-c','url.'+url+'.pushInsteadOf='+url,
+    '-c','credential.helper=','-c','credential.helper=!gh auth git-credential'];
+  return {repository,url,options};
+}
 function fingerprintOf({head,title,body,state,base,checks,feedbackGeneration}) {
   return digest({head,title,body,state,base,checks:checks?.generation,feedbackGeneration});
 }
@@ -498,8 +517,8 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
       git(state.worktree,['merge-base','--is-ancestor',state.base,head]);
     }
     if(actual!==head){requireAction(state,'push');if(actual)git(state.worktree,['merge-base','--is-ancestor',actual,head]);
-      const url=git(state.worktree,['remote','get-url','origin']);const allowed=['https://github.com/'+g.repository,'https://github.com/'+g.repository+'.git','git@github.com:'+g.repository+'.git'];if(!allowed.includes(url))throw Error('Origin differs from authorized GitHub repository');
-      await write(state,'push',{head,before:actual},()=>execute(['git','-C',state.worktree,'-c','credential.helper=','-c','credential.helper=!gh auth git-credential','push','--porcelain','origin',head+':refs/heads/'+g.branch],{signal,workflowId:state.id,onSpawn:pid=>{g.intent.pid=pid;save(state);}}).then(r=>{if(r.code)throw Error('Push failed');}));g.expectedRemote=head;save(state);
+      const {url,options}=githubTransport(args=>git(state.worktree,args),g.repository);
+      await write(state,'push',{head,before:actual},()=>execute(['git','-C',state.worktree,...options,'push','--porcelain',url,head+':refs/heads/'+g.branch],{signal,workflowId:state.id,onSpawn:pid=>{g.intent.pid=pid;save(state);}}).then(r=>{if(r.code)throw Error('Push failed');}));g.expectedRemote=head;save(state);
     }
     if(createDraft){requireAction(state,'draft-pr');const body=state.brief.github.body+'\n\n'+marker(state)+'\nCoordinator: '+state.coordinator+'; brief revision '+state.revision+'.';
       await write(state,'draft-pr',{head},()=>api('POST',base(state)+'/pulls',{title:state.brief.github.title,body,head:g.branch,base:g.baseBranch,draft:true}));}
@@ -630,4 +649,4 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
   }
   return {initialize,resumeClosure,postDispatchPlan,postBrief,publishRound,postReview,reconcile,reconcileIntent,advance,finish,api,list,requirements};
 }
-module.exports={closureReview,waitFor,pendingRequirements,closingReferences,validateGitHub,createBackend,ghTransport,parseResponse,GitHubError,NoCommitsError};
+module.exports={githubTransport,closureReview,waitFor,pendingRequirements,closingReferences,validateGitHub,createBackend,ghTransport,parseResponse,GitHubError,NoCommitsError};
