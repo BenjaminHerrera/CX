@@ -171,7 +171,7 @@ def check_application(application):
     if not int(application.get('flags') or 0) & (1 << 18 | 1 << 19):
         problems.append('Turn on "Message Content Intent" on the Bot page.')
     if application.get('bot_public'):
-        problems.append('Turn off "Public Bot" on the Bot page, so that nobody else can add your bot.')
+        problems.append('Turn off "Public Bot" on the Bot page, so that nobody else can add your bot. If Discord refuses, set "Install Link" to None on the Installation page first.')
     return problems
 
 
@@ -182,9 +182,12 @@ def setup(where, arguments):
     if not sys.stdin.isatty():
         raise Problem('Setup needs a terminal')
     print('This connects your own Discord bot to CX on this computer.\n\n'
-          '  1. Open https://discord.com/developers/applications and choose New Application.\n'
-          '  2. On the Bot page, turn on "Message Content Intent" and turn off "Public Bot".\n'
-          '  3. Choose "Reset Token" and copy the token.\n')
+          '  1. In Discord, create a private server that only you use.\n'
+          '  2. Open https://discord.com/developers/applications and choose New Application.\n'
+          '  3. On the Installation page, set "Install Link" to None and save.\n'
+          '  4. On the Bot page, turn on "Message Content Intent", turn off "Public Bot" and save.\n'
+          '  5. Choose "Reset Token" and copy the token.\n\n'
+          'The guide with more details is docs/DISCORD.md.\n')
     token = ''
     if token_file().exists():
         with contextlib.suppress(Problem):
@@ -565,7 +568,7 @@ def start(where, arguments, data_home):
             raise Problem('The bot could not start:\n  ' + '\n  '.join(tail(where, 4)))
         state = call(where, 'status')
         if state and state.get('ready'):
-            print('The bot is running. Open the "menu" channel in Discord.')
+            print('The bot is running. Open the 🔒-menu channel in Discord.')
             return 0
         time.sleep(.2)
     print('The bot is starting, but is not connected yet. Check: cx discord status')

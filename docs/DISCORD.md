@@ -28,9 +28,11 @@ two-factor login: whoever controls it can give commands to your computer.
 1. Create a **private Discord server** that only you use.
 2. Open the [Discord developer portal](https://discord.com/developers/applications)
    and choose **New Application**.
-3. On the **Bot** page, turn on **Message Content Intent**, turn off **Public
-   Bot**, choose **Reset Token** and copy the token.
-4. On your computer, run:
+3. On the **Installation** page, set **Install Link** to **None** and save.
+   Discord refuses to make a bot private while it has an install link.
+4. On the **Bot** page, turn on **Message Content Intent**, turn off **Public
+   Bot** and save. Then choose **Reset Token** and copy the token.
+5. On your computer, run:
 
    ```bash
    cx discord setup
@@ -40,7 +42,7 @@ two-factor login: whoever controls it can give commands to your computer.
    is not in your server yet, it prints a link to add it. Then it offers to
    [dress the bot](#change-how-the-bot-looks) and asks for your first project.
 
-5. Start the bot and open the **menu** channel in Discord:
+6. Start the bot and open the **🔒-menu** channel in Discord:
 
    ```bash
    cx discord start
