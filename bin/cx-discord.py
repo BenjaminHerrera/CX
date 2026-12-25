@@ -245,15 +245,20 @@ def setup(where, arguments):
 
 # Projects
 
+def holds_secrets(path, data_home):
+    """The assistant can read everything in a project. Keep tokens and accounts out of it."""
+    path = Path(path).resolve()
+    return Path.home().resolve().is_relative_to(path) or any(
+        private.is_relative_to(path) or path.is_relative_to(private) for private in (token_file().resolve(), Path(data_home).resolve()))
+
+
 def add_project(config, data_home, given, name=None, agent=None, account=None):
     path = Path(given).expanduser()
     if not path.is_dir():
         raise Problem(f'Not a directory: {given}')
     path = str(path.resolve())
-    # The assistant can read everything in a project. Keep tokens and accounts out of it.
-    for private in (Path.home(), token_file(), Path(data_home)):
-        if private.resolve().is_relative_to(path) or private != Path.home() and Path(path).is_relative_to(private.resolve()):
-            raise Problem('Choose a project directory. This one contains your home directory, or tokens and accounts of CX')
+    if holds_secrets(path, data_home):
+        raise Problem('Choose a project directory. This one contains your home directory, or tokens and accounts of CX')
     projects = [item for item in config.get('projects', []) if item['path'] != path]
     name = name or Path(path).name
     if any(item['name'] == name for item in projects):
@@ -337,7 +342,14 @@ async def serve(where, data_home):
     def log(message):
         print(time.strftime('%Y-%m-%d %H:%M:%S ') + ' '.join(str(message).split())[:600], flush=True)
 
-    config, token = load(where), read_token()
+    def settings():
+        value = load(where)
+        kept = [item for item in value.get('projects') or [] if not holds_secrets(item['path'], data_home)]
+        if len(kept) != len(value.get('projects') or []):
+            log('a project that contains tokens or accounts of CX is ignored')
+        return dict(value, projects=kept)
+
+    config, token = settings(), read_token()
     store, client = Store(where['root']), rest(token)
     bot = Bot(CX, data_home, client, config, store, known_secrets=known_secrets(data_home, token), log=log, cdn=os.environ.get('CX_DISCORD_CDN'))
     gateway = Gateway(token, client, bot.event, log)
@@ -357,7 +369,7 @@ async def serve(where, data_home):
                 ending.set()
                 answer = dict(ok=True)
             elif op == 'reload':
-                config.update(load(where))
+                config.update(settings())
                 paths_now = {item['path'] for item in config['projects']}
                 for channel, record in list(store.state['channels'].items()):
                     if record['project'] not in paths_now:

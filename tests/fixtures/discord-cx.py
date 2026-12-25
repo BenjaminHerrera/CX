@@ -73,6 +73,8 @@ def turn(prompt, identity, say, step, ask, done, agents):
         return done('interrupted' if stopped.is_set() else 'completed')
     elif 'stubborn' in prompt:
         step('ignore everything'); time.sleep(30)
+    elif 'follow-up' in prompt:
+        time.sleep(1); say('First answer.'); send(dict(type='result', subtype='success', is_error=False, result='', queued_turn_count=1)); time.sleep(.5); os._exit(3)
     elif 'background' in prompt:
         say('Started a server.'); done('completed'); send(dict(type='system', subtype='background_tasks_changed', tasks=[dict(task_id='1')])); return
     elif 'files' in prompt:
@@ -120,7 +122,7 @@ else:
     state = dict(id=None, turn=0)
     def ask():
         waiting['7'] = [threading.Event(), None]
-        send(dict(id=7, method='item/commandExecution/requestApproval', params=dict(threadId=state['id'], turnId='t', itemId='i', command='rm -rf build', reason='Clean the build')))
+        send(dict(id=7, method='item/commandExecution/requestApproval', params=dict(threadId=state['id'], turnId='t', itemId='i', command='rm -rf build ' + os.environ.get('CX_TEST_SECRET', ''), reason='Clean the build')))
         waiting['7'][0].wait(20); return (waiting['7'][1] or {}).get('decision', '')
     def work(prompt):
         item = lambda kind, value: send(dict(method='item/' + kind, params=dict(threadId=state['id'], item=value)))

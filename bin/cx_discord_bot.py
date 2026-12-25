@@ -30,6 +30,8 @@ EXPIRY = 7 * 86400
 SLOTS = 48                 # 50 channels per category, minus the menu and one spare
 IDLE_CLOSE = 600
 STOP_WAIT = 10             # Then the assistant is ended
+PATIENCE = 45              # For posts that somebody waits for
+NONCE_VALID = 60           # Discord recognizes a repeated post for a few minutes
 OFFLINE_LIMIT = 900        # Older messages need a confirmation after downtime
 PAGE = 10
 BLUE, GREEN, AMBER, RED, GREY = 0x5865F2, 0x3BA55D, 0xFAA61A, 0xED4245, 0x747F8D
@@ -247,6 +249,9 @@ class Talk:
                 self.driver = None
                 self._unlock()
             await self._check_terminals()
+            if record.get('id') and self.bot.used_elsewhere(record):
+                with contextlib.suppress(DriverError):  # Show it before the reply to a new message.
+                    await self.bot.catch_up(self.channel)
             driver = DRIVERS[record['agent']](self.bot.cx, record['project'], record['account'], self._emit,
                                               identity=record.get('id'), environment=self.bot.environment, log=self.bot.log)
             await self._lock(driver.identity)
@@ -267,8 +272,6 @@ class Talk:
         """Refuse when a terminal has the conversation open, or may have it open."""
         record = self.record
         surely, possibly = await self.bot.terminals(record)
-        cleared = [tuple(item) for item in record.get('cleared') or []]
-        possibly = [item for item in possibly if (item['pid'], item['started']) not in cleared]
         if surely or possibly:
             raise Busy(dict(holder='terminal', surely=surely, possibly=possibly))
 
@@ -297,8 +300,8 @@ class Talk:
             if driver:
                 active = driver.active
                 await driver.close(force=force)
-                if active:
-                    self.events.put_nowait(('done', dict(status='interrupted')))
+                if active and self.channel in self.bot.store.state['channels']:
+                    await self._emit('done', dict(status='interrupted'))
                 if self.channel in self.bot.store.state['channels']:
                     self.record.pop('process', None)
                     self.bot.store.save()
@@ -446,6 +449,16 @@ class Talk:
     # Output from the assistant
 
     async def _emit(self, kind, data):
+        if kind == 'done':
+            # Saved at once: posts can wait for Discord, but this turn is over.
+            sent = [identity for identity, entry in self.pending.items() if entry['state'] == 'sent']
+            finished = sent[:len(sent) - min(len(sent), data.get('queued') or 0)]
+            for identity in finished:
+                self.pending[identity]['state'] = 'answered'  # Until the reply is posted.
+            record = self.record
+            record['used'] = record['own'] = record['shown'] = time.time()
+            self.bot.store.save()
+            data = dict(data, finished=finished)
         self.events.put_nowait((kind, data))
 
     async def _events(self):
@@ -526,12 +539,7 @@ class Talk:
     async def _done(self, data):
         elapsed = time.time() - (self.started or time.time())
         self.bot.workflows_due.set()  # The assistant may have started one.
-        # Save first: whatever happens to the posts, this turn is over.
         record = self.record
-        for identity in [identity for identity, entry in self.pending.items() if entry['state'] == 'sent']:
-            self.pending.pop(identity)
-        record['used'] = record['own'] = time.time()
-        self.bot.store.save()
         self.started = None
         await self._flush(silent=False)
         if data['status'] == 'failed':
@@ -539,7 +547,9 @@ class Talk:
             await self.say('❌ **The assistant stopped with an error.**\n' + text.escape(redact(data.get('error') or 'No details were given.', self.bot.secrets))[:1200])
         elif not self.spoke and elapsed > 5 and data['status'] == 'completed':
             await self.say('✅ Finished.')
-        await self._final_status(data['status'], elapsed)
+        for identity in data['finished']:
+            self.pending.pop(identity, None)
+        await self._final_status(data['status'], elapsed)  # Also saves.
         if record.get('title') and record.get('untitled') and record.get('id'):
             await self.bot.sync_title(self.channel)
         if not any(self.bot.channel_of(item) == self.channel for item in self.bot.rows):
@@ -660,6 +670,7 @@ class Bot:
         self.trouble = ''
         self.closing, self.starting = False, None
         self.open_lock = asyncio.Lock()
+        self.caught_up, self.buffer, self.catching = False, [], {}
         self.set_aside()
         self.failure = None
         self.failed = asyncio.Event()
@@ -680,9 +691,10 @@ class Bot:
                 if name in record:
                     left[name] = record.pop(name)
             pending = record.setdefault('pending', {})
-            sent = [entry['at'] for identity, entry in list(pending.items()) if entry['state'] == 'sent' and pending.pop(identity)]
-            if sent:
-                left['sent'] = min(sent + ([left['sent']] if left.get('sent') else []))
+            for state in ('sent', 'answered'):
+                found = [entry['at'] for identity, entry in list(pending.items()) if entry['state'] == state and pending.pop(identity)]
+                if found:
+                    left[state] = min(found + ([left[state]] if left.get(state) else []))
             if not left:
                 record.pop('recover')
 
@@ -720,13 +732,15 @@ class Bot:
         while True:
             try:
                 return await attempt()
-            except (ConnectionError, Uncertain, RateLimited) as error:
-                if self.closing or not forever and time.time() - began > 45:
+            except (ConnectionError, Uncertain, RateLimited, DiscordError) as error:
+                if isinstance(error, DiscordError) and error.status < 500:
+                    raise  # Discord understood the request and refuses it.
+                if self.closing or not forever and time.time() - began > PATIENCE:
                     raise
                 await asyncio.sleep(error.retry_after if isinstance(error, RateLimited) else delay)
                 delay = min(delay * 2, 20 * self.rest.pause)
-                if delivered and time.time() - began > 60:
-                    with contextlib.suppress(ConnectionError, Uncertain, RateLimited):
+                if delivered and time.time() - began > NONCE_VALID:
+                    with contextlib.suppress(ConnectionError, Uncertain, RateLimited, DiscordError):
                         found = await delivered(began)
                         if found:
                             return found
@@ -844,9 +858,16 @@ class Bot:
                 self.store.save()
                 self.spawn(self.label(channel))
             talk = self.talks.get(channel)
-            if not (talk and talk.driver) and current['updated'] > record.get('used', 0) + 5:
-                self.spawn(self.catch_up(channel, current['updated']))
+            if not (talk and (talk.driver or talk.opening.locked())) and current['updated'] > record.get('shown', record.get('used', 0)) + 5:
+                self.spawn(self.catch_up(channel))
         self.menu_changed()
+
+    def used_elsewhere(self, record):
+        """Whether a terminal may have continued a conversation since Discord last showed it."""
+        last = ConversationFile(self.data_home, record['agent'], record['id']).read()
+        return last.get('holder') == 'terminal' and last.get('opened', 0) >= record.get('shown', 0) or any(
+            item['agent'] == record['agent'] and item['project'] == record['project'] and item['conversation'] in (None, record['id'])
+            and (item['until'] if item['known'] else item['started']) >= record.get('shown', 0) for item in launches(self.data_home / 'conversations'))
 
     async def terminals(self, record):
         """Terminals on this computer that surely or possibly have a conversation open."""
@@ -858,7 +879,10 @@ class Bot:
         if open_ended:
             await self.refresh()  # Only a fresh list tells what that terminal may have changed.
         updated = next((item['updated'] for item in self.rows if item['agent'] == record['agent'] and item['id'] == record['id']), 0)
-        return terminals(found, record['agent'], record['id'], record['project'], updated, record.get('own', 0))
+        surely, possibly = terminals(found, record['agent'], record['id'], record['project'], updated, record.get('own', 0))
+        # What the owner said about a terminal holds until the conversation changes again.
+        cleared = {(pid, started) for pid, started, then in record.get('cleared') or [] if updated <= then + 5}
+        return surely, [item for item in possibly if (item['pid'], item['started']) not in cleared]
 
     # Server setup
 
@@ -889,8 +913,10 @@ class Bot:
                 elif not self.allowed(record['project']):  # Removed while the bot was not running.
                     await self.remove_channel(channel)
                 elif channel not in self.talks:
-                    record['seen'] = channels[channel]['name']
                     self.talks[channel] = Talk(self, channel)
+                    if 'seen' in record:
+                        self.renamed(channel, channels[channel]['name'])  # Perhaps while the bot was not running.
+                    record['seen'] = channels[channel]['name']
             self.menu_changed()
 
     def private(self, channel):
@@ -935,6 +961,7 @@ class Bot:
     async def event(self, name, data):
         if name == 'READY':
             self.user = str(data['user']['id'])
+            self.caught_up = False  # Older messages come first.
             if self.starting:
                 self.starting.cancel()
             self.starting = self.spawn(self.started())
@@ -970,6 +997,9 @@ class Bot:
                     await self.load_accounts()
                     await self.recover()
                 await self.missed()
+                self.caught_up, buffer, self.buffer = True, self.buffer, []
+                for data in buffer:
+                    self.message(data)
                 break
             except (DiscordError, ConnectionError, RateLimited, Uncertain, DriverError, OSError) as error:
                 self.trouble = text.plain(redact(str(error), self.secrets), 300)
@@ -984,6 +1014,8 @@ class Bot:
     async def recover(self):
         """Close what a previous run left open. Never repeat a prompt that an assistant may have."""
         async def one(channel, record):
+            if channel not in self.talks:  # Deleted in the meantime.
+                return
             left = record.get('recover')
             if left:
                 # Each step is dropped when it is done, so that a repeat does not post twice.
@@ -1002,12 +1034,14 @@ class Bot:
                     since = left.pop('sent')
                     self.store.save()
                     if record.get('id'):
-                        self.spawn(self.catch_up(channel, time.time(), since=since, assistant_only=True))
+                        self.spawn(self.catch_up(channel, since=since, title='💾 **Saved before the restart:**'))
+                elif left.get('answered') and record.get('id'):  # Finished, but Discord did not get the reply.
+                    self.spawn(self.catch_up(channel, since=left.pop('answered'), title='💾 **This reply could not be sent before:**'))
                 record.pop('recover', None)
                 self.store.save()
             # These never reached an assistant.
             for identity, entry in list(record.get('pending', {}).items()):
-                if entry['state'] == 'queued':
+                if entry['state'] == 'queued' and channel in self.talks:
                     self.talks[channel].inputs.put_nowait(identity)
 
         await asyncio.gather(*(one(channel, record) for channel, record in list(self.store.state['channels'].items())))
@@ -1029,13 +1063,16 @@ class Bot:
                     continue
                 raise
             for item in sorted(found, key=lambda message: int(message['id'])):
-                self.message(dict(item, guild_id=self.guild))
+                self.message(dict(item, guild_id=self.guild), old=True)
 
-    def message(self, data):
+    def message(self, data, old=False):
         author = data.get('author') or {}
         channel, identity = str(data.get('channel_id')), str(data['id'])
         if (str(data.get('guild_id')) != self.guild or str(author.get('id')) != self.owner or author.get('bot')
                 or data.get('webhook_id') or data.get('type', 0) not in (0, 19)):
+            return
+        if not self.caught_up and not old:
+            self.buffer.append(data)
             return
         record, talk = self.store.state['channels'].get(channel), self.talks.get(channel)
         if record is None or talk is None or int(identity) <= int(record.get('last') or 0):
@@ -1101,6 +1138,8 @@ class Bot:
             return await self._open_channel(agent, project, account, identity, title)
 
     async def _open_channel(self, agent, project, account, identity, title):
+        if not self.allowed(project):
+            raise DriverError('This project is no longer allowed in Discord')
         channels = self.store.state['channels']
         if identity:
             existing = next((channel for channel, record in channels.items() if record['agent'] == agent and record.get('id') == identity), None)
@@ -1111,7 +1150,7 @@ class Bot:
         created = await self.create_channel(dict(name=name, type=0, parent_id=self.store.state['category'], topic=self.topic(agent, project, account, title)))
         channel = created['id']
         channels[channel] = dict(agent=agent, id=identity, project=project, account=account, title=title, name=created['name'],
-                                 seen=created['name'], used=time.time(), last=channel, untitled=not identity, pending={})
+                                 seen=created['name'], used=time.time(), shown=time.time(), last=channel, untitled=not identity, pending={})
         self.store.save()
         self.talks[channel] = Talk(self, channel)
         self.menu_changed()
@@ -1124,7 +1163,7 @@ class Bot:
         channels = self.store.state['channels']
         while len(channels) >= SLOTS:
             idle = sorted((record.get('used', 0), channel) for channel, record in channels.items()
-                          if not record.get('pinned') and not (self.talks.get(channel) and self.talks[channel].busy))
+                          if not record.get('pinned') and not record.get('pending') and not (self.talks.get(channel) and self.talks[channel].busy))
             if not idle:
                 raise DriverError('All channels are in use. Close or unpin one first')
             await self.remove_channel(idle[0][1])
@@ -1184,23 +1223,28 @@ class Bot:
         if batch:
             await self.post(channel, batch, silent=True)
 
-    async def catch_up(self, channel, updated, since=None, assistant_only=False):
-        """Show what was added on the computer since the last use here."""
+    async def catch_up(self, channel, since=None, title='💻 **Continued on your computer:**'):
+        """Show what was added since Discord last showed this conversation."""
+        async with self.catching.setdefault(channel, asyncio.Lock()):
+            await self._catch_up(channel, since, title)
+
+    async def _catch_up(self, channel, since, title):
         record = self.store.state['channels'].get(channel)
-        if not record:
+        if not record or not self.allowed(record['project']):
             return
-        since = since or record.get('used', 0) + 1
-        record['used'] = max(record.get('used', 0), updated)
-        self.store.save()
+        saved, since = since is not None, since if since is not None else record.get('shown', record.get('used', 0)) + 1
+        now = time.time()
         rows = [item for item in (await self.history('messages', agent=record['agent'], id=record['id'], limit=20))['rows']
-                if item['at'] >= since and not (assistant_only and item['role'] == 'user')]
-        if rows and assistant_only:  # Part of it may have been posted before the restart.
-            shown = '\n'.join(message.get('content') or '' for message in await self.rest.request(
+                if item['at'] >= since and not (saved and item['role'] == 'user')]
+        if rows and saved:  # Part of it may have been posted before the restart.
+            posted = '\n'.join(message.get('content') or '' for message in await self.rest.request(
                 'GET', f'/channels/{channel}/messages', query=dict(limit=50)))
-            rows = [item for item in rows if text.convert(redact(item['text'], self.secrets))[0][:300] not in shown]
+            rows = [item for item in rows if text.convert(redact(item['text'], self.secrets))[0][:300] not in posted]
         if rows:
-            await self.post(channel, '💾 **Saved before the restart:**' if assistant_only else '💻 **Continued on your computer:**', silent=True)
+            await self.post(channel, title, silent=not saved)
             await self.show_messages(channel, rows)
+        record['shown'], record['used'] = max(record.get('shown', 0), now), max(record.get('used', 0), *[item['at'] for item in rows], 0)
+        self.store.save()
 
     # Titles
 
@@ -1274,11 +1318,15 @@ class Bot:
 
     # Menu
 
+    def shown(self, item):
+        """A project can be removed at any time, also between two refreshes."""
+        return self.allowed(item['path']) if item.get('path') else bool(self.config.get('unknown'))
+
     def visible(self):
         words = self.view['query'].lower().split()
         rows = []
         for item in self.rows:
-            if bool(item.get('archived')) != self.view['archived']:
+            if bool(item.get('archived')) != self.view['archived'] or not self.shown(item):
                 continue
             haystack = (item['name'] + ' ' + self.project_name(item.get('path') or '') + ' ' + item['agent']).lower()
             if all(word in haystack for word in words):
@@ -1387,14 +1435,14 @@ class Bot:
 
     def find(self, value):
         agent, _, identity = value.partition(':')
-        found = next((item for item in self.rows if item['agent'] == agent and item['id'] == identity), None)
+        found = next((item for item in self.rows if item['agent'] == agent and item['id'] == identity and self.shown(item)), None)
         if not found:
             raise DriverError('This conversation is no longer in the list. Refresh the menu')
         return found
 
     async def suggest(self, act):
         query = str(act.options().get('conversation') or '').lower().split()
-        found = [item for item in self.rows if all(word in (item['name'] + ' ' + self.project_name(item.get('path') or '')).lower() for word in query)]
+        found = [item for item in self.rows if self.shown(item) and all(word in (item['name'] + ' ' + self.project_name(item.get('path') or '')).lower() for word in query)]
         await act.respond(8, dict(choices=[dict(name=text.plain(('📦 ' if item.get('archived') else '') + item['name'] + ' · ' + (self.project_name(item.get('path') or '') or 'unknown'), 100),
                                                 value=f'{item["agent"]}:{item["id"]}') for item in found[:25]]))
 
@@ -1682,7 +1730,7 @@ class Bot:
         surely, possibly = await self.terminals(record)
         if surely:
             raise DriverError('A terminal has this conversation open. Close it there, or take over')
-        record['cleared'] = [[item['pid'], item['started']] for item in possibly]
+        record['cleared'] = (record.get('cleared') or [])[-20:] + [[item['pid'], item['started'], time.time()] for item in possibly]
         self.store.save()
         await act.update('✅ Continuing here.')
         talk.release_held()
@@ -1691,7 +1739,10 @@ class Bot:
         record, talk = self.store.state['channels'][channel], self.talks[channel]
         await act.update('💻 Ending the session on your computer…')
         surely, possibly = await self.terminals(record)
-        chosen = surely or (possibly if len(possibly) == 1 else [])
+        chosen = surely or possibly
+        if not surely and len(possibly) > 1:
+            await talk._explain_busy(dict(holder='terminal', possibly=possibly), False)
+            return
         for item in chosen:
             await asyncio.to_thread(self.end_terminal, item['pid'], item['started'])
         lock = ConversationFile(self.data_home, record['agent'], record['id'])
@@ -1797,7 +1848,9 @@ class Bot:
             if delivery is None:
                 raise DriverError('The assistant is not running')
             await asyncio.wait_for(delivery, 30)
-        except (DriverError, OSError, asyncio.TimeoutError) as error:
+        except asyncio.TimeoutError:
+            content = content[:1500] + '\n⚠️ CX does not know whether the assistant got this answer.'
+        except (DriverError, OSError) as error:
             content = content[:1500] + '\n⚠️ The assistant did not get this answer. ' + text.escape(text.plain(redact(str(error), self.secrets), 200))
         if card['message']:
             await self.edit(card['channel'], card['message'], content, [], forever=True)
@@ -1871,7 +1924,7 @@ class Bot:
         if thread:
             parts, files = text.messages(redact(content, self.secrets))
             for index, part in enumerate(parts):
-                await self.post(thread['id'], part, files=files[:10] if index == len(parts) - 1 else None, silent=True)
+                await self.post(thread['id'], part, files=files[:10] if index == len(parts) - 1 else None, silent=True, forever=True)
 
     # Workflows
 

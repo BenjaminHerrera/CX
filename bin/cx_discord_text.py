@@ -5,6 +5,7 @@ import unicodedata
 LIMIT = 1950  # Discord accepts 2,000 characters. Keep room for a reopened fence.
 FENCE = re.compile(r'^( {0,3})(`{3,}|~{3,})\s*([^\s`]*)[^`]*$')
 INLINE_CODE = 1500
+LINK = re.compile(r'\[([^\]\n]+)\]\(\s*<?(https?://[^\s)>]+)>?(?:\s+(?:"[^"\n]*"|\'[^\'\n]*\'))?\s*\)', re.I)
 EXTENSIONS = dict(python='py', javascript='js', typescript='ts', bash='sh', shell='sh', markdown='md', text='txt', console='txt', yaml='yml')
 
 
@@ -40,7 +41,7 @@ def honest_link(match):
     """Show the target of a link whose text looks like another address."""
     label, target = match[1], match[2]
     looks = re.search(r'https?://|www\.|\b[a-z0-9-]+\.(?:com|org|net|io|dev|app|gov|edu|ai|co)\b', label, re.I)
-    host = lambda value: re.sub(r'^https?://', '', value.strip('` ')).split('/')[0].removeprefix('www.').lower()
+    host = lambda value: re.sub(r'^https?://', '', value.strip('` ').lower()).split('/')[0].removeprefix('www.')
     return f'{label} (<{target}>)' if looks and host(label) != host(target) else match[0]
 
 
@@ -79,7 +80,7 @@ def convert(text):
             line = ''
         # The container path of the project means nothing on a phone.
         line = re.sub(r'(?<![\w/.-])/workspace/main/(?=[\w.])', '', line)
-        output.append(re.sub(r'\[([^\]\n]+)\]\((https?://[^)\s]+)\)', honest_link, line))
+        output.append(LINK.sub(honest_link, line))
         index += 1
     return re.sub(r'\n{3,}', '\n\n', '\n'.join(output)).strip(), files
 

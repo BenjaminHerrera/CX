@@ -76,9 +76,14 @@ Without `--agent` and `--account` you choose them for each new conversation.
 Removing a project also removes its channels. The conversations stay in CX.
 
 The menu hides conversations of all other projects and says how many it hides.
-CX knows the project of every conversation that you start or open in a terminal from
-this version on. It does not know the project of older ones. Setup asks whether to
-list them too. If you say yes, you choose the project when you open one.
+CX knows the project of conversations that you start or open in a terminal from this
+version on. Close terminals that you started before the upgrade, because the bot
+cannot see them. If terminals of two projects ran when a conversation began, CX does
+not guess. Open such a conversation once from [Sessions](SESSIONS.md), and it
+appears in the menu.
+
+Setup asks whether to list older conversations too. If you say yes, you choose the
+project when you open one.
 
 You cannot add your home directory, or a directory with the tokens and accounts of
 CX.
@@ -148,7 +153,8 @@ A conversation is open in one place at a time.
   closes it if it is idle or waits for your answer. While the assistant works, CX
   refuses to open it.
 
-The channel shows what you added on the computer.
+The channel shows what you added on the computer, at the latest when you write the
+next message there.
 
 Inside a terminal you can switch to another conversation, for example with `/resume`.
 CX cannot see which one. If a conversation changed while such a terminal was

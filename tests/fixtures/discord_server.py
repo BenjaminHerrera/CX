@@ -243,7 +243,7 @@ class Discord:
     # What the owner does
 
     def write(self, channel, content, user=OWNER, at=None, **extra):
-        message = dict(id=self.snowflake(at), channel_id=channel, content=content, author=dict(id=user), attachments=[], type=0, **extra)
+        message = dict(dict(id=self.snowflake(at), channel_id=channel, content=content, author=dict(id=user), attachments=[], type=0), **extra)
         self.messages[channel].append(message)
         self.dispatch('MESSAGE_CREATE', dict(message, guild_id=GUILD))
         return message

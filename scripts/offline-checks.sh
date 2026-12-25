@@ -120,7 +120,13 @@ if group workflow-menu; then
 fi
 
 if group discord; then
-  python3 -B tests/discord_bot.py
+  # Independent groups. Each one uses its own local Discord.
+  pids=()
+  for suite in Conversations Reliability Menu Commands Parts Frames; do
+    python3 -B tests/discord_bot.py "$suite" &
+    pids+=($!)
+  done
+  for pid in "${pids[@]}"; do wait "$pid"; done
 fi
 
 if group native; then

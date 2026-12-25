@@ -165,14 +165,14 @@ def launches(root):
             began = None if item['ended'] else process_start(int(item['pid']))
             # The launcher starts before its note. A later process reuses the ID.
             running = began is not None and began <= item['started'] + 2
-            # Without an end, the launcher was killed hard. Nothing is matched to it.
+            # Without an end, the launcher was killed hard. When it ended is unknown.
             found.append(dict(agent=item['agent'], project=item['project'], account=item['account'], pid=int(item['pid']), started=item['started'],
-                              conversation=item.get('conversation'), running=running, until=item['ended'] or (time.time() if running else item['started'])))
+                              conversation=item.get('conversation'), running=running, known=running or bool(item['ended']), until=item['ended'] or (time.time() if running else item['started'] + 7 * 86400)))
     return found
 
 
 def match_launch(found, agent, created):
-    """Where a conversation began, if every terminal that ran then agrees."""
+    """Where a conversation began, if every terminal that may have run then agrees."""
     ran = [item for item in found if item['agent'] == agent and item['started'] - 1 <= created <= item['until'] + 1]
     return ran[0] if len({(item['project'], item['account']) for item in ran}) == 1 else None
 
@@ -343,10 +343,11 @@ class Driver:
             self.active = True
             await self.emit('working', {})
 
-    async def finish(self, status, error=None):
+    async def finish(self, status, error=None, queued=0):
+        """queued: messages of the owner that the assistant takes up next."""
         self.last_used = time.monotonic()
         self.active = False
-        await self.emit('done', dict(status=status, error=error))
+        await self.emit('done', dict(status=status, error=error, queued=queued))
 
     async def close(self, force=False, wait=15):
         """Ends an idle process normally. Force also ends one that still works."""
@@ -360,8 +361,10 @@ class Driver:
             if not await self._gone(2 if force else wait):
                 with contextlib.suppress(ProcessLookupError, PermissionError):
                     os.killpg(process.pid, signal.SIGTERM)
-                if not await self._gone(8):
-                    await asyncio.to_thread(end_container, process.pid, self.started, 0)
+                await self._gone(5)
+                # The launcher can be gone while a container that ignores the signal runs on.
+                await asyncio.to_thread(end_container, process.pid, self.started, 2)
+                if not await self._gone(5):
                     with contextlib.suppress(ProcessLookupError, PermissionError):
                         os.killpg(process.pid, signal.SIGKILL)
                     await self._gone(5)
@@ -452,12 +455,13 @@ class ClaudeDriver(Driver):
                 if name:
                     await self.emit('agent', dict(agent=block['tool_use_id'], name=name, state='ended'))
         elif kind == 'result':
+            queued = value.get('queued_turn_count') or 0
             if self.interrupted:
-                await self.finish('interrupted')
+                await self.finish('interrupted', queued=queued)
             elif value.get('is_error'):
-                await self.finish('failed', shorten(value.get('result') or '; '.join(map(str, value.get('errors') or [])) or subtype, 600))
+                await self.finish('failed', shorten(value.get('result') or '; '.join(map(str, value.get('errors') or [])) or subtype, 600), queued)
             else:
-                await self.finish('completed')
+                await self.finish('completed', queued=queued)
             self.interrupted = False
 
     @staticmethod
