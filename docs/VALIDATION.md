@@ -23,7 +23,7 @@ works against GitHub. For setup and the authentication command, see
 documentation checks, and [GitHub CI](https://github.com/BenjaminHerrera/CX/actions/runs/45327103195/job/138219219653).
 The simulated SSH tests cover login and startup prompts, automatic menu and
 assistant launch, manual fallback, and keeping the current directory in nested
-Bash. The native connection fixture used Codex 0.172.0 and Claude Code 2.1.358
+Bash. The native connection fixture used Codex 0.172.0 and Claude Code 2.1.323
 against loopback providers. Repeated probes preserved fixture history, and a
 provider rejection produced a redacted error.
 
@@ -73,7 +73,7 @@ built image. See
 **Docker verification: passed (owner-confirmed).** The owner confirmed that
 `./scripts/verify-mcp-image.sh --build` passed after PR review, satisfying the
 Docker image and packaged-startup verification gate for CX-13. The recorded
-Docker-host run used Codex 0.171.0 and Claude Code 2.1.358.
+Docker-host run used Codex 0.171.0 and Claude Code 2.1.323.
 
 The passing script covers:
 
@@ -94,7 +94,7 @@ those review limitations are separate from the confirmed Docker-host result.
 
 The Docker test packages reported CX 2.1.1 with the CX-13 fix applied.
 For v2.1.2, `CX_NATIVE_MCP=1 node tests/native-history.mjs` passed with Codex
-0.171.0 and Claude Code 2.1.358. Both native clients advertised `ssh_status`
+0.171.0 and Claude Code 2.1.323. Both native clients advertised `ssh_status`
 to a loopback model simulator, called the actual source adapter, and returned
 the simulated Unix-socket bridge's response. Each client sent exactly one
 status request. The fixture uses disposable homes and synthetic API keys.
@@ -126,7 +126,7 @@ histories and no model requests. The native protocol schema accepts
 fixture archives, restarts its history client, unarchives, and compares UUID,
 title and transcript contents. Claude archive fixtures preserve transcript
 and native index bytes and verify CX-owned metadata across a fresh helper.
-Claude Code 2.1.358 is the configured image baseline.
+Claude Code 2.1.323 is the configured image baseline.
 
 Run the focused checks from the implementation checkout:
 
