@@ -142,8 +142,9 @@ repository permissions. It does not publish the wiki or store a publishing token
 ## 🚀 Release Checklist
 
 1. Review the diff and working tree. Confirm intended scope and license status.
-2. Run relevant offline suites and applicable live checks. Document unverified
-   environments and skipped checks in release notes.
+2. Run relevant offline suites and applicable live checks. Build the image and
+   run `scripts/verify-native.sh`: CI has no Codex or Claude, so it skips these
+   suites. Document unverified environments and skipped checks in release notes.
 3. Set `VERSION`, update the MCP package version/lockfile when applicable, move
    `Unreleased` notes into a dated release, and update current-version examples.
 4. Run `./scripts/package.sh`, then `(cd dist && sha256sum -c SHA256SUMS)`.

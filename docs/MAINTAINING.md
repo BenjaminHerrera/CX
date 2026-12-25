@@ -83,6 +83,20 @@ Moving either pin is a separate change that updates the gates together and
 reruns the actual native suites (`CX_NATIVE_WORKFLOW=1 tests/workflow-native.cjs`
 and both native-dispatch harnesses) on the new version.
 
+<a id="native-workflow-suites"></a>
+
+## 🤖 Native Workflow Suites
+
+```bash
+scripts/verify-native.sh
+```
+
+This runs five suites with the real Codex and Claude programs of the built image.
+They cover workflow runs and the delivery of results to a conversation. Synthetic
+profiles and a loopback provider replace accounts and models. CI skips them, so
+run them before a release and after a change to launch options, the image or the
+pinned CLI versions. It takes two to three minutes.
+
 <a id="live-docker-verification"></a>
 
 ## 🐳 Live Docker Verification
