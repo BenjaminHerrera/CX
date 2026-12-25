@@ -134,14 +134,19 @@ Cached counts are separate and unknown counts contribute nothing. Running
 work can exceed the budget. Neither guard cancels a running child. Use
 `list --batch ID` or `watch --batch ID` to see skipped issues and reasons.
 
-When a sibling merges, each running workflow with an open PR checks
-the new default branch, including while waiting on CI. CX merges the
-updated commit locally and uses the ordinary checks, push, review and
-exact-head CI gates again. If GitHub still reports the previous PR base,
-CX releases the merge lock and refreshes the PR before continuing. A
-clean update gets a new review number without using a correction round.
-Conflicts go to a bounded implementation
-round. An exhausted correction budget requires an owner decision.
+For open PRs authorized to merge, CX reads the current base branch tip
+even while waiting for CI. The PR's reported base SHA can stay fixed after
+someone merges another PR. Batch and single-issue workflows merge the
+updated tip locally, repeat local checks, push, and require fresh review
+and CI on the new head. This works with or without a rule requiring
+up-to-date branches. A manual brief needs push authorization to update
+the PR. CX checks the tip again before merging, under the batch merge
+lock for scheduler-managed PRs.
+
+Each PR allows ten catch-up attempts before CX asks the owner how to
+proceed. A clean update gets a new review number without using a correction
+round. Conflicts go to a bounded implementation round. An exhausted
+correction budget requires an owner decision.
 
 Use `cx-workflow cancel BATCH_ID` to stop admission and request child
 cancellation. Check individual workflow status for interrupted actions

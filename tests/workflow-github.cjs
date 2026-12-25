@@ -26,7 +26,7 @@ function fixture({existing=true,head=a,requestMerge,checkpoint}={}){
    if(pathname.endsWith('/actions/runs/50/jobs'))return response(200,{jobs:[{id:101,name:'ci',head_sha:world.remote,run_id:50,status:'completed',conclusion:'success',...world.job}]});
    if(pathname.endsWith('/check-runs'))return response(200,{check_runs:[{id:100,name:'ci',app:{id:world.checkApp},head_sha:world.remote,status:world.checkStatus,conclusion:world.checkConclusion,started_at:'2026-01-01T00:00:00Z'}]});
    if(pathname.endsWith('/actions/runs'))return response(200,{workflow_runs:[...(world.withPush?[{id:51,workflow_id:1,event:"push",head_sha:world.remote,status:"completed",conclusion:"success"}]:[]),{id:50,workflow_id:1,event:world.event||"pull_request",run_attempt:world.attempt,head_sha:world.remote,status:world.runStatus,conclusion:world.runConclusion}]});
-   if(pathname.endsWith('/pulls/7'))return response(200,{number:7,node_id:'PR_fixture',html_url:'https://github.com/owner/repo/pull/7',head:{sha:world.prHeads?.shift()??world.remote,ref:'feature/task',repo:{full_name:'owner/repo'}},base:{ref:'main',sha:world.merged?(world.commit||c):(world.prBase||b)},body:world.body,title:world.title,draft:world.draft,state:world.merged?'closed':'open',merged:world.merged,merge_commit_sha:world.merged?(world.commit||c):null,mergeable_state:'clean'});
+   if(pathname.endsWith('/pulls/7'))return response(200,{number:7,node_id:'PR_fixture',html_url:'https://github.com/owner/repo/pull/7',head:{sha:world.prHeads?.shift()??world.remote,ref:'feature/task',repo:{full_name:'owner/repo'}},base:{ref:'main',sha:world.merged?(world.commit||c):(world.prBase||b)},body:world.body,title:world.title,draft:world.draft,state:world.merged?'closed':'open',merged:world.merged,merge_commit_sha:world.merged?(world.commit||c):null,mergeable_state:world.strict && world.tip!==(world.includesTip||world.prBase||b)?'behind':'clean'});
    if(pathname.endsWith('/pulls'))return response(200,world.pr?[{number:7,body:world.body}]:[]);
    if(pathname.endsWith('/issues/25'))return response(200,{state:world.issueClosed?'closed':'open'});
    if(pathname.includes('/merge-async/')){if(world.async==='merged')world.merged=true;return response(200,{status:world.async,details:{uuid,expected_head_sha:world.remote,bypass_rules:world.bypassRules===true}});}
@@ -40,7 +40,7 @@ function fixture({existing=true,head=a,requestMerge,checkpoint}={}){
   }
   throw Error('Unexpected fake GitHub operation '+method+' '+url);
  }
- const execute=async()=>{assert(state.github.intent);world.pushes++;world.remote=world.local;if(world.pendingPush){world.checkStatus='in_progress';world.checkConclusion=null;}if(world.throwPush)throw Error('lost push response');return {code:0,out:''};};
+ const execute=async()=>{assert(state.github.intent);world.pushes++;world.includesTip=state.reviewBase;world.remote=world.local;if(world.pendingPush){world.checkStatus='in_progress';world.checkConclusion=null;}if(world.throwPush)throw Error('lost push response');return {code:0,out:''};};
  const backend=createBackend({requestMerge,request,execute,git,save,journal(s,kind,data){(world.events||=[]).push({kind,data});},enqueue,redact:text=>text});
  const approve=()=>backend.advance(state,{head:world.local,completeIssue:state.brief.github.completeIssue===true},{role:'coordinator',localAccept(s,d,h){assert.equal(d.head,h);assert(!s.pending.length);s.accepted={head:h,revision:s.revision,coordinator:s.coordinator};s.status='completed';}});
  const consume=()=>{state.pending=[];state.active={phase:'review'};};
@@ -132,7 +132,7 @@ async function remoteCrashFixture(kind,boundary,options={}){
   state.report = 'Full offline checks and PR CI remain pending.';
   state.pending=[{key:'retained-observation',event:{event:'review',deliveryId:'retained-observation',data:{body:'RETAIN_REMOTE_CONTEXT'}}}];state.seen=['retained-observation'];if(options.pending===false){state.pending=[];state.seen=[];}
   const directory=path.join(home,state.id);fs.mkdirSync(directory,{mode:0o700});config={kind,boundary,repo,git:realGit,head,control,world:path.join(dir,'world.json'),calls:path.join(dir,'calls.jsonl'),native:path.join(dir,'native.jsonl'),stateFile:path.join(directory,'state.json')};fixtureAtomic(process.env.CX_REMOTE_FIXTURE,config);fixtureAtomic(config.stateFile,state);fixtureAtomic(path.join(control,'view.json'),{});fs.writeFileSync(path.join(dir,'signal'),'baseline');
-  f.world.remote=kind==='push'?base:head;f.world.draft=kind==='ready';f.world.async=options.async||'immediate';fixtureAtomic(config.world,{...f.world,saves:[]});
+  f.world.tip=state.base;f.world.remote=kind==='push'?base:head;f.world.draft=kind==='ready';f.world.async=options.async||'immediate';fixtureAtomic(config.world,{...f.world,saves:[]});
   for(const cli of ['git','gh','codex']){const executable=path.join(bin,cli);fs.writeFileSync(executable,`#!/usr/bin/env node\nrequire(${JSON.stringify(__filename)}).remoteTransport(${JSON.stringify(cli)},process.argv.slice(2)).catch(error=>{console.error(error.message);process.exitCode=42;});\n`,{mode:0o700});const guard=spawnSync(executable,['--version'],{encoding:'utf8'});assert.equal(guard.status,0,guard.error?.message||guard.signal||guard.stderr);assert.match(guard.stdout,/remote-crash-fixture/);}
   if(boundary==='review-only')return {config,state,read,lines,cleanup,runtime};
   if(boundary==='wait'){
@@ -234,21 +234,25 @@ await test('recovered FIFO grants require catch-up, local checks, push, CI and f
   assert.equal(await queue[0](),true);
   assert.equal(first.state.github.merge.commit,tip);
   batch.plan[0].outcome='merged';
+  second.world.strict=true;
   second.world.tip=tip;
   assert.equal(await later,false);
   assert(!second.world.merged);
   const {state,world,backend}=second;
-  assert.equal(state.github.staleBase,base);
+  assert.equal(state.github.snapshot.base,tip);
+  assert.equal(state.github.snapshot.mergeable,'behind');
   assert.equal(state.github.mergeRequest,undefined);
   assert.equal(state.accepted,null);
   assert.equal(state.github.review,null);
-  assert.equal(state.status,'waiting');
+  assert.equal(state.status,'ready');
   assert(!world.requests.some(r=>r.method==='PUT'));
-  await backend.reconcile(state);
-  assert.equal(state.github.staleBase,base);
-  world.prBase=tip;
+  // Resume a wait persisted by an older consumer with a frozen PR base.
+  state.github.staleBase=state.github.snapshot.base=base;
+  state.status='waiting';
   await backend.reconcile(state);
   assert.equal(state.github.staleBase,undefined);
+  assert.equal(state.github.snapshot.base,tip);
+  assert.equal(world.prBase,base);
   const worktree=path.join(home,'checkout');
   git('worktree','add','-q','--detach',worktree,head);
   Object.assign(state,{base,worktree,preset:{plan:{stopAt:'merge'},rounds:1}});
@@ -271,6 +275,60 @@ await test('recovered FIFO grants require catch-up, local checks, push, CI and f
   assert.equal(state.accepted.github.head,world.local);
   assert.equal(await queue[2](),true);
   assert.equal(state.github.merge.head,world.local);
+ }finally{delete process.env.CX_WORKFLOW_HOME;fs.rmSync(home,{recursive:true,force:true});}
+});
+await test('external base updates during catch-up use the live branch with and without strict rules',async()=>{
+ const fs=require('node:fs'),path=require('node:path'),{execFileSync}=require('node:child_process');
+ const runtime=require('../container/cx-workflow');
+ const home=fs.mkdtempSync(path.join(require('node:os').tmpdir(),'cx-external-'));
+ process.env.CX_WORKFLOW_HOME=home;
+ try{
+  const git=(...args)=>execFileSync('git',args,{cwd:home,encoding:'utf8'}).trim();
+  git('init','-q');git('config','user.name','Fixture');git('config','user.email','fixture@example.invalid');
+  git('remote','add','origin','https://github.com/owner/repo.git');
+  git('commit','--allow-empty','-qm','Base');
+  const base=git('rev-parse','HEAD');
+  const tip=git('commit-tree','HEAD^{tree}','-p',base,'-m','Another batch');
+  const next=git('commit-tree','HEAD^{tree}','-p',tip,'-m','Human merge');
+  git('commit','--allow-empty','-qm','Implementation');
+  const head=git('rev-parse','HEAD');
+  for(const mode of ['single','batch','manual','unauthorized','limit']){
+   const f=fixture({head}),{state,world,backend}=f;
+   const worktree=path.join(home,mode);
+   fs.mkdirSync(path.join(home,state.id));
+   git('worktree','add','-q','--detach',worktree,head);
+   Object.assign(state,{base,worktree,status:'waiting',corrections:0});
+   if(mode==='batch')state.batchId=randomUUID();
+   if(['single','batch'].includes(mode))state.preset={rounds:1,review:{head},plan:{stopAt:'merge'}};
+   if(mode==='unauthorized')state.brief.actions=['implement','merge'];
+   Object.assign(world,{prBase:base,tip,strict:mode!=='batch'});
+   await backend.reconcile(state);
+   assert.equal(state.github.snapshot.mergeable,world.strict?'behind':'clean');
+   if(mode==='limit')state.github.catchUps=10;
+   const fetch=async()=>{world.tip=next;return {code:0};};
+   await runtime.catchUp(state,undefined,fetch);
+   if(['unauthorized','limit'].includes(mode)){
+    assert.equal(state.status,'blocked');
+    assert.match(state.error,mode==='limit'?/limit reached/:/Authorize push/);
+    assert.equal(git('-C',worktree,'rev-parse','HEAD'),head);
+    continue;
+   }
+   assert.equal(git('-C',worktree,'rev-parse','HEAD^2'),tip);
+   await backend.reconcile(state);
+   await runtime.catchUp(state,undefined,fetch);
+   world.local=git('-C',worktree,'rev-parse','HEAD');
+   assert.equal(git('-C',worktree,'rev-parse','HEAD^2'),next);
+   assert.equal(state.github.catchUps,2);
+   assert.equal(state.corrections,0);
+   assert.equal(world.prBase,base);
+   if(mode==='batch')continue;
+   f.consume();
+   assert.equal(await f.approve(),false);
+   assert.equal(world.pushes,1);
+   f.consume();
+   assert.equal(await f.approve(),true);
+   assert.equal(state.github.merge.head,world.local);
+  }
  }finally{delete process.env.CX_WORKFLOW_HOME;fs.rmSync(home,{recursive:true,force:true});}
 });
 await test('killed batch merge owners fence uncertain writes and reconcile acknowledgements once',async()=>{
@@ -728,7 +786,7 @@ await test('runtime resumes an async merge across a forced stale transport write
  try{
  git(['init','-q']);git(['config','user.name','Fixture']);git(['config','user.email','fixture@example.invalid']);fs.writeFileSync(path.join(repository,'source'),'fixture');git(['add','source']);git(['commit','-qm','Initial']);git(['branch','-m','feature/task']);const head=git(['rev-parse','HEAD']);
  const home=path.join(dir,'private'),bin=path.join(dir,'bin');fs.mkdirSync(home,{mode:0o700});fs.mkdirSync(bin);process.env.CX_WORKFLOW_HOME=home;process.env.CX_AGENT='codex';process.env.CX_TEST_GITHUB_WORLD=path.join(dir,'world.json');process.env.CX_TEST_GITHUB_RUNTIME=path.join(dir,'runtime-file');process.env.CX_TEST_NATIVE_CALLS=path.join(dir,'calls');process.env.CX_TEST_GITHUB_CONTROL=control;
- const f=fixture({head});f.state.base=head;f.state.worktree=repository;f.state.brief.platform='codex';f.state.brief.checks=[];if(cancelIdle||cancelPending){f.state.brief.actions.push('close-issue');f.state.brief.github.completeIssue=true;}f.state.brief.watch=['file','--path',path.join(dir,'signal'),'--interval','10','--debounce','0'];f.state.identity=runtime.captureIdentity('codex');f.state.status=quiet?'waiting':'ready';f.state.next='review';f.state.corrections=0;f.state.active=null;
+ const f=fixture({head});f.world.tip=f.state.base=head;f.state.worktree=repository;f.state.brief.platform='codex';f.state.brief.checks=[];if(cancelIdle||cancelPending){f.state.brief.actions.push('close-issue');f.state.brief.github.completeIssue=true;}f.state.brief.watch=['file','--path',path.join(dir,'signal'),'--interval','10','--debounce','0'];f.state.identity=runtime.captureIdentity('codex');f.state.status=quiet?'waiting':'ready';f.state.next='review';f.state.corrections=0;f.state.active=null;
  const stateDirectory=path.join(home,f.state.id);fs.mkdirSync(stateDirectory,{mode:0o700});const stateFile=path.join(stateDirectory,'state.json');fs.writeFileSync(process.env.CX_TEST_GITHUB_RUNTIME,stateFile);fs.writeFileSync(path.join(dir,'signal'),'baseline');
  f.world.async='pending';fs.writeFileSync(process.env.CX_TEST_GITHUB_WORLD,JSON.stringify({...f.world,saves:[]}));
  const fixturePath=__filename;

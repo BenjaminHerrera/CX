@@ -1431,24 +1431,45 @@ async function prepareIssue(state, backend, signal) {
 
 async function catchUp(state, signal, executeGit = execute) {
   const g = state.github, tip = g.snapshot?.base;
-  if (!state.implemented || state.next === 'implement' || g.intent || g.merge ||
+  if ((!state.implemented && !state.reviewOnlyHead) || state.next === 'implement' || g.intent || g.merge ||
       !g.pr || g.snapshot?.state !== 'open' || !tip || tip === (state.reviewBase || state.base)) return;
   if (!/^[a-f0-9]{40}$/.test(tip) || git(state.worktree,['status','--porcelain']))
-    throw Error('Batch update requires a clean worktree and exact base');
+    throw Error('PR update requires a clean worktree and exact base');
   const head = git(state.worktree,['rev-parse','HEAD']);
+  // Manual briefs may start on the PR head itself. A base already
+  // incorporated into that head requires neither a fetch nor a push.
+  if (!state.preset && !state.batchId &&
+      spawnSync('git',['-C',state.worktree,'merge-base','--is-ancestor',tip,head]).status === 0) {
+    state.reviewBase = tip;
+    return;
+  }
+  if (!state.brief.actions.includes('push')) {
+    state.status = 'blocked';
+    state.error = 'The base branch moved. Authorize push in the brief to update this PR?';
+    save(state);
+    return;
+  }
   const origin = git(state.worktree,['remote','get-url','origin']);
   if (!['https://github.com/','git@github.com:'].flatMap(prefix =>
       [prefix + g.repository, prefix + g.repository + '.git']).includes(origin))
-    throw Error('Batch origin changed');
+    throw Error('PR origin changed');
   const result = await executeGit(['git','-c','credential.helper=','-c','credential.helper=!gh auth git-credential',
     'fetch','--no-tags','--no-write-fetch-head','origin',tip],
     {cwd:state.worktree, signal, workflowId:state.id});
-  if (result.code) throw Error('Cannot fetch batch base');
-  git(state.worktree,['merge-base','--is-ancestor',state.base,tip]);
+  if (result.code) throw Error('Cannot fetch PR base');
+  if (state.batchId || state.preset || state.reviewBase)
+    git(state.worktree,['merge-base','--is-ancestor',state.reviewBase || state.base,tip]);
   if (git(state.worktree,['merge-base',tip,head]) === tip) {
     state.reviewBase = tip;
     return;
   }
+  if ((g.catchUps || 0) >= 10) {
+    state.status = 'blocked';
+    state.error = 'PR catch-up limit reached after 10 updates. How should CX proceed?';
+    save(state);
+    return;
+  }
+  g.catchUps = (g.catchUps || 0) + 1;
   state.accepted = g.review = null;
   delete g.mergeRequest;
   state.checks = [];
@@ -1475,7 +1496,8 @@ async function catchUp(state, signal, executeGit = execute) {
   }
   state.currentHead = git(state.worktree,['rev-parse','HEAD']);
   state.reviewBase = tip;
-  if (state.preset.review) {
+  if (!state.implemented) state.reviewOnlyHead = state.currentHead;
+  if (state.preset?.review) {
     state.preset.rounds++;
     state.preset.cleanUpdates = (state.preset.cleanUpdates || 0) + 1;
     delete state.preset.review;
@@ -1576,7 +1598,7 @@ async function run(id, requestMerge) {
         generation = requestMerge.generation;
         githubDirty = true;
       }
-      if(backend&&(githubDirty||Date.now()-lastGitHubRead>=(state.github.staleBase ? 5000 : 120000))){
+      if(backend&&(githubDirty||Date.now()-lastGitHubRead>=120000)){
         githubDirty=false;
         if(state.github.intent?.kind==='merge'&&state.github.intent.request)await backend.finish(state,{role:'coordinator'});
         else await backend.reconcile(state);
@@ -1584,10 +1606,10 @@ async function run(id, requestMerge) {
         if(state.github.review&&!state.pending.length&&state.status==='waiting'&&!terminal.has(state.status))await backend.finish(state,{role:'coordinator'});
       }
       if(terminal.has(state.status) || pauseIfExpired())break;
-      if (requestMerge?.parallel && !state.github.staleBase) await catchUp(state, stop.signal);
+      if (backend && state.brief.actions.includes('merge')) await catchUp(state, stop.signal);
       if(terminal.has(state.status) || pauseIfExpired())break;
       if(watchFailure&&!(backend&&['merged','closed'].includes(state.github.watchEnd))) throw Error('Watcher stopped or event delivery failed; reconcile event source');
-      if(state.github?.staleBase || (state.status==='waiting' && !state.pending.length)) {
+      if(state.status==='waiting' && !state.pending.length) {
         if(!watcher||watchFailure) {state.status='waiting-for-user';break;}
         await new Promise(resolve=>{wake=resolve;const timer=setTimeout(()=>{wake=undefined;resolve();},500);timer.unref();});continue;
       }
