@@ -964,6 +964,34 @@ class Menu(Case):
         await self.begin()
         await self.until(lambda: json.loads((self.home / 'rows.json').read_text())[0]['name'] == 'After the change')
 
+    async def test_menu_pages(self):
+        identities = [str(uuid.UUID(int=index + 1)) for index in range(14)]
+        self.rows(*(dict(id=identity, name=f'Talk {index}.', updated=5000 - index) for index, identity in enumerate(identities)))
+        for identity in identities:
+            self.known(identity).release()
+        bot = await self.begin()
+        menu = bot.store.state['menu']
+
+        def shown():
+            message = self.discord.messages[menu][-1]
+            words = message['embeds'][0]['description']
+            return [index for index in range(14) if f'Talk {index}.' in words], {b.get('label'): b.get('disabled') for b in self.discord.buttons(message) if b['type'] == 2}
+
+        await self.until(lambda: shown()[0] == [0, 1, 2, 3, 4, 5])
+        self.assertIn('\n\n', self.discord.messages[menu][-1]['embeds'][0]['description'])
+        labels = shown()[1]
+        self.assertEqual((labels['Previous'], labels['Page 1 of 3'], labels['Next']), (True, True, False))
+        self.discord.press(menu, 'menu:next')
+        await self.until(lambda: shown()[0] == [6, 7, 8, 9, 10, 11])
+        self.discord.press(menu, 'menu:next')
+        await self.until(lambda: shown()[0] == [12, 13])
+        self.assertEqual(shown()[1]['Next'], True)
+        self.discord.press(menu, 'menu:previous')
+        await self.until(lambda: shown()[1].get('Page 2 of 3') is not None)
+        self.discord.submit(menu, 'search', dict(query='talk 13'))
+        await self.until(lambda: shown()[0] == [13])
+        self.assertNotIn('Next', shown()[1])
+
     async def test_quick_taps_open_one_channel(self):
         self.rows(dict(id=self.ONE, name='Plan'))
         self.known(self.ONE).release()

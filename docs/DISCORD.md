@@ -99,6 +99,7 @@ CX.
 | **New** | Choose a project and an assistant, and write the first message |
 | **Rename, archive or delete** | Manage a conversation without opening it |
 | **Search**, **Archived**, **Refresh** | Change what the menu shows |
+| **Previous**, **Next** | Turn the page. They appear with more than six conversations |
 
 🟢 means working, 🟡 waiting for your answer, 🔵 open in Discord, ⚪ not open and
 📦 archived.
@@ -189,7 +190,8 @@ conversation for good, use the menu.
 
 Use `/workflow 42`, or ask the assistant to implement the issue with
 `cx-workflow`. The **workflows** channel has one card per issue with the state, the
-pull request and the time. **Pause** and **Cancel** control the workflow.
+pull request and the time. **Pause** and **Cancel** control the workflow. The bot
+creates this channel with the first workflow, and it never expires.
 
 You get a notification when it ends or needs you: in the conversation where you
 used `/workflow`, or in the workflows channel if you started it elsewhere.

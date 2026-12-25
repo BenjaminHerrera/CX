@@ -37,7 +37,7 @@ PATIENCE = 45              # For posts that somebody waits for
 STUCK = 300                # Then a post that only gets server errors is given up
 NONCE_VALID = 60           # Discord recognizes a repeated post for a few minutes
 OFFLINE_LIMIT = 900        # Older messages need a confirmation after downtime
-PAGE = 10
+PAGE = 6                   # Fits on a phone with a blank line between entries
 BLUE, GREEN, AMBER, RED, GREY = 0x5865F2, 0x3BA55D, 0xFAA61A, 0xED4245, 0x747F8D
 MARK = dict(working='🟢', asking='🟡', open='🔵', closed='⚪', archived='📦')
 DISCORD_EPOCH = 1420070400000
@@ -1501,11 +1501,11 @@ class Bot:
         if self.view['query']:
             notes.append(f'Search: {text.plain(self.view["query"], 60)}')
         if pages > 1:
-            notes.append(f'Page {page + 1} of {pages}')
+            notes.append(f'{len(rows)} conversations')
         if self.hidden:
             notes.append(f'{self.hidden} from other projects are hidden')
         embed = dict(title='📦 Archived Conversations' if self.view['archived'] else '💬 Your Conversations', color=GREY if self.view['archived'] else BLUE,
-                     description='\n'.join(lines)[:4000] or ('Nothing found.' if self.view['query'] else 'Nothing here yet. Tap **New** to start.'))
+                     description='\n\n'.join(lines)[:4000] or ('Nothing found.' if self.view['query'] else 'Nothing here yet. Tap **New** to start.'))
         if notes:
             embed['footer'] = dict(text=' · '.join(notes))
         components = []
@@ -1519,7 +1519,8 @@ class Bot:
                               button('Active' if self.view['archived'] else 'Archived', 'menu:archived', 2, '💬' if self.view['archived'] else '📦'),
                               button('Refresh', 'menu:refresh', 2, '🔄')))
         if pages > 1:
-            components.append(row(button('Previous', 'menu:previous', 2, '◀', page == 0), button('Next', 'menu:next', 2, '▶', page >= pages - 1)))
+            components.append(row(button('Previous', 'menu:previous', 2, '◀', page == 0), button(f'Page {page + 1} of {pages}', 'menu:page', 2, None, True),
+                                  button('Next', 'menu:next', 2, '▶', page >= pages - 1)))
         return dict(content='', embeds=[embed], components=components)
 
     async def draw_menu(self):
