@@ -6,7 +6,7 @@ import {fileURLToPath} from 'node:url';
 import {spawnSync} from 'node:child_process';
 import {DatabaseSync} from 'node:sqlite';
 import {zstdCompressSync} from 'node:zlib';
-import {codexClient,listSessions,renameSession,clean,repairMenuPaths} from '../container/cx-session-menu.mjs';
+import {codexClient,listSessions,readMessages,renameSession,clean,repairMenuPaths} from '../container/cx-session-menu.mjs';
 import {removeSession} from '../container/cx-sessions.mjs';
 const root=fs.mkdtempSync(path.join(path.dirname(fileURLToPath(import.meta.url)),'../.cx-test-menu-'));
 const id='11111111-1111-4111-8111-111111111111',other='22222222-2222-4222-8222-222222222222';
@@ -248,6 +248,28 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
       assert.ok(fs.existsSync(path.join(store,relative(other))));
       assert.ok(request({op:'list'}).rows.some(row=>row.id===other));
     }
+  });
+  await test('the last messages leave out tools, reminders and agents',async()=>{
+    const root=path.join(codexRoot,'..','claude-messages'),dir=path.join(root,'projects','p');fs.mkdirSync(dir,{recursive:true});
+    const line=(type,content,extra={})=>JSON.stringify({type,sessionId:id,uuid:'u',timestamp:'2026-12-25T10:00:00Z',message:{content},...extra});
+    fs.writeFileSync(path.join(dir,id+'.jsonl'),[
+      line('user','First'),line('assistant',[{type:'thinking',thinking:'hidden'},{type:'text',text:'One'},{type:'tool_use',name:'Bash',input:{command:'hidden'}}]),
+      line('user',[{type:'tool_result',content:'hidden'}]),line('user','<command-name>/hidden</command-name>'),line('user','hidden',{isMeta:true}),
+      line('assistant',[{type:'text',text:'hidden'}],{isSidechain:true}),'not json "user"',
+      line('user',[{type:'text',text:'Second <system-reminder>hidden</system-reminder>'}]),line('assistant',[{type:'text',text:'x'.repeat(7000)}]),
+    ].join('\n')+'\n');
+    const all=await readMessages({agent:'claude',id,claudeRoot:root});
+    assert.deepEqual(all.rows.map(row=>[row.role,row.text.slice(0,6)]),[['user','First'],['assistant','One'],['user','Second'],['assistant','xxxxxx']]);
+    assert.equal(all.more,false);assert.equal(all.rows[3].cut,true);assert.equal(all.rows[0].at,Date.parse('2026-12-25T10:00:00Z')/1000);
+    const part=await readMessages({agent:'claude',id,claudeRoot:root,limit:2,skip:1});
+    assert.deepEqual([part.more,part.rows.map(row=>row.text)],[true,['One','Second']]);
+    const turns=[5,4,3,2,1].map(n=>({startedAt:n,items:[{type:'userMessage',id:'q'+n,content:[{type:'text',text:'q'+n}]},{type:'commandExecution',id:'c'},{type:'agentMessage',id:'a'+n,text:'a'+n}]}));
+    const pages={async rpc(method,params){assert.equal(method,'thread/turns/list');const at=Number(params.cursor??0);return {data:turns.slice(at,at+2),nextCursor:at+2<turns.length?String(at+2):null};}};
+    const codex=await readMessages({agent:'codex',id,client:pages,limit:3});
+    assert.deepEqual([codex.more,codex.rows.map(row=>row.text)],[true,['a4','q5','a5']]);
+    assert.deepEqual((await readMessages({agent:'codex',id,client:pages,limit:50})).rows.map(row=>row.text),['q1','a1','q2','a2','q3','a3','q4','a4','q5','a5']);
+    await assert.rejects(readMessages({agent:'claude',id:other,claudeRoot:root}),/no longer exists/);
+    await assert.rejects(readMessages({agent:'claude',id,claudeRoot:root,limit:500}),/Invalid message range/);
   });
   console.log(`${count} menu backend checks passed; no provider calls.`);
 } finally {fs.rmSync(root,{recursive:true,force:true});}

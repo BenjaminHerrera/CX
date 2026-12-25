@@ -16,6 +16,7 @@ cx package/
 │   ├── cx-ssh-bridge.py   Optional host SSH/terminal/filesystem supervisor
 │   ├── cx-slurm-setup.py  Per-alias shared-path and remote hook setup
 │   ├── cx_screen.py       Independent saved screens and reserved session bar
+│   ├── cx-discord.py      Optional Discord bot; see Discord Bot below
 │   └── vendor/            Pure Python renderer libraries and upstream licenses
 ├── config/config.toml    Default Codex developer instructions
 ├── container/
@@ -314,6 +315,52 @@ an agent instruction, not a kernel-enforced package-manager policy.
 Release packaging uses an explicit source list. It excludes credentials,
 runtime data, environments, and caches. Never distribute a used portable
 bundle wholesale; its private `data/` can contain tokens and project data.
+
+<a id="discord-bot"></a>
+
+## 📱 Discord Bot
+
+The optional bot is a host service written with the Python standard library.
+`bin/cx-discord.py` holds the commands and the service, `cx_discord_net.py` the
+gateway and REST client, `cx_discord_bot.py` the channels and cards,
+`cx_discord_text.py` the formatting and `cx_conversation.py` the assistants. The
+service makes outgoing connections only. A private Unix socket in
+`data/discord/` accepts `status`, `stop`, `reload` and `release` from the same
+user. The token stays in the memory of the service and is never passed on.
+
+**Input.** The bot drops every event that does not come from the configured user in
+the configured server. It saves each message with its ID in `state.json` before it
+handles it. A message is `queued`, `held` until the owner confirms it, or `sent`.
+It becomes `sent` before the assistant gets it. After a restart, queued messages
+run in order, and sent ones are reported as unknown and never repeated. Input waits
+until the recovery of a previous run is done. Messages that are older than 15
+minutes need a confirmation. A replayed event has no effect.
+
+**Output.** Replies and questions are retried in order until Discord has them. Posts
+carry a nonce that Discord enforces for a few minutes. After a longer outage the bot
+looks into the channel before it posts again. Creating a channel or a thread has no
+nonce, so the bot looks for the result after a lost reply. Known secret values and
+token-shaped text are replaced before each post.
+
+**Conversations.** An open conversation runs in one container that the normal
+launcher starts, with the same mounts, account, limits and permissions as in a
+terminal. Claude runs with stream-json, Codex with its app server. The container
+stays for 10 minutes after the last use. Background work and open questions keep
+it longer.
+
+**Ownership.** `data/conversations/AGENT-ID.json` holds a kernel lock and records
+project and account. Terminals share the lock, and the bot needs it alone. The
+launcher of the bot's container holds it too, so it outlives a killed bot. A
+terminal asks the bot to release an idle conversation.
+
+The launcher also notes each terminal session with its time, project and
+conversation ID in `launch-PID-TIME.json`. A new conversation has no ID yet when
+its terminal starts. The bot assigns it to a project if all sessions that ran then
+agree. A terminal without an ID may have any conversation of its project open. The
+bot treats a conversation as possibly open if it changed while that terminal ran
+and the last change did not come from Discord. `Take over` ends only terminals that
+surely have the conversation, or the only possible one. These notes are optional: if
+CX cannot write them, sessions work as before.
 
 <a id="background-watch-transport"></a>
 

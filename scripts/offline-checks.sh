@@ -119,6 +119,16 @@ if group workflow-menu; then
   python3 -B tests/workflow_sessions.py
 fi
 
+if group discord; then
+  # Independent groups. Each one uses its own local Discord.
+  pids=()
+  for suite in Conversations Reliability Outages Restarts Endings Menu Handover Commands Parts Frames; do
+    python3 -B tests/discord_bot.py "$suite" &
+    pids+=($!)
+  done
+  for pid in "${pids[@]}"; do wait "$pid"; done
+fi
+
 if group native; then
   node tests/workflow-native.cjs
 fi

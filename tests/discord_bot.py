@@ -1,0 +1,1889 @@
+"""The Discord bot against a local Discord with made-up IDs. No network, no accounts."""
+import asyncio
+import base64
+import faulthandler
+import json
+import os
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+import uuid
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path[:0] = [str(ROOT / 'bin'), str(ROOT / 'tests' / 'fixtures')]
+import cx_conversation as conversation
+import cx_discord_bot as module
+import cx_discord_net as net
+import cx_discord_text as text
+from cx_conversation import Busy, ConversationFile, DRIVERS, redact
+from discord_server import APPLICATION, GUILD, OWNER, STRANGER, TOKEN, Discord
+
+SECRET = 'a-known-secret-value'
+
+
+class Case(unittest.IsolatedAsyncioTestCase):
+    ONE, TWO = '11111111-0000-4000-8000-000000000001', '22222222-0000-4000-8000-000000000002'
+
+    def known(self, identity, project=None, holder='terminal'):
+        lock = ConversationFile(self.data, 'claude', identity)
+        lock.acquire(holder, project or self.project, 'work')
+        return lock
+
+    async def asyncSetUp(self):
+        self.folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.home = Path(self.folder.name)
+        self.project = self.home / 'demo'
+        self.project.mkdir()
+        self.data = self.home / 'data'
+        self.data.mkdir(mode=0o700)
+        self.discord = await Discord().start()
+        self.bots, self.logs = [], []
+        original = conversation.process_start  # Terminals in these tests are older than the test.
+        conversation.process_start = lambda pid: 0 if pid == os.getpid() else original(pid)
+        self.addCleanup(setattr, conversation, 'process_start', original)
+        self.config = dict(application=APPLICATION, guild=GUILD, owner=OWNER, projects=[dict(name='demo', path=str(self.project))])
+
+    async def asyncTearDown(self):
+        for bot in list(self.bots):
+            await self.end(bot)
+        await self.discord.stop()
+        self.folder.cleanup()
+
+    async def begin(self):
+        environment = dict(PATH=os.environ['PATH'], HOME=str(self.home), CX_TEST_HOME=str(self.home), CX_TEST_SECRET=SECRET)
+        rest = net.Rest(TOKEN, 'test', self.discord.base + '/api')
+        rest.pause = .05
+        bot = module.Bot(ROOT / 'tests' / 'fixtures' / 'discord-cx.py', self.data, rest, self.config, module.Store(self.data / 'discord'),
+                         known_secrets=(TOKEN, SECRET), environment=environment, log=self.logs.append)
+        bot.gateway = net.Gateway(TOKEN, rest, bot.event, self.logs.append)
+        bot.gateway.backoff = .05
+        bot.tasks = [asyncio.create_task(work) for work in (bot.gateway.run(), bot.menu_loop())]
+        self.bots.append(bot)
+        await self.until(lambda: bot.ready.is_set() and bot.store.state.get('menu_message'))
+        return bot
+
+    async def end(self, bot, crash=False):
+        self.bots.remove(bot)
+        if not crash:
+            await bot.gateway.stop()
+            await bot.shutdown()
+        for task in [*bot.tasks, *bot.jobs]:
+            task.cancel()
+        if crash:  # The process is gone: nothing is saved or posted any more.
+            for talk in bot.talks.values():
+                for task in talk.tasks:
+                    task.cancel()
+                if talk.driver:
+                    talk.driver.closing = True
+                    talk.driver.process.kill()
+                if talk.lock:
+                    talk.lock.release()
+            self.discord.drop()
+        bot.rest.close()
+
+    async def until(self, check, limit=15):
+        end = time.monotonic() + limit
+        while time.monotonic() < end:
+            value = check()
+            if value:
+                return value
+            await asyncio.sleep(.02)
+        raise AssertionError(f'Not reached. Log: {self.logs[-6:]}. Messages: { {k: self.discord.texts(k)[-6:] for k in self.discord.messages} }')
+
+    def lines(self, name):
+        try:
+            return [json.loads(line) for line in (self.home / name).read_text().splitlines()]
+        except FileNotFoundError:
+            return []
+
+    def rows(self, *rows):
+        (self.home / 'rows.json').write_text(json.dumps([dict(dict(agent='claude', project='/workspace', updated=time.time() - 100, archived=False), **row) for row in rows]))
+
+    async def talk(self, bot, prompt='hello', agent='claude', title=''):
+        """Start a conversation through the form, as the owner does."""
+        menu = bot.store.state['menu']
+        index = str([name for name, _ in sorted(bot.accounts, key=lambda item: bot.accounts.index(item))].index(agent))
+        known = set(bot.store.state['channels'])
+        self.discord.submit(menu, f'start:{index}', dict(prompt=prompt, title=title))
+        channel = await self.until(lambda: next(iter(set(bot.store.state['channels']) - known), None))
+        await self.until(lambda: any(p['prompt'] == prompt for p in self.lines('prompts')))
+        return channel
+
+    async def quiet(self, bot, channel):
+        await self.until(lambda: not bot.talks[channel].busy and not bot.talks[channel].pending and not bot.talks[channel].held)
+
+    def launch(self, pid=None, started=None, ended=None, project=None, agent='claude', conversation=None):
+        """The note that cx writes for a terminal session. The default is one that runs now."""
+        pid, started = pid or os.getpid(), started or int(time.time())
+        folder = self.data / 'conversations'
+        folder.mkdir(mode=0o700, exist_ok=True)
+        (folder / f'launch-{pid}-{started}.json').write_text(json.dumps(dict(
+            agent=agent, project=str(project or self.project), account='work', pid=pid, started=started, conversation=conversation, ended=ended)))
+        return pid, started
+
+    def find(self, channel, words):
+        return next((m for m in self.discord.messages.get(channel, []) if words in (m.get('content') or '')), None)
+
+    def tap(self, channel, words, label):
+        message = self.find(channel, words)
+        return self.discord.press(channel, next(b['custom_id'] for b in self.discord.buttons(message) if b['label'] == label))
+
+    def answer(self, identity):
+        return self.discord.callbacks.get(identity)
+
+
+class Conversations(Case):
+    async def test_new_conversation_from_the_menu(self):
+        bot = await self.begin()
+        category = self.discord.channels[bot.store.state['category']]
+        everyone = next(item for item in category['permission_overwrites'] if item['id'] == GUILD)
+        self.assertEqual(everyone['deny'], str(1 << 10))
+        self.assertIn('new', [command['name'] for command in self.discord.commands])
+        pressed = self.discord.press(bot.store.state['menu'], 'menu:new')
+        shown = await self.until(lambda: self.answer(pressed))
+        self.assertEqual(shown['data']['flags'], 64)
+        self.assertEqual([o['label'] for o in shown['data']['components'][0]['components'][0]['options']], ['demo · Codex', 'demo · Claude'])
+        chosen = self.discord.press(bot.store.state['menu'], 'create', ['1'])
+        self.assertEqual((await self.until(lambda: self.answer(chosen)))['type'], 9)
+        channel = await self.talk(bot, 'please test', title='Fix the Login Bug')
+        await self.until(lambda: 'Echo: please test' in self.discord.texts(channel))
+        await self.quiet(bot, channel)
+        self.assertEqual(self.discord.channels[channel]['name'], 'fix-the-login-bug')
+        self.assertEqual([p['prompt'] for p in self.lines('prompts')], ['please test'])
+        self.assertEqual(self.lines('prompts')[0]['project'], str(self.project))
+        flags = {m['content']: m['flags'] for m in self.discord.messages[channel] if m['author'].get('bot')}
+        self.assertTrue(flags['First part.'] & module.SILENT)        # Progress is silent,
+        self.assertFalse(flags['Echo: please test'] & module.SILENT)  # the final reply notifies.
+        self.assertTrue(all(m['allowed_mentions'] == dict(parse=[]) for m in self.discord.messages[channel] if m['author'].get('bot')))
+        await self.until(lambda: any(r.get('op') == 'rename' and r['value'] == 'Fix the Login Bug' for r in self.lines('history')))
+        await self.until(lambda: any('Fix the Login Bug' in json.dumps(m.get('embeds')) or f'<#{channel}>' in json.dumps(m.get('embeds')) and 'new' not in json.dumps(m['embeds'])
+                                     for m in self.discord.messages[bot.store.state['menu']]))
+        status = next(m for m in self.discord.messages[channel] if 'steps' in m['content'])
+        details = self.discord.press(channel, self.discord.buttons(status)[0]['custom_id'])
+        self.assertIn('npm test', (await self.until(lambda: self.answer(details)))['data']['content'])
+        # The assistant's process holds the lock, and a message is saved as sent before it goes out.
+        driver = bot.talks[channel].driver
+        held = {os.readlink(f'/proc/{driver.process.pid}/fd/{fd}') for fd in os.listdir(f'/proc/{driver.process.pid}/fd')}
+        self.assertIn(str(bot.talks[channel].lock.path), held)
+        original, saved = driver.deliver, []
+
+        async def deliver(*values):
+            saved.extend(entry['state'] for entry in json.loads((self.data / 'discord' / 'state.json').read_text())['channels'][channel]['pending'].values())
+            await original(*values)
+
+        driver.deliver = deliver
+        # The next message goes to the same process and conversation.
+        self.discord.write(channel, 'again')
+        await self.until(lambda: 'Echo: again' in self.discord.texts(channel))
+        self.assertEqual(len({p['id'] for p in self.lines('prompts')}), 1)
+        self.assertEqual(saved, ['sent'])
+
+    async def test_attachments_come_only_from_discord(self):
+        bot = await self.begin()
+        bot.cdn = self.discord.base + '/api/users/'
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        for address in ('http://169.254.169.254/latest', 'https://cdn.discordapp.com.example.com/x', self.discord.base + '/api/gateway/bot', 'file:///etc/hostname'):
+            before = len(self.discord.requests)
+            self.discord.write(channel, 'read this', attachments=[dict(filename='a.txt', size=5, content_type='text/plain', url=address)])
+            await self.until(lambda: sum('unexpected address' in t for t in self.discord.texts(channel)) > 0 and not bot.talks[channel].pending)
+            self.assertFalse(any(path == '/gateway/bot' for _, path, _ in self.discord.requests[before:]))
+            self.discord.messages[channel].clear()
+        self.assertEqual(len(self.lines('prompts')), 1)
+
+    async def test_only_the_owner_is_served(self):
+        bot = await self.begin()
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        before = len(self.lines('prompts'))
+        self.discord.write(channel, 'from a stranger', user=STRANGER)
+        self.discord.write(channel, 'from a webhook', webhook_id='77')
+        self.discord.dispatch('MESSAGE_CREATE', dict(id=self.discord.snowflake(), channel_id=channel, guild_id='501', content='other server', author=dict(id=OWNER), type=0))
+        self.discord.dispatch('MESSAGE_CREATE', dict(id=self.discord.snowflake(), channel_id='42', content='direct message', author=dict(id=OWNER), type=0))
+        for identity in (self.discord.press(channel, 'stop:' + channel, user=STRANGER), self.discord.press(bot.store.state['menu'], 'menu:new', user=STRANGER)):
+            self.assertIn('only works for its owner', (await self.until(lambda: self.answer(identity)))['data']['content'])
+        self.discord.interact(3, dict(custom_id='start:0'), channel, guild='501')
+        self.discord.interact(5, dict(custom_id='start:0', components=[dict(type=1, components=[dict(type=4, custom_id='prompt', value='from elsewhere')])]), channel, guild='501')
+        self.discord.write(channel, 'from the owner')
+        await self.until(lambda: 'Echo: from the owner' in self.discord.texts(channel))
+        self.assertEqual([p['prompt'] for p in self.lines('prompts')[before:]], ['from the owner'])
+        self.assertEqual(sum(line['action'] == 'refused' for line in map(json.loads, (self.data / 'discord' / 'audit.jsonl').read_text().splitlines())), 4)
+        self.assertEqual(len(bot.store.state['channels']), 1)
+
+    async def test_question_answer_and_reused_button(self):
+        bot = await self.begin()
+        channel = await self.talk(bot, 'ask a question')
+        card = await self.until(lambda: next((m for m in self.discord.messages[channel] if 'Tea or coffee?' in m['content'] and m['components']), None))
+        self.assertFalse(card['flags'] & module.SILENT)
+        coffee = self.discord.buttons(card)[1]['custom_id']
+        self.discord.press(channel, coffee)
+        await self.until(lambda: 'You chose Coffee.' in self.discord.texts(channel))
+        again = self.discord.press(channel, coffee)
+        self.assertIn('no longer open', (await self.until(lambda: self.answer(again)))['data']['content'])
+        await self.quiet(bot, channel)
+        self.discord.write(channel, 'another question')
+        await self.until(lambda: bot.open_question(channel))
+        self.discord.write(channel, 'Water, please')
+        await self.until(lambda: 'You chose Water, please.' in self.discord.texts(channel))
+        self.assertEqual(len(self.lines('prompts')), 2)
+
+    async def test_codex_approval_and_steering(self):
+        bot = await self.begin()
+        channel = await self.talk(bot, 'question please', agent='codex')
+        card = await self.until(lambda: next((m for m in self.discord.messages[channel] if 'Run a command' in m['content']), None))
+        self.assertIn('rm -rf build [redacted]', card['content'])
+        self.discord.press(channel, next(b['custom_id'] for b in self.discord.buttons(card) if b['label'] == 'Deny'))
+        await self.until(lambda: 'You chose decline.' in self.discord.texts(channel))
+        await self.quiet(bot, channel)
+        self.discord.write(channel, 'slow work')
+        await self.until(lambda: any('sleep 60' in t for t in self.discord.texts(channel)))
+        self.assertRegex(self.find(channel, 'sleep 60')['content'], r'^⏳ Working · started <t:\d+:R>\n> sleep 60$')
+        self.discord.write(channel, 'also check this')
+        await self.until(lambda: self.lines('steered') == ['also check this'])
+        self.discord.press(channel, 'stop:' + channel)
+        await self.until(lambda: any(t.startswith('⏹️ Stopped') for t in self.discord.texts(channel)))
+
+    async def test_the_status_says_what_happens(self):
+        bot = await self.begin()
+        bot.show_presence = bot.gateway.show_presence
+        first = self.discord.presence[0]
+        self.assertEqual((first['status'], first['activities'][0]['type'], first['activities'][0]['state']), ('online', 4, 'Ready'))
+        self.assertEqual(bot.activity(), ('online', 'Ready'))
+        one = await self.talk(bot, 'ask a question', title='Private Title')
+        await self.until(lambda: bot.open_question(one))
+        two = await self.talk(bot, 'slow work', agent='codex')
+        await self.until(lambda: self.find(two, 'sleep 60'))
+        bot.workflows = [dict(running=True), dict(running=False)]
+        self.assertEqual(bot.activity(), ('idle', '1 waiting for you · 1 working · 1 issue in progress'))
+        await bot.show_presence(*bot.activity())
+        await self.until(lambda: self.discord.presence[-1]['status'] == 'idle')
+        self.assertNotIn('Private Title', json.dumps(self.discord.presence))
+        # The words may change while the connection is gone.
+        bot.gateway.presence = net.presence('online', 'changed meanwhile')
+        self.discord.drop()
+        await self.until(lambda: self.discord.presence[-1]['activities'][0]['state'] == 'changed meanwhile')
+        self.assertEqual(self.discord.identified, 1)
+        await bot.show_presence(*bot.activity())
+        # Nothing types while the assistant waits for the owner.
+        bot.talks[one].typing = 0
+        await bot.talks[one]._progress(force=True)
+        self.assertEqual(bot.talks[one].typing, 0)
+        # The description holds no secrets.
+        self.assertNotIn(SECRET, bot.topic(dict(bot.store.state['channels'][one], title='Use ' + SECRET)))
+        # A new session starts with the current words.
+        bot.gateway.session = None
+        self.discord.drop()
+        await self.until(lambda: self.discord.identified == 2)
+        self.assertIn('waiting for you', self.discord.presence[-1]['activities'][0]['state'])
+
+    async def test_agents_get_threads(self):
+        bot = await self.begin()
+        channel = await self.talk(bot, 'use agents')
+        await self.until(lambda: 'All checked.' in self.discord.texts(channel))
+        thread = next(item for item in self.discord.channels.values() if item['type'] == 11)
+        self.assertEqual((thread['name'], thread['parent_id']), ('🤖 Check the docs', channel))
+        await self.until(lambda: thread.get('archived'))
+        self.assertIn('The docs are fine.', self.discord.texts(thread['id']))
+        self.assertNotIn('The docs are fine.', self.discord.texts(channel))
+
+    async def test_secrets_and_long_replies(self):
+        bot = await self.begin()
+        channel = await self.talk(bot, 'show the secret')
+        await self.until(lambda: 'The token is [redacted] and [redacted]' in self.discord.texts(channel))
+        await self.quiet(bot, channel)
+        self.discord.write(channel, 'long reply')
+        message = await self.until(lambda: next((m for m in self.discord.messages[channel] if m.get('files')), None))
+        self.assertEqual(list(message['files']), ['code-1.diff'])
+        self.assertEqual(message['files']['code-1.diff'].count(b'+ line'), 500)
+        everything = json.dumps([r for r in self.discord.requests if r[2]], ensure_ascii=False)
+        for value in (TOKEN, SECRET, 'ghp_' + 'a' * 36):
+            self.assertNotIn(value, everything)
+        self.assertNotIn(TOKEN, '\n'.join(self.logs))
+
+
+class Reliability(Case):
+    async def test_dropped_connection_repeats_nothing(self):
+        bot = await self.begin()
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        first = self.discord.write(channel, 'before')
+        await self.until(lambda: 'Echo: before' in self.discord.texts(channel))
+        self.discord.drop()
+        self.discord.write(channel, 'while disconnected')
+        await self.until(lambda: 'Echo: while disconnected' in self.discord.texts(channel))
+        self.assertEqual(self.discord.identified, 1)
+        self.assertEqual(len(self.discord.resumed), 1)
+        # Discord may deliver an event twice.
+        self.discord.dispatch('MESSAGE_CREATE', dict(first, guild_id=GUILD))
+        self.discord.write(channel, 'after')
+        await self.until(lambda: 'Echo: after' in self.discord.texts(channel))
+        self.assertEqual([p['prompt'] for p in self.lines('prompts')], ['hello', 'before', 'while disconnected', 'after'])
+
+    async def test_crash_reports_an_unknown_outcome(self):
+        bot = await self.begin()
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        self.discord.write(channel, 'slow work')
+        await self.until(lambda: any('sleep 60' in t for t in self.discord.texts(channel)))
+        await self.end(bot, crash=True)
+        (self.home / 'messages.json').write_text(json.dumps([dict(id='1', role='user', text='slow work', at=time.time()), dict(id='2', role='assistant', text='Saved part', at=time.time() + 1),
+                                                                 dict(id='3', role='assistant', text='Echo: hello', at=time.time() + 1)]))
+        self.discord.write(channel, 'sent while offline')
+        self.discord.write(channel, 'sent long ago', at=time.time() - 3600)
+        old = self.discord.messages[channel].pop()
+        await self.begin()
+        await self.until(lambda: 'Echo: sent while offline' in self.discord.texts(channel))
+        shown = '\n'.join(self.discord.texts(channel))
+        self.assertIn('The outcome is unknown, so I did not send it again.', shown)
+        await self.until(lambda: any('Saved part' in t for t in self.discord.texts(channel)))
+        self.assertTrue(any('Interrupted by a restart' in t for t in self.discord.texts(channel)))
+        self.assertEqual(sum('Echo: hello' in t for t in self.discord.texts(channel)), 1)  # Already shown before.
+        self.assertEqual([p['prompt'] for p in self.lines('prompts')], ['hello', 'slow work', 'sent while offline'])
+        self.assertTrue(old)
+
+    async def test_old_message_needs_a_confirmation(self):
+        bot = await self.begin()
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        bot.store.state['channels'][channel]['last'] = '1'
+        self.discord.write(channel, 'an old request', at=time.time() - 3600)
+        await self.until(lambda: any('while CX was offline' in t for t in self.discord.texts(channel)))
+        self.assertEqual(len(self.lines('prompts')), 1)
+        bot.store.state['channels'][channel]['last'] = str(int(bot.store.state['channels'][channel]['last']) - 1)
+        self.discord.write(channel, 'a second request', at=time.time() - 3599)
+        await self.until(lambda: self.find(channel, '> a second request'))
+        # Each card runs its own message, and only once.
+        run = self.tap(channel, '> an old request', 'Run it')
+        await self.until(lambda: 'Echo: an old request' in self.discord.texts(channel))
+        self.discord.press(channel, next(b['custom_id'] for b in self.discord.buttons(self.find(channel, '> an old request')) if b['label'] == 'Run it'))
+        await asyncio.sleep(.3)
+        self.assertEqual([p['prompt'] for p in self.lines('prompts')], ['hello', 'an old request'])
+        self.assertIn('Running it now', self.answer(run)['data']['content'])
+        self.tap(channel, '> a second request', 'Ignore')
+        await self.until(lambda: not bot.talks[channel].pending)
+        self.assertEqual(len(self.lines('prompts')), 2)
+
+    async def test_waiting_messages_survive_a_stop_and_a_crash(self):
+        bot = await self.begin()
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        expected = ['hello']
+        for crash in (False, True):
+            await bot.talks[channel].close()
+            (self.home / 'slow-start').write_text('')
+            before = len(self.lines('starts'))
+            words = [f'first {crash}', f'second {crash}', f'third {crash}']
+            for word in words:
+                self.discord.write(channel, word)
+            await self.until(lambda: len(self.lines('starts')) > before and len(bot.talks[channel].pending) == 3)
+            await self.end(bot, crash=crash)
+            self.assertEqual(bool(self.find(channel, 'Messages that it did not start yet run after the next start')), True)
+            (self.home / 'slow-start').unlink()
+            bot = await self.begin()
+            await self.until(lambda: f'Echo: {words[-1]}' in self.discord.texts(channel))
+            expected += words
+            self.assertEqual([p['prompt'] for p in self.lines('prompts')], expected)
+            await self.quiet(bot, channel)
+            self.assertEqual(bot.talks[channel].pending, {})
+
+    async def test_a_message_right_after_the_restart_is_safe(self):
+        bot = await self.begin()
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        self.discord.write(channel, 'slow work')
+        await self.until(lambda: self.find(channel, 'sleep 60'))
+        await self.end(bot, crash=True)
+        order, original = [], module.end_container
+        module.end_container = lambda pid, *_: order.append(len(self.lines('prompts')))
+        try:
+            self.discord.failures['GET /guilds/.*/channels'] = [503] * 12
+            starting = asyncio.create_task(self.begin())
+            await self.until(lambda: self.discord.sockets)
+            self.discord.write(channel, 'quick one')
+            bot = await starting
+            await self.until(lambda: 'Echo: quick one' in self.discord.texts(channel))
+        finally:
+            module.end_container = original
+        self.assertEqual(order, [2])  # The old assistant ended before the new prompt.
+        self.assertEqual([p['prompt'] for p in self.lines('prompts')], ['hello', 'slow work', 'quick one'])
+        self.assertEqual(sum('outcome is unknown' in t for t in self.discord.texts(channel)), 1)
+
+
+class Outages(Case):
+    async def test_one_unreadable_channel_does_not_stop_the_others(self):
+        bot = await self.begin()
+        closed, healthy = await self.talk(bot), await self.talk(bot, 'hello too')
+        for channel in (closed, healthy):
+            await self.quiet(bot, channel)
+        bot.store.state['channels'][closed]['recover'] = dict(sent=time.time())
+        bot.store.save()
+        await self.end(bot)
+        self.discord.failures[f'(GET|POST) /channels/{closed}/messages'] = [403] * 50
+        bot = await self.begin()
+        self.discord.write(healthy, 'still working?')
+        await self.until(lambda: 'Echo: still working?' in self.discord.texts(healthy))
+
+    async def test_a_post_that_always_fails_does_not_block_the_channel(self):
+        bot = await self.begin()
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        stuck, module.STUCK = module.STUCK, .5
+        original = self.discord.answer
+
+        async def broken(method, target, headers, body):
+            if method == 'POST' and b'Echo: poison' in body and b'reply.md' not in body:
+                return 500, dict(message='Internal', code=0), {}
+            return await original(method, target, headers, body)
+
+        self.discord.answer = broken
+        try:
+            self.discord.write(channel, 'poison')
+            await self.until(lambda: self.find(channel, 'could not show this part'))
+            self.discord.write(channel, 'next one')
+            await self.until(lambda: 'Echo: next one' in self.discord.texts(channel))
+        finally:
+            module.STUCK, self.discord.answer = stuck, original
+
+    async def test_a_long_outage_loses_no_post(self):
+        bot = await self.begin()
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        stuck, module.STUCK = module.STUCK, .2
+        self.discord.failures['.*'] = [503] * 40  # All of Discord, not only this post.
+        try:
+            await bot.post(channel, 'after the outage', forever=True)
+        finally:
+            module.STUCK = stuck
+        self.assertEqual(self.discord.failures['.*'], [])
+        self.assertEqual(self.discord.texts(channel).count('after the outage'), 1)
+
+    async def test_no_second_post_without_a_look(self):
+        bot = await self.begin()
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        limit, module.NONCE_VALID = module.NONCE_VALID, 0
+        tries, looks = [], []
+
+        async def attempt():
+            tries.append(1)
+            self.assertEqual(len(tries), 1)
+            raise net.Uncertain('no answer')  # It arrived, but the bot cannot know.
+
+        async def delivered(began):
+            looks.append(1)
+            if len(looks) < 4:
+                raise ConnectionError('still offline')
+            return dict(id='1')
+
+        try:
+            self.assertEqual(await bot.patiently(attempt, True, delivered), dict(id='1'))
+        finally:
+            module.NONCE_VALID = limit
+        self.assertEqual((len(tries), len(looks)), (1, 4))
+
+    async def test_a_failed_catch_up_keeps_the_prompt(self):
+        bot = await self.begin()
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        await bot.talks[channel].close()
+        identity, now = bot.store.state['channels'][channel]['id'], time.time()
+        self.launch(4000001, int(now), int(now) + 9, conversation=identity)
+        long = 'x' * 1000
+        (self.home / 'messages.json').write_text(json.dumps([dict(id=str(i), role='user', text=f'desk {i} {long}', at=now + 2 + i) for i in range(3)]))
+        patience, module.PATIENCE = module.PATIENCE, .2
+        original, posts = self.discord.answer, []
+
+        async def failing(method, target, headers, body):
+            if method == 'POST' and b'desk 1' in body:
+                return 503, dict(message='Unavailable', code=0), {}
+            return await original(method, target, headers, body)
+
+        self.discord.answer = failing
+        try:
+            self.discord.write(channel, 'the prompt')
+            await self.until(lambda: 'Echo: the prompt' in self.discord.texts(channel))
+        finally:
+            module.PATIENCE, self.discord.answer = patience, original
+        self.assertFalse(self.find(channel, 'was not sent'))
+        # The rest follows with the next opening, and nothing appears twice.
+        await self.quiet(bot, channel)
+        await bot.talks[channel].close()
+        self.discord.write(channel, 'the next prompt')
+        await self.until(lambda: 'Echo: the next prompt' in self.discord.texts(channel))
+        texts = '\n'.join(self.discord.texts(channel))
+        self.assertEqual([texts.count(f'desk {i}') for i in range(3)], [1, 1, 1])
+
+    async def test_a_channel_that_cannot_be_deleted_stays_usable(self):
+        bot = await self.begin()
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        patience, module.PATIENCE = module.PATIENCE, .2
+        self.discord.failures[f'DELETE /channels/{channel}'] = [503] * 200
+        try:
+            self.discord.command(channel, 'close')
+            await asyncio.sleep(1.5)
+        finally:
+            module.PATIENCE = patience
+        self.discord.failures.clear()
+        self.assertIn(channel, bot.store.state['channels'])
+        self.discord.write(channel, 'still here')
+        await self.until(lambda: 'Echo: still here' in self.discord.texts(channel))
+
+    async def test_an_outage_delays_replies_and_questions(self):
+        bot = await self.begin()
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        for prompt, words in (('after the outage', 'Echo: after the outage'), ('a question', 'Tea or coffee?')):
+            self.discord.write(channel, prompt)
+            self.discord.outage = True
+            await self.until(lambda: any(p['prompt'] == prompt for p in self.lines('prompts')))
+            await asyncio.sleep(1.5)
+            self.assertFalse(self.find(channel, words))
+            self.discord.outage = False
+            await self.until(lambda: self.find(channel, words))
+        await self.until(lambda: bot.open_question(channel))
+        self.tap(channel, 'Tea or coffee?', 'Tea')
+        await self.until(lambda: 'You chose Tea.' in self.discord.texts(channel))
+        await self.quiet(bot, channel)
+        await self.until(lambda: not any('Working' in t for t in self.discord.texts(channel)))
+        self.assertEqual(self.discord.texts(channel).count('Echo: after the outage'), 1)
+
+    async def test_a_failed_answer_is_not_shown_as_delivered(self):
+        bot = await self.begin()
+        channel = await self.talk(bot, 'question please', agent='codex')
+        await self.until(lambda: self.find(channel, 'Run a command'))
+
+        async def broken(*_):
+            raise module.DriverError('The assistant is not running')
+
+        bot.talks[channel].driver.decide = broken
+        self.tap(channel, 'Run a command', 'Allow once')
+        await self.until(lambda: self.find(channel, 'did not get this answer'))
+
+    async def test_stop_ends_an_assistant_that_does_not_react(self):
+        bot = await self.begin()
+        channel = await self.talk(bot, 'stubborn work')
+        await self.until(lambda: self.find(channel, 'ignore everything'))
+        wait, module.STOP_WAIT = module.STOP_WAIT, 1
+        try:
+            self.discord.press(channel, 'stop:' + channel)
+            await self.until(lambda: self.find(channel, 'did not react'))
+        finally:
+            module.STOP_WAIT = wait
+        await self.until(lambda: self.find(channel, '⏹️ Stopped after'))
+        self.discord.write(channel, 'run something in the background')
+        await self.until(lambda: self.find(channel, 'still runs in the background'))
+        self.assertFalse(await bot.release('claude', bot.store.state['channels'][channel]['id']))
+        self.tap(channel, 'still runs in the background', 'Stop it')
+        await self.until(lambda: self.find(channel, 'background work was ended') and not self.find(channel, 'still runs in the background'))
+        self.discord.write(channel, 'and on')
+        await self.until(lambda: 'Echo: and on' in self.discord.texts(channel))
+
+    async def test_startup_continues_after_errors(self):
+        self.discord.failures['PUT /applications/.*'] = [403]
+        self.discord.failures['GET /guilds/.*/channels'] = [503] * 12
+        bot = await self.begin()
+        self.assertEqual(bot.trouble, '')
+        self.assertTrue(any('not ready yet' in line for line in self.logs) and any('slash commands' in line for line in self.logs))
+        await self.talk(bot)
+
+    async def test_missed_messages_behind_many_posts(self):
+        bot = await self.begin()
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        await self.end(bot)
+        self.discord.write(channel, 'the early one')
+        for index in range(230):
+            self.discord.messages[channel].append(dict(id=self.discord.snowflake(), content=f'post {index}', author=dict(id='900', bot=True), type=0))
+        bot = await self.begin()
+        await self.until(lambda: 'Echo: the early one' in self.discord.texts(channel))
+
+    async def test_many_files_and_forwarded_messages(self):
+        bot = await self.begin()
+        channel = await self.talk(bot, 'send files')
+        await self.until(lambda: sum(len(m.get('files') or {}) for m in self.discord.messages[channel]) == 13)
+        self.assertTrue(all(len(m.get('files') or {}) <= 10 for m in self.discord.messages[channel]))
+        await self.quiet(bot, channel)
+        self.discord.write(channel, '', message_snapshots=[dict(message=dict(content='from elsewhere'))])
+        await self.until(lambda: self.find(channel, 'cannot read forwarded messages'))
+        self.assertEqual(len(self.lines('prompts')), 1)
+
+
+class Restarts(Case):
+    async def test_a_long_reply_is_recovered_in_full(self):
+        bot = await self.begin()
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        reply = 'Beginning. ' + 'word ' * 700 + '\n\n```diff\n' + '+ line\n' * 400 + '```\n\nThe very end.'
+        (self.home / 'messages.json').write_text(json.dumps([dict(id='1', role='assistant', text=reply, at=time.time() + 5)]))
+        bot.store.state['channels'][channel]['pending'] = {'1': dict(content='x', attachments=[], at=time.time(), state='answered')}
+        bot.store.save()
+        await self.end(bot, crash=True)
+        bot = await self.begin()
+        await self.until(lambda: self.find(channel, 'The very end.'))
+        self.assertTrue(any(m.get('files') for m in self.discord.messages[channel]))
+        self.assertEqual(next(r for r in self.lines('history') if r['op'] == 'messages')['size'], 200000)
+
+    async def test_missed_messages_come_before_live_ones(self):
+        bot = await self.begin()
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        await self.end(bot)
+        self.discord.write(channel, 'written before')
+        self.discord.failures['GET /guilds/.*/channels'] = [503] * 12
+        starting = asyncio.create_task(self.begin())
+        await self.until(lambda: self.discord.sockets)
+        self.discord.write(channel, 'written during the start')
+        bot = await starting
+        await self.until(lambda: 'Echo: written during the start' in self.discord.texts(channel))
+        # The same after a session that Discord did not keep.
+        await self.quiet(bot, channel)
+        original = bot.missed
+
+        async def slowly():
+            await original()
+            self.discord.write(channel, 'live again')  # After the older messages were read.
+            await asyncio.sleep(.3)
+
+        bot.missed = slowly
+        sockets, self.discord.sockets = self.discord.sockets, []
+        self.discord.write(channel, 'in the gap')
+        bot.gateway.session = None
+        sockets[0].transport.abort()
+        await self.until(lambda: 'Echo: live again' in self.discord.texts(channel))
+        self.assertEqual([p['prompt'] for p in self.lines('prompts')], ['hello', 'written before', 'written during the start', 'in the gap', 'live again'])
+
+    async def test_server_errors_delay_a_reply(self):
+        bot = await self.begin()
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        bot.rest.pause = .01
+        self.discord.failures[f'POST /channels/{channel}/messages'] = [503, 502, 500] * 12
+        self.discord.write(channel, 'bad weather')
+        await self.until(lambda: 'Echo: bad weather' in self.discord.texts(channel))
+        await self.quiet(bot, channel)
+        self.assertEqual(self.discord.texts(channel).count('Echo: bad weather'), 1)
+
+    async def test_a_reply_that_was_never_posted_comes_after_the_restart(self):
+        for crash in (True, False):
+            bot = await self.begin()
+            channel = await self.talk(bot, f'hello {crash}')
+            await self.quiet(bot, channel)
+            self.discord.write(channel, 'say it')
+            self.discord.outage = True
+            await self.until(lambda: any(e['state'] == 'answered' for e in bot.talks[channel].pending.values()))
+            (self.home / 'messages.json').write_text(json.dumps([dict(id='1', role='assistant', text='Echo: say it', at=time.time())]))
+            await self.end(bot, crash=crash)
+            self.discord.outage = False
+            bot = await self.begin()
+            await self.until(lambda: self.find(channel, 'could not be sent before') and any('Echo: say it' in t for t in self.discord.texts(channel)))
+            self.assertFalse(self.find(channel, 'outcome is unknown'))
+            await self.end(bot)
+
+    async def test_a_late_repost_looks_first(self):
+        bot = await self.begin()
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        limit, module.NONCE_VALID = module.NONCE_VALID, 0
+        original, calls = self.discord.answer, []
+
+        async def unlucky(method, target, headers, body):
+            answer = await original(method, target, headers, body)
+            if method == 'POST' and target.endswith('/messages'):
+                calls.append(target)
+                self.discord.nonces.clear()  # The nonce is forgotten after some minutes.
+                return (None, None, {}) if len(calls) < 6 else answer
+            return answer
+
+        attempts, bot.rest.request = bot.rest.request, None
+
+        async def once(*values, **options):
+            return await attempts(*values, **dict(options, attempts=1))
+
+        bot.rest.pool.clear()
+        bot.rest.request, self.discord.answer = once, unlucky
+        try:
+            await bot.post(channel, 'only once, please')
+        finally:
+            module.NONCE_VALID, self.discord.answer = limit, original
+        self.assertEqual(self.discord.texts(channel).count('only once, please'), 1)
+
+    async def test_a_crash_before_the_follow_up_is_reported(self):
+        bot = await self.begin()
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        self.discord.write(channel, 'work with a follow-up')
+        await self.until(lambda: any(p['prompt'].startswith('work') for p in self.lines('prompts')))
+        bot.talks[channel].pending['1'] = dict(content='steered', attachments=[], at=time.time(), state='sent')
+        await self.until(lambda: 'First answer.' in self.discord.texts(channel))
+        await self.until(lambda: self.find(channel, 'may not have been read'))
+        self.assertIn('1', bot.talks[channel].pending)
+
+    async def test_input_waits_for_the_recovery(self):
+        bot = await self.begin()
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        await bot.talks[channel].shutdown()
+        bot.recovered.clear()
+        talk = bot.talks[channel] = module.Talk(bot, channel)
+        talk.accept(self.discord.snowflake(), 'too early')
+        await asyncio.sleep(.3)
+        self.assertEqual(len(self.lines('prompts')), 1)
+        bot.recovered.set()
+        await self.until(lambda: len(self.lines('prompts')) == 2)
+
+    async def test_a_channel_deleted_during_the_recovery(self):
+        bot = await self.begin()
+        one, two = await self.talk(bot), await self.talk(bot, 'hello two')
+        for channel in (one, two):
+            await self.quiet(bot, channel)
+            self.discord.write(channel, 'slow work')
+            await self.until(lambda: self.find(channel, 'sleep 60'))
+        await self.end(bot, crash=True)
+        original = module.end_container
+
+        def deleting(*_):
+            if one in self.discord.channels:
+                self.discord.channels.pop(one)
+                self.discord.dispatch('CHANNEL_DELETE', dict(id=one, guild_id=GUILD))
+                time.sleep(.3)
+
+        module.end_container = deleting
+        try:
+            bot = await self.begin()
+        finally:
+            module.end_container = original
+        self.assertEqual(set(bot.store.state['channels']), {two})
+        self.assertTrue(self.find(two, 'outcome is unknown'))
+
+
+class Endings(Case):
+    async def test_the_launcher_keeps_the_lock_when_the_bot_dies(self):
+        for agent in ('claude', 'codex'):
+            environment = dict(PATH=os.environ['PATH'], HOME=str(self.home), CX_TEST_HOME=str(self.home))
+            events = []
+
+            async def emit(*event):
+                events.append(event)
+
+            driver = DRIVERS[agent](ROOT / 'tests' / 'fixtures' / 'discord-cx.py', self.project, 'work', emit, environment=environment)
+            lock = ConversationFile(self.data, agent, driver.identity)
+            lock.acquire('discord', self.project, 'work')
+            await driver.start(keep=[lock.fd])
+            if not agent == 'claude':
+                lock.adopt(driver.identity)
+            lock.release()  # What the end of the bot process does.
+            other = ConversationFile(self.data, agent, driver.identity)
+            self.assertTrue(other.locked())
+            ended, original = [], conversation.end_container
+            conversation.end_container = lambda *values: ended.append(values)
+            driver.process.stdin.close = lambda: None  # An assistant that ignores the end of its input.
+            await driver.close(force=True)
+            conversation.end_container = original
+            self.assertEqual([values[0] for values in ended], [driver.process.pid])
+            await self.until(lambda: not other.locked())
+        # A Codex turn can be over before its start is confirmed.
+        driver.closing, driver.identity = False, str(uuid.uuid4())
+
+        async def rpc(_method, _params, _timeout=0):
+            await driver.message(dict(method='turn/started', params=dict(threadId=driver.identity, turn=dict(id='quick'))))
+            await driver.message(dict(method='turn/completed', params=dict(threadId=driver.identity, turn=dict(id='quick', status='completed'))))
+            return dict(turn=dict(id='quick'))
+
+        driver.rpc = rpc
+        await driver.prompt('hi')
+        self.assertIsNone(driver.turn)
+        self.assertFalse(driver.active)
+
+    async def test_stopping_closes_conversations_together(self):
+        bot = await self.begin()
+        for index in range(4):
+            channel = await self.talk(bot, f'prompt {index}')
+            await self.quiet(bot, channel)
+            driver = bot.talks[channel].driver
+            original = driver.close
+
+            async def slowly(force=False, wait=15, original=original):
+                await asyncio.sleep(1)
+                await original(force, wait)
+
+            driver.close = slowly
+        began = time.monotonic()
+        await self.end(bot)
+        self.assertLess(time.monotonic() - began, 3.5)
+
+    async def test_limits_failures_and_lost_replies(self):
+        bot = await self.begin()
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        messages = f'POST /channels/{channel}/messages'
+        self.discord.limits[messages] = [.2, .1]
+        self.discord.failures[messages] = [502]
+        self.discord.lost_replies.add(messages)
+        self.discord.write(channel, 'bumpy road')
+        await self.until(lambda: 'Echo: bumpy road' in self.discord.texts(channel), 30)
+        await self.quiet(bot, channel)
+        self.assertEqual(self.discord.texts(channel).count('Echo: bumpy road'), 1)
+        self.assertEqual(self.discord.texts(channel).count('First part.'), 2)  # Once per turn.
+        texts, original = len(self.discord.messages[channel]), self.discord.answer
+        lost = set()
+
+        async def forgetful(method, target, headers, body):
+            answer = await original(method, target, headers, body)
+            if method == 'POST' and target.endswith('/messages') and json.loads(body)['nonce'] not in lost:
+                lost.add(json.loads(body)['nonce'])
+                return None, None, {}
+            return answer
+
+        self.discord.answer = forgetful
+        self.discord.write(channel, 'every reply is lost')
+        await self.until(lambda: 'Echo: every reply is lost' in self.discord.texts(channel))
+        await self.quiet(bot, channel)
+        self.discord.answer = original
+        self.assertEqual(len(self.discord.messages[channel]) - texts, 4, self.discord.texts(channel)[texts:])
+        # A lost reply while creating a channel must not create a second one.
+        self.discord.lost_replies.add(f'POST /guilds/{GUILD}/channels')
+        await self.talk(bot, title='Only Once')
+        self.assertEqual(sum(item['name'] == 'only-once' for item in self.discord.channels.values()), 1)
+
+    async def test_assistant_that_cannot_start_or_dies(self):
+        bot = await self.begin()
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        self.discord.write(channel, 'crash now')
+        await self.until(lambda: any('stopped with an error' in t for t in self.discord.texts(channel)))
+        await self.until(lambda: not bot.talks[channel].driver)
+        (self.home / 'refuse').write_text('')
+        self.discord.write(channel, 'hello?')
+        await self.until(lambda: any('could not start' in t and 'image is missing' in t and 'was not sent' in t for t in self.discord.texts(channel)))
+        (self.home / 'refuse').unlink()
+        self.discord.write(channel, 'better now')
+        await self.until(lambda: 'Echo: better now' in self.discord.texts(channel))
+        self.assertEqual([p['prompt'] for p in self.lines('prompts')], ['hello', 'crash now', 'better now'])
+        # An idle assistant that ends is reported too, and the next message works.
+        await self.quiet(bot, channel)
+        bot.talks[channel].driver.process.kill()
+        await self.until(lambda: any('The assistant ended.' in t for t in self.discord.texts(channel)))
+        self.discord.write(channel, 'still there?')
+        await self.until(lambda: 'Echo: still there?' in self.discord.texts(channel))
+
+    async def test_stopping_starts_nothing_new(self):
+        bot = await self.begin()
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        talk = bot.talks[channel]
+        await talk.close()
+        original, begun = talk.ensure, asyncio.Event()
+
+        async def slowly():
+            begun.set()
+            await original()
+
+        talk.ensure = slowly
+        self.discord.write(channel, 'one')
+        self.discord.write(channel, 'two')
+        await begun.wait()
+        await self.end(bot)
+        self.assertIsNone(talk.driver)
+        self.assertFalse(ConversationFile(self.data, 'claude', bot.store.state['channels'][channel]['id']).locked())
+        self.assertTrue(all(task.done() or task.cancelling() for task in talk.tasks))
+        prompts = len(self.lines('prompts'))
+        await asyncio.sleep(.5)
+        self.assertEqual(len(self.lines('prompts')), prompts)
+
+    async def test_stopping_cuts_open_requests(self):
+        silent = await asyncio.start_server(lambda reader, writer: asyncio.sleep(60), '127.0.0.1', 0)
+        rest = net.Rest(TOKEN, base=f'http://127.0.0.1:{silent.sockets[0].getsockname()[1]}')
+        request = asyncio.create_task(rest.request('GET', '/gateway/bot'))
+        await self.until(lambda: rest.open)
+        await asyncio.sleep(.1)
+        began = time.monotonic()
+        rest.close()
+        with self.assertRaises(ConnectionError):
+            await request
+        self.assertLess(time.monotonic() - began, 3)
+        silent.close()
+
+    async def test_gateway_keeps_its_place(self):
+        rest = net.Rest(TOKEN, base=self.discord.base + '/api')
+
+        async def refuse(name, _data):
+            if name == 'MESSAGE_CREATE':
+                raise net.Closed(4000)
+
+        gateway = net.Gateway(TOKEN, rest, refuse)
+        gateway.sequence = 5
+        with self.assertRaises(net.Closed):
+            await gateway._dispatch(dict(t='MESSAGE_CREATE', s=6, d={}))
+        self.assertEqual(gateway.sequence, 5)  # Discord sends the event again.
+        await gateway._dispatch(dict(t='CHANNEL_UPDATE', s=7, d={}))
+        self.assertEqual(gateway.sequence, 7)
+        for code, kept in ((4000, True), (1006, True), (4008, True), (1000, False), (4007, False), (4009, False)):
+            async def closed():
+                gateway.stopping = True
+                raise net.Closed(code)
+
+            gateway.session, gateway.stopping, gateway._connection = 'kept', False, closed
+            await gateway.run()
+            self.assertEqual(gateway.session == 'kept', kept, code)
+
+    async def test_rejected_token_and_intents_stop_the_bot(self):
+        for code in (4004, 4014):
+            async def closed(_url):
+                raise net.Closed(code)
+            gateway = net.Gateway(TOKEN, net.Rest(TOKEN, base=self.discord.base + '/api'), None, connect=closed)
+            with self.assertRaisesRegex(net.Fatal, 'token|Intent'):
+                await gateway.run()
+        with self.assertRaises(net.Fatal):
+            await net.Rest('wrong', base=self.discord.base + '/api').request('GET', '/gateway/bot')
+        for address in ('http://example.com', 'https://discord.com.example.com/api/v10', 'http://127.0.0.1@example.com/'):
+            with self.assertRaises(ValueError):
+                net.Rest(TOKEN, base=address)
+
+
+class Menu(Case):
+    async def test_revive_hides_other_projects_and_loads_history(self):
+        self.rows(dict(id=self.ONE, name='Old Plan'), dict(id=self.TWO, name='Private Things'), dict(id=str(uuid.uuid4()), name='Unknown Place'))
+        self.known(self.ONE).release()
+        self.known(self.TWO, self.home / 'other').release()
+        (self.home / 'messages.json').write_text(json.dumps([dict(id=str(i), role='user' if i % 2 else 'assistant', text=f'message {i}', at=1000 + i) for i in range(30)]))
+        bot = await self.begin()
+        menu = bot.store.state['menu']
+        await self.until(lambda: any('Old Plan' in json.dumps(m.get('embeds')) for m in self.discord.messages[menu]))
+        shown = json.dumps(self.discord.messages[menu])
+        self.assertNotIn('Private Things', shown)
+        self.assertNotIn('Unknown Place', shown)
+        self.assertIn('2 from other projects are hidden', shown)
+        self.discord.press(menu, 'menu:open', ['claude:' + self.ONE])
+        channel = await self.until(lambda: next(iter(bot.store.state['channels']), None))
+        await self.until(lambda: any('message 29' in t for t in self.discord.texts(channel)))
+        boxes = [m['embeds'][0] for m in self.discord.messages[channel] if m.get('embeds')]
+        self.assertTrue(boxes and all(set(box) == {'description', 'color'} for box in boxes))  # Copies stand out.
+        history = '\n'.join(self.discord.texts(channel))
+        self.assertIn('message 10\n', history + '\n')
+        self.assertNotIn('message 9\n', history + '\n')
+        header = self.discord.messages[channel][0]
+        self.discord.press(channel, self.discord.buttons(header)[0]['custom_id'])
+        await self.until(lambda: any('message 0\n' in t + '\n' for t in self.discord.texts(channel)))
+        self.discord.write(channel, 'continue')
+        await self.until(lambda: 'Echo: continue' in self.discord.texts(channel))
+        self.assertEqual(self.lines('prompts')[0]['id'], self.ONE)
+        again = self.discord.press(menu, 'menu:open', ['claude:' + self.ONE])
+        self.assertIn(channel, (await self.until(lambda: self.answer(again)))['data']['content'])
+        self.assertEqual(len(bot.store.state['channels']), 1)
+
+    async def test_copies_name_each_speaker_once_in_a_row(self):
+        bot = await self.begin()
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        await bot.show_messages(channel, [dict(role=role, text=words, at=1000) for role, words in (
+            ('user', 'one'), ('assistant', 'two'), ('assistant', 'three'), ('user', 'four'))])
+        self.assertEqual(self.discord.texts(channel)[-1].replace(' · <t:1000:f>', ''),
+                         '🧑 **You**\none\n\n🤖 **Assistant**\ntwo\n\nthree\n\n🧑 **You**\nfour')
+
+    async def test_the_description_says_where_a_conversation_is(self):
+        bot = await self.begin()
+        for agent, resume in (('claude', '--resume'), ('codex', 'resume')):
+            channel = await self.talk(bot, f'hello {agent}', agent=agent, title='Where Am I')
+            await self.quiet(bot, channel)
+            identity = bot.store.state['channels'][channel]['id']
+            await self.until(lambda: identity in (self.discord.channels[channel]['topic'] or ''))
+            topic = self.discord.channels[channel]['topic']
+            self.assertEqual(topic.split('\n')[0], 'Where Am I')
+            for part in (str(self.project), socket.gethostname(), f'account work', f'\ncx {self.project} --agent {agent} --account work -- {resume} {identity}'):
+                self.assertIn(part, topic)
+        # A channel from an earlier version gets it with the next start.
+        self.discord.channels[channel]['topic'] = 'old'
+        await self.end(bot)
+        await self.begin()
+        await self.until(lambda: self.discord.channels[channel]['topic'] == topic)
+
+    async def test_a_topic_update_does_not_send_the_name(self):
+        bot = await self.begin()
+        channel = await self.talk(bot, title='Stable Name')
+        await self.quiet(bot, channel)
+        await self.until(lambda: not bot.store.state['channels'][channel].get('untitled') and not bot.renames)
+        before = len(self.discord.requests)
+        await bot.label(channel)
+        sent = [value for method, path, value in self.discord.requests[before:] if (method, path) == ('PATCH', f'/channels/{channel}')]
+        self.assertEqual([set(value) for value in sent], [{'topic'}])
+
+    async def test_a_removed_project_cannot_be_opened_from_an_old_menu(self):
+        self.rows(dict(id=self.ONE, name='Plan'))
+        self.known(self.ONE).release()
+        bot = await self.begin()
+        await self.until(lambda: bot.rows)
+        projects, self.config['projects'] = self.config['projects'], []
+        before = len(self.lines('history'))
+        for identity in ('menu:open', 'menu:manage', 'place:claude:' + self.ONE):
+            pressed = self.discord.press(bot.store.state['menu'], identity, ['claude:' + self.ONE])
+            self.assertNotIn('Plan', json.dumps(await self.until(lambda: self.answer(pressed))))
+        self.assertEqual(bot.store.state['channels'], {})
+        self.assertFalse(any(r['op'] == 'messages' for r in self.lines('history')[before:]))
+        self.config['projects'] = projects
+
+    async def test_a_rename_while_the_bot_was_off(self):
+        bot = await self.begin()
+        channel = await self.talk(bot, title='Before')
+        await self.quiet(bot, channel)
+        await self.end(bot)
+        self.discord.channels[channel]['name'] = 'after-the-change'
+        await self.begin()
+        await self.until(lambda: json.loads((self.home / 'rows.json').read_text())[0]['name'] == 'After the change')
+
+    async def test_fixed_channels_come_first(self):
+        bot = await self.begin()
+        one, two = await self.talk(bot, title='One'), await self.talk(bot, title='Two')
+        self.discord.channels[two]['position'], self.discord.channels[one]['position'] = 1, 2
+        await bot.board()
+
+        def order():
+            inside = [c for c in self.discord.channels.values() if c.get('parent_id') == bot.store.state['category'] and c['type'] == 0]
+            return [c['name'] for c in sorted(inside, key=lambda c: (c['position'], int(c['id'])))]
+
+        await self.until(lambda: order() == ['🔒-menu', '🔒-workflows', 'two', 'one'])
+        await self.until(lambda: bot.store.state.get('placed'))
+        self.discord.channels[bot.store.state['board']]['position'] = 9  # The owner moves it. It stays there.
+        for channel in (one, two):
+            await self.quiet(bot, channel)
+        await self.end(bot)
+        bot = await self.begin()
+        await asyncio.sleep(.2)
+        self.assertEqual(order()[-1], '🔒-workflows')
+
+    async def test_fixed_channels_have_a_lock(self):
+        bot = await self.begin()
+        menu, board = bot.store.state['menu'], await bot.board()
+        self.assertEqual([self.discord.channels[c]['name'] for c in (menu, board)], ['🔒-menu', '🔒-workflows'])
+        await self.end(bot)
+        category = bot.store.state['category']
+        self.assertEqual(self.discord.channels[category]['name'], '🤖 CX')
+        self.discord.channels[category]['name'] = 'CX'
+        self.discord.channels[menu]['name'], self.discord.channels[board]['name'] = 'menu', 'my-own-name'
+        bot.store.state.update(category=None, menu=None)  # An installation that lost its state finds the old channels.
+        bot.store.save()
+        bot = await self.begin()
+        await self.until(lambda: (self.discord.channels[category]['name'], self.discord.channels[menu]['name']) == ('🤖 CX', '🔒-menu'))
+        self.assertEqual(bot.store.state['category'], category)
+        self.assertEqual((bot.store.state['menu'], self.discord.channels[board]['name']), (menu, 'my-own-name'))
+        self.assertEqual(sum(c['type'] == 0 for c in self.discord.channels.values()), 2)
+        await self.end(bot)
+        for channel, name in ((category, 'My Assistants'), (menu, 'start-here')):
+            self.discord.channels[channel]['name'] = name
+        bot, before = await self.begin(), len(self.discord.requests)
+        await bot.prepare()
+        await asyncio.sleep(.2)
+        self.assertEqual([self.discord.channels[c]['name'] for c in (category, menu, board)], ['My Assistants', 'start-here', 'my-own-name'])
+
+    async def test_menu_pages(self):
+        identities = [str(uuid.UUID(int=index + 1)) for index in range(14)]
+        self.rows(*(dict(id=identity, name=f'Talk {index}.', updated=5000 - index) for index, identity in enumerate(identities)))
+        for identity in identities:
+            self.known(identity).release()
+        bot = await self.begin()
+        menu = bot.store.state['menu']
+
+        def shown():
+            message = self.discord.messages[menu][-1]
+            words = message['embeds'][0]['description']
+            return [index for index in range(14) if f'Talk {index}.' in words], {b.get('label'): b.get('disabled') for b in self.discord.buttons(message) if b['type'] == 2}
+
+        await self.until(lambda: shown()[0] == [0, 1, 2, 3, 4, 5])
+        self.assertIn('\n\n', self.discord.messages[menu][-1]['embeds'][0]['description'])
+        labels = shown()[1]
+        self.assertEqual((labels['Previous'], labels['Page 1 of 3'], labels['Next']), (True, True, False))
+        self.discord.press(menu, 'menu:next')
+        await self.until(lambda: shown()[0] == [6, 7, 8, 9, 10, 11])
+        self.discord.press(menu, 'menu:next')
+        await self.until(lambda: shown()[0] == [12, 13])
+        self.assertEqual(shown()[1]['Next'], True)
+        self.discord.press(menu, 'menu:previous')
+        await self.until(lambda: shown()[1].get('Page 2 of 3') is not None)
+        self.discord.submit(menu, 'search', dict(query='talk 13'))
+        await self.until(lambda: shown()[0] == [13])
+        self.assertNotIn('Next', shown()[1])
+
+    async def test_quick_taps_open_one_channel(self):
+        self.rows(dict(id=self.ONE, name='Plan'))
+        self.known(self.ONE).release()
+        bot = await self.begin()
+        await self.until(lambda: bot.rows)
+        for _ in range(3):
+            self.discord.press(bot.store.state['menu'], 'menu:open', ['claude:' + self.ONE])
+        await self.until(lambda: len(self.discord.followups) == 3 or sum(c['name'] == 'plan' for c in self.discord.channels.values()) > 1)
+        self.assertEqual(sum(c['name'] == 'plan' for c in self.discord.channels.values()), 1)
+
+    async def test_a_late_update_does_not_undo_a_title(self):
+        bot = await self.begin()
+        channel = await self.talk(bot, title='First Title')
+        await self.quiet(bot, channel)
+        await self.until(lambda: not bot.store.state['channels'][channel].get('untitled'))
+        self.discord.limits[f'PATCH /channels/{channel}'] = [.6]
+        self.discord.command(channel, 'rename', title='Exact: New Title!')
+        await self.until(lambda: not self.discord.limits[f'PATCH /channels/{channel}'])
+        # An update for another reason arrives while the old name is still in use.
+        self.discord.dispatch('CHANNEL_UPDATE', dict(self.discord.channels[channel], topic='changed', guild_id=GUILD))
+        await self.until(lambda: self.discord.channels[channel]['name'] == 'exact-new-title')
+        self.discord.dispatch('CHANNEL_UPDATE', dict(self.discord.channels[channel], topic='changed', guild_id=GUILD))
+        self.discord.write(channel, 'go on')
+        await self.until(lambda: 'Echo: go on' in self.discord.texts(channel))
+        self.assertEqual(bot.store.state['channels'][channel]['title'], 'Exact: New Title!')
+        self.assertEqual(json.loads((self.home / 'rows.json').read_text())[0]['name'], 'Exact: New Title!')
+
+    async def test_only_an_own_private_category_is_used(self):
+        self.discord.channels['77'] = dict(id='77', name='CX', type=4, parent_id=None, permission_overwrites=[])
+        self.discord.channels['78'] = dict(id='78', name='menu', type=0, parent_id='77')
+        # The category of another CX bot in the same server is private too.
+        rules = [dict(id=self.config['guild'], type=0, allow='0', deny=str(1 << 10)), dict(id='4711', type=1, allow=str(1 << 10), deny='0')]
+        self.discord.channels['79'] = dict(id='79', name='🤖 CX', type=4, parent_id=None, permission_overwrites=rules)
+        self.discord.channels['80'] = dict(id='80', name='🔒-menu', type=0, parent_id='79')
+        bot = await self.begin()
+        self.assertNotIn(bot.store.state['category'], ('77', '78', '79'))
+        self.assertNotEqual(bot.store.state['menu'], '78')
+        first = bot.store.state['category']
+        await self.end(bot)
+        for name in ('category', 'menu', 'menu_message'):
+            bot.store.state.pop(name)
+        bot.store.save()
+        bot = await self.begin()
+        self.assertEqual(bot.store.state['category'], first)
+        # A menu that the bot may not read does not keep it from starting.
+        self.discord.failures[f'GET /channels/{bot.store.state["menu"]}/messages'] = [403]
+        await bot.prepare()
+        self.assertTrue(any('does not let the bot read' in line for line in self.logs))
+
+    async def test_a_removed_project_is_out_of_reach(self):
+        bot = await self.begin()
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        await bot.talks[channel].close()
+        projects, self.config['projects'] = self.config['projects'], []
+        self.discord.write(channel, 'still there?')
+        await self.until(lambda: self.find(channel, 'no longer allowed'))
+        self.assertEqual(len(self.lines('prompts')), 1)
+        await self.end(bot)
+        await self.begin()
+        self.assertNotIn(channel, self.discord.channels)
+        self.config['projects'] = projects
+
+    async def test_expiry_keeps_the_conversation(self):
+        bot = await self.begin()
+        old, pinned, fresh = [await self.talk(bot, title=title) for title in ('Old', 'Pinned', 'Fresh')]
+        for channel in (old, pinned, fresh):
+            await self.quiet(bot, channel)
+        channels = bot.store.state['channels']
+        channels[old]['used'] = channels[pinned]['used'] = time.time() - 8 * 86400
+        channels[pinned]['pinned'] = True
+        await bot.sweep()
+        self.assertEqual(set(channels), {pinned, fresh})
+        self.assertNotIn(old, self.discord.channels)
+        self.assertFalse(any(r['op'] in ('archive', 'remove') for r in self.lines('history')))
+        self.assertEqual(len(json.loads((self.home / 'rows.json').read_text())), 3)
+        # With all slots in use, the least recently used idle channel makes room.
+        channels[fresh]['used'] = 5
+        slots, module.SLOTS = module.SLOTS, 2
+        try:
+            await bot.make_room()
+        finally:
+            module.SLOTS = slots
+        self.assertEqual(set(channels), {pinned})
+
+    async def test_deleting_a_channel_keeps_the_conversation(self):
+        bot = await self.begin()
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        self.discord.route('DELETE', f'/channels/{channel}', {}, None, {})
+        await self.until(lambda: channel not in bot.store.state['channels'])
+        self.assertFalse(any(r['op'] in ('archive', 'remove') for r in self.lines('history')))
+        # The menu comes back when it is deleted.
+        first = bot.store.state['menu']
+        self.discord.route('DELETE', f'/channels/{first}', {}, None, {})
+        await self.until(lambda: bot.store.state['menu'] != first and bot.store.state.get('menu_message'))
+
+    async def test_rename_in_both_directions(self):
+        bot = await self.begin()
+        channel = await self.talk(bot, title='First Title')
+        await self.until(lambda: any(r.get('value') == 'First Title' for r in self.lines('history')))
+        await self.quiet(bot, channel)
+        self.discord.route('PATCH', f'/channels/{channel}', {}, dict(name='second-title'), {})
+        await self.until(lambda: any(r.get('value') == 'Second title' for r in self.lines('history')))
+        await self.until(lambda: json.loads((self.home / 'rows.json').read_text())[0]['name'] == 'Second title')
+        rows = json.loads((self.home / 'rows.json').read_text())
+        rows[0]['name'] = 'Third Title: Final!'
+        (self.home / 'rows.json').write_text(json.dumps(rows))
+        self.discord.limits[f'PATCH /channels/{channel}'] = [1.2]
+        await self.until(lambda: not bot.store.state['channels'][channel].get('untitled'))
+        await bot.refresh()
+        await self.until(lambda: self.discord.channels[channel]['name'] == 'third-title-final')
+        self.assertIn('Third Title: Final!', self.discord.channels[channel]['topic'])
+        await asyncio.sleep(.2)
+        self.assertEqual(json.loads((self.home / 'rows.json').read_text())[0]['name'], 'Third Title: Final!')
+
+    async def test_archive_restore_and_delete(self):
+        self.rows(dict(id=self.ONE, name='Untitled Session [11111111]', created=1798228952))
+        self.known(self.ONE).release()
+        bot = await self.begin()
+        menu, value = bot.store.state['menu'], 'claude:' + self.ONE
+        await self.until(lambda: bot.rows)
+        self.assertRegex(bot.rows[0]['name'], r'^Untitled · Dec 2[56], \d\d:\d\d$')
+        asked = self.discord.press(menu, 'title:' + value)
+        self.assertNotIn('value', (await self.until(lambda: self.answer(asked)))['data']['components'][0]['components'][0])
+        self.discord.submit(menu, 'retitle:' + value, dict(title='Plan'))
+        await self.until(lambda: json.loads((self.home / 'rows.json').read_text())[0]['name'] == 'Plan')
+        self.discord.press(menu, 'shelve:' + value)
+        await self.until(lambda: json.loads((self.home / 'rows.json').read_text())[0]['archived'])
+        await self.until(lambda: not bot.visible())
+        self.discord.press(menu, 'menu:archived')
+        await self.until(lambda: bot.visible())
+        self.discord.press(menu, 'restore:' + value)
+        await self.until(lambda: not json.loads((self.home / 'rows.json').read_text())[0]['archived'])
+        asked = self.discord.press(menu, 'delete:' + value)
+        self.assertIn('for good', (await self.until(lambda: self.answer(asked)))['data']['content'])
+        held = self.known(self.ONE)
+        refused = self.discord.press(menu, 'erase:' + value)
+        self.assertIn('open on your computer', (await self.until(lambda: self.answer(refused)))['data']['content'])
+        held.release()
+        self.discord.press(menu, 'erase:' + value)
+        await self.until(lambda: json.loads((self.home / 'rows.json').read_text()) == [])
+
+
+class Handover(Case):
+    """Terminals, the computer and workflows."""
+
+    async def test_new_terminal_conversations_find_their_project(self):
+        now = time.time()
+        self.launch(1001, int(now - 5000), int(now - 4000))
+        self.launch(1002, int(now - 3000), int(now - 2000))
+        self.launch(1003, int(now - 2500), int(now - 1500), self.home / 'other')
+        running = self.launch(started=int(now - 500))
+        third, fourth = str(uuid.uuid4()), str(uuid.uuid4())
+        self.rows(dict(id=self.ONE, name='Clear Match', created=now - 4500), dict(id=self.TWO, name='Two Projects', created=now - 2200),
+                  dict(id=third, name='Before CX Knew', created=now - 90000), dict(id=fourth, name='Still Open', created=now - 100))
+        bot = await self.begin()
+        await self.until(lambda: bot.rows)
+        self.assertEqual({item['name'] for item in bot.rows}, {'Clear Match', 'Still Open'})
+        self.assertEqual(bot.hidden, 2)
+        ended = []
+        bot.end_terminal = lambda pid, started: (ended.append((pid, started)), self.launch(pid, started, int(time.time())))
+        self.discord.press(bot.store.state['menu'], 'menu:open', ['claude:' + fourth])
+        channel = await self.until(lambda: next(iter(bot.store.state['channels']), None))
+        self.discord.write(channel, 'continue here')
+        await self.until(lambda: self.find(channel, 'may be open on your computer'))
+        self.assertEqual(self.lines('prompts'), [])
+        self.tap(channel, 'may be open', 'Take over')
+        await self.until(lambda: 'Echo: continue here' in self.discord.texts(channel))
+        self.assertEqual(ended, [running])
+
+    async def test_several_terminals_are_never_guessed(self):
+        now = time.time()
+        self.launch(started=int(now - 500))
+        self.launch(started=int(now - 400))
+        self.rows(dict(id=self.ONE, name='Shared', created=now - 300))
+        bot = await self.begin()
+        bot.end_terminal = lambda *_: self.fail('No terminal may be ended')
+        await self.until(lambda: bot.rows)
+        self.discord.press(bot.store.state['menu'], 'menu:open', ['claude:' + self.ONE])
+        channel = await self.until(lambda: next(iter(bot.store.state['channels']), None))
+        self.discord.write(channel, 'one')
+        self.discord.write(channel, 'two')
+        card = await self.until(lambda: self.find(channel, 'one of 2 terminals'))
+        self.assertEqual([b['label'] for b in self.discord.buttons(card)], ['Continue here', 'Leave it'])
+        await self.until(lambda: self.find(channel, 'This message waits too'))
+        self.discord.press(channel, 'takeover:' + channel)  # From an older card. It ends none of them.
+        await self.until(lambda: sum('one of 2 terminals' in t for t in self.discord.texts(channel)) == 2)
+        self.tap(channel, 'one of 2 terminals', 'Continue here')
+        await self.until(lambda: 'Echo: two' in self.discord.texts(channel))
+        self.assertEqual([p['prompt'] for p in self.lines('prompts')], ['one', 'two'])
+        # A change that came from Discord does not raise the question again,
+        await self.quiet(bot, channel)
+        await bot.talks[channel].close()
+        self.discord.write(channel, 'three')
+        await self.until(lambda: 'Echo: three' in self.discord.texts(channel))
+        # but a later change on the computer does.
+        await self.quiet(bot, channel)
+        await bot.talks[channel].close()
+        self.rows(dict(id=self.ONE, name='Shared', created=now - 300, updated=time.time() + 30))
+        self.discord.write(channel, 'four')
+        await self.until(lambda: sum('one of 2 terminals' in t for t in self.discord.texts(channel)) == 3)
+        self.assertEqual([p['prompt'] for p in self.lines('prompts')], ['one', 'two', 'three'])
+
+    async def test_work_on_the_computer_is_shown_before_the_reply(self):
+        bot = await self.begin()
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        self.assertTrue(await bot.release('claude', bot.store.state['channels'][channel]['id']))
+        identity = bot.store.state['channels'][channel]['id']
+        await asyncio.sleep(1.1)
+        self.known(identity).release()
+        self.launch(4000001, int(time.time()), int(time.time()) + 1, conversation=identity)
+        (self.home / 'messages.json').write_text(json.dumps([dict(id='1', role='user', text='old', at=time.time() - 500), dict(id='2', role='user', text='typed at the desk', at=time.time() + 1)]))
+        self.discord.write(channel, 'and now?')
+        await self.until(lambda: 'Echo: and now?' in self.discord.texts(channel))
+        texts = self.discord.texts(channel)
+        shown = next(i for i, t in enumerate(texts) if 'typed at the desk' in t)
+        self.assertLess(shown, texts.index('Echo: and now?'))
+        self.assertFalse(any(t.endswith('\nold') for t in texts))
+
+    async def test_closing_a_terminal_shows_its_work(self):
+        bot = await self.begin()
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        identity, now = bot.store.state['channels'][channel]['id'], int(time.time())
+        self.assertTrue(await bot.release('claude', identity))
+        terminal = self.launch(started=now, conversation=identity)
+        (self.home / 'messages.json').write_text(json.dumps([dict(id='1', role='user', text='typed at the desk', at=now + 1)]))
+        bot.store.state['channels'][channel]['shown'] = now
+        await bot.look_for_work()  # Still open: nothing yet.
+        self.assertFalse(self.find(channel, 'Continued on your computer'))
+        self.launch(*terminal, ended=now + 2, conversation=identity)
+        second = self.known(identity)  # Another terminal has it open as well.
+        await bot.look_for_work()
+        self.assertFalse(self.find(channel, 'Continued on your computer'))
+        second.release()
+        await bot.look_for_work()
+        await bot.look_for_work()
+        texts = '\n'.join(self.discord.texts(channel))
+        self.assertEqual([texts.count('typed at the desk'), texts.count('Continued on your computer')], [1, 1])
+
+    async def test_an_open_terminal_finishes_first(self):
+        bot = await self.begin()
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        record, now = bot.store.state['channels'][channel], time.time()
+        self.assertTrue(await bot.release('claude', record['id']))
+        self.assertGreater(record['own'], now)  # Writing at the end is not work on the computer.
+        record.update(shown=now - 60, own=now - 60)
+        # All messages of a Codex turn carry its start time, so half a turn must not be shown.
+        (self.home / 'messages.json').write_text(json.dumps([dict(id='1', role='user', text='typed at the desk', at=now - 30)]))
+        self.rows(dict(id=record['id'], name='Shared', updated=now))
+        for conversation in (record['id'], None):  # Surely and possibly open.
+            terminal = self.launch(started=int(now) - 40, conversation=conversation)
+            await bot.refresh()
+            await asyncio.sleep(.2)
+            self.assertFalse(self.find(channel, 'Continued on your computer'))
+        self.launch(*terminal, ended=int(now) + 1)
+        await bot.refresh()
+        await self.until(lambda: self.find(channel, 'Continued on your computer'))
+
+    async def test_a_deleted_conversation_holds_up_nothing(self):
+        bot = await self.begin()
+        channels, now = [await self.talk(bot, 'one'), await self.talk(bot, 'two')], int(time.time())
+        for number, channel in enumerate(channels):
+            await self.quiet(bot, channel)
+            identity = bot.store.state['channels'][channel]['id']
+            self.assertTrue(await bot.release('claude', identity))
+            bot.store.state['channels'][channel]['shown'] = now
+            self.launch(4000001 + number, now, now + 2, conversation=identity)
+        (self.home / 'messages.json').write_text(json.dumps([dict(id='1', role='user', text='typed at the desk', at=now + 1)]))
+        gone = bot.store.state['channels'][channels[0]]['id']
+        (self.home / f'gone-{gone}').touch()
+        for _ in range(3):
+            await bot.look_for_work()
+        self.assertTrue(self.find(channels[1], 'Continued on your computer'))
+        tries = [item for item in self.lines('history') if item['op'] == 'messages' and item['id'] == gone]
+        self.assertEqual(len(tries), 1)  # Not every few seconds.
+        delay, again = bot.postponed[channels[0]]
+        bot.postponed[channels[0]] = delay, 0
+        await bot.look_for_work()
+        self.assertEqual(bot.postponed[channels[0]][0], 2 * delay)
+
+    async def test_recovered_work_appears_once(self):
+        bot = await self.begin()
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        record, now = bot.store.state['channels'][channel], time.time()
+        self.assertTrue(await bot.release('claude', record['id']))
+        phone = [dict(id='1', role='user', text='from the phone', at=now + 1), dict(id='2', role='assistant', text='for the phone', at=now + 2)]
+        desk = [dict(id='3', role='user', text='typed at the desk', at=now + 8), dict(id='4', role='assistant', text='for the desk', at=now + 9)]
+        for messages, ended in ((phone, None), (phone + desk, int(now) + 10)):
+            record['shown'] = now
+            self.discord.messages[channel].clear()
+            (self.home / 'messages.json').write_text(json.dumps(messages))
+            if ended:
+                self.launch(4000001, int(now) + 7, ended, conversation=record['id'])
+            await bot.catch_up(channel, since=now + 1, title='**Saved before the restart:**')
+            self.rows(dict(id=record['id'], name='Shared', updated=now + 20))
+            await bot.look_for_work()
+            await bot.refresh()
+            await asyncio.sleep(.2)
+            texts = '\n'.join(self.discord.texts(channel))
+            self.assertEqual([texts.count(words) for words in ('from the phone', 'for the phone', 'typed at the desk')], [0, 1, int(bool(ended))])
+
+    async def test_an_interrupted_catch_up_continues(self):
+        bot = await self.begin()
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        await bot.talks[channel].close()
+        record, now = bot.store.state['channels'][channel], time.time()
+        record['shown'] = now
+        (self.home / 'messages.json').write_text(json.dumps([dict(id=str(i), role='user', text=f'desk {i}. ' + 'x' * 1100, at=now + i) for i in range(1, 7)]))
+        original, posts = bot.post, []
+
+        async def cut(*values, **options):
+            posts.append(values)
+            if len(posts) == 3:  # The title and the first box arrived.
+                raise ConnectionError('gone')
+            return await original(*values, **options)
+
+        bot.post = cut
+        with self.assertRaises(ConnectionError):
+            await bot.catch_up(channel)
+        bot.post = original
+        await bot.catch_up(channel)
+        texts = '\n'.join(self.discord.texts(channel))
+        self.assertEqual([texts.count(f'desk {i}.') for i in range(1, 7)], [1] * 6)
+
+    async def test_messages_from_the_computer_appear_once(self):
+        bot = await self.begin()
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        record = bot.store.state['channels'][channel]
+        record['shown'] = 1
+        self.discord.write(channel, 'one more')
+        await self.until(lambda: 'Echo: one more' in self.discord.texts(channel))
+        await self.quiet(bot, channel)
+        self.assertGreater(record['shown'], time.time() - 5)  # What was said here is not from the computer.
+        await bot.talks[channel].close()
+        now = time.time()
+        (self.home / 'messages.json').write_text(json.dumps([dict(id=str(i), role='user', text=f'desk {i}.', at=now + i) for i in range(1, 30)]))
+        await asyncio.gather(bot.catch_up(channel), bot.catch_up(channel))
+        texts = '\n'.join(self.discord.texts(channel))
+        self.assertEqual([texts.count(f'desk {i}.') for i in (9, 10, 29)], [0, 1, 1])
+        self.assertEqual(texts.count('Continued on your computer'), 1)
+        self.assertIn('(the last 20 messages)', texts)
+        self.assertEqual(self.discord.buttons(self.find(channel, 'Continued on your computer'))[0]['label'], 'Load earlier')
+
+    async def test_unknown_terminals_make_a_match_uncertain(self):
+        now = time.time()
+        started = mock.patch.object(conversation, 'boot_time', return_value=int(now - 10000))  # A restart would end the terminals.
+        started.start()
+        self.addCleanup(started.stop)
+        self.launch(4000001, int(now - 900), None, self.home / 'other')  # Killed hard: no end.
+        self.launch(4000002, int(now - 800), int(now - 100))
+        self.rows(dict(id=self.ONE, name='Whose Is It', created=now - 500), dict(id=self.TWO, name='Before Both', created=now - 5000))
+        self.known(self.TWO).release()
+        bot = await self.begin()
+        await self.until(lambda: bot.rows)
+        self.assertEqual([item['name'] for item in bot.rows], ['Before Both'])
+
+    async def test_one_side_at_a_time(self):
+        self.rows(dict(id=self.ONE, name='Shared'))
+        terminal = self.known(self.ONE)
+        bot = await self.begin()
+        ended = []
+        first, second = self.launch(started=int(time.time()) - 5, conversation=self.ONE), self.launch(conversation=self.ONE)
+
+        def end(pid, started):  # Two terminals share the conversation.
+            ended.append((pid, started))
+            self.launch(pid, started, int(time.time()), conversation=self.ONE)
+            if len(ended) == 2:
+                terminal.release()
+
+        bot.end_terminal = end
+        await self.until(lambda: bot.rows)
+        self.discord.press(bot.store.state['menu'], 'menu:open', ['claude:' + self.ONE])
+        channel = await self.until(lambda: next(iter(bot.store.state['channels']), None))
+        self.discord.write(channel, 'from the phone')
+        card = await self.until(lambda: next((m for m in self.discord.messages[channel] if 'open on your computer' in m['content']), None))
+        self.assertEqual(self.lines('prompts'), [])
+        self.discord.press(channel, self.discord.buttons(card)[0]['custom_id'])
+        await self.until(lambda: 'Echo: from the phone' in self.discord.texts(channel))
+        self.assertEqual(sorted(ended), sorted([first, second]))
+        self.assertEqual(len(self.lines('prompts')), 1)
+        await self.quiet(bot, channel)
+        # An idle conversation goes back to the terminal at once, a working one does not.
+        self.discord.write(channel, 'slow work')
+        await self.until(lambda: any('sleep 60' in t for t in self.discord.texts(channel)))
+        self.assertFalse(await bot.release('claude', self.ONE))
+        with self.assertRaises(Busy):
+            self.known(self.ONE)
+        self.discord.press(channel, 'stop:' + channel)
+        await self.quiet(bot, channel)
+        self.assertTrue(await bot.release('claude', self.ONE))
+        self.known(self.ONE).release()
+        # One that only waits for an answer goes back as well.
+        self.discord.write(channel, 'ask a question')
+        await self.until(lambda: bot.open_question(channel))
+        self.assertTrue(await bot.release('claude', self.ONE))
+        self.known(self.ONE).release()
+        await self.until(lambda: not bot.cards)
+
+    async def test_workflow_cards(self):
+        subprocess.run('git init -q . && git remote add origin git@github.com:owner/demo.app.git', shell=True, cwd=self.project, check=True)
+        bot = await self.begin()
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        self.discord.command(channel, 'workflow', issue=42)
+        identity = await self.until(lambda: next(iter(bot.store.state['workflows']), None))
+        self.assertEqual(self.lines('workflow-commands')[0][:3], ['workflows', 'issue', '42'])
+        item = dict(id=identity, shortId=identity[:8], task='issue-42', state='running', running=True, worker='implementer', elapsedSeconds=65, pr=7, lastCheck='pass')
+        (self.home / 'workflows.json').write_text(json.dumps([item]))
+        await bot.poll_workflows()
+        board = bot.store.state['board']
+        self.assertEqual((self.discord.channels[board]['name'], self.discord.channels[board]['parent_id']), ('🔒-workflows', bot.store.state['category']))
+        card = next(m for m in self.discord.messages[board] if m.get('embeds') and m['embeds'][0].get('title'))
+        self.assertIn('Issue #42', card['embeds'][0]['title'])
+        self.assertIn('Writing the change', card['embeds'][0]['description'])
+        self.assertRegex(json.dumps(card['embeds']), r'"Started", "value": "<t:\d+:R>"')  # Discord counts it up.
+        edits = len(self.discord.requests)
+        (self.home / 'workflows.json').write_text(json.dumps([dict(item, elapsedSeconds=130)]))
+        await bot.poll_workflows()
+        self.assertFalse(any(method == 'PATCH' for method, _, _ in self.discord.requests[edits:]))
+        self.assertIn('[#7](https://github.com/owner/demo.app/pull/7)', json.dumps(card['embeds']))
+        self.discord.press(board, 'flow:pause:' + identity)
+        await self.until(lambda: any(c[1] == 'pause' for c in self.lines('workflow-commands')))
+        (self.home / 'workflows.json').write_text(json.dumps([dict(item, state='completed', running=False, issueReport=dict(mergeSha='abcdef1234', rounds=2))]))
+        await bot.poll_workflows()
+        await bot.poll_workflows()
+        self.assertIn('Merged as `abcdef1`', card['embeds'][0]['description'])
+        self.assertEqual(card['components'], [])
+        # The conversation that asked for it gets one message, and the card stays quiet.
+        self.assertEqual(sum('Finished' in t for t in self.discord.texts(channel)), 1)
+        self.assertEqual(sum('Finished' in t for t in self.discord.texts(board)), 0)
+
+    async def test_many_workflows_leave_the_menu_alone(self):
+        self.rows(dict(id=self.ONE, name='Plan'))
+        self.known(self.ONE).release()
+        items = [dict(id=str(uuid.uuid4()), shortId=str(n), task=f'issue-{n}', state='running', running=True, worker='implementer', elapsedSeconds=5) for n in range(8)]
+        (self.home / 'workflows.json').write_text(json.dumps(items))
+        bot = await self.begin()
+        state = bot.store.state
+        await self.until(lambda: bot.rows and 'Plan' in json.dumps(self.discord.messages[state['menu']]))
+        await bot.poll_workflows()
+        self.assertEqual(len(self.discord.messages[state['menu']]), 1)
+        self.assertEqual(len(self.discord.messages[state['board']]), 8)
+        # Started on the computer: the end is told in the workflow channel.
+        (self.home / 'workflows.json').write_text(json.dumps([dict(item, state='completed', running=False) for item in items[:1]] + items[1:]))
+        await bot.poll_workflows()
+        self.assertEqual(sum('Finished' in t for t in self.discord.texts(state['board'])), 1)
+        # The menu stays the last message, also when somebody writes there.
+        note = self.discord.write(state['menu'], 'hello menu')
+        await self.until(lambda: self.discord.messages[state['menu']][-1]['id'] != note['id'])
+        self.assertEqual(len(self.discord.messages[state['menu']]), 2)
+        self.assertIn('Plan', json.dumps(self.discord.messages[state['menu']][-1]))
+        # An earlier version left its cards in the menu. They move, and the owner's message stays.
+        await bot.post(state['menu'], 'old notice')
+        card = state['workflows'][items[0]['id']]
+        card.update(channel=state['menu'], message='1')
+        await self.end(bot)
+        self.discord.channels.pop(state['board'])
+        bot = await self.begin()
+        await bot.poll_workflows()
+        self.assertEqual([m['content'] for m in self.discord.messages[state['menu']]].count('old notice'), 0)
+        self.assertTrue(self.find(state['menu'], 'hello menu'))
+        self.assertEqual(len([m for m in self.discord.messages[bot.store.state['board']] if m.get('embeds')]), 8)
+
+
+class Parts(unittest.TestCase):
+    def test_a_reused_process_id_is_not_a_terminal(self):
+        with tempfile.TemporaryDirectory() as folder:
+            def note(name, **values):
+                (Path(folder) / f'launch-{name}.json').write_text(json.dumps(dict(dict(
+                    agent='claude', project='/p', account='work', pid=os.getpid(), started=time.time(), conversation=None, ended=None), **values)))
+
+            note('now')
+            note('reused', started=time.time() - 9999)
+            note('gone', pid=2 ** 22 + 1)
+            note('ended', ended=time.time())
+            note('before-the-restart', started=conversation.boot_time() - 1000, project='/old')
+            (Path(folder) / 'launch-broken.json').write_text('{"agent": ')
+            found = conversation.launches(folder)
+            self.assertEqual((len(found), sum(item['running'] for item in found)), (5, 1))
+            old = next(item for item in found if item['project'] == '/old')
+            self.assertEqual(old['until'], conversation.boot_time())  # A restart ends every terminal.
+            surely, possibly = conversation.terminals(found, 'claude', 'x', '/p', time.time() + 1, 0)
+            self.assertEqual((len(surely), len(possibly)), (0, 1))
+            self.assertEqual(conversation.terminals(found, 'claude', 'x', '/p', time.time() + 1, time.time())[1], [])
+            self.assertEqual(conversation.terminals(found, 'claude', 'x', '/other', time.time() + 1, 0)[1], [])
+
+    def test_only_the_own_container_is_ended(self):
+        from cx_conversation import end_container
+        with tempfile.TemporaryDirectory() as folder:
+            docker = Path(folder) / 'docker'
+            docker.write_text(f'#!/bin/sh\n[ "$1" = ps ] && printf "cx-1000-77\\ncx-5000-7\\nother-1000-7\\ncx-1000-7\\n"\necho "$*" >> {folder}/calls\n')
+            docker.chmod(0o755)
+            path, os.environ['PATH'] = os.environ['PATH'], folder + ':' + os.environ['PATH']
+            try:
+                self.assertTrue(end_container(7, 1010))
+                self.assertFalse(end_container(7, 9000))
+                self.assertFalse(end_container(8, 1000))
+            finally:
+                os.environ['PATH'] = path
+            self.assertEqual([line for line in (Path(folder) / 'calls').read_text().splitlines() if line.startswith('stop')], ['stop -t 10 cx-1000-7'])
+
+    def test_messages_fit_and_keep_code_blocks(self):
+        sample = 'intro\n\n```py\n' + '\n'.join(f'x{i} = {i}' for i in range(150)) + '\n```\n\n' + 'word ' * 900
+        parts, files = text.messages(sample)
+        self.assertEqual(files, [])
+        self.assertTrue(all(0 < len(part) <= 2000 and part.count('```') % 2 == 0 for part in parts))
+        self.assertEqual(sum(part.count(' = ') for part in parts), 150)
+        self.assertEqual(text.messages('word ' * 5000)[1][0][0], 'reply.md')
+        self.assertEqual(text.messages('See `/workspace/main/src/a.py` and /workspace/main, not x/workspace/main/b')[0],
+                         ['See `src/a.py` and /workspace/main, not x/workspace/main/b'])
+        self.assertIn('Name  OK', text.messages('| Name | OK |\n|---|---|\n| a | yes |')[0][0])
+        for given, shown in (('[docs](https://a.com/x)', '[docs](https://a.com/x)'), ('[github.com](https://github.com/a/b)', '[github.com](https://github.com/a/b)'),
+                             ('[https://github.com](<https://evil.example>)', 'https://github.com (<https://evil.example>)'),
+                             ('[github.com](https://evil.example/x "GitHub")', 'github.com (<https://evil.example/x>)')):
+            self.assertEqual(text.messages(given)[0], [shown])
+        self.assertIn('- **a**', text.messages('| Name | A long column title | Another long title here |\n|---|---|---|\n| a | yes | no |')[0][0])
+
+    def test_names(self):
+        self.assertEqual(text.slug("Fix: the Login Bug's 2nd Part!"), 'fix-the-login-bugs-2nd-part')
+        self.assertEqual(text.slug('...'), 'conversation')
+        self.assertEqual(text.title_from('fix-the-login-bug'), 'Fix the login bug')
+        self.assertEqual(net.safe_name('../../etc/pass wd'), '_.._etc_pass_wd')
+
+    def test_redaction_keeps_normal_words(self):
+        plain = 'The tokenizer reads authors.md and sk-learn; commit 2432c8d5103941ce28887b6d0466b6a03865f0a4'
+        self.assertEqual(redact(plain), plain)
+        for value in ('github_pat_' + 'A1' * 20, 'sk-ant-' + 'x' * 40, 'AKIA' + 'A' * 16, 'eyJ' + 'a' * 20 + '.eyJ' + 'b' * 20 + '.' + 'c' * 20,
+                      'M' + 'a' * 25 + '.' + 'b' * 6 + '.' + 'c' * 30, '-----BEGIN PRIVATE KEY-----\nabc'):
+            self.assertEqual(redact(f'x {value} y').replace(' y', ''), 'x [redacted]')
+
+    def test_conversation_lock_is_private_and_exclusive(self):
+        with tempfile.TemporaryDirectory() as folder:
+            identity = str(uuid.uuid4())
+            first, second = ConversationFile(folder, 'codex', identity), ConversationFile(folder, 'codex', identity)
+            first.acquire('discord', '/project', 'work')
+            self.assertEqual(first.path.stat().st_mode & 0o777, 0o600)
+            with self.assertRaisesRegex(Busy, 'in Discord'):
+                second.acquire('terminal', '/project', 'work')
+            first.release()
+            self.assertEqual((second.locked(), second.read()['project']), (False, '/project'))
+            first.path.unlink()
+            first.path.symlink_to('/etc/hostname')
+            with self.assertRaises(OSError):
+                second.acquire('terminal', '/project', 'work')
+        for bad in ('../x', 'x' * 36, identity.upper()):
+            with self.assertRaises(ValueError):
+                ConversationFile('/tmp', 'codex', bad)
+
+
+class Commands(Case):
+    """The cx discord commands as real processes."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.token = self.home / 'secret' / 'discord-token'
+        self.token.parent.mkdir()
+        self.environment = dict(PATH=os.environ['PATH'], HOME=str(self.home / 'user'), CX_TEST_HOME=str(self.home), CX_DISCORD_TOKEN_FILE=str(self.token),
+                                CX_DISCORD_API=self.discord.base + '/api')
+        (self.home / 'user').mkdir()
+        # The service starts the launcher next to it, so give it the stand-in.
+        program = self.home / 'program'
+        (program / 'bin').mkdir(parents=True)
+        for file in (ROOT / 'bin').glob('cx*discord*.py'):
+            (program / 'bin' / file.name).write_bytes(file.read_bytes())
+        for name in ('cx_conversation.py', 'cx_workflows.py'):
+            (program / 'bin' / name).write_bytes((ROOT / 'bin' / name).read_bytes())
+        (program / 'bin' / 'cx').write_text(f'#!/bin/sh\nexec {sys.executable} {ROOT}/tests/fixtures/discord-cx.py "$@"\n')
+        (program / 'bin' / 'cx').chmod(0o755)
+        (program / 'VERSION').write_text('9.9.9\n')
+        (program / 'docs' / 'assets').mkdir(parents=True)
+        for file in (ROOT / 'docs' / 'assets').glob('discord-*.png'):
+            (program / 'docs' / 'assets' / file.name).write_bytes(file.read_bytes())
+        docker = program / 'docker'
+        docker.write_text('#!/bin/sh\n')
+        docker.chmod(0o755)
+        self.environment['PATH'] = f'{program}:' + self.environment['PATH']
+        self.command = [sys.executable, '-B', str(program / 'bin' / 'cx-discord.py')]
+
+    async def asyncTearDown(self):
+        await self.cx('stop')
+        await super().asyncTearDown()
+
+    async def cx(self, name, *arguments):
+        process = await asyncio.create_subprocess_exec(*self.command, name, str(self.data), *map(str, arguments), env=self.environment,
+                                                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        output = (await asyncio.wait_for(process.communicate(), 60))[0].decode()
+        return process.returncode, output
+
+    async def type(self, *answers):
+        """Run setup in a terminal and answer its questions."""
+        import pty
+        main, side = pty.openpty()
+        process = await asyncio.create_subprocess_exec(*self.command, 'setup', str(self.data), env=self.environment, cwd=self.project,
+                                                       stdin=side, stdout=side, stderr=side, start_new_session=True)
+        os.close(side)
+        shown = b''
+        os.set_blocking(main, False)
+        answers = list(answers)
+        end = time.monotonic() + 30
+        while time.monotonic() < end:
+            try:
+                shown += os.read(main, 65536)
+            except BlockingIOError:
+                if process.returncode is not None:
+                    break
+                await asyncio.sleep(.05)
+            except OSError:
+                break
+            if answers and answers[0][0] in shown.decode('utf-8', 'replace'):
+                question, reply = answers.pop(0)
+                if callable(reply):
+                    reply = reply()
+                shown += b'<' + question.encode() + b'>'
+                os.write(main, reply.encode() + b'\n')
+        os.close(main)
+        return await asyncio.wait_for(process.wait(), 10), shown.decode('utf-8', 'replace')
+
+    async def test_setup_and_service(self):
+        self.assertIn('Run: cx discord setup', (await self.cx('start'))[1])
+        self.discord.permissions = 1 << 10
+        code, shown = await self.type(('Bot token', 'wrong'), ('Discord does not accept', TOKEN), )
+        self.assertEqual(code, 2, shown)
+        self.assertIn('lacks permissions', shown)
+        self.discord.permissions = (1 << 52) - 1
+        code, shown = await self.type(('already saved', 'yes'), ('Set it up now', 'yes'), ('Name of the bot', 'my discord bot'), ('Use a name of', 'Helper'),
+                                      ('Enter for the CX logo', ''), ('Project to use', str(self.project)), ('List their titles', 'no'))
+        self.assertEqual(code, 0, shown)
+        profile = self.discord.profile
+        self.assertEqual(profile['username'], 'Helper')
+        for part, size in (('avatar', (512, 512)), ('icon', (512, 512)), ('banner', (1500, 600))):
+            kind, data = profile[part].split(',')
+            self.assertEqual(kind, 'data:image/png;base64')
+            self.assertEqual(struct.unpack('>II', base64.b64decode(data)[16:24]), size)
+        self.assertIn('on your phone', profile['description'])
+        self.assertNotIn(TOKEN, shown)
+        config = json.loads((self.data / 'discord' / 'config.json').read_text())
+        self.assertEqual((config['guild'], config['owner'], config['unknown'], config['projects'][0]['path']), (GUILD, OWNER, False, str(self.project)))
+        self.assertEqual({oct(p.stat().st_mode & 0o777) for p in (self.token, self.data / 'discord' / 'config.json')}, {'0o600'})
+
+        code, shown = await self.cx('start')
+        self.assertEqual((code, 'is running' in shown), (0, True), shown)
+        self.assertIn('already running', (await self.cx('start'))[1])
+        self.assertIn('already runs', (await self.cx('run'))[1])
+        code, shown = await self.cx('status')
+        self.assertEqual(code, 0)
+        self.assertRegex(shown, r'Connected \(cx 9\.9\.9, process \d+\)')
+        pid = int(shown.split('process ')[1].split(')')[0])
+        for part in ('cmdline', 'environ'):
+            self.assertNotIn(TOKEN.encode(), Path(f'/proc/{pid}/{part}').read_bytes())
+        self.assertEqual({oct(p.stat().st_mode & 0o777) for p in (self.data / 'discord').iterdir() if p.is_file()}, {'0o600'})
+
+        other = self.home / 'other project'
+        other.mkdir()
+        self.assertEqual((await self.cx('add', other, '--name', 'second', '--agent', 'claude'))[0], 0)
+        self.assertIn('second', (await self.cx('projects'))[1])
+        self.assertIn('already used', (await self.cx('add', self.home / 'user', '--name', 'second'))[1] + (await self.cx('add', self.home / 'program', '--name', 'second'))[1])
+        menu = json.loads((self.data / 'discord' / 'state.json').read_text())['menu']
+        self.discord.submit(menu, 'start:2', dict(prompt='from the service', title=''))
+        prompt = (await self.until(lambda: self.lines('prompts')))[0]
+        self.assertEqual((prompt['project'], prompt['agent']), (str(other), 'claude'))
+        channel = await self.until(lambda: next((c for c, texts in self.discord.messages.items() if self.find(c, 'Echo: from the service')), None))
+        self.assertEqual((await self.cx('release', 'claude', prompt['id']))[0], 0)
+        self.assertFalse(ConversationFile(self.data, 'claude', prompt['id']).locked())
+        self.assertIn('Removed', (await self.cx('remove', 'second'))[1])
+        await self.until(lambda: channel not in self.discord.channels)
+
+        # Removing works without Discord and without the bot. The channel follows later.
+        self.discord.submit(menu, 'start:1', dict(prompt='one more', title=''))
+        channel = await self.until(lambda: next((c for c in self.discord.messages if self.find(c, 'Echo: one more')), None))
+        self.assertIn('Discord can no longer reach', (await self.cx('stop'))[1])
+        self.assertIn('not running', (await self.cx('status'))[1])
+        self.assertIn('when the bot is connected again', (await self.cx('remove', 'demo'))[1])
+        file = self.data / 'discord' / 'config.json'  # An edited file does not get around the check.
+        file.write_text(json.dumps(dict(json.loads(file.read_text()), projects=[dict(name='sneaky', path=str(self.token.parent))])))
+        self.assertEqual((await self.cx('start'))[0], 0)
+        self.assertNotIn(channel, self.discord.channels)
+        self.assertIn('Projects: none', (await self.cx('status'))[1])
+        self.assertIn('the bot has stopped', (await self.cx('logs'))[1])
+        self.assertNotIn(TOKEN, (await self.cx('logs'))[1])
+
+    async def test_appearance_can_change_later(self):
+        self.token.write_text(TOKEN)
+        self.token.chmod(0o600)
+        photo, text_file = self.home / 'me.jpg', self.home / 'notes.png'
+        photo.write_bytes(b'\xff\xd8\xff' + b'x' * 50)
+        text_file.write_text('not a picture')
+        self.assertEqual((await self.cx('appearance', '--picture', photo))[0], 0)
+        self.assertTrue(self.discord.profile['avatar'].startswith('data:image/jpeg;base64,'))
+        self.assertEqual((self.discord.profile['username'], self.discord.profile.get('banner')), ('New Bot', None))  # Only what was asked for.
+        for arguments, words in ((('--picture', text_file), 'only PNG, JPG and GIF'), (('--picture', self.home / 'none.png'), 'Cannot read'),
+                                 (('--name', 'x'), '2 to 32 characters'), (('--colour', 'red'), 'Usage')):
+            code, shown = await self.cx('appearance', *arguments)
+            self.assertEqual((code, words in shown), (2, True), shown)
+        self.discord.failures['PATCH /users/@me'] = [400]
+        code, shown = await self.cx('appearance', '--name', 'My Helper')
+        self.assertIn("cx discord appearance --name 'My Helper'", shown)  # Without the CX picture.
+        self.discord.failures['GET /users/@me'] = [500] * 20
+        code, shown = await self.cx('appearance', '--name', 'My Helper')
+        self.assertEqual((code, 'Traceback' in shown, 'did not answer' in shown), (2, False, True), shown)
+        self.discord.failures.clear()
+        self.discord.failures['PATCH /users/@me'] = [400]  # Such as too many name changes.
+        code, shown = await self.cx('appearance')
+        self.assertEqual(code, 2)
+        self.assertIn('name: Discord error 400', shown)
+        self.assertIn('on your phone', self.discord.profile['description'])  # The rest is applied.
+        self.assertNotIn(TOKEN, shown)
+
+    async def test_projects_that_hold_secrets_are_refused(self):
+        (self.data / 'discord').mkdir(mode=0o700)
+        (self.data / 'discord' / 'config.json').write_text(json.dumps(self.config))
+        (self.home / 'user' / 'work').mkdir()
+        for path in ('/', self.home, self.home / 'user', self.home / 'secret', self.data, self.data / 'discord'):
+            self.assertIn('Choose a project directory', (await self.cx('add', path))[1], path)
+        self.assertIn('Not a directory', (await self.cx('add', self.home / 'missing'))[1])
+        self.assertEqual((await self.cx('add', self.home / 'user' / 'work'))[0], 0)
+
+    async def test_a_rejected_token_and_the_unit_file(self):
+        (self.data / 'discord').mkdir(mode=0o700)
+        (self.data / 'discord' / 'config.json').write_text(json.dumps(self.config))
+        self.token.write_text('no-longer-valid')
+        self.token.chmod(0o644)
+        self.assertIn('chmod 600', (await self.cx('start'))[1])
+        self.token.chmod(0o600)
+        code, shown = await self.cx('run')
+        self.assertEqual(code, 2)  # systemd does not start it again.
+        self.assertIn('rejected the bot token', shown)
+        control = self.home / 'program' / 'systemctl'
+        control.write_text(f'#!/bin/sh\necho "$*" >> {self.home}/systemctl\n')
+        control.chmod(0o755)
+        self.environment.update(CX_MEMORY='16g', GH_TOKEN='never-in-the-unit', CX_IMAGE='a $b %c "d"')
+        self.assertEqual((await self.cx('enable'))[0], 0)
+        unit = (self.home / 'user' / '.config' / 'systemd' / 'user' / 'cx-discord.service').read_text()
+        self.assertIn('Environment="CX_MEMORY=16g"', unit)
+        self.assertIn('Environment="CX_IMAGE=a $b %%c \\"d\\""', unit)
+        self.assertIn('RestartPreventExitStatus=2', unit)
+        for secret in ('never-in-the-unit', 'no-longer-valid'):
+            self.assertNotIn(secret, unit)
+        self.assertIn('--user enable --now cx-discord.service', (self.home / 'systemctl').read_text())
+        self.assertEqual((await self.cx('disable'))[0], 0)
+
+
+class Frames(unittest.IsolatedAsyncioTestCase):
+    async def test_fragments_ping_and_large_messages(self):
+        discord = await Discord().start()
+        try:
+            socket = await net.WebSocket.connect(f'ws://127.0.0.1:{discord.port}/?v=10')
+            self.assertEqual(json.loads(await socket.receive())['op'], 10)
+            await socket.send(dict(op=2, d=dict(token=TOKEN, intents=33281)))
+            await socket.receive()
+            writer = discord.sockets[0]
+            discord.frame(writer, b'hi', opcode=9)
+            discord.frame(writer, dict(text='ü' * 200), pieces=7)
+            discord.frame(writer, dict(text='x' * 300000))
+            self.assertEqual(json.loads(await socket.receive()), dict(text='ü' * 200))
+            self.assertEqual(len(json.loads(await socket.receive())['text']), 300000)
+            for _ in range(100):
+                if getattr(discord, 'pong', None):
+                    break
+                await asyncio.sleep(.01)
+            self.assertEqual(discord.pong, b'hi')
+            writer.transport.abort()
+            with self.assertRaises(net.Closed) as closed:
+                await socket.receive()
+            self.assertEqual(closed.exception.code, 1006)
+        finally:
+            await discord.stop()
+
+
+if __name__ == '__main__':
+    faulthandler.dump_traceback_later(100, exit=True)
+    unittest.main()

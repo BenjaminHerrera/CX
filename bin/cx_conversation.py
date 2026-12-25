@@ -1,0 +1,738 @@
+"""Run one CX conversation without a terminal, and guard it with a lock.
+
+The driver starts the normal launcher, so a conversation keeps the project
+mounts, account, environment and limits that it has in a terminal. It reports
+the same events for Codex (app-server) and Claude (stream-json):
+
+  ready       dict(id)                  the native conversation is open
+  working     dict()                    a turn started, also without a prompt
+  text        dict(text, agent)         one finished block of the reply
+  step        dict(text, agent)         a tool started
+  agent       dict(agent, name, state)  a subagent started or ended
+  ask         dict(key, kind, ...)      a question or an approval
+  ask-ended   dict(key)                 the request is no longer open
+  background  dict(count)               work continues after the reply
+  done        dict(status, error)       completed, interrupted or failed
+  exit        dict(error)               the process ended
+"""
+import asyncio
+import collections
+import contextlib
+import errno
+import fcntl
+import json
+import os
+import re
+import signal
+import stat
+import subprocess
+import time
+import uuid
+from pathlib import Path
+
+UUID = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')
+LINE_LIMIT = 64 * 1024 * 1024
+
+
+class Busy(Exception):
+    """Another process has the conversation open."""
+
+    def __init__(self, record):
+        super().__init__('This conversation is open ' + ('in Discord' if record.get('holder') == 'discord' else 'on the computer'))
+        self.record = record
+
+
+class ConversationFile:
+    """One small file per conversation: a kernel lock plus where it belongs.
+
+    The lock disappears with the last process that holds the open file. The
+    record stays, because native history only knows the path inside the
+    container, not the project.
+    """
+
+    def __init__(self, data_home, agent, identity=None):
+        if agent not in ('codex', 'claude') or identity is not None and not UUID.fullmatch(identity):
+            raise ValueError('Expected a CLI and a full conversation ID')
+        self.root, self.agent = Path(data_home) / 'conversations', agent
+        # A new Codex conversation has no ID yet. Its lock starts under another name.
+        self.path = self.root / (f'{agent}-{identity}.json' if identity else f'.new-{uuid.uuid4()}')
+        self.fd = None
+
+    def _open(self, flags):
+        fd = os.open(self.path, flags | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, 0o600)
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            os.close(fd)
+            raise ValueError('Unsafe conversation record')
+        return fd
+
+    @staticmethod
+    def _load(fd):
+        with contextlib.suppress(ValueError, UnicodeDecodeError):
+            value = json.loads(os.pread(fd, 65536, 0))
+            if isinstance(value, dict):
+                return value
+        return {}
+
+    def _directory(self):
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if self.root.is_symlink():
+            raise ValueError('Unsafe conversation directory')
+
+    def read(self):
+        try:
+            fd = self._open(os.O_RDONLY)
+        except FileNotFoundError:
+            return {}
+        try:
+            return self._load(fd)
+        finally:
+            os.close(fd)
+
+    def note(self, project, account):
+        """Remember the project of a conversation that has no record yet."""
+        self._directory()
+        with contextlib.suppress(FileExistsError):
+            fd = self._open(os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+            os.write(fd, json.dumps(dict(holder='terminal', project=project, account=account), ensure_ascii=False).encode() + b'\n')
+            os.close(fd)
+
+    def locked(self):
+        """Whether any process holds the lock now."""
+        if self.fd is not None:
+            return True
+        try:
+            fd = self._open(os.O_RDWR)
+        except FileNotFoundError:
+            return False
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return False
+        except BlockingIOError:
+            return True
+        finally:
+            os.close(fd)
+
+    def acquire(self, holder, project, account):
+        self._directory()
+        fd = self._open(os.O_RDWR | os.O_CREAT)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            record = self._load(fd)
+            os.close(fd)
+            raise Busy(record) from None
+        except BaseException:
+            os.close(fd)
+            raise
+        data = json.dumps(dict(holder=holder, project=str(project), account=account, opened=int(time.time())), ensure_ascii=False).encode() + b'\n'
+        os.pwrite(fd, data, 0)
+        os.ftruncate(fd, len(data))
+        self.fd = fd
+
+    def adopt(self, identity):
+        """Give the lock of a new conversation its final name. The lock is kept."""
+        target = self.root / f'{self.agent}-{identity}.json'
+        os.replace(self.path, target)
+        self.path = target
+
+    def release(self):
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+            if self.path.name.startswith('.new-'):
+                self.path.unlink(missing_ok=True)
+
+
+def boot_time():
+    with contextlib.suppress(OSError, ValueError, StopIteration):
+        return next(int(line.split()[1]) for line in Path('/proc/stat').read_text().splitlines() if line.startswith('btime '))
+    return 0
+
+
+def process_start(pid):
+    """When a process started, or None if it does not exist or is not ours."""
+    try:
+        if os.stat(f'/proc/{pid}').st_uid != os.getuid():
+            return None
+        fields = Path(f'/proc/{pid}/stat').read_text().rpartition(')')[2].split()
+        return boot_time() + int(fields[19]) / os.sysconf('SC_CLK_TCK')
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def launches(root):
+    """Terminal sessions that the launcher noted, with the time that they ran."""
+    found, boot = [], boot_time()
+    for file in Path(root).glob('launch-*.json'):
+        with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+            item = json.loads(file.read_text()[:65536])
+            began = None if item['ended'] else process_start(int(item['pid']))
+            # The launcher starts before its note. A later process reuses the ID.
+            running = began is not None and began <= item['started'] + 2
+            # Without an end, the launcher was killed hard. It ended at an unknown time,
+            # but not after the computer restarted.
+            unknown = boot if item['started'] < boot else item['started'] + 7 * 86400
+            found.append(dict(agent=item['agent'], project=item['project'], account=item['account'], pid=int(item['pid']), started=item['started'],
+                              conversation=item.get('conversation'), running=running, known=running or bool(item['ended']), until=item['ended'] or (time.time() if running else unknown)))
+    return found
+
+
+def match_launch(found, agent, created):
+    """Where a conversation began, if every terminal that may have run then agrees."""
+    ran = [item for item in found if item['agent'] == agent and item['started'] - 1 <= created <= item['until'] + 1]
+    return ran[0] if len({(item['project'], item['account']) for item in ran}) == 1 else None
+
+
+def terminals(found, agent, identity, project, updated, own):
+    """Running terminals that have a conversation open: (surely, possibly).
+
+    A terminal can open other conversations than the one it started with. It is
+    possible when the conversation changed while that terminal ran, and the last
+    change did not come from Discord.
+    """
+    running = [item for item in found if item['running'] and item['agent'] == agent]
+    surely = [item for item in running if item['conversation'] == identity]
+    possibly = [item for item in running if item['conversation'] is None and item['project'] == project
+                and item['started'] <= updated + 1] if updated > own + 5 else []
+    return surely, possibly
+
+
+class DriverError(Exception):
+    pass
+
+
+def end_container(pid, started=None, grace=10):
+    """Stop the one container that a launcher process started.
+
+    The launcher names it cx-<time>-<its own process ID>. The time guards
+    against a process ID that the system has used again.
+    """
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        names = subprocess.run(['docker', 'ps', '--format', '{{.Names}}'], capture_output=True, text=True, timeout=15).stdout
+        for name in names.split():
+            found = re.fullmatch(rf'cx-([0-9]+)-{int(pid)}', name)
+            if found and (started is None or abs(int(found[1]) - started) < 120):
+                subprocess.run(['docker', 'stop', '-t', str(grace), name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=grace + 30)
+                return True
+    return False
+
+
+def shorten(text, limit):
+    text = ' '.join(str(text).split())
+    return text if len(text) <= limit else text[:limit - 1] + '…'
+
+
+class Driver:
+    agent = None
+
+    def __init__(self, cx, project, account, emit, *, identity=None, environment=None, log=lambda text: None):
+        self.cx, self.project, self.account, self.emit = str(cx), str(project), account, emit
+        self.identity, self.log = identity, log
+        self.environment = dict(os.environ if environment is None else environment)
+        self.process = None
+        self.active = False
+        self.closing = False
+        self.background = 0
+        self.asks = {}
+        self.errors = collections.deque(maxlen=20)
+        self.tasks = []
+        self.last_used = time.monotonic()
+        self.started = time.time()
+
+    @property
+    def busy(self):
+        return self.active or self.background > 0 or bool(self.asks)
+
+    @property
+    def waiting(self):
+        """Nothing happens until the owner answers."""
+        return bool(self.asks) and not self.background
+
+    @property
+    def alive(self):
+        return self.process is not None and self.process.returncode is None
+
+    def arguments(self):
+        raise NotImplementedError
+
+    async def start(self, timeout=90, keep=()):
+        """keep: descriptors that the launcher holds as long as the container runs."""
+        environment = dict(self.environment, CX_CONVERSATION_LOCKED='1')
+        for name in ('CX_SESSION_MENU', 'CX_SESSION_SUPERVISED', 'CX_SESSION_CHILD', 'CX_SESSION_OPEN', 'CX_SESSION_ROUTE'):
+            environment.pop(name, None)
+        self.process = await asyncio.create_subprocess_exec(
+            self.cx, self.project, '--agent', self.agent, '--account', self.account, '--', *self.arguments(),
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=environment, start_new_session=True, limit=LINE_LIMIT, pass_fds=tuple(keep))
+        self.started = time.time()
+        self.tasks = [asyncio.create_task(self._read()), asyncio.create_task(self._read_errors())]
+        try:
+            await asyncio.wait_for(self.handshake(), timeout)
+        except (asyncio.TimeoutError, DriverError, ConnectionError) as error:
+            await self.close(force=True)
+            detail = self.failure()
+            raise DriverError(detail or str(error) or 'The assistant did not start in time') from None
+
+    def failure(self):
+        """The launcher's own last message, without terminal codes."""
+        lines = [line for line in self.errors if line]
+        chosen = next((line for line in reversed(lines) if line.startswith('cx: ')), lines[-1] if lines else '')
+        return shorten(chosen.removeprefix('cx: '), 400)
+
+    async def _read_errors(self):
+        while True:
+            try:
+                line = await self.process.stderr.readline()
+            except ValueError:
+                continue
+            if not line:
+                return
+            self.errors.append(re.sub(r'\x1b\[[0-9;?]*[A-Za-z]', '', line.decode('utf-8', 'replace')).strip())
+
+    async def _read(self):
+        while True:
+            try:
+                line = await self.process.stdout.readline()
+            except ValueError:
+                self.log('skipped an oversized message from the assistant')
+                continue
+            if not line:
+                break
+            try:
+                value = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(value, dict):
+                try:
+                    await self.message(value)
+                except (KeyError, TypeError, ValueError, AttributeError) as error:
+                    self.log(f'skipped an unexpected message from the assistant ({type(error).__name__})')
+        with contextlib.suppress(ProcessLookupError):
+            await self.process.wait()
+        self.ended()
+        interrupted, self.active, self.background = self.active, False, 0
+        for key in list(self.asks):
+            self.asks.pop(key)
+            await self.emit('ask-ended', dict(key=key))
+        if interrupted and not self.closing:
+            await self.emit('done', dict(status='failed', error='The assistant ended before it finished'))
+        await self.emit('exit', dict(error=None if self.closing else self.failure() or 'The assistant ended'))
+
+    def ended(self):
+        """Release anything that waits for a reply from the process."""
+
+    async def send(self, value):
+        if not self.alive:
+            raise DriverError('The assistant is not running')
+        self.process.stdin.write(json.dumps(value, ensure_ascii=False).encode() + b'\n')
+        await self.process.stdin.drain()
+
+    async def prompt(self, text, images=()):
+        """Register the turn first: the process can end at any moment after it."""
+        first = not self.active
+        await self.begin()
+        try:
+            await self.deliver(text, images)
+        except (DriverError, OSError, asyncio.TimeoutError) as error:
+            if not first:
+                raise
+            if self.active:
+                await self.finish('failed', 'CX does not know whether the assistant got your message. Check the conversation before '
+                                  'you send it again. ' + (self.failure() or str(error)))
+
+    async def deliver(self, text, images):
+        raise NotImplementedError
+
+    async def begin(self):
+        self.last_used = time.monotonic()
+        if not self.active:
+            self.active = True
+            await self.emit('working', {})
+
+    async def finish(self, status, error=None, queued=0):
+        """queued: messages of the owner that the assistant takes up next."""
+        self.last_used = time.monotonic()
+        self.active = False
+        await self.emit('done', dict(status=status, error=error, queued=queued))
+
+    async def close(self, force=False, wait=15):
+        """Ends an idle process normally. Force also ends one that still works."""
+        self.closing = True
+        process = self.process
+        if process is None:
+            return
+        if process.returncode is None:
+            with contextlib.suppress(OSError, RuntimeError):
+                process.stdin.close()
+            if not await self._gone(2 if force else wait):
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(process.pid, signal.SIGTERM)
+                await self._gone(5)
+                # The launcher can be gone while a container that ignores the signal runs on.
+                await asyncio.to_thread(end_container, process.pid, self.started, 2)
+                if not await self._gone(5):
+                    with contextlib.suppress(ProcessLookupError, PermissionError):
+                        os.killpg(process.pid, signal.SIGKILL)
+                    await self._gone(5)
+        current = asyncio.current_task()
+        for task in self.tasks:
+            if task is not current:
+                with contextlib.suppress(asyncio.CancelledError, asyncio.TimeoutError, Exception):
+                    await asyncio.wait_for(asyncio.shield(task), 5)
+
+    async def _gone(self, seconds):
+        try:
+            await asyncio.wait_for(asyncio.shield(self.process.wait()), seconds)
+            return True
+        except asyncio.TimeoutError:
+            return False
+
+
+class ClaudeDriver(Driver):
+    agent = 'claude'
+
+    def __init__(self, *args, **options):
+        super().__init__(*args, **options)
+        self.resuming = self.identity is not None
+        self.identity = self.identity or str(uuid.uuid4())
+        self.replies = {}
+        self.interrupted = False
+        self.agents = {}
+
+    def arguments(self):
+        return ['-p', '--output-format', 'stream-json', '--input-format', 'stream-json', '--verbose',
+                '--permission-prompt-tool', 'stdio',
+                *(['--resume', self.identity] if self.resuming else ['--session-id', self.identity])]
+
+    async def control(self, request, timeout=60):
+        key = uuid.uuid4().hex
+        reply = self.replies[key] = asyncio.get_running_loop().create_future()
+        try:
+            await self.send(dict(type='control_request', request_id=key, request=request))
+            return await asyncio.wait_for(reply, timeout)
+        finally:
+            self.replies.pop(key, None)
+
+    def ended(self):
+        for reply in self.replies.values():
+            if not reply.done():
+                reply.set_exception(DriverError(self.failure() or 'The assistant ended'))
+
+    async def handshake(self):
+        await self.control(dict(subtype='initialize', hooks=None), 85)
+        await self.emit('ready', dict(id=self.identity))
+
+    async def deliver(self, text, images):
+        content = [dict(type='text', text=text)] if text else []
+        content += [dict(type='image', source=dict(type='base64', media_type=kind, data=data)) for kind, data in images]
+        self.interrupted = False
+        await self.send(dict(type='user', message=dict(role='user', content=content)))
+
+    async def interrupt(self):
+        self.interrupted = True
+        await self.control(dict(subtype='interrupt'), 20)
+
+    async def message(self, value):
+        kind, subtype = value.get('type'), value.get('subtype')
+        if kind == 'control_response':
+            response = value.get('response') or {}
+            reply = self.replies.get(response.get('request_id'))
+            if reply and not reply.done():
+                if response.get('subtype') == 'success':
+                    reply.set_result(response.get('response'))
+                else:
+                    reply.set_exception(DriverError(shorten(response.get('error') or 'Claude refused the request', 300)))
+        elif kind == 'control_request':
+            await self._asked(value['request_id'], value.get('request') or {})
+        elif kind == 'control_cancel_request':
+            if self.asks.pop(value.get('request_id'), None):
+                await self.emit('ask-ended', dict(key=value['request_id']))
+        elif kind == 'system' and subtype == 'init':
+            await self.begin()
+        elif kind == 'system' and subtype == 'background_tasks_changed':
+            self.background = len(value.get('tasks') or [])
+            self.last_used = time.monotonic()
+            await self.emit('background', dict(count=self.background))
+        elif kind == 'assistant':
+            await self._assistant(value)
+        elif kind == 'user':
+            for block in self._blocks(value):
+                name = self.agents.pop(block.get('tool_use_id'), None) if block.get('type') == 'tool_result' else None
+                if name:
+                    await self.emit('agent', dict(agent=block['tool_use_id'], name=name, state='ended'))
+        elif kind == 'result':
+            queued = value.get('queued_turn_count') or 0
+            if self.interrupted:
+                await self.finish('interrupted', queued=queued)
+            elif value.get('is_error'):
+                await self.finish('failed', shorten(value.get('result') or '; '.join(map(str, value.get('errors') or [])) or subtype, 600), queued)
+            else:
+                await self.finish('completed', queued=queued)
+            self.interrupted = False
+
+    @staticmethod
+    def _blocks(value):
+        content = (value.get('message') or {}).get('content')
+        return [block for block in content if isinstance(block, dict)] if isinstance(content, list) else []
+
+    async def _assistant(self, value):
+        parent = value.get('parent_tool_use_id')
+        for block in self._blocks(value):
+            if block.get('type') == 'text' and block.get('text', '').strip():
+                await self.emit('text', dict(text=block['text'], agent=parent))
+            elif block.get('type') == 'tool_use':
+                name, given = block.get('name', 'tool'), block.get('input') or {}
+                if name in ('Task', 'Agent') and not parent:
+                    title = shorten(given.get('description') or given.get('subagent_type') or 'Agent', 90)
+                    self.agents[block['id']] = title
+                    await self.emit('agent', dict(agent=block['id'], name=title, state='started'))
+                elif name != 'AskUserQuestion':
+                    await self.emit('step', dict(text=claude_step(name, given), agent=parent))
+
+    async def _asked(self, key, request):
+        if request.get('subtype') != 'can_use_tool':
+            await self.send(dict(type='control_response', response=dict(subtype='error', request_id=key, error='Not supported by CX')))
+            return
+        given = request.get('input') or {}
+        self.asks[key] = given
+        if request.get('tool_name') == 'AskUserQuestion':
+            await self.emit('ask', dict(key=key, kind='question', questions=[
+                dict(id=item['question'], header=item.get('header', ''), question=item['question'], many=bool(item.get('multiSelect')),
+                     options=[dict(label=o['label'], description=o.get('description', '')) for o in item.get('options') or []])
+                for item in given.get('questions') or []]))
+        else:
+            await self.emit('ask', dict(key=key, kind='approval', title=claude_step(request.get('tool_name', 'a tool'), given),
+                                        detail=json.dumps(given, ensure_ascii=False, indent=1)[:3000], reason=request.get('decision_reason') or ''))
+
+    async def answer(self, key, answers):
+        """answers maps question IDs to lists of texts."""
+        given = self.asks.pop(key, None)
+        if given is None:
+            raise DriverError('This request is no longer open')
+        await self._reply(key, dict(behavior='allow', updatedInput=dict(
+            given, answers={question: ', '.join(chosen) for question, chosen in answers.items()})))
+
+    async def decide(self, key, allow, note=''):
+        given = self.asks.pop(key, None)
+        if given is None:
+            raise DriverError('This request is no longer open')
+        await self._reply(key, dict(behavior='allow', updatedInput=given) if allow else
+                          dict(behavior='deny', message=note or 'The owner denied this request.'))
+
+    async def _reply(self, key, response):
+        self.last_used = time.monotonic()
+        await self.send(dict(type='control_response', response=dict(subtype='success', request_id=key, response=response)))
+
+
+def claude_step(name, given):
+    detail = next((given[key] for key in ('description', 'command', 'file_path', 'path', 'pattern', 'query', 'url', 'prompt')
+                   if isinstance(given.get(key), str) and given[key].strip()), '')
+    labels = dict(Bash='', Read='Read', Write='Write', Edit='Edit', Grep='Search', Glob='Find files', WebFetch='Open', WebSearch='Search the web')
+    label = labels.get(name, name.split('__')[-1].replace('_', ' '))
+    if name in ('Read', 'Write', 'Edit'):
+        detail = detail.removeprefix('/workspace/main/')
+    return shorten(' '.join(part for part in (label, detail) if part) or name, 160)
+
+
+class CodexDriver(Driver):
+    agent = 'codex'
+
+    def __init__(self, *args, **options):
+        super().__init__(*args, **options)
+        self.resuming = self.identity is not None
+        self.next = 0
+        self.replies = {}
+        self.turn = self.ended_turn = None
+        self.names = {}
+
+    def arguments(self):
+        return ['app-server']
+
+    async def rpc(self, method, params, timeout=60):
+        self.next += 1
+        key = self.next
+        reply = self.replies[key] = asyncio.get_running_loop().create_future()
+        try:
+            await self.send(dict(id=key, method=method, params=params))
+            return await asyncio.wait_for(reply, timeout)
+        finally:
+            self.replies.pop(key, None)
+
+    def ended(self):
+        for reply in self.replies.values():
+            if not reply.done():
+                reply.set_exception(DriverError(self.failure() or 'The assistant ended'))
+
+    async def handshake(self):
+        await self.rpc('initialize', dict(clientInfo=dict(name='cx-discord', version='1'), capabilities=dict(experimentalApi=True)))
+        await self.send(dict(method='initialized'))
+        if self.resuming:
+            result = await self.rpc('thread/resume', dict(threadId=self.identity, sandbox='danger-full-access', excludeTurns=True))
+        else:
+            result = await self.rpc('thread/start', dict(cwd='/workspace', sandbox='danger-full-access'))
+        found = str(((result or {}).get('thread') or {}).get('id', '')).lower()
+        if not UUID.fullmatch(found) or self.resuming and found != self.identity:
+            raise DriverError('Codex opened a different conversation')
+        self.identity = found
+        await self.emit('ready', dict(id=found))
+
+    async def deliver(self, text, images):
+        given = [dict(type='text', text=text, text_elements=[])] if text else []
+        given += [dict(type='image', url=f'data:{kind};base64,{data}') for kind, data in images]
+        await self._input(given)
+
+    async def _input(self, given):
+        """Add to the running turn, as in the terminal, or start the next one."""
+        turn = self.turn
+        if turn:
+            try:
+                await self.rpc('turn/steer', dict(threadId=self.identity, input=given, expectedTurnId=turn))
+                return
+            except DriverError:
+                if self.turn == turn:  # Refused, although the turn still runs.
+                    raise
+        result = await self.rpc('turn/start', dict(threadId=self.identity, input=given))
+        # The turn can already be over when this reply is handled.
+        if result['turn']['id'] != self.ended_turn:
+            self.turn = self.turn or result['turn']['id']
+
+    async def interrupt(self):
+        if self.turn:
+            await self.rpc('turn/interrupt', dict(threadId=self.identity, turnId=self.turn), 20)
+
+    async def message(self, value):
+        method, params = value.get('method'), value.get('params') or {}
+        if method is None:
+            reply = self.replies.get(value.get('id'))
+            if reply and not reply.done():
+                if value.get('error'):
+                    reply.set_exception(DriverError(shorten(value['error'].get('message') or 'Codex refused the request', 400)))
+                else:
+                    reply.set_result(value.get('result'))
+            return
+        if 'id' in value:
+            await self._asked(value['id'], method, params)
+            return
+        thread = params.get('threadId')
+        child = thread if thread and thread != self.identity else None
+        if method == 'turn/started' and not child:
+            self.turn = params['turn']['id']
+            await self.begin()
+        elif method == 'turn/completed' and not child:
+            turn, self.turn = params['turn'], None
+            self.ended_turn = turn.get('id')
+            for key in [key for key in self.asks if not key.startswith('message:')]:
+                self.asks.pop(key)
+                await self.emit('ask-ended', dict(key=key))
+            await self.finish(dict(completed='completed', interrupted='interrupted').get(turn.get('status'), 'failed'),
+                              shorten((turn.get('error') or {}).get('message') or '', 600) or None)
+        elif method == 'item/started':
+            step = codex_step(params.get('item') or {})
+            if step:
+                await self.emit('step', dict(text=step, agent=child))
+        elif method == 'item/completed':
+            item = params.get('item') or {}
+            questions = item.get('questions') if item.get('type') == 'agentMessage' else None
+            if questions and not child:
+                # Codex asks in a message and accepts the answer as new input.
+                key = 'message:' + str(item['id'])
+                self.asks[key] = dict(questions=questions)
+                await self.emit('ask', dict(key=key, kind='question', questions=[
+                    dict(id=str(index), header='', question=question['title'], many=False,
+                         options=[dict(label=option, description='') for option in question.get('options') or []])
+                    for index, question in enumerate(questions)]))
+            elif item.get('type') == 'agentMessage' and item.get('text', '').strip():
+                await self.emit('text', dict(text=item['text'], agent=child))
+        elif method == 'thread/started' and child is None:
+            started = params.get('thread') or {}
+            if started.get('id') and started['id'] != self.identity and self.identity:
+                name = shorten(started.get('agentNickname') or started.get('name') or 'Agent', 90)
+                self.names[started['id']] = name
+                await self.emit('agent', dict(agent=started['id'], name=name, state='started'))
+        elif method == 'turn/completed' and child:
+            await self.emit('agent', dict(agent=child, name=self.names.get(child, 'Agent'), state='ended'))
+        elif method == 'serverRequest/resolved':
+            key = str(params.get('requestId'))
+            if self.asks.pop(key, None):
+                await self.emit('ask-ended', dict(key=key))
+
+    async def _asked(self, identity, method, params):
+        key = str(identity)
+        if method == 'item/tool/requestUserInput':
+            questions = params.get('questions') or []
+            if any(item.get('isSecret') for item in questions):
+                await self.send(dict(id=identity, error=dict(code=-32000, message='CX does not accept secrets through Discord. Answer on the computer.')))
+                return
+            self.asks[key] = dict(id=identity, method=method, params=params)
+            await self.emit('ask', dict(key=key, kind='question', questions=[
+                dict(id=item['id'], header=item.get('header', ''), question=item['question'], many=False,
+                     options=[dict(label=o['label'], description=o.get('description', '')) for o in item.get('options') or []])
+                for item in questions]))
+        elif method in ('item/commandExecution/requestApproval', 'item/fileChange/requestApproval'):
+            self.asks[key] = dict(id=identity, method=method, params=params)
+            command = params.get('command')
+            await self.emit('ask', dict(
+                key=key, kind='approval', title='Run a command' if 'command' in method else 'Change files',
+                detail=(' '.join(command) if isinstance(command, list) else str(command or ''))[:3000], reason=params.get('reason') or ''))
+        elif method == 'mcpServer/elicitation/request':
+            await self.send(dict(id=identity, result=dict(action='decline', content=None)))
+        else:
+            await self.send(dict(id=identity, error=dict(code=-32601, message='Not supported by CX in Discord')))
+
+    async def answer(self, key, answers):
+        request = self.asks.pop(key, None)
+        if request is None:
+            raise DriverError('This request is no longer open')
+        self.last_used = time.monotonic()
+        if 'id' not in request:
+            lines = [(question['title'] + '\n' if len(request['questions']) > 1 else '') + ', '.join(answers.get(str(index), []))
+                     for index, question in enumerate(request['questions'])]
+            await self._input([dict(type='text', text='\n\n'.join(lines), text_elements=[])])
+            return
+        await self.send(dict(id=request['id'], result=dict(answers={name: dict(answers=chosen) for name, chosen in answers.items()})))
+
+    async def decide(self, key, allow, note=''):
+        request = self.asks.pop(key, None)
+        if request is None:
+            raise DriverError('This request is no longer open')
+        self.last_used = time.monotonic()
+        await self.send(dict(id=request['id'], result=dict(decision='accept' if allow else 'decline')))
+
+
+def codex_step(item):
+    kind = item.get('type')
+    if kind == 'commandExecution':
+        command = str(item.get('command') or '')
+        inner = re.fullmatch(r"(?:/usr)?(?:/bin/)?(?:ba)?sh -l?c (['\"]?)(.*)\1", command, re.S)
+        return shorten(inner.group(2) if inner else command, 160)
+    if kind == 'fileChange':
+        names = [str(change.get('path', '')).removeprefix('/workspace/main/') for change in item.get('changes') or []]
+        return shorten('Edit ' + ', '.join(names[:3]) + (f' and {len(names) - 3} more' if len(names) > 3 else ''), 160)
+    if kind == 'mcpToolCall':
+        return shorten(f"{item.get('tool') or 'tool'} ({item.get('server') or 'MCP'})", 160)
+    if kind == 'webSearch':
+        return shorten('Search the web ' + str(item.get('query') or ''), 160)
+    return None
+
+
+DRIVERS = dict(codex=CodexDriver, claude=ClaudeDriver)
+
+SECRET = re.compile('|'.join((
+    r'-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)',
+    r'\bgh[pousr]_[A-Za-z0-9]{20,}\b', r'\bgithub_pat_[A-Za-z0-9_]{20,}\b', r'\bglpat-[A-Za-z0-9_-]{16,}',
+    r'\bsk-[A-Za-z0-9_-]{20,}', r'\bxox[abeoprs]-[A-Za-z0-9-]{10,}', r'\b(?:AKIA|ASIA)[A-Z0-9]{16}\b', r'\bAIza[A-Za-z0-9_-]{30,}',
+    r'\bhf_[A-Za-z0-9]{20,}\b', r'\bnpm_[A-Za-z0-9]{30,}\b',
+    r'\b[MNO][A-Za-z0-9_-]{22,27}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}',
+    r'\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}')))
+
+
+def redact(text, known=()):
+    """Remove known secret values and token-shaped strings before posting."""
+    for value in sorted({value for value in known if len(value) >= 8}, key=len, reverse=True):
+        text = text.replace(value, '[redacted]')
+    return SECRET.sub('[redacted]', text)
+
+
+def safe_errno(error):
+    return errno.errorcode.get(getattr(error, 'errno', None) or 0, type(error).__name__)

@@ -128,7 +128,7 @@ export async function listSessions({codexRoot,claudeRoot,client,includeInternal=
         ...(!includeInternal?{sourceKinds:['cli','vscode','exec','appServer','unknown']}:{})});
       if(!Array.isArray(page?.data))throw Error('Invalid native history page.');
       for(const row of page.data)if(validId(row.id)&&(includeInternal||!internalSource(row.source)))
-        add({agent:'codex',id:row.id.toLowerCase(),name:name(codexRoot,row),project:clean(row.cwd),updated:row.updatedAt??0,archived,internal:internalSource(row.source)});
+        add({agent:'codex',id:row.id.toLowerCase(),name:name(codexRoot,row),project:clean(row.cwd),updated:row.updatedAt??0,created:row.createdAt??null,archived,internal:internalSource(row.source)});
       cursor=page.nextCursor;
       if(cursor && seen.has(cursor))throw Error('Native history pagination repeated a cursor.');
       seen.add(cursor);
@@ -149,9 +149,10 @@ export async function listSessions({codexRoot,claudeRoot,client,includeInternal=
         const entry=index.entries?.find(x=>x.sessionId?.toLowerCase()===id.toLowerCase());
         // Only explicit native titles count. Summaries and first/last messages
         // are intentionally never used as names. Avoid reading conversation text.
-        let title=entry?.customTitle;
+        let title=entry?.customTitle,created=null;
         for await (const line of createInterface({input:fs.createReadStream(source),crlfDelay:Infinity})) {
           // Native /rename persists a title metadata record, not a chat preview.
+          if(created===null){const at=Date.parse(line.match(/"timestamp":"([^"]{1,40})"/)?.[1]);if(at)created=at/1000;}
           if(!line.includes('"custom-title"'))continue;
           try {const meta=JSON.parse(line);if(meta.type==='custom-title'&&meta.sessionId?.toLowerCase()===id.toLowerCase())title=meta.customTitle;}catch {}
         }
@@ -159,7 +160,7 @@ export async function listSessions({codexRoot,claudeRoot,client,includeInternal=
         const archive=names(claudeRoot,id,'cx-archive');
         const archiveState=fs.existsSync(archive.file)?JSON.parse(fs.readFileSync(archive.file,'utf8')):{archived:false};
         if(typeof archiveState.archived!=='boolean')throw Error('Invalid Claude archive metadata.');
-        const row={agent:'claude',id:id.toLowerCase(),name:title,project:clean(entry?.projectPath??index.originalPath??dir),updated:stat.mtimeMs/1000,archived:archiveState.archived};
+        const row={agent:'claude',id:id.toLowerCase(),name:title,project:clean(entry?.projectPath??index.originalPath??dir),updated:stat.mtimeMs/1000,created,archived:archiveState.archived};
         row.name=name(claudeRoot,row);
         add(row);
       }
@@ -215,6 +216,56 @@ export async function archiveSession({agent,id,archived,root,client,rows,protect
   } finally {releaseWorkflowGate();}
 }
 
+const MESSAGE_LIMIT = 6000;
+function spoken(content) {
+  if(typeof content==='string')return content;
+  return Array.isArray(content)?content.filter(part=>part?.type==='text'&&typeof part.text==='string').map(part=>part.text).join('\n\n'):'';
+}
+// Text that a person or the assistant wrote. Commands, reminders and tool
+// output stay out of the rebuilt history.
+export function claudeMessage(entry,id) {
+  if(!['user','assistant'].includes(entry?.type)||entry.isMeta||entry.isSidechain||entry.isCompactSummary)return null;
+  if(entry.sessionId&&entry.sessionId.toLowerCase()!==id)return null;
+  const text=spoken(entry.message?.content).replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g,'').trim();
+  if(!text||/^<(?:command-|local-command|task-notification|bash-)/.test(text)||text==='[Request interrupted by user]')return null;
+  return {id:String(entry.uuid??''),role:entry.type,text,at:Date.parse(entry.timestamp)/1000||0};
+}
+export async function readMessages({agent,id,limit=20,skip=0,size=MESSAGE_LIMIT,claudeRoot,client}) {
+  if(!validId(id)||!['codex','claude'].includes(agent))throw Error('Invalid session identity.');
+  if(!Number.isInteger(limit)||limit<1||limit>50||!Number.isInteger(skip)||skip<0||skip>5000||!Number.isInteger(size)||size<1||size>200000)throw Error('Invalid message range.');
+  id=id.toLowerCase();
+  const need=limit+skip,found=[];let more=false;
+  if(agent==='claude') {
+    const projects=path.join(claudeRoot,'projects');safe(projects);
+    const sources=(fs.existsSync(projects)?fs.readdirSync(projects):[]).map(dir=>path.join(projects,dir))
+      .filter(dir=>safe(dir)?.isDirectory()).map(dir=>path.join(dir,id+'.jsonl')).filter(file=>safe(file)?.isFile());
+    if(!sources.length)throw Error('Session no longer exists; refresh the menu.');
+    const source=sources.sort((a,b)=>fs.statSync(b).mtimeMs-fs.statSync(a).mtimeMs)[0];
+    for await(const line of createInterface({input:fs.createReadStream(source),crlfDelay:Infinity})) {
+      if(!line.includes('"user"')&&!line.includes('"assistant"'))continue;
+      let row;try{row=claudeMessage(JSON.parse(line),id);}catch{continue;}
+      if(!row)continue;
+      found.push(row);if(found.length>need){found.shift();more=true;}
+    }
+  } else {
+    let cursor=null;const seen=new Set();
+    do {
+      const page=await client.rpc('thread/turns/list',{threadId:id,limit:10,cursor,sortDirection:'desc',itemsView:'full',deferImages:true});
+      for(const turn of page?.data??[])for(const item of [...(turn.items??[])].reverse()) {
+        const role={userMessage:'user',agentMessage:'assistant'}[item.type],text=(role==='user'?spoken(item.content):item.text??'').trim();
+        if(role&&text)found.unshift({id:String(item.id??''),role,text,at:Number(turn.startedAt)||0});
+      }
+      cursor=page?.nextCursor??null;
+      if(cursor&&seen.has(cursor))throw Error('Native history pagination repeated a cursor.');
+      seen.add(cursor);
+    } while(cursor&&found.length<need+1);
+    more=found.length>need||!!cursor;
+    if(found.length>need)found.splice(0,found.length-need);
+  }
+  const end=Math.max(0,found.length-skip);
+  return {more,rows:found.slice(0,end).map(row=>row.text.length>size?{...row,text:row.text.slice(0,size),cut:true}:row)};
+}
+
 async function main() {
   let input='';for await(const line of createInterface({input:process.stdin})) {input+=line;if(input.length>16384)throw Error('Menu request too large.');}
   const req=JSON.parse(input),codexRoot=process.env.CX_SESSION_CODEX_HISTORY,claudeRoot=process.env.CX_SESSION_CLAUDE_HISTORY;
@@ -235,6 +286,10 @@ async function main() {
         if(req.agent==='claude')fs.rmSync(names(root,req.id,'cx-archive').file,{force:true});
       }
     } else {
+      if(req.op==='messages') {
+        if(req.agent==='codex')client=await codexClient(codexRoot,process.env.CX_SESSION_CODEX_HOME || path.join(codexRoot,'cx-menu-home'));
+        console.log(JSON.stringify(await readMessages({...req,claudeRoot,client})));return;
+      }
       if(codexRoot)client=await codexClient(codexRoot,process.env.CX_SESSION_CODEX_HOME || path.join(codexRoot,'cx-menu-home'));
       const rows=await listSessions({codexRoot,claudeRoot,client,includeInternal:req.op!=='list'||req.includeInternal===true});
       if(req.op==='list') {console.log(JSON.stringify({rows}));return;}

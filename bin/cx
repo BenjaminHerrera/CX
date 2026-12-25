@@ -30,6 +30,8 @@ Usage:
   cx accounts remove NAME [--agent codex|claude]
   cx sessions remove ID [--agent codex|claude]
   cx sessions select [PROJECT] [--agent codex|claude --account NAME]
+  cx discord setup|start|stop|status|enable|disable|logs
+  cx discord add PROJECT | remove PROJECT | projects | appearance
   cx workflows issue NN [--project DIR] [--cli CLI --account NAME] [preset flags] --authorize [--background]
   cx workflows issues NN NN... [--project DIR] [--cli CLI --account NAME] [preset flags] --authorize [--background]
   cx workflows issues --resume ID [--project DIR] [--cli CLI --account NAME] --authorize [--background]
@@ -76,7 +78,8 @@ Account selection:
   Explicit prompts, exec/print, and resume IDs keep their native launch path.
   Explicit IDs and --last use native resume; native account checks still apply.
   Histories are shared among accounts of the same CLI; credentials/settings
-  remain private. Do not edit one conversation concurrently. Both CLIs use
+  remain private. The Discord bot and a terminal cannot open the same
+  conversation at once; two terminals can, so avoid that. Both CLIs use
   the shared SSH/MCP bridge. Rebuild the image after upgrading cx.
 
 Codex configuration:
@@ -815,6 +818,80 @@ prepare_browser_exec() {
     done
 }
 
+conversation_argument() {
+    # Print the conversation ID that these native arguments open, if any.
+    local previous="" argument uuid='^[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}$'
+    for argument in "$@"; do
+        case "$AGENT:$previous" in
+            claude:--resume|claude:-r|claude:--session-id|codex:resume)
+                if [[ "$argument" =~ $uuid ]]; then printf '%s\n' "${argument,,}"; return; fi ;;
+        esac
+        if [[ "$AGENT" == claude && "$argument" =~ ^--(resume|session-id)=(.*)$ && "${BASH_REMATCH[2]}" =~ $uuid ]]; then
+            printf '%s\n' "${BASH_REMATCH[0],,}"; return
+        fi
+        previous="$argument"
+    done
+}
+
+hold_conversation() {
+    # Terminals share the lock with each other. The Discord bot needs it alone,
+    # so only one side can write to a conversation. It ends with this process.
+    local workspace="$1" identity directory="$DATA_HOME/conversations" file
+    shift
+    [[ "$launch_mode" == --cx-session && "$LEGACY_ACCOUNT" == false && "${CX_CONVERSATION_LOCKED:-}" != 1 ]] || return 0
+    command -v flock >/dev/null || return 0
+    identity="$(conversation_argument "$@")"
+    [[ -n "$identity" ]] || return 0
+    conversation_directory || return 0
+    file="$directory/$AGENT-$identity.json"
+    [[ ! -L "$file" && ( ! -e "$file" || -f "$file" ) ]] || die "Unsafe conversation record: $file"
+    [[ ! -e "$file" || -w "$file" ]] || return 0
+    exec {CONVERSATION_FD}<>"$file"
+    if ! flock -s -n "$CONVERSATION_FD"; then
+        # The bot closes an idle conversation at once and keeps a working one.
+        if ! { command -v python3 >/dev/null && python3 -B "$CX_ROOT/bin/cx-discord.py" release "$DATA_HOME" "$AGENT" "$identity" &&
+               flock -s -w 20 "$CONVERSATION_FD"; }; then
+            die "This conversation is working in Discord. Wait until it finishes or stop it there, then open it again."
+        fi
+    fi
+    [[ ! "$workspace" =~ [[:cntrl:]] ]] || return 0
+    { printf '{"holder":"terminal","project":"%s","account":"%s","opened":%s}\n' \
+        "$(json_text "$workspace")" "$ACCOUNT" "$(date +%s)" >"$file"; } 2>/dev/null || true
+}
+
+conversation_directory() {
+    # Notes for the Discord bot. A failure here must never stop a session.
+    local directory="$DATA_HOME/conversations"
+    [[ ! -L "$directory" ]] && mkdir -p -m 700 -- "$directory" 2>/dev/null && [[ -O "$directory" && -w "$directory" ]]
+}
+
+json_text() {
+    local value="${1//\\/\\\\}"
+    printf '%s' "${value//\"/\\\"}"
+}
+
+note_launch() {
+    # A new conversation gets its ID inside the container. This note lets the
+    # Discord bot find its project by time, and shows which terminals are open.
+    local conversation quoted=null
+    [[ "$launch_mode" == --cx-session && "$LEGACY_ACCOUNT" == false && "${CX_CONVERSATION_LOCKED:-}" != 1 ]] || return 0
+    [[ ! "$1" =~ [[:cntrl:]] ]] || return 0
+    conversation_directory || return 0
+    find "$DATA_HOME/conversations" -maxdepth 1 -name 'launch-*.json' -mtime +30 -delete 2>/dev/null || true
+    conversation="$(conversation_argument "${@:2}")"
+    [[ -z "$conversation" ]] || quoted="\"$conversation\""
+    LAUNCH_STARTED="$(date +%s)"
+    LAUNCH_NOTE="$(printf '{"agent":"%s","project":"%s","account":"%s","pid":%s,"started":%s,"conversation":%s,"ended":' \
+        "$AGENT" "$(json_text "$1")" "$ACCOUNT" "$$" "$LAUNCH_STARTED" "$quoted")"
+    write_launch null
+    # Bash also runs this after a signal, such as leaving CX with Ctrl-] q.
+    trap 'write_launch "$(date +%s)"' EXIT
+}
+
+write_launch() {
+    { printf '%s%s}\n' "$LAUNCH_NOTE" "$1" >"$DATA_HOME/conversations/launch-$$-$LAUNCH_STARTED.json"; } 2>/dev/null || true
+}
+
 run_container() {
     local workspace="$1"
     shift
@@ -853,6 +930,8 @@ run_container() {
     if [[ "$AGENT" == claude && "$uid" == 0 ]]; then
         die "Claude permission bypass requires a non-root host UID."
     fi
+
+    hold_conversation "$workspace" "${CODEX_ARGS[@]}"
 
     # --cx-shell performs the image's environment setup without adding a -c
     # override to Codex; the mounted system config supplies those instructions.
@@ -898,6 +977,7 @@ run_container() {
             die "Claude history deletion is in progress; retry launch after it completes."
         fi
     fi
+    note_launch "$workspace" "${CODEX_ARGS[@]}"
     if run_with_watch run --rm "${DOCKER_TERMINAL_ARGS[@]}" \
         "${ssh_args[@]}" \
         "${github_mount[@]}" \
@@ -1350,6 +1430,13 @@ main() {
         return
     fi
     if [[ "${1:-}" == accounts ]]; then shift; accounts_command "$@"; return; fi
+    if [[ "${1:-}" == discord ]]; then
+        shift
+        command -v python3 >/dev/null || die "The Discord bot requires Python 3.11 or newer on the host."
+        check_data_home
+        if (($# == 0)); then set -- help; fi
+        exec python3 -B "$CX_ROOT/bin/cx-discord.py" "$1" "$DATA_HOME" "${@:2}"
+    fi
     local launch_mode=--cx-session
     local -a issue_args=()
     if [[ "${1:-}" == --cx-batch-control ]]; then

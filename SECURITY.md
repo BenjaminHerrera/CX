@@ -27,6 +27,11 @@ the container. SSH commands use remote account permissions. A read-only SSHFS
 mount does not restrict command writes. Terminal framing is cooperative and
 does not isolate hostile remote shells.
 
+The optional [Discord bot](docs/DISCORD.md#how-the-bot-is-protected) lets one
+Discord user give commands to the assistant on your computer. Whoever controls
+that Discord account or the bot token gets the same access to the projects you
+added. Prompts and replies pass through Discord. `cx discord stop` ends the access.
+
 Never publish used portable bundles, Codex home, authentication logs, or runtime
 environment stores. Revoke leaked credentials with their issuer; removing a
 file or Git commit is insufficient.

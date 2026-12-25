@@ -14,6 +14,7 @@ const pages=[
   ['Sessions','docs/SESSIONS.md','User Guides'],
   ['Workspaces and Environments','docs/WORKSPACES.md','User Guides'],
   ['SSH and Remote Files','docs/SSH.md','User Guides'],
+  ['CX on Your Phone','docs/DISCORD.md','User Guides'],
   ['Watch for Changes','docs/WATCH.md','User Guides'],
   ['Issue Workflows','docs/WORKFLOWS.md','User Guides'],
   ['CX25 Validation','docs/CX25-VALIDATION.md','Integration Records'],

@@ -19,7 +19,7 @@ trap 'rm -rf -- "$stage"' EXIT
 files=(
     VERSION LICENSE README.md CHANGELOG.md .gitignore cx install.sh uninstall.sh
     CONTRIBUTING.md SUPPORT.md SECURITY.md CODE_OF_CONDUCT.md AGENTS.md
-    docs/assets/banner.svg docs/assets/sessions.svg docs/assets/workflows.svg docs/README.md docs/DEVELOPMENT.md docs/GITHUB.md docs/V2.md
+    docs/assets/banner.svg docs/assets/sessions.svg docs/assets/workflows.svg docs/assets/discord-avatar.svg docs/assets/discord-avatar.png docs/assets/discord-banner.svg docs/assets/discord-banner.png docs/README.md docs/DEVELOPMENT.md docs/GITHUB.md docs/V2.md
     docs/GETTING-STARTED.md docs/SESSIONS.md docs/WORKSPACES.md docs/SSH.md
     docs/SLURM.md docs/IMPORTING.md docs/UPGRADING.md docs/TROUBLESHOOTING.md
     docs/WATCH.md docs/WORKFLOWS.md docs/WORKFLOWS-REFERENCE.md docs/VALIDATION.md docs/CX25-VALIDATION.md
@@ -46,10 +46,11 @@ files=(
     container/cx-workflow-claude-owner.cjs container/cx-workflow-claude-peer.py container/cx-workflow-parent-claude.cjs tests/workflow-parent-claude.cjs tests/workflow-parent-claude-managed-native.cjs
     tests/fixtures/workflow-claude-managed-hook.cjs tests/fixtures/workflow_claude_managed_tui.py
     tests/workflow-parent-claude-native.cjs tests/fixtures/workflow-claude-hook.cjs tests/fixtures/workflow_claude_tui.py tests/fixtures/workflow_claude_startup.py
+    bin/cx-discord.py bin/cx_discord_bot.py bin/cx_discord_net.py bin/cx_discord_text.py bin/cx_conversation.py tests/discord_bot.py tests/fixtures/discord_server.py tests/fixtures/discord-cx.py
     bin/cx-ssh-watch.py bin/cx-watch-launch.py container/cx-watch container/cx-watch-github.cjs tests/watch.cjs
     scripts/import-sessions.mjs tests/import-sessions.mjs
     tests/accounts.mjs tests/codex-config.mjs tests/codex-resume.mjs tests/native-history.mjs tests/codex-account-history.mjs tests/mcp.mjs tests/mcp-preflight.mjs tests/slurm_setup.py
-    docs/CX2-VALIDATION.md docs/CX7-VALIDATION.md docs/ACCOUNTS.md docs/INSTALL.md docs/USAGE.md docs/ARCHITECTURE.md docs/MAINTAINING.md
+    docs/DISCORD.md docs/CX2-VALIDATION.md docs/CX7-VALIDATION.md docs/ACCOUNTS.md docs/INSTALL.md docs/USAGE.md docs/ARCHITECTURE.md docs/MAINTAINING.md
     scripts/package.sh scripts/verify-docker.sh scripts/verify-mcp-image.sh scripts/cx-interactive-hook.sh tests/smoke.mjs tests/ssh_bridge.py tests/screens.py tests/remote-client.mjs
     # Bundled pure Python sources and notices; no installed binaries or caches.
     bin/vendor/README.md

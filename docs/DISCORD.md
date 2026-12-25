@@ -1,0 +1,264 @@
+<a id="cx-on-your-phone"></a>
+
+# 📱 CX on Your Phone
+
+[Handbook home](README.md) · [Sessions](SESSIONS.md) · [Issue Workflows](WORKFLOWS.md) · [Troubleshooting](TROUBLESHOOTING.md)
+
+Use your CX conversations from Discord. You run your own bot on the computer
+where CX is installed. Your files, accounts and assistants stay there, and the
+bot answers only you.
+
+Each open conversation has its own channel. The **🔒-menu** channel lists all
+conversations of the projects you allow. A lock marks the channels that always
+stay.
+
+> **What Discord can see.** Your messages, the replies and any code in them pass
+> through Discord and are stored there, and so are the locations of your project
+> folders and the name of your computer. They are not end-to-end encrypted. Do
+> not add projects that must not leave your computer.
+
+<a id="set-up-the-bot"></a>
+
+## 🚀 Set Up the Bot
+
+You need a Discord account, Python 3.11 or newer on the host, and a computer that
+is on whenever you want to use your phone. Protect your Discord account with
+two-factor login: whoever controls it can give commands to your computer.
+
+1. Create a **private Discord server** that only you use.
+2. Open the [Discord developer portal](https://discord.com/developers/applications)
+   and choose **New Application**.
+3. On the **Installation** page, set **Install Link** to **None** and save.
+   Discord refuses to make a bot private while it has an install link.
+4. On the **Bot** page, turn on **Message Content Intent**, turn off **Public
+   Bot** and save. Then choose **Reset Token** and copy the token.
+5. On your computer, run:
+
+   ```bash
+   cx discord setup
+   ```
+
+   Setup asks for the token without showing it and checks the settings. If the bot
+   is not in your server yet, it prints a link to add it. Then it offers to
+   [dress the bot](#change-how-the-bot-looks) and asks for your first project.
+
+6. Start the bot and open the **🔒-menu** channel in Discord:
+
+   ```bash
+   cx discord start
+   ```
+
+Setup saves the token in `~/.config/cx/discord-token`, readable only by you.
+Never paste the token into Discord or a conversation. If it leaks, choose **Reset
+Token** in the developer portal and run setup again.
+
+<a id="start-the-bot-with-your-computer"></a>
+
+### Start the Bot with Your Computer
+
+```bash
+cx discord enable
+loginctl enable-linger   # also run while you are not signed in
+```
+
+This needs systemd. `cx discord disable` stops the bot and the automatic start.
+
+<a id="change-how-the-bot-looks"></a>
+
+### Change How the Bot Looks
+
+A new bot has no picture. Setup can give it a name, the CX logo, a banner and a
+description, or use a picture of your own. Change it later with:
+
+```bash
+cx discord appearance                          # the CX look
+cx discord appearance --name "My Helper" --picture ~/me.png
+```
+
+`--banner FILE` and `--about TEXT` change the profile. Discord accepts PNG, JPG and
+GIF, and only a few name changes per hour.
+
+The line under the bot's name shows what happens now, for example
+*1 waiting for you · 2 working*. A yellow moon means that something waits for you.
+
+<a id="choose-the-projects"></a>
+
+## 📁 Choose the Projects
+
+Discord reaches only the projects that you add on your computer:
+
+```bash
+cx discord add ~/projects/my-app
+cx discord add ~/projects/api --name backend --agent claude --account work
+cx discord projects
+cx discord remove backend
+```
+
+Without `--agent` and `--account` you choose them for each new conversation.
+Removing a project also removes its channels. The conversations stay in CX.
+
+The menu hides conversations of all other projects and says how many it hides.
+CX knows the project of conversations that you start or open in a terminal from this
+version on. Close terminals that you started before the upgrade, because the bot
+cannot see them. If terminals of two projects ran when a conversation began, CX does
+not guess. Open such a conversation once from [Sessions](SESSIONS.md), and it
+appears in the menu.
+
+Setup asks whether to list older conversations too. If you say yes, you choose the
+project when you open one.
+
+You cannot add your home directory, or a directory with the tokens and accounts of
+CX.
+
+<a id="use-the-menu"></a>
+
+## 💬 Use the Menu
+
+| Do this | To |
+|---|---|
+| **Open a conversation** | Get its channel, or bring it back with the last 20 messages |
+| **New** | Choose a project and an assistant, and write the first message |
+| **Rename, archive or delete** | Manage a conversation without opening it |
+| **Search**, **Archived**, **Refresh** | Change what the menu shows |
+| **Previous**, **Next** | Turn the page. They appear with more than six conversations |
+
+🟢 means working, 🟡 waiting for your answer, 🔵 open in Discord, ⚪ not open and
+📦 archived.
+
+<a id="work-in-a-conversation"></a>
+
+## 📱 Work in a Conversation
+
+Write a message, as in the terminal. You can add images up to 5 MB and text files
+up to 512 KB. A message that you send while the assistant works reaches it during
+its work.
+
+- **Progress.** One message shows the current step. **Details** lists the steps.
+- **Stop.** The assistant stops and keeps the conversation. If it does not react
+  within 10 seconds, CX ends it. Your next message starts it again.
+- **Notifications.** Discord notifies you about the final reply, a question or an
+  error. Everything else is silent.
+- **Gray boxes.** A gray box is a copy of something that was said elsewhere: in the
+  **New** form, on your computer, or earlier in the conversation. Everything else is
+  live.
+- **Questions.** Tap an answer or type your own. Each button works once.
+- **Long output.** Long code blocks and very long replies arrive as files.
+- **Agents.** Each agent of the assistant works in its own thread.
+- **Background work.** If the assistant leaves something running, the message says
+  so and has a button to stop it. The assistant reports back when it ends.
+
+| Command | Does |
+|---|---|
+| `/new`, `/open` | Start or find a conversation |
+| `/rename TITLE` | Rename it in Discord and CX |
+| `/stop` | Stop the current work |
+| `/history` | Show the last messages again |
+| `/pin` | Keep the channel, or let it expire again |
+| `/close` | Remove the channel and keep the conversation |
+| `/archive` | Archive the conversation and remove the channel |
+| `/workflow ISSUE` | Start an [issue workflow](WORKFLOWS.md) |
+| `/status`, `/refresh` | Show running work or refresh the menu |
+
+The channel description shows the title, the project folder, the computer, the
+assistant with its account, the conversation ID and the command to continue the
+conversation in a terminal.
+
+You can also rename the channel itself. Channel names have no capital letters, so
+use `/rename` for an exact title. Discord limits how often a channel can change
+its name, so a new name can appear with a delay.
+
+The assistant has the same permissions as in a terminal. It works inside the CX
+container, with the project that you chose.
+
+<a id="switch-between-phone-and-computer"></a>
+
+## 🔄 Switch between Phone and Computer
+
+A conversation is open in one place at a time.
+
+- **Computer to phone.** Write in the channel. If the conversation is still open on
+  your computer, tap **Take over**. This ends the session there: work in progress
+  stops, and text that you did not send is lost.
+- **Phone to computer.** Open the conversation in [Sessions](SESSIONS.md). The bot
+  closes it if it is idle or waits for your answer. While the assistant works, CX
+  refuses to open it.
+
+The channel shows what you added on the computer a few seconds after you close the
+terminal. It can take up to five minutes if the conversation began in that terminal.
+
+Inside a terminal you can switch to another conversation, for example with `/resume`.
+CX cannot see which one. If a conversation changed while such a terminal was
+running, the bot asks before it continues. With several terminals it does not guess
+which one to end.
+
+<a id="channels-expire"></a>
+
+## 🧹 Channels Expire
+
+A channel disappears after a week without use. The conversation is not archived or
+deleted, and you can bring it back from the menu. Channels that are pinned,
+working or waiting for an answer stay.
+
+Discord allows 50 channels in a category. When they are all used, the bot removes
+the channel that you have not used for the longest time.
+
+If you delete a channel yourself, the conversation stays too. To delete a
+conversation for good, use the menu.
+
+<a id="follow-issue-workflows"></a>
+
+## 🤖 Follow Issue Workflows
+
+Use `/workflow 42`, or ask the assistant to implement the issue with
+`cx-workflow`. The **🔒-workflows** channel has one card per issue with the state, the
+pull request and the time. **Pause** and **Cancel** control the workflow. The bot
+creates this channel with the first workflow, and it never expires.
+
+You get a notification when it ends or needs you: in the conversation where you
+used `/workflow`, or in the workflows channel if you started it elsewhere.
+
+<a id="when-something-goes-wrong"></a>
+
+## 🩺 When Something Goes Wrong
+
+```bash
+cx discord status
+cx discord logs
+```
+
+| You see | What to do |
+|---|---|
+| The bot is offline | Run `cx discord status`, then `cx discord start` |
+| *Turn on Message Content Intent* | Change it on the Bot page, then start the bot |
+| *CX restarted while it worked on your last message* | Read what was saved. Send the message again only if it had no effect |
+| *You sent this while CX was offline* | The message is older than 15 minutes. Tap **Run it** or **Ignore**. Newer messages run by themselves, in order |
+| *This conversation may be open on your computer* | Tap **It is not open** if you are sure. Otherwise tap **Take over** |
+| *This conversation is open on your computer* | Tap **Take over** or close it there |
+| *The assistant could not start* | Your message was not sent. The reason follows. Sign in or build the image on your computer |
+
+CX never sends a message twice by itself. If it cannot know whether the assistant
+got a message, it says so. If Discord cannot be reached, replies and questions wait
+until it can.
+
+Sign in to accounts, SSH hosts and services on your computer. The bot does not ask
+for passwords or codes.
+
+<a id="how-the-bot-is-protected"></a>
+
+## 🔒 How the Bot Is Protected
+
+- It accepts one Discord user in one server. It ignores everyone else, other bots
+  and direct messages.
+- It connects to Discord. Your computer opens no port.
+- Its category is visible only to you and the bot. An administrator of the server
+  can see every channel.
+- The token stays in the service on your computer. It is never in a container, a
+  command line or a log.
+- Known secrets and text that looks like a token are removed before posting. This
+  cannot catch everything.
+- Mentions in replies have no effect. A link whose text looks like another address
+  shows its real target.
+- `~/.local/share/cx/data/discord/audit.jsonl` records each prompt, command and
+  button with its time, without the text.
+- `cx discord stop` ends the access at once. You can also remove the bot from your
+  server or reset its token.

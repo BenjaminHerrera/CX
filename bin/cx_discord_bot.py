@@ -1,0 +1,2345 @@
+"""The CX Discord bot: a session menu and one channel per open conversation.
+
+Only one Discord user in one server is served. Everything else is ignored.
+A prompt is written to disk before the assistant sees it. After a crash the bot
+reports an unknown outcome and never sends the prompt again.
+"""
+import asyncio
+import base64
+import collections
+import contextlib
+import json
+import os
+import re
+import secrets
+import shlex
+import signal
+import socket
+import subprocess
+import time
+import urllib.request
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import cx_discord_text as text
+from cx_conversation import Busy, ConversationFile, DRIVERS, DriverError, end_container, launches, match_launch, redact, shorten, terminals
+from cx_discord_net import DiscordError, Fatal, RateLimited, Uncertain
+from cx_workflows import displayed_claims
+
+EPHEMERAL, SILENT, NO_PREVIEW = 1 << 6, 1 << 12, 1 << 2
+CATEGORY = '🤖 CX'
+MENU, BOARD = '🔒-menu', '🔒-workflows'  # The lock marks channels that never expire.
+PLAIN = {'CX': CATEGORY, 'menu': MENU, 'workflows': BOARD}  # Names from an earlier version
+EXPIRY = 7 * 86400
+SLOTS = 48                 # 50 channels per category, minus the menu and the workflows
+IDLE_CLOSE = 600
+STOP_WAIT = 10             # Then the assistant is ended
+LOOK = 5                   # How soon work on the computer appears
+PATIENCE = 45              # For posts that somebody waits for
+STUCK = 300                # Then a post that only gets server errors is given up
+NONCE_VALID = 60           # Discord recognizes a repeated post for a few minutes
+OFFLINE_LIMIT = 900        # Older messages need a confirmation after downtime
+PAGE = 6                   # Fits on a phone with a blank line between entries
+BLUE, GREEN, AMBER, RED, GREY = 0x7DD3FC, 0x34D399, 0xFBBF24, 0xF87171, 0x64748B
+MARK = dict(working='🟢', asking='🟡', open='🔵', closed='⚪', archived='📦')
+DISCORD_EPOCH = 1420070400000
+IMAGES = {'image/png', 'image/jpeg', 'image/gif', 'image/webp'}
+AGENTS = dict(codex='Codex', claude='Claude')
+
+
+def sent_at(snowflake):
+    return ((int(snowflake) >> 22) + DISCORD_EPOCH) / 1000
+
+
+def button(label, identity, style=2, emoji=None, disabled=False):
+    value = dict(type=2, style=style, label=text.plain(label, 80), custom_id=identity, disabled=disabled)
+    if emoji:
+        value['emoji'] = dict(name=emoji)
+    return value
+
+
+def row(*items):
+    return dict(type=1, components=list(items))
+
+
+def select(identity, placeholder, options, many=False):
+    return row(dict(type=3, custom_id=identity, placeholder=placeholder[:150], min_values=1,
+                    max_values=len(options) if many else 1, options=options))
+
+
+def option(label, value, description='', emoji=None):
+    item = dict(label=text.plain(label, 100) or '–', value=value[:100])
+    if description:
+        item['description'] = text.plain(description, 100)
+    if emoji:
+        item['emoji'] = dict(name=emoji)
+    return item
+
+
+def modal(identity, title, fields):
+    return dict(type=9, data=dict(custom_id=identity, title=text.plain(title, 45), components=[
+        row(dict(type=4, custom_id=name, label=text.plain(label, 45), style=2 if long else 1, required=required,
+                 max_length=limit, **({'value': value[:limit]} if value else {}), **({'placeholder': hint[:100]} if hint else {})))
+        for name, label, long, required, limit, value, hint in fields]))
+
+
+def copy_box(content):
+    """A gray box marks what was said elsewhere: in a form, on the computer, or earlier."""
+    return dict(description=content[:4000], color=GREY)
+
+
+def workflow_words(item):
+    """What a workflow does now, in words that need no knowledge of its states."""
+    state, worker = item['state'], item.get('worker')
+    fixed = dict(completed='Finished', cancelled='Cancelled', failed='Failed', paused='Paused',
+                 blocked='Stopped. It needs your decision', stale='No news from this workflow. Check it on your computer')
+    fixed['waiting-for-user'] = 'It needs your decision'
+    fixed['needs-recovery'] = 'Interrupted. Check it on your computer before you continue'
+    if state in fixed:
+        return fixed[state]
+    if state == 'waiting':
+        return 'Waiting for checks or reviews on GitHub'
+    return dict(implementer='Writing the change', reviewer='Reviewing the change',
+                coordinator='Checking the result' if item.get('phase') == 'review' else 'Planning').get(worker, 'Preparing the next step')
+
+
+class Store:
+    """Private files: config from the computer, state and audit log from the bot."""
+
+    def __init__(self, root):
+        self.root = Path(root)
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if self.root.is_symlink() or self.root.stat().st_uid != os.getuid() or self.root.stat().st_mode & 0o077:
+            raise ValueError(f'Expected a private directory: {self.root}')
+        self.state = self.load('state.json')
+        self.state.setdefault('channels', {})
+        self.state.setdefault('threads', {})
+        self.state.setdefault('workflows', {})
+
+    def load(self, name):
+        try:
+            value = json.loads((self.root / name).read_text())
+        except FileNotFoundError:
+            return {}
+        if not isinstance(value, dict):
+            raise ValueError(f'Invalid file: {self.root / name}')
+        return value
+
+    def write(self, name, value):
+        temporary = self.root / f'.{name}.{os.getpid()}'
+        with open(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w') as target:
+            json.dump(value, target, ensure_ascii=False, indent=1)
+            target.flush()
+            os.fsync(target.fileno())
+        os.replace(temporary, self.root / name)
+
+    def save(self):
+        self.write('state.json', self.state)
+
+    def audit(self, action, user, **details):
+        file = self.root / 'audit.jsonl'
+        with contextlib.suppress(FileNotFoundError):
+            if file.stat().st_size > 5 * 1024 * 1024:
+                os.replace(file, self.root / 'audit.1.jsonl')
+        with open(os.open(file, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), 'a') as target:
+            target.write(json.dumps(dict(at=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), action=action,
+                                         user=str(user), **details), ensure_ascii=False) + '\n')
+
+
+class Interaction:
+    def __init__(self, bot, data):
+        self.bot, self.data = bot, data
+        self.id, self.token = data['id'], data['token']
+        self.channel = str(data.get('channel_id') or '')
+        self.user = str((data.get('member') or {}).get('user', {}).get('id') or (data.get('user') or {}).get('id') or '')
+        self.payload = data.get('data') or {}
+        self.deferred = False
+
+    async def respond(self, kind, data=None):
+        body = dict(type=kind)
+        if data is not None:
+            body['data'] = data
+        try:
+            await self.bot.rest.request('POST', f'/interactions/{self.id}/{self.token}/callback', body, auth=False, max_wait=2)
+        except (DiscordError, Uncertain, RateLimited) as error:
+            self.bot.log(f'could not answer an interaction ({error})')
+
+    async def defer(self):
+        """Show a private loading message for work that can take longer than 3 seconds."""
+        self.deferred = True
+        await self.respond(5, dict(flags=EPHEMERAL))
+
+    async def acknowledge(self):
+        await self.respond(6)
+
+    async def reply(self, content='', components=(), embeds=()):
+        data = dict(content=content[:2000], components=list(components), embeds=list(embeds), allowed_mentions=dict(parse=[]))
+        if self.deferred:
+            with contextlib.suppress(DiscordError):
+                await self.bot.rest.request('PATCH', f'/webhooks/{self.bot.application}/{self.token}/messages/@original', data, auth=False)
+        else:
+            await self.respond(4, dict(data, flags=EPHEMERAL))
+
+    async def update(self, content='', components=(), embeds=()):
+        await self.respond(7, dict(content=content[:2000], components=list(components), embeds=list(embeds), allowed_mentions=dict(parse=[])))
+
+    def values(self):
+        return self.payload.get('values') or []
+
+    def field(self, name):
+        for line in self.payload.get('components') or []:
+            for item in line.get('components') or []:
+                if item.get('custom_id') == name:
+                    return (item.get('value') or '').strip()
+        return ''
+
+    def options(self):
+        def walk(items):
+            for item in items or []:
+                if item.get('type') in (1, 2):
+                    yield from walk(item.get('options'))
+                else:
+                    yield item['name'], item.get('value')
+        return dict(walk(self.payload.get('options')))
+
+
+class Talk:
+    """One open conversation channel."""
+
+    def __init__(self, bot, channel):
+        self.bot, self.channel = bot, channel
+        self.driver = self.lock = None
+        self.inputs, self.events = asyncio.Queue(), asyncio.Queue()
+        self.started = None
+        self.steps, self.turn = [], secrets.token_hex(4)
+        self.status_shown = None
+        self.status_at = 0.0
+        self.held = None
+        self.spoke = False
+        self.opening = asyncio.Lock()
+        self.threads = {}
+        self.typing = 0.0
+        self.failed = -60.0
+        self.gone = False
+        self.tasks = [asyncio.create_task(self._inputs()), asyncio.create_task(self._events())]
+
+    @property
+    def record(self):
+        return self.bot.store.state['channels'][self.channel]
+
+    @property
+    def pending(self):
+        """Messages that are accepted and not finished: queued, held or sent."""
+        return self.record.setdefault('pending', {})
+
+    def settle(self, identity):
+        if self.pending.pop(identity, None) is not None:
+            self.bot.store.save()
+
+    @property
+    def busy(self):
+        return bool(self.driver and self.driver.busy) or self.opening.locked()
+
+    def state(self):
+        if self.driver and self.driver.asks:
+            return 'asking'
+        return 'working' if self.busy else 'open'
+
+    # Opening and closing
+
+    async def ensure(self):
+        async with self.opening:
+            if self.gone:
+                raise DriverError('The channel is closed')
+            record = self.record
+            if not self.bot.allowed(record['project']):
+                raise DriverError('This project is no longer allowed in Discord. Add it again on your computer')
+            if self.driver and self.driver.alive and not self.driver.closing:
+                return
+            if self.driver:  # It died, and its exit is not handled yet.
+                self.driver = None
+                self._unlock()
+            await self._check_terminals()
+            if record.get('id') and self.bot.used_elsewhere(record):
+                try:  # Show it before the reply to a new message, but never lose that message for it.
+                    await self.bot.catch_up(self.channel)
+                except (DriverError, DiscordError, ConnectionError, RateLimited, Uncertain, OSError) as error:
+                    self.bot.log(f'the work on the computer could not be shown: {type(error).__name__}')
+            driver = DRIVERS[record['agent']](self.bot.cx, record['project'], record['account'], self._emit,
+                                              identity=record.get('id'), environment=self.bot.environment, log=self.bot.log)
+            await self._lock(driver.identity)
+            try:
+                # The launcher keeps the lock too, in case the bot is killed.
+                await driver.start(keep=[self.lock.fd])
+                if self.lock.path.name.startswith('.new-'):
+                    self.lock.adopt(driver.identity)
+            except BaseException:
+                await driver.close(force=True)
+                self._unlock()
+                raise
+            self.driver = driver
+            if record.get('id') != driver.identity:
+                self.bot.spawn(self.bot.describe(self.channel))  # Now the ID is known.
+            record.update(id=driver.identity, process=dict(pid=driver.process.pid, at=int(driver.started)))
+            self.bot.store.save()
+
+    async def _check_terminals(self):
+        """Refuse when a terminal has the conversation open, or may have it open."""
+        record = self.record
+        surely, possibly = await self.bot.terminals(record)
+        if surely or possibly:
+            raise Busy(dict(holder='terminal', surely=surely, possibly=possibly))
+
+    async def _lock(self, identity):
+        record = self.record
+        lock = ConversationFile(self.bot.data_home, record['agent'], identity)
+        for attempt in range(21):
+            try:
+                lock.acquire('discord', record['project'], record['account'])
+                break
+            except Busy as busy:
+                # A container that this bot has just ended lets go a moment later.
+                if busy.record.get('holder') != 'discord' or attempt == 20:
+                    raise
+                await asyncio.sleep(.25)
+        self.lock = lock
+
+    def _unlock(self):
+        if self.lock:
+            self.lock.release()
+            self.lock = None
+
+    async def close(self, force=False):
+        async with self.opening:
+            driver, self.driver = self.driver, None
+            if driver:
+                active = driver.active
+                await driver.close(force=force)
+                if active and self.channel in self.bot.store.state['channels']:
+                    await self._emit('done', dict(status='interrupted'))
+                if self.channel in self.bot.store.state['channels']:
+                    self.record.pop('process', None)
+                    self.record['own'] = time.time()  # The CLI may write to its history when it ends.
+                    self.bot.store.save()
+            self._unlock()
+
+    async def shutdown(self):
+        """Stop taking work first. Otherwise a waiting message could start an assistant again."""
+        self.gone = True
+        inputs, events = self.tasks
+        if inputs is not asyncio.current_task():
+            inputs.cancel()
+            self.inputs.put_nowait(None)  # Python 3.11 can lose a cancellation. This ends the loop too.
+            await asyncio.wait([inputs], timeout=40)
+        await self.close(force=True)
+        if events is not asyncio.current_task():
+            events.cancel()
+            self.events.put_nowait((None, None))
+
+    # Messages from the owner
+
+    def accept(self, identity, content, attachments=(), **details):
+        """Save a message before anything else happens with it."""
+        self.pending[identity] = dict(details, content=content, attachments=list(attachments), at=time.time(), state='queued')
+        self.bot.store.save()
+        self.inputs.put_nowait(identity)
+
+    async def _inputs(self):
+        await self.bot.recovered.wait()
+        while True:
+            identity = await self.inputs.get()
+            if identity is None or self.gone:
+                return
+            try:
+                await self.handle(identity)
+            except asyncio.CancelledError:
+                raise
+            except Fatal as error:
+                self.bot.fail(error)
+            except Exception as error:  # One bad message must not end the channel.
+                self.bot.log(f'conversation error: {type(error).__name__}: {error}')
+                with contextlib.suppress(Exception):
+                    self.settle(identity)
+                    await self.say(f'⚠️ Your message was not sent. {text.plain(redact(str(error), self.bot.secrets), 500) or type(error).__name__}')
+
+    async def handle(self, identity):
+        entry = self.pending.get(identity)
+        if not entry or entry['state'] != 'queued':
+            return
+        content, images, problems = await self.bot.attachments(entry)
+        if problems:
+            await self.say('⚠️ ' + '\n'.join(problems))
+        if not content and not images:
+            self.settle(identity)
+            return
+        if not entry.get('confirmed') and time.time() - sent_at(identity) > OFFLINE_LIMIT:
+            entry['state'] = 'held'
+            self.bot.store.save()
+            await self.say('🕒 You sent this while CX was offline:\n> ' + text.escape(text.plain(content or 'an image', 300)) + '\nShould I run it now?',
+                           [row(button('Run it', f'run:{self.channel}:{identity}', 1), button('Ignore', f'leave:{self.channel}:{identity}'))])
+            return
+        self.bot.store.audit('prompt', self.bot.owner, channel=self.channel, message=identity, characters=len(content), images=len(images))
+        if entry.pop('echo', False):  # Discord does not show what was typed in a form.
+            self.bot.store.save()
+            await self.bot.post(self.channel, '', embeds=[copy_box('🧑 **You**\n' + text.split(content, 3500)[0])], silent=True, forever=True)
+        await self.prompt(identity, content, images)
+
+    async def prompt(self, identity, content, images):
+        record, entry = self.record, self.pending[identity]
+        ask = self.bot.open_question(self.channel)
+        if ask and content and not images:
+            self.settle(identity)
+            await self.bot.answer_with_text(ask, content)
+            return
+        record['used'] = time.time()
+        await self.type()
+        try:
+            await self.ensure()
+        except Busy as busy:
+            waiting = any(item['state'] == 'held' and item.get('reason') == 'busy' for item in self.pending.values())
+            entry.update(state='held', reason='busy')
+            self.bot.store.save()
+            await self._explain_busy(busy.record, waiting)
+            return
+        except (DriverError, OSError) as error:
+            self.settle(identity)
+            await self.say('⚠️ **The assistant could not start.** Your message was not sent.\n' + text.escape(redact(str(error), self.bot.secrets))[:900])
+            return
+        # From here on the assistant may have it. It is never sent again.
+        entry['state'] = 'sent'
+        self.bot.store.save()
+        try:
+            await self.driver.prompt(content, images)
+        except (DriverError, OSError, asyncio.TimeoutError) as error:
+            self.settle(identity)
+            await self.say('⚠️ The assistant did not accept your message while it works.\n' + text.escape(redact(str(error), self.bot.secrets))[:900])
+
+    async def _explain_busy(self, holder, waiting):
+        leave = button('Leave it', f'leave:{self.channel}:busy')
+        surely, possibly = holder.get('surely') or [], holder.get('possibly') or []
+        if waiting:
+            await self.say('💻 The conversation is still open on your computer. This message waits too.', silent=True)
+        elif holder.get('holder') == 'discord':
+            await self.say('⚠️ Another copy of the bot has this conversation open. Your message waits.',
+                           [row(button('Try again', 'takeover:' + self.channel, 1), leave)])
+        elif not surely and len(possibly) > 1:
+            await self.say(f'💻 **This conversation may be open in one of {len(possibly)} terminals on your computer.**\nI cannot tell which one, so I end none of them. '
+                           'Close it there. If it is not open, continue here.',
+                           [row(button('Continue here', 'anyway:' + self.channel, 1), leave)])
+        else:
+            await self.say(f'💻 **This conversation {"is" if not possibly else "may be"} open on your computer.**\nTake over to continue here. That ends the '
+                           'session on the computer: work in progress stops, and text that was not sent is lost.',
+                           [row(button('Take over', 'takeover:' + self.channel, 1), *([button('It is not open', 'anyway:' + self.channel)] if possibly else []), leave)])
+
+    def release_held(self, identity=None):
+        """Queue held messages again after the owner confirmed them."""
+        count = 0
+        for key, entry in list(self.pending.items()):
+            if entry['state'] == 'held' and (key == identity or identity is None and entry.get('reason') == 'busy'):
+                entry.update(state='queued', confirmed=True)
+                entry.pop('reason', None)
+                self.inputs.put_nowait(key)
+                count += 1
+        if count:
+            self.bot.store.save()
+        return count
+
+    async def stop(self):
+        """Ask the assistant to stop, and end it when it does not react."""
+        driver = self.driver
+        if not driver or not driver.busy:
+            return
+        if driver.active or driver.asks:
+            with contextlib.suppress(DriverError, OSError, asyncio.TimeoutError):
+                await asyncio.wait_for(driver.interrupt(), STOP_WAIT)
+            for _ in range(int(STOP_WAIT * 4)):
+                if not driver.active:
+                    return
+                await asyncio.sleep(.25)
+            await self.close(force=True)
+            await self.say('⏹️ The assistant did not react, so I ended it. Your next message starts it again.')
+        else:
+            await self.close(force=True)
+            await self.say('⏹️ The background work was ended.')
+
+    # Output from the assistant
+
+    async def _emit(self, kind, data):
+        if kind == 'done':
+            # Saved at once: posts can wait for Discord, but this turn is over.
+            sent = [identity for identity, entry in self.pending.items() if entry['state'] == 'sent']
+            finished = sent[:len(sent) - min(len(sent), data.get('queued') or 0)]
+            for identity in finished:
+                self.pending[identity]['state'] = 'answered'  # Until the reply is posted.
+            record = self.record
+            record['used'] = record['own'] = record['shown'] = time.time()
+            self.bot.store.save()
+            data = dict(data, finished=finished)
+        self.events.put_nowait((kind, data))
+
+    async def _events(self):
+        while True:
+            try:
+                timeout = None
+                if self.held:
+                    timeout = max(0.05, self.held[1] - time.monotonic())
+                elif self.started:
+                    timeout = 2
+                kind, data = await asyncio.wait_for(self.events.get(), timeout)
+            except asyncio.TimeoutError:
+                kind, data = 'tick', {}
+            if kind is None:
+                return
+            try:
+                await self._event(kind, data)
+            except asyncio.CancelledError:
+                raise
+            except Fatal as error:
+                self.bot.fail(error)
+            except Exception as error:
+                self.bot.log(f'could not post to Discord: {type(error).__name__}: {error}')
+            self.bot.menu_changed()
+
+    async def _event(self, kind, data):
+        if kind == 'tick':
+            if self.held and time.monotonic() >= self.held[1]:
+                await self._flush(silent=True)
+            await self._progress()
+        elif kind == 'working':
+            self.started, self.steps, self.turn = time.time(), [], secrets.token_hex(4)
+            self.spoke, self.failed = False, -60.0
+            await self.type()
+            await self._new_status()
+        elif kind == 'step':
+            if data.get('agent'):
+                await self.bot.agent_step(self, data['agent'], data['text'])
+            else:
+                await self._flush(silent=True)
+                self.steps.append((time.time(), data['text']))
+                await self._progress()
+        elif kind == 'text':
+            if data.get('agent'):
+                await self.bot.agent_text(self, data['agent'], data['text'])
+            else:
+                await self._flush(silent=True)
+                # Wait briefly: the last block of a turn may notify, others not.
+                self.held = (data['text'], time.monotonic() + 2)
+        elif kind == 'agent':
+            await self.bot.agent_state(self, data)
+        elif kind == 'background':
+            if not data['count']:
+                await self._background_ended()
+        elif kind == 'ask':
+            await self._flush(silent=True)
+            await self.bot.show_ask(self, data)
+            await self._progress(force=True)
+        elif kind == 'ask-ended':
+            await self.bot.end_ask(self.channel, data['key'])
+        elif kind == 'done':
+            await self._done(data)
+        elif kind == 'exit':
+            await self._exited(data)
+
+    async def _exited(self, data):
+        if self.driver and not self.driver.alive:
+            self.driver = None
+            self._unlock()
+        if data.get('error'):
+            self.bot.log('assistant ended: ' + redact(data['error'], self.bot.secrets))
+            if time.monotonic() - self.failed > 5 and not self.gone:
+                await self.say('⚠️ The assistant ended. If you just sent a message, it may not have been read. Your next message starts it again.')
+        await self._background_ended()
+        for thread in list(self.threads):
+            await self.bot.agent_state(self, dict(agent=thread, name='', state='ended'))
+
+    async def _done(self, data):
+        elapsed = time.time() - (self.started or time.time())
+        self.bot.workflows_due.set()  # The assistant may have started one.
+        record = self.record
+        self.started = None
+        await self._flush(silent=False)
+        if data['status'] == 'failed':
+            self.failed = time.monotonic()
+            await self.say('❌ **The assistant stopped with an error.**\n' + text.escape(redact(data.get('error') or 'No details were given.', self.bot.secrets))[:1200])
+        elif not self.spoke and elapsed > 5 and data['status'] == 'completed':
+            await self.say('✅ Finished.')
+        for identity in data['finished']:
+            self.pending.pop(identity, None)
+        await self._final_status(data['status'], elapsed)  # Also saves.
+        if record.get('title') and record.get('untitled') and record.get('id'):
+            await self.bot.sync_title(self.channel)
+        if not any(self.bot.channel_of(item) == self.channel for item in self.bot.rows):
+            self.bot.spawn(self.bot.refresh())  # Now the new conversation has a place in the menu.
+
+    async def _flush(self, silent):
+        if not self.held:
+            return
+        content, self.held = self.held[0], None
+        await self.bot.reply(self.channel, content, silent)
+        if not silent:
+            self.spoke = True
+
+    async def say(self, content, components=(), silent=False):
+        return await self.bot.post(self.channel, content, components=components, silent=silent, forever=True)
+
+    async def type(self):
+        if time.monotonic() - self.typing > 8:
+            self.typing = time.monotonic()
+            with contextlib.suppress(DiscordError, Uncertain, RateLimited, ConnectionError):
+                await self.bot.rest.request('POST', f'/channels/{self.channel}/typing', max_wait=1, attempts=1)
+
+    # One message per turn shows what happens now.
+
+    def _status(self):
+        waiting = bool(self.driver and self.driver.asks)
+        step = self.steps[-1][1] if self.steps else ''
+        # Discord counts this time up on the phone, without another update from here.
+        content = ('🟡 Waiting for your answer' if waiting else '⏳ Working') + f' · started <t:{int(self.started)}:R>'
+        if step and not waiting:
+            content += '\n> ' + text.escape(redact(step, self.bot.secrets))
+        self.bot.remember_steps(self.turn, self.steps)
+        self.status_shown, self.status_at = (step, waiting), time.monotonic()
+        return content, [row(button('Stop', 'stop:' + self.channel, 4), *([button('Details', 'details:' + self.turn)] if self.steps else []))]
+
+    async def _new_status(self):
+        old = self.record.pop('status', None)
+        if old:
+            await self.bot.edit(self.channel, old, '✅ Done', [], forever=True)
+        content, controls = self._status()
+        posted = await self.bot.post(self.channel, content, components=controls, silent=True, forever=True)
+        self.record['status'] = posted['id']
+        self.bot.store.save()
+
+    async def _progress(self, force=False):
+        """Update the status now and then. A missed update does not matter."""
+        message = self.record.get('status')
+        if not self.started or not message:
+            return
+        if not (self.driver and self.driver.asks):
+            await self.type()
+        # Quick for the first steps, slower for long work, to stay below the limits.
+        pause = 3 if time.time() - self.started < 60 else 10
+        shown = (self.steps[-1][1] if self.steps else '', bool(self.driver and self.driver.asks))
+        if shown == self.status_shown or not force and time.monotonic() - self.status_at < pause:
+            return
+        content, controls = self._status()
+        with contextlib.suppress(DiscordError, Uncertain, RateLimited, ConnectionError):
+            await self.bot.edit(self.channel, message, content, controls)
+
+    async def _final_status(self, final, elapsed):
+        message = self.record.pop('status', None)
+        self.bot.store.save()
+        if not message:
+            return
+        background = self.driver.background if self.driver else 0
+        if elapsed < 20 and not self.steps and final == 'completed' and not background:
+            with contextlib.suppress(DiscordError, Uncertain, RateLimited, ConnectionError):
+                await self.bot.rest.request('DELETE', f'/channels/{self.channel}/messages/{message}')
+                return
+        words = dict(completed='✅ Done', interrupted='⏹️ Stopped', failed='❌ Failed')[final] + f' after {text.duration(elapsed)}'
+        if self.steps:
+            words += f' · {len(self.steps)} step' + ('s' if len(self.steps) != 1 else '')
+        self.bot.remember_steps(self.turn, self.steps)
+        details = [button('Details', 'details:' + self.turn)] if self.steps else []
+        if background:
+            self.record['background'] = dict(message=message, words=words, turn=self.turn if self.steps else None)
+            self.bot.store.save()
+            words += '\n🔄 Something still runs in the background.'
+            details = [button('Stop it', 'stop:' + self.channel, 4), *details]
+        await self.bot.edit(self.channel, message, words, [row(*details)] if details else [], forever=True)
+
+    async def _background_ended(self):
+        note = self.record.pop('background', None) if self.channel in self.bot.store.state['channels'] else None
+        if note:
+            self.bot.store.save()
+            await self.bot.edit(self.channel, note['message'], note['words'],
+                                [row(button('Details', 'details:' + note['turn']))] if note['turn'] else [], forever=True)
+
+
+class Bot:
+    def __init__(self, cx, data_home, rest, config, store, *, known_secrets=(), environment=None, log=print, cdn=None):
+        self.cx, self.data_home, self.rest = str(cx), Path(data_home), rest
+        self.application, self.guild, self.owner = str(config['application']), str(config['guild']), str(config['owner'])
+        self.config, self.store, self.log = config, store, log
+        self.environment = dict(os.environ if environment is None else environment)
+        self.secrets = tuple(known_secrets)
+        self.cdn = cdn
+        self.user = None
+        self.talks, self.cards, self.rows = {}, {}, []
+        self.details = collections.OrderedDict()
+        self.view = dict(page=0, archived=False, query='')
+        self.history_lock, self.setup_lock = asyncio.Lock(), asyncio.Lock()
+        self.jobs = set()
+        self.ready, self.recovered = asyncio.Event(), asyncio.Event()
+        self.trouble = ''
+        self.closing, self.starting = False, None
+        self.open_lock, self.board_lock = asyncio.Lock(), asyncio.Lock()
+        self.menu_buried = False
+        self.caught_up, self.buffer, self.catching = False, [], {}
+        self.postponed = {}  # channel: (seconds, when) of the next attempt to show work from the computer
+        self.set_aside()
+        self.failure = None
+        self.failed = asyncio.Event()
+        self.menu_due = asyncio.Event()
+        self.workflows_due = asyncio.Event()
+        self.origins = {}
+        self.menu_shown = None
+        self.listed = 0.0
+        self.renames, self.sent_names = {}, {}
+        self.hidden = 0
+        self.accounts = []
+
+    def set_aside(self):
+        """Separate what a previous run left behind from anything that arrives now."""
+        for record in self.store.state['channels'].values():
+            left = record.setdefault('recover', {})
+            for name in ('status', 'process', 'background'):
+                if name in record:
+                    left[name] = record.pop(name)
+            pending = record.setdefault('pending', {})
+            for state in ('sent', 'answered'):
+                found = [entry['at'] for identity, entry in list(pending.items()) if entry['state'] == state and pending.pop(identity)]
+                if found:
+                    left[state] = min(found + ([left[state]] if left.get(state) else []))
+            if not left:
+                record.pop('recover')
+
+    # Small helpers
+
+    def allowed(self, project):
+        return any(item['path'] == project for item in self.projects())
+
+    def fail(self, error):
+        self.failure = self.failure or error
+        self.failed.set()
+
+    def spawn(self, work):
+        async def guard():
+            try:
+                await work
+            except asyncio.CancelledError:
+                raise
+            except Fatal as error:
+                self.fail(error)
+            except Exception as error:
+                self.log(f'background error: {type(error).__name__}: {redact(str(error), self.secrets)}')
+        job = asyncio.create_task(guard())
+        self.jobs.add(job)
+        job.add_done_callback(self.jobs.discard)
+        return job
+
+    async def patiently(self, attempt, forever, delivered=None):
+        """Repeat a request that is safe to repeat until Discord answers.
+
+        A nonce protects a repeated post for a few minutes. After a longer
+        outage the channel itself shows whether the first attempt arrived.
+        """
+        began, delay, errors, failed = time.time(), self.rest.pause, None, False
+        while True:
+            try:
+                if delivered and failed and time.time() - began > NONCE_VALID:
+                    found = await delivered(began)
+                    if found:
+                        return found
+                return await attempt()
+            except (ConnectionError, Uncertain, RateLimited, DiscordError) as error:
+                if isinstance(error, DiscordError) and error.status < 500:
+                    raise  # Discord understood the request and refuses it.
+                failed = True
+                errors = (errors or time.time()) if isinstance(error, DiscordError) else None
+                if errors and time.time() - errors > STUCK and await self.reachable():
+                    raise  # Discord works. Only this request fails, and others wait behind it.
+                if self.closing or not forever and time.time() - began > PATIENCE:
+                    raise
+                await asyncio.sleep(error.retry_after if isinstance(error, RateLimited) else delay)
+                delay = min(delay * 2, 20 * self.rest.pause)
+
+    async def reachable(self):
+        with contextlib.suppress(ConnectionError, Uncertain, RateLimited, DiscordError):
+            await self.rest.request('GET', '/gateway/bot')
+            return True
+        return False
+
+    async def post(self, channel, content, *, components=(), embeds=(), files=None, silent=False, forever=False):
+        body = dict(content=content, components=list(components), embeds=list(embeds), allowed_mentions=dict(parse=[]),
+                    flags=NO_PREVIEW | (SILENT if silent else 0), nonce=secrets.token_hex(12), enforce_nonce=True)
+        if embeds:
+            body['flags'] &= ~NO_PREVIEW
+
+        async def delivered(began):
+            for message in await self.rest.request('GET', f'/channels/{channel}/messages', query=dict(limit=20)):
+                if (str((message.get('author') or {}).get('id')) == self.user and sent_at(message['id']) > began - 5
+                        and (message.get('content') or '').strip() == content.strip()
+                        and len(message.get('attachments') or []) == len(files or ())
+                        and [(item.get('title'), (item.get('description') or '').strip()) for item in message.get('embeds') or []]
+                        == [(item.get('title'), (item.get('description') or '').strip()) for item in embeds]):
+                    return message
+            return None
+
+        return await self.patiently(lambda: self.rest.request('POST', f'/channels/{channel}/messages', body, files=files), forever, delivered)
+
+    async def reply(self, channel, content, silent=False):
+        """Post an assistant's text in as many parts and files as it needs."""
+        parts, files = text.messages(redact(content, self.secrets))
+        posts = [(part, []) for part in parts] or [('📎', [])]
+        posts[-1] = (posts[-1][0], files[:10])
+        posts += [('📎', files[index:index + 10]) for index in range(10, len(files), 10)]
+        for index, (part, attached) in enumerate(posts):
+            quiet = silent or index < len(posts) - 1
+            try:
+                await self.post(channel, part, files=attached or None, silent=quiet, forever=True)
+            except DiscordError as error:
+                if error.status in (403, 404):
+                    raise
+                # Discord refuses this text. Show it as a file instead of losing it.
+                self.log(f'Discord refused a reply: {error}')
+                await self.post(channel, '📎 Discord could not show this part of the reply.', files=[('reply.md', part.encode())], silent=quiet)
+
+    async def edit(self, channel, message, content='', components=(), embeds=(), forever=False):
+        body = dict(content=content, components=list(components), embeds=list(embeds), allowed_mentions=dict(parse=[]))
+        try:
+            request = lambda: self.rest.request('PATCH', f'/channels/{channel}/messages/{message}', body)
+            return await (self.patiently(request, True) if forever else request())
+        except DiscordError as error:
+            if error.status != 404:
+                raise
+        return None
+
+    def remember_steps(self, turn, steps):
+        self.details[turn] = steps
+        self.details.move_to_end(turn)
+        while len(self.details) > 100:
+            self.details.popitem(last=False)
+
+    def menu_changed(self):
+        self.menu_due.set()
+
+    def projects(self):
+        return self.config.get('projects') or []
+
+    def project_name(self, path):
+        return next((item['name'] for item in self.projects() if item['path'] == path), Path(path).name if path else '')
+
+    # Commands on this computer
+
+    async def run(self, *arguments, stdin=None, timeout=120):
+        environment = {key: value for key, value in self.environment.items() if not key.startswith('CX_SESSION_')}
+        process = await asyncio.create_subprocess_exec(
+            self.cx, *arguments, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, env=environment, start_new_session=True)
+        try:
+            output, errors = await asyncio.wait_for(process.communicate(stdin), timeout)
+        except asyncio.TimeoutError:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGTERM)
+            raise DriverError('CX did not answer in time. The outcome is unknown') from None
+        return process.returncode, output.decode('utf-8', 'replace'), errors.decode('utf-8', 'replace')
+
+    async def history(self, op, **values):
+        async with self.history_lock:
+            code, output, errors = await self.run('sessions', 'menu-backend', stdin=(json.dumps(dict(values, op=op)) + '\n').encode())
+        try:
+            answer = json.loads(output)
+        except ValueError:
+            answer = dict(error=shorten(errors.strip().split('\n')[-1].removeprefix('cx: ') or 'The history is not available', 300))
+        if code or answer.get('error'):
+            raise DriverError(answer.get('error') or 'The history is not available')
+        return answer
+
+    async def load_accounts(self):
+        code, output, _ = await self.run('accounts', 'list', timeout=30)
+        if not code:
+            self.accounts = [tuple(line.split('\t')[:2]) for line in output.splitlines() if line.count('\t') >= 2]
+
+    async def refresh(self):
+        """Read the native history and match it with projects and channels."""
+        try:
+            found = (await self.history('list'))['rows']
+        except DriverError as error:
+            if 'No managed session history' not in str(error):
+                raise
+            found = []
+        owned = displayed_claims(self.data_home, [(item['agent'], item['id']) for item in found])
+        paths = {item['path'] for item in self.projects()}
+        rows, hidden, ran = [], 0, launches(self.data_home / 'conversations')
+        for item in found:
+            if (item['agent'], item['id']) in owned:
+                continue
+            file = ConversationFile(self.data_home, item['agent'], item['id'])
+            record = file.read()
+            if not record and item.get('created'):
+                launch = match_launch(ran, item['agent'], item['created'])
+                if launch:
+                    file.note(launch['project'], launch['account'])
+                    record = file.read()
+            path = record.get('project')
+            if path not in paths and not (path is None and self.config.get('unknown')):
+                hidden += 1
+                continue
+            titled = not item['name'].startswith('Untitled Session [')
+            if not titled:  # An ID means nothing on a phone. The start time does.
+                item = dict(item, name=time.strftime('Untitled · %b %d, %H:%M', time.localtime(item.get('created') or item['updated'])))
+            rows.append(dict(item, titled=titled, path=path, account=record.get('account')))
+        self.rows, self.hidden, self.listed = rows, hidden, time.time()
+        for channel, record in list(self.store.state['channels'].items()):
+            current = next((item for item in rows if item['agent'] == record['agent'] and item['id'] == record.get('id')), None)
+            if not current:
+                continue
+            title = current['name']
+            if title != record.get('title') and current['titled'] and not record.get('untitled'):
+                record['title'] = title
+                self.store.save()
+                self.spawn(self.label(channel))
+            talk = self.talks.get(channel)
+            if not (talk and (talk.driver or talk.opening.locked())) and current['updated'] > record.get('shown', record.get('used', 0)) + 5:
+                # An open terminal may be in the middle of a turn. Its work follows when it closes.
+                if not self.locked(record) and not any(terminals(ran, record['agent'], record['id'], record['project'], current['updated'], record.get('own', 0))):
+                    self.spawn(self.catch_up(channel))
+        self.menu_changed()
+
+    def locked(self, record):
+        return ConversationFile(self.data_home, record['agent'], record['id']).locked()
+
+    def used_elsewhere(self, record, closed=False, found=None):
+        """Whether a terminal may have continued a conversation since Discord last showed it.
+
+        closed: only count terminals that surely had it open and have ended.
+        """
+        found = launches(self.data_home / 'conversations') if found is None else found
+        if closed:
+            return 'behind' in record or any(
+                item['agent'] == record['agent'] and item['conversation'] == record['id'] and item['known'] and not item['running']
+                and item['until'] >= record.get('shown', 0) for item in found)
+        if 'behind' in record:
+            return True
+        last = ConversationFile(self.data_home, record['agent'], record['id']).read()
+        return last.get('holder') == 'terminal' and last.get('opened', 0) >= record.get('shown', 0) or any(
+            item['agent'] == record['agent'] and item['project'] == record['project'] and item['conversation'] in (None, record['id'])
+            and (item['until'] if item['known'] else item['started']) >= record.get('shown', 0) for item in found)
+
+    async def terminals(self, record):
+        """Terminals on this computer that surely or possibly have a conversation open."""
+        if not record.get('id'):
+            return [], []
+        found = launches(self.data_home / 'conversations')
+        open_ended = any(item['running'] and item['agent'] == record['agent'] and item['project'] == record['project']
+                         and item['conversation'] is None for item in found)
+        if open_ended:
+            await self.refresh()  # Only a fresh list tells what that terminal may have changed.
+        updated = next((item['updated'] for item in self.rows if item['agent'] == record['agent'] and item['id'] == record['id']), 0)
+        surely, possibly = terminals(found, record['agent'], record['id'], record['project'], updated, record.get('own', 0))
+        # What the owner said about a terminal holds until the conversation changes again.
+        cleared = {(pid, started) for pid, started, then in record.get('cleared') or [] if updated <= then + 5}
+        return surely, [item for item in possibly if (item['pid'], item['started']) not in cleared]
+
+    # Server setup
+
+    async def prepare(self):
+        """Find or create the category and the menu. Never touch other channels."""
+        async with self.setup_lock:
+            state = self.store.state
+            channels = {item['id']: item for item in await self.rest.request('GET', f'/guilds/{self.guild}/channels')}
+            private = [dict(id=self.guild, type=0, allow='0', deny=str(1 << 10)),
+                       dict(id=self.owner, type=1, allow=str(1 << 10 | 1 << 11 | 1 << 16 | 1 << 38), deny='0'),
+                       dict(id=self.user, type=1, allow=str(1 << 4 | 1 << 10 | 1 << 11 | 1 << 14 | 1 << 15 | 1 << 16 | 1 << 34 | 1 << 35 | 1 << 38), deny='0')]
+            if state.get('category') not in channels:
+                mine = next((item for item in channels.values() if item['type'] == 4 and PLAIN.get(item['name'], item['name']) == CATEGORY and self.private(item)), None)
+                if not mine:
+                    mine = await self.create_channel(dict(name=CATEGORY, type=4, permission_overwrites=private))
+                state['category'] = mine['id']
+                self.store.save()
+            if state.get('menu') not in channels:
+                mine = next((item for item in channels.values() if item.get('parent_id') == state['category'] and PLAIN.get(item['name'], item['name']) == MENU), None)
+                if not mine:
+                    mine = await self.create_channel(dict(name=MENU, type=0, parent_id=state['category'], position=0,
+                                                          topic='Your CX conversations. Pick one to open it, or start a new one.'))
+                state.update(menu=mine['id'], menu_message=None)
+                self.store.save()
+            if state.get('board') not in channels:
+                self.drop_board()
+                mine = next((item for item in channels.values() if item.get('parent_id') == state['category'] and PLAIN.get(item['name'], item['name']) == BOARD), None)
+                state['board'] = mine['id'] if mine else None  # Created with the first workflow.
+            for identity in (state['category'], state['menu'], state.get('board')):
+                name = PLAIN.get((channels.get(identity) or {}).get('name'))
+                if name:  # A name that the owner chose stays.
+                    self.spawn(self.patiently(lambda identity=identity, name=name: self.rest.request('PATCH', f'/channels/{identity}', dict(name=name)), True))
+            try:
+                await self.tidy_menu()
+            except DiscordError as error:
+                if error.status != 403:
+                    raise
+                self.log('Discord does not let the bot read its menu channel')
+            self.spawn(self.place_fixed())
+            for channel, record in list(state['channels'].items()):
+                if channel not in channels:
+                    await self.forget(channel)
+                elif not self.allowed(record['project']):  # Removed while the bot was not running.
+                    await self.remove_channel(channel)
+                elif channel not in self.talks:
+                    self.talks[channel] = Talk(self, channel)
+                    if 'seen' in record:
+                        self.renamed(channel, channels[channel]['name'])  # Perhaps while the bot was not running.
+                    record['seen'] = channels[channel]['name']
+                    if (channels[channel].get('topic') or '') != self.topic(record):
+                        self.spawn(self.label(channel))
+            self.menu_changed()
+
+    async def place_fixed(self):
+        """Put the fixed channels first, once. After that, the owner decides about the order."""
+        state = self.store.state
+        fixed = [identity for identity in (state['menu'], state.get('board')) if identity]
+        if state.get('placed') == fixed:
+            return
+        children = [item for item in await self.rest.request('GET', f'/guilds/{self.guild}/channels') if item.get('parent_id') == state['category']]
+        rest = sorted((item for item in children if item['id'] not in fixed), key=lambda item: (item.get('position', 0), int(item['id'])))
+        order = fixed + [item['id'] for item in rest]
+        await self.rest.request('PATCH', f'/guilds/{self.guild}/channels', [dict(id=identity, position=index) for index, identity in enumerate(order)])
+        state['placed'] = fixed
+        self.store.save()
+
+    async def tidy_menu(self):
+        """The menu channel holds the menu and nothing else. Only the bot's own posts are removed."""
+        state = self.store.state
+        for card in state['workflows'].values():
+            if card.get('channel') == state['menu']:  # From an earlier version. It moves to its own channel.
+                card.update(channel=None, message=None, shown=None, ended=False)
+        for message in await self.rest.request('GET', f'/channels/{state["menu"]}/messages', query=dict(limit=100)):
+            if str((message.get('author') or {}).get('id')) == self.user and message['id'] != state.get('menu_message'):
+                with contextlib.suppress(DiscordError):
+                    await self.rest.request('DELETE', f'/channels/{state["menu"]}/messages/{message["id"]}')
+        self.store.save()
+
+    def drop_board(self):
+        """The workflow channel is gone. Cards of running workflows come back in a new one."""
+        state = self.store.state
+        for card in state['workflows'].values():
+            if card.get('channel') == state.get('board'):
+                card.update(channel=None, message=None, shown=None)
+        state['board'] = None
+        self.store.save()
+
+    async def board(self):
+        """The channel with one card per workflow."""
+        state = self.store.state
+        async with self.board_lock:
+            if not state.get('board'):
+                state['board'] = (await self.create_channel(dict(name=BOARD, type=0, parent_id=state['category'], position=1, topic=(
+                    'One card per issue workflow. Each card is updated in place.'))))['id']
+                self.store.save()
+                self.spawn(self.place_fixed())
+        return state['board']
+
+    def private(self, channel):
+        """Whether everyone else is kept out. A category that is merely named CX is not ours."""
+        rules = {str(item.get('id')): item for item in channel.get('permission_overwrites') or []}
+        # Another CX bot in the same server has its own category.
+        return self.user in rules and bool(int((rules.get(self.guild) or {}).get('deny') or 0) & 1 << 10)
+
+    async def create_channel(self, body):
+        """A lost reply must not leave two channels: look for the result first."""
+        try:
+            return await self.rest.request('POST', f'/guilds/{self.guild}/channels', body)
+        except Uncertain:
+            await asyncio.sleep(2)
+            known = set(self.store.state['channels'])
+            for item in await self.rest.request('GET', f'/guilds/{self.guild}/channels'):
+                if (item['name'], item['type'], item.get('parent_id')) == (body['name'], body['type'], body.get('parent_id')) and item['id'] not in known:
+                    return item
+            raise
+
+    async def register_commands(self):
+        words = dict(type=3)
+        commands = [
+            dict(name='new', description='Start a conversation'),
+            dict(name='open', description='Open a conversation in its own channel',
+                 options=[dict(words, name='conversation', description='Search by title or project', required=True, autocomplete=True)]),
+            dict(name='rename', description='Rename this conversation', options=[dict(words, name='title', description='The new title', required=True, max_length=200)]),
+            dict(name='stop', description='Stop what the assistant is doing in this channel'),
+            dict(name='close', description='Remove this channel. The conversation stays in the menu'),
+            dict(name='archive', description='Archive this conversation and remove its channel'),
+            dict(name='pin', description='Keep this channel, or let it expire after a week again'),
+            dict(name='history', description='Show earlier messages of this conversation'),
+            dict(name='workflow', description='Work on a GitHub issue with cx-workflow',
+                 options=[dict(type=4, name='issue', description='The issue number', required=True, min_value=1)]),
+            dict(name='status', description='Show what CX is doing'),
+            dict(name='refresh', description='Refresh the menu'),
+        ]
+        await self.rest.request('PUT', f'/applications/{self.application}/guilds/{self.guild}/commands',
+                                [dict(command, type=1, default_member_permissions='0') for command in commands])
+
+    # Gateway events
+
+    async def event(self, name, data):
+        if name == 'READY':
+            self.user = str(data['user']['id'])
+            self.caught_up = False  # Older messages come first.
+            if self.starting:
+                self.starting.cancel()
+            self.starting = self.spawn(self.started())
+        elif name == 'MESSAGE_CREATE':
+            if str(data.get('channel_id')) == self.store.state.get('menu') and str((data.get('author') or {}).get('id')) != self.user:
+                self.menu_buried = True  # Someone wrote there. The menu moves below it.
+                self.menu_changed()
+            self.message(data)
+        elif name == 'INTERACTION_CREATE':
+            self.spawn(self.interaction(Interaction(self, data)))
+        elif name == 'CHANNEL_UPDATE' and str(data.get('guild_id')) == self.guild:
+            self.renamed(str(data['id']), data.get('name') or '')
+        elif name == 'CHANNEL_DELETE' and str(data.get('guild_id')) == self.guild:
+            identity = str(data['id'])
+            if identity in self.store.state['channels']:
+                self.store.audit('channel-deleted', self.owner, channel=identity)
+                self.spawn(self.forget(identity))
+            elif identity == self.store.state.get('board'):
+                self.drop_board()
+            elif identity in (self.store.state.get('category'), self.store.state.get('menu')) and self.ready.is_set():
+                self.spawn(self.prepare())
+        elif name == 'MESSAGE_DELETE' and str(data.get('id')) == self.store.state.get('menu_message'):
+            self.store.state['menu_message'] = None
+            self.menu_shown = None
+            self.menu_changed()
+
+    async def started(self):
+        """Runs after each new gateway session, and repeats until it succeeds."""
+        first, delay = not self.ready.is_set(), 2 * self.rest.pause
+        while not self.closing:
+            try:
+                await self.prepare()
+                if first:
+                    try:
+                        await self.register_commands()
+                    except DiscordError as error:
+                        self.log(f'the slash commands are not available: {error}')  # The menu does the same.
+                    await self.load_accounts()
+                    await self.recover()
+                await self.missed()
+                self.caught_up, buffer, self.buffer = True, self.buffer, []
+                for data in buffer:
+                    self.message(data)
+                break
+            except (DiscordError, ConnectionError, RateLimited, Uncertain, DriverError, OSError) as error:
+                self.trouble = text.plain(redact(str(error), self.secrets), 300)
+                self.log(f'not ready yet: {self.trouble}')
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 60)
+        self.trouble = ''
+        self.recovered.set()
+        self.ready.set()
+        await self.refresh()
+
+    async def recover(self):
+        """Close what a previous run left open. Never repeat a prompt that an assistant may have."""
+        async def one(channel, record):
+            if channel not in self.talks:  # Deleted in the meantime.
+                return
+            left = record.get('recover')
+            if left:
+                # Each step is dropped when it is done, so that a repeat does not post twice.
+                process = left.get('process')
+                if process and await asyncio.to_thread(end_container, process['pid'], process['at'], 3):
+                    self.log('ended an assistant that a previous run left behind')
+                left.pop('process', None)
+                if left.get('status'):
+                    await self.edit(channel, left['status'], '⚠️ Interrupted by a restart of the bot', [])
+                    left.pop('status')
+                if left.get('background'):
+                    await self.edit(channel, left['background']['message'], left['background']['words'], [])
+                    left.pop('background')
+                if left.get('sent'):
+                    await self.post(channel, '⚠️ **CX restarted while it worked on your last message.** The outcome is unknown, so I did not send it again.')
+                    since = min(left.pop('sent'), left.pop('answered', time.time()))
+                    self.store.save()
+                    if record.get('id'):
+                        self.spawn(self.catch_up(channel, since=since, title='💾 **Saved before the restart:**'))
+                elif left.get('answered') and record.get('id'):  # Finished, but Discord did not get the reply.
+                    self.spawn(self.catch_up(channel, since=left.pop('answered'), title='💾 **This reply could not be sent before:**'))
+                record.pop('recover', None)
+                self.store.save()
+            # These never reached an assistant.
+            for identity, entry in list(record.get('pending', {}).items()):
+                if entry['state'] == 'queued' and channel in self.talks:
+                    self.talks[channel].inputs.put_nowait(identity)
+
+        async def guarded(channel, record):
+            try:
+                await one(channel, record)
+            except DiscordError as error:
+                if error.status >= 500:
+                    raise
+                self.log(f'a channel could not be recovered: {error}')
+
+        await asyncio.gather(*(guarded(channel, record) for channel, record in list(self.store.state['channels'].items())))
+
+    async def missed(self):
+        """After a new gateway session, read what the owner wrote in the meantime."""
+        for channel, record in list(self.store.state['channels'].items()):
+            last, before, found = int(record.get('last') or 0), None, []
+            try:
+                for _ in range(20):  # The bot's own posts count as well.
+                    page = await self.rest.request('GET', f'/channels/{channel}/messages', query=dict(limit=100, **(dict(before=before) if before else {})))
+                    found += [item for item in page if int(item['id']) > last]
+                    if len(page) < 100 or int(page[-1]['id']) <= last:
+                        break
+                    before = page[-1]['id']
+            except DiscordError as error:
+                if error.status == 404:
+                    await self.forget(channel)
+                elif error.status >= 500:
+                    raise
+                else:  # One channel must not stop the others.
+                    self.log(f'a channel cannot be read: {error}')
+                continue
+            for item in sorted(found, key=lambda message: int(message['id'])):
+                self.message(dict(item, guild_id=self.guild), old=True)
+
+    def message(self, data, old=False):
+        author = data.get('author') or {}
+        channel, identity = str(data.get('channel_id')), str(data['id'])
+        if (str(data.get('guild_id')) != self.guild or str(author.get('id')) != self.owner or author.get('bot')
+                or data.get('webhook_id') or data.get('type', 0) not in (0, 19)):
+            return
+        if not self.caught_up and not old:
+            self.buffer.append(data)
+            return
+        record, talk = self.store.state['channels'].get(channel), self.talks.get(channel)
+        if record is None or talk is None or int(identity) <= int(record.get('last') or 0):
+            return
+        # From here on a replay of the same event is recognized.
+        record['last'] = identity
+        if data.get('message_snapshots') and not data.get('content'):
+            self.store.save()
+            self.spawn(talk.say('⚠️ I cannot read forwarded messages. Copy the text into a message.'))
+            return
+        talk.accept(identity, (data.get('content') or '').strip(), [
+            {key: item.get(key) for key in ('filename', 'size', 'content_type', 'url')} for item in (data.get('attachments') or [])[:10]])
+
+    async def attachments(self, data):
+        content, images, problems = (data.get('content') or '').strip(), [], []
+        for item in (data.get('attachments') or [])[:10]:
+            name, size, kind = str(item.get('filename') or 'file'), int(item.get('size') or 0), str(item.get('content_type') or '').split(';')[0]
+            shown = text.escape(text.plain(name, 80))
+            if kind in IMAGES and size <= 5 * 1024 * 1024 and len(images) < 4:
+                images.append((kind, base64.b64encode(await self.download(item['url'], 5 * 1024 * 1024)).decode()))
+                continue
+            if size > 512 * 1024:
+                problems.append(f'{shown} is too large. I can read images up to 5 MB and text files up to 512 KB.')
+                continue
+            raw = await self.download(item['url'], 512 * 1024)
+            try:
+                body = raw.decode('utf-8')
+                if '\0' in body:
+                    raise ValueError
+            except ValueError:
+                problems.append(f'I can only read images and text files, so I skipped {shown}.')
+                continue
+            if name == 'message.txt' and not content:  # Discord turns a long message into this file.
+                content = body.strip()
+            else:
+                fence = '`' * max(3, *(len(run) + 1 for run in re.findall('`+', body)), 3)
+                content += f'\n\nAttached file {json.dumps(name)}:\n{fence}\n{body}\n{fence}'
+        return content.strip(), images, problems
+
+    async def download(self, address, limit):
+        parts = urlsplit(address)
+        if not (parts.scheme == 'https' and parts.hostname in ('cdn.discordapp.com', 'media.discordapp.net')) and not (
+                self.cdn and address.startswith(self.cdn)):
+            raise DriverError('The attachment has an unexpected address')
+
+        def read():
+            with urllib.request.urlopen(urllib.request.Request(address, headers={'User-Agent': self.rest.agent}), timeout=30) as reply:
+                data = reply.read(limit + 1)
+            if len(data) > limit:
+                raise DriverError('The attachment is too large')
+            return data
+
+        try:
+            return await asyncio.to_thread(read)
+        except OSError:
+            raise DriverError('The attachment could not be downloaded') from None
+
+    # Channels
+
+    async def open_channel(self, agent, project, account, *, identity=None, title=''):
+        """Return the channel for a conversation, and create it when needed."""
+        async with self.open_lock:  # Two quick taps must not create two channels.
+            return await self._open_channel(agent, project, account, identity, title)
+
+    async def _open_channel(self, agent, project, account, identity, title):
+        if not self.allowed(project):
+            raise DriverError('This project is no longer allowed in Discord')
+        channels = self.store.state['channels']
+        if identity:
+            existing = next((channel for channel, record in channels.items() if record['agent'] == agent and record.get('id') == identity), None)
+            if existing:
+                return existing, False
+        await self.make_room()
+        name = text.slug(title) if title else f'{text.slug(self.project_name(project))[:60]}-{(identity or secrets.token_hex(4))[:4]}'
+        created = await self.create_channel(dict(name=name, type=0, parent_id=self.store.state['category'], topic=self.topic(dict(agent=agent, project=project, account=account, title=title, id=identity))))
+        channel = created['id']
+        channels[channel] = dict(agent=agent, id=identity, project=project, account=account, title=title, name=created['name'],
+                                 seen=created['name'], used=time.time(), shown=time.time(), last=channel, untitled=not identity, pending={})
+        self.store.save()
+        self.talks[channel] = Talk(self, channel)
+        self.menu_changed()
+        return channel, True
+
+    def topic(self, record):
+        """The channel description: where the conversation is and how to continue it there."""
+        agent, project, identity = record['agent'], record['project'], record.get('id')
+        lines = [record.get('title') or 'Untitled conversation',
+                 f'📁 {self.project_name(project)}: {project}',
+                 f'💻 Computer: {socket.gethostname()}',
+                 f'🤖 {AGENTS[agent]}, account {record["account"]}']
+        if identity:
+            command = f'cx {shlex.quote(project)} --agent {agent} --account {record["account"]} -- {"resume" if agent == "codex" else "--resume"} {identity}'
+            lines += [f'🆔 {identity}', 'Continue it on the computer:', command]
+        return redact('\n'.join(text.plain(line, 400) for line in lines), self.secrets)[:1024]
+
+    async def describe(self, channel):
+        await asyncio.sleep(0)  # The caller stores the ID first.
+        await self.label(channel)
+
+    async def make_room(self):
+        channels = self.store.state['channels']
+        while len(channels) >= SLOTS:
+            idle = sorted((record.get('used', 0), channel) for channel, record in channels.items()
+                          if not record.get('pinned') and not record.get('pending') and not (self.talks.get(channel) and self.talks[channel].busy))
+            if not idle:
+                raise DriverError('All channels are in use. Close or unpin one first')
+            await self.remove_channel(idle[0][1])
+
+    async def remove_channel(self, channel):
+        """Take a conversation out of Discord. It stays in CX."""
+        talk = self.talks.get(channel)
+        if talk:
+            await talk.close(force=True)
+        try:
+            await self.patiently(lambda: self.rest.request('DELETE', f'/channels/{channel}'), False)
+        except DiscordError as error:
+            if error.status not in (403, 404):
+                raise  # It still exists. Keep it, so that it can be removed later.
+        await self.forget(channel)
+
+    async def forget(self, channel):
+        talk = self.talks.pop(channel, None)
+        record = self.store.state['channels'].pop(channel, None)
+        if record is not None:
+            self.store.save()
+        for token in [token for token, card in self.cards.items() if card['channel'] == channel]:
+            self.cards.pop(token)
+        if talk:
+            await talk.shutdown()
+        self.menu_changed()
+
+    async def revive(self, item, project, account):
+        channel, created = await self.open_channel(item['agent'], project, account, identity=item['id'],
+                                                   title=item['name'] if item['titled'] else '')
+        if created:
+            await self.show_history(channel, 0)
+        return channel
+
+    async def show_history(self, channel, skip, limit=20):
+        record = self.store.state['channels'][channel]
+        found = await self.history('messages', agent=record['agent'], id=record['id'], limit=limit, skip=skip)
+        rows = found['rows']
+        if not skip:
+            await self.post(channel, f'📂 **{text.escape(record.get("title") or "Untitled conversation")}**\n'
+                            f'{text.escape(self.project_name(record["project"]))} · {AGENTS[record["agent"]]} ({record["account"]})\n'
+                            + (f'The last {len(rows)} messages follow. Write below to continue.' if rows else 'No messages yet.'), silent=True,
+                            components=[row(button('Load earlier', f'earlier:{len(rows)}'))] if found.get('more') else [])
+        await self.show_messages(channel, rows)
+        return found
+
+    async def show_messages(self, channel, rows, posted=lambda at: None):
+        """Several short messages share one post, so that a revival stays quick."""
+        batch, last, speaker = '', 0, None
+
+        async def flush():
+            await self.post(channel, '', embeds=[copy_box(batch)], silent=True)
+            posted(last)
+
+        for item in rows:
+            when = f' · <t:{int(item["at"])}:f>' if item.get('at') else ''
+            body = text.convert(redact(item['text'], self.secrets))[0]
+            if len(body) > 1200 or item.get('cut'):
+                body = text.split(body, 1200)[0] + ' …'
+            entry = ('🧑 **You**' if item['role'] == 'user' else '🤖 **Assistant**') + when + '\n' + body
+            follows = item['role'] == speaker  # One name for everything that someone says in a row.
+            if batch and len(batch) + len(entry) > 3500:
+                await flush()
+                batch = ''
+            batch += ('\n\n' if batch else '') + (body if batch and follows else entry)
+            speaker = item['role']
+            last = item.get('at') or last
+        if batch:
+            await flush()
+
+    async def catch_up(self, channel, since=None, title='💻 **Continued on your computer:**'):
+        """Show what was added since Discord last showed this conversation."""
+        async with self.catching.setdefault(channel, asyncio.Lock()):
+            await self._catch_up(channel, since, title)
+
+    async def _catch_up(self, channel, since, title):
+        record = self.store.state['channels'].get(channel)
+        if not record or not self.allowed(record['project']):
+            return
+        saved, now = since is not None, time.time()
+        if not saved:
+            # Kept until everything is posted, so that an interruption neither repeats nor skips a message.
+            record.setdefault('behind', record.get('shown', record.get('used', 0)))
+            since = record['behind'] + .001
+
+        def posted(at):
+            if not saved:
+                record['behind'] = max(record.get('behind', 0), at)
+            record['used'] = max(record.get('used', 0), at)
+            self.store.save()
+
+        found = await self.history('messages', agent=record['agent'], id=record['id'], limit=20, **(dict(size=200000) if saved else {}))
+        rows = [item for item in found['rows'] if item['at'] >= since]
+        ends = max([now, *[item['at'] for item in rows]])
+        if saved:
+            if self.used_elsewhere(record):  # Only the turn that began here is shown now. The rest follows.
+                prompts = [index for index, item in enumerate(rows) if item['role'] == 'user']
+                ends = max((item['at'] for item in (rows[:prompts[1]] if len(prompts) > 1 else rows)), default=0)
+            # The reply to a prompt from here. Part of it may have been posted before the restart.
+            before = '\n'.join(message.get('content') or '' for message in await self.rest.request(
+                'GET', f'/channels/{channel}/messages', query=dict(limit=50)))
+            rows = [item for item in rows if item['role'] != 'user' and text.convert(redact(item['text'], self.secrets))[0][:300] not in before]
+            if rows:
+                await self.post(channel, title)
+            for item in rows:
+                await self.reply(channel, item['text'], silent=True)
+        elif rows:
+            more = found.get('more') and len(rows) == len(found['rows'])
+            await self.post(channel, title + (f' (the last {len(rows)} messages)' if more else ''), silent=True,
+                            components=[row(button('Load earlier', f'earlier:{len(rows)}'))] if more else [])
+            await self.show_messages(channel, rows, posted)
+        if saved and 'behind' not in record:
+            record['shown'] = max(record.get('shown', 0), ends)
+        if not saved:
+            record.pop('behind', None)
+            record['shown'] = max(record.get('shown', 0), now, *[item['at'] for item in rows])
+        self.store.save()
+
+    # Titles
+
+    def renamed(self, channel, name):
+        """Tell a rename by the owner from the echo of the bot's own updates."""
+        record = self.store.state['channels'].get(channel)
+        if not record:
+            return
+        own = self.sent_names.get(channel) or []
+        if name in own:
+            del own[:own.index(name) + 1]
+            record['seen'] = name
+            self.store.save()
+            return
+        if name == record.get('seen'):  # Something else changed, such as the topic.
+            return
+        record['seen'] = record['name'] = name
+        if name != text.slug(record.get('title') or ''):
+            record.update(title=text.title_from(name), untitled=True)
+            self.store.audit('rename', self.owner, channel=channel)
+            self.spawn(self.sync_title(channel))
+        self.store.save()
+
+    async def sync_title(self, channel):
+        """Give the conversation in CX the title that was chosen in Discord."""
+        record = self.store.state['channels'].get(channel)
+        if not record or not record.get('title') or not record.get('id'):
+            return
+        title = record['title']
+        try:
+            await self.history('rename', agent=record['agent'], id=record['id'], value=title)
+        except DriverError as error:
+            # A conversation without a first message is not saved yet.
+            if 'no longer exists' not in str(error):
+                await self.post(channel, '⚠️ The title could not be changed in CX: ' + text.escape(str(error)))
+            return
+        if record.get('title') == title:
+            record['untitled'] = False
+            self.store.save()
+        await self.label(channel)
+        self.menu_changed()
+
+    async def label(self, channel):
+        """Update name and topic. Discord allows few renames, so only the last one counts."""
+        if channel in self.renames:
+            self.renames[channel] = True
+            return
+        self.renames[channel] = True
+        try:
+            while self.renames.get(channel):
+                self.renames[channel] = False
+                record = self.store.state['channels'].get(channel)
+                if not record:
+                    return
+                name = text.slug(record['title']) if record.get('title') else record['name']
+                topic = self.topic(record)
+                record['name'] = name
+                self.store.save()
+                # Without a new name, leave it out. The owner may be changing it right now.
+                changed = name != record.get('seen')
+                if changed:
+                    self.sent_names.setdefault(channel, []).append(name)
+                try:
+                    await self.rest.request('PATCH', f'/channels/{channel}', dict(topic=topic, **(dict(name=name) if changed else {})), max_wait=1)
+                except (RateLimited, ConnectionError, Uncertain) as error:
+                    await asyncio.sleep(error.retry_after + 1 if isinstance(error, RateLimited) else 15)
+                    self.renames[channel] = True
+                except DiscordError as error:
+                    if error.status != 404:
+                        raise
+        finally:
+            self.renames.pop(channel, None)
+
+    # Menu
+
+    def shown(self, item):
+        """A project can be removed at any time, also between two refreshes."""
+        return self.allowed(item['path']) if item.get('path') else bool(self.config.get('unknown'))
+
+    def visible(self):
+        words = self.view['query'].lower().split()
+        rows = []
+        for item in self.rows:
+            if bool(item.get('archived')) != self.view['archived'] or not self.shown(item):
+                continue
+            haystack = (item['name'] + ' ' + self.project_name(item.get('path') or '') + ' ' + item['agent']).lower()
+            if all(word in haystack for word in words):
+                rows.append(item)
+        return rows
+
+    def channel_of(self, item):
+        return next((channel for channel, record in self.store.state['channels'].items()
+                     if record['agent'] == item['agent'] and record.get('id') == item['id']), None)
+
+    def state_of(self, item):
+        channel = self.channel_of(item)
+        if channel:
+            talk = self.talks.get(channel)
+            return talk.state() if talk else 'open'
+        return 'archived' if item.get('archived') else 'closed'
+
+    def menu(self):
+        rows = self.visible()
+        pages = max(1, -(-len(rows) // PAGE))
+        page = self.view['page'] = min(self.view['page'], pages - 1)
+        shown = rows[page * PAGE:(page + 1) * PAGE]
+        lines = []
+        for item in shown:
+            channel = self.channel_of(item)
+            title = f'<#{channel}>' if channel else '**' + text.escape(text.plain(item['name'], 70)) + '**'
+            place = text.escape(self.project_name(item.get('path') or '') or 'unknown project')
+            lines.append(f'{MARK[self.state_of(item)]} {title}\n-# {place} · {AGENTS[item["agent"]]} · <t:{int(item["updated"])}:R>')
+        fresh = [f'{MARK[self.talks[channel].state()] if channel in self.talks else MARK["open"]} <#{channel}>\n-# {text.escape(self.project_name(record["project"]))} · '
+                 f'{AGENTS[record["agent"]]} · new' for channel, record in self.store.state['channels'].items()
+                 if not any(self.channel_of(item) == channel for item in self.rows)]
+        if not self.view['archived'] and not self.view['query'] and not page:
+            lines = fresh[:5] + lines
+        notes = []
+        if self.view['query']:
+            notes.append(f'Search: {text.plain(self.view["query"], 60)}')
+        if pages > 1:
+            notes.append(f'{len(rows)} conversations')
+        if self.hidden:
+            notes.append(f'{self.hidden} from other projects are hidden')
+        embed = dict(title='📦 Archived Conversations' if self.view['archived'] else '💬 Your Conversations', color=GREY if self.view['archived'] else BLUE,
+                     description='\n\n'.join(lines)[:4000] or ('Nothing found.' if self.view['query'] else 'Nothing here yet. Tap **New** to start.'))
+        if notes:
+            embed['footer'] = dict(text=' · '.join(notes))
+        components = []
+        if shown:
+            choices = [option(item['name'], f'{item["agent"]}:{item["id"]}', self.project_name(item.get('path') or '') or 'Choose the project next', MARK[self.state_of(item)])
+                       for item in shown]
+            if not self.view['archived']:
+                components.append(select('menu:open', 'Open a conversation', choices))
+            components.append(select('menu:manage', 'Rename, archive or delete' if not self.view['archived'] else 'Restore or delete', choices))
+        components.append(row(button('New', 'menu:new', 3, '➕'), button('Search', 'menu:search', 2, '🔍'),
+                              button('Active' if self.view['archived'] else 'Archived', 'menu:archived', 2, '💬' if self.view['archived'] else '📦'),
+                              button('Refresh', 'menu:refresh', 2, '🔄')))
+        if pages > 1:
+            components.append(row(button('Previous', 'menu:previous', 2, '◀', page == 0), button(f'Page {page + 1} of {pages}', 'menu:page', 2, None, True),
+                                  button('Next', 'menu:next', 2, '▶', page >= pages - 1)))
+        return dict(content='', embeds=[embed], components=components)
+
+    async def draw_menu(self):
+        state, value = self.store.state, self.menu()
+        if self.menu_buried and state.get('menu') and state.get('menu_message'):
+            with contextlib.suppress(DiscordError):
+                await self.rest.request('DELETE', f'/channels/{state["menu"]}/messages/{state["menu_message"]}')
+            state['menu_message'] = None
+        self.menu_buried = False
+        if not state.get('menu') or value == self.menu_shown and state.get('menu_message'):
+            return
+        if state.get('menu_message') and await self.edit(state['menu'], state['menu_message'], **value) is None:
+            state['menu_message'] = None
+        if not state.get('menu_message'):
+            posted = await self.post(state['menu'], '', embeds=value['embeds'], components=value['components'], silent=True)
+            state['menu_message'] = posted['id']
+            self.store.save()
+        self.menu_shown = value
+
+    async def menu_loop(self):
+        await self.ready.wait()
+        while True:
+            await self.menu_due.wait()
+            self.menu_due.clear()
+            try:
+                await self.draw_menu()
+            except (DiscordError, RateLimited, ConnectionError, Uncertain) as error:
+                self.log(f'menu not updated: {error}')
+            await asyncio.sleep(2)
+
+    # Interactions
+
+    async def interaction(self, act):
+        if str(act.data.get('guild_id')) != self.guild or act.user != self.owner:
+            self.store.audit('refused', act.user or 'unknown', channel=act.channel)
+            if act.data.get('type') != 4:
+                await act.reply('This bot only works for its owner.')
+            return
+        try:
+            kind = act.data.get('type')
+            if kind == 4:
+                await self.suggest(act)
+            elif kind == 2:
+                self.store.audit('command', act.user, name=act.payload.get('name'), channel=act.channel)
+                await self.command(act, act.payload.get('name'))
+            elif kind in (3, 5):
+                name, _, value = act.payload.get('custom_id', '').partition(':')
+                self.store.audit('button' if kind == 3 else 'form', act.user, name=name, channel=act.channel)
+                await getattr(self, 'on_' + name, self.unknown)(act, value)
+        except (DriverError, DiscordError, Busy, RateLimited, Uncertain, ConnectionError, ValueError, OSError) as error:
+            await act.reply('⚠️ ' + text.escape(text.plain(redact(str(error), self.secrets), 600)))
+
+    async def unknown(self, act, _value):
+        await act.reply('This button is from an older version. Use the menu.')
+
+    def find(self, value):
+        agent, _, identity = value.partition(':')
+        found = next((item for item in self.rows if item['agent'] == agent and item['id'] == identity and self.shown(item)), None)
+        if not found:
+            raise DriverError('This conversation is no longer in the list. Refresh the menu')
+        return found
+
+    async def suggest(self, act):
+        query = str(act.options().get('conversation') or '').lower().split()
+        found = [item for item in self.rows if self.shown(item) and all(word in (item['name'] + ' ' + self.project_name(item.get('path') or '')).lower() for word in query)]
+        await act.respond(8, dict(choices=[dict(name=text.plain(('📦 ' if item.get('archived') else '') + item['name'] + ' · ' + (self.project_name(item.get('path') or '') or 'unknown'), 100),
+                                                value=f'{item["agent"]}:{item["id"]}') for item in found[:25]]))
+
+    async def command(self, act, name):
+        record = self.store.state['channels'].get(act.channel)
+        if name == 'new':
+            await self.on_menu(act, 'new')
+        elif name == 'open':
+            await self.open_item(act, str(act.options().get('conversation')))
+        elif name == 'refresh':
+            await act.defer()
+            await self.refresh()
+            await act.reply('✅ The menu is up to date.')
+        elif name == 'status':
+            await act.reply(self.summary())
+        elif record is None:
+            await act.reply('Use this command in the channel of a conversation.')
+        elif name == 'rename':
+            await self.on_rename(act, act.channel, str(act.options()['title']))
+        elif name == 'stop':
+            await self.on_stop(act, act.channel)
+        elif name == 'pin':
+            record['pinned'] = not record.get('pinned')
+            self.store.save()
+            await act.reply('📌 This channel stays until you unpin it.' if record['pinned'] else 'This channel is removed again after a week without use.')
+        elif name == 'close':
+            await self.on_remove(act, act.channel)
+        elif name == 'archive':
+            await self.on_archive(act, act.channel)
+        elif name == 'history':
+            await act.defer()
+            found = await self.show_history(act.channel, 0)
+            await act.reply('✅ Done.' if found['rows'] else 'There are no messages yet.')
+        elif name == 'workflow':
+            await self.start_workflow(act, record, int(act.options()['issue']))
+
+    def summary(self):
+        lines = [f'{MARK[talk.state()]} <#{channel}>' + (f' · started <t:{int(talk.started)}:R>' if talk.started else '')
+                 for channel, talk in self.talks.items() if talk.busy]
+        lines += [f'🤖 {text.escape(text.plain(item["task"], 80))} · {workflow_words(item)}' for item in self.workflows if item.get('running')]
+        return '\n'.join(lines)[:1900] or 'Nothing is running.'
+
+    workflows = ()
+    show_presence = None
+
+    async def on_menu(self, act, action):
+        if action == 'open':
+            await self.open_item(act, act.values()[0])
+        elif action == 'manage':
+            item = self.find(act.values()[0])
+            value = f'{item["agent"]}:{item["id"]}'
+            archived = item.get('archived')
+            await act.reply(f'**{text.escape(item["name"])}**\n{text.escape(self.project_name(item.get("path") or "") or "unknown project")} · {AGENTS[item["agent"]]} · <t:{int(item["updated"])}:R>', [row(
+                *([] if archived else [button('Rename', 'title:' + value, 2, '✏️')]),
+                button('Restore' if archived else 'Archive', ('restore:' if archived else 'shelve:') + value, 2, '📦'),
+                button('Delete', 'delete:' + value, 4, '🗑️'))])
+        elif action == 'new':
+            choices = [(project, agent, account) for project in self.projects() for agent, account in self.accounts
+                       if project.get('agent') in (None, agent) and project.get('account') in (None, account)]
+            if not choices:
+                await act.reply('Add a project on your computer first:\n```bash\ncx discord add ~/my-project\n```' if self.accounts else
+                                'Sign in on your computer first:\n```bash\ncx --login\n```')
+            elif len(choices) == 1:
+                await act.respond(9, self.new_form(0)['data'])
+            else:
+                await act.reply('Where should it run?', [select('create', 'Project and assistant', [
+                    option(f'{project["name"]} · {AGENTS[agent]}' + (f' ({account})' if sum(a == agent for a, _ in self.accounts) > 1 else ''), str(index), project['path'])
+                    for index, (project, agent, account) in enumerate(choices[:25])])])
+        elif action == 'search':
+            await act.respond(9, modal('search', 'Search conversations', [('query', 'Title, project or assistant. Empty shows all', False, False, 100, self.view['query'], '')])['data'])
+        elif action == 'refresh':
+            await act.acknowledge()
+            await self.load_accounts()
+            await self.refresh()
+        else:
+            step = dict(previous=-1, next=1).get(action)
+            if step:
+                self.view['page'] = max(0, self.view['page'] + step)
+            elif action == 'archived':
+                self.view.update(archived=not self.view['archived'], page=0)
+            await act.acknowledge()
+            self.menu_changed()
+
+    def new_form(self, index):
+        return modal(f'start:{index}', 'New conversation', [
+            ('prompt', 'Your first message', True, True, 4000, '', 'What should the assistant do?'),
+            ('title', 'Title (optional)', False, False, 100, '', '')])
+
+    async def on_create(self, act, _value):
+        await act.respond(9, self.new_form(int(act.values()[0]))['data'])
+
+    async def on_start(self, act, value):
+        choices = [(project, agent, account) for project in self.projects() for agent, account in self.accounts
+                   if project.get('agent') in (None, agent) and project.get('account') in (None, account)]
+        project, agent, account = choices[int(value)]
+        prompt, title = act.field('prompt'), act.field('title')
+        await act.defer()
+        channel, _ = await self.open_channel(agent, project['path'], account, title=title)
+        self.talks[channel].accept(act.id, prompt, echo=True)  # Before anything that is typed in the new channel.
+        await act.reply(f'➡️ <#{channel}>')
+
+    async def on_search(self, act, _value):
+        self.view.update(query=act.field('query'), page=0)
+        await act.acknowledge()
+        self.menu_changed()
+
+    async def open_item(self, act, value):
+        item = self.find(value)
+        existing = self.channel_of(item)
+        if existing:
+            await act.reply(f'➡️ <#{existing}>')
+            return
+        if not item.get('path'):
+            await act.reply('CX does not know the project of this conversation yet. Which one is it?', [select('place:' + value, 'Project', [
+                option(project['name'], str(index), project['path']) for index, project in enumerate(self.projects()[:25])])])
+            return
+        await act.defer()
+        await self.bring_back(act, item, item['path'])
+
+    async def on_place(self, act, value):
+        await act.defer()
+        await self.bring_back(act, self.find(value), self.projects()[int(act.values()[0])]['path'])
+
+    async def bring_back(self, act, item, project):
+        account = item.get('account')
+        if (item['agent'], account) not in self.accounts:
+            account = next((name for agent, name in self.accounts if agent == item['agent']), None)
+        if not account:
+            raise DriverError(f'No {AGENTS[item["agent"]]} account is set up on this computer')
+        if item.get('archived'):
+            await self.history('restore', agent=item['agent'], id=item['id'])
+            item['archived'] = False
+        await act.reply(f'➡️ <#{await self.revive(item, project, account)}>')
+
+    async def on_title(self, act, value):
+        item = self.find(value)
+        await act.respond(9, modal('retitle:' + value, 'Rename', [('title', 'Title', False, True, 200, item['name'] if item['titled'] else '', '')])['data'])
+
+    async def on_retitle(self, act, value):
+        item, title = self.find(value), act.field('title')
+        channel = self.channel_of(item)
+        if channel:
+            await self.on_rename(act, channel, title)
+            return
+        await act.defer()
+        await self.history('rename', agent=item['agent'], id=item['id'], value=title)
+        item.update(name=title, titled=True)
+        self.menu_changed()
+        await act.reply('✅ Renamed.')
+
+    async def on_rename(self, act, channel, title=None):
+        record = self.store.state['channels'][channel]
+        if not title.strip() or not title.isprintable():
+            raise DriverError('Use a title of 1 to 200 characters')
+        record.update(title=title.strip(), untitled=True)
+        self.store.save()
+        await act.defer()
+        await self.sync_title(channel)
+        for item in self.rows:
+            if item['agent'] == record['agent'] and item['id'] == record.get('id'):
+                item.update(name=record['title'], titled=True)
+        self.menu_changed()
+        await act.reply('✅ Renamed.' if not record.get('untitled') else '✅ The title is saved after the first reply.')
+
+    async def on_shelve(self, act, value):
+        item = self.find(value)
+        channel = self.channel_of(item)
+        if channel:
+            await self.on_archive(act, channel)
+            return
+        await act.defer()
+        await self.history('archive', agent=item['agent'], id=item['id'])
+        item['archived'] = True
+        self.menu_changed()
+        await act.reply('📦 Archived. You find it under **Archived** in the menu.')
+
+    async def on_restore(self, act, value):
+        item = self.find(value)
+        await act.defer()
+        await self.history('restore', agent=item['agent'], id=item['id'])
+        item['archived'] = False
+        self.menu_changed()
+        await act.reply('✅ Restored.')
+
+    async def on_archive(self, act, channel):
+        record, talk = self.store.state['channels'][channel], self.talks.get(channel)
+        if talk and talk.busy:
+            raise DriverError('The assistant is still working. Stop it first')
+        await act.defer()
+        if talk:
+            await talk.close()
+        if record.get('id'):
+            await self.history('archive', agent=record['agent'], id=record['id'])
+        await act.reply('📦 Archived. You find it under **Archived** in the menu.')
+        await self.remove_channel(channel)
+        await self.refresh()
+
+    async def on_delete(self, act, value):
+        item = self.find(value)
+        await act.reply(f'🗑️ **Delete “{text.escape(item["name"])}” for good?**\nThis removes it from CX and from {AGENTS[item["agent"]]}, not only from Discord.',
+                        [row(button('Delete for good', 'erase:' + value, 4), button('Keep it', 'keep:'))])
+
+    async def on_keep(self, act, _value):
+        await act.update('Kept.')
+
+    async def on_erase(self, act, value):
+        item = self.find(value)
+        channel = self.channel_of(item)
+        talk = self.talks.get(channel) if channel else None
+        if talk and talk.busy:
+            raise DriverError('The assistant is still working. Stop it first')
+        if ConversationFile(self.data_home, item['agent'], item['id']).locked() and not (talk and talk.lock):
+            raise DriverError('This conversation is open on your computer. Close it there first')
+        await act.defer()
+        if channel:
+            await self.remove_channel(channel)
+        await self.history('remove', agent=item['agent'], id=item['id'])
+        self.rows = [other for other in self.rows if other is not item]
+        self.menu_changed()
+        await act.reply('🗑️ Deleted.')
+
+    async def on_remove(self, act, channel):
+        talk = self.talks.get(channel)
+        if talk and talk.busy:
+            raise DriverError('The assistant is still working. Stop it first')
+        await act.reply('Removing this channel. The conversation stays in the menu.')
+        await self.remove_channel(channel)
+
+    async def on_stop(self, act, channel):
+        talk = self.talks.get(channel)
+        await act.reply('⏹️ Stopping.' if talk and talk.busy else 'Nothing is running here.')
+        if talk:
+            await talk.stop()
+
+    async def on_details(self, act, turn):
+        steps = self.details.get(turn)
+        if steps is None:
+            await act.reply('These steps are no longer available. The conversation on your computer has them.')
+            return
+        lines, size = [], 0
+        for at, step in reversed(steps):
+            line = f'`{time.strftime("%H:%M:%S", time.localtime(at))}` ' + text.escape(redact(step, self.secrets))
+            if size + len(line) > 1800:
+                lines.append(f'… and {len(steps) - len(lines)} earlier')
+                break
+            lines.append(line)
+            size += len(line) + 1
+        await act.reply('\n'.join(reversed(lines)) or 'No steps yet.')
+
+    async def on_earlier(self, act, value):
+        record = self.store.state['channels'].get(act.channel)
+        if not record:
+            return
+        await act.defer()
+        skip = int(value)
+        found = await self.history('messages', agent=record['agent'], id=record['id'], limit=20, skip=skip)
+        await self.post(act.channel, f'📜 **Earlier messages** ({len(found["rows"])})', silent=True)
+        await self.show_messages(act.channel, found['rows'])
+        await act.reply('✅ Loaded.' if found['rows'] else 'There is nothing earlier.',
+                        [row(button('Load more', f'earlier:{skip + len(found["rows"])}'))] if found.get('more') else [])
+
+    # Take over from the computer
+
+    async def on_leave(self, act, value):
+        channel, _, identity = value.partition(':')
+        talk = self.talks.get(channel)
+        if talk:
+            for key, entry in list(talk.pending.items()):
+                if entry['state'] == 'held' and (key == identity or identity == 'busy' and entry.get('reason') == 'busy'):
+                    talk.settle(key)
+        await act.update('Left as it is. Nothing was sent.')
+
+    async def on_run(self, act, value):
+        channel, _, identity = value.partition(':')
+        talk = self.talks.get(channel)
+        entry = talk.pending.get(identity) if talk else None
+        if not entry or entry['state'] != 'held':
+            await act.update('This message was already handled.')
+            return
+        await act.update('▶️ Running it now:\n> ' + text.escape(text.plain(redact(entry['content'], self.secrets) or 'an image', 300)))
+        talk.release_held(identity)
+
+    async def on_anyway(self, act, channel):
+        """The owner knows that no terminal has the conversation open."""
+        record, talk = self.store.state['channels'][channel], self.talks[channel]
+        surely, possibly = await self.terminals(record)
+        if surely:
+            raise DriverError('A terminal has this conversation open. Close it there, or take over')
+        record['cleared'] = (record.get('cleared') or [])[-20:] + [[item['pid'], item['started'], time.time()] for item in possibly]
+        self.store.save()
+        await act.update('✅ Continuing here.')
+        talk.release_held()
+
+    async def on_takeover(self, act, channel):
+        record, talk = self.store.state['channels'][channel], self.talks[channel]
+        await act.update('💻 Ending the session on your computer…')
+        surely, possibly = await self.terminals(record)
+        chosen = surely or possibly
+        if not surely and len(possibly) > 1:
+            await talk._explain_busy(dict(holder='terminal', possibly=possibly), False)
+            return
+        for item in chosen:
+            await asyncio.to_thread(self.end_terminal, item['pid'], item['started'])
+        lock = ConversationFile(self.data_home, record['agent'], record['id'])
+        for _ in range(40):
+            running = {(item['pid'], item['started']) for item in launches(self.data_home / 'conversations') if item['running']}
+            if not lock.locked() and not any((item['pid'], item['started']) in running for item in chosen):
+                await self.post(channel, '✅ You have the conversation here now.', silent=True)
+                talk.release_held()
+                return
+            await asyncio.sleep(.5)
+        await self.post(channel, '⚠️ The conversation is still open on your computer. Your message was not sent.',
+                        components=[row(button('Try again', 'takeover:' + channel, 1), button('Leave it', f'leave:{channel}:busy'))])
+
+    end_terminal = staticmethod(end_container)
+
+    # Questions and approvals
+
+    def open_question(self, channel):
+        """The one open question that a typed message answers."""
+        cards = [token for token, card in self.cards.items() if card['channel'] == channel and card['kind'] == 'question' and len(card['questions']) == 1]
+        return cards[0] if len(cards) == 1 else None
+
+    async def show_ask(self, talk, data):
+        token = secrets.token_hex(6)
+        card = self.cards[token] = dict(data, channel=talk.channel, answers={}, message=None, closed=False)
+        content, components = self.draw_ask(token, card)
+        posted = await self.post(talk.channel, content, components=components, forever=True)
+        card['message'] = posted['id'] if posted else None
+
+    def draw_ask(self, token, card):
+        clean = lambda value, limit: text.escape(text.plain(redact(value, self.secrets), limit))
+        if card['kind'] == 'approval':
+            detail = redact(card.get('detail') or '', self.secrets).replace('```', "'''")[:1400]
+            content = f'🔐 **{clean(card["title"], 200)}?**' + (f'\n{clean(card["reason"], 300)}' if card.get('reason') else '') + (f'\n```\n{detail}\n```' if detail else '')
+            return content, [row(button('Allow once', f'allow:{token}', 3), button('Deny', f'deny:{token}', 4))]
+        lines, components = [], []
+        single = len(card['questions']) == 1
+        for index, question in enumerate(card['questions'][:4]):
+            lines.append(('❓ ' if single else f'**{index + 1}.** ') + '**' + clean(question['question'], 600) + '**')
+            for choice in question['options'][:25]:
+                if choice['description']:
+                    lines.append(f'- {clean(choice["label"], 100)}: {clean(choice["description"], 160)}')
+            chosen = card['answers'].get(question['id'])
+            if chosen:
+                lines.append('✅ ' + clean(', '.join(chosen), 200))
+            if not question['options']:
+                continue
+            if single and not question['many'] and len(question['options']) <= 5:
+                components.append(row(*(button(redact(choice['label'], self.secrets), f'pick:{token}:{index}:{number}', 1) for number, choice in enumerate(question['options']))))
+            elif not chosen:
+                components.append(select(f'pick:{token}:{index}', text.plain(redact(question['header'] or question['question'], self.secrets), 100), [
+                    option(redact(choice['label'], self.secrets), str(number), redact(choice['description'], self.secrets)) for number, choice in enumerate(question['options'][:25])], question['many']))
+        components.append(row(button('Other answer', f'other:{token}', 2, '✏️')))
+        if single:
+            lines.append('-# You can also just type your answer.')
+        return '\n'.join(lines)[:1950], components[:5]
+
+    def card(self, token):
+        card = self.cards.get(token)
+        if not card or card['closed'] or not self.talks.get(card['channel']):
+            raise DriverError('This request is no longer open')
+        return card, self.talks[card['channel']]
+
+    async def on_pick(self, act, value):
+        token, index, *number = value.split(':')
+        card, _ = self.card(token)
+        question = card['questions'][int(index)]
+        chosen = number or act.values()
+        card['answers'][question['id']] = [question['options'][int(item)]['label'] for item in chosen]
+        await self.submit(token, act)
+
+    async def on_other(self, act, token):
+        card, _ = self.card(token)
+        await act.respond(9, modal(f'typed:{token}', 'Your answer', [
+            (str(index), question['header'] or question['question'], True, len(card['questions']) == 1, 1000, ', '.join(card['answers'].get(question['id'], [])), '')
+            for index, question in enumerate(card['questions'][:4])])['data'])
+
+    async def on_typed(self, act, token):
+        card, _ = self.card(token)
+        for index, question in enumerate(card['questions'][:4]):
+            if act.field(str(index)):
+                card['answers'][question['id']] = [act.field(str(index))]
+        await self.submit(token, act)
+
+    async def submit(self, token, act=None):
+        """Send the answer once, when every question has one."""
+        card, talk = self.card(token)
+        complete = all(card['answers'].get(question['id']) for question in card['questions'])
+        content, components = self.draw_ask(token, card)
+        if not complete:
+            await act.update(content, components)
+            return
+        card['closed'] = True
+        self.cards.pop(token, None)
+        content = content.replace('\n-# You can also just type your answer.', '')
+        await self.conclude(act, card, content, talk.driver.answer(card['key'], card['answers']) if talk.driver else None)
+
+    async def conclude(self, act, card, content, delivery):
+        """Show a result only after the assistant has it. Discord wants a reaction within 3 seconds."""
+        if act:
+            await act.acknowledge()
+        try:
+            if delivery is None:
+                raise DriverError('The assistant is not running')
+            await asyncio.wait_for(delivery, 30)
+        except asyncio.TimeoutError:
+            content = content[:1500] + '\n⚠️ CX does not know whether the assistant got this answer.'
+        except (DriverError, OSError) as error:
+            content = content[:1500] + '\n⚠️ The assistant did not get this answer. ' + text.escape(text.plain(redact(str(error), self.secrets), 200))
+        if card['message']:
+            await self.edit(card['channel'], card['message'], content, [], forever=True)
+
+    async def answer_with_text(self, token, content):
+        card, _ = self.card(token)
+        card['answers'][card['questions'][0]['id']] = [content]
+        await self.submit(token)
+
+    async def on_allow(self, act, token):
+        await self.decide(act, token, True)
+
+    async def on_deny(self, act, token):
+        await self.decide(act, token, False)
+
+    async def decide(self, act, token, allow):
+        card, talk = self.card(token)
+        card['closed'] = True
+        self.cards.pop(token, None)
+        self.store.audit('approval', act.user, allow=allow, title=redact(card['title'], self.secrets), channel=card['channel'])
+        content = self.draw_ask(token, card)[0][:1700] + ('\n✅ Allowed once' if allow else '\n⛔ Denied')
+        await self.conclude(act, card, content, talk.driver.decide(card['key'], allow) if talk.driver else None)
+
+    async def end_ask(self, channel, key):
+        for token, card in list(self.cards.items()):
+            if card['channel'] == channel and card['key'] == key:
+                card['closed'] = True
+                self.cards.pop(token)
+                if card['message']:
+                    await self.edit(channel, card['message'], self.draw_ask(token, card)[0][:1900] + '\n-# No longer open', [], forever=True)
+
+    # Agents in threads
+
+    async def agent_state(self, talk, data):
+        agent = data['agent']
+        if data['state'] == 'started' and agent not in talk.threads:
+            name = text.plain('🤖 ' + redact(data['name'], self.secrets), 100)
+            try:
+                created = await self.rest.request('POST', f'/channels/{talk.channel}/threads', dict(name=name, type=11, auto_archive_duration=60))
+            except Uncertain:  # Look for the result before another attempt.
+                used = {thread['id'] for thread in talk.threads.values()}
+                active = (await self.rest.request('GET', f'/guilds/{self.guild}/threads/active'))['threads']
+                created = next((item for item in active if item.get('parent_id') == talk.channel and item['name'] == name and item['id'] not in used), None)
+                if not created:
+                    raise
+            talk.threads[agent] = dict(id=created['id'], steps=[], message=None, shown=0.0)
+        elif data['state'] == 'ended' and agent in talk.threads:
+            thread = talk.threads.pop(agent)
+            await self.draw_agent(thread, final=True)
+            with contextlib.suppress(DiscordError):
+                await self.rest.request('PATCH', f'/channels/{thread["id"]}', dict(archived=True))
+
+    async def agent_step(self, talk, agent, step):
+        thread = talk.threads.get(agent)
+        if thread:
+            thread['steps'].append(step)
+            if time.monotonic() - thread['shown'] > 5:
+                await self.draw_agent(thread)
+
+    async def draw_agent(self, thread, final=False):
+        thread['shown'] = time.monotonic()
+        steps = [text.escape(redact(step, self.secrets)) for step in thread['steps'][-8:]]
+        content = (f'✅ Finished after {len(thread["steps"])} steps' if final else '⏳ Working') + ''.join('\n> ' + step for step in steps)
+        if thread['message']:
+            await self.edit(thread['id'], thread['message'], content[:1950])
+        else:
+            thread['message'] = (await self.post(thread['id'], content[:1950], silent=True))['id']
+
+    async def agent_text(self, talk, agent, content):
+        thread = talk.threads.get(agent)
+        if thread:
+            parts, files = text.messages(redact(content, self.secrets))
+            for index, part in enumerate(parts):
+                await self.post(thread['id'], part, files=files[:10] if index == len(parts) - 1 else None, silent=True, forever=True)
+
+    # Workflows
+
+    async def start_workflow(self, act, record, issue):
+        await act.defer()
+        code, output, errors = await self.run('workflows', 'issue', str(issue), '--project', record['project'], '--cli', record['agent'],
+                                              '--account', record['account'], '--authorize', '--background', timeout=180)
+        if code:
+            raise DriverError(shorten((errors.strip() or output.strip()).split('\n')[-1].removeprefix('cx: '), 500) or 'The workflow did not start')
+        found = re.search(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', output)
+        if found:
+            self.store.state['workflows'][found[0]] = dict(origin=act.channel, channel=None, message=None)
+            self.store.save()
+        self.workflows_due.set()
+        await act.reply(f'🤖 cx-workflow works on issue #{issue}. <#{await self.board()}> shows the progress, and I tell you here when it ends.')
+
+    async def poll_workflows(self):
+        """One card per workflow. It is edited in place and notifies at the end."""
+        items = []
+        for project in self.projects():
+            code, output, _ = await self.run('workflows', 'list', project['path'], '--json', timeout=60)
+            if not code:
+                with contextlib.suppress(ValueError):
+                    value = json.loads(output)
+                    found = value.get('workflows', []) if isinstance(value, dict) else value
+                    items += [dict(item, path=project['path']) for item in found if isinstance(item, dict) and item.get('id')]
+        self.workflows = items
+        cards = self.store.state['workflows']
+        for item in items:
+            card = cards.get(item['id'])
+            if card is None:
+                if not item.get('running'):
+                    continue
+                card = cards[item['id']] = dict(channel=None, message=None)
+            if card.get('ended') and not item.get('running'):
+                continue
+            await self.draw_workflow(item, card)
+        for identity in [identity for identity, card in cards.items() if card.get('ended') and not any(item['id'] == identity for item in items)]:
+            cards.pop(identity)
+        self.store.save()
+
+    async def draw_workflow(self, item, card):
+        state = item['state']
+        finished = state in ('completed', 'cancelled', 'failed')
+        stuck = state in ('needs-recovery', 'blocked', 'waiting-for-user', 'paused', 'stale')
+        color, mark = (GREEN, '✅') if state == 'completed' else (RED, '❌') if state == 'failed' else (GREY, '⏹️') if state == 'cancelled' else (AMBER, '⚠️') if stuck else (BLUE, '🤖')
+        report = item.get('issueReport') or {}
+        named = re.fullmatch(r'issue-([0-9]+)', item['task'])
+        task = f'Issue #{named[1]}' if named else redact(item['task'], self.secrets)
+        words = workflow_words(item)
+        lines = [f'**{words}**']
+        if item.get('waitReason'):
+            lines.append(text.escape(redact(item['waitReason'], self.secrets)))
+        lines += ['• ' + text.escape(redact(entry, self.secrets)) for entry in (report.get('decisionsNeeded') or [])[:3] + (report.get('failures') or [])[:3]]
+        if report.get('mergeSha'):
+            rounds = report.get('rounds') or 1
+            lines.append(f'Merged as `{report["mergeSha"][:7]}` after {rounds} round' + ('s' if rounds != 1 else ''))
+        body = '\n'.join(lines)
+        seconds = item.get('elapsedSeconds') or 0
+        if item.get('running'):  # Keep one start time, so that it does not jump by a second.
+            card.setdefault('since', int(time.time() - seconds))
+        else:
+            card.pop('since', None)
+        key = json.dumps([state, body, item.get('pr'), item.get('lastCheck'), card.get('since')])
+        if card.get('shown') == key:
+            return
+        fields = [dict(name='Project', value=text.escape(self.project_name(item['path'])), inline=True),
+                  dict(name='Started', value=f'<t:{card["since"]}:R>', inline=True) if card.get('since') else dict(name='Time', value=text.duration(seconds), inline=True)]
+        if item.get('pr'):
+            origin = await self.origin(item['path'])
+            fields.append(dict(name='Pull request', value=f'[#{item["pr"]}]({origin}/pull/{item["pr"]})' if origin else f'#{item["pr"]}', inline=True))
+        embed = dict(title=text.plain(f'{mark} {task}', 250), description=body[:3000], color=color, fields=fields, footer=dict(text='Workflow ' + item['shortId']))
+        controls = [] if finished else [row(*([button('Resume', 'flow:resume:' + item['id'], 1)] if state == 'paused' else [button('Pause', 'flow:pause:' + item['id'])]),
+                                            button('Cancel', 'flow:cancel:' + item['id'], 4))]
+        if card.get('message') and await self.edit(card['channel'], card['message'], '', controls, [embed]) is None:
+            card['message'] = None
+        if not card.get('message'):
+            channel = await self.board()
+            card.update(channel=channel, message=(await self.post(channel, '', embeds=[embed], components=controls, silent=True))['id'])
+        if (finished or stuck) and card.get('told') != state:
+            # Tell it where the work was asked for. The card itself never notifies.
+            origin = card.get('origin') if card.get('origin') in self.store.state['channels'] else card['channel']
+            await self.post(origin, f'{mark} **{text.escape(text.plain(task, 150))}:** {words}' + (f'\n<#{card["channel"]}>' if origin != card['channel'] else ''))
+            card['told'] = state
+        card.update(shown=key, ended=finished)
+
+    async def origin(self, path):
+        """The GitHub address of a project, for links."""
+        if path not in self.origins:
+            def read():
+                with contextlib.suppress(OSError, subprocess.SubprocessError):
+                    return subprocess.run(['git', '-C', path, 'config', '--get', 'remote.origin.url'], capture_output=True, text=True, timeout=10).stdout
+                return ''
+            found = re.search(r'github\.com[:/]([A-Za-z0-9-]+/[A-Za-z0-9._-]+?)(?:\.git)?/?\s*$', await asyncio.to_thread(read))
+            self.origins[path] = 'https://github.com/' + found[1] if found else ''
+        return self.origins[path]
+
+    async def on_flow(self, act, value):
+        operation, _, identity = value.partition(':')
+        item = next((item for item in self.workflows if item['id'] == identity), None)
+        if not item or operation not in ('pause', 'resume', 'cancel'):
+            raise DriverError('This workflow is no longer in the list')
+        await act.defer()
+        code, output, errors = await self.run('workflows', operation, identity, item['path'], timeout=180)
+        if code:
+            raise DriverError(shorten((errors.strip() or output.strip()).split('\n')[-1].removeprefix('cx: '), 500) or 'The command failed')
+        await act.reply(dict(pause='⏸️ Paused.', resume='▶️ Resumed.', cancel='⏹️ Cancelled.')[operation])
+
+    # Regular work
+
+    async def sweep(self):
+        """Close idle assistants and remove channels that nobody used for a week."""
+        now = time.time()
+        for channel, record in list(self.store.state['channels'].items()):
+            talk = self.talks.get(channel)
+            if talk and talk.driver and not talk.busy and time.monotonic() - talk.driver.last_used > IDLE_CLOSE:
+                await talk.close()
+            if not record.get('pinned') and now - record.get('used', now) > EXPIRY and not (talk and talk.busy) and not record.get('pending'):
+                self.log('removed a channel after a week without use')
+                await self.remove_channel(channel)
+
+    async def look_for_work(self):
+        """Show what was done on the computer soon after its terminal was closed."""
+        found = launches(self.data_home / 'conversations')
+        for channel, record in list(self.store.state['channels'].items()):
+            talk, (delay, again) = self.talks.get(channel), self.postponed.get(channel, (0, 0))
+            if not talk or talk.driver or talk.opening.locked() or not record.get('id') or time.monotonic() < again:
+                continue
+            if not self.used_elsewhere(record, True, found) or self.locked(record):
+                continue
+            try:
+                await self.catch_up(channel)
+            except (DriverError, DiscordError, RateLimited, Uncertain, ConnectionError, OSError) as error:
+                # Such as a conversation that was deleted on the computer. The others go on.
+                delay = min(max(delay * 2, 6 * LOOK), 3600)
+                self.postponed[channel] = delay, time.monotonic() + delay
+                self.log(f'work on the computer not shown yet: {type(error).__name__}')
+                continue
+            self.postponed.pop(channel, None)
+            self.spawn(self.refresh())  # Its time and title may have changed too.
+
+    async def look_loop(self):
+        await self.ready.wait()
+        while True:
+            await asyncio.sleep(LOOK)
+            with contextlib.suppress(OSError):
+                await self.look_for_work()
+
+    def activity(self):
+        """(status, words) for the line under the bot's name. It never contains titles."""
+        states = [talk.state() for talk in self.talks.values()]
+        waiting, working = states.count('asking'), states.count('working')
+        issues = sum(bool(item.get('running')) for item in self.workflows)
+        words = [words for count, words in ((waiting, f'{waiting} waiting for you'), (working, f'{working} working'),
+                                          (issues, f'{issues} issue' + ('s' if issues != 1 else '') + ' in progress')) if count]
+        return 'idle' if waiting else 'online', ' · '.join(words) or 'Ready'
+
+    async def presence_loop(self):
+        await self.ready.wait()
+        shown = ('online', 'Ready')
+        while True:
+            await asyncio.sleep(5)  # Discord allows five changes in twenty seconds.
+            current = self.activity()
+            if current != shown:
+                await self.show_presence(*current)
+                shown = current
+
+    async def sweep_loop(self):
+        await self.ready.wait()
+        while True:
+            await asyncio.sleep(30)
+            self.spawn(self.sweep())
+            if time.time() - self.listed > 300:
+                self.spawn(self.refresh())
+
+    async def workflow_loop(self):
+        await self.ready.wait()
+        while True:
+            try:
+                await self.poll_workflows()
+            except (DriverError, DiscordError, RateLimited, Uncertain, ConnectionError, OSError) as error:
+                self.log(f'workflows not updated: {redact(str(error), self.secrets)}')
+            self.workflows_due.clear()
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self.workflows_due.wait(), 10 if any(item.get('running') for item in self.workflows) else 45)
+
+    async def release(self, agent, identity):
+        """Give an idle conversation back to a terminal. Refuse a working one."""
+        for channel, record in list(self.store.state['channels'].items()):
+            if record['agent'] == agent and record.get('id') == identity:
+                talk = self.talks.get(channel)
+                waiting = bool(talk and talk.driver and talk.driver.waiting)
+                if talk and (talk.busy and not waiting or not talk.inputs.empty()):
+                    return False
+                if talk:
+                    await talk.close(force=waiting)
+                    self.spawn(self.post(channel, '💻 Open on your computer now.', silent=True))
+                return True
+        return True
+
+    def status(self):
+        return dict(channels=len(self.store.state['channels']), working=sum(talk.busy for talk in self.talks.values()),
+                    projects=[item['name'] for item in self.projects()], conversations=len(self.rows), hidden=self.hidden, trouble=self.trouble)
+
+    async def shutdown(self):
+        """Close every conversation at the same time. Queued messages stay for the next start."""
+        self.closing = True
+        for job in list(self.jobs):
+            job.cancel()
+
+        async def one(channel, talk):
+            await talk.shutdown()
+            record = self.store.state['channels'].get(channel)
+            if not record:
+                return
+            status, background = record.pop('status', None), record.pop('background', None)
+            pending = record.get('pending') or {}
+            sent = [identity for identity, entry in pending.items() if entry['state'] == 'sent']
+            for identity in sent:
+                pending.pop(identity)
+            waiting = sum(entry['state'] == 'queued' for entry in pending.values())
+            self.store.save()
+            with contextlib.suppress(Exception):
+                if status:
+                    await self.edit(channel, status, '⏹️ Stopped because the bot was stopped', [])
+                if background:
+                    await self.edit(channel, background['message'], background['words'], [])
+                if sent or waiting:
+                    await self.post(channel, ' '.join(['⏹️ The bot was stopped' + (' while it worked on your last message.' if sent else '.'),
+                                                       *(['Messages that it did not start yet run after the next start.'] if waiting else [])]))
+
+        await asyncio.gather(*(one(channel, talk) for channel, talk in list(self.talks.items())), return_exceptions=True)
+        self.store.save()
