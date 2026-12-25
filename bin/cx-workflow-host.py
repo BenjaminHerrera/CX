@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Host-owned workflow handoff. Reuses exact launcher mounts, never exports Docker access."""
 import argparse
-from datetime import datetime, timezone
 import hashlib
 import json
 import os
 import stat
+from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 import re
 import socketserver
@@ -287,20 +288,30 @@ def revision_candidate(options):
     return candidate, args.resume
 
 
+@contextmanager
+def recovery_guard(lock):
+    try:
+        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        raise ValueError('Unresolved workflow lock: '+lock.name) from None
+    try:
+        with os.fdopen(fd, 'w') as guard:
+            guard.write(str(os.getpid()))
+        yield
+    finally:
+        lock.unlink()
+
+
 def cancel_removed(root, row):
     marker = json.loads(read_regular(root/'host-service.json', 4096))
     if marker.get('instance') != row['instance']:
         raise ValueError('Workflow service instance changed')
     # Serialize with runtime writers and issue --restart. Never steal a lock.
-    lock = root/'consumer.lock'
-    fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    try:
-        with os.fdopen(fd, 'w') as guard:
-            guard.write(str(os.getpid()))
+    with recovery_guard(root/'recovery.lock'), recovery_guard(root/'consumer.lock'):
         state = json.loads(read_regular(root/'state.json', 8*1024*1024))
         if state.get('id') != row['id'] or state.get('status') != 'needs-recovery':
             raise ValueError('Missing-container cancellation requires the registered needs-recovery workflow')
-        for name in ('recovery.lock', 'control.json', 'host-restart.json'):
+        for name in ('control.json', 'host-restart.json'):
             if os.path.lexists(root/name):
                 raise ValueError('Unresolved workflow marker: '+name)
         active = state.get('active') or {}
@@ -340,8 +351,6 @@ def cancel_removed(root, row):
             os.replace(output.name, root/'state.json')
         finally:
             Path(output.name).unlink(missing_ok=True)
-    finally:
-        lock.unlink()
     return 0
 
 
@@ -667,6 +676,11 @@ def main():
         print(json.dumps(dict(ok=result == 0)))
         return result
     if sys.argv[1:2] == ['control']:
+        if '--container-gone' in sys.argv[5:] and any(
+                flag.startswith('-') and flag not in ('--container-gone', '--reconciled', '--cleanup-only',
+                                                       '--abandon-native', '--stop-leftovers')
+                for flag in sys.argv[5:]):
+            raise ValueError('Unknown missing-container recovery option')
         if sys.argv[3] == 'revise':
             return control(sys.argv[2], 'revise', sys.argv[4], revision_options=sys.argv[5:])
         result = control(sys.argv[2], sys.argv[3], sys.argv[4], '--reconciled' in sys.argv[5:], '--cleanup-only' in sys.argv[5:], '--abandon-native' in sys.argv[5:], '--stop-leftovers' in sys.argv[5:], container_gone='--container-gone' in sys.argv[5:])
