@@ -40,6 +40,7 @@ Run these on your computer, outside CX.
 | `cx sessions select [DIR]` | [Open Sessions](#named-session-menu) |
 | `cx sessions remove ID [--agent CLI]` | [Delete a conversation](ACCOUNTS.md#remove-a-session) |
 | `cx workflows ...` | [Run and control issue workflows](#issue-workflows) |
+| `cx discord ...` | [Use CX from your phone](DISCORD.md) |
 | `cx env which`, `adopt` | [Show or change a project's environment store](#environment-stores) |
 | `cx cache path`, `clear` | [Show or empty the package cache](#share-package-downloads) |
 | `cx test_connection` | [Test both providers](#test-both-provider-connections) |
@@ -602,6 +603,21 @@ the compute nodes load the same `~/.bashrc`.
 The assistant requests an allocation only if you ask for one.
 [Slurm Setup](SLURM.md) shows a complete example.
 
+<a id="discord-bot"></a>
+
+## 📱 Discord Bot
+
+[CX on Your Phone](DISCORD.md) explains the setup and daily use.
+
+| Command | Effect |
+|---|---|
+| `cx discord setup` | Connect your bot. Asks for its token and checks the settings |
+| `cx discord start`, `stop`, `status` | Control the bot on this computer |
+| `cx discord enable`, `disable` | Start the bot with your user session through systemd |
+| `cx discord add PROJECT [--name NAME] [--agent CLI] [--account NAME]` | Allow a project in Discord |
+| `cx discord remove PROJECT\|NAME` | Take a project and its channels out of Discord |
+| `cx discord projects`, `logs` | List the projects or show the last service messages |
+
 <a id="issue-workflows"></a>
 <a id="issue-workflow-preview"></a>
 
@@ -740,6 +756,7 @@ and `config/` inside the bundle.
 | `CX_ENV_NAME` | Saved selection, else `default` | Environment for this launch: `NAME` or `@shared/NAME` |
 | `CX_ENV_STORE` | Unset | Named [environment store](#environment-stores) |
 | `CX_ENV_SHARED_WRITE` | Unset | `1` allows changes to shared environments |
+| `CX_DISCORD_TOKEN_FILE` | `~/.config/cx/discord-token` | File with the token of your [Discord bot](DISCORD.md#set-up-the-bot) |
 | `CX_GH_TOKEN_FILE` | Unset | File with a [GitHub token](ACCOUNTS.md#github-cli-access) |
 | `CX_CODEX_HOME` | Unset | Use [your own Codex directory](ACCOUNTS.md#use-your-own-codex-directory) without accounts and Sessions |
 | `CX_WORKFLOW_DEFAULTS` | Unset | TOML file with [defaults](WORKFLOWS.md#issue-overrides) for `cx workflows issue` and `issues`. At most 32 KiB, not a symlink |

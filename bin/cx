@@ -30,6 +30,8 @@ Usage:
   cx accounts remove NAME [--agent codex|claude]
   cx sessions remove ID [--agent codex|claude]
   cx sessions select [PROJECT] [--agent codex|claude --account NAME]
+  cx discord setup|start|stop|status|enable|disable|logs
+  cx discord add PROJECT | remove PROJECT | projects
   cx workflows issue NN [--project DIR] [--cli CLI --account NAME] [preset flags] --authorize [--background]
   cx workflows issues NN NN... [--project DIR] [--cli CLI --account NAME] [preset flags] --authorize [--background]
   cx workflows issues --resume ID [--project DIR] [--cli CLI --account NAME] --authorize [--background]
@@ -76,7 +78,8 @@ Account selection:
   Explicit prompts, exec/print, and resume IDs keep their native launch path.
   Explicit IDs and --last use native resume; native account checks still apply.
   Histories are shared among accounts of the same CLI; credentials/settings
-  remain private. Do not edit one conversation concurrently. Both CLIs use
+  remain private. The Discord bot and a terminal cannot open the same
+  conversation at once; two terminals can, so avoid that. Both CLIs use
   the shared SSH/MCP bridge. Rebuild the image after upgrading cx.
 
 Codex configuration:
