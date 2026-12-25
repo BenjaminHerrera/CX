@@ -404,7 +404,7 @@ bundles kept their Codex home in `data/codex`. You can select it the same way.
 
 ## 🚧 Supported Versions
 
-- The image contains Codex CLI 0.178.0 and Claude Code 2.1.323. You can
+- The image contains Codex CLI 0.180.0 and Claude Code 2.1.358. You can
   [build it with other versions](INSTALL.md#build-options).
 - Shared Codex conversations need Codex 0.169.0 or later. CX refuses to start an
   older version.

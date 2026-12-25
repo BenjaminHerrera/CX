@@ -779,8 +779,8 @@ has 1 GB in `/tmp`, 512 MB in its home directory and 4,096 open files.
 | Variable | Default | Meaning |
 |---|---|---|
 | `CX_IMAGE` | `local/codex-isolated:latest` | Image to build and run |
-| `CX_CODEX_VERSION` | `0.178.0` | Codex version. Used only by `--build` and `--rebuild` |
-| `CX_CLAUDE_VERSION` | `2.1.323` | Claude Code version. Used only by `--build` and `--rebuild` |
+| `CX_CODEX_VERSION` | `0.180.0` | Codex version. Used only by `--build` and `--rebuild` |
+| `CX_CLAUDE_VERSION` | `2.1.358` | Claude Code version. Used only by `--build` and `--rebuild` |
 
 ```bash
 CX_MEMORY=4g CX_CPUS=2 cx /path/to/project

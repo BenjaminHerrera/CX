@@ -36,7 +36,7 @@ Your projects, accounts, conversations and environments stay where they are.
 
 - **The image has to be rebuilt.** `./install.sh` does this. If you use
   `./install.sh --no-build`, run `cx --build` afterwards.
-- **Codex CLI is pinned to 0.178.0.** Earlier images installed the latest version
+- **Codex CLI is pinned to 0.180.0.** Earlier images installed the latest version
   at build time. Set `CX_CODEX_VERSION` before building to choose another one.
   Native workflow workers then refuse to start.
 - **Old program backups are removed.** Each upgrade now keeps the three newest

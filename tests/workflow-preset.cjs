@@ -293,7 +293,7 @@ require(${JSON.stringify(require.resolve('./preset-gh.cjs'))})(${JSON.stringify(
     fs.writeFileSync(dir + '/codex', `#!/usr/bin/env node
 const fs=require('node:fs');
 if(process.argv.includes('--version') || process.argv.includes('--help')){
-  console.log(process.argv.includes('--version')?'codex-cli 0.178.0':'codex --json resume --config');process.exit();
+  console.log(process.argv.includes('--version')?'codex-cli 0.180.0':'codex --json resume --config');process.exit();
 }
 const prompt=fs.readFileSync(0,'utf8');
 if(!process.argv.includes('sandbox_mode="danger-full-access"'))process.exit(3);
@@ -675,13 +675,13 @@ esac`,{mode:0o755});
         fs.writeFileSync(dir+'/claude', `#!/usr/bin/env node
 const args=process.argv, option=name=>args[args.indexOf(name)+1];
 if(args.includes('--version') || args.includes('--help')){
-  console.log(args.includes('--version')?'2.1.323 (Claude Code)':
+  console.log(args.includes('--version')?'2.1.358 (Claude Code)':
     '--print --output-format --resume --session-id --permission-mode acceptEdits --input-format --verbose --settings');process.exit();
 }
 if(option('--permission-mode')!=='acceptEdits'||option('--input-format')!=='stream-json')process.exit(2);
 const {hooks}=JSON.parse(require('node:fs').readFileSync(option('--settings')));
 const metadata={
-  initialize:{claude_code_version:'2.1.323',hook_on_failure_supported:true},
+  initialize:{claude_code_version:'2.1.358',hook_on_failure_supported:true},
   get_settings:{effective:{hooks}},
   get_hooks_listing:{events:Object.keys(hooks).map(name=>({name,hookCount:1})),
     hooks:Object.entries(hooks).map(([event,[group]])=>({event,matcher:group.matcher,source:'flagSettings',

@@ -420,7 +420,7 @@ function checkSkillDiscovery(platform,home) {
   const linked=path.join(platform==='codex'?home:process.env.CLAUDE_CONFIG_DIR||path.join(home,'.claude'),'skills','cx-workflow');
   assert.equal(fs.realpathSync(linked),packaged,'Managed adapter links the packaged cx-workflow skill into the selected profile');
   const bodies=requests.filter(row=>row.platform===platform).map(row=>JSON.stringify(row.body));
-  // Codex 0.178.0 lists skills by name and SKILL.md path; Claude presents the description.
+  // Codex 0.180.0 lists skills by name and SKILL.md path; Claude presents the description.
   const presented=platform==='codex'?body=>/cx-workflow: \(file: [^)]*cx-workflow\/SKILL\.md\)/.test(body):body=>body.includes('cx-workflow')&&body.includes('Run a scoped, explicitly authorized local issue');
   assert.ok(bodies.some(presented),platform+' native requests must present the cx-workflow skill');
   console.log(`PASS ${platform}: the native CLI discovers the packaged cx-workflow skill from ${path.relative(path.resolve(__dirname,'..'),packaged)} and presents it to the model.`);

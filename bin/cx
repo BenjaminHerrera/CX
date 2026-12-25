@@ -112,8 +112,8 @@ Environment:
   (or fusermount), and an absolute --remote-dir.
 
   CX_CONFIG_DIR    System config folder, default: package/config
-  CX_CODEX_VERSION Codex npm version used by --build/--rebuild, default: 0.178.0
-  CX_CLAUDE_VERSION Claude npm version used by builds, default: 2.1.323
+  CX_CODEX_VERSION Codex npm version used by --build/--rebuild, default: 0.180.0
+  CX_CLAUDE_VERSION Claude npm version used by builds, default: 2.1.358
   CX_CACHE_HOME    Shared package cache, default: CX_DATA_HOME/cache
   CX_DATA_HOME     Managed profiles/history, default: ~/.local/share/cx/data
                    Portable default: bundle/data
@@ -1197,8 +1197,8 @@ build_image() {
     local -a build_args=(--pull)
     [[ "${1:-}" != "fresh" ]] || build_args+=(--no-cache)
     docker build "${build_args[@]}" \
-        --build-arg "CODEX_VERSION=${CX_CODEX_VERSION:-0.178.0}" \
-        --build-arg "CLAUDE_VERSION=${CX_CLAUDE_VERSION:-2.1.323}" \
+        --build-arg "CODEX_VERSION=${CX_CODEX_VERSION:-0.180.0}" \
+        --build-arg "CLAUDE_VERSION=${CX_CLAUDE_VERSION:-2.1.358}" \
         -t "$IMAGE" "$BUILD_DIRECTORY"
     docker run --rm "$IMAGE" --version
     docker run --rm --entrypoint claude "$IMAGE" --version

@@ -141,7 +141,7 @@ cd cx-2.4.1-portable
 | `cx --build` | Refresh the base image and reuse cached layers |
 | `cx --rebuild` | Build every layer again |
 
-The image contains Codex CLI 0.178.0 and Claude Code 2.1.323. To choose another
+The image contains Codex CLI 0.180.0 and Claude Code 2.1.358. To choose another
 version, or to keep a second image:
 
 ```bash

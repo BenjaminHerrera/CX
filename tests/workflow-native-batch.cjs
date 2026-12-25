@@ -226,7 +226,7 @@ function abandoned(f,window){
   const ids=await children(f);f.interrupt({parentCompleted:true,waitObserved:true});
   const bin=path.join(root,'fake-app-server-'+randomUUID()),data=path.join(bin,'data.json'),turnIds=Object.fromEntries([f.config.coordinator,...ids].map(id=>[id,randomUUID()]));fs.mkdirSync(bin);
   fs.writeFileSync(path.join(bin,'codex'),'#!'+process.execPath+'\n'+FAKE_APP_SERVER,{mode:0o755});
-  const thread=(id,parent)=>({id,parentThreadId:parent,forkedFromId:null,cwd:f.state.worktree,cliVersion:'0.178.0'});
+  const thread=(id,parent)=>({id,parentThreadId:parent,forkedFromId:null,cwd:f.state.worktree,cliVersion:'0.180.0'});
   const serve=status=>fs.writeFileSync(data,JSON.stringify({threads:Object.fromEntries([[f.config.coordinator,thread(f.config.coordinator,null)],...ids.map(id=>[id,thread(id,f.config.coordinator)])]),turns:Object.fromEntries(Object.entries(turnIds).map(([id,turn])=>[id,{data:[{id:turn,status:id===f.config.coordinator?'completed':status}],itemsRevision:'r1',nextCursor:null}]))}));
   const previous=process.env.PATH;process.env.PATH=bin+path.delimiter+previous;process.env.CX_FAKE_APP_SERVER=data;
   try{

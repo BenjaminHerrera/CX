@@ -517,7 +517,7 @@ child transcripts are not used. Checks and separate review remain in the origina
 runtime. Unknown consumed spawns keep ownership and block automatic recovery.
 See [the preview contract](WORKFLOWS.md#codex-native-worker-preview).
 
-The Claude 2.1.323 backend uses the same coordinator and finite native CLI action.
+The Claude 2.1.358 backend uses the same coordinator and finite native CLI action.
 Its native JSON control protocol supplies effective settings and the live hook
 listing, including policy and failure-blocking support, before the program sends
 its prompt. Each exact root Agent tool use triggers another audit; the native

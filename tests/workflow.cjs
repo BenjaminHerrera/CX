@@ -39,7 +39,7 @@ let input='';process.stdin.on('data',x=>input+=x);process.stdin.on('end',()=>{
  // A worker that answers SIGTERM with a well-formed result and exit 0.
  if(process.env.CX_FIXTURE_MODE==='graceful' && role==='implementer'){fs.writeFileSync(path.join(process.cwd(),'graceful.txt'),'partial');console.log(JSON.stringify({type:'thread.started',thread_id:require('node:crypto').randomUUID()}));process.on('SIGTERM',()=>{console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'Stopped cleanly'}}));process.exit(0);});setInterval(()=>{},1000);return;}
  if(process.env.CX_FIXTURE_MODE==='write' && role==='implementer')fs.writeFileSync(path.join(process.cwd(),'default writer.txt'),'Default writer\\n');
- // Observed native signatures: Codex 0.178.0 usage-limit and 401 turn failures.
+ // Observed native signatures: Codex 0.180.0 usage-limit and 401 turn failures.
  if(['limit','auth'].includes(process.env.CX_FIXTURE_MODE) && role==='coordinator'){fs.writeFileSync(process.env.CX_FIXTURE_COUNT,String(Number(fs.existsSync(process.env.CX_FIXTURE_COUNT)?fs.readFileSync(process.env.CX_FIXTURE_COUNT):0)+1));console.log(JSON.stringify({type:'turn.started'}));console.log(JSON.stringify({type:'turn.failed',error:{message:process.env.CX_FIXTURE_MODE==='limit'?'You\u2019ve hit your usage limit. Upgrade to Pro or try again later. token=sk-SECRETSECRET1234':'unexpected status 401 Unauthorized: Incorrect API key provided'}}));process.exit(1);}
  const head=cp.execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim();
  let text='Implemented no-op fixture at '+head+(process.env.CX_FIXTURE_MODE==='leak'?' '+process.env.CX_FIXTURE_LEAK:'');
