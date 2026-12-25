@@ -17,7 +17,7 @@ const LIMIT = 256 * 1024;
 // Native JSON includes tool events as well as the final answer; keep a separate hard wire bound.
 const NATIVE_STREAM_LIMIT = 2 * 1024 * 1024;
 const preset = require('./cx-workflow-issue.cjs');
-const terminal = new Set(['completed', 'cancelled', 'blocked', 'needs-recovery']);
+const terminal = new Set(['completed', 'cancelled', 'failed', 'blocked', 'needs-recovery']);
 const usage = `Usage: cx-workflow issue NN [--repo OWNER/REPO] [--project DIR] [--dry-run] [--restart] --authorize [--background]
        cx-workflow validate --brief FILE
        cx-workflow start --brief FILE --authorize [--background] [--parent-target FILE | --parent-current]
@@ -371,7 +371,7 @@ function revisionUIBinding(state,request) {
       request.instance!==service.instance||request.boot&&request.boot!==service.boot||fs.existsSync(path.join(location(state.id),'host-restart.json')))throw Error('Sessions service changed or requires recovery');
   if(state.status!=='paused'||state.active||state.consumer||state.watcher||state.error||state.github?.intent||state.github?.merge||state.github?.snapshot?.merged||state.github?.snapshot?.state==='closed'||
       state.github?.writes?.some(row=>!['confirmed','rejected'].includes(row.outcome))||state.cancelRequested||state.requestedControl&&state.requestedControl!=='pause'||
-      ['completed','cancelled'].includes(state.serviceRestart?.previousStatus)||state.sessions?.some(row=>['running','starting'].includes(row.status))||fs.existsSync(path.join(location(state.id),'control.json'))||markedChildren(state))throw Error('Sessions revision requires a paused, quiescent workflow');
+      ['completed','cancelled','failed'].includes(state.serviceRestart?.previousStatus)||state.sessions?.some(row=>['running','starting'].includes(row.status))||fs.existsSync(path.join(location(state.id),'control.json'))||markedChildren(state))throw Error('Sessions revision requires a paused, quiescent workflow');
   return {id:state.id,selected,profile:state.brief.profile||null,instance:service.instance,boot:service.boot,revision:state.revision,currentDigest:briefDigest(state.brief)};
 }
 async function readRevisionInput(limit=98304) {
@@ -1148,7 +1148,7 @@ function reconcileNativeStarts(state) {
   const root=historyRoot(state);if(root)workflowSessions.reconcileStarts({root,workflowId:state.id});
 }
 function releaseTerminal(state) {
-  if(!['completed','cancelled'].includes(state.status)||state.github?.intent)return;
+  if(!['completed','cancelled','failed'].includes(state.status)||state.github?.intent)return;
   if(groupAlive(state.active?.pid,state)){
     state.status='needs-recovery';state.error='Native participants remain active; history ownership retained';return;
   }
@@ -1344,7 +1344,7 @@ async function prepareIssue(state, backend, signal) {
     const digest = await native(state, 'coordinator', {probe, head: state.base}, signal);
     if (digest !== createHash('sha256').update(probe).digest('hex') ||
         git(state.worktree, ['rev-parse','HEAD']) !== state.base || git(state.worktree, ['status','--porcelain'])) {
-      state.status = 'blocked';
+      state.status = 'failed';
       state.error = 'Issue execution preflight failed. Check shell permissions and worktree before retrying.';
       state.active = null;
       save(state);
@@ -1574,10 +1574,14 @@ async function run(id) {
         if(state.status==='needs-recovery'||state.github?.intent){
           state.status='needs-recovery';state.requestedControl=state.cancelRequested?'cancel':action;
           state.cancelRequested=state.requestedControl==='cancel';
-        }else if(!['completed','cancelled'].includes(state.status)){
+        }else if(!['completed','cancelled','failed'].includes(state.status)){
           state.status=action==='cancel'?'cancelled':'paused';
         }
         fs.unlinkSync(control);
+      }
+      if(state.preset && state.status==='cancelled' && state.active){
+        state.cancelRequested=true;
+        state.status='needs-recovery';
       }
       state.watcher=null;state.consumer=null;delete state.consumerIdentity;finishOwnership(state);
       try{save(state);cleanupSuccess(state);if(state.cleanup)save(state);}finally{fs.unlinkSync(lock);}
@@ -1694,7 +1698,8 @@ async function main(args) {
               prior.brief.github.issue !== brief.github.issue || prior.brief.github.branch !== brief.github.branch ||
               !['cancelled','failed'].includes(prior.status) || prior.consumer || prior.watcher ||
               prior.github?.intent || prior.github?.writes?.some(w => !['confirmed','rejected'].includes(w.outcome)) ||
-              groupAlive(prior.active?.pid,prior))
+              prior.active || ['host-restart.json','recovery.lock','control.json'].some(name =>
+                fs.existsSync(path.join(location(previous),name))) || markedChildren(prior))
             throw Error('Restart requires a stopped cancelled or failed issue with the same branch and reconciled writes');
           state.restartOf = previous;
           initialize();
@@ -1744,12 +1749,12 @@ async function main(args) {
   if(command==='run'){console.log(JSON.stringify(await run(id),null,2));return;}
   const lock=path.join(location(id),'consumer.lock');
   if(['pause','cancel'].includes(command)) {
-    if(['completed','cancelled'].includes(state.status))throw Error('Terminal workflow cannot be changed');
+    if(['completed','cancelled','failed'].includes(state.status))throw Error('Terminal workflow cannot be changed');
     const guard=path.join(location(id),'recovery.lock'),control=path.join(location(id),'control.json');
     fs.writeFileSync(guard,String(process.pid),{flag:'wx',mode:0o600});
     try {
       state=read(id);
-      if(['completed','cancelled'].includes(state.status))throw Error('Terminal workflow cannot be changed');
+      if(['completed','cancelled','failed'].includes(state.status))throw Error('Terminal workflow cannot be changed');
       if(command==='pause'&&state.status==='needs-recovery')throw Error('Workflow needs recovery; run recover --reconciled first');
       if(liveConsumer(lock,state)){
         if(command==='pause'&&fs.existsSync(control)&&JSON.parse(fs.readFileSync(control,'utf8')).action==='cancel')
@@ -1760,9 +1765,10 @@ async function main(args) {
       fs.writeFileSync(lock,String(process.pid),{flag:'wx',mode:0o600});
       try {
         state=read(id);
-        if(['completed','cancelled'].includes(state.status))throw Error('Terminal workflow cannot be changed');
+        if(['completed','cancelled','failed'].includes(state.status))throw Error('Terminal workflow cannot be changed');
         state.consumer=null;delete state.consumerIdentity;
-        state.status=command==='cancel'?'cancelled':'paused';state.requestedControl=command;
+        const needsRecovery=state.preset && (state.status==='needs-recovery'||state.active||state.github?.intent);
+        state.status=command==='cancel'?(needsRecovery?'needs-recovery':'cancelled'):'paused';state.requestedControl=command;
         if(command==='cancel'){
           state.cancelRequested=true;
           if(stopLeftovers(state).remaining)throw Error('Workflow processes survived cancellation; reconcile before retry');
@@ -1780,7 +1786,7 @@ async function main(args) {
     if(stdin?index>=0:index<0||!rest[index+1])throw Error('Provide --brief FILE or --brief-stdin');
     const candidate=stdin?await readRevisionInput(32768):JSON.parse(fs.readFileSync(rest[index+1],'utf8'));
     const fd=fs.openSync(lock,'wx',0o600);fs.writeFileSync(fd,String(process.pid));fs.closeSync(fd);
-    try{state=read(id);assertIdentity(state);if(['completed','cancelled'].includes(state.status))throw Error('Terminal workflow cannot be revised');
+    try{state=read(id);assertIdentity(state);if(['completed','cancelled','failed'].includes(state.status))throw Error('Terminal workflow cannot be revised');
       if(stdin&&!['paused','blocked','needs-recovery','interrupted','ready'].includes(state.status))throw Error('Revision requires a stopped workflow');
       const brief=revisionBrief(state,candidate);reviseState(state,brief);
       console.log(stdin?JSON.stringify({id,revision:state.revision,status:state.status}):JSON.stringify(state,null,2));return;
@@ -1803,11 +1809,11 @@ async function main(args) {
       // Explicit owner option: stop this workflow's own leftovers before the liveness checks below.
       if(rest.includes('--stop-leftovers')){const stop=stopLeftovers(state);if(stop.remaining)throw Error(stop.remaining+' workflow process(es) survived SIGKILL; reconcile them before recovery');}
       if(cleanupOnly){
-        if(!['completed','cancelled'].includes(state.status))throw Error('Cleanup-only recovery requires a terminal workflow');
+        if(!['completed','cancelled','failed'].includes(state.status))throw Error('Cleanup-only recovery requires a terminal workflow');
         if(state.active||state.github?.intent)throw Error('Unresolved action or GitHub intent prevents cleanup-only recovery');
         if(!fs.existsSync('/proc'))throw Error('Cannot verify stopped workflow processes for cleanup-only recovery');
         if(state.consumer){try{process.kill(state.consumer,0);throw Error('Recorded consumer is still alive');}catch(error){if(error.code!=='ESRCH')throw error;}}
-      }else if(state.status==='completed'||state.status==='cancelled'&&!state.github?.intent)throw Error('Terminal workflows require explicit --cleanup-only recovery');
+      }else if(['completed','failed'].includes(state.status)||state.status==='cancelled'&&!state.github?.intent&&!(state.preset&&state.active))throw Error('Terminal workflows require explicit --cleanup-only recovery');
       if(state.active?.pid&&groupAlive(state.active.pid))
         throw Error('Recorded worker group '+state.active.pid+' is still alive; reconcile and use --stop-leftovers');
       const markers=workflowMarkers(state);

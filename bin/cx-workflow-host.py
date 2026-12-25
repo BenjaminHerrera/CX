@@ -281,12 +281,12 @@ def stored_control(workflow, operation, container_id=None):
     if not isinstance(state, dict) or state.get('id') != workflow:
         raise ValueError('Invalid stored workflow identity')
     if operation in ('pause', 'cancel', 'resume'):
-        if state.get('status') in ('completed', 'cancelled'):
+        if state.get('status') in ('completed', 'cancelled', 'failed'):
             raise ValueError(f"Workflow is already terminal ({state['status']})")
         raise ValueError('Workflow service stopped; inspect worktree/events then recover --reconciled')
     if operation == 'cleanup':
-        if state.get('status') not in ('completed', 'cancelled'):
-            raise ValueError('Cleanup requires a completed or cancelled workflow')
+        if state.get('status') not in ('completed', 'cancelled', 'failed'):
+            raise ValueError('Cleanup requires a completed, cancelled or failed workflow')
         github = state.get('github') or {}
         if github.get('intent') is not None or any(
                 write.get('outcome') not in ('confirmed', 'rejected') for write in github.get('writes', [])):

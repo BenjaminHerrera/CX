@@ -69,7 +69,9 @@ and still needs shell permission in the selected profile. Both use native
 dispatch with authorized workflow hooks. The plan records these settings and
 their sources. Before reading the issue in the first coordinator turn, the
 service checks shell execution with a one-minute read-only digest challenge.
-A missing or incorrect digest stops planning before any GitHub write.
+A completed probe with a missing or incorrect digest ends the workflow as
+`failed` before any GitHub write. An interrupted probe or unresolved native
+action requires explicit recovery, even after cancellation.
 
 Use `cx-workflow issue NN --authorize --restart --background` to replace a
 cancelled or failed preset for the same issue. Cancel a blocked run first.
@@ -337,7 +339,7 @@ in the workflow registry. Container output stays in `docker logs`. Host-side
 service sockets are bound by a short name inside their directory, so a long
 data home path does not exceed the operating system's socket path limit. Main-chat notifications are unavailable; inspect status explicitly.
 
-After `completed` or `cancelled`, the service journals `service-exited` and
+After `completed`, `cancelled` or `failed`, the service journals `service-exited` and
 exits cleanly once the consumer has exited, no parent notices or outbox entries
 await delivery and no watcher or GitHub intent remains. Notices created without
 a registered parent remain unread in Sessions until acknowledged. Registering
@@ -488,7 +490,7 @@ authorized brief revision followed by `resume`.
 
 Host controls use the service launcher to select the native adapter and
 environment. Recovery and revision still refuse changed account or profile
-bindings. A stopped service reports a completed or cancelled workflow as
+bindings. A stopped service reports a completed, cancelled or failed workflow as
 already terminal for pause, cancel and resume. Successful host controls print
 one JSON line. Pause, cancel, resume, recover and cleanup confirm the operation
 and workflow ID. Revision reports the revision number and status before any
@@ -809,7 +811,7 @@ Managed launchers explicitly map native history roots with
 `CX_WORKFLOW_CODEX_HISTORY` or `CX_WORKFLOW_CLAUDE_HISTORY`. CX never guesses a
 history root from a profile path. Active, waiting, paused, blocked and recoverable
 participants remain owned: direct archive/delete and menu mutations refuse them.
-Only safely stopped completed/cancelled workflows release exact claims. Shared
+Only safely stopped completed, cancelled or failed workflows release exact claims. Shared
 history-gate contention during cleanup records `needs-recovery`, retains ownership
 and releases the consumer lease so explicit recovery can proceed. Dirty worktrees,
 drafts and unrelated histories are preserved.
@@ -1114,7 +1116,7 @@ cancelled workflow or release a pause. Recovery may confirm that outcome through
 GET, but cannot issue a new closure write. Only explicit `resume` releases a pause;
 cancellation remains terminal once its outstanding intent is reconciled.
 
-If a process stops after saving `completed` or `cancelled` but before releasing
+If a process stops after saving `completed`, `cancelled` or `failed` but before releasing
 history claims, inspect its state and use
 `recover ID --reconciled --cleanup-only`. This explicit mode verifies the same
 identity, stopped consumer/watcher/children, existing worktree and history mutation
@@ -1127,7 +1129,7 @@ review. Repeating successful cleanup is safe. Ordinary recovery still handles
 cancelled workflows with remote intents through read-only outcome reconciliation;
 resolve those intents before requesting cleanup-only recovery.
 
-Same-instance service restarts preserve `completed` and `cancelled` outcomes,
+Same-instance service restarts preserve `completed`, `cancelled` and `failed` outcomes,
 including repeated restarts before or after cleanup. They remain idle and require
 explicit cleanup instead of reopening review. A terminal outcome recorded by an
 older service is retained only when its recorded boot matches the previous

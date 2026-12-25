@@ -5,7 +5,7 @@ const {randomUUID,createHash}=require('node:crypto');
 const {connect}=require('./cx-workflow-parent-rpc.cjs');
 const currentParent=require('./cx-workflow-parent-current.cjs');
 const UUID=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
-const ATTENTION=new Set(['needs-decision','waiting-for-user','blocked','completed','cancelled','needs-recovery']);
+const ATTENTION=new Set(['needs-decision','waiting-for-user','blocked','completed','cancelled','failed','needs-recovery']);
 const attention=status=>ATTENTION.has(status);
 const hasReceipt=reg=>reg.lastReceipt?.matched===true&&reg.lastReceipt.registration===reg.id&&reg.lastReceipt.threadId===reg.target.threadId&&UUID.test(reg.lastReceipt.turnId||'')&&/^[a-f0-9]{64}$/.test(reg.lastReceipt.bodyDigest||'');
 const hash=value=>createHash('sha256').update(value).digest('hex');
@@ -280,7 +280,7 @@ async function run(id,{read,captureIdentity,execute,publish,signal}={}){
           }
         }
       }
-      if(!reg.intent&&!ledger(id).pending.length&&['completed','cancelled'].includes(state.status)){reg.status=hasReceipt(reg)?'received':'finished';save();await retryTarget(()=>release(reg));break;}
+      if(!reg.intent&&!ledger(id).pending.length&&['completed','cancelled','failed'].includes(state.status)){reg.status=hasReceipt(reg)?'received':'finished';save();await retryTarget(()=>release(reg));break;}
       // Program-owned waiting; notifications only shorten this bounded fallback.
       await new Promise(resolve=>{const wake=()=>{clearTimeout(timer);rpc.wake.off('wake',wake);resolve();},timer=setTimeout(wake,1000);rpc.wake.once('wake',wake);});
     }

@@ -123,13 +123,13 @@ def grouped(native, projections, expanded, predicate, sort_key, reverse=False, s
         archived = workflow.get('archived') is True
         title = (workflow.get('title') or '').strip()
         status = workflow['status']
-        stale = not title and status not in ('completed', 'cancelled')
+        stale = not title and status not in ('completed', 'cancelled', 'failed')
         if stale:
             status = 'stale'
         common = dict(phase=display_text(workflow.get('phase', ''), 32),
                       started=workflow.get('authorizedAt'),
                       ended=(workflow.get('reportedAt') or workflow.get('updated')) if status in (
-                          'completed', 'cancelled', 'paused', 'needs-recovery', 'stale') else None)
+                          'completed', 'cancelled', 'failed', 'paused', 'needs-recovery', 'stale') else None)
         header = dict(kind='workflow', archived=archived, agent=agent, id=wid,
                       name=title or 'Unknown workflow '+wid[:8], project='', updated=workflow.get('updated', 0),
                       status=status, summary=workflow.get('summary', ''), recovery=workflow.get('recovery', ''),
@@ -145,7 +145,7 @@ def grouped(native, projections, expanded, predicate, sort_key, reverse=False, s
                 continue
             placeholder = dict(agent=agent, id=identity or session['actionId'], name=role+' '+str(identity or '')[:8],
                                updated=header['updated'], project='')
-            child = dict(source or placeholder, workflow_owned=status not in ('completed', 'cancelled'),
+            child = dict(source or placeholder, workflow_owned=status not in ('completed', 'cancelled', 'failed'),
                          workflow=wid, role=role, workflow_status=status if stale else session.get('status', status),
                          workflow_context=context, archived=archived, depth=1 if role == 'coordinator' else 2,
                          view_only=not source or role in ('implementer', 'reviewer', 'subagent', 'worker'),
@@ -376,7 +376,7 @@ def workflow_summary(state, project):
     status = state['status']
     brief = state.get('brief') or {}
     task = display_text(brief.get('task') or '').strip()
-    if not task and status not in ('completed', 'cancelled'):
+    if not task and status not in ('completed', 'cancelled', 'failed'):
         status = 'stale'
     running = status in ('running', 'waiting', 'initializing') or (
         status == 'ready' and bool(active or state.get('consumer')))
