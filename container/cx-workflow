@@ -34,6 +34,7 @@ const usage = `Usage: cx-workflow issue NN [--repo OWNER/REPO] [--project DIR] [
 Run inside the selected CX account environment. State defaults to /cx-env/workflows
 (or CX_WORKFLOW_HOME). Recovery requires reconciliation of recorded actions and worktree.
 Supports local tasks and scoped GitHub draft/review/check/merge workflows.
+Optional limits.runSeconds: 60–604800 seconds per run or batch child (default 43200).
 Optional cleanup: none (default), on-success or on-success-delete.
 Managed Sessions group participants and show bounded unread notices.
 Issue presets check shell execution before posting and default to native workers
@@ -286,16 +287,16 @@ function validateBrief(brief) {
   nativeSpawn.validate(brief);
   const {limits} = brief;
   if (limits !== undefined) {
-    const maxima = {actionSeconds: 3600, checkSeconds: 7200};
+    const maxima = {actionSeconds: 3600, checkSeconds: 7200, runSeconds: 604800};
     if (!limits || typeof limits !== 'object' || Array.isArray(limits) || !Object.keys(limits).length)
-      throw Error('Brief limits must specify actionSeconds or checkSeconds');
+      throw Error('Brief limits must specify at least one limit');
     for (const [key, seconds] of Object.entries(limits)) {
       if (key === 'correctionRounds') {
         if (!Number.isInteger(seconds) || seconds < 1 || seconds > 20)
           throw Error('limits.correctionRounds must be an integer from 1 through 20');
         continue;
       }
-      if (!Object.hasOwn(maxima, key)) throw Error('Brief limits accept only actionSeconds, correctionRounds and checkSeconds');
+      if (!Object.hasOwn(maxima, key)) throw Error('Brief limits accept only actionSeconds, correctionRounds, runSeconds and checkSeconds');
       if (!Number.isInteger(seconds) || seconds < 60 || seconds > maxima[key])
         throw Error(`limits.${key} must be an integer from 60 through ${maxima[key]}`);
     }
@@ -365,6 +366,7 @@ function reviseState(state,brief) {
       throw Error('Issue clarification cannot remove resolved exclusions');
   }
   const revisions=path.join(location(state.id),'revisions');privateDir(revisions);atomic(path.join(revisions,String(state.revision)+'.json'),{revision:state.revision,brief:state.brief,acceptance:state.accepted||null,at:state.updated});
+  if (state.runLimitPause) { delete state.runLimitPause; delete state.error; }
   state.brief=brief;state.revision++;state.accepted=null;state.checks=[];delete state.reviewOnlyHead;if(state.github)state.github.review=null;
   state.status=state.active||state.github?.intent?'needs-recovery':'paused';state.next='review';state.dispatch=null;journal(state,'brief-revised',{revision:state.revision,authorization:'owner --authorize'});save(state);
 }
@@ -1488,11 +1490,23 @@ async function run(id, requestMerge) {
     return action;
   };
   const interrupt = signal => {
-    recordStop(signal ? 'signal' : 'deadline',signal);
+    recordStop('signal',signal);
     stop.abort();childController?.abort();wake?.();
   };
   process.on('SIGTERM',interrupt);process.on('SIGINT',interrupt);
-  const deadline = setTimeout(interrupt,3600000);
+  // Only the individual runner has a deadline. Check it between actions,
+  // never through the signal path that aborts active process groups.
+  const runSeconds = state.brief.limits?.runSeconds ?? 43200;
+  const deadline = performance.now() + runSeconds * 1000;
+  const pauseIfExpired = () => {
+    if (performance.now() < deadline || stop.signal.aborted) return false;
+    recordStop('deadline');
+    state.runLimitPause = state.status;
+    state.status = 'paused';
+    state.error = `Reached limits.runSeconds (${runSeconds} s). Resume for a fresh run or raise limits.runSeconds with an authorized brief revision.`;
+    journal(state,'error',{message:state.error});
+    return true;
+  };
   const backendControl=setInterval(()=>{if(backend&&fs.existsSync(path.join(location(id),'control.json'))){stop.abort();childController?.abort();wake?.();}},200);
   try {
     prepareWorkflowTemp(state);
@@ -1519,6 +1533,7 @@ async function run(id, requestMerge) {
         const action = consumeControl(control);
         if(['pause','cancel'].includes(action)){if(state.github?.intent){state.status='needs-recovery';state.requestedControl=action;state.cancelRequested=action==='cancel';}else state.status=action==='cancel'?'cancelled':'paused';break;}
       }
+      if (pauseIfExpired()) break;
       if (requestMerge?.parallel && generation !== requestMerge.generation) {
         generation = requestMerge.generation;
         githubDirty = true;
@@ -1530,9 +1545,9 @@ async function run(id, requestMerge) {
         lastGitHubRead=Date.now();
         if(state.github.review&&!state.pending.length&&state.status==='waiting'&&!terminal.has(state.status))await backend.finish(state,{role:'coordinator'});
       }
-      if(terminal.has(state.status))break;
+      if(terminal.has(state.status) || pauseIfExpired())break;
       if (requestMerge?.parallel && !state.github.staleBase) await catchUp(state, stop.signal);
-      if(terminal.has(state.status))break;
+      if(terminal.has(state.status) || pauseIfExpired())break;
       if(watchFailure&&!(backend&&['merged','closed'].includes(state.github.watchEnd))) throw Error('Watcher stopped or event delivery failed; reconcile event source');
       if(state.github?.staleBase || (state.status==='waiting' && !state.pending.length)) {
         if(!watcher||watchFailure) {state.status='waiting-for-user';break;}
@@ -1651,7 +1666,7 @@ async function run(id, requestMerge) {
     if(error.nativeLimit){state.escalation={...error.nativeLimit,action:state.active?.id||null,at:new Date().toISOString()};const {kind,...detail}=state.escalation;journal(state,'native-limit',{limit:kind,...detail});}
     if(error.nativeDenial){state.nativeDenial={action:state.active?.id||null,...error.nativeDenial};journal(state,'native-hook-denied',state.nativeDenial);}
   } finally {
-    clearTimeout(deadline);clearInterval(backendControl);
+    clearInterval(backendControl);
     if(watcher && watcher.exitCode===null && watcher.signalCode===null){
       const exited=new Promise(resolve=>watcher.once('exit',resolve));watcher.kill();
       const escalation=setTimeout(()=>watcher.kill('SIGKILL'),2000);await exited;clearTimeout(escalation);
@@ -2390,7 +2405,9 @@ async function main(args, dispatch) {
       if(state.active)throw Error('Interrupted action requires explicit recovery');
       if(!['paused','waiting-for-user'].includes(state.status))throw Error('Workflow cannot resume');
       if(state.next==='implement')assertImplementationDispatch(state);
-      state.status='ready';delete state.requestedControl;save(state);
+      state.status=state.runLimitPause || 'ready';
+      if (state.runLimitPause) { delete state.runLimitPause; delete state.error; }
+      delete state.requestedControl;save(state);
     } finally {fs.unlinkSync(lock);}
     console.log(JSON.stringify(await run(id),null,2));return;
   }

@@ -5,6 +5,8 @@
 Planned for v2.4.0 (CX-25 issue workflows). The version and release heading are set
 during owner-authorized release preparation.
 
+- Pause workflows between actions at a configurable 12-hour default run limit.
+  Each batch child gets its own limit, with no deadline for the whole batch.
 - Route batch merge requests through a repository lock and recheck the
   default branch before submitting each SHA-bound merge. Release the lock
   while waiting for GitHub to refresh a stale PR base.

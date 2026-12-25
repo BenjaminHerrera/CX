@@ -61,6 +61,9 @@ state or granting authority. The checks themselves can still modify files.
 Checks get only PATH, HOME, LANG, standard LC_* settings, TERM, package cache paths and private executable TMPDIR. Pass extra nonsecret settings via argv like `["env","MODE=test","node","test.js"]`.
 Optional `limits` accepts `checkSeconds` (60–7200 integer seconds per runtime or worker check, default 1800) and/or `actionSeconds`, an integer from 60 through 3600
 that overrides both defaults (900 seconds for implementation and 600 for review).
+Set `limits.runSeconds` to 60–604800 integer seconds per run (default 43200).
+Expiry pauses between actions. Resume for a fresh interval. Batch children
+have independent intervals and the scheduler has no overall deadline.
 The host installation/source bundle includes `docs/WORKFLOWS.md`; it may not
 be mounted in this container. This skill and `cx-workflow --help` are sufficient
 for the preview contract.

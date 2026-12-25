@@ -270,6 +270,51 @@ await test('recovery identifies and stops the recorded check group after consume
 function runnerStops(state){
  return fs.readFileSync(path.join(storage,state.id,'events.jsonl'),'utf8').trim().split('\n').map(JSON.parse).filter(row=>row.kind==='runner-stop');
 }
+await test('run expiry finishes the implementation and resumes without replay',async()=>{
+ reset();
+ const state=fixture({...baseBrief,limits:{runSeconds:60}});
+ const clock=global.performance;
+ const inputs=()=>fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8').trim().split('\n').filter(Boolean).map(JSON.parse);
+ // The fake worker records its input before returning its result.
+ global.performance={now:()=>inputs().length>=2?60000:0};
+ try{
+  const result=await workflow.run(state.id);
+  assert.equal(result.status,'paused');
+  assert.match(result.error,/limits\.runSeconds .*60 s.*Resume/);
+  assert.equal(result.active,null);
+  assert.equal(result.implemented,true);
+  assert.equal(result.next,'review');
+  assert.deepEqual(runnerStops(state).map(event=>event.reason),['deadline']);
+  const output=console.log;
+  let resumed;
+  console.log=text=>resumed=JSON.parse(text);
+  try{await workflow.main(['resume',state.id]);}finally{console.log=output;}
+  assert.equal(resumed.status,'completed');
+  assert(!resumed.error);
+  assert.deepEqual(inputs().map(row=>row.role),['coordinator','implementer','coordinator']);
+ }finally{global.performance=clock;}
+});
+await test('batch scheduling outlives the default run limit with independent child clocks',async()=>{
+ const {schedule}=require('../container/cx-workflow-issue.cjs');
+ const batch={id:randomUUID(),max:1,plan:[1,2,3].map(issue=>({issue,dependencies:[],overlaps:[],outcome:'pending'}))};
+ const clock=global.performance;
+ let elapsed=0;
+ try{
+  await schedule(batch,{save(){},stopping:()=>false,overloaded:()=>false,async launch(row){
+   reset();
+   // Eight hours for each workflow, advancing during the first review.
+   global.performance={now:()=>elapsed+Number(fs.readFileSync(process.env.CX_FIXTURE_COUNT))*4*3600000};
+   const state=fixture();
+   state.batchId=batch.id;
+   fs.writeFileSync(path.join(storage,state.id,'state.json'),JSON.stringify(state));
+   row.outcome=(await workflow.run(state.id)).status;
+   elapsed=performance.now();
+  }});
+  assert.equal(elapsed,24*3600000);
+  assert.equal(batch.status,'finished');
+  assert.deepEqual(batch.plan.map(row=>row.outcome),['completed','completed','completed']);
+ }finally{global.performance=clock;}
+});
 for(const signal of ['SIGINT','SIGTERM'])await test('repeated worker check cleanup leaves runner alive until explicit '+signal,async()=>{
  reset('checks');
  const state=fixture(),dir=path.join(storage,state.id),file=path.join(dir,'state.json');
@@ -655,6 +700,9 @@ await test('watcher durable spool retains replay identity and repeated transitio
 await test('action limits accept only integer seconds in the supported range',()=>{
  for(const correctionRounds of [1,5,20])workflow.validateBrief({...baseBrief,limits:{correctionRounds}});
  for(const correctionRounds of [0,21,1.5,'5'])assert.throws(()=>workflow.validateBrief({...baseBrief,limits:{correctionRounds}}),/correctionRounds/);
+ for(const runSeconds of [60,43200,604800])workflow.validateBrief({...baseBrief,limits:{runSeconds}});
+ for(const runSeconds of [59,604801,60.5,'60',null,true])
+  assert.throws(()=>workflow.validateBrief({...baseBrief,limits:{runSeconds}}),/limits.runSeconds/);
  for(const checkSeconds of [60,1800,7200])workflow.validateBrief({...baseBrief,limits:{checkSeconds}});
  for(const checkSeconds of [59,7201,60.5,'60',null,true])
   assert.throws(()=>workflow.validateBrief({...baseBrief,limits:{checkSeconds}}),/limits.checkSeconds/);

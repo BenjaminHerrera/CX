@@ -419,7 +419,7 @@ Each implementation turn defaults to 900 seconds, including native dispatch.
 Each coordinator review turn defaults to 600 seconds. To override both, add
 `"limits": {"actionSeconds": 1200}` to the brief. The optional `limits` object
 accepts `actionSeconds` (integer from 60 through 3600), `checkSeconds` (integer
-from 60 through 7200) or both. For example, `"limits": {"checkSeconds": 2400}`
+from 60 through 7200) and the run and correction limits described below. For example, `"limits": {"checkSeconds": 2400}`
 allows each brief check up to 40 minutes, including in `cx-workflow checks`.
 A worker running checks still has to finish within its model turn. GitHub
 requests and capability probes keep their separate time limits.
@@ -428,13 +428,21 @@ If a turn times out, inspect the interrupted work before recovery. To raise the
 limit while stopped, update the brief and use
 `cx-workflow revise ID --brief FILE --authorize` with owner authorization.
 
+Each run defaults to 12 hours. Set `limits.runSeconds` to an integer from
+60 through 604800 (seven days). When time runs out, CX finishes the active
+action under its existing limits and pauses before starting more work.
+A review action includes its checks and verdict. Completed and blocked
+outcomes stand. Use `cx-workflow resume ID` to start a fresh interval or
+revise the limit with owner authorization. Each batch child gets its own
+interval. Dispatch and scheduling have no overall deadline.
+
 ## Lifecycle and Evidence
 
 Use `cx-workflow list`, `status ID` and `events ID` for inspectable state,
 accepted briefs, bounded handoffs, check results, action IDs and errors.
 For an unexpected interruption, look for `runner-stop` events. Each records
 the UTC time and runner PID. The reason distinguishes a caught signal
-(`SIGINT` or `SIGTERM`), the one-hour runner deadline and a consumed control
+(`SIGINT` or `SIGTERM`), the configured run deadline and a consumed control
 request (`pause` or `cancel`). Concurrent signals and controls produce separate
 entries. The signal handler cannot identify the sender or catch `SIGKILL`.
 `pause ID` interrupts only this workflow's current action; `cancel ID` stops its
@@ -532,8 +540,8 @@ approve themselves. Manual briefs allow three correction rounds by default after
 implementation. Set `limits.correctionRounds` from 1 to 20 to override the limit. Failures,
 permission/auth/quota restrictions and malformed responses retain state for
 explicit recovery. Bounds are one live native action, no recursive dispatch,
-five minutes per native execution plus bounded metadata reads, one hour per
-runtime and bounded events. Ordinary
+per-action and per-run limits as described above, bounded metadata reads
+and bounded events. Ordinary
 checks, GitHub requests and capability probes have a combined stdout/stderr limit
 of 256 KiB. Native structured JSON streams have a separate hard 2 MiB limit because
 they include tool events as well as the final answer. CX keeps the raw wire stream
