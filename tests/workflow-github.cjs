@@ -1054,7 +1054,7 @@ await test('batch deadline preserves acknowledged merge polling across explicit 
   assert.equal(f.lines(f.config.native).length,1);
  }finally{await f.cleanup();}
 });
-await test('SIGKILL after async UUID save resumes program polling with zero extra native turns',async()=>{
+await test('SIGKILL after async UUID save resumes polling past watcher end with zero extra native turns',async()=>{
  const fs=require('node:fs'),path=require('node:path');const f=await remoteCrashFixture('merge','request',{async:'pending',pending:false});let running;
  try{
   const intent=f.read().github.intent;assert.equal(intent.request.uuid,uuid);await f.stopChildren();
@@ -1062,7 +1062,16 @@ await test('SIGKILL after async UUID save resumes program polling with zero extr
   for(const [view,error]of [[{fail:{path:'/merge-async/',status:503}},/503/],[{remote:c},/another reviewed head/],[{bypassRules:true},/bypasses rules/],[{async:'unrecognized'},/Unknown async merge state/]]){f.view(view);await assert.rejects(f.runtime.main(['recover',f.state.id,'--reconciled']),error);assert.equal(f.read().github.intent.id,intent.id);assert.equal(f.read().github.intent.request.uuid,uuid);assert(!f.read().github.merge);assert.equal(f.lines(f.config.calls).filter(row=>row.kind==='merge').length,1);}
   f.view({async:'pending'});running=f.runtime.run(f.state.id);running.catch(()=>{});await f.waitFor(()=>f.read().github.intent?.request?.status==='pending'&&f.read().consumer===process.pid,'program-owned wait');
   await new Promise(resolve=>setTimeout(resolve,200));assert.equal(f.lines(f.config.native).length,1,'Program waiting must not make another native turn');
-  f.view({async:'merged',merged:true});fixtureAppend(path.join(path.dirname(f.config.stateFile),'watch-events.jsonl'),{event:'ci',deliveryId:'merge-completed',source:'github',target:'owner/repo',data:{sha:f.config.head}});
+  // The async endpoint and watcher agree before the PR itself catches up.
+  f.view({async:'merged',merged:false,tip:c,mergeable:'unknown'});
+  const spool=path.join(path.dirname(f.config.stateFile),'watch-events.jsonl');
+  fixtureAppend(spool,{event:'end',deliveryId:'merge-completed',source:'github',target:'owner/repo',data:{reason:'merged'}});
+  await f.stopWatcher();
+  await f.waitFor(()=>{
+   const g=f.read().github;
+   return g.watchEnd==='merged' && g.intent?.request.status==='merged' && g.snapshot.state==='open' && g.snapshot.base===c;
+  },'open read after watcher end');
+  f.view({async:'merged',merged:true,tip:c});
   const completed=await remoteResult(running,'known async completion');running=null;assert.equal(completed.status,'completed');assert.equal(completed.github.merge.head,f.config.head);assert.equal(completed.github.intent,null);assert.equal(completed.github.writes.filter(row=>row.id===intent.id).length,1);assert.equal(f.lines(f.config.native).length,1);assert.equal(f.lines(f.config.calls).filter(row=>row.kind==='merge').length,1);assert(!JSON.parse(fs.readFileSync(f.config.world)).issueClosed);
   const saved = f.read();
   assert(!saved.preset);

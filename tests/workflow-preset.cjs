@@ -440,8 +440,10 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
         assert.equal(JSON.parse(launch('--resume', pending).stdout).status, 'needs-recovery');
         fs.unlinkSync(evidence);
         // Simulate a quiescent interrupted return, then individual recovery.
-        fs.writeFileSync(workflow, original.replace('result = await run(state.id, requestMerge);',
-          "{ result = await run(state.id, requestMerge); result.status='interrupted'; save(result); }"));
+        const dispatch = 'result = await run(state.id, requestMerge, closure);';
+        assert(original.includes(dispatch), 'Missing batch dispatch fault injection point');
+        fs.writeFileSync(workflow, original.replace(dispatch,
+          "$& result.status='interrupted'; save(result);"));
         const stopped = JSON.parse(launch('--resume', pending).stdout);
         fs.writeFileSync(workflow, original);
         assert.equal(stopped.status, 'needs-recovery');

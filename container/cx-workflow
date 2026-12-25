@@ -1772,6 +1772,9 @@ async function run(id, requestMerge, resumeClosure = false) {
       if(stop.signal.aborted || terminal.has(state.status) || pauseIfExpired())break;
       if (backend && state.brief.actions.includes('merge')) await catchUp(state, stop.signal);
       if(stop.signal.aborted || terminal.has(state.status) || pauseIfExpired())break;
+      // The watcher can exit during a GitHub read before its final stdout hint
+      // arrives. Check the durable end event before treating exit as failure.
+      if (watchFailure && backend && !state.github.watchEnd) drain();
       if(watchFailure&&!(backend&&['merged','closed'].includes(state.github.watchEnd))) throw Error('Watcher stopped or event delivery failed; reconcile event source');
       if(state.status==='waiting' && !state.pending.length) {
         checkWait(state);
