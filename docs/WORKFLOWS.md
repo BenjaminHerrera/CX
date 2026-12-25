@@ -690,6 +690,15 @@ needs recovery. In `needs-recovery`, a new pause is refused. Inspect the work
 and run `recover ID --reconciled` first. Recovery keeps a previously requested
 pause.
 
+CX saves the GitHub comment ID immediately after posting a brief, review or
+dispatch plan. If the reply was lost, recovery checks for exactly one comment
+with the expected CX marker and author. Missing, duplicate or foreign matches
+leave the write unresolved. Recovery never reposts. This also works for older
+briefs containing backticks and for children of stopped batches. Use
+`cx workflows recover ID PROJECT --reconciled` with the child ID, then resume
+through the batch scheduler. For a plan interrupted before any child started,
+resume the batch to reconcile its pending comment.
+
 When no runtime
 owns the workflow, for example after a crash, `cancel` also stops that workflow's
 leftover processes. Those are same-user processes that carry its marker, or that

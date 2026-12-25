@@ -31,6 +31,18 @@ function validateGitHub(brief){
   if(brief.actions.includes('merge')&&!brief.actions.includes('push'))throw Error('Merge authorization requires push authorization');
 }
 function parseResponse(out){
+  if (Buffer.isBuffer(out)) {
+    const boundary = /\r?\n\r?\n/.exec(out.toString('latin1'));
+    if (!boundary) throw new GitHubError('Invalid GitHub response headers');
+    const start = boundary.index + boundary[0].length;
+    const headers = out.toString('latin1', 0, start);
+    let data = out.subarray(start);
+    if (/^content-encoding:\s*gzip\s*$/im.test(headers)) {
+      try { data = require('node:zlib').gunzipSync(data, {maxOutputLength: 256 * 1024 - start}); }
+      catch { throw new GitHubError('Invalid or oversized compressed GitHub response'); }
+    }
+    out = headers + data.toString('utf8');
+  }
   const match=out.match(/^HTTP\/[^\s]+\s+(\d+)[^\n]*\r?\n/);if(!match)throw new GitHubError('GitHub response omitted HTTP status');
   const split=out.search(/\r?\n\r?\n/);if(split<0)throw new GitHubError('Invalid GitHub response headers');
   const raw=out.slice(split).trim();let body=null;try{body=raw?JSON.parse(raw):null;}catch{throw new GitHubError('Invalid GitHub JSON response');}
@@ -39,8 +51,11 @@ function parseResponse(out){
 function ghTransport(execute){
   return async(method,endpoint,body,options={})=>{
     const args=['gh','api','--include','--method',method,'-H','Accept: application/vnd.github+json',...(endpoint.includes('/merge-async')?['-H','X-GitHub-Api-Version: 2026-03-10']:[]),endpoint];
+    // gh 2.23 rewrites literal Unicode escape text in JSON. Explicit gzip
+    // keeps REST reads binary until we decode them under the same output cap.
+    if(method==='GET')args.push('-H','Accept-Encoding: gzip');
     if(body!==undefined)args.push('--input','-');
-    const response=await execute(args,{...options,timeout:30000,input:body===undefined?'':JSON.stringify(body)});
+    const response=await execute(args,{...options,binary:true,timeout:30000,input:body===undefined?'':JSON.stringify(body)});
     const result=parseResponse(response.out);
     if(response.code!==0&&result.status<400)throw new GitHubError('GitHub command failed before a definitive response');
     return result;
@@ -176,9 +191,9 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     if(g.pr)sources.push(['comment',root+'/issues/'+g.pr+'/comments'],['review',root+'/pulls/'+g.pr+'/reviews'],['review-comment',root+'/pulls/'+g.pr+'/comments']);
     let bytes=0;for(const [kind,url]of sources)for(const row of await list(url)){
       if (kind === 'issue' && g.writes.some(w => w.kind === 'issue-brief' &&
-          w.outcome === 'confirmed' && w.payload.hash === digest(row.body || ''))) continue;
+          w.outcome === 'confirmed' && (w.commentId ? w.commentId === row.id : w.payload.hash === digest(row.body || '')))) continue;
       if (kind === 'comment' && g.writes.some(w => w.kind === 'review-comment' &&
-          w.outcome === 'confirmed' && w.payload.hash === digest(row.body || ''))) continue;
+          w.outcome === 'confirmed' && (w.commentId ? w.commentId === row.id : w.payload.hash === digest(row.body || '')))) continue;
       const content={id:row.id,kind,at:row.updated_at||row.submitted_at||row.created_at,author:row.user?.login||null,body:redact(String(row.body||'')),state:row.state||null,commit:row.commit_id||null,path:row.path||null};
       const key=kind+':'+row.id+':'+digest(content);if(g.feedbackSeen.includes(key))continue;
       bytes+=Buffer.byteLength(JSON.stringify(content));if(bytes>49152||g.feedbackSeen.length>=4096)throw Error('Feedback exceeds focused inbox limit; owner decision required');
@@ -220,14 +235,38 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
   }
   async function write(state,kind,payload,operation){if(signal?.aborted||shouldStop())throw Error('Workflow stopped before remote write');const g=state.github;if(g.intent)throw Error('Unresolved GitHub write intent; explicit recovery required');
     g.intent={id:randomUUID(),kind,payload,revision:state.revision,at:new Date().toISOString(),role:'coordinator',coordinator:state.coordinator};save(state);journal(state,'github-write-intent',g.intent);
-    writingState=state;try{await operation();}catch(error){
+    let result;
+    writingState=state;try{result=await operation();}catch(error){
       if([400,401,403,404,422,429].includes(error.status)){g.writes.push({...g.intent,outcome:'rejected',status:error.status});g.intent=null;save(state);journal(state,'github-write-rejected',{kind,status:error.status});
         if(kind==='draft-pr' && error.noCommits)
           throw new NoCommitsError('GitHub found no commits between the target and draft branches (422). Add an implementation commit before publishing again.');
         throw Error('GitHub '+kind+' rejected ('+error.status+'); owner decision required');}
       throw Error('GitHub '+kind+' outcome unknown; explicit reconciliation required, never replay');
     }finally{writingState=null;}
+    if (payload.marker && validId(result?.id)) {
+      g.intent.commentId = result.id;
+      save(state);
+    }
     if(!await reconcileIntent(state)&&!(kind==='merge'&&g.intent?.request&&['pending','enqueued'].includes(g.intent.request.status)))throw Error('GitHub '+kind+' result unconfirmed; explicit recovery required');
+  }
+  const validId = id => Number.isSafeInteger(id) && id > 0;
+  function commentMarker(state, kind, payload) {
+    if (kind === 'issue-brief') return '<!-- cx-brief:' + state.id + ' -->';
+    if (kind === 'dispatch-plan') return '<!-- cx-batch:' + state.id + ' -->';
+    return '<!-- cx-review:' + state.id + ':' + payload.round + ':' + payload.head + ' -->';
+  }
+  async function currentAuthor() {
+    const user = await api('GET', '/user');
+    if (!validId(user?.id)) throw Error('Cannot identify GitHub comment author');
+    return user.id;
+  }
+  async function postComment(state, kind, payload, url, body) {
+    payload.marker = commentMarker(state, kind, payload);
+    if (kind === 'review-comment') body += '\n\n' + payload.marker;
+    if (!body.endsWith('\n' + payload.marker) || (kind === 'review-comment' && Buffer.byteLength(body) > 16384))
+      throw Error('Invalid CX comment marker or size');
+    payload.author = await currentAuthor();
+    await write(state, kind, payload, () => api('POST', url + '/comments', {body}));
   }
   async function postDispatchPlan(state, issue, body) {
     const g = state.github, hash = digest(body);
@@ -244,7 +283,7 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     g.issue = issue;
     const url = base(state) + '/issues/' + issue;
     if ((await api('GET', url)).state !== 'open') throw Error('Issue no longer open');
-    await write(state, 'dispatch-plan', {issue, hash}, () => api('POST', url + '/comments', {body}));
+    await postComment(state, 'dispatch-plan', {issue, hash}, url, body);
   }
   async function postBrief(state, body) {
     coordinator(state, 'coordinator');
@@ -254,10 +293,10 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     if (Buffer.byteLength(body) > 49152 || redact(body) !== body)
       throw Error('Public brief exceeds bounds or contains sensitive content');
     const hash = digest(body);
-    if (g.writes.some(w => w.kind === 'issue-brief' && w.outcome === 'confirmed' && w.payload.hash === hash)) return;
+    if (g.writes.some(w => w.kind === 'issue-brief' && w.outcome === 'confirmed')) return;
     const url = base(state) + '/issues/' + g.issue;
     if ((await api('GET', url)).state !== 'open') throw Error('Issue no longer open');
-    await write(state, 'issue-brief', {hash}, () => api('POST', url + '/comments', {body}));
+    await postComment(state, 'issue-brief', {hash}, url, body);
   }
   async function publishRound(state, head) {
     coordinator(state, 'coordinator');
@@ -284,13 +323,28 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     }
     const pr = await findPR(state);
     if (pr?.head?.sha !== head || pr.state !== 'open') throw Error('PR changed before review');
-    await write(state, 'review-comment', {round, head, hash}, () =>
-      api('POST', base(state) + '/issues/' + g.pr + '/comments', {body}));
+    await postComment(state, 'review-comment', {round, head, hash}, base(state) + '/issues/' + g.pr, body);
   }
   async function reconcileIntent(state){const g=initialize(state),intent=g.intent;if(!intent)return true;let confirmed=false;
     if(['issue-brief','review-comment','dispatch-plan'].includes(intent.kind)){
-      const comments=await list(base(state)+'/issues/'+(intent.kind==='review-comment'?g.pr:g.issue)+'/comments');
-      confirmed=comments.filter(c=>digest(c.body || '')===intent.payload.hash).length===1;
+      if (!validId(intent.commentId)) {
+        const {kind, payload} = intent;
+        const target = kind === 'review-comment' ? g.pr : payload.issue || g.issue;
+        const author = payload.author ?? await currentAuthor();
+        const expected = commentMarker(state, kind, payload);
+        const legacyReview = kind === 'review-comment' && !payload.marker;
+        // Older reviews identify the workflow via the containing PR.
+        if (legacyReview && !(await findPR(state))?.body?.includes(marker(state))) return false;
+        const comments = await list(base(state) + '/issues/' + target + '/comments');
+        const matches = comments.filter(c => {
+          const text = String(c.body || '').replaceAll('\r\n', '\n').trimEnd();
+          if (legacyReview) return text.startsWith('[CX reviewer] round ' + payload.round + '\n' + payload.head + '\n');
+          return text.endsWith('\n' + expected);
+        });
+        if (matches.length !== 1 || matches[0].user?.id !== author || !validId(matches[0].id)) return false;
+        intent.commentId = matches[0].id;
+      }
+      confirmed = true;
     }
     else if(intent.kind==='push')confirmed=(await remote(state))===intent.payload.head;
     else if(intent.kind==='draft-pr'){const pr=await findPR(state);confirmed=!!pr&&(pr.body||'').includes(marker(state))&&pr.head?.sha===intent.payload.head;}

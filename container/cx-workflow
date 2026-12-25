@@ -681,12 +681,12 @@ function recordGroup(state,pid,check=false) {
   const identity=pid&&parentDelivery.processIdentity(pid);
   state.active.group=identity&&check?{...identity,check}:identity;
 }
-async function execute(argv, {cwd, input = '', signal, timeout = 300000, timeoutMessage = 'Action runtime limit reached', onSpawn, onStdout, onInput, workflowId, check = false, outputLimit = LIMIT} = {}) {
+async function execute(argv, {cwd, input = '', signal, timeout = 300000, timeoutMessage = 'Action runtime limit reached', onSpawn, onStdout, onInput, workflowId, check = false, binary = false, outputLimit = LIMIT} = {}) {
   if(!Number.isSafeInteger(outputLimit)||outputLimit<1||outputLimit>NATIVE_STREAM_LIMIT)throw Error('Output limit must be bounded at 2 MiB or less');
   if(signal?.aborted)throw Error('Action interrupted; reconcile before recovery');
   return new Promise((resolve,reject)=>{
     const child = spawn(argv[0], argv.slice(1), {cwd, env:actionEnvironment(workflowId, check), detached:true, stdio:['pipe','pipe','pipe']});
-    let out = '', size = 0, failure, killTimer, terminatingAt;
+    let out = binary ? [] : '', size = 0, failure, killTimer, terminatingAt;
     const terminate = () => {
       if(terminatingAt)return;
       terminatingAt=Date.now();
@@ -700,7 +700,7 @@ async function execute(argv, {cwd, input = '', signal, timeout = 300000, timeout
     for(const stream of [child.stdout,child.stderr])stream.on('data',chunk=>{
       size+=typeof chunk==='string'?Buffer.byteLength(chunk):chunk.length;
       if(size>outputLimit){failure=Error('Action output limit reached ('+outputLimit+' bytes)');terminate();}
-      else if(stream===child.stdout||check){try{if(!failure)onStdout?.(chunk.toString());out+=chunk;}catch(error){failure=error;terminate();}}
+      else if(stream===child.stdout||check){try{if(!failure)onStdout?.(chunk.toString());if(binary)out.push(chunk);else out+=chunk;}catch(error){failure=error;terminate();}}
       // Never persist raw stderr/tool transcripts or credential-bearing errors.
     });
     try{onSpawn?.(child.pid,terminate);}catch{failure=Error('Cannot persist action identity');terminate();}
@@ -720,7 +720,7 @@ async function execute(argv, {cwd, input = '', signal, timeout = 300000, timeout
         }
       }catch(error){failure=Object.assign(error,{unreconciledGroup:true});}
       clearTimeout(killTimer);signal?.removeEventListener('abort',abort);
-      failure?reject(failure):resolve({code,out});
+      failure?reject(failure):resolve({code,out:binary?Buffer.concat(out):out});
     });
   });
 }

@@ -258,6 +258,7 @@ async function discovery() {
     fs.writeFileSync(dir + '/gh', `#!/bin/sh
 set -eu
 test "$GH_PROMPT_DISABLED" = 1
+if test "$7" = /user; then printf 'HTTP/2 200 OK\\n\\n{"id":17}'; exit; fi
 if test "\${BATCH:-}" = 1; then
   count=0
   test ! -f "$POST.$(echo "$7" | cut -d/ -f6)" || count=1
@@ -269,9 +270,9 @@ if test "\${BATCH:-}" = 1; then
       file="$POST.$(echo "$7" | cut -d/ -f6)"
       if test "$4" = POST; then
         test ! -f "$file"
-        cat > "$file"
+        sed 's/^{/{"id":51,"user":{"id":17},/' > "$file"
         if test "\${LOSE_REPLY:-}" = 1; then exit 1; fi
-        printf 'HTTP/2 201 OK\\n\\n{}'; exit
+        printf 'HTTP/2 201 OK\\n\\n{"id":51}'; exit
       fi
       printf 'HTTP/2 200 OK\\n\\n['
       if test -f "$file"; then cat "$file"; fi
@@ -290,13 +291,13 @@ if test "$4" = POST; then
         exit 1
       fi
       cat > "$POST.pr"; printf 'HTTP/2 201 OK\\n\\n{"number":34}'; exit;;
-    */issues/34/comments) cat >> "$POST.reviews"; echo >> "$POST.reviews"; printf 'HTTP/2 201 OK\\n\\n{}'; exit;;
+    */issues/34/comments) touch "$POST.reviews"; id=$(wc -l < "$POST.reviews"); cat >> "$POST.reviews"; echo >> "$POST.reviews"; printf 'HTTP/2 201 OK\\n\\n{"id":%s}' "$((100+id))"; exit;;
   esac
   test "$7" = /repos/org/example/issues/33/comments
   test ! -e "$POST"
-  cat > "$POST"
+  sed 's/^{/{"id":51,"user":{"id":17},/' > "$POST"
   if test "\${LOSE_REPLY:-}" = 1; then exit 1; fi
-  printf 'HTTP/2 201 OK\\n\\n{}'
+  printf 'HTTP/2 201 OK\\n\\n{"id":51}'
   exit
 fi
 test "$4" = GET
@@ -307,7 +308,7 @@ printf 'HTTP/2 200 OK\\n\\n'
 case "$7" in
 */pulls\\?*) if test -f "$POST.pr";then printf '[{"number":34,';cut -c2- "$POST.pr";printf ']';else echo '[]';fi;;
 */pulls/34) printf '{"number":34,"state":"open","draft":true,"head":{"sha":"%s","ref":"cx-workflow/33-improve-output","repo":{"full_name":"org/example"}},"base":{"ref":"trunk","sha":"${head}"},"body":' "$(cat "$POST.sha")"; node -p 'JSON.stringify(JSON.parse(require("fs").readFileSync(process.env.POST+".pr")).body)';echo '}';;
-*/issues/34/comments*) node -e 'let rows=process.env.MODE==="loop"?["Check spacing"]:[];try{rows.push(...require("fs").readFileSync(process.env.POST+".reviews","utf8").trim().split(String.fromCharCode(10)).map(x=>JSON.parse(x).body))}catch{} console.log(JSON.stringify(rows.map((body,id)=>({body,id}))))';;
+*/issues/34/comments*) node -e 'let rows=process.env.MODE==="loop"?["Check spacing"]:[];try{rows.push(...require("fs").readFileSync(process.env.POST+".reviews","utf8").trim().split(String.fromCharCode(10)).map(x=>JSON.parse(x).body))}catch{} console.log(JSON.stringify(rows.map((body,id)=>({body,id:100+id}))))';;
 */pulls/34/*|*/statuses*|*/reviews*) echo '[]';;
 */status) printf '{"sha":"%s"}' "$(cat "$POST.sha")";;
 */check-runs*) result=success
@@ -517,6 +518,18 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
           ['needs-recovery', 'pending', 'pending']);
         const recovered = JSON.parse(fs.readFileSync(childFile));
         assert.equal(recovered.status, 'interrupted');
+        const discussion = env.POST + '.' + recovered.brief.github.issue;
+        const savedPlan = fs.readFileSync(discussion);
+        const old = {id:72,user:{id:17},body:'Old \\u0060 brief\n<!-- cx-brief:' + reserved + ' -->'};
+        fs.writeFileSync(discussion,JSON.stringify(old));
+        recovered.github.intent = {kind:'issue-brief',id:'legacy',payload:{hash:'unmatched'}};
+        fs.writeFileSync(childFile,JSON.stringify(recovered));
+        execFileSync(process.execPath,[workflow,'batch-control',pending,'stopped','recover',reserved,'--reconciled'],
+          {cwd:dir,env,stdio:'pipe',timeout:15000});
+        assert.equal(JSON.parse(fs.readFileSync(childFile)).github.writes.at(-1).commentId,72);
+        assert.deepEqual(JSON.parse(fs.readFileSync(discussion)),old);
+        fs.writeFileSync(discussion,savedPlan);
+        recovered.github.intent = null;
         recovered.status = 'failed';
         fs.writeFileSync(childFile, JSON.stringify(recovered));
         const dispatched = launch('--resume', pending);
@@ -968,21 +981,63 @@ async function interruptedComment() {
   const {createBackend} = require('../container/cx-workflow-github.cjs');
   const state = {id:'fixture',authorizedAt:'now',coordinator:'session',active:{phase:'review'},
     preset:{authored:true},revision:1,brief:{github:{repository:'org/example',issue:33,branch:'fixture'}}};
+  const {publicBrief} = require('../container/cx-workflow-issue.cjs');
+  const brief = publicBrief({...state,preset:{plan:initial},brief:{objective:'````example',acceptance:[]}});
+  assert.ok(brief.includes('\n`````json\n') && !brief.includes('\\u0060'));
+  const {ghTransport,parseResponse} = require('../container/cx-workflow-github.cjs');
+  const gzip = text => Buffer.concat([Buffer.from('HTTP/2 200 OK\r\nContent-Encoding: gzip\r\n\r\n'),
+    require('node:zlib').gzipSync(text)]);
+  const payload = {title:'\\u0060',body:'\\u00XX `x`'};
+  const transport = ghTransport(async (argv,opts) => {
+    assert.ok(opts.binary && argv.includes('Accept-Encoding: gzip'));
+    return {code:0,out:gzip(JSON.stringify(payload))};
+  });
+  assert.deepEqual((await transport('GET','/issues/1')).body,payload);
+  assert.throws(()=>parseResponse(gzip('x'.repeat(262145))),/oversized/);
+  const saved = [];
+  const direct = createBackend({save(s){if(s.github.intent?.commentId)saved.push(s.github.intent.commentId);},
+    journal(){}, async request(method,url,data) {
+      if(method==='POST'){
+        assert.ok(data.body.includes('`'));
+        return {status:201,body:{id:51+saved.length,body:data.body.replaceAll('\\u0060','\\`')}};
+      }
+      assert.ok(!url.includes('/comments'));
+      return {status:200,body:{id:17,state:'open',head:{sha:'abc'}}};
+    }});
+  const fresh = structuredClone(state);
+  direct.initialize(fresh);
+  await direct.postBrief(fresh,brief);
+  fresh.preset = {posted:true,rounds:1};
+  fresh.github.pr = 34;
+  await direct.postReview(fresh,{head:'abc',round:1,body:'[CX reviewer] round 1\nabc\n`code` \\u0060'});
+  fresh.plan = [{issue:44}];
+  await direct.postDispatchPlan(fresh,44,'`plan` \\u0060\n<!-- cx-batch:fixture -->');
+  assert.deepEqual(saved,[51,52,53]);
+  assert.deepEqual(fresh.github.writes.map(w=>w.commentId),saved);
   const events = [], comments = [];
   const backend = createBackend({save(){},journal(_, kind){events.push(kind);},
     async request(method,url,body) {
       if(method === 'POST'){
-        comments.push(body);
+        comments.push({...body,id:comments.length+1,user:{id:17},body:body.body.replaceAll('\\u0060','\\`')});
         throw Error('connection lost after write');
       }
-      return {status:200,body:url.includes('comments') ? comments : {state:'open',head:{sha:'abc'}}};
+      return {status:200,body:url === '/user' ? {id:17} : url.includes('comments') ? comments : {state:'open',head:{sha:'abc'}}};
     }});
   backend.initialize(state);
-  await assert.rejects(backend.postBrief(state,'public plan'),/unknown/);
+  await assert.rejects(backend.postBrief(state,'public `plan` \\u0060\n<!-- cx-brief:fixture -->'),/unknown/);
   assert.equal(state.github.intent.kind,'issue-brief');
-  await assert.rejects(backend.postBrief(state,'public plan'),/Unresolved/);
+  await assert.rejects(backend.postBrief(state,'public `plan` \\u0060\n<!-- cx-brief:fixture -->'),/Unresolved/);
+  const first = comments[0];
+  comments.push(first);
+  assert.equal(await backend.reconcileIntent(state),false);
+  comments.pop();
+  first.user.id = 18;
+  assert.equal(await backend.reconcileIntent(state),false);
+  first.user.id = 17;
+  state.github.intent.payload = {hash:state.github.intent.payload.hash};
   assert.equal(await backend.reconcileIntent(state),true);
-  await backend.postBrief(state,'public plan');
+  assert.equal(state.github.writes[0].commentId,1);
+  await backend.postBrief(state,'public `plan` \\u0060\n<!-- cx-brief:fixture -->');
   assert.equal(comments.length,1);
   assert.deepEqual(events,['github-write-intent','github-write-confirmed']);
   await assert.rejects(backend.postBrief(state,'x'.repeat(49153)),/bounds/);

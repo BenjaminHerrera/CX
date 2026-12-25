@@ -70,7 +70,7 @@ function parseIssue(args, batch = false) {
 }
 
 function run(cwd, argv, input = '') {
-  const result = spawnSync(argv[0], argv.slice(1), {cwd, input, encoding: 'utf8', timeout: 30000,
+  const result = spawnSync(argv[0], argv.slice(1), {cwd, input, encoding: argv[0] === 'gh' ? null : 'utf8', timeout: 30000,
     killSignal: 'SIGKILL', maxBuffer: 256 * 1024, env: {...process.env, GH_PROMPT_DISABLED: '1',
       GH_HOST: 'github.com', GIT_TERMINAL_PROMPT: '0', GIT_SSH_COMMAND: 'ssh -o BatchMode=yes'}});
   if (result.error || result.signal) throw Error('Failed or oversized ' + argv[0] + ' discovery response');
@@ -275,10 +275,15 @@ function publicBrief(state) {
     const line = value.replace(/\s+/g, ' ').replace(/[<>&`*_\[\]\\]/g, '\\$&');
     return '- **' + label + '** — ' + (line.length > 400 ? line.slice(0, 399) + '…' : line);
   }).join('\n');
-  const render = indent => '### CX Issue Brief\n\n' + summary +
-    '\n\n<details>\n<summary>Full brief (JSON)</summary>\n\n```json\n' +
-    JSON.stringify(data, null, indent).replaceAll('`', '\\u0060') +
-    '\n```\n\n</details>\n<!-- cx-brief:' + state.id + ' -->';
+  const render = indent => {
+    const json = JSON.stringify(data, null, indent);
+    let width = 3;
+    for (const run of json.matchAll(/`+/g)) width = Math.max(width, run[0].length + 1);
+    const fence = '`'.repeat(width);
+    return '### CX Issue Brief\n\n' + summary +
+      '\n\n<details>\n<summary>Full brief (JSON)</summary>\n\n' + fence + 'json\n' +
+      json + '\n' + fence + '\n\n</details>\n<!-- cx-brief:' + state.id + ' -->';
+  };
   const body = render(2);
   if (Buffer.byteLength(body) <= 49152) return body;
   const compact = render(0);
