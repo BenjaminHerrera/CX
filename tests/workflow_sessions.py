@@ -538,6 +538,26 @@ os.read(0, 1)
                 self.assertEqual(run.call_args_list[3].args[0][-2:], ['--after-recovery', B])
                 self.assertEqual(run.call_args_list[2].args[0][-3:], ['recover', B, '--reconciled'])
 
+    def test_recovery_that_finishes_a_cancellation_accepts_the_ended_service(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.registry(directory)
+            state = Path(directory)/'workflows'/B/'state.json'
+            state.parent.mkdir(parents=True, exist_ok=True)
+            inspect = SimpleNamespace(returncode=0, stdout='a'*32+' true')
+            gone = SimpleNamespace(returncode=1, stdout='', stderr='container is not running')
+            for status, accepted in (('cancelled', True), ('completed', True), ('ready', False), ('needs-recovery', False), (None, False)):
+                state.unlink(missing_ok=True)
+                if status:
+                    state.write_text(json.dumps(dict(id=B, status=status)))
+                    state.chmod(0o600)
+                with self.subTest(status=status), patch.dict(os.environ, CX_WORKFLOW_HOST_STORE=directory), \
+                        patch.object(host.subprocess, 'run', side_effect=[inspect, SimpleNamespace(returncode=0, stdout=''), gone]):
+                    if accepted:
+                        self.assertEqual(host.control(directory, 'recover', B, reconciled=True), 0)
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'Workflow control failed'):
+                            host.control(directory, 'recover', B, reconciled=True)
+
     def test_unknown_workflow_id_reports_the_project_registry(self):
         with tempfile.TemporaryDirectory() as directory:
             with patch.object(host.subprocess, 'run') as run:

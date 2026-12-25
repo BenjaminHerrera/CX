@@ -532,7 +532,7 @@ function foreignConsumer(state) {
 }
 function requireLocalConsumer(state) {
   if (foreignConsumer(state))
-    throw Error('Consumer ownership is unverified in this PID namespace. Check cx workflows status '+state.id+' on the host');
+    throw Error('This workflow runs in another container (PID namespace). On the host, check cx workflows status '+state.id);
 }
 // /proc/PID/stat stays readable for non-dumpable processes.
 // Stale lock removal requires recovery.lock. A live short-lived writer (revision, resume,
@@ -2729,7 +2729,7 @@ async function main(args, dispatch, stoppedBatch) {
         atomic(control,{action:command});
         if (foreign) {
           console.log(JSON.stringify({id,pending:true,
-            message:command+' queued in another PID namespace. The result is unconfirmed. On the host use cx workflows '+command+' '+id+' and check cx workflows status '+id}));
+            message:command+' is queued. This workflow runs in another container, so the result is unconfirmed. On the host, use cx workflows '+command+' '+id+' and check cx workflows status '+id}));
           return;
         }
         if(!fs.existsSync(control)||liveConsumer(lock,read(id))){

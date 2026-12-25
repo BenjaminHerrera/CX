@@ -581,6 +581,15 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
                            stop_leftovers, container=row['container'])
 
 
+def ended(workflow):
+    store = os.environ.get('CX_WORKFLOW_HOST_STORE')
+    try:
+        state = json.loads(read_regular(Path(store)/'workflows'/workflow/'state.json', 8*1024*1024))
+        return state['id'] == workflow and state['status'] in ('completed', 'cancelled')
+    except (OSError, TypeError, ValueError, KeyError, RecursionError):
+        return False
+
+
 def execute_control(prefix, operation, workflow, reconciled, cleanup_only, abandon_native,
                     stop_leftovers, candidate=None, container=None, resume=False):
     command = prefix + [operation, workflow]
@@ -635,7 +644,12 @@ def execute_control(prefix, operation, workflow, reconciled, cleanup_only, aband
             receipt.update(alreadyRunning=True, status=response['status'])
         print(json.dumps(receipt))
     if container and operation == 'recover' and not cleanup_only:
-        run_control(['docker', 'exec', container, 'node', '/usr/local/bin/cx-workflow-service.cjs', '--after-recovery', workflow])
+        try:
+            run_control(['docker', 'exec', container, 'node', '/usr/local/bin/cx-workflow-service.cjs', '--after-recovery', workflow])
+        except ValueError:
+            # A recovery that finishes a cancellation also ends the service.
+            if not ended(workflow):
+                raise
     return 0
 
 
