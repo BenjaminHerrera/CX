@@ -675,10 +675,16 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
         assert.equal(child.corrections,0);
         fs.writeFileSync(path.join(dir,'SPEC.md'),'upstream');
         git('commit','-qam','Upstream');
+        child.accepted=child.github.review=child.github.mergeRequest={head:child.currentHead};
+        child.checks=[{head:child.currentHead,code:0}];
         child.github.snapshot.base = git('commit-tree','HEAD^{tree}','-p',sibling,'-m','Conflict');
         await runtime.catchUp(child,undefined,fetch);
         assert.equal(child.next,'implement');
         assert.equal(child.dispatch.corrections,1);
+        assert.equal(child.accepted,null);
+        assert.equal(child.github.review,null);
+        assert.equal(child.github.mergeRequest,undefined);
+        assert.deepEqual(child.checks,[]);
         assert.equal(local('status','--porcelain'),'');
         delete process.env.CX_WORKFLOW_HOME;
       } finally { fs.rmSync(store,{recursive:true,force:true}); }

@@ -2688,7 +2688,7 @@ async function main(args, dispatch) {
       if(state.active)throw Error('Interrupted action requires explicit recovery');
       if(!['paused','waiting-for-user'].includes(state.status))throw Error('Workflow cannot resume');
       if(state.next==='implement')assertImplementationDispatch(state);
-      state.status=state.runLimitPause || 'ready';
+      state.status=state.runLimitPause || (state.wait ? 'waiting' : 'ready');
       if (state.runLimitPause) { delete state.runLimitPause; delete state.error; }
       delete state.requestedControl;save(state);
     } finally {fs.unlinkSync(lock);}

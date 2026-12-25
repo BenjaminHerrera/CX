@@ -14,7 +14,7 @@ function fixture({existing=true,head=a,requestMerge,checkpoint}={}){
  async function request(method,url,body){world.requests.push({method,url,body});if(world.fail&&(!world.fail.method||method===world.fail.method)&&url.includes(world.fail.path))return response(world.fail.status,world.fail.body===undefined?{}:world.fail.body);const pathname=url.split('?')[0];
   if(method!=='GET')assert(world.saves.at(-1).github.intent,'write must be durable before transport');
   if(method==='GET'){
-   if(pathname.endsWith('/git/ref/heads/feature%2Ftask'))return world.remote?response(200,{object:{sha:world.remote}}):response(404,{});
+   if(pathname.endsWith('/git/ref/heads/'+encodeURIComponent(state.brief.github.branch)))return world.remote?response(200,{object:{sha:world.remote}}):response(404,{});
    if(pathname.endsWith('/branches/main/protection'))return response(200,{required_pull_request_reviews:{required_approving_review_count:world.approvals},required_status_checks:{checks:[{context:'ci',app_id:world.requiredApp}]}});
    if(pathname.endsWith('/rules/branches/main'))return response(200,[{type:'required_status_checks',parameters:{required_status_checks:[{context:'ci',integration_id:world.requiredApp}]}},...(world.queue?[{type:'merge_queue'}]:[])]);
    if(pathname==='/repos/owner/repo')return response(200,{default_branch:'main'});
@@ -26,7 +26,7 @@ function fixture({existing=true,head=a,requestMerge,checkpoint}={}){
    if(pathname.endsWith('/actions/runs/50/jobs'))return response(200,{jobs:[{id:101,name:'ci',head_sha:world.remote,run_id:50,status:'completed',conclusion:'success',...world.job}]});
    if(pathname.endsWith('/check-runs'))return response(200,{check_runs:[{id:100,name:'ci',app:{id:world.checkApp},head_sha:world.remote,status:world.checkStatus,conclusion:world.checkConclusion,started_at:'2026-01-01T00:00:00Z'}]});
    if(pathname.endsWith('/actions/runs'))return response(200,{workflow_runs:[...(world.withPush?[{id:51,workflow_id:1,event:"push",head_sha:world.remote,status:"completed",conclusion:"success"}]:[]),{id:50,workflow_id:1,event:world.event||"pull_request",run_attempt:world.attempt,head_sha:world.remote,status:world.runStatus,conclusion:world.runConclusion}]});
-   if(pathname.endsWith('/pulls/7'))return response(200,{number:7,node_id:'PR_fixture',html_url:'https://github.com/owner/repo/pull/7',head:{sha:world.prHeads?.shift()??world.remote,ref:'feature/task',repo:{full_name:'owner/repo'}},base:{ref:'main',sha:world.merged?(world.commit||c):(world.prBase||b)},body:world.body,title:world.title,draft:world.draft,state:world.merged?'closed':'open',merged:world.merged,merge_commit_sha:world.merged?(world.commit||c):null,mergeable_state:world.mergeable??(world.strict && (world.tip||b)!==(world.includesTip||world.prBase||b)?'behind':'clean')});
+   if(pathname.endsWith('/pulls/'+(state.brief.github.pr||7)))return response(200,{number:state.brief.github.pr||7,node_id:'PR_fixture',html_url:'https://github.com/owner/repo/pull/'+(state.brief.github.pr||7),head:{sha:world.prHeads?.shift()??world.remote,ref:state.brief.github.branch,repo:{full_name:'owner/repo'}},base:{ref:'main',sha:world.merged?(world.commit||c):(world.prBase||b)},body:world.body,title:world.title,draft:world.draft,state:world.merged?'closed':'open',merged:world.merged,merge_commit_sha:world.merged?(world.commit||c):null,mergeable_state:world.mergeable??(world.strict && (world.tip||b)!==(world.includesTip||world.prBase||b)?'behind':'clean')});
    if(pathname.endsWith('/pulls'))return response(200,world.pr?[{number:7,body:world.body}]:[]);
    if(pathname.endsWith('/issues/25'))return response(200,{state:world.issueClosed?'closed':'open'});
    if(pathname.includes('/merge-async/')){if(world.async==='merged')world.merged=true;return response(200,{status:world.async,details:{uuid,expected_head_sha:world.remote,bypass_rules:world.bypassRules===true}});}
@@ -181,6 +181,112 @@ if(require.main===module)(async()=>{
 // Simulated owners and their children must use only the fixture's workflow bindings.
 for(const key of Object.keys(process.env))if(key.startsWith('CX_WORKFLOW_'))delete process.env[key];
 const args=process.argv.slice(2);if(args.length){assert(args.length===2&&args[0]==='--group'&&['baseline','write-crash','merge-crash'].includes(args[1]),'Usage: node tests/workflow-github.cjs [--group baseline|write-crash|merge-crash]');selectedGroup=args[1];}
+await test('batch resume catches up two persisted behind PRs against successive real tips',async()=>{
+ const fs=require('node:fs'),path=require('node:path'),{execFileSync}=require('node:child_process');
+ const github=require('../container/cx-workflow-github.cjs'),entry=require.resolve('../container/cx-workflow');
+ const previous=require.cache[entry],env={...process.env},log=console.log;
+ const home=fs.mkdtempSync(path.join(process.env.CX_TEST_TMP||require('node:os').tmpdir(),'cx-resume-'));
+ const repo=path.join(home,'repo'),store=path.join(home,'store'),id=randomUUID();
+ const git=(...args)=>execFileSync('git',args,{cwd:repo,encoding:'utf8'}).trim();
+ const file=key=>path.join(store,key,'state.json');
+ const children=new Map();
+ try{
+  fs.mkdirSync(repo);
+  git('init','-q');git('config','user.name','Fixture');git('config','user.email','fixture@example.invalid');
+  git('remote','add','origin','https://github.com/owner/repo.git');
+  git('commit','--allow-empty','-qm','Base');
+  const base=git('rev-parse','HEAD');
+  let tip=git('commit-tree','HEAD^{tree}','-p',base,'-m','External merge');
+  const realGit=execFileSync('sh',['-c','command -v git'],{encoding:'utf8'}).trim();
+  fs.writeFileSync(path.join(home,'git'),`#!/bin/sh
+case " $* " in
+ *" fetch "*) exit 0;;
+ *" push "*) exit 42;;
+ *) exec "${realGit}" "$@";;
+esac`,{mode:0o755});
+  fs.writeFileSync(path.join(home,'codex'),`#!/usr/bin/env node
+const head=require('node:child_process').execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim();
+process.stdin.resume();process.stdin.on('end',()=>{
+console.log(JSON.stringify({type:'thread.started',thread_id:'${uuid}'}));
+console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:JSON.stringify({action:'approve',head,summary:'Reviewed',feedback:'',completeIssue:false})}}));
+});`,{mode:0o755});
+  process.env.PATH=home+path.delimiter+env.PATH;
+  process.env.CX_AGENT='codex';process.env.CX_WORKFLOW_HOME=store;
+  execFileSync(path.join(home,'codex'),[],{cwd:repo,input:''});
+  // Bind the existing in-memory GitHub transport to each resumed child.
+  github.createBackend=options=>{
+   if(!options.requestMerge)return createBackend(options);
+   let f;
+   const backend=createBackend({...options,request:async(method,url,body)=>{
+    const {world}=f;
+    world.tip=tip;
+    if(method==='PUT'){
+     const saved=JSON.parse(fs.readFileSync(file(f.state.id)));
+     assert.equal(saved.accepted.github.head,body.sha);
+     assert.equal(saved.github.snapshot.checks.successful,true);
+     assert.equal(git('rev-parse',body.sha+'^2'),tip);
+     world.commit=git('commit-tree',body.sha+'^{tree}','-p',tip,'-p',body.sha,'-m','Batch merge');
+     tip=world.commit;
+    }
+    return f.request(method,url,body);
+   },save(state){options.save(state);f.world.saves=[structuredClone(state)];},
+   execute:async args=>{
+    assert(args.includes('push'));
+    const state=JSON.parse(fs.readFileSync(file(f.state.id)));
+    const head=state.github.intent.payload.head;
+    assert.deepEqual(state.checks,[{name:'local',head,code:0}]);
+    assert.equal(args.at(-1),head+':refs/heads/'+state.github.branch);
+    Object.assign(f.world,{remote:head,local:head,includesTip:tip});
+    f.world.pushes++;
+    return {code:0};
+   }});
+   return {...backend,initialize(state){f=children.get(state.id);return backend.initialize(state);}};
+  };
+  delete require.cache[entry];
+  const runtime=require(entry);
+  const batch={id,identity:runtime.captureIdentity('codex'),brief:{repository:repo,platform:'codex'},
+   status:'finished',github:{repository:'owner/repo'},plan:[]};
+  for(const issue of [25,26]){
+   const head=git('commit-tree',base+'^{tree}','-p',base,'-m','Implementation '+issue);
+   const worktree=path.join(home,String(issue));
+   git('worktree','add','-q','-b','feature/task-'+issue,worktree,head);
+   const f=fixture({head}),{state,world}=f;
+   children.set(state.id,f);
+   Object.assign(world,{tip:base,prBase:base,strict:true});
+   Object.assign(state,{base,worktree,batchId:id,identity:batch.identity,status:'waiting',active:null,next:'review',corrections:0});
+   Object.assign(state.brief.github,{issue,pr:issue+10,branch:'feature/task-'+issue});
+   Object.assign(state.brief,{repository:repo,platform:'codex',watch:['file','--path',path.join(repo,'.git','HEAD')],
+    checks:[{name:'local',argv:['git','rev-parse','--verify','HEAD^2']}]});
+   await f.backend.reconcile(state);
+   state.github.staleBase=base;
+   state.github.snapshot.mergeable='behind';
+   state.github.review=state.accepted={head,coordinator:uuid};
+   fs.mkdirSync(path.dirname(file(state.id)),{recursive:true,mode:0o700});
+   fixtureAtomic(file(state.id),state);
+   batch.plan.push({issue,workflowId:state.id,outcome:'waiting',dependencies:[],overlaps:[]});
+  }
+  const batchFile=file('batches/'+id);
+  fs.mkdirSync(path.dirname(batchFile),{recursive:true,mode:0o700});
+  fixtureAtomic(batchFile,batch);
+  console.log=()=>{};
+  await runtime.main(['issues','--resume',id,'--authorize']);
+  for(const [key,{world}] of children){
+   const state=JSON.parse(fs.readFileSync(file(key)));
+   assert.equal(state.status,'completed',state.error||JSON.stringify(JSON.parse(fs.readFileSync(batchFile)).plan));
+   assert.equal(state.github.merge.head,world.remote);
+   assert.equal(state.github.catchUps,1);
+   assert.equal(state.corrections,0);
+   assert.equal(world.prBase,base);
+   assert.equal(world.pushes,1);
+   assert(world.requests.some(r=>r.url.includes(world.remote+'/check-runs')));
+   assert.deepEqual(world.requests.filter(r=>r.method==='PUT').map(r=>r.body.sha),[world.remote]);
+  }
+ }finally{
+  console.log=log;github.createBackend=createBackend;require.cache[entry]=previous;
+  for(const key of Object.keys(process.env))delete process.env[key];
+  Object.assign(process.env,env);fs.rmSync(home,{recursive:true,force:true});
+ }
+});
 await test('mergeability waits record missing reviews and checks, then refresh without new evidence',async()=>{
  for(const mergeable of ['unstable','blocked','unknown','behind']){
   const f=fixture();
@@ -865,11 +971,32 @@ const fs=require('node:fs');let input='';process.stdin.on('data',x=>input+=x);pr
  process.env.PATH=bin+path.delimiter+process.env.PATH;
  // Fail closed if this temporary directory cannot execute fixtures; never fall through to a real CLI.
  const guard=spawnSync(path.join(bin,'codex'),[],{input:'',encoding:'utf8'});assert.equal(guard.status,0,guard.error?.message||guard.signal||guard.stderr);fs.unlinkSync(process.env.CX_TEST_NATIVE_CALLS);
+ if(mode==='quiet-pause'){
+  await f.backend.reconcile(f.state);
+  f.state.waitReason='Required check ci';
+  runtime.trackWait(f.state,Date.now()-1000000);
+  runtime.trackWait(f.state);
+ }
  fs.writeFileSync(stateFile,JSON.stringify(f.state));started=true;const first=running=runtime.run(f.state.id);
  if(quiet){
   for(let i=0;i<500;i++){await new Promise(r=>setTimeout(r,10));if(JSON.parse(fs.readFileSync(stateFile)).github?.snapshot)break;}
   const action=mode==='quiet-pause'?'pause':'cancel';await runtime.main([action,f.state.id]);const stopped=await bounded(first,'quiet control');running=null;
-  assert.equal(stopped.status,action==='pause'?'paused':'cancelled');assert(!fs.existsSync(path.join(stateDirectory,'control.json')));assert(!fs.existsSync(process.env.CX_TEST_NATIVE_CALLS));continue;
+  assert.equal(stopped.status,action==='pause'?'paused':'cancelled');assert(!fs.existsSync(path.join(stateDirectory,'control.json')));assert(!fs.existsSync(process.env.CX_TEST_NATIVE_CALLS));
+  if(mode==='quiet-pause'){
+   const log=console.log;
+   try{
+    console.log=()=>{};
+    running=runtime.main(['resume',f.state.id]);
+    const read=()=>JSON.parse(fs.readFileSync(stateFile));
+    await waitFor(()=>read().consumer && read().watcher,'resumed consumer');
+    assert.equal(read().status,'waiting');
+    assert.deepEqual(read().wait,f.state.wait);
+    await runtime.main(['pause',f.state.id]);
+    await bounded(running,'pause resumed wait');running=null;
+    assert.deepEqual(read().wait,f.state.wait);
+   }finally{console.log=log;}
+  }
+  continue;
  }
  for(let i=0;i<500;i++){await new Promise(r=>setTimeout(r,10));const current=JSON.parse(fs.readFileSync(stateFile));if(current.github?.intent?.request&&!current.active)break;}
  let current=JSON.parse(fs.readFileSync(stateFile));assert(current.github.intent.request);assert.equal(current.active,null);assert.equal(fs.readFileSync(process.env.CX_TEST_NATIVE_CALLS,'utf8').split('role coordinator.').length-1,1);
