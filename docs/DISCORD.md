@@ -8,8 +8,9 @@ Use your CX conversations from Discord. You run your own bot on the computer
 where CX is installed. Your files, accounts and assistants stay there, and the
 bot answers only you.
 
-Each open conversation has its own channel. A **menu** channel lists all
-conversations of the projects you allow.
+Each open conversation has its own channel. The **🔒-menu** channel lists all
+conversations of the projects you allow. A lock marks the channels that always
+stay.
 
 > **What Discord can see.** Your messages, the replies and any code in them pass
 > through Discord and are stored there, and so are the folder names of your projects
@@ -189,7 +190,7 @@ conversation for good, use the menu.
 ## 🤖 Follow Issue Workflows
 
 Use `/workflow 42`, or ask the assistant to implement the issue with
-`cx-workflow`. The **workflows** channel has one card per issue with the state, the
+`cx-workflow`. The **🔒-workflows** channel has one card per issue with the state, the
 pull request and the time. **Pause** and **Cancel** control the workflow. The bot
 creates this channel with the first workflow, and it never expires.
 

@@ -964,6 +964,20 @@ class Menu(Case):
         await self.begin()
         await self.until(lambda: json.loads((self.home / 'rows.json').read_text())[0]['name'] == 'After the change')
 
+    async def test_fixed_channels_have_a_lock(self):
+        bot = await self.begin()
+        menu, board = bot.store.state['menu'], await bot.board()
+        self.assertEqual([self.discord.channels[c]['name'] for c in (menu, board)], ['🔒-menu', '🔒-workflows'])
+        await self.end(bot)
+        self.discord.channels[menu]['name'], self.discord.channels[board]['name'] = 'menu', 'my-own-name'
+        for name in ('menu', 'board'):  # An installation that lost its state finds the old channel.
+            bot.store.state[name] = None if name == 'menu' else board
+        bot.store.save()
+        bot = await self.begin()
+        await self.until(lambda: self.discord.channels[menu]['name'] == '🔒-menu')
+        self.assertEqual((bot.store.state['menu'], self.discord.channels[board]['name']), (menu, 'my-own-name'))
+        self.assertEqual(sum(c['type'] == 0 for c in self.discord.channels.values()), 2)
+
     async def test_menu_pages(self):
         identities = [str(uuid.UUID(int=index + 1)) for index in range(14)]
         self.rows(*(dict(id=identity, name=f'Talk {index}.', updated=5000 - index) for index, identity in enumerate(identities)))
@@ -1305,7 +1319,7 @@ class Handover(Case):
         (self.home / 'workflows.json').write_text(json.dumps([item]))
         await bot.poll_workflows()
         board = bot.store.state['board']
-        self.assertEqual((self.discord.channels[board]['name'], self.discord.channels[board]['parent_id']), ('workflows', bot.store.state['category']))
+        self.assertEqual((self.discord.channels[board]['name'], self.discord.channels[board]['parent_id']), ('🔒-workflows', bot.store.state['category']))
         card = next(m for m in self.discord.messages[board] if m.get('embeds') and m['embeds'][0].get('title'))
         self.assertIn('Issue #42', card['embeds'][0]['title'])
         self.assertIn('Writing the change', card['embeds'][0]['description'])

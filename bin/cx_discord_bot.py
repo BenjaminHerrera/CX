@@ -27,7 +27,9 @@ from cx_discord_net import DiscordError, Fatal, RateLimited, Uncertain
 from cx_workflows import displayed_claims
 
 EPHEMERAL, SILENT, NO_PREVIEW = 1 << 6, 1 << 12, 1 << 2
-CATEGORY, MENU, BOARD = 'CX', 'menu', 'workflows'
+CATEGORY = 'CX'
+MENU, BOARD = '🔒-menu', '🔒-workflows'  # The lock marks channels that never expire.
+PLAIN = {'menu': MENU, 'workflows': BOARD}  # Names from an earlier version
 EXPIRY = 7 * 86400
 SLOTS = 48                 # 50 channels per category, minus the menu and the workflows
 IDLE_CLOSE = 600
@@ -939,7 +941,7 @@ class Bot:
                 state['category'] = mine['id']
                 self.store.save()
             if state.get('menu') not in channels:
-                mine = next((item for item in channels.values() if item.get('parent_id') == state['category'] and item['name'] == MENU), None)
+                mine = next((item for item in channels.values() if item.get('parent_id') == state['category'] and PLAIN.get(item['name'], item['name']) == MENU), None)
                 if not mine:
                     mine = await self.create_channel(dict(name=MENU, type=0, parent_id=state['category'], position=0,
                                                           topic='Your CX conversations. Pick one to open it, or start a new one.'))
@@ -947,8 +949,12 @@ class Bot:
                 self.store.save()
             if state.get('board') not in channels:
                 self.drop_board()
-                mine = next((item for item in channels.values() if item.get('parent_id') == state['category'] and item['name'] == BOARD), None)
+                mine = next((item for item in channels.values() if item.get('parent_id') == state['category'] and PLAIN.get(item['name'], item['name']) == BOARD), None)
                 state['board'] = mine['id'] if mine else None  # Created with the first workflow.
+            for identity in (state['menu'], state.get('board')):
+                name = PLAIN.get((channels.get(identity) or {}).get('name'))
+                if name:  # A name that the owner chose stays.
+                    self.spawn(self.patiently(lambda identity=identity, name=name: self.rest.request('PATCH', f'/channels/{identity}', dict(name=name)), True))
             await self.tidy_menu()
             for channel, record in list(state['channels'].items()):
                 if channel not in channels:
