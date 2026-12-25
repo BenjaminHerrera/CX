@@ -13,10 +13,11 @@ regular merge when requirements pass, full issue closure and session archive.
 Discussion alone never authorizes execution.
 
 For “Implement #40, #41 and #42 with cx-workflow”, run
-`cx-workflow issues 40 41 42 --authorize --background`. Add `--parallel`
-only for an explicit “in parallel” request. Parallel batches default to two
-concurrent independent workflows. Use `--dry-run` to post only the public dispatch plan on
-each issue. Shared modifiers apply to every preset. Return the batch ID for
+`cx-workflow issues 40 41 42 --authorize --background`. Issues run one at a
+time by default. Add `--parallel` only for an explicit “in parallel” request.
+Parallel batches default to two concurrent independent workflows. Use
+`--dry-run` to post only the public dispatch plan on each issue. Shared
+modifiers apply to every preset. Return the batch ID for
 host `cx workflows list --batch ID` or `cx workflows watch --batch ID`.
 After interruption, inspect and reconcile ownership before using
 `cx-workflow issues --resume ID --authorize --background`. For requested delivery to an eligible
