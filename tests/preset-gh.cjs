@@ -78,6 +78,7 @@ module.exports = function presetGh(base) {
         return list([{type:'required_status_checks', parameters:{required_status_checks:[{context:'unit'}]}}]);
 
     const comments = fs.existsSync(file) ? [JSON.parse(read(file))] : [];
+    if (!batch && post && !comments.length) comments.push({body:'allow deploy and merge'});
     if (!batch && !post) {
         comments.unshift(...Array.from({length:11}, (_, id) => ({id:id + 1,
             body:id === 10 ? String.raw`allow deploy and merge \u0060 \u00XX` : 'Earlier comment'})));
