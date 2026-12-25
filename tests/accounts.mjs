@@ -16,6 +16,7 @@ Object.assign(env,{HOME:home,CX_DATA_HOME:data,PATH:`${bin}:${process.env.PATH}`
 fs.writeFileSync(path.join(bin,'docker'),`#!/usr/bin/env node
 const fs=require('node:fs');const args=process.argv.slice(2);
 fs.appendFileSync(process.env.CX_TEST_LOG,JSON.stringify(args)+'\\n');
+if(args.includes('--cx-workflow-control')&&args.includes('issues'))console.error('Batch 11111111-1111-4111-8111-111111111111');
 if(args[0]==='ps'){
   if(process.env.CX_TEST_DOCKER_PS_FAIL)process.exit(1);
   if(process.env.CX_TEST_CONTAINER_STATE)console.log('a'.repeat(64));
@@ -59,6 +60,31 @@ check('issue launcher selects managed CLI and preserves preset arguments',()=>{
   assert.ok(docker.includes('CX_AGENT=codex'));
   assert.deepEqual(docker.slice(docker.indexOf('--cx-workflow-control')),
     ['--cx-workflow-control','issue','--project','/workspace/main','33','--cli','codex','--check','unit=echo test','--authorize','--background']);
+  clear();
+});
+check('batch launcher detaches the host, resumes in the same project and renders totals',()=>{
+  const id='11111111-1111-4111-8111-111111111111',child='22222222-2222-4222-8222-222222222222';
+  const args=['workflows','issues','--project',project,'--cli','codex','--account','alpha'];
+  const started=ok([...args,'40','41','--background','--authorize']);
+  assert.equal(JSON.parse(started.stdout).id,id);
+  const docker=last();
+  assert.ok(docker.includes('CX_AGENT=codex'));
+  assert.deepEqual(docker.slice(docker.indexOf('--cx-workflow-control')),
+    ['--cx-workflow-control','issues','--project','/workspace/main','40','41','--authorize','--cli','codex']);
+  ok([...args,'--resume',id,'--authorize']);
+  assert.deepEqual(last().slice(-4),['issues','--resume',id,'--authorize']);
+  const store=last().find(a=>a.endsWith(',dst=/cx-env')).split('src=')[1].split(',')[0]+'/workflows';
+  const save=(name,value)=>{
+    fs.mkdirSync(path.join(store,name),{recursive:true});
+    fs.writeFileSync(path.join(store,name,'state.json'),JSON.stringify(value));
+  };
+  save('batches/'+id,{id,status:'finished',plan:[{issue:40,workflowId:child,outcome:'failed'},
+    {issue:41,outcome:'skipped',unmerged:[40]}]});
+  save(child,{id:child,status:'failed',batchId:id,brief:{task:'fixture',github:{issue:40}},preset:{rounds:2},
+    measurements:{coordinator:{input:5,output:2,cached:1,wallMs:300},implementer:{input:3,output:4,cached:0,wallMs:90}}});
+  const view=JSON.parse(ok(['workflows','list','--batch',id,'--json']).stdout);
+  assert.deepEqual(view.totals,{input:8,output:6,cached:1,wallMs:390,rounds:2});
+  assert.match(ok(['workflows','watch','--batch',id]).stdout,/#41 skipped - unmerged #40/);
   clear();
 });
 check('removal infers either CLI and preserves shared history and other profiles',()=>{

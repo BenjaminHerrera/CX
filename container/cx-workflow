@@ -1604,7 +1604,7 @@ async function dispatchSequential(batch, saveBatch, stopping) {
   saveBatch(batch);
   for (const row of batch.plan) {
     if (stopping()) return;
-    if (row.outcome !== 'pending' && row.outcome !== 'running') continue;
+    if (row.outcome !== 'pending' && row.outcome !== 'running' && row.outcome !== 'needs-recovery') continue;
     const unmet = row.dependencies.filter(n => batch.plan.find(other => other.issue === n).outcome !== 'merged');
     if (unmet.length) {
       row.outcome = 'skipped';
@@ -1624,19 +1624,26 @@ async function dispatchSequential(batch, saveBatch, stopping) {
         // Only enter the normal runner from a quiescent, runnable checkpoint.
         // Never recover an interrupted action or an uncertain write here.
         let result = state;
-        if (state.active || state.github?.intent || state.consumer || state.watcher ||
-            fs.existsSync(path.join(location(state.id), 'consumer.lock'))) {
+        delete row.error;
+        if (state.status === 'running' || state.consumerIdentity || state.active || state.github?.intent || state.consumer || state.watcher ||
+            ['consumer.lock','recovery.lock','control.json','host-restart.json']
+              .some(name => fs.existsSync(path.join(location(state.id), name)))) {
           row.outcome = 'needs-recovery';
         } else {
           if (['ready', 'waiting'].includes(state.status)) result = await run(state.id);
-          row.outcome = result.github?.merge?.commit ? 'merged' :
-            result.status === 'initializing' ? 'needs-recovery' : result.status;
+          row.outcome = ['initializing', 'needs-recovery'].includes(result.status) ? 'needs-recovery' :
+            result.github?.merge?.commit ? 'merged' : result.status;
           row.status = result.status;
         }
       } catch (error) {
         row.outcome = row.workflowId ? 'needs-recovery' : 'failed';
         row.error = redact(String(error.message)).slice(0, 240);
       }
+    }
+    if (row.outcome === 'needs-recovery') {
+      batch.status = 'needs-recovery';
+      saveBatch(batch);
+      return;
     }
     row.finished = new Date().toISOString();
     saveBatch(batch);

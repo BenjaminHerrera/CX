@@ -593,7 +593,95 @@ def snapshots(store, all_projects, identity):
     return rows, tail
 
 
-def view(operation, store, all_projects, as_json, identity):
+def background_batch(home, args):
+    # Keep the host brokers, writer lease and foreground container alive together.
+    with tempfile.NamedTemporaryFile(dir=home, prefix='batch-', suffix='.log', delete=False) as log:
+        process = subprocess.Popen([str(Path(__file__).with_name('cx')), 'workflows', 'issues', *args],
+                                   stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+        deadline = time.monotonic() + 60
+        with open(log.name, 'rb') as output:
+            while time.monotonic() < deadline:
+                line = output.readline(4096)
+                if line.startswith(b'Batch '):
+                    identity = line[6:].strip().decode('ascii')
+                    if UUID.fullmatch(identity):
+                        if '--parallel' in args:
+                            print('Running sequentially until the parallel batch scheduler is available.', file=sys.stderr)
+                        print(json.dumps(dict(id=identity, log=log.name)))
+                        return 0
+                if not line:
+                    if process.poll() is not None:
+                        break
+                    time.sleep(.1)
+        raise ValueError('Batch startup unconfirmed. Inspect before retrying ' + log.name)
+
+
+def batch_snapshot(store, identity):
+    from cx_workflows import display_text, workflow_summary
+
+    def record(directory, key):
+        if not UUID.fullmatch(key) or directory.resolve() != directory.absolute():
+            raise ValueError('Invalid batch or workflow path')
+        state = json.loads(read_regular(directory/'state.json', 8*1024*1024))
+        if state['id'] != key:
+            raise ValueError('Unexpected batch or workflow ID')
+        return state
+
+    def totals(values):
+        result = {}
+        for name in ('input', 'output', 'cached', 'wallMs', 'rounds'):
+            counts = [value.get(name) for value in values]
+            result[name] = sum(counts) if all(type(n) is int for n in counts) else None
+        return result
+
+    root = Path(store)/'workflows'
+    batch = record(root/'batches'/identity, identity)
+    if not 2 <= len(batch['plan']) <= 20:
+        raise ValueError('Invalid batch plan')
+    rows = []
+    for item in batch['plan']:
+        child = item.get('workflowId')
+        number = item['issue']
+        if type(number) is not int:
+            raise ValueError('Invalid batch issue')
+        outcome = display_text(item['outcome'], 32)
+        counts = totals([])
+        if child:
+            try:
+                state = record(root/child, child)
+                if state.get('batchId') != identity or state['brief']['github']['issue'] != number:
+                    raise ValueError('Unexpected batch child')
+                summary = workflow_summary(state, root.parent.name)
+                counts = totals(list(summary.get('measurements', {}).values()))
+                counts['rounds'] = (state.get('preset') or {}).get('rounds', 0)
+                if type(counts['rounds']) is not int:
+                    counts['rounds'] = None
+                if outcome == 'running':
+                    outcome = summary['state']
+            except FileNotFoundError:
+                counts = totals([{}])
+                outcome = 'unavailable'
+        reason = item.get('error', '')
+        if item.get('unmerged'):
+            reason = 'unmerged ' + ', '.join('#'+str(n) for n in item['unmerged'][:20])
+        rows.append(dict(issue=number, workflowId=child, outcome=outcome,
+                         reason=display_text(reason, 240), **counts))
+    return dict(id=identity, status=display_text(batch['status'], 32), issues=rows, totals=totals(rows))
+
+
+def batch_lines(snapshot):
+    def metrics(row):
+        return ' '.join(key+'='+('?' if row[key] is None else str(row[key]))
+                        for key in ('rounds', 'input', 'output', 'cached', 'wallMs'))
+
+    lines = ['Batch ' + snapshot['id'] + ' ' + snapshot['status'], 'Total ' + metrics(snapshot['totals'])]
+    for row in snapshot['issues']:
+        lines.append(f"#{row['issue']} {row['outcome']} {(row['workflowId'] or '-')[:8]} " +
+                     (row['reason'] + ' ' if row['reason'] else '') + metrics(row))
+    return lines
+
+
+def view(operation, store, all_projects, as_json, identity, batch=''):
     from cx_workflows import duration
     import select
     import termios
@@ -602,6 +690,18 @@ def view(operation, store, all_projects, as_json, identity):
     live = operation == 'watch' and sys.stdin.isatty() and sys.stdout.isatty()
 
     def render():
+        if batch:
+            snapshot = batch_snapshot(store, batch)
+            if as_json == 'true':
+                print(json.dumps(snapshot))
+                return
+            lines = batch_lines(snapshot)
+            if live:
+                width, height = os.get_terminal_size()
+                print('\033[H\033[2J', end='')
+                lines = [line[:width] for line in lines[:max(1, height-1)]]
+            print('\n'.join(lines), flush=True)
+            return
         rows, tail = snapshots(Path(store), all_projects == 'true', identity)
         if as_json == 'true':
             print(json.dumps(rows))
@@ -654,6 +754,8 @@ def view(operation, store, all_projects, as_json, identity):
 
 
 def main():
+    if sys.argv[1:2] == ['background-batch']:
+        return background_batch(sys.argv[2], sys.argv[3:])
     if sys.argv[1:2] == ['view']:
         return view(*sys.argv[2:])
     if sys.argv[1:2] == ['revision-ui']:

@@ -5,6 +5,8 @@
 Planned for v2.4.0 (CX-25 issue workflows). The version and release heading are set
 during owner-authorized release preparation.
 
+- Launch and resume issue batches from the host and inspect outcomes, skipped
+  prerequisites, rounds, tokens and time with `list --batch` or `watch --batch`.
 - Run issue batches sequentially from fresh default-branch commits, resume
   saved dispatches and skip dependents of unmerged issues.
 - Plan multiple issues with dependency and file overlap detection, resumable

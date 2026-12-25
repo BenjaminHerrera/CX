@@ -357,8 +357,16 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
         const file = store + '/batches/' + result.id + '/state.json';
         const saved = JSON.parse(fs.readFileSync(file));
         saved.status = 'running';
+        saved.plan[0].outcome = 'running';
+        saved.plan[1].outcome = 'pending';
         saved.plan[2].outcome = 'running';
+        const lock = path.join(store, first.workflowId, 'consumer.lock');
+        fs.writeFileSync(lock, 'busy');
         fs.writeFileSync(file, JSON.stringify(saved));
+        const blocked = JSON.parse(launch('--resume', result.id).stdout);
+        assert.equal(blocked.status, 'needs-recovery');
+        assert.equal(blocked.plan[1].outcome, 'pending');
+        fs.unlinkSync(lock);
         const resumed = launch('--resume', result.id);
         assert.equal(resumed.status, 0, resumed.stderr);
         assert.equal(JSON.parse(resumed.stdout).plan[2].workflowId, independent.workflowId);

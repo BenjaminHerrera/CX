@@ -24,6 +24,24 @@ Add `--dry-run` to stop after posting the plan. Add `--background` to detach
 the dispatcher inside this container. It stops when the container stops.
 The log is in `batches/ID/consumer.log` under the workflow home.
 
+On the host, select the same managed account and project when resuming.
+
+```bash
+cx workflows issues 40 41 42 --project . --cli codex --account alpha --authorize --background
+cx workflows list --batch ID --json
+cx workflows watch --batch ID
+cx workflows issues --resume ID --project . --cli codex --account alpha --authorize --background
+```
+
+Host batches run in one foreground container. With `--background`, the host
+detaches the launcher, keeps its brokers running and returns the batch ID
+and a private log path. Check that log before retrying an uncertain launch.
+Use the full ID from the selected project for list and watch. These views
+show outcomes, skipped prerequisites, rounds and recorded role totals per
+issue and overall. Input, output and cached tokens are separate. `wallMs`
+sums role durations in milliseconds. Unknown measurements appear as `?`
+or JSON `null`. Press `q` to exit a live watch.
+
 Each launch reads the latest default branch and resolves the issue preset
 again. Shared modifiers such as `--no-merge` and `--stop-at draft-pr` apply
 to every issue. If an issue fails, blocks or stops before merging, CX skips
@@ -39,7 +57,8 @@ The dispatcher prints a batch ID before posting. Use
 `cx-workflow issues --resume ID --authorize` under the same account after
 interruption. It verifies uncertain comments against GitHub before continuing
 and refuses to replay missing or ambiguous writes. It checks saved child IDs
-before continuing. Inspect children marked `needs-recovery` individually
+before continuing. An unresolved child lock, active action or uncertain
+write stops dispatch until reconciled. Inspect children marked `needs-recovery` individually
 using `cx-workflow status ID` and follow the workflow recovery procedure.
 Batch records live under
 `batches/ID` in the private workflow home. The dispatcher uses Linux `flock`
