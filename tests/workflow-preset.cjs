@@ -971,8 +971,11 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
     const added = ['authentication.py','authorization.rb','oauth.py','authService.ts','AuthController.java',
       'src/auth/login.js','auth.ts','sshClient.ts','sshd_config','ssh_config','tokenStore.ts','access_token.go',
       'passwordReset.ts','passwd.c','SecretManager.kt','secrets.yaml','credentials.json','.env','.env.local',
-      '.envrc','.github/workflows/ci.yml','workflowRunner.ts','remote.py','replay.ts','scripts/package.sh'].sort();
-    const allowed = ['docs/authors.md','AUTHORS','author.ts','src/tokenizer.ts','src/tokenizer-notes.md'];
+      '.envrc','.github/workflows/ci.yml','workflowRunner.ts','remote.py','replay.ts','scripts/package.sh',
+      'authenticate.js','Authenticator.java','authorize.ts','authorized_keys','authn.go','authz.go','sshkey.ts',
+      'openssh.py','OAuth2Client.ts','CertificateAuthority.java'].sort();
+    const allowed = ['docs/authors.md','AUTHORS','author.ts','src/tokenizer.ts','src/tokenizer-notes.md',
+      'co-authored.md','authorship.txt'];
     for(const file of [...added,...allowed])fs.mkdirSync(path.dirname(dir+'/'+file),{recursive:true});
     fs.mkdirSync(dir+'/src/auth',{recursive:true});
     for (const file of [...added,...allowed]) fs.writeFileSync(dir+'/'+file,'test');

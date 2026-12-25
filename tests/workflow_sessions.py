@@ -558,6 +558,17 @@ os.read(0, 1)
                         with self.assertRaisesRegex(ValueError, 'Workflow control failed'):
                             host.control(directory, 'recover', B, reconciled=True)
 
+    def test_container_gone_names_a_run_that_is_still_alive(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)/B
+            root.mkdir()
+            with open(root/'consumer.flock', 'w') as held:
+                os.chmod(root/'consumer.flock', 0o600)
+                host.fcntl.flock(held, host.fcntl.LOCK_EX)
+                with self.assertRaisesRegex(ValueError, 'Workflow '+B+' is still running.*cx-workflow cancel '+B):
+                    with host.removed_consumer(root):
+                        pass
+
     def test_unknown_workflow_id_reports_the_project_registry(self):
         with tempfile.TemporaryDirectory() as directory:
             with patch.object(host.subprocess, 'run') as run:

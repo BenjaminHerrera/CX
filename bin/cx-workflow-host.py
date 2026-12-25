@@ -310,7 +310,11 @@ def removed_consumer(root):
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
             raise ValueError('Unsafe consumer lifetime lock')
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError('Workflow '+root.name+' is still running, so its container is not gone. Use cx-workflow cancel '
+                             +root.name+' inside CX') from None
         state = json.loads(read_regular(root/'state.json', 8*1024*1024))
         owner = state.get('consumerIdentity') or {}
         lock = root/'consumer.lock'

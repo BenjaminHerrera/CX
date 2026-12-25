@@ -34,9 +34,9 @@ in every account, so that the assistants know these commands too.
 Control a workflow from the place where it runs. An issue that you started with
 `--background` in a managed session has its own container. Control it with
 `cx workflows` on your computer or in Sessions. `cx-workflow pause` and `cancel`
-in another container queue a request when they cannot verify the running
-process. The workflow may continue. Follow the printed host command and
-check `cx workflows status ID` for confirmation.
+in another container queue a request for a workflow that still runs. The result
+is not confirmed until `cx-workflow status ID` shows it. If the run has ended,
+they take effect at once.
 
 `cx-workflow cancel BATCH_ID` stops new starts and cancels the unfinished
 issues. Run it in the session that runs the batch. For a batch that you started
@@ -267,14 +267,16 @@ treated as untrusted text and cannot change the scope or approve anything.
 ### Sensitive Paths
 
 CX stops an issue workflow before it pushes if a changed path contains one of
-these words, in upper or lower case: `ssh`, `sshd`, `remote`, `replay`, `auth`, `oauth`, `authentication`, `authorization`, `passwd`,
-`secret`, `credential`, `token`, `password`, `workflow` or a name containing `.env` (including `.envrc`). The same
-applies to `.github/`, `scripts/package.sh`, `scripts/offline-checks.sh`,
+these words, in upper or lower case: `remote`, `replay`, `secret`, `credential`,
+`token`, `password`, `passwd`, `workflow`, or any word that starts with `ssh`,
+`auth` or `oauth`, except `author` and its forms. The same applies to names with
+`.env`, `.github/`, `scripts/package.sh`, `scripts/offline-checks.sh`,
 `container/mcp/server.mjs`, `container/cx-watch`, `bin/cx-watch-launch.py`,
 `bin/cx-slurm-setup.py` and your own `sensitivePaths`. Manual workflows do not
 have this stop.
 
-CX splits paths at separators, digits and camelCase boundaries, so `authService.ts` and `ssh_config` stop a push while `docs/authors.md` and `tokenizer.ts` pass.
+CX splits paths at separators, digits and capital letters. So `authService.ts`
+and `ssh_config` stop a push, while `docs/authors.md` and `tokenizer.ts` pass.
 Only the owner can approve exact repository-relative paths. Repeat
 `--approve-sensitive-path PATH` on a new issue command or
 [revise the brief](#brief-revisions) with
@@ -871,7 +873,9 @@ Do not replace the account behind a name while a workflow is unfinished.
 `recover ID --reconciled` confirms that you inspected the result of the
 interrupted step. CX then:
 
-1. Refuses if a process of the workflow is still alive or cannot be inspected.
+1. Refuses if the workflow still runs, or if one of its processes is alive in the
+   same container. CX cannot see a worker that survived in another container.
+   Before you use `--reconciled`, make sure that container has ended.
 2. Reads the result of an open GitHub write. If GitHub does not confirm it, CX
    refuses.
 3. Commits the leftover changes of an implementer whose result is proven.

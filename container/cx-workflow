@@ -546,7 +546,10 @@ function lifetime(id) {
   return null;
 }
 function busyConsumer(state) {
-  return Error(foreignConsumer(state)?'Consumer in another PID namespace is live or unverified':'Consumer is still alive');
+  const issue=state.brief?.github?.issue,name='Workflow '+state.id+(issue?' (issue #'+issue+')':'');
+  return Error(foreignConsumer(state)
+    ? name+' runs in another container (PID namespace), or CX cannot verify that it ended. Check it with cx-workflow status '+state.id+' inside CX'
+    : 'Consumer is still alive');
 }
 function requireLocalConsumer(state) {
   if(!foreignConsumer(state))return;
@@ -1416,7 +1419,8 @@ const remoteEntryPoints = new Set([
 function changeRisk(state, head) {
   const files = git(state.worktree,['diff','--no-renames','--name-only','-z',(state.reviewBase || state.base),head]).split('\0').filter(Boolean);
   const paths = Object.keys(state.preset.plan.sources).filter(key => key.startsWith('path.')).map(key => key.slice(5));
-  const word = /^(?:sshd?|remote|replay|auth|authentication|authori[sz]ation|oauth|secrets?|credentials?|tokens?|passwords?|passwd|workflows?)$/i;
+  // Every word that starts with auth counts, except author and its forms.
+  const word = /^(?:(?:open)?ssh[a-z]*|remote|replay|o?auth(?!or(?:s|ed|ing|ship)?$)[a-z]*|secrets?|credentials?|tokens?|passwords?|passwd|workflows?)$/i;
   const words = file => file.split(/[^a-zA-Z]+|(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])/);
   const sensitive = files.filter(file => words(file).some(part => word.test(part)) || /\.env|^\.github\/|^scripts\/(package|offline-checks)\.sh$/i.test(file) ||
     remoteEntryPoints.has(file) || paths.some(prefix => file.startsWith(prefix)));
@@ -2805,7 +2809,7 @@ async function main(args, dispatch) {
         atomic(control,{action:command});
         if (foreign) {
           console.log(JSON.stringify({id,pending:true,
-            message:command+' is queued. This workflow runs in another container, so the result is unconfirmed. Check cx workflows status '+id}));
+            message:command+' is queued. This workflow runs in another container, so the result is unconfirmed. Check cx-workflow status '+id+' inside CX, or cx workflows status '+id+' on the host if the workflow has its own container'}));
           return;
         }
         if(!fs.existsSync(control)||liveConsumer(lock,read(id))){

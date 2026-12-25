@@ -134,9 +134,9 @@ With the workflow stopped and its service running, the owner can use
 host with a complete regular JSON file (32 KiB maximum) without a model turn.
 
 Prefer host `cx workflows pause ID` or `cx workflows cancel ID`. From another
-container, `cx-workflow pause ID` or `cx-workflow cancel ID` can only queue a
-request. Report it as queued and unconfirmed. Relay the exact host command
-and check `cx workflows status ID` before reporting an outcome.
+container, `cx-workflow pause ID` or `cx-workflow cancel ID` queues a request for
+a workflow that still runs. Report it as queued and unconfirmed, and check
+`cx-workflow status ID` before reporting an outcome. An ended run stops at once.
 After interruption inspect
 recorded actions, worker process groups and dirty work before `recover ID
 --reconciled`, then `run ID`. Recovery never automatically replays an uncertain
