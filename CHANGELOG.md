@@ -14,6 +14,8 @@
   See [Start Over After an Upgrade](docs/WORKFLOWS.md#start-over-after-an-upgrade).
 - When an issue workflow cannot start in the background, CX shows the reason of the
   workflow, not a later note about another task.
+- CX removes the files of deleted Claude conversations as soon as the last Claude
+  session ends. Before, it did so only when you opened Sessions.
 
 <a id="240"></a>
 
