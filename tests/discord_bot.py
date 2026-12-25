@@ -264,6 +264,18 @@ class Conversations(Case):
         await bot.show_presence(*bot.activity())
         await self.until(lambda: self.discord.presence[-1]['status'] == 'idle')
         self.assertNotIn('Private Title', json.dumps(self.discord.presence))
+        # The words may change while the connection is gone.
+        bot.gateway.presence = net.presence('online', 'changed meanwhile')
+        self.discord.drop()
+        await self.until(lambda: self.discord.presence[-1]['activities'][0]['state'] == 'changed meanwhile')
+        self.assertEqual(self.discord.identified, 1)
+        await bot.show_presence(*bot.activity())
+        # Nothing types while the assistant waits for the owner.
+        bot.talks[one].typing = 0
+        await bot.talks[one]._progress(force=True)
+        self.assertEqual(bot.talks[one].typing, 0)
+        # The description holds no secrets.
+        self.assertNotIn(SECRET, bot.topic(dict(bot.store.state['channels'][one], title='Use ' + SECRET)))
         # A new session starts with the current words.
         bot.gateway.session = None
         self.discord.drop()
@@ -437,6 +449,43 @@ class Outages(Case):
             await self.until(lambda: 'Echo: next one' in self.discord.texts(channel))
         finally:
             module.STUCK, self.discord.answer = stuck, original
+
+    async def test_a_long_outage_loses_no_post(self):
+        bot = await self.begin()
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        stuck, module.STUCK = module.STUCK, .2
+        self.discord.failures['.*'] = [503] * 40  # All of Discord, not only this post.
+        try:
+            await bot.post(channel, 'after the outage', forever=True)
+        finally:
+            module.STUCK = stuck
+        self.assertEqual(self.discord.failures['.*'], [])
+        self.assertEqual(self.discord.texts(channel).count('after the outage'), 1)
+
+    async def test_no_second_post_without_a_look(self):
+        bot = await self.begin()
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        limit, module.NONCE_VALID = module.NONCE_VALID, 0
+        tries, looks = [], []
+
+        async def attempt():
+            tries.append(1)
+            self.assertEqual(len(tries), 1)
+            raise net.Uncertain('no answer')  # It arrived, but the bot cannot know.
+
+        async def delivered(began):
+            looks.append(1)
+            if len(looks) < 4:
+                raise ConnectionError('still offline')
+            return dict(id='1')
+
+        try:
+            self.assertEqual(await bot.patiently(attempt, True, delivered), dict(id='1'))
+        finally:
+            module.NONCE_VALID = limit
+        self.assertEqual((len(tries), len(looks)), (1, 4))
 
     async def test_a_failed_catch_up_keeps_the_prompt(self):
         bot = await self.begin()
@@ -1024,6 +1073,13 @@ class Menu(Case):
         self.assertEqual(bot.store.state['category'], category)
         self.assertEqual((bot.store.state['menu'], self.discord.channels[board]['name']), (menu, 'my-own-name'))
         self.assertEqual(sum(c['type'] == 0 for c in self.discord.channels.values()), 2)
+        await self.end(bot)
+        for channel, name in ((category, 'My Assistants'), (menu, 'start-here')):
+            self.discord.channels[channel]['name'] = name
+        bot, before = await self.begin(), len(self.discord.requests)
+        await bot.prepare()
+        await asyncio.sleep(.2)
+        self.assertEqual([self.discord.channels[c]['name'] for c in (category, menu, board)], ['My Assistants', 'start-here', 'my-own-name'])
 
     async def test_menu_pages(self):
         identities = [str(uuid.UUID(int=index + 1)) for index in range(14)]
@@ -1083,15 +1139,24 @@ class Menu(Case):
     async def test_only_an_own_private_category_is_used(self):
         self.discord.channels['77'] = dict(id='77', name='CX', type=4, parent_id=None, permission_overwrites=[])
         self.discord.channels['78'] = dict(id='78', name='menu', type=0, parent_id='77')
+        # The category of another CX bot in the same server is private too.
+        rules = [dict(id=self.config['guild'], type=0, allow='0', deny=str(1 << 10)), dict(id='4711', type=1, allow=str(1 << 10), deny='0')]
+        self.discord.channels['79'] = dict(id='79', name='🤖 CX', type=4, parent_id=None, permission_overwrites=rules)
+        self.discord.channels['80'] = dict(id='80', name='🔒-menu', type=0, parent_id='79')
         bot = await self.begin()
-        self.assertNotIn(bot.store.state['category'], ('77', '78'))
+        self.assertNotIn(bot.store.state['category'], ('77', '78', '79'))
         self.assertNotEqual(bot.store.state['menu'], '78')
         first = bot.store.state['category']
         await self.end(bot)
         for name in ('category', 'menu', 'menu_message'):
             bot.store.state.pop(name)
         bot.store.save()
-        self.assertEqual((await self.begin()).store.state['category'], first)
+        bot = await self.begin()
+        self.assertEqual(bot.store.state['category'], first)
+        # A menu that the bot may not read does not keep it from starting.
+        self.discord.failures[f'GET /channels/{bot.store.state["menu"]}/messages'] = [403]
+        await bot.prepare()
+        self.assertTrue(any('does not let the bot read' in line for line in self.logs))
 
     async def test_a_removed_project_is_out_of_reach(self):
         bot = await self.begin()
@@ -1277,10 +1342,102 @@ class Handover(Case):
         await bot.look_for_work()  # Still open: nothing yet.
         self.assertFalse(self.find(channel, 'Continued on your computer'))
         self.launch(*terminal, ended=now + 2, conversation=identity)
+        second = self.known(identity)  # Another terminal has it open as well.
+        await bot.look_for_work()
+        self.assertFalse(self.find(channel, 'Continued on your computer'))
+        second.release()
         await bot.look_for_work()
         await bot.look_for_work()
         texts = '\n'.join(self.discord.texts(channel))
         self.assertEqual([texts.count('typed at the desk'), texts.count('Continued on your computer')], [1, 1])
+
+    async def test_an_open_terminal_finishes_first(self):
+        bot = await self.begin()
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        record, now = bot.store.state['channels'][channel], time.time()
+        self.assertTrue(await bot.release('claude', record['id']))
+        self.assertGreater(record['own'], now)  # Writing at the end is not work on the computer.
+        record.update(shown=now - 60, own=now - 60)
+        # All messages of a Codex turn carry its start time, so half a turn must not be shown.
+        (self.home / 'messages.json').write_text(json.dumps([dict(id='1', role='user', text='typed at the desk', at=now - 30)]))
+        self.rows(dict(id=record['id'], name='Shared', updated=now))
+        for conversation in (record['id'], None):  # Surely and possibly open.
+            terminal = self.launch(started=int(now) - 40, conversation=conversation)
+            await bot.refresh()
+            await asyncio.sleep(.2)
+            self.assertFalse(self.find(channel, 'Continued on your computer'))
+        self.launch(*terminal, ended=int(now) + 1)
+        await bot.refresh()
+        await self.until(lambda: self.find(channel, 'Continued on your computer'))
+
+    async def test_a_deleted_conversation_holds_up_nothing(self):
+        bot = await self.begin()
+        channels, now = [await self.talk(bot, 'one'), await self.talk(bot, 'two')], int(time.time())
+        for number, channel in enumerate(channels):
+            await self.quiet(bot, channel)
+            identity = bot.store.state['channels'][channel]['id']
+            self.assertTrue(await bot.release('claude', identity))
+            bot.store.state['channels'][channel]['shown'] = now
+            self.launch(4000001 + number, now, now + 2, conversation=identity)
+        (self.home / 'messages.json').write_text(json.dumps([dict(id='1', role='user', text='typed at the desk', at=now + 1)]))
+        gone = bot.store.state['channels'][channels[0]]['id']
+        (self.home / f'gone-{gone}').touch()
+        for _ in range(3):
+            await bot.look_for_work()
+        self.assertTrue(self.find(channels[1], 'Continued on your computer'))
+        tries = [item for item in self.lines('history') if item['op'] == 'messages' and item['id'] == gone]
+        self.assertEqual(len(tries), 1)  # Not every few seconds.
+        delay, again = bot.postponed[channels[0]]
+        bot.postponed[channels[0]] = delay, 0
+        await bot.look_for_work()
+        self.assertEqual(bot.postponed[channels[0]][0], 2 * delay)
+
+    async def test_recovered_work_appears_once(self):
+        bot = await self.begin()
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        record, now = bot.store.state['channels'][channel], time.time()
+        self.assertTrue(await bot.release('claude', record['id']))
+        phone = [dict(id='1', role='user', text='from the phone', at=now + 1), dict(id='2', role='assistant', text='for the phone', at=now + 2)]
+        desk = [dict(id='3', role='user', text='typed at the desk', at=now + 8), dict(id='4', role='assistant', text='for the desk', at=now + 9)]
+        for messages, ended in ((phone, None), (phone + desk, int(now) + 10)):
+            record['shown'] = now
+            self.discord.messages[channel].clear()
+            (self.home / 'messages.json').write_text(json.dumps(messages))
+            if ended:
+                self.launch(4000001, int(now) + 7, ended, conversation=record['id'])
+            await bot.catch_up(channel, since=now + 1, title='**Saved before the restart:**')
+            self.rows(dict(id=record['id'], name='Shared', updated=now + 20))
+            await bot.look_for_work()
+            await bot.refresh()
+            await asyncio.sleep(.2)
+            texts = '\n'.join(self.discord.texts(channel))
+            self.assertEqual([texts.count(words) for words in ('from the phone', 'for the phone', 'typed at the desk')], [0, 1, int(bool(ended))])
+
+    async def test_an_interrupted_catch_up_continues(self):
+        bot = await self.begin()
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        await bot.talks[channel].close()
+        record, now = bot.store.state['channels'][channel], time.time()
+        record['shown'] = now
+        (self.home / 'messages.json').write_text(json.dumps([dict(id=str(i), role='user', text=f'desk {i}. ' + 'x' * 1100, at=now + i) for i in range(1, 7)]))
+        original, posts = bot.post, []
+
+        async def cut(*values, **options):
+            posts.append(values)
+            if len(posts) == 3:  # The title and the first box arrived.
+                raise ConnectionError('gone')
+            return await original(*values, **options)
+
+        bot.post = cut
+        with self.assertRaises(ConnectionError):
+            await bot.catch_up(channel)
+        bot.post = original
+        await bot.catch_up(channel)
+        texts = '\n'.join(self.discord.texts(channel))
+        self.assertEqual([texts.count(f'desk {i}.') for i in range(1, 7)], [1] * 6)
 
     async def test_messages_from_the_computer_appear_once(self):
         bot = await self.begin()
@@ -1652,6 +1809,13 @@ class Commands(Case):
                                  (('--name', 'x'), '2 to 32 characters'), (('--colour', 'red'), 'Usage')):
             code, shown = await self.cx('appearance', *arguments)
             self.assertEqual((code, words in shown), (2, True), shown)
+        self.discord.failures['PATCH /users/@me'] = [400]
+        code, shown = await self.cx('appearance', '--name', 'My Helper')
+        self.assertIn("cx discord appearance --name 'My Helper'", shown)  # Without the CX picture.
+        self.discord.failures['GET /users/@me'] = [500] * 20
+        code, shown = await self.cx('appearance', '--name', 'My Helper')
+        self.assertEqual((code, 'Traceback' in shown, 'did not answer' in shown), (2, False, True), shown)
+        self.discord.failures.clear()
         self.discord.failures['PATCH /users/@me'] = [400]  # Such as too many name changes.
         code, shown = await self.cx('appearance')
         self.assertEqual(code, 2)

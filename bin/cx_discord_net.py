@@ -459,6 +459,8 @@ class Gateway:
         if name in ('READY', 'RESUMED'):
             self.connected, self.backoff = True, 1.0
             self.log('connected' if name == 'READY' else 'connection resumed')
+            with contextlib.suppress(OSError):  # It may have changed in the meantime.
+                await self.socket.send(dict(op=3, d=self.presence))
         await self.on_event(name, data)
         # Advance only after the handler accepted the event, so that a resume
         # replays an event that was interrupted.

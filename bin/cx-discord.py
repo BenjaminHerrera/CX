@@ -7,6 +7,7 @@ import fcntl
 import getpass
 import json
 import os
+import shlex
 import shutil
 import signal
 import socket
@@ -281,7 +282,7 @@ def check_name(name):
 
 async def dress(token, look):
     """Change the profile step by step. Returns what Discord refused, with its reason."""
-    from cx_discord_net import DiscordError, RateLimited
+    from cx_discord_net import DiscordError, RateLimited, Uncertain
     changes = []
     if look.get('name'):
         changes.append(('name', '/users/@me', dict(username=look['name'])))
@@ -300,18 +301,26 @@ async def dress(token, look):
                 continue  # Discord allows few name changes.
             try:
                 await client.request('PATCH', path, body, max_wait=10)
-            except (DiscordError, RateLimited, ConnectionError) as error:
-                refused.append(f'{what}: {error}')
+            except (DiscordError, RateLimited, Uncertain, ConnectionError) as error:
+                refused.append((dict({'app icon': 'picture', 'description': 'about'}).get(what, what), f'{what}: {error}'))
     finally:
         client.close()
     return refused
 
 
 def change_look(token, look):
-    refused = asyncio.run(dress(token, look))
+    from cx_discord_net import DiscordError, Fatal, RateLimited, Uncertain
+    try:
+        refused = asyncio.run(dress(token, look))
+    except Fatal:
+        raise Problem('Discord does not accept the token. Run: cx discord setup') from None
+    except (DiscordError, RateLimited, Uncertain, ConnectionError) as error:
+        raise Problem(f'Discord did not answer. Try again later: {error}') from None
     if refused:
-        print('Discord did not accept everything:\n' + ''.join(f'  - {item}\n' for item in refused) +
-              'Try again later with: cx discord appearance')
+        parts = {part for part, _ in refused}
+        again = '' if look == LOOK else ''.join(f' --{part} {shlex.quote(str(look[part]))}' for part in LOOK if part in parts)
+        print('Discord did not accept everything:\n' + ''.join(f'  - {words}\n' for _, words in refused) +
+              'Try again later with: cx discord appearance' + again)
     else:
         print('The bot has its new look. Discord can take a minute to show it.')
     return not refused
@@ -349,7 +358,10 @@ def ask_look(token, dressed):
         except Problem as problem:
             print(problem)
             look = dict(LOOK)
-    change_look(token, look)
+    try:
+        change_look(token, look)
+    except Problem as problem:  # The look can wait. The setup goes on.
+        print(problem)
     print()
 
 
