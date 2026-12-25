@@ -84,7 +84,7 @@ async function heldQueue(f){
 }
 async function main(){
  await test('explicit owner registration accepts exact active origin without queue/model work',async()=>{const f=await fixture();try{await assert.rejects(parent.register(f.state,f.target,runtime.captureIdentity),/authorize/);const reg=await parent.register(f.state,f.target,runtime.captureIdentity,{authorize:true});assert.equal(reg.target.originTurnId,f.origin);assert.equal(reg.status,'registered');assert.equal(f.queue().length,0);assert(f.world.calls.every(c=>['initialize','thread/read','thread/turns/list'].includes(c.method)));}finally{await f.close();}});
- await test('parallel batch reports drain once in order across receiver restarts',async()=>{
+ for(const mode of ['stopped','live']) await test('parallel batch reports drain once across receiver restarts and '+mode+' cancellation',async()=>{
    const f=await fixture(true);
    try {
      const batch=f.state;
@@ -125,7 +125,16 @@ async function main(){
        parent.atomic(path.join(dir,'state.json'),{...children[index],id:row.workflowId,revision:1,
          status:row.outcome,identity:batch.identity,brief:{...children[index].brief,platform:'codex'}});
      }
-     await runtime.main(['batch-control',batch.id,'stopped','cancel',batch.plan[1].workflowId]);
+     if(mode==='live'){
+       // The scheduler has published its final report but still holds its lock.
+       batch.service=process.env.CX_BATCH_SERVICE='fixture';
+       f.save();
+       const fd=fs.openSync(path.join(path.dirname(f.file),'consumer.lock'),'a',0o600);
+       assert.equal(spawnSync('flock',['-n','3'],{stdio:['ignore','ignore','ignore',fd]}).status,0);
+       const cancel=runtime.main(['batch-control',batch.id,mode,'cancel',batch.plan[1].workflowId]);
+       fs.closeSync(fd);
+       await cancel;
+     }else await runtime.main(['batch-control',batch.id,mode,'cancel',batch.plan[1].workflowId]);
      const updated=f.read();
      assert.equal(updated.plan[1].outcome,'cancelled');
      assert.match(updated.report.issues.join(' '),/#41 cancelled/);

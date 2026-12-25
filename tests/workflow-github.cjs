@@ -585,6 +585,35 @@ await test('SIGKILL before async request identity stays unknown until exact merg
   f.view({merged:true});await f.runtime.main(['recover',f.state.id,'--reconciled']);const recovered=f.read();assert.equal(recovered.github.intent,null);assert.equal(recovered.github.merge.head,f.config.head);assert.equal(recovered.github.writes.filter(row=>row.id===intent.id).length,1);assert.equal(f.lines(f.config.native).length,1);assert.equal(f.lines(f.config.calls).filter(row=>row.kind==='merge').length,1);assert(!JSON.parse(fs.readFileSync(f.config.world)).issueClosed);
  }finally{await f.cleanup();}
 });
+await test('batch deadline preserves acknowledged merge polling across explicit resume',async()=>{
+ const fs=require('node:fs'),path=require('node:path');
+ const f=await remoteCrashFixture('merge','request',{async:'pending',pending:false});
+ try{
+  await f.stopChildren();
+  f.view({async:'pending'});
+  await f.runtime.main(['recover',f.state.id,'--reconciled']);
+  const child=f.read(),id=randomUUID(),dir=path.join(process.env.CX_WORKFLOW_HOME,'batches',id);
+  fs.mkdirSync(dir,{recursive:true,mode:0o700});
+  fixtureAtomic(f.config.stateFile,{...child,batchId:id});
+  fixtureAtomic(path.join(dir,'state.json'),{id,identity:child.identity,brief:child.brief,status:'finished',
+   github:{repository:child.github.repository},plan:[{issue:25,workflowId:child.id,outcome:'waiting',dependencies:[],overlaps:[]}]});
+  const resume=()=>remoteResult(f.runtime.main(['issues','--resume',id,'--authorize']),'batch resume');
+  const clock=global.performance;
+  try{
+   let n=0;
+   global.performance={now:()=>n++*43200001};
+   await resume();
+  }finally{global.performance=clock;}
+  assert.equal(f.read().runLimitPause,'waiting');
+  assert.equal(f.read().github.intent.request.uuid,uuid);
+  f.view({async:'merged',merged:true});
+  await resume();
+  assert.equal(f.read().status,'completed',f.read().error);
+  assert.equal(f.read().github.merge.head,f.config.head);
+  assert.equal(f.lines(f.config.calls).filter(row=>row.kind==='merge').length,1);
+  assert.equal(f.lines(f.config.native).length,1);
+ }finally{await f.cleanup();}
+});
 await test('SIGKILL after async UUID save resumes program polling with zero extra native turns',async()=>{
  const fs=require('node:fs'),path=require('node:path');const f=await remoteCrashFixture('merge','request',{async:'pending',pending:false});let running;
  try{

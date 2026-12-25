@@ -1867,7 +1867,11 @@ async function dispatchChild(batch, row, saveBatch, stopping, requestMerge) {
     // Never recover an interrupted action or an uncertain write here.
     let result = state;
     delete row.error;
-    if (state.status === 'running' || state.consumerIdentity || state.active || (state.github?.intent && !(state.github.intent.kind === 'merge' && state.github.intent.request?.uuid && state.status === 'waiting')) || state.consumer || state.watcher ||
+    const waiting = state.status === 'waiting' || (batchPause(state) && state.runLimitPause === 'waiting');
+    const intent = state.github?.intent;
+    const polling = waiting && intent?.kind === 'merge' && intent.request?.uuid;
+    if (state.status === 'running' || state.consumerIdentity || state.active ||
+        (intent && !polling) || state.consumer || state.watcher ||
         ['consumer.lock','recovery.lock','control.json','host-restart.json']
           .some(name => fs.existsSync(path.join(location(state.id), name)))) {
       row.outcome = 'needs-recovery';
@@ -1941,6 +1945,18 @@ function readBatch(id) {
   return batch;
 }
 
+// Serialize the scheduler's last refresh and unlock with live control completion.
+// A control either leaves the refresh to the still-active scheduler or takes
+// ownership of the latest durable batch after it exits.
+function batchHandoff(dir, action) {
+  const fd = fs.openSync(path.join(dir,'handoff.lock'),'a',0o600);
+  try {
+    if (spawnSync('flock',['-w','10','3'],{stdio:['ignore','ignore','ignore',fd]}).status !== 0)
+      throw Error('Unable to acquire batch handoff lock');
+    return action();
+  } finally { fs.closeSync(fd); }
+}
+
 async function issueBatch(args, restart) {
   if (process.env.CX_WORKFLOW_ID) throw Error('Nested workflows are not supported');
   let batch, background, parentTarget, parentCurrent;
@@ -1978,6 +1994,7 @@ async function issueBatch(args, restart) {
   const file = path.join(dir, 'state.json');
   // The open file description stays locked across all awaits and is released
   // by the kernel even after SIGKILL, including across PID namespaces.
+  let owned = false;
   let lock = fs.openSync(path.join(dir, 'consumer.lock'), 'a', 0o600);
   try {
     if (spawnSync('flock', ['-n', '3'], {stdio: ['ignore','ignore','ignore',lock]}).status !== 0)
@@ -1992,6 +2009,7 @@ async function issueBatch(args, restart) {
     if (args[0] === '--resume' && !restart && !batch.dryRun &&
         !['posting','cancelled'].includes(batch.status)) refreshBatch(batch, true);
     saveBatch(batch);
+    owned = true;
     if (parentCurrent || parentTarget) {
       const reg = await parentDelivery.register(batch,parentTarget,captureIdentity,{authorize:true,current:parentCurrent});
       batch.startingSession = startingSession(batch.brief.platform, reg.owner?.session);
@@ -2118,14 +2136,21 @@ async function issueBatch(args, restart) {
       }
       finally {
         clearInterval(controls);
-        refresh();
         process.removeListener('SIGTERM', interrupt);
         process.removeListener('SIGINT', interrupt);
       }
     }
     console.log(JSON.stringify({id, status: batch.status, plan: batch.plan,
       ...(batch.budget && {budget:batch.budget, tokens:batch.tokens, budgetReached:!!batch.budgetReached})}, null, 2));
-  } finally { if (lock !== null) fs.closeSync(lock); }
+  } finally {
+    try {
+      if (owned && lock !== null) batchHandoff(dir, () => {
+        if (refreshBatch(batch)) persistBatch(batch);
+        fs.closeSync(lock);
+        lock = null;
+      });
+    } finally { if (lock !== null) fs.closeSync(lock); }
+  }
 }
 
 async function main(args, dispatch) {
@@ -2148,8 +2173,21 @@ async function main(args, dispatch) {
         throw Error('Batch service or child changed');
       try { return await main(args.slice(3)); }
       finally {
-        if (lock !== null && !['status','events'].includes(operation) && refreshBatch(batch))
-          persistBatch(batch);
+        if (!['status','events'].includes(operation)) {
+          if (lock !== null) {
+            if (refreshBatch(batch)) persistBatch(batch);
+          } else batchHandoff(dir, () => {
+            const fd = fs.openSync(path.join(dir,'consumer.lock'),'a',0o600);
+            try {
+              const result = spawnSync('flock',['-n','3'],{stdio:['ignore','ignore','ignore',fd]});
+              if (result.status === 1) return;
+              if (result.status !== 0) throw Error('Unable to acquire exclusive batch lock');
+              const latest = readBatch(batchId);
+              assertIdentity(latest);
+              if (latest.service === batch.service && refreshBatch(latest)) persistBatch(latest);
+            } finally { fs.closeSync(fd); }
+          });
+        }
       }
     } finally { if (lock !== null) fs.closeSync(lock); }
   }
