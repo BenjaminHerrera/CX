@@ -77,8 +77,12 @@ its dependents and continues independent work.
 Use 2–20 distinct numbers from the same repository. The planner
 orders issues by in-batch dependencies from body text, unchecked tasks and
 GitHub blockers. It estimates overlap using file references and tracked paths.
-Review the plan for missing or ambiguous references. Overlap only affects
-ordering. Dependencies require a successful merge.
+The estimate ignores common test commands, read-only references and files
+described as unchanged. Plan comments name likely shared paths. Review the
+estimate for missed or ambiguous references. An owner can explicitly use
+`--parallel --ignore-overlap` to bypass file overlap waits for the batch.
+Dependencies still require a successful merge. The scheduler still updates
+and rechecks each PR before merging.
 
 At launch CX records the batch ID, child base commit, dependency and overlap
 outcomes and merge SHAs for merged predecessors. Coordinators use this record

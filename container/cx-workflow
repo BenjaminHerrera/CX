@@ -19,7 +19,7 @@ const NATIVE_STREAM_LIMIT = 2 * 1024 * 1024;
 const preset = require('./cx-workflow-issue.cjs');
 const terminal = new Set(['completed', 'cancelled', 'failed', 'blocked', 'needs-recovery']);
 const usage = `Usage: cx-workflow issue NN [--repo OWNER/REPO] [--project DIR] [--dry-run] [--restart] --authorize [--background]
-       cx-workflow issues NN NN... [--parallel [--max N] [--budget TOKENS]] [--dry-run] --authorize [--background [--parent-current | --parent-target FILE]]
+       cx-workflow issues NN NN... [--parallel [--ignore-overlap] [--max N] [--budget TOKENS]] [--dry-run] --authorize [--background [--parent-current | --parent-target FILE]]
        cx-workflow issues --resume ID --authorize [--background]
        cx-workflow validate --brief FILE
        cx-workflow start --brief FILE --authorize [--background] [--parent-target FILE | --parent-current]
@@ -1967,7 +1967,7 @@ async function issueBatch(args, restart) {
     options.max = options.parallel ? options.max ?? plan.maxParallel ?? 2 : 1;
     batch = {...options, id: randomUUID(), revision: 1, authorizedAt: new Date().toISOString(),
       identity: captureIdentity(plan.platform), brief: {platform: plan.platform, repository: fs.realpathSync(invocation.project)},
-      startingSession: startingSession(plan.platform), base, plan: preset.dispatchPlan(items), status: 'posting',
+      startingSession: startingSession(plan.platform), base, plan: preset.dispatchPlan(items, options.ignoreOverlap), status: 'posting',
       github: {repository: plan.github.repository, intent: null, writes: []}};
   }
   const id = batch?.id || args[1];

@@ -5,6 +5,8 @@
 Planned for v2.4.0 (CX-25 issue workflows). The version and release heading are set
 during owner-authorized release preparation.
 
+- Exclude test commands and read-only references from overlap estimates,
+  name shared files in plans and support an explicit `--ignore-overlap` override.
 - Resume revised, recovered and time-limited children through the batch
   scheduler and refresh combined reports after host controls.
 - Send combined batch reports to an opted-in dispatching session and show

@@ -226,10 +226,33 @@ async function discovery() {
     fs.mkdirSync(dir + '/.github/workflows', {recursive: true});
     fs.writeFileSync(dir + '/.github/workflows/test.yml', 'jobs:\n  unit:\n    steps:\n      - run: npm test\n');
     fs.writeFileSync(dir + '/.cx/workflow.toml', 'maxRounds=7\nreport="full"\nsensitivePaths=["private/"]');
+    for (const name of ['test.js','greet.js']) fs.writeFileSync(dir+'/'+name,'');
     fs.writeFileSync(dir+'/SPEC.md','fixture-linked-text');
     git('add', '.');
     git('-c', 'user.name=Fixture', '-c', 'user.email=test@example.org', 'commit', '-qm', 'Fixture');
     const head = git('rev-parse', 'HEAD');
+    {
+      const {dispatchPlan,batchComment}=require('../container/cx-workflow-issue.cjs');
+      const item=(issue,title,body)=>({context:{title,body,blockers:[]},base:head,
+        invocation:{project:dir,issue},plan:{github:{repository:'org/example'}}});
+      const acceptance='\n- No other file changes, and `node test.js` passes.';
+      const items=[
+        item(20,'Add an EditorConfig File','Add an `.editorconfig` file.\n- `.editorconfig` exists with `root = true`.'+acceptance),
+        item(21,'Add a Hello Example','Add a runnable example in `examples/hello.js`.\n- Running `node examples/hello.js` prints exactly `Hello, Ada!`.\n- It uses the exported function from `greet.js`.'+acceptance),
+        item(22,'Change test.js and greet.js',''),
+        item(23,'Add docs','`test.js` is unchanged. Uses `greet.js`.'),
+        item(24,'Update test.js','Depends on #22')];
+      const plan=dispatchPlan(items);
+      assert.deepEqual(plan.map(row=>row.overlaps),[[],[],[],[],[22]]);
+      assert.match(batchComment({plan},plan[4]),/#22 .*test.js/);
+      const options=parseIssue([...batchArgs,'--parallel','--ignore-overlap'],true);
+      assert(!options.shared.includes('--ignore-overlap'));
+      const override=dispatchPlan(items,options.ignoreOverlap);
+      assert.deepEqual(override[4].overlaps,[]);
+      assert.deepEqual(override[4].dependencies,[22]);
+      assert.match(batchComment({...options,plan:override},override[4]),/Owner override.*test.js/);
+      assert.throws(()=>parseIssue([...batchArgs,'--ignore-overlap'],true),/parallel/);
+    }
     fs.writeFileSync(dir + '/.cx/workflow.toml', 'allow=["release"]');
     fs.writeFileSync(dir + '/host.toml', 'report="summary"');
     fs.writeFileSync(dir + '/gh', `#!/bin/sh

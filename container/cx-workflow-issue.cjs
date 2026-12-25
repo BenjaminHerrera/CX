@@ -14,7 +14,7 @@ function parseIssue(args, batch = false) {
   for (const name of ['authorize', 'restart', 'background', 'no-merge', 'keep-sessions', 'dry-run', 'parent-current'])
     options[name] = {type: 'boolean'};
   options.check = {type: 'string', multiple: true};
-  if (batch) { options.parallel = {type: 'boolean'}; options.max = {type: 'string'}; options.budget = {type: 'string'}; }
+  if (batch) { options['ignore-overlap'] = {type:'boolean'}; options.parallel = {type: 'boolean'}; options.max = {type: 'string'}; options.budget = {type: 'string'}; }
   const {values: v, positionals, tokens} = parseArgs({args, options, allowPositionals: true, tokens: true});
   if (!v.authorize) throw Error('Issue preset requires --authorize');
   const seen = new Set();
@@ -27,6 +27,7 @@ function parseIssue(args, batch = false) {
     if (positionals.length < 2 || positionals.length > 20 || new Set(positionals).size !== positionals.length ||
         positionals.some(n => !/^[1-9]\d*$/.test(n) || !Number.isSafeInteger(+n)))
       throw Error('Provide 2–20 distinct issue numbers');
+    if (v['ignore-overlap'] && !v.parallel) throw Error('Use --ignore-overlap with --parallel');
     if (v.max && (!v.parallel || !/^(?:[1-9]|1\d|20)$/.test(v.max)))
       throw Error('Use --max 1–20 with --parallel');
     if (v.budget && (!v.parallel || !/^[1-9]\d*$/.test(v.budget) || !Number.isSafeInteger(+v.budget)))
@@ -35,9 +36,9 @@ function parseIssue(args, batch = false) {
     if (v['parent-target'] !== undefined && (!v['parent-target'] || v['parent-current']) ||
         (v['parent-target'] || v['parent-current']) && !v.background)
       throw Error('Choose one batch parent target with --background');
-    const shared = tokens.filter(t => t.kind === 'option' && !['parallel','max','budget','background','parent-target','parent-current'].includes(t.name))
+    const shared = tokens.filter(t => t.kind === 'option' && !['parallel','ignore-overlap','max','budget','background','parent-target','parent-current'].includes(t.name))
       .map(t => t.rawName + (t.value === undefined ? '' : '=' + t.value));
-    return {parentTarget:v['parent-target'], parentCurrent:v['parent-current'], issues: positionals.map(Number), shared, parallel: !!v.parallel, max: v.max && Number(v.max), budget: v.budget && Number(v.budget),
+    return {ignoreOverlap:!!v['ignore-overlap'], parentTarget:v['parent-target'], parentCurrent:v['parent-current'], issues: positionals.map(Number), shared, parallel: !!v.parallel, max: v.max && Number(v.max), budget: v.budget && Number(v.budget),
       background: !!v.background, dryRun: !!v['dry-run']};
   }
   const match = /^(?:(?:https:\/\/github\.com\/)?([\w.-]+\/[\w.-]+)(?:\/issues\/|#)|#?)([1-9]\d*)$/.exec(positionals[0]);
@@ -287,7 +288,16 @@ function publicBrief(state) {
 
 // Only order issues explicitly included by the owner. Overlap constrains
 // scheduling, but never makes success of the earlier issue a prerequisite.
-function dispatchPlan(items) {
+// Filter only the overlap estimate. Dependency parsing uses the full text.
+function changeText(text) {
+  return text
+    .replace(/`(?:node|npm|npx|python3?|bash|sh|git|make|go|cargo|pytest|yarn|pnpm)\s+[^`\n]*`/g, '')
+    .replace(/^[\s>*$-]*(?:run(?:ning)?\s+)?(?:node|npm|npx|python3?|bash|sh|git|make|go|cargo|pytest|yarn|pnpm)\s+[^\n]*/gm, '')
+    .replace(/\b(?:uses?|reads?|see|refer to|imports? from|read-only|no other file changes)\b[^,;\n]*?(?=[,;\n]|\.(?:\s|$)|$)/g, '')
+    .replace(/`?[\w./-]+`?\s+(?:is|remains?|stays?)\s+unchanged\b/g, '');
+}
+
+function dispatchPlan(items, ignoreOverlap = false) {
   const {base, invocation: {project}, plan: {github: {repository}}} = items[0];
   const scan = run(project, ['git', 'ls-tree', '-r', '--name-only', base]);
   if (scan.code) throw Error('Cannot scan repository paths');
@@ -310,7 +320,7 @@ function dispatchPlan(items) {
         if (!repo || repo === repository.toLowerCase()) deps.add(Number(n));
     }
     const paths = new Set();
-    for (const token of text.match(/[\w.-]+(?:\/[\w.-]+)*/g) || []) {
+    for (const token of changeText(text).match(/[\w.-]+(?:\/[\w.-]+)*/g) || []) {
       const name = token.replace(/^\.\//, '').replace(/\.$/, '');
       if (names.has(name)) paths.add(name);
       else if (name.includes('/') || /\w\.\w/.test(name)) paths.add(name);
@@ -325,11 +335,17 @@ function dispatchPlan(items) {
     if (index < 0) throw Error('Circular issue dependencies');
     const [row] = pending.splice(index, 1);
     const paths = files.get(row.issue);
-    row.overlaps = order.filter(other => {
+    row.overlaps = [];
+    const shared = new Set();
+    for (const other of order) {
       const prior = files.get(other.issue);
-      const matches = (a, b) => [...a].some(file => b.has(file) || b.has(path.basename(file)) && names.get(path.basename(file))?.has(file));
-      return matches(paths, prior) || matches(prior, paths);
-    }).map(r => r.issue);
+      const matches = (a, b) => [...a].filter(file => b.has(file) ||
+        b.has(path.basename(file)) && names.get(path.basename(file))?.has(file));
+      const common = [...matches(paths, prior), ...matches(prior, paths)];
+      if (common.length && !ignoreOverlap) row.overlaps.push(other.issue);
+      for (const file of common) shared.add(file);
+    }
+    row.overlapFiles = [...shared];
     order.push(row);
   }
   return order;
@@ -404,7 +420,9 @@ function batchComment(batch, row) {
     (batch.parallel ? 'Parallel (limit ' + batch.max + '): ' : 'Sequential (limit 1): ') + refs(batch.plan.map(r => r.issue)) + '.',
     batch.budget && 'Stop new starts at ' + batch.budget + ' measured tokens.',
     row.dependencies.length && 'Requires merge of ' + refs(row.dependencies) + ' or this issue is skipped.',
-    row.overlaps.length && 'Waits for likely file overlap with ' + refs(row.overlaps) + '.',
+    row.overlapFiles?.length && (batch.ignoreOverlap ? 'Owner override skips overlap waits' :
+      'Waits for likely file overlap with ' + refs(row.overlaps)) +
+      ' (' + row.overlapFiles.slice(0,10).map(file => '`'+file+'`').join(', ') + ').',
     'Merge order: first ready after dependencies, subject to each preset’s gates.',
     '<!-- cx-batch:' + batch.id + ' -->'
   ].filter(Boolean).join('\n\n');
