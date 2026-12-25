@@ -4,10 +4,10 @@ const assert=require('node:assert/strict');
 const {createBackend,validateGitHub,parseResponse,ghTransport,closingReferences}=require('../container/cx-workflow-github.cjs');
 const {randomUUID}=require('node:crypto');
 const a='a'.repeat(40),b='b'.repeat(40),c='c'.repeat(40),uuid='11111111-1111-1111-1111-111111111111';
-function fixture({existing=true,head=a,requestMerge}={}){
+function fixture({existing=true,head=a,requestMerge,checkpoint}={}){
  const state={id:randomUUID(),revision:1,base:b,coordinator:uuid,active:{phase:'review'},worktree:'/fixture',implemented:true,pending:[],seen:[],checks:[],brief:{actions:['implement','check','push','draft-pr','merge'],github:{repository:'owner/repo',branch:'feature/task',baseBranch:'main',pr:existing?7:undefined,issue:25,title:'Fix the Parser',body:'Refs #25',requiredChecks:[{context:'ci',appId:10}]}}};
  const world={remote:existing?head:null,local:head,pr:existing,title:'Fix the Parser',body:'Refs #25',draft:false,merged:false,attempt:1,runStatus:'completed',runConclusion:'success',checkStatus:'completed',checkConclusion:'success',checkApp:10,feedback:[],requiredApp:10,queue:false,async:'immediate',issueClosed:false,requests:[],saves:[],fail:null,pushes:0,commitMessage:'Refs #25'};
- const save=()=>world.saves.push(structuredClone(state));
+ const save=()=>{world.saves.push(structuredClone(state));checkpoint?.(state,world);};
  function enqueue(s,event){if(s.seen.includes(event.deliveryId))return;s.seen.push(event.deliveryId);s.pending.push({key:event.deliveryId,event});}
  const git=(cwd,args)=>{switch(args[0]){case'branch':return'feature/task';case'rev-parse':return world.local;case'status':return world.dirty?'dirty':'';case'remote':return'https://github.com/owner/repo.git';case'merge-base':return'';case'log':return world.commitMessage;default:throw Error('Unexpected fixture git '+args);}};
  const response=(status,body)=>({status,body});
@@ -26,7 +26,7 @@ function fixture({existing=true,head=a,requestMerge}={}){
    if(pathname.endsWith('/actions/runs/50/jobs'))return response(200,{jobs:[{id:101,name:'ci',head_sha:world.remote,run_id:50,status:'completed',conclusion:'success',...world.job}]});
    if(pathname.endsWith('/check-runs'))return response(200,{check_runs:[{id:100,name:'ci',app:{id:world.checkApp},head_sha:world.remote,status:world.checkStatus,conclusion:world.checkConclusion,started_at:'2026-01-01T00:00:00Z'}]});
    if(pathname.endsWith('/actions/runs'))return response(200,{workflow_runs:[...(world.withPush?[{id:51,workflow_id:1,event:"push",head_sha:world.remote,status:"completed",conclusion:"success"}]:[]),{id:50,workflow_id:1,event:world.event||"pull_request",run_attempt:world.attempt,head_sha:world.remote,status:world.runStatus,conclusion:world.runConclusion}]});
-   if(pathname.endsWith('/pulls/7'))return response(200,{number:7,node_id:'PR_fixture',html_url:'https://github.com/owner/repo/pull/7',head:{sha:world.prHeads?.shift()??world.remote,ref:'feature/task',repo:{full_name:'owner/repo'}},base:{ref:'main',sha:world.merged?c:b},body:world.body,title:world.title,draft:world.draft,state:world.merged?'closed':'open',merged:world.merged,merge_commit_sha:world.merged?c:null,mergeable_state:'clean'});
+   if(pathname.endsWith('/pulls/7'))return response(200,{number:7,node_id:'PR_fixture',html_url:'https://github.com/owner/repo/pull/7',head:{sha:world.prHeads?.shift()??world.remote,ref:'feature/task',repo:{full_name:'owner/repo'}},base:{ref:'main',sha:world.merged?(world.commit||c):(world.prBase||b)},body:world.body,title:world.title,draft:world.draft,state:world.merged?'closed':'open',merged:world.merged,merge_commit_sha:world.merged?(world.commit||c):null,mergeable_state:'clean'});
    if(pathname.endsWith('/pulls'))return response(200,world.pr?[{number:7,body:world.body}]:[]);
    if(pathname.endsWith('/issues/25'))return response(200,{state:world.issueClosed?'closed':'open'});
    if(pathname.includes('/merge-async/')){if(world.async==='merged')world.merged=true;return response(200,{status:world.async,details:{uuid,expected_head_sha:world.remote,bypass_rules:world.bypassRules===true}});}
@@ -40,7 +40,7 @@ function fixture({existing=true,head=a,requestMerge}={}){
   }
   throw Error('Unexpected fake GitHub operation '+method+' '+url);
  }
- const execute=async()=>{assert(state.github.intent);world.pushes++;world.remote=world.local;if(world.throwPush)throw Error('lost push response');return {code:0,out:''};};
+ const execute=async()=>{assert(state.github.intent);world.pushes++;world.remote=world.local;if(world.pendingPush){world.checkStatus='in_progress';world.checkConclusion=null;}if(world.throwPush)throw Error('lost push response');return {code:0,out:''};};
  const backend=createBackend({requestMerge,request,execute,git,save,journal(s,kind,data){(world.events||=[]).push({kind,data});},enqueue,redact:text=>text});
  const approve=()=>backend.advance(state,{head:world.local,completeIssue:state.brief.github.completeIssue===true},{role:'coordinator',localAccept(s,d,h){assert.equal(d.head,h);assert(!s.pending.length);s.accepted={head:h,revision:s.revision,coordinator:s.coordinator};s.status='completed';}});
  const consume=()=>{state.pending=[];state.active={phase:'review'};};
@@ -196,6 +196,113 @@ await test('batch merges need a durable request, scheduler grant and current bas
   else if(mode==='stale')await assert.rejects(f.approve(),/stale default/);
   else await f.approve();
   assert.equal(f.world.merged,mode==='current');
+ }
+});
+await test('recovered FIFO grants require catch-up, local checks, push, CI and fresh acceptance',async()=>{
+ const fs=require('node:fs'),path=require('node:path'),{execFileSync}=require('node:child_process');
+ const runtime=require('../container/cx-workflow');
+ const home=fs.mkdtempSync(path.join(require('node:os').tmpdir(),'cx-fifo-'));
+ process.env.CX_WORKFLOW_HOME=home;
+ try{
+  const git=(...args)=>execFileSync('git',args,{cwd:home,encoding:'utf8'}).trim();
+  git('init','-q');git('config','user.name','Fixture');git('config','user.email','fixture@example.invalid');
+  git('remote','add','origin','https://github.com/owner/repo.git');
+  git('commit','--allow-empty','-qm','Base');
+  const base=git('rev-parse','HEAD');
+  const tip=git('commit-tree','HEAD^{tree}','-p',base,'-m','First merge');
+  git('commit','--allow-empty','-qm','Second');
+  const head=git('rev-parse','HEAD');
+  const batch={id:randomUUID(),parallel:true,github:{repository:'owner/repo'},plan:[]};
+  let scheduler=runtime.mergeScheduler(batch,()=>false);
+  const queue=[];
+  const requestMerge=(state,merge)=>queue.push(()=>scheduler(state,merge));
+  const first=fixture({requestMerge}),second=fixture({head,requestMerge});
+  first.world.commit=tip;
+  second.world.prBase=second.world.tip=base;
+  const file=f=>path.join(home,f.state.id,'state.json');
+  for(const f of [first,second]){
+   f.state.batchId=batch.id;
+   batch.plan.push({issue:batch.plan.length+1,dependencies:[],workflowId:f.state.id,outcome:'running'});
+   fs.mkdirSync(path.dirname(file(f)));
+   await f.backend.reconcile(f.state);
+   await f.approve();
+   fixtureAtomic(file(f),f.state);
+  }
+  scheduler=runtime.mergeScheduler(batch,()=>false);
+  const later=queue[1]();
+  assert.equal(await queue[0](),true);
+  assert.equal(first.state.github.merge.commit,tip);
+  batch.plan[0].outcome='merged';
+  second.world.prBase=second.world.tip=tip;
+  assert.equal(await later,false);
+  assert(!second.world.merged);
+  const {state,world,backend}=second;
+  const worktree=path.join(home,'checkout');
+  git('worktree','add','-q','--detach',worktree,head);
+  Object.assign(state,{base,worktree,preset:{plan:{stopAt:'merge'},rounds:1}});
+  state.brief.checks=[{name:'ancestry'}];
+  await runtime.catchUp(state,undefined,async()=>({code:0}));
+  second.consume();
+  world.local=git('-C',worktree,'rev-parse','HEAD');
+  const approve=()=>backend.advance(state,{head:world.local},{role:'coordinator',localAccept:runtime.accept});
+  await assert.rejects(approve(),/Required checks/);
+  git('merge-base','--is-ancestor',tip,world.local);
+  state.checks=[{name:'ancestry',head:world.local,code:0}];
+  world.pendingPush=true;
+  await approve();
+  assert.equal(world.pushes,1);
+  assert.equal(queue.length,2);
+  world.checkStatus='completed';world.checkConclusion='success';
+  await backend.reconcile(state);
+  second.consume();
+  await approve();
+  assert.equal(state.accepted.github.head,world.local);
+  assert.equal(await queue[2](),true);
+  assert.equal(state.github.merge.head,world.local);
+ }finally{delete process.env.CX_WORKFLOW_HOME;fs.rmSync(home,{recursive:true,force:true});}
+});
+await test('killed batch merge owners fence uncertain writes and reconcile acknowledgements once',async()=>{
+ const fs=require('node:fs'),path=require('node:path'),{spawnSync}=require('node:child_process');
+ const runtime=require('../container/cx-workflow');
+ for(const boundary of ['intent','ack','confirmed']){
+  const home=fs.mkdtempSync(path.join(require('node:os').tmpdir(),'cx-kill-'));
+  process.env.CX_WORKFLOW_HOME=home;
+  try{
+   const code=`
+    const fs=require('node:fs'),runtime=require(${JSON.stringify(require.resolve('../container/cx-workflow'))});
+    const home=process.env.CX_WORKFLOW_HOME;
+    const batch={id:'${randomUUID()}',github:{repository:'owner/repo'},plan:[]};
+    const f=require(${JSON.stringify(__filename)}).fixture({
+      requestMerge:runtime.mergeScheduler(batch,()=>false),
+      checkpoint(state,world){
+       const g=state.github;
+       if(g?.merge?'confirmed'==='${boundary}':g?.intent?.kind==='merge'&&(g.intent.request?'ack':'intent')==='${boundary}'){
+        fs.writeFileSync(home+'/'+state.id+'/state.json',JSON.stringify(state));
+        fs.writeFileSync(home+'/snapshot',JSON.stringify({state,writes:world.requests.filter(r=>r.method==='PUT').length}));
+        process.kill(process.pid,'SIGKILL');
+       }
+      }
+    });
+    fs.mkdirSync(home+'/'+f.state.id);
+    f.state.batchId=batch.id;
+    batch.plan.push({workflowId:f.state.id,dependencies:[],outcome:'running'});
+    f.backend.reconcile(f.state).then(()=>f.approve());`;
+   const killed=spawnSync(process.execPath,['-e',code],{timeout:5000,encoding:'utf8'});
+   assert.equal(killed.signal,'SIGKILL',killed.stderr);
+   const {state,writes}=JSON.parse(fs.readFileSync(home+'/snapshot'));
+   assert.equal(writes,boundary==='intent'?0:1);
+   const grant=()=>runtime.withMergeLease('owner/repo',randomUUID(),async()=>true);
+   if(boundary!=='confirmed')await assert.rejects(grant(),/Reconcile pending/);
+   const f=fixture();
+   Object.assign(f.state,state);
+   f.world.merged=!!writes;
+   assert.equal(await f.backend.reconcileIntent(f.state),!!writes);
+   assert(f.world.requests.every(r=>r.method==='GET'));
+   if(writes){
+    fixtureAtomic(path.join(home,state.id,'state.json'),f.state);
+    assert.equal(await grant(),true);
+   }
+  }finally{delete process.env.CX_WORKFLOW_HOME;fs.rmSync(home,{recursive:true,force:true});}
  }
 });
 await test('repository lease survives contention and fences an interrupted merge intent',async()=>{

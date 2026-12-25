@@ -199,7 +199,7 @@ if test "\${BATCH:-}" = 1; then
   test ! -f "$POST.$(echo "$7" | cut -d/ -f6)" || count=1
   case "$7" in
     */branches/trunk) if test -f "$POST.started"; then printf 'HTTP/2 200 OK\\n\\n{"name":"trunk","commit":{"sha":"%s"}}' "$NEW_HEAD"; exit; fi;;
-    */issues/43|*/issues/44|*/issues/45) printf 'HTTP/2 200 OK\\n\\n{"number":%s,"title":"Improve component %s","state":"open","comments":%s}' "\${7##*/}" "\${7##*/}" "$count"; exit;;
+    */issues/43|*/issues/44|*/issues/45|*/issues/46|*/issues/47) printf 'HTTP/2 200 OK\\n\\n{"number":%s,"title":"Improve component %s","state":"open","comments":%s}' "\${7##*/}" "\${7##*/}" "$count"; exit;;
     */issues/42) printf 'HTTP/2 200 OK\\n\\n{"number":42,"title":"Edit test.yml","state":"open","comments":%s}' "$count"; exit;;
     */issues/*/comments*)
       file="$POST.$(echo "$7" | cut -d/ -f6)"
@@ -289,6 +289,13 @@ if(!process.argv.includes('sandbox_mode="danger-full-access"'))process.exit(3);
 if(process.env.CRASH)process.exit(3);
 if(prompt.startsWith('CX execution preflight')){
   if(process.env.BATCH)fs.appendFileSync(process.env.POST+'.started','x');
+  if(process.env.CANCEL_BATCH){
+    const env={...process.env};
+    const child=JSON.parse(fs.readFileSync(env.CX_WORKFLOW_HOME+'/'+env.CX_WORKFLOW_ID+'/state.json'));
+    delete env.CX_WORKFLOW_ID;
+    require('node:child_process').execFileSync(process.execPath,[env.CANCEL_BATCH,'cancel',child.batchId],{env,timeout:5000});
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,3000);
+  }
   if(process.env.PARALLEL){
     fs.appendFileSync(process.env.POST+'.trace','+');
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,1200);
@@ -498,19 +505,58 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
         delete env.PARALLEL;
         const control = (...args) => require('node:child_process').spawnSync(process.execPath,
           [workflow, ...args], {cwd:dir, encoding:'utf8', env, timeout:15000});
-        const restarted = control('issue','43','--restart','--authorize','--no-merge','--owner','{"dispatch":"independent"}');
+        const restart = () => control('issue','43','--restart','--authorize');
+        const batchState = () => JSON.parse(fs.readFileSync(store+'/batches/'+concurrentPlan.id+'/state.json'));
+        const switchOwner = 'fs.renameSync(replacement,ownership);';
+        fs.writeFileSync(workflow, original.replace(switchOwner, 'process.exit(73);'));
+        assert.equal(restart().status,73);
+        assert.equal(batchState().replacement.previous,concurrentPlan.plan[0].workflowId);
+        fs.writeFileSync(workflow,original);
+        assert.equal(JSON.parse(launch('--resume',concurrentPlan.id).stdout).plan[0].workflowId,concurrentPlan.plan[0].workflowId);
+        fs.writeFileSync(workflow, original.replace(switchOwner, switchOwner+' process.exit(73);'));
+        assert.equal(restart().status,73);
+        const intended = batchState().replacement.child.workflowId;
+        fs.writeFileSync(workflow,original);
+        const restarted = launch('--resume',concurrentPlan.id);
         assert.equal(restarted.status, 0, restarted.stderr);
         const replacement = JSON.parse(restarted.stdout);
         assert.equal(replacement.id, concurrentPlan.id);
+        assert.equal(replacement.plan[0].workflowId,intended);
+        assert.equal(batchState().replacement,undefined);
         assert.notEqual(replacement.plan[0].workflowId, concurrentPlan.plan[0].workflowId);
         const pendingFile = path.join(store,replacement.plan[0].workflowId,'state.json');
         const pendingChild = JSON.parse(fs.readFileSync(pendingFile));
+        assert.equal(pendingChild.preset.plan.stopAt,'review');
         pendingChild.status = 'ready';
         fs.writeFileSync(pendingFile,JSON.stringify(pendingChild));
         const cancelled = control('cancel',replacement.id);
         assert.equal(cancelled.status,0,cancelled.stderr);
         assert.equal(JSON.parse(fs.readFileSync(pendingFile)).status,'cancelled');
         assert.equal(JSON.parse(launch('--resume',replacement.id).stdout).status,'cancelled');
+
+        const afterCancel = restart();
+        assert.equal(afterCancel.status,0,afterCancel.stderr);
+        assert.equal(JSON.parse(afterCancel.stdout).id,replacement.id);
+
+        env.POST=dir+'/cancel-active';
+        env.CANCEL_BATCH=workflow;
+        const active=launch('46','47','--parallel','--max','1','--stop-at','draft-pr','--owner','{"dispatch":"independent"}');
+        delete env.CANCEL_BATCH;
+        assert.equal(active.status,0,active.stderr);
+        const stoppedBatch=JSON.parse(active.stdout);
+        assert.equal(stoppedBatch.status,'cancelled',active.stdout);
+        assert(!stoppedBatch.plan[1].workflowId);
+        const stoppedChild=JSON.parse(fs.readFileSync(store+'/'+stoppedBatch.plan[0].workflowId+'/state.json'));
+        assert(!stoppedChild.consumer && !stoppedChild.watcher);
+        assert(stoppedChild.status==='cancelled'||stoppedChild.cancelRequested);
+        if(stoppedChild.status==='needs-recovery'){
+          const recovered=control('recover',stoppedChild.id,'--reconciled');
+          assert.equal(recovered.status,0,recovered.stderr);
+        }
+        const draft=control('issue','46','--restart','--authorize');
+        assert.equal(draft.status,0,draft.stderr);
+        const draftId=JSON.parse(draft.stdout).plan[0].workflowId;
+        assert.equal(JSON.parse(fs.readFileSync(store+'/'+draftId+'/state.json')).preset.plan.stopAt,'draft-pr');
 
         // Exercise the production merge on a real linked worktree with
         // the updated default commit already present in the object store.

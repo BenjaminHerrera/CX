@@ -107,7 +107,10 @@ Use `cx-workflow cancel BATCH_ID` to stop admission and request child
 cancellation. Check individual workflow status for interrupted actions
 or uncertain writes requiring reconciliation. Restarting a failed issue
 with `issue NN --restart --authorize` retains its batch and requires
-the scheduler lock. Preserve the original stop rule on restart.
+the scheduler lock. CX inherits the batch options and rejects changes to
+the planned stop rule. If a restart is interrupted, resume the batch to
+reconcile ownership. CX keeps the previous workflow if ownership has yet
+to change and adopts the prepared replacement once ownership has changed.
 
 In managed Sessions, expand the original dispatching conversation to see
 its coordinators. Each batch workflow shows the first eight characters of

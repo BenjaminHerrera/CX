@@ -1864,22 +1864,65 @@ async function issueBatch(args, restart) {
     const saveBatch = state => { state.updated = new Date().toISOString(); atomic(file, state); };
     saveBatch(batch);
     const cancellation = path.join(dir,'cancel.json');
+    // The task file is the commit point. Before it changes, retain the
+    // old row. Afterwards adopt the already prepared child, never recreate it.
+    const reconcileReplacement = () => {
+      if (!batch.replacement) return;
+      const {previous, child, cancelled} = batch.replacement;
+      const row = batch.plan.find(item => item.workflowId === previous);
+      if (!row || !/^task-[a-f0-9]{64}$/.test(child.reservation))
+        throw Error('Invalid batch replacement');
+      const owner = fs.readFileSync(path.join(root(),child.reservation),'utf8');
+      const guard = path.join(location(previous),'consumer.lock');
+      if (fs.existsSync(guard) && fs.readFileSync(guard,'utf8') === child.workflowId)
+        fs.unlinkSync(guard);
+      if (owner === child.workflowId) {
+        const next = read(owner);
+        if (next.batchId !== id || next.restartOf !== previous || next.brief.github.issue !== row.issue)
+          throw Error('Batch replacement mismatch');
+        if (next.status === 'initializing') {
+          next.status = 'ready';
+          save(next);
+        }
+        if (cancelled) {
+          for (const other of batch.plan) if (!other.workflowId) other.outcome = 'cancelled';
+          if (fs.existsSync(cancellation) && fs.readFileSync(cancellation,'utf8') === cancelled)
+            fs.unlinkSync(cancellation);
+        }
+        Object.assign(row, child);
+        delete row.reservation;
+        delete row.finished;
+        delete batch.finished;
+        batch.status = 'running';
+      } else {
+        if (owner !== previous) throw Error('Batch replacement ownership changed');
+        if (fs.existsSync(path.join(location(child.workflowId),'state.json'))) {
+          const abandoned = read(child.workflowId);
+          if (abandoned.restartOf !== previous || abandoned.batchId !== id)
+            throw Error('Unexpected replacement child');
+          if (abandoned.status === 'initializing') {
+            abandoned.status = 'cancelled';
+            save(abandoned);
+          }
+        }
+      }
+      delete batch.replacement;
+      saveBatch(batch);
+    };
+    reconcileReplacement();
     if (restart) {
       const row = batch.plan.find(item => item.workflowId === restart.previous);
       if (!row || batch.status === 'posting' || (fs.existsSync(cancellation) && batch.status !== 'cancelled'))
         throw Error('Batch cannot accept this restart');
-      const replacement = {...row,workflowId:null};
-      delete replacement.reservation;
-      await main(restart.args, {batch,row:replacement,saveBatch:()=>{}});
-      if (batch.status === 'cancelled') {
-        for (const other of batch.plan) if (!other.workflowId) other.outcome = 'cancelled';
-        fs.unlinkSync(cancellation);
-      }
-      Object.assign(row,replacement);
-      delete row.finished;
-      delete batch.finished;
-      batch.status = 'running';
-      saveBatch(batch);
+      const child = {...row,workflowId:null};
+      delete child.reservation;
+      const cancelled = batch.status === 'cancelled' && fs.readFileSync(cancellation,'utf8');
+      try {
+        await main(restart.args, {batch,row:child,previous:restart.previous,saveBatch:()=>{
+          batch.replacement = {previous:restart.previous,child,cancelled};
+          saveBatch(batch);
+        }});
+      } finally { reconcileReplacement(); }
     }
     console.error('Batch ' + id);
     if (batch.parallel) console.error('Parallel dispatch limit ' + batch.max);
@@ -2000,7 +2043,7 @@ async function main(args, dispatch) {
     if(!args.includes('--authorize'))throw Error('Explicit --authorize is required; discussion does not launch workers');
     let issue, brief;
     if (command === 'issue') {
-      issue = await preset.discoverIssue(args.slice(1));
+      issue = await preset.discoverIssue(args.slice(1), false, dispatch?.previous && dispatch.batch.shared);
       if (dispatch && (issue.plan.github.repository !== dispatch.batch.github.repository ||
           issue.plan.platform !== dispatch.batch.brief.platform || issue.plan.stopAt !== dispatch.row.stopAt))
         throw Error('Issue repository, platform or stop rule changed since planning');
@@ -2080,10 +2123,25 @@ async function main(args, dispatch) {
         }
         save(state);
       };
+      const prepareWorktree = () => {
+        try {
+          git(brief.repository,['worktree','add','-b','cx-workflow/'+identity,worktree,base]);
+          if(reuse){
+            if(reuse.stage)installReuse(reuse.stage,worktree);
+            state.reuse=reuse.result;
+            journal(state,'worktree-reuse',state.reuse);
+          }
+          // The batch adopts a prepared replacement only after ownership changes.
+          if (!dispatch?.previous) state.status='ready';
+        } catch(error) {
+          state.status='needs-recovery';state.error=error.message;save(state);throw error;
+        }
+      };
       if (previous) {
+        if (dispatch && dispatch.previous !== previous) throw Error('Batch task ownership changed');
         const lock = path.join(location(previous),'consumer.lock');
         const refuse = reason => {throw Error('Restart requires '+reason);};
-        try {fs.writeFileSync(lock,String(process.pid),{flag:'wx',mode:0o600});}
+        try {fs.writeFileSync(lock,dispatch ? identity : String(process.pid),{flag:'wx',mode:0o600});}
         catch(error){if(error.code==='EEXIST')refuse('release of consumer.lock');throw error;}
         try {
           const prior = read(previous);
@@ -2104,6 +2162,7 @@ async function main(args, dispatch) {
           if (markedChildren(prior)) refuse('verified termination of workflow children');
           state.restartOf = previous;
           initialize();
+          if (dispatch) prepareWorktree();
           const replacement = ownership + '.' + identity;
           fs.writeFileSync(replacement,identity,{flag:'wx',mode:0o600});
           fs.renameSync(replacement,ownership);
@@ -2117,17 +2176,7 @@ async function main(args, dispatch) {
         }
       }
       if(parentTarget||parentCurrent){try{await parentDelivery.register(state,parentTarget,captureIdentity,{authorize:true,current:parentCurrent,prepared:parentPreflight});}catch(error){state.status='needs-recovery';state.error='Parent setup refused before workflow dispatch: '+error.message;save(state);throw error;}}
-      try {
-        git(brief.repository,['worktree','add','-b','cx-workflow/'+identity,worktree,base]);
-        if(reuse){
-          if(reuse.stage)installReuse(reuse.stage,worktree);
-          state.reuse=reuse.result;
-          journal(state,'worktree-reuse',state.reuse);
-        }
-        state.status='ready';
-      } catch(error) {
-        state.status='needs-recovery';state.error=error.message;save(state);throw error;
-      }
+      if (!dispatch?.previous) prepareWorktree();
     } finally { if(reuse?.stage)fs.rmSync(reuse.stage,{recursive:true,force:true}); }
     state.capabilities.background=args.includes('--background')?(process.env.CX_WORKFLOW_HOST_SOCKET?'independent-host-service':'container-bound-process'):'foreground-process';
     save(state);journal(state,'authorized',{revision:1,base});

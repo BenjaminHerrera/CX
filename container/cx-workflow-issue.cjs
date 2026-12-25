@@ -141,8 +141,16 @@ function ciCommands(text, required) {
   return checks;
 }
 
-async function discoverIssue(args, batch = false) {
+async function discoverIssue(args, batch = false, inherited) {
   const invocation = parseIssue(args);
+  if (inherited) {
+    const original = parseIssue([String(invocation.issue), ...inherited]);
+    for (const key of ['flags','owner']) {
+      if (!invocation[key] || typeof invocation[key] !== 'object' || Array.isArray(invocation[key]))
+        throw Error('Invalid restart options');
+      invocation[key] = {...original[key], ...invocation[key]};
+    }
+  }
   const {project, issue, repo, owner, flags} = invocation;
   function git(...args) {
     const result = run(project, ['git', ...args]);
