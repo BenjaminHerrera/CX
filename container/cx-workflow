@@ -18,7 +18,7 @@ const LIMIT = 256 * 1024;
 const NATIVE_STREAM_LIMIT = 2 * 1024 * 1024;
 const preset = require('./cx-workflow-issue.cjs');
 const terminal = new Set(['completed', 'cancelled', 'failed', 'blocked', 'needs-recovery']);
-const usage = `Usage: cx-workflow issue NN [--repo OWNER/REPO] [--project DIR] [--dry-run] [--restart] --authorize [--background]
+const usage = `Usage: cx-workflow issue NN [--repo OWNER/REPO] [--project DIR] [--dry-run] [--restart] [--approve-sensitive-path PATH] --authorize [--background]
        cx-workflow issues NN NN... [--parallel [--ignore-overlap] [--max N] [--budget TOKENS]] [--dry-run] --authorize [--background [--parent-current | --parent-target FILE]]
        cx-workflow issues --resume ID --authorize [--background]
        cx-workflow validate --brief FILE
@@ -117,7 +117,7 @@ function journal(state, kind, data = {}) {
 function git(cwd, args) {
   const result = spawnSync('git', ['-C', cwd, ...args], {encoding:'utf8', maxBuffer:LIMIT});
   if (result.status !== 0) throw Error('Git operation failed: ' + args[0]);
-  return result.stdout.trim();
+  return args.includes('-z') ? result.stdout : result.stdout.trim();
 }
 function cleanupTree(state) {
   const {id,worktree:tree,brief:{repository},accepted:{head},github}=state;
@@ -290,6 +290,7 @@ function installReuse(stage, tree) {
 }
 
 function validateBrief(brief) {
+  preset.validateApprovals(brief.approvedSensitivePaths);
   if(brief.cleanup===undefined && process.env.CX_WORKFLOW_CLEANUP){
     if(!['none','on-success'].includes(process.env.CX_WORKFLOW_CLEANUP))
       throw Error('CX_WORKFLOW_CLEANUP accepts only none or on-success. Deletion requires an explicit brief setting.');
@@ -389,13 +390,17 @@ function revisionBrief(state, value, narrativeOnly=false) {
 function reviseState(state,brief) {
   if (state.preset && !state.preset.posted) {
     if (state.status !== 'blocked' || state.preset.authored) throw Error('Issue planning must finish before revision');
-    revisionBrief(state, brief, true);
+    // Owner clarification can include path approvals while the rest of the plan stays fixed.
+    const original = {...state.brief, approvedSensitivePaths:brief.approvedSensitivePaths};
+    if (brief.approvedSensitivePaths === undefined) delete original.approvedSensitivePaths;
+    revisionBrief({...state, brief:original}, brief, true);
     if (state.preset.plan.exclusions.some(item => !brief.exclusions.includes(item)))
       throw Error('Issue clarification cannot remove resolved exclusions');
   }
   const revisions=path.join(location(state.id),'revisions');privateDir(revisions);atomic(path.join(revisions,String(state.revision)+'.json'),{revision:state.revision,brief:state.brief,acceptance:state.accepted||null,at:state.updated});
   if (state.runLimitPause) { delete state.runLimitPause; delete state.error; }
   if (state.batchId) { state.batchRevisionPending = true; delete state.error; }
+  if (state.preset) state.preset.plan.approvedSensitivePaths = brief.approvedSensitivePaths || [];
   state.brief=brief;state.revision++;state.accepted=null;state.checks=[];delete state.reviewOnlyHead;if(state.github)state.github.review=null;
   state.status=state.active||state.github?.intent?'needs-recovery':'paused';state.next='review';state.dispatch=null;journal(state,'brief-revised',{revision:state.revision,authorization:'owner --authorize'});save(state);
 }
@@ -1339,14 +1344,16 @@ const remoteEntryPoints = new Set([
 function changeRisk(state, head) {
   const files = git(state.worktree,['diff','--no-renames','--name-only','-z',(state.reviewBase || state.base),head]).split('\0').filter(Boolean);
   const paths = Object.keys(state.preset.plan.sources).filter(key => key.startsWith('path.')).map(key => key.slice(5));
-  const sensitive = files.find(file => /ssh|remote|replay|auth|secret|credential|token|password|\.env|workflow|^\.github\/|^scripts\/(package|offline-checks)\.sh/i.test(file) ||
+  const word = /(?:^|[^a-z0-9])(?:ssh|remote|replay|auth|secrets?|credentials?|tokens?|passwords?|workflows?)(?![a-z0-9])/i;
+  const sensitive = files.filter(file => word.test(file) || /\.env(?![a-z0-9])|^\.github\/|^scripts\/(package|offline-checks)\.sh$/i.test(file) ||
     remoteEntryPoints.has(file) || paths.some(prefix => file.startsWith(prefix)));
+  const approved = new Set(state.brief.approvedSensitivePaths);
   const stats = git(state.worktree,['diff','--no-renames','--numstat',(state.reviewBase || state.base),head]);
   const lines = stats.split('\n').reduce((sum,row) => {
     const [added,removed] = row.split('\t');
     return sum + Number(added) + Number(removed);
   },0);
-  return {sensitive, tiny: !sensitive && files.length === 1 && lines > 0 && lines <= 10};
+  return {unapproved: sensitive.filter(file => !approved.has(file)), tiny: !sensitive.length && files.length === 1 && lines > 0 && lines <= 10};
 }
 
 async function reviewIssue(state, backend, head, signal) {
@@ -1355,7 +1362,9 @@ async function reviewIssue(state, backend, head, signal) {
   if (head === (state.reviewBase || state.base) || head === p.roundStartHead)
     return decision('blocked','Implementation produced no new commit. What should CX implement before publication?');
   const risk = changeRisk(state,head);
-  if (risk.sensitive) return decision('blocked','How should CX review high-risk path ' + risk.sensitive + '?');
+  if (risk.unapproved.length) return decision('blocked',
+    'Approve sensitive paths ' + JSON.stringify(risk.unapproved) + '? Add to approvedSensitivePaths in the brief and run ' +
+    'cx workflows revise ' + state.id + ' --brief ~/brief.json --authorize' + (state.batchId ? '' : ' --resume'));
   let snapshot;
   try { snapshot = await backend.publishRound(state, head); }
   catch (error) {

@@ -33,8 +33,9 @@ in every account, so that the assistants know these commands too.
 Control a workflow from the place where it runs. An issue that you started with
 `--background` in a managed session has its own container. Control it with
 `cx workflows` on your computer or in Sessions. `cx-workflow pause` and `cancel`
-in another container cannot see its processes. They can change the saved state
-while the worker continues.
+in another container queue a request when they cannot verify the running
+process. The workflow may continue. Follow the printed host command and
+check `cx workflows status ID` for confirmation.
 
 `cx-workflow cancel BATCH_ID` stops new starts and cancels the unfinished
 issues. Run it in the session that runs the batch. For a batch that you started
@@ -189,7 +190,10 @@ stopAt = "review"
 
 `issue` accepts a number, `OWNER/REPO#NN` or the URL. The checkout has to be the
 top directory of the repository, and `origin` has to be the same for fetch and
-push. CX reads the issue, its comments, `AGENTS.md`, `CONTRIBUTING.md` and the
+push. CX accepts `https://github.com/OWNER/REPO`, `git@github.com:OWNER/REPO`
+and `ssh://git@github.com/OWNER/REPO`, with or without `.git`. CX uses HTTPS
+for Git operations without changing the remote or applying URL rewrites.
+CX reads the issue, its comments, `AGENTS.md`, `CONTRIBUTING.md` and the
 Markdown files of the repository that the text mentions, all from the latest
 default branch.
 
@@ -250,14 +254,14 @@ treated as untrusted text and cannot change the scope or approve anything.
 | Reason | What helps |
 |---|---|
 | The issue is unclear, or has no testable requirements | Answer it, or improve the issue and restart |
-| A [sensitive path](#sensitive-paths) changed | Take over the change |
+| A [sensitive path](#sensitive-paths) changed | Review the files and approve exact paths in the brief |
 | The implementer made no new commit | Say what to implement |
 | Round 2 brought no new evidence | Say how to continue |
 | The round limit is reached | Raise `limits.correctionRounds` |
 | A required check failed three times in a row | Rerun it until it passes. A new brief alone does not reset the count |
 | Ten updates from the default branch | Say how to continue |
 | GitHub still reports the branch as behind after six reads | Check your branch rules |
-| `Merge confirmed; new evidence needs review` | The PR is merged, but the issue is still open. Run `cx-workflow resume ID` inside CX, or resume the batch. If a new comment is the reason, close the issue yourself |
+| `Merge confirmed; new evidence needs review` | The PR is merged, but the issue is still open. Run `cx workflows resume ID` on your computer, `cx-workflow resume ID` inside CX, or resume the batch. If a new comment is the reason, close the issue yourself |
 
 ### Sensitive Paths
 
@@ -266,8 +270,17 @@ these words, in upper or lower case: `ssh`, `remote`, `replay`, `auth`,
 `secret`, `credential`, `token`, `password`, `.env`, `workflow`. The same
 applies to `.github/`, `scripts/package.sh`, `scripts/offline-checks.sh`,
 `container/mcp/server.mjs`, `container/cx-watch`, `bin/cx-watch-launch.py`,
-`bin/cx-slurm-setup.py` and your own `sensitivePaths`. No setting or answer
-lifts this stop. Manual workflows do not have it.
+`bin/cx-slurm-setup.py` and your own `sensitivePaths`. Manual workflows do not
+have this stop.
+
+CX matches whole words. It stops for `ssh_config`, `secrets.yaml` and
+`.env.local`, but allows `docs/authors.md` and `src/tokenizer-notes.md`.
+Only the owner can approve exact repository-relative paths. Repeat
+`--approve-sensitive-path PATH` on a new issue command or
+[revise the brief](#brief-revisions) with
+`"approvedSensitivePaths": ["auth.ts", "src/auth/login.js"]`. Keep previous
+approvals in the list if they still apply. Each new sensitive file needs
+its own approval. The plan, status and report show the approved paths.
 
 <a id="check-environment"></a>
 

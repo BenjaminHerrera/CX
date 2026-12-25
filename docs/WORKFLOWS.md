@@ -79,12 +79,12 @@ Then check each repository, in its top directory:
 ```bash
 git config user.name "Your Name"             # without --global
 git config user.email "you@example.com"
-git remote get-url origin                    # must be https://github.com/OWNER/REPO.git
+git remote get-url origin                    # check the GitHub owner and repository
 ```
 
-Workers do not see your global Git settings or your SSH keys. That is why the
-name belongs in the repository and `origin` needs an HTTPS address. Only
-github.com is supported.
+Workers do not see your global Git settings or your SSH keys. Set your
+name in the repository. You can clone from github.com over HTTPS or SSH.
+CX fetches and pushes over HTTPS without changing `origin`.
 
 **Claude needs permission to run commands.** Codex does not. Add this to
 `~/.local/share/cx/data/profiles/claude/NAME/home/settings.json` (portable:
@@ -285,9 +285,11 @@ workers:
 
 Two questions need more than an answer:
 
-- **`How should CX review high-risk path ...?`** CX does not publish changes to
-  [sensitive files](#limits-and-costs). [Take over](#start-over-or-take-over)
-  the change.
+- **Sensitive files.** Review the changes. To approve specific files, add
+  `"approvedSensitivePaths": ["src/auth/login.js", "secrets.yaml"]` to the
+  brief with the exact paths you approve. Other sensitive files still stop
+  the workflow. For a new issue, repeat `--approve-sensitive-path PATH` for
+  each file.
 - **`Three consecutive failures of ...`** Run the check on GitHub again until it
   passes. Then send the brief back.
 
@@ -329,6 +331,11 @@ cx workflows pause ID
 cx workflows resume ID
 cx workflows cancel ID                       # final. Files, commits and the PR stay
 ```
+
+A pause or cancel request from another container can be queued without
+confirmation. Use the commands above on your computer and check
+`cx workflows status ID`. If a merge is confirmed but CX needs to review new
+evidence before closing the issue, use `cx workflows resume ID`.
 
 **A batch.** You cannot pause one issue of a batch. Press Ctrl-C to stop all of
 it, or stop the container of a background batch:
@@ -435,9 +442,9 @@ You can change most of these [in the brief](WORKFLOWS-REFERENCE.md#limits).
   use them up faster. CX uses no model while it waits.
 - **Sensitive files.** CX stops before it pushes a change to a path that
   contains `ssh`, `remote`, `replay`, `auth`, `secret`, `credential`, `token`,
-  `password`, `.env` or `workflow`, or that is in `.github/`. The match is
-  broad: `docs/authors.md` counts too. You can add paths with `sensitivePaths`,
-  but you cannot remove any.
+  `password`, `.env` or `workflow`, or that is in `.github/`. CX matches whole
+  words, so `ssh_config` counts and `docs/authors.md` does not. Add path
+  prefixes with `sensitivePaths`.
 - **Instructions.** Do not change `AGENTS.md` or `CLAUDE.md` in your checkout
   while a workflow runs. This includes `git pull` and switching branches.
 - **Isolation.** Workers have the same access as an assistant in a CX session.

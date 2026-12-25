@@ -17,7 +17,7 @@ const project = path.join(temp, 'project with spaces');
 const home = path.join(temp, 'home');
 const log = path.join(temp, 'docker.jsonl');
 for (const dir of [fixture, mockBin, project, home]) fs.mkdirSync(dir, {recursive:true});
-for (const file of ['bin','container','config','docs','scripts','tests','.github','VERSION','README.md','CHANGELOG.md','CONTRIBUTING.md','SUPPORT.md','SECURITY.md','CODE_OF_CONDUCT.md','AGENTS.md','.gitignore','cx','install.sh','uninstall.sh']) {
+for (const file of ['bin','container','config','docs','scripts','tests','.github','LICENSE','VERSION','README.md','CHANGELOG.md','CONTRIBUTING.md','SUPPORT.md','SECURITY.md','CODE_OF_CONDUCT.md','AGENTS.md','.gitignore','cx','install.sh','uninstall.sh']) {
   fs.cpSync(path.join(root,file),path.join(fixture,file),{recursive:true,filter:source=>path.basename(source)!=='node_modules'});
 }
 const env = {...process.env};
