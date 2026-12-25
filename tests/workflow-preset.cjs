@@ -603,7 +603,10 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
         assert.equal(JSON.parse(fs.readFileSync(pendingFile)).status,'cancelled');
         assert.equal(JSON.parse(launch('--resume',replacement.id).stdout).status,'cancelled');
 
-        const afterCancel = restart();
+        env.CX_BATCH_FOREGROUND = '1';
+        const afterCancel = control('issue','43','--restart','--authorize','--background');
+        delete env.CX_BATCH_FOREGROUND;
+        assert.doesNotMatch(afterCancel.stdout,/container-bound-process/);
         assert.equal(afterCancel.status,0,afterCancel.stderr);
         assert.equal(JSON.parse(afterCancel.stdout).id,replacement.id);
 

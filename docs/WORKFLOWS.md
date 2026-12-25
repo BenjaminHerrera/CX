@@ -152,6 +152,14 @@ the planned stop rule. If a restart is interrupted, resume the batch to
 reconcile ownership. CX keeps the previous workflow if ownership has yet
 to change and adopts the prepared replacement once ownership has changed.
 
+For a batch member, host `cx workflows issue NN --restart --authorize --background`
+keeps the scheduler in a detached host launcher. CX checks the service identity
+and scheduler lock before returning the batch ID. If startup is unconfirmed,
+inspect the launcher log and batch status before acting. Host list, status and
+watch show stopped work and the resume command when the scheduler lock is free.
+After reconciliation, run `cx workflows issues --resume ID --authorize --background`
+in the original project with the same CLI and account. Avoid repeating the restart.
+
 In managed Sessions, expand the original dispatching conversation to see
 its coordinators. Each batch workflow shows the first eight characters of
 its batch ID. Search by the full batch ID to filter the tree. Resuming from

@@ -1357,7 +1357,7 @@ main() {
     if [[ "${1:-}" == workflows && ( "${2:-}" == issue || "${2:-}" == issues ) ]]; then
         local issue_command="$2"
         shift 2
-        local issue_project="" issue_cli="" issue_account="" authorized=false background=false
+        local issue_project="" issue_cli="" issue_account="" authorized=false background=false restart=false
         while (($#)); do
             case "$1" in
                 --project) [[ -z "$issue_project" && -d "${2:-}" ]] || die "Expected one project directory."
@@ -1368,6 +1368,7 @@ main() {
                     issue_cli="$2"
                     if [[ "$issue_command" == issues ]]; then shift 2; continue; fi ;;
                 --authorize) authorized=true ;;
+                --restart) restart=true ;;
                 --background) background=true; shift; continue ;;
                 --parent-*|--project=*|--account=*) die "Use --project DIR and --account NAME. Parent delivery requires a running owner session." ;;
             esac
@@ -1375,12 +1376,13 @@ main() {
         done
         [[ "$authorized" == true ]] || die "Issue workflows require --authorize."
         command -v python3 >/dev/null || die "Host issue workflows require Python 3."
-        if [[ "$issue_command" == issues && "$background" == true ]]; then
+        if [[ -z "${CX_HOST_BATCH_INSTANCE:-}" && ( "$restart" == true || ( "$issue_command" == issues && "$background" == true ) ) ]]; then
             check_data_home
+            prepare_environment_mount "$(canonical_directory "${issue_project:-$PWD}")" which
             local -a selection=(--project "${issue_project:-$PWD}")
-            [[ -z "$issue_cli" ]] || selection+=(--cli "$issue_cli")
+            [[ "$issue_command" == issue || -z "$issue_cli" ]] || selection+=(--cli "$issue_cli")
             [[ -z "$issue_account" ]] || selection+=(--account "$issue_account")
-            python3 -B "$CX_ROOT/bin/cx-workflow-host.py" background-batch "$DATA_HOME" "${selection[@]}" "${issue_args[@]}"
+            python3 -B "$CX_ROOT/bin/cx-workflow-host.py" background-batch "$DATA_HOME" "$HOST_WORKSPACE_ENV" "$issue_command" "${selection[@]}" "${issue_args[@]}"
             return
         fi
         if [[ "$issue_command" == issue || "${issue_args[0]}" != --resume ]]; then

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Host-owned workflow handoff. Reuses exact launcher mounts, never exports Docker access."""
 import argparse
+import fcntl
 import hashlib
 import json
 import os
@@ -380,7 +381,7 @@ def stored_control(workflow, operation, container_id=None):
     elif operation == 'events':
         sys.stdout.write(read_regular(root/'events.jsonl', 16*1024*1024))
     else:
-        print(json.dumps(dict(state, service='stopped'), indent=2))
+        print(json.dumps(dict(child_display(store, state), service='stopped'), indent=2))
     return 0
 
 
@@ -451,6 +452,8 @@ def batch_command(workflow, operation):
         raise ValueError('Resume through the batch scheduler')
     if operation == 'cleanup':
         return []  # Shared --rm launcher has no per-child container.
+    if operation == 'status' and child_display(store, child) is not child:
+        return []
     service = batch.get('service')
     if service is not None:
         if not re.fullmatch(r'cx-[0-9]+-[0-9]+/[a-f0-9]{32}', service):
@@ -661,7 +664,10 @@ def snapshots(store, all_projects, identity):
                 state = json.loads(read_regular(root/'state.json', 8*1024*1024))
                 if state['id'] != root.name:
                     continue
-                row = workflow_summary(state, project.name)
+                display = child_display(project, state)
+                row = workflow_summary(display, project.name)
+                if display is not state:
+                    row.update(resume=display['resume'])
                 rows.append(row)
                 if len(rows) > 1024:
                     raise SystemExit('cx: too many workflows to display')
@@ -677,27 +683,77 @@ def snapshots(store, all_projects, identity):
     return rows, tail
 
 
-def background_batch(home, args):
+def scheduler_alive(store, identity):
+    # The scheduler holds this kernel lock across awaits and PID namespaces.
+    # Never infer liveness from a persisted service name or a leftover file.
+    directory = Path(store)/'workflows'/'batches'/identity
+    if not UUID.fullmatch(identity) or directory.resolve() != directory.absolute():
+        raise ValueError('Unsafe batch store path')
+    try:
+        fd = os.open(directory/'consumer.lock', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        return False
+    finally:
+        os.close(fd)
+
+
+def resume_command(identity):
+    return f'cx workflows issues --resume {identity} --authorize --background'
+
+
+def child_display(store, state):
+    identity = state.get('batchId')
+    if (identity and state.get('status') in ('ready', 'running', 'waiting', 'initializing')
+            and not scheduler_alive(store, identity)):
+        return dict(state, status='stopped', resume=resume_command(identity))
+    return state
+
+
+def background_batch(home, store, command, args):
     # Keep the host brokers, writer lease and foreground container alive together.
+    instance = uuid.uuid4().hex
     with tempfile.NamedTemporaryFile(dir=home, prefix='batch-', suffix='.log', delete=False) as log:
-        process = subprocess.Popen([str(Path(__file__).with_name('cx')), 'workflows', 'issues', *args],
+        process = subprocess.Popen([str(Path(__file__).with_name('cx')), 'workflows', command, *args],
+                                   env=dict(os.environ, CX_HOST_BATCH_INSTANCE=instance),
                                    stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
         deadline = time.monotonic() + 60
+        identity = None
+        standalone = False
         with open(log.name, 'rb') as output:
             while time.monotonic() < deadline:
                 line = output.readline(4096)
+                if command == 'issue' and line.startswith(b'{"response":'):
+                    response = json.loads(line)['response']
+                    standalone = response.get('accepted') is True and response.get('started') is True
                 if line.startswith(b'Batch '):
-                    identity = line[6:].strip().decode('ascii')
-                    if UUID.fullmatch(identity):
-                        if '--parallel' in args:
-                            print('Running sequentially until the parallel batch scheduler is available.', file=sys.stderr)
-                        print(json.dumps(dict(id=identity, log=log.name)))
-                        return 0
+                    candidate = line[6:].strip().decode('ascii')
+                    if UUID.fullmatch(candidate):
+                        identity = candidate
+                        if scheduler_alive(store, identity):
+                            file = Path(store)/'workflows'/'batches'/identity/'state.json'
+                            state = json.loads(read_regular(file, 8*1024*1024))
+                            if (state.get('id') == identity and process.poll() is None and
+                                    re.fullmatch(r'cx-[0-9]+-[0-9]+/'+instance, state.get('service') or '')):
+                                print(json.dumps(dict(id=identity, log=log.name)))
+                                return 0
+                        break
                 if not line:
                     if process.poll() is not None:
+                        # A standalone issue still uses its independent service handoff.
+                        if standalone and process.returncode == 0:
+                            output.seek(0)
+                            print(output.read(8*1024*1024).decode('utf-8', 'replace'), end='')
+                            return 0
                         break
                     time.sleep(.1)
-        raise ValueError('Batch startup unconfirmed. Inspect before retrying ' + log.name)
+        hint = '. After reconciliation use ' + resume_command(identity) if identity else ''
+        raise ValueError('Scheduler startup unconfirmed. Inspect before retrying ' + log.name + hint)
 
 
 def batch_snapshot(store, identity):
@@ -723,6 +779,7 @@ def batch_snapshot(store, identity):
     if not 2 <= len(batch['plan']) <= 20:
         raise ValueError('Invalid batch plan')
     rows = []
+    stopped = batch['status'] in ('running', 'posting', 'planned') and not batch.get('dryRun') and not scheduler_alive(store, identity)
     for item in batch['plan']:
         child = item.get('workflowId')
         number = item['issue']
@@ -751,6 +808,8 @@ def batch_snapshot(store, identity):
             except FileNotFoundError:
                 counts = totals([{}])
                 outcome = 'unavailable'
+        if stopped and (outcome in ('running', 'waiting', 'initializing', 'ready') or (child and outcome == 'pending')):
+            outcome = 'stopped'
         reason = item.get('error') or item.get('reason', '')
         if item.get('unmerged'):
             reason = 'unmerged ' + ', '.join('#'+str(n) for n in item['unmerged'][:20])
@@ -759,6 +818,8 @@ def batch_snapshot(store, identity):
         rows.append(dict(mergeSha=sha, question=question, issue=number, workflowId=child, outcome=outcome,
                          reason=display_text(reason, 240), **counts))
     snapshot = dict(id=identity, status=display_text(batch['status'], 32), issues=rows, totals=totals(rows))
+    if stopped:
+        snapshot.update(status='stopped', resume=resume_command(identity))
     total = snapshot['totals']
     total['tokens'] = total['input'] + total['output'] if None not in (total['input'], total['output']) else None
     if type(batch.get('budget')) is int:
@@ -772,6 +833,8 @@ def batch_lines(snapshot):
                         for key in ('rounds', 'tokens', 'input', 'output', 'cached', 'wallMs'))
 
     lines = ['Batch ' + snapshot['id'] + ' ' + snapshot['status'], 'Total ' + metrics(snapshot['totals'])]
+    if 'resume' in snapshot:
+        lines.insert(1, snapshot['resume'])
     if 'budget' in snapshot:
         lines.append(f"Token budget {snapshot['budget']}" + (' reached' if snapshot['budgetReached'] else ''))
     for row in snapshot['issues']:
@@ -810,7 +873,7 @@ def view(operation, store, all_projects, as_json, identity, batch=''):
         width, height = os.get_terminal_size() if live else (512, 2048)
         table = [['ID', 'TASK', 'STATE', 'PHASE', 'WORKER', 'ELAPSED', 'CHECK', 'PR', 'PROJECT']]
         for row in rows:
-            if operation == 'watch' and not identity and not row['running']:
+            if operation == 'watch' and not identity and not row['running'] and not row.get('resume'):
                 continue
             worker = row['worker']
             if row['workerId']:
@@ -822,6 +885,7 @@ def view(operation, store, all_projects, as_json, identity, batch=''):
         sizes = [max(map(len, column)) for column in zip(*table)]
         lines = [' '.join(value.ljust(size) for value, size in zip(record, sizes)).rstrip()
                  for record in table]
+        lines.extend(dict.fromkeys(row['resume'] for row in rows if row.get('resume')))
         if operation == 'watch':
             for row in rows:
                 if identity or row['running']:
@@ -856,7 +920,7 @@ def view(operation, store, all_projects, as_json, identity, batch=''):
 
 def main():
     if sys.argv[1:2] == ['background-batch']:
-        return background_batch(sys.argv[2], sys.argv[3:])
+        return background_batch(*sys.argv[2:5], sys.argv[5:])
     if sys.argv[1:2] == ['view']:
         return view(*sys.argv[2:])
     if sys.argv[1:2] == ['revision-ui']:
@@ -920,7 +984,9 @@ def main():
             threading.Thread(target=server.serve_forever, daemon=True).start()
             mount = ['--mount', 'type=bind,src='+directory+',dst=/cx-workflow-host,readonly', '--env', 'CX_WORKFLOW_HOST_SOCKET=/cx-workflow-host/control.sock']
             if '--name' in args:
-                instance = uuid.uuid4().hex
+                instance = os.environ.get('CX_HOST_BATCH_INSTANCE') or uuid.uuid4().hex
+                if os.environ.get('CX_HOST_BATCH_INSTANCE'):
+                    mount += ['--env', 'CX_BATCH_FOREGROUND=1']
                 name = args[args.index('--name')+1]
                 mount += ['--label', 'io.cx.batch.instance='+instance, '--env', 'CX_BATCH_SERVICE='+name+'/'+instance]
             try:

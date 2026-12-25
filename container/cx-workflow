@@ -2287,6 +2287,9 @@ async function main(args, dispatch) {
       if (prior.batchId) {
         if (issue.invocation.parentTarget || issue.invocation.parentCurrent)
           throw Error('Use the batch ID for parent delivery');
+        // A detached host launcher owns this container for the scheduler's lifetime.
+        // Keep the replacement and dispatch under the same exclusive lock.
+        if (process.env.CX_BATCH_FOREGROUND === '1') args = [];
         return issueBatch(['--resume',prior.batchId,'--authorize',...args], {previous,args:originalArgs});
       }
     }

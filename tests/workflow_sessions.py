@@ -763,6 +763,49 @@ sys.exit(int(os.environ.get('FIXTURE_DOCKER_CODE', '0')))
 
 
 class RevisionHostTests(unittest.TestCase):
+    def test_host_batch_restart_and_stopped_views(self):
+        root = self.root/'workflows'
+        directory = root/'batches'/C
+        directory.mkdir(parents=True)
+        (root/A).mkdir()
+        child = dict(id=A, batchId=C, status='running', brief=dict(task='issue', github=dict(issue=17)))
+        (root/A/'state.json').write_text(json.dumps(child))
+        batch = dict(id=C, status='running', plan=[dict(issue=17, workflowId=A, outcome='running'),
+                                                  dict(issue=18, outcome='pending')])
+        def launch(argv, **options):
+            self.assertEqual(argv[1:], ['workflows', 'issue', '17', '--restart', '--authorize'])
+            self.assertTrue(options['start_new_session'])
+            batch['service'] = 'cx-123-45/' + options['env']['CX_HOST_BATCH_INSTANCE']
+            (directory/'state.json').write_text(json.dumps(batch))
+            os.write(options['stdout'].fileno(), ('Batch '+C+'\n').encode())
+            return SimpleNamespace(poll=lambda: None)
+
+        def start():
+            return host.background_batch(self.root, self.root, 'issue', ['17', '--restart', '--authorize'])
+
+        with patch.object(host.subprocess, 'Popen', side_effect=launch) as launched, \
+                patch('sys.stdout', new_callable=io.StringIO) as output:
+            with (directory/'consumer.lock').open('w') as lock:
+                host.fcntl.flock(lock, host.fcntl.LOCK_EX)
+                self.assertEqual(start(), 0)
+                self.assertEqual(json.loads(output.getvalue())['id'], C)
+                self.assertEqual(host.batch_snapshot(self.root, C)['status'], 'running')
+            with self.assertRaisesRegex(ValueError, 'startup unconfirmed.*--resume '+C):
+                start()
+            self.assertEqual(launched.call_count, 2)
+        for operation in ('list', 'watch'):
+            for selection in ('', C):
+                with patch('sys.stdout', new_callable=io.StringIO) as output:
+                    host.view(operation, self.root, 'false', 'false', '', selection)
+                    self.assertIn('stopped', output.getvalue())
+                    self.assertIn('--resume '+C, output.getvalue())
+                    self.assertNotIn('running', output.getvalue())
+        with patch.dict(os.environ, CX_WORKFLOW_HOST_STORE=str(self.root)), \
+                patch('sys.stdout', new_callable=io.StringIO) as output:
+            host.control(self.registry, 'status', C)
+            self.assertEqual(json.loads(output.getvalue())['issues'][0]['outcome'], 'stopped')
+        self.assertEqual(json.loads((root/A/'state.json').read_text()), child)
+
     def test_batch_child_controls_preserve_shared_launcher(self):
         root = self.root/'workflows'
         (root/A).mkdir()
