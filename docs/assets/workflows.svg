@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 809 402" width="809" height="402" role="img" aria-label="Two issue workflows in the CX Sessions menu, expanded to show coordinator, implementer and reviewer">
+<title>Two issue workflows in the CX Sessions menu, expanded to show coordinator, implementer and reviewer</title>
+<rect width="809" height="402" rx="12" fill="#0b1220"/>
+<circle cx="22" cy="18" r="6" fill="#f87171"/><circle cx="42" cy="18" r="6" fill="#fbbf24"/><circle cx="62" cy="18" r="6" fill="#34d399"/>
+<g font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="14" xml:space="preserve">
+<rect x="18.0" y="47.0" width="772.8" height="20" fill="#60a5fa"/>
+<text x="26.4" y="62.0" textLength="277.2" lengthAdjust="spacingAndGlyphs" fill="#ffffff" font-weight="700">Sessions  --  Ctrl-] ?: Help Menu</text>
+<text x="26.4" y="82.0" textLength="210.0" lengthAdjust="spacingAndGlyphs" fill="#d6deeb" font-weight="700">Resume a previous session</text>
+<text x="26.4" y="102.0" textLength="285.6" lengthAdjust="spacingAndGlyphs" fill="#d6deeb">Assistant: Codex    Account: smoke</text>
+<text x="26.4" y="122.0" textLength="504.0" lengthAdjust="spacingAndGlyphs" fill="#d6deeb">CLI: All    Status: Archived    Sort: Name    Workflows: All</text>
+<text x="26.4" y="142.0" textLength="134.4" lengthAdjust="spacingAndGlyphs" fill="#d6deeb">Search: c1021422</text>
+<text x="26.4" y="162.0" textLength="764.4" lengthAdjust="spacingAndGlyphs" fill="#87cefa" font-weight="700">› − [CX-WORKFLOW] [Batch c1021422] issue-20    │               review · completed · 0:03:43</text>
+<text x="60.0" y="182.0" textLength="730.8" lengthAdjust="spacingAndGlyphs" fill="#87cefa">[CX-WORKFLOW] [Batch c1021422] issue-20    │ coordinator · review · completed · 0:03:43</text>
+<text x="76.8" y="202.0" textLength="714.0" lengthAdjust="spacingAndGlyphs" fill="#87cefa">[CX-WORKFLOW] implementer 01a2ac46       │ implementer · review · completed · 0:03:43</text>
+<text x="76.8" y="222.0" textLength="714.0" lengthAdjust="spacingAndGlyphs" fill="#87cefa">[CX-WORKFLOW] Untitled Session [01a2ac46 │    reviewer · review · completed · 0:03:43</text>
+<text x="76.8" y="242.0" textLength="714.0" lengthAdjust="spacingAndGlyphs" fill="#87cefa">[CX-WORKFLOW] Untitled Session [01a2ac47 │  acceptance · review · completed · 0:03:43</text>
+<text x="43.2" y="262.0" textLength="747.6" lengthAdjust="spacingAndGlyphs" fill="#87cefa">− [CX-WORKFLOW] [Batch c1021422] is [notice] │               review · completed · 0:03:41</text>
+<text x="60.0" y="282.0" textLength="730.8" lengthAdjust="spacingAndGlyphs" fill="#87cefa">[CX-WORKFLOW] [Batch c1021422] is [notice] │ coordinator · review · completed · 0:03:41</text>
+<text x="18.0" y="302.0" textLength="764.4" lengthAdjust="spacingAndGlyphs" fill="#d6deeb">──────────────────────────────────────────────────────────────────────────────────── 1 / 10</text>
+<text x="26.4" y="322.0" textLength="369.6" lengthAdjust="spacingAndGlyphs" fill="#d6deeb">codex · 3a6209af-6362-4caf-91c8-6a90d1beb832</text>
+<text x="26.4" y="342.0" textLength="436.8" lengthAdjust="spacingAndGlyphs" fill="#d6deeb">Active: native/new session · Internal threads hidden</text>
+<text x="26.4" y="362.0" textLength="302.4" lengthAdjust="spacingAndGlyphs" fill="#d6deeb">Space toggle · + expand · - collapse</text>
+<text x="26.4" y="382.0" textLength="327.6" lengthAdjust="spacingAndGlyphs" fill="#d6deeb">Tab/←→ filters · / search · Esc/q close</text>
+</g></svg>
