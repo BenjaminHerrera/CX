@@ -19,7 +19,7 @@ trap 'rm -rf -- "$stage"' EXIT
 files=(
     VERSION LICENSE README.md CHANGELOG.md .gitignore cx install.sh uninstall.sh
     CONTRIBUTING.md SUPPORT.md SECURITY.md CODE_OF_CONDUCT.md AGENTS.md
-    docs/assets/banner.svg docs/README.md docs/DEVELOPMENT.md docs/GITHUB.md docs/V2.md
+    docs/assets/banner.svg docs/assets/sessions.svg docs/assets/workflows.svg docs/README.md docs/DEVELOPMENT.md docs/GITHUB.md docs/V2.md
     docs/GETTING-STARTED.md docs/SESSIONS.md docs/WORKSPACES.md docs/SSH.md
     docs/SLURM.md docs/IMPORTING.md docs/UPGRADING.md docs/TROUBLESHOOTING.md
     docs/WATCH.md docs/WORKFLOWS.md docs/WORKFLOWS-REFERENCE.md docs/VALIDATION.md docs/CX25-VALIDATION.md

@@ -21,7 +21,11 @@ assistant works on the project you give it and keeps its tools, accounts and
 conversations between runs. When you need more, it connects to an SSH server,
 uses Slurm, or takes a GitHub issue all the way to a merged pull request.
 
-<!-- demo -->
+<p align="center">
+  <img src="docs/assets/sessions.svg" alt="The Sessions menu lists Codex and Claude conversations together" width="760">
+  <br>
+  <sub>The Sessions menu, with example conversations</sub>
+</p>
 
 <a id="features"></a>
 
@@ -109,6 +113,12 @@ Or ask in a conversation: *"Implement #42, use `cx-workflow`."*
 2. An **implementer** makes the change in a separate worktree and opens a draft PR.
 3. A **reviewer** with fresh context checks each round on the PR.
 4. CX merges after acceptance and passing checks, closes the issue and reports back.
+
+<p align="center">
+  <img src="docs/assets/workflows.svg" alt="Two parallel issue workflows, one expanded to show its coordinator, implementer and reviewer" width="760">
+  <br>
+  <sub>Two issues from a parallel run. Each one took under four minutes on a small test repository</sub>
+</p>
 
 `--authorize` allows CX to push, merge and close the issue. Add `--dry-run` to
 stop after the plan, or `--stop-at draft-pr` to merge yourself. See
