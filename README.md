@@ -130,7 +130,7 @@ stop after the plan, or `--stop-at draft-pr` to merge yourself. See
 ## 📱 Take It with You
 
 <p align="center">
-  <img src="docs/assets/discord-banner.svg" alt="A terminal and a phone that show the same conversation" width="760">
+  <img src="docs/assets/discord.svg" alt="CX connected to Discord: a terminal and a phone that show the same conversation" width="760">
 </p>
 
 ```bash
