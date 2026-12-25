@@ -620,14 +620,17 @@ class Bot:
             if path not in paths and not (path is None and self.config.get('unknown')):
                 hidden += 1
                 continue
-            rows.append(dict(item, path=path, account=record.get('account')))
+            titled = not item['name'].startswith('Untitled Session [')
+            if not titled:  # An ID means nothing on a phone. The start time does.
+                item = dict(item, name=time.strftime('Untitled · %b %d, %H:%M', time.localtime(item.get('created') or item['updated'])))
+            rows.append(dict(item, titled=titled, path=path, account=record.get('account')))
         self.rows, self.hidden, self.listed = rows, hidden, time.time()
         for channel, record in list(self.store.state['channels'].items()):
             current = next((item for item in rows if item['agent'] == record['agent'] and item['id'] == record.get('id')), None)
             if not current:
                 continue
             title = current['name']
-            if title != record.get('title') and not title.startswith('Untitled Session [') and not record.get('untitled'):
+            if title != record.get('title') and current['titled'] and not record.get('untitled'):
                 record['title'] = title
                 self.store.save()
                 self.spawn(self.label(channel))
@@ -891,7 +894,7 @@ class Bot:
 
     async def revive(self, item, project, account):
         channel, created = await self.open_channel(item['agent'], project, account, identity=item['id'],
-                                                   title='' if item['name'].startswith('Untitled Session [') else item['name'])
+                                                   title=item['name'] if item['titled'] else '')
         if created:
             await self.show_history(channel, 0)
         return channel
@@ -1265,7 +1268,7 @@ class Bot:
 
     async def on_title(self, act, value):
         item = self.find(value)
-        await act.respond(9, modal('retitle:' + value, 'Rename', [('title', 'Title', False, True, 200, item['name'], '')])['data'])
+        await act.respond(9, modal('retitle:' + value, 'Rename', [('title', 'Title', False, True, 200, item['name'] if item['titled'] else '', '')])['data'])
 
     async def on_retitle(self, act, value):
         item, title = self.find(value), act.field('title')
@@ -1275,7 +1278,7 @@ class Bot:
             return
         await act.defer()
         await self.history('rename', agent=item['agent'], id=item['id'], value=title)
-        item['name'] = title
+        item.update(name=title, titled=True)
         self.menu_changed()
         await act.reply('✅ Renamed.')
 
@@ -1289,7 +1292,7 @@ class Bot:
         await self.sync_title(channel)
         for item in self.rows:
             if item['agent'] == record['agent'] and item['id'] == record.get('id'):
-                item['name'] = record['title']
+                item.update(name=record['title'], titled=True)
         self.menu_changed()
         await act.reply('✅ Renamed.' if not record.get('untitled') else '✅ The title is saved after the first reply.')
 

@@ -475,11 +475,16 @@ class Menu(Case):
         self.assertEqual(json.loads((self.home / 'rows.json').read_text())[0]['name'], 'Third Title: Final!')
 
     async def test_archive_restore_and_delete(self):
-        self.rows(dict(id=self.ONE, name='Plan'))
+        self.rows(dict(id=self.ONE, name='Untitled Session [11111111]', created=1798228952))
         self.known(self.ONE).release()
         bot = await self.begin()
         menu, value = bot.store.state['menu'], 'claude:' + self.ONE
         await self.until(lambda: bot.rows)
+        self.assertRegex(bot.rows[0]['name'], r'^Untitled · Dec 2[56], \d\d:\d\d$')
+        asked = self.discord.press(menu, 'title:' + value)
+        self.assertNotIn('value', (await self.until(lambda: self.answer(asked)))['data']['components'][0]['components'][0])
+        self.discord.submit(menu, 'retitle:' + value, dict(title='Plan'))
+        await self.until(lambda: json.loads((self.home / 'rows.json').read_text())[0]['name'] == 'Plan')
         self.discord.press(menu, 'shelve:' + value)
         await self.until(lambda: json.loads((self.home / 'rows.json').read_text())[0]['archived'])
         await self.until(lambda: not bot.visible())
