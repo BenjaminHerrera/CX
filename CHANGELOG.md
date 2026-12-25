@@ -5,6 +5,10 @@
 Planned for v2.4.0 (CX-25 issue workflows). The version and release heading are set
 during owner-authorized release preparation.
 
+- Group batch workflows under the original dispatching session across
+  resumes and support batch ID searches in Sessions.
+- Generate final reports for manual workflows from confirmed outcomes and
+  retain the implementation handoff separately.
 - Launch and resume issue batches from the host and inspect outcomes, skipped
   prerequisites, rounds, tokens and time with `list --batch` or `watch --batch`.
 - Run issue batches sequentially from fresh default-branch commits, resume

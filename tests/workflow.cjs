@@ -427,7 +427,7 @@ await test('planted credentials never reach workflow state, events, journals, re
   assert.equal(fs.readFileSync(spool,'utf8').split('\n').filter(Boolean).map(JSON.parse).filter(row=>row.event==='changed').length,1);
   // A raw event from a source that does not redact (any non-cx-watch caller of enqueue).
   assert(workflow.enqueue(state,{event:'changed',deliveryId:'raw-'+suffix,data:{output:'raw '+planted.join(' ')}}));
-  const result=await workflow.run(state.id);assert.equal(result.status,'completed',result.error);assert(result.report.includes('[REDACTED]'));
+  const result=await workflow.run(state.id);assert.equal(result.status,'completed',result.error);assert(result.implementationReport.includes('[REDACTED]'));
   const output=JSON.parse(fs.readFileSync(path.join(storage,state.id,'output.json'),'utf8'));
   assert(output.text.includes('[REDACTED]')&&output.text.length<=4096);
   const scanned=[],walk=dir=>{for(const entry of fs.readdirSync(dir,{withFileTypes:true})){const full=path.join(dir,entry.name);if(entry.isDirectory())walk(full);else scanned.push([full,fs.readFileSync(full,'utf8')]);}};walk(path.join(storage,state.id));
@@ -723,6 +723,7 @@ await test('cancel during paused consumer watcher shutdown is applied before own
   const result=await running;
   assert(cancellation);await cancellation;
   assert.equal(result.status,'cancelled');assert.equal(read().status,'cancelled');
+  assert.equal(JSON.parse(read().report).outcome,'cancelled');
   for(const name of ['control.json','consumer.lock','recovery.lock'])assert(!fs.existsSync(path.join(dir,name)));
  }finally{ChildProcess.prototype.kill=kill;}
 });

@@ -122,6 +122,11 @@ def grouped(native, projections, expanded, predicate, sort_key, reverse=False, s
         context = workflow.get('context')
         archived = workflow.get('archived') is True
         title = (workflow.get('title') or '').strip()
+        batch = workflow.get('batchId')
+        if isinstance(batch, str) and UUID.fullmatch(batch):
+            title = '[Batch '+batch[:8]+'] '+title if title else ''
+        else:
+            batch = None
         status = workflow['status']
         stale = not title and status not in ('completed', 'cancelled', 'failed')
         if stale:
@@ -130,7 +135,7 @@ def grouped(native, projections, expanded, predicate, sort_key, reverse=False, s
                       started=workflow.get('authorizedAt'),
                       ended=(workflow.get('reportedAt') or workflow.get('updated')) if status in (
                           'completed', 'cancelled', 'failed', 'paused', 'needs-recovery', 'stale') else None)
-        header = dict(kind='workflow', archived=archived, agent=agent, id=wid,
+        header = dict(kind='workflow', batchId=batch, archived=archived, agent=agent, id=wid,
                       name=title or 'Unknown workflow '+wid[:8], project='', updated=workflow.get('updated', 0),
                       status=status, summary=workflow.get('summary', ''), recovery=workflow.get('recovery', ''),
                       sessions=workflow['sessions'], delivery=workflow.get('delivery', 'awaiting-user-interaction'),
@@ -146,7 +151,7 @@ def grouped(native, projections, expanded, predicate, sort_key, reverse=False, s
             placeholder = dict(agent=agent, id=identity or session['actionId'], name=role+' '+str(identity or '')[:8],
                                updated=header['updated'], project='')
             child = dict(source or placeholder, workflow_owned=status not in ('completed', 'cancelled', 'failed'),
-                         workflow=wid, role=role, workflow_status=status if stale else session.get('status', status),
+                         workflow=wid, batchId=batch, role=role, workflow_status=status if stale else session.get('status', status),
                          workflow_context=context, archived=archived, depth=1 if role == 'coordinator' else 2,
                          view_only=not source or role in ('implementer', 'reviewer', 'subagent', 'worker'),
                          participant=identity, **common)

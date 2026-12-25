@@ -65,6 +65,13 @@ Batch records live under
 to exclude a second writer. Plans are sequential even when `--parallel` is
 requested. Parallel scheduling is pending.
 
+In managed Sessions, expand the original dispatching conversation to see
+its coordinators. Each batch workflow shows the first eight characters of
+its batch ID. Search by the full batch ID to filter the tree. Resuming from
+another conversation keeps the original grouping. If CX could not identify
+the original caller or it is absent from the view, workflows appear under
+their own headers. Grouping does not register a parent delivery target.
+
 ## Start From a GitHub Issue
 
 “Implement #33, use cx-workflow” authorizes the preset described below.
@@ -195,7 +202,10 @@ confirmed merge SHA, completed implementation rounds, latest local check
 counts, CI success, failures and decisions needed. Blocked work and recovery
 include a question. Reconcile uncertain writes before recovery.
 
-At completion, `report` contains the serialized `issueReport` with the outcome,
+For both issue presets and manual `start --brief` workflows, the coordinator
+receives the implementer handoff during review. CX keeps the latest handoff
+in `implementationReport`. On completion, failure or cancellation, CX rebuilds
+`report` from terminal evidence as a serialized `issueReport` with the outcome,
 merge SHA, required checks and API source (`checks` or `actions`), rounds,
 measurements by role, cleanup outcomes and outstanding questions. Read status
 for full details when the parent notice is shortened.

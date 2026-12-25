@@ -128,6 +128,7 @@ async function remoteCrashFixture(kind,boundary,options={}){
    state.brief.actions.push('check');state.brief.checks=[{name:'probe',argv:[process.execPath,'-e','process.exit(0)']}];
   }
   runtime.validateBrief(state.brief);
+  state.report = 'Full offline checks and PR CI remain pending.';
   state.pending=[{key:'retained-observation',event:{event:'review',deliveryId:'retained-observation',data:{body:'RETAIN_REMOTE_CONTEXT'}}}];state.seen=['retained-observation'];if(options.pending===false){state.pending=[];state.seen=[];}
   const directory=path.join(home,state.id);fs.mkdirSync(directory,{mode:0o700});config={kind,boundary,repo,git:realGit,head,control,world:path.join(dir,'world.json'),calls:path.join(dir,'calls.jsonl'),native:path.join(dir,'native.jsonl'),stateFile:path.join(directory,'state.json')};fixtureAtomic(process.env.CX_REMOTE_FIXTURE,config);fixtureAtomic(config.stateFile,state);fixtureAtomic(path.join(control,'view.json'),{});fs.writeFileSync(path.join(dir,'signal'),'baseline');
   f.world.remote=kind==='push'?base:head;f.world.draft=kind==='ready';f.world.async=options.async||'immediate';fixtureAtomic(config.world,{...f.world,saves:[]});
@@ -427,6 +428,12 @@ await test('SIGKILL after async UUID save resumes program polling with zero extr
   await new Promise(resolve=>setTimeout(resolve,200));assert.equal(f.lines(f.config.native).length,1,'Program waiting must not make another native turn');
   f.view({async:'merged',merged:true});fixtureAppend(path.join(path.dirname(f.config.stateFile),'watch-events.jsonl'),{event:'ci',deliveryId:'merge-completed',source:'github',target:'owner/repo',data:{sha:f.config.head}});
   const completed=await remoteResult(running,'known async completion');running=null;assert.equal(completed.status,'completed');assert.equal(completed.github.merge.head,f.config.head);assert.equal(completed.github.intent,null);assert.equal(completed.github.writes.filter(row=>row.id===intent.id).length,1);assert.equal(f.lines(f.config.native).length,1);assert.equal(f.lines(f.config.calls).filter(row=>row.kind==='merge').length,1);assert(!JSON.parse(fs.readFileSync(f.config.world)).issueClosed);
+  const saved = f.read();
+  assert(!saved.preset);
+  assert.equal(JSON.parse(saved.report).outcome, 'completed');
+  assert.equal(JSON.parse(saved.report).mergeSha, saved.github.merge.commit);
+  assert.ok(saved.github.merge.commit);
+  assert(!saved.report.includes('remain pending'));
  }finally{await stopRemoteRun(f,running);await f.cleanup();}
 });
 await test('a known async failure after crash records rejection without another model turn or merge request',async()=>{

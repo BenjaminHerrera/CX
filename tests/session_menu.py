@@ -1196,6 +1196,21 @@ class WorkflowMenuTests(unittest.TestCase):
         menu.handle(b'\r')
         menu.request.assert_called_once_with('rename', agent='codex', id=ID, value='計画')
 
+    def test_batch_coordinators_share_dispatcher_without_parent_delivery(self):
+        menu = self.menu
+        batch = '33333333-3333-4333-8333-333333333333'
+        menu.workflows = [dict(id=wid, platform='codex', startingSession=ID, batchId=batch,
+                               title='Issue '+str(n), status='ready',
+                               sessions=[dict(agent='codex', id=wid, role='coordinator')])
+                          for n, wid in enumerate([OTHER, '44444444-4444-4444-8444-444444444444'])]
+        menu.query = batch
+        menu.replace(menu.rows)
+        self.assertEqual([row['id'] for row in menu.rows], [ID, *(w['id'] for w in menu.workflows)])
+        for row in menu.rows[1:]:
+            self.assertIn('[Batch 33333333]', row['name'])
+            self.assertEqual(row['depth'], 1)
+            self.assertIsNone(row['details']['parent_delivery'])
+
     def test_workflow_tree_owner_search_archive_and_read_only_tail(self):
         menu = self.menu
         worker = '33333333-3333-4333-8333-333333333333'

@@ -341,7 +341,15 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
         env.POST = dir + '/dispatch';
         env.DENY = '1';
         env.NEW_HEAD = git('commit-tree', head + '^{tree}', '-p', head, '-m', 'Updated');
-        const dispatched = launch('40','41','42','--no-merge','--owner','{"dispatch":"independent"}');
+        const caller = require('node:crypto').randomUUID();
+        env.CODEX_THREAD_ID = caller.toUpperCase();
+        env.LOSE_REPLY = '1';
+        const interrupted = launch('40','41','42','--no-merge','--owner','{"dispatch":"independent"}');
+        assert.match(interrupted.stderr, /outcome unknown/);
+        const pending = fs.readdirSync(store+'/batches').find(key => key !== id);
+        env.CODEX_THREAD_ID = require('node:crypto').randomUUID();
+        env.LOSE_REPLY = '0';
+        const dispatched = launch('--resume', pending);
         assert.equal(dispatched.status, 0, dispatched.stderr);
         assert.doesNotMatch(dispatched.stderr, /parallel/);
         const result = JSON.parse(dispatched.stdout);
@@ -356,6 +364,14 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
         assert.ok(result.plan.every(row => row.stopAt === 'review'));
         const file = store + '/batches/' + result.id + '/state.json';
         const saved = JSON.parse(fs.readFileSync(file));
+        assert.equal(saved.startingSession, caller);
+        for (const row of [first, independent]) {
+          const child = JSON.parse(fs.readFileSync(path.join(store, row.workflowId, 'state.json')));
+          assert.equal(child.batchId, pending);
+          assert.equal(child.startingSession, caller);
+          assert.equal(JSON.parse(child.report).outcome, 'failed');
+          assert.match(JSON.parse(child.report).failures[0], /preflight/);
+        }
         saved.status = 'running';
         saved.plan[0].outcome = 'running';
         saved.plan[1].outcome = 'pending';

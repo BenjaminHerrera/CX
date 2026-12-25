@@ -41,14 +41,14 @@ function issueReport(state) {
     question = 'What outcome did you verify for the interrupted ' + action + ' before recovery?';
   } else if (state.status === 'blocked' || state.status === 'waiting-for-user') {
     question = reason.includes('?') ? reason : 'How should CX proceed with ' + (reason || 'the blocked issue') + '?';
-  } else if (state.status === 'paused' && state.preset.plan.dryRun) {
+  } else if (state.status === 'paused' && state.preset?.plan.dryRun) {
     question = 'May CX implement the posted plan?';
   }
   return {
     outcome: state.status, pr: github?.pr || null, mergeSha: github?.merge?.commit || null,
-    rounds: state.preset.rounds || 0,
+    rounds: state.preset?.rounds || 0,
     measurements: state.measurements || {},
-    smallChange: state.preset.smallChange || null,
+    smallChange: state.preset?.smallChange || null,
     ...(cleanup ? {cleanup:{mode:cleanup.mode,finished:!!cleanup.finished,worktree:cleanup.worktree,
       branch:cleanup.branch,sessions:cleanup.sessions.length,
       unverified:cleanup.sessions.filter(row=>row.outcome==='unverified').length,

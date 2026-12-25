@@ -76,10 +76,10 @@ function atomic(file, value) {
 }
 function save(state) {
   if (state.status === 'completed' && Object.hasOwn(state, 'error')) state.error = null;
-  if (state.preset) {
+  const terminal = ['completed','failed','cancelled'].includes(state.status);
+  if (state.preset || terminal) {
     state.issueReport = parentDelivery.issueReport(state);
-    if (['completed','failed','cancelled'].includes(state.status))
-      state.report = JSON.stringify(state.issueReport);
+    if (terminal) state.report = JSON.stringify(state.issueReport);
   }
   state.updated = new Date().toISOString(); atomic(path.join(location(state.id), 'state.json'), state); workflowSessions.publish(state); }
 function journal(state, kind, data = {}) {
@@ -1481,7 +1481,7 @@ async function run(id) {
       try {
         if(phase==='implement') {
           const role=nativeSpawn.enabled(state.brief)?'dispatcher':'implementer';
-          state.report = await native(state,role,{head,feedback:state.feedback,decisions:state.decisions},childController.signal);
+          state.implementationReport = state.report = await native(state,role,{head,feedback:state.feedback,decisions:state.decisions},childController.signal);
           // A default implementer's completion is its successful, uninterrupted final
           // result; it is saved before the commit so a refused commit can resume.
           if(role==='implementer'){if(childController.signal.aborted)throw Error('Implementation was interrupted before its result was recorded');saveImplementerResult(state);}
@@ -1653,6 +1653,12 @@ async function dispatchSequential(batch, saveBatch, stopping) {
   saveBatch(batch);
 }
 
+// Display ancestry only. Delivery registration is independent of this ID.
+function startingSession(platform, owner) {
+  const id = platform === 'codex' ? process.env.CODEX_THREAD_ID : owner || process.env.CLAUDE_CODE_SESSION_ID;
+  return nativeSpawn.UUID.test(id || '') ? id.toLowerCase() : undefined;
+}
+
 async function issueBatch(args) {
   if (process.env.CX_WORKFLOW_ID) throw Error('Nested workflows are not supported');
   let batch, background;
@@ -1674,7 +1680,7 @@ async function issueBatch(args) {
     options.shared.push('--project=' + fs.realpathSync(invocation.project));
     batch = {...options, id: randomUUID(), revision: 1, authorizedAt: new Date().toISOString(),
       identity: captureIdentity(plan.platform), brief: {platform: plan.platform, repository: fs.realpathSync(invocation.project)},
-      base, plan: preset.dispatchPlan(items), status: 'posting',
+      startingSession: startingSession(plan.platform), base, plan: preset.dispatchPlan(items), status: 'posting',
       github: {repository: plan.github.repository, intent: null, writes: []}};
   }
   const id = batch?.id || args[1];
@@ -1832,10 +1838,8 @@ async function main(args, dispatch) {
       Object.assign(dispatch.row, {workflowId: identity, base, outcome: 'running', started: state.authorizedAt});
       dispatch.saveBatch(dispatch.batch);
     }
-    // Display ancestry only. A delivery target can differ from the caller.
-    const starter=brief.platform==='codex'?process.env.CODEX_THREAD_ID:
-      parentPreflight?.owner?.session||process.env.CLAUDE_CODE_SESSION_ID;
-    if(nativeSpawn.UUID.test(starter||''))state.startingSession=starter.toLowerCase();
+    state.startingSession = dispatch ? dispatch.batch.startingSession :
+      startingSession(brief.platform, parentPreflight?.owner?.session);
     try {
       const previous = issue?.invocation.restart ? fs.readFileSync(ownership,'utf8') : null;
       const initialize = () => {
@@ -2039,7 +2043,7 @@ async function main(args, dispatch) {
         if(reverifyError)error.message+='; read-only completion re-verification: '+String(reverifyError.message).slice(0,200);throw error;}
       const implementation = nativeCompletion || (!abandonment && implementerResult(state));
       if (implementation) {
-        state.report = implementation.report;
+        state.implementationReport = state.report = implementation.report;
         // Batch commits are fenced separately by resumeProvenCommit.
         if (!state.active.nativeSpawn?.batch && git(state.worktree,['status','--porcelain']))
           recordRuntimeCommit(state,nativeBatch.runtimeCommit(state.worktree,{message:runtimeMessage(state)}),null);
