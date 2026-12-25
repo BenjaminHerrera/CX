@@ -7,7 +7,7 @@ const {spawn, spawnSync} = require('node:child_process');
 const {randomUUID, createHash} = require('node:crypto');
 const {createInterface} = require('node:readline');
 process.umask(0o077);
-const {validateGitHub,createBackend,NoCommitsError}=require('./cx-workflow-github.cjs');
+const {waitFor,pendingRequirements,validateGitHub,createBackend,NoCommitsError}=require('./cx-workflow-github.cjs');
 const workflowSessions=require('./cx-workflow-sessions.cjs');
 const parentDelivery=require('./cx-workflow-parent.cjs');
 const nativeSpawn=require('./cx-workflow-native-spawn.cjs');
@@ -76,6 +76,7 @@ function atomic(file, value) {
   const directory=fs.openSync(path.dirname(file),'r');try{fs.fsyncSync(directory);}finally{fs.closeSync(directory);}
 }
 function save(state) {
+  if (state.status !== 'waiting') delete state.waitReason;
   if (state.status === 'completed' && Object.hasOwn(state, 'error')) state.error = null;
   const terminal = ['completed','failed','cancelled'].includes(state.status);
   if (state.preset || terminal) {
@@ -1429,18 +1430,50 @@ async function prepareIssue(state, backend, signal) {
   save(state);
 }
 
+function conflictCorrection(state,head,tip,action) {
+  state.accepted = state.github.review = null;
+  delete state.github.mergeRequest;
+  state.checks = [];
+  state.status = 'ready';
+  if (++state.corrections > correctionLimit(state) || chargedRounds(state) >= correctionLimit(state)) {
+    state.status = 'blocked';
+    state.error = 'PR merge conflict exceeds correction limit. How should CX proceed?';
+  } else {
+    state.next = 'implement';
+    state.feedback = 'Merge ' + tip + ' into HEAD and resolve conflicts within scope. Stop and ask if unsafe. Do not push.';
+    state.dispatch = {reviewAction:action,head,revision:state.revision,coordinator:state.coordinator,corrections:state.corrections};
+  }
+  save(state);
+}
+
 async function catchUp(state, signal, executeGit = execute) {
   const g = state.github, tip = g.snapshot?.base;
   if ((!state.implemented && !state.reviewOnlyHead) || state.next === 'implement' || g.intent || g.merge ||
-      !g.pr || g.snapshot?.state !== 'open' || !tip || tip === (state.reviewBase || state.base)) return;
+      !g.pr || g.snapshot?.state !== 'open' || !tip) return;
+  const sameBase = tip === (state.reviewBase || state.base);
+  const conflict = g.snapshot.mergeable === 'dirty';
+  if (sameBase && !conflict && g.snapshot.mergeable !== 'behind') return;
   if (!/^[a-f0-9]{40}$/.test(tip) || git(state.worktree,['status','--porcelain']))
     throw Error('PR update requires a clean worktree and exact base');
   const head = git(state.worktree,['rev-parse','HEAD']);
   // Manual briefs may start on the PR head itself. A base already
   // incorporated into that head requires neither a fetch nor a push.
-  if (!state.preset && !state.batchId &&
+  if ((sameBase || (!state.preset && !state.batchId)) &&
       spawnSync('git',['-C',state.worktree,'merge-base','--is-ancestor',tip,head]).status === 0) {
     state.reviewBase = tip;
+    if (g.snapshot.mergeable === 'behind' && head === g.snapshot.head && g.behindReads >= 6) {
+      state.status = 'blocked';
+      state.error = 'GitHub still reports behind after six reads, but HEAD contains the base tip. Inspect branch rules and resume?';
+      save(state);
+      return;
+    }
+    if (conflict && head === g.snapshot.head) {
+      if (!state.brief.actions.includes('push')) {
+        state.status = 'blocked';
+        state.error = 'Authorize push in the brief to resolve PR conflicts?';
+        save(state);
+      } else conflictCorrection(state,head,tip,randomUUID());
+    }
     return;
   }
   if (!state.brief.actions.includes('push')) {
@@ -1483,15 +1516,7 @@ async function catchUp(state, signal, executeGit = execute) {
   } catch (error) {
     if (!git(state.worktree,['ls-files','-u'])) throw error;
     git(state.worktree,['merge','--abort']);
-    if (++state.corrections > correctionLimit(state) || chargedRounds(state) >= correctionLimit(state)) {
-      state.status = 'blocked';
-      state.error = 'Batch merge conflict exceeds correction limit. How should CX proceed?';
-    } else {
-      state.next = 'implement';
-      state.feedback = 'Merge ' + tip + ' into HEAD and resolve conflicts within scope. Stop and ask if unsafe. Do not push.';
-      state.dispatch = {reviewAction:action,head,revision:state.revision,coordinator:state.coordinator,corrections:state.corrections};
-    }
-    save(state);
+    conflictCorrection(state,head,tip,action);
     return;
   }
   state.currentHead = git(state.worktree,['rev-parse','HEAD']);
@@ -1528,7 +1553,7 @@ async function run(id, requestMerge) {
   }
   catch(error){fs.unlinkSync(lock);throw error;}
   let watcher, wake, watchFailure, childController,githubDirty=true,lastGitHubRead=0,backend;
-  let generation;
+  let generation, mergePollDelay = 1000;
   const spool=path.join(location(id),'watch-events.jsonl');
   const drain=()=>{if(!fs.existsSync(spool))return;const data=fs.readFileSync(spool,'utf8');if(data.length>8*1024*1024)throw Error('Watcher spool capacity reached');for(const line of data.split('\n').filter(Boolean)){
     const event=JSON.parse(line);if(!backend){enqueue(state,event);continue;}
@@ -1598,7 +1623,13 @@ async function run(id, requestMerge) {
         generation = requestMerge.generation;
         githubDirty = true;
       }
-      if(backend&&(githubDirty||Date.now()-lastGitHubRead>=120000)){
+      // Mergeability can change silently while GitHub computes the merge
+      // commit or catches up with a push. Recheck even without a watcher.
+      const retryMerge = backend && state.status === 'waiting' && state.github.review &&
+        !state.github.intent && [null,'unknown','behind'].includes(state.github.snapshot?.mergeable);
+      if (!retryMerge) mergePollDelay = 1000;
+      if(backend&&(githubDirty||Date.now()-lastGitHubRead>=(retryMerge?mergePollDelay:120000))){
+        if (retryMerge) mergePollDelay = Math.min(120000,mergePollDelay*2);
         githubDirty=false;
         if(state.github.intent?.kind==='merge'&&state.github.intent.request)await backend.finish(state,{role:'coordinator'});
         else await backend.reconcile(state);
@@ -1610,7 +1641,7 @@ async function run(id, requestMerge) {
       if(terminal.has(state.status) || pauseIfExpired())break;
       if(watchFailure&&!(backend&&['merged','closed'].includes(state.github.watchEnd))) throw Error('Watcher stopped or event delivery failed; reconcile event source');
       if(state.status==='waiting' && !state.pending.length) {
-        if(!watcher||watchFailure) {state.status='waiting-for-user';break;}
+        if((!watcher&&!backend)||watchFailure) {state.status='waiting-for-user';break;}
         await new Promise(resolve=>{wake=resolve;const timer=setTimeout(()=>{wake=undefined;resolve();},500);timer.unref();});continue;
       }
       if(backend&&state.github.intent?.kind==='merge'){
@@ -1690,7 +1721,10 @@ async function run(id, requestMerge) {
                !github.pr && !github.intent && !github.writes.some(write=>write.kind==='draft-pr')){
               state.status='blocked';
               state.error='Coordinator wait before publication cannot progress. CX publishes only after approve.';
-            }else{state.status='waiting';state.next='review';}
+            }else{
+              waitFor(state,(backend && pendingRequirements(state)) || decision.summary || 'Coordinator requested new evidence');
+              state.next='review';
+            }
           }
           else {
             if (state.preset?.review && chargedRounds(state) === 2 && !state.preset.review.novel) {

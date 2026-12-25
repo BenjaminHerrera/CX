@@ -148,6 +148,13 @@ proceed. A clean update gets a new review number without using a correction
 round. Conflicts go to a bounded implementation round. An exhausted
 correction budget requires an owner decision.
 
+When GitHub reports a blocked or unstable PR, CX checks CI and reviews
+again and records missing checks, requested changes and approval counts
+for the current head. Unknown mergeability triggers retries with delays
+up to two minutes, even without new watcher events. If GitHub keeps
+reporting a branch as behind for six reads after Git confirms it already
+contains the current tip, CX asks the owner to inspect the branch rules.
+
 Use `cx-workflow cancel BATCH_ID` to stop admission and request child
 cancellation. Check individual workflow status for interrupted actions
 or uncertain writes requiring reconciliation. Restarting a failed issue

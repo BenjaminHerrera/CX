@@ -15,7 +15,7 @@ function fixture({existing=true,head=a,requestMerge,checkpoint}={}){
   if(method!=='GET')assert(world.saves.at(-1).github.intent,'write must be durable before transport');
   if(method==='GET'){
    if(pathname.endsWith('/git/ref/heads/feature%2Ftask'))return world.remote?response(200,{object:{sha:world.remote}}):response(404,{});
-   if(pathname.endsWith('/branches/main/protection'))return response(200,{required_status_checks:{checks:[{context:'ci',app_id:world.requiredApp}]}});
+   if(pathname.endsWith('/branches/main/protection'))return response(200,{required_pull_request_reviews:{required_approving_review_count:world.approvals},required_status_checks:{checks:[{context:'ci',app_id:world.requiredApp}]}});
    if(pathname.endsWith('/rules/branches/main'))return response(200,[{type:'required_status_checks',parameters:{required_status_checks:[{context:'ci',integration_id:world.requiredApp}]}},...(world.queue?[{type:'merge_queue'}]:[])]);
    if(pathname==='/repos/owner/repo')return response(200,{default_branch:'main'});
    if(pathname.endsWith('/branches/main'))return response(200,{name:'main',commit:{sha:world.tip||b},protected:true});
@@ -26,7 +26,7 @@ function fixture({existing=true,head=a,requestMerge,checkpoint}={}){
    if(pathname.endsWith('/actions/runs/50/jobs'))return response(200,{jobs:[{id:101,name:'ci',head_sha:world.remote,run_id:50,status:'completed',conclusion:'success',...world.job}]});
    if(pathname.endsWith('/check-runs'))return response(200,{check_runs:[{id:100,name:'ci',app:{id:world.checkApp},head_sha:world.remote,status:world.checkStatus,conclusion:world.checkConclusion,started_at:'2026-01-01T00:00:00Z'}]});
    if(pathname.endsWith('/actions/runs'))return response(200,{workflow_runs:[...(world.withPush?[{id:51,workflow_id:1,event:"push",head_sha:world.remote,status:"completed",conclusion:"success"}]:[]),{id:50,workflow_id:1,event:world.event||"pull_request",run_attempt:world.attempt,head_sha:world.remote,status:world.runStatus,conclusion:world.runConclusion}]});
-   if(pathname.endsWith('/pulls/7'))return response(200,{number:7,node_id:'PR_fixture',html_url:'https://github.com/owner/repo/pull/7',head:{sha:world.prHeads?.shift()??world.remote,ref:'feature/task',repo:{full_name:'owner/repo'}},base:{ref:'main',sha:world.merged?(world.commit||c):(world.prBase||b)},body:world.body,title:world.title,draft:world.draft,state:world.merged?'closed':'open',merged:world.merged,merge_commit_sha:world.merged?(world.commit||c):null,mergeable_state:world.strict && world.tip!==(world.includesTip||world.prBase||b)?'behind':'clean'});
+   if(pathname.endsWith('/pulls/7'))return response(200,{number:7,node_id:'PR_fixture',html_url:'https://github.com/owner/repo/pull/7',head:{sha:world.prHeads?.shift()??world.remote,ref:'feature/task',repo:{full_name:'owner/repo'}},base:{ref:'main',sha:world.merged?(world.commit||c):(world.prBase||b)},body:world.body,title:world.title,draft:world.draft,state:world.merged?'closed':'open',merged:world.merged,merge_commit_sha:world.merged?(world.commit||c):null,mergeable_state:world.mergeable??(world.strict && (world.tip||b)!==(world.includesTip||world.prBase||b)?'behind':'clean')});
    if(pathname.endsWith('/pulls'))return response(200,world.pr?[{number:7,body:world.body}]:[]);
    if(pathname.endsWith('/issues/25'))return response(200,{state:world.issueClosed?'closed':'open'});
    if(pathname.includes('/merge-async/')){if(world.async==='merged')world.merged=true;return response(200,{status:world.async,details:{uuid,expected_head_sha:world.remote,bypass_rules:world.bypassRules===true}});}
@@ -181,6 +181,25 @@ if(require.main===module)(async()=>{
 // Simulated owners and their children must use only the fixture's workflow bindings.
 for(const key of Object.keys(process.env))if(key.startsWith('CX_WORKFLOW_'))delete process.env[key];
 const args=process.argv.slice(2);if(args.length){assert(args.length===2&&args[0]==='--group'&&['baseline','write-crash','merge-crash'].includes(args[1]),'Usage: node tests/workflow-github.cjs [--group baseline|write-crash|merge-crash]');selectedGroup=args[1];}
+await test('mergeability waits record missing reviews and checks, then refresh without new evidence',async()=>{
+ for(const mergeable of ['unstable','blocked','unknown','behind']){
+  const f=fixture();
+  Object.assign(f.world,{mergeable,approvals:['unstable','blocked'].includes(mergeable)?2:0});
+  await f.backend.reconcile(f.state);
+  assert.equal(await f.approve(),false);
+  assert.equal(f.state.status,'waiting');
+  assert.match(f.state.waitReason,mergeable==='unknown'?/calculating/:mergeable==='behind'?/behind/:/review approvals 0\/2/);
+  assert(!f.world.merged);
+  f.world.mergeable='clean';
+  f.world.approvals=0;
+  assert(await f.backend.finish(f.state,{role:'coordinator'}));
+ }
+ const f=fixture();
+ Object.assign(f.world,{mergeable:'unstable',checkStatus:'in_progress'});
+ await f.backend.reconcile(f.state);
+ assert.equal(await f.approve(),false);
+ assert.match(f.state.waitReason,/unstable.*check ci/);
+});
 await test('batch merges need a durable request, scheduler grant and current base',async()=>{
  for(const mode of ['standalone','invalid','stale','changed','current']){
   const f=fixture({requestMerge:mode==='standalone'?undefined:async(state,merge)=>{
@@ -292,7 +311,7 @@ await test('external base updates during catch-up use the live branch with and w
   const next=git('commit-tree','HEAD^{tree}','-p',tip,'-m','Human merge');
   git('commit','--allow-empty','-qm','Implementation');
   const head=git('rev-parse','HEAD');
-  for(const mode of ['single','batch','manual','unauthorized','limit']){
+  for(const mode of ['single','batch','manual','unauthorized','limit','dirty','same-tip','stuck']){
    const f=fixture({head}),{state,world,backend}=f;
    const worktree=path.join(home,mode);
    fs.mkdirSync(path.join(home,state.id));
@@ -302,6 +321,31 @@ await test('external base updates during catch-up use the live branch with and w
    if(['single','batch'].includes(mode))state.preset={rounds:1,review:{head},plan:{stopAt:'merge'}};
    if(mode==='unauthorized')state.brief.actions=['implement','merge'];
    Object.assign(world,{prBase:base,tip,strict:mode!=='batch'});
+   if(mode==='stuck'){
+    Object.assign(world,{tip:base,mergeable:'behind'});
+    await backend.reconcile(state);
+    await f.approve();
+    for(let i=1;i<6;i++)await backend.finish(state,{role:'coordinator'});
+    await runtime.catchUp(state);
+    assert.equal(state.status,'blocked');
+    assert.match(state.error,/six reads/);
+    assert.equal(world.pushes,0);
+    continue;
+   }
+   if(mode==='dirty'){
+    Object.assign(world,{tip:base,mergeable:'dirty'});
+    await backend.reconcile(state);
+    await runtime.catchUp(state);
+    assert.equal(state.next,'implement');
+    assert.equal(state.corrections,1);
+    assert.match(state.feedback,/resolve conflicts/);
+    state.next='review';
+    state.brief.limits={correctionRounds:1};
+    await runtime.catchUp(state);
+    assert.equal(state.status,'blocked');
+    continue;
+   }
+   if(mode==='same-tip')state.reviewBase=tip;
    await backend.reconcile(state);
    assert.equal(state.github.snapshot.mergeable,world.strict?'behind':'clean');
    if(mode==='limit')state.github.catchUps=10;
