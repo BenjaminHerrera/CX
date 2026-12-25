@@ -1776,7 +1776,11 @@ async function main(args) {
         if(command==='pause'&&fs.existsSync(control)&&JSON.parse(fs.readFileSync(control,'utf8')).action==='cancel')
           throw Error('Cancellation already pending');
         atomic(control,{action:command});
-        if(!fs.existsSync(control)||liveConsumer(lock,read(id)))return;
+        if(!fs.existsSync(control)||liveConsumer(lock,read(id))){
+          if(command==='cancel')console.log(JSON.stringify({id,pending:true,
+            message:'Cancellation queued for the live consumer. Shutdown is unconfirmed and may require recovery. Check cx-workflow status '+id}));
+          return;
+        }
       }
       fs.writeFileSync(lock,String(process.pid),{flag:'wx',mode:0o600});
       try {
@@ -1794,6 +1798,7 @@ async function main(args) {
         fs.rmSync(control,{force:true});
         if(command==='cancel' && state.status!=='cancelled')
           throw Error('Cancellation pending. Workflow remains '+state.status+' because interrupted actions or ownership require reconciliation. Inspect status and events before recover --reconciled');
+        if(command==='cancel')console.log(JSON.stringify({id,status:state.status}));
       }finally{fs.unlinkSync(lock);}
     }finally{fs.unlinkSync(guard);}
     return;

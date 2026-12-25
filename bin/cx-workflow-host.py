@@ -524,6 +524,20 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
     if operation == 'status' or operation == 'events':
         return subprocess.call(command)
     result = run_control(command)
+    if operation == 'cancel':
+        try:
+            receipt = json.loads(result.stdout[:512])
+            if len(result.stdout) > 512 or not isinstance(receipt, dict) or receipt.get('id') != workflow:
+                raise ValueError()
+            if receipt.get('pending') is True:
+                return dict(id=workflow, operation=operation, pending=True,
+                            message='Cancellation queued for the live consumer. Shutdown is unconfirmed. '
+                                    'Interrupted actions or GitHub writes may require recovery. '
+                                    f'Check cx workflows status {workflow}')
+            if receipt.get('status') != 'cancelled':
+                raise ValueError()
+        except (ValueError, RecursionError):
+            raise ValueError('Cancellation unconfirmed. Inspect workflow status and events before retry') from None
     if operation == 'resume':
         response = json.loads(result.stdout or '{}')
         receipt = dict(id=workflow, operation=operation, ok=True)
@@ -673,6 +687,8 @@ def main():
         return 0
     if sys.argv[1:2] == ['control-ui']:
         result = control(sys.argv[2], sys.argv[3], sys.argv[4])
+        if isinstance(result, dict):
+            raise ValueError(result['message'])
         print(json.dumps(dict(ok=result == 0)))
         return result
     if sys.argv[1:2] == ['control']:
@@ -684,6 +700,9 @@ def main():
         if sys.argv[3] == 'revise':
             return control(sys.argv[2], 'revise', sys.argv[4], revision_options=sys.argv[5:])
         result = control(sys.argv[2], sys.argv[3], sys.argv[4], '--reconciled' in sys.argv[5:], '--cleanup-only' in sys.argv[5:], '--abandon-native' in sys.argv[5:], '--stop-leftovers' in sys.argv[5:], container_gone='--container-gone' in sys.argv[5:])
+        if isinstance(result, dict):
+            print(json.dumps(result))
+            return 0
         if result == 0 and sys.argv[3] in ('pause', 'cancel', 'recover', 'cleanup'):
             print(json.dumps(dict(id=sys.argv[4], operation=sys.argv[3], ok=True)))
         return result

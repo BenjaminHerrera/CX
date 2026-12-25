@@ -568,7 +568,25 @@ const fs=require('node:fs');let input='';process.stdin.on('data',x=>input+=x);pr
  }
  for(let i=0;i<500;i++){await new Promise(r=>setTimeout(r,10));const current=JSON.parse(fs.readFileSync(stateFile));if(current.github?.intent?.request&&!current.active)break;}
  let current=JSON.parse(fs.readFileSync(stateFile));assert(current.github.intent.request);assert.equal(current.active,null);assert.equal(fs.readFileSync(process.env.CX_TEST_NATIVE_CALLS,'utf8').split('role coordinator.').length-1,1);
- await runtime.main([cancelPending?'cancel':'pause',f.state.id]);const paused=await bounded(first,'pause pending merge');running=null;assert.equal(paused.status,'needs-recovery');assert.equal(paused.requestedControl,cancelPending?'cancel':'pause');assert.equal(paused.active,null);
+ if(cancelPending){
+  // Route the live request through the host while the consumer still owns the merge intent.
+  const id=f.state.id,instance='a'.repeat(32),container='cx-workflow-'+instance;
+  fs.writeFileSync(path.join(dir,id+'.service.json'),JSON.stringify({id,instance,container}),{mode:0o600});
+  fs.writeFileSync(path.join(bin,'docker'),`#!/bin/sh
+case "$1" in
+ inspect) echo "${instance} true";;
+ exec) exec node "$FIXTURE_RUNTIME" "$5" "$6";;
+ *) exit 1;;
+esac
+`,{mode:0o700});
+  const result=spawnSync('python3',[path.resolve(__dirname,'../bin/cx-workflow-host.py'),'control',dir,'cancel',id],
+    {env:{...process.env,FIXTURE_RUNTIME:require.resolve('../container/cx-workflow')},encoding:'utf8',timeout:10000});
+  assert.equal(result.status,0,result.stderr);
+  const receipt=JSON.parse(result.stdout);
+  assert.equal(receipt.id,id);assert.equal(receipt.operation,'cancel');assert.equal(receipt.pending,true);
+  assert.notEqual(receipt.ok,true);assert.match(receipt.message,/queued.*unconfirmed.*recovery.*cx workflows status/i);
+ }else await runtime.main(['pause',f.state.id]);
+ const paused=await bounded(first,'pause pending merge');running=null;assert.equal(paused.status,'needs-recovery');assert.equal(paused.requestedControl,cancelPending?'cancel':'pause');assert.equal(paused.active,null);
  // Explicit recovery preserves the durable coordinator's pending request, not a new approval.
  await runtime.main(['recover',f.state.id,'--reconciled']);current=JSON.parse(fs.readFileSync(stateFile));assert.equal(current.status,cancelPending?'cancelled':'paused');assert(current.github.intent.request);
  if(cancelPending){await assert.rejects(runtime.run(f.state.id),/recovery|runnable/);fs.writeFileSync(path.join(control,'merged'),'confirmed');await runtime.main(['recover',f.state.id,'--reconciled']);const cancelled=JSON.parse(fs.readFileSync(stateFile));assert.equal(cancelled.status,'cancelled');assert.equal(cancelled.github.intent,null);const actual=JSON.parse(fs.readFileSync(process.env.CX_TEST_GITHUB_WORLD));assert(!actual.issueClosed);assert.equal(actual.requests.filter(x=>x.method==='PUT').length,1);assert.equal(fs.readFileSync(process.env.CX_TEST_NATIVE_CALLS,'utf8').split('role coordinator.').length-1,1);continue;}

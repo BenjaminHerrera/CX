@@ -511,7 +511,11 @@ and workflow ID. Revision reports the revision number and status before any
 optional resume. Use `status` to check progress after a request.
 
 Pause and cancel delegate only to a live consumer with the recorded process
-identity. After a crash the service clears that consumer's lock. If a stale
+identity. For a live consumer, `cancel` returns a JSON receipt with
+`pending: true`. Exit code zero confirms the request was queued. Check
+`cx workflows status ID` for the outcome. Interrupted actions or unresolved
+GitHub writes can leave the workflow in `needs-recovery`. Only a confirmed
+cancellation returns `ok: true`. After a crash the service clears that consumer's lock. If a stale
 lock remains, pause records the paused state directly unless the workflow
 needs recovery. In `needs-recovery`, a new pause is refused. Inspect the work
 and run `recover ID --reconciled` first. Recovery keeps a previously requested
