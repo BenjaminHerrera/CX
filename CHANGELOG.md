@@ -7,8 +7,11 @@ during owner-authorized release preparation.
 
 - Route batch merge requests through a repository lock and recheck the
   default branch before submitting each SHA-bound merge.
-- Save requested parallel batch limits, defer starts under load and support
-  an optional measured token budget. Execution remains serialized for now.
+- Run independent batch children concurrently within configured limits, defer starts under load and support
+  an optional measured token budget.
+- Merge updated default branches into active batch PRs and repeat checks
+  and review after each update.
+- Request cancellation for a whole batch and retain membership on restart.
 - Let unrelated issues continue when a parallel batch child needs recovery.
 - Record runner stop signals, deadlines and pause or cancel requests with
   timestamps in the workflow journal.

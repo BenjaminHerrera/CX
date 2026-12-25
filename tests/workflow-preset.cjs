@@ -199,6 +199,7 @@ if test "\${BATCH:-}" = 1; then
   test ! -f "$POST.$(echo "$7" | cut -d/ -f6)" || count=1
   case "$7" in
     */branches/trunk) if test -f "$POST.started"; then printf 'HTTP/2 200 OK\\n\\n{"name":"trunk","commit":{"sha":"%s"}}' "$NEW_HEAD"; exit; fi;;
+    */issues/43|*/issues/44|*/issues/45) printf 'HTTP/2 200 OK\\n\\n{"number":%s,"title":"Improve component %s","state":"open","comments":%s}' "\${7##*/}" "\${7##*/}" "$count"; exit;;
     */issues/42) printf 'HTTP/2 200 OK\\n\\n{"number":42,"title":"Edit test.yml","state":"open","comments":%s}' "$count"; exit;;
     */issues/*/comments*)
       file="$POST.$(echo "$7" | cut -d/ -f6)"
@@ -288,6 +289,11 @@ if(!process.argv.includes('sandbox_mode="danger-full-access"'))process.exit(3);
 if(process.env.CRASH)process.exit(3);
 if(prompt.startsWith('CX execution preflight')){
   if(process.env.BATCH)fs.appendFileSync(process.env.POST+'.started','x');
+  if(process.env.PARALLEL){
+    fs.appendFileSync(process.env.POST+'.trace','+');
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,1200);
+    fs.appendFileSync(process.env.POST+'.trace','-');
+  }
   const thread_id=require('node:crypto').randomUUID();
   fs.writeFileSync(process.env.POST+'.thread',thread_id);
   const text=process.env.DENY?'DENIED':require('node:child_process').execSync(prompt.split(String.fromCharCode(10)).pop(),{encoding:'utf8'}).slice(0,64);
@@ -360,7 +366,7 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
         const launch = (...args) => require('node:child_process').spawnSync(process.execPath,
           [workflow, 'issues', ...args, '--authorize'], {cwd:dir, encoding:'utf8', env, timeout:15000});
         const lost = launch('40','41','--dry-run','--parallel','--max','3','--budget','1200');
-        assert.match(lost.stderr, /Running sequentially/);
+        assert.match(lost.stderr, /Parallel dispatch limit 3/);
         assert.match(lost.stderr, /outcome unknown/);
         const [id] = fs.readdirSync(store+'/batches');
         const state = () => JSON.parse(fs.readFileSync(store+'/batches/'+id+'/state.json'));
@@ -428,8 +434,8 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
         assert.equal(JSON.parse(launch('--resume', pending).stdout).status, 'needs-recovery');
         fs.unlinkSync(evidence);
         // Simulate a quiescent interrupted return, then individual recovery.
-        fs.writeFileSync(workflow, original.replace('result = await run(state.id);',
-          "{ result = await run(state.id); result.status='interrupted'; save(result); }"));
+        fs.writeFileSync(workflow, original.replace('result = await run(state.id, requestMerge);',
+          "{ result = await run(state.id, requestMerge); result.status='interrupted'; save(result); }"));
         const stopped = JSON.parse(launch('--resume', pending).stdout);
         fs.writeFileSync(workflow, original);
         assert.equal(stopped.status, 'needs-recovery');
@@ -482,6 +488,59 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
         assert.equal(resumed.status, 0, resumed.stderr);
         assert.equal(JSON.parse(resumed.stdout).plan[2].workflowId, independent.workflowId);
         assert.equal(fs.readFileSync(env.POST+'.started','utf8'), 'xx');
+        env.POST = dir + '/parallel';
+        env.PARALLEL = '1';
+        const concurrent = launch('43','44','45','--parallel','--max','2','--no-merge','--owner','{"dispatch":"independent"}');
+        assert.equal(concurrent.status, 0, concurrent.stderr);
+        assert.deepEqual(JSON.parse(concurrent.stdout).plan.map(row => row.outcome), ['failed','failed','failed'], concurrent.stdout);
+        assert.match(fs.readFileSync(env.POST+'.trace','utf8'), /^\+\+-(?:-\+|\+-)-$/);
+        const concurrentPlan = JSON.parse(concurrent.stdout);
+        delete env.PARALLEL;
+        const control = (...args) => require('node:child_process').spawnSync(process.execPath,
+          [workflow, ...args], {cwd:dir, encoding:'utf8', env, timeout:15000});
+        const restarted = control('issue','43','--restart','--authorize','--no-merge','--owner','{"dispatch":"independent"}');
+        assert.equal(restarted.status, 0, restarted.stderr);
+        const replacement = JSON.parse(restarted.stdout);
+        assert.equal(replacement.id, concurrentPlan.id);
+        assert.notEqual(replacement.plan[0].workflowId, concurrentPlan.plan[0].workflowId);
+        const pendingFile = path.join(store,replacement.plan[0].workflowId,'state.json');
+        const pendingChild = JSON.parse(fs.readFileSync(pendingFile));
+        pendingChild.status = 'ready';
+        fs.writeFileSync(pendingFile,JSON.stringify(pendingChild));
+        const cancelled = control('cancel',replacement.id);
+        assert.equal(cancelled.status,0,cancelled.stderr);
+        assert.equal(JSON.parse(fs.readFileSync(pendingFile)).status,'cancelled');
+        assert.equal(JSON.parse(launch('--resume',replacement.id).stdout).status,'cancelled');
+
+        // Exercise the production merge on a real linked worktree with
+        // the updated default commit already present in the object store.
+        process.env.CX_WORKFLOW_HOME = store;
+        const runtime = require('../container/cx-workflow');
+        const child = JSON.parse(fs.readFileSync(pendingFile));
+        const local = (...args) => git('-C',child.worktree,...args);
+        fs.writeFileSync(path.join(child.worktree,'SPEC.md'),'implementation');
+        local('commit','-qam','Implement');
+        const implementation = local('rev-parse','HEAD');
+        const updated = git('commit-tree',child.base+'^{tree}','-p',child.base,'-m','Merged');
+        Object.assign(child,{status:'waiting',implemented:true,checks:[{head:implementation}],accepted:{head:implementation}});
+        Object.assign(child.github,{pr:100,snapshot:{state:'open',base:updated},review:{head:implementation},mergeRequest:{}});
+        Object.assign(child.preset,{rounds:1,review:{head:implementation}});
+        const fetch = async () => ({code:0});
+        await runtime.catchUp(child,undefined,fetch);
+        assert.equal(local('rev-parse','HEAD^2'),updated);
+        assert.equal(child.status,'ready');
+        assert.equal(child.preset.review,undefined);
+        assert.equal(child.github.mergeRequest,undefined);
+        assert.equal(child.accepted,null);
+        assert.deepEqual(child.checks,[]);
+        fs.writeFileSync(path.join(dir,'SPEC.md'),'upstream');
+        git('commit','-qam','Upstream');
+        child.github.snapshot.base = git('commit-tree','HEAD^{tree}','-p',updated,'-m','Conflict');
+        await runtime.catchUp(child,undefined,fetch);
+        assert.equal(child.next,'implement');
+        assert.equal(child.dispatch.corrections,1);
+        assert.equal(local('status','--porcelain'),'');
+        delete process.env.CX_WORKFLOW_HOME;
       } finally { fs.rmSync(store,{recursive:true,force:true}); }
     }
     const realGit = execFileSync('sh',['-c','command -v git'],{encoding:'utf8'}).trim();

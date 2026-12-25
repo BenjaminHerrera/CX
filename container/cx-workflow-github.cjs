@@ -292,7 +292,10 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     else if(intent.kind==='draft-pr'){const pr=await findPR(state);confirmed=!!pr&&(pr.body||'').includes(marker(state))&&pr.head?.sha===intent.payload.head;}
     else if(intent.kind==='ready'){const pr=await findPR(state);confirmed=!!pr&&!pr.draft&&pr.head?.sha===intent.payload.head;}
     else if(intent.kind==='merge'){const pr=await findPR(state);confirmed=!!pr&&pr.merged&&pr.head?.sha===intent.payload.head&&fullSha(pr.merge_commit_sha);
-      if(confirmed)g.merge={head:intent.payload.head,commit:pr.merge_commit_sha,pr:g.pr};
+      if(confirmed){
+        g.merge={head:intent.payload.head,commit:pr.merge_commit_sha,pr:g.pr};
+        if(requestMerge?.parallel) requestMerge.generation++;
+      }
       else if(intent.request?.uuid){const result=await api('GET',base(state)+'/pulls/'+g.pr+'/merge-async/'+encodeURIComponent(intent.request.uuid));
         if(result.details?.expected_head_sha&&result.details.expected_head_sha!==intent.payload.head)throw Error('Async merge belongs to another reviewed head');
         if(result.details?.bypass_rules===true)throw Error('Async merge unexpectedly bypasses rules');
@@ -364,7 +367,7 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
       if (authority !== grant) {
         if (!requestMerge) throw Error('Resume the batch scheduler to merge this workflow');
         const request = g.mergeRequest = {head:review.head, revision:state.revision,
-          fingerprint:review.fingerprint, pr:g.pr, at:review.at};
+          fingerprint:review.fingerprint, pr:g.pr, at:g.mergeRequest?.at || new Date().toISOString()};
         state.status = 'waiting';
         save(state);
         // Re-enter all exact-head gates under the scheduler's repository lease.

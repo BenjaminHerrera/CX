@@ -1268,11 +1268,11 @@ const remoteEntryPoints = new Set([
 ]);
 
 function changeRisk(state, head) {
-  const files = git(state.worktree,['diff','--no-renames','--name-only','-z',state.base,head]).split('\0').filter(Boolean);
+  const files = git(state.worktree,['diff','--no-renames','--name-only','-z',(state.reviewBase || state.base),head]).split('\0').filter(Boolean);
   const paths = Object.keys(state.preset.plan.sources).filter(key => key.startsWith('path.')).map(key => key.slice(5));
   const sensitive = files.find(file => /ssh|remote|replay|auth|secret|credential|token|password|\.env|workflow|^\.github\/|^scripts\/(package|offline-checks)\.sh/i.test(file) ||
     remoteEntryPoints.has(file) || paths.some(prefix => file.startsWith(prefix)));
-  const stats = git(state.worktree,['diff','--no-renames','--numstat',state.base,head]);
+  const stats = git(state.worktree,['diff','--no-renames','--numstat',(state.reviewBase || state.base),head]);
   const lines = stats.split('\n').reduce((sum,row) => {
     const [added,removed] = row.split('\t');
     return sum + Number(added) + Number(removed);
@@ -1283,7 +1283,7 @@ function changeRisk(state, head) {
 async function reviewIssue(state, backend, head, signal) {
   const p = state.preset;
   const decision = (action, summary, feedback = '') => ({head, action, summary, feedback});
-  if (head === state.base || head === p.roundStartHead)
+  if (head === (state.reviewBase || state.base) || head === p.roundStartHead)
     return decision('blocked','Implementation produced no new commit. What should CX implement before publication?');
   const risk = changeRisk(state,head);
   if (risk.sensitive) return decision('blocked','How should CX review high-risk path ' + risk.sensitive + '?');
@@ -1294,9 +1294,9 @@ async function reviewIssue(state, backend, head, signal) {
     return decision('revise',error.message,error.message);
   }
   const ci = snapshot.checks;
-  const context = {head, base: state.base, checks: state.checks, ci,
+  const context = {head, base: (state.reviewBase || state.base), checks: state.checks, ci,
     issue: JSON.parse(fs.readFileSync(path.join(location(state.id),'issue.json'),'utf8')),
-    brief: state.brief, ledger: p.ledger || [], diff: 'git diff ' + state.base + ' ' + head};
+    brief: state.brief, ledger: p.ledger || [], diff: 'git diff ' + (state.reviewBase || state.base) + ' ' + head};
   const {failures, novel, stuck} = failedRequired(p,ci);
   if (stuck) return decision('blocked','Three consecutive failures of ' + stuck + '. How should CX proceed?');
   if (p.plan.stopAt === 'draft-pr') return decision('approve','Draft published');
@@ -1396,6 +1396,59 @@ async function prepareIssue(state, backend, signal) {
   save(state);
 }
 
+async function catchUp(state, signal, executeGit = execute) {
+  const g = state.github, tip = g.snapshot?.base;
+  if (!state.implemented || state.next === 'implement' || g.intent || g.merge ||
+      !g.pr || g.snapshot?.state !== 'open' || !tip || tip === (state.reviewBase || state.base)) return;
+  if (!/^[a-f0-9]{40}$/.test(tip) || git(state.worktree,['status','--porcelain']))
+    throw Error('Batch update requires a clean worktree and exact base');
+  const head = git(state.worktree,['rev-parse','HEAD']);
+  const origin = git(state.worktree,['remote','get-url','origin']);
+  if (!['https://github.com/','git@github.com:'].flatMap(prefix =>
+      [prefix + g.repository, prefix + g.repository + '.git']).includes(origin))
+    throw Error('Batch origin changed');
+  const result = await executeGit(['git','-c','credential.helper=','-c','credential.helper=!gh auth git-credential',
+    'fetch','--no-tags','--no-write-fetch-head','origin',tip],
+    {cwd:state.worktree, signal, workflowId:state.id});
+  if (result.code) throw Error('Cannot fetch batch base');
+  git(state.worktree,['merge-base','--is-ancestor',state.base,tip]);
+  if (git(state.worktree,['merge-base',tip,head]) === tip) {
+    state.reviewBase = tip;
+    return;
+  }
+  state.accepted = g.review = null;
+  delete g.mergeRequest;
+  state.checks = [];
+  state.status = 'ready';
+  state.next = 'review';
+  const action = randomUUID();
+  journal(state,'batch-update',{action,head,tip});
+  save(state);
+  try {
+    git(state.worktree,['-c','core.hooksPath=/dev/null','merge','--no-edit','--no-ff','-m','Merge Updated Default Branch',tip]);
+  } catch (error) {
+    if (!git(state.worktree,['ls-files','-u'])) throw error;
+    git(state.worktree,['merge','--abort']);
+    if (++state.corrections > correctionLimit(state) || state.preset.rounds >= correctionLimit(state)) {
+      state.status = 'blocked';
+      state.error = 'Batch merge conflict exceeds correction limit. How should CX proceed?';
+    } else {
+      state.next = 'implement';
+      state.feedback = 'Merge ' + tip + ' into HEAD and resolve conflicts within scope. Stop and ask if unsafe. Do not push.';
+      state.dispatch = {reviewAction:action,head,revision:state.revision,coordinator:state.coordinator,corrections:state.corrections};
+    }
+    save(state);
+    return;
+  }
+  state.currentHead = git(state.worktree,['rev-parse','HEAD']);
+  state.reviewBase = tip;
+  if (state.preset.review) {
+    state.preset.rounds++;
+    delete state.preset.review;
+  }
+  save(state);
+}
+
 async function run(id, requestMerge) {
   if(fs.existsSync(path.join(location(id),'host-restart.json')))throw Error('Workflow service restarted; explicit recover --reconciled is required');
   assertIdentity(read(id));
@@ -1406,6 +1459,7 @@ async function run(id, requestMerge) {
   try {state=read(id);assertIdentity(state);if(state.active || !['ready','waiting'].includes(state.status) || state.watcher)throw Error('Workflow requires explicit recovery or is not runnable');if(state.next==='implement')assertImplementationDispatch(state);}
   catch(error){fs.unlinkSync(lock);throw error;}
   let watcher, wake, watchFailure, childController,githubDirty=true,lastGitHubRead=0,backend;
+  let generation;
   const spool=path.join(location(id),'watch-events.jsonl');
   const drain=()=>{if(!fs.existsSync(spool))return;const data=fs.readFileSync(spool,'utf8');if(data.length>8*1024*1024)throw Error('Watcher spool capacity reached');for(const line of data.split('\n').filter(Boolean)){
     const event=JSON.parse(line);if(!backend){enqueue(state,event);continue;}
@@ -1458,6 +1512,10 @@ async function run(id, requestMerge) {
         const action = consumeControl(control);
         if(['pause','cancel'].includes(action)){if(state.github?.intent){state.status='needs-recovery';state.requestedControl=action;state.cancelRequested=action==='cancel';}else state.status=action==='cancel'?'cancelled':'paused';break;}
       }
+      if (requestMerge?.parallel && generation !== requestMerge.generation) {
+        generation = requestMerge.generation;
+        githubDirty = true;
+      }
       if(backend&&(githubDirty||Date.now()-lastGitHubRead>=120000)){
         githubDirty=false;
         if(state.github.intent?.kind==='merge'&&state.github.intent.request)await backend.finish(state,{role:'coordinator'});
@@ -1465,6 +1523,8 @@ async function run(id, requestMerge) {
         lastGitHubRead=Date.now();
         if(state.github.review&&!state.pending.length&&state.status==='waiting'&&!terminal.has(state.status))await backend.finish(state,{role:'coordinator'});
       }
+      if(terminal.has(state.status))break;
+      if (requestMerge?.parallel) await catchUp(state, stop.signal);
       if(terminal.has(state.status))break;
       if(watchFailure&&!(backend&&['merged','closed'].includes(state.github.watchEnd))) throw Error('Watcher stopped or event delivery failed; reconcile event source');
       if(state.status==='waiting' && !state.pending.length) {
@@ -1647,24 +1707,32 @@ async function withMergeLease(repository, id, merge, batch) {
 }
 
 function mergeScheduler(batch, stopping) {
-  let tail = Promise.resolve();
-  return (state, merge, signal) => {
+  const request = async (state, merge, signal) => {
     const row = batch.plan.find(item => item.workflowId === state.id);
     if (!row || state.batchId !== batch.id || state.github.repository !== batch.github.repository ||
         row.dependencies.some(n => !batch.plan.some(other => other.issue === n && other.outcome === 'merged')))
       throw Error('Ineligible batch merge request');
-    const task = tail.then(async () => {
-      while (!stopping() && !signal?.aborted) {
-        if (fs.existsSync(path.join(location(state.id),'control.json'))) return false;
-        const result = await withMergeLease(batch.github.repository, state.id, merge, batch);
-        if (result !== null) return result;
-        await new Promise(resolve => setTimeout(resolve, 500));
-      }
-      return false;
+    // Only live, eligible children can hold a place in the queue.
+    // Consult durable requests so restart order cannot reorder grants.
+    const earlier = () => batch.plan.some(other => {
+      if (other === row || other.outcome !== 'running' || !other.workflowId || other.reservation) return false;
+      const child = read(other.workflowId);
+      const prior = child.github?.mergeRequest;
+      return prior && child.status === 'waiting' && !child.github.intent && child.github.review &&
+        (prior.at < state.github.mergeRequest.at ||
+         prior.at === state.github.mergeRequest.at && other.issue < row.issue);
     });
-    tail = task.catch(() => {});
-    return task;
+    while (!stopping() && !signal?.aborted) {
+      if (fs.existsSync(path.join(location(state.id),'control.json'))) return false;
+      const result = earlier() ? null : await withMergeLease(batch.github.repository, state.id, merge, batch);
+      if (result !== null) return result;
+      await new Promise(resolve => setTimeout(resolve, 500));
+    }
+    return false;
   };
+  request.parallel = !!batch.parallel;
+  request.generation = 0;
+  return request;
 }
 
 async function dispatchChild(batch, row, saveBatch, stopping, requestMerge) {
@@ -1686,12 +1754,15 @@ async function dispatchChild(batch, row, saveBatch, stopping, requestMerge) {
     // Never recover an interrupted action or an uncertain write here.
     let result = state;
     delete row.error;
-    if (state.status === 'running' || state.consumerIdentity || state.active || state.github?.intent || state.consumer || state.watcher ||
+    if (state.status === 'running' || state.consumerIdentity || state.active || (state.github?.intent && !(state.github.intent.kind === 'merge' && state.github.intent.request?.uuid && state.status === 'waiting')) || state.consumer || state.watcher ||
         ['consumer.lock','recovery.lock','control.json','host-restart.json']
           .some(name => fs.existsSync(path.join(location(state.id), name)))) {
       row.outcome = 'needs-recovery';
     } else {
-      if (['ready', 'waiting'].includes(state.status)) result = await run(state.id, requestMerge);
+      if (['ready', 'waiting'].includes(state.status)) {
+        row.outcome = 'running';
+        result = await run(state.id, requestMerge);
+      }
       row.outcome = ['initializing', 'interrupted', 'needs-recovery'].includes(result.status) ? 'needs-recovery' :
         result.github?.merge?.commit ? 'merged' : result.status;
       row.status = result.status;
@@ -1748,7 +1819,7 @@ function startingSession(platform, owner) {
   return nativeSpawn.UUID.test(id || '') ? id.toLowerCase() : undefined;
 }
 
-async function issueBatch(args) {
+async function issueBatch(args, restart) {
   if (process.env.CX_WORKFLOW_ID) throw Error('Nested workflows are not supported');
   let batch, background;
   if (args[0] === '--resume') {
@@ -1792,8 +1863,26 @@ async function issueBatch(args) {
     if (!relative || !relative.startsWith('../')) throw Error('Workflow storage must be outside the project');
     const saveBatch = state => { state.updated = new Date().toISOString(); atomic(file, state); };
     saveBatch(batch);
+    const cancellation = path.join(dir,'cancel.json');
+    if (restart) {
+      const row = batch.plan.find(item => item.workflowId === restart.previous);
+      if (!row || batch.status === 'posting' || (fs.existsSync(cancellation) && batch.status !== 'cancelled'))
+        throw Error('Batch cannot accept this restart');
+      const replacement = {...row,workflowId:null};
+      delete replacement.reservation;
+      await main(restart.args, {batch,row:replacement,saveBatch:()=>{}});
+      if (batch.status === 'cancelled') {
+        for (const other of batch.plan) if (!other.workflowId) other.outcome = 'cancelled';
+        fs.unlinkSync(cancellation);
+      }
+      Object.assign(row,replacement);
+      delete row.finished;
+      delete batch.finished;
+      batch.status = 'running';
+      saveBatch(batch);
+    }
     console.error('Batch ' + id);
-    if (batch.parallel) console.error('Running sequentially until the parallel batch scheduler is available.');
+    if (batch.parallel) console.error('Parallel dispatch limit ' + batch.max);
     if (background) {
       // Release before handing the durable record to the detached consumer.
       fs.closeSync(lock);
@@ -1814,29 +1903,38 @@ async function issueBatch(args) {
       journal: (_, kind, data) => fs.appendFileSync(path.join(dir, 'events.jsonl'),
         JSON.stringify({at: new Date().toISOString(), kind, ...data}) + '\n', {mode: 0o600})
     });
+    if (fs.existsSync(cancellation)) {
+      batch.status = 'cancelled';
+      saveBatch(batch);
+    }
     if (batch.status === 'posting') {
       for (const row of batch.plan) await backend.postDispatchPlan(batch, row.issue, preset.batchComment(batch, row));
       batch.status = 'planned';
       saveBatch(batch);
     }
-    if (!batch.dryRun && batch.status !== 'finished') {
+    if (!batch.dryRun && !['finished','cancelled'].includes(batch.status)) {
       // The child runner handles shutdown itself. Stop the outer loop too.
       let stopping = false;
       const interrupt = () => { stopping = true; };
+      const cancelled = () => stopping || fs.existsSync(cancellation);
       process.on('SIGTERM', interrupt);
       process.on('SIGINT', interrupt);
       try {
         if (batch.parallel) {
-          const requestMerge = mergeScheduler(batch, () => stopping);
+          const requestMerge = mergeScheduler(batch, cancelled);
           await preset.schedule(batch, {
-            // Keep publication serialized until branch catch-up is available.
-            limit: 1,
-            save: saveBatch, stopping: () => stopping, tokens: measuredTokens,
-            launch: row => dispatchChild(batch, row, saveBatch, () => stopping, requestMerge),
+            limit: batch.max,
+            save: saveBatch, stopping: cancelled, tokens: measuredTokens,
+            launch: row => dispatchChild(batch, row, saveBatch, cancelled, requestMerge),
             overloaded: () => os.loadavg()[0] >= os.cpus().length,
             wait: () => new Promise(resolve => setTimeout(resolve, 2000))
           });
-        } else await dispatchSequential(batch, saveBatch, () => stopping);
+        } else await dispatchSequential(batch, saveBatch, cancelled);
+        if (fs.existsSync(cancellation)) {
+          batch.status = 'cancelled';
+          for (const row of batch.plan) if (!row.workflowId && row.outcome === 'pending') row.outcome = 'cancelled';
+          saveBatch(batch);
+        }
       }
       finally {
         process.removeListener('SIGTERM', interrupt);
@@ -1850,6 +1948,7 @@ async function issueBatch(args) {
 
 async function main(args, dispatch) {
   if (args[0] === 'issues') return issueBatch(args.slice(1));
+  const originalArgs = args;
   const [command,id,...rest] = args;
   if(process.env.CX_WORKFLOW_ID&&['run','revise','revision-ui','resume','recover','parent'].includes(command))throw Error('Workflow workers cannot authorize owner controls');
   if(!command || ['--help','-h'].includes(command)){console.log(usage);return;}
@@ -1932,6 +2031,15 @@ async function main(args, dispatch) {
     const common=fs.realpathSync(path.resolve(brief.repository,git(brief.repository,['rev-parse','--git-common-dir'])));
     const ownership=path.join(root(),'task-'+createHash('sha256').update(common+'\0'+brief.task).digest('hex'));
     if (issue?.invocation.restart && !fs.existsSync(ownership)) throw Error('No previous issue workflow to restart');
+    if (issue?.invocation.restart && !dispatch) {
+      const previous = fs.readFileSync(ownership,'utf8');
+      const prior = read(previous);
+      if (prior.batchId) {
+        if (issue.invocation.parentTarget || issue.invocation.parentCurrent)
+          throw Error('Batch parent delivery is unavailable');
+        return issueBatch(['--resume',prior.batchId,'--authorize',...args], {previous,args:originalArgs});
+      }
+    }
     const reservation = dispatch?.row.reservation;
     if (reservation && (reservation !== path.basename(ownership) || !dispatch.row.workflowId))
       throw Error('Batch launch reservation mismatch');
@@ -2040,6 +2148,25 @@ async function main(args, dispatch) {
   }
   if(command==='list') {console.log(JSON.stringify(fs.existsSync(root())?fs.readdirSync(root()).filter(x=>/^[a-f0-9-]{36}$/.test(x)).map(x=>{const s=read(x);return {id:x,status:s.status,platform:s.brief.platform,issueReport:s.issueReport,role:'coordinator',worktree:s.worktree};}):[],null,2));return;}
   if(command==='revision-ui'){console.log(JSON.stringify(revisionUI(id,rest[0],await readRevisionInput())));return;}
+  if (command === 'cancel' && !process.env.CX_WORKFLOW_ID && !fs.existsSync(location(id))) {
+    const dir = path.join(root(),'batches',id);
+    const batch = JSON.parse(fs.readFileSync(path.join(dir,'state.json'),'utf8'));
+    if (batch.id !== id) throw Error('Invalid batch identity');
+    assertIdentity(batch);
+    atomic(path.join(dir,'cancel.json'),{at:new Date().toISOString()});
+    const errors = [];
+    for (const row of JSON.parse(fs.readFileSync(path.join(dir,'state.json'),'utf8')).plan) {
+      if (!row.workflowId) continue;
+      try {
+        const child = read(row.workflowId);
+        if (child.batchId !== id) throw Error('Batch child mismatch');
+        if (!['completed','cancelled','failed'].includes(child.status)) await main(['cancel',child.id]);
+      } catch { errors.push(row.workflowId); }
+    }
+    if (errors.length) throw Error('Reconcile batch cancellation for ' + errors.join(', '));
+    console.log(JSON.stringify({id,cancellationRequested:true}));
+    return;
+  }
   let state=read(id);
   if(command==='status'){
     const log=path.join(location(id),'consumer.log');
@@ -2213,5 +2340,5 @@ async function main(args, dispatch) {
   }
   throw Error('Unknown workflow command');
 }
-module.exports={withMergeLease,mergeScheduler,failedRequired,reviewRecord,reviewIssue,nativeOutput,cleanupSuccess,withShutdownGuard,redact,shortTemp,actionTiming,checkTiming,nativeFailure,environState,stopLeftovers,batchArguments,captureIdentity,validateBrief,prompt,accept,enqueue,native,capabilities,execute,groupAlive,run,main,revisionUI,briefDigest};
+module.exports={catchUp,withMergeLease,mergeScheduler,failedRequired,reviewRecord,reviewIssue,nativeOutput,cleanupSuccess,withShutdownGuard,redact,shortTemp,actionTiming,checkTiming,nativeFailure,environState,stopLeftovers,batchArguments,captureIdentity,validateBrief,prompt,accept,enqueue,native,capabilities,execute,groupAlive,run,main,revisionUI,briefDigest};
 if(require.main===module)main(process.argv.slice(2)).catch(error=>{console.error('cx-workflow: '+(process.argv[2]==='revision-ui'?'Sessions revision unavailable; inspect/reconcile before a fresh preview':redact(error.message)));process.exitCode=1;});

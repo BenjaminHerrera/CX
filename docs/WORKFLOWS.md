@@ -76,12 +76,11 @@ lock shared by batches in the same workflow home. If another merge has an
 unknown outcome, reconcile the workflow named in the error before resuming.
 A stale branch also stops the merge.
 
-### Parallel Dispatch Preview
+### Parallel Dispatch
 
 `cx-workflow issues 40 41 42 --parallel --max 2 --budget 200000 --authorize`
-saves the requested concurrency and token limit with the plan. The current
-preview still limits execution to one child until branch catch-up
-is available. Without `--parallel`, dispatch remains sequential with the
+runs up to two independent children concurrently and saves the token
+limit with the plan. Without `--parallel`, dispatch remains sequential with the
 recovery behavior above.
 
 The requested limit defaults to two. Set `maxParallel = 3` in the host
@@ -97,6 +96,18 @@ stops new starts when recorded input plus output tokens reach the limit.
 Cached counts are separate and unknown counts contribute nothing. Running
 work can exceed the budget. Neither guard cancels a running child. Use
 `list --batch ID` or `watch --batch ID` to see skipped issues and reasons.
+
+When a sibling merges, each running workflow with an open PR checks
+the new default branch, including while waiting on CI. CX merges the
+updated commit locally and uses the ordinary checks, push, review and
+exact-head CI gates again. Conflicts go to a bounded implementation
+round. An exhausted correction budget requires an owner decision.
+
+Use `cx-workflow cancel BATCH_ID` to stop admission and request child
+cancellation. Check individual workflow status for interrupted actions
+or uncertain writes requiring reconciliation. Restarting a failed issue
+with `issue NN --restart --authorize` retains its batch and requires
+the scheduler lock. Preserve the original stop rule on restart.
 
 In managed Sessions, expand the original dispatching conversation to see
 its coordinators. Each batch workflow shows the first eight characters of
