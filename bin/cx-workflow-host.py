@@ -492,6 +492,10 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
     try:
         st = file.lstat()
     except FileNotFoundError:
+        store = os.environ.get('CX_WORKFLOW_HOST_STORE')
+        if operation == 'status' and store and (Path(store)/'workflows'/'batches'/workflow).is_dir():
+            print(json.dumps(batch_snapshot(store, workflow)))
+            return 0
         batch = batch_command(workflow, operation)
         if batch is None:
             raise ValueError('No workflow '+workflow+" in this project's registry; check the ID and run from, or pass, the project it was started in") from None
@@ -726,11 +730,17 @@ def batch_snapshot(store, identity):
             raise ValueError('Invalid batch issue')
         outcome = display_text(item['outcome'], 32)
         counts = totals([])
+        sha = question = None
         if child:
             try:
                 state = record(root/child, child)
                 if state.get('batchId') != identity or state['brief']['github']['issue'] != number:
                     raise ValueError('Unexpected batch child')
+                report = state.get('issueReport') or {}
+                if report.get('mergeSha'):
+                    sha = display_text(report['mergeSha'], 64)
+                if report.get('decisionsNeeded'):
+                    question = display_text(report['decisionsNeeded'][0], 240)
                 summary = workflow_summary(state, root.parent.name)
                 counts = totals(list(summary.get('measurements', {}).values()))
                 counts['rounds'] = (state.get('preset') or {}).get('rounds', 0)
@@ -744,9 +754,13 @@ def batch_snapshot(store, identity):
         reason = item.get('error') or item.get('reason', '')
         if item.get('unmerged'):
             reason = 'unmerged ' + ', '.join('#'+str(n) for n in item['unmerged'][:20])
-        rows.append(dict(issue=number, workflowId=child, outcome=outcome,
+        counts['tokens'] = (counts['input'] + counts['output']
+                            if None not in (counts['input'], counts['output']) else None)
+        rows.append(dict(mergeSha=sha, question=question, issue=number, workflowId=child, outcome=outcome,
                          reason=display_text(reason, 240), **counts))
     snapshot = dict(id=identity, status=display_text(batch['status'], 32), issues=rows, totals=totals(rows))
+    total = snapshot['totals']
+    total['tokens'] = total['input'] + total['output'] if None not in (total['input'], total['output']) else None
     if type(batch.get('budget')) is int:
         snapshot.update(budget=batch['budget'], budgetReached=batch.get('budgetReached') is True)
     return snapshot
@@ -755,13 +769,15 @@ def batch_snapshot(store, identity):
 def batch_lines(snapshot):
     def metrics(row):
         return ' '.join(key+'='+('?' if row[key] is None else str(row[key]))
-                        for key in ('rounds', 'input', 'output', 'cached', 'wallMs'))
+                        for key in ('rounds', 'tokens', 'input', 'output', 'cached', 'wallMs'))
 
     lines = ['Batch ' + snapshot['id'] + ' ' + snapshot['status'], 'Total ' + metrics(snapshot['totals'])]
     if 'budget' in snapshot:
         lines.append(f"Token budget {snapshot['budget']}" + (' reached' if snapshot['budgetReached'] else ''))
     for row in snapshot['issues']:
         lines.append(f"#{row['issue']} {row['outcome']} {(row['workflowId'] or '-')[:8]} " +
+                     (row['mergeSha'] + ' ' if row['mergeSha'] else '') +
+                     (row['question'] + ' ' if row['question'] else '') +
                      (row['reason'] + ' ' if row['reason'] else '') + metrics(row))
     return lines
 

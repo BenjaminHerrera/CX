@@ -164,6 +164,10 @@ assert.equal(parseIssue(['https://github.com/org/example/issues/33', '--authoriz
     id => ({...load(id), batchId:'other'})), /Invalid batch merge evidence/);
 }
 const batchArgs = ['40','41','--authorize'];
+const registration = parseIssue([...batchArgs,'--background','--parent-current'],true);
+assert.equal(registration.parentCurrent,true);
+assert.deepEqual(registration.shared,['--authorize']);
+assert.throws(()=>parseIssue([...batchArgs,'--parent-current'],true),/background/);
 for (const value of ['0','-1','2.5','1e6','9007199254740992'])
   assert.throws(() => parseIssue([...batchArgs,'--parallel','--budget',value], true), /budget/);
 assert.throws(() => parseIssue([...batchArgs,'--budget','10'], true), /parallel/);
@@ -546,6 +550,9 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
           [workflow, ...args], {cwd:dir, encoding:'utf8', env, timeout:15000});
         const restart = () => control('issue','43','--restart','--authorize');
         const batchState = () => JSON.parse(fs.readFileSync(store+'/batches/'+concurrentPlan.id+'/state.json'));
+        assert.equal(batchState().reportChanges.length,3);
+        assert.match(batchState().reportChanges.at(-1).body,/#45 failed/);
+        assert.equal(control('status',concurrentPlan.id).status,0);
         const switchOwner = 'fs.renameSync(replacement,ownership);';
         fs.writeFileSync(workflow, original.replace(switchOwner, 'process.exit(73);'));
         assert.equal(restart().status,73);

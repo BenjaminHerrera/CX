@@ -83,6 +83,9 @@ def run(file):
                     target=request['file']; workflow=request['workflow']; registration_id=request['registration']
                     if not UUID.fullmatch(workflow or '') or not UUID.fullmatch(registration_id or ''): raise ValueError('Registration UUID unavailable')
                     expected=os.path.join(config['workflowHome'],workflow,'parent.json')
+                    batch=os.path.join(config['workflowHome'],'batches',workflow)
+                    if os.path.isfile(os.path.join(batch,'state.json')):
+                        expected=os.path.join(batch,'parent.json')
                     if target!=expected or os.path.realpath(os.path.dirname(target))!=os.path.dirname(target): raise ValueError('Registration path mismatch')
                     if state.get('subagents'): raise ValueError('Owner registration unavailable during native subagent activity')
                     if registration and (registration['id']!=registration_id or registration['file']!=target):

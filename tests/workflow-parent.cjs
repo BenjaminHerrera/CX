@@ -10,14 +10,15 @@ const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function until(test,label){for(let n=0;n<100;n++){if(await test())return;await delay(30);}throw Error('Bounded fixture wait: '+label);}
 async function test(name,fn){await fn();console.log('PASS '+name);passed++;}
 function wire(socket,row){const data=Buffer.from(JSON.stringify(row));let head;if(data.length<126)head=Buffer.from([129,data.length]);else{head=Buffer.alloc(4);head[0]=129;head[1]=126;head.writeUInt16BE(data.length,2);}socket.write(Buffer.concat([head,data]));}
-async function fixture(){
+async function fixture(batch=false){
  const saved={...process.env},dir=fs.mkdtempSync(path.join(process.env.CX_TEST_TMP||os.tmpdir(),'cx-parent-')),home=path.join(dir,'home'),storage=path.join(dir,'workflows'),id=randomUUID(),thread=randomUUID(),origin=randomUUID();
- for(const name of [home,storage,path.join(storage,id),path.join(dir,'bin')])fs.mkdirSync(name,{recursive:true,mode:0o700});
+ const stateDir=batch?path.join(storage,"batches",id):path.join(storage,id);
+ for(const name of [home,storage,stateDir,path.join(dir,'bin')])fs.mkdirSync(name,{recursive:true,mode:0o700});
  const executable=path.join(dir,'bin','codex');fs.writeFileSync(executable,'#!'+process.execPath+'\n'+`const fs=require('node:fs'),path=require('node:path');const args=process.argv.slice(2),dir=process.env.PARENT_TEST_DIR;if(args[0]==='--version'){console.log('codex-cli fixture');process.exit(0);}if(args.includes('--help')){console.log('--json resume --thread --message --remote');process.exit(0);}if(!args.includes('queue'))process.exit(71);fs.appendFileSync(path.join(dir,'queue.jsonl'),JSON.stringify({id:require('node:crypto').randomUUID(),argv:args,body:args[args.indexOf('--message')+1],thread:args[args.indexOf('--thread')+1]})+'\\n');console.log('Queued fixture');\n`,{mode:0o700});
  fs.appendFileSync(executable,`if(fs.existsSync(path.join(dir,'queue-descendant'))){const child=require('node:child_process').spawn(process.execPath,['-e','process.on("SIGTERM",()=>{});require("node:fs").writeFileSync(require("node:path").join(process.env.PARENT_TEST_DIR,"descendant.json"),JSON.stringify({pid:process.pid}));setTimeout(()=>process.exit(),10000);setInterval(()=>{},1000)'],{stdio:'ignore'});child.unref();setInterval(()=>{if(fs.existsSync(path.join(dir,'descendant.json')))process.exit(0);},10);}else if(fs.existsSync(path.join(dir,'queue-hold'))){fs.writeFileSync(path.join(dir,'queue-effect'),'done');const end=Date.now()+10000,t=setInterval(()=>{if(!fs.existsSync(path.join(dir,'queue-hold'))||Date.now()>end)clearInterval(t);},25);}\n`);
  assert.equal(spawnSync(executable,['--version'],{encoding:'utf8'}).status,0,'Fake executable must work; never fall back to real native');
  for(const key of Object.keys(process.env))delete process.env[key];Object.assign(process.env,{PATH:path.dirname(executable)+':'+path.dirname(process.execPath)+':/usr/bin:/bin',HOME:home,CODEX_HOME:home,CX_WORKFLOW_HOME:storage,CX_AGENT:'codex',CX_ACCOUNT:'fixture',CX_AUTH_MODE:'fixture',PARENT_TEST_DIR:dir});
- const state={id,revision:1,brief:{platform:'codex',task:'Fixture'},identity:runtime.captureIdentity('codex'),status:'waiting',decisions:'',sessions:[]};const file=path.join(storage,id,'state.json');parent.atomic(file,state);
+ const state={id,revision:1,brief:{platform:'codex',task:'Fixture'},identity:runtime.captureIdentity('codex'),status:'waiting',decisions:'',sessions:[]};const file=path.join(stateDir,'state.json');parent.atomic(file,state);
  const world={turns:[{id:origin,status:'inProgress'}],corrupt:false,missing:false,calls:[]};const sockets=new Set();const server=http.createServer();
  server.on('upgrade',(request,socket)=>{
   sockets.add(socket);socket.on('close',()=>sockets.delete(socket));const accept=createHash('sha1').update(request.headers['sec-websocket-key']+'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: '+accept+'\r\n\r\n');let buffer=Buffer.alloc(0);
@@ -83,6 +84,43 @@ async function heldQueue(f){
 }
 async function main(){
  await test('explicit owner registration accepts exact active origin without queue/model work',async()=>{const f=await fixture();try{await assert.rejects(parent.register(f.state,f.target,runtime.captureIdentity),/authorize/);const reg=await parent.register(f.state,f.target,runtime.captureIdentity,{authorize:true});assert.equal(reg.target.originTurnId,f.origin);assert.equal(reg.status,'registered');assert.equal(f.queue().length,0);assert(f.world.calls.every(c=>['initialize','thread/read','thread/turns/list'].includes(c.method)));}finally{await f.close();}});
+ await test('parallel batch reports drain once in order across receiver restarts',async()=>{
+   const f=await fixture(true);
+   try {
+     const batch=f.state;
+     Object.assign(batch,{status:'running',plan:[40,41].map(issue=>({issue,workflowId:randomUUID(),outcome:'running'}))});
+     const children=batch.plan.map(row=>({batchId:batch.id,brief:{github:{issue:row.issue}},
+       preset:{rounds:2},measurements:{implementer:{input:5,output:2,wallMs:40}}}));
+     const record=()=>{
+       parent.recordBatchReport(batch,id=>children[batch.plan.findIndex(row=>row.workflowId===id)]);
+       f.save();
+     };
+     record();
+     await parent.register(batch,f.target,runtime.captureIdentity,{authorize:true});
+     f.world.turns[0].status='completed';
+     await Promise.all(batch.plan.map(async(row,index)=>{
+       await delay(0);
+       row.outcome=index?'blocked':'merged';
+       if(index) children[index].issueReport={decisionsNeeded:['Which file?']};
+       else children[index].github={merge:{commit:'a'.repeat(40)}};
+       record();
+     }));
+     batch.status='finished';
+     record();
+     assert.equal(batch.reportChanges.length,2);
+     for(let attempt=0;attempt<2;attempt++){
+       const receiver=spawn(process.execPath,[require.resolve('../container/cx-workflow'),'parent','run',batch.id],
+         {stdio:'ignore',timeout:10000});
+       assert.equal(await new Promise(resolve=>receiver.once('exit',resolve)),0);
+     }
+     assert.equal(f.queue().length,2);
+     assert.deepEqual(f.queue().map(row=>row.body),batch.reportChanges.map(row=>row.body));
+     assert.match(f.queue()[1].body,/#40 merged \(aaaaaaaa\)/);
+     assert.match(f.queue()[1].body,/#41 needs input .*Which file\?/);
+     assert.match(f.queue()[1].body,/Total 14 tokens 80ms 4 rounds/);
+     assert.equal(parent.ledger(batch.id).received.length,2);
+   } finally {await f.close();}
+ });
  await test('issue report reaches the registered parent with verified receipt',async()=>{
    const f=await fixture();
    try {

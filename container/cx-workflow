@@ -19,7 +19,7 @@ const NATIVE_STREAM_LIMIT = 2 * 1024 * 1024;
 const preset = require('./cx-workflow-issue.cjs');
 const terminal = new Set(['completed', 'cancelled', 'failed', 'blocked', 'needs-recovery']);
 const usage = `Usage: cx-workflow issue NN [--repo OWNER/REPO] [--project DIR] [--dry-run] [--restart] --authorize [--background]
-       cx-workflow issues NN NN... [--parallel [--max N] [--budget TOKENS]] [--dry-run] --authorize [--background]
+       cx-workflow issues NN NN... [--parallel [--max N] [--budget TOKENS]] [--dry-run] --authorize [--background [--parent-current | --parent-target FILE]]
        cx-workflow issues --resume ID --authorize [--background]
        cx-workflow validate --brief FILE
        cx-workflow start --brief FILE --authorize [--background] [--parent-target FILE | --parent-current]
@@ -1817,6 +1817,8 @@ async function dispatchChild(batch, row, saveBatch, stopping, requestMerge) {
     row.outcome = row.workflowId ? 'needs-recovery' : 'failed';
     row.error = redact(String(error.message)).slice(0, 240);
   }
+  // Persist before another child can settle in the same event-loop turn.
+  saveBatch(batch);
 }
 
 function measuredTokens(plan) {
@@ -1865,9 +1867,16 @@ function startingSession(platform, owner) {
   return nativeSpawn.UUID.test(id || '') ? id.toLowerCase() : undefined;
 }
 
+function readBatch(id) {
+  location(id);
+  const batch = JSON.parse(fs.readFileSync(path.join(root(),'batches',id,'state.json'),'utf8'));
+  if (batch.id !== id || !Array.isArray(batch.plan)) throw Error('Invalid batch identity');
+  return batch;
+}
+
 async function issueBatch(args, restart) {
   if (process.env.CX_WORKFLOW_ID) throw Error('Nested workflows are not supported');
-  let batch, background;
+  let batch, background, parentTarget, parentCurrent;
   if (args[0] === '--resume') {
     background = args.includes('--background');
     if (background) args.splice(args.indexOf('--background'), 1);
@@ -1876,6 +1885,10 @@ async function issueBatch(args, restart) {
   } else {
     const options = preset.parseIssue(args, true);
     background = options.background;
+    parentCurrent = options.parentCurrent;
+    if (options.parentTarget) parentTarget = parentDelivery.readTarget(options.parentTarget);
+    delete options.parentCurrent;
+    delete options.parentTarget;
     if (redact(JSON.stringify(options)) !== JSON.stringify(options)) throw Error('Sensitive batch options');
     const items = [];
     for (const n of options.issues) items.push(await preset.discoverIssue([String(n), ...options.shared], true));
@@ -1908,8 +1921,18 @@ async function issueBatch(args, restart) {
     batch.service = process.env.CX_BATCH_SERVICE;
     const relative = path.relative(batch.brief.repository, fs.realpathSync(root()));
     if (!relative || !relative.startsWith('../')) throw Error('Workflow storage must be outside the project');
-    const saveBatch = state => { state.updated = new Date().toISOString(); atomic(file, state); };
+    const saveBatch = state => {
+      parentDelivery.recordBatchReport(state, read);
+      state.updated = new Date().toISOString();
+      atomic(file, state);
+    };
     saveBatch(batch);
+    if (parentCurrent || parentTarget) {
+      const reg = await parentDelivery.register(batch,parentTarget,captureIdentity,{authorize:true,current:parentCurrent});
+      batch.startingSession = startingSession(batch.brief.platform, reg.owner?.session);
+      saveBatch(batch);
+      parentDelivery.launch(id,__filename);
+    }
     const cancellation = path.join(dir,'cancel.json');
     // The task file is the commit point. Before it changes, retain the
     // old row. Afterwards adopt the already prepared child, never recreate it.
@@ -2088,17 +2111,23 @@ async function main(args, dispatch) {
     return;
   }
   if(command==='parent'){
-    const [operation,workflow,...options]=args.slice(1);if(!operation||['--help','-h'].includes(operation)){console.log(usage);return;}const state=read(workflow);
+    const [operation,workflow,...options]=args.slice(1);if(!operation||['--help','-h'].includes(operation)){console.log(usage);return;}const isBatch = !fs.existsSync(location(workflow));
+    const load = isBatch ? key => {
+      const batch = readBatch(key);
+      if (batch.status==='finished' || (batch.dryRun && batch.status==='planned')) batch.status='completed';
+      return batch;
+    } : read;
+    const state=load(workflow);
     if(state.id!==workflow)throw Error('Parent workflow identity mismatch');
     if(operation!=='status')assertIdentity(state);
-    const api={read,captureIdentity,execute,groupAlive,publish:workflowSessions.publish};let result;
+    const api={read:load,captureIdentity,execute,groupAlive,publish:isBatch?undefined:workflowSessions.publish};let result;
     if(operation==='register'){const index=options.indexOf('--target'),current=options.includes('--current');if(current&&index>=0||options.filter(x=>x==='--current').length>1||!current&&(index<0||!options[index+1]))throw Error('Choose --current or --target FILE');result=await parentDelivery.register(state,current?null:parentDelivery.readTarget(options[index+1]),captureIdentity,{authorize:options.includes('--authorize'),current});}
     else if(operation==='run')result=await parentDelivery.run(workflow,api);
     else if(operation==='status')result=parentDelivery.projection(workflow);
     else if(operation==='stop')result=parentDelivery.stop(workflow);
     else if(operation==='recover'){if(!options.includes('--reconciled'))throw Error('Parent recovery requires --reconciled');result=await parentDelivery.recover(workflow,api);}
     else throw Error('Use parent register/run/status/stop/recover');
-    if(operation!=='status')workflowSessions.publish(read(workflow));console.log(JSON.stringify(result,null,2));return;
+    if(!isBatch&&operation!=='status')workflowSessions.publish(read(workflow));console.log(JSON.stringify(result,null,2));return;
   }
   if(command==='validate') {
     const index=args.indexOf('--brief');if(index<0||!args[index+1])throw Error('Provide --brief FILE');
@@ -2146,7 +2175,7 @@ async function main(args, dispatch) {
       const prior = read(previous);
       if (prior.batchId) {
         if (issue.invocation.parentTarget || issue.invocation.parentCurrent)
-          throw Error('Batch parent delivery is unavailable');
+          throw Error('Use the batch ID for parent delivery');
         return issueBatch(['--resume',prior.batchId,'--authorize',...args], {previous,args:originalArgs});
       }
     }
@@ -2265,6 +2294,12 @@ async function main(args, dispatch) {
   }
   if(command==='list') {console.log(JSON.stringify(fs.existsSync(root())?fs.readdirSync(root()).filter(x=>/^[a-f0-9-]{36}$/.test(x)).map(x=>{const s=read(x);return {id:x,status:s.status,platform:s.brief.platform,issueReport:s.issueReport,role:'coordinator',worktree:s.worktree};}):[],null,2));return;}
   if(command==='revision-ui'){console.log(JSON.stringify(revisionUI(id,rest[0],await readRevisionInput())));return;}
+  if (command === 'status' && !fs.existsSync(location(id))) {
+    const batch = readBatch(id);
+    assertIdentity(batch);
+    console.log(JSON.stringify({id,status:batch.status,plan:batch.plan,report:batch.report},null,2));
+    return;
+  }
   if (command === 'cancel' && !process.env.CX_WORKFLOW_ID && !fs.existsSync(location(id))) {
     const dir = path.join(root(),'batches',id);
     const batch = JSON.parse(fs.readFileSync(path.join(dir,'state.json'),'utf8'));

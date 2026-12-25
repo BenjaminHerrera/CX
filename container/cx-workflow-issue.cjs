@@ -31,10 +31,13 @@ function parseIssue(args, batch = false) {
       throw Error('Use --max 1–20 with --parallel');
     if (v.budget && (!v.parallel || !/^[1-9]\d*$/.test(v.budget) || !Number.isSafeInteger(+v.budget)))
       throw Error('Use a positive integer --budget with --parallel');
-    if (v.restart || v['parent-current'] || v['parent-target']) throw Error('Unsupported batch option');
-    const shared = tokens.filter(t => t.kind === 'option' && !['parallel','max','budget','background'].includes(t.name))
+    if (v.restart) throw Error('Unsupported batch option');
+    if (v['parent-target'] !== undefined && (!v['parent-target'] || v['parent-current']) ||
+        (v['parent-target'] || v['parent-current']) && !v.background)
+      throw Error('Choose one batch parent target with --background');
+    const shared = tokens.filter(t => t.kind === 'option' && !['parallel','max','budget','background','parent-target','parent-current'].includes(t.name))
       .map(t => t.rawName + (t.value === undefined ? '' : '=' + t.value));
-    return {issues: positionals.map(Number), shared, parallel: !!v.parallel, max: v.max && Number(v.max), budget: v.budget && Number(v.budget),
+    return {parentTarget:v['parent-target'], parentCurrent:v['parent-current'], issues: positionals.map(Number), shared, parallel: !!v.parallel, max: v.max && Number(v.max), budget: v.budget && Number(v.budget),
       background: !!v.background, dryRun: !!v['dry-run']};
   }
   const match = /^(?:(?:https:\/\/github\.com\/)?([\w.-]+\/[\w.-]+)(?:\/issues\/|#)|#?)([1-9]\d*)$/.exec(positionals[0]);

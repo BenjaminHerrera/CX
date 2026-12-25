@@ -19,8 +19,11 @@ concurrent independent workflows. Use `--dry-run` to post only the public dispat
 each issue. Shared modifiers apply to every preset. Return the batch ID for
 host `cx workflows list --batch ID` or `cx workflows watch --batch ID`.
 After interruption, inspect and reconcile ownership before using
-`cx-workflow issues --resume ID --authorize --background`. Batch parent
-delivery is unavailable.
+`cx-workflow issues --resume ID --authorize --background`. For requested delivery to an eligible
+owner, add `--parent-current` or an explicit Codex `--parent-target FILE`
+to the initial background dispatch. One receiver sends combined updates.
+Use the batch ID for parent controls and `cx workflows status ID PROJECT`.
+Reconcile uncertain sends before restarting the receiver.
 
 Translate explicit modifiers into the highest priority `--owner` JSON object.
 “Stop at a draft PR” gives `{"stopAt":"draft-pr"}`, “don't merge” gives

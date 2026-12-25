@@ -80,10 +80,12 @@ check('batch launcher detaches the host, resumes in the same project and renders
   };
   save('batches/'+id,{id,status:'finished',budget:13,budgetReached:true,plan:[{issue:40,workflowId:child,outcome:'failed'},
     {issue:41,outcome:'skipped',unmerged:[40]},{issue:42,outcome:'skipped',reason:'token budget reached'}]});
-  save(child,{id:child,status:'failed',batchId:id,brief:{task:'fixture',github:{issue:40}},preset:{rounds:2},
+  save(child,{id:child,status:'blocked',batchId:id,issueReport:{decisionsNeeded:['Which path?']},brief:{task:'fixture',github:{issue:40}},preset:{rounds:2},
     measurements:{coordinator:{input:5,output:2,cached:1,wallMs:300},implementer:{input:3,output:4,cached:0,wallMs:90}}});
   const view=JSON.parse(ok(['workflows','list','--batch',id,'--json']).stdout);
-  assert.deepEqual(view.totals,{input:8,output:6,cached:1,wallMs:390,rounds:2});
+  assert.deepEqual(view.totals,{input:8,output:6,cached:1,wallMs:390,rounds:2,tokens:14});
+  assert.equal(view.issues[0].question,'Which path?');
+  assert.deepEqual(JSON.parse(ok(['workflows','status',id]).stdout),view);
   assert.equal(view.budgetReached,true);
   const watch=ok(['workflows','watch','--batch',id]).stdout;
   assert.match(watch,/#41 skipped - unmerged #40/);

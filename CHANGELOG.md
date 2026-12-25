@@ -5,6 +5,8 @@
 Planned for v2.4.0 (CX-25 issue workflows). The version and release heading are set
 during owner-authorized release preparation.
 
+- Send combined batch reports to an opted-in dispatching session and show
+  outcomes, input questions and usage totals in host status and list.
 - Route host status, events, cancel, revise, recover and cleanup commands for
   batch children through their shared launcher or saved project and account.
 - Give batch coordinators the dispatcher’s dependency and overlap results,

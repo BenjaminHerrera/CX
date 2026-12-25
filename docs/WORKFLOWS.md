@@ -42,6 +42,22 @@ issue and overall. Input, output and cached tokens are separate. `wallMs`
 sums role durations in milliseconds. Unknown measurements appear as `?`
 or JSON `null`. Press `q` to exit a live watch.
 
+Use `cx workflows status ID PROJECT` with the batch ID for the same JSON
+report as `list --batch ID --json`. Each issue includes its merge commit or
+input question when available. Token totals count input plus output.
+
+For delivery to an eligible dispatching session, start inside CX with
+`cx-workflow issues 40 41 42 --authorize --background --parallel --parent-current`.
+An explicit Codex `--parent-target FILE` also works in place of
+`--parent-current`. One receiver handles the batch. As issues finish, block
+or need input, CX saves a combined report and queues updates in order.
+Each notice prioritizes changed issues within the 1,000-byte transport limit.
+Use `cx-workflow status ID` for the full report. Parent controls take the
+batch ID. After interruption, inspect `cx-workflow parent status ID` and
+follow the parent recovery instructions before restarting the receiver with
+`cx-workflow parent run ID`. Resuming the scheduler preserves the queue and
+delivery history. An uncertain send requires reconciliation.
+
 Use the child workflow ID and project with `cx workflows status`, `events`,
 `cancel`, `revise`, `recover` and `cleanup`. While the launcher runs, host
 controls use its container. After exit, status and events read saved records.
