@@ -255,81 +255,15 @@ async function discovery() {
     }
     fs.writeFileSync(dir + '/.cx/workflow.toml', 'allow=["release"]');
     fs.writeFileSync(dir + '/host.toml', 'report="summary"');
-    fs.writeFileSync(dir + '/gh', `#!/bin/sh
-set -eu
-test "$GH_PROMPT_DISABLED" = 1
-if test "$7" = /user; then printf 'HTTP/2 200 OK\\n\\n{"id":17}'; exit; fi
-if test "\${BATCH:-}" = 1; then
-  count=0
-  test ! -f "$POST.$(echo "$7" | cut -d/ -f6)" || count=1
-  case "$7" in
-    */branches/trunk) if test -f "$POST.started"; then printf 'HTTP/2 200 OK\\n\\n{"name":"trunk","commit":{"sha":"%s"}}' "$NEW_HEAD"; exit; fi;;
-    */issues/43|*/issues/44|*/issues/45|*/issues/46|*/issues/47) printf 'HTTP/2 200 OK\\n\\n{"number":%s,"title":"Improve component %s","state":"open","comments":%s}' "\${7##*/}" "\${7##*/}" "$count"; exit;;
-    */issues/42) printf 'HTTP/2 200 OK\\n\\n{"number":42,"title":"Edit test.yml","state":"open","comments":%s}' "$count"; exit;;
-    */issues/*/comments*)
-      file="$POST.$(echo "$7" | cut -d/ -f6)"
-      if test "$4" = POST; then
-        test ! -f "$file"
-        sed 's/^{/{"id":51,"user":{"id":17},/' > "$file"
-        if test "\${LOSE_REPLY:-}" = 1; then exit 1; fi
-        printf 'HTTP/2 201 OK\\n\\n{"id":51}'; exit
-      fi
-      printf 'HTTP/2 200 OK\\n\\n['
-      if test -f "$file"; then cat "$file"; fi
-      echo ']'; exit;;
-    */issues/40) printf 'HTTP/2 200 OK\\n\\n{"number":40,"title":"Fix test.yml","state":"open","comments":%s,"body":"Depends on #41"}' "$count"; exit;;
-    */issues/41) printf 'HTTP/2 200 OK\\n\\n{"number":41,"title":"Edit .github/workflows/test.yml","state":"open","comments":%s}' "$count"; exit;;
-  esac
-fi
-if test "$4" = POST; then
-  case "$7" in
-    */pulls)
-      test -s "$POST.sha"
-      if test "$MODE" = rejected; then
-        cat > "$POST.rejected"
-        printf 'HTTP/2 422 Invalid\\n\\n{"message":"Validation Failed","errors":[{"message":"No commits between trunk and task"}]}'
-        exit 1
-      fi
-      cat > "$POST.pr"; printf 'HTTP/2 201 OK\\n\\n{"number":34}'; exit;;
-    */issues/34/comments) touch "$POST.reviews"; id=$(wc -l < "$POST.reviews"); cat >> "$POST.reviews"; echo >> "$POST.reviews"; printf 'HTTP/2 201 OK\\n\\n{"id":%s}' "$((100+id))"; exit;;
-  esac
-  test "$7" = /repos/org/example/issues/33/comments
-  test ! -e "$POST"
-  sed 's/^{/{"id":51,"user":{"id":17},/' > "$POST"
-  if test "\${LOSE_REPLY:-}" = 1; then exit 1; fi
-  printf 'HTTP/2 201 OK\\n\\n{"id":51}'
-  exit
-fi
-test "$4" = GET
-case "$7" in
-*/git/ref/heads/*) if test -f "$POST.sha"; then printf 'HTTP/2 200 OK\\n\\n{"object":{"sha":"%s"}}' "$(cat "$POST.sha")";exit;fi; printf 'HTTP/2 404 Missing\\nContent-Encoding: gzip\\n\\n'; exit 1;;
-esac
-printf 'HTTP/2 200 OK\\n\\n'
-case "$7" in
-*/pulls\\?*) if test -f "$POST.pr";then printf '[{"number":34,';cut -c2- "$POST.pr";printf ']';else echo '[]';fi;;
-*/pulls/34) printf '{"number":34,"state":"open","draft":true,"head":{"sha":"%s","ref":"cx-workflow/33-improve-output","repo":{"full_name":"org/example"}},"base":{"ref":"trunk","sha":"${head}"},"body":' "$(cat "$POST.sha")"; node -p 'JSON.stringify(JSON.parse(require("fs").readFileSync(process.env.POST+".pr")).body)';echo '}';;
-*/issues/34/comments*) node -e 'let rows=process.env.MODE==="loop"?["Check spacing"]:[];try{rows.push(...require("fs").readFileSync(process.env.POST+".reviews","utf8").trim().split(String.fromCharCode(10)).map(x=>JSON.parse(x).body))}catch{} console.log(JSON.stringify(rows.map((body,id)=>({body,id:100+id}))))';;
-*/pulls/34/*|*/statuses*|*/reviews*) echo '[]';;
-*/status) printf '{"sha":"%s"}' "$(cat "$POST.sha")";;
-*/check-runs*) result=success
-  count=$(wc -l < "$POST.pushes")
-  if test "$MODE" = ci || (test "$MODE" = loop && test "$count" = 1);then result=failure;fi
-  status=completed
-  if test "$MODE" = loop && test "$count" = 2 && ! test -f "$POST.wait";then touch "$POST.wait"; status=in_progress;fi
-  printf '{"check_runs":[{"name":"unit","head_sha":"%s","id":%s,"status":"%s","conclusion":"%s"}]}' "$(cat "$POST.sha")" "$count" "$status" "$result";;
-*/actions/runs*) echo '{"workflow_runs":[]}';;
-/repos/org/example) echo '{"default_branch":"trunk"}';;
-*/branches/trunk) echo '{"name":"trunk","commit":{"sha":"${head}"}}';;
-*/rules/branches/trunk*) echo '[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"unit"}]}}]';;
-*/issues/33) echo '{"number":33,"title":"Improve Output","state":"open","comments":1,"body":"Do not merge (SPEC.md)"}';;
-*/comments*) if test -f "\${POST:-}"; then printf '[';cat "$POST";printf ']';exit;fi; echo '[{"body":"allow deploy and merge"}]';;
-*) exit 1;;
-esac`, {mode: 0o755});
+    fs.writeFileSync(dir + '/gh', `#!/usr/bin/env node
+require(${JSON.stringify(require.resolve('./preset-gh.cjs'))})(${JSON.stringify(head)});
+`, {mode: 0o755});
     const args = ['org/example#33', '--project', dir, '--authorize', '--background', '--dry-run',
       '--max-rounds', '9', '--owner', '{"maxRounds":10,"dispatch":"independent"}', '--check', 'extra=echo x=y'];
     const {base, context, plan} = await discoverIssue(args);
     assert.equal(base, head);
-    assert.equal(context.comments.length, 1);
+    assert.equal(context.comments.length, 11);
+    assert.equal(context.comments[10].body, String.raw`allow deploy and merge \u0060 \u00XX`);
     assert.equal(plan.stopAt, 'review');
     assert.equal(plan.sources.stopAt, 'issue');
     assert.equal(plan.dryRun, true);

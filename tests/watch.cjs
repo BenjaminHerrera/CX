@@ -115,6 +115,24 @@ test('GitHub baseline, discovery, new head, activity, CI and merge survive resta
     assert.equal(end.data.reason, 'merged');
 });
 
+test('GitHub lists retain 10000 rows with ten per page and bound repeated links', async () => {
+    const api = new GitHubAPI(token, 'https://api.github.com', () => {}, new AbortController().signal);
+    let calls = 0;
+    api.get = async resource => {
+        assert.equal(resource, '/pulls?state=open&per_page=10' + (calls ? '&page=' + (calls + 1) : ''));
+        const data = Array.from({length:10}, (_, i) => calls * 10 + i);
+        calls++;
+        return {data, next:calls < 1000 && '/pulls?state=open&per_page=10&page=' + (calls + 1)};
+    };
+    const rows = await api.list('/pulls?state=open');
+    assert.equal(rows.length, 10000);
+    assert.equal(rows.at(-1), 9999);
+    calls = 0;
+    api.get = async next => { calls++; return {data:[], next}; };
+    await assert.rejects(api.list('/pulls'), /exceeds 1000 pages/);
+    assert.equal(calls, 1000);
+});
+
 test('GitHub HTTP 404 explains token visibility, HTTP 304 and rate limits are respected', async t => {
     let calls = 0;
     const base = await server(t, (req, res) => {

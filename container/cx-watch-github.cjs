@@ -133,13 +133,18 @@ class GitHubAPI {
 
     async list(resource, key, options) {
         const rows = [];
-        let next = resource + (resource.includes('?') ? '&' : '?') + 'per_page=10';
+        const pageSize = 10;
+        const maxRows = 10000;
+        const maxPages = maxRows / pageSize;
+        let next = resource + (resource.includes('?') ? '&' : '?') + 'per_page=' + pageSize;
         for (let page = 0; next; page++) {
-            if (page >= 100) throw new WatchError('GitHub pagination exceeds 100 pages. Narrow the watch.');
+            if (page >= maxPages) throw new WatchError(`GitHub pagination exceeds ${maxPages} pages. Narrow the watch.`);
             const item = await this.get(next, options);
             if (item.data === null) return rows;
             const batch = key ? item.data[key] : item.data;
             if (!Array.isArray(batch)) throw new WatchError('GitHub returned an unexpected list.', {retry: true});
+            if (rows.length + batch.length > maxRows)
+                throw new WatchError(`GitHub pagination exceeds ${maxRows} rows. Narrow the watch.`);
             rows.push(...batch);
             next = item.next;
         }
