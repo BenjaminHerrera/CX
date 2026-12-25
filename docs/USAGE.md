@@ -618,8 +618,8 @@ This section lists the commands.
 | `cx workflows issue NN --authorize` | Implement one issue in the background. `NN` can also be the issue's URL |
 | `cx workflows issues NN NN... --authorize` | Implement 2 to 20 issues, one after another |
 | `cx workflows issues --resume ID --authorize` | Continue a batch |
-| `cx workflows list [PROJECT] [--all \| --batch ID] [--json]` | List workflows |
-| `cx workflows watch [ID \| --batch ID] [PROJECT]` | Follow running workflows. `q` exits |
+| `cx workflows list [PROJECT] [--all \| --batch ID] [--json]` | List workflows. Batch IDs accept the first eight characters |
+| `cx workflows watch [ID \| --batch ID] [PROJECT]` | Follow running workflows. Batch IDs accept the first eight characters. `q` exits |
 | `cx workflows status ID [PROJECT]` | Show the state and report. Also accepts a batch ID |
 | `cx workflows events ID [PROJECT]` | Show the journal |
 | `cx workflows pause`, `resume` or `cancel ID [PROJECT]` | Control a workflow |
@@ -647,6 +647,7 @@ the issue. These options limit or change that:
 | `--max-rounds N` | Allow 1 to 20 implementation rounds. The default is 5 |
 | `--keep-sessions` | Keep the conversations and the checkout after success, instead of cleaning up |
 | `--owner JSON` | Set [any other setting](WORKFLOWS.md#issue-overrides), such as `'{"closeIssue":false}'` |
+| `--approve-sensitive-path PATH` | Approve one exact repository-relative path. Repeat for each file. `issue` only |
 | `--restart` | Start again after a failed or cancelled run. `issue` only |
 | `--background` | Return at once. `issues` only, because `issue` always does |
 | `--parallel` | Work on several issues at the same time. `issues` only |

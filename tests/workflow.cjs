@@ -876,7 +876,7 @@ await test('foreign consumers keep ownership until they consume a queued pause o
   const receipt=JSON.parse(output.stdout);
   assert.equal(receipt.pending,true);
   assert.match(receipt.message,/queued.*unconfirmed/);
-  assert(receipt.message.includes('cx workflows '+action+' '+id));
+  assert(!receipt.message.includes('cx workflows '+action+' '+id));
   assert(receipt.message.includes('cx workflows status '+id));
   assert.doesNotMatch(output.stdout,/paused|cancelled/);
   assert.deepEqual(snapshot(),before);
@@ -884,6 +884,19 @@ await test('foreign consumers keep ownership until they consume a queued pause o
   assert.equal((await running).status,action==='pause'?'paused':'cancelled');
   for(const name of ['control.json','consumer.lock','recovery.lock'])assert(!fs.existsSync(path.join(dir,name)));
  }
+});
+await test('only one runner can take over a stale foreign consumer',async()=>{
+ reset();
+ const state=fixture(),dir=path.join(storage,state.id);
+ state.consumer=process.pid;
+ state.consumerIdentity={...require('../container/cx-workflow-parent.cjs').processIdentity(),namespace:'pid:[foreign]',flock:true};
+ fs.writeFileSync(path.join(dir,'state.json'),JSON.stringify(state));
+ fs.writeFileSync(path.join(dir,'consumer.lock'),String(process.pid));
+ const run=()=>new Promise(resolve=>spawn(process.execPath,[require.resolve('../container/cx-workflow'),'run',state.id],
+   {stdio:'ignore'}).once('exit',resolve));
+ assert.deepEqual((await Promise.all([run(),run()])).sort(),[0,1]);
+ assert.equal(JSON.parse(fs.readFileSync(path.join(dir,'state.json'))).status,'completed');
+ assert.equal(fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8').trim().split('\n').length,3);
 });
 await test('SIGKILL leaves no consumer to delegate pause or cancellation to',async()=>{
  reset('sleep');
@@ -894,7 +907,16 @@ await test('SIGKILL leaves no consumer to delegate pause or cancellation to',asy
  try{
   for(let n=0;n<250&&!fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8').includes('"implementer"');n++)await new Promise(resolve=>setTimeout(resolve,20));
   const worker=read().active?.pid;assert(worker&&workflow.groupAlive(worker));
+  const foreign=read();
+  foreign.consumerIdentity.namespace='pid:[foreign]';
+  fs.writeFileSync(file,JSON.stringify(foreign));
+  await assert.rejects(workflow.main(['recover',state.id,'--reconciled']),/PID namespace/);
   child.kill('SIGKILL');await exited;
+  const old=structuredClone(foreign);
+  delete old.consumerIdentity.flock;
+  fs.writeFileSync(file,JSON.stringify(old));
+  await assert.rejects(workflow.main(['recover',state.id,'--reconciled']),/PID namespace/);
+  fs.writeFileSync(file,JSON.stringify(foreign));
   await workflow.main(['pause',state.id]);assert.equal(read().status,'paused');assert.equal(read().consumer,null);
   assert(!fs.existsSync(path.join(dir,'control.json')));
   // A reused PID must not receive the request either.

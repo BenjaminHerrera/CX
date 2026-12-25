@@ -267,15 +267,14 @@ treated as untrusted text and cannot change the scope or approve anything.
 ### Sensitive Paths
 
 CX stops an issue workflow before it pushes if a changed path contains one of
-these words, in upper or lower case: `ssh`, `remote`, `replay`, `auth`,
-`secret`, `credential`, `token`, `password`, `.env`, `workflow`. The same
+these words, in upper or lower case: `ssh`, `sshd`, `remote`, `replay`, `auth`, `oauth`, `authentication`, `authorization`, `passwd`,
+`secret`, `credential`, `token`, `password`, `workflow` or a name containing `.env` (including `.envrc`). The same
 applies to `.github/`, `scripts/package.sh`, `scripts/offline-checks.sh`,
 `container/mcp/server.mjs`, `container/cx-watch`, `bin/cx-watch-launch.py`,
 `bin/cx-slurm-setup.py` and your own `sensitivePaths`. Manual workflows do not
 have this stop.
 
-CX matches whole words. It stops for `ssh_config`, `secrets.yaml` and
-`.env.local`, but allows `docs/authors.md` and `src/tokenizer-notes.md`.
+CX splits paths at separators, digits and camelCase boundaries, so `authService.ts` and `ssh_config` stop a push while `docs/authors.md` and `tokenizer.ts` pass.
 Only the owner can approve exact repository-relative paths. Repeat
 `--approve-sensitive-path PATH` on a new issue command or
 [revise the brief](#brief-revisions) with
@@ -942,10 +941,11 @@ workflow again. The workflow stays idle until the recovery is done. A pause and
 a final state survive any number of restarts.
 
 If the container was deleted, `cx workflows` cannot continue the workflow. Check
-that no worker runs and what happened on GitHub, then use `--container-gone`.
-This needs the state `needs-recovery`. In another state, run
+that no worker runs and what happened on GitHub, then run
+`cx workflows recover ID --reconciled --container-gone` to cancel a workflow in
+`waiting` or `needs-recovery`. In another active state, run
 `cx-workflow cancel ID` inside CX instead. CX refuses `--container-gone` if a
-lock, an open request or a native worker is left. Afterwards,
+live or unverified consumer, a recovery lock, an open request or a native worker is left. Afterwards,
 `issue NN --restart` starts a new run.
 
 <a id="security-properties"></a>

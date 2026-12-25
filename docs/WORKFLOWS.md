@@ -333,9 +333,15 @@ cx workflows cancel ID                       # final. Files, commits and the PR 
 ```
 
 A pause or cancel request from another container can be queued without
-confirmation. Use the commands above on your computer and check
+confirmation. Check
 `cx workflows status ID`. If a merge is confirmed but CX needs to review new
 evidence before closing the issue, use `cx workflows resume ID`.
+
+If the session that ran a foreground workflow ended, open another CX session
+in the same project and account and use `cx-workflow pause ID`, `cx-workflow cancel ID`
+or, after checking the work and any remote writes, `cx-workflow recover ID --reconciled`.
+CX checks a kernel lock shared across containers. Older runs without this
+lock can still require verification in the original container.
 
 **A batch.** You cannot pause one issue of a batch. Press Ctrl-C to stop all of
 it, or stop the container of a background batch:
@@ -391,7 +397,7 @@ If CX refuses, the message tells you why. The
 | `No Git author identity` | [Set name and email](#before-you-start), then recover |
 | `GitHub write outcome unresolved` | GitHub does not show the result. Do this push, merge or closing yourself, then recover |
 | `Applicable instructions changed` | `AGENTS.md` or `CLAUDE.md` in your checkout changed. Restore it, or start over |
-| `container missing` | The container was deleted. Check GitHub, then add `--container-gone`. This cancels the workflow |
+| `container missing` | The container was deleted. Check stopped workers and GitHub writes. For `waiting` or `needs-recovery`, run `cx workflows recover ID --reconciled --container-gone` to cancel. For other active states use `cx-workflow cancel ID` inside CX |
 
 <a id="abandoning-an-unresolved-native-worker"></a>
 
@@ -441,9 +447,8 @@ You can change most of these [in the brief](WORKFLOWS-REFERENCE.md#limits).
   for every round. All count towards your account's limits, and parallel issues
   use them up faster. CX uses no model while it waits.
 - **Sensitive files.** CX stops before it pushes a change to a path that
-  contains `ssh`, `remote`, `replay`, `auth`, `secret`, `credential`, `token`,
-  `password`, `.env` or `workflow`, or that is in `.github/`. CX matches whole
-  words, so `ssh_config` counts and `docs/authors.md` does not. Add path
+  contains [a sensitive word or protected filename](WORKFLOWS-REFERENCE.md#sensitive-paths).
+  CX splits paths at separators, digits and camelCase boundaries, so `authService.ts` and `ssh_config` stop a push while `docs/authors.md` and `tokenizer.ts` pass. Add path
   prefixes with `sensitivePaths`.
 - **Instructions.** Do not change `AGENTS.md` or `CLAUDE.md` in your checkout
   while a workflow runs. This includes `git pull` and switching branches.

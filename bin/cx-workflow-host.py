@@ -108,7 +108,7 @@ def store_identity(store):
 
 
 MISSING = ('Workflow service container missing. After verifying all remote writes and stopped workers, '
-           'use recover ID --reconciled --container-gone to cancel')
+           'for waiting or needs-recovery use cx workflows recover ID --reconciled --container-gone to cancel. For other active states use cx-workflow cancel ID inside CX')
 
 
 def missing_container(result, row):
@@ -303,15 +303,37 @@ def recovery_guard(lock):
         lock.unlink()
 
 
+@contextmanager
+def removed_consumer(root):
+    fd = os.open(root/'consumer.flock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            raise ValueError('Unsafe consumer lifetime lock')
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        state = json.loads(read_regular(root/'state.json', 8*1024*1024))
+        owner = state.get('consumerIdentity') or {}
+        lock = root/'consumer.lock'
+        if owner or state.get('consumer') or os.path.lexists(lock):
+            if (owner.get('flock') is not True or owner.get('pid') != state.get('consumer')
+                    or read_regular(lock, 64) != str(owner['pid'])):
+                raise ValueError('Unverified consumer lock')
+            lock.unlink()
+        with recovery_guard(lock):
+            yield
+    finally:
+        os.close(fd)
+
+
 def cancel_removed(root, row):
     marker = json.loads(read_regular(root/'host-service.json', 4096))
     if marker.get('instance') != row['instance']:
         raise ValueError('Workflow service instance changed')
     # Serialize with runtime writers and issue --restart. Never steal a lock.
-    with recovery_guard(root/'recovery.lock'), recovery_guard(root/'consumer.lock'):
+    with recovery_guard(root/'recovery.lock'), removed_consumer(root):
         state = json.loads(read_regular(root/'state.json', 8*1024*1024))
-        if state.get('id') != row['id'] or state.get('status') != 'needs-recovery':
-            raise ValueError('Missing-container cancellation requires the registered needs-recovery workflow')
+        if state.get('id') != row['id'] or state.get('status') not in ('waiting', 'needs-recovery'):
+            raise ValueError('Missing-container cancellation requires a waiting or needs-recovery workflow')
         for name in ('control.json', 'host-restart.json'):
             if os.path.lexists(root/name):
                 raise ValueError('Unresolved workflow marker: '+name)
