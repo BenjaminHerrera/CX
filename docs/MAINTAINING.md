@@ -95,7 +95,7 @@ This runs five suites with the real Codex and Claude programs of the built image
 They cover workflow runs and the delivery of results to a conversation. Synthetic
 profiles and a loopback provider replace accounts and models. CI skips them, so
 run them before a release and after a change to launch options, the image or the
-pinned CLI versions. It takes two to three minutes.
+pinned CLI versions. It takes about a minute.
 
 <a id="live-docker-verification"></a>
 
