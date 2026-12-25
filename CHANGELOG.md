@@ -9,9 +9,9 @@
 ### 🐛 Fixed
 
 - An issue workflow no longer stops when a reviewer or coordinator puts its answer
-  in a code block. This happened with Claude. If a workflow stopped with *is not
-  valid JSON*, upgrade, then run `cx workflows recover ID --reconciled` and
-  `cx workflows resume ID`.
+  in a code block. This happened with Claude. A workflow keeps the version that it
+  started with, so start the issue again if one stopped with *is not valid JSON*.
+  See [Start Over After an Upgrade](docs/WORKFLOWS.md#start-over-after-an-upgrade).
 
 <a id="240"></a>
 
