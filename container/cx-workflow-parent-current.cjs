@@ -16,7 +16,7 @@ function packageInfo(home,prior){
   const selection=path.join(packages,'current'),link=fs.lstatSync(selection);requireValue(link.isSymbolicLink()&&link.uid===process.getuid(),'dedicated native package selection unavailable');
   const release=fs.realpathSync(selection);requireValue(path.dirname(release)===path.join(packages,'releases'),'native package escaped selected home');privateDirectory(release);
   const manifestPath=path.join(release,'codex-package.json');owned(manifestPath);requireValue(fs.statSync(manifestPath).size<=65536,'native package manifest exceeds bound');
-  const bytes=fs.readFileSync(manifestPath),manifest=JSON.parse(bytes);requireValue(manifest.version==='0.178.0'&&manifest.layoutVersion===1&&manifest.entrypoint==='bin/codex','native version/layout not supported for current setup');
+  const bytes=fs.readFileSync(manifestPath),manifest=JSON.parse(bytes);requireValue(manifest.version==='0.180.0'&&manifest.layoutVersion===1&&manifest.entrypoint==='bin/codex','native version/layout not supported for current setup');
   const arch=process.arch==='x64'?'x86_64':process.arch==='arm64'?'aarch64':null;requireValue(arch&&[arch+'-unknown-linux-musl',arch+'-unknown-linux-gnu'].includes(manifest.target),'native package platform mismatch');
   const binary=owned(path.join(release,'bin','codex'));requireValue(binary.size>0&&binary.size<=512*1024*1024,'native binary exceeds bound');let digest;
   if(prior){requireValue(JSON.stringify(binary)===JSON.stringify(prior.binary.metadata)&&/^[a-f0-9]{64}$/.test(prior.binary.sha256||''),'native executable changed');digest=prior.binary.sha256;}

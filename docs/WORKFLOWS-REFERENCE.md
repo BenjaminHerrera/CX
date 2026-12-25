@@ -660,8 +660,8 @@ unless the brief contains:
 "workers": {"dispatch": "native", "hookAuthorization": "authorize"}
 ```
 
-Native workers are a preview. They need exactly Codex CLI 0.178.0 or Claude Code
-2.1.323, the versions in the CX image. Other versions are refused. To use issue
+Native workers are a preview. They need exactly Codex CLI 0.180.0 or Claude Code
+2.1.358, the versions in the CX image. Other versions are refused. To use issue
 workflows with another version, use `--owner '{"dispatch":"independent"}'`.
 
 `hookAuthorization` allows CX to add a hook to the CLI for these turns only. The
@@ -763,7 +763,7 @@ batch has one receiver, which sends combined reports. Use the batch ID with
 
 ### Codex Delivery
 
-`--parent-current` works in a Codex 0.178.0 session on Linux that uses Codex's
+`--parent-current` works in a Codex 0.180.0 session on Linux that uses Codex's
 own background server with the default profile. CX checks the running server and
 the exact conversation, and refuses if anything does not match. It never starts,
 replaces or updates a server. Named profiles, embedded sessions and other
@@ -796,7 +796,7 @@ cx PROJECT --agent claude --account NAME --claude-parent-runtime 3600
 ```
 
 The time starts with the session, not with the workflow. It needs Claude Code
-2.1.323, an interactive managed account and no `--settings` option. You cannot
+2.1.358, an interactive managed account and no `--settings` option. You cannot
 add it to a running session. Your own hooks and permissions stay active.
 
 `submitted` means that Claude received the exact notice. `response-observed`

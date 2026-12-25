@@ -112,8 +112,8 @@ Environment:
   (or fusermount), and an absolute --remote-dir.
 
   CX_CONFIG_DIR    System config folder, default: package/config
-  CX_CODEX_VERSION Codex npm version used by --build/--rebuild, default: 0.178.0
-  CX_CLAUDE_VERSION Claude npm version used by builds, default: 2.1.323
+  CX_CODEX_VERSION Codex npm version used by --build/--rebuild, default: 0.180.0
+  CX_CLAUDE_VERSION Claude npm version used by builds, default: 2.1.358
   CX_CACHE_HOME    Shared package cache, default: CX_DATA_HOME/cache
   CX_DATA_HOME     Managed profiles/history, default: ~/.local/share/cx/data
                    Portable default: bundle/data
@@ -833,6 +833,35 @@ conversation_argument() {
     done
 }
 
+trust_folder() {
+    # Claude would ask about these folders in every session, because CX starts it
+    # one level above them. Ask once and keep the answer on the host, out of reach
+    # of the assistant. Succeeds only for a trusted folder.
+    local entry="$1" shown="$2" file="$DATA_HOME/trusted-projects" answer=""
+    [[ ! -L "$file" && ( ! -e "$file" || ( -f "$file" && -O "$file" ) ) ]] || die "Unsafe list of trusted projects: $file"
+    if [[ -e "$file" ]] && grep -Fxq -- "$entry" "$file"; then return 0; fi
+    [[ -t 0 && -t 1 ]] || return 1
+    printf '\nDo you trust this folder?\n  %s\n\n' "$shown"
+    printf 'Claude loads the skills, commands, plugins and settings of a project. They can\nrun commands without asking. Continue only if you created it or trust its source.\nCX remembers your answer for this folder.\n\n'
+    read -r -p 'Trust this folder? [y/N] ' answer || true
+    [[ "${answer,,}" == y || "${answer,,}" == yes ]] || die "Claude was not started, because you do not trust this folder."
+    printf '\n'
+    [[ ! "$entry" =~ [[:cntrl:]] ]] || return 0
+    (umask 077; printf '%s\n' "$entry" >>"$file") || printf 'cx: Your answer could not be saved in %s\n' "$file" >&2
+}
+
+trust_project() {
+    local workspace="$1"
+    shift
+    PROJECT_TRUST_ARGS=()
+    [[ "$AGENT" == claude && "$launch_mode" == --cx-session ]] && interactive_session "$@" || return 0
+    if trust_folder "$workspace" "$workspace"; then PROJECT_TRUST_ARGS+=(--env CX_TRUST_PROJECT=1); fi
+    if [[ -n "${CX_SSH_MOUNT_PATH:-}" && -n "${CX_SSH_REMOTE_DIRECTORY:-}" ]] &&
+        trust_folder "ssh://$CX_SSH_HOST$CX_SSH_REMOTE_DIRECTORY" "$CX_SSH_REMOTE_DIRECTORY on $CX_SSH_HOST"; then
+        PROJECT_TRUST_ARGS+=(--env CX_TRUST_REMOTE=1)
+    fi
+}
+
 hold_conversation() {
     # Terminals share the lock with each other. The Discord bot needs it alone,
     # so only one side can write to a conversation. It ends with this process.
@@ -931,6 +960,7 @@ run_container() {
         die "Claude permission bypass requires a non-root host UID."
     fi
 
+    trust_project "$workspace" "${CODEX_ARGS[@]}"
     hold_conversation "$workspace" "${CODEX_ARGS[@]}"
 
     # --cx-shell performs the image's environment setup without adding a -c
@@ -991,6 +1021,7 @@ run_container() {
         "${ENVIRONMENT_DOCKER_ARGS[@]}" \
         "${ACCOUNT_MOUNTS[@]}" \
         "${ACCOUNT_ENV[@]}" \
+        "${PROJECT_TRUST_ARGS[@]}" \
         --mount "type=bind,src=${config_directory},dst=/etc/codex,readonly" \
         --tmpfs "/tmp:rw,nosuid,nodev,noexec,size=1g,mode=1777" \
         --tmpfs "/home/codex:rw,nosuid,nodev,size=512m,mode=700,uid=${uid},gid=${gid}" \
@@ -1197,8 +1228,8 @@ build_image() {
     local -a build_args=(--pull)
     [[ "${1:-}" != "fresh" ]] || build_args+=(--no-cache)
     docker build "${build_args[@]}" \
-        --build-arg "CODEX_VERSION=${CX_CODEX_VERSION:-0.178.0}" \
-        --build-arg "CLAUDE_VERSION=${CX_CLAUDE_VERSION:-2.1.323}" \
+        --build-arg "CODEX_VERSION=${CX_CODEX_VERSION:-0.180.0}" \
+        --build-arg "CLAUDE_VERSION=${CX_CLAUDE_VERSION:-2.1.358}" \
         -t "$IMAGE" "$BUILD_DIRECTORY"
     docker run --rm "$IMAGE" --version
     docker run --rm --entrypoint claude "$IMAGE" --version

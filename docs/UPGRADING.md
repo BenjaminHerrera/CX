@@ -7,11 +7,12 @@
 An upgrade replaces the program on your computer and rebuilds the Docker image.
 Your projects, accounts, conversations and environments stay where they are.
 
+<a id="upgrade-to-v250"></a>
 <a id="upgrade-to-v240"></a>
 <a id="upgrade-to-v230"></a>
 <a id="update-from-an-earlier-cx-checkout"></a>
 
-## 🚀 Upgrade to 2.4.1
+## 🚀 Upgrade to 2.5.0
 
 1. Exit every running CX session.
 2. [Back up your data](#keep-the-right-data) if you have not done so recently.
@@ -23,12 +24,12 @@ Your projects, accounts, conversations and environments stay where they are.
    ./install.sh
    ```
 
-   From a release, extract `cx-2.4.1-install.tar.gz` and run `./install.sh`
+   From a release, extract `cx-2.5.0-install.tar.gz` and run `./install.sh`
    inside it. If you installed with `--prefix`, use the same prefix again.
 4. Check the result and start a new session:
 
    ```bash
-   cx --version     # cx 2.4.1
+   cx --version     # cx 2.5.0
    cx --doctor
    ```
 
@@ -36,8 +37,26 @@ Your projects, accounts, conversations and environments stay where they are.
 
 - **The image has to be rebuilt.** `./install.sh` does this. If you use
   `./install.sh --no-build`, run `cx --build` afterwards.
-- **Codex CLI is pinned to 0.178.0.** Earlier images installed the latest version
-  at build time. Set `CX_CODEX_VERSION` before building to choose another one.
+- **Newer assistants.** The image contains Codex CLI 0.180.0 and Claude Code 2.1.358.
+  If you set `CX_CODEX_VERSION` or `CX_CLAUDE_VERSION` for an earlier release,
+  remove them to get these versions.
+- **Codex can approve steps by itself in one mode.** CX gives Codex full access
+  inside the container, and that stays the same. Only if you start Codex with
+  `--sandbox workspace-write` does the new version let an automatic reviewer decide
+  about steps that leave the sandbox. To decide yourself, add
+  `approvals_reviewer = "user"` to `config.toml`.
+- **CX asks once per project before it starts Claude there.** Newer versions of Claude
+  Code ask whether you trust a folder in every session. CX asks once and remembers
+  your answer. See [Trust a Project](WORKSPACES.md#trust-a-project).
+- **Issue workflows keep the version that they started with.** Let running ones
+  finish before you upgrade, or [start them again](WORKFLOWS.md#start-over-after-an-upgrade).
+- **The Discord bot is optional.** Nothing connects to Discord until you run
+  `cx discord setup`. See [CX on Your Phone](DISCORD.md).
+
+**If you come from a version before 2.4.0,** these changes are new for you too:
+
+- **The versions of the CLIs are fixed.** Earlier images installed the latest Codex
+  version at build time. Set `CX_CODEX_VERSION` before building to choose another one.
   Native workflow workers then refuse to start.
 - **Old program backups are removed.** Each upgrade now keeps the three newest
   `backup-*` directories in `PREFIX/share/cx`. To keep more, run
@@ -50,8 +69,8 @@ Your projects, accounts, conversations and environments stay where they are.
   (`user.name` and `user.email`) and GitHub access. See
   [Issue Workflows](WORKFLOWS.md).
 
-Your settings in `~/.local/share/cx/config/config.toml` are kept. Two defaults
-there are new. Compare your file with the new release's `config/config.toml` if
+Your settings in `~/.local/share/cx/config/config.toml` are kept. Version 2.4.0 added
+two defaults there. Compare your file with the new release's `config/config.toml` if
 you want them:
 
 - `check_for_update_on_startup = false` stops Codex from offering an update when

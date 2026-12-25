@@ -12,7 +12,7 @@ function hooks(file){
 }
 function configuration(file){
   const config=common.record(file);
-  if(config.schema!==1||config.platform!=='claude'||config.nativeVersion!=='2.1.323'||!uuid(config.workflow)||!uuid(config.action)||!uuid(config.coordinator)||!['review','implement'].includes(config.phase)||!path.isAbsolute(config.worktree||'')||!path.isAbsolute(config.workflowDirectory||'')||!path.isAbsolute(file)||path.dirname(file)!==path.join(config.workflowDirectory,'native-'+config.action)||path.basename(file)!=='config.json')throw Error('Invalid Claude callback configuration');
+  if(config.schema!==1||config.platform!=='claude'||config.nativeVersion!=='2.1.358'||!uuid(config.workflow)||!uuid(config.action)||!uuid(config.coordinator)||!['review','implement'].includes(config.phase)||!path.isAbsolute(config.worktree||'')||!path.isAbsolute(config.workflowDirectory||'')||!path.isAbsolute(file)||path.dirname(file)!==path.join(config.workflowDirectory,'native-'+config.action)||path.basename(file)!=='config.json')throw Error('Invalid Claude callback configuration');
   return config;
 }
 function authority(config,state,recovery=false){
@@ -90,7 +90,7 @@ function foregroundProof(file,event,result,slot){
   return {kind:'claude-foreground-agent',...(slot?{nativeId:start.nativeId,parentSession:config.coordinator,parentToolUseId:start.parentToolUseId,toolUseId:start.parentToolUseId,actionId:config.action}:observed(file)),generationDigest:start.generationDigest,argumentsDigest:start.argumentsDigest};
 }
 function audit(file,settings,listing,initialized){
-  if(initialized?.claude_code_version!=='2.1.323'||initialized.hook_on_failure_supported!==true||!Array.isArray(listing?.hooks)||listing.hooks.length>256||!Array.isArray(listing.events)||listing.events.length>64||!listing.policy||['disabledByPolicy','managedOnly','pluginOnly','allDisabled'].some(key=>listing.policy[key]!==false))throw Error('Claude native hook policy is unavailable');
+  if(initialized?.claude_code_version!=='2.1.358'||initialized.hook_on_failure_supported!==true||!Array.isArray(listing?.hooks)||listing.hooks.length>256||!Array.isArray(listing.events)||listing.events.length>64||!listing.policy||['disabledByPolicy','managedOnly','pluginOnly','allDisabled'].some(key=>listing.policy[key]!==false))throw Error('Claude native hook policy is unavailable');
   const expected=hooks(file),effective=settings?.effective?.hooks;
   if(!effective||typeof effective!=='object'||Array.isArray(effective))throw Error('Claude effective hooks unavailable');
   for(const [event,groups]of Object.entries(expected)){

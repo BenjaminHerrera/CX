@@ -143,7 +143,7 @@ broker and tagged parent backend with disposable Linux process/Unix-peer fixture
 It requires an existing Python3 and no native CLI, provider or account login.
 `CX_NATIVE_WORKFLOW_CLAUDE_OWNER=1 node tests/workflow-parent-claude-managed-native.cjs`
 is the separate opt-in source-managed owner/broker/receiver test. It uses existing
-Claude 2.1.323, synthetic profiles and a loopback provider. Registration comes from
+Claude 2.1.358, synthetic profiles and a loopback provider. Registration comes from
 an authenticated native fixture hook, with built-in tools disabled; this is not
 interactive tool approval or live subscription evidence. Default execution skips.
 Use `--check-fixtures` for metadata, known fixture setup and process-control
@@ -160,7 +160,7 @@ They do not establish automatic app discovery, live image or host socket mapping
 
 `CX_NATIVE_WORKFLOW_CLAUDE=1 node tests/workflow-parent-claude-native.cjs`
 is a separate opt-in transport feasibility test, skipped by default. It requires
-existing Claude Code 2.1.323, Python3 stdlib and the bundled renderer. Use
+existing Claude Code 2.1.358, Python3 stdlib and the bundled renderer. Use
 `CX_NATIVE_CLAUDE=/path/to/claude` to select that existing binary and `CX_TEST_TMP`
 for an executable temporary directory. Fresh profiles and a synthetic loopback
 provider exercise native async Stop-hook exit 2 versus exit 0, exact notice
@@ -324,7 +324,7 @@ both providers and uses synthetic credentials with disposable history.
 guard, exact durable consumption, bounded invocation trust composition, native
 completion metadata and no-replay recovery. It needs no native CLI/provider.
 `tests/workflow-native-spawn-native.cjs` skips by default. Set
-`CX_NATIVE_WORKFLOW_DISPATCH=1` for the actual Codex0.178.0 source-adapter fixture
+`CX_NATIVE_WORKFLOW_DISPATCH=1` for the actual Codex0.180.0 source-adapter fixture
 with disposable profiles and a synthetic loopback provider; use
 `CX_NATIVE_WORKFLOW_DISPATCH_CASE=interrupted` or `nested` for its separate bounded
 SIGKILL/recovery and native depth cases. Python3 stdlib supplies the subreaper.
@@ -339,7 +339,7 @@ do not establish subscription entitlement or live host/image support.
 effective hook composition, concurrent consumption, native lifecycle joins,
 foreground completion and no-replay recovery offline. The source fixture
 `tests/workflow-native-claude-native.cjs` skips by default. Set
-`CX_NATIVE_WORKFLOW_CLAUDE_DISPATCH=1` for Claude 2.1.323, disposable profiles and a
+`CX_NATIVE_WORKFLOW_CLAUDE_DISPATCH=1` for Claude 2.1.358, disposable profiles and a
 loopback provider through the public workflow/source adapter. Optional
 `CX_NATIVE_WORKFLOW_CLAUDE_CASE=nested|interrupted|rewrite` selects recursive
 refusal, exact native SIGKILL/recovery, or matching-hook refusal before any prompt.

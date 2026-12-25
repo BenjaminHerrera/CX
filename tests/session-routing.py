@@ -126,8 +126,14 @@ exec /bin/bash "$@"
                     self.launch(agent, ['--model', 'chosen'], ssh=ssh, rows=[row])
                     self.until(b'Routing fixture')
                     os.write(self.master, b'n')
+                    if agent == 'claude':  # Asked once per project, also inside the menu.
+                        self.until(b'[y/N]')
+                        os.write(self.master, b'y\r')
                     self.until(b'ASSISTANT START')
                     self.until(b'chosen')
+                    trusted = self.root/'data'/'trusted-projects'
+                    self.assertEqual(trusted.exists(), agent == 'claude')
+                    trusted.unlink(missing_ok=True)
                     os.write(self.master, b'\r')
                     self.until(b'Assistant exited.')
                     os.write(self.master, b'\x1dq')

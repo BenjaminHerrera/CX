@@ -6,7 +6,7 @@ const {spawnSync}=require('node:child_process');
 const common=require('./cx-workflow-parent.cjs');
 const UUID=/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
 const TOOL='collaborationspawn_agent',DENIED='CX_NATIVE_DISPATCH_DENIED';
-// Codex 0.178.0 declares spawn_agent.message `encrypted: true`. With the OpenAI
+// Codex 0.180.0 declares spawn_agent.message `encrypted: true`. With the OpenAI
 // provider the Responses server may return that argument as opaque ciphertext
 // that only the server decrypts; the hook and the child then hold the same
 // ciphertext and the plaintext never exists client-side. Observed live shape:
@@ -116,7 +116,7 @@ async function inspectTurns(file,{cwd,baseFlags=[],dispatchText,workerText,child
   try{
     await client.rpc('initialize',{clientInfo:{name:'cx-native-dispatch-completion',version:'1'},capabilities:{experimentalApi:true}});client.notify('initialized');
     const parent=(await client.rpc('thread/read',{threadId:config.coordinator,includeTurns:false})).thread,worker=(await client.rpc('thread/read',{threadId:child,includeTurns:false})).thread;
-    if(parent?.id!==config.coordinator||worker?.id!==child||worker.parentThreadId!==config.coordinator||worker.forkedFromId!==null||worker.cwd!==cwd||worker.cliVersion!=='0.178.0')throw Error('Native child lineage, freshness or worktree changed');
+    if(parent?.id!==config.coordinator||worker?.id!==child||worker.parentThreadId!==config.coordinator||worker.forkedFromId!==null||worker.cwd!==cwd||worker.cliVersion!=='0.180.0')throw Error('Native child lineage, freshness or worktree changed');
     async function turn(id,only=false){const page=await client.rpc('thread/turns/list',{threadId:id,limit:only?2:1,sortDirection:'desc',itemsView:'notLoaded'});if(!Array.isArray(page.data)||!page.data.length||page.data.length>(only?2:1)||only&&(page.data.length!==1||page.nextCursor)||typeof page.itemsRevision!=='string'||!page.itemsRevision||page.data[0].status!=='completed'||!UUID.test(page.data[0].id||''))throw Error('Native completed turn evidence unavailable');return page;}
     if(childOnly){await turn(child,true);return;}
     const parentTurn=await turn(config.coordinator),childTurn=await turn(child,true);

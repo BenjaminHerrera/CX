@@ -83,7 +83,7 @@ additional native permissions; report denial without silently bypassing it.
 Optional `model` must be authorized and available on this profile. Optional
 `watch` is a cx-watch source/argument array of read-only observations.
 
-Opt-in Codex 0.178.0 / Claude 2.1.323 previews accept `workers: {dispatch:"native",
+Opt-in Codex 0.180.0 / Claude 2.1.358 previews accept `workers: {dispatch:"native",
 hookAuthorization:"authorize"}` in the reviewed brief. Explain this explicit
 invocation-only native hook activation before start; it preserves profile config
 and other trust entries, refuses ambiguous matching rewrite hooks, and never
@@ -196,7 +196,7 @@ supply an owner-controlled target file with `schema:1`,
 and `idleParentOnly:true`. Use `start --parent-target FILE --authorize --background`
 or `parent register ID --target FILE --authorize` then `parent run ID`. Registration
 may occur during an active main turn; the program waits for actual completion.
-An eligible Linux Codex0.178.0 default-daemon owner turn may instead use
+An eligible Linux Codex0.180.0 default-daemon owner turn may instead use
 `start --parent-current --authorize --background` or
 `parent register ID --current --authorize` then `parent run ID`; choose one mode,
 never combine current and target-file flags. Current mode uses the native caller's
@@ -219,7 +219,7 @@ history protection. The runtime owns event-to-action continuation while its
 container remains running; a detached watcher alone does not wake a conversation. Native subscription
 eligibility requires live validation; never copy credentials or switch billing.
 
-Managed interactive Claude Code 2.1.323 has a separate finite opt-in. The owner
+Managed interactive Claude Code 2.1.358 has a separate finite opt-in. The owner
 must select `--claude-parent-runtime SECONDS` (60..604800) when launching CX;
 do not restart or modify a running owner to manufacture eligibility. From that
 native owner use `start --parent-current --authorize --background`, or

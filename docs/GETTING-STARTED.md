@@ -86,9 +86,10 @@ Use the path of one of your projects. CX refuses your home directory, because it
 contains your logins.
 
 1. Type the number of your account and press Enter.
-2. CX starts a new conversation. If you already have conversations, it opens
+2. For Claude, CX asks once whether you [trust the project](WORKSPACES.md#trust-a-project).
+3. CX starts a new conversation. If you already have conversations, it opens
    the Sessions menu instead. Press `n` there to start a new one.
-3. Ask for something, for example:
+4. Ask for something, for example:
 
    > Look at main/ and explain how to run this project's tests.
 

@@ -779,8 +779,8 @@ has 1 GB in `/tmp`, 512 MB in its home directory and 4,096 open files.
 | Variable | Default | Meaning |
 |---|---|---|
 | `CX_IMAGE` | `local/codex-isolated:latest` | Image to build and run |
-| `CX_CODEX_VERSION` | `0.178.0` | Codex version. Used only by `--build` and `--rebuild` |
-| `CX_CLAUDE_VERSION` | `2.1.323` | Claude Code version. Used only by `--build` and `--rebuild` |
+| `CX_CODEX_VERSION` | `0.180.0` | Codex version. Used only by `--build` and `--rebuild` |
+| `CX_CLAUDE_VERSION` | `2.1.358` | Claude Code version. Used only by `--build` and `--rebuild` |
 
 ```bash
 CX_MEMORY=4g CX_CPUS=2 cx /path/to/project
@@ -807,6 +807,7 @@ container. Provider keys, proxy settings and your SSH agent are examples.
 |---|---|
 | `CX_DATA_HOME/profiles/codex/NAME/home/config.toml` | Codex settings of one account, such as `model = "YOUR_MODEL"` |
 | `CX_DATA_HOME/profiles/claude/NAME/home/settings.json` | Claude settings of one account |
+| `CX_DATA_HOME/trusted-projects` | [Folders that you trust](WORKSPACES.md#trust-a-project) for Claude, one per line |
 | `PREFIX/share/cx/config/config.toml` | Defaults for every Codex session, with the instructions about the container. Upgrades keep your version |
 | `PROJECT/.codexignore` | [Hidden paths](#hide-specific-project-paths) |
 | `PROJECT/.cx/env` | [Environment store](#environment-stores) of the project |

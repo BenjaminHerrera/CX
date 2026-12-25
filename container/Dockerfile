@@ -1,7 +1,7 @@
 FROM node:24-bookworm-slim
 
-ARG CODEX_VERSION=0.178.0
-ARG CLAUDE_VERSION=2.1.323
+ARG CODEX_VERSION=0.180.0
+ARG CLAUDE_VERSION=2.1.358
 ARG MICROMAMBA_VERSION=2.9.0-0
 ARG TARGETARCH
 
@@ -45,7 +45,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --chown=0:0 --chmod=0644 cx-env-profile.sh /etc/profile.d/cx-env.sh
-COPY cx-entrypoint cx-env cx-remote cx-agent cx-codex-resume.mjs cx-codex-config.mjs cx-claude-config.mjs /usr/local/bin/
+COPY cx-entrypoint cx-env cx-remote cx-agent cx-codex-resume.mjs cx-codex-config.mjs cx-claude-config.mjs cx-claude-trust.mjs /usr/local/bin/
 COPY --chown=0:0 --chmod=0755 cx-gh /usr/local/bin/gh
 COPY --chown=0:0 --chmod=0755 cx-watch cx-workflow /usr/local/bin/
 COPY --chown=0:0 --chmod=0644 cx-watch-github.cjs cx-workflow-github.cjs cx-workflow-preset.cjs cx-workflow-issue.cjs /usr/local/bin/
@@ -70,7 +70,7 @@ RUN cd /opt/cx-mcp && npm ci --omit=dev --ignore-scripts && npm cache clean --fo
 
 # The actual UID/GID is supplied by `docker run`.
 RUN chmod 0755 /usr/local/bin/cx-entrypoint /usr/local/bin/cx-env /usr/local/bin/cx-remote /usr/local/bin/cx-agent \
-    && chmod 0644 /usr/local/bin/cx-codex-config.mjs /usr/local/bin/cx-codex-resume.mjs /usr/local/bin/cx-claude-config.mjs /opt/cx/guidance.txt \
+    && chmod 0644 /usr/local/bin/cx-codex-config.mjs /usr/local/bin/cx-codex-resume.mjs /usr/local/bin/cx-claude-config.mjs /usr/local/bin/cx-claude-trust.mjs /opt/cx/guidance.txt \
     && mkdir -p /workspace/main /workspace/cx-external /workspace/remote /workspace/.claude /cx-env /codex-home /claude-home /cx-history /home/codex \
     && chmod 1777 /workspace /cx-env /codex-home /home/codex
 
