@@ -130,6 +130,16 @@ async function main(){
      assert.equal(updated.plan[1].outcome,'cancelled');
      assert.match(updated.report.issues.join(' '),/#41 cancelled/);
      assert.equal(updated.reportChanges.length,3);
+     const host=(...args)=>{
+       const result=spawnSync(python,[path.resolve(__dirname,'../bin/cx-workflow-host.py'),...args],
+         {encoding:'utf8',env:{...process.env,CX_WORKFLOW_HOST_STORE:f.dir},timeout:5000});
+       assert.equal(result.status,0,result.stderr);
+       return JSON.parse(result.stdout);
+     };
+     const listed=host('view','list',f.dir,'false','true','',batch.id);
+     assert.deepEqual(host('control',f.dir,'status',batch.id),listed);
+     assert.equal(listed.issues[1].outcome,'cancelled');
+     assert.equal(listed.issues[1].question,null);
      for(let attempt=0;attempt<2;attempt++){
        const receiver=spawn(process.execPath,[require.resolve('../container/cx-workflow'),'parent','run',batch.id],
          {stdio:'ignore',timeout:10000});
