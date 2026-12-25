@@ -448,6 +448,9 @@ def batch_command(workflow, operation):
             or [item['issue'] for item in batch['plan'] if item.get('workflowId') == workflow]
                != [child['brief']['github']['issue']]):
         raise ValueError('Batch project, account or child mismatch')
+    if operation == 'pause':
+        raise ValueError('Cannot pause a single batch issue. Stop the batch service with docker stop CONTAINER '
+                         'or Ctrl-C in the foreground. Continue with ' + resume_command(identity))
     if operation not in ('status', 'events', 'cleanup', 'cancel', 'revise', 'recover'):
         raise ValueError('Resume through the batch scheduler')
     if operation == 'cleanup':
@@ -712,6 +715,8 @@ def child_display(store, state):
     if (identity and state.get('status') in ('ready', 'running', 'waiting', 'initializing')
             and not scheduler_alive(store, identity)):
         return dict(state, status='stopped', resume=resume_command(identity))
+    if identity and state.get('status') in ('ready', 'waiting', 'interrupted') and not state.get('consumer'):
+        return dict(state, resume=resume_command(identity))
     return state
 
 

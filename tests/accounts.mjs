@@ -111,6 +111,10 @@ check('batch launcher detaches the host, resumes in the same project and renders
       if(lock)assert.equal(spawnSync('flock',['-w','5',lock,'true']).status,0);
     }
   }
+  // The fake Docker service has exited and released the scheduler lock.
+  assert.equal(JSON.parse(ok(['workflows','status',id]).stdout).status,'stopped');
+  ok([...args,'--resume',id,'--authorize']);
+  assert.deepEqual(last().slice(-4),['issues','--resume',id,'--authorize']);
   const failed=run([...restart,'--background','--authorize'],{CX_TEST_FAIL_START:'1'});
   assert.notEqual(failed.status,0);
   assert.match(failed.stderr,/Scheduler startup unconfirmed/);

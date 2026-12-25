@@ -709,9 +709,10 @@ function recordGroup(state,pid,check=false) {
   const identity=pid&&parentDelivery.processIdentity(pid);
   state.active.group=identity&&check?{...identity,check}:identity;
 }
-async function execute(argv, {cwd, input = '', signal, timeout = 300000, timeoutMessage = 'Action runtime limit reached', onSpawn, onStdout, onInput, workflowId, check = false, binary = false, outputLimit = LIMIT} = {}) {
+async function execute(argv, {cwd, githubRead = false, input = '', signal, timeout = 300000, timeoutMessage = 'Action runtime limit reached', onSpawn, onStdout, onInput, workflowId, check = false, binary = false, outputLimit = LIMIT} = {}) {
   if(!Number.isSafeInteger(outputLimit)||outputLimit<1||outputLimit>NATIVE_STREAM_LIMIT)throw Error('Output limit must be bounded at 2 MiB or less');
-  if(signal?.aborted)throw Error('Action interrupted; reconcile before recovery');
+  const interrupted = () => Object.assign(Error('Action interrupted; reconcile before recovery'), {githubRead});
+  if(signal?.aborted)throw interrupted();
   return new Promise((resolve,reject)=>{
     const child = spawn(argv[0], argv.slice(1), {cwd, env:actionEnvironment(workflowId, check), detached:true, stdio:['pipe','pipe','pipe']});
     let out = binary ? [] : '', size = 0, failure, killTimer, terminatingAt;
@@ -722,7 +723,7 @@ async function execute(argv, {cwd, input = '', signal, timeout = 300000, timeout
       killTimer=setTimeout(()=>{try{process.kill(-child.pid,'SIGKILL');}catch{}},2000);
     };
     const timer=setTimeout(()=>{failure=Error(timeoutMessage);terminate();},timeout);
-    const abort=()=>{failure=Error('Action interrupted; reconcile before recovery');terminate();};
+    const abort=()=>{failure ||= interrupted();terminate();};
     signal?.addEventListener('abort',abort,{once:true});if(signal?.aborted)abort();
     if(onInput)child.stdout.setEncoding('utf8');
     for(const stream of [child.stdout,child.stderr])stream.on('data',chunk=>{
@@ -1557,17 +1558,84 @@ async function catchUp(state, signal, executeGit = execute) {
   save(state);
 }
 
+// A signal alone is not a checkpoint. Only a drained runner can seal one.
+function idleEvidence(state) {
+  const g = state.github;
+  if (state.active || state.cancelRequested || state.preset?.intent || state.issueIntent ||
+      !g || g.intent || !Array.isArray(g.writes) ||
+      g.writes.some(write => !['confirmed','rejected'].includes(write.outcome)) ||
+      state.sessions?.some(row => ['running','starting'].includes(row.status)) || markedChildren(state))
+    throw Error('Workflow has unresolved work');
+  assertNoGitLocks(state);
+  const head = git(state.worktree,['rev-parse','HEAD']);
+  if (head !== (state.currentHead || state.accepted?.head || state.base) ||
+      git(state.worktree,['status','--porcelain','--untracked-files=all']))
+    throw Error('Worktree changed');
+  if (state.preset) {
+    const repository = state.brief.repository;
+    const common = fs.realpathSync(path.resolve(repository,git(repository,['rev-parse','--git-common-dir'])));
+    const ownership = path.join(root(),'task-'+createHash('sha256').update(common+'\0'+state.brief.task).digest('hex'));
+    if (!fs.lstatSync(ownership).isFile() || fs.readFileSync(ownership,'utf8') !== state.id ||
+        state.worktree !== path.join(location(state.id),'worktree'))
+      throw Error('Issue ownership changed');
+  }
+  const claims = [];
+  const history = historyRoot(state);
+  if (history) {
+    const dir = path.join(history,'cx-workflow-owned');
+    const expected = new Set((state.sessions || []).filter(row=>row.id).map(row=>row.id.toLowerCase()));
+    for (const name of fs.readdirSync(dir).sort()) {
+      if (name === '.mutation') throw Error('History ownership busy');
+      if (!/\.(starting|json)$/.test(name)) continue;
+      const claim = workflowSessions.record(path.join(dir,name));
+      if (claim.workflowId !== state.id) continue;
+      if (name !== claim.id+'.json' || !expected.delete(claim.id)) throw Error('Unexpected native claim');
+      claims.push(claim);
+    }
+    if (expected.size) throw Error('Missing native claim');
+  }
+  return {head,branch:git(state.worktree,['branch','--show-current']),revision:state.revision,
+    digest:parentDelivery.hash(JSON.stringify([state.batchId,state.worktree,state.sessions,claims,state.accepted,g.review]))};
+}
+
+function continueIdle(state) {
+  const stop = state.idleStop;
+  if (!stop || !['ready','waiting'].includes(stop.status) || state.consumer || state.consumerIdentity ||
+      state.watcher || ['control.json','recovery.lock','host-restart.json'].some(name =>
+        fs.lstatSync(path.join(location(state.id),name),{throwIfNoEntry:false})) ||
+      canonical(stop.evidence) !== canonical(idleEvidence(state)))
+    throw Error('Cannot verify idle checkpoint');
+  const file = path.join(location(state.id),'events.jsonl');
+  const fd = fs.openSync(file,'r');
+  try {
+    const line = Buffer.alloc(1024);
+    const n = fs.readSync(fd,line,0,line.length,stop.offset);
+    const event = JSON.parse(line.toString('utf8',0,n).split('\n')[0]);
+    if (event.kind !== 'runner-stop' || event.reason !== 'signal' || event.checkpoint !== stop.id ||
+        !['SIGTERM','SIGINT'].includes(event.signal)) throw Error('Missing runner stop');
+  } finally { fs.closeSync(fd); }
+  state.status = stop.status;
+  delete state.idleStop;
+  delete state.error;
+  journal(state,'batch-idle-resume',{checkpoint:stop.id,head:stop.evidence.head});
+}
+
 async function run(id, requestMerge) {
   if(fs.existsSync(path.join(location(id),'host-restart.json')))throw Error('Workflow service restarted; explicit recover --reconciled is required');
   assertIdentity(read(id));
   privateDir(root());privateDir(location(id));
   const lock = path.join(location(id),'consumer.lock');
   const fd = fs.openSync(lock,'wx',0o600);fs.writeFileSync(fd,String(process.pid));fs.closeSync(fd);
-  let state;
+  let state, continued = false;
   try {
     state=read(id);
     assertIdentity(state);
     if (state.batchId && state.brief.github && !requestMerge) throw Error('Resume through the batch scheduler');
+    if (requestMerge && state.batchId && state.status === 'interrupted') {
+      if (requestMerge.batchId !== state.batchId) throw Error('Batch owner changed');
+      continueIdle(state);
+      continued = true;
+    }
     if (requestMerge?.updateBatch) batchUpdates.set(state, requestMerge.updateBatch);
     if (requestMerge && batchPause(state)) {
       state.status = state.runLimitPause || 'ready';
@@ -1591,9 +1659,16 @@ async function run(id, requestMerge) {
     if(!['heartbeat','end'].includes(event.event))githubDirty=true;state.github.watchSeen.push(key);save(state);
   }};
   const stop = new AbortController();
+  let checkpoint;
   const recordStop = (reason, signal = null, control = null) => {
     // Diagnostics must never prevent shutdown or leave an active child running.
-    try { journal(state,'runner-stop',{pid:process.pid,reason,signal,control}); }
+    try {
+      const id = randomUUID();
+      const offset = fs.statSync(path.join(location(state.id),'events.jsonl'),{throwIfNoEntry:false})?.size || 0;
+      journal(state,'runner-stop',{pid:process.pid,reason,signal,control,checkpoint:id});
+      if (reason === 'signal' && !stop.signal.aborted && !state.active && !state.github?.intent)
+        checkpoint = {id,offset,status:state.status};
+    }
     catch { console.error('Could not journal workflow runner stop'); }
   };
   const consumeControl = file => {
@@ -1661,12 +1736,16 @@ async function run(id, requestMerge) {
         githubDirty=false;
         if(state.github.intent?.kind==='merge'&&state.github.intent.request)await backend.finish(state,{role:'coordinator'});
         else await backend.reconcile(state);
+        if (continued) {
+          console.error('Continued idle issue #'+state.brief.github.issue+' ('+id+') after GitHub refresh');
+          continued = false;
+        }
         lastGitHubRead=Date.now();
         if(state.github.review&&!state.pending.length&&state.status==='waiting'&&!terminal.has(state.status))await backend.finish(state,{role:'coordinator'});
       }
-      if(terminal.has(state.status) || pauseIfExpired())break;
+      if(stop.signal.aborted || terminal.has(state.status) || pauseIfExpired())break;
       if (backend && state.brief.actions.includes('merge')) await catchUp(state, stop.signal);
-      if(terminal.has(state.status) || pauseIfExpired())break;
+      if(stop.signal.aborted || terminal.has(state.status) || pauseIfExpired())break;
       if(watchFailure&&!(backend&&['merged','closed'].includes(state.github.watchEnd))) throw Error('Watcher stopped or event delivery failed; reconcile event source');
       if(state.status==='waiting' && !state.pending.length) {
         checkWait(state);
@@ -1766,7 +1845,7 @@ async function run(id, requestMerge) {
             else {state.next='implement';state.status='ready';state.dispatch={reviewAction:state.active.id,head,revision:state.revision,coordinator:state.coordinator,corrections:state.corrections,...(decision.assignments!==undefined?{assignments:nativeBatch.assignments(decision.assignments,state.brief)}:{})};}
           }
         }
-        journal(state,'action-complete',{id:state.active.id,head:git(state.worktree,['rev-parse','HEAD']),status:state.status});
+        if (state.active) journal(state,'action-complete',{id:state.active.id,head:git(state.worktree,['rev-parse','HEAD']),status:state.status});
         state.active=null;save(state);
       } finally {clearInterval(poll);childController=undefined;}
     }
@@ -1784,6 +1863,8 @@ async function run(id, requestMerge) {
       if(error.unreconciledGroup||state.github?.intent){state.status='needs-recovery';state.requestedControl=action;state.cancelRequested=action==='cancel';}
       else state.status=action==='cancel'?'cancelled':'paused';
     }
+    else if (checkpoint && stop.signal.aborted && !error.unreconciledGroup &&
+             (error.githubRead || error.name === 'AbortError')) state.status='interrupted';
     else state.status='needs-recovery';
     state.error=redact(error.message);journal(state,'error',{message:state.error});
     if(error.nativeLimit){state.escalation={...error.nativeLimit,action:state.active?.id||null,at:new Date().toISOString()};const {kind,...detail}=state.escalation;journal(state,'native-limit',{limit:kind,...detail});}
@@ -1811,7 +1892,18 @@ async function run(id, requestMerge) {
         state.cancelRequested=true;
         state.status='needs-recovery';
       }
-      state.watcher=null;state.consumer=null;delete state.consumerIdentity;finishOwnership(state);
+      state.watcher=null;state.consumer=null;delete state.consumerIdentity;
+      if (state.status === 'interrupted' && state.batchId) {
+        try {
+          if (!checkpoint || !['ready','waiting'].includes(checkpoint.status)) throw Error('No idle stop record');
+          state.idleStop = {...checkpoint,evidence:idleEvidence(state)};
+          delete state.error;
+        } catch (error) {
+          state.status = 'needs-recovery';
+          state.error = redact(error.message);
+        }
+      }
+      finishOwnership(state);
       try{save(state);cleanupSuccess(state);if(state.cleanup)save(state);}finally{fs.unlinkSync(lock);}
     });
     process.removeListener('SIGTERM',interrupt);process.removeListener('SIGINT',interrupt);
@@ -1857,6 +1949,13 @@ function mergeScheduler(batch, stopping) {
     if (!row || state.batchId !== batch.id || state.github.repository !== batch.github.repository ||
         row.dependencies.some(n => !batch.plan.some(other => other.issue === n && other.outcome === 'merged')))
       throw Error('Ineligible batch merge request');
+    // The accepted review is durable. Finish the review action before
+    // waiting for a lease so the wait owns no native or write operation.
+    if (state.active?.phase === 'review' && state.accepted?.github && !state.github.intent) {
+      journal(state,'action-complete',{id:state.active.id,head:state.accepted.head,status:state.status});
+      state.active = null;
+      save(state);
+    }
     // Only live, eligible children can hold a place in the queue.
     // Consult durable requests so restart order cannot reorder grants.
     const earlier = () => batch.plan.some(other => {
@@ -1876,6 +1975,7 @@ function mergeScheduler(batch, stopping) {
     }
     return false;
   };
+  request.batchId = batch.id;
   request.updateBatch = () => persistBatch(batch);
   request.parallel = !!batch.parallel;
   request.generation = 0;
@@ -1893,10 +1993,24 @@ function refreshBatch(batch, resume = false) {
   let changed = false, admitted = false;
   for (const row of batch.plan) {
     if (!row.workflowId || row.reservation || ['running','pending','merged'].includes(row.outcome)) continue;
-    const child = read(row.workflowId);
+    let child;
+    try { child = read(row.workflowId); }
+    catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      if (row.outcome !== 'needs-recovery') {
+        row.outcome = 'needs-recovery';
+        changed = true;
+      }
+      continue;
+    }
     if (child.batchId !== batch.id || child.brief.github.issue !== row.issue)
       throw Error('Batch child mismatch');
-    const runnable = batchPause(child) || ['ready','waiting'].includes(child.status);
+    if (['ready','waiting'].includes(child.status) && !child.consumer && !row.resume && row.outcome === 'needs-recovery') {
+      row.resume = 'cx-workflow issues --resume '+batch.id+' --authorize';
+      delete row.recovery;
+      changed = true;
+    }
+    const runnable = child.status === 'interrupted' || batchPause(child) || ['ready','waiting'].includes(child.status);
     if (resume && runnable) {
       row.outcome = 'pending';
       delete row.finished;
@@ -1937,6 +2051,7 @@ function persistBatch(batch) {
 
 async function dispatchChild(batch, row, saveBatch, stopping, requestMerge) {
   delete row.finished;
+  delete row.resume;
   try {
     if (!row.workflowId || (row.reservation &&
         !fs.lstatSync(path.join(location(row.workflowId), 'state.json'), {throwIfNoEntry:false}))) {
@@ -1963,11 +2078,11 @@ async function dispatchChild(batch, row, saveBatch, stopping, requestMerge) {
           .some(name => fs.existsSync(path.join(location(state.id), name)))) {
       row.outcome = 'needs-recovery';
     } else {
-      if (['ready', 'waiting'].includes(state.status) || batchPause(state)) {
+      if (['ready', 'waiting', 'interrupted'].includes(state.status) || batchPause(state)) {
         row.outcome = 'running';
         result = await run(state.id, requestMerge);
       }
-      row.outcome = ['initializing', 'interrupted', 'needs-recovery'].includes(result.status) ? 'needs-recovery' :
+      row.outcome = ['initializing', 'needs-recovery'].includes(result.status) ? 'needs-recovery' :
         result.github?.merge?.commit ? 'merged' : result.status;
       row.status = result.status;
     }
@@ -1975,6 +2090,11 @@ async function dispatchChild(batch, row, saveBatch, stopping, requestMerge) {
     row.outcome = row.workflowId ? 'needs-recovery' : 'failed';
     row.error = redact(String(error.message)).slice(0, 240);
   }
+  if (row.outcome === 'needs-recovery' && row.workflowId) {
+    row.recovery = 'cx-workflow recover '+row.workflowId+' --reconciled';
+    console.error('Issue #'+row.issue+' requires reconciliation. After inspection run '+row.recovery+
+      ' (host: cx workflows recover '+row.workflowId+' --reconciled)');
+  } else delete row.recovery;
   // Persist before another child can settle in the same event-loop turn.
   saveBatch(batch);
 }
@@ -2521,7 +2641,10 @@ async function main(args, dispatch) {
     return;
   }
   let state=read(id);
+  if(command==='pause' && state.batchId)throw Error('Cannot pause a single batch issue. Stop the batch service with docker stop CONTAINER or Ctrl-C in the foreground. Continue with cx-workflow issues --resume '+state.batchId+' --authorize');
   if(command==='status'){
+    if (state.batchId && !state.consumer && ['ready','waiting','interrupted'].includes(state.status))
+      state.resume = 'cx-workflow issues --resume '+state.batchId+' --authorize';
     const log=path.join(location(id),'consumer.log');
     console.log(JSON.stringify({...state,consumerLog:fs.existsSync(log)?log:undefined,gitLocks:gitLocks(state.worktree)},null,2));return;}
   if(command==='events'){process.stdout.write(fs.readFileSync(path.join(location(id),'events.jsonl'),'utf8'));return;}

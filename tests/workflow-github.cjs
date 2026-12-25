@@ -253,12 +253,19 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
   process.env.PATH=home+path.delimiter+env.PATH;
   process.env.CX_AGENT='codex';process.env.CX_WORKFLOW_HOME=store;
   execFileSync(path.join(home,'codex'),[],{cwd:repo,input:''});
+  let interruptPoll = true, boundary;
   // Bind the existing in-memory GitHub transport to each resumed child.
   github.createBackend=options=>{
    if(!options.requestMerge)return createBackend(options);
    let f;
    const backend=createBackend({...options,request:async(method,url,body)=>{
     const {world}=f;
+    if (interruptPoll) {
+     interruptPoll=false;
+     setTimeout(()=>process.kill(process.pid,'SIGTERM'),40);
+     return options.execute([process.execPath,'-e','setTimeout(()=>{},5000)'],
+      {signal:options.signal,githubRead:true});
+    }
     world.tip=tip;
     if(method==='PUT'){
      const saved=JSON.parse(fs.readFileSync(file(f.state.id)));
@@ -280,7 +287,23 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
     f.world.pushes++;
     return {code:0};
    }});
-   return {...backend,initialize(state){f=children.get(state.id);return backend.initialize(state);}};
+   return {...backend,initialize(state){f=children.get(state.id);return backend.initialize(state);},
+    async reconcile(state){
+     if (!boundary) return backend.reconcile(state);
+     if (boundary==='review') state.active={phase:'review'};
+     if (['push','merge'].includes(boundary)) state.github.intent={kind:boundary};
+     if (boundary==='lease') {
+      state.waitReason='Batch scheduler merge lease';
+      state.github.mergeRequest={at:new Date().toISOString()};
+     }
+     process.emit('SIGINT','SIGINT');
+     if (!['lease','between'].includes(boundary)) throw Object.assign(Error('Interrupted poll'),{githubRead:true});
+    },
+    async finish(state,opts){
+     if (boundary==='lease') return options.requestMerge(state,()=>assert.fail('unexpected grant'),options.signal);
+     return backend.finish(state,opts);
+    }};
+
   };
   delete require.cache[entry];
   const runtime=require(entry);
@@ -310,6 +333,44 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
   fixtureAtomic(batchFile,batch);
   console.log=()=>{};
   await runtime.main(['issues','--resume',id,'--authorize']);
+  const first=batch.plan[0].workflowId;
+  const interrupted=JSON.parse(fs.readFileSync(file(first)));
+  assert.equal(interrupted.status,'interrupted',interrupted.error);
+  assert.ok(interrupted.idleStop);
+  assert.equal(interrupted.consumer,null);
+  const events=path.join(store,first,'events.jsonl');
+  const resume=()=>runtime.main(['issues','--resume',id,'--authorize']);
+  for(const changed of [{idleStop:null},{active:{phase:'review'}},{github:{...interrupted.github,
+    intent:{kind:'push'}}},{github:{...interrupted.github,intent:{kind:'merge'}}},
+    {github:{...interrupted.github,writes:[{kind:'push',outcome:'unknown'}]}}]){
+   fixtureAtomic(file(first),{...interrupted,...changed});
+   await resume();
+   const row=JSON.parse(fs.readFileSync(batchFile)).plan[0];
+   assert.equal(row.outcome,'needs-recovery');
+   assert.equal(row.recovery,'cx-workflow recover '+first+' --reconciled');
+  }
+  for(boundary of ['review','push','merge','lease','between']){
+   const waiting={...interrupted,status:'waiting',idleStop:undefined};
+   if(boundary==='between')waiting.github={...waiting.github,review:null};
+   fixtureAtomic(file(first),waiting);
+   await resume();
+   const result=JSON.parse(fs.readFileSync(file(first)));
+   assert.equal(result.status,['lease','between'].includes(boundary)?'interrupted':'needs-recovery',boundary);
+  }
+  boundary=null;
+  fixtureAtomic(file(first),interrupted);
+  // Independent idle work proceeds while a sibling needs reconciliation.
+  const mixed=JSON.parse(fs.readFileSync(batchFile));
+  const other=mixed.plan[1].workflowId;
+  const clean=JSON.parse(fs.readFileSync(file(other)));
+  fixtureAtomic(file(other),{...clean,status:'needs-recovery',active:{phase:'review'}});
+  mixed.parallel=true;mixed.max=2;mixed.plan[1].outcome='needs-recovery';
+  fixtureAtomic(batchFile,mixed);
+  await resume();
+  assert.equal(JSON.parse(fs.readFileSync(batchFile)).plan[1].outcome,'needs-recovery');
+  fixtureAtomic(file(other),clean);
+  await resume();
+  assert.equal(fs.readFileSync(events,'utf8').split('batch-idle-resume').length,2);
   for(const [key,{world}] of children){
    const state=JSON.parse(fs.readFileSync(file(key)));
    assert.equal(state.status,'completed',state.error||JSON.stringify(JSON.parse(fs.readFileSync(batchFile)).plan));

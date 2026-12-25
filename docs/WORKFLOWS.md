@@ -97,11 +97,29 @@ and refuses to replay missing or ambiguous writes. If dispatch stopped before
 saving the first child state, resume reuses the reserved workflow ID only
 when task ownership and the remaining files are consistent with initialization.
 Missing state without a reservation or conflicting evidence requires manual
-reconciliation. An interrupted child, unresolved lock, active action or
-uncertain write stops dispatch before it decides dependent issues. Inspect
-the child with `cx-workflow status ID` and follow the workflow recovery
-procedure. Then resume the batch again. It reads the recovered child state
-before continuing.
+reconciliation.
+
+### Stopping and resuming a batch
+
+A single batch issue cannot be paused. Before updating CX or rebooting,
+check the batch with `cx workflows watch --batch ID`. Wait for active reviews,
+pushes and merges to finish when possible. Use Ctrl-C for a foreground batch
+or `docker stop CONTAINER` for its service. Allow shutdown to finish before
+updating or rebooting. Keep the project, workflow store and account intact.
+
+After restarting, run `cx workflows issues --resume ID --authorize --background`
+on the host or `cx-workflow issues --resume ID --authorize` in the container.
+Use the batch ID. CX reports each idle issue it continues after checking its
+recorded shutdown, worktree, session ownership and fresh GitHub evidence.
+This includes issues waiting for a merge turn or polling GitHub.
+
+A forced kill, unresolved lock, active action, uncertain write or changed
+worktree requires inspection. Independent parallel issues can continue.
+Inspect the affected child's status and events, reconcile the operation,
+then use `cx workflows recover CHILD_ID --reconciled` on the host or
+`cx-workflow recover CHILD_ID --reconciled` inside CX. Resume the batch
+again after the scheduler exits to pick up recovered issues.
+
 Batch records live under
 `batches/ID` in the private workflow home. The dispatcher uses Linux `flock`
 to exclude a second writer.
