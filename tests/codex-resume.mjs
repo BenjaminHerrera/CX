@@ -58,7 +58,7 @@ const pty=(input,extra={})=>spawnSync('script',['-q','-e','-c','exec "$CX_TEST_R
 await check('selected ID is passed to native Codex with original checks and exit status',()=>{
   const result=pty('1\n',{CX_TEST_EXIT:'27'});assert.equal(result.status,27,result.stdout+result.stderr);
   const calls=fs.readFileSync(log,'utf8').trim().split('\n').map(JSON.parse),native=calls.findLast(x=>x.args?.includes('--sandbox'));
-  assert.deepEqual(native.args,['--sandbox','danger-full-access','-c','features.cli_resume_account_check=true','resume',first,'--all']);
+  assert.deepEqual(native.args,['--sandbox','danger-full-access','-c','check_for_update_on_startup=false','-c','features.cli_resume_account_check=true','resume',first,'--all']);
   assert.equal(calls.find(x=>x.method==='initialize').params.clientInfo.name,'cx-history-picker');
   assert.equal(calls.some(x=>x.method==='thread/resume'),false,'The listing client must never perform the resume');
   assert.equal(calls.find(x=>x.method==='thread/list').params.currentAccountOnly,false);
@@ -78,7 +78,7 @@ await check('noninteractive resume and explicit IDs retain native behavior',()=>
   fs.writeFileSync(log,'');fs.writeFileSync(runner,'#!/bin/bash\nexec bash "$CX_TEST_ADAPTER" --cx-session resume '+first+'\n',{mode:0o755});
   result=pty('');assert.equal(result.status,0,result.stdout+result.stderr);
   calls=fs.readFileSync(log,'utf8').trim().split('\n').map(JSON.parse);assert.equal(calls.some(x=>x.args?.includes('app-server')),false);
-  assert.deepEqual(calls.find(x=>x.args?.includes('--sandbox')).args,['--sandbox','danger-full-access','resume',first]);
+  assert.deepEqual(calls.find(x=>x.args?.includes('--sandbox')).args,['--sandbox','danger-full-access','-c','check_for_update_on_startup=false','resume',first]);
 });
 console.log(`\n${checks} shared Codex resume checks passed.`);
 }finally{fs.rmSync(temp,{recursive:true,force:true});}
