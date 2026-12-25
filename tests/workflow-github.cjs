@@ -182,10 +182,11 @@ if(require.main===module)(async()=>{
 for(const key of Object.keys(process.env))if(key.startsWith('CX_WORKFLOW_'))delete process.env[key];
 const args=process.argv.slice(2);if(args.length){assert(args.length===2&&args[0]==='--group'&&['baseline','write-crash','merge-crash'].includes(args[1]),'Usage: node tests/workflow-github.cjs [--group baseline|write-crash|merge-crash]');selectedGroup=args[1];}
 await test('batch merges need a durable request, scheduler grant and current base',async()=>{
- for(const mode of ['standalone','stale','changed','current']){
+ for(const mode of ['standalone','invalid','stale','changed','current']){
   const f=fixture({requestMerge:mode==='standalone'?undefined:async(state,merge)=>{
    assert.equal(f.world.saves.at(-1).github.mergeRequest.head,a);
    assert(!f.world.merged);
+   if(mode==='invalid')f.world.tip='invalid';
    if(mode==='stale')f.world.tip=c;
    if(mode==='changed')f.world.checkConclusion='failure';
    return merge();
@@ -193,7 +194,7 @@ await test('batch merges need a durable request, scheduler grant and current bas
   f.state.batchId=randomUUID();
   await f.backend.reconcile(f.state);
   if(mode==='standalone')await assert.rejects(f.approve(),/batch scheduler/);
-  else if(mode==='stale')await assert.rejects(f.approve(),/stale default/);
+  else if(mode==='invalid')await assert.rejects(f.approve(),/branch identity/);
   else await f.approve();
   assert.equal(f.world.merged,mode==='current');
  }
@@ -233,10 +234,21 @@ await test('recovered FIFO grants require catch-up, local checks, push, CI and f
   assert.equal(await queue[0](),true);
   assert.equal(first.state.github.merge.commit,tip);
   batch.plan[0].outcome='merged';
-  second.world.prBase=second.world.tip=tip;
+  second.world.tip=tip;
   assert.equal(await later,false);
   assert(!second.world.merged);
   const {state,world,backend}=second;
+  assert.equal(state.github.staleBase,base);
+  assert.equal(state.github.mergeRequest,undefined);
+  assert.equal(state.accepted,null);
+  assert.equal(state.github.review,null);
+  assert.equal(state.status,'waiting');
+  assert(!world.requests.some(r=>r.method==='PUT'));
+  await backend.reconcile(state);
+  assert.equal(state.github.staleBase,base);
+  world.prBase=tip;
+  await backend.reconcile(state);
+  assert.equal(state.github.staleBase,undefined);
   const worktree=path.join(home,'checkout');
   git('worktree','add','-q','--detach',worktree,head);
   Object.assign(state,{base,worktree,preset:{plan:{stopAt:'merge'},rounds:1}});

@@ -570,6 +570,7 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
         const updated = git('commit-tree',child.base+'^{tree}','-p',child.base,'-m','Merged');
         Object.assign(child,{status:'waiting',implemented:true,checks:[{head:implementation}],accepted:{head:implementation}});
         Object.assign(child.github,{pr:100,snapshot:{state:'open',base:updated},review:{head:implementation},mergeRequest:{}});
+        child.brief.limits = {correctionRounds:2};
         Object.assign(child.preset,{rounds:1,review:{head:implementation}});
         const fetch = async () => ({code:0});
         await runtime.catchUp(child,undefined,fetch);
@@ -579,9 +580,17 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
         assert.equal(child.github.mergeRequest,undefined);
         assert.equal(child.accepted,null);
         assert.deepEqual(child.checks,[]);
+        assert.equal(child.preset.rounds,2);
+        child.preset.review={head:child.currentHead,round:2};
+        const sibling=git('commit-tree',updated+'^{tree}','-p',updated,'-m','Another merge');
+        child.github.snapshot.base=sibling;
+        await runtime.catchUp(child,undefined,fetch);
+        assert.equal(child.preset.rounds,3);
+        assert.equal(child.preset.cleanUpdates,2);
+        assert.equal(child.corrections,0);
         fs.writeFileSync(path.join(dir,'SPEC.md'),'upstream');
         git('commit','-qam','Upstream');
-        child.github.snapshot.base = git('commit-tree','HEAD^{tree}','-p',updated,'-m','Conflict');
+        child.github.snapshot.base = git('commit-tree','HEAD^{tree}','-p',sibling,'-m','Conflict');
         await runtime.catchUp(child,undefined,fetch);
         assert.equal(child.next,'implement');
         assert.equal(child.dispatch.corrections,1);

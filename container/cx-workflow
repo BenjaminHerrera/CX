@@ -1302,7 +1302,7 @@ async function reviewIssue(state, backend, head, signal) {
   if (p.plan.stopAt === 'draft-pr') return decision('approve','Draft published');
   if (!p.review || p.review.round !== p.rounds || p.review.revision !== state.revision) {
     if (p.review?.round === p.rounds) p.rounds++;
-    if (p.rounds > correctionLimit(state)) return decision('blocked','Review limit reached. Raise limits.correctionRounds?');
+    if (chargedRounds(state) > correctionLimit(state)) return decision('blocked','Review limit reached. Raise limits.correctionRounds?');
     const result = await native(state,'reviewer',context,signal);
     if (head !== git(state.worktree,['rev-parse','HEAD']) || git(state.worktree,['status','--porcelain']))
       throw Error('Reviewer must leave implementation HEAD and worktree unchanged');
@@ -1330,6 +1330,12 @@ async function reviewIssue(state, backend, head, signal) {
       completeIssue:state.brief.github.completeIssue};
   }
   return native(state,'acceptance',{...context, ledger:p.ledger, events:feedback},signal);
+}
+
+// Public review numbers also identify comments on clean sibling updates.
+function chargedRounds(state) {
+  const p = state.preset;
+  return (p?.rounds || 0) - (p?.cleanUpdates || 0);
 }
 
 function correctionLimit(state) {
@@ -1429,7 +1435,7 @@ async function catchUp(state, signal, executeGit = execute) {
   } catch (error) {
     if (!git(state.worktree,['ls-files','-u'])) throw error;
     git(state.worktree,['merge','--abort']);
-    if (++state.corrections > correctionLimit(state) || state.preset.rounds >= correctionLimit(state)) {
+    if (++state.corrections > correctionLimit(state) || chargedRounds(state) >= correctionLimit(state)) {
       state.status = 'blocked';
       state.error = 'Batch merge conflict exceeds correction limit. How should CX proceed?';
     } else {
@@ -1444,6 +1450,7 @@ async function catchUp(state, signal, executeGit = execute) {
   state.reviewBase = tip;
   if (state.preset.review) {
     state.preset.rounds++;
+    state.preset.cleanUpdates = (state.preset.cleanUpdates || 0) + 1;
     delete state.preset.review;
   }
   save(state);
@@ -1516,7 +1523,7 @@ async function run(id, requestMerge) {
         generation = requestMerge.generation;
         githubDirty = true;
       }
-      if(backend&&(githubDirty||Date.now()-lastGitHubRead>=120000)){
+      if(backend&&(githubDirty||Date.now()-lastGitHubRead>=(state.github.staleBase ? 5000 : 120000))){
         githubDirty=false;
         if(state.github.intent?.kind==='merge'&&state.github.intent.request)await backend.finish(state,{role:'coordinator'});
         else await backend.reconcile(state);
@@ -1524,10 +1531,10 @@ async function run(id, requestMerge) {
         if(state.github.review&&!state.pending.length&&state.status==='waiting'&&!terminal.has(state.status))await backend.finish(state,{role:'coordinator'});
       }
       if(terminal.has(state.status))break;
-      if (requestMerge?.parallel) await catchUp(state, stop.signal);
+      if (requestMerge?.parallel && !state.github.staleBase) await catchUp(state, stop.signal);
       if(terminal.has(state.status))break;
       if(watchFailure&&!(backend&&['merged','closed'].includes(state.github.watchEnd))) throw Error('Watcher stopped or event delivery failed; reconcile event source');
-      if(state.status==='waiting' && !state.pending.length) {
+      if(state.github?.staleBase || (state.status==='waiting' && !state.pending.length)) {
         if(!watcher||watchFailure) {state.status='waiting-for-user';break;}
         await new Promise(resolve=>{wake=resolve;const timer=setTimeout(()=>{wake=undefined;resolve();},500);timer.unref();});continue;
       }
@@ -1611,11 +1618,11 @@ async function run(id, requestMerge) {
             }else{state.status='waiting';state.next='review';}
           }
           else {
-            if (state.preset?.review?.round === 2 && !state.preset.review.novel) {
+            if (state.preset?.review && chargedRounds(state) === 2 && !state.preset.review.novel) {
               state.status='blocked';
               state.error='No new evidence in round 2. How should round 3 proceed?';
             }
-            else if(state.implemented && (++state.corrections > correctionLimit(state) || state.preset?.rounds >= correctionLimit(state))) {
+            else if(state.implemented && (++state.corrections > correctionLimit(state) || chargedRounds(state) >= correctionLimit(state))) {
               state.status='blocked';state.error='Correction round limit reached ('+correctionLimit(state)+'). Authorize a higher limits.correctionRounds or clarify scope?';
             }
             else {state.next='implement';state.status='ready';state.dispatch={reviewAction:state.active.id,head,revision:state.revision,coordinator:state.coordinator,corrections:state.corrections,...(decision.assignments!==undefined?{assignments:nativeBatch.assignments(decision.assignments,state.brief)}:{})};}

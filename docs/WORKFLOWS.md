@@ -100,7 +100,10 @@ work can exceed the budget. Neither guard cancels a running child. Use
 When a sibling merges, each running workflow with an open PR checks
 the new default branch, including while waiting on CI. CX merges the
 updated commit locally and uses the ordinary checks, push, review and
-exact-head CI gates again. Conflicts go to a bounded implementation
+exact-head CI gates again. If GitHub still reports the previous PR base,
+CX releases the merge lock and refreshes the PR before continuing. A
+clean update gets a new review number without using a correction round.
+Conflicts go to a bounded implementation
 round. An exhausted correction budget requires an owner decision.
 
 Use `cx-workflow cancel BATCH_ID` to stop admission and request child

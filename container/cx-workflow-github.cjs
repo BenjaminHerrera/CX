@@ -207,6 +207,10 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     const feedbackGeneration=await feedback(state);
     if(pr&&Buffer.byteLength(pr.body||'')>32768)throw Error('PR body exceeds focused metadata limit');
     const snapshot={head,title:pr?.title||null,body:pr?redact(pr.body||''):null,pr:g.pr,url:pr?.html_url||null,base:pr?.base?.sha||null,draft:pr?.draft??null,merged:!!pr?.merged,mergeCommit:pr?.merge_commit_sha||null,state:pr?.state||null,mergeable:pr?.mergeable_state||null,nodeId:pr?.node_id||null,checks:evidence,feedbackGeneration};
+    if (g.staleBase && snapshot.base !== g.staleBase) {
+      if (!fullSha(snapshot.base)) throw Error('Invalid refreshed batch base');
+      delete g.staleBase;
+    }
     const fingerprint=digest({head,title:snapshot.title,body:snapshot.body,state:snapshot.state,base:snapshot.base,checks:evidence?.generation,feedbackGeneration});
     if(g.snapshot&&g.fingerprint!==fingerprint){state.accepted=null;g.review=null;delete g.mergeRequest;g.snapshotSequence=(g.snapshotSequence||0)+1;enqueue(state,{source:'github',target:g.repository,event:'metadata',deliveryId:'metadata:'+g.snapshotSequence+':'+fingerprint,data:snapshot});}
     if(g.expectedRemote===undefined)g.expectedRemote=head;
@@ -381,8 +385,19 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
       if (repository.default_branch !== g.baseBranch) throw Error('Default branch changed');
       const branch = await api('GET', base(state)+'/branches/'+encodeURIComponent(g.baseBranch));
       const tip = branch.commit?.sha;
-      if (branch.name !== g.baseBranch || !fullSha(tip) || tip !== g.snapshot.base)
-        throw Error('Batch merge refused stale default branch');
+      if (branch.name !== g.baseBranch || !fullSha(tip) || !fullSha(g.snapshot.base))
+        throw Error('Invalid batch default branch identity');
+      if (tip !== g.snapshot.base) {
+        // The branch endpoint may advance before the PR endpoint. Release the
+        // lease without a write and let the consumer refresh the stale PR.
+        g.staleBase = g.snapshot.base;
+        state.accepted = g.review = null;
+        delete g.mergeRequest;
+        state.status = 'waiting';
+        state.next = 'review';
+        save(state);
+        return false;
+      }
       git(state.worktree,['merge-base','--is-ancestor',tip,review.head]);
       if (state.pending.length || g.review !== review) {
         state.status='ready';state.next='review';save(state);return false;
