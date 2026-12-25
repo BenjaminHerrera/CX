@@ -302,7 +302,7 @@ if test "$4" = POST; then
 fi
 test "$4" = GET
 case "$7" in
-*/git/ref/heads/*) if test -f "$POST.sha"; then printf 'HTTP/2 200 OK\\n\\n{"object":{"sha":"%s"}}' "$(cat "$POST.sha")";exit;fi; printf 'HTTP/2 404 Missing\\n\\n{}'; exit;;
+*/git/ref/heads/*) if test -f "$POST.sha"; then printf 'HTTP/2 200 OK\\n\\n{"object":{"sha":"%s"}}' "$(cat "$POST.sha")";exit;fi; printf 'HTTP/2 404 Missing\\nContent-Encoding: gzip\\n\\n'; exit 1;;
 esac
 printf 'HTTP/2 200 OK\\n\\n'
 case "$7" in

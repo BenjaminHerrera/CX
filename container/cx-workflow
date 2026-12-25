@@ -727,7 +727,7 @@ async function execute(argv, {cwd, input = '', signal, timeout = 300000, timeout
     if(onInput)child.stdout.setEncoding('utf8');
     for(const stream of [child.stdout,child.stderr])stream.on('data',chunk=>{
       size+=typeof chunk==='string'?Buffer.byteLength(chunk):chunk.length;
-      if(size>outputLimit){failure=Error('Action output limit reached ('+outputLimit+' bytes)');terminate();}
+      if(size>outputLimit){failure=Error('Action output limit reached ('+outputLimit+' bytes)');failure.code='ENOBUFS';terminate();}
       else if(stream===child.stdout||check){try{if(!failure)onStdout?.(chunk.toString());if(binary)out.push(chunk);else out+=chunk;}catch(error){failure=error;terminate();}}
       // Never persist raw stderr/tool transcripts or credential-bearing errors.
     });

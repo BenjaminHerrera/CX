@@ -48,33 +48,57 @@ function validateGitHub(brief){
   if(brief.actions.includes('merge')&&!g.pr&&!brief.actions.includes('draft-pr'))throw Error('Merge requires an existing PR or draft-pr action');
   if(brief.actions.includes('merge')&&!brief.actions.includes('push'))throw Error('Merge authorization requires push authorization');
 }
-function parseResponse(out){
-  if (Buffer.isBuffer(out)) {
-    const boundary = /\r?\n\r?\n/.exec(out.toString('latin1'));
-    if (!boundary) throw new GitHubError('Invalid GitHub response headers');
-    const start = boundary.index + boundary[0].length;
-    const headers = out.toString('latin1', 0, start);
-    let data = out.subarray(start);
-    if (/^content-encoding:\s*gzip\s*$/im.test(headers)) {
-      try { data = require('node:zlib').gunzipSync(data, {maxOutputLength: 256 * 1024 - start}); }
-      catch { throw new GitHubError('Invalid or oversized compressed GitHub response'); }
+const RESPONSE_LIMIT = 256 * 1024;
+function oversized(name) {
+  const error = new GitHubError('GitHub '+name+' response is oversized (limit '+RESPONSE_LIMIT+' bytes)');
+  error.code = 'ENOBUFS';
+  return error;
+}
+function parseResponse(out, name='API') {
+  if (!Buffer.isBuffer(out)) out = Buffer.from(out);
+  if (out.length > RESPONSE_LIMIT) throw oversized(name);
+  const boundary = /\r?\n\r?\n/.exec(out.toString('latin1'));
+  const headers = out.toString('latin1', 0, boundary?.index);
+  const match = headers.match(/^HTTP\/\S+\s+(\d{3})\b/);
+  if (!match) throw new GitHubError('GitHub response omitted HTTP status');
+  if (!boundary) throw new GitHubError('Invalid GitHub response headers');
+  const status = Number(match[1]);
+  const start = boundary.index + boundary[0].length;
+  let data = out.subarray(start);
+  // gh 2.23 can consume an entire error body while retaining its gzip header.
+  if (data.length && /^content-encoding:\s*gzip\s*$/im.test(headers)) {
+    try { data = require('node:zlib').gunzipSync(data, {maxOutputLength: RESPONSE_LIMIT - start}); }
+    catch (error) {
+      if (error.code === 'ERR_BUFFER_TOO_LARGE') throw oversized(name);
+      throw new GitHubError('Invalid compressed GitHub response');
     }
-    out = headers + data.toString('utf8');
   }
-  const match=out.match(/^HTTP\/[^\s]+\s+(\d+)[^\n]*\r?\n/);if(!match)throw new GitHubError('GitHub response omitted HTTP status');
-  const split=out.search(/\r?\n\r?\n/);if(split<0)throw new GitHubError('Invalid GitHub response headers');
-  const raw=out.slice(split).trim();let body=null;try{body=raw?JSON.parse(raw):null;}catch{throw new GitHubError('Invalid GitHub JSON response');}
-  return {status:Number(match[1]),body};
+  const raw = data.toString('utf8').trim();
+  let body = null;
+  try { if (raw) body = JSON.parse(raw); }
+  catch { throw new GitHubError('Invalid GitHub JSON response'); }
+  const result = {status, body};
+  if (status === 429 || status === 403 && (/^(?:retry-after:|x-ratelimit-remaining:\s*0\s*$)/im.test(headers)
+      || /rate limit/i.test(body?.message))) result.rateLimited = true;
+  return result;
 }
 function ghTransport(execute){
   return async(method,endpoint,body,options={})=>{
     const args=['gh','api','--include','--method',method,'-H','Accept: application/vnd.github+json',...(endpoint.includes('/merge-async')?['-H','X-GitHub-Api-Version: 2026-03-10']:[]),endpoint];
     // gh 2.23 rewrites literal Unicode escape text in JSON. Explicit gzip
     // protects reads and echoed write bodies until bounded decompression.
-    args.push('-H','Accept-Encoding: gzip');
+    const {name} = requestClass(method,endpoint);
+    // A ruleset-only branch needs the exact plain 404 "Branch not protected".
+    if (name !== 'branch-protection read') args.push('-H','Accept-Encoding: gzip');
     if(body!==undefined)args.push('--input','-');
-    const response=await execute(args,{...options,binary:true,timeout:30000,input:body===undefined?'':JSON.stringify(body)});
-    const result=parseResponse(response.out);
+    let response;
+    try {
+      response=await execute(args,{...options,binary:true,timeout:30000,input:body===undefined?'':JSON.stringify(body)});
+    } catch (error) {
+      if (error.code === 'ENOBUFS') throw oversized(name);
+      throw error;
+    }
+    const result=parseResponse(response.out,name);
     if(response.code!==0&&result.status<400)throw new GitHubError('GitHub command failed before a definitive response');
     return result;
   };
@@ -82,6 +106,10 @@ function ghTransport(execute){
 // Names a rejected request by class and the fine-grained token permission GitHub
 // documents for it, never by URL, so status alone shows the cause.
 const REQUEST_CLASSES=[
+  [/\/issues\/\d+\/dependencies\/blocked_by$/,'issue-dependencies','Issues: read'],
+  [/\/pulls\/\d+\/merge-async\//,'merge-status','Pull requests: read'],
+  [/^\/user$/,'user',null],
+  [/^\/repos\/[^/]+\/[^/]+$/,'repository','Metadata: read'],
   [/\/branches\/[^/]+\/protection$/,'branch-protection','Administration: read'],
   [/\/rules\/branches\/[^/]+$/,'branch-rules','Metadata: read'],
   [/\/branches\/[^/]+$/,'branch','Contents: read'],
@@ -110,13 +138,27 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     const tracked=method!=='GET'?{workflowId:writingState.id,onSpawn:pid=>{writingState.github.intent.pid=pid;save(writingState);}}:{};
     const response=await request(method,url,body,{signal,...tracked,...options});
     if(!response||!Number.isInteger(response.status))throw new GitHubError('GitHub response unavailable');
+    if (response.rateLimited) {
+      const error = new GitHubError('GitHub '+requestClass(method,url).name+' rate limited ('+response.status+')',response.status);
+      error.rateLimited = true;
+      throw error;
+    }
     if(response.status<200||response.status>=300)throw new GitHubError(rejection(method,url,response.status),response.status,response.body);
     return response.body;
   }
-  async function list(url,field){const rows=[];for(let page=1;page<=20;page++){
-    const result=await api('GET',url+(url.includes('?')?'&':'?')+'per_page=100&page='+page);
-    const items=field?result[field]:result;if(!Array.isArray(items))throw new GitHubError('Invalid GitHub list');rows.push(...items);if(items.length<100)return rows;
-  }throw new GitHubError('GitHub pagination limit exceeded');}
+  async function list(url,field) {
+    const rows = [];
+    // Keep the 2,000-row ceiling while reducing the size of metadata-heavy pages.
+    const pageSize = 10;
+    for (let page = 1; page <= 2000 / pageSize; page++) {
+      const result = await api('GET',url+(url.includes('?')?'&':'?')+'per_page='+pageSize+'&page='+page);
+      const items = field ? result?.[field] : result;
+      if (!Array.isArray(items)) throw new GitHubError('Invalid GitHub list');
+      rows.push(...items);
+      if (items.length < pageSize) return rows;
+    }
+    throw new GitHubError('GitHub pagination limit exceeded');
+  }
   const base=state=>'/repos/'+state.github.repository;
   const requireAction=(state,action)=>{if(!state.brief.actions.includes(action))throw Error('Accepted brief does not authorize '+action);};
   function coordinator(state,role){if(role!=='coordinator'||!state.coordinator||(state.active?state.active.phase!=='review':(state.github?.review?.coordinator||state.github?.intent?.coordinator)!==state.coordinator))throw Error('Only the active coordinator review can authorize GitHub actions');}
@@ -186,7 +228,7 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     let source='checks',checkRuns=[],actions,observations;
     try{checkRuns=await list(root+'/commits/'+head+'/check-runs?filter=latest','check_runs');}
     catch(error){
-      if(error.status!==403)throw error;
+      if(error.status!==403||error.rateLimited)throw error;
       if(!required.length||required.some(check=>check.appId!==15368))
         throw Error(error.message+'. Actions fallback requires all checks to be bound to GitHub Actions (app 15368)');
       source='actions';
@@ -273,11 +315,12 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     g.intent={id:randomUUID(),kind,payload,revision:state.revision,at:new Date().toISOString(),role:'coordinator',coordinator:state.coordinator};save(state);journal(state,'github-write-intent',g.intent);
     let result;
     writingState=state;try{result=await operation();}catch(error){
-      if([400,401,403,404,422,429].includes(error.status)){g.writes.push({...g.intent,outcome:'rejected',status:error.status});g.intent=null;save(state);journal(state,'github-write-rejected',{kind,status:error.status});
+      if([400,401,403,404,409,422,429].includes(error.status)){g.writes.push({...g.intent,outcome:'rejected',status:error.status});g.intent=null;save(state);journal(state,'github-write-rejected',{kind,status:error.status});
         if(kind==='draft-pr' && error.noCommits)
           throw new NoCommitsError('GitHub found no commits between the target and draft branches (422). Add an implementation commit before publishing again.');
         throw Error('GitHub '+kind+' rejected ('+error.status+'); owner decision required');}
-      throw Error('GitHub '+kind+' outcome unknown; explicit reconciliation required, never replay');
+      const detail = error instanceof GitHubError && error.code === 'ENOBUFS' ? error.message+'. ' : '';
+      throw Error(detail+'GitHub '+kind+' outcome unknown; explicit reconciliation required, never replay');
     }finally{writingState=null;}
     if (payload.marker && validId(result?.id)) {
       g.intent.commentId = result.id;

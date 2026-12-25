@@ -337,3 +337,14 @@ The original runtime-spawned watcher and consumer are killed at selected durable
 delivery boundaries, explicitly recovered, and checked for stable event identity,
 one resumed handoff, stopped pause/cancel and exact child cleanup. No live provider,
 GitHub, SSH or Docker transport is used.
+
+## Optional Live GitHub Read Check
+
+On a Docker host, build the current image with `./bin/cx --build`. Export a
+read-only `GH_TOKEN` for a repository you maintain, with access to contents,
+pull requests and Actions. Run `bash scripts/verify-github-reads.sh OWNER/REPO`
+manually. Set `CX_IMAGE` to select a different local build. This check stays
+outside CI and routine tests. It uses GET requests through the installed
+workflow and watcher, including a missing branch, and reports request labels
+and statuses without response bodies. A handled permission denial exercises
+error parsing only. Unexpected responses or parser failures give a nonzero exit.

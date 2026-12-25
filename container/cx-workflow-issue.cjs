@@ -73,7 +73,8 @@ function run(cwd, argv, input = '') {
   const result = spawnSync(argv[0], argv.slice(1), {cwd, input, encoding: argv[0] === 'gh' ? null : 'utf8', timeout: 30000,
     killSignal: 'SIGKILL', maxBuffer: 256 * 1024, env: {...process.env, GH_PROMPT_DISABLED: '1',
       GH_HOST: 'github.com', GIT_TERMINAL_PROMPT: '0', GIT_SSH_COMMAND: 'ssh -o BatchMode=yes'}});
-  if (result.error || result.signal) throw Error('Failed or oversized ' + argv[0] + ' discovery response');
+  if (argv[0] === 'gh' && result.error?.code === 'ENOBUFS') throw result.error;
+  if (result.error || result.signal) throw Error('Failed ' + argv[0] + ' discovery response');
   return {code: result.status, out: result.stdout};
 }
 

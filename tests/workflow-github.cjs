@@ -53,6 +53,24 @@ function fixtureAtomic(file,value){
  const directory=fs.openSync(path.dirname(file),'r');try{fs.fsyncSync(directory);}finally{fs.closeSync(directory);}
 }
 function fixtureAppend(file,value){const fs=require('node:fs'),fd=fs.openSync(file,'a',0o600);try{fs.writeSync(fd,JSON.stringify(value)+'\n');fs.fsyncSync(fd);}finally{fs.closeSync(fd);}}
+function fakeGh(args,{status,body}) {
+ const gzip=args.includes('Accept-Encoding: gzip');
+ let raw=[204,304].includes(status)?'':JSON.stringify(body);
+ const consumed=gzip&&[403,404].includes(status);
+ const encoded=consumed||(gzip&&status<300&&raw.length>2);
+ if(!gzip){
+  if(/\\\\u(?![\da-f]{4})/i.test(raw))return {code:1,out:Buffer.alloc(0),err:'invalid character in Unicode escape'};
+  raw=raw.replaceAll('\\\\u0060','\x60');
+ }
+ const headers='HTTP/2.0 '+status+' Fixture\r\n'+(encoded?'Content-Encoding: gzip\r\n':'')+'\r\n';
+ const data=consumed?Buffer.alloc(0):encoded?require('node:zlib').gzipSync(raw):Buffer.from(raw);
+ return {code:status>=400?1:0,out:Buffer.concat([Buffer.from(headers),data]),
+   err:consumed?"invalid character '\\x1f' looking for beginning of value":status>=400?'gh: '+body?.message+' (HTTP '+status+')':''};
+}
+function printGh(args,result){
+ const {out,err,code}=fakeGh(args,result);
+ process.stdout.write(out);process.stderr.write(err);process.exitCode=code;
+}
 async function remoteTransport(cli,args){
  const fs=require('node:fs'),path=require('node:path'),{spawnSync}=require('node:child_process');
  if(args.includes('--version')){console.log(cli+' remote-crash-fixture');return;}
@@ -89,7 +107,7 @@ async function remoteTransport(cli,args){
   if(config.boundary==='effect'&&kind===config.kind){const deadline=Date.now()+10000;while(!fs.existsSync(path.join(config.control,'release'))){assert(Date.now()<deadline,'Effect barrier timed out');await new Promise(resolve=>setTimeout(resolve,10));}}
  }
  if(cli==='git'){process.stdout.write('fixture pushed\n');return;}
- process.stdout.write('HTTP/2.0 '+result.status+' Fixture\r\nContent-Type: application/json\r\n\r\n'+JSON.stringify(result.body));process.exitCode=result.status>=400?1:0;
+ printGh(args,result);
 }
 async function remoteCrashFixture(kind,boundary,options={}){
  const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),{spawn,spawnSync}=require('node:child_process'),runtime=require('../container/cx-workflow');
@@ -176,11 +194,33 @@ while True:
 async function remoteResult(promise,label,timeout=10000){let timer;try{return await Promise.race([promise,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('Timed out '+label)),timeout);})]);}finally{clearTimeout(timer);}}
 async function stopRemoteRun(f,running){if(!running)return;const state=f.read();if(state.consumer===process.pid&&!['completed','cancelled'].includes(state.status))await f.runtime.main(['pause',state.id]);await remoteResult(running,'owned runtime cleanup',5000);}
 let passed=0,selectedGroup='all',currentGroup='baseline';async function test(name,fn){if(selectedGroup!=='all'&&selectedGroup!==currentGroup)return;await fn();console.log('PASS '+name);passed++;}
-module.exports={fixture,remoteTransport,remoteCrashFixture};
+module.exports={printGh,fixture,remoteTransport,remoteCrashFixture};
 if(require.main===module)(async()=>{
 // Simulated owners and their children must use only the fixture's workflow bindings.
 for(const key of Object.keys(process.env))if(key.startsWith('CX_WORKFLOW_'))delete process.env[key];
 const args=process.argv.slice(2);if(args.length){assert(args.length===2&&args[0]==='--group'&&['baseline','write-crash','merge-crash'].includes(args[1]),'Usage: node tests/workflow-github.cjs [--group baseline|write-crash|merge-crash]');selectedGroup=args[1];}
+await test('image gh preserves HTTP status and literal escapes across response shapes',async()=>{
+ const payload={body:'\\u0060 \\u00XX'};
+ assert.equal(fakeGh([],{status:200,body:payload}).code,1);
+ assert.equal(parseResponse(fakeGh([],{status:200,body:{body:'\\u0060'}}).out).body.body,'\x60');
+ for(const status of [200,201,204,304,401,403,404,409,422,429,503]){
+  const body=status<300?payload:{message:'Not Found'};
+  const response=await ghTransport(async args=>fakeGh(args,{status,body}))('GET','/repos/a/b/issues/1');
+  assert.equal(response.status,status);
+  assert.deepEqual(response.body,[204,304,403,404].includes(status)?null:body);
+ }
+ const protection=await ghTransport(async args=>fakeGh(args,{status:404,body:{message:'Branch not protected'}}))('GET','/repos/a/b/branches/main/protection');
+ assert.equal(protection.body.message,'Branch not protected');
+ const request=ghTransport(async args=>fakeGh(args,{status:200,body:{body:'x'.repeat(262144)}}));
+ await assert.rejects(request('GET','/repos/a/b/issues/1'),/issue read.*oversized.*262144/);
+ assert.throws(()=>parseResponse('HTTP/2 200 OK\nContent-Encoding: gzip\n\nbad'),/Invalid compressed/);
+ const backend=createBackend({execute:async args=>{
+  const url=new URL(args[7],'https://api.github.com');
+  assert.equal(url.searchParams.get('per_page'),'10');
+  return fakeGh(args,{status:200,body:url.searchParams.get('page')==='1'?Array(10).fill(payload):[]});
+ }});
+ assert.equal((await backend.list('/repos/a/b/pulls?state=open')).length,10);
+});
 await test('batch resume catches up two persisted behind PRs against successive real tips',async()=>{
  const fs=require('node:fs'),path=require('node:path'),{execFileSync}=require('node:child_process');
  const github=require('../container/cx-workflow-github.cjs'),entry=require.resolve('../container/cx-workflow');
@@ -941,7 +981,7 @@ await test('runtime resumes an async merge across a forced stale transport write
  f.world.async='pending';fs.writeFileSync(process.env.CX_TEST_GITHUB_WORLD,JSON.stringify({...f.world,saves:[]}));
  const fixturePath=__filename;
  fs.writeFileSync(path.join(bin,'gh'),String.raw`#!/usr/bin/env node
-const fs=require('node:fs'),path=require('node:path'),{fixture}=require(${JSON.stringify(fixturePath)});
+const fs=require('node:fs'),path=require('node:path'),{fixture,printGh}=require(${JSON.stringify(fixturePath)});
 const file=process.env.CX_TEST_GITHUB_WORLD,control=process.env.CX_TEST_GITHUB_CONTROL;
 const marker=name=>path.join(control,name);let input='';
 process.stdin.on('data',x=>input+=x);process.stdin.on('end',async()=>{
@@ -964,7 +1004,7 @@ process.stdin.on('data',x=>input+=x);process.stdin.on('end',async()=>{
  }
  const temporary=file+'.'+process.pid+'.tmp';fs.writeFileSync(temporary,JSON.stringify(f.world));fs.renameSync(temporary,file);
  if(barrier)fs.writeFileSync(marker('stale-write'),JSON.stringify({merged:f.world.merged}));
- process.stdout.write('HTTP/2.0 '+result.status+' Fixture\r\nContent-Type: application/json\r\n\r\n'+JSON.stringify(result.body));process.exitCode=result.status>=400?1:0;
+ printGh(args,result);
 });`,{mode:0o700});
  fs.writeFileSync(path.join(bin,'codex'),String.raw`#!/usr/bin/env node
 const fs=require('node:fs');let input='';process.stdin.on('data',x=>input+=x);process.stdin.on('end',()=>{fs.appendFileSync(process.env.CX_TEST_NATIVE_CALLS,input+'\n');console.log(JSON.stringify({type:'thread.started',thread_id:${JSON.stringify(uuid)}}));console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:JSON.stringify({action:'approve',head:${JSON.stringify(head)},summary:'Exact head accepted',feedback:'',completeIssue:true})}}));});`,{mode:0o700});

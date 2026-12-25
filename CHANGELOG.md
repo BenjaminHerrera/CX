@@ -5,6 +5,8 @@
 Planned for v2.4.0 (CX-25 issue workflows). The version and release heading are set
 during owner-authorized release preparation.
 
+- Preserve GitHub error statuses during first pushes and permission checks,
+  and use smaller pages for workflow and watch requests.
 - Catch up workflow PRs using the current base branch tip when GitHub
   reports an older PR base or marks the branch behind.
 - Confirm GitHub comments by ID and recover lost replies or older briefs

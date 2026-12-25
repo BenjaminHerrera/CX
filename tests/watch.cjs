@@ -120,6 +120,8 @@ test('GitHub HTTP 404 explains token visibility, HTTP 304 and rate limits are re
     const base = await server(t, (req, res) => {
         calls++;
         if (req.url.startsWith('/repos/')) return res.writeHead(404).end();
+        if (req.url === '/secondary') return res.writeHead(403).end('{"message":"Secondary rate limit"}');
+        if (req.url === '/empty') return res.writeHead(204).end();
         if (req.url === '/limit') return res.writeHead(429, {'Retry-After': '1'}).end();
         if (req.headers['if-none-match'] === '"abc"') return res.writeHead(304).end();
         res.writeHead(200, {ETag: '"abc"'}).end('{"ok":true}');
@@ -132,6 +134,9 @@ test('GitHub HTTP 404 explains token visibility, HTTP 304 and rate limits are re
     const api = new GitHubAPI(token, base, () => {}, new AbortController().signal);
     assert.deepEqual((await api.get('/etag')).data, {ok: true});
     assert.deepEqual((await api.get('/etag')).data, {ok: true});
+    assert.equal((await api.get('/empty')).data, null);
+    const limited = new GitHubAPI(token, base, () => {}, new AbortController().signal);
+    await assert.rejects(limited.get('/secondary', {optional:true}), error => error.retry && error.delay > 0);
     await assert.rejects(api.get('/limit'), error => error.retry && error.delay > 0);
     const before = calls;
     await assert.rejects(api.get('/etag'), /rate limit/);
