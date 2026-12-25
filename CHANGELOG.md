@@ -2,6 +2,17 @@
 
 # 📜 Changelog
 
+<a id="241"></a>
+
+## 📦 2.4.1 — 2026-12-25
+
+### 🐛 Fixed
+
+- An issue workflow no longer stops when a reviewer or coordinator puts its answer
+  in a code block. This happened with Claude. If a workflow stopped with *is not
+  valid JSON*, upgrade, then run `cx workflows recover ID --reconciled` and
+  `cx workflows resume ID`.
+
 <a id="240"></a>
 
 ## 🚀 2.4.0 — 2026-12-25
