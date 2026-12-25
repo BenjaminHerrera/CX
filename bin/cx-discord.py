@@ -31,8 +31,8 @@ USAGE = '''Usage: cx discord COMMAND
   projects                  List the allowed projects
   logs                      Show the last messages of the service'''
 # Manage Channels, View, Send, Embed, Attach, History, Manage Threads, Create
-# Public Threads, Send in Threads, Manage Roles (for the private category)
-PERMISSIONS = sum(1 << bit for bit in (4, 10, 11, 14, 15, 16, 28, 34, 35, 38))
+# Public Threads, Send in Threads
+PERMISSIONS = sum(1 << bit for bit in (4, 10, 11, 14, 15, 16, 34, 35, 38))
 
 
 class Problem(Exception):
@@ -400,6 +400,7 @@ async def serve(where, data_home):
 
 def run(where, arguments, data_home):
     """The service itself. start and systemd call this."""
+    os.umask(0o077)
     where['root'].mkdir(mode=0o700, parents=True, exist_ok=True)
     lock = open(os.open(where['lock'], os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600), 'w')
     try:
