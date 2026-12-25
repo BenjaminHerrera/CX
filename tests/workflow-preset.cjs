@@ -941,7 +941,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
     assert.deepEqual(parseIssue(['33','--authorize','--approve-sensitive-path','auth.ts',
       '--approve-sensitive-path','ssh_config']).approvedSensitivePaths,['auth.ts','ssh_config']);
     // Recompute risk after a later commit adds sensitive files to an approved change.
-    const riskState = {id:'fixture',worktree:dir,base:head,brief:{approvedSensitivePaths:['auth.ts']},
+    const riskState = {id:'fixture',worktree:dir,base:git('rev-parse','HEAD'),brief:{approvedSensitivePaths:['auth.ts']},
       preset:{plan:{sources:{}}}};
     fs.writeFileSync(dir+'/auth.ts','test');
     git('add','auth.ts');
