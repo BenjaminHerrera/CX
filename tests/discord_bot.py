@@ -232,6 +232,7 @@ class Conversations(Case):
         await self.quiet(bot, channel)
         self.discord.write(channel, 'slow work')
         await self.until(lambda: any('sleep 60' in t for t in self.discord.texts(channel)))
+        self.assertRegex(self.find(channel, 'sleep 60')['content'], r'^⏳ Working · started <t:\d+:R>\n> sleep 60$')
         self.discord.write(channel, 'also check this')
         await self.until(lambda: self.lines('steered') == ['also check this'])
         self.discord.press(channel, 'stop:' + channel)
@@ -680,6 +681,8 @@ class Restarts(Case):
         self.assertEqual(set(bot.store.state['channels']), {two})
         self.assertTrue(self.find(two, 'outcome is unknown'))
 
+
+class Endings(Case):
     async def test_the_launcher_keeps_the_lock_when_the_bot_dies(self):
         for agent in ('claude', 'codex'):
             environment = dict(PATH=os.environ['PATH'], HOME=str(self.home), CX_TEST_HOME=str(self.home))
@@ -886,6 +889,8 @@ class Menu(Case):
         self.discord.press(menu, 'menu:open', ['claude:' + self.ONE])
         channel = await self.until(lambda: next(iter(bot.store.state['channels']), None))
         await self.until(lambda: any('message 29' in t for t in self.discord.texts(channel)))
+        boxes = [m['embeds'][0] for m in self.discord.messages[channel] if m.get('embeds')]
+        self.assertTrue(boxes and all(set(box) == {'description', 'color'} for box in boxes))  # Copies stand out.
         history = '\n'.join(self.discord.texts(channel))
         self.assertIn('message 10\n', history + '\n')
         self.assertNotIn('message 9\n', history + '\n')
@@ -1223,9 +1228,14 @@ class Menu(Case):
         item = dict(id=identity, shortId=identity[:8], task='issue-42', state='running', running=True, worker='implementer', elapsedSeconds=65, pr=7, lastCheck='pass')
         (self.home / 'workflows.json').write_text(json.dumps([item]))
         await bot.poll_workflows()
-        card = next(m for m in self.discord.messages[channel] if m.get('embeds'))
+        card = next(m for m in self.discord.messages[channel] if m.get('embeds') and m['embeds'][0].get('title'))
         self.assertIn('Issue #42', card['embeds'][0]['title'])
         self.assertIn('Writing the change', card['embeds'][0]['description'])
+        self.assertRegex(json.dumps(card['embeds']), r'"Started", "value": "<t:\d+:R>"')  # Discord counts it up.
+        edits = len(self.discord.requests)
+        (self.home / 'workflows.json').write_text(json.dumps([dict(item, elapsedSeconds=130)]))
+        await bot.poll_workflows()
+        self.assertFalse(any(method == 'PATCH' for method, _, _ in self.discord.requests[edits:]))
         self.assertIn('[#7](https://github.com/owner/demo.app/pull/7)', json.dumps(card['embeds']))
         self.discord.press(channel, 'flow:pause:' + identity)
         await self.until(lambda: any(c[1] == 'pause' for c in self.lines('workflow-commands')))

@@ -78,6 +78,11 @@ def modal(identity, title, fields):
         for name, label, long, required, limit, value, hint in fields]))
 
 
+def copy_box(content):
+    """A gray box marks what was said elsewhere: in a form, on the computer, or earlier."""
+    return dict(description=content[:4000], color=GREY)
+
+
 def workflow_words(item):
     """What a workflow does now, in words that need no knowledge of its states."""
     state, worker = item['state'], item.get('worker')
@@ -202,7 +207,7 @@ class Talk:
         self.inputs, self.events = asyncio.Queue(), asyncio.Queue()
         self.started = None
         self.steps, self.turn = [], secrets.token_hex(4)
-        self.status_shown = ''
+        self.status_shown = None
         self.status_at = 0.0
         self.held = None
         self.spoke = False
@@ -369,7 +374,7 @@ class Talk:
         self.bot.store.audit('prompt', self.bot.owner, channel=self.channel, message=identity, characters=len(content), images=len(images))
         if entry.pop('echo', False):  # Discord does not show what was typed in a form.
             self.bot.store.save()
-            await self.say('🧑 **You**\n' + text.split(content, 1900)[0], silent=True)
+            await self.bot.post(self.channel, '', embeds=[copy_box('🧑 **You**\n' + text.split(content, 3500)[0])], silent=True, forever=True)
         await self.prompt(identity, content, images)
 
     async def prompt(self, identity, content, images):
@@ -581,11 +586,12 @@ class Talk:
     def _status(self):
         waiting = bool(self.driver and self.driver.asks)
         step = self.steps[-1][1] if self.steps else ''
-        content = ('🟡 Waiting for your answer' if waiting else '⏳ Working') + ' · ' + text.duration(time.time() - self.started)
+        # Discord counts this time up on the phone, without another update from here.
+        content = ('🟡 Waiting for your answer' if waiting else '⏳ Working') + f' · started <t:{int(self.started)}:R>'
         if step and not waiting:
             content += '\n> ' + text.escape(redact(step, self.bot.secrets))
         self.bot.remember_steps(self.turn, self.steps)
-        self.status_shown, self.status_at = step, time.monotonic()
+        self.status_shown, self.status_at = (step, waiting), time.monotonic()
         return content, [row(button('Stop', 'stop:' + self.channel, 4), *([button('Details', 'details:' + self.turn)] if self.steps else []))]
 
     async def _new_status(self):
@@ -602,15 +608,15 @@ class Talk:
         message = self.record.get('status')
         if not self.started or not message:
             return
+        await self.type()
         # Quick for the first steps, slower for long work, to stay below the limits.
         pause = 3 if time.time() - self.started < 60 else 10
-        step = self.steps[-1][1] if self.steps else ''
-        if not force and time.monotonic() - self.status_at < (pause if step != self.status_shown else 15):
+        shown = (self.steps[-1][1] if self.steps else '', bool(self.driver and self.driver.asks))
+        if shown == self.status_shown or not force and time.monotonic() - self.status_at < pause:
             return
         content, controls = self._status()
         with contextlib.suppress(DiscordError, Uncertain, RateLimited, ConnectionError):
             await self.bot.edit(self.channel, message, content, controls)
-        await self.type()
 
     async def _final_status(self, final, elapsed):
         message = self.record.pop('status', None)
@@ -755,7 +761,8 @@ class Bot:
                 if (str((message.get('author') or {}).get('id')) == self.user and sent_at(message['id']) > began - 5
                         and (message.get('content') or '').strip() == content.strip()
                         and len(message.get('attachments') or []) == len(files or ())
-                        and [item.get('title') for item in message.get('embeds') or []] == [item.get('title') for item in embeds]):
+                        and [(item.get('title'), (item.get('description') or '').strip()) for item in message.get('embeds') or []]
+                        == [(item.get('title'), (item.get('description') or '').strip()) for item in embeds]):
                     return message
             return None
 
@@ -1242,21 +1249,24 @@ class Bot:
     async def show_messages(self, channel, rows, posted=lambda at: None):
         """Several short messages share one post, so that a revival stays quick."""
         batch, last = '', 0
+
+        async def flush():
+            await self.post(channel, '', embeds=[copy_box(batch)], silent=True)
+            posted(last)
+
         for item in rows:
             when = f' · <t:{int(item["at"])}:f>' if item.get('at') else ''
             body = text.convert(redact(item['text'], self.secrets))[0]
             if len(body) > 1200 or item.get('cut'):
                 body = text.split(body, 1200)[0] + ' …'
             entry = ('🧑 **You**' if item['role'] == 'user' else '🤖 **Assistant**') + when + '\n' + body
-            if batch and len(batch) + len(entry) > 1900:
-                await self.post(channel, batch, silent=True)
-                posted(last)
+            if batch and len(batch) + len(entry) > 3500:
+                await flush()
                 batch = ''
             batch += ('\n\n' if batch else '') + entry
             last = item.get('at') or last
         if batch:
-            await self.post(channel, batch, silent=True)
-            posted(last)
+            await flush()
 
     async def catch_up(self, channel, since=None, title='💻 **Continued on your computer:**'):
         """Show what was added since Discord last showed this conversation."""
@@ -1536,7 +1546,7 @@ class Bot:
             await self.start_workflow(act, record, int(act.options()['issue']))
 
     def summary(self):
-        lines = [f'{MARK[talk.state()]} <#{channel}>' + (f' · {text.duration(time.time() - talk.started)}' if talk.started else '')
+        lines = [f'{MARK[talk.state()]} <#{channel}>' + (f' · started <t:{int(talk.started)}:R>' if talk.started else '')
                  for channel, talk in self.talks.items() if talk.busy]
         lines += [f'🤖 {text.escape(text.plain(item["task"], 80))} · {workflow_words(item)}' for item in self.workflows if item.get('running')]
         return '\n'.join(lines)[:1900] or 'Nothing is running.'
@@ -2039,11 +2049,16 @@ class Bot:
             rounds = report.get('rounds') or 1
             lines.append(f'Merged as `{report["mergeSha"][:7]}` after {rounds} round' + ('s' if rounds != 1 else ''))
         body = '\n'.join(lines)
-        key = json.dumps([state, body, item.get('pr'), item.get('lastCheck'), int(item.get('elapsedSeconds') or 0) // 60 if not finished else 0])
+        seconds = item.get('elapsedSeconds') or 0
+        if item.get('running'):  # Keep one start time, so that it does not jump by a second.
+            card.setdefault('since', int(time.time() - seconds))
+        else:
+            card.pop('since', None)
+        key = json.dumps([state, body, item.get('pr'), item.get('lastCheck'), card.get('since')])
         if card.get('shown') == key:
             return
         fields = [dict(name='Project', value=text.escape(self.project_name(item['path'])), inline=True),
-                  dict(name='Time', value=text.duration(item.get('elapsedSeconds') or 0), inline=True)]
+                  dict(name='Started', value=f'<t:{card["since"]}:R>', inline=True) if card.get('since') else dict(name='Time', value=text.duration(seconds), inline=True)]
         if item.get('pr'):
             origin = await self.origin(item['path'])
             fields.append(dict(name='Pull request', value=f'[#{item["pr"]}]({origin}/pull/{item["pr"]})' if origin else f'#{item["pr"]}', inline=True))

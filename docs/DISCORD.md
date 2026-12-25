@@ -115,6 +115,9 @@ its work.
   within 10 seconds, CX ends it. Your next message starts it again.
 - **Notifications.** Discord notifies you about the final reply, a question or an
   error. Everything else is silent.
+- **Gray boxes.** A gray box is a copy of something that was said elsewhere: in the
+  **New** form, on your computer, or earlier in the conversation. Everything else is
+  live.
 - **Questions.** Tap an answer or type your own. Each button works once.
 - **Long output.** Long code blocks and very long replies arrive as files.
 - **Agents.** Each agent of the assistant works in its own thread.

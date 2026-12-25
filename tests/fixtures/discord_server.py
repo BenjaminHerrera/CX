@@ -264,7 +264,8 @@ class Discord:
         return self.interact(2, dict(name=name, options=[dict(name=k, type=3, value=v) for k, v in options.items()]), channel)
 
     def texts(self, channel):
-        return [m.get('content') or '' for m in self.messages.get(channel, [])]
+        """What each message shows. Copies of earlier messages are in an embed without a title."""
+        return [m.get('content') or '\n'.join(e.get('description') or '' for e in m.get('embeds') or [] if not e.get('title')) for m in self.messages.get(channel, [])]
 
     def buttons(self, message):
         return [item for line in message.get('components') or [] for item in line['components']]
