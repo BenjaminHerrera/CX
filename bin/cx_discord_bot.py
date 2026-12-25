@@ -30,6 +30,7 @@ EXPIRY = 7 * 86400
 SLOTS = 48                 # 50 channels per category, minus the menu and one spare
 IDLE_CLOSE = 600
 STOP_WAIT = 10             # Then the assistant is ended
+LOOK = 5                   # How soon work on the computer appears
 PATIENCE = 45              # For posts that somebody waits for
 STUCK = 300                # Then a post that only gets server errors is given up
 NONCE_VALID = 60           # Discord recognizes a repeated post for a few minutes
@@ -885,8 +886,15 @@ class Bot:
                 self.spawn(self.catch_up(channel))
         self.menu_changed()
 
-    def used_elsewhere(self, record):
-        """Whether a terminal may have continued a conversation since Discord last showed it."""
+    def used_elsewhere(self, record, closed=False):
+        """Whether a terminal may have continued a conversation since Discord last showed it.
+
+        closed: only count terminals that surely had it open and have ended.
+        """
+        if closed:
+            return 'behind' in record or any(
+                item['agent'] == record['agent'] and item['conversation'] == record['id'] and item['known'] and not item['running']
+                and item['until'] >= record.get('shown', 0) for item in launches(self.data_home / 'conversations'))
         if 'behind' in record:
             return True
         last = ConversationFile(self.data_home, record['agent'], record['id']).read()
@@ -2110,12 +2118,29 @@ class Bot:
                 self.log('removed a channel after a week without use')
                 await self.remove_channel(channel)
 
+    async def look_for_work(self):
+        """Show what was done on the computer soon after its terminal was closed."""
+        for channel, record in list(self.store.state['channels'].items()):
+            talk = self.talks.get(channel)
+            if not talk or talk.driver or talk.opening.locked() or not record.get('id') or not self.used_elsewhere(record, closed=True):
+                continue
+            if not ConversationFile(self.data_home, record['agent'], record['id']).locked():
+                await self.catch_up(channel)
+                self.spawn(self.refresh())  # Its time and title may have changed too.
+
+    async def look_loop(self):
+        await self.ready.wait()
+        while True:
+            await asyncio.sleep(LOOK)
+            try:
+                await self.look_for_work()
+            except (DriverError, DiscordError, RateLimited, Uncertain, ConnectionError, OSError) as error:
+                self.log(f'work on the computer not shown yet: {type(error).__name__}')
+
     async def sweep_loop(self):
         await self.ready.wait()
-        ticks = 0
         while True:
             await asyncio.sleep(30)
-            ticks += 1
             self.spawn(self.sweep())
             if time.time() - self.listed > 300:
                 self.spawn(self.refresh())

@@ -978,6 +978,23 @@ class Menu(Case):
         self.assertLess(shown, texts.index('Echo: and now?'))
         self.assertFalse(any(t.endswith('\nold') for t in texts))
 
+    async def test_closing_a_terminal_shows_its_work(self):
+        bot = await self.begin()
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        identity, now = bot.store.state['channels'][channel]['id'], int(time.time())
+        self.assertTrue(await bot.release('claude', identity))
+        terminal = self.launch(started=now, conversation=identity)
+        (self.home / 'messages.json').write_text(json.dumps([dict(id='1', role='user', text='typed at the desk', at=now + 1)]))
+        bot.store.state['channels'][channel]['shown'] = now
+        await bot.look_for_work()  # Still open: nothing yet.
+        self.assertFalse(self.find(channel, 'Continued on your computer'))
+        self.launch(*terminal, ended=now + 2, conversation=identity)
+        await bot.look_for_work()
+        await bot.look_for_work()
+        texts = '\n'.join(self.discord.texts(channel))
+        self.assertEqual([texts.count('typed at the desk'), texts.count('Continued on your computer')], [1, 1])
+
     async def test_messages_from_the_computer_appear_once(self):
         bot = await self.begin()
         channel = await self.talk(bot)

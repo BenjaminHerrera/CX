@@ -156,8 +156,8 @@ A conversation is open in one place at a time.
   closes it if it is idle or waits for your answer. While the assistant works, CX
   refuses to open it.
 
-The channel shows what you added on the computer, at the latest when you write the
-next message there.
+The channel shows what you added on the computer a few seconds after you close the
+terminal.
 
 Inside a terminal you can switch to another conversation, for example with `/resume`.
 CX cannot see which one. If a conversation changed while such a terminal was
