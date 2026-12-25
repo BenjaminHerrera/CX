@@ -1,4 +1,4 @@
-# Community conduct
+# 🤝 Code of Conduct
 
 Treat contributors and users respectfully. Keep feedback specific, constructive,
 and relevant. Welcome questions and differing experience levels. Do not harass,

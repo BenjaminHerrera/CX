@@ -1,8 +1,10 @@
-# System map and access model
+# 🧱 Architecture and Access Model
 
 [Handbook home](README.md) · [Workspace walkthrough](WORKSPACES.md) · [Session walkthrough](SESSIONS.md)
 
-## Package layout
+<a id="package-layout"></a>
+
+## 📁 Package Layout
 
 ```text
 cx package/
@@ -34,7 +36,9 @@ That launcher resolves its real path. `program/config` links to the preserved
 `PREFIX/share/cx/config`, so upgrades replace code independently of settings.
 Portable mode reaches the same launcher through the top-level `cx` wrapper.
 
-## Account Adapters and Shared History
+<a id="account-adapters-and-shared-history"></a>
+
+## 👤 Account Adapters and Shared History
 
 `bin/cx-accounts.sh` owns host metadata, combined CLI/account selection, and
 selected-profile/history mounts. `container/cx-agent` contains the two built-in
@@ -77,7 +81,9 @@ concurrency contract and live-check limitations. Both adapters share SSH/MCP;
 the [CX-2 record](CX2-VALIDATION.md) retains its implementation-time validation.
 Native configuration and ownership checks remain in force.
 
-## Agent-Neutral SSH Launch
+<a id="agent-neutral-ssh-launch"></a>
+
+## 🌐 SSH Launch
 
 The host adapter module `bin/cx_agent.py` builds CLI-specific session overrides;
 the supervisor retains PTYs, filesystem lifecycle and command ownership only.
@@ -96,7 +102,9 @@ Both assistants reuse command tracking, cancellation and Slurm readiness matchin
 The assistant bar shows the selected CLI/account. See [validation](CX2-VALIDATION.md)
 for open live integration gates; fixtures do not prove live terminal or site parity.
 
-## Session data flow
+<a id="session-data-flow"></a>
+
+## 🔄 Session Data Flow
 
 `cx sessions remove ID` starts a separate, network-disabled Node utility in the
 existing image. The host mounts `cx-sessions.mjs` and its app-server client
@@ -133,7 +141,9 @@ ripgrep, jq, curl, SSH client tools, bubblewrap, Bash, and tini. It does not
 include a complete Python or application development environment. Optional
 SSH supervision runs on the host; development environments live in `/cx-env`.
 
-## Mounts and persistence
+<a id="mounts-and-persistence"></a>
+
+## 💾 Mounts and Persistence
 
 | Container path | Source | Behavior |
 |---|---|---|
@@ -184,7 +194,9 @@ that location and its masks. A standalone file bind mount exposes only that
 file, supports in-place writes, and cannot be removed or replaced by rename
 at its container mountpoint. Canonical credential paths are rejected.
 
-## SSH supervision and remote mounts
+<a id="ssh-supervision-and-remote-mounts"></a>
+
+## 🌐 SSH Supervision and Remote Mounts
 
 The Python 3.11+ supervisor owns separate PTYs for host OpenSSH and the
 Docker/Codex launcher. Keyboard input reaches only the selected terminal.
@@ -253,7 +265,9 @@ supervisor attempts unmounting after the local session stops. Failed unmounts
 retain the temporary directory rather than recursively traversing a live
 remote filesystem. See [SSH usage](USAGE.md#work-through-ssh) for recovery.
 
-## Instructions and configuration
+<a id="instructions-and-configuration"></a>
+
+## 🔧 Instructions and Configuration
 
 Normal launches mount the package's `config.toml` as system configuration.
 SSH launches read its `developer_instructions` and append session details
@@ -267,7 +281,9 @@ The container entrypoint selects the persistent environment before starting
 Codex or a shell. `cx --shell` performs environment setup but does not start
 Codex or inject developer instructions.
 
-## Access boundaries
+<a id="access-boundaries"></a>
+
+## 🔒 Access Boundaries
 
 Docker is the local outer boundary. Codex runs with `--sandbox danger-full-access`
 inside it and can modify the shared writable files, credentials, and local
@@ -297,7 +313,9 @@ Release packaging uses an explicit source list. It excludes credentials,
 runtime data, environments, and caches. Never distribute a used portable
 bundle wholesale; its private `data/` can contain tokens and project data.
 
-## Background Watch Transport
+<a id="background-watch-transport"></a>
+
+## 👀 Background Watch Transport
 
 Assistant launches with host Python and OpenSSH run through
 `bin/cx-watch-launch.py`, which mounts a private `/cx-watch-host` socket.
@@ -307,7 +325,9 @@ credentials on the host. Local CX sessions can use this transport too.
 The launcher closes active watch connections when the container exits.
 The SSH bridge's existing watch endpoint remains available for older clients.
 
-## SSH MCP adapter (1.2.0)
+<a id="ssh-mcp-adapter-120"></a>
+
+## 🌐 SSH Adapter
 
 Codex starts a container-local Node stdio MCP adapter, which forwards requests
 to the same private Unix socket as cx-remote. Dependencies are pinned and
@@ -324,7 +344,9 @@ Disconnect reports unknown outcome without inventing an exit code or retrying.
 MCP disconnect does not terminate work. Manual SSH output is excluded from
 recorded results. Records disappear when the bridge exits.
 
-## Interactive compute sessions (1.2.1)
+<a id="interactive-compute-sessions-121"></a>
+
+## 📅 Interactive Compute Sessions
 
 An explicitly requested cpu/gpu invocation creates a random rendezvous file in
 the SSH alias's configured shared directory (`interactive/`) before starting
@@ -350,7 +372,9 @@ outer function removes its rendezvous file on normal return; interrupted or
 disconnected sessions can leave stale files requiring manual cleanup.
 
 
-## Named Session Menu
+<a id="named-session-menu"></a>
+
+## 💬 Session Menu
 
 Managed interactive local sessions run under a host PTY supervisor; local mode
 reuses the saved-screen/input classes but never starts SSH. SSH mode keeps the
@@ -396,7 +420,9 @@ traversal under root ownership without granting session-user writes. No
 credential or bridge-socket permissions are broadened.
 
 
-## Issue Workflow Runtime
+<a id="issue-workflow-runtime"></a>
+
+## 🤖 Issue Workflow Runtime
 
 The batch dispatcher holds a kernel file lock on the batch directory's
 consumer lock file. It owns the plan and launch reservations. Each child
@@ -423,7 +449,9 @@ recorded launcher by ancestry, process group or session. Each is re-verified
 before it is signalled. Abandonment requires proof that the whole native
 generation is gone. See [the workflow guide](WORKFLOWS.md).
 
-## Workflow Session Ownership and Host Handoff
+<a id="workflow-session-ownership-and-host-handoff"></a>
+
+## 🤖 Workflow Ownership and Host Handoff
 
 The opt-in Codex native worker backend resumes the issue coordinator for an
 implementation dispatch turn. A workflow/action-specific PreToolUse declaration

@@ -1,4 +1,4 @@
-# Development guide
+# 💻 Development Guide
 
 Read [CONTRIBUTING.md](../CONTRIBUTING.md) for issue and PR processes, then use
 [architecture](ARCHITECTURE.md) to understand persistence and access boundaries.
@@ -7,7 +7,9 @@ The multi-CLI and session-menu integration has merged into `main`. Start new
 branches from the current `origin/main` and target PRs at `main`. The
 [v2 record](V2.md) explains the historical scope and integration decisions.
 
-## Local setup
+<a id="local-setup"></a>
+
+## 🚀 Local Setup
 
 Use a Linux/WSL2 checkout with Bash 4+, GNU coreutils, Git, Node.js 24/npm, and
 Python 3.11+. Docker is needed for image/runtime checks, not offline suites.
@@ -34,7 +36,9 @@ To try the source launcher on a Docker host, use `./bin/cx --build`, then
 entry point and selects private bundle-local `data/`; choose a project outside
 that bundle. Do not use real credentials for automated tests.
 
-## CLI Account Development
+<a id="cli-account-development"></a>
+
+## 👤 Account Development
 
 Read [accounts and native history](ACCOUNTS.md) before changing selection, auth or
 storage seams. `tests/accounts.mjs` uses fake CLIs and a PTY for picker/filtering,
@@ -85,7 +89,9 @@ with temporary homes and no provider login or model requests. Codex's
 [materialization pipeline](https://github.com/openai/codex/blob/rust-v0.169.0/codex-rs/thread-store/src/local/thread_history_materialization.rs)
 rebuilds these projections from durable rollout records.
 
-## Component map
+<a id="component-map"></a>
+
+## 🧱 Component Map
 
 | Files | Responsibility |
 |---|---|
@@ -99,7 +105,9 @@ rebuilds these projections from durable rollout records.
 | `config/config.toml` | Default Codex developer instructions |
 | `install.sh`, `uninstall.sh`, `scripts/package.sh` | Managed installation, removal, source archives |
 
-## Choosing validation
+<a id="choosing-validation"></a>
+
+## 🧪 Choose the Right Checks
 
 `node tests/workflow.cjs`, `python3 -B tests/workflow_sessions.py` and
 `python3 -B tests/session_menu.py` cover the Sessions brief-revision boundary:
@@ -179,7 +187,9 @@ and its [validation limits](CX25-VALIDATION.md).
 The [maintenance guide](MAINTAINING.md) explains coverage and live checklists.
 A skipped test is not a pass. Record the environment and limits of validation.
 
-## Compatibility and failure behavior
+<a id="compatibility-and-failure-behavior"></a>
+
+## 🔒 Compatibility and Failure Behavior
 
 Preserve installed and portable paths, saved settings, and local operation
 without SSH dependencies. Do not silently weaken mounts or copy credentials
@@ -190,7 +200,9 @@ Poll tracked IDs after timeouts; never replay uncertain commands through another
 transport. Readiness must match the Slurm job ID and startup token; check the
 physical hostname separately. Remote mounts stay on the initial login host.
 
-## GitHub titles and names
+<a id="github-titles-and-names"></a>
+
+## 📄 GitHub Titles and Names
 
 Use standard English title case for human-facing GitHub issue and pull request
 titles, rule/ruleset names, workflow and job display names, and release titles.
@@ -210,7 +222,9 @@ renaming a workflow/job or ruleset, update matching required-check contexts,
 setup-script lookups, examples, and documentation together. Do not rename
 existing GitHub objects solely as part of an unrelated change.
 
-## Documentation and releases
+<a id="documentation-and-releases"></a>
+
+## 📚 Documentation and Releases
 
 Keep examples generic; site-specific functions and scheduler policy belong to
 the server. Document new options in help and `docs/USAGE.md`, setup changes in
@@ -220,7 +234,9 @@ references only when preparing a requested release. Follow the
 [release checklist](GITHUB.md#release-checklist); never publish a used portable bundle.
 
 
-## Session Menu Development
+<a id="session-menu-development"></a>
+
+## 💬 Session Menu Development
 
 `bin/cx_sessions.py` owns the menu model, saved pane, keyboard actions and bounded
 asynchronous worker. `bin/cx-session-supervisor.py` reuses the PTY/screen plumbing
@@ -259,7 +275,9 @@ key isolation, filter/sort/density changes and narrow layouts in session_menu.py
 and native request/source filtering in session-menu.mjs. Native helper mutations
 retain exact IDs even when the visible list is filtered.
 
-## MCP Image Startup Checks
+<a id="mcp-image-startup-checks"></a>
+
+## 🌐 SSH Adapter Startup Checks
 
 `container/cx-mcp-check.mjs` uses Node built-ins to start the installed server,
 initialize MCP and list the required tools within five seconds. The host
@@ -296,7 +314,9 @@ diagnostic with native binaries and loopback providers. The fixture exercises
 both providers and uses synthetic credentials with disposable history.
 
 
-## Issue Workflow Checks
+<a id="issue-workflow-checks"></a>
+
+## 🤖 Issue Workflow Checks
 
 `node tests/workflow-native-spawn.cjs` covers the opt-in Codex native dispatch
 guard, exact durable consumption, bounded invocation trust composition, native
@@ -338,7 +358,9 @@ delivery boundaries, explicitly recovered, and checked for stable event identity
 one resumed handoff, stopped pause/cancel and exact child cleanup. No live provider,
 GitHub, SSH or Docker transport is used.
 
-## Optional Live GitHub Read Check
+<a id="optional-live-github-read-check"></a>
+
+## 🧪 Optional Live GitHub Read Check
 
 On a Docker host, build the current image with `./bin/cx --build`. Export a
 read-only `GH_TOKEN` for a repository you maintain, with access to contents,

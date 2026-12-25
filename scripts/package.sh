@@ -22,7 +22,7 @@ files=(
     docs/assets/banner.svg docs/README.md docs/DEVELOPMENT.md docs/GITHUB.md docs/V2.md
     docs/GETTING-STARTED.md docs/SESSIONS.md docs/WORKSPACES.md docs/SSH.md
     docs/SLURM.md docs/IMPORTING.md docs/UPGRADING.md docs/TROUBLESHOOTING.md
-    docs/WATCH.md docs/WORKFLOWS.md docs/CX25-VALIDATION.md
+    docs/WATCH.md docs/WORKFLOWS.md docs/WORKFLOWS-REFERENCE.md docs/VALIDATION.md docs/CX25-VALIDATION.md
     scripts/docs.mjs
     .github/ISSUE_TEMPLATE/bug_report.yml .github/ISSUE_TEMPLATE/feature_request.yml
     .github/ISSUE_TEMPLATE/question.yml .github/ISSUE_TEMPLATE/config.yml
