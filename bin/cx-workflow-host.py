@@ -529,7 +529,7 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
             return 0
         batch = batch_command(workflow, operation)
         if batch is None:
-            raise ValueError('No workflow '+workflow+" in this project's registry; check the ID and run from, or pass, the project it was started in") from None
+            raise ValueError('No workflow '+workflow+" in this project's registry; check the ID and run from, or pass, the project it was started in. If it was started inside a CX session, use cx-workflow in a session of that project") from None
         if container_gone or (operation == 'revise' and resume):
             raise ValueError('Use batch recovery or revision without --container-gone or --resume')
         if not batch:

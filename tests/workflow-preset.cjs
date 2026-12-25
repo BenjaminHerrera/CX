@@ -274,6 +274,16 @@ require(${JSON.stringify(require.resolve('./preset-gh.cjs'))})(${JSON.stringify(
     assert.deepEqual(plan.allowed, []);
     assert.deepEqual(plan.checks.map(c => c.argv[0]), ['npm', 'bash', 'git']);
     await assert.rejects(discoverIssue(['33', '--authorize', '--project', dir, '--repo', 'other/repo']), /origin/);
+    {
+      const post=dir+'/leftover',saved=process.env.POST;process.env.POST=post;
+      fs.writeFileSync(post+'.sha','b'.repeat(40));
+      await assert.rejects(discoverIssue(args),/^Error: Branch \S+ already exists on GitHub\. .*delete the branch, then start issue #33 again$/);
+      fs.writeFileSync(post+'.pr','{}');
+      await assert.rejects(discoverIssue(args),/with open PR #34\. Merge or close the pull request and delete the branch/);
+      for(const end of ['.sha','.pr'])fs.unlinkSync(post+end);
+      assert.equal((await discoverIssue(args)).base,head);
+      if(saved===undefined)delete process.env.POST;else process.env.POST=saved;
+    }
     const {issueNotes} = require('../container/cx-workflow-issue.cjs');
     const prose = "Please don't merge; I'll review. Don't close this issue.\n```cx-workflow\nmaxRounds=4\n```";
     assert.throws(() => issueNotes('Wait for my approval before merging'), /manual review/);

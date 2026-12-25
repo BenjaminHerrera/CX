@@ -276,7 +276,7 @@ and use `srun` or your site's method. See
 |---|---|
 | The status is `blocked` or `waiting-for-user` | The workflow needs your decision. Read the reason in the details in Sessions, or with `cx workflows status ID /path/to/project` |
 | The status is `needs-recovery` | Do not start the work again. Check what was done, then follow [Issue Workflows](WORKFLOWS.md) |
-| `No workflow … in this project's registry` | Use the full ID, and run the command from the project where the workflow started |
+| `No workflow … in this project's registry` | Use the full ID, and run the command from the project where the workflow started. If a conversation started it, use `cx-workflow` in a session of that project |
 | The workflow stopped when you exited CX | CX pauses workflows that you started from a conversation. Resume them with `cx workflows resume ID /path/to/project` |
 
 <a id="ask-for-help"></a>

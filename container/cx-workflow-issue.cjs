@@ -225,6 +225,23 @@ async function discoverIssue(args, batch = false, inherited) {
     host: hostDefaults(), project: files.includes(config) ? readToml(read(config)) : {},
     processNotes: issueNotes(context.body), flags, owner});
   if (invocation.approvedSensitivePaths) plan.approvedSensitivePaths = invocation.approvedSensitivePaths;
+  // A leftover branch from an earlier run would stop this one at its first push.
+  const work = plan.github.branch;
+  let leftover = true;
+  try {
+    await backend.api('GET', root + '/git/ref/heads/' + encodeURIComponent(work));
+  } catch (error) {
+    if (error.status !== 404) throw error;
+    leftover = false;
+  }
+  if (leftover) {
+    const pulls = await backend.list(root + '/pulls?state=open&head=' +
+      encodeURIComponent(repository.split('/')[0] + ':' + work));
+    const open = pulls.filter(pull => pull.head?.ref === work).map(pull => 'PR #' + pull.number);
+    throw Error('Branch ' + work + ' already exists on GitHub' + (open.length ? ' with open ' + open.join(', ') : '') +
+      '. ' + (open.length ? 'Merge or close the pull request' : 'Check that nobody needs its commits') +
+      ' and delete the branch, then start issue #' + issue + ' again');
+  }
   if (batch && item.issue_dependencies_summary?.blocked_by) {
     const links = await backend.list(target + '/dependencies/blocked_by');
     context.blockers = links.filter(link => link.repository_url?.toLowerCase() ===
