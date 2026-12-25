@@ -1,3 +1,5 @@
+<a id="security-policy"></a>
+
 # 🔒 Security Policy
 
 <a id="reporting-vulnerabilities"></a>

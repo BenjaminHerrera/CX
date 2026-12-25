@@ -1,3 +1,5 @@
+<a id="community-conduct"></a>
+
 # 🤝 Code of Conduct
 
 Treat contributors and users respectfully. Keep feedback specific, constructive,

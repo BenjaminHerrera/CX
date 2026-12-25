@@ -1,3 +1,5 @@
+<a id="upgrade-and-back-up"></a>
+
 # 🔄 Upgrade and Back Up
 
 [Handbook home](README.md) · [Installation](INSTALL.md) · [Changelog](../CHANGELOG.md)

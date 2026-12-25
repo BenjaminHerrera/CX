@@ -1,3 +1,5 @@
+<a id="installation-and-distribution"></a>
+
 # 📦 Installation
 
 [Handbook home](README.md) · [Getting Started](GETTING-STARTED.md) · [Upgrade and Back Up](UPGRADING.md)
@@ -124,9 +126,10 @@ cd cx-2.4.0-portable
   logins, conversations and environments.
 - **You can move it** to another place or a compatible computer. Keep the file
   permissions. The Docker image is not part of the bundle, so build it again.
-- **Environments belong to a project path.** If you move the project itself, CX
-  starts a new environment for it. To use an environment on another computer,
-  export and recreate it with Micromamba.
+- **Environments follow the Git repository.** A project without a Git origin is
+  matched by its path instead, so it gets a new environment if you move it. To
+  use an environment on another computer, export and recreate it with
+  Micromamba.
 
 <a id="account-migration-and-image-rebuild"></a>
 <a id="build-options"></a>

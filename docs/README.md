@@ -1,3 +1,5 @@
+<a id="cx-user-handbook"></a>
+
 # 📚 CX User Handbook
 
 New to CX? Start with [Getting Started](GETTING-STARTED.md). The same guides are

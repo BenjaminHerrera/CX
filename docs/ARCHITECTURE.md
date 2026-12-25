@@ -1,3 +1,5 @@
+<a id="system-map-and-access-model"></a>
+
 # 🧱 Architecture and Access Model
 
 [Handbook home](README.md) · [Workspace walkthrough](WORKSPACES.md) · [Session walkthrough](SESSIONS.md)
