@@ -54,6 +54,7 @@ const REQUEST_CLASSES=[
   [/\/branches\/[^/]+$/,'branch','Contents: read'],
   [/\/commits\/[^/]+\/status(?:es)?$/,'commit-status','Commit statuses: read'],
   [/\/commits\/[^/]+\/check-runs$/,'check-runs','a classic token with repo scope or gh OAuth login; fine-grained tokens cannot call the Checks API'],
+  [/\/actions\/runs\/\d+\/jobs$/,'actions-jobs','Actions: read'],
   [/\/actions\/runs$/,'actions-runs','Actions: read'],
   [/\/git\/refs?\//,'git-ref','Contents: read'],
   [/\/pulls\/\d+\/(?:reviews|comments)$/,'pull-request-feedback','Pull requests: read'],
@@ -111,11 +112,47 @@ function createBackend({execute,git,save,journal,enqueue,redact=value=>value,req
     const active=rules.filter(r=>r.type==='required_status_checks').flatMap(r=>(r.parameters?.required_status_checks||[]).map(c=>({context:c.context,appId:c.integration_id>0?c.integration_id:null})));
     return [...new Map([...configured,...legacy,...active].map(c=>[JSON.stringify(c),c])).values()].sort((a,b)=>JSON.stringify(a).localeCompare(JSON.stringify(b)));
   }
+  async function actionsJobs(root,head,runs,required){
+    const latest=new Map(),jobs=[];
+    for(const run of runs){
+      if(run.head_sha!==head)throw Error('Actions run returned another head');
+      if(!['pull_request','push'].includes(run.event))continue;
+      if(!Number.isSafeInteger(run.id)||!Number.isSafeInteger(run.workflow_id))throw Error('Invalid Actions run identity');
+      const key=run.workflow_id+':'+run.event;
+      if(!latest.has(key)||latest.get(key).id<run.id)latest.set(key,run);
+    }
+    for(const run of latest.values()){
+      for(const job of await list(root+'/actions/runs/'+run.id+'/jobs?filter=latest','jobs')){
+        if(job.head_sha!==head||job.run_id!==run.id||!Number.isSafeInteger(job.id))
+          throw Error('Actions job does not match the exact head and run');
+        if(!required.some(check=>check.context===job.name))continue;
+        // Feed the same completed/pending observations to merge and failure counting.
+        const pending=['pending','queued','in_progress'].includes(job.status);
+        jobs.push({id:job.id,name:job.name,head_sha:head,app:{id:15368},
+          status:pending?job.status:'completed',started_at:job.started_at,completed_at:job.completed_at,
+          conclusion:pending?null:job.status==='completed'&&job.conclusion==='success'?'success':'failure'});
+      }
+    }
+    return jobs;
+  }
   async function checks(state,head,required){
     const root=base(state);const status=await api('GET',root+'/commits/'+head+'/status');if(status.sha!==head)throw Error('Commit status returned another head');
     const statuses=await list(root+'/commits/'+head+'/statuses');
-    const checkRuns=await list(root+'/commits/'+head+'/check-runs?filter=latest','check_runs');
-    const runs=await list(root+'/actions/runs?head_sha='+head,'workflow_runs');
+    let source='checks',checkRuns,runs;
+    try{checkRuns=await list(root+'/commits/'+head+'/check-runs?filter=latest','check_runs');}
+    catch(error){
+      if(error.status!==403)throw error;
+      if(!required.length||required.some(check=>check.appId!==15368))
+        throw Error(error.message+'. Actions fallback requires all checks to be bound to GitHub Actions (app 15368)');
+      source='actions';
+    }
+    try{
+      runs=await list(root+'/actions/runs?head_sha='+head,'workflow_runs');
+      if(source==='actions')checkRuns=await actionsJobs(root,head,runs,required);
+    }catch(error){
+      if(source==='actions')throw Error('GitHub Checks API rejected (403), Actions fallback failed: '+error.message);
+      throw error;
+    }
     const latest=new Map();for(const row of checkRuns){if(row.head_sha!==head)throw Error('Check run returned another head');const key=row.name+'\0'+row.app?.id;const previous=latest.get(key);if(!previous||row.id>previous.id)latest.set(key,{id:row.id,name:row.name,appId:row.app?.id||null,status:row.status,conclusion:row.conclusion,updated:row.completed_at||row.started_at});}
     const latestStatuses=new Map();for(const row of statuses){if(!latestStatuses.has(row.context))latestStatuses.set(row.context,{id:row.id,name:row.context,state:row.state,updated:row.updated_at});}
     const latestRuns=new Map();for(const row of runs){if(row.head_sha!==head)throw Error('Actions run returned another head');const previous=latestRuns.get(row.workflow_id);if(!previous||row.id>previous.id||row.id===previous.id&&(row.run_attempt||1)>previous.attempt)latestRuns.set(row.workflow_id,{id:row.id,workflow:row.workflow_id,attempt:row.run_attempt||1,status:row.status,conclusion:row.conclusion});}
@@ -123,7 +160,7 @@ function createBackend({execute,git,save,journal,enqueue,redact=value=>value,req
     const missing=[];for(const check of required){const candidates=observations.filter(r=>r.name===check.context&&(!check.appId||r.appId===check.appId));const commit=!check.appId?latestStatuses.get(check.context):null;
       if(!candidates.length&&!commit||candidates.some(c=>c.status!=='completed'||c.conclusion!=='success')||commit&&commit.state!=='success')missing.push(check);}
     const successful=missing.length===0&&actions.every(run=>run.status==='completed'&&run.conclusion==='success');
-    return {head,required,observations,statuses:commits,actions,successful,missing,generation:digest({required,observations,commits,actions})};
+    return {head,source,required,observations,statuses:commits,actions,successful,missing,generation:digest({source,required,observations,commits,actions})};
   }
   async function feedback(state){const g=state.github,root=base(state);const sources=[];
     if(g.issue)sources.push(['issue',root+'/issues/'+g.issue+'/comments']);
@@ -164,6 +201,8 @@ function createBackend({execute,git,save,journal,enqueue,redact=value=>value,req
     const fingerprint=digest({head,title:snapshot.title,body:snapshot.body,state:snapshot.state,base:snapshot.base,checks:evidence?.generation,feedbackGeneration});
     if(g.snapshot&&g.fingerprint!==fingerprint){state.accepted=null;g.review=null;g.snapshotSequence=(g.snapshotSequence||0)+1;enqueue(state,{source:'github',target:g.repository,event:'metadata',deliveryId:'metadata:'+g.snapshotSequence+':'+fingerprint,data:snapshot});}
     if(g.expectedRemote===undefined)g.expectedRemote=head;
+    if(evidence&&evidence.generation!==g.snapshot?.checks?.generation)
+      journal(state,'github-checks',{head,source:evidence.source,successful:evidence.successful});
     g.snapshot=snapshot;g.fingerprint=fingerprint;save(state);return snapshot;
   }
   async function write(state,kind,payload,operation){if(signal?.aborted||shouldStop())throw Error('Workflow stopped before remote write');const g=state.github;if(g.intent)throw Error('Unresolved GitHub write intent; explicit recovery required');

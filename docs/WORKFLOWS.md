@@ -766,14 +766,16 @@ the issue remains open. Release/deployment authority is never part of these acti
 ### GitHub Token Permissions
 
 GitHub workflows use the token from `CX_GH_TOKEN_FILE` (see
-[GitHub CLI access](ACCOUNTS.md#github-cli-access)). Every evaluation reads check
-runs, and GitHub's fine-grained personal access tokens
-[cannot call the Checks API](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens#fine-grained-personal-access-tokens-limitations).
-Use a classic token with the `repo` scope, adding `workflow` if the work can change
-`.github/workflows` files, or the OAuth token of a `gh auth login` session
-(`gh auth token`), which has those scopes by default. On a public repository a
-fine-grained token can read check runs, commit statuses and Actions runs without
-those permissions.
+[GitHub CLI access](ACCOUNTS.md#github-cli-access)).
+CX tries the Checks API first. If a fine-grained token receives HTTP 403 on a
+private repository, CX can use **Actions: read** when all required checks are
+bound to GitHub Actions (app ID 15368). It matches job names exactly in the
+latest push and pull request runs for the head SHA. Missing jobs block approval.
+The snapshot, events and issue report identify the source as `checks` or `actions`.
+
+For other apps or unbound contexts, use a classic token with the `repo` scope
+or a GitHub CLI OAuth login with Checks access. Include the `workflow` scope
+when changing workflow files.
 
 For reference, these are the repository permissions each part of a workflow uses,
 as GitHub names them for fine-grained tokens:
@@ -784,8 +786,8 @@ as GitHub names them for fine-grained tokens:
 | | branch rules | Metadata: read |
 | | legacy protection, when the base branch is protected | Administration: read |
 | | commit statuses | Commit statuses: read |
-| | check runs | Checks API (classic or OAuth token only) |
-| | Actions runs | Actions: read |
+| | check runs | Checks API or eligible fallback above |
+| | Actions runs and fallback jobs | Actions: read |
 | | pull requests, reviews and review comments | Pull requests: read |
 | | issue comments | Issues: read |
 | `push` | `git push` | Contents: write, plus Workflows: write for workflow files |

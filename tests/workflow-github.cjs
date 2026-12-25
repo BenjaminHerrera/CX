@@ -20,8 +20,10 @@ function fixture({existing=true,head=a}={}){
    if(pathname.endsWith('/branches/main'))return response(200,{protected:true});
    if(pathname.endsWith('/status'))return response(200,{sha:world.remote,state:'success'});
    if(pathname.endsWith('/statuses'))return response(200,[]);
+   if(pathname.endsWith('/check-runs')&&world.denied)return response(403,{});
+   if(pathname.endsWith('/actions/runs/50/jobs'))return response(200,{jobs:[{id:101,name:'ci',head_sha:world.remote,run_id:50,status:'completed',conclusion:'success',...world.job}]});
    if(pathname.endsWith('/check-runs'))return response(200,{check_runs:[{id:100,name:'ci',app:{id:world.checkApp},head_sha:world.remote,status:world.checkStatus,conclusion:world.checkConclusion,started_at:'2026-01-01T00:00:00Z'}]});
-   if(pathname.endsWith('/actions/runs'))return response(200,{workflow_runs:[{id:50,workflow_id:1,run_attempt:world.attempt,head_sha:world.remote,status:world.runStatus,conclusion:world.runConclusion}]});
+   if(pathname.endsWith('/actions/runs'))return response(200,{workflow_runs:[{id:50,workflow_id:1,event:world.event||"pull_request",run_attempt:world.attempt,head_sha:world.remote,status:world.runStatus,conclusion:world.runConclusion}]});
    if(pathname.endsWith('/pulls/7'))return response(200,{number:7,node_id:'PR_fixture',html_url:'https://github.com/owner/repo/pull/7',head:{sha:world.prHeads?.shift()??world.remote,ref:'feature/task',repo:{full_name:'owner/repo'}},base:{ref:'main',sha:world.merged?c:b},body:world.body,title:world.title,draft:world.draft,state:world.merged?'closed':'open',merged:world.merged,merge_commit_sha:world.merged?c:null,mergeable_state:'clean'});
    if(pathname.endsWith('/pulls'))return response(200,world.pr?[{number:7,body:world.body}]:[]);
    if(pathname.endsWith('/issues/25'))return response(200,{state:world.issueClosed?'closed':'open'});
@@ -37,7 +39,7 @@ function fixture({existing=true,head=a}={}){
   throw Error('Unexpected fake GitHub operation '+method+' '+url);
  }
  const execute=async()=>{assert(state.github.intent);world.pushes++;world.remote=world.local;if(world.throwPush)throw Error('lost push response');return {code:0,out:''};};
- const backend=createBackend({request,execute,git,save,journal(){},enqueue,redact:text=>text});
+ const backend=createBackend({request,execute,git,save,journal(s,kind,data){(world.events||=[]).push({kind,data});},enqueue,redact:text=>text});
  const approve=()=>backend.advance(state,{head:world.local,completeIssue:state.brief.github.completeIssue===true},{role:'coordinator',localAccept(s,d,h){assert.equal(d.head,h);assert(!s.pending.length);s.accepted={head:h,revision:s.revision,coordinator:s.coordinator};s.status='completed';}});
  const consume=()=>{state.pending=[];state.active={phase:'review'};};
  return {state,world,backend,approve,consume,request};
@@ -204,6 +206,61 @@ for(const kind of ['draft-pr','push','push-only'])await test('coordinator wait w
  }finally{try{await stopRemoteRun(f,running);}finally{await f.cleanup();}}
 });
 await test('schema requires explicit remote scope and prevents closing keywords',async()=>{const f=fixture();validateGitHub(f.state.brief);for(const text of ['Closes #25','fixes owner/repo#26','resolves https://github.com/owner/repo/issues/25'])assert(closingReferences(text));assert(!closingReferences('Refs #25'));assert.throws(()=>validateGitHub({...f.state.brief,github:{...f.state.brief.github,body:'Closes #25'}}),/Refs/);assert.throws(()=>validateGitHub({...f.state.brief,actions:[...f.state.brief.actions,'close-issue']}),/closure/);});
+function actionsFixture(){
+ const f=fixture();
+ f.world.requiredApp=f.world.checkApp=f.state.brief.github.requiredChecks[0].appId=15368;
+ f.world.denied=true;
+ return f;
+}
+await test('Checks success uses no jobs and Actions fallback records the source through merge',async()=>{
+ const f=actionsFixture();
+ f.world.denied=false;
+ assert.equal((await f.backend.reconcile(f.state)).checks.source,'checks');
+ assert(!f.world.requests.some(row=>row.url.includes('/jobs')));
+ f.world.denied=true;
+ const {checks}=await f.backend.reconcile(f.state);
+ assert.equal(checks.source,'actions');
+ assert(checks.successful);
+ assert(f.world.events.some(e=>e.kind==='github-checks'&&e.data.source==='actions'));
+ assert.equal(require('../container/cx-workflow-parent.cjs').issueReport({...f.state,preset:{}}).checks.source,'actions');
+ f.consume();
+ assert(await f.approve());
+ assert(f.world.merged);
+});
+await test('Actions fallback gates pending, unmatched and unrelated jobs without counting failures',async()=>{
+ for(const job of [{status:'pending'},{status:'queued'},{status:'in_progress'},{name:'CI'},{event:'schedule'}]){
+   const f=actionsFixture();
+   f.world.job=job;
+   f.world.event=job.event;
+   const {checks}=await f.backend.reconcile(f.state);
+   assert(!checks.successful);
+   assert.deepEqual(require('../container/cx-workflow').failedRequired({},checks).failures,[]);
+   assert.equal(await f.approve(),false);
+ }
+});
+await test('failed push jobs count once per job and stop after three failures',async()=>{
+ const f=actionsFixture(),progress={};
+ f.world.event='push';
+ for(const id of [101,101,102,103]){
+   f.world.job={id,conclusion:'failure'};
+   const {checks}=await f.backend.reconcile(f.state);
+   assert(!checks.successful);
+   assert.equal(require('../container/cx-workflow').failedRequired(progress,checks).stuck,id===103?'ci':undefined);
+ }
+});
+await test('Actions fallback rejects other apps, wrong heads and inaccessible runs or jobs',async()=>{
+ const other=fixture();
+ other.world.denied=true;
+ await assert.rejects(other.backend.reconcile(other.state),/app 15368/);
+ const wrong=actionsFixture();
+ wrong.world.job={head_sha:b};
+ await assert.rejects(wrong.backend.reconcile(wrong.state),/exact head/);
+ for(const path of ['/actions/runs','/jobs']){
+   const f=actionsFixture();
+   f.world.fail={path,status:403};
+   await assert.rejects(f.backend.reconcile(f.state),/Checks API rejected .*Actions: read/);
+ }
+});
 await test('full-SHA checks, app identities and same-head attempts are authoritative',async()=>{const f=fixture();let snapshot=await f.backend.reconcile(f.state);assert(snapshot.checks.successful);const first=f.state.github.fingerprint;f.world.attempt=2;f.world.runStatus='queued';f.world.runConclusion=null;snapshot=await f.backend.reconcile(f.state);assert(!snapshot.checks.successful);assert.notEqual(f.state.github.fingerprint,first);assert.equal(snapshot.checks.actions[0].attempt,2);assert.equal(f.state.pending.length,1);f.consume();f.world.runStatus='completed';f.world.runConclusion='success';f.world.checkApp=20;snapshot=await f.backend.reconcile(f.state);assert(!snapshot.checks.successful);assert.equal(snapshot.checks.missing[0].appId,10);});
 await test('feedback edits and lost notifications reconcile durably without duplicate dispatch',async()=>{const f=fixture();await f.backend.reconcile(f.state);f.world.feedback=[{id:1,body:'UNTRUSTED FEEDBACK',updated_at:'time',user:{login:'owner'}}];await f.backend.reconcile(f.state);const count=f.state.pending.length;assert(count>=1);f.consume();await f.backend.reconcile(f.state);assert.equal(f.state.pending.length,0);f.world.feedback[0].body='Edited same-timestamp feedback';await f.backend.reconcile(f.state);assert(f.state.pending.some(x=>x.event.data.body==='Edited same-timestamp feedback'));});
 await test('only coordinator can accept or merge; newer heads invalidate review',async()=>{const f=fixture();await f.backend.reconcile(f.state);await assert.rejects(f.backend.advance(f.state,{head:a},{role:'implementer'}),/coordinator/);f.world.remote=c;await f.backend.reconcile(f.state);assert.equal(f.state.github.snapshot.head,c);assert(f.state.pending.length);assert(!f.state.accepted);await assert.rejects(f.backend.advance(f.state,{head:b},{role:'coordinator'}),/another head/);});

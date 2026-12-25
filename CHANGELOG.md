@@ -5,6 +5,8 @@
 Planned for v2.4.0 (CX-25 issue workflows). The version and release heading are set
 during owner-authorized release preparation.
 
+- Verify required GitHub Actions checks through exact-head jobs when the
+  Checks API returns 403 on private repositories.
 - Resolve issue preset CLI permissions and native worker hooks, show their
   sources and verify shell execution before posting the plan.
 - Restart cancelled or failed issue presets explicitly with `--restart`,

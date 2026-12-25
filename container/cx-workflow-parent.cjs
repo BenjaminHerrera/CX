@@ -48,7 +48,7 @@ function issueReport(state) {
     rounds: state.preset.rounds || 0,
     measurements: state.measurements || {},
     smallChange: state.preset.smallChange || null,
-    checks: {passed: checks.length - failed.length, failed: failed.length, ci: ci?.successful ?? null},
+    checks: {passed: checks.length - failed.length, failed: failed.length, ci: ci?.successful ?? null, ...(ci?.source ? {source: ci.source} : {})},
     failures: [...failed.map(row => clean(row.name)), ...(state.error ? [clean(state.error)] : [])],
     decisionsNeeded: question ? [question] : []
   };
