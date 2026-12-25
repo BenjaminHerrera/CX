@@ -92,8 +92,8 @@ See [Contributing](CONTRIBUTING.md), [Development](docs/DEVELOPMENT.md),
 Live platform/provider limitations are recorded in the handbook; offline tests
 do not establish every terminal, server or scheduler configuration.
 
-## License Status
+## License
 
-The original CX code has **no distribution license**. Public availability does
-not grant an open-source license. Bundled dependencies retain their
-[upstream licenses](bin/vendor/README.md).
+CX is released under the [MIT license](LICENSE). Bundled libraries keep their own
+licenses: `pyte` is LGPL v3 and `wcwidth` is MIT. See the
+[third-party notices](bin/vendor/README.md).

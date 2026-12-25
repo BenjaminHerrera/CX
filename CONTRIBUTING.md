@@ -54,7 +54,6 @@ allocations require explicit task authorization, not just a test checklist.
 
 ## Licensing and conduct
 
-cx has no project distribution license yet. Do not assume an open-source license
-or relicense code on the owner's behalf. Retain third-party notices and describe
-new dependencies and their licenses in your PR. Submit only code you have
-permission to share. Follow [community conduct](CODE_OF_CONDUCT.md).
+CX is released under the [MIT license](LICENSE), and contributions are accepted
+under the same license. Retain third-party notices and describe new dependencies
+and their licenses in your PR. Submit only code you have permission to share. Follow [community conduct](CODE_OF_CONDUCT.md).

@@ -17,7 +17,7 @@ stage="$(mktemp -d)"
 trap 'rm -rf -- "$stage"' EXIT
 # Explicit file list: adding a file to the repository does not distribute it.
 files=(
-    VERSION README.md CHANGELOG.md .gitignore cx install.sh uninstall.sh
+    VERSION LICENSE README.md CHANGELOG.md .gitignore cx install.sh uninstall.sh
     CONTRIBUTING.md SUPPORT.md SECURITY.md CODE_OF_CONDUCT.md AGENTS.md
     docs/README.md docs/DEVELOPMENT.md docs/GITHUB.md docs/V2.md
     docs/GETTING-STARTED.md docs/SESSIONS.md docs/WORKSPACES.md docs/SSH.md

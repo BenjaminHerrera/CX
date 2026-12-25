@@ -181,10 +181,10 @@ The original inputs were `.local/bin/cx`,
 `cx-env` under `.local/share/cx`. Personal settings, credentials, workspace
 metadata, and existing environments were not imported into the repository.
 
-The original files had no license notice. The source owner should choose a
-distribution license before public publication; this package does not assign
-one on their behalf. Container components retain their upstream licenses. The bundled renderer
-libraries retain their own licenses and replaceable source copies. See
+CX is released under the [MIT license](../LICENSE) starting with 2.4.0. Earlier
+releases were published without a license. Container components retain their
+upstream licenses. The bundled renderer libraries retain their own licenses and
+replaceable source copies. See
 [third-party notices](../bin/vendor/README.md); retain every listed source and
 license file when updating or packaging them. The screen suite verifies that
 the renderer imports with site packages disabled.

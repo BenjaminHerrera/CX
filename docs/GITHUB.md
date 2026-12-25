@@ -44,8 +44,8 @@ these settings automatically:
 4. Restrict force pushes and deletion on `main`. Keep workflow token permissions
    read-only unless a specific reviewed workflow requires more.
 5. Choose merge options and optionally delete merged branches automatically.
-6. Choose a project license before describing cx as open source or granting
-   redistribution rights. Preserve all bundled dependency notices.
+6. Keep the root [LICENSE](../LICENSE) (MIT) unmodified so GitHub recognizes it.
+   Preserve all bundled dependency notices.
 
 No CODEOWNERS file is assigned by default. Add one only after actual reviewers
 agree to ownership and review responsibilities.
