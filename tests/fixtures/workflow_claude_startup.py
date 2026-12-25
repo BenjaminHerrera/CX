@@ -51,7 +51,7 @@ class StartupScreen:
             return {'action': None, 'blockers': blockers}
         if 'security notes:' in lower and 'claude can make mistakes.' in lower and 'prompt injection risks' in lower and 'press enter to continue' in lower:
             return {'action': 'security-notes-enter', 'blockers': []}
-        if 'choose the text style that looks best with your terminal' in lower and any(label == 'dark mode' for _, label in selected):
+        if 'choose the text style that looks best with your terminal' in lower and any(label in ('dark mode', 'auto (match terminal)') for _, label in selected):
             return {'action': 'theme-enter', 'blockers': []}
         if 'yes, i trust this folder' in lower and work in rows:
             if any(label == 'yes, i trust this folder' for _, label in selected):
@@ -84,6 +84,7 @@ if __name__ == '__main__':
         screen.feed(text.encode())
         return screen.routine_selection(work, key)
     assert choose('Choose the text style that looks best with your terminal\r\n❯ ✔ Dark mode')['action'] == 'theme-enter'
+    assert choose('Choose the text style that looks best with your terminal\r\n❯ ✔ Auto (match terminal)')['action'] == 'theme-enter'
     assert choose('Choose the text style that looks best with your terminal\r\n❯ Light mode')['action'] is None
     assert choose('/fixture/empty-work\r\n❯ 1. Yes, I trust this folder')['action'] == 'own-workspace-trust-enter'
     assert choose('/other/work\r\n❯ 1. Yes, I trust this folder')['action'] is None
