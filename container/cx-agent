@@ -235,6 +235,12 @@ case "$agent" in
             owner_settings="$(printf '%s' "$owner_setup" | node -e 'let s="";process.stdin.on("data",c=>s+=c);process.stdin.on("end",()=>process.stdout.write(JSON.parse(s).settings));')"
             extra+=(--settings "$owner_settings")
         fi
+        trusted=()
+        [[ "${CX_TRUST_PROJECT:-}" != 1 ]] || trusted+=("$project")
+        [[ "${CX_TRUST_REMOTE:-}" != 1 ]] || trusted+=(/workspace/remote)
+        if ((${#trusted[@]})) && ! node "$(dirname -- "${BASH_SOURCE[0]}")/cx-claude-trust.mjs" "${trusted[@]}" 2>/dev/null; then
+            printf 'cx-agent: Claude may ask again whether you trust this folder.\n' >&2
+        fi
         exec claude "${extra[@]}" --dangerously-skip-permissions --system-prompt-snapshot off \
             --append-system-prompt "$guidance" "${NATIVE_ARGS[@]}" ;;
     *) fail 'Unknown CLI adapter.' ;;

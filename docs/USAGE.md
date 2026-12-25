@@ -807,6 +807,7 @@ container. Provider keys, proxy settings and your SSH agent are examples.
 |---|---|
 | `CX_DATA_HOME/profiles/codex/NAME/home/config.toml` | Codex settings of one account, such as `model = "YOUR_MODEL"` |
 | `CX_DATA_HOME/profiles/claude/NAME/home/settings.json` | Claude settings of one account |
+| `CX_DATA_HOME/trusted-projects` | [Folders that you trust](WORKSPACES.md#trust-a-project) for Claude, one per line |
 | `PREFIX/share/cx/config/config.toml` | Defaults for every Codex session, with the instructions about the container. Upgrades keep your version |
 | `PROJECT/.codexignore` | [Hidden paths](#hide-specific-project-paths) |
 | `PROJECT/.cx/env` | [Environment store](#environment-stores) of the project |

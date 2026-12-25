@@ -696,7 +696,7 @@ class Bridge:
         self.mount_files()
         env = dict(os.environ, CX_SSH_BRIDGE_DIR=self.runtime, CX_SSH_HOST=self.host)
         if self.mount_path:
-            env.update(CX_SSH_MOUNT_PATH=self.mount_path, CX_SSH_MOUNT_MODE=self.mount_mode)
+            env.update(CX_SSH_MOUNT_PATH=self.mount_path, CX_SSH_MOUNT_MODE=self.mount_mode, CX_SSH_REMOTE_DIRECTORY=self.directory)
         overrides, agent_env = ssh_overrides(
             agent=os.environ.get('CX_AGENT', 'codex'), launcher=self.launcher,
             host=self.host, directory=self.directory, interactive_root=self.interactive_root,

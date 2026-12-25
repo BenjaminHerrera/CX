@@ -31,6 +31,8 @@ answers in seconds and hands them back to your computer when you return.
 ### 🔧 Changed
 
 - The image contains Codex CLI 0.180.0 and Claude Code 2.1.358.
+- Before CX starts Claude in a project for the first time, it asks whether you trust the
+  project, and remembers the answer. See [Trust a Project](docs/WORKSPACES.md#trust-a-project).
 - CX records the project and account of the conversations that you open in
   `data/conversations/`.
 

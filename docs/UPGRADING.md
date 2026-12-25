@@ -45,6 +45,9 @@ Your projects, accounts, conversations and environments stay where they are.
   `--sandbox workspace-write` does the new version let an automatic reviewer decide
   about steps that leave the sandbox. To decide yourself, add
   `approvals_reviewer = "user"` to `config.toml`.
+- **CX asks once per project before it starts Claude there.** Newer versions of Claude
+  Code ask whether you trust a folder in every session. CX asks once and remembers
+  your answer. See [Trust a Project](WORKSPACES.md#trust-a-project).
 - **Issue workflows keep the version that they started with.** Let running ones
   finish before you upgrade, or [start them again](WORKFLOWS.md#start-over-after-an-upgrade).
 - **The Discord bot is optional.** Nothing connects to Discord until you run

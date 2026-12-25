@@ -297,6 +297,13 @@ file-descriptor limit. Shell/authentication helpers retain lighter limits.
 Networking is enabled. No Docker socket, host root, arbitrary host home, or
 SSH agent is automatically mounted.
 
+Claude asks about an added folder in every session, because CX starts it in
+`/workspace`. The launcher asks instead, once per folder, and keeps the answers in
+`data/trusted-projects`. This file is not mounted into containers. After a yes,
+`container/cx-claude-trust.mjs` marks `/workspace/main` as trusted in the settings of
+the account. That entry is shared by all projects of the account, so the question of
+the launcher is the one that protects you.
+
 Remote execution uses the remote account's permissions and is not constrained
 by Docker's local filesystem boundary or resource limits. A read-only remote
 mount does not revoke write permissions available through remote commands.

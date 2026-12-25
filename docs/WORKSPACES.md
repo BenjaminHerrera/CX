@@ -68,6 +68,23 @@ that overlap your Codex, Claude or CX logins. Keep a portable CX bundle outside
 your projects. To work in a server directory, use `--remote-dir` with
 [SSH](SSH.md), not `--add-dir`.
 
+<a id="trust-a-project"></a>
+
+## 🔒 Trust a Project
+
+Claude loads the skills, commands, plugins and settings of a project, and they can
+run commands without asking. Before CX starts Claude in a folder for the first time,
+it asks whether you trust it. Answer yes only if you created the project or trust its
+source. Without a yes, Claude does not start.
+
+CX remembers the answer for this folder. A server folder that you mount with
+`--ssh-mount` gets its own question. Tasks without a terminal, such as `cx exec`, issue
+workflows and the Discord bot, do not ask: use them only with projects that you trust.
+
+To be asked again, remove the line of the folder from
+`~/.local/share/cx/data/trusted-projects`. In a portable bundle, the file is
+`data/trusted-projects`.
+
 <a id="hide-selected-project-paths"></a>
 
 <a id="hide-files-from-the-assistant"></a>

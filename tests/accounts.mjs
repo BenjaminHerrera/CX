@@ -587,7 +587,7 @@ check('Codex workflow SSH registers managed MCP without changing owner instructi
 });
 check('workflow service selects native adapter without retaining API keys in orchestrator',()=>{
   const copy=path.join(temp,'workflow adapter');fs.mkdirSync(copy);
-  for(const file of ['cx-agent','cx-claude-config.mjs'])fs.copyFileSync(path.join(root,'container',file),path.join(copy,file));
+  for(const file of ['cx-agent','cx-claude-config.mjs','cx-claude-trust.mjs'])fs.copyFileSync(path.join(root,'container',file),path.join(copy,file));
   fs.writeFileSync(path.join(ca,'api-key'),'workflow-service-fixture-key');
   fs.writeFileSync(path.join(copy,'cx-workflow-service.cjs'),`
 const {spawnSync}=require('node:child_process');
@@ -826,6 +826,63 @@ check('a terminal holds its conversation and records the project',()=>{
   const id='ABCDEF12-1111-4111-8111-111111111111',file=path.join(data,'conversations','claude-'+id.toLowerCase()+'.json');
   const seen=()=>fs.readFileSync(file+'.seen','utf8');
   ok(pair('claude','work','--resume',id),{CX_TEST_CONVERSATION:file});
+check('Claude asks once per folder whether the owner trusts it',()=>{
+  const list=path.join(data,'trusted-projects'),question=/Do you trust this folder\?/;
+  const terminal=(args,input,extra={})=>spawnSync('script',['-q','-e','-c','exec bash "$CX_TEST_LAUNCHER" "$@"'.replace('"$@"',args.map(a=>`'${a}'`).join(' ')),'/dev/null'],
+    {cwd:project,env:{...env,CX_TEST_LAUNCHER:launcher,CX_SESSION_SUPERVISED:'1',...extra},input,encoding:'utf8'});
+  const trusted=()=>['CX_TRUST_PROJECT=1','CX_TRUST_REMOTE=1'].map(item=>Number(last().includes(item)));
+  const id='abcdef12-1111-4111-8111-111111111111',claude=pair('claude','work','--resume',id);
+  // No terminal, a task or Codex: no question, and no trust that nobody gave.
+  ok(claude);assert.deepEqual(trusted(),[0,0]);
+  for(const args of [pair('claude','work','exec','hello'),pair('codex','alpha','resume',id)]){
+    const r=terminal(args,'');assert.equal(r.status,0,r.stdout);assert.doesNotMatch(r.stdout,question);assert.deepEqual(trusted(),[0,0]);
+  }
+  for(const answer of ['\n','n\n','maybe\n']){
+    clear();const r=terminal(claude,answer);
+    assert.notEqual(r.status,0);assert.match(r.stdout,question);assert.match(r.stdout,/was not started/);
+    assert.equal(calls().filter(a=>a[0]==='run').length,0);assert.equal(fs.existsSync(list),false);
+  }
+  let r=terminal(claude,'y\n');
+  assert.equal(r.status,0,r.stdout);assert.match(r.stdout,question);assert.ok(r.stdout.includes(project));
+  assert.deepEqual(trusted(),[1,0]);
+  assert.equal(fs.readFileSync(list,'utf8'),project+'\n');assert.equal(fs.statSync(list).mode&0o777,0o600);
+  r=terminal(claude,'');assert.equal(r.status,0,r.stdout);assert.doesNotMatch(r.stdout,question);assert.deepEqual(trusted(),[1,0]);
+  // Another project has its own answer, also if its path starts the same way.
+  const other=project+' 2';fs.mkdirSync(other);
+  assert.match(terminal(claude.map(a=>a===project?other:a),'n\n').stdout,question);
+  // So has a mounted folder on a server.
+  const mount=path.join(temp,'remote mount');fs.mkdirSync(mount);
+  const remote={CX_SSH_BRIDGE_DIR:temp,CX_SSH_HOST:'lab',CX_SSH_MOUNT_PATH:mount,CX_SSH_MOUNT_MODE:'ro',CX_SSH_REMOTE_DIRECTORY:'/srv/app'};
+  r=terminal(claude,'yes\n',remote);assert.equal(r.status,0,r.stdout);assert.match(r.stdout,/\/srv\/app on lab/);assert.deepEqual(trusted(),[1,1]);
+  assert.equal(fs.readFileSync(list,'utf8'),project+'\nssh://lab/srv/app\n');
+  assert.doesNotMatch(terminal(claude,'',remote).stdout,question);
+  // The answers are not mounted into the container.
+  assert.ok(!last().some(a=>a.includes('trusted-projects')||a.includes(`src=${data},`)));
+  fs.renameSync(list,list+'.real');fs.symlinkSync(list+'.real',list);
+  r=terminal(claude,'y\n');assert.notEqual(r.status,0);assert.match(r.stdout,/Unsafe list of trusted projects/);
+  fs.rmSync(list);fs.rmSync(list+'.real');
+});
+check('an answer reaches the settings of Claude and changes nothing else',()=>{
+  const file=path.join(ca,'.claude.json'),before=fs.existsSync(file)?fs.readFileSync(file):null;
+  const settings=()=>JSON.parse(fs.readFileSync(file,'utf8'));
+  try {
+    fs.writeFileSync(file,JSON.stringify({theme:'dark',projects:{'/workspace':{hasTrustDialogAccepted:true},[adapterProject]:{lastCost:1}}}));
+    const plain=fs.readFileSync(file,'utf8');
+    for(const [args,extra] of [[['--cx-session'],{}],[['--cx-workflow-native','--print'],{CX_TRUST_PROJECT:'1'}]]){
+      adapter(args,extra);assert.equal(fs.readFileSync(file,'utf8'),plain);
+    }
+    let r=adapter(['--cx-session'],{CX_TRUST_PROJECT:'1',CX_TRUST_REMOTE:'1'});assert.equal(r.status,0,r.stderr);
+    assert.deepEqual(settings(),{theme:'dark',projects:{'/workspace':{hasTrustDialogAccepted:true},
+      [adapterProject]:{lastCost:1,hasTrustDialogAccepted:true},'/workspace/remote':{hasTrustDialogAccepted:true}}});
+    const inode=fs.statSync(file).ino;adapter(['--cx-session'],{CX_TRUST_PROJECT:'1'});
+    assert.equal(fs.statSync(file).ino,inode);  // Nothing to change, nothing written.
+    fs.rmSync(file);adapter(['--cx-session'],{CX_TRUST_PROJECT:'1'});
+    assert.deepEqual(settings(),{projects:{[adapterProject]:{hasTrustDialogAccepted:true}}});assert.equal(fs.statSync(file).mode&0o777,0o600);
+    fs.writeFileSync(file,'{broken');r=adapter(['--cx-session'],{CX_TRUST_PROJECT:'1'});
+    assert.equal(r.status,0);assert.match(r.stderr,/may ask again/);assert.equal(fs.readFileSync(file,'utf8'),'{broken');
+    assert.deepEqual(fs.readdirSync(ca).filter(name=>name.includes('.cx-')),[]);
+  } finally {fs.rmSync(file,{force:true});if(before)fs.writeFileSync(file,before);}
+});
 check('launch notes survive a signal and never stop a session',()=>{
   const folder=path.join(data,'conversations'),notes=()=>fs.readdirSync(folder).filter(name=>name.startsWith('launch-'));
   for(const name of notes())fs.unlinkSync(path.join(folder,name));
