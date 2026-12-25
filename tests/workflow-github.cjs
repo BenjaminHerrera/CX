@@ -4,7 +4,7 @@ const assert=require('node:assert/strict');
 const {createBackend,validateGitHub,parseResponse,ghTransport,closingReferences}=require('../container/cx-workflow-github.cjs');
 const {randomUUID}=require('node:crypto');
 const a='a'.repeat(40),b='b'.repeat(40),c='c'.repeat(40),uuid='11111111-1111-1111-1111-111111111111';
-function fixture({existing=true,head=a,requestMerge,checkpoint}={}){
+function fixture({existing=true,head=a,requestMerge,checkpoint,localGit}={}){
  const state={id:randomUUID(),revision:1,base:b,coordinator:uuid,active:{phase:'review'},worktree:'/fixture',implemented:true,pending:[],seen:[],checks:[],brief:{actions:['implement','check','push','draft-pr','merge'],github:{repository:'owner/repo',branch:'feature/task',baseBranch:'main',pr:existing?7:undefined,issue:25,title:'Fix the Parser',body:'Refs #25',requiredChecks:[{context:'ci',appId:10}]}}};
  const world={remote:existing?head:null,local:head,pr:existing,title:'Fix the Parser',body:'Refs #25',draft:false,merged:false,attempt:1,runStatus:'completed',runConclusion:'success',checkStatus:'completed',checkConclusion:'success',checkApp:10,feedback:[],requiredApp:10,queue:false,async:'immediate',issueClosed:false,requests:[],saves:[],fail:null,pushes:0,commitMessage:'Refs #25'};
  const save=()=>{world.saves.push(structuredClone(state));checkpoint?.(state,world);};
@@ -41,7 +41,7 @@ function fixture({existing=true,head=a,requestMerge,checkpoint}={}){
   throw Error('Unexpected fake GitHub operation '+method+' '+url);
  }
  const execute=async()=>{assert(state.github.intent);world.pushes++;world.includesTip=state.reviewBase;world.remote=world.local;if(world.pendingPush){world.checkStatus='in_progress';world.checkConclusion=null;}if(world.throwPush)throw Error('lost push response');return {code:0,out:''};};
- const backend=createBackend({requestMerge,request,execute,git,save,journal(s,kind,data){(world.events||=[]).push({kind,data});},enqueue,redact:text=>text});
+ const backend=createBackend({requestMerge,request,execute,git:localGit||git,save,journal(s,kind,data){(world.events||=[]).push({kind,data});},enqueue,redact:text=>text});
  const approve=()=>backend.advance(state,{head:world.local,completeIssue:state.brief.github.completeIssue===true},{role:'coordinator',localAccept(s,d,h){assert.equal(d.head,h);assert(!s.pending.length);s.accepted={head:h,revision:s.revision,coordinator:s.coordinator};s.status='completed';}});
  const consume=()=>{state.pending=[];state.active={phase:'review'};};
  return {state,world,backend,approve,consume,request};
@@ -723,7 +723,7 @@ await test('review-only publication checks the unchanged base but refuses to pus
   running=f.runtime.run(f.state.id);
   const result=await remoteResult(running,'review-only publication',30000);
   assert.equal(result.status,'blocked',result.error);
-  assert.match(result.error,/commit beyond the accepted base/);
+  assert.match(result.error,/already contains the reviewed HEAD/);
   const rows=f.lines(f.config.native);
   assert.match(rows[0].input,/first such approval triggers runtime checks/);
   assert(rows[1].input.includes(JSON.stringify([{name:'probe',head:f.config.head,code:0}])));
@@ -899,6 +899,44 @@ await test('publish creates one marked draft and waits for a new exact-head coor
 await test('an existing branch at base cannot become a draft',async()=>{
  const f=fixture({existing:false,head:b});
  f.world.remote=b;
+ await f.backend.reconcile(f.state);
+ await assert.rejects(f.approve(),/already contains the reviewed HEAD/);
+ assert.equal(f.state.github.writes.length,0);
+});
+await test('manual publication at the accepted head requires commits absent from the live base',async()=>{
+ const fs=require('node:fs'),path=require('node:path'),{execFileSync}=require('node:child_process');
+ const repo=fs.mkdtempSync(path.join(require('node:os').tmpdir(),'cx-publication-'));
+ const localGit=args=>execFileSync('git',['-C',repo,...args],{encoding:'utf8',stdio:'pipe'}).trim();
+ try{
+  localGit(['init','-q']);
+  localGit(['remote','add','origin','https://github.com/owner/repo.git']);
+  const commits=['base','reviewed','merged'].map(message=>{
+   localGit(['-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','--allow-empty','-qm',message]);
+   return localGit(['rev-parse','HEAD']);
+  });
+  const [base,head,merged]=commits;
+  localGit(['checkout','-q','--detach',head]);
+  for(const [tip,error] of [[base,null],[merged,/already contains/],[c,/Cannot verify publication/]]){
+   const f=fixture({existing:false,head,localGit:(_,args)=>localGit(args)});
+   f.state.base=head;
+   f.world.tip=tip;
+   await f.backend.reconcile(f.state);
+   if(error){
+    await assert.rejects(f.approve(),error);
+    assert.equal(f.state.github.writes.length,0);
+    assert.equal(f.world.pushes,0);
+   }else{
+    await f.approve();
+    assert.equal(f.world.pushes,1);
+    assert(f.world.draft);
+   }
+  }
+ }finally{fs.rmSync(repo,{recursive:true,force:true});}
+});
+await test('issue presets still require a commit beyond the accepted base',async()=>{
+ const f=fixture({existing:false});
+ f.state.base=a;
+ f.state.preset={plan:{stopAt:'draft-pr'}};
  await f.backend.reconcile(f.state);
  await assert.rejects(f.approve(),/commit beyond the accepted base/);
  assert.equal(f.state.github.writes.length,0);

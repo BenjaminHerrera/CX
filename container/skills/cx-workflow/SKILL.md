@@ -171,7 +171,9 @@ to the coordinator for fresh review of that exact HEAD.
 
 After checks and local review pass, return `approve` again for the same HEAD
 with a clean worktree. To push or create a draft PR as authorized, CX requires
-HEAD to descend from and be ahead of the accepted base. A coordinator
+HEAD to descend from and be ahead of the accepted base. Manual briefs may
+also publish the accepted base itself if local Git verifies that HEAD contains
+commits absent from the live GitHub base branch. A coordinator
 `wait` before publication blocks progress. CX requests fresh review of the
 exact HEAD after required CI.
 GitHub checks, active rules and legacy protection are fetched authoritatively;

@@ -64,8 +64,10 @@ during owner-authorized release preparation.
   sources and verify shell execution before posting the plan.
 - Restart cancelled or failed issue presets explicitly with `--restart`,
   linking the new workflow to its predecessor and preserving its checkout.
-- Require a commit beyond the workflow base before pushing or opening a draft PR
-  and return issue presets to implementation when GitHub reports no commits.
+- Require a commit beyond the workflow base for issue preset pushes and draft
+  PRs, and return presets to implementation when GitHub reports no commits.
+  Manual workflows can publish an unchanged reviewed HEAD when local Git
+  confirms it contains commits absent from the live base branch.
 - Derive local tests from simple required CI steps and ask when no test is available.
 - Summarize the issue brief above the expandable JSON plan.
 - Show current HEAD check failures and progress in workflow listings and watch.

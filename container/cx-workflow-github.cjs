@@ -475,10 +475,26 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     if(intent.kind==='push')g.expectedRemote=intent.payload.head;
     g.writes.push({...intent,outcome:'confirmed',confirmedAt:new Date().toISOString()});if(g.writes.length>64)throw Error('Write audit capacity exhausted');g.intent=null;save(state);journal(state,'github-write-confirmed',{id:intent.id,kind:intent.kind});return true;
   }
+  async function requireUnpublishedCommit(state,head) {
+    if (state.preset) throw new NoCommitsError('Publication requires a commit beyond the accepted base. What should CX implement?');
+    const tip = (await baseBranch(state)).commit.sha;
+    if (tip !== head) {
+      // A shallow boundary can hide the path from the live tip to HEAD.
+      let count;
+      try {
+        if (git(state.worktree,['rev-parse','--is-shallow-repository']) === 'false')
+          count = git(state.worktree,['--no-replace-objects','rev-list','--count',tip+'..'+head]);
+      } catch { /* Missing commits and incomplete history both block publication. */ }
+      if (!/^\d+$/.test(count))
+        throw new NoCommitsError('Cannot verify publication against the live base branch. Ensure its tip and complete history are available locally.');
+      if (count !== '0') return;
+    }
+    throw new NoCommitsError('The live base branch already contains the reviewed HEAD.');
+  }
   async function publish(state,head){const g=state.github;const actual=await remote(state);if(actual!==g.expectedRemote)throw Error('Remote branch advanced outside this workflow; owner reconciliation required');
     const createDraft = !g.pr && state.brief.actions.includes('draft-pr');
     if (actual !== head || createDraft) {
-      if (head === state.base) throw new NoCommitsError('Publication requires a commit beyond the accepted base. What should CX implement?');
+      if (head === state.base) await requireUnpublishedCommit(state,head);
       git(state.worktree,['merge-base','--is-ancestor',state.base,head]);
     }
     if(actual!==head){requireAction(state,'push');if(actual)git(state.worktree,['merge-base','--is-ancestor',actual,head]);

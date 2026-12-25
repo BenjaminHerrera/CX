@@ -936,9 +936,12 @@ new-draft title/body, and choose a base containing its current head. Start still
 creates a private local worktree; publishing targets the accepted branch.
 `push` permits only a fast-forward to the authorized origin/ref. `draft-pr`
 creates an attributable draft with a durable workflow marker. Both actions
-require a HEAD descended from and ahead of the accepted base, including on
-later pushes. A manual brief that tries to publish at the base or receives
-GitHub’s “No commits between” rejection stops as `blocked`. Workers cannot
+normally require HEAD to descend from and be ahead of the accepted base.
+A manual brief can also publish the accepted base itself when local Git
+confirms that HEAD contains commits absent from the live GitHub base branch.
+If the branch already contains HEAD, the tip or history is unavailable locally,
+or GitHub rejects the draft with “No commits between”, the manual workflow
+stops as `blocked`. Issue presets still require a new commit. Workers cannot
 approve or merge through CX orchestration. Shell permissions remain shared.
 
 If no implementation is needed, return `approve` when the brief authorizes
