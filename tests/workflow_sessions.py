@@ -272,6 +272,12 @@ os.read(0, 1)
                 file.write_text(json.dumps(value))
                 self.assertEqual(read_projections(directory, 'a'*64), [])
 
+    def test_wait_reason(self):
+        state = dict(id=B, status='waiting', brief=dict(task='test'), waitReason='check build')
+        self.assertEqual(workflow_summary(state, 'project')['waitReason'], 'check build')
+        state['status'] = 'completed'
+        self.assertNotIn('waitReason', workflow_summary(state, 'project'))
+
     def test_check_progress(self):
         state = dict(id=B, status='running', active=dict(head='new'), lastCheckCode=0,
                      brief=dict(task='test', checks=[dict(name='unit'), dict(name='diff')]),
@@ -763,6 +769,98 @@ sys.exit(int(os.environ.get('FIXTURE_DOCKER_CODE', '0')))
 
 
 class RevisionHostTests(unittest.TestCase):
+    def test_host_batch_restart_and_stopped_views(self):
+        root = self.root/'workflows'
+        directory = root/'batches'/C
+        directory.mkdir(parents=True)
+        (root/A).mkdir()
+        child = dict(id=A, batchId=C, status='running', brief=dict(task='issue', github=dict(issue=17)))
+        (root/A/'state.json').write_text(json.dumps(child))
+        batch = dict(id=C, status='running', plan=[dict(issue=17, workflowId=A, outcome='running'),
+                                                  dict(issue=18, outcome='pending')])
+        def launch(argv, **options):
+            self.assertEqual(argv[1:], ['workflows', 'issue', '17', '--restart', '--authorize'])
+            self.assertTrue(options['start_new_session'])
+            batch['service'] = 'cx-123-45/' + options['env']['CX_HOST_BATCH_INSTANCE']
+            (directory/'state.json').write_text(json.dumps(batch))
+            os.write(options['stdout'].fileno(), ('Batch '+C+'\n').encode())
+            return SimpleNamespace(poll=lambda: None)
+
+        def start():
+            return host.background_batch(self.root, self.root, 'issue', ['17', '--restart', '--authorize'])
+
+        with patch.object(host.subprocess, 'Popen', side_effect=launch) as launched, \
+                patch('sys.stdout', new_callable=io.StringIO) as output:
+            with (directory/'consumer.lock').open('w') as lock:
+                host.fcntl.flock(lock, host.fcntl.LOCK_EX)
+                self.assertEqual(start(), 0)
+                self.assertEqual(json.loads(output.getvalue())['id'], C)
+                self.assertEqual(host.batch_snapshot(self.root, C)['status'], 'running')
+            with self.assertRaisesRegex(ValueError, 'startup unconfirmed.*--resume '+C):
+                start()
+            self.assertEqual(launched.call_count, 2)
+        for operation in ('list', 'watch'):
+            for selection in ('', C):
+                with patch('sys.stdout', new_callable=io.StringIO) as output:
+                    host.view(operation, self.root, 'false', 'false', '', selection)
+                    self.assertIn('stopped', output.getvalue())
+                    self.assertIn('--resume '+C, output.getvalue())
+                    self.assertNotIn('running', output.getvalue())
+        with patch.dict(os.environ, CX_WORKFLOW_HOST_STORE=str(self.root)), \
+                patch('sys.stdout', new_callable=io.StringIO) as output:
+            host.control(self.registry, 'status', C)
+            self.assertEqual(json.loads(output.getvalue())['issues'][0]['outcome'], 'stopped')
+        self.assertEqual(json.loads((root/A/'state.json').read_text()), child)
+
+    def test_batch_child_controls_preserve_shared_launcher(self):
+        root = self.root/'workflows'
+        (root/A).mkdir()
+        (root/'batches'/C).mkdir(parents=True)
+        identity = dict(workflowContext=self.registry.name, account='work', platform='codex',
+                        selectedPlatform='codex', authMode='subscription')
+        brief = dict(repository='/workspace/main', github=dict(issue=17, repository='org/example'))
+        child = dict(id=A, batchId=C, identity=identity, brief=brief, status='completed')
+        batch = dict(id=C, identity=identity, brief=brief, github=brief['github'],
+                     service='cx-123-45/'+'a'*32, plan=[dict(issue=17, workflowId=A), dict(issue=18, workflowId=B)])
+        (root/A/'state.json').write_text(json.dumps(child))
+        (root/A/'events.jsonl').write_text('event')
+        record = root/'batches'/C/'state.json'
+        record.write_text(json.dumps(batch))
+        commands = []
+        def fake(command, **kwargs):
+            if command[1] == 'inspect':
+                if '.Mounts' in command[3]:
+                    return SimpleNamespace(returncode=0, stdout=json.dumps(str(self.root)))
+                return SimpleNamespace(returncode=0, stdout=instance+' '+running+' '+'e'*64)
+            commands.append(command)
+            return SimpleNamespace(returncode=0, stdout=json.dumps(dict(id=A, status='paused' if 'revise' in command else 'cancelled', revision=2)))
+        with patch.dict(os.environ, CX_WORKFLOW_HOST_STORE=str(self.root), CX_WORKFLOW_HOST_PROJECT='/project'), \
+                patch.object(host.subprocess, 'run', side_effect=fake), patch.object(host.subprocess, 'call', side_effect=commands.append), \
+                patch('sys.stdout', new_callable=io.StringIO):
+            instance = 'a'*32
+            for running in ('true','false'):
+                commands.clear()
+                for op in ('status','events','cancel','revise','recover','cleanup'):
+                    host.control(self.registry, op, A, reconciled=True, revision_options=['--brief',str(self.file),'--authorize'])
+                self.assertEqual(len(commands), 5 if running == 'true' else 3)
+                for command in commands:
+                    self.assertIn(A, command)
+                    self.assertIn(C, command)
+                    self.assertNotIn(B, command)
+                    if running == 'true':
+                        self.assertEqual(command[:2], ['docker','exec'])
+                        self.assertIn('e'*64, command)
+                    else:
+                        self.assertEqual(command[1:7], ['--cx-batch-control','/project','codex','work',C,'stopped'])
+            instance = 'b'*32
+            with self.assertRaisesRegex(ValueError, 'service identity'):
+                host.control(self.registry, 'cancel', A)
+            for changes in (dict(identity=dict(identity, account='other')), dict(plan=[]),
+                            dict(identity=dict(identity, workflowContext='other'))):
+                record.write_text(json.dumps(dict(batch, **changes)))
+                with self.assertRaisesRegex(ValueError, 'mismatch'):
+                    host.control(self.registry, 'cancel', A)
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix='cx revision 計画 ')
         self.addCleanup(temporary.cleanup)

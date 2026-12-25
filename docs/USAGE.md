@@ -856,6 +856,10 @@ On the host, use `cx workflows revise ID [PROJECT] --brief FILE --authorize [--r
 
 Inside a running CX container, use `cx-workflow --help`, `cx-workflow start --brief FILE --authorize --background`, `cx-workflow status ID`, `pause ID`, `resume ID`, `cancel ID` and `recover ID --reconciled`. See the [brief format, private state and limitations](WORKFLOWS.md). Local workflows produce reviewed artifacts; scoped GitHub workflows can publish drafts and perform coordinator-authorized merges with durable reconciliation.
 
+Each run pauses between actions after 12 hours by default. Set
+[`limits.runSeconds`](WORKFLOWS.md#action-time-limits) in the brief to change
+this interval. Batch children get separate intervals.
+
 For optional Claude owner notifications, launch the managed interactive session
 with `--claude-parent-runtime SECONDS` (60..604800), then register from that owner
 using `--parent-current`. The deadline starts at launch. See

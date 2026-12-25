@@ -13,9 +13,41 @@ const home=path.join(temp,'host home'), data=path.join(temp,'private data'), pro
 for(const dir of [home,project,bin]) fs.mkdirSync(dir,{recursive:true});
 const env=Object.fromEntries(Object.entries(process.env).filter(([k])=>!k.startsWith('CX_')&&!/^(CODEX|CLAUDE|ANTHROPIC|OPENAI)/.test(k)));
 Object.assign(env,{HOME:home,CX_DATA_HOME:data,PATH:`${bin}:${process.env.PATH}`,CX_TEST_LOG:log,CX_TEST_LAUNCHER:path.join(root,'bin/cx'),CX_TEST_PROJECT:project});
+const batchId='11111111-1111-4111-8111-111111111111';
+const schedulerFixture=`
+import fcntl, json, pathlib, sys, time
+directory, identity, service, stop, fail = sys.argv[1:]
+directory = pathlib.Path(directory)
+directory.mkdir(parents=True, exist_ok=True)
+with (directory/'consumer.lock').open('a') as lock:
+    if not fail:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    state = dict(id=identity, service=service, status='running', plan=[dict(issue=i, outcome='queued') for i in (40,41)])
+    (directory/'state.json').write_text(json.dumps(state))
+    print('Batch', identity, file=sys.stderr, flush=True)
+    deadline = time.monotonic() + 20
+    while not fail and time.monotonic() < deadline and not pathlib.Path(stop).exists():
+        time.sleep(.02)
+`;
 fs.writeFileSync(path.join(bin,'docker'),`#!/usr/bin/env node
 const fs=require('node:fs');const args=process.argv.slice(2);
 fs.appendFileSync(process.env.CX_TEST_LOG,JSON.stringify(args)+'\\n');
+if(args.includes('--cx-workflow-control') && process.env.CX_TEST_BATCH_RUNNER){
+  const store=args.find(a=>a.endsWith(',dst=/cx-env')).split('src=')[1].split(',')[0];
+  process.env.CX_WORKFLOW_HOME=store+'/workflows';
+  require(${JSON.stringify(path.join(root,'tests/workflow-github.cjs'))}).hostBatch(
+    args.slice(args.indexOf('--cx-workflow-control')+1),process.env.CX_TEST_BATCH_RUNNER
+  ).catch(error=>{console.error(error);process.exitCode=1;});
+  return;
+}
+if(args.includes('--cx-workflow-control')&&args.includes('CX_BATCH_FOREGROUND=1')){
+  const store=args.find(a=>a.endsWith(',dst=/cx-env')).split('src=')[1].split(',')[0];
+  const service=args.find(a=>a.startsWith('CX_BATCH_SERVICE=')).split('=')[1];
+  const result=require('node:child_process').spawnSync('python3',['-c',${JSON.stringify(schedulerFixture)},
+    store+'/workflows/batches/${batchId}','${batchId}',service,process.env.CX_TEST_STOP,
+    process.env.CX_TEST_FAIL_START||''],{stdio:'inherit'});
+  process.exit(result.status??1);
+}
 if(args[0]==='ps'){
   if(process.env.CX_TEST_DOCKER_PS_FAIL)process.exit(1);
   if(process.env.CX_TEST_CONTAINER_STATE)console.log('a'.repeat(64));
@@ -59,6 +91,94 @@ check('issue launcher selects managed CLI and preserves preset arguments',()=>{
   assert.ok(docker.includes('CX_AGENT=codex'));
   assert.deepEqual(docker.slice(docker.indexOf('--cx-workflow-control')),
     ['--cx-workflow-control','issue','--project','/workspace/main','33','--cli','codex','--check','unit=echo test','--authorize','--background']);
+  clear();
+});
+check('batch launcher detaches the host, resumes in the same project and renders totals',()=>{
+  const id=batchId,child='22222222-2222-4222-8222-222222222222';
+  const args=['workflows','issues','--project',project,'--cli','codex','--account','alpha'];
+  const restart=['workflows','issue','40','--project',project,'--cli','codex','--account','alpha','--restart'];
+  for(const command of [[...args,'40','41'],restart]){
+    const stop=path.join(temp,'stop-'+command[1]);
+    let lock;
+    try {
+      const started=ok([...command,'--background','--authorize'],{CX_TEST_STOP:stop});
+      const docker=last();
+      const mount=docker.find(a=>a.endsWith(',dst=/cx-env')).split('src=')[1].split(',')[0];
+      lock=path.join(mount,'workflows','batches',id,'consumer.lock');
+      assert.equal(JSON.parse(started.stdout).id,id);
+      assert.ok(docker.includes('CX_AGENT=codex'));
+      assert.ok(docker.includes('CX_BATCH_FOREGROUND=1'));
+      const expected=command===restart
+        ? ['issue','--project','/workspace/main','40','--cli','codex','--restart','--authorize','--background']
+        : ['issues','--project','/workspace/main','40','41','--authorize','--cli','codex'];
+      assert.deepEqual(docker.slice(docker.indexOf('--cx-workflow-control')),['--cx-workflow-control',...expected]);
+      assert.equal(spawnSync('flock',['-n','-E','42',lock,'true']).status,42);
+      assert.equal(JSON.parse(ok(['workflows','status',id]).stdout).status,'running');
+    } finally {
+      fs.writeFileSync(stop,'');
+      if(lock)assert.equal(spawnSync('flock',['-w','5',lock,'true']).status,0);
+    }
+  }
+  // The fake Docker service has exited and released the scheduler lock.
+  assert.equal(JSON.parse(ok(['workflows','status',id]).stdout).status,'stopped');
+  const resume=mode=>run([...args,'--resume',id,'--authorize'],{CX_TEST_BATCH_RUNNER:mode});
+  const stopped=resume('stop');
+  assert.equal(stopped.status,0,stopped.stderr);
+  assert.match(stopped.stdout,/interrupted/);
+  assert.notEqual(resume('kill').status,0);
+  const store=last().find(a=>a.endsWith(',dst=/cx-env')).split('src=')[1].split(',')[0]+'/workflows';
+  const killed=JSON.parse(fs.readFileSync(path.join(store,'batches',id,'state.json'))).plan[1].workflowId;
+  const killedState=JSON.parse(fs.readFileSync(path.join(store,killed,'state.json')));
+  assert.ok(killedState.consumer && !killedState.idleStop);
+  assert.ok(fs.existsSync(path.join(store,killed,'consumer.lock')));
+  const idle=JSON.parse(fs.readFileSync(path.join(store,'batches',id,'state.json'))).plan[0].workflowId;
+  const dir=path.join(store,idle),tree=path.join(dir,'worktree'),context=path.join(dir,'issue.json');
+  const before=fs.readFileSync(path.join(dir,'state.json'),'utf8');
+  const refused=()=>{
+    const result=resume('continue');
+    assert.equal(result.status,0,result.stderr);
+    assert.ok(result.stderr.includes('cx workflows recover '+idle+' --reconciled'),result.stderr);
+    assert.doesNotMatch(result.stderr,/Continued idle issue/);
+    assert.equal(fs.readFileSync(path.join(dir,'state.json'),'utf8'),before);
+    assert.doesNotMatch(fs.readFileSync(path.join(dir,'events.jsonl'),'utf8'),/batch-idle-resume/);
+  };
+  fs.renameSync(context,context+'.saved');
+  refused();
+  fs.renameSync(context+'.saved',context);
+  fs.renameSync(tree,tree+'.moved');
+  fs.symlinkSync(tree+'.moved',tree);
+  refused();
+  fs.unlinkSync(tree);
+  fs.renameSync(tree+'.moved',tree);
+  const continued=resume('continue');
+  assert.equal(continued.status,0,continued.stderr);
+  assert.match(continued.stderr,/Continued idle issue #40/);
+  assert.ok(continued.stderr.includes('cx workflows recover '+killed+' --reconciled'));
+  assert.deepEqual(last().slice(-4),['issues','--resume',id,'--authorize']);
+  const failed=run([...restart,'--background','--authorize'],{CX_TEST_FAIL_START:'1'});
+  assert.notEqual(failed.status,0);
+  assert.match(failed.stderr,/Scheduler startup unconfirmed/);
+  assert.ok(failed.stderr.includes('cx workflows issues --resume '+id+' --authorize --background'));
+  assert.equal(JSON.parse(ok(['workflows','status',id]).stdout).status,'stopped');
+  ok([...args,'--resume',id,'--authorize']);
+  assert.deepEqual(last().slice(-4),['issues','--resume',id,'--authorize']);
+  const save=(name,value)=>{
+    fs.mkdirSync(path.join(store,name),{recursive:true});
+    fs.writeFileSync(path.join(store,name,'state.json'),JSON.stringify(value));
+  };
+  save('batches/'+id,{id,status:'finished',budget:13,budgetReached:true,plan:[{issue:40,workflowId:child,outcome:'failed'},
+    {issue:41,outcome:'skipped',unmerged:[40]},{issue:42,outcome:'skipped',reason:'token budget reached'}]});
+  save(child,{id:child,status:'blocked',batchId:id,issueReport:{decisionsNeeded:['Which path?']},brief:{task:'fixture',github:{issue:40}},preset:{rounds:2},
+    measurements:{coordinator:{input:5,output:2,cached:1,wallMs:300},implementer:{input:3,output:4,cached:0,wallMs:90}}});
+  const view=JSON.parse(ok(['workflows','list','--batch',id,'--json']).stdout);
+  assert.deepEqual(view.totals,{input:8,output:6,cached:1,wallMs:390,rounds:2,tokens:14});
+  assert.equal(view.issues[0].question,'Which path?');
+  assert.deepEqual(JSON.parse(ok(['workflows','status',id]).stdout),view);
+  assert.equal(view.budgetReached,true);
+  const watch=ok(['workflows','watch','--batch',id]).stdout;
+  assert.match(watch,/#41 skipped - unmerged #40/);
+  assert.match(watch,/Token budget 13 reached/);
+  assert.match(watch,/#42 skipped - token budget reached/);
   clear();
 });
 check('removal infers either CLI and preserves shared history and other profiles',()=>{

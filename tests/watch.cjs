@@ -115,11 +115,31 @@ test('GitHub baseline, discovery, new head, activity, CI and merge survive resta
     assert.equal(end.data.reason, 'merged');
 });
 
+test('GitHub lists retain 10000 rows with ten per page and bound repeated links', async () => {
+    const api = new GitHubAPI(token, 'https://api.github.com', () => {}, new AbortController().signal);
+    let calls = 0;
+    api.get = async resource => {
+        assert.equal(resource, '/pulls?state=open&per_page=10' + (calls ? '&page=' + (calls + 1) : ''));
+        const data = Array.from({length:10}, (_, i) => calls * 10 + i);
+        calls++;
+        return {data, next:calls < 1000 && '/pulls?state=open&per_page=10&page=' + (calls + 1)};
+    };
+    const rows = await api.list('/pulls?state=open');
+    assert.equal(rows.length, 10000);
+    assert.equal(rows.at(-1), 9999);
+    calls = 0;
+    api.get = async next => { calls++; return {data:[], next}; };
+    await assert.rejects(api.list('/pulls'), /exceeds 1000 pages/);
+    assert.equal(calls, 1000);
+});
+
 test('GitHub HTTP 404 explains token visibility, HTTP 304 and rate limits are respected', async t => {
     let calls = 0;
     const base = await server(t, (req, res) => {
         calls++;
         if (req.url.startsWith('/repos/')) return res.writeHead(404).end();
+        if (req.url === '/secondary') return res.writeHead(403).end('{"message":"Secondary rate limit"}');
+        if (req.url === '/empty') return res.writeHead(204).end();
         if (req.url === '/limit') return res.writeHead(429, {'Retry-After': '1'}).end();
         if (req.headers['if-none-match'] === '"abc"') return res.writeHead(304).end();
         res.writeHead(200, {ETag: '"abc"'}).end('{"ok":true}');
@@ -132,6 +152,9 @@ test('GitHub HTTP 404 explains token visibility, HTTP 304 and rate limits are re
     const api = new GitHubAPI(token, base, () => {}, new AbortController().signal);
     assert.deepEqual((await api.get('/etag')).data, {ok: true});
     assert.deepEqual((await api.get('/etag')).data, {ok: true});
+    assert.equal((await api.get('/empty')).data, null);
+    const limited = new GitHubAPI(token, base, () => {}, new AbortController().signal);
+    await assert.rejects(limited.get('/secondary', {optional:true}), error => error.retry && error.delay > 0);
     await assert.rejects(api.get('/limit'), error => error.retry && error.delay > 0);
     const before = calls;
     await assert.rejects(api.get('/etag'), /rate limit/);

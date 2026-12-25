@@ -164,7 +164,7 @@ class SessionMenu:
                 return False
             if not terms:
                 return True
-            fields = ('agent', 'project', 'id', 'role', 'status', 'task', 'phase', 'workflow_status')
+            fields = ('agent', 'project', 'id', 'role', 'status', 'task', 'phase', 'workflow_status', 'batchId')
             text = ' '.join([self.display_name(row), *(str(row.get(field, '')) for field in fields)])
             text = text.casefold()
             return all(term in text for term in terms)

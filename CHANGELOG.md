@@ -5,6 +5,55 @@
 Planned for v2.4.0 (CX-25 issue workflows). The version and release heading are set
 during owner-authorized release preparation.
 
+- Close issues after a confirmed merge even when GitHub briefly reports the PR
+  as open. Resume affected workflows and batches without repeating review.
+- Continue idle batch issues on resume after a normal service stop and
+  report which issues still need reconciliation.
+- Show why workflows are waiting in status, list, watch and batch reports.
+  Queue one notice per wait after a configurable delay without progress
+  (15 minutes by default).
+- Preserve GitHub error statuses during first pushes and permission checks,
+  and use smaller pages for workflow and watch requests.
+- Catch up workflow PRs using the current base branch tip when GitHub
+  reports an older PR base or marks the branch behind.
+- Confirm GitHub comments by ID and recover lost replies or older briefs
+  containing backticks without posting a duplicate.
+- Keep the batch scheduler alive after a host issue restart and show the
+  resume command for stopped batches and their affected children.
+- Exclude test commands and read-only references from overlap estimates,
+  name shared files in plans and support an explicit `--ignore-overlap` override.
+- Resume revised, recovered and time-limited children through the batch
+  scheduler and refresh combined reports after host controls.
+- Send combined batch reports to an opted-in dispatching session and show
+  outcomes, input questions and usage totals in host status and list.
+- Route host status, events, cancel, revise, recover and cleanup commands for
+  batch children through their shared launcher or saved project and account.
+- Give batch coordinators the dispatcher’s dependency and overlap results,
+  merge SHAs and starting commit during planning and review.
+- Pause workflows between actions at a configurable 12-hour default run limit.
+  Each batch child gets its own limit, with no deadline for the whole batch.
+- Route batch merge requests through a repository lock and recheck the
+  default branch before submitting each SHA-bound merge. Release the lock
+  while waiting for GitHub to refresh a stale PR base.
+- Run independent batch children concurrently within configured limits, defer starts under load and support
+  an optional measured token budget.
+- Merge updated default branches into active batch PRs and repeat checks
+  and review after each clean update without spending a correction round.
+- Request cancellation for a whole batch and retain membership on restart.
+- Let unrelated issues continue when a parallel batch child needs recovery.
+- Record runner stop signals, deadlines and pause or cancel requests with
+  timestamps in the workflow journal.
+- Group batch workflows under the original dispatching session across
+  resumes and support batch ID searches in Sessions.
+- Generate final reports for manual workflows from confirmed outcomes and
+  retain the implementation handoff separately.
+- Launch and resume issue batches from the host and inspect outcomes, skipped
+  prerequisites, rounds, tokens and time with `list --batch` or `watch --batch`.
+- Run issue batches sequentially from fresh default-branch commits, resume
+  unfinished launches with the same workflow ID and wait for interrupted
+  children to recover before skipping dependents of unmerged issues.
+- Plan multiple issues with dependency and file overlap detection, resumable
+  public comments and a dry run.
 - Explain pending cancellations and blocked restarts, and allow owners to
   reconcile and cancel workflows whose service container is missing.
 - Build final issue reports from terminal checks, merge and cleanup evidence
@@ -15,8 +64,10 @@ during owner-authorized release preparation.
   sources and verify shell execution before posting the plan.
 - Restart cancelled or failed issue presets explicitly with `--restart`,
   linking the new workflow to its predecessor and preserving its checkout.
-- Require a commit beyond the workflow base before pushing or opening a draft PR
-  and return issue presets to implementation when GitHub reports no commits.
+- Require a commit beyond the workflow base for issue preset pushes and draft
+  PRs, and return presets to implementation when GitHub reports no commits.
+  Manual workflows can publish an unchanged reviewed HEAD when local Git
+  confirms it contains commits absent from the live base branch.
 - Derive local tests from simple required CI steps and ask when no test is available.
 - Summarize the issue brief above the expandable JSON plan.
 - Show current HEAD check failures and progress in workflow listings and watch.

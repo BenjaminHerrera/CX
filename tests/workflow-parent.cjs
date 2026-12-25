@@ -10,14 +10,15 @@ const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function until(test,label){for(let n=0;n<100;n++){if(await test())return;await delay(30);}throw Error('Bounded fixture wait: '+label);}
 async function test(name,fn){await fn();console.log('PASS '+name);passed++;}
 function wire(socket,row){const data=Buffer.from(JSON.stringify(row));let head;if(data.length<126)head=Buffer.from([129,data.length]);else{head=Buffer.alloc(4);head[0]=129;head[1]=126;head.writeUInt16BE(data.length,2);}socket.write(Buffer.concat([head,data]));}
-async function fixture(){
+async function fixture(batch=false){
  const saved={...process.env},dir=fs.mkdtempSync(path.join(process.env.CX_TEST_TMP||os.tmpdir(),'cx-parent-')),home=path.join(dir,'home'),storage=path.join(dir,'workflows'),id=randomUUID(),thread=randomUUID(),origin=randomUUID();
- for(const name of [home,storage,path.join(storage,id),path.join(dir,'bin')])fs.mkdirSync(name,{recursive:true,mode:0o700});
+ const stateDir=batch?path.join(storage,"batches",id):path.join(storage,id);
+ for(const name of [home,storage,stateDir,path.join(dir,'bin')])fs.mkdirSync(name,{recursive:true,mode:0o700});
  const executable=path.join(dir,'bin','codex');fs.writeFileSync(executable,'#!'+process.execPath+'\n'+`const fs=require('node:fs'),path=require('node:path');const args=process.argv.slice(2),dir=process.env.PARENT_TEST_DIR;if(args[0]==='--version'){console.log('codex-cli fixture');process.exit(0);}if(args.includes('--help')){console.log('--json resume --thread --message --remote');process.exit(0);}if(!args.includes('queue'))process.exit(71);fs.appendFileSync(path.join(dir,'queue.jsonl'),JSON.stringify({id:require('node:crypto').randomUUID(),argv:args,body:args[args.indexOf('--message')+1],thread:args[args.indexOf('--thread')+1]})+'\\n');console.log('Queued fixture');\n`,{mode:0o700});
  fs.appendFileSync(executable,`if(fs.existsSync(path.join(dir,'queue-descendant'))){const child=require('node:child_process').spawn(process.execPath,['-e','process.on("SIGTERM",()=>{});require("node:fs").writeFileSync(require("node:path").join(process.env.PARENT_TEST_DIR,"descendant.json"),JSON.stringify({pid:process.pid}));setTimeout(()=>process.exit(),10000);setInterval(()=>{},1000)'],{stdio:'ignore'});child.unref();setInterval(()=>{if(fs.existsSync(path.join(dir,'descendant.json')))process.exit(0);},10);}else if(fs.existsSync(path.join(dir,'queue-hold'))){fs.writeFileSync(path.join(dir,'queue-effect'),'done');const end=Date.now()+10000,t=setInterval(()=>{if(!fs.existsSync(path.join(dir,'queue-hold'))||Date.now()>end)clearInterval(t);},25);}\n`);
  assert.equal(spawnSync(executable,['--version'],{encoding:'utf8'}).status,0,'Fake executable must work; never fall back to real native');
  for(const key of Object.keys(process.env))delete process.env[key];Object.assign(process.env,{PATH:path.dirname(executable)+':'+path.dirname(process.execPath)+':/usr/bin:/bin',HOME:home,CODEX_HOME:home,CX_WORKFLOW_HOME:storage,CX_AGENT:'codex',CX_ACCOUNT:'fixture',CX_AUTH_MODE:'fixture',PARENT_TEST_DIR:dir});
- const state={id,revision:1,brief:{platform:'codex',task:'Fixture'},identity:runtime.captureIdentity('codex'),status:'waiting',decisions:'',sessions:[]};const file=path.join(storage,id,'state.json');parent.atomic(file,state);
+ const state={id,revision:1,brief:{platform:'codex',task:'Fixture'},identity:runtime.captureIdentity('codex'),status:'waiting',decisions:'',sessions:[]};const file=path.join(stateDir,'state.json');parent.atomic(file,state);
  const world={turns:[{id:origin,status:'inProgress'}],corrupt:false,missing:false,calls:[]};const sockets=new Set();const server=http.createServer();
  server.on('upgrade',(request,socket)=>{
   sockets.add(socket);socket.on('close',()=>sockets.delete(socket));const accept=createHash('sha1').update(request.headers['sec-websocket-key']+'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: '+accept+'\r\n\r\n');let buffer=Buffer.alloc(0);
@@ -82,7 +83,117 @@ async function heldQueue(f){
  return {intent,running};
 }
 async function main(){
+ await test('stalled waits notify once across polls and resume until progress',async()=>{
+   const f=await fixture();
+   try {
+     const s=f.state;
+     s.waitReason='check build';
+     const tick=now=>{runtime.trackWait(s,now);f.save();parent.observe(f.read());};
+     const notices=()=>parent.ledger(s.id).pending;
+     tick(0);tick(899999);
+     assert.equal(notices().length,0);
+     tick(900000);tick(910000);
+     assert.equal(notices().length,1);
+     assert.match(notices()[0].body,/Stalled waiting for check build/);
+     s.status='paused';tick(920000);
+     s.status='waiting';tick(930000);
+     assert.equal(notices().filter(n=>n.status==='waiting').length,1);
+     s.brief.limits={stallSeconds:60};
+     s.waitReason='review approvals 1/2';tick(940000);
+     assert.equal(s.wait.since,940000);
+     tick(1000000);
+     assert.match(notices().at(-1).body,/review approvals 1/);
+     assert.equal(s.status,'waiting');
+   } finally {await f.close();}
+ });
+ await test('batch reports show lease waits and retain the stall notice across restart',async()=>{
+   const id=randomUUID(),workflowId=randomUUID();
+   const child={id:workflowId,batchId:id,status:'waiting',brief:{github:{issue:35}},
+     waitReason:'Batch scheduler merge lease'};
+   let batch={id,revision:1,status:'running',plan:[{issue:35,workflowId,outcome:'running'}]};
+   const tick=now=>{runtime.trackWait(child,now);parent.recordBatchReport(batch,()=>child);};
+   tick(0);
+   assert.match(batch.report.issues[0],/waiting.*merge lease/);
+   assert.equal(batch.reportChanges.length,0);
+   tick(900000);batch=JSON.parse(JSON.stringify(batch));tick(950000);
+   assert.equal(batch.reportChanges.length,1);
+   assert.match(batch.reportChanges[0].body,/stalled.*merge lease/);
+ });
  await test('explicit owner registration accepts exact active origin without queue/model work',async()=>{const f=await fixture();try{await assert.rejects(parent.register(f.state,f.target,runtime.captureIdentity),/authorize/);const reg=await parent.register(f.state,f.target,runtime.captureIdentity,{authorize:true});assert.equal(reg.target.originTurnId,f.origin);assert.equal(reg.status,'registered');assert.equal(f.queue().length,0);assert(f.world.calls.every(c=>['initialize','thread/read','thread/turns/list'].includes(c.method)));}finally{await f.close();}});
+ for(const mode of ['stopped','live']) await test('parallel batch reports drain once across receiver restarts and '+mode+' cancellation',async()=>{
+   const f=await fixture(true);
+   try {
+     const batch=f.state;
+     Object.assign(batch,{status:'running',plan:[40,41].map(issue=>({issue,workflowId:randomUUID(),outcome:'running'}))});
+     const children=batch.plan.map(row=>({batchId:batch.id,brief:{github:{issue:row.issue}},
+       preset:{rounds:2},measurements:{implementer:{input:5,output:2,wallMs:40}}}));
+     const record=()=>{
+       parent.recordBatchReport(batch,id=>children[batch.plan.findIndex(row=>row.workflowId===id)]);
+       f.save();
+     };
+     record();
+     await parent.register(batch,f.target,runtime.captureIdentity,{authorize:true});
+     f.world.turns[0].status='completed';
+     await Promise.all(batch.plan.map(async(row,index)=>{
+       await delay(0);
+       row.outcome=index?'blocked':'merged';
+       if(index) children[index].issueReport={decisionsNeeded:['Which file?']};
+       else children[index].github={merge:{commit:'a'.repeat(40)}};
+       record();
+     }));
+     batch.status='finished';
+     record();
+     assert.equal(batch.reportChanges.length,2);
+     for(let attempt=0;attempt<2;attempt++){
+       const receiver=spawn(process.execPath,[require.resolve('../container/cx-workflow'),'parent','run',batch.id],
+         {stdio:'ignore',timeout:10000});
+       assert.equal(await new Promise(resolve=>receiver.once('exit',resolve)),0);
+     }
+     assert.equal(f.queue().length,2);
+     assert.deepEqual(f.queue().map(row=>row.body),batch.reportChanges.map(row=>row.body));
+     assert.match(f.queue()[1].body,/#40 merged \(aaaaaaaa\)/);
+     assert.match(f.queue()[1].body,/#41 needs input .*Which file\?/);
+     assert.match(f.queue()[1].body,/Total 14 tokens 80ms 4 rounds/);
+     assert.equal(parent.ledger(batch.id).received.length,2);
+     for (const [index,row] of batch.plan.entries()) {
+       const dir=path.join(process.env.CX_WORKFLOW_HOME,row.workflowId);
+       fs.mkdirSync(dir,{mode:0o700});
+       parent.atomic(path.join(dir,'state.json'),{...children[index],id:row.workflowId,revision:1,
+         status:row.outcome,identity:batch.identity,brief:{...children[index].brief,platform:'codex'}});
+     }
+     if(mode==='live'){
+       // The scheduler has published its final report but still holds its lock.
+       batch.service=process.env.CX_BATCH_SERVICE='fixture';
+       f.save();
+       const fd=fs.openSync(path.join(path.dirname(f.file),'consumer.lock'),'a',0o600);
+       assert.equal(spawnSync('flock',['-n','3'],{stdio:['ignore','ignore','ignore',fd]}).status,0);
+       const cancel=runtime.main(['batch-control',batch.id,mode,'cancel',batch.plan[1].workflowId]);
+       fs.closeSync(fd);
+       await cancel;
+     }else await runtime.main(['batch-control',batch.id,mode,'cancel',batch.plan[1].workflowId]);
+     const updated=f.read();
+     assert.equal(updated.plan[1].outcome,'cancelled');
+     assert.match(updated.report.issues.join(' '),/#41 cancelled/);
+     assert.equal(updated.reportChanges.length,3);
+     const host=(...args)=>{
+       const result=spawnSync(python,[path.resolve(__dirname,'../bin/cx-workflow-host.py'),...args],
+         {encoding:'utf8',env:{...process.env,CX_WORKFLOW_HOST_STORE:f.dir},timeout:5000});
+       assert.equal(result.status,0,result.stderr);
+       return JSON.parse(result.stdout);
+     };
+     const listed=host('view','list',f.dir,'false','true','',batch.id);
+     assert.deepEqual(host('control',f.dir,'status',batch.id),listed);
+     assert.equal(listed.issues[1].outcome,'cancelled');
+     assert.equal(listed.issues[1].question,null);
+     for(let attempt=0;attempt<2;attempt++){
+       const receiver=spawn(process.execPath,[require.resolve('../container/cx-workflow'),'parent','run',batch.id],
+         {stdio:'ignore',timeout:10000});
+       assert.equal(await new Promise(resolve=>receiver.once('exit',resolve)),0);
+     }
+     assert.equal(f.queue().length,3);
+     assert.match(f.queue()[2].body,/#41 cancelled/);
+   } finally {await f.close();}
+ });
  await test('issue report reaches the registered parent with verified receipt',async()=>{
    const f=await fixture();
    try {

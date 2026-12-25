@@ -7,13 +7,14 @@ const {spawnSync} = require('node:child_process');
 const {createBackend} = require('./cx-workflow-github.cjs');
 const {resolvePreset, requireIssueScope} = require('./cx-workflow-preset.cjs');
 
-function parseIssue(args) {
+function parseIssue(args, batch = false) {
   const options = {};
   for (const name of ['repo', 'project', 'stop-at', 'cli', 'max-rounds', 'owner', 'parent-target'])
     options[name] = {type: 'string'};
   for (const name of ['authorize', 'restart', 'background', 'no-merge', 'keep-sessions', 'dry-run', 'parent-current'])
     options[name] = {type: 'boolean'};
   options.check = {type: 'string', multiple: true};
+  if (batch) { options['ignore-overlap'] = {type:'boolean'}; options.parallel = {type: 'boolean'}; options.max = {type: 'string'}; options.budget = {type: 'string'}; }
   const {values: v, positionals, tokens} = parseArgs({args, options, allowPositionals: true, tokens: true});
   if (!v.authorize) throw Error('Issue preset requires --authorize');
   const seen = new Set();
@@ -21,6 +22,24 @@ function parseIssue(args) {
     if (token.kind !== 'option' || token.name === 'check') continue;
     if (seen.has(token.name) || token.value === '') throw Error('Duplicate or empty option --' + token.name);
     seen.add(token.name);
+  }
+  if (batch) {
+    if (positionals.length < 2 || positionals.length > 20 || new Set(positionals).size !== positionals.length ||
+        positionals.some(n => !/^[1-9]\d*$/.test(n) || !Number.isSafeInteger(+n)))
+      throw Error('Provide 2–20 distinct issue numbers');
+    if (v['ignore-overlap'] && !v.parallel) throw Error('Use --ignore-overlap with --parallel');
+    if (v.max && (!v.parallel || !/^(?:[1-9]|1\d|20)$/.test(v.max)))
+      throw Error('Use --max 1–20 with --parallel');
+    if (v.budget && (!v.parallel || !/^[1-9]\d*$/.test(v.budget) || !Number.isSafeInteger(+v.budget)))
+      throw Error('Use a positive integer --budget with --parallel');
+    if (v.restart) throw Error('Unsupported batch option');
+    if (v['parent-target'] !== undefined && (!v['parent-target'] || v['parent-current']) ||
+        (v['parent-target'] || v['parent-current']) && !v.background)
+      throw Error('Choose one batch parent target with --background');
+    const shared = tokens.filter(t => t.kind === 'option' && !['parallel','ignore-overlap','max','budget','background','parent-target','parent-current'].includes(t.name))
+      .map(t => t.rawName + (t.value === undefined ? '' : '=' + t.value));
+    return {ignoreOverlap:!!v['ignore-overlap'], parentTarget:v['parent-target'], parentCurrent:v['parent-current'], issues: positionals.map(Number), shared, parallel: !!v.parallel, max: v.max && Number(v.max), budget: v.budget && Number(v.budget),
+      background: !!v.background, dryRun: !!v['dry-run']};
   }
   const match = /^(?:(?:https:\/\/github\.com\/)?([\w.-]+\/[\w.-]+)(?:\/issues\/|#)|#?)([1-9]\d*)$/.exec(positionals[0]);
   if (positionals.length !== 1 || !match || !Number.isSafeInteger(+match[2])) throw Error('Expected one issue number or reference');
@@ -51,10 +70,11 @@ function parseIssue(args) {
 }
 
 function run(cwd, argv, input = '') {
-  const result = spawnSync(argv[0], argv.slice(1), {cwd, input, encoding: 'utf8', timeout: 30000,
+  const result = spawnSync(argv[0], argv.slice(1), {cwd, input, encoding: argv[0] === 'gh' ? null : 'utf8', timeout: 30000,
     killSignal: 'SIGKILL', maxBuffer: 256 * 1024, env: {...process.env, GH_PROMPT_DISABLED: '1',
       GH_HOST: 'github.com', GIT_TERMINAL_PROMPT: '0', GIT_SSH_COMMAND: 'ssh -o BatchMode=yes'}});
-  if (result.error || result.signal) throw Error('Failed or oversized ' + argv[0] + ' discovery response');
+  if (argv[0] === 'gh' && result.error?.code === 'ENOBUFS') throw result.error;
+  if (result.error || result.signal) throw Error('Failed ' + argv[0] + ' discovery response');
   return {code: result.status, out: result.stdout};
 }
 
@@ -126,8 +146,16 @@ function ciCommands(text, required) {
   return checks;
 }
 
-async function discoverIssue(args) {
+async function discoverIssue(args, batch = false, inherited) {
   const invocation = parseIssue(args);
+  if (inherited) {
+    const original = parseIssue([String(invocation.issue), ...inherited]);
+    for (const key of ['flags','owner']) {
+      if (!invocation[key] || typeof invocation[key] !== 'object' || Array.isArray(invocation[key]))
+        throw Error('Invalid restart options');
+      invocation[key] = {...original[key], ...invocation[key]};
+    }
+  }
   const {project, issue, repo, owner, flags} = invocation;
   function git(...args) {
     const result = run(project, ['git', ...args]);
@@ -188,6 +216,11 @@ async function discoverIssue(args) {
     platform: process.env.CX_AGENT || 'codex', offline, docs: files.includes(docs), requiredChecks, ciChecks,
     host: hostDefaults(), project: files.includes(config) ? readToml(read(config)) : {},
     processNotes: issueNotes(context.body), flags, owner});
+  if (batch && item.issue_dependencies_summary?.blocked_by) {
+    const links = await backend.list(target + '/dependencies/blocked_by');
+    context.blockers = links.filter(link => link.repository_url?.toLowerCase() ===
+      ('https://api.github.com' + root).toLowerCase()).map(link => link.number);
+  }
   return {invocation, base, context, plan};
 }
 
@@ -197,7 +230,8 @@ function initialBrief({plan, invocation, base}) {
   return {task: 'issue-' + github.issue, repository: invocation.project, base,
     ...(plan.workers ? {workers: plan.workers} : {}),
     ...(platform === 'codex' ? {sandbox: plan.sandbox} : {permissionMode: plan.permissionMode}),
-    platform, actions, checks, github, cleanup, exclusions, limits: {correctionRounds: plan.maxRounds}, objective: github.title,
+    platform, actions, checks, github, cleanup, exclusions, limits: {correctionRounds: plan.maxRounds,
+      ...(plan.stallSeconds && {stallSeconds:plan.stallSeconds})}, objective: github.title,
     scope: [], acceptance: [], constraints: [], decisions: []};
 }
 
@@ -243,10 +277,15 @@ function publicBrief(state) {
     const line = value.replace(/\s+/g, ' ').replace(/[<>&`*_\[\]\\]/g, '\\$&');
     return '- **' + label + '** — ' + (line.length > 400 ? line.slice(0, 399) + '…' : line);
   }).join('\n');
-  const render = indent => '### CX Issue Brief\n\n' + summary +
-    '\n\n<details>\n<summary>Full brief (JSON)</summary>\n\n```json\n' +
-    JSON.stringify(data, null, indent).replaceAll('`', '\\u0060') +
-    '\n```\n\n</details>\n<!-- cx-brief:' + state.id + ' -->';
+  const render = indent => {
+    const json = JSON.stringify(data, null, indent);
+    let width = 3;
+    for (const run of json.matchAll(/`+/g)) width = Math.max(width, run[0].length + 1);
+    const fence = '`'.repeat(width);
+    return '### CX Issue Brief\n\n' + summary +
+      '\n\n<details>\n<summary>Full brief (JSON)</summary>\n\n' + fence + 'json\n' +
+      json + '\n' + fence + '\n\n</details>\n<!-- cx-brief:' + state.id + ' -->';
+  };
   const body = render(2);
   if (Buffer.byteLength(body) <= 49152) return body;
   const compact = render(0);
@@ -254,4 +293,146 @@ function publicBrief(state) {
   return compact;
 }
 
-module.exports = {ciCommands, parseIssue, discoverIssue, initialBrief, authorPrompt, authoredBrief, publicBrief, issueNotes};
+// Only order issues explicitly included by the owner. Overlap constrains
+// scheduling, but never makes success of the earlier issue a prerequisite.
+// Filter only the overlap estimate. Dependency parsing uses the full text.
+function changeText(text) {
+  return text
+    .replace(/`(?:node|npm|npx|python3?|bash|sh|git|make|go|cargo|pytest|yarn|pnpm)\s+[^`\n]*`/g, '')
+    .replace(/^[\s>*$-]*(?:run(?:ning)?\s+)?(?:node|npm|npx|python3?|bash|sh|git|make|go|cargo|pytest|yarn|pnpm)\s+[^\n]*/gm, '')
+    .replace(/\b(?:uses?|reads?|see|refer to|imports? from|read-only|no other file changes)\b[^,;\n]*?(?=[,;\n]|\.(?:\s|$)|$)/g, '')
+    .replace(/`?[\w./-]+`?\s+(?:is|remains?|stays?)\s+unchanged\b/g, '');
+}
+
+function dispatchPlan(items, ignoreOverlap = false) {
+  const {base, invocation: {project}, plan: {github: {repository}}} = items[0];
+  const scan = run(project, ['git', 'ls-tree', '-r', '--name-only', base]);
+  if (scan.code) throw Error('Cannot scan repository paths');
+  const names = new Map();
+  for (const file of scan.out.trimEnd().split('\n')) {
+    const key = path.basename(file).toLowerCase();
+    if (!names.has(key)) names.set(key, new Set());
+    names.get(key).add(file.toLowerCase());
+  }
+  const issues = new Set(items.map(item => item.invocation.issue));
+  const files = new Map();
+  const pending = items.map(({context, invocation: {issue}, plan}) => {
+    if (plan.github.repository !== repository) throw Error('Batch repository changed');
+    const text = (context.title + '\n' + context.body).toLowerCase();
+    const deps = new Set(context.blockers);
+    for (const line of text.split('\n')) {
+      const clause = /(?:\bdepends on\b|\bblocked by\b|^\s*[-*] \[ \])\s*:?\s*(.*)/.exec(line);
+      if (!clause) continue;
+      for (const [, repo, n] of clause[1].matchAll(/(?<![\w/.-])(?:(?:https:\/\/github\.com\/)?([\w.-]+\/[\w.-]+))?(?:#|\/issues\/)(\d+)\b/g))
+        if (!repo || repo === repository.toLowerCase()) deps.add(Number(n));
+    }
+    const paths = new Set();
+    for (const token of changeText(text).match(/[\w.-]+(?:\/[\w.-]+)*/g) || []) {
+      const name = token.replace(/^\.\//, '').replace(/\.$/, '');
+      if (names.has(name)) paths.add(name);
+      else if (name.includes('/') || /\w\.\w/.test(name)) paths.add(name);
+    }
+    files.set(issue, paths);
+    return {issue, dependencies: [...deps].filter(n => issues.has(n)), stopAt: plan.stopAt,
+      workflowId: null, outcome: 'pending'};
+  });
+  const order = [];
+  while (pending.length) {
+    const index = pending.findIndex(row => row.dependencies.every(n => order.some(r => r.issue === n)));
+    if (index < 0) throw Error('Circular issue dependencies');
+    const [row] = pending.splice(index, 1);
+    const paths = files.get(row.issue);
+    row.overlaps = [];
+    const shared = new Set();
+    for (const other of order) {
+      const prior = files.get(other.issue);
+      const matches = (a, b) => [...a].filter(file => b.has(file) ||
+        b.has(path.basename(file)) && names.get(path.basename(file))?.has(file));
+      const common = [...matches(paths, prior), ...matches(prior, paths)];
+      if (common.length && !ignoreOverlap) row.overlaps.push(other.issue);
+      for (const file of common) shared.add(file);
+    }
+    row.overlapFiles = [...shared];
+    order.push(row);
+  }
+  return order;
+}
+
+// The dispatcher owns plan mutations. Child state is authoritative after a
+// restart, so revisit unfinished reservations before admitting new work.
+async function schedule(batch, {limit = batch.max, save, launch, stopping, overloaded, tokens, wait}) {
+  const rows = new Map(batch.plan.map(row => [row.issue, row]));
+  const pending = new Set(batch.plan.filter(row =>
+    ['pending', 'running', 'needs-recovery', 'interrupted'].includes(row.outcome)));
+  const active = new Map();
+  const waiting = n => pending.has(rows.get(n)) || active.has(rows.get(n)) ||
+    rows.get(n).outcome === 'needs-recovery';
+  batch.status = 'running';
+  save(batch);
+  try {
+    while (!stopping()) {
+      if (batch.budget) {
+        batch.tokens = tokens(batch.plan);
+        if (batch.tokens >= batch.budget && !batch.budgetReached) {
+          batch.budgetReached = true;
+          save(batch);
+        }
+      }
+      const eligible = row => !row.dependencies.some(waiting) && !row.overlaps.some(waiting);
+      const ready = [...pending].find(row => row.workflowId && eligible(row)) || [...pending].find(eligible);
+      if (ready && active.size < limit) {
+        const unmet = ready.dependencies.filter(n => rows.get(n).outcome !== 'merged');
+        if (unmet.length || (!ready.workflowId && batch.budgetReached)) {
+          pending.delete(ready);
+          Object.assign(ready, {outcome:'skipped', finished:new Date().toISOString()},
+            unmet.length ? {unmerged:unmet} : {reason:'token budget reached'});
+          save(batch);
+          continue;
+        }
+        if (!ready.workflowId && overloaded()) {
+          if (batch.status !== 'waiting-load') {
+            batch.status = 'waiting-load';
+            save(batch);
+          }
+          await wait();
+          continue;
+        }
+        batch.status = 'running';
+        pending.delete(ready);
+        // Remove only after observing completion. Several promises may
+        // settle during synchronous discovery of the next issue.
+        active.set(ready, launch(ready).then(() => ({ready}), error => ({ready, error})));
+        continue;
+      }
+      if (!active.size) break;
+      const {ready: row, error} = await Promise.race(active.values());
+      active.delete(row);
+      if (error) throw error;
+      if (row.outcome !== 'needs-recovery') row.finished = new Date().toISOString();
+      save(batch);
+    }
+  } finally {
+    await Promise.all(active.values());
+  }
+  if (stopping()) return;
+  batch.status = batch.plan.some(row => row.outcome === 'needs-recovery') ? 'needs-recovery' : 'finished';
+  if (batch.status === 'finished') batch.finished = new Date().toISOString();
+  save(batch);
+}
+
+function batchComment(batch, row) {
+  const refs = numbers => numbers.map(n => '#' + n).join(', ');
+  return [
+    'CX dispatch plan for #' + row.issue + ' · ' + (batch.dryRun ? 'plan only · ' : '') + 'stop at ' + row.stopAt,
+    (batch.parallel ? 'Parallel (limit ' + batch.max + '): ' : 'Sequential (limit 1): ') + refs(batch.plan.map(r => r.issue)) + '.',
+    batch.budget && 'Stop new starts at ' + batch.budget + ' measured tokens.',
+    row.dependencies.length && 'Requires merge of ' + refs(row.dependencies) + ' or this issue is skipped.',
+    row.overlapFiles?.length && (batch.ignoreOverlap ? 'Owner override skips overlap waits' :
+      'Waits for likely file overlap with ' + refs(row.overlaps)) +
+      ' (' + row.overlapFiles.slice(0,10).map(file => '`'+file+'`').join(', ') + ').',
+    'Merge order: first ready after dependencies, subject to each preset’s gates.',
+    '<!-- cx-batch:' + batch.id + ' -->'
+  ].filter(Boolean).join('\n\n');
+}
+
+module.exports = {schedule, dispatchPlan, batchComment, ciCommands, parseIssue, discoverIssue, initialBrief, authorPrompt, authoredBrief, publicBrief, issueNotes};

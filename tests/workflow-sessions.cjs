@@ -37,6 +37,10 @@ try {
   assert.equal(outbox().entries.length,32);
   // Recovery facts are bounded display text; full abandonment evidence stays in events.
   const projected=()=>JSON.parse(fs.readFileSync(path.join(dir,workflowId+'.json'),'utf8'));assert.equal(projected().recovery,undefined);
+  state.batchId=randomUUID();state.startingSession=randomUUID();api.publish(state);
+  assert.equal(projected().batchId,state.batchId);
+  assert.equal(projected().startingSession,state.startingSession);
+  assert.equal(projected().parent,null);
   state.nativeAbandonment={action:randomUUID(),window:'child-started',platform:'codex',batch:true,at:'x',slots:'SECRET'};state.gitLocks=['index.lock','HEAD.lock','config.lock','packed-refs.lock','refs/heads/x.lock','extra.lock'];api.publish(state);
   assert.equal(projected().recovery,'Native worker outcome abandoned by owner (child-started, batch); Git lock: index.lock, HEAD.lock, config.lock, packed-refs.lock, refs/heads/x.lock');assert(projected().recovery.length<=240);
   delete state.nativeAbandonment;state.gitLocks=[];api.publish(state);assert.equal(projected().recovery,undefined);

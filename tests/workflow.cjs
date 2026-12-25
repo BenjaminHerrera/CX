@@ -26,6 +26,14 @@ let input='';process.stdin.on('data',x=>input+=x);process.stdin.on('end',()=>{
  const role=input.includes('role coordinator.')?'coordinator':'implementer';
  fs.appendFileSync(process.env.CX_FIXTURE_INPUT,JSON.stringify({role,workflowId:process.env.CX_WORKFLOW_ID,service:[process.env.CX_WORKFLOW_SHUTDOWN_ID,process.env.CX_WORKFLOW_SERVICE_INSTANCE,process.env.CX_WORKFLOW_HOST_SOCKET],tmpdir:process.env.TMPDIR,args:process.argv.slice(2),input,account:process.env.CX_ACCOUNT,auth:process.env.CX_AUTH_MODE,platform:process.env.CX_AGENT,nativeHome:process.env.CODEX_HOME})+'\\n');
  if(process.env.CX_FIXTURE_MODE==='descendant' && role==='implementer'){require('node:child_process').spawn(process.execPath,['-e',"process.on('SIGTERM',()=>{});require('node:fs').writeFileSync(process.env.CX_FIXTURE_DESCENDANT,String(process.pid));setInterval(()=>{},1000)"],{stdio:'ignore'});setInterval(()=>{},1000);return;}
+ if(process.env.CX_FIXTURE_MODE==='checks' && role==='implementer'){
+  for(let i=0;i<2;i++){
+   const output=cp.execFileSync(process.execPath,[${JSON.stringify(require.resolve('../container/cx-workflow'))},'checks'],{encoding:'utf8',timeout:10000});
+   if(!output.includes('"cleanup" exit 0'))process.exit(1);
+  }
+  fs.writeFileSync(path.join(process.cwd(),'.git','checks-done'),'done');
+  setInterval(()=>{},1000);return;
+ }
  if(process.env.CX_FIXTURE_MODE==='sleep' && role==='implementer'){setInterval(()=>{},1000);return;}
  if(process.env.CX_FIXTURE_MODE==='fail' && role==='implementer')process.exit(1);
  // A worker that answers SIGTERM with a well-formed result and exit 0.
@@ -259,6 +267,80 @@ await test('recovery identifies and stops the recorded check group after consume
   assert.equal(event.remaining,0);assert.deepEqual(event.processes.find(row=>row.pid===pid).signals,['TERM','KILL']);
  }finally{child.kill('SIGKILL');await exited;if(read().active?.group?.check&&workflow.groupAlive(read().active.pid))process.kill(-read().active.pid,'SIGKILL');}
 });
+function runnerStops(state){
+ return fs.readFileSync(path.join(storage,state.id,'events.jsonl'),'utf8').trim().split('\n').map(JSON.parse).filter(row=>row.kind==='runner-stop');
+}
+await test('run expiry finishes the implementation and resumes without replay',async()=>{
+ reset();
+ const state=fixture({...baseBrief,limits:{runSeconds:60}});
+ const clock=global.performance;
+ const inputs=()=>fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8').trim().split('\n').filter(Boolean).map(JSON.parse);
+ // The fake worker records its input before returning its result.
+ global.performance={now:()=>inputs().length>=2?60000:0};
+ try{
+  const result=await workflow.run(state.id);
+  assert.equal(result.status,'paused');
+  assert.match(result.error,/limits\.runSeconds .*60 s.*Resume/);
+  assert.equal(result.active,null);
+  assert.equal(result.implemented,true);
+  assert.equal(result.next,'review');
+  assert.deepEqual(runnerStops(state).map(event=>event.reason),['deadline']);
+  const output=console.log;
+  let resumed;
+  console.log=text=>resumed=JSON.parse(text);
+  try{await workflow.main(['resume',state.id]);}finally{console.log=output;}
+  assert.equal(resumed.status,'completed');
+  assert(!resumed.error);
+  assert.deepEqual(inputs().map(row=>row.role),['coordinator','implementer','coordinator']);
+ }finally{global.performance=clock;}
+});
+await test('batch scheduling outlives the default run limit with independent child clocks',async()=>{
+ const {schedule}=require('../container/cx-workflow-issue.cjs');
+ const batch={id:randomUUID(),max:1,plan:[1,2,3].map(issue=>({issue,dependencies:[],overlaps:[],outcome:'pending'}))};
+ const clock=global.performance;
+ let elapsed=0;
+ try{
+  await schedule(batch,{save(){},stopping:()=>false,overloaded:()=>false,async launch(row){
+   reset();
+   // Eight hours for each workflow, advancing during the first review.
+   global.performance={now:()=>elapsed+Number(fs.readFileSync(process.env.CX_FIXTURE_COUNT))*4*3600000};
+   const state=fixture();
+   state.batchId=batch.id;
+   fs.writeFileSync(path.join(storage,state.id,'state.json'),JSON.stringify(state));
+   row.outcome=(await workflow.run(state.id)).status;
+   elapsed=performance.now();
+  }});
+  assert.equal(elapsed,24*3600000);
+  assert.equal(batch.status,'finished');
+  assert.deepEqual(batch.plan.map(row=>row.outcome),['completed','completed','completed']);
+ }finally{global.performance=clock;}
+});
+for(const signal of ['SIGINT','SIGTERM'])await test('repeated worker check cleanup leaves runner alive until explicit '+signal,async()=>{
+ reset('checks');
+ const state=fixture(),dir=path.join(storage,state.id),file=path.join(dir,'state.json');
+ const read=()=>JSON.parse(fs.readFileSync(file)),cli=require.resolve('../container/cx-workflow');
+ state.worktree=path.join(dir,'worktree');
+ git(['clone','-q',repo,state.worktree]);
+ const done=path.join(state.worktree,'.git','checks-done');
+ // Leave a descendant behind on each invocation to force group teardown.
+ state.brief.checks=[{name:'cleanup',argv:['sh','-c','sleep 30 </dev/null >/dev/null 2>&1 & echo $$ >> .git/check-groups']}];
+ fs.writeFileSync(file,JSON.stringify(state));
+ const runner=spawn(process.execPath,[cli,'run',state.id],{stdio:'ignore',detached:true});
+ const exited=new Promise(resolve=>runner.once('exit',resolve));
+ try{
+  for(let n=0;n<500&&!fs.existsSync(done)&&runner.exitCode===null;n++)await new Promise(resolve=>setTimeout(resolve,20));
+  assert(fs.existsSync(done),'implementer must finish both checks');
+  const groups=fs.readFileSync(path.join(state.worktree,'.git','check-groups'),'utf8').trim().split('\n').map(Number);
+  assert.equal(groups.length,2);
+  for(const pid of groups){assert(pid>1);assert(!workflow.groupAlive(pid));}
+  assert.deepEqual(runnerStops(state),[]);assert.equal(read().consumer,runner.pid);
+  const before=Date.now();assert(runner.kill(signal));await exited;
+  const events=runnerStops(state);assert.equal(events.length,1);
+  assert.equal(events[0].pid,runner.pid);assert.equal(events[0].signal,signal);assert.equal(events[0].control,null);
+  assert(Date.parse(events[0].at)>=before && Date.parse(events[0].at)<=Date.now());
+  assert.equal(read().status,'needs-recovery');
+ }finally{runner.kill('SIGKILL');await exited;}
+});
 for(const signal of ['SIGINT','SIGTERM','SIGKILL'])await test('worker check interruption '+signal+' and detached recovery',async()=>{
  const state=fixture(),dir=path.join(storage,state.id),ready=path.join(dir,'ready');
  state.worktree=path.join(dir,'worktree');fs.mkdirSync(state.worktree);
@@ -427,7 +509,7 @@ await test('planted credentials never reach workflow state, events, journals, re
   assert.equal(fs.readFileSync(spool,'utf8').split('\n').filter(Boolean).map(JSON.parse).filter(row=>row.event==='changed').length,1);
   // A raw event from a source that does not redact (any non-cx-watch caller of enqueue).
   assert(workflow.enqueue(state,{event:'changed',deliveryId:'raw-'+suffix,data:{output:'raw '+planted.join(' ')}}));
-  const result=await workflow.run(state.id);assert.equal(result.status,'completed',result.error);assert(result.report.includes('[REDACTED]'));
+  const result=await workflow.run(state.id);assert.equal(result.status,'completed',result.error);assert(result.implementationReport.includes('[REDACTED]'));
   const output=JSON.parse(fs.readFileSync(path.join(storage,state.id,'output.json'),'utf8'));
   assert(output.text.includes('[REDACTED]')&&output.text.length<=4096);
   const scanned=[],walk=dir=>{for(const entry of fs.readdirSync(dir,{withFileTypes:true})){const full=path.join(dir,entry.name);if(entry.isDirectory())walk(full);else scanned.push([full,fs.readFileSync(full,'utf8')]);}};walk(path.join(storage,state.id));
@@ -618,6 +700,9 @@ await test('watcher durable spool retains replay identity and repeated transitio
 await test('action limits accept only integer seconds in the supported range',()=>{
  for(const correctionRounds of [1,5,20])workflow.validateBrief({...baseBrief,limits:{correctionRounds}});
  for(const correctionRounds of [0,21,1.5,'5'])assert.throws(()=>workflow.validateBrief({...baseBrief,limits:{correctionRounds}}),/correctionRounds/);
+ for(const runSeconds of [60,43200,604800])workflow.validateBrief({...baseBrief,limits:{runSeconds}});
+ for(const runSeconds of [59,604801,60.5,'60',null,true])
+  assert.throws(()=>workflow.validateBrief({...baseBrief,limits:{runSeconds}}),/limits.runSeconds/);
  for(const checkSeconds of [60,1800,7200])workflow.validateBrief({...baseBrief,limits:{checkSeconds}});
  for(const checkSeconds of [59,7201,60.5,'60',null,true])
   assert.throws(()=>workflow.validateBrief({...baseBrief,limits:{checkSeconds}}),/limits.checkSeconds/);
@@ -694,6 +779,7 @@ await test('public pause/cancel finish owned descendant termination before retur
  reset('descendant');const state=fixture();const pidFile=path.join(temp,action+'-descendant');process.env.CX_FIXTURE_DESCENDANT=pidFile;const running=workflow.run(state.id);
  for(let i=0;i<100&&!fs.existsSync(pidFile);i++)await new Promise(r=>setTimeout(r,20));assert(fs.existsSync(pidFile));const pid=Number(fs.readFileSync(pidFile,'utf8'));
  try{await workflow.main([action,state.id]);const result=await running;assert.equal(result.status,action==='pause'?'paused':'cancelled');
+ const stops=runnerStops(state);assert.equal(stops.length,1);assert.equal(stops[0].control,action);assert.equal(stops[0].signal,null);
  let live=false;try{const stat=fs.readFileSync('/proc/'+pid+'/stat','utf8');live=stat.slice(stat.lastIndexOf(')')+2).split(' ')[0]!=='Z';}catch(error){if(error.code!=='ENOENT')throw error;}assert.equal(live,false);
  if(action==='pause'){
   assert.equal(result.requestedControl,undefined);assert(!result.github?.intent);
@@ -723,6 +809,7 @@ await test('cancel during paused consumer watcher shutdown is applied before own
   const result=await running;
   assert(cancellation);await cancellation;
   assert.equal(result.status,'cancelled');assert.equal(read().status,'cancelled');
+  assert.equal(JSON.parse(read().report).outcome,'cancelled');
   for(const name of ['control.json','consumer.lock','recovery.lock'])assert(!fs.existsSync(path.join(dir,name)));
  }finally{ChildProcess.prototype.kill=kill;}
 });

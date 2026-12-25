@@ -157,7 +157,7 @@ function publish(state) {
   if(durableNotice){const entry=outbox.entries.find(row=>row.id===durableNotice.id);if(entry&&entry.delivery!==durableNotice.delivery){entry.delivery=durableNotice.delivery;atomic(outboxFile,outbox);}}
   const parent=durable?parentDelivery.projection(state.id):{delivery:'awaiting-user-interaction',parent:null};
   atomic(path.join(dir,state.id+'.json'),{schema:1,id:state.id,context,revision:state.revision||1,
-    startingSession:state.startingSession,authorizedAt:state.authorizedAt,reportedAt:state.updated,
+    startingSession:state.startingSession,batchId:state.batchId,authorizedAt:state.authorizedAt,reportedAt:state.updated,
     phase:clean(state.active?.phase||state.next),action:state.active?.id,
     updated:Date.now()/1000,title:clean(state.brief.task),platform:state.brief.platform,status:clean(state.status),sessions,archived:!!state.cleanup?.finished&&state.cleanup.sessions.every(row=>row.outcome!=='unverified'),summary,...(recovery?{recovery}:{}),notice:outbox.entries.at(-1)||null,...parent});
 }

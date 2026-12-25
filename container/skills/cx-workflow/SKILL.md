@@ -12,6 +12,20 @@ authorizes the public plan comment, implementation, checks, push, draft PR,
 regular merge when requirements pass, full issue closure and session archive.
 Discussion alone never authorizes execution.
 
+For “Implement #40, #41 and #42 with cx-workflow”, run
+`cx-workflow issues 40 41 42 --authorize --background`. Issues run one at a
+time by default. Add `--parallel` only for an explicit “in parallel” request.
+Parallel batches default to two concurrent independent workflows. Use
+`--dry-run` to post only the public dispatch plan on each issue. Shared
+modifiers apply to every preset. Return the batch ID for
+host `cx workflows list --batch ID` or `cx workflows watch --batch ID`.
+After interruption, inspect and reconcile ownership before using
+`cx-workflow issues --resume ID --authorize --background`. For requested delivery to an eligible
+owner, add `--parent-current` or an explicit Codex `--parent-target FILE`
+to the initial background dispatch. One receiver sends combined updates.
+Use the batch ID for parent controls and `cx workflows status ID PROJECT`.
+Reconcile uncertain sends before restarting the receiver.
+
 Translate explicit modifiers into the highest priority `--owner` JSON object.
 “Stop at a draft PR” gives `{"stopAt":"draft-pr"}`, “don't merge” gives
 `{"stopAt":"review"}`, “don't close” gives `{"closeIssue":false}`, “use Claude”
@@ -51,6 +65,9 @@ state or granting authority. The checks themselves can still modify files.
 Checks get only PATH, HOME, LANG, standard LC_* settings, TERM, package cache paths and private executable TMPDIR. Pass extra nonsecret settings via argv like `["env","MODE=test","node","test.js"]`.
 Optional `limits` accepts `checkSeconds` (60–7200 integer seconds per runtime or worker check, default 1800) and/or `actionSeconds`, an integer from 60 through 3600
 that overrides both defaults (900 seconds for implementation and 600 for review).
+Set `limits.runSeconds` to 60–604800 integer seconds per run (default 43200).
+Expiry pauses between actions. Resume for a fresh interval. Batch children
+have independent intervals and the scheduler has no overall deadline.
 The host installation/source bundle includes `docs/WORKFLOWS.md`; it may not
 be mounted in this container. This skill and `cx-workflow --help` are sufficient
 for the preview contract.
@@ -154,7 +171,9 @@ to the coordinator for fresh review of that exact HEAD.
 
 After checks and local review pass, return `approve` again for the same HEAD
 with a clean worktree. To push or create a draft PR as authorized, CX requires
-HEAD to descend from and be ahead of the accepted base. A coordinator
+HEAD to descend from and be ahead of the accepted base. Manual briefs may
+also publish the accepted base itself if local Git verifies that HEAD contains
+commits absent from the live GitHub base branch. A coordinator
 `wait` before publication blocks progress. CX requests fresh review of the
 exact HEAD after required CI.
 GitHub checks, active rules and legacy protection are fetched authoritatively;

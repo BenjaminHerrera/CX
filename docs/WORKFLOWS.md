@@ -16,6 +16,187 @@ Use `Refs #25` for this work. A local workflow completes with reviewed artifacts
 a draft and merge only under its accepted scoped authority. This feature branch
 still does not establish completion or closure of the entire CX-25 issue.
 
+## Plan Multiple Issues
+
+From the repository root, run `cx-workflow issues 40 41 42 --authorize` to
+post a public dispatch plan on each issue and run the issue presets in order.
+Add `--dry-run` to stop after posting the plan. Add `--background` to detach
+the dispatcher inside this container. It stops when the container stops.
+The log is in `batches/ID/consumer.log` under the workflow home.
+
+On the host, select the same managed account and project when resuming.
+
+```bash
+cx workflows issues 40 41 42 --project . --cli codex --account alpha --authorize --background
+cx workflows list --batch ID --json
+cx workflows watch --batch ID
+cx workflows issues --resume ID --project . --cli codex --account alpha --authorize --background
+```
+
+Host batches run in one foreground container. With `--background`, the host
+detaches the launcher, keeps its brokers running and returns the batch ID
+and a private log path. Check that log before retrying an uncertain launch.
+Use the full ID from the selected project for list and watch. These views
+show outcomes, skipped prerequisites, rounds and recorded role totals per
+issue and overall. Input, output and cached tokens are separate. `wallMs`
+sums role durations in milliseconds. Unknown measurements appear as `?`
+or JSON `null`. Press `q` to exit a live watch.
+
+Use `cx workflows status ID PROJECT` with the batch ID for the same JSON
+report as `list --batch ID --json`. Each issue includes its merge commit or
+input question when available. Token totals count input plus output.
+
+For delivery to an eligible dispatching session, start inside CX with
+`cx-workflow issues 40 41 42 --authorize --background --parallel --parent-current`.
+An explicit Codex `--parent-target FILE` also works in place of
+`--parent-current`. One receiver handles the batch. As issues finish, block
+or need input, CX saves a combined report and queues updates in order.
+Each notice prioritizes changed issues within the 1,000-byte transport limit.
+Use `cx-workflow status ID` for the full report. Parent controls take the
+batch ID. After interruption, inspect `cx-workflow parent status ID` and
+follow the parent recovery instructions before restarting the receiver with
+`cx-workflow parent run ID`. Resuming the scheduler preserves the queue and
+delivery history. If the receiver has exited when you change a child, use
+`cx-workflow parent run ID` again to drain new notices. An uncertain send
+requires reconciliation.
+
+Use the child workflow ID and project with `cx workflows status`, `events`,
+`cancel`, `revise`, `recover` and `cleanup`. While the launcher runs, host
+controls use its container. After exit, status and events read saved records.
+Changes use a temporary launcher with the original managed account and take
+the batch lock. Cleanup checks terminal state and leaves the shared container
+to Docker for automatic removal. After revision or recovery, resume through
+`cx-workflow issues --resume ID --authorize` with the batch ID. Individual
+`revise --resume` and `recover --container-gone` are unavailable for children.
+
+Each launch reads the latest default branch and resolves the issue preset
+again. Shared modifiers such as `--no-merge` and `--stop-at draft-pr` apply
+to every issue. If an issue fails, blocks or stops before merging, CX skips
+its dependents and continues independent work.
+
+Use 2–20 distinct numbers from the same repository. The planner
+orders issues by in-batch dependencies from body text, unchecked tasks and
+GitHub blockers. It estimates overlap using file references and tracked paths.
+The estimate ignores common test commands, read-only references and files
+described as unchanged. Plan comments name likely shared paths. Review the
+estimate for missed or ambiguous references. An owner can explicitly use
+`--parallel --ignore-overlap` to bypass file overlap waits for the batch.
+Dependencies still require a successful merge. The scheduler still updates
+and rechecks each PR before merging.
+
+At launch CX records the batch ID, child base commit, dependency and overlap
+outcomes and merge SHAs for merged predecessors. Coordinators use this record
+during planning and review. The dispatcher has already enforced in-batch
+ordering. Issue comments cannot override the record. Coordinators still ask
+about unmet or unverified dependencies outside the batch or missing from the plan.
+
+The dispatcher prints a batch ID before posting. Use
+`cx-workflow issues --resume ID --authorize` under the same account after
+interruption. It verifies uncertain comments against GitHub before continuing
+and refuses to replay missing or ambiguous writes. If dispatch stopped before
+saving the first child state, resume reuses the reserved workflow ID only
+when task ownership and the remaining files are consistent with initialization.
+Missing state without a reservation or conflicting evidence requires manual
+reconciliation.
+
+### Stopping and resuming a batch
+
+A single batch issue cannot be paused. Before updating CX or rebooting,
+check the batch with `cx workflows watch --batch ID`. Wait for active reviews,
+pushes and merges to finish when possible. Use Ctrl-C for a foreground batch
+or `docker stop CONTAINER` for its service. Allow shutdown to finish before
+updating or rebooting. Keep the project, workflow store and account intact.
+
+After restarting, run `cx workflows issues --resume ID --authorize --background`
+on the host or `cx-workflow issues --resume ID --authorize` in the container.
+Use the batch ID. CX reports each idle issue it continues after checking its
+recorded shutdown, worktree, session ownership and fresh GitHub evidence.
+This includes issues waiting for a merge turn or polling GitHub.
+
+A forced kill, unresolved lock, active action, uncertain write or changed
+worktree requires inspection. Independent parallel issues can continue.
+Inspect the affected child's status and events, reconcile the operation,
+then use `cx workflows recover CHILD_ID --reconciled` on the host or
+`cx-workflow recover CHILD_ID --reconciled` inside CX. Resume the batch
+again after the scheduler exits to pick up recovered issues.
+
+Batch records live under
+`batches/ID` in the private workflow home. The dispatcher uses Linux `flock`
+to exclude a second writer.
+
+For batch PRs the coordinator requests a regular merge after acceptance.
+Resume through the batch dispatcher to grant a merge. It checks the
+reviewed head, required checks and current default branch under a repository
+lock shared by batches in the same workflow home. If another merge has an
+unknown outcome, reconcile the workflow named in the error before resuming.
+A stale branch also stops the merge.
+
+### Parallel Dispatch
+
+`cx-workflow issues 40 41 42 --parallel --max 2 --budget 200000 --authorize`
+runs up to two independent children concurrently and saves the token
+limit with the plan. Without `--parallel`, dispatch remains sequential with the
+recovery behavior above.
+
+The requested limit defaults to two. Set `maxParallel = 3` in the host
+`CX_WORKFLOW_DEFAULTS` TOML file or the default branch's `.cx/workflow.toml`.
+The repository setting takes precedence over the host setting. Explicit
+`--max N` takes precedence over both. Valid limits are 1 through 20.
+
+In parallel mode an interrupted child holds back dependents and issues
+with likely file overlap. Unrelated issues can continue. CX defers new
+starts when the one-minute load average reaches the host CPU count and
+checks again every two seconds. The optional positive integer `--budget`
+stops new starts when recorded input plus output tokens reach the limit.
+Cached counts are separate and unknown counts contribute nothing. Running
+work can exceed the budget. Neither guard cancels a running child. Use
+`list --batch ID` or `watch --batch ID` to see skipped issues and reasons.
+
+For open PRs authorized to merge, CX reads the current base branch tip
+even while waiting for CI. The PR's reported base SHA can stay fixed after
+someone merges another PR. Batch and single-issue workflows merge the
+updated tip locally, repeat local checks, push, and require fresh review
+and CI on the new head. This works with or without a rule requiring
+up-to-date branches. A manual brief needs push authorization to update
+the PR. CX checks the tip again before merging, under the batch merge
+lock for scheduler-managed PRs.
+
+Each PR allows ten catch-up attempts before CX asks the owner how to
+proceed. A clean update gets a new review number without using a correction
+round. Conflicts go to a bounded implementation round. An exhausted
+correction budget requires an owner decision.
+
+When GitHub reports a blocked or unstable PR, CX checks CI and reviews
+again and records missing checks, requested changes and approval counts
+for the current head. Unknown mergeability triggers retries with delays
+up to two minutes, even without new watcher events. If GitHub keeps
+reporting a branch as behind for six reads after Git confirms it already
+contains the current tip, CX asks the owner to inspect the branch rules.
+
+Use `cx-workflow cancel BATCH_ID` to stop admission and request child
+cancellation. Check individual workflow status for interrupted actions
+or uncertain writes requiring reconciliation. Restarting a failed issue
+with `issue NN --restart --authorize` retains its batch and requires
+the scheduler lock. CX inherits the batch options and rejects changes to
+the planned stop rule. If a restart is interrupted, resume the batch to
+reconcile ownership. CX keeps the previous workflow if ownership has yet
+to change and adopts the prepared replacement once ownership has changed.
+
+For a batch member, host `cx workflows issue NN --restart --authorize --background`
+keeps the scheduler in a detached host launcher. CX checks the service identity
+and scheduler lock before returning the batch ID. If startup is unconfirmed,
+inspect the launcher log and batch status before acting. Host list, status and
+watch show stopped work and the resume command when the scheduler lock is free.
+After reconciliation, run `cx workflows issues --resume ID --authorize --background`
+in the original project with the same CLI and account. Avoid repeating the restart.
+
+In managed Sessions, expand the original dispatching conversation to see
+its coordinators. Each batch workflow shows the first eight characters of
+its batch ID. Search by the full batch ID to filter the tree. Resuming from
+another conversation keeps the original grouping. If CX could not identify
+the original caller or it is absent from the view, workflows appear under
+their own headers. Grouping does not register a parent delivery target.
+
 ## Start From a GitHub Issue
 
 “Implement #33, use cx-workflow” authorizes the preset described below.
@@ -146,7 +327,10 @@ confirmed merge SHA, completed implementation rounds, latest local check
 counts, CI success, failures and decisions needed. Blocked work and recovery
 include a question. Reconcile uncertain writes before recovery.
 
-At completion, `report` contains the serialized `issueReport` with the outcome,
+For both issue presets and manual `start --brief` workflows, the coordinator
+receives the implementer handoff during review. CX keeps the latest handoff
+in `implementationReport`. On completion, failure or cancellation, CX rebuilds
+`report` from terminal evidence as a serialized `issueReport` with the outcome,
 merge SHA, required checks and API source (`checks` or `actions`), rounds,
 measurements by role, cleanup outcomes and outstanding questions. Read status
 for full details when the parent notice is shortened.
@@ -310,7 +494,7 @@ Each implementation turn defaults to 900 seconds, including native dispatch.
 Each coordinator review turn defaults to 600 seconds. To override both, add
 `"limits": {"actionSeconds": 1200}` to the brief. The optional `limits` object
 accepts `actionSeconds` (integer from 60 through 3600), `checkSeconds` (integer
-from 60 through 7200) or both. For example, `"limits": {"checkSeconds": 2400}`
+from 60 through 7200) and the run and correction limits described below. For example, `"limits": {"checkSeconds": 2400}`
 allows each brief check up to 40 minutes, including in `cx-workflow checks`.
 A worker running checks still has to finish within its model turn. GitHub
 requests and capability probes keep their separate time limits.
@@ -319,10 +503,36 @@ If a turn times out, inspect the interrupted work before recovery. To raise the
 limit while stopped, update the brief and use
 `cx-workflow revise ID --brief FILE --authorize` with owner authorization.
 
+Workflow status, list, watch and batch reports show what a waiting workflow
+needs, including a batch merge lease. After 15 minutes without progress CX
+queues one notice naming the reason for the dispatcher. It uses the existing
+parent delivery channel or retains the notice locally when no receiver is
+registered. Work continues. Polling and resuming the same wait preserve the
+timer and notice history. A new head or wait reason starts a fresh timer.
+
+Set `stallSeconds` in the issue preset (including an explicit `--owner`
+override), or `limits.stallSeconds` in a manual brief. Both accept integer
+seconds from 60 through 604800.
+
+Each run defaults to 12 hours. Set `limits.runSeconds` to an integer from
+60 through 604800 (seven days). When time runs out, CX finishes the active
+action under its existing limits and pauses before starting more work.
+A review action includes its checks and verdict. Completed and blocked
+outcomes stand. Use `cx-workflow resume ID` for a standalone workflow. For
+a batch, use `cx-workflow issues --resume BATCH_ID --authorize` even if
+the scheduler finished. This gives each expired child a fresh interval,
+resumes revised or recovered work and leaves unchanged blocked children
+stopped. Dispatch and scheduling have no overall deadline.
+
 ## Lifecycle and Evidence
 
 Use `cx-workflow list`, `status ID` and `events ID` for inspectable state,
 accepted briefs, bounded handoffs, check results, action IDs and errors.
+For an unexpected interruption, look for `runner-stop` events. Each records
+the UTC time and runner PID. The reason distinguishes a caught signal
+(`SIGINT` or `SIGTERM`), the configured run deadline and a consumed control
+request (`pause` or `cancel`). Concurrent signals and controls produce separate
+entries. The signal handler cannot identify the sender or catch `SIGKILL`.
 `pause ID` interrupts only this workflow's current action; `cancel ID` stops its
 workers and watcher. Interrupted native/check process groups receive SIGTERM,
 then SIGKILL after two seconds if necessary. The runtime waits for live group
@@ -418,8 +628,8 @@ approve themselves. Manual briefs allow three correction rounds by default after
 implementation. Set `limits.correctionRounds` from 1 to 20 to override the limit. Failures,
 permission/auth/quota restrictions and malformed responses retain state for
 explicit recovery. Bounds are one live native action, no recursive dispatch,
-five minutes per native execution plus bounded metadata reads, one hour per
-runtime and bounded events. Ordinary
+per-action and per-run limits as described above, bounded metadata reads
+and bounded events. Ordinary
 checks, GitHub requests and capability probes have a combined stdout/stderr limit
 of 256 KiB. Native structured JSON streams have a separate hard 2 MiB limit because
 they include tool events as well as the final answer. CX keeps the raw wire stream
@@ -520,6 +730,15 @@ lock remains, pause records the paused state directly unless the workflow
 needs recovery. In `needs-recovery`, a new pause is refused. Inspect the work
 and run `recover ID --reconciled` first. Recovery keeps a previously requested
 pause.
+
+CX saves the GitHub comment ID immediately after posting a brief, review or
+dispatch plan. If the reply was lost, recovery checks for exactly one comment
+with the expected CX marker and author. Missing, duplicate or foreign matches
+leave the write unresolved. Recovery never reposts. This also works for older
+briefs containing backticks and for children of stopped batches. Use
+`cx workflows recover ID PROJECT --reconciled` with the child ID, then resume
+through the batch scheduler. For a plan interrupted before any child started,
+resume the batch to reconcile its pending comment.
 
 When no runtime
 owns the workflow, for example after a crash, `cancel` also stops that workflow's
@@ -717,9 +936,12 @@ new-draft title/body, and choose a base containing its current head. Start still
 creates a private local worktree; publishing targets the accepted branch.
 `push` permits only a fast-forward to the authorized origin/ref. `draft-pr`
 creates an attributable draft with a durable workflow marker. Both actions
-require a HEAD descended from and ahead of the accepted base, including on
-later pushes. A manual brief that tries to publish at the base or receives
-GitHub’s “No commits between” rejection stops as `blocked`. Workers cannot
+normally require HEAD to descend from and be ahead of the accepted base.
+A manual brief can also publish the accepted base itself when local Git
+confirms that HEAD contains commits absent from the live GitHub base branch.
+If the branch already contains HEAD, the tip or history is unavailable locally,
+or GitHub rejects the draft with “No commits between”, the manual workflow
+stops as `blocked`. Issue presets still require a new commit. Workers cannot
 approve or merge through CX orchestration. Shell permissions remain shared.
 
 If no implementation is needed, return `approve` when the brief authorizes

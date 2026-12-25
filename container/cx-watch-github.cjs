@@ -81,12 +81,26 @@ class GitHubAPI {
         this.verbose('GitHub HTTP ' + response.status);
         const retryAfter = response.headers.get('retry-after');
         const remaining = response.headers.get('x-ratelimit-remaining');
-        if (response.status === 429 || retryAfter || remaining === '0') {
+        // Secondary limits may arrive as a 403 with only a JSON message.
+        let secondary = false;
+        if (response.status === 403 && !retryAfter && remaining !== '0') {
+            const chunks = [];
+            let size = 0;
+            try {
+                for await (const chunk of response.body) {
+                    size += chunk.length;
+                    if (size > 16384) break;
+                    chunks.push(chunk);
+                }
+                secondary = /rate limit/i.test(JSON.parse(Buffer.concat(chunks).toString())?.message);
+            } catch { /* Keep the original 403 for empty or non-JSON errors. */ }
+        }
+        if (response.status === 429 || secondary || retryAfter || remaining === '0') {
             const delay = retryAfter ? (/^\d+$/.test(retryAfter) ? Number(retryAfter) * 1000 : Date.parse(retryAfter) - Date.now())
                 : Number(response.headers.get('x-ratelimit-reset')) * 1000 - Date.now();
             this.waitUntil = Date.now() + (delay > 0 ? delay : 60000);
             if (!response.ok && response.status !== 304) {
-                await response.body?.cancel();
+                if (!response.bodyUsed) await response.body?.cancel();
                 throw new WatchError('GitHub rate limit. Retrying after the reset.', {
                     retry: true, delay: this.waitUntil - Date.now(),
                 });
@@ -94,7 +108,7 @@ class GitHubAPI {
         }
         if (response.status === 304 && cached) return cached;
         if (!response.ok) {
-            await response.body?.cancel();
+            if (!response.bodyUsed) await response.body?.cancel();
             if (optional && [403, 404].includes(response.status)) return {data: null};
             if (response.status === 401) throw new WatchError('GitHub rejected the credential (HTTP 401).');
             if (response.status === 404 && repository) {
@@ -104,6 +118,7 @@ class GitHubAPI {
                 retry: response.status >= 500,
             });
         }
+        if (response.status === 204) return {data: null};
         let data;
         try { data = await response.json(); }
         catch { throw new WatchError('GitHub returned an unreadable response.', {retry: true}); }
@@ -118,13 +133,18 @@ class GitHubAPI {
 
     async list(resource, key, options) {
         const rows = [];
-        let next = resource + (resource.includes('?') ? '&' : '?') + 'per_page=100';
+        const pageSize = 10;
+        const maxRows = 10000;
+        const maxPages = maxRows / pageSize;
+        let next = resource + (resource.includes('?') ? '&' : '?') + 'per_page=' + pageSize;
         for (let page = 0; next; page++) {
-            if (page >= 100) throw new WatchError('GitHub pagination exceeds 100 pages. Narrow the watch.');
+            if (page >= maxPages) throw new WatchError(`GitHub pagination exceeds ${maxPages} pages. Narrow the watch.`);
             const item = await this.get(next, options);
             if (item.data === null) return rows;
             const batch = key ? item.data[key] : item.data;
             if (!Array.isArray(batch)) throw new WatchError('GitHub returned an unexpected list.', {retry: true});
+            if (rows.length + batch.length > maxRows)
+                throw new WatchError(`GitHub pagination exceeds ${maxRows} rows. Narrow the watch.`);
             rows.push(...batch);
             next = item.next;
         }
