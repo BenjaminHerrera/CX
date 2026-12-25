@@ -431,7 +431,19 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
   assert.equal(stopped.active,null);
   assert.equal(JSON.parse(fs.readFileSync(batchFile)).plan[1].outcome,'needs-recovery');
   await resume();
-  fixtureAtomic(file(other),clean);
+  const owner={...require('../container/cx-workflow-parent.cjs').processIdentity(),namespace:'pid:[foreign]',flock:true};
+  const waiting={...clean,consumer:owner.pid,consumerIdentity:owner,watcher:owner.pid};
+  assert.equal(waiting.status,'waiting');
+  for(const changed of [{status:'interrupted'},{active:{phase:'review'}},
+    {github:{...clean.github,intent:{kind:'push'}}},
+    {github:{...clean.github,writes:[{kind:'push',outcome:'unknown'}]}}]){
+   fs.writeFileSync(path.join(store,other,'consumer.lock'),String(owner.pid));
+   fixtureAtomic(file(other),{...waiting,...changed});
+   await resume();
+   assert.equal(JSON.parse(fs.readFileSync(batchFile)).plan[1].outcome,'needs-recovery');
+  }
+  fs.writeFileSync(path.join(store,other,'consumer.lock'),String(owner.pid));
+  fixtureAtomic(file(other),waiting);
   await resume();
   assert.equal(fs.readFileSync(events,'utf8').split('batch-idle-resume').length,3);
   for(const [key,{world}] of children){

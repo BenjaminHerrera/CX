@@ -318,9 +318,12 @@ def removed_consumer(root):
             if (owner.get('flock') is not True or owner.get('pid') != state.get('consumer')
                     or read_regular(lock, 64) != str(owner['pid'])):
                 raise ValueError('Unverified consumer lock')
-            lock.unlink()
-        with recovery_guard(lock):
+            # Keep the original PID marker until cancellation commits.
             yield
+            lock.unlink()
+        else:
+            with recovery_guard(lock):
+                yield
     finally:
         os.close(fd)
 

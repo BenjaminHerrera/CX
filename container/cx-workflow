@@ -1726,8 +1726,11 @@ async function run(id, requestMerge, resumeClosure = false) {
   const lease=claimConsumer(id);
   let state, continued = false;
   try {
-    state=read(id);clearForeignPids(state);
+    state=read(id);
     assertIdentity(state);
+    if (requestMerge && state.batchId && state.status === 'waiting' && foreignConsumer(state))
+      idleEvidence(state);
+    clearForeignPids(state);
     if (state.batchId && state.brief.github && !requestMerge) throw Error('Resume through the batch scheduler');
     if (requestMerge && state.batchId && state.status === 'interrupted') {
       if (requestMerge.batchId !== state.batchId) throw Error('Batch owner changed');
@@ -2182,7 +2185,10 @@ async function dispatchChild(batch, row, saveBatch, stopping, requestMerge) {
     const waiting = state.status === 'waiting' || (batchPause(state) && state.runLimitPause === 'waiting');
     const intent = state.github?.intent;
     const polling = waiting && intent?.kind === 'merge' && intent.request?.uuid;
-    const stale = state.status === 'interrupted' && state.idleStop && state.consumerIdentity?.flock && !liveConsumer(path.join(location(state.id),'consumer.lock'),state);
+    const resumable = (state.status === 'interrupted' && state.idleStop) ||
+      (state.status === 'waiting' && foreignConsumer(state));
+    const stale = resumable && state.consumerIdentity?.flock &&
+      !liveConsumer(path.join(location(state.id),'consumer.lock'),state);
     if (state.status === 'running' || (!stale && (state.consumerIdentity || state.consumer || state.watcher ||
         fs.existsSync(path.join(location(state.id),'consumer.lock')))) || state.active ||
         (intent && !polling) ||

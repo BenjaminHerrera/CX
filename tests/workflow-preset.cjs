@@ -772,6 +772,11 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
           consumerIdentity:{pid:process.pid,namespace:'pid:[foreign]',flock:true}};
         fs.writeFileSync(path.join(storage,id,'state.json'),JSON.stringify(waiting));
         fs.writeFileSync(path.join(storage,id,'consumer.lock'),String(process.pid));
+        const control=path.join(storage,id,'control.json');
+        fs.writeFileSync(control,'{}');
+        assert.throws(gone,/Unresolved workflow marker/);
+        assert.equal(fs.readFileSync(path.join(storage,id,'consumer.lock'),'utf8'),String(process.pid));
+        fs.unlinkSync(control);
         gone();
         assert.equal(read().status,'cancelled');
         assert.equal(read().containerGone.intent.kind,'issue-brief');
