@@ -26,6 +26,14 @@ let input='';process.stdin.on('data',x=>input+=x);process.stdin.on('end',()=>{
  const role=input.includes('role coordinator.')?'coordinator':'implementer';
  fs.appendFileSync(process.env.CX_FIXTURE_INPUT,JSON.stringify({role,workflowId:process.env.CX_WORKFLOW_ID,service:[process.env.CX_WORKFLOW_SHUTDOWN_ID,process.env.CX_WORKFLOW_SERVICE_INSTANCE,process.env.CX_WORKFLOW_HOST_SOCKET],tmpdir:process.env.TMPDIR,args:process.argv.slice(2),input,account:process.env.CX_ACCOUNT,auth:process.env.CX_AUTH_MODE,platform:process.env.CX_AGENT,nativeHome:process.env.CODEX_HOME})+'\\n');
  if(process.env.CX_FIXTURE_MODE==='descendant' && role==='implementer'){require('node:child_process').spawn(process.execPath,['-e',"process.on('SIGTERM',()=>{});require('node:fs').writeFileSync(process.env.CX_FIXTURE_DESCENDANT,String(process.pid));setInterval(()=>{},1000)"],{stdio:'ignore'});setInterval(()=>{},1000);return;}
+ if(process.env.CX_FIXTURE_MODE==='checks' && role==='implementer'){
+  for(let i=0;i<2;i++){
+   const output=cp.execFileSync(process.execPath,[${JSON.stringify(require.resolve('../container/cx-workflow'))},'checks'],{encoding:'utf8',timeout:10000});
+   if(!output.includes('"cleanup" exit 0'))process.exit(1);
+  }
+  fs.writeFileSync(path.join(process.cwd(),'.git','checks-done'),'done');
+  setInterval(()=>{},1000);return;
+ }
  if(process.env.CX_FIXTURE_MODE==='sleep' && role==='implementer'){setInterval(()=>{},1000);return;}
  if(process.env.CX_FIXTURE_MODE==='fail' && role==='implementer')process.exit(1);
  // A worker that answers SIGTERM with a well-formed result and exit 0.
@@ -258,6 +266,35 @@ await test('recovery identifies and stops the recorded check group after consume
   const event=fs.readFileSync(path.join(dir,'events.jsonl'),'utf8').trim().split('\n').map(JSON.parse).find(row=>row.kind==='leftovers-stopped');
   assert.equal(event.remaining,0);assert.deepEqual(event.processes.find(row=>row.pid===pid).signals,['TERM','KILL']);
  }finally{child.kill('SIGKILL');await exited;if(read().active?.group?.check&&workflow.groupAlive(read().active.pid))process.kill(-read().active.pid,'SIGKILL');}
+});
+function runnerStops(state){
+ return fs.readFileSync(path.join(storage,state.id,'events.jsonl'),'utf8').trim().split('\n').map(JSON.parse).filter(row=>row.kind==='runner-stop');
+}
+for(const signal of ['SIGINT','SIGTERM'])await test('repeated worker check cleanup leaves runner alive until explicit '+signal,async()=>{
+ reset('checks');
+ const state=fixture(),dir=path.join(storage,state.id),file=path.join(dir,'state.json');
+ const read=()=>JSON.parse(fs.readFileSync(file)),cli=require.resolve('../container/cx-workflow');
+ state.worktree=path.join(dir,'worktree');
+ git(['clone','-q',repo,state.worktree]);
+ const done=path.join(state.worktree,'.git','checks-done');
+ // Leave a descendant behind on each invocation to force group teardown.
+ state.brief.checks=[{name:'cleanup',argv:['sh','-c','sleep 30 </dev/null >/dev/null 2>&1 & echo $$ >> .git/check-groups']}];
+ fs.writeFileSync(file,JSON.stringify(state));
+ const runner=spawn(process.execPath,[cli,'run',state.id],{stdio:'ignore',detached:true});
+ const exited=new Promise(resolve=>runner.once('exit',resolve));
+ try{
+  for(let n=0;n<500&&!fs.existsSync(done)&&runner.exitCode===null;n++)await new Promise(resolve=>setTimeout(resolve,20));
+  assert(fs.existsSync(done),'implementer must finish both checks');
+  const groups=fs.readFileSync(path.join(state.worktree,'.git','check-groups'),'utf8').trim().split('\n').map(Number);
+  assert.equal(groups.length,2);
+  for(const pid of groups){assert(pid>1);assert(!workflow.groupAlive(pid));}
+  assert.deepEqual(runnerStops(state),[]);assert.equal(read().consumer,runner.pid);
+  const before=Date.now();assert(runner.kill(signal));await exited;
+  const events=runnerStops(state);assert.equal(events.length,1);
+  assert.equal(events[0].pid,runner.pid);assert.equal(events[0].signal,signal);assert.equal(events[0].control,null);
+  assert(Date.parse(events[0].at)>=before && Date.parse(events[0].at)<=Date.now());
+  assert.equal(read().status,'needs-recovery');
+ }finally{runner.kill('SIGKILL');await exited;}
 });
 for(const signal of ['SIGINT','SIGTERM','SIGKILL'])await test('worker check interruption '+signal+' and detached recovery',async()=>{
  const state=fixture(),dir=path.join(storage,state.id),ready=path.join(dir,'ready');
@@ -694,6 +731,7 @@ await test('public pause/cancel finish owned descendant termination before retur
  reset('descendant');const state=fixture();const pidFile=path.join(temp,action+'-descendant');process.env.CX_FIXTURE_DESCENDANT=pidFile;const running=workflow.run(state.id);
  for(let i=0;i<100&&!fs.existsSync(pidFile);i++)await new Promise(r=>setTimeout(r,20));assert(fs.existsSync(pidFile));const pid=Number(fs.readFileSync(pidFile,'utf8'));
  try{await workflow.main([action,state.id]);const result=await running;assert.equal(result.status,action==='pause'?'paused':'cancelled');
+ const stops=runnerStops(state);assert.equal(stops.length,1);assert.equal(stops[0].control,action);assert.equal(stops[0].signal,null);
  let live=false;try{const stat=fs.readFileSync('/proc/'+pid+'/stat','utf8');live=stat.slice(stat.lastIndexOf(')')+2).split(' ')[0]!=='Z';}catch(error){if(error.code!=='ENOENT')throw error;}assert.equal(live,false);
  if(action==='pause'){
   assert.equal(result.requestedControl,undefined);assert(!result.github?.intent);

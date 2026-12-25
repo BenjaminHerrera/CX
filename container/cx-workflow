@@ -1414,7 +1414,21 @@ async function run(id) {
     if(!['heartbeat','end'].includes(event.event))githubDirty=true;state.github.watchSeen.push(key);save(state);
   }};
   const stop = new AbortController();
-  const interrupt = ()=>{stop.abort();childController?.abort();wake?.();};
+  const recordStop = (reason, signal = null, control = null) => {
+    // Diagnostics must never prevent shutdown or leave an active child running.
+    try { journal(state,'runner-stop',{pid:process.pid,reason,signal,control}); }
+    catch { console.error('Could not journal workflow runner stop'); }
+  };
+  const consumeControl = file => {
+    const {action} = JSON.parse(fs.readFileSync(file,'utf8'));
+    if(['pause','cancel'].includes(action))recordStop('control',null,action);
+    fs.unlinkSync(file);
+    return action;
+  };
+  const interrupt = signal => {
+    recordStop(signal ? 'signal' : 'deadline',signal);
+    stop.abort();childController?.abort();wake?.();
+  };
   process.on('SIGTERM',interrupt);process.on('SIGINT',interrupt);
   const deadline = setTimeout(interrupt,3600000);
   const backendControl=setInterval(()=>{if(backend&&fs.existsSync(path.join(location(id),'control.json'))){stop.abort();childController?.abort();wake?.();}},200);
@@ -1440,8 +1454,8 @@ async function run(id) {
       drain();
       const control = path.join(location(id),'control.json');
       if(fs.existsSync(control)) {
-        const request = JSON.parse(fs.readFileSync(control,'utf8'));fs.unlinkSync(control);
-        if(['pause','cancel'].includes(request.action)){if(state.github?.intent){state.status='needs-recovery';state.requestedControl=request.action;state.cancelRequested=request.action==='cancel';}else state.status=request.action==='cancel'?'cancelled':'paused';break;}
+        const action = consumeControl(control);
+        if(['pause','cancel'].includes(action)){if(state.github?.intent){state.status='needs-recovery';state.requestedControl=action;state.cancelRequested=action==='cancel';}else state.status=action==='cancel'?'cancelled':'paused';break;}
       }
       if(backend&&(githubDirty||Date.now()-lastGitHubRead>=120000)){
         githubDirty=false;
@@ -1553,16 +1567,16 @@ async function run(id) {
     if(stop.signal.aborted && !terminal.has(state.status)){
       const control=path.join(location(id),'control.json');
       if(fs.existsSync(control)){
-        const request=JSON.parse(fs.readFileSync(control,'utf8'));fs.unlinkSync(control);
-        if(state.github?.intent){state.status='needs-recovery';state.requestedControl=request.action;state.cancelRequested=request.action==='cancel';}
-        else state.status=request.action==='cancel'?'cancelled':'paused';
+        const action=consumeControl(control);
+        if(state.github?.intent){state.status='needs-recovery';state.requestedControl=action;state.cancelRequested=action==='cancel';}
+        else state.status=action==='cancel'?'cancelled':'paused';
       }else state.status='interrupted';
     }
   } catch(error) {
     const control=path.join(location(id),'control.json');
-    if(fs.existsSync(control)){const request=JSON.parse(fs.readFileSync(control,'utf8'));fs.unlinkSync(control);
-      if(error.unreconciledGroup||state.github?.intent){state.status='needs-recovery';state.requestedControl=request.action;state.cancelRequested=request.action==='cancel';}
-      else state.status=request.action==='cancel'?'cancelled':'paused';
+    if(fs.existsSync(control)){const action=consumeControl(control);
+      if(error.unreconciledGroup||state.github?.intent){state.status='needs-recovery';state.requestedControl=action;state.cancelRequested=action==='cancel';}
+      else state.status=action==='cancel'?'cancelled':'paused';
     }
     else state.status='needs-recovery';
     state.error=redact(error.message);journal(state,'error',{message:state.error});
@@ -1579,14 +1593,13 @@ async function run(id) {
     await withShutdownGuard(location(id),()=>{
       const control=path.join(location(id),'control.json');
       if(fs.existsSync(control)){
-        const {action}=JSON.parse(fs.readFileSync(control,'utf8'));
+        const action=consumeControl(control);
         if(state.status==='needs-recovery'||state.github?.intent){
           state.status='needs-recovery';state.requestedControl=state.cancelRequested?'cancel':action;
           state.cancelRequested=state.requestedControl==='cancel';
         }else if(!['completed','cancelled','failed'].includes(state.status)){
           state.status=action==='cancel'?'cancelled':'paused';
         }
-        fs.unlinkSync(control);
       }
       if(state.preset && state.status==='cancelled' && state.active){
         state.cancelRequested=true;

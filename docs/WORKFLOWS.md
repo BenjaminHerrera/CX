@@ -387,6 +387,11 @@ limit while stopped, update the brief and use
 
 Use `cx-workflow list`, `status ID` and `events ID` for inspectable state,
 accepted briefs, bounded handoffs, check results, action IDs and errors.
+For an unexpected interruption, look for `runner-stop` events. Each records
+the UTC time and runner PID. The reason distinguishes a caught signal
+(`SIGINT` or `SIGTERM`), the one-hour runner deadline and a consumed control
+request (`pause` or `cancel`). Concurrent signals and controls produce separate
+entries. The signal handler cannot identify the sender or catch `SIGKILL`.
 `pause ID` interrupts only this workflow's current action; `cancel ID` stops its
 workers and watcher. Interrupted native/check process groups receive SIGTERM,
 then SIGKILL after two seconds if necessary. The runtime waits for live group
