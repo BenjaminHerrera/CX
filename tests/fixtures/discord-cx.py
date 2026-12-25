@@ -36,6 +36,8 @@ if arguments[:2] == ['sessions', 'menu-backend']:
     if request['op'] == 'list':
         print(json.dumps(dict(rows=saved))); sys.exit()
     if request['op'] == 'messages':
+        if os.path.exists(os.path.join(home, 'gone-' + request['id'])):
+            print(json.dumps(dict(error='Session no longer exists; refresh the menu.'))); sys.exit(1)
         found = json.load(open(os.path.join(home, 'messages.json'))) if os.path.exists(os.path.join(home, 'messages.json')) else []
         end = len(found) - request.get('skip', 0); first = max(0, end - request['limit'])
         print(json.dumps(dict(more=first > 0, rows=found[first:end]))); sys.exit()

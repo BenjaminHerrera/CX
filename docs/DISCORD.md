@@ -13,8 +13,8 @@ conversations of the projects you allow. A lock marks the channels that always
 stay.
 
 > **What Discord can see.** Your messages, the replies and any code in them pass
-> through Discord and are stored there, and so are the folder names of your projects
-> and the name of your computer. They are not end-to-end encrypted. Do
+> through Discord and are stored there, and so are the locations of your project
+> folders and the name of your computer. They are not end-to-end encrypted. Do
 > not add projects that must not leave your computer.
 
 <a id="set-up-the-bot"></a>
@@ -184,7 +184,7 @@ A conversation is open in one place at a time.
   refuses to open it.
 
 The channel shows what you added on the computer a few seconds after you close the
-terminal.
+terminal. It can take up to five minutes if the conversation began in that terminal.
 
 Inside a terminal you can switch to another conversation, for example with `/resume`.
 CX cannot see which one. If a conversation changed while such a terminal was
