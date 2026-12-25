@@ -530,6 +530,14 @@ check('clean releases exclude runtime data and run after extraction',()=>{
     for (const required of ['LICENSE','container/cx-connection','container/cx-gh','container/cx-mcp-check.mjs','scripts/verify-mcp-image.sh','tests/mcp-preflight.mjs','bin/cx_help.py','bin/cx_sessions.py','bin/cx-session-supervisor.py','container/cx-session-menu.mjs','tests/session-menu.mjs','tests/session_menu.py','scripts/import-sessions.mjs','tests/import-sessions.mjs','container/cx-sessions.mjs','tests/sessions.mjs','bin/cx-accounts.sh','container/cx-agent','container/cx-claude-config.mjs','container/cx-codex-resume.mjs','container/cx-guidance.txt','docs/ACCOUNTS.md','tests/accounts.mjs','tests/native-history.mjs','bin/cx_screen.py','bin/vendor/pyte/screens.py','bin/vendor/pyte/LICENSE','bin/vendor/pyte/COPYING','bin/vendor/wcwidth/LICENSE','tests/screens.py']) {
       assert.ok(listing.includes('/'+required), `missing renderer/source notice: ${required}`);
     }
+    // The image build accepts only listed files, and each edition must contain them.
+    const allowed=new Set(fs.readFileSync(path.join(root,'container/.dockerignore'),'utf8').split('\n').filter(line=>line.startsWith('!')).map(line=>line.slice(1).replace(/\/$/,'')));
+    for (const line of fs.readFileSync(path.join(root,'container/Dockerfile'),'utf8').split('\n').filter(line=>line.startsWith('COPY '))) {
+      for (const source of line.split(/\s+/).slice(1,-1).filter(word=>!word.startsWith('--'))) {
+        assert.ok(allowed.has(source.replace(/\/$/,'')),`not in container/.dockerignore: ${source}`);
+        assert.ok(listing.includes('/container/'+source),`not in the ${edition} edition: ${source}`);
+      }
+    }
     assert.equal(listing.includes('/__pycache__/'),false);
     assert.equal(/\.so(?:\n|$)/m.test(listing),false);
     const extract=path.join(temp,`extract-${edition}`); fs.mkdirSync(extract);

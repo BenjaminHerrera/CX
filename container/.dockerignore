@@ -10,6 +10,7 @@
 !cx-watch
 !cx-watch-github.cjs
 !cx-claude-config.mjs
+!cx-claude-trust.mjs
 !cx-codex-resume.mjs
 !cx-guidance.txt
 !mcp/
