@@ -19,7 +19,7 @@ const NATIVE_STREAM_LIMIT = 2 * 1024 * 1024;
 const preset = require('./cx-workflow-issue.cjs');
 const terminal = new Set(['completed', 'cancelled', 'failed', 'blocked', 'needs-recovery']);
 const usage = `Usage: cx-workflow issue NN [--repo OWNER/REPO] [--project DIR] [--dry-run] [--restart] --authorize [--background]
-       cx-workflow issues NN NN... [--parallel --max N] [--dry-run] --authorize [--background]
+       cx-workflow issues NN NN... [--parallel [--max N] [--budget TOKENS]] [--dry-run] --authorize [--background]
        cx-workflow issues --resume ID --authorize [--background]
        cx-workflow validate --brief FILE
        cx-workflow start --brief FILE --authorize [--background] [--parent-target FILE | --parent-current]
@@ -876,6 +876,7 @@ async function native(state, role, context, signal) {
     }
     for (const [key,value] of Object.entries(record))
       total[key] = value === null || total[key] === null ? null : total[key] + value;
+    if (state.batchId) state.measuredTokens = (state.measuredTokens || 0) + (record.input || 0) + (record.output || 0);
     journal(state,'action-measurement',{id:state.active.id, role:name, purpose:role,...record});
     save(state);
   }
@@ -1612,6 +1613,53 @@ async function run(id) {
   }
   return state;
 }
+async function dispatchChild(batch, row, saveBatch, stopping) {
+  delete row.finished;
+  try {
+    if (!row.workflowId || (row.reservation &&
+        !fs.lstatSync(path.join(location(row.workflowId), 'state.json'), {throwIfNoEntry:false}))) {
+      // Discovery runs again against the current default branch, using the
+      // original absolute checkout even when resumed from another directory.
+      await main(['issue', String(row.issue), ...batch.shared], {batch, row, saveBatch});
+    }
+    if (stopping()) return;
+    const state = read(row.workflowId);
+    assertIdentity(state);
+    if (state.batchId !== batch.id || state.brief.github.issue !== row.issue)
+      throw Error('Batch child mismatch');
+    delete row.reservation;
+    // Only enter the normal runner from a quiescent, runnable checkpoint.
+    // Never recover an interrupted action or an uncertain write here.
+    let result = state;
+    delete row.error;
+    if (state.status === 'running' || state.consumerIdentity || state.active || state.github?.intent || state.consumer || state.watcher ||
+        ['consumer.lock','recovery.lock','control.json','host-restart.json']
+          .some(name => fs.existsSync(path.join(location(state.id), name)))) {
+      row.outcome = 'needs-recovery';
+    } else {
+      if (['ready', 'waiting'].includes(state.status)) result = await run(state.id);
+      row.outcome = ['initializing', 'interrupted', 'needs-recovery'].includes(result.status) ? 'needs-recovery' :
+        result.github?.merge?.commit ? 'merged' : result.status;
+      row.status = result.status;
+    }
+  } catch (error) {
+    row.outcome = row.workflowId ? 'needs-recovery' : 'failed';
+    row.error = redact(String(error.message)).slice(0, 240);
+  }
+}
+
+function measuredTokens(plan) {
+  let total = 0;
+  for (const row of plan) {
+    if (!row.workflowId) continue;
+    if (row.reservation && !fs.existsSync(path.join(location(row.workflowId), 'state.json'))) continue;
+    const state = read(row.workflowId);
+    total += state.measuredTokens ?? Object.values(state.measurements || {})
+      .reduce((sum, role) => sum + (role.input || 0) + (role.output || 0), 0);
+  }
+  return total;
+}
+
 async function dispatchSequential(batch, saveBatch, stopping) {
   batch.status = 'running';
   saveBatch(batch);
@@ -1624,37 +1672,8 @@ async function dispatchSequential(batch, saveBatch, stopping) {
       row.outcome = 'skipped';
       row.unmerged = unmet;
     } else {
-      try {
-        if (!row.workflowId || (row.reservation &&
-            !fs.lstatSync(path.join(location(row.workflowId), 'state.json'), {throwIfNoEntry:false}))) {
-          // Discovery runs again against the current default branch, using the
-          // original absolute checkout even when resumed from another directory.
-          await main(['issue', String(row.issue), ...batch.shared], {batch, row, saveBatch});
-        }
-        if (stopping()) return;
-        const state = read(row.workflowId);
-        assertIdentity(state);
-        if (state.batchId !== batch.id || state.brief.github.issue !== row.issue)
-          throw Error('Batch child mismatch');
-        delete row.reservation;
-        // Only enter the normal runner from a quiescent, runnable checkpoint.
-        // Never recover an interrupted action or an uncertain write here.
-        let result = state;
-        delete row.error;
-        if (state.status === 'running' || state.consumerIdentity || state.active || state.github?.intent || state.consumer || state.watcher ||
-            ['consumer.lock','recovery.lock','control.json','host-restart.json']
-              .some(name => fs.existsSync(path.join(location(state.id), name)))) {
-          row.outcome = 'needs-recovery';
-        } else {
-          if (['ready', 'waiting'].includes(state.status)) result = await run(state.id);
-          row.outcome = ['initializing', 'interrupted', 'needs-recovery'].includes(result.status) ? 'needs-recovery' :
-            result.github?.merge?.commit ? 'merged' : result.status;
-          row.status = result.status;
-        }
-      } catch (error) {
-        row.outcome = row.workflowId ? 'needs-recovery' : 'failed';
-        row.error = redact(String(error.message)).slice(0, 240);
-      }
+      await dispatchChild(batch, row, saveBatch, stopping);
+      if (stopping()) return;
     }
     if (row.outcome === 'needs-recovery') {
       batch.status = 'needs-recovery';
@@ -1694,6 +1713,7 @@ async function issueBatch(args) {
     if (invocation.owner.dryRun === true) options.dryRun = true;
     options.shared = options.shared.filter(arg => !arg.startsWith('--project='));
     options.shared.push('--project=' + fs.realpathSync(invocation.project));
+    options.max = options.parallel ? options.max ?? plan.maxParallel ?? 2 : 1;
     batch = {...options, id: randomUUID(), revision: 1, authorizedAt: new Date().toISOString(),
       identity: captureIdentity(plan.platform), brief: {platform: plan.platform, repository: fs.realpathSync(invocation.project)},
       startingSession: startingSession(plan.platform), base, plan: preset.dispatchPlan(items), status: 'posting',
@@ -1751,13 +1771,25 @@ async function issueBatch(args) {
       const interrupt = () => { stopping = true; };
       process.on('SIGTERM', interrupt);
       process.on('SIGINT', interrupt);
-      try { await dispatchSequential(batch, saveBatch, () => stopping); }
+      try {
+        if (batch.parallel) {
+          await preset.schedule(batch, {
+            // Keep publication serialized until batch merge arbitration is available.
+            limit: 1,
+            save: saveBatch, stopping: () => stopping, tokens: measuredTokens,
+            launch: row => dispatchChild(batch, row, saveBatch, () => stopping),
+            overloaded: () => os.loadavg()[0] >= os.cpus().length,
+            wait: () => new Promise(resolve => setTimeout(resolve, 2000))
+          });
+        } else await dispatchSequential(batch, saveBatch, () => stopping);
+      }
       finally {
         process.removeListener('SIGTERM', interrupt);
         process.removeListener('SIGINT', interrupt);
       }
     }
-    console.log(JSON.stringify({id, status: batch.status, plan: batch.plan}, null, 2));
+    console.log(JSON.stringify({id, status: batch.status, plan: batch.plan,
+      ...(batch.budget && {budget:batch.budget, tokens:batch.tokens, budgetReached:!!batch.budgetReached})}, null, 2));
   } finally { if (lock !== null) fs.closeSync(lock); }
 }
 

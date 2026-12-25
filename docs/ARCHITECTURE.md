@@ -398,6 +398,13 @@ credential or bridge-socket permissions are broadened.
 
 ## Issue Workflow Runtime
 
+The batch dispatcher holds a kernel file lock on the batch directory's
+consumer lock file. It owns the plan and launch reservations. Each child
+retains its workflow state and consumer lease. The deterministic scheduler
+uses the saved order, dependency and overlap edges, host load and measured
+usage to admit work. The runtime currently caps admission at one pending
+batch merge coordination.
+
 `container/cx-workflow` owns private accepted briefs, isolated worktrees, a per-task ownership record, a single-consumer lease, native coordinator resume and fresh independent implementation conversations. Durable watcher spools feed bounded serialized actions without model polling. The GitHub backend binds coordinator merge authority to exact head, revision, full feedback/check generation and repository rules; remote writes have durable no-replay intents. Shared native credentials and shell access are inherited; roles are orchestration restrictions, not credential isolation. See [workflow controls and recovery](WORKFLOWS.md).
 
 Two runtime responsibilities sit outside native sandboxes. After a proven

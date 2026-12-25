@@ -5,6 +5,9 @@
 Planned for v2.4.0 (CX-25 issue workflows). The version and release heading are set
 during owner-authorized release preparation.
 
+- Save requested parallel batch limits, defer starts under load and support
+  an optional measured token budget. Execution remains serialized for now.
+- Let unrelated issues continue when a parallel batch child needs recovery.
 - Record runner stop signals, deadlines and pause or cancel requests with
   timestamps in the workflow journal.
 - Group batch workflows under the original dispatching session across

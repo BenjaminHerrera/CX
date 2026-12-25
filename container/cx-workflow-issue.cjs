@@ -14,7 +14,7 @@ function parseIssue(args, batch = false) {
   for (const name of ['authorize', 'restart', 'background', 'no-merge', 'keep-sessions', 'dry-run', 'parent-current'])
     options[name] = {type: 'boolean'};
   options.check = {type: 'string', multiple: true};
-  if (batch) { options.parallel = {type: 'boolean'}; options.max = {type: 'string'}; }
+  if (batch) { options.parallel = {type: 'boolean'}; options.max = {type: 'string'}; options.budget = {type: 'string'}; }
   const {values: v, positionals, tokens} = parseArgs({args, options, allowPositionals: true, tokens: true});
   if (!v.authorize) throw Error('Issue preset requires --authorize');
   const seen = new Set();
@@ -29,10 +29,12 @@ function parseIssue(args, batch = false) {
       throw Error('Provide 2–20 distinct issue numbers');
     if (v.max && (!v.parallel || !/^(?:[1-9]|1\d|20)$/.test(v.max)))
       throw Error('Use --max 1–20 with --parallel');
+    if (v.budget && (!v.parallel || !/^[1-9]\d*$/.test(v.budget) || !Number.isSafeInteger(+v.budget)))
+      throw Error('Use a positive integer --budget with --parallel');
     if (v.restart || v['parent-current'] || v['parent-target']) throw Error('Unsupported batch option');
-    const shared = tokens.filter(t => t.kind === 'option' && !['parallel','max','background'].includes(t.name))
+    const shared = tokens.filter(t => t.kind === 'option' && !['parallel','max','budget','background'].includes(t.name))
       .map(t => t.rawName + (t.value === undefined ? '' : '=' + t.value));
-    return {issues: positionals.map(Number), shared, parallel: !!v.parallel, max: Number(v.max || 2),
+    return {issues: positionals.map(Number), shared, parallel: !!v.parallel, max: v.max && Number(v.max), budget: v.budget && Number(v.budget),
       background: !!v.background, dryRun: !!v['dry-run']};
   }
   const match = /^(?:(?:https:\/\/github\.com\/)?([\w.-]+\/[\w.-]+)(?:\/issues\/|#)|#?)([1-9]\d*)$/.exec(positionals[0]);
@@ -322,11 +324,74 @@ function dispatchPlan(items) {
   return order;
 }
 
+// The dispatcher owns plan mutations. Child state is authoritative after a
+// restart, so revisit unfinished reservations before admitting new work.
+async function schedule(batch, {limit = batch.max, save, launch, stopping, overloaded, tokens, wait}) {
+  const rows = new Map(batch.plan.map(row => [row.issue, row]));
+  const pending = new Set(batch.plan.filter(row =>
+    ['pending', 'running', 'needs-recovery', 'interrupted'].includes(row.outcome)));
+  const active = new Map();
+  const waiting = n => pending.has(rows.get(n)) || active.has(rows.get(n)) ||
+    rows.get(n).outcome === 'needs-recovery';
+  batch.status = 'running';
+  save(batch);
+  try {
+    while (!stopping()) {
+      if (batch.budget) {
+        batch.tokens = tokens(batch.plan);
+        if (batch.tokens >= batch.budget && !batch.budgetReached) {
+          batch.budgetReached = true;
+          save(batch);
+        }
+      }
+      const ready = [...pending].find(row => row.workflowId) || [...pending].find(row =>
+        !row.dependencies.some(waiting) && !row.overlaps.some(waiting));
+      if (ready && active.size < limit) {
+        const unmet = ready.dependencies.filter(n => rows.get(n).outcome !== 'merged');
+        if (!ready.workflowId && (unmet.length || batch.budgetReached)) {
+          pending.delete(ready);
+          Object.assign(ready, {outcome:'skipped', finished:new Date().toISOString()},
+            unmet.length ? {unmerged:unmet} : {reason:'token budget reached'});
+          save(batch);
+          continue;
+        }
+        if (!ready.workflowId && overloaded()) {
+          if (batch.status !== 'waiting-load') {
+            batch.status = 'waiting-load';
+            save(batch);
+          }
+          await wait();
+          continue;
+        }
+        batch.status = 'running';
+        pending.delete(ready);
+        // Remove only after observing completion. Several promises may
+        // settle during synchronous discovery of the next issue.
+        active.set(ready, launch(ready).then(() => ({ready}), error => ({ready, error})));
+        continue;
+      }
+      if (!active.size) break;
+      const {ready: row, error} = await Promise.race(active.values());
+      active.delete(row);
+      if (error) throw error;
+      if (row.outcome !== 'needs-recovery') row.finished = new Date().toISOString();
+      save(batch);
+    }
+  } finally {
+    await Promise.all(active.values());
+  }
+  if (stopping()) return;
+  batch.status = batch.plan.some(row => row.outcome === 'needs-recovery') ? 'needs-recovery' : 'finished';
+  if (batch.status === 'finished') batch.finished = new Date().toISOString();
+  save(batch);
+}
+
 function batchComment(batch, row) {
   const refs = numbers => numbers.map(n => '#' + n).join(', ');
   return [
     'CX dispatch plan for #' + row.issue + ' · ' + (batch.dryRun ? 'plan only · ' : '') + 'stop at ' + row.stopAt,
     'Sequential (limit 1): ' + refs(batch.plan.map(r => r.issue)) + '.',
+    batch.budget && 'Stop new starts at ' + batch.budget + ' measured tokens.',
     row.dependencies.length && 'Requires merge of ' + refs(row.dependencies) + ' or this issue is skipped.',
     row.overlaps.length && 'Waits for likely file overlap with ' + refs(row.overlaps) + '.',
     'Merge order: first ready after dependencies, subject to each preset’s gates.',
@@ -334,4 +399,4 @@ function batchComment(batch, row) {
   ].filter(Boolean).join('\n\n');
 }
 
-module.exports = {dispatchPlan, batchComment, ciCommands, parseIssue, discoverIssue, initialBrief, authorPrompt, authoredBrief, publicBrief, issueNotes};
+module.exports = {schedule, dispatchPlan, batchComment, ciCommands, parseIssue, discoverIssue, initialBrief, authorPrompt, authoredBrief, publicBrief, issueNotes};

@@ -78,13 +78,17 @@ check('batch launcher detaches the host, resumes in the same project and renders
     fs.mkdirSync(path.join(store,name),{recursive:true});
     fs.writeFileSync(path.join(store,name,'state.json'),JSON.stringify(value));
   };
-  save('batches/'+id,{id,status:'finished',plan:[{issue:40,workflowId:child,outcome:'failed'},
-    {issue:41,outcome:'skipped',unmerged:[40]}]});
+  save('batches/'+id,{id,status:'finished',budget:13,budgetReached:true,plan:[{issue:40,workflowId:child,outcome:'failed'},
+    {issue:41,outcome:'skipped',unmerged:[40]},{issue:42,outcome:'skipped',reason:'token budget reached'}]});
   save(child,{id:child,status:'failed',batchId:id,brief:{task:'fixture',github:{issue:40}},preset:{rounds:2},
     measurements:{coordinator:{input:5,output:2,cached:1,wallMs:300},implementer:{input:3,output:4,cached:0,wallMs:90}}});
   const view=JSON.parse(ok(['workflows','list','--batch',id,'--json']).stdout);
   assert.deepEqual(view.totals,{input:8,output:6,cached:1,wallMs:390,rounds:2});
-  assert.match(ok(['workflows','watch','--batch',id]).stdout,/#41 skipped - unmerged #40/);
+  assert.equal(view.budgetReached,true);
+  const watch=ok(['workflows','watch','--batch',id]).stdout;
+  assert.match(watch,/#41 skipped - unmerged #40/);
+  assert.match(watch,/Token budget 13 reached/);
+  assert.match(watch,/#42 skipped - token budget reached/);
   clear();
 });
 check('removal infers either CLI and preserves shared history and other profiles',()=>{

@@ -661,12 +661,15 @@ def batch_snapshot(store, identity):
             except FileNotFoundError:
                 counts = totals([{}])
                 outcome = 'unavailable'
-        reason = item.get('error', '')
+        reason = item.get('error') or item.get('reason', '')
         if item.get('unmerged'):
             reason = 'unmerged ' + ', '.join('#'+str(n) for n in item['unmerged'][:20])
         rows.append(dict(issue=number, workflowId=child, outcome=outcome,
                          reason=display_text(reason, 240), **counts))
-    return dict(id=identity, status=display_text(batch['status'], 32), issues=rows, totals=totals(rows))
+    snapshot = dict(id=identity, status=display_text(batch['status'], 32), issues=rows, totals=totals(rows))
+    if type(batch.get('budget')) is int:
+        snapshot.update(budget=batch['budget'], budgetReached=batch.get('budgetReached') is True)
+    return snapshot
 
 
 def batch_lines(snapshot):
@@ -675,6 +678,8 @@ def batch_lines(snapshot):
                         for key in ('rounds', 'input', 'output', 'cached', 'wallMs'))
 
     lines = ['Batch ' + snapshot['id'] + ' ' + snapshot['status'], 'Total ' + metrics(snapshot['totals'])]
+    if 'budget' in snapshot:
+        lines.append(f"Token budget {snapshot['budget']}" + (' reached' if snapshot['budgetReached'] else ''))
     for row in snapshot['issues']:
         lines.append(f"#{row['issue']} {row['outcome']} {(row['workflowId'] or '-')[:8]} " +
                      (row['reason'] + ' ' if row['reason'] else '') + metrics(row))

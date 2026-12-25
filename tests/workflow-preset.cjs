@@ -119,13 +119,59 @@ assert.throws(() => requireIssueScope({...scope, acceptance: [' ']}), /testable/
 assert.throws(() => requireIssueScope({}), /scope/);
 console.log('Issue preset defaults, precedence, exclusions and ambiguity passed');
 
-const {parseIssue, discoverIssue} = require('../container/cx-workflow-issue.cjs');
+const {parseIssue, discoverIssue, schedule} = require('../container/cx-workflow-issue.cjs');
 const fs = require('node:fs');
 const path = require('node:path');
 const {execFileSync} = require('node:child_process');
 assert.throws(() => parseIssue(['33']), /authorize/);
 assert.throws(() => parseIssue(['33', '--authorize', '--no-merge', '--stop-at', 'merge']), /Conflicting/);
 assert.equal(parseIssue(['https://github.com/org/example/issues/33', '--authorize']).repo, 'org/example');
+const batchArgs = ['40','41','--authorize'];
+for (const value of ['0','-1','2.5','1e6','9007199254740992'])
+  assert.throws(() => parseIssue([...batchArgs,'--parallel','--budget',value], true), /budget/);
+assert.throws(() => parseIssue([...batchArgs,'--budget','10'], true), /parallel/);
+assert.equal(plan({host:{maxParallel:4}}).maxParallel, 4);
+assert.equal(plan({host:{maxParallel:4}, project:{maxParallel:3}}).maxParallel, 3);
+assert.throws(() => plan({processNotes:{maxParallel:8}}), /maxParallel/);
+assert.throws(() => plan({host:{maxParallel:21}}), /maxParallel/);
+
+async function scheduling() {
+  const row = (issue, dependencies = [], overlaps = []) => ({issue, dependencies, overlaps, outcome:'pending'});
+  const batch = {max:2, plan:[row(1),row(2,[1]),row(3,[],[1]),row(4),row(5,[4]),row(6)]};
+  let loaded = true, active = 0, peak = 0;
+  const starts = [];
+  const runtime = {
+    stopping: () => false, save() {}, overloaded: () => loaded,
+    async wait() { assert.equal(starts.length, 0); loaded = false; },
+    async launch(child) {
+      starts.push(child.issue);
+      peak = Math.max(peak, ++active);
+      if ([2,3].includes(child.issue)) assert.equal(batch.plan[0].outcome, 'merged');
+      await new Promise(resolve => setImmediate(resolve));
+      child.outcome = child.issue === 4 ? 'failed' : 'merged';
+      active--;
+    }
+  };
+  await schedule(batch, runtime);
+  assert.equal(peak, 2);
+  assert.deepEqual(starts, [1,4,2,3,6]);
+  assert.deepEqual(batch.plan[4].unmerged, [4]);
+  assert.equal(batch.status, 'finished');
+
+  const budget = {max:1, budget:12, plan:[row(1),row(2),row(3)]};
+  await schedule(budget, {...runtime, tokens: () => budget.plan[0].finished ? 13 : 0});
+  assert.equal(budget.tokens, 13);
+  assert.deepEqual(budget.plan.map(r => r.outcome), ['merged','skipped','skipped']);
+  assert.equal(budget.plan[1].reason, 'token budget reached');
+
+  const recovery = {max:2, plan:[row(1),row(2,[1]),row(3,[],[1]),row(4)]};
+  await schedule(recovery, {...runtime, async launch(child) {
+    child.outcome = child.issue === 1 ? 'needs-recovery' : 'completed';
+  }});
+  assert.equal(recovery.status, 'needs-recovery');
+  assert.deepEqual(recovery.plan.map(r => r.outcome), ['needs-recovery','pending','pending','completed']);
+}
+
 async function discovery() {
   const dir = fs.mkdtempSync(path.join(process.env.CX_TEST_TMP || require('node:os').tmpdir(), 'issue-'));
   const env = process.env;
@@ -313,11 +359,13 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
         const env = {PATH:process.env.PATH, HOME:dir, GH_PROMPT_DISABLED:'1', CX_WORKFLOW_HOME:store, POST:dir+'/plan', BATCH:'1', LOSE_REPLY:'1'};
         const launch = (...args) => require('node:child_process').spawnSync(process.execPath,
           [workflow, 'issues', ...args, '--authorize'], {cwd:dir, encoding:'utf8', env, timeout:15000});
-        const lost = launch('40','41','--dry-run','--parallel');
+        const lost = launch('40','41','--dry-run','--parallel','--max','3','--budget','1200');
         assert.match(lost.stderr, /Running sequentially/);
         assert.match(lost.stderr, /outcome unknown/);
         const [id] = fs.readdirSync(store+'/batches');
         const state = () => JSON.parse(fs.readFileSync(store+'/batches/'+id+'/state.json'));
+        assert.equal(state().max, 3);
+        assert.equal(state().budget, 1200);
         assert.equal(state().github.intent.payload.issue, 41);
         assert.equal(fs.existsSync(env.POST+'.40'), false);
         env.LOSE_REPLY = '0';
@@ -748,4 +796,4 @@ async function interruptedComment() {
   }
 }
 
-discovery().then(interruptedComment).then(() => console.log('Issue discovery passed'));
+scheduling().then(discovery).then(interruptedComment).then(() => console.log('Issue discovery passed'));

@@ -23,7 +23,7 @@ function validateSetting(source, key, value) {
   let ok = false;
   if (Object.hasOwn(choices, key)) ok = choices[key].includes(value);
   if (switches.includes(key)) ok = typeof value === 'boolean';
-  if (key === 'maxRounds') ok = Number.isSafeInteger(value) && value > 0 && value <= 20;
+  if (key === 'maxRounds' || key === 'maxParallel' && ['host', 'project'].includes(source)) ok = Number.isSafeInteger(value) && value > 0 && value <= 20;
   if (key === 'branch') ok = validText(value);
   if (lists.includes(key)) ok = Array.isArray(value) && value.every(validText);
   if (key === 'checks') {
@@ -116,7 +116,7 @@ function resolvePreset({repository, issue, title, base, baseBranch, platform,
     exclusions.push('Sensitive path ' + path);
     sources['path.' + path] = source;
   }
-  return {platform: cli, ...execution, dispatch: settings.dispatch, cleanup, dryRun, maxRounds, stopAt, report, github, actions,
+  return {platform: cli, ...(settings.maxParallel && {maxParallel:settings.maxParallel}), ...execution, dispatch: settings.dispatch, cleanup, dryRun, maxRounds, stopAt, report, github, actions,
     checks: [...checks.values()], exclusions, allowed, sources};
 }
 

@@ -67,8 +67,29 @@ procedure. Then resume the batch again. It reads the recovered child state
 before continuing.
 Batch records live under
 `batches/ID` in the private workflow home. The dispatcher uses Linux `flock`
-to exclude a second writer. Plans are sequential even when `--parallel` is
-requested. Parallel scheduling is pending.
+to exclude a second writer.
+
+### Parallel Dispatch Preview
+
+`cx-workflow issues 40 41 42 --parallel --max 2 --budget 200000 --authorize`
+saves the requested concurrency and token limit with the plan. The current
+preview still limits execution to one child until batch merge coordination
+is available. Without `--parallel`, dispatch remains sequential with the
+recovery behavior above.
+
+The requested limit defaults to two. Set `maxParallel = 3` in the host
+`CX_WORKFLOW_DEFAULTS` TOML file or the default branch's `.cx/workflow.toml`.
+The repository setting takes precedence over the host setting. Explicit
+`--max N` takes precedence over both. Valid limits are 1 through 20.
+
+In parallel mode an interrupted child holds back dependents and issues
+with likely file overlap. Unrelated issues can continue. CX defers new
+starts when the one-minute load average reaches the host CPU count and
+checks again every two seconds. The optional positive integer `--budget`
+stops new starts when recorded input plus output tokens reach the limit.
+Cached counts are separate and unknown counts contribute nothing. Running
+work can exceed the budget. Neither guard cancels a running child. Use
+`list --batch ID` or `watch --batch ID` to see skipped issues and reasons.
 
 In managed Sessions, expand the original dispatching conversation to see
 its coordinators. Each batch workflow shows the first eight characters of
