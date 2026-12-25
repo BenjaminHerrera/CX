@@ -130,7 +130,11 @@ With the workflow stopped and its service running, the owner can use
 `cx workflows revise ID [PROJECT] --brief FILE --authorize [--resume]` on the
 host with a complete regular JSON file (32 KiB maximum) without a model turn.
 
-Use `pause ID` or `cancel ID` for this workflow only. After interruption inspect
+Prefer host `cx workflows pause ID` or `cx workflows cancel ID`. From another
+container, `cx-workflow pause ID` or `cx-workflow cancel ID` can only queue a
+request. Report it as queued and unconfirmed. Relay the exact host command
+and check `cx workflows status ID` before reporting an outcome.
+After interruption inspect
 recorded actions, worker process groups and dirty work before `recover ID
 --reconciled`, then `run ID`. Recovery never automatically replays an uncertain
 action. Check status for consumer.log after consumer death. Host recovery restarts runnable workflows only.

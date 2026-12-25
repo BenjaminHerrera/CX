@@ -851,6 +851,40 @@ await test('service inherits a SIGKILLed consumer shutdown guard before direct p
   await workflow.main(['cancel',state.id]);assert.equal(read().status,'cancelled');
  }finally{service.server.close();process.chdir(cwd);workflow.stopLeftovers(read());}
 });
+await test('foreign consumers keep ownership until they consume a queued pause or cancel',async()=>{
+ for(const action of ['pause','cancel']){
+  reset('sleep');
+  const {id}=fixture(),dir=path.join(storage,id),file=path.join(dir,'state.json');
+  const running=workflow.run(id);
+  const state=JSON.parse(fs.readFileSync(file));
+  // Simulate a PID absent locally and a PID collision with this process.
+  const pid=action==='pause'?2147483647:process.pid;
+  state.consumer=pid;
+  state.consumerIdentity={...state.consumerIdentity,pid,namespace:'pid:[foreign]'};
+  fs.writeFileSync(file,JSON.stringify(state));
+  fs.writeFileSync(path.join(dir,'consumer.lock'),String(pid));
+  const snapshot=()=>['state.json','consumer.lock','events.jsonl'].map(name=>{
+   const file=path.join(dir,name);
+   return fs.existsSync(file)?fs.readFileSync(file,'utf8'):null;
+  });
+  const before=snapshot();
+  for(const args of [['run',id],['resume',id],['revise',id,'--brief',file,'--authorize'],
+    ['recover',id,'--reconciled'],['recover',id,'--reconciled','--cleanup-only']])
+   await assert.rejects(workflow.main(args),/PID namespace/);
+  const output=spawnSync(process.execPath,[require.resolve('../container/cx-workflow'),action,id],{encoding:'utf8',timeout:5000});
+  assert.equal(output.status,0,output.stderr);
+  const receipt=JSON.parse(output.stdout);
+  assert.equal(receipt.pending,true);
+  assert.match(receipt.message,/queued.*unconfirmed/);
+  assert(receipt.message.includes('cx workflows '+action+' '+id));
+  assert(receipt.message.includes('cx workflows status '+id));
+  assert.doesNotMatch(output.stdout,/paused|cancelled/);
+  assert.deepEqual(snapshot(),before);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir,'control.json'))),{action});
+  assert.equal((await running).status,action==='pause'?'paused':'cancelled');
+  for(const name of ['control.json','consumer.lock','recovery.lock'])assert(!fs.existsSync(path.join(dir,name)));
+ }
+});
 await test('SIGKILL leaves no consumer to delegate pause or cancellation to',async()=>{
  reset('sleep');
  const state=fixture(),dir=path.join(storage,state.id),file=path.join(dir,'state.json');

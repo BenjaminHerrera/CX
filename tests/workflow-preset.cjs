@@ -461,7 +461,14 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
         const old = {id:72,user:{id:17},body:'Old \\u0060 brief\n<!-- cx-brief:' + reserved + ' -->'};
         fs.writeFileSync(discussion,JSON.stringify(old));
         recovered.github.intent = {kind:'issue-brief',id:'legacy',payload:{hash:'unmatched'}};
-        fs.writeFileSync(childFile,JSON.stringify(recovered));
+        const foreign = {...require('../container/cx-workflow-parent.cjs').processIdentity(),namespace:'pid:[foreign]'};
+        const consumerLock = path.join(store,reserved,'consumer.lock');
+        fs.writeFileSync(consumerLock,String(foreign.pid));
+        fs.writeFileSync(childFile,JSON.stringify({...recovered,consumer:foreign.pid,consumerIdentity:foreign}));
+        const unchanged = () => [batchFile,childFile,consumerLock,evidence].map(file=>fs.readFileSync(file,'utf8'));
+        const beforeResume = unchanged();
+        assert.match(launch('--resume',pending).stderr,/PID namespace/);
+        assert.deepEqual(unchanged(),beforeResume);
         execFileSync(process.execPath,[workflow,'batch-control',pending,'stopped','recover',reserved,'--reconciled'],
           {cwd:dir,env,stdio:'pipe',timeout:15000});
         assert.equal(JSON.parse(fs.readFileSync(childFile)).github.writes.at(-1).commentId,72);

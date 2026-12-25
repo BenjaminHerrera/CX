@@ -419,6 +419,7 @@ async function readRevisionInput(limit=98304) {
 }
 function revisionUI(id,operation,request) {
   if(!['preview','apply','template'].includes(operation))throw Error('Invalid Sessions revision operation');
+  requireLocalConsumer(read(id));
   const lock=path.join(location(id),'consumer.lock'),fd=fs.openSync(lock,'wx',0o600);fs.writeFileSync(fd,String(process.pid));fs.closeSync(fd);
   try {
     const state=read(id);if(state.id!==id||!Number.isSafeInteger(state.revision)||state.revision<1)throw Error('Invalid workflow revision identity');
@@ -517,10 +518,22 @@ async function withShutdownGuard(root,finish,exitedLaunch=null) {
     try{finish();}finally{fs.unlinkSync(guard);}
   }finally{fs.rmSync(source,{force:true});}
 }
+// A PID lookup is meaningful only in the namespace that recorded it.
+function foreignConsumer(state) {
+  const owner = state.consumerIdentity;
+  if (!owner) return false;
+  const self = parentDelivery.processIdentity();
+  return owner.boot === self.boot && owner.namespace !== self.namespace;
+}
+function requireLocalConsumer(state) {
+  if (foreignConsumer(state))
+    throw Error('Consumer ownership is unverified in this PID namespace. Check cx workflows status '+state.id+' on the host');
+}
 // /proc/PID/stat stays readable for non-dumpable processes.
 // Stale lock removal requires recovery.lock. A live short-lived writer (revision, resume,
 // etc.) also takes consumer.lock, but cannot consume a control request.
 function liveConsumer(lock,state,removeStale=true) {
+  requireLocalConsumer(state);
   if(!fs.existsSync(lock))return false;
   const pid=Number(fs.readFileSync(lock,'utf8'));
   if(!Number.isSafeInteger(pid)||pid<=1)throw Error('Invalid consumer lock');
@@ -1641,7 +1654,9 @@ function continueIdle(state) {
 
 async function run(id, requestMerge, resumeClosure = false) {
   if(fs.existsSync(path.join(location(id),'host-restart.json')))throw Error('Workflow service restarted; explicit recover --reconciled is required');
-  assertIdentity(read(id));
+  const initial = read(id);
+  assertIdentity(initial);
+  requireLocalConsumer(initial);
   privateDir(root());privateDir(location(id));
   const lock = path.join(location(id),'consumer.lock');
   const fd = fs.openSync(lock,'wx',0o600);fs.writeFileSync(fd,String(process.pid));fs.closeSync(fd);
@@ -2242,6 +2257,12 @@ async function issueBatch(args, restart) {
     batch ??= JSON.parse(fs.readFileSync(file, 'utf8'));
     if (batch.id !== id) throw Error('Invalid batch identity');
     assertIdentity(batch);
+    if (args[0] === '--resume') {
+      for (const row of batch.plan) {
+        if (row.workflowId && fs.existsSync(path.join(location(row.workflowId),'state.json')))
+          requireLocalConsumer(read(row.workflowId));
+      }
+    }
     batch.service = process.env.CX_BATCH_SERVICE;
     const relative = path.relative(batch.brief.repository, fs.realpathSync(root()));
     if (!relative || !relative.startsWith('../')) throw Error('Workflow storage must be outside the project');
@@ -2393,7 +2414,7 @@ async function issueBatch(args, restart) {
   }
 }
 
-async function main(args, dispatch) {
+async function main(args, dispatch, stoppedBatch) {
   if (args[0] === 'batch-control') {
     const [,batchId,mode,operation,workflow] = args;
     location(batchId);
@@ -2411,7 +2432,11 @@ async function main(args, dispatch) {
           (lock === null && (!batch.service || batch.service !== process.env.CX_BATCH_SERVICE)) ||
           !batch.plan.some(row => row.workflowId === child.id && row.issue === child.brief.github.issue))
         throw Error('Batch service or child changed');
-      try { return await main(args.slice(3)); }
+      // A stopped batch holds the exclusive scheduler flock here. Only that
+      // scheduler can run its children, so explicit recovery can retire its PID.
+      const stoppedBatch = lock !== null && operation === 'recover' ? batch.id : null;
+      if (!stoppedBatch && ['recover','revise'].includes(operation)) requireLocalConsumer(child);
+      try { return await main(args.slice(3), undefined, stoppedBatch); }
       finally {
         if (!['status','events'].includes(operation)) {
           if (lock !== null) {
@@ -2691,10 +2716,16 @@ async function main(args, dispatch) {
       state=read(id);
       if(['completed','cancelled','failed'].includes(state.status))throw Error('Terminal workflow cannot be changed');
       if(command==='pause'&&state.status==='needs-recovery')throw Error('Workflow needs recovery; run recover --reconciled first');
-      if(liveConsumer(lock,state)){
+      const foreign = foreignConsumer(state);
+      if(foreign || liveConsumer(lock,state)){
         if(command==='pause'&&fs.existsSync(control)&&JSON.parse(fs.readFileSync(control,'utf8')).action==='cancel')
           throw Error('Cancellation already pending');
         atomic(control,{action:command});
+        if (foreign) {
+          console.log(JSON.stringify({id,pending:true,
+            message:command+' queued in another PID namespace. The result is unconfirmed. On the host use cx workflows '+command+' '+id+' and check cx workflows status '+id}));
+          return;
+        }
         if(!fs.existsSync(control)||liveConsumer(lock,read(id))){
           if(command==='cancel')console.log(JSON.stringify({id,pending:true,
             message:'Cancellation queued for the live consumer. Shutdown is unconfirmed and may require recovery. Check cx-workflow status '+id}));
@@ -2723,6 +2754,7 @@ async function main(args, dispatch) {
     return;
   }
   if(command==='revise') {
+    requireLocalConsumer(state);
     assertIdentity(state);if(!rest.includes('--authorize'))throw Error('Brief revision requires explicit --authorize');
     const stdin=rest.includes('--brief-stdin'),index=rest.indexOf('--brief');
     if(stdin?index>=0:index<0||!rest[index+1])throw Error('Provide --brief FILE or --brief-stdin');
@@ -2743,10 +2775,19 @@ async function main(args, dispatch) {
     let ownsConsumer=false;
     try {
       const restarted=workflowSessions.reconcileRestart(state);
-      if(liveConsumer(lock,read(id)))throw Error('Consumer is still alive');
+      state=read(id);
+      const retiredBatch = stoppedBatch && stoppedBatch === state.batchId && foreignConsumer(state);
+      if (retiredBatch) {
+        if (fs.existsSync(lock)) {
+          const pid = Number(fs.readFileSync(lock,'utf8'));
+          if (!Number.isSafeInteger(pid) || pid <= 1 || pid !== state.consumer || pid !== state.consumerIdentity.pid)
+            throw Error('Unverified batch consumer lock');
+          fs.unlinkSync(lock);
+        }
+      } else if(!restarted && liveConsumer(lock,state))throw Error('Consumer is still alive');
       const consumerFd=fs.openSync(lock,'wx',0o600);fs.writeFileSync(consumerFd,String(process.pid));fs.closeSync(consumerFd);ownsConsumer=true;
       state=read(id);assertIdentity(state);delete state.consumerIdentity;
-      if(restarted){state.consumer=null;state.watcher=null;if(state.active)state.active.pid=null;}
+      if(restarted || retiredBatch){state.consumer=null;state.watcher=null;if(state.active)state.active.pid=null;}
       const cleanupOnly=rest.includes('--cleanup-only'),abandonNative=rest.includes('--abandon-native');
       if(cleanupOnly&&(abandonNative||rest.includes('--stop-leftovers')))throw Error('--cleanup-only cannot be combined with --abandon-native or --stop-leftovers');
       // Explicit owner option: stop this workflow's own leftovers before the liveness checks below.
