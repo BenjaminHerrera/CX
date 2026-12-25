@@ -20,7 +20,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import cx_discord_text as text
-from cx_conversation import Busy, ConversationFile, DRIVERS, DriverError, redact, shorten
+from cx_conversation import Busy, ConversationFile, DRIVERS, DriverError, end_container, redact, shorten
 from cx_discord_net import DiscordError, Fatal, RateLimited, Uncertain
 from cx_workflows import displayed_claims
 
@@ -227,9 +227,8 @@ class Talk:
                 self._unlock()
                 raise
             self.driver = driver
-            if driver.identity != known:
-                record['id'] = driver.identity
-                self.bot.store.save()
+            record.update(id=driver.identity, process=dict(pid=driver.process.pid, at=int(driver.started)))
+            self.bot.store.save()
 
     def _lock(self, identity):
         record = self.record
@@ -247,6 +246,9 @@ class Talk:
             driver, self.driver = self.driver, None
             if driver:
                 await driver.close(force=force)
+                if self.channel in self.bot.store.state['channels']:
+                    self.record.pop('process', None)
+                    self.bot.store.save()
             self._unlock()
 
     async def shutdown(self):
@@ -395,7 +397,9 @@ class Talk:
         await self._status(final=data['status'], elapsed=elapsed)
         self.started = None
         if record.get('title') and record.get('untitled') and record.get('id'):
-            self.bot.spawn(self.bot.sync_title(self.channel))
+            await self.bot.sync_title(self.channel)
+        if not any(self.bot.channel_of(item) == self.channel for item in self.bot.rows):
+            self.bot.spawn(self.bot.refresh())  # Now the new conversation has a place in the menu.
 
     async def _flush(self, silent):
         if not self.held:
@@ -707,9 +711,11 @@ class Bot:
     async def recover(self):
         """Close what a previous run left open. Never repeat a prompt."""
         for channel, record in list(self.store.state['channels'].items()):
-            status, inflight = record.pop('status', None), record.pop('inflight', None)
-            if status or inflight:
+            status, inflight, process = (record.pop(name, None) for name in ('status', 'inflight', 'process'))
+            if status or inflight or process:
                 self.store.save()
+            if process and await asyncio.to_thread(end_container, process['pid'], process['at'], 3):
+                self.log('ended an assistant that a previous run left behind')
             if status:
                 await self.edit(channel, status, '⚠️ Interrupted by a restart of the bot', [])
             if inflight:
@@ -1382,7 +1388,7 @@ class Bot:
         lock = ConversationFile(self.data_home, record['agent'], record['id'])
         holder = lock.read()
         if lock.locked() and holder.get('holder') == 'terminal' and isinstance(holder.get('pid'), int):
-            await asyncio.to_thread(self.end_terminal, holder['pid'])
+            await asyncio.to_thread(self.end_terminal, holder['pid'], holder.get('opened'))
         for _ in range(40):
             if not lock.locked():
                 await self.post(channel, '✅ You have the conversation here now.', silent=True)
@@ -1392,13 +1398,7 @@ class Bot:
         await self.post(channel, '⚠️ The conversation is still open on your computer. Your message was not sent.',
                         components=[row(button('Try again', 'takeover:' + channel, 1), button('Leave it', 'leave:' + channel))])
 
-    @staticmethod
-    def end_terminal(pid):
-        """Stop exactly the container that this launcher process started."""
-        names = subprocess.run(['docker', 'ps', '--format', '{{.Names}}'], capture_output=True, text=True, timeout=15).stdout.split()
-        for name in names:
-            if re.fullmatch(rf'cx-[0-9]+-{pid}', name):
-                subprocess.run(['docker', 'stop', '--time', '10', name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=40)
+    end_terminal = staticmethod(end_container)
 
     # Questions and approvals
 
@@ -1671,10 +1671,11 @@ class Bot:
         for channel, record in list(self.store.state['channels'].items()):
             if record['agent'] == agent and record.get('id') == identity:
                 talk = self.talks.get(channel)
-                if talk and (talk.busy or not talk.inputs.empty()):
+                waiting = bool(talk and talk.driver and talk.driver.waiting)
+                if talk and (talk.busy and not waiting or not talk.inputs.empty()):
                     return False
                 if talk:
-                    await talk.close()
+                    await talk.close(force=waiting)
                     await self.post(channel, '💻 Open on your computer now.', silent=True)
                 return True
         return True

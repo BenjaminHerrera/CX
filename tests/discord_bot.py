@@ -127,6 +127,8 @@ class Conversations(Case):
         self.assertFalse(flags['Echo: please test'] & module.SILENT)  # the final reply notifies.
         self.assertTrue(all(m['allowed_mentions'] == dict(parse=[]) for m in self.discord.messages[channel] if m['author'].get('bot')))
         await self.until(lambda: any(r.get('op') == 'rename' and r['value'] == 'Fix the Login Bug' for r in self.lines('history')))
+        await self.until(lambda: any('Fix the Login Bug' in json.dumps(m.get('embeds')) or f'<#{channel}>' in json.dumps(m.get('embeds')) and 'new' not in json.dumps(m['embeds'])
+                                     for m in self.discord.messages[bot.store.state['menu']]))
         status = next(m for m in self.discord.messages[channel] if 'steps' in m['content'])
         details = self.discord.press(channel, self.discord.buttons(status)[0]['custom_id'])
         self.assertIn('npm test', (await self.until(lambda: self.answer(details)))['data']['content'])
@@ -428,7 +430,7 @@ class Menu(Case):
         terminal = self.known(self.ONE)
         bot = await self.begin()
         ended = []
-        bot.end_terminal = lambda pid: (ended.append(pid), terminal.release())
+        bot.end_terminal = lambda pid, _opened: (ended.append(pid), terminal.release())
         await self.until(lambda: bot.rows)
         self.discord.press(bot.store.state['menu'], 'menu:open', ['claude:' + self.ONE])
         channel = await self.until(lambda: next(iter(bot.store.state['channels']), None))
@@ -450,6 +452,12 @@ class Menu(Case):
         await self.quiet(bot, channel)
         self.assertTrue(await bot.release('claude', self.ONE))
         self.known(self.ONE).release()
+        # One that only waits for an answer goes back as well.
+        self.discord.write(channel, 'ask a question')
+        await self.until(lambda: bot.open_question(channel))
+        self.assertTrue(await bot.release('claude', self.ONE))
+        self.known(self.ONE).release()
+        await self.until(lambda: not bot.cards)
 
     async def test_workflow_cards(self):
         bot = await self.begin()
@@ -474,6 +482,21 @@ class Menu(Case):
 
 
 class Parts(unittest.TestCase):
+    def test_only_the_own_container_is_ended(self):
+        from cx_conversation import end_container
+        with tempfile.TemporaryDirectory() as folder:
+            docker = Path(folder) / 'docker'
+            docker.write_text(f'#!/bin/sh\n[ "$1" = ps ] && printf "cx-1000-77\\ncx-5000-7\\nother-1000-7\\ncx-1000-7\\n"\necho "$*" >> {folder}/calls\n')
+            docker.chmod(0o755)
+            path, os.environ['PATH'] = os.environ['PATH'], folder + ':' + os.environ['PATH']
+            try:
+                self.assertTrue(end_container(7, 1010))
+                self.assertFalse(end_container(7, 9000))
+                self.assertFalse(end_container(8, 1000))
+            finally:
+                os.environ['PATH'] = path
+            self.assertEqual([line for line in (Path(folder) / 'calls').read_text().splitlines() if line.startswith('stop')], ['stop --time 10 cx-1000-7'])
+
     def test_messages_fit_and_keep_code_blocks(self):
         sample = 'intro\n\n```py\n' + '\n'.join(f'x{i} = {i}' for i in range(150)) + '\n```\n\n' + 'word ' * 900
         parts, files = text.messages(sample)
@@ -481,6 +504,8 @@ class Parts(unittest.TestCase):
         self.assertTrue(all(0 < len(part) <= 2000 and part.count('```') % 2 == 0 for part in parts))
         self.assertEqual(sum(part.count(' = ') for part in parts), 150)
         self.assertEqual(text.messages('word ' * 5000)[1][0][0], 'reply.md')
+        self.assertEqual(text.messages('See `/workspace/main/src/a.py` and /workspace/main, not x/workspace/main/b')[0],
+                         ['See `src/a.py` and /workspace/main, not x/workspace/main/b'])
         self.assertIn('Name  OK', text.messages('| Name | OK |\n|---|---|\n| a | yes |')[0][0])
         self.assertIn('- **a**', text.messages('| Name | A long column title | Another long title here |\n|---|---|---|\n| a | yes | no |')[0][0])
 

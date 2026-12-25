@@ -128,6 +128,22 @@ class DriverError(Exception):
     pass
 
 
+def end_container(pid, started=None, grace=10):
+    """Stop the one container that a launcher process started.
+
+    The launcher names it cx-<time>-<its own process ID>. The time guards
+    against a process ID that the system has used again.
+    """
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        names = subprocess.run(['docker', 'ps', '--format', '{{.Names}}'], capture_output=True, text=True, timeout=15).stdout
+        for name in names.split():
+            found = re.fullmatch(rf'cx-([0-9]+)-{int(pid)}', name)
+            if found and (started is None or abs(int(found[1]) - started) < 120):
+                subprocess.run(['docker', 'stop', '--time', str(grace), name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=grace + 30)
+                return True
+    return False
+
+
 def shorten(text, limit):
     text = ' '.join(str(text).split())
     return text if len(text) <= limit else text[:limit - 1] + '…'
@@ -148,10 +164,16 @@ class Driver:
         self.errors = collections.deque(maxlen=20)
         self.tasks = []
         self.last_used = time.monotonic()
+        self.started = time.time()
 
     @property
     def busy(self):
         return self.active or self.background > 0 or bool(self.asks)
+
+    @property
+    def waiting(self):
+        """Nothing happens until the owner answers."""
+        return bool(self.asks) and not self.background
 
     @property
     def alive(self):
@@ -168,6 +190,7 @@ class Driver:
             self.cx, self.project, '--agent', self.agent, '--account', self.account, '--', *self.arguments(),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env=environment, start_new_session=True, limit=LINE_LIMIT)
+        self.started = time.time()
         self.tasks = [asyncio.create_task(self._read()), asyncio.create_task(self._read_errors())]
         try:
             await asyncio.wait_for(self.handshake(), timeout)
@@ -269,7 +292,7 @@ class Driver:
                 with contextlib.suppress(ProcessLookupError, PermissionError):
                     os.killpg(process.pid, signal.SIGTERM)
                 if not await self._gone(8):
-                    await asyncio.to_thread(self._kill_container, process.pid)
+                    await asyncio.to_thread(end_container, process.pid, self.started, 0)
                     with contextlib.suppress(ProcessLookupError, PermissionError):
                         os.killpg(process.pid, signal.SIGKILL)
                     await self._gone(5)
@@ -285,15 +308,6 @@ class Driver:
             return True
         except asyncio.TimeoutError:
             return False
-
-    @staticmethod
-    def _kill_container(pid):
-        # The launcher names its container cx-<time>-<its own process ID>.
-        with contextlib.suppress(OSError, subprocess.SubprocessError):
-            names = subprocess.run(['docker', 'ps', '--format', '{{.Names}}'], capture_output=True, text=True, timeout=10).stdout
-            for name in names.split():
-                if re.fullmatch(rf'cx-[0-9]+-{pid}', name):
-                    subprocess.run(['docker', 'kill', name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
 
 
 class ClaudeDriver(Driver):

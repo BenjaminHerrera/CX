@@ -86,8 +86,8 @@ jobs:
       - name: Workflow Session Menu Checks
         timeout-minutes: 3
         run: bash scripts/offline-checks.sh workflow-menu
-      - name: Check the Discord Bot
-        if: ${{ !cancelled() }}
+      - name: Discord Bot Checks
+        timeout-minutes: 3
         run: bash scripts/offline-checks.sh discord
       - name: Native Workflow Checks
         timeout-minutes: 3

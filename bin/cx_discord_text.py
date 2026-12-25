@@ -69,7 +69,8 @@ def convert(text):
             line = '**' + heading[2].replace('**', '') + '**'
         elif re.fullmatch(r' {0,3}(?:-{3,}|\*{3,}|_{3,})\s*', line):
             line = ''
-        output.append(line)
+        # The container path of the project means nothing on a phone.
+        output.append(re.sub(r'(?<![\w/.-])/workspace/main/(?=[\w.])', '', line))
         index += 1
     return re.sub(r'\n{3,}', '\n\n', '\n'.join(output)).strip(), files
 

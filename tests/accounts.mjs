@@ -60,6 +60,9 @@ if(args[0]==='image'&&args.includes('--format'))console.log(args.some(a=>a.inclu
 if(args.includes('/opt/cx-mcp-check.mjs')&&process.env.CX_TEST_PREFLIGHT_FAIL){console.error('adapter_permission: EACCES fixture');process.exit(31);}
 if(args.includes('/cx-connection')&&args.includes('CX_AGENT='+process.env.CX_TEST_CONNECTION_FAIL))process.exit(31);
 if(args.includes('/opt/cx-session-tools/cx-session-menu.mjs'))console.log('{"rows":[]}');
+if(args[0]==='run'&&process.env.CX_TEST_CONVERSATION)
+  // Can Discord (exclusive) and a second terminal (shared) open it now?
+  fs.writeFileSync(process.env.CX_TEST_CONVERSATION+'.seen',['-x','-s'].map(mode=>require('node:child_process').spawnSync('flock',['-n',mode,process.env.CX_TEST_CONVERSATION,'true']).status).join());
 if(args[0]==='run'&&process.env.CX_TEST_EXIT)process.exit(Number(process.env.CX_TEST_EXIT));
 if(args[0]==='run'&&process.env.CX_TEST_LIVE_DIR&&!fs.readdirSync(process.env.CX_TEST_LIVE_DIR).length)process.exit(77);
 `,{mode:0o755});
@@ -817,6 +820,26 @@ check('Claude SSH checks configs after native option values and preserves argume
     const unknown=adapter(['--cx-session','--not-in-native-help','value','--mcp-config',config],sshEnv);
     assert.notEqual(unknown.status,0);assert.match(unknown.stderr,/Cannot validate Claude option/);
   } finally {fs.unlinkSync(config);}
+});
+check('a terminal holds its conversation and records the project',()=>{
+  const id='ABCDEF12-1111-4111-8111-111111111111',file=path.join(data,'conversations','claude-'+id.toLowerCase()+'.json');
+  const seen=()=>fs.readFileSync(file+'.seen','utf8');
+  ok(pair('claude','work','--resume',id),{CX_TEST_CONVERSATION:file});
+  assert.equal(seen(),'1,0');  // Not for Discord, but for another terminal.
+  const record=JSON.parse(fs.readFileSync(file,'utf8'));
+  assert.deepEqual([record.holder,record.project,record.account],['terminal',project,'work']);
+  assert.equal(fs.statSync(file).mode&0o777,0o600);
+  assert.equal(spawnSync('flock',['-n','-x',file,'true']).status,0);  // Released with the process.
+  const codex=path.join(data,'conversations','codex-'+id.toLowerCase()+'.json');
+  ok(pair('codex','alpha','resume',id),{CX_TEST_CONVERSATION:codex});
+  assert.equal(JSON.parse(fs.readFileSync(codex,'utf8')).account,'alpha');
+  // The bot has it: no bot answers here, so the terminal refuses to open it.
+  clear();
+  const held=spawnSync('flock',['-x',file,'bash',launcher,...pair('claude','work','--resume',id)],{cwd:project,env,encoding:'utf8'});
+  assert.notEqual(held.status,0);assert.match(held.stderr,/working in Discord/);
+  assert.equal(last(),undefined);
+  ok(pair('claude','work','--print','hello'));  // Without an ID there is nothing to lock.
+  assert.equal(fs.readdirSync(path.join(data,'conversations')).filter(name=>name.endsWith('.json')).length,2);
 });
 console.log(`\n${checks} account/adapter checks passed; no live provider authentication.`);
 } finally {fs.rmSync(temp,{recursive:true,force:true});}
