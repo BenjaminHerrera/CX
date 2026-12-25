@@ -32,6 +32,14 @@ with (directory/'consumer.lock').open('a') as lock:
 fs.writeFileSync(path.join(bin,'docker'),`#!/usr/bin/env node
 const fs=require('node:fs');const args=process.argv.slice(2);
 fs.appendFileSync(process.env.CX_TEST_LOG,JSON.stringify(args)+'\\n');
+if(args.includes('--cx-workflow-control') && process.env.CX_TEST_BATCH_RUNNER){
+  const store=args.find(a=>a.endsWith(',dst=/cx-env')).split('src=')[1].split(',')[0];
+  process.env.CX_WORKFLOW_HOME=store+'/workflows';
+  require(${JSON.stringify(path.join(root,'tests/workflow-github.cjs'))}).hostBatch(
+    args.slice(args.indexOf('--cx-workflow-control')+1),process.env.CX_TEST_BATCH_RUNNER
+  ).catch(error=>{console.error(error);process.exitCode=1;});
+  return;
+}
 if(args.includes('--cx-workflow-control')&&args.includes('CX_BATCH_FOREGROUND=1')){
   const store=args.find(a=>a.endsWith(',dst=/cx-env')).split('src=')[1].split(',')[0];
   const service=args.find(a=>a.startsWith('CX_BATCH_SERVICE=')).split('=')[1];
@@ -113,7 +121,20 @@ check('batch launcher detaches the host, resumes in the same project and renders
   }
   // The fake Docker service has exited and released the scheduler lock.
   assert.equal(JSON.parse(ok(['workflows','status',id]).stdout).status,'stopped');
-  ok([...args,'--resume',id,'--authorize']);
+  const resume=mode=>run([...args,'--resume',id,'--authorize'],{CX_TEST_BATCH_RUNNER:mode});
+  const stopped=resume('stop');
+  assert.equal(stopped.status,0,stopped.stderr);
+  assert.match(stopped.stdout,/interrupted/);
+  assert.notEqual(resume('kill').status,0);
+  const store=last().find(a=>a.endsWith(',dst=/cx-env')).split('src=')[1].split(',')[0]+'/workflows';
+  const killed=JSON.parse(fs.readFileSync(path.join(store,'batches',id,'state.json'))).plan[1].workflowId;
+  const killedState=JSON.parse(fs.readFileSync(path.join(store,killed,'state.json')));
+  assert.ok(killedState.consumer && !killedState.idleStop);
+  assert.ok(fs.existsSync(path.join(store,killed,'consumer.lock')));
+  const continued=resume('continue');
+  assert.equal(continued.status,0,continued.stderr);
+  assert.match(continued.stderr,/Continued idle issue #40/);
+  assert.ok(continued.stderr.includes('cx workflows recover '+killed+' --reconciled'));
   assert.deepEqual(last().slice(-4),['issues','--resume',id,'--authorize']);
   const failed=run([...restart,'--background','--authorize'],{CX_TEST_FAIL_START:'1'});
   assert.notEqual(failed.status,0);
@@ -122,7 +143,6 @@ check('batch launcher detaches the host, resumes in the same project and renders
   assert.equal(JSON.parse(ok(['workflows','status',id]).stdout).status,'stopped');
   ok([...args,'--resume',id,'--authorize']);
   assert.deepEqual(last().slice(-4),['issues','--resume',id,'--authorize']);
-  const store=last().find(a=>a.endsWith(',dst=/cx-env')).split('src=')[1].split(',')[0]+'/workflows';
   const save=(name,value)=>{
     fs.mkdirSync(path.join(store,name),{recursive:true});
     fs.writeFileSync(path.join(store,name,'state.json'),JSON.stringify(value));

@@ -238,6 +238,7 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
       actions=latestActions(head,runs,source==='actions');
       if(source==='actions')observations=await actionsJobs(root,head,actions,required);
     }catch(error){
+      if(error.githubRead)throw error;
       if(source==='actions')throw Error('GitHub Checks API rejected (403), Actions fallback failed: '+error.message);
       throw error;
     }

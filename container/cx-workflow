@@ -2082,7 +2082,8 @@ async function dispatchChild(batch, row, saveBatch, stopping, requestMerge) {
         row.outcome = 'running';
         result = await run(state.id, requestMerge);
       }
-      row.outcome = ['initializing', 'needs-recovery'].includes(result.status) ? 'needs-recovery' :
+      row.outcome = ['initializing', 'needs-recovery'].includes(result.status) ||
+        (result.status === 'interrupted' && !result.idleStop) ? 'needs-recovery' :
         result.github?.merge?.commit ? 'merged' : result.status;
       row.status = result.status;
     }

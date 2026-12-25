@@ -85,6 +85,7 @@ async function remoteTransport(cli,args){
  if(cli==='codex'){
   const state=read();assert(input.includes('role coordinator.'),'No real or fake implementation dispatch is expected');
   fixtureAppend(config.native,{args,input,id:state.coordinator});
+  if(config.kind==='review')await new Promise(resolve=>setTimeout(resolve,10000));
   console.log(JSON.stringify({type:'thread.started',thread_id:state.coordinator}));
   console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:JSON.stringify({action:fs.existsSync(path.join(config.control,'wait'))?'wait':'approve',head:config.head,summary:'Synthetic exact-head review',feedback:'',completeIssue:config.kind==='close-issue'})}}));return;
  }
@@ -126,7 +127,7 @@ async function remoteCrashFixture(kind,boundary,options={}){
    assert(consumer?args.includes(state.id)&&args.includes(require.resolve('../container/cx-workflow')):env.includes('CX_WORKFLOW_ID='+state.id),'Foreign workflow process');if(!consumer)assert([path.join(bin,'gh'),path.join(bin,'git'),path.join(bin,'codex'),path.resolve(__dirname,'../container/cx-watch')].some(file=>args.includes(file)),'Foreign executable');return true;
   }catch(error){if(error.code==='ENOENT'||error.code==='ESRCH')return false;throw error;}
  }
- async function killConsumer(){const receipt=JSON.parse(fs.readFileSync(path.join(control,'consumer.json')));if(marked(receipt.pid,true))process.kill(receipt.pid,'SIGKILL');await waitFor(()=>fs.existsSync(path.join(control,'exit.json')),'consumer reap');}
+ async function killConsumer(signal='SIGKILL'){const receipt=JSON.parse(fs.readFileSync(path.join(control,'consumer.json')));if(marked(receipt.pid,true))process.kill(receipt.pid,signal);await waitFor(()=>fs.existsSync(path.join(control,'exit.json')),'consumer reap');}
  async function stopWatcher(){const pid=read().watcher;if(pid&&marked(pid))process.kill(pid,'SIGKILL');if(pid)await waitFor(()=>!fs.existsSync('/proc/'+pid),'watcher reap');}
  async function stopChildren(){
   await killConsumer();const current=read();
@@ -180,13 +181,13 @@ while True:
   supervisor=spawn('python3',[supervisorFile,control,process.execPath,'--require',hook,require.resolve('../container/cx-workflow'),'run',state.id],{stdio:'ignore'});supervisorExit=new Promise((resolve,reject)=>{supervisor.once('error',reject);supervisor.once('exit',code=>resolve(code));});supervisorExit.catch(()=>{});await waitFor(()=>fs.existsSync(path.join(control,'consumer.json')),'consumer startup');
   const exited=()=>fs.existsSync(path.join(control,'exit.json'));
   if(boundary==='effect'){
-   const effect=()=>fs.existsSync(path.join(control,kind+'.effect'));
+   const effect=()=>fs.existsSync(kind==='review'?config.native:path.join(control,kind+'.effect'));
    await waitFor(()=>effect()||exited(),'remote effect');
    assert(effect(),'Consumer exited before '+kind+' effect: '+String(read().error||'no recorded error').slice(0,512));
-   await killConsumer();
+   await killConsumer(options.signal);
   }else await waitFor(exited,'persisted kill boundary');
   const current=read();
-  assert.equal(JSON.parse(fs.readFileSync(path.join(control,'exit.json'))).returncode,-9,
+  if(!options.signal)assert.equal(JSON.parse(fs.readFileSync(path.join(control,'exit.json'))).returncode,-9,
    'Actual consumer SIGKILL required at '+kind+'/'+boundary+' ('+current.status+'): '+String(current.error||'no recorded error').slice(0,512));
   return {config,state,read,lines,git,waitFor,killConsumer,stopWatcher,stopChildren:async()=>{await stopChildren();supervisor=null;},cleanup,control,dir,runtime,view:value=>fixtureAtomic(path.join(control,'view.json'),value)};
  }catch(error){await cleanup();throw error;}
@@ -194,7 +195,55 @@ while True:
 async function remoteResult(promise,label,timeout=10000){let timer;try{return await Promise.race([promise,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('Timed out '+label)),timeout);})]);}finally{clearTimeout(timer);}}
 async function stopRemoteRun(f,running){if(!running)return;const state=f.read();if(state.consumer===process.pid&&!['completed','cancelled'].includes(state.status))await f.runtime.main(['pause',state.id]);await remoteResult(running,'owned runtime cleanup',5000);}
 let passed=0,selectedGroup='all',currentGroup='baseline';async function test(name,fn){if(selectedGroup!=='all'&&selectedGroup!==currentGroup)return;await fn();console.log('PASS '+name);passed++;}
-module.exports={printGh,fixture,remoteTransport,remoteCrashFixture};
+// Fake Docker invokes the real scheduler against the host-selected store.
+async function hostBatch(args,mode){
+ const fs=require('node:fs'),path=require('node:path'),github=require('../container/cx-workflow-github.cjs');
+ const store=process.env.CX_WORKFLOW_HOME,id=args[2],repo=path.join(path.dirname(store),'batch-repo');
+ const batchFile=path.join(store,'batches',id,'state.json');
+ const git=(...argv)=>require('node:child_process').execFileSync('git',argv,{cwd:repo,encoding:'utf8'}).trim();
+ for(const key of Object.keys(process.env))if(key.startsWith('CX_WORKFLOW_')&&key!=='CX_WORKFLOW_HOME')delete process.env[key];
+ process.env.CX_AGENT='codex';
+ if(mode==='stop'){
+  fs.mkdirSync(repo);
+  git('init','-q','-b','feature/task');
+  git('remote','add','origin','https://github.com/owner/repo.git');
+  git('-c','user.name=Fixture','-c','user.email=test@example.invalid','commit','--allow-empty','-qm','Base');
+ }
+ const head=git('rev-parse','HEAD'),f=fixture({head});
+ f.world.tip=head;
+ github.createBackend=options=>{
+  const backend=createBackend({...options,request:f.request});
+  return {...backend,initialize(state){
+   if(mode==='kill')process.kill(process.pid,'SIGKILL');
+   backend.initialize(state);
+  },async reconcile(state){
+   await backend.reconcile(state);
+   // Stop between reads with no outstanding transport or native action.
+   await new Promise(resolve=>{
+    options.signal.addEventListener('abort',resolve,{once:true});
+    process.kill(process.pid,'SIGTERM');
+   });
+  }};
+ };
+ const runtime=require('../container/cx-workflow'),identity=runtime.captureIdentity('codex');
+ const batch=mode==='stop'?{id,identity,brief:{repository:repo,platform:'codex'},status:'running',
+  parallel:true,max:2,github:{repository:'owner/repo'},plan:[]}:JSON.parse(fs.readFileSync(batchFile));
+ if(mode!=='continue'){
+  const issue=mode==='stop'?40:41,state=f.state;
+  Object.assign(state,{identity,base:head,currentHead:head,worktree:repo,batchId:id,status:'waiting',active:null,next:'review'});
+  Object.assign(state.brief,{repository:repo,platform:'codex',watch:['file','--path',path.join(repo,'.git','HEAD')]});
+  state.brief.github.issue=issue;
+  await f.backend.reconcile(state);
+  state.pending=[];
+  fs.mkdirSync(path.join(store,state.id),{mode:0o700});
+  fixtureAtomic(path.join(store,state.id,'state.json'),state);
+  batch.plan.push({issue,workflowId:state.id,outcome:'waiting',dependencies:[],overlaps:[]});
+  fixtureAtomic(batchFile,batch);
+  if(mode==='kill')return runtime.run(state.id,runtime.mergeScheduler(batch,()=>false));
+ }
+ await runtime.main(args);
+}
+module.exports={hostBatch,printGh,fixture,remoteTransport,remoteCrashFixture};
 if(require.main===module)(async()=>{
 // Simulated owners and their children must use only the fixture's workflow bindings.
 for(const key of Object.keys(process.env))if(key.startsWith('CX_WORKFLOW_'))delete process.env[key];
@@ -253,7 +302,7 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
   process.env.PATH=home+path.delimiter+env.PATH;
   process.env.CX_AGENT='codex';process.env.CX_WORKFLOW_HOME=store;
   execFileSync(path.join(home,'codex'),[],{cwd:repo,input:''});
-  let interruptPoll = true, boundary;
+  let interruptPoll = true;
   // Bind the existing in-memory GitHub transport to each resumed child.
   github.createBackend=options=>{
    if(!options.requestMerge)return createBackend(options);
@@ -261,10 +310,15 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
    const backend=createBackend({...options,request:async(method,url,body)=>{
     const {world}=f;
     if (interruptPoll) {
-     interruptPoll=false;
-     setTimeout(()=>process.kill(process.pid,'SIGTERM'),40);
-     return options.execute([process.execPath,'-e','setTimeout(()=>{},5000)'],
-      {signal:options.signal,githubRead:true});
+     const transport=ghTransport(async(args,opts)=>{
+      if(url.includes('/actions/runs?')){
+       interruptPoll=false;
+       setTimeout(()=>process.kill(process.pid,'SIGTERM'),40);
+       return options.execute([process.execPath,'-e','setTimeout(()=>{},5000)'],opts);
+      }
+      return fakeGh(args,await f.request(method,url,body));
+     });
+     return transport(method,url,body,{signal:options.signal});
     }
     world.tip=tip;
     if(method==='PUT'){
@@ -276,7 +330,9 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
      tip=world.commit;
     }
     return f.request(method,url,body);
-   },save(state){options.save(state);f.world.saves=[structuredClone(state)];},
+   },save(state){
+    options.save(state);f.world.saves=[structuredClone(state)];
+   },
    execute:async args=>{
     assert(args.includes('push'));
     const state=JSON.parse(fs.readFileSync(file(f.state.id)));
@@ -287,23 +343,7 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
     f.world.pushes++;
     return {code:0};
    }});
-   return {...backend,initialize(state){f=children.get(state.id);return backend.initialize(state);},
-    async reconcile(state){
-     if (!boundary) return backend.reconcile(state);
-     if (boundary==='review') state.active={phase:'review'};
-     if (['push','merge'].includes(boundary)) state.github.intent={kind:boundary};
-     if (boundary==='lease') {
-      state.waitReason='Batch scheduler merge lease';
-      state.github.mergeRequest={at:new Date().toISOString()};
-     }
-     process.emit('SIGINT','SIGINT');
-     if (!['lease','between'].includes(boundary)) throw Object.assign(Error('Interrupted poll'),{githubRead:true});
-    },
-    async finish(state,opts){
-     if (boundary==='lease') return options.requestMerge(state,()=>assert.fail('unexpected grant'),options.signal);
-     return backend.finish(state,opts);
-    }};
-
+   return {...backend,initialize(state){f=children.get(state.id);return backend.initialize(state);}};
   };
   delete require.cache[entry];
   const runtime=require(entry);
@@ -331,12 +371,18 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
   const batchFile=file('batches/'+id);
   fs.mkdirSync(path.dirname(batchFile),{recursive:true,mode:0o700});
   fixtureAtomic(batchFile,batch);
+  const poll=children.get(batch.plan[0].workflowId);
+  Object.assign(poll.world,{denied:true,requiredApp:15368});
+  poll.state.brief.github.requiredChecks[0].appId=15368;
+  fixtureAtomic(file(poll.state.id),poll.state);
   console.log=()=>{};
   await runtime.main(['issues','--resume',id,'--authorize']);
   const first=batch.plan[0].workflowId;
   const interrupted=JSON.parse(fs.readFileSync(file(first)));
   assert.equal(interrupted.status,'interrupted',interrupted.error);
   assert.ok(interrupted.idleStop);
+  Object.assign(poll.world,{denied:false,requiredApp:10});
+  interrupted.brief.github.requiredChecks[0].appId=10;
   assert.equal(interrupted.consumer,null);
   const events=path.join(store,first,'events.jsonl');
   const resume=()=>runtime.main(['issues','--resume',id,'--authorize']);
@@ -349,15 +395,6 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
    assert.equal(row.outcome,'needs-recovery');
    assert.equal(row.recovery,'cx-workflow recover '+first+' --reconciled');
   }
-  for(boundary of ['review','push','merge','lease','between']){
-   const waiting={...interrupted,status:'waiting',idleStop:undefined};
-   if(boundary==='between')waiting.github={...waiting.github,review:null};
-   fixtureAtomic(file(first),waiting);
-   await resume();
-   const result=JSON.parse(fs.readFileSync(file(first)));
-   assert.equal(result.status,['lease','between'].includes(boundary)?'interrupted':'needs-recovery',boundary);
-  }
-  boundary=null;
   fixtureAtomic(file(first),interrupted);
   // Independent idle work proceeds while a sibling needs reconciliation.
   const mixed=JSON.parse(fs.readFileSync(batchFile));
@@ -366,11 +403,26 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
   fixtureAtomic(file(other),{...clean,status:'needs-recovery',active:{phase:'review'}});
   mixed.parallel=true;mixed.max=2;mixed.plan[1].outcome='needs-recovery';
   fixtureAtomic(batchFile,mixed);
-  await resume();
+  await runtime.withMergeLease('owner/repo',first,async()=>{
+   const deadline=Date.now()+15000;
+   const stop=setInterval(()=>{
+    const state=JSON.parse(fs.readFileSync(file(first)));
+    if((state.github.mergeRequest && !state.active) || Date.now()>deadline){
+     clearInterval(stop);
+     process.kill(process.pid,'SIGINT');
+    }
+   },25);
+   try{await resume();}finally{clearInterval(stop);}
+  });
+  const stopped=JSON.parse(fs.readFileSync(file(first)));
+  assert.equal(stopped.status,'interrupted',stopped.error);
+  assert.ok(stopped.idleStop && stopped.github.mergeRequest);
+  assert.equal(stopped.active,null);
   assert.equal(JSON.parse(fs.readFileSync(batchFile)).plan[1].outcome,'needs-recovery');
+  await resume();
   fixtureAtomic(file(other),clean);
   await resume();
-  assert.equal(fs.readFileSync(events,'utf8').split('batch-idle-resume').length,2);
+  assert.equal(fs.readFileSync(events,'utf8').split('batch-idle-resume').length,3);
   for(const [key,{world}] of children){
    const state=JSON.parse(fs.readFileSync(file(key)));
    assert.equal(state.status,'completed',state.error||JSON.stringify(JSON.parse(fs.readFileSync(batchFile)).plan));
@@ -855,6 +907,16 @@ await test('unknown merge result and asynchronous pending state never count as m
 await test('merge queue and automatic closing commit messages are blocked',async()=>{const f=fixture();await f.backend.reconcile(f.state);f.world.queue=true;await assert.rejects(f.approve(),/queue/);assert(!f.world.merged);const g=fixture();await g.backend.reconcile(g.state);g.world.commitMessage='Fixes #99';await assert.rejects(g.approve(),/closing/);assert(!g.world.merged);});
 await test('full issue closure needs explicit accepted scope and coordinator completion evidence',async()=>{const f=fixture();f.state.brief.actions.push('close-issue');f.state.brief.github.completeIssue=true;await f.backend.reconcile(f.state);assert(await f.approve());assert(f.world.issueClosed);assert.equal(f.state.github.writes.at(-1).kind,'close-issue');const g=fixture();g.state.brief.actions.push('close-issue');g.state.brief.github.completeIssue=true;await g.backend.reconcile(g.state);await assert.rejects(g.backend.advance(g.state,{head:a,completeIssue:false},{role:'coordinator',localAccept(s){s.accepted={head:a};}}),/Full issue/);assert(!g.world.issueClosed);});
 currentGroup='write-crash';
+for(const kind of ['review','push','merge'])await test('SIGTERM during '+kind+' requires reconciliation',async()=>{
+ const f=await remoteCrashFixture(kind,'effect',{signal:'SIGTERM'});
+ try{
+  const state=f.read();
+  assert.equal(state.status,'needs-recovery');
+  assert(!state.idleStop);
+  if(kind==='review')assert.equal(state.active.phase,'review');
+  else assert.equal(state.github.intent.kind,kind);
+ }finally{await f.cleanup();}
+});
 for(const kind of ['push','draft-pr','ready','merge','close-issue'])for(const boundary of ['intent','effect','confirmed'])await test('SIGKILL '+kind+' at '+boundary+' reconciles without replay',async()=>{
  const fs=require('node:fs'),path=require('node:path');const f=await remoteCrashFixture(kind,boundary);
  try{
