@@ -788,6 +788,7 @@ def batch_snapshot(store, identity):
         outcome = display_text(item['outcome'], 32)
         counts = totals([])
         sha = question = None
+        wait_reason = None
         if child:
             try:
                 state = record(root/child, child)
@@ -805,12 +806,13 @@ def batch_snapshot(store, identity):
                     counts['rounds'] = None
                 if outcome == 'running':
                     outcome = summary['state']
+                    wait_reason = summary.get('waitReason')
             except FileNotFoundError:
                 counts = totals([{}])
                 outcome = 'unavailable'
         if stopped and (outcome in ('running', 'waiting', 'initializing', 'ready') or (child and outcome == 'pending')):
             outcome = 'stopped'
-        reason = item.get('error') or item.get('reason', '')
+        reason = wait_reason or item.get('error') or item.get('reason', '')
         if item.get('unmerged'):
             reason = 'unmerged ' + ', '.join('#'+str(n) for n in item['unmerged'][:20])
         counts['tokens'] = (counts['input'] + counts['output']
@@ -885,6 +887,8 @@ def view(operation, store, all_projects, as_json, identity, batch=''):
         sizes = [max(map(len, column)) for column in zip(*table)]
         lines = [' '.join(value.ljust(size) for value, size in zip(record, sizes)).rstrip()
                  for record in table]
+        lines.extend(row['shortId'] + ' waiting for ' + row['waitReason']
+                     for row in rows if row.get('waitReason'))
         lines.extend(dict.fromkeys(row['resume'] for row in rows if row.get('resume')))
         if operation == 'watch':
             for row in rows:

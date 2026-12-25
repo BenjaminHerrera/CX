@@ -34,6 +34,7 @@ const usage = `Usage: cx-workflow issue NN [--repo OWNER/REPO] [--project DIR] [
 Run inside the selected CX account environment. State defaults to /cx-env/workflows
 (or CX_WORKFLOW_HOME). Recovery requires reconciliation of recorded actions and worktree.
 Supports local tasks and scoped GitHub draft/review/check/merge workflows.
+Optional limits.stallSeconds: 60–604800 seconds before a wait notice (default 900).
 Optional limits.runSeconds: 60–604800 seconds per run or batch child (default 43200).
 Optional cleanup: none (default), on-success or on-success-delete.
 Managed Sessions group participants and show bounded unread notices.
@@ -75,15 +76,41 @@ function atomic(file, value) {
   fs.renameSync(temporary, file);
   const directory=fs.openSync(path.dirname(file),'r');try{fs.fsyncSync(directory);}finally{fs.closeSync(directory);}
 }
+// Do not count watcher heartbeats, repeated saves or lease polls as progress.
+function trackWait(state, now = Date.now()) {
+  if (state.status !== 'waiting') {
+    if (state.status !== 'paused' && state.status !== 'interrupted') {
+      delete state.waitReason;
+      delete state.wait;
+    }
+    return;
+  }
+  state.waitReason = parentDelivery.clean(state.waitReason ||
+    (state.github?.intent?.kind === 'merge' ? 'GitHub asynchronous merge confirmation' : 'New workflow evidence'));
+  const key = parentDelivery.hash(JSON.stringify([state.revision,state.github?.snapshot?.head,state.waitReason]));
+  if (state.wait?.key !== key) state.wait = {key, id:randomUUID(), since:now};
+  if (now - state.wait.since >= (state.brief.limits?.stallSeconds ?? 900) * 1000)
+    state.wait.stalled = true;
+}
+function checkWait(state) {
+  if (state.status === 'waiting' && !state.wait?.stalled &&
+      (!state.wait || Date.now() - state.wait.since >= (state.brief.limits?.stallSeconds ?? 900) * 1000))
+    save(state);
+}
+const batchUpdates = new WeakMap();
 function save(state) {
-  if (state.status !== 'waiting') delete state.waitReason;
+  const previous = state.wait?.id, stalled = state.wait?.stalled;
+  trackWait(state);
   if (state.status === 'completed' && Object.hasOwn(state, 'error')) state.error = null;
   const terminal = ['completed','failed','cancelled'].includes(state.status);
   if (state.preset || terminal) {
     state.issueReport = parentDelivery.issueReport(state);
     if (terminal) state.report = JSON.stringify(state.issueReport);
   }
-  state.updated = new Date().toISOString(); atomic(path.join(location(state.id), 'state.json'), state); workflowSessions.publish(state); }
+  state.updated = new Date().toISOString(); atomic(path.join(location(state.id), 'state.json'), state); workflowSessions.publish(state);
+  if (previous !== state.wait?.id || stalled !== state.wait?.stalled)
+    batchUpdates.get(state)?.();
+}
 function journal(state, kind, data = {}) {
   fs.appendFileSync(path.join(location(state.id), 'events.jsonl'), JSON.stringify({at:new Date().toISOString(), kind, ...data}) + '\n', {mode:0o600});
 }
@@ -288,7 +315,7 @@ function validateBrief(brief) {
   nativeSpawn.validate(brief);
   const {limits} = brief;
   if (limits !== undefined) {
-    const maxima = {actionSeconds: 3600, checkSeconds: 7200, runSeconds: 604800};
+    const maxima = {actionSeconds: 3600, checkSeconds: 7200, runSeconds: 604800, stallSeconds: 604800};
     if (!limits || typeof limits !== 'object' || Array.isArray(limits) || !Object.keys(limits).length)
       throw Error('Brief limits must specify at least one limit');
     for (const [key, seconds] of Object.entries(limits)) {
@@ -297,7 +324,7 @@ function validateBrief(brief) {
           throw Error('limits.correctionRounds must be an integer from 1 through 20');
         continue;
       }
-      if (!Object.hasOwn(maxima, key)) throw Error('Brief limits accept only actionSeconds, correctionRounds, runSeconds and checkSeconds');
+      if (!Object.hasOwn(maxima, key)) throw Error('Brief limits accept only actionSeconds, correctionRounds, runSeconds, stallSeconds and checkSeconds');
       if (!Number.isInteger(seconds) || seconds < 60 || seconds > maxima[key])
         throw Error(`limits.${key} must be an integer from 60 through ${maxima[key]}`);
     }
@@ -1541,6 +1568,7 @@ async function run(id, requestMerge) {
     state=read(id);
     assertIdentity(state);
     if (state.batchId && state.brief.github && !requestMerge) throw Error('Resume through the batch scheduler');
+    if (requestMerge?.updateBatch) batchUpdates.set(state, requestMerge.updateBatch);
     if (requestMerge && batchPause(state)) {
       state.status = state.runLimitPause || 'ready';
       delete state.runLimitPause;
@@ -1641,6 +1669,7 @@ async function run(id, requestMerge) {
       if(terminal.has(state.status) || pauseIfExpired())break;
       if(watchFailure&&!(backend&&['merged','closed'].includes(state.github.watchEnd))) throw Error('Watcher stopped or event delivery failed; reconcile event source');
       if(state.status==='waiting' && !state.pending.length) {
+        checkWait(state);
         if((!watcher&&!backend)||watchFailure) {state.status='waiting-for-user';break;}
         await new Promise(resolve=>{wake=resolve;const timer=setTimeout(()=>{wake=undefined;resolve();},500);timer.unref();});continue;
       }
@@ -1842,10 +1871,12 @@ function mergeScheduler(batch, stopping) {
       if (fs.existsSync(path.join(location(state.id),'control.json'))) return false;
       const result = earlier() ? null : await withMergeLease(batch.github.repository, state.id, merge, batch);
       if (result !== null) return result;
+      checkWait(state);
       await new Promise(resolve => setTimeout(resolve, 500));
     }
     return false;
   };
+  request.updateBatch = () => persistBatch(batch);
   request.parallel = !!batch.parallel;
   request.generation = 0;
   return request;
@@ -2462,7 +2493,7 @@ async function main(args, dispatch) {
     } else console.log(JSON.stringify(await run(identity),null,2));
     return;
   }
-  if(command==='list') {console.log(JSON.stringify(fs.existsSync(root())?fs.readdirSync(root()).filter(x=>/^[a-f0-9-]{36}$/.test(x)).map(x=>{const s=read(x);return {id:x,status:s.status,platform:s.brief.platform,issueReport:s.issueReport,role:'coordinator',worktree:s.worktree};}):[],null,2));return;}
+  if(command==='list') {console.log(JSON.stringify(fs.existsSync(root())?fs.readdirSync(root()).filter(x=>/^[a-f0-9-]{36}$/.test(x)).map(x=>{const s=read(x);return {id:x,status:s.status,waitReason:s.waitReason,wait:s.wait,platform:s.brief.platform,issueReport:s.issueReport,role:'coordinator',worktree:s.worktree};}):[],null,2));return;}
   if(command==='revision-ui'){console.log(JSON.stringify(revisionUI(id,rest[0],await readRevisionInput())));return;}
   if (command === 'status' && !fs.existsSync(location(id))) {
     const batch = readBatch(id);
@@ -2665,5 +2696,5 @@ async function main(args, dispatch) {
   }
   throw Error('Unknown workflow command');
 }
-module.exports={batchContext,catchUp,withMergeLease,mergeScheduler,failedRequired,reviewRecord,reviewIssue,nativeOutput,cleanupSuccess,withShutdownGuard,redact,shortTemp,actionTiming,checkTiming,nativeFailure,environState,stopLeftovers,batchArguments,captureIdentity,validateBrief,prompt,accept,enqueue,native,capabilities,execute,groupAlive,run,main,revisionUI,briefDigest};
+module.exports={trackWait,batchContext,catchUp,withMergeLease,mergeScheduler,failedRequired,reviewRecord,reviewIssue,nativeOutput,cleanupSuccess,withShutdownGuard,redact,shortTemp,actionTiming,checkTiming,nativeFailure,environState,stopLeftovers,batchArguments,captureIdentity,validateBrief,prompt,accept,enqueue,native,capabilities,execute,groupAlive,run,main,revisionUI,briefDigest};
 if(require.main===module)main(process.argv.slice(2)).catch(error=>{console.error('cx-workflow: '+(process.argv[2]==='revision-ui'?'Sessions revision unavailable; inspect/reconcile before a fresh preview':redact(error.message)));process.exitCode=1;});

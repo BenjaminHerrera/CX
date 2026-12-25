@@ -485,6 +485,17 @@ If a turn times out, inspect the interrupted work before recovery. To raise the
 limit while stopped, update the brief and use
 `cx-workflow revise ID --brief FILE --authorize` with owner authorization.
 
+Workflow status, list, watch and batch reports show what a waiting workflow
+needs, including a batch merge lease. After 15 minutes without progress CX
+queues one notice naming the reason for the dispatcher. It uses the existing
+parent delivery channel or retains the notice locally when no receiver is
+registered. Work continues. Polling and resuming the same wait preserve the
+timer and notice history. A new head or wait reason starts a fresh timer.
+
+Set `stallSeconds` in the issue preset (including an explicit `--owner`
+override), or `limits.stallSeconds` in a manual brief. Both accept integer
+seconds from 60 through 604800.
+
 Each run defaults to 12 hours. Set `limits.runSeconds` to an integer from
 60 through 604800 (seven days). When time runs out, CX finishes the active
 action under its existing limits and pauses before starting more work.

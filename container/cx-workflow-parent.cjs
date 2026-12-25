@@ -49,6 +49,7 @@ function issueReport(state) {
     question = 'May CX implement the posted plan?';
   }
   return {
+    ...(state.status === 'waiting' && state.waitReason ? {waitReason:clean(state.waitReason)} : {}),
     outcome: state.status, pr: github?.pr || null, mergeSha: github?.merge?.commit || null,
     rounds: state.preset?.rounds || 0,
     measurements: state.measurements || {},
@@ -128,15 +129,18 @@ function recordBatchReport(batch, load) {
     wallMs += time;
     rounds += round;
     const settled = !['running','pending','interrupted'].includes(row.outcome);
-    const outcome = settled ? row.outcome :
+    const waiting = !settled && child?.status === 'waiting';
+    const stalled = waiting && child.wait?.stalled;
+    const outcome = settled ? row.outcome : waiting ? (stalled ? 'stalled' : 'waiting') :
       child?.active?.phase === 'review' ? 'in review' : row.outcome;
     const sha = child?.github?.merge?.commit;
     const question = child?.issueReport?.decisionsNeeded?.[0];
-    const detail = clean(question || row.error || row.reason ||
+    const detail = clean((waiting && child.waitReason) || question || row.error || row.reason ||
       (row.unmerged ? 'unmerged '+row.unmerged.map(n=>'#'+n).join(', ') : child?.error));
     const key = hash(JSON.stringify([row.workflowId,outcome,sha,detail,round,count,time]));
-    const update = settled && row.reportKey !== key;
-    if (update) row.reportKey = key;
+    const update = settled ? row.reportKey !== key : stalled && row.stallNotice !== child.wait.id;
+    if (update && settled) row.reportKey = key;
+    if (update && stalled) row.stallNotice = child.wait.id;
     const line = '#' + row.issue + ' ' + (question ? 'needs input' : outcome) +
       (sha ? ' ('+clean(sha).slice(0,8)+')' : '') +
       ' round '+round+' '+(count ?? '?')+' tokens '+time+'ms'+(detail ? ': '+detail : '');
@@ -163,7 +167,9 @@ function observe(state){
   let dir,close;
   try{
     dir=base(state.id);
-    close=lock(path.join(dir,'parent-notices.lock'));const value=ledger(state.id),summary=clean(state.error||state.decisions),candidate=state.accepted?.head||state.github?.snapshot?.head;
+    const stall = !state.batchId && state.status === 'waiting' && state.wait?.stalled && state.wait.id;
+    close=lock(path.join(dir,'parent-notices.lock'));const value=ledger(state.id);
+    const summary=clean(stall ? 'Stalled waiting for '+state.waitReason : state.error||state.decisions),candidate=state.accepted?.head||state.github?.snapshot?.head;
     const head=/^[a-f0-9]{40,64}$/.test(candidate||'')?candidate:null,signature=hash(JSON.stringify([state.id,state.revision,state.status,head,summary]));
     // Keep unread history eligible for later registration without implying
     // an outstanding send. Never downgrade a queued notice on registration loss.
@@ -186,14 +192,15 @@ function observe(state){
       if(value.latest?.delivery==='ui-only')value.latest.delivery='pending';
       atomic(path.join(dir,'parent-notices.json'),value);
     }
-    const notify = attention(state.status) || (state.status === 'paused' && state.preset?.plan.dryRun);
-    const missing=notify&&(!value.latest||value.latest.status!==state.status||value.latest.revision!==(state.revision||1)||value.latest.summary!==summary||value.latest.head!==head);
+    const notify = (stall && stall !== value.stallNotice) || attention(state.status) || (state.status === 'paused' && state.preset?.plan.dryRun);
+    const missing=notify&&(stall||!value.latest||value.latest.status!==state.status||value.latest.revision!==(state.revision||1)||value.latest.summary!==summary||value.latest.head!==head);
     if(value.lastSignature!==signature||missing){
       const sequence=value.sequence+1;if(!Number.isSafeInteger(sequence))throw Error('Parent notice sequence exhausted');
       if(notify){
         if(value.pending.length===256){value.error='Parent notice capacity reached; unreceived records retained';atomic(path.join(dir,'parent-notices.json'),value);return {notice:value.latest||null,error:value.error};}
         const notice={id:hash(signature+':'+sequence),workflow:state.id,revision:state.revision||1,sequence,status:state.status,summary,head,delivery:registered?'pending':'ui-only'};
-        notice.body=state.preset ? body(notice,issueReport(state),state.preset.plan.report==='summary') : body(notice);
+        if (stall) value.stallNotice = stall;
+        notice.body=state.preset && !stall ? body(notice,issueReport(state),state.preset.plan.report==='summary') : body(notice);
         notice.bodyDigest=hash(notice.body);if(Buffer.byteLength(notice.body)>1000)throw Error('Parent notice exceeds payload bound');value.pending.push(notice);value.latest=notice;
       }
       value.lastSignature=signature;value.sequence=sequence;value.error=null;atomic(path.join(dir,'parent-notices.json'),value);

@@ -272,6 +272,12 @@ os.read(0, 1)
                 file.write_text(json.dumps(value))
                 self.assertEqual(read_projections(directory, 'a'*64), [])
 
+    def test_wait_reason(self):
+        state = dict(id=B, status='waiting', brief=dict(task='test'), waitReason='check build')
+        self.assertEqual(workflow_summary(state, 'project')['waitReason'], 'check build')
+        state['status'] = 'completed'
+        self.assertNotIn('waitReason', workflow_summary(state, 'project'))
+
     def test_check_progress(self):
         state = dict(id=B, status='running', active=dict(head='new'), lastCheckCode=0,
                      brief=dict(task='test', checks=[dict(name='unit'), dict(name='diff')]),

@@ -229,7 +229,8 @@ function initialBrief({plan, invocation, base}) {
   return {task: 'issue-' + github.issue, repository: invocation.project, base,
     ...(plan.workers ? {workers: plan.workers} : {}),
     ...(platform === 'codex' ? {sandbox: plan.sandbox} : {permissionMode: plan.permissionMode}),
-    platform, actions, checks, github, cleanup, exclusions, limits: {correctionRounds: plan.maxRounds}, objective: github.title,
+    platform, actions, checks, github, cleanup, exclusions, limits: {correctionRounds: plan.maxRounds,
+      ...(plan.stallSeconds && {stallSeconds:plan.stallSeconds})}, objective: github.title,
     scope: [], acceptance: [], constraints: [], decisions: []};
 }
 

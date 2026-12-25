@@ -412,6 +412,8 @@ def workflow_summary(state, project):
     pr = (state.get('github') or brief.get('github') or {}).get('pr')
     report = state.get('issueReport')
     extra = {}
+    if status == 'waiting' and state.get('waitReason'):
+        extra['waitReason'] = display_text(state['waitReason'], 240)
     totals = state.get('measurements')
     if isinstance(totals, dict):
         extra['measurements'] = {

@@ -83,6 +83,42 @@ async function heldQueue(f){
  return {intent,running};
 }
 async function main(){
+ await test('stalled waits notify once across polls and resume until progress',async()=>{
+   const f=await fixture();
+   try {
+     const s=f.state;
+     s.waitReason='check build';
+     const tick=now=>{runtime.trackWait(s,now);f.save();parent.observe(f.read());};
+     const notices=()=>parent.ledger(s.id).pending;
+     tick(0);tick(899999);
+     assert.equal(notices().length,0);
+     tick(900000);tick(910000);
+     assert.equal(notices().length,1);
+     assert.match(notices()[0].body,/Stalled waiting for check build/);
+     s.status='paused';tick(920000);
+     s.status='waiting';tick(930000);
+     assert.equal(notices().filter(n=>n.status==='waiting').length,1);
+     s.brief.limits={stallSeconds:60};
+     s.waitReason='review approvals 1/2';tick(940000);
+     assert.equal(s.wait.since,940000);
+     tick(1000000);
+     assert.match(notices().at(-1).body,/review approvals 1/);
+     assert.equal(s.status,'waiting');
+   } finally {await f.close();}
+ });
+ await test('batch reports show lease waits and retain the stall notice across restart',async()=>{
+   const id=randomUUID(),workflowId=randomUUID();
+   const child={id:workflowId,batchId:id,status:'waiting',brief:{github:{issue:35}},
+     waitReason:'Batch scheduler merge lease'};
+   let batch={id,revision:1,status:'running',plan:[{issue:35,workflowId,outcome:'running'}]};
+   const tick=now=>{runtime.trackWait(child,now);parent.recordBatchReport(batch,()=>child);};
+   tick(0);
+   assert.match(batch.report.issues[0],/waiting.*merge lease/);
+   assert.equal(batch.reportChanges.length,0);
+   tick(900000);batch=JSON.parse(JSON.stringify(batch));tick(950000);
+   assert.equal(batch.reportChanges.length,1);
+   assert.match(batch.reportChanges[0].body,/stalled.*merge lease/);
+ });
  await test('explicit owner registration accepts exact active origin without queue/model work',async()=>{const f=await fixture();try{await assert.rejects(parent.register(f.state,f.target,runtime.captureIdentity),/authorize/);const reg=await parent.register(f.state,f.target,runtime.captureIdentity,{authorize:true});assert.equal(reg.target.originTurnId,f.origin);assert.equal(reg.status,'registered');assert.equal(f.queue().length,0);assert(f.world.calls.every(c=>['initialize','thread/read','thread/turns/list'].includes(c.method)));}finally{await f.close();}});
  for(const mode of ['stopped','live']) await test('parallel batch reports drain once across receiver restarts and '+mode+' cancellation',async()=>{
    const f=await fixture(true);
