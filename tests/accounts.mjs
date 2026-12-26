@@ -545,6 +545,27 @@ check('interactive supervision respects task verbs, native flag values and wrapp
     ['claude',['--resume','fixture','--print'],1],['codex',['--','--','exec'],0]
   ])assert.equal(spawnSync('bash',['-c',body,'cx-test',agent,...args],{env,encoding:'utf8'}).status,status,JSON.stringify([agent,args]));
 });
+check('conversation permission choices replace only the corresponding CX defaults',()=>{
+  for(const [cli,flags,baseline] of [
+    ['codex',['--sandbox','read-only','--ask-for-approval','on-request'],'danger-full-access'],
+    ['claude',['--permission-mode','plan'],'--dangerously-skip-permissions']
+  ]){
+    const native=options=>{
+      const result=adapter(['--cx-session',...options],{CX_AGENT:cli});
+      assert.equal(result.status,0,result.stderr);
+      return JSON.parse(result.stdout).args;
+    };
+    assert(native([]).includes(baseline));
+    if(cli==='codex'){
+      const profile=adapter(['--cx-session'],{CX_AGENT:cli,CX_CODEX_PROFILE_POLICY:'1'});
+      assert.equal(profile.status,0,profile.stderr);
+      assert.deepEqual(JSON.parse(profile.stdout).args,[]);
+    }
+    const limited=native(flags);
+    assert(!limited.includes(baseline));
+    for(const option of flags)assert(limited.includes(option));
+  }
+});
 check('workflow native actions retain selected auth, guidance and accepted permission policy',()=>{
   const key='workflow-fixture-key';fs.writeFileSync(path.join(ca,'api-key'),key);
   const nativeId='11111111-1111-4111-8111-111111111111';
@@ -968,6 +989,21 @@ check('launch notes survive a signal and never stop a session',()=>{
   const [note]=launches().map(name=>JSON.parse(fs.readFileSync(path.join(data,'conversations',name),'utf8')));  // but the time is noted.
   assert.deepEqual([note.agent,note.project,note.account],['claude',quoted,'work']);
   assert.ok(note.started<=note.ended&&note.ended-note.started<60);
+});
+check('the handoff archive restores privately into noexec tmpfs and is removed on exit',()=>{
+  const id='11111111-1234-4123-8123-111111111111';
+  const base=path.join(data,'conversations','codex-'+id);
+  const candidate=base+'.candidate',archive=base+'.fixture.scratch';
+  fs.writeFileSync(candidate,'{}',{mode:0o600});
+  fs.writeFileSync(archive,'[]',{mode:0o600});
+  clear();
+  ok(pair('codex','alpha','--','resume',id),{CX_HANDOFF_CANDIDATE:candidate,CX_HANDOFF_ID:id,CX_HANDOFF_SCRATCH:archive});
+  assert(fs.existsSync(base+'.handoff'));
+  const args=last();
+  assert(args.includes('type=bind,src='+candidate+'.restore,dst=/cx-scratch,readonly'));
+  assert(args.includes('/tmp:rw,nosuid,nodev,noexec,size=1g,mode=1777'));
+  assert(!args.some(arg=>arg.includes('.handoff')||arg.includes('CX_HANDOFF')));
+  assert(!fs.existsSync(archive)&&!fs.existsSync(candidate+'.restore'));
 });
 check('a finished Claude session cleans up queued deletions',()=>{
   const pending=path.join(data,'history/claude/cx-pending-delete');

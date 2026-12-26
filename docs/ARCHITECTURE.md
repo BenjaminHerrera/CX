@@ -370,6 +370,42 @@ and the last change did not come from Discord. `Take over` ends only terminals t
 surely have the conversation, or the only possible one. These notes are optional: if
 CX cannot write them, sessions work as before.
 
+**Handoffs.** For an exact host-selected conversation, `bin/cx_handoff.py`
+stages a private launch record under `data/conversations/`. The launcher
+publishes it under the lock. The agent, ID, account, project, launcher PID,
+supervisor start time and generation distinguish a live terminal from unrelated
+or stale launches. A new Codex launch has a private provisional UUID. The bot
+checks the full history list before filtering the menu. It requires one matching
+launch and one conversation created in that launch interval, with the same
+account and project. A host-only exclusive claim binds that launch once.
+A terminal that exits before discovery leaves its provisional record for
+matching against the completed launch interval. The bot removes the live
+bridge reference and asks before continuing without a recorded connection.
+For a live takeover, the foreground child PID must still match. A matching
+park request keeps the supervisor in its event loop after the assistant exits.
+The bot must acquire the exclusive lock before launch. Enter requests release and the
+terminal checks the lock again. A held message stays pending across a failed
+switch. A sent message remains uncertain across interruption.
+
+Only the host selects additional mounts, the token-file path and the existing
+bridge directory. No handoff control files are mounted. The bridge's existing
+status response can veto reuse but cannot supply new launch paths. Native
+history supplies bounded setting values only. CX scans the initial file length
+one record at a time so later output cannot hide earlier restrictions. The
+Codex app server receives supported named profile settings through the same
+configuration allowlist as launch overrides. Missing or ambiguous bindings
+cannot transfer SSH. Manual authentication, command serialization, allocation
+tracking and unknown outcomes remain the supervisor's responsibility.
+
+`bin/cx_scratch.py` runs inside the source and destination containers. The host
+bounds an opaque stream in a private file and mounts it read-only for restore
+into fresh noexec tmpfs. Both endpoints enforce 256 MiB of file data and
+50,000 regular files. The host bound also accounts for pathname and length
+headers. Directory descriptors, no-follow opens and exclusive
+creation keep both ends inside the scratch tree. The copy is removed after
+handoff or container exit. Later launches prune abandoned copies. Snapshot
+failure is reported and does not authorize replay.
+
 <a id="background-watch-transport"></a>
 
 ## 👀 Background Watch Transport

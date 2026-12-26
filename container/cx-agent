@@ -109,7 +109,92 @@ case "$agent" in
             fi
         fi
         # Add no -c here: it selects embedded mode, which --parent-current cannot use.
-        exec codex --sandbox danger-full-access "${NATIVE_ARGS[@]}" ;;
+        policy=(--sandbox danger-full-access)
+        # Discord expands named profiles for app-server. Let the base config
+        # decide the sandbox when neither the profile nor the launch sets it.
+        if [[ "${CX_CODEX_PROFILE_POLICY:-}" == 1 ]]; then policy=(); fi
+        for argument in "${NATIVE_ARGS[@]}"; do
+            case "$argument" in -s|-s?*|--sandbox|--sandbox=*|sandbox_mode=*|--profile|--profile=*|-p) policy=() ;; esac
+        done
+        # Codex 0.180 rejects --add-dir on resume and ignores it on app-server.
+        # Translate after mount mapping and history selection, using the image
+        # Python for TOML parsing even when the project selects another Python.
+        if [[ " ${NATIVE_ARGS[*]} " == *" --add-dir"* &&
+              ( " ${NATIVE_ARGS[*]} " == *" resume "* || " ${NATIVE_ARGS[*]} " == *" app-server "* ) ]]; then
+            exec /usr/bin/python3 -I -c '
+import json, os, sys, tomllib
+from pathlib import Path
+
+args = sys.argv[1:]
+def launch(argv):
+    os.execvp("codex", ["codex", *argv])
+
+key = "sandbox_workspace_write.writable_roots"
+values = {"-c", "--config", "-C", "--cd", "-p", "--profile", "-m", "--model", "-s", "--sandbox",
+          "-a", "--ask-for-approval", "-i", "--image", "--enable", "--disable", "--local-provider",
+          "--remote", "--remote-auth-token-env", "--add-dir"}
+out, added = [], []
+resume = profile = roots = None
+cwd = Path.cwd()
+i = 0
+while i < len(args):
+    start, arg = i, args[i]
+    i += 1
+    if arg == "--":
+        out.extend(args[start:])
+        break
+    if not arg.startswith("-") and resume is None:
+        if arg not in ("resume", "app-server"):
+            launch(args)
+        resume = len(out)
+    flag, sep, value = arg.partition("=")
+    if len(arg) > 2 and arg[:2] in values and arg[2] != "=":
+        flag, sep, value = arg[:2], "=", arg[2:]
+    if flag in values and not sep:
+        if i == len(args):
+            launch(args)
+        value = args[i]
+        i += 1
+    if flag == "--add-dir":
+        if not value or (not sep and value.startswith("-")):
+            sys.exit("cx: Expected a directory after --add-dir.")
+        added.append(value)
+        continue
+    if flag in ("-C", "--cd"):
+        cwd = Path.cwd() / value
+    if flag in ("-p", "--profile"):
+        profile = value
+    if flag in ("-c", "--config") and value.partition("=")[0].strip() == key:
+        try:
+            roots = tomllib.loads("roots=" + value.partition("=")[2])["roots"]
+        except ValueError:
+            sys.exit("cx: Cannot parse sandbox_workspace_write.writable_roots for resume.")
+        continue
+    out.extend(args[start:i])
+if resume is None or not added:
+    launch(args)
+if roots is None:
+    home = Path(os.getenv("CODEX_HOME", Path.home() / ".codex"))
+    configs = [home / "config.toml"]
+    if profile and Path(profile).name == profile:
+        configs.append(home / (profile + ".config.toml"))
+    roots = []
+    for config in configs:
+        if config.is_file():
+            try:
+                with config.open("rb") as stream:
+                    table = tomllib.load(stream).get("sandbox_workspace_write", {})
+                roots = table.get("writable_roots", roots)
+            except (OSError, ValueError, AttributeError):
+                sys.exit("cx: Cannot read Codex writable roots for resume.")
+if not isinstance(roots, list) or not all(isinstance(root, str) for root in roots):
+    sys.exit("cx: Expected a list of Codex writable roots for resume.")
+merged = dict.fromkeys(roots + [str(cwd / directory) for directory in added])
+out[resume:resume] = ["-c", key + "=" + json.dumps(list(merged), ensure_ascii=False)]
+launch(out)
+' "${policy[@]}" "${NATIVE_ARGS[@]}"
+        fi
+        exec codex "${policy[@]}" "${NATIVE_ARGS[@]}" ;;
     claude)
         command -v claude >/dev/null || fail 'Claude is missing from the image; run cx --rebuild.'
         profile="${CLAUDE_CONFIG_DIR:?Missing CLAUDE_CONFIG_DIR}"
@@ -246,7 +331,11 @@ case "$agent" in
         if ((${#trusted[@]})) && ! node "$(dirname -- "${BASH_SOURCE[0]}")/cx-claude-trust.mjs" "${trusted[@]}" 2>/dev/null; then
             printf 'cx-agent: Claude may ask again whether you trust this folder.\n' >&2
         fi
-        exec claude "${extra[@]}" --dangerously-skip-permissions --system-prompt-snapshot off \
+        policy=(--dangerously-skip-permissions)
+        for argument in "${NATIVE_ARGS[@]}"; do
+            case "$argument" in --permission-mode|--permission-mode=*) policy=() ;; esac
+        done
+        exec claude "${extra[@]}" "${policy[@]}" --system-prompt-snapshot off \
             --append-system-prompt "$guidance" "${NATIVE_ARGS[@]}" ;;
     *) fail 'Unknown CLI adapter.' ;;
 esac

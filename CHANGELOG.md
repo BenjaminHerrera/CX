@@ -6,8 +6,20 @@
 
 ## 🚧 Unreleased
 
-### 🛠️ Fixed
+### ✨ New
 
+- **Switch between computer and phone without losing your place.** Tap **Take over**
+  in Discord, and press **Enter** in the terminal to take the conversation back. The
+  SSH connection, the remote shell and commands that still run stay the same while the
+  terminal is open. See [Switch between Phone and Computer](docs/DISCORD.md#switch-between-phone-and-computer).
+- Added folders, the GitHub token file, your settings and files in `/tmp` (up to 256 MiB)
+  come along. A switch never gives the assistant more permissions. If something cannot
+  come along, CX names it or asks first.
+
+### 🐛 Fixed
+
+- Codex conversations resume again with folders from `--add-dir`. Codex 0.180.0 ended
+  them right after the start.
 - CX asks before Claude opens each external `--add-dir` folder. It remembers
   only yes, keeps trust records separate and recognizes more Claude task options.
 - Restart an issue even after renaming it. CX keeps the original branch name,

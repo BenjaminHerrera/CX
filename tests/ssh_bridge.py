@@ -81,6 +81,22 @@ class SessionTests(unittest.TestCase):
         self.pump(lambda: not bridge.pending)
         self.assertIn(os.fsencode(self.home), bridge.jobs[next_key]['output'])
 
+    def test_launch_failure_preserves_the_authenticated_supervisor(self):
+        bridge = self.bridge
+        del bridge.start_local
+        bridge.launcher = ['cx', str(self.home)]
+        bridge.runtime = str(self.home)
+        bridge.menu = Mock(opened=False)
+        original = bridge.remote
+        with patch.object(module, 'terminal_launch', side_effect=OSError('unavailable')), patch.object(bridge, 'spawn') as spawn:
+            bridge.complete_shell_setup(0)
+            bridge.activate()
+            spawn.assert_not_called()
+        self.assertIs(bridge.remote, original)
+        self.assertIsNone(bridge.local)
+        self.assertIn('not started', bridge.handoff_warning)
+        self.assertTrue(bridge.ready)
+
     def test_initial_handoff_opens_menu_after_successful_shell_setup(self):
         bridge = self.bridge
         bridge.menu = Mock(opened=False)
@@ -188,6 +204,110 @@ exec /bin/sh -c "${@: -1}"
         self.assertIn(b'hello world:/', output)
         self.assertEqual(events[-1]['status'], 1)
 
+    def park_phone(self):
+        import cx_handoff
+        key = str(module.uuid.uuid4())
+        state = cx_handoff.Handoff(self.home, 'codex', key, self.home, 'work')
+        state.path.parent.mkdir(mode=0o700, exist_ok=True)
+        state.marker.write_text('generation')
+        self.bridge.binding = state, 'generation'
+        self.assertTrue(self.bridge.park())
+        self.assertIn('PHONE', self.bridge.terminal.display.header())
+
+    def test_unclaimed_new_codex_preserves_closed_launch(self):
+        bridge = self.bridge
+        bridge.launcher = ['cx', str(self.home), '--agent', 'codex', '--account', 'work']
+        bridge.menu = Mock(active=None, data_home=self.home)
+        env = dict(CX_AGENT='codex', CX_ACCOUNT='work', CX_SSH_HOST=bridge.host, CX_SSH_BRIDGE_DIR=str(self.home))
+        module.terminal_launch(bridge, bridge.launcher, env)
+        source, generation = bridge.binding
+        source.child().write_text(str(os.getpid()))
+        self.assertFalse(bridge.park())
+        self.assertFalse(source.child().exists())
+        self.assertTrue(source.path.is_file())
+
+    def test_new_codex_binds_once_and_returns_to_the_same_conversation(self):
+        import cx_handoff
+        bridge = self.bridge
+        bridge.launcher = ['cx', str(self.home), '--agent', 'codex', '--account', 'work']
+        bridge.menu = Mock(active=None, data_home=self.home)
+        env = dict(CX_AGENT='codex', CX_ACCOUNT='work', CX_SSH_HOST=bridge.host, CX_SSH_BRIDGE_DIR=str(self.home))
+        module.terminal_launch(bridge, bridge.launcher, env)
+        source, generation = bridge.binding
+        source.child().write_text(str(os.getpid()))
+        identity = str(module.uuid.uuid4())
+        launch = dict(running=True, conversation=None, pid=os.getpid(), account='work', project=str(self.home),
+                      pending=env['CX_HANDOFF_PENDING'])
+        cx_handoff.bind_new(self.home, launch, identity)
+        state = source.resolved(generation)
+        self.assertIsNot(state, source)
+        state.marker.write_text(generation)
+        state.data.update(phone=True)
+        module.save(state.path, state.data)
+        self.assertTrue(bridge.park())
+        self.assertEqual(bridge.menu.active, ('codex', identity))
+        self.assertTrue(bridge.phone.parked())
+        for _ in range(2):
+            args = module.terminal_launch(bridge, bridge.launcher, env)
+            self.assertEqual(args[-2:], ['resume', identity])
+            Path(env['CX_HANDOFF_CANDIDATE']).replace(state.path)
+            state.marker.write_text(bridge.binding[1])
+            self.assertTrue(bridge.park())
+            self.assertTrue(state.path.is_file())
+
+    def test_legacy_approval_keeps_phone_and_connection_before_release(self):
+        self.park_phone()
+        bridge = self.bridge
+        original = bridge.remote
+        state = bridge.phone
+        path = self.home / 'history/codex/sessions/2026/12/24' / f"rollout-{state.key['id']}.jsonl"
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps(dict(type='turn_context', payload=dict(approval_policy='untrusted'))))
+        bridge.notice = Mock()
+        bridge.start_local = Mock()
+        bridge.request_return()
+        bridge.returning.wait(timeout=5)
+        bridge.poll_return()
+        bridge.notice.assert_called_once_with(module.APPROVAL_WARNING)
+        bridge.start_local.assert_not_called()
+        self.assertIs(bridge.phone, state)
+        self.assertIs(bridge.remote, original)
+        self.assertTrue(state.ack.exists())
+        self.assertTrue(state.marker.exists())
+
+    def test_phone_switch_during_tracked_command(self):
+        bridge = self.bridge
+        key = str(module.uuid.uuid4())
+        command = 'export CX_TRACKED=yes; cd /; sleep .1; printf once >> ' + module.shlex.quote(str(self.home / 'runs')) + '; printf finished'
+        request = dict(op='submit', command_id=key, command=command)
+        bridge.request(self.send, request)
+        self.receive.recv(65536)
+        original = bridge.remote
+        self.park_phone()
+        self.pump(lambda: not bridge.pending)
+        bridge.request(self.send, dict(op='poll', command_id=key))
+        self.assertIn(b'finished', module.base64.b64decode(json.loads(self.receive.recv(65536))['data']))
+        with patch.object(bridge, 'request_return') as returning:
+            bridge.keyboard(b'\r')
+            returning.assert_called_once()
+        bridge.returning = Mock(returncode=1)
+        bridge.start_local = Mock()
+        bridge.poll_return()
+        bridge.start_local.assert_not_called()
+        bridge.returning = Mock(returncode=3)
+        bridge.poll_return()
+        bridge.start_local.assert_called_once()
+        self.park_phone()
+        bridge.request(self.send, request)
+        self.receive.recv(65536)
+        self.assertIs(bridge.remote, original)
+        self.assertEqual((self.home / 'runs').read_text(), 'once')
+        events = self.command('printf "%s:%s" "$PWD" "$CX_TRACKED"')
+        self.assertIn(b'/:yes', b''.join(module.base64.b64decode(e['data']) for e in events if e['type'] == 'output'))
+        bridge.request(self.send, dict(op='handoff', host='other', token='/other', mounts=['/etc']))
+        self.assertEqual(json.loads(self.receive.recv(65536))['status'], 2)
+        self.assertEqual(bridge.host, 'delta-alias')
+
     def test_tracked_command_uses_real_shell_and_survives_submit_client_close(self):
         self.bridge.focus = 'local'
         key = str(module.uuid.uuid4())
@@ -219,7 +339,9 @@ exec /bin/sh -c "${@: -1}"
         self.bridge.request(self.send, dict(op='interactive_exec', command_id=child,
                             session_command_id=parent, command='export CX_NESTED=ok; printf nested-output; false'))
         self.assertEqual(json.loads(self.receive.recv(65536))['state'], 'running')
+        self.park_phone()
         self.pump(lambda: self.bridge.jobs[child]['state'] == 'completed')
+        self.assertEqual(self.bridge.interactive['slurm_id'], '123')
         self.assertEqual(self.bridge.jobs[child]['exit_code'], 1)
         self.assertIn(b'nested-output', self.bridge.jobs[child]['output'])
         self.pump(lambda: self.bridge.interactive['ready'])
@@ -379,6 +501,68 @@ exec /bin/sh -c "${@: -1}"
         self.assertEqual(base64.b64decode(events[0]['data']), b'no newline')
         self.assertEqual(events[-1]['status'], 7)
 
+
+    def test_real_terminal_phone_return_reuses_bridge_after_bot_exit(self):
+        import cx_handoff
+        identity = str(module.uuid.uuid4())
+        launcher = self.home / 'assistant'
+        launcher.write_text(f'#!{sys.executable}\n' + """import os, json, sys
+from pathlib import Path
+candidate = Path(os.environ['CX_HANDOFF_CANDIDATE'])
+candidate.replace(candidate.with_suffix('.handoff'))
+if 'switched to computer' in str(sys.argv):
+    if not candidate.parent.joinpath('attempted').exists():
+        candidate.parent.joinpath('attempted').touch()
+        sys.exit(2)
+    print('RESUMED', flush=True)
+else:
+    print('ORIGINAL', flush=True)
+input()
+""")
+        launcher.chmod(0o755)
+        with patch.dict(os.environ, CX_DATA_HOME=str(self.home), CX_AGENT='codex', CX_ACCOUNT='work',
+                        CX_SESSION_MENU='1', CX_SSH_MCP='0'):
+            master, process = self.bridge.spawn([sys.executable, str(ROOT / 'bin/cx-ssh-bridge.py'),
+                                                 'delta-alias', '', str(launcher), str(self.home), 'resume', identity])
+        def until(needle):
+            output = b''
+            deadline = time.monotonic() + 8
+            while needle not in output:
+                self.assertLess(time.monotonic(), deadline, output[-500:])
+                if select.select([master], [], [], .1)[0]:
+                    output += os.read(master, 65536)
+        try:
+            until(b'AUTH challenge:')
+            os.write(master, b'test-code\r')
+            until(b'bash-')
+            os.write(master, b'\x1dc')
+            until(b'ORIGINAL')
+            for i in range(2):
+                state = cx_handoff.Handoff(self.home, 'codex', identity, self.home, 'work')
+                self.assertTrue(state.live())
+                if not i:
+                    session = state.data['session']
+                self.assertEqual(state.data['session'], session)
+                state.marker.write_text(state.data['generation'])
+                state.data.update(phone=True)
+                cx_handoff.save(state.path, state.data)
+                os.write(master, b'\r')
+                until(b'PHONE')
+                self.assertTrue(state.live())
+                os.write(master, b'\r')
+                if not i:
+                    until(b'exit 2')
+                    self.assertIsNone(process.poll())
+                    os.write(master, b'\r')
+                until(b'RESUMED')
+            os.write(master, b'\x1dq')
+            process.wait(timeout=5)
+            self.assertFalse(state.live())
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                process.wait(timeout=5)
+            os.close(master)
 
     def test_supervisor_terminal_handoff(self):
         launcher = self.home / 'local.py'
