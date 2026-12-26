@@ -94,6 +94,11 @@ CX fetches and pushes over HTTPS without changing `origin`.
 {"permissions": {"allow": ["Bash"]}}
 ```
 
+If a blocked workflow reports that Claude could not run commands, a reviewer
+or coordinator was refused Bash access. You can allow Bash in the Claude
+account settings above or add the specific test with `--check` when starting
+the workflow. CX leaves the account permissions unchanged.
+
 <a id="github-token-permissions"></a>
 
 ### GitHub Token Permissions
@@ -239,8 +244,12 @@ cx workflows watch --batch BATCH_ID          # a batch with rounds and tokens
 cx workflows status ID                       # the full state and report
 ```
 
-`watch` accepts the first eight characters of a workflow ID. All other commands
-need the full ID, which `cx workflows list --json` shows. Outside the project
+`watch` accepts the first eight characters of a workflow ID. On the host,
+`cx workflows status ID` and `cx workflows events ID` accept any prefix of at
+least eight characters that identifies one workflow or batch in this project.
+If several match, type more characters. Use the full ID from
+`cx workflows list --json` for pause, cancel, resume, recover, revise and cleanup.
+Outside the project
 directory, add its path at the end. [Sessions](SESSIONS.md#workflow-groups)
 shows workflows too, below the conversation that started them.
 
@@ -412,8 +421,10 @@ that the worker is gone. Restart your computer, then run the command again.
 ### Start Over or Take Over
 
 **To start over,** run `cx workflows cancel ID`, unless the workflow has failed.
-If it opened a PR, close the PR and delete its branch on GitHub. Keep the title
-of the issue. Then run `cx workflows issue 42 --restart --authorize`.
+If it opened a PR, close the PR and delete its branch on GitHub. Then run
+`cx workflows issue 42 --restart --authorize`. Even if you renamed the issue,
+CX checks and reuses the original branch name, including for a batch member.
+If you changed the branch settings, restore the original name before restarting.
 
 <a id="start-over-after-an-upgrade"></a>
 

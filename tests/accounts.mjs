@@ -4,7 +4,7 @@ import {tmpdir} from 'node:os';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import {spawnSync} from 'node:child_process';
+import {execFileSync,spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
@@ -837,6 +837,13 @@ check('Claude asks once per folder whether the owner trusts it',()=>{
   for(const args of [pair('claude','work','exec','hello'),pair('codex','alpha','resume',id)]){
     const r=terminal(args,'');assert.equal(r.status,0,r.stdout);assert.doesNotMatch(r.stdout,question);assert.deepEqual(trusted(),[0,0]);
   }
+  for(const option of ['--plugin-dir','--fallback-model']){
+    const r=terminal(pair('claude','work',option,'exec'),'n\n');
+    assert.notEqual(r.status,0);assert.match(r.stdout,question);
+  }
+  for(const args of [['-c','-p','hello'],['--output-format','json','exec','hello']]){
+    const r=terminal(pair('claude','work',...args),'');assert.equal(r.status,0,r.stdout);assert.doesNotMatch(r.stdout,question);
+  }
   for(const answer of ['\n','n\n','maybe\n']){
     clear();const r=terminal(claude,answer);
     assert.notEqual(r.status,0);assert.match(r.stdout,question);assert.match(r.stdout,/was not started/);
@@ -856,6 +863,26 @@ check('Claude asks once per folder whether the owner trusts it',()=>{
   r=terminal(claude,'yes\n',remote);assert.equal(r.status,0,r.stdout);assert.match(r.stdout,/\/srv\/app on lab/);assert.deepEqual(trusted(),[1,1]);
   assert.equal(fs.readFileSync(list,'utf8'),project+'\nssh://lab/srv/app\n');
   assert.doesNotMatch(terminal(claude,'',remote).stdout,question);
+  const outside=path.join(temp,'extra project'),inside=path.join(project,'inside');
+  fs.mkdirSync(inside);fs.mkdirSync(outside);execFileSync('git',['init','-q',outside]);
+  const added=[...claude,'--add-dir',inside,'--add-dir',outside,'--add-dir',outside];
+  clear();r=terminal(added,'n\n');assert.notEqual(r.status,0);assert.ok(r.stdout.includes(outside));
+  assert.equal(calls().filter(a=>a[0]==='run').length,0);
+  fs.writeFileSync(list,project);
+  r=terminal(added,'y\n');assert.equal(r.status,0,r.stdout);
+  assert.deepEqual(last().filter(arg=>arg.startsWith('CX_TRUST_DIR_')),['CX_TRUST_DIR_0=/workspace/cx-external/extra_project']);
+  assert.equal(fs.readFileSync(list,'utf8'),project+'\n'+outside+'\n');
+  assert.doesNotMatch(terminal(added,'').stdout,question);
+  const control=project+'\ncopy';fs.mkdirSync(control);
+  for(let i=0;i<2;i++){
+    r=terminal([...claude,'--add-dir',control],'yes\n');assert.equal(r.status,0,r.stdout);assert.match(r.stdout,question);
+    assert.equal(fs.readFileSync(list,'utf8'),project+'\n'+outside+'\n');
+  }
+  const trailing=project+'\n';fs.mkdirSync(trailing);
+  for(let i=0;i<2;i++){
+    r=terminal(claude.map(arg=>arg===project?trailing:arg),'y\n');assert.equal(r.status,0,r.stdout);
+    assert.match(r.stdout,question);assert.equal(fs.readFileSync(list,'utf8'),project+'\n'+outside+'\n');
+  }
   // The answers are not mounted into the container.
   assert.ok(!last().some(a=>a.includes('trusted-projects')||a.includes(`src=${data},`)));
   fs.renameSync(list,list+'.real');fs.symlinkSync(list+'.real',list);
@@ -878,6 +905,18 @@ check('an answer reaches the settings of Claude and changes nothing else',()=>{
     assert.equal(fs.statSync(file).ino,inode);  // Nothing to change, nothing written.
     fs.rmSync(file);adapter(['--cx-session'],{CX_TRUST_PROJECT:'1'});
     assert.deepEqual(settings(),{projects:{[adapterProject]:{hasTrustDialogAccepted:true}}});assert.equal(fs.statSync(file).mode&0o777,0o600);
+    const added='/workspace/cx-external/extra_project';
+    adapter(['--cx-session'],{CX_TRUST_DIR_0:added});assert.equal(settings().projects[added].hasTrustDialogAccepted,true);
+    const hook=path.join(temp,'fail-rename.cjs');
+    fs.writeFileSync(hook,`const fs=require('node:fs');fs.renameSync=(from)=>{console.log(from,fs.statSync(from).mode&511);throw Error('fixture');};`);
+    const names=new Set();
+    for(let i=0;i<2;i++){
+      const result=spawnSync(process.execPath,['--require',hook,path.join(root,'container/cx-claude-trust.mjs'),'/new'],
+        {env:adapterEnv,encoding:'utf8'});
+      assert.notEqual(result.status,0);assert.match(result.stdout,/\.cx-[a-f0-9-]{36} 384/);
+      names.add(result.stdout);assert.deepEqual(fs.readdirSync(ca).filter(name=>name.includes('.cx-')),[]);
+    }
+    assert.equal(names.size,2);
     fs.writeFileSync(file,'{broken');r=adapter(['--cx-session'],{CX_TRUST_PROJECT:'1'});
     assert.equal(r.status,0);assert.match(r.stderr,/may ask again/);assert.equal(fs.readFileSync(file,'utf8'),'{broken');
     assert.deepEqual(fs.readdirSync(ca).filter(name=>name.includes('.cx-')),[]);

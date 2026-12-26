@@ -77,9 +77,14 @@ run commands without asking. Before CX starts Claude in a folder for the first t
 it asks whether you trust it. Answer yes only if you created the project or trust its
 source. Without a yes, Claude does not start.
 
-CX remembers the answer for this folder. A server folder that you mount with
-`--ssh-mount` gets its own question. Tasks without a terminal, such as `cx exec`, issue
-workflows and the Discord bot, do not ask: use them only with projects that you trust.
+CX remembers only yes. Any other answer stops the launch and CX asks again
+next time. Each external folder added with `--add-dir` and each server folder
+mounted with `--ssh-mount` needs its own yes. Folders inside the project are
+covered by your project answer. CX always asks again for paths with control
+characters because it cannot save them safely.
+
+Codex, tasks such as `cx exec`, and sessions without a terminal skip these
+questions. Use them only with projects and added folders that you trust.
 
 To be asked again, remove the line of the folder from
 `~/.local/share/cx/data/trusted-projects`. In a portable bundle, the file is

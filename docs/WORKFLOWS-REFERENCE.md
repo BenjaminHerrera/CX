@@ -18,13 +18,14 @@ Commands on your computer start with `cx workflows`. Inside a CX session, use
 and `cx-workflow --help` prints the syntax. CX installs the `cx-workflow` skill
 in every account, so that the assistants know these commands too.
 
-- **IDs.** Commands need the full ID. To look at a run, the first eight
-  characters are enough: `cx workflows watch ID` and `list` or `watch` with
-  `--batch ID`.
+- **IDs.** Host `status` and `events` accept a unique workflow or batch prefix
+  of at least eight characters in the selected project. You can also use eight
+  characters for `cx workflows watch ID` and `list` or `watch` with `--batch ID`.
+  Use full IDs for commands that change a workflow.
 - **Project.** `cx workflows` commands use the current directory unless you add
   the project path. The project has to be the one in which the workflow was
   started.
-- **Batch IDs.** On your computer, `status`, `list --batch`, `watch --batch` and
+- **Batch IDs.** On your computer, `status`, `events`, `list --batch`, `watch --batch` and
   `issues --resume` accept a batch ID. Inside a session, `status`, `cancel`,
   `parent` and `issues --resume` do.
 - **Results.** Successful `cx workflows` controls print one JSON line. `cancel`
@@ -227,7 +228,8 @@ issue of a batch already has the comment with the order at that point.
 
 `issue NN --restart` replaces a `cancelled` or `failed` workflow of the same
 issue. It refuses while the old one has a running process, an unknown GitHub
-write or an open lock. The issue has to lead to the same branch name. The new
+write or an open lock. A title change keeps the original branch name. CX
+refuses other branch changes and shows both names. The new
 workflow gets a new ID, a new worktree from the latest default branch and a
 `restartOf` field. The old worktree stays. CX never overwrites a published
 branch, so delete an old one first. An issue of a batch stays in its batch.

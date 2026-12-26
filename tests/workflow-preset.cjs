@@ -215,6 +215,25 @@ async function scheduling() {
   assert.deepEqual(recovery.plan.map(r => r.outcome), ['needs-recovery','pending','pending','completed']);
 }
 
+{
+  const {recordBashDenial, explainBlockedReview} = require('../container/cx-workflow');
+  for (const role of ['reviewer','coordinator','acceptance','implementer']) {
+    for (const platform of ['claude','codex']) for (const tool_name of ['Bash','Read']) {
+      const state = {brief:{platform},active:{},status:'ready',decisions:'Original decision'};
+      recordBashDenial(state, role, {permission_denials:[{tool_name,tool_input:{command:'cat /private/path'}}]});
+      explainBlockedReview(state);
+      assert.equal(state.error, undefined);
+      state.status='blocked';
+      explainBlockedReview(state);
+      if (platform==='claude' && role!=='implementer' && tool_name==='Bash') {
+        assert.match(state.error,/Claude could not run commands.*Allow Bash.*Claude account settings.*--check/);
+        assert.doesNotMatch(JSON.stringify(state),/cat |private/);
+      } else assert.equal(state.error,undefined);
+      assert.equal(state.decisions,'Original decision');
+    }
+  }
+}
+
 async function discovery() {
   const dir = fs.mkdtempSync(path.join(process.env.CX_TEST_TMP || require('node:os').tmpdir(), 'issue-'));
   const env = process.env;
@@ -546,6 +565,7 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
         delete env.PARALLEL;
         const control = (...args) => require('node:child_process').spawnSync(process.execPath,
           [workflow, ...args], {cwd:dir, encoding:'utf8', env, timeout:15000});
+        env.RENAMED_TITLE = 'New batch title';
         const restart = () => control('issue','43','--restart','--authorize');
         const batchState = () => JSON.parse(fs.readFileSync(store+'/batches/'+concurrentPlan.id+'/state.json'));
         assert.equal(batchState().reportChanges.length,3);
@@ -560,6 +580,10 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
         fs.writeFileSync(workflow, original.replace(switchOwner, switchOwner+' process.exit(73);'));
         assert.equal(restart().status,73);
         const intended = batchState().replacement.child.workflowId;
+        const replaced = JSON.parse(fs.readFileSync(store+'/'+intended+'/state.json'));
+        assert.equal(replaced.brief.github.branch,'cx-workflow/43-improve-component-43');
+        assert.equal(replaced.preset.plan.github.title,env.RENAMED_TITLE);
+        delete env.RENAMED_TITLE;
         fs.writeFileSync(workflow,original);
         const restarted = launch('--resume',concurrentPlan.id);
         assert.equal(restarted.status, 0, restarted.stderr);
@@ -695,8 +719,10 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
   const prompt=event.message.content;
   const result=prompt.startsWith('CX execution preflight')?
     (process.env.DENY?'DENIED':require('node:child_process').execSync(prompt.split(String.fromCharCode(10)).pop(),{encoding:'utf8'}).slice(0,64)):
+    process.env.REFUSE_BASH ? JSON.stringify({question:'Can I validate this change?'}) :
     JSON.stringify({objective:'Improve output',scope:['Print IDs'],acceptance:['IDs appear on stdout']});
   console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,
+    permission_denials:process.env.REFUSE_BASH?[{tool_name:'Bash',tool_input:{command:'cat /private/fixture'}}]:[],
     session_id:option(args.includes('--resume')?'--resume':'--session-id'),result}));
 });
 `,{mode:0o755});
@@ -720,6 +746,12 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
           assert.ok(!fs.existsSync(env.POST));
           assert.throws(()=>launch(),/already owned/);
           delete env.DENY;
+          env.RENAMED_TITLE='Changed title for '+platform;
+          fs.writeFileSync(env.POST+'.sha','b'.repeat(40));
+          assert.throws(()=>launch('--restart'),/Branch cx-workflow\/33-improve-output already exists/);
+          fs.unlinkSync(env.POST+'.sha');
+          assert.throws(()=>invoke('issue','33','--project',dir,'--authorize','--restart','--owner','{"branch":"custom/new"}'),
+            /previous cx-workflow\/33-improve-output, requested custom\/new/);
           launch('--restart');
           const next=read();
           assert.equal(next.restartOf,failed.id);
@@ -739,6 +771,16 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
             fs.unlinkSync(file);
           }
           assert.equal(current(),next.id);
+          if (platform==='claude') {
+            env.REFUSE_BASH='1';
+            launch('--restart');
+            const blocked=read();
+            assert.equal(blocked.status,'blocked');
+            assert.match(blocked.issueReport.decisionsNeeded[0],/Claude could not run commands.*--check.*Can I validate/);
+            assert.doesNotMatch(JSON.stringify(blocked),/cat \/private/);
+            invoke('cancel',blocked.id);
+            delete env.REFUSE_BASH;
+          }
         }
         env.CX_AGENT='codex';
         env.CRASH='1';

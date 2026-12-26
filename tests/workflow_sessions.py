@@ -427,6 +427,20 @@ os.read(0, 1)
         file.write_text(json.dumps(dict(schema=1, id=B, instance='a'*32, container='cx-workflow-'+'a'*32)))
         file.chmod(0o600)
 
+    def test_control_prefixes(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, CX_WORKFLOW_HOST_STORE=directory):
+            self.registry(directory)
+            for operation in ('pause', 'cancel', 'resume', 'recover', 'revise', 'cleanup'):
+                with self.assertRaisesRegex(ValueError, 'full workflow ID'):
+                    host.control(directory, operation, B[:8])
+            for value, reason in [(A[:8], 'No workflow'), (B[:7], 'eight'), (B[:8]+'--', 'Invalid')]:
+                with self.assertRaisesRegex(ValueError, reason):
+                    host.control(directory, 'events', value)
+            (Path(directory)/'workflows'/'batches'/(B[:8]+C[8:])).mkdir(parents=True)
+            with self.assertRaisesRegex(ValueError, 'Ambiguous'):
+                host.control(directory, 'status', B[:8])
+            self.assertEqual(host.control_identity(directory, 'events', B[:10]), B)
+
     def test_stopped_service_reads_and_cleanup(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, CX_WORKFLOW_HOST_STORE=directory):
             self.registry(directory)
@@ -439,9 +453,9 @@ os.read(0, 1)
             missing = SimpleNamespace(returncode=1, stderr='Error: No such object: cx-workflow-example')
             for response in (stopped, missing):
                 with patch.object(host.subprocess, 'run', return_value=response), patch('sys.stdout', new_callable=io.StringIO) as output:
-                    host.control(directory, 'status', B)
+                    host.control(directory, 'status', B[:8])
                     self.assertEqual(json.loads(output.getvalue())['service'], 'stopped')
-                    host.control(directory, 'events', B)
+                    host.control(directory, 'events', B[:8])
                     self.assertTrue(output.getvalue().endswith(events.read_text()))
                     for operation in ('pause', 'cancel', 'resume'):
                         with self.assertRaisesRegex(ValueError, 'already terminal'):
@@ -856,8 +870,13 @@ class RevisionHostTests(unittest.TestCase):
                     self.assertNotIn('running', output.getvalue())
         with patch.dict(os.environ, CX_WORKFLOW_HOST_STORE=str(self.root)), \
                 patch('sys.stdout', new_callable=io.StringIO) as output:
-            host.control(self.registry, 'status', C)
+            host.control(self.registry, 'status', C[:8])
             self.assertEqual(json.loads(output.getvalue())['issues'][0]['outcome'], 'stopped')
+            output.seek(0)
+            output.truncate()
+            (root/'batches'/C/'events.jsonl').write_text('{}\n')
+            host.control(self.registry, 'events', C[:8])
+            self.assertEqual(output.getvalue(), '{}\n')
         self.assertEqual(json.loads((root/A/'state.json').read_text()), child)
 
     def test_batch_child_controls_preserve_shared_launcher(self):
