@@ -292,11 +292,12 @@ unfinished text. If CX cannot verify a message or the conversation, it waits for
 the terminal to close and checks the saved history again.
 
 A recorded open question gets one notification. Answer on the computer, or send a
-message in the channel and choose **Take over**. Claude Code can record an open
-`AskUserQuestion`. Codex records a `request_user_input_async` call. Its
-immediate acknowledgment leaves the question open until your next message or
-the end of the turn. When a CLI keeps a question in
-memory or saves the call and answer together, CX cannot alert you while it waits.
+message in the channel and choose **Take over**. Claude Code usually records
+`AskUserQuestion` right away, but sometimes it saves the question and answer
+together, so CX cannot alert you in time. Codex records a
+`request_user_input_async` call. Its immediate acknowledgment leaves the question
+open until your next message or the end of the turn. CX cannot alert you about
+questions kept only in memory.
 A question in ordinary reply text stays silent.
 
 Following the channel does not type into the terminal or change who controls the

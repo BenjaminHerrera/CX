@@ -396,6 +396,9 @@ The private channel state keeps the activity post ID, file position, message and
 identities and outstanding posts with their Discord nonces. Earlier pages use
 the first displayed record as an anchor, even across a terminal resume.
 For a burst of new messages, paging stops at the previous read position.
+Live **Load earlier** requests use the same channel lock and delivery queue.
+The bot keeps up to 1,000 message receipts per active conversation, including
+those pages, to skip copies when checking saved history.
 A full page of mirrored messages can still have deferred records before it,
 so saved history remains accessible through **Load earlier**. On exit or
 takeover, saved history fills gaps using message IDs and, for generated Codex

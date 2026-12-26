@@ -96,6 +96,7 @@ def copy_box(content):
 # then read appends from the last complete JSON line. Keep the byte position
 # of each message so a Load earlier button survives new messages.
 WINDOW = 4 * 1024 * 1024
+MIRROR_LIMIT = 1000  # 50 pages of delivery receipts per active conversation
 
 
 def digest(*parts):
@@ -1873,7 +1874,7 @@ class Bot:
                 copies.append(dict(content=f'💻 **Continued on your computer:** (the last {len(rows)} messages)',
                                    components=self.earlier(page)))
             seen.extend(self.message_key(item) for item in rows)
-        del seen[:-50]
+        del seen[:-MIRROR_LIMIT]
         # Flush each run of gray boxes before the next recorded question.
         start = 0
         for position, alert in alerts:
@@ -2073,7 +2074,8 @@ class Bot:
                 if more:
                     self.remember_earlier(record, found, seen)
                 summary = f' (the last {len(rows)} messages)' if more else ''
-                record['copies'] = [dict(content=title + summary, components=self.earlier(found) if more else [])]
+                heading = title + summary if missing else '📜 **Check saved history for earlier messages**'
+                record['copies'] = [dict(content=heading, components=self.earlier(found) if more else [])]
                 record['copies'].extend(dict(embeds=[box]) for box in self.boxes(missing))
                 record.setdefault('mirrored', []).extend(self.message_key(item) for item in missing)
                 await self.drain_computer(channel, record)
@@ -2549,6 +2551,10 @@ class Bot:
         if not record:
             return
         await act.defer()
+        async with self.catching.setdefault(act.channel, asyncio.Lock()):
+            await self.load_earlier(act, record, value)
+
+    async def load_earlier(self, act, record, value):
         if not self.computer_access(act.channel, record):
             raise DriverError('The conversation is no longer available here')
         found = await self.page(record, value)
@@ -2561,8 +2567,25 @@ class Bot:
         if record['agent'] == 'codex':
             rows = [item for item in rows if item['role'] != 'assistant'
                     or digest(item['id'], 0) not in record.get('notified', [])]
-        await self.post(act.channel, f'📜 **Earlier messages** ({len(rows)})', silent=True)
-        await self.show_messages(act.channel, rows)
+        # Include pages loaded from the live file in the same reconciliation
+        # as automatic copies. Exit or takeover waits for this channel lock.
+        live = rows and 'position' in rows[0] and 'tail' in record
+        if live:
+            known = {key[0] for key in record.get('mirrored', [])}
+            rows = [item for item in rows if item['id'] not in known]
+        heading = f'📜 **Earlier messages** ({len(rows)})'
+        if rows and live:
+            if record.get('copies'):
+                raise DriverError('Wait for the pending messages to arrive and try again')
+            receipts = record.setdefault('mirrored', [])
+            receipts[:0] = [self.message_key(item) for item in rows]
+            del receipts[:-MIRROR_LIMIT]
+            record['copies'] = [dict(content=heading), *(dict(embeds=[box]) for box in self.boxes(rows))]
+            self.store.save()
+            await self.drain_computer(act.channel, record, live=True)
+        elif rows:
+            await self.post(act.channel, heading, silent=True)
+            await self.show_messages(act.channel, rows)
         await act.reply('✅ Loaded.' if rows else 'No new messages on this page.',
                         self.earlier(found))
 

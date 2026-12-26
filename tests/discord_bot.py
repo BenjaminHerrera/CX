@@ -2146,6 +2146,12 @@ else:
         self.assertLess(shown, texts.index('Echo: and now?'))
         self.assertFalse(any(t.endswith('\nold') for t in texts))
 
+    async def poll_computer(self, bot):
+        # A concurrent menu refresh can already own a channel. The foreground
+        # poll skips it, so wait for that check too before inspecting delivery.
+        await bot.look_for_work()
+        await self.until(lambda: not any(lock.locked() for lock in bot.catching.values()))
+
     async def computer_channel(self, bot, agent, identity):
         channel, _ = await bot.open_channel(agent, str(self.project), 'work', identity=identity)
         terminal = ConversationFile(self.data, agent, identity)
@@ -2242,6 +2248,28 @@ else:
         self.assertEqual(words.count('after tool'), 1)
         self.assertLess(words.index('before tool'), words.index('after tool'))
 
+    async def test_live_load_earlier_is_remembered_on_exit(self):
+        bot = await self.begin()
+        channel, path, terminal = await self.computer_channel(bot, 'claude', self.ONE)
+        at = time.time()
+        path.write_text(''.join(self.claude_record(i, f'prompt {i}.') for i in range(21)))
+        await bot.look_for_work()
+        self.tap(channel, 'Continued on your computer', 'Load earlier')
+        await self.until(lambda: 'prompt 0.' in str(self.discord.texts(channel)))
+        launch = next(item for item in conversation.launches(self.data / 'conversations') if item['conversation'] == self.ONE)
+        self.launch(launch['pid'], launch['started'], int(time.time()), conversation=self.ONE)
+        terminal.release()
+        (self.home / 'messages.json').write_text(json.dumps([
+            dict(id=str(i), role='user', text=f'prompt {i}.', at=at) for i in range(21)]))
+        await self.poll_computer(bot)
+        self.assertEqual(str(self.discord.texts(channel)).count('Continued on your computer'), 1)
+        action = self.tap(channel, 'Check saved history', 'Load earlier')
+        replies = await self.until(lambda: self.discord.followups.get('t' + action))
+        self.assertEqual(replies[0]['content'], 'No new messages on this page.')
+        words = '\n'.join(self.discord.texts(channel))
+        for i in range(21):
+            self.assertEqual(words.count(f'prompt {i}.'), 1)
+
     async def test_earlier_after_exit_skips_previous_live_page(self):
         bot = await self.begin()
         channel, path, terminal = await self.computer_channel(bot, 'claude', self.ONE)
@@ -2259,7 +2287,8 @@ else:
             dict(id='pending', role='assistant', text='deferred', at=at),
             *[dict(id=str(i), role='user', text=f'prompt {i}.', at=at) for i in range(21)]]))
         await bot.look_for_work()
-        self.tap(channel, 'Continued on your computer', 'Load earlier')
+        self.assertFalse(self.find(channel, 'Continued on your computer'))
+        self.tap(channel, 'Check saved history', 'Load earlier')
         await self.until(lambda: 'deferred' in str(self.discord.texts(channel)))
         words = '\n'.join(self.discord.texts(channel))
         for i in range(21):
@@ -2280,7 +2309,8 @@ else:
             dict(id='pending', role='assistant', text='deferred', at=at),
             *[dict(id=str(i), role='user', text=f'prompt {i}.', at=at) for i in range(20)]]))
         await bot.look_for_work()
-        self.tap(channel, 'Continued on your computer', 'Load earlier')
+        self.assertFalse(self.find(channel, 'Continued on your computer'))
+        self.tap(channel, 'Check saved history', 'Load earlier')
         await self.until(lambda: 'deferred' in str(self.discord.texts(channel)))
         words = '\n'.join(self.discord.texts(channel))
         self.assertEqual(words.count('deferred'), 1)
@@ -2552,7 +2582,7 @@ else:
         self.assertIn(channel, bot.postponed)
         await self.end(bot, crash=True)
         bot = await self.begin()
-        await bot.look_for_work()
+        await self.poll_computer(bot)
         card = self.find(channel, 'Proceed?')
         self.assertFalse(card['flags'] & module.SILENT)
         for word in ('Mango', 'Plum', 'Take over'):
@@ -2622,15 +2652,15 @@ else:
         terminal = self.launch(started=now, conversation=identity)
         (self.home / 'messages.json').write_text(json.dumps([dict(id='1', role='user', text='typed at the desk', at=now + 1)]))
         bot.store.state['channels'][channel]['shown'] = now
-        await bot.look_for_work()  # Still open: nothing yet.
+        await self.poll_computer(bot)  # Still open: nothing yet.
         self.assertFalse(self.find(channel, 'Continued on your computer'))
         self.launch(*terminal, ended=now + 2, conversation=identity)
         second = self.known(identity)  # Another terminal has it open as well.
-        await bot.look_for_work()
+        await self.poll_computer(bot)
         self.assertFalse(self.find(channel, 'Continued on your computer'))
         second.release()
-        await bot.look_for_work()
-        await bot.look_for_work()
+        await self.poll_computer(bot)
+        await self.poll_computer(bot)
         texts = '\n'.join(self.discord.texts(channel))
         self.assertEqual([texts.count('typed at the desk'), texts.count('Continued on your computer')], [1, 1])
 
@@ -2648,7 +2678,7 @@ else:
         for conversation in (record['id'], None):  # Surely and possibly open.
             terminal = self.launch(started=int(now) - 40, conversation=conversation)
             await bot.refresh()
-            await asyncio.sleep(.2)
+            await self.until(lambda: not bot.jobs)
             self.assertFalse(self.find(channel, 'Continued on your computer'))
         self.launch(*terminal, ended=int(now) + 1)
         await bot.refresh()
@@ -2657,8 +2687,11 @@ else:
     async def test_a_deleted_conversation_holds_up_nothing(self):
         bot = await self.begin()
         channels, now = [await self.talk(bot, 'one'), await self.talk(bot, 'two')], int(time.time())
-        for number, channel in enumerate(channels):
+        for channel in channels:
             await self.quiet(bot, channel)
+        # Finish both phone turns' menu refreshes before simulating the deletion.
+        await self.until(lambda: not bot.jobs)
+        for number, channel in enumerate(channels):
             identity = bot.store.state['channels'][channel]['id']
             self.assertTrue(await bot.release('claude', identity))
             bot.store.state['channels'][channel]['shown'] = now
@@ -2666,14 +2699,15 @@ else:
         (self.home / 'messages.json').write_text(json.dumps([dict(id='1', role='user', text='typed at the desk', at=now + 1)]))
         gone = bot.store.state['channels'][channels[0]]['id']
         (self.home / f'gone-{gone}').touch()
+        await bot.refresh()  # Its background checks can win the channel locks.
         for _ in range(3):
-            await bot.look_for_work()
+            await self.poll_computer(bot)
         self.assertTrue(self.find(channels[1], 'Continued on your computer'))
         tries = [item for item in self.lines('history') if item['op'] == 'messages' and item['id'] == gone]
         self.assertEqual(len(tries), 1)  # Not every few seconds.
         delay, again = bot.postponed[channels[0]]
         bot.postponed[channels[0]] = delay, 0
-        await bot.look_for_work()
+        await self.poll_computer(bot)
         self.assertEqual(bot.postponed[channels[0]][0], 2 * delay)
 
     async def test_recovered_work_appears_once(self):
@@ -2692,9 +2726,9 @@ else:
                 self.launch(4000001, int(now) + 7, ended, conversation=record['id'])
             await bot.catch_up(channel, since=now + 1, title='**Saved before the restart:**')
             self.rows(dict(id=record['id'], name='Shared', updated=now + 20))
-            await bot.look_for_work()
+            await self.poll_computer(bot)
             await bot.refresh()
-            await asyncio.sleep(.2)
+            await self.until(lambda: not bot.jobs)
             texts = '\n'.join(self.discord.texts(channel))
             self.assertEqual([texts.count(words) for words in ('from the phone', 'for the phone', 'typed at the desk')], [0, 1, int(bool(ended))])
 
