@@ -601,8 +601,15 @@ def configure(driver, state, shared):
                 driver.policy[name] = value
                 continue
         options += native_args([(flag, value)])
-    if driver.agent == 'codex' and any(k == '--sandbox' for k, _ in pairs):
-        options += ['--sandbox', driver.policy['sandbox']]
+    if driver.agent == 'codex':
+        # app-server config/read ignores the interactive CLI policy switches.
+        # Keep the server configuration and the thread/resume request in sync.
+        for flag, field, name in (('--sandbox', 'sandbox_mode', 'sandbox'),
+                                  ('--ask-for-approval', 'approval_policy', 'approvalPolicy')):
+            # Codex 0.180 rejects untrusted in TOML. Leave this legacy
+            # restriction on the RPC, which must succeed before delivery.
+            if any(k == flag for k, _ in pairs) and driver.policy[name] != 'untrusted':
+                options += ['-c', field + '=' + json.dumps(driver.policy[name])]
     guidance(driver.agent, options, env, note('phone', shared, missing))
     driver.options = options
     return missing

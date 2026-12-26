@@ -1450,6 +1450,9 @@ class Handover(Case):
             driver = DRIVERS['codex']('cx', self.project, 'work', None, identity=self.ONE, environment={})
             handoff.configure(driver, state, False)
             self.assertEqual(driver.policy, dict(sandbox=sandbox, approvalPolicy=approval))
+            self.assertIn('sandbox_mode=' + json.dumps(sandbox), driver.options)
+            if approval == 'on-request':
+                self.assertIn('approval_policy="on-request"', driver.options)
             args = handoff.terminal_launch(bridge, bridge.launcher, dict(CX_ACCOUNT='work'))
             self.assertIn('--profile', args)
             if sandbox == 'read-only':
