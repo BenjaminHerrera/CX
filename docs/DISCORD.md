@@ -226,7 +226,9 @@ When you return with a new computer command, put CX `--add-dir` and
 `--add-file` before the `--` separator to add folders and files. CX keeps
 the previous mounts first and includes the additions on your next switch
 to Discord. Claude asks you to trust each new external folder on the computer.
-Pressing **Enter** in the original terminal reuses the saved mount paths.
+Set `CX_GH_TOKEN_FILE` on the new computer command to add or replace the
+GitHub token file for both devices. CX stores only the file path. Pressing
+**Enter** in the original terminal reuses the saved mount and token file paths.
 
 You can also add a Codex profile
 if the conversation has none. CX keeps stricter sandbox and approval limits.

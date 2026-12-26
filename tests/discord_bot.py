@@ -1503,6 +1503,40 @@ class Handover(Case):
         with self.assertRaisesRegex(ValueError, 'profile'):
             handoff.terminal_launch(bridge, bridge.launcher, dict(CX_ACCOUNT='work'))
 
+    async def test_return_token_file_survives_next_takeover(self):
+        token = self.home / 'new-token'
+        token.write_text(SECRET)
+        for agent, resume in [('claude', '--resume'), ('codex', 'resume')]:
+            state, bridge = self.binding(agent, self.ONE)
+            bridge.launcher = ['cx', str(self.project), '--', resume, self.ONE]
+            for saved in (None, str(self.home / 'gh-file')):
+                with self.subTest(agent=agent, saved=bool(saved)):
+                    state.data.update(flags=[], token=saved, phone=True)
+                    handoff.save(state.path, state.data)
+                    env = dict(CX_ACCOUNT='work', CX_GH_TOKEN_FILE=str(token))
+                    args = handoff.terminal_launch(bridge, bridge.launcher, env)
+                    self.assertEqual(env.get('CX_GH_TOKEN_FILE'), str(token))
+                    candidate = Path(env['CX_HANDOFF_CANDIDATE']).read_text()
+                    self.assertNotIn(SECRET, candidate)
+                    state.data = json.loads(candidate)
+                    self.assertEqual(state.data['token'], str(token))
+                    self.assertNotIn(str(token), str(args) + state.command())
+                    driver = DRIVERS[agent]('cx', self.project, 'work', None, identity=self.ONE, environment={})
+                    handoff.configure(driver, state, False)
+                    self.assertEqual(driver.environment['CX_GH_TOKEN_FILE'], str(token))
+
+    async def test_parked_return_keeps_saved_token_path(self):
+        state, bridge = self.binding('claude', self.ONE)
+        bridge.phone = state
+        saved = self.home / 'gh-file'
+        saved.unlink()
+        saved.symlink_to(self.project / 'file')
+        env = dict(CX_ACCOUNT='work', CX_GH_TOKEN_FILE=str(saved))
+        handoff.terminal_launch(bridge, bridge.launcher, env)
+        self.assertNotIn('CX_GH_TOKEN_FILE', env)
+        self.assertIn('GitHub token file', bridge.handoff_warning)
+        self.assertNotIn(str(saved), bridge.handoff_warning)
+
     async def test_return_mounts_survive_next_takeover(self):
         folder, file = self.home / 'extra', self.home / 'notes'
         folder.mkdir()
