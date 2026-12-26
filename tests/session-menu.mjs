@@ -35,6 +35,12 @@ try {
     assert.equal((await listSessions({claudeRoot}))[0].name,'Middle');
     fs.appendFileSync(transcript,title('Recent'));
     assert.equal((await listSessions({claudeRoot,discord:true}))[0].name,'Recent');
+    const message=(day,length)=>JSON.stringify({type:'user',message:{content:'x'.repeat(length)},timestamp:`2026-01-0${day}T00:00:00Z`})+'\n';
+    fs.writeFileSync(transcript,message(1,300000)+message(2,300000)+message(3,5)+title('Latest'));
+    const [bounded]=await listSessions({claudeRoot,discord:true});
+    assert.equal(bounded.name,'Latest');
+    assert.equal(bounded.created,null,'a tail timestamp cannot establish the launch time');
+    assert.equal((await listSessions({claudeRoot}))[0].created,Date.parse('2026-01-01T00:00:00Z')/1000);
     fs.writeFileSync(transcript,saved);
   });
   await test('internal reviewer threads are hidden by source, with an explicit opt-in',async()=>{

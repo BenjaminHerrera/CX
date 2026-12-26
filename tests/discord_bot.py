@@ -1056,6 +1056,24 @@ class Menu(Case):
         self.assertNotIn(SECRET, str(bot.menu()))
         self.assertIn('🤖 Check [redacted]', str(bot.menu()))
 
+    async def test_shared_store_private_record(self):
+        self.config['unknown'] = True
+        private = self.home / 'private'
+        private.mkdir()
+        records = []
+        for agent in ('claude', 'codex'):
+            # The store resolves to the only added project, but is shared with private.
+            self.workflow(agent, 'completed', (self.TWO, 'reviewer'))
+            ConversationFile(self.data, agent, self.TWO).note(str(private), 'work')
+            records.append(dict(agent=agent, id=self.TWO, name='Private reviewer'))
+            records.append(dict(agent=agent, id=self.ONE, name='Mine'))
+        self.rows(*records)
+        bot = await self.begin()
+        await self.until(lambda: bot.rows)
+        bot.store.state['show_workflows'] = True
+        self.assertEqual([item['name'] for item in bot.visible()], ['Mine'] * 2)
+        self.assertNotIn('Private reviewer', str(bot.menu()))
+
     async def test_finished_workflows_and_uncertain_metadata(self):
         records = []
         for agent in ('claude', 'codex'):

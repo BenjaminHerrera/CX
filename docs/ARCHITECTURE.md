@@ -379,11 +379,14 @@ The bot checks the Codex rollout header or the first Claude record with a
 working directory within 50 lines, with a 4 MiB limit per file. Launch source
 and entrypoint alone leave the conversation ordinary. Discord requests one
 history listing, with Claude title lookup limited to the first and last
-256 KiB and the native title index.
+256 KiB and the native title index. If the opening window lacks a timestamp,
+Discord leaves the launch time unknown. Later timestamps cannot establish it.
 
 The launcher resolves each added project’s environment store. A workflow
 without a unique allowed store stays out of the menu even if an earlier
-terminal match assigned it to an allowed project. The visibility setting in
+terminal match assigned it to an allowed project. A saved project assignment
+must also agree with the store mapping, since an unadded project can share
+the same store. The visibility setting in
 the bot’s state affects only display. Workflow conversations never count
 toward a provisional Codex handoff. The bot checks ownership again on menu
 actions, and the native history helper retains its mutation checks.

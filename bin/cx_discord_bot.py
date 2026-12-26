@@ -1393,7 +1393,12 @@ class Bot:
                 if launch:
                     file.note(launch['project'], launch['account'])
                     record = file.read()
+            # An added project can share its store with an unadded one.
+            # Both sources must agree when a conversation has an assignment.
             path = workflow['path'] if workflow else record.get('project')
+            if workflow and record.get('project', path) != path:
+                hidden += 1
+                continue
             unknown = not workflow and path is None and self.config.get('unknown')
             if path not in paths and not unknown:
                 hidden += 1

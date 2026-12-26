@@ -122,14 +122,14 @@ export function internalSource(source) {
 async function* titleLines(source,size,discord) {
   const window=256*1024;
   if(!discord||size<=2*window) {
-    yield* createInterface({input:fs.createReadStream(source),crlfDelay:Infinity});
+    for await(const line of createInterface({input:fs.createReadStream(source),crlfDelay:Infinity}))yield {line,opening:true};
     return;
   }
   for(const start of [0,size-window]) {
     let skip=start!==0;
     const input=fs.createReadStream(source,{start,end:start+window-1});
     for await(const line of createInterface({input,crlfDelay:Infinity})) {
-      if(!skip)yield line;
+      if(!skip)yield {line,opening:start===0};
       skip=false;
     }
   }
@@ -168,9 +168,9 @@ export async function listSessions({codexRoot,claudeRoot,client,includeInternal=
         // Only explicit native titles count. Summaries and first/last messages
         // are intentionally never used as names. Avoid reading conversation text.
         let title=entry?.customTitle,created=null;
-        for await (const line of titleLines(source,stat.size,discord)) {
+        for await (const {line,opening} of titleLines(source,stat.size,discord)) {
           // Native /rename persists a title metadata record, not a chat preview.
-          if(created===null){const at=Date.parse(line.match(/"timestamp":"([^"]{1,40})"/)?.[1]);if(at)created=at/1000;}
+          if(opening&&created===null){const at=Date.parse(line.match(/"timestamp":"([^"]{1,40})"/)?.[1]);if(at)created=at/1000;}
           if(!line.includes('"custom-title"'))continue;
           try {const meta=JSON.parse(line);if(meta.type==='custom-title'&&meta.sessionId?.toLowerCase()===id.toLowerCase())title=meta.customTitle;}catch {}
         }
