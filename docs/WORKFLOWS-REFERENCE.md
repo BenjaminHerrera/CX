@@ -182,7 +182,9 @@ It selects `pull_request` jobs targeting that branch. The plan records the
 file, job ID, display names, conditions and uncertainties. For matrix jobs,
 expressions and reusable workflows it may obtain names from an earlier
 successful PR run if the workflow file at that run's head matches the base
-file exactly. It leaves unresolved names out and reports the gap.
+file exactly. CX matches exact static names first, then the longest matching
+literal prefix. When prefixes tie, any unconditional match keeps the check
+mandatory. CX leaves unresolved names out and reports the gap.
 Check the plan for unsupported YAML or changed matrix combinations. Use
 `requiredChecks` to cover missing names. The list stays fixed through
 corrections and recovery, even if the PR edits workflow files.

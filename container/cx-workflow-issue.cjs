@@ -297,7 +297,8 @@ async function discoverJobs(workflows, branch, backend, root) {
         if (typeof name !== 'string' || !name.trim()) throw Error('unsupported job name');
         if (job.strategy || job.uses || name.includes('${{')) {
           row.runtime = job.uses ? 'reusable workflow' : job.strategy ? 'matrix' : 'expression';
-          dynamic.push({row,name});
+          const prefixes = name.includes('${{') ? [name.split('${{')[0]] : [name+' (',name+' / '];
+          dynamic.push({row,prefixes});
         } else {
           row.names.push(name);
           staticNames.add(name);
@@ -322,16 +323,26 @@ async function discoverJobs(workflows, branch, backend, root) {
         if (version?.sha === blob) { run = candidate; break; }
       }
       const previous = run ? await backend.list(root+'/actions/runs/'+run.id+'/jobs?filter=latest','jobs') : [];
-      for (const {row,name} of dynamic) {
-        const prefix = name.split('${{')[0];
-        for (const job of previous) {
-          if (job.run_id !== run.id || typeof job.name !== 'string' || !job.name.trim()) continue;
-          // An exact static name takes precedence over a shared runtime prefix.
-          if (staticNames.has(job.name)) continue;
-          if (entries.length === 1 || prefix && (name.includes('${{') ?
-            job.name.startsWith(prefix) : job.name.startsWith(name+' (') || job.name.startsWith(name+' / ')))
-            row.names.push(job.name);
+      // Exact static names win, then the longest matching literal prefix.
+      // Keep equally specific matches together so a mandatory check stays mandatory.
+      for (const job of previous) {
+        if (job.run_id !== run.id || typeof job.name !== 'string' || !job.name.trim() || staticNames.has(job.name)) continue;
+        if (entries.length === 1) {
+          dynamic[0].row.names.push(job.name);
+          continue;
         }
+        let longest = 0;
+        const matches = [];
+        for (const {row,prefixes} of dynamic) {
+          const prefix = prefixes.find(value=>value && job.name.startsWith(value));
+          if (!prefix || prefix.length < longest) continue;
+          if (prefix.length > longest) matches.length = 0;
+          longest = prefix.length;
+          matches.push(row);
+        }
+        for (const row of matches) row.names.push(job.name);
+      }
+      for (const {row} of dynamic) {
         if (row.names.length) row.run = run.id;
         else uncertainties.push(file+' '+row.id+' has unresolved '+row.runtime+' names. Set requiredChecks to require them.');
       }

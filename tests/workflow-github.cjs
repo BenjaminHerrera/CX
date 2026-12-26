@@ -818,7 +818,7 @@ await test('Free plan checks wait for late jobs, honor conditions and verify com
  f.world.job={name:'other'};
  assert(!(await read()).successful);
 });
-await test('matrix discovery leaves a static job with the same prefix conditional',async()=>{
+for(const matrix of [false,true])await test('shared Build prefix keeps docs conditional, matrix='+matrix,async()=>{
  const file='.github/workflows/ci.yml';
  const text=`on: pull_request
 jobs:
@@ -827,24 +827,30 @@ jobs:
     strategy:
       matrix: {node: [22, 24]}
   docs:
-    name: Build docs
+    name: Build docs${matrix?` \${{ matrix.lang }}
+    strategy:
+      matrix: {lang: [en, es]}`:''}
     if: github.event.pull_request.draft == false`;
  const sha=require('node:child_process').execFileSync('git',['hash-object','--stdin'],{input:text,encoding:'utf8'}).trim();
- const names=['Build 22','Build 24','Build docs'];
+ const docs=matrix?['Build docs en','Build docs es']:['Build docs'];
+ const names=['Build 22','Build 24',...docs];
  const discovery=await require('../container/cx-workflow-issue.cjs').discoverJobs([[file,text]],'main',{
    api:async(method,url)=>url.includes('/contents/')?{sha}:
      {workflow_runs:[{id:42,path:file,event:'pull_request',conclusion:'success',head_sha:b}]},
    list:async()=>names.map(name=>({run_id:42,name}))
  },'/repos/owner/repo');
- assert.deepEqual(discovery.jobs.map(job=>job.names),[names.slice(0,2),['Build docs']]);
+ assert.deepEqual(discovery.jobs.map(job=>job.names),[names.slice(0,2),docs]);
  const f=fixture();
  f.state.brief.github.requiredChecks=discovery.jobs.flatMap(job=>job.names);
  f.state.preset={plan:{discovery}};
  Object.assign(f.world,{free:true,denied:true,draft:true,job:{name:names[0]},
-   extraJobs:names.slice(1).map((name,i)=>({id:102+i,run_id:50,head_sha:a,name,status:'completed',conclusion:i?'skipped':'success'}))});
+   extraJobs:(matrix?[names[1]]:names.slice(1)).map((name,i)=>({id:102+i,run_id:50,head_sha:a,name,status:'completed',conclusion:i?'skipped':'success'}))});
  const {checks}=await f.backend.reconcile(f.state);
  assert(checks.successful);
  assert.deepEqual(require('../container/cx-workflow').failedRequired({},checks).failures,[]);
+ f.consume();
+ assert.equal(await f.approve(),false);
+ assert(!f.world.draft && !f.world.merged);
 });
 for(const denied of [true,false])await test('conditional-only run skipped on draft waits for readiness jobs, denied='+denied,async()=>{
  const f=fixture();
