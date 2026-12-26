@@ -2442,6 +2442,42 @@ else:
                 dict(type='function_call', name='request_user_input_async', call_id='ask', arguments=args),
                 dict(type='function_call_output', call_id='ask', output='{"accepted":true}')))
 
+    async def test_revive_codex_open_question(self):
+        bot = await self.begin()
+        channel, path, _ = await self.computer_channel(bot, 'codex', self.TWO)
+        await bot.forget(channel)
+        path.write_text(json.dumps(dict(type='session_meta', payload=dict(id=self.TWO))) + '\n' +
+                        self.codex_item('UserMessage', 'start', 'begin work') +
+                        self.codex_ask() + self.codex_item('AgentMessage', 'ask', 'Proceed?') +
+                        self.codex_item('AgentMessage', 'note', 'Continuing meanwhile', phase='commentary'))
+        item = dict(agent='codex', id=self.TWO, name='Desk', titled=True)
+        channel = await bot.revive(item, str(self.project), 'work')
+        await self.poll_computer(bot)
+        words = '\n'.join(self.discord.texts(channel))
+        self.assertEqual(words.count('Proceed?'), 1)
+        self.assertFalse(self.find(channel, 'Proceed?')['flags'] & module.SILENT)
+        self.assertLess(words.index('begin work'), words.index('Proceed?'))
+        self.assertLess(words.index('Proceed?'), words.index('Continuing meanwhile'))
+
+    async def test_codex_question_before_window_with_commentary(self):
+        bot = await self.begin()
+        channel, path, _ = await self.computer_channel(bot, 'codex', self.TWO)
+        tool = json.dumps(dict(type='response_item', timestamp='2026-12-26T08:26:06Z',
+                               payload=dict(type='function_call_output', call_id='tool',
+                                            output='hidden' + 'x' * 1024**2))) + '\n'
+        path.write_text(json.dumps(dict(type='session_meta', payload=dict(id=self.TWO))) + '\n' +
+                        self.codex_item('UserMessage', 'start', 'begin work') +
+                        self.codex_ask() + self.codex_item('AgentMessage', 'ask', 'Proceed?') +
+                        tool * 5 + self.codex_item('AgentMessage', 'note', 'Continuing meanwhile', phase='commentary'))
+        await self.poll_computer(bot)
+        with mock.patch.object(module, 'native_line', side_effect=AssertionError('unchanged history was read')):
+            await self.poll_computer(bot)
+        words = '\n'.join(self.discord.texts(channel))
+        self.assertEqual(words.count('Proceed?'), 1)
+        self.assertFalse(self.find(channel, 'Proceed?')['flags'] & module.SILENT)
+        self.assertLess(words.index('Proceed?'), words.index('Continuing meanwhile'))
+        self.assertNotIn('hidden', words)
+
     async def test_codex_question_precedes_commentary(self):
         bot = await self.begin()
         channel, path, _ = await self.computer_channel(bot, 'codex', self.TWO)

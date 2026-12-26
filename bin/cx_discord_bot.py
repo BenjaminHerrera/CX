@@ -162,6 +162,9 @@ def terminal_page(home, agent, identity, previous=None, before=None, floor=0):
                 return None
             if tail:
                 page['offset'] = tail['offset']
+                rows = page['rows'] + tail['rows']
+                page['more'] |= tail['more'] or len(rows) > 20
+                page['rows'] = rows[-20:]
                 if tail['reset']:
                     page['questions'].clear()
                 else:
@@ -172,7 +175,16 @@ def terminal_page(home, agent, identity, previous=None, before=None, floor=0):
                 tail['resolved'].update(page['resolved'])
                 page['resolved'] = tail['resolved']
                 page['reset'] |= tail['reset']
-            if start == floor or page['rows']:
+            # Codex can keep working while a question is open. On first
+            # contact, look past commentary to the last user or turn boundary.
+            scan_turn = agent == 'codex' and before is None and not page['reset']
+            if start == floor or (page['rows'] and not scan_turn):
+                # A call and its spoken copy may straddle two windows.
+                if agent == 'codex':
+                    for item in page['rows']:
+                        if item['role'] == 'assistant' and item['id'] in page['questions']:
+                            page['questions'][item['id']]['message'] = item
+                page['more'] |= start > floor
                 page['reset'] = True
                 return page
             tail, end = page, start
@@ -281,7 +293,7 @@ def read_terminal_rows(stream, agent, identity, start, end, stamp, append, floor
             if agent == 'codex' and role == 'assistant' and str(key) in questions:
                 # An open question can fall outside the last 20 spoken rows.
                 questions[str(key)]['message'] = rows[-1]
-    return dict(rows=list(rows)[-20:], more=len(rows) > 20 or start > floor, floor=floor, appended=append,
+    return dict(rows=list(rows)[-20:], more=len(rows) > 20, floor=floor, appended=append,
                 stamp=stamp, offset=offset, questions=questions, resolved=resolved, reset=reset)
 
 
@@ -1828,6 +1840,11 @@ class Bot:
         if owner == 'possible' and 'computer' not in record and changed <= max(since, record.get('own', 0)):
             record['tail'] = dict(stamp=page['stamp'], offset=page['offset'])
             return
+        await self.deliver_page(channel, record, page, since)
+
+    async def deliver_page(self, channel, record, page, since=None):
+        opening = since is None
+        changed = page['stamp'][3] / 1e9
         await self.computer_status(channel, record, int(changed))
         copies = []
         seen = record.setdefault('mirrored', [])
@@ -1860,7 +1877,7 @@ class Bot:
                 notified.append(key)
         rows = []
         for item in page['rows']:
-            if (page['appended'] or item['at'] >= since) and item['id'] not in known:
+            if (opening or page['appended'] or item['at'] >= since) and item['id'] not in known:
                 # Codex also records the question as an AgentMessage with
                 # the call ID, sometimes in a later poll. Keep its saved
                 # history fingerprint but display only the alert.
@@ -1870,7 +1887,7 @@ class Bot:
                     rows.append(item)
                 known.add(item['id'])
         if rows:
-            if page['more']:
+            if page['more'] and not opening:
                 copies.append(dict(content=f'💻 **Continued on your computer:** (the last {len(rows)} messages)',
                                    components=self.earlier(page)))
             seen.extend(self.message_key(item) for item in rows)
@@ -2000,6 +2017,12 @@ class Bot:
                             f'{text.escape(self.project_name(record["project"]))} · {AGENTS[record["agent"]]} ({record["account"]})\n'
                             + (f'The last {len(rows)} messages follow. Write below to continue.' if rows else 'No messages yet.'), silent=True,
                             components=self.earlier(found))
+        # A revived live conversation can already contain both a question
+        # and its spoken copy. Queue them together in their original order.
+        if (opening and found.get('questions') and self.computer_access(channel, record)
+                and self.computer_owner(record, launches(self.data_home / 'conversations')) == 'active'):
+            await self.deliver_page(channel, record, found)
+            return found
         await self.show_messages(channel, rows)
         if opening:
             record['checkpoint'] = [self.message_key(item) for item in rows]

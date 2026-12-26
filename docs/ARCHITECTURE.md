@@ -377,7 +377,9 @@ with catch-up and takeover. The reader runs off the event loop, opens a unique
 native JSONL file without following links, and checks the Claude session ID or
 Codex rollout header. An unchanged file needs only a metadata check. The first
 read checks the Codex header where applicable and searches backward in 4 MiB
-windows past tool output until it finds spoken messages. Later reads start at
+windows past tool output until it finds spoken messages. For Codex it also
+checks back to the last user message or turn boundary for unanswered questions
+that may precede newer commentary. Later reads start at
 the last complete line and process appends in order, skipping records over
 4 MiB in bounded chunks. This path starts no container and writes no history.
 
