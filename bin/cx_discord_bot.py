@@ -1878,6 +1878,7 @@ class Bot:
         known = {key[0] for key in seen + record.get('checkpoint', [])}
         notified = record.setdefault('notified', [])
         alerts = []
+        delivered = []
         for call, entry in page['questions'].items():
             questions = entry['items']
             if not isinstance(questions, list):
@@ -1898,7 +1899,7 @@ class Bot:
                 if index == 0 and 'message' in entry:
                     item = entry['message']
                     alert['fallback'] = list(self.boxes([item]))
-                    seen.append(self.message_key(item))
+                    delivered.append(item)
                     known.add(item['id'])
                 alerts.append((entry['position'], alert))
                 notified.append(key)
@@ -1909,15 +1910,17 @@ class Bot:
                 # the call ID, sometimes in a later poll. Keep its saved
                 # history fingerprint but display only the alert.
                 if record['agent'] == 'codex' and item['role'] == 'assistant' and digest(item['id'], 0) in notified:
-                    seen.append(self.message_key(item))
+                    delivered.append(item)
                 else:
                     rows.append(item)
                 known.add(item['id'])
-        if rows:
-            if page['more'] and not opening:
-                copies.append(dict(content=f'💻 **Continued on your computer:** (the last {len(rows)} messages)',
-                                   components=self.earlier(page)))
-            seen.extend(self.message_key(item) for item in rows)
+        if rows and page['more'] and not opening:
+            copies.append(dict(content=f'💻 **Continued on your computer:** (the last {len(rows)} messages)',
+                               components=self.earlier(page)))
+        # Questions are queued separately, but their receipts must follow
+        # the same file order as the surrounding spoken messages.
+        delivered.extend(rows)
+        seen.extend(self.message_key(item) for item in sorted(delivered, key=lambda item: item['position']))
         del seen[:-MIRROR_LIMIT]
         # Flush each run of gray boxes before the next recorded question.
         start = 0
@@ -1976,18 +1979,34 @@ class Bot:
         return [row(button('Load earlier', 'earlier:' + cls.earlier_anchor(page)))]
 
     @classmethod
-    def unseen(cls, record, rows, seen):
+    def unseen(cls, record, rows, seen, more):
         missing = []
+        remaining = dict(enumerate(seen))
+        live_start = 0
         for item in rows:
             key = cls.saved_key(record, item)
-            match = next((old for old in seen if old[0] and old[0] == key[0]), None)
-            if not match and record['agent'] == 'codex':
-                match = next((old for old in seen if old[1] == key[1]
-                              and (len(old) == 2 or len(key) == 2 or old[2] == key[2])), None)
-            if match:
-                seen.remove(match)
+            match = next((i for i, old in remaining.items() if old[0] and old[0] == key[0]), None)
+            if match is None and record['agent'] == 'codex':
+                for i, old in remaining.items():
+                    if old[1] != key[1]:
+                        continue
+                    if len(old) == 2 and i < live_start:
+                        continue
+                    if len(old) == len(key) == 3 and old[2] != key[2]:
+                        continue
+                    match = i
+                    break
+            if match is not None:
+                # On a truncated page, live receipts before the overlap
+                # belong to earlier history. Keep them for Load earlier,
+                # never for a later repetition of the same text.
+                old = remaining.pop(match)
+                # Async question cards can move within a saved turn.
+                if more and len(old) == 2 and digest(old[0], 0) not in record.get('notified', []):
+                    live_start = max(live_start, match + 1)
             elif key not in record.get('checkpoint', []):
                 missing.append(item)
+        seen[:] = remaining.values()
         return missing
 
     @classmethod
@@ -2149,7 +2168,7 @@ class Bot:
             if record['agent'] == 'codex':
                 # Match saved turns before consuming untimed live receipts.
                 seen[:0] = record.get('checkpoint', [])
-            missing = self.unseen(record, rows, seen)
+            missing = self.unseen(record, rows, seen, found.get('more'))
             # Deferred records can precede a page consisting entirely of
             # mirrored messages. Keep saved history reachable in that case.
             more = found.get('more') and rows and len(rows) == len(found['rows'])
@@ -2645,7 +2664,7 @@ class Bot:
         rows = found['rows']
         seen = record.get('earlier_seen', {}).get(value, []).copy()
         if seen:
-            rows = self.unseen(record, rows, seen)
+            rows = self.unseen(record, rows, seen, found.get('more'))
             self.remember_earlier(record, found, seen)
             self.store.save()
         if record['agent'] == 'codex':

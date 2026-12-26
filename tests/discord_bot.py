@@ -2529,6 +2529,35 @@ else:
         self.assertEqual(words.count('old message'), 19, words)
         self.assertLess(words.rindex('keep going'), words.index('all done'))
 
+    async def test_codex_repeated_prompt_after_live_receipt_rolls_off_page(self):
+        bot = await self.begin()
+        channel, path, terminal = await self.computer_channel(bot, 'codex', self.TWO)
+        at = time.time()
+        rows = [dict(id=f'saved-{i}', role='user' if i % 2 == 0 else 'assistant',
+                     text=f'old message {i}.', at=at) for i in range(20)]
+        rows[0]['text'] = 'keep going'
+        path.write_text(json.dumps(dict(type='session_meta', payload=dict(id=self.TWO))) + '\n' +
+                        ''.join(self.codex_item('UserMessage' if row['role'] == 'user' else 'AgentMessage',
+                                                str(i), row['text']) for i, row in enumerate(rows)))
+        await self.poll_computer(bot)
+        self.assertEqual(str(self.discord.texts(channel)).count('old message'), 19)
+        # A final turn before the next poll pushes the first turn off the saved page.
+        rows.extend([dict(rows[0], id='repeat', at=at + 1), dict(rows[1], id='end', text='all done', at=at + 1)])
+        (self.home / 'messages.json').write_text(json.dumps(rows))
+        launch, = conversation.launches(self.data / 'conversations')
+        self.launch(launch['pid'], launch['started'], int(time.time()), agent='codex', conversation=self.TWO)
+        terminal.release()
+        await self.poll_computer(bot)
+        await bot.catch_up(channel)
+        words = '\n'.join(self.discord.texts(channel))
+        self.assertEqual(words.count('keep going'), 2, words)
+        self.assertEqual(words.count('all done'), 1, words)
+        self.assertEqual(words.count('old message'), 19, words)
+        self.assertLess(words.rindex('keep going'), words.index('all done'))
+        action = self.tap(channel, 'Continued on your computer', 'Load earlier')
+        replies = await self.until(lambda: self.discord.followups.get('t' + action))
+        self.assertEqual(replies[0]['content'], 'No new messages on this page.')
+
     async def test_codex_channel_from_an_earlier_version(self):
         # Version 2.5.0 kept only the time of the last message, no receipts.
         bot = await self.begin()

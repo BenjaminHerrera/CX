@@ -404,7 +404,10 @@ those pages, to skip copies when checking saved history.
 A full page of mirrored messages can still have deferred records before it,
 so saved history remains accessible through **Load earlier**. On exit or
 takeover, saved history fills gaps using message IDs and, for generated Codex
-IDs, one matching text fingerprint per delivered message. When comparing
+IDs, one matching text fingerprint per delivered message. When a saved page
+has earlier history, the bot matches live receipts in file order. It keeps
+skipped receipts for **Load earlier** so an older copy cannot hide a repeated
+prompt at the end of the page. When comparing
 two saved Codex pages, the fingerprint must also match the turn time so a
 later repetition of the same prompt remains visible. When a channel opens
 during a terminal session, the bot queues the header, status and history together
