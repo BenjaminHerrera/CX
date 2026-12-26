@@ -6,7 +6,7 @@ const {printGh} = require('./workflow-github.cjs');
 module.exports = function presetGh(base) {
     const args = process.argv.slice(2);
     const method = args[3];
-    const url = new URL(args[6], 'https://api.github.com');
+    const url = new URL(args.find(arg => arg.startsWith('/')), 'https://api.github.com');
     const route = url.pathname.replace(/^\/repos\/org\/example/, '');
     const {POST: post, MODE: mode, BATCH, NEW_HEAD, LOSE_REPLY} = process.env;
     const batch = BATCH === '1';
@@ -16,6 +16,22 @@ module.exports = function presetGh(base) {
     const lines = name => fs.existsSync(name) ? read(name).split('\n').filter(Boolean) : [];
     const send = (body, status = 200) => printGh(args, {status, body});
     assert.equal(process.env.GH_PROMPT_DISABLED, '1');
+    const free = mode === 'free';
+    if (free && method === 'PATCH') {
+        assert.equal(route,'/issues/33');
+        assert.equal(JSON.parse(read(0)).state,'closed');
+        assert(fs.existsSync(post+'.merged'));
+        fs.writeFileSync(post+'.closed','yes',{flag:'wx'});
+        return send({state:'closed'});
+    }
+    if (free && method === 'PUT') {
+        assert.equal(route,'/pulls/34/merge-async');
+        const data = JSON.parse(read(0));
+        assert.equal(data.sha,read(post+'.sha'));
+        assert.equal(data.bypass_rules,false);
+        fs.writeFileSync(post+'.merged','yes',{flag:'wx'});
+        return send({status:'merged'},202);
+    }
     if (method === 'POST') {
         const data = read(0);
         if (route === '/pulls') {
@@ -24,7 +40,9 @@ module.exports = function presetGh(base) {
                 fs.writeFileSync(post + '.rejected', data);
                 return send({message:'Validation Failed', errors:[{message:'No commits between trunk and task'}]}, 422);
             }
-            fs.writeFileSync(post + '.pr', data);
+            if (free && JSON.parse(data).draft)
+                return send({errors:[{message:'Draft pull requests are not supported for this repository'}]},422);
+            fs.writeFileSync(post + '.pr', data,{flag:'wx'});
             return send({number:34}, 201);
         }
         if (route === '/issues/34/comments') {
@@ -47,13 +65,21 @@ module.exports = function presetGh(base) {
         return send(key ? {[key]:items} : items);
     };
     const sha = () => read(post + '.sha');
-    const pull = () => ({...JSON.parse(read(post + '.pr')), number:34, state:'open', draft:true,
+    const pull = () => ({...JSON.parse(read(post + '.pr')), number:34, state:fs.existsSync(post+'.merged')?'closed':'open',
+        draft:!free, mergeable_state:'clean',merged:fs.existsSync(post+'.merged'),merge_commit_sha:'c'.repeat(40),
         head:{sha:sha(), ref:'cx-workflow/33-improve-output', repo:{full_name:'org/example'}},
         base:{ref:'trunk', sha:base}});
     if (route === '/user') return send({id:17});
     if (!route) return send({default_branch:'trunk'});
+    if (free && ['/rules/branches/trunk','/branches/trunk/protection'].includes(route))
+        return send({message:'Upgrade to GitHub Pro or make this repository public to enable this feature.'},403);
+    if (free && route.endsWith('/check-runs')) return send({message:'Resource not accessible'},403);
+    if (free && route === '/actions/runs')
+        return list([{id:50,head_sha:sha(),workflow_id:1,event:'pull_request',status:'completed',conclusion:'success'}],'workflow_runs');
+    if (free && route === '/actions/runs/50/jobs')
+        return list([{id:51,run_id:50,head_sha:sha(),name:'unit',status:'completed',conclusion:'success'}],'jobs');
     if (route === '/branches/trunk')
-        return send({name:'trunk', commit:{sha:batch && fs.existsSync(post + '.started') ? NEW_HEAD : base}});
+        return send({name:'trunk', protected:free, commit:{sha:batch && fs.existsSync(post + '.started') ? NEW_HEAD : base}});
     if (route.startsWith('/git/ref/heads/'))
         return fs.existsSync(post + '.sha') ? send({object:{sha:sha()}}) : send({message:'Not Found'}, 404);
     if (route === '/pulls') return list(fs.existsSync(post + '.pr') ? [pull()] : []);
@@ -86,6 +112,6 @@ module.exports = function presetGh(base) {
     if (route === '/issues/' + issue + '/comments') return list(comments);
     assert.equal(route, '/issues/' + issue);
     const titles = {33:'Improve Output', 40:'Fix test.yml', 41:'Edit .github/workflows/test.yml', 42:'Edit test.yml'};
-    return send({number:issue, title:process.env.RENAMED_TITLE || titles[issue] || 'Improve component ' + issue, state:'open',
-        comments:comments.length, body:issue === 33 ? 'Do not merge (SPEC.md)' : issue === 40 ? 'Depends on #41' : ''});
+    return send({number:issue, title:process.env.RENAMED_TITLE || titles[issue] || 'Improve component ' + issue, state:free&&fs.existsSync(post+'.closed')?'closed':'open',
+        comments:comments.length, body:issue === 33 ? (free?'See SPEC.md':'Do not merge (SPEC.md)') : issue === 40 ? 'Depends on #41' : ''});
 };

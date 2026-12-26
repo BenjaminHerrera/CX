@@ -63,12 +63,28 @@ function pendingRequirements(state) {
     missing.unshift('GitHub reports '+mergeable+(missing.length?'':' despite passing checks and no visible review deficit. Inspect PR merge restrictions'));
   return missing.join(', ');
 }
+function matchesCheck(check, row) {
+  return row.name === check.context && (!check.appId || row.appId === check.appId) &&
+    !(check.conditional && row.status === 'completed' && row.conclusion === 'skipped');
+}
 class NoCommitsError extends Error {}
 class GitHubError extends Error {
   constructor(message,status,response){
     super(message);this.status=status;
     // Retain only the exact signal, never arbitrary server text.
     this.branchNotProtected=status===404&&response?.message==='Branch not protected';
+    // Distinguish plan limitations from permission, validation and quota errors.
+    const reason = response?.message || '';
+    this.planLimited = status === 403 && (
+      /\bupgrade (?:your |the )?(?:plan|account|organization|repository|subscription|to GitHub)\b/i.test(reason) ||
+      /\bmake (?:this |the |your )?(?:repository|repo) public\b/i.test(reason) ||
+      /\b(?:only available (?:for|on|in) public|not available (?:for|on|in) private) repositor/i.test(reason));
+    const errors = Array.isArray(response?.errors) ? response.errors : [];
+    this.draftsUnavailable = status === 422 && [reason, ...errors].some(row => {
+      const text = row?.message ?? row;
+      return typeof text === 'string' && (/\bdrafts?\b/i.test(text) || row.field === 'draft') &&
+        /\b(?:unavailable|unsupported|not (?:yet )?(?:supported|available|enabled)|doesn't support|does not support|only available (?:for|in|on) public|upgrade)\b/i.test(text);
+    });
     const noCommits = text => typeof text === 'string' && /^No commits between\b/i.test(text);
     this.noCommits = status === 422 && (noCommits(response?.message) ||
       (Array.isArray(response?.errors) && response.errors.some(row => noCommits(row?.message ?? row))));
@@ -130,8 +146,10 @@ function ghTransport(execute){
     // gh 2.23 rewrites literal Unicode escape text in JSON. Explicit gzip
     // protects reads and echoed write bodies until bounded decompression.
     const {name} = requestClass(method,endpoint);
-    // A ruleset-only branch needs the exact plain 404 "Branch not protected".
-    if (name !== 'branch-protection read') args.push('-H','Accept-Encoding: gzip');
+    // gh 2.23 can consume compressed error bodies. We need the actual
+    // rejection text for plan limits and the legacy protection 404.
+    if (!['branch-protection read','branch-rules read'].includes(name) && !(method==='POST' && body?.draft))
+      args.push('-H','Accept-Encoding: gzip');
     if(body!==undefined)args.push('--input','-');
     let response;
     try {
@@ -158,7 +176,7 @@ const REQUEST_CLASSES=[
   [/\/commits\/[^/]+\/status(?:es)?$/,'commit-status','Commit statuses: read'],
   [/\/commits\/[^/]+\/check-runs$/,'check-runs','a classic token with repo scope or gh OAuth login; fine-grained tokens cannot call the Checks API'],
   [/\/actions\/runs\/\d+\/jobs$/,'actions-jobs','Actions: read'],
-  [/\/actions\/runs$/,'actions-runs','Actions: read'],
+  [/\/actions\/(?:workflows\/[^/]+\/)?runs$/,'actions-runs','Actions: read'],
   [/\/git\/refs?\//,'git-ref','Contents: read'],
   [/\/pulls\/\d+\/(?:reviews|comments)$/,'pull-request-feedback','Pull requests: read'],
   [/\/issues\/\d+\/comments$/,'issue-comments','Issues: read'],
@@ -214,7 +232,13 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
   }
   async function requirements(state,branch,branchInfo){
     const root=base(state),name=encodeURIComponent(branch),info=branchInfo??await api('GET',root+'/branches/'+name);
-    const rules=await list(root+'/rules/branches/'+name);
+    const unavailable = state.github.unavailableRules = [];
+    function planLimit(error, feature, empty) {
+      if (!error.planLimited) throw error;
+      unavailable.push(feature + ' unavailable on this GitHub plan');
+      return empty;
+    }
+    const rules=await list(root+'/rules/branches/'+name).catch(error=>planLimit(error,'Rulesets',[]));
     let legacy=[];
     const reviews=rules.filter(rule=>rule.type==='pull_request').map(rule=>rule.parameters);
     if(info.protection?.required_pull_request_reviews)reviews.push(info.protection.required_pull_request_reviews);
@@ -222,7 +246,7 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
       // Rulesets alone can mark a branch protected without legacy protection.
       const protection=await api('GET',root+'/branches/'+name+'/protection').catch(error=>{
         if(error instanceof GitHubError&&error.branchNotProtected)return {};
-        throw error;
+        return planLimit(error,'Classic branch protection',{});
       });
       reviews.push(protection.required_pull_request_reviews);
       const checks=protection.required_status_checks;
@@ -232,6 +256,13 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     const configured=state.brief.github.requiredChecks.map(c=>typeof c==='string'?{context:c,appId:null}:{context:c.context,appId:c.appId||null});
     state.github.queueRequired=rules.some(rule=>rule.type==='merge_queue');
     const active=rules.filter(r=>r.type==='required_status_checks').flatMap(r=>(r.parameters?.required_status_checks||[]).map(c=>({context:c.context,appId:c.integration_id>0?c.integration_id:null})));
+    // A live rule always wins over a conditional job with the same name.
+    const jobs = state.preset?.plan?.discovery?.jobs || [];
+    for (const check of configured) {
+      const matching = jobs.filter(job => job.names.includes(check.context));
+      if (matching.length && matching.every(job => job.conditional) &&
+          ![...legacy,...active].some(rule => rule.context === check.context)) check.conditional = true;
+    }
     return [...new Map([...configured,...legacy,...active].map(c=>[JSON.stringify(c),c])).values()].sort((a,b)=>JSON.stringify(a).localeCompare(JSON.stringify(b)));
   }
   function latestActions(head,runs,byEvent){
@@ -256,10 +287,10 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
           throw Error('Actions job does not match the exact head and run');
         if(!required.some(check=>check.context===job.name))continue;
         // Feed the same completed/pending observations to merge and failure counting.
-        const pending=['pending','queued','in_progress'].includes(job.status);
+        const pending=['pending','queued','requested','waiting','in_progress'].includes(job.status);
         jobs.push({id:job.id,name:job.name,appId:15368,workflow:run.workflow,event:run.event,
           status:pending?job.status:'completed',updated:job.completed_at||job.started_at,
-          conclusion:pending?null:job.status==='completed'&&job.conclusion==='success'?'success':'failure'});
+          conclusion:pending?null:job.status==='completed'?job.conclusion||'failure':'failure'});
       }
     }
     return jobs;
@@ -271,14 +302,14 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     try{checkRuns=await list(root+'/commits/'+head+'/check-runs?filter=latest','check_runs');}
     catch(error){
       if(error.status!==403||error.rateLimited)throw error;
-      if(!required.length||required.some(check=>check.appId!==15368))
-        throw Error(error.message+'. Actions fallback requires all checks to be bound to GitHub Actions (app 15368)');
+      if(required.some(check=>check.appId && check.appId!==15368))
+        throw Error(error.message+'. Actions fallback cannot verify bindings to apps other than GitHub Actions (app 15368)');
       source='actions';
     }
     try{
       const runs=await list(root+'/actions/runs?head_sha='+head,'workflow_runs');
       actions=latestActions(head,runs,source==='actions');
-      if(source==='actions')observations=await actionsJobs(root,head,actions,required);
+      if(source==='actions'&&required.length)observations=await actionsJobs(root,head,actions,required);
     }catch(error){
       if(error.githubRead)throw error;
       if(source==='actions')throw Error('GitHub Checks API rejected (403), Actions fallback failed: '+error.message);
@@ -288,8 +319,14 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     const latestStatuses=new Map();for(const row of statuses){if(!latestStatuses.has(row.context))latestStatuses.set(row.context,{id:row.id,name:row.context,state:row.state,updated:row.updated_at});}
     observations=(observations??[...latest.values()]).sort((a,b)=>a.id-b.id);
     const commits=[...latestStatuses.values()].sort((a,b)=>a.id-b.id);
-    const missing=[];for(const check of required){const candidates=observations.filter(r=>r.name===check.context&&(!check.appId||r.appId===check.appId));const commit=!check.appId?latestStatuses.get(check.context):null;
-      if(!candidates.length&&!commit||candidates.some(c=>c.status!=='completed'||c.conclusion!=='success')||commit&&commit.state!=='success')missing.push(check);}
+    const missing=[];
+    for(const check of required){
+      const candidates=observations.filter(row=>matchesCheck(check,row));
+      const commit=!check.appId?latestStatuses.get(check.context):null;
+      if(!check.conditional&&!candidates.length&&!commit ||
+         candidates.some(row=>row.status!=='completed'||row.conclusion!=='success') ||
+         commit && commit.state!=='success') missing.push(check);
+    }
     const successful=missing.length===0&&actions.every(run=>run.status==='completed'&&run.conclusion==='success');
     return {head,source,required,observations,statuses:commits,actions,successful,missing,generation:digest({source,required,observations,commits,actions})};
   }
@@ -358,7 +395,14 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     g.intent={id:randomUUID(),kind,payload,revision:state.revision,at:new Date().toISOString(),role:'coordinator',coordinator:state.coordinator};save(state);journal(state,'github-write-intent',g.intent);
     let result;
     writingState=state;try{result=await operation();}catch(error){
-      if([400,401,403,404,409,422,429].includes(error.status)){g.writes.push({...g.intent,outcome:'rejected',status:error.status});g.intent=null;save(state);journal(state,'github-write-rejected',{kind,status:error.status});
+      if([400,401,403,404,409,422,429].includes(error.status)){
+        const fallback = kind==='draft-pr' && !payload.ordinary && error.draftsUnavailable && !error.noCommits;
+        if (fallback) g.draftsUnavailable = true;
+        g.writes.push({...g.intent,outcome:'rejected',status:error.status});
+        g.intent=null;
+        save(state);
+        journal(state,'github-write-rejected',{kind,status:error.status});
+        if(fallback) return;
         if(kind==='draft-pr' && error.noCommits)
           throw new NoCommitsError('GitHub found no commits between the target and draft branches (422). Add an implementation commit before publishing again.');
         throw Error('GitHub '+kind+' rejected ('+error.status+'); owner decision required');}
@@ -521,7 +565,16 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
       await write(state,'push',{head,before:actual},()=>execute(['git','-C',state.worktree,...options,'push','--porcelain',url,head+':refs/heads/'+g.branch],{signal,workflowId:state.id,onSpawn:pid=>{g.intent.pid=pid;save(state);}}).then(r=>{if(r.code)throw Error('Push failed');}));g.expectedRemote=head;save(state);
     }
     if(createDraft){requireAction(state,'draft-pr');const body=state.brief.github.body+'\n\n'+marker(state)+'\nCoordinator: '+state.coordinator+'; brief revision '+state.revision+'.';
-      await write(state,'draft-pr',{head},()=>api('POST',base(state)+'/pulls',{title:state.brief.github.title,body,head:g.branch,base:g.baseBranch,draft:true}));}
+      const create = options => api('POST',base(state)+'/pulls',{
+        title:state.brief.github.title,head:g.branch,base:g.baseBranch,...options});
+      if (!g.draftsUnavailable)
+        await write(state,'draft-pr',{head},()=>create({body,draft:true}));
+      // Only a definitive plan rejection can open a second, independent
+      // write intent. Unknown outcomes stay with the original intent.
+      if (g.draftsUnavailable)
+        await write(state,'draft-pr',{head,ordinary:true},()=>create({
+          body:'**Work in progress.** Drafts are unavailable. Please wait for CX review and checks.\n\n'+body}));
+    }
   }
   async function advance(state,decision,{role='implementer',localAccept}={}){
     coordinator(state,role);if(!fullSha(decision.head)||decision.head!==git(state.worktree,['rev-parse','HEAD']))throw Error('Coordinator reviewed another head');
@@ -532,7 +585,7 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     localAccept(state,decision,decision.head);waitFor(state,'Publishing reviewed head');save(state);
     await publish(state,decision.head);await reconcile(state);
     if (state.preset?.plan.stopAt === 'draft-pr') {
-      if (!g.pr || !g.snapshot.draft || g.snapshot.head !== decision.head)
+      if (!g.pr || (!g.snapshot.draft && !g.draftsUnavailable) || g.snapshot.head !== decision.head)
         throw Error('Expected a confirmed draft PR at the approved head');
       state.status = 'completed';
       save(state);
@@ -649,4 +702,4 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
   }
   return {initialize,resumeClosure,postDispatchPlan,postBrief,publishRound,postReview,reconcile,reconcileIntent,advance,finish,api,list,requirements};
 }
-module.exports={githubTransport,closureReview,waitFor,pendingRequirements,closingReferences,validateGitHub,createBackend,ghTransport,parseResponse,GitHubError,NoCommitsError};
+module.exports={matchesCheck,githubTransport,closureReview,waitFor,pendingRequirements,closingReferences,validateGitHub,createBackend,ghTransport,parseResponse,GitHubError,NoCommitsError};

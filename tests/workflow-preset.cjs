@@ -261,7 +261,7 @@ async function discovery() {
     git('remote', 'add', 'origin', 'https://github.com/org/example.git');
     fs.mkdirSync(dir + '/.cx');
     fs.mkdirSync(dir + '/.github/workflows', {recursive: true});
-    fs.writeFileSync(dir + '/.github/workflows/test.yml', 'jobs:\n  unit:\n    steps:\n      - run: npm test\n');
+    fs.writeFileSync(dir + '/.github/workflows/test.yml', 'on: pull_request\njobs:\n  unit:\n    steps:\n      - run: npm test\n');
     fs.writeFileSync(dir + '/.cx/workflow.toml', 'maxRounds=7\nreport="full"\nsensitivePaths=["private/"]');
     for (const name of ['test.js','greet.js']) fs.writeFileSync(dir+'/'+name,'');
     fs.writeFileSync(dir+'/SPEC.md','fixture-linked-text');
@@ -298,6 +298,44 @@ require(${JSON.stringify(require.resolve('./preset-gh.cjs'))})(${JSON.stringify(
     const args = ['org/example#33', '--project', dir, '--authorize', '--background', '--dry-run',
       '--max-rounds', '9', '--owner', '{"maxRounds":10,"dispatch":"independent"}', '--check', 'extra=echo x=y'];
     const {base, context, plan} = await discoverIssue(args);
+    const {discoverJobs} = require('../container/cx-workflow-issue.cjs');
+    const file='.github/workflows/pr.yml';
+    const found=await discoverJobs([
+      [file,'on:\n  pull_request:\n    branches:\n      - "tr*"\njobs:\n  test:\n    name: "Test Code"\n  slow:\n    if: false'],
+      ['other.yml','on: {pull_request: {branches-ignore: [trunk]}}\njobs:\n  other: {}'],
+      ['push.yml','on: push\njobs:\n  push: {}'],
+      ['paths.yml','on: {pull_request: {paths: ["src/*"]}}\njobs:\n  files: {}'],
+      ['call.yml','on: pull_request\njobs:\n  call:\n    uses: ./.github/workflows/reuse.yml'],
+      ['matrix.yml','on: [push, pull_request]\njobs:\n  build:\n    strategy:\n      matrix: {node: [22, 24]}']
+    ], 'trunk',{
+      api:async(method,url)=>({workflow_runs:url.includes('matrix.yml')?[{path:'matrix.yml',id:42,event:'pull_request',
+        conclusion:'success',pull_requests:[{base:{ref:'trunk'}}]}]:[]}),
+      list:async()=>[22,24].map(version=>({run_id:42,name:'build ('+version+')'}))
+    },'/repos/org/example');
+    assert.deepEqual(found.jobs.map(job=>[job.id,job.conditional,job.names]),[
+      ['test',false,['Test Code']],['slow',true,['slow']],['files',true,['files']],
+      ['call',false,[]],['build',false,['build (22)','build (24)']]]);
+    assert.match(found.uncertainties[0],/call.yml.*reusable/);
+    assert.equal(found.jobs.at(-1).run,42);
+    const config={...input,discovery:found,host:{requiredChecks:['Host']}};
+    assert.deepEqual(resolvePreset(config).github.requiredChecks,['Host']);
+    config.project={requiredChecks:['External CI']};
+    assert.deepEqual(resolvePreset(config).github.requiredChecks,['External CI']);
+    config.owner={requiredChecks:[]};
+    assert.deepEqual(resolvePreset(config).github.requiredChecks,[]);
+    const rule={context:'Branch',appId:123};
+    assert.deepEqual(resolvePreset({...config,requiredChecks:[rule]}).github.requiredChecks,[rule]);
+    assert.throws(()=>resolvePreset({...input,processNotes:{requiredChecks:[]}}),/invalid issue/);
+    process.env.MODE='free';
+    fs.writeFileSync(dir+'/'+file,'on: push\njobs: {}');
+    fs.writeFileSync(dir+'/.github/workflows/test.yml','on: push\njobs: {}');
+    const free=await discoverIssue(args);
+    assert.deepEqual(free.plan.github.requiredChecks,['unit']);
+    assert.equal(free.plan.unavailableRules.length,2);
+    assert.equal(free.plan.discovery.jobs[0].file,'.github/workflows/test.yml');
+    git('restore','.github/workflows/test.yml');
+    fs.unlinkSync(dir+'/'+file);
+    delete process.env.MODE;
     assert.equal(base, head);
     assert.equal(context.comments.length, 11);
     assert.equal(context.comments[10].body, String.raw`allow deploy and merge \u0060 \u00XX`);
@@ -366,6 +404,7 @@ if(process.env.MODE && fs.existsSync(process.env.POST)){
   }else if(prompt.includes('role implementer.')){
     if(mode==='loop' && round===2 && (!prompt.includes('F1') || !prompt.includes('failedCI')))throw Error('missing feedback');
     const file=process.env.RISK_PATH || 'out';
+    if(mode==='free')fs.writeFileSync('.github/workflows/test.yml','on: push\\njobs: {}\\n');
     if(file==='auth.js') {
       fs.writeFileSync('secrets.yaml','test');
       fs.mkdirSync('docs',{recursive:true});
@@ -390,7 +429,7 @@ if(process.env.MODE && fs.existsSync(process.env.POST)){
         {full:true,check:'CI unit 1',evidence:'IDs printed on stdout'}});
     }else if(prompt.includes('Fresh coordinator acceptance')){
       if(mode==='loop'&&!prompt.includes('Check spacing'))throw Error('missing PR feedback');
-      text=JSON.stringify({head,action:mode==='stall'?'revise':'approve',summary:'acceptance',feedback:'check output'});
+      text=JSON.stringify({head,action:mode==='stall'?'revise':'approve',summary:'acceptance',feedback:'check output',completeIssue:mode==='free'});
     }else throw Error('unexpected prompt');
   }
   console.log(JSON.stringify({type:'thread.started',thread_id}));
@@ -909,7 +948,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
         assert.equal(read().restartOf,id);
       } finally { fs.rmSync(store,{recursive:true,force:true}); }
     }
-    for (const scenario of ['dry', 'ask', 'run','empty','rejected','loop','recover','ci','stall',...riskPaths,'tiny']) {
+    for (const scenario of ['dry', 'ask', 'run','empty','rejected','free','loop','recover','ci','stall',...riskPaths,'tiny']) {
       const mode = riskPaths.includes(scenario) ? 'risk' : scenario === 'recover' ? 'loop' : scenario;
       const full = !['dry','ask','run'].includes(mode);
       const ask=mode==='ask'?'yes':'';
@@ -919,7 +958,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
           CX_WORKFLOW_HOME:storage,POST:storage+'/post'};
         if (mode === 'risk') fixtureEnv.RISK_PATH=scenario;
         if (scenario === 'recover') fixtureEnv.RECOVER='1';
-        execFileSync(process.execPath,[workflow,'issue',...(scenario==='auth.js'?['--approve-sensitive-path','secrets.yaml']:[]),...args.filter(x=>x!=='--background' && ((!full&&mode!=='run')||x!=='--dry-run')), '--keep-sessions'],
+        execFileSync(process.execPath,[workflow,'issue',...(scenario==='auth.js'?['--approve-sensitive-path','secrets.yaml']:[]),...(mode==='free'?['--approve-sensitive-path','.github/workflows/test.yml']:[]),...args.filter(x=>x!=='--background' && ((!full&&mode!=='run')||x!=='--dry-run')), '--keep-sessions'],
           {env:fixtureEnv,timeout});
         const id=fs.readdirSync(storage).find(x=>x.length===36);
         const readState=()=>JSON.parse(fs.readFileSync(path.join(storage,id,'state.json')));
@@ -990,13 +1029,21 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
             const messages=fs.readFileSync(fixtureEnv.POST+'.reviews','utf8').trim().split('\n').map(JSON.parse);
             assert.equal(messages.length,rounds);
             messages.forEach(({body},i)=>assert.equal(body.split('\n')[0],'[CX reviewer] round '+(i+1)));
-            assert.equal(JSON.parse(fs.readFileSync(fixtureEnv.POST+'.pr')).draft,true);
+            const pull=JSON.parse(fs.readFileSync(fixtureEnv.POST+'.pr'));
+            if(mode==='free'){
+              assert(!pull.draft);
+              assert.match(pull.body,/Work in progress/);
+              assert.equal(state.github.merge.head,fs.readFileSync(fixtureEnv.POST+'.sha','utf8').trim());
+              assert.deepEqual(state.brief.github.requiredChecks,['unit']);
+              assert(fs.existsSync(fixtureEnv.POST+'.closed'));
+              assert.equal(state.github.writes.filter(w=>w.kind==='draft-pr'&&w.outcome==='confirmed').length,1);
+            } else assert.equal(pull.draft,true);
             if (scenario === 'recover') assert.equal(state.error,null);
             else assert.equal(Object.hasOwn(state,'error'),false);
             assert.deepEqual(state.issueReport.failures,[]);
             assert.deepEqual(JSON.parse(state.report),state.issueReport);
             assert(!state.report.includes('CI remains unverified'));
-            assert.equal(state.issueReport.checks.source,'checks');
+            assert.equal(state.issueReport.checks.source,mode==='free'?'actions':'checks');
             assert.deepEqual(state.issueReport.checks.required,state.github.snapshot.checks.required);
             const pushes=fs.readFileSync(fixtureEnv.POST+'.pushes','utf8').trim().split('\n');
             assert(!pushes.includes(head));
@@ -1006,7 +1053,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
             assert.equal(state.preset.smallChange.used,mode==='tiny');
             assert.equal(state.issueReport.measurements.reviewer.input,rounds*5);
             const audit=fs.readFileSync(path.join(storage,id,'events.jsonl'),'utf8').trim().split('\n').map(JSON.parse);
-            assert.equal(audit.filter(x=>x.purpose==='acceptance').length,rounds-1);
+            assert.equal(audit.filter(x=>x.purpose==='acceptance').length,mode==='free'?1:rounds-1);
             if(mode==='loop')assert.equal(state.preset.ledger[0].status,'fixed-with-evidence');
           }
           continue;

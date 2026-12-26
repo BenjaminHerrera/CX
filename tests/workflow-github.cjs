@@ -17,15 +17,17 @@ function fixture({existing=true,head=a,requestMerge,checkpoint,localGit}={}){
   if(method!=='GET')assert(world.saves.at(-1).github.intent,'write must be durable before transport');
   if(method==='GET'){
    if(pathname.endsWith('/git/ref/heads/'+encodeURIComponent(state.brief.github.branch)))return world.remote?response(200,{object:{sha:world.remote}}):response(404,{});
+   if(world.free && (pathname.endsWith('/branches/main/protection')||pathname.endsWith('/rules/branches/main')))
+    return response(403,{message:'Make this repository public to enable this feature.'});
    if(pathname.endsWith('/branches/main/protection'))return response(200,{required_pull_request_reviews:{required_approving_review_count:world.approvals},required_status_checks:{checks:[{context:'ci',app_id:world.requiredApp}]}});
    if(pathname.endsWith('/rules/branches/main'))return response(200,[{type:'required_status_checks',parameters:{required_status_checks:[{context:'ci',integration_id:world.requiredApp}]}},...(world.queue?[{type:'merge_queue'}]:[])]);
    if(pathname==='/repos/owner/repo')return response(200,{default_branch:'main'});
    if(pathname.endsWith('/branches/main'))return response(200,{name:'main',commit:{sha:world.tip||b},protected:true});
    if(pathname.endsWith('/status'))return response(200,{sha:world.remote,state:'success'});
-   if(pathname.endsWith('/statuses'))return response(200,[]);
+   if(pathname.endsWith('/statuses'))return response(200,world.statuses||[]);
    if(pathname.endsWith('/check-runs')&&world.denied)return response(403,{});
    if(pathname.endsWith('/actions/runs/51/jobs'))return response(200,{jobs:[{id:201,name:'ci',head_sha:world.remote,run_id:51,status:'completed',conclusion:'success'}]});
-   if(pathname.endsWith('/actions/runs/50/jobs'))return response(200,{jobs:[{id:101,name:'ci',head_sha:world.remote,run_id:50,status:'completed',conclusion:'success',...world.job}]});
+   if(pathname.endsWith('/actions/runs/50/jobs'))return response(200,{jobs:[{id:101,name:'ci',head_sha:world.remote,run_id:50,status:'completed',conclusion:'success',...world.job},...(world.extraJobs||[])]});
    if(pathname.endsWith('/check-runs'))return response(200,{check_runs:[{id:100,name:'ci',app:{id:world.checkApp},head_sha:world.remote,status:world.checkStatus,conclusion:world.checkConclusion,started_at:'2026-01-01T00:00:00Z'}]});
    if(pathname.endsWith('/actions/runs'))return response(200,{workflow_runs:[...(world.withPush?[{id:51,workflow_id:1,event:"push",head_sha:world.remote,status:"completed",conclusion:"success"}]:[]),{id:50,workflow_id:1,event:world.event||"pull_request",run_attempt:world.attempt,head_sha:world.remote,status:world.runStatus,conclusion:world.runConclusion}]});
    if(pathname.endsWith('/pulls/'+(state.brief.github.pr||7)))return response(200,{number:state.brief.github.pr||7,node_id:'PR_fixture',html_url:'https://github.com/owner/repo/pull/'+(state.brief.github.pr||7),head:{sha:world.prHeads?.shift()??world.remote,ref:state.brief.github.branch,repo:{full_name:'owner/repo'}},base:{ref:'main',sha:world.merged?(world.commit||c):(world.prBase||b)},body:world.body,title:world.title,draft:world.draft,state:world.merged?'closed':'open',merged:world.merged,merge_commit_sha:world.merged?(world.commit||c):null,mergeable_state:world.mergeable??(world.strict && (world.tip||b)!==(world.includesTip||world.prBase||b)?'behind':'clean')});
@@ -35,7 +37,9 @@ function fixture({existing=true,head=a,requestMerge,checkpoint,localGit}={}){
    if(pathname.endsWith('/issues/7/comments'))return response(200,world.feedback);
    if(pathname.endsWith('/comments')||pathname.endsWith('/reviews'))return response(200,[]);
   }else{
-   if(pathname.endsWith('/pulls')){world.pr=true;world.body=body.body;world.draft=true;if(world.throwPR)throw Error('lost PR response');return response(201,{number:7});}
+   if(pathname.endsWith('/pulls')&&world.free&&body.draft)
+    return response(422,{message:'Draft pull requests are not available for private repositories.'});
+   if(pathname.endsWith('/pulls')){world.pr=true;world.body=body.body;world.draft=!!body.draft;if(world.throwPR)throw Error('lost PR response');return response(201,{number:7});}
    if(pathname==='graphql'){world.draft=false;return response(200,{data:{markPullRequestReadyForReview:{pullRequest:{id:'PR_fixture',isDraft:false}}}});}
    if(pathname.endsWith('/merge-async')){assert.equal(body.sha,world.local);assert.equal(body.bypass_rules,false);assert.equal(body.merge_action,'direct_merge');if(world.async==='immediate')world.merged=true;if(world.lateMergeFeedback)world.feedback=[{id:999,body:'New finding after merge confirmation',updated_at:'late'}];if(world.lateMergeCheck)world.checkConclusion='failure';if(world.throwMerge)throw Error('lost response');return response(202,{status:world.merged?'merged':'pending',details:{uuid}});}
    if(pathname.endsWith('/issues/25')){world.issueClosed=true;return response(200,{state:'closed'});}
@@ -765,6 +769,72 @@ function actionsFixture(){
  f.world.denied=true;
  return f;
 }
+await test('Free plan checks wait for late jobs, honor conditions and verify commit statuses',async()=>{
+ const {failedRequired}=require('../container/cx-workflow');
+ const f=fixture();
+ Object.assign(f.world,{free:true,denied:true,statuses:[{context:'external',state:'success',id:7}]});
+ f.state.brief.github.requiredChecks=['ci','external','sometimes'];
+ f.state.preset={plan:{discovery:{jobs:[{names:['sometimes'],conditional:true}]}}};
+ const read=async()=> (await f.backend.reconcile(f.state)).checks;
+ f.world.job={name:'not-ci'};
+ let checks=await read();
+ assert(!checks.successful);
+ assert.deepEqual(checks.missing.map(row=>row.context),['ci']);
+ assert.equal(await f.approve(),false);
+ assert.match(f.state.waitReason,/check ci/);
+ for(const conclusion of ['skipped','cancelled','neutral','failure']){
+   f.world.job={conclusion};
+   checks=await read();
+   assert(!checks.successful);
+   assert.equal(failedRequired({},checks).failures[0].conclusion,conclusion);
+ }
+ f.world.job={};
+ assert((await read()).successful);
+ f.world.statuses[0].state='failure';
+ assert.equal(failedRequired({},await read()).failures[0].name,'external');
+ f.world.statuses[0].state='success';
+ for(const [status,conclusion,success] of [['completed','skipped',true],['in_progress',null,false],
+     ['completed','failure',false],['completed','success',true]]){
+   f.world.extraJobs=[{id:102,run_id:50,head_sha:a,name:'sometimes',status,conclusion}];
+   checks=await read();
+   assert.equal(checks.successful,success);
+   assert.equal(failedRequired({},checks).failures.length,conclusion==='failure'?1:0);
+ }
+ f.state.brief.github.requiredChecks=[];
+ f.world.runStatus='queued';
+ assert(!(await read()).successful);
+ f.world.runStatus='completed';
+ assert((await read()).successful);
+ f.world.free=false;
+ f.world.requiredApp=15368;
+ f.world.statuses=[{context:'ci',state:'success'}];
+ f.world.job={name:'other'};
+ assert(!(await read()).successful);
+});
+await test('only plan-specific branch refusals and unavailable drafts allow continuation',async()=>{
+ const denied=fixture();
+ denied.world.fail={path:'/rules/branches/',status:403,body:{message:'Resource not accessible'}};
+ await assert.rejects(denied.backend.reconcile(denied.state),/branch-rules read rejected .*Metadata: read/);
+ for(const interrupted of [false,true]){
+   const f=fixture({existing:false});
+   Object.assign(f.world,{free:true,throwPR:interrupted,denied:true});
+   f.state.preset={plan:{stopAt:'draft-pr'}};
+   f.state.brief.github.requiredChecks=['ci'];
+   await f.backend.reconcile(f.state);
+   if(interrupted){
+     await assert.rejects(f.approve(),/outcome unknown/);
+     assert(f.state.github.intent.payload.ordinary);
+     assert(await f.backend.reconcileIntent(f.state));
+     await f.backend.reconcile(f.state);
+     f.consume();
+   }
+   assert(await f.approve());
+   assert.equal(f.state.status,'completed');
+   assert(!f.world.draft);
+   assert.match(f.world.body,/Work in progress/);
+   assert.deepEqual(f.world.requests.filter(row=>row.method==='POST').map(row=>row.body.draft),[true,undefined]);
+ }
+});
 await test('Checks success uses no jobs and Actions fallback records the source through merge',async()=>{
  const f=actionsFixture();
  f.world.denied=false;

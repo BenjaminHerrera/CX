@@ -2,6 +2,14 @@
 
 # 📜 Changelog
 
+<a id="unreleased"></a>
+
+## 🔄 Unreleased
+
+- Run [issue workflows](docs/WORKFLOWS.md) in private repositories on GitHub
+  Free with a fine-grained token. CX discovers pull request jobs, accepts a
+  `requiredChecks` list and opens a work-in-progress PR if drafts are unavailable.
+
 <a id="251"></a>
 
 ## 🔄 2.5.1 — 2026-12-26
