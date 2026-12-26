@@ -370,6 +370,47 @@ and the last change did not come from Discord. `Take over` ends only terminals t
 surely have the conversation, or the only possible one. These notes are optional: if
 CX cannot write them, sessions work as before.
 
+**Computer activity.** Every five seconds the host checks open conversation
+channels in allowed projects. It checks the project against the conversation
+record and excludes workflow-owned IDs. Per-channel locks serialize delivery
+with catch-up and takeover. The reader runs off the event loop, opens a unique
+native JSONL file without following links, and checks the Claude session ID or
+Codex rollout header. An unchanged file needs only a metadata check. The first
+read checks the Codex header where applicable and searches backward in 4 MiB
+windows past tool output until it finds spoken messages. For Codex it also
+checks back to the last user message or turn boundary for unanswered questions
+that may precede newer commentary. Later reads start at
+the last complete line and process appends in order, skipping records over
+4 MiB in bounded chunks. This path starts no container and writes no history.
+
+The reader accepts finished Claude messages and Codex `item_completed` events
+for `UserMessage` and `AgentMessage`. It ignores raw model messages, partial
+lines, deltas and tool output. Codex acknowledges `request_user_input_async`
+before the answer. The reader matches the question to its agent message by
+call ID and waits for a user message or turn boundary to mark it resolved.
+The bot updates the activity time at most once a minute per channel.
+It redacts text before queuing it and sends no
+answer controls. Only a newly recorded open question can notify. Before
+retrying an alert the bot checks for a recorded answer or a closed session.
+If a Codex alert never arrived and the question has since closed, the completed
+agent message appears silently in its place.
+The private channel state keeps the activity post ID, file position, message and question
+identities and outstanding posts with their Discord nonces. Earlier pages use
+the first displayed record as an anchor, even across a terminal resume.
+For a burst of new messages, paging stops at the previous read position.
+Live **Load earlier** requests use the same channel lock and delivery queue.
+The bot keeps up to 1,000 message receipts per active conversation, including
+those pages, to skip copies when checking saved history.
+A full page of mirrored messages can still have deferred records before it,
+so saved history remains accessible through **Load earlier**. On exit or
+takeover, saved history fills gaps using message IDs and, for generated Codex
+IDs, one matching text fingerprint per delivered message. When a channel opens
+during a terminal session, the bot queues the header, status and history together
+before posting. For a launch without a conversation ID, the bot checks that
+the native history file changed during the launch and after any Discord work.
+The channel can open after that change. For Codex it reconciles the last 20 saved messages on exit or
+takeover, even if their turn started before the channel opened.
+
 **Handoffs.** For an exact host-selected conversation, `bin/cx_handoff.py`
 stages a private launch record under `data/conversations/`. The launcher
 publishes it under the lock. The agent, ID, account, project, launcher PID,

@@ -2146,6 +2146,746 @@ else:
         self.assertLess(shown, texts.index('Echo: and now?'))
         self.assertFalse(any(t.endswith('\nold') for t in texts))
 
+    async def poll_computer(self, bot):
+        # A concurrent menu refresh can already own a channel. The foreground
+        # poll skips it, so wait for that check too before inspecting delivery.
+        await bot.look_for_work()
+        await self.until(lambda: not any(lock.locked() for lock in bot.catching.values()))
+
+    async def computer_channel(self, bot, agent, identity, exact=True):
+        channel, _ = await bot.open_channel(agent, str(self.project), 'work', identity=identity)
+        terminal = ConversationFile(self.data, agent, identity)
+        if exact:
+            terminal.acquire('terminal', self.project, 'work')
+            self.addCleanup(terminal.release)
+        else:
+            terminal.note(str(self.project), 'work')
+        root = self.data / 'history' / agent
+        path = (root / 'sessions/2026/12/24' / f'rollout-{identity}.jsonl' if agent == 'codex'
+                else root / 'projects/-workspace' / f'{identity}.jsonl')
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.launch(conversation=identity if exact else None, agent=agent)
+        return channel, path, terminal
+
+    def claude_record(self, key, content, role='user', stop='end_turn'):
+        return json.dumps(dict(type=role, uuid=str(key), sessionId=self.ONE,
+                               timestamp=module.datetime.datetime.now(module.datetime.timezone.utc).isoformat(),
+                               message=dict(role=role, content=content, stop_reason=stop))) + '\n'
+
+    async def test_earlier_stops_at_previous_delivery(self):
+        bot = await self.begin()
+        channel, path, _ = await self.computer_channel(bot, 'claude', self.ONE)
+        path.write_text(self.claude_record('start', 'already shown'))
+        await bot.look_for_work()
+        with path.open('a') as stream:
+            stream.writelines(self.claude_record(i, f'prompt {i}.') for i in range(21))
+        await bot.look_for_work()
+        self.tap(channel, 'Continued on your computer', 'Load earlier')
+        await self.until(lambda: 'prompt 0.' in str(self.discord.texts(channel)))
+        words = '\n'.join(self.discord.texts(channel))
+        self.assertEqual(words.count('already shown'), 1)
+        for i in range(21):
+            self.assertEqual(words.count(f'prompt {i}.'), 1)
+
+    async def test_first_poll_skips_tool_only_tail(self):
+        bot = await self.begin()
+        channel, path, _ = await self.computer_channel(bot, 'claude', self.ONE)
+        tool = [dict(type='tool_result', content='hidden' + 'x' * 1024**2)]
+        path.write_text(self.claude_record('p', 'original prompt') +
+                        self.claude_record('a', 'original reply', 'assistant') +
+                        ''.join(self.claude_record(i, tool) for i in range(6)))
+        await bot.look_for_work()
+        with path.open('a') as stream:
+            stream.write(self.claude_record('next', 'next prompt'))
+        await bot.look_for_work()
+        words = '\n'.join(self.discord.texts(channel))
+        for phrase in ('original prompt', 'original reply', 'next prompt'):
+            self.assertEqual(words.count(phrase), 1)
+        self.assertNotIn('hidden', words)
+
+    async def test_earlier_skips_windows_of_tool_output(self):
+        bot = await self.begin()
+        channel, path, _ = await self.computer_channel(bot, 'claude', self.ONE)
+        tool = [dict(type='tool_result', content='hidden' + 'x' * 1024**2)]
+        path.write_text(self.claude_record('p', 'original prompt') +
+                        ''.join(self.claude_record(i, tool) for i in range(6)) +
+                        self.claude_record('a', 'final reply', 'assistant'))
+        await bot.look_for_work()
+        self.assertNotIn('original prompt', str(self.discord.texts(channel)))
+        self.tap(channel, 'Continued on your computer', 'Load earlier')
+        await self.until(lambda: 'original prompt' in str(self.discord.texts(channel)))
+        self.assertNotIn('hidden', str(self.discord.texts(channel)))
+
+    async def test_computer_activity_edits_once_a_minute(self):
+        bot = await self.begin()
+        channel, path, _ = await self.computer_channel(bot, 'claude', self.ONE)
+        start = int(time.time())
+        with mock.patch.object(bot, 'edit', wraps=bot.edit) as edit:
+            for i in range(4):
+                with path.open('a') as stream:
+                    stream.write(self.claude_record(i, f'prompt {i}'))
+                os.utime(path, (start + 5*i, start + 5*i))
+                await bot.look_for_work()
+            self.assertEqual(edit.await_count, 1)
+            card = self.find(channel, 'Last activity')
+            self.assertIn(f'<t:{start + 5}:R>', card['content'])
+            bot.store.state['channels'][channel]['computer']['edited'] -= 61
+            await bot.look_for_work()
+            self.assertEqual(edit.await_count, 2)
+            self.assertIn(f'<t:{start + 15}:R>', card['content'])
+
+    async def test_large_tool_append_preserves_surrounding_messages(self):
+        bot = await self.begin()
+        channel, path, _ = await self.computer_channel(bot, 'claude', self.ONE)
+        path.write_text(self.claude_record('start', 'ready'))
+        await bot.look_for_work()
+        with path.open('a') as stream:
+            stream.write(self.claude_record('p', 'before tool'))
+            stream.write(self.claude_record('tool', [dict(type='tool_result', content='hidden' + 'x' * module.WINDOW)]))
+            stream.write(self.claude_record('a', 'after tool', 'assistant'))
+        await bot.look_for_work()
+        await bot.look_for_work()
+        words = '\n'.join(self.discord.texts(channel))
+        self.assertNotIn('hidden', words)
+        self.assertEqual(words.count('before tool'), 1)
+        self.assertEqual(words.count('after tool'), 1)
+        self.assertLess(words.index('before tool'), words.index('after tool'))
+
+    async def test_live_load_earlier_is_remembered_on_exit(self):
+        bot = await self.begin()
+        channel, path, terminal = await self.computer_channel(bot, 'claude', self.ONE)
+        at = time.time()
+        path.write_text(''.join(self.claude_record(i, f'prompt {i}.') for i in range(21)))
+        await bot.look_for_work()
+        self.tap(channel, 'Continued on your computer', 'Load earlier')
+        await self.until(lambda: 'prompt 0.' in str(self.discord.texts(channel)))
+        # Discord can show the box before the bot releases the paging lock.
+        await self.until(lambda: not bot.catching[channel].locked())
+        launch = next(item for item in conversation.launches(self.data / 'conversations') if item['conversation'] == self.ONE)
+        self.launch(launch['pid'], launch['started'], int(time.time()), conversation=self.ONE)
+        terminal.release()
+        (self.home / 'messages.json').write_text(json.dumps([
+            dict(id=str(i), role='user', text=f'prompt {i}.', at=at) for i in range(21)]))
+        await self.poll_computer(bot)
+        self.assertEqual(str(self.discord.texts(channel)).count('Continued on your computer'), 1)
+        action = self.tap(channel, 'Check saved history', 'Load earlier')
+        replies = await self.until(lambda: self.discord.followups.get('t' + action))
+        self.assertEqual(replies[0]['content'], 'No new messages on this page.')
+        words = '\n'.join(self.discord.texts(channel))
+        for i in range(21):
+            self.assertEqual(words.count(f'prompt {i}.'), 1)
+
+    async def test_earlier_after_exit_skips_previous_live_page(self):
+        bot = await self.begin()
+        channel, path, terminal = await self.computer_channel(bot, 'claude', self.ONE)
+        at = time.time()
+        path.write_text(self.claude_record('pending', 'deferred', 'assistant', None) +
+                        self.claude_record(0, 'prompt 0.'))
+        await bot.look_for_work()
+        with path.open('a') as stream:
+            stream.writelines(self.claude_record(i, f'prompt {i}.') for i in range(1, 21))
+        await bot.look_for_work()
+        launch = next(item for item in conversation.launches(self.data / 'conversations') if item['conversation'] == self.ONE)
+        self.launch(launch['pid'], launch['started'], int(time.time()), conversation=self.ONE)
+        terminal.release()
+        (self.home / 'messages.json').write_text(json.dumps([
+            dict(id='pending', role='assistant', text='deferred', at=at),
+            *[dict(id=str(i), role='user', text=f'prompt {i}.', at=at) for i in range(21)]]))
+        await bot.look_for_work()
+        self.assertFalse(self.find(channel, 'Continued on your computer'))
+        self.tap(channel, 'Check saved history', 'Load earlier')
+        await self.until(lambda: 'deferred' in str(self.discord.texts(channel)))
+        words = '\n'.join(self.discord.texts(channel))
+        for i in range(21):
+            self.assertEqual(words.count(f'prompt {i}.'), 1)
+
+    async def test_deferred_history_before_a_full_page_on_exit(self):
+        bot = await self.begin()
+        channel, path, terminal = await self.computer_channel(bot, 'claude', self.ONE)
+        at = time.time()
+        path.write_text(self.claude_record('pending', 'deferred', 'assistant', None) +
+                        ''.join(self.claude_record(i, f'prompt {i}.') for i in range(20)))
+        await bot.look_for_work()
+        self.assertNotIn('deferred', str(self.discord.texts(channel)))
+        launch = next(item for item in conversation.launches(self.data / 'conversations') if item['conversation'] == self.ONE)
+        self.launch(launch['pid'], launch['started'], int(time.time()), conversation=self.ONE)
+        terminal.release()
+        (self.home / 'messages.json').write_text(json.dumps([
+            dict(id='pending', role='assistant', text='deferred', at=at),
+            *[dict(id=str(i), role='user', text=f'prompt {i}.', at=at) for i in range(20)]]))
+        await bot.look_for_work()
+        self.assertFalse(self.find(channel, 'Continued on your computer'))
+        self.tap(channel, 'Check saved history', 'Load earlier')
+        await self.until(lambda: 'deferred' in str(self.discord.texts(channel)))
+        words = '\n'.join(self.discord.texts(channel))
+        self.assertEqual(words.count('deferred'), 1)
+        for i in range(20):
+            self.assertEqual(words.count(f'prompt {i}.'), 1)
+
+    async def test_saved_history_button_after_terminal_resumes(self):
+        bot = await self.begin()
+        channel, _ = await bot.open_channel('claude', str(self.project), 'work', identity=self.ONE)
+        lines = [self.claude_record(i, f'prompt {i}.') for i in range(21)]
+        (self.home / 'messages.json').write_text(json.dumps([
+            dict(id=str(i), role='user', text=f'prompt {i}.',
+                 at=module.datetime.datetime.fromisoformat(json.loads(line)['timestamp']).timestamp())
+            for i, line in enumerate(lines)]))
+        await bot.show_history(channel, 0, opening=True)
+        terminal = self.known(self.ONE)
+        self.addCleanup(terminal.release)
+        path = self.data / 'history/claude/projects/-workspace' / f'{self.ONE}.jsonl'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(''.join(lines) + self.claude_record(21, 'new prompt'))
+        self.tap(channel, 'The last 20 messages', 'Load earlier')
+        await self.until(lambda: 'prompt 0.' in str(self.discord.texts(channel)))
+        words = '\n'.join(self.discord.texts(channel))
+        for i in range(21):
+            self.assertEqual(words.count(f'prompt {i}.'), 1)
+
+    async def test_question_completion_and_answer_during_outage(self):
+        bot = await self.begin()
+        channel, path, _ = await self.computer_channel(bot, 'claude', self.ONE)
+        ask = [dict(type='tool_use', name='AskUserQuestion', id='q', input=dict(questions=[dict(question='Ready?')]))]
+        path.write_text(self.claude_record('ask', ask, 'assistant', None))
+        await bot.look_for_work()
+        self.assertNotIn('Ready?', str(self.discord.texts(channel)))
+        with path.open('a') as stream:
+            stream.write(self.claude_record('ask', ask, 'assistant', 'tool_use'))
+        with mock.patch.object(bot, 'post', side_effect=ConnectionError('offline')):
+            await bot.look_for_work()
+        self.assertTrue(bot.store.state['channels'][channel]['copies'][0]['question'])
+        with path.open('a') as stream:
+            stream.write(self.claude_record('answer', [dict(type='tool_result', tool_use_id='q', content='yes')]))
+            stream.write(self.claude_record('next', 'continued work', 'assistant'))
+        bot.postponed.clear()
+        await bot.look_for_work()
+        self.assertNotIn('Ready?', str(self.discord.texts(channel)))
+        self.assertIn('continued work', str(self.discord.texts(channel)))
+
+    async def test_follow_claude_through_restart_and_takeover(self):
+        bot = await self.begin()
+        channel, path, terminal = await self.computer_channel(bot, 'claude', self.ONE)
+        at = time.time()
+        stamp = module.datetime.datetime.fromtimestamp(at, module.datetime.timezone.utc).isoformat()
+
+        def line(key, role, content, **extra):
+            return json.dumps(dict(dict(type=role, sessionId=self.ONE, uuid=key, timestamp=stamp,
+                                        message=dict(role=role, content=content, stop_reason='end_turn')), **extra)) + '\n'
+
+        path.write_text(line('p', 'user', 'desk prompt') + line('t', 'user', [dict(type='tool_result', content='hidden')]) +
+                        line('z', 'assistant', 'hidden', sessionId=self.TWO) + line('s', 'assistant', 'hidden', isSidechain=True) +
+                        line('m', 'user', 'hidden', isMeta=True) + line('bad', 'assistant', 'hidden', partial=True) +
+                        line('u', 'assistant', '', message=dict(content='hidden', stop_reason=None)) +
+                        line('a', 'assistant', [dict(type='text', text='desk reply ' + SECRET), dict(type='thinking', thinking='hidden')]) +
+                        line('q', 'assistant', [dict(type='tool_use', name='AskUserQuestion', id='ask',
+                                                     input=dict(questions=[dict(question='Which test? ' + SECRET)]))]))
+        await bot.look_for_work()
+        card = self.find(channel, 'Last activity')
+        self.assertTrue(card['flags'] & module.SILENT)
+        question = self.find(channel, 'Which test?')
+        self.assertIn('Take over', question['content'])
+        self.assertFalse(question['flags'] & module.SILENT)
+        self.assertFalse(question['components'])
+        boxes = [m for m in self.discord.messages[channel] if m.get('embeds')]
+        self.assertTrue(all(m['flags'] & module.SILENT and m['embeds'][0]['color'] == module.GREY for m in boxes))
+        self.assertNotIn('hidden', str(boxes))
+        self.assertNotIn(SECRET, str(self.discord.messages[channel]))
+        self.assertTrue(terminal.locked())
+        self.assertFalse(self.lines('prompts'))
+        self.rows(dict(id=self.ONE, name='Desk'))
+        await self.end(bot, crash=True)
+        bot = await self.begin()
+        # Let the restart scan finish before simulating the next file update.
+        await self.until(lambda: bot.rows and channel in bot.catching and not bot.catching[channel].locked())
+        with path.open('a') as stream:
+            stream.write(line('a2', 'assistant', 'after restart'))
+        os.utime(path, (at + 4, at + 4))
+        await bot.look_for_work()
+        await self.until(lambda: 'after restart' in str(self.discord.texts(channel)))
+        self.assertIn(f'<t:{int(at + 4)}:R>', card['content'])
+        self.assertEqual(sum('Last activity' in t for t in self.discord.texts(channel)), 1)
+        self.discord.write(channel, 'from the phone')
+        await self.until(lambda: self.find(channel, 'is open on your computer'))
+        self.assertFalse(self.lines('prompts'))
+
+        def stop(pid, started):
+            self.launch(pid, started, int(time.time()), conversation=self.ONE)
+            terminal.release()
+        bot.end_terminal = stop
+        (self.home / 'messages.json').write_text(json.dumps([
+            dict(id='p', role='user', text='desk prompt', at=at), dict(id='a', role='assistant', text='desk reply ' + SECRET, at=at),
+            dict(id='a2', role='assistant', text='after restart', at=at), dict(id='a3', role='assistant', text='last words', at=at)]))
+        self.tap(channel, 'is open on your computer', 'Take over')
+        await self.until(lambda: 'Echo: from the phone' in self.discord.texts(channel))
+        self.assertIn('session ended', card['content'])
+        await self.quiet(bot, channel)
+        await bot.release('claude', self.ONE)
+        terminal.acquire('terminal', self.project, 'work')
+        self.launch(conversation=self.ONE)
+        stamp = module.datetime.datetime.now(module.datetime.timezone.utc).isoformat()
+        with path.open('a') as stream:
+            stream.write(line('result', 'user', [dict(type='tool_result', tool_use_id='ask', content='hidden')]))
+            stream.write(line('new', 'user', 'back at the desk'))
+        await bot.look_for_work()
+        words = '\n'.join(self.discord.texts(channel))
+        for phrase in ('desk prompt', 'desk reply', 'after restart', 'Which test?', 'last words', 'back at the desk'):
+            self.assertEqual(words.count(phrase), 1, words)
+        self.assertLess(words.index('desk prompt'), words.index('desk reply'))
+        self.assertEqual([p['prompt'] for p in self.lines('prompts')], ['from the phone'])
+
+    def codex_item(self, kind, key, words, **extra):
+        content = dict(type='text', text=words, text_elements=[]) if kind == 'UserMessage' else dict(type='Text', text=words)
+        item = dict(type=kind, id=key, content=[content], **extra)
+        return json.dumps(dict(timestamp=module.datetime.datetime.now(module.datetime.timezone.utc).isoformat(),
+                               type='event_msg', payload=dict(type='item_completed', thread_id=self.TWO,
+                                                              turn_id='turn', item=item))) + '\n'
+
+    def codex_ask(self):
+        args = json.dumps(dict(questions=[dict(title='Proceed?', options=['Mango', 'Plum'])]))
+        return ''.join(json.dumps(dict(type='response_item', timestamp=module.datetime.datetime.now(
+            module.datetime.timezone.utc).isoformat(), payload=payload)) + '\n' for payload in (
+                dict(type='function_call', name='request_user_input_async', call_id='ask', arguments=args),
+                dict(type='function_call_output', call_id='ask', output='{"accepted":true}')))
+
+    async def test_new_launch_leaves_older_conversation_idle(self):
+        bot = await self.begin()
+        channel, path, _ = await self.computer_channel(bot, 'codex', self.TWO, exact=False)
+        await bot.forget(channel)
+        path.write_text(json.dumps(dict(type='session_meta', payload=dict(id=self.TWO))) + '\n' +
+                        self.codex_item('UserMessage', 'start', 'older work') + self.codex_ask())
+        old = time.time() - 600
+        os.utime(path, (old, old))
+        item = dict(agent='codex', id=self.TWO, name='Older', titled=True)
+        channel = await bot.revive(item, str(self.project), 'work')
+        await self.poll_computer(bot)
+        self.assertIn('older work', str(self.discord.texts(channel)))
+        self.assertFalse(self.find(channel, 'Open on your computer'))
+        self.assertFalse(self.find(channel, 'Proceed?'))
+
+    async def test_second_terminal_does_not_keep_first_status_open(self):
+        bot = await self.begin()
+        for agent, identity in (('claude', self.ONE), ('codex', self.TWO)):
+            with self.subTest(agent=agent):
+                channel, path, terminal = await self.computer_channel(bot, agent, identity)
+                if agent == 'codex':
+                    path.write_text(json.dumps(dict(type='session_meta', payload=dict(id=identity))) + '\n' +
+                                    self.codex_item('UserMessage', 'start', 'first terminal'))
+                else:
+                    path.write_text(self.claude_record('start', 'first terminal'))
+                await self.poll_computer(bot)
+                self.assertTrue(self.find(channel, 'Open on your computer'))
+                first = next(item for item in conversation.launches(self.data / 'conversations')
+                             if item['conversation'] == identity)
+                later = int(path.stat().st_mtime) + 5
+                self.launch(started=later, agent=agent)
+                self.launch(first['pid'], first['started'], later + 1, agent=agent, conversation=identity)
+                terminal.release()
+                (self.home / 'messages.json').write_text(json.dumps([
+                    dict(id='start', role='user', text='first terminal', at=time.time()),
+                    dict(id='end', role='assistant', text='last reply', at=time.time())]))
+                for _ in range(3):
+                    await self.poll_computer(bot)
+                self.assertFalse(self.find(channel, 'Open on your computer'))
+                self.assertTrue(self.find(channel, 'session ended'))
+                words = '\n'.join(self.discord.texts(channel))
+                for phrase in ('first terminal', 'last reply'):
+                    self.assertEqual(words.count(phrase), 1, words)
+
+    async def test_codex_catch_up_compares_receipts_across_reads(self):
+        bot = await self.begin()
+        at = int(time.time()) - 30
+        saved = self.home / 'messages.json'
+        prompt = dict(id='1', role='user', text='begin work', at=at)
+        saved.write_text(json.dumps([prompt]))
+        item = dict(agent='codex', id=self.TWO, name='Desk', titled=True)
+        channel = await bot.revive(item, str(self.project), 'work')
+        # A later read can generate different IDs for the same items.
+        for i in (2, 3):
+            saved.write_text(json.dumps([dict(prompt, id=str(i)),
+                                         dict(id='answer', role='assistant', text='finished work', at=at)]))
+            await bot.catch_up(channel)
+        words = '\n'.join(self.discord.texts(channel))
+        for phrase in ('begin work', 'finished work'):
+            self.assertEqual(words.count(phrase), 1, words)
+
+    async def test_codex_channel_from_an_earlier_version(self):
+        # Version 2.5.0 kept only the time of the last message, no receipts.
+        bot = await self.begin()
+        now = int(time.time())
+        saved = self.home / 'messages.json'
+        old = [dict(id=str(i), role='user', text=f'old message {i}.', at=now - 1000 + i) for i in range(3)]
+        saved.write_text(json.dumps(old))
+        item = dict(agent='codex', id=self.TWO, name='Desk', titled=True)
+        channel = await bot.revive(item, str(self.project), 'work')
+        record = bot.store.state['channels'][channel]
+        for name in ('checkpoint', 'mirrored', 'tail'):
+            record.pop(name, None)
+        record['shown'] = now - 500
+        saved.write_text(json.dumps([*old, dict(id='9', role='assistant', text='new message', at=now - 100)]))
+        await bot.catch_up(channel)
+        words = '\n'.join(self.discord.texts(channel))
+        for phrase in ('old message 0.', 'old message 1.', 'old message 2.', 'new message'):
+            self.assertEqual(words.count(phrase), 1, words)
+
+    async def test_legacy_codex_channel_after_live_delivery(self):
+        bot = await self.begin()
+        channel, path, terminal = await self.computer_channel(bot, 'codex', self.TWO)
+        record = bot.store.state['channels'][channel]
+        record.pop('checkpoint', None)
+        at = int(time.time())
+        record['shown'] = at - 500
+        old = dict(id='old', role='user', text='legacy prompt', at=at - 1000)
+        await bot.show_messages(channel, [old])
+        path.write_text(json.dumps(dict(type='session_meta', payload=dict(id=self.TWO))) + '\n' +
+                        self.codex_item('UserMessage', 'new', 'new prompt'))
+        await self.poll_computer(bot)
+        self.assertIn('new prompt', str(self.discord.texts(channel)))
+        launch, = conversation.launches(self.data / 'conversations')
+        self.launch(launch['pid'], launch['started'], int(time.time()), agent='codex', conversation=self.TWO)
+        terminal.release()
+        (self.home / 'messages.json').write_text(json.dumps([
+            old, dict(id='generated', role='user', text='new prompt', at=at),
+            dict(id='done', role='assistant', text='last reply', at=at)]))
+        await self.poll_computer(bot)
+        await bot.catch_up(channel)
+        words = '\n'.join(self.discord.texts(channel))
+        for phrase in ('legacy prompt', 'new prompt', 'last reply'):
+            self.assertEqual(words.count(phrase), 1, words)
+
+    async def test_revive_codex_exit_during_opening_turn(self):
+        await self.opening_turn(exact=True)
+
+    async def test_new_codex_exit_during_opening_turn(self):
+        await self.opening_turn(exact=False)
+
+    async def test_new_codex_takeover_during_opening_turn(self):
+        await self.opening_turn(exact=False, takeover=True)
+
+    async def opening_turn(self, exact, takeover=False):
+        bot = await self.begin()
+        channel, path, terminal = await self.computer_channel(bot, 'codex', self.TWO, exact)
+        await bot.forget(channel)
+        at = int(time.time()) - 30
+        path.write_text(json.dumps(dict(type='session_meta', payload=dict(id=self.TWO))) + '\n' +
+                        self.codex_item('UserMessage', 'start', 'begin work') +
+                        self.codex_item('AgentMessage', 'note', 'checking files', phase='commentary'))
+        item = dict(agent='codex', id=self.TWO, name='Desk', titled=True)
+        channel = await bot.revive(item, str(self.project), 'work')
+        self.assertTrue(self.find(channel, 'Open on your computer'))
+        with path.open('a') as stream:
+            stream.write(self.codex_item('AgentMessage', 'done', 'finished work', phase='final_answer'))
+        launch, = conversation.launches(self.data / 'conversations')
+
+        def close(pid, started):
+            self.launch(pid, started, int(time.time()), agent='codex', conversation=launch['conversation'])
+            if exact:
+                terminal.release()
+
+        (self.home / 'messages.json').write_text(json.dumps([
+            dict(id='1', role='user', text='begin work', at=at),
+            dict(id='2', role='assistant', text='checking files', at=at),
+            dict(id='3', role='assistant', text='finished work', at=at)]))
+        if takeover:
+            self.rows(dict(item, updated=time.time() + 16))
+            bot.end_terminal = close
+            self.discord.write(channel, 'from the phone')
+            await self.until(lambda: self.find(channel, 'may be open on your computer'))
+            self.tap(channel, 'may be open', 'Take over')
+            await self.until(lambda: self.lines('prompts'))
+        else:
+            close(launch['pid'], launch['started'])
+        for _ in range(3):
+            await self.poll_computer(bot)
+        words = '\n'.join(self.discord.texts(channel))
+        for phrase in ('begin work', 'checking files', 'finished work', 'Computer session ended'):
+            self.assertEqual(words.count(phrase), 1, words)
+
+    async def test_revive_live_history_after_outage(self):
+        await self.opening_outage(exact=True)
+
+    async def test_new_live_history_after_outage(self):
+        await self.opening_outage(exact=False)
+
+    async def opening_outage(self, exact):
+        bot = await self.begin()
+        for agent, identity in (('claude', self.ONE), ('codex', self.TWO)):
+            with self.subTest(agent=agent):
+                channel, path, _ = await self.computer_channel(bot, agent, identity, exact)
+                await bot.forget(channel)
+                if agent == 'codex':
+                    path.write_text(json.dumps(dict(type='session_meta', payload=dict(id=identity))) + '\n' +
+                                    self.codex_item('UserMessage', 'start', 'begin work') +
+                                    self.codex_item('AgentMessage', 'done', 'finished work', phase='final_answer'))
+                else:
+                    path.write_text(self.claude_record('start', 'begin work') +
+                                    self.claude_record('done', 'finished work', 'assistant'))
+                original = bot.post
+
+                async def offline(*args, **kwargs):
+                    if kwargs.get('embeds'):
+                        raise ConnectionError('offline')
+                    return await original(*args, **kwargs)
+
+                item = dict(agent=agent, id=identity, name='Desk', titled=True)
+                with mock.patch.object(bot, 'post', offline), self.assertRaises(ConnectionError):
+                    await bot.revive(item, str(self.project), 'work')
+                channel = next(key for key, record in bot.store.state['channels'].items() if record['id'] == identity)
+                await self.end(bot, crash=True)
+                bot = await self.begin()
+                for _ in range(3):
+                    await self.poll_computer(bot)
+                words = '\n'.join(self.discord.texts(channel))
+                for phrase in ('The last 2 messages', 'begin work', 'finished work', 'Open on your computer'):
+                    self.assertEqual(words.count(phrase), 1, words)
+
+    async def test_revive_codex_open_question(self):
+        await self.opening_question(exact=True)
+
+    async def test_new_codex_open_question(self):
+        await self.opening_question(exact=False)
+
+    async def opening_question(self, exact):
+        bot = await self.begin()
+        channel, path, _ = await self.computer_channel(bot, 'codex', self.TWO, exact)
+        await bot.forget(channel)
+        path.write_text(json.dumps(dict(type='session_meta', payload=dict(id=self.TWO))) + '\n' +
+                        self.codex_item('UserMessage', 'start', 'begin work') +
+                        self.codex_ask() + self.codex_item('AgentMessage', 'ask', 'Proceed?') +
+                        self.codex_item('AgentMessage', 'note', 'Continuing meanwhile', phase='commentary'))
+        item = dict(agent='codex', id=self.TWO, name='Desk', titled=True)
+        channel = await bot.revive(item, str(self.project), 'work')
+        await self.poll_computer(bot)
+        words = '\n'.join(self.discord.texts(channel))
+        self.assertEqual(words.count('Proceed?'), 1)
+        self.assertFalse(self.find(channel, 'Proceed?')['flags'] & module.SILENT)
+        self.assertLess(words.index('begin work'), words.index('Proceed?'))
+        self.assertLess(words.index('Proceed?'), words.index('Continuing meanwhile'))
+
+    async def test_codex_question_before_window_with_commentary(self):
+        bot = await self.begin()
+        channel, path, _ = await self.computer_channel(bot, 'codex', self.TWO)
+        tool = json.dumps(dict(type='response_item', timestamp='2026-12-26T08:26:06Z',
+                               payload=dict(type='function_call_output', call_id='tool',
+                                            output='hidden' + 'x' * 1024**2))) + '\n'
+        path.write_text(json.dumps(dict(type='session_meta', payload=dict(id=self.TWO))) + '\n' +
+                        self.codex_item('UserMessage', 'start', 'begin work') +
+                        self.codex_ask() + self.codex_item('AgentMessage', 'ask', 'Proceed?') +
+                        tool * 5 + self.codex_item('AgentMessage', 'note', 'Continuing meanwhile', phase='commentary'))
+        await self.poll_computer(bot)
+        with mock.patch.object(module, 'native_line', side_effect=AssertionError('unchanged history was read')):
+            await self.poll_computer(bot)
+        words = '\n'.join(self.discord.texts(channel))
+        self.assertEqual(words.count('Proceed?'), 1)
+        self.assertFalse(self.find(channel, 'Proceed?')['flags'] & module.SILENT)
+        self.assertLess(words.index('Proceed?'), words.index('Continuing meanwhile'))
+        self.assertNotIn('hidden', words)
+
+    async def test_codex_question_precedes_commentary(self):
+        bot = await self.begin()
+        channel, path, _ = await self.computer_channel(bot, 'codex', self.TWO)
+        path.write_text(json.dumps(dict(type='session_meta', payload=dict(id=self.TWO))) + '\n' +
+                        self.codex_item('UserMessage', 'start', 'begin work') +
+                        self.codex_ask() + self.codex_item('AgentMessage', 'ask', 'Proceed?') +
+                        self.codex_item('AgentMessage', 'note', 'Continuing meanwhile', phase='commentary'))
+        await bot.look_for_work()
+        words = '\n'.join(self.discord.texts(channel))
+        self.assertEqual(words.count('Proceed?'), 1)
+        self.assertLess(words.index('begin work'), words.index('Proceed?'))
+        self.assertLess(words.index('Proceed?'), words.index('Continuing meanwhile'))
+
+    async def test_codex_earlier_skips_notified_question(self):
+        bot = await self.begin()
+        channel, path, _ = await self.computer_channel(bot, 'codex', self.TWO)
+        path.write_text(json.dumps(dict(type='session_meta', payload=dict(id=self.TWO))) + '\n' +
+                        self.codex_item('UserMessage', 'start', 'begin work') +
+                        self.codex_ask() + self.codex_item('AgentMessage', 'ask', 'Proceed?') +
+                        ''.join(self.codex_item('AgentMessage', str(i), f'note {i}.', phase='commentary')
+                                for i in range(20)))
+        await bot.look_for_work()
+        self.tap(channel, 'Continued on your computer', 'Load earlier')
+        await self.until(lambda: 'begin work' in str(self.discord.texts(channel)))
+        words = '\n'.join(self.discord.texts(channel))
+        self.assertEqual(words.count('Proceed?'), 1)
+        self.assertLess(words.index('Proceed?'), words.index('note 0.'))
+
+    async def test_codex_answer_after_lost_alert_receipt(self):
+        bot = await self.begin()
+        channel, path, _ = await self.computer_channel(bot, 'codex', self.TWO)
+        path.write_text(json.dumps(dict(type='session_meta', payload=dict(id=self.TWO))) + '\n' +
+                        self.codex_ask() + self.codex_item('AgentMessage', 'ask', 'Proceed?'))
+        original = bot.post
+
+        async def lose_receipt(*args, **options):
+            message = await original(*args, **options)
+            if 'Proceed?' in message['content']:
+                raise ConnectionError('lost receipt')
+            return message
+
+        with mock.patch.object(bot, 'post', lose_receipt):
+            await bot.look_for_work()
+        self.assertIn(channel, bot.postponed)
+        self.discord.nonces.clear()
+        with path.open('a') as stream:
+            stream.write(self.codex_item('UserMessage', 'answer', 'yes'))
+        bot.postponed.clear()
+        await bot.look_for_work()
+        words = '\n'.join(self.discord.texts(channel))
+        self.assertEqual(words.count('Proceed?'), 1)
+        self.assertEqual(words.count('yes'), 1)
+
+    async def test_codex_answer_during_question_outage(self):
+        bot = await self.begin()
+        channel, path, terminal = await self.computer_channel(bot, 'codex', self.TWO)
+        at = time.time()
+        path.write_text(json.dumps(dict(type='session_meta', payload=dict(id=self.TWO))) + '\n' +
+                        self.codex_item('UserMessage', 'u', 'start work'))
+        await bot.look_for_work()
+        with path.open('a') as stream:
+            stream.write(self.codex_ask() + self.codex_item('AgentMessage', 'ask', 'Proceed?'))
+        with mock.patch.object(bot, 'post', side_effect=ConnectionError('offline')):
+            await bot.look_for_work()
+        with path.open('a') as stream:
+            stream.write(self.codex_item('UserMessage', 'answer', 'Mango'))
+        bot.postponed.clear()
+        await bot.look_for_work()
+        launch = next(item for item in conversation.launches(self.data / 'conversations') if item['conversation'] == self.TWO)
+        self.launch(launch['pid'], launch['started'], int(time.time()), agent='codex', conversation=self.TWO)
+        terminal.release()
+        (self.home / 'messages.json').write_text(json.dumps([
+            dict(id='u', role='user', text='start work', at=at),
+            dict(id='ask', role='assistant', text='Proceed?', at=at),
+            dict(id='answer', role='user', text='Mango', at=at)]))
+        await bot.look_for_work()
+        words = '\n'.join(self.discord.texts(channel))
+        for phrase in ('start work', 'Proceed?', 'Mango'):
+            self.assertEqual(words.count(phrase), 1)
+        self.assertLess(words.index('Proceed?'), words.index('Mango'))
+        self.assertNotIn('Your assistant is waiting', words)
+
+    async def test_codex_question_ends_with_user_message_or_turn(self):
+        bot = await self.begin()
+        channel, path, _ = await self.computer_channel(bot, 'codex', self.TWO)
+        header = json.dumps(dict(type='session_meta', payload=dict(id=self.TWO))) + '\n'
+        path.write_text(header + self.codex_ask())
+        await bot.look_for_work()
+        with path.open('a') as stream:
+            stream.write(self.codex_item('AgentMessage', 'ask', 'Proceed?'))
+        await bot.look_for_work()
+        self.assertEqual(str(self.discord.texts(channel)).count('Proceed?'), 1)
+        for answer in (self.codex_item('UserMessage', 'answer', 'Mango'),
+                       json.dumps(dict(type='event_msg', timestamp='2026-12-26T08:26:06Z',
+                                       payload=dict(type='task_complete'))) + '\n'):
+            path.write_text(header + self.codex_ask() + answer)
+            self.assertFalse(module.terminal_page(self.data, 'codex', self.TWO)['questions'])
+
+    async def test_follow_codex_shared_turn_time_outage_and_earlier(self):
+        bot = await self.begin()
+        channel, path, terminal = await self.computer_channel(bot, 'codex', self.TWO)
+        at = time.time()
+        stamp = module.datetime.datetime.fromtimestamp(at, module.datetime.timezone.utc).isoformat()
+
+        def line(kind, **payload):
+            return json.dumps(dict(timestamp=stamp, type=kind, payload=payload)) + '\n'
+        path.write_text(line('session_meta', id=self.ONE) + self.codex_item('UserMessage', 'u', 'hidden'))
+        await bot.look_for_work()
+        self.assertNotIn('hidden', str(self.discord.texts(channel)))
+        path.write_text(line('session_meta', id=self.TWO) + line('event_msg', type='agent_message_delta', message='hidden') +
+                        self.codex_item('AgentMessage', 'bad', 'hidden', isPartial=True) +
+                        self.codex_item('AgentMessage', 'bad2', 'hidden').replace(self.TWO, self.ONE) +
+                        line('response_item', type='message', role='user', content=[dict(type='input_text', text='hidden')]) +
+                        ''.join(self.codex_item('UserMessage', str(i), f'prompt {i}.') for i in range(25)) +
+                        self.codex_item('AgentMessage', 'note', 'checking', phase='commentary') +
+                        self.codex_item('CommandExecution', 'cmd', 'hidden') +
+                        self.codex_item('Reasoning', 'reason', 'hidden') +
+                        line('response_item', type='function_call_output', output='hidden') +
+                        self.codex_item('AgentMessage', 'final', 'answer', phase='final_answer')[:-1])
+        await bot.look_for_work()
+        self.assertNotIn('answer', str(self.discord.texts(channel)))
+        self.assertNotIn('prompt 4.', str(self.discord.texts(channel)))
+        earlier = self.discord.buttons(self.find(channel, 'last 20 messages'))[0]['custom_id']
+        reads = lambda: [item for item in self.lines('history') if item['op'] == 'messages']  # The menu lists on its own.
+        before = reads()
+        with mock.patch.object(module, 'native_line', side_effect=AssertionError('unchanged history was read')):
+            await bot.look_for_work()
+        self.assertEqual(reads(), before)
+        with path.open('a') as stream:
+            stream.write('\n' + self.codex_ask() + self.codex_item('AgentMessage', 'ask', 'Proceed?'))
+        original = bot.post
+        async def lost(*args, **kwargs):
+            message = await original(*args, **kwargs)
+            if 'Proceed?' in message['content']:
+                raise ConnectionError('reply lost')
+            return message
+        with mock.patch.object(bot, 'post', lost):
+            await bot.look_for_work()
+        self.assertIn(channel, bot.postponed)
+        await self.end(bot, crash=True)
+        bot = await self.begin()
+        await self.poll_computer(bot)
+        card = self.find(channel, 'Proceed?')
+        self.assertFalse(card['flags'] & module.SILENT)
+        for word in ('Mango', 'Plum', 'Take over'):
+            self.assertIn(word, card['content'])
+        live = '\n'.join(self.discord.texts(channel))
+        self.assertNotIn('hidden', live)
+        self.assertLess(live.index('prompt 24.'), live.index('checking'))
+        self.assertLess(live.index('checking'), live.index('answer'))
+        self.assertEqual(live.count('answer'), 1)
+        self.discord.press(channel, earlier)
+        await self.until(lambda: 'prompt 0.' in str(self.discord.texts(channel)))
+        # The button holds the channel until its reply is out, and a check skips a busy channel.
+        await self.until(lambda: not any(lock.locked() for lock in bot.catching.values()))
+        # The post can be visible while Load earlier still holds the lock.
+        await self.until(lambda: not bot.catching[channel].locked())
+        launch = next(item for item in conversation.launches(self.data / 'conversations') if item['conversation'] == self.TWO)
+        self.launch(launch['pid'], launch['started'], int(time.time()), agent='codex', conversation=self.TWO)
+        terminal.release()
+        (self.home / 'messages.json').write_text(json.dumps([
+            dict(id='generated', role='user', text='prompt 24.', at=at),
+            dict(id='note', role='assistant', text='checking', at=at),
+            dict(id='ask', role='assistant', text='Proceed?', at=at),
+            dict(id='one', role='assistant', text='answer', at=at),
+            dict(id='two', role='assistant', text='answer', at=at)]))
+        await bot.look_for_work()
+        words = '\n'.join(self.discord.texts(channel))
+        self.assertNotIn('hidden', words)
+        self.assertEqual(words.count('answer'), 2, words)
+        self.assertEqual(words.count('Proceed?'), 1)
+        self.assertEqual(words.count('checking'), 1)
+        for i in range(25):
+            self.assertEqual(words.count(f'prompt {i}.'), 1, words)
+
+    async def test_live_channels_are_independent_and_scoped(self):
+        bot = await self.begin()
+        slow, huge, _ = await self.computer_channel(bot, 'claude', self.ONE)
+        fast, small, _ = await self.computer_channel(bot, 'codex', self.TWO)
+        stamp = module.datetime.datetime.now(module.datetime.timezone.utc).isoformat()
+        huge.write_text('x' * (module.WINDOW * 2) + '\n' + json.dumps(dict(type='user', uuid='q', sessionId=self.ONE,
+                         timestamp=stamp, message=dict(content='large history'))) + '\n')
+        small.write_text(json.dumps(dict(type='session_meta', payload=dict(id=self.TWO))) + '\n' +
+                         self.codex_item('UserMessage', 'p', 'small history'))
+        projects = bot.config.pop('projects')
+        with mock.patch.object(module, 'terminal_page') as read:
+            await bot.look_for_work()
+            read.assert_not_called()
+        bot.config['projects'] = projects
+        gate = asyncio.Event()
+        original = bot.post
+        async def wait(channel, *args, **kwargs):
+            if channel == slow:
+                await gate.wait()
+            return await original(channel, *args, **kwargs)
+        with mock.patch.object(bot, 'post', wait):
+            self.discord.limits['POST /channels/' + fast + '/messages'] = [.05]
+            await bot.look_for_work(background=True)
+            await self.until(lambda: 'small history' in str(self.discord.texts(fast)))
+            gate.set()
+            await self.until(lambda: 'large history' in str(self.discord.texts(slow)))
+        await bot.forget(slow)
+        with mock.patch.object(module, 'terminal_page', wraps=module.terminal_page) as read:
+            await bot.look_for_work()
+            self.assertFalse(any(call.args[2] == self.ONE for call in read.call_args_list))
+
     async def test_closing_a_terminal_shows_its_work(self):
         bot = await self.begin()
         channel = await self.talk(bot)
@@ -2155,15 +2895,15 @@ else:
         terminal = self.launch(started=now, conversation=identity)
         (self.home / 'messages.json').write_text(json.dumps([dict(id='1', role='user', text='typed at the desk', at=now + 1)]))
         bot.store.state['channels'][channel]['shown'] = now
-        await bot.look_for_work()  # Still open: nothing yet.
+        await self.poll_computer(bot)  # Still open: nothing yet.
         self.assertFalse(self.find(channel, 'Continued on your computer'))
         self.launch(*terminal, ended=now + 2, conversation=identity)
         second = self.known(identity)  # Another terminal has it open as well.
-        await bot.look_for_work()
+        await self.poll_computer(bot)
         self.assertFalse(self.find(channel, 'Continued on your computer'))
         second.release()
-        await bot.look_for_work()
-        await bot.look_for_work()
+        await self.poll_computer(bot)
+        await self.poll_computer(bot)
         texts = '\n'.join(self.discord.texts(channel))
         self.assertEqual([texts.count('typed at the desk'), texts.count('Continued on your computer')], [1, 1])
 
@@ -2181,7 +2921,7 @@ else:
         for conversation in (record['id'], None):  # Surely and possibly open.
             terminal = self.launch(started=int(now) - 40, conversation=conversation)
             await bot.refresh()
-            await asyncio.sleep(.2)
+            await self.until(lambda: not bot.jobs)
             self.assertFalse(self.find(channel, 'Continued on your computer'))
         self.launch(*terminal, ended=int(now) + 1)
         await bot.refresh()
@@ -2190,8 +2930,11 @@ else:
     async def test_a_deleted_conversation_holds_up_nothing(self):
         bot = await self.begin()
         channels, now = [await self.talk(bot, 'one'), await self.talk(bot, 'two')], int(time.time())
-        for number, channel in enumerate(channels):
+        for channel in channels:
             await self.quiet(bot, channel)
+        # Finish both phone turns' menu refreshes before simulating the deletion.
+        await self.until(lambda: not bot.jobs)
+        for number, channel in enumerate(channels):
             identity = bot.store.state['channels'][channel]['id']
             self.assertTrue(await bot.release('claude', identity))
             bot.store.state['channels'][channel]['shown'] = now
@@ -2199,14 +2942,15 @@ else:
         (self.home / 'messages.json').write_text(json.dumps([dict(id='1', role='user', text='typed at the desk', at=now + 1)]))
         gone = bot.store.state['channels'][channels[0]]['id']
         (self.home / f'gone-{gone}').touch()
+        await bot.refresh()  # Its background checks can win the channel locks.
         for _ in range(3):
-            await bot.look_for_work()
+            await self.poll_computer(bot)
         self.assertTrue(self.find(channels[1], 'Continued on your computer'))
         tries = [item for item in self.lines('history') if item['op'] == 'messages' and item['id'] == gone]
         self.assertEqual(len(tries), 1)  # Not every few seconds.
         delay, again = bot.postponed[channels[0]]
         bot.postponed[channels[0]] = delay, 0
-        await bot.look_for_work()
+        await self.poll_computer(bot)
         self.assertEqual(bot.postponed[channels[0]][0], 2 * delay)
 
     async def test_recovered_work_appears_once(self):
@@ -2225,9 +2969,9 @@ else:
                 self.launch(4000001, int(now) + 7, ended, conversation=record['id'])
             await bot.catch_up(channel, since=now + 1, title='**Saved before the restart:**')
             self.rows(dict(id=record['id'], name='Shared', updated=now + 20))
-            await bot.look_for_work()
+            await self.poll_computer(bot)
             await bot.refresh()
-            await asyncio.sleep(.2)
+            await self.until(lambda: not bot.jobs)
             texts = '\n'.join(self.discord.texts(channel))
             self.assertEqual([texts.count(words) for words in ('from the phone', 'for the phone', 'typed at the desk')], [0, 1, int(bool(ended))])
 

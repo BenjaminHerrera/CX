@@ -8,6 +8,11 @@
 
 ### ✨ New
 
+- Follow Claude Code and Codex work in an open Discord channel while the terminal
+  stays in control. Completed messages appear silently with a last activity time.
+  Recorded open questions notify you once. Answer on the computer or choose
+  **Take over** in Discord.
+
 - **Switch between computer and phone without losing your place.** Tap **Take over**
   in Discord, and press **Enter** in the terminal to take the conversation back. The
   SSH connection, the remote shell and commands that still run stay the same while the
