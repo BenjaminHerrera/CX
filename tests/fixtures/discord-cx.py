@@ -121,12 +121,14 @@ if agent == 'claude':
         else:
             threading.Thread(target=work, args=(value['message']['content'][0]['text'],), daemon=True).start()
 else:
-    state = dict(id=None, turn=0)
+    state = dict(id=None, turn=0, terminals=[])
     def ask():
         waiting['7'] = [threading.Event(), None]
         send(dict(id=7, method='item/commandExecution/requestApproval', params=dict(threadId=state['id'], turnId='t', itemId='i', command='rm -rf build ' + os.environ.get('CX_TEST_SECRET', ''), reason='Clean the build')))
         waiting['7'][0].wait(20); return (waiting['7'][1] or {}).get('decision', '')
     def work(prompt):
+        if 'background' in prompt:
+            state['terminals'] = [dict(itemId='job', command='sleep 300')]
         item = lambda kind, value: send(dict(method='item/' + kind, params=dict(threadId=state['id'], item=value)))
         turn(prompt, state['id'], lambda t: item('completed', dict(type='agentMessage', id='m', text=t, questions=None)),
              lambda s: item('started', dict(type='commandExecution', id='c', command=f"/usr/bin/bash -lc '{s}'")), ask,
@@ -137,6 +139,8 @@ else:
             waiting[str(value['id'])][1] = value.get('result'); waiting[str(value['id'])][0].set()
         elif method in ('thread/start', 'thread/resume'):
             state['id'] = (value['params'].get('threadId') or str(uuid.uuid4())); send(dict(id=value['id'], result=dict(thread=dict(id=state['id']))))
+        elif method == 'thread/backgroundTerminals/list':
+            send(dict(id=value['id'], result=dict(data=state['terminals'], nextCursor=None)))
         elif method == 'turn/start':
             send(dict(id=value['id'], result=dict(turn=dict(id='turn')))); send(dict(method='turn/started', params=dict(threadId=state['id'], turn=dict(id='turn'))))
             threading.Thread(target=work, args=(value['params']['input'][0]['text'],), daemon=True).start()

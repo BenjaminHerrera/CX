@@ -48,7 +48,15 @@ owns the shell, SSHFS view and any allocation. The remote directory and exported
 variables survive repeated switches. Use the original command ID to check a
 running command. For manual input press **Ctrl-] r** on the computer, complete
 the interaction there and press **Ctrl-] c**. Press **Enter** on the PHONE screen
-to take the conversation back. A new Codex conversation can share the shell
+after the reply finishes, even with an open question. The original SSH
+connection, shell and remote commands stay live. CX copies eligible `/tmp`
+files. Background commands, watches and agents in the Discord container end.
+CX reports them silently in the channel and in the assistant's switch notice.
+If a reply, delivery or switch is in progress, follow the PHONE instructions
+and press **Enter** to check again. The channel description's command uses
+the same return rules, but a separate SSH terminal needs a new login.
+
+A new Codex conversation can share the shell
 only when both its launch and its history match uniquely. If CX cannot verify
 the launch options on return, the assistant stays stopped and the supervisor
 keeps the connection open for a retry.

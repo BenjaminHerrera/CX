@@ -130,6 +130,14 @@ class ConversationFile:
         os.ftruncate(fd, len(data))
         self.fd = fd
 
+    def remember_return(self, notice):
+        """Leave one bounded notice for the launcher acquiring this lock."""
+        record = self._load(self.fd)
+        record['return_notice'] = notice
+        data = json.dumps(record).encode() + b'\n'
+        os.pwrite(self.fd, data, 0)
+        os.ftruncate(self.fd, len(data))
+
     def adopt(self, identity):
         """Give the lock of a new conversation its final name. The lock is kept."""
         target = self.root / f'{self.agent}-{identity}.json'
@@ -238,6 +246,10 @@ class Driver:
         self.active = False
         self.closing = False
         self.background = 0
+        self.background_names = []
+        self.queued = 0
+        self.ownership = asyncio.Lock()
+        self.released = False
         self.asks = {}
         self.errors = collections.deque(maxlen=20)
         self.tasks = []
@@ -252,6 +264,18 @@ class Driver:
     def waiting(self):
         """Nothing happens until the owner answers."""
         return bool(self.asks) and not self.background
+
+    @property
+    def replying(self):
+        # A blocking question pauses the turn. Codex message questions can
+        # still be on screen while a subsequent turn is running.
+        return self.active and not any(not key.startswith('message:') for key in self.asks)
+
+    def return_tasks(self):
+        return self.background_names if len(self.background_names) == self.background else [None] * self.background
+
+    async def prepare_return(self):
+        """Refresh background state without blocking the native event reader."""
 
     @property
     def alive(self):
@@ -326,6 +350,11 @@ class Driver:
             await self.emit('done', dict(status='failed', error='The assistant ended before it finished'))
         await self.emit('exit', dict(error=None if self.closing else self.failure() or 'The assistant ended'))
 
+    async def message(self, value):
+        async with self.ownership:
+            if not self.released:
+                await self._message(value)
+
     def ended(self):
         """Release anything that waits for a reply from the process."""
 
@@ -353,7 +382,10 @@ class Driver:
 
     async def begin(self):
         self.last_used = time.monotonic()
+        if self.released:
+            raise DriverError('The conversation has been released')
         if not self.active:
+            self.queued = 0
             self.active = True
             await self.emit('working', {})
 
@@ -361,6 +393,7 @@ class Driver:
         """queued: messages of the owner that the assistant takes up next."""
         self.last_used = time.monotonic()
         self.active = False
+        self.queued = queued
         await self.emit('done', dict(status=status, error=error, queued=queued))
 
     async def close(self, force=False, wait=15):
@@ -440,7 +473,7 @@ class ClaudeDriver(Driver):
         self.interrupted = True
         await self.control(dict(subtype='interrupt'), 20)
 
-    async def message(self, value):
+    async def _message(self, value):
         kind, subtype = value.get('type'), value.get('subtype')
         if kind == 'control_response':
             response = value.get('response') or {}
@@ -458,10 +491,15 @@ class ClaudeDriver(Driver):
         elif kind == 'system' and subtype == 'init':
             await self.begin()
         elif kind == 'system' and subtype == 'background_tasks_changed':
-            self.background = len(value.get('tasks') or [])
+            tasks = value.get('tasks') or []
+            self.background = len(tasks)
+            self.background_names = [task.get('description') or task.get('name') or task.get('title')
+                                     for task in tasks if isinstance(task, dict)]
             self.last_used = time.monotonic()
             await self.emit('background', dict(count=self.background))
         elif kind == 'assistant':
+            if not value.get('parent_tool_use_id') and not self.active:
+                await self.begin()
             await self._assistant(value)
         elif kind == 'user':
             for block in self._blocks(value):
@@ -552,6 +590,41 @@ class CodexDriver(Driver):
         self.replies = {}
         self.turn = self.ended_turn = None
         self.names = {}
+        self.children = set()
+        self.terminals = {}
+        self.completed_during_list = None
+
+    @property
+    def replying(self):
+        return super().replying or bool(self.turn and not self.active)
+
+    async def prepare_return(self):
+        # The app server can keep unified-exec sessions after turn/completed.
+        # They have no bearing on the existing idle-close policy.
+        cursor, found = None, {}
+        self.completed_during_list = set()
+        try:
+            async with asyncio.timeout(5):
+                while True:
+                    page = await self.rpc('thread/backgroundTerminals/list', dict(threadId=self.identity, cursor=cursor, limit=100))
+                    if not page or 'data' not in page:
+                        return
+                    for item in page['data']:
+                        found[item['itemId']] = item.get('command')
+                    cursor = page.get('nextCursor')
+                    if not cursor:
+                        for key in self.completed_during_list:
+                            found.pop(key, None)
+                        self.terminals = found
+                        return
+        except (DriverError, OSError, asyncio.TimeoutError):
+            # Older app servers only have item and child lifecycle events.
+            return
+        finally:
+            self.completed_during_list = None
+
+    def return_tasks(self):
+        return [*self.terminals.values(), *(self.names.get(key) for key in sorted(self.children))]
 
     def arguments(self):
         return ['app-server']
@@ -608,7 +681,7 @@ class CodexDriver(Driver):
         if self.turn:
             await self.rpc('turn/interrupt', dict(threadId=self.identity, turnId=self.turn), 20)
 
-    async def message(self, value):
+    async def _message(self, value):
         method, params = value.get('method'), value.get('params') or {}
         if method is None:
             reply = self.replies.get(value.get('id'))
@@ -623,7 +696,9 @@ class CodexDriver(Driver):
             return
         thread = params.get('threadId')
         child = thread if thread and thread != self.identity else None
-        if method == 'turn/started' and not child:
+        if method == 'turn/started' and child:
+            self.children.add(child)
+        elif method == 'turn/started' and not child:
             self.turn = params['turn']['id']
             await self.begin()
         elif method == 'turn/completed' and not child:
@@ -635,11 +710,26 @@ class CodexDriver(Driver):
             await self.finish(dict(completed='completed', interrupted='interrupted').get(turn.get('status'), 'failed'),
                               shorten((turn.get('error') or {}).get('message') or '', 600) or None)
         elif method == 'item/started':
-            step = codex_step(params.get('item') or {})
+            item = params.get('item') or {}
+            if not child and item.get('type') == 'commandExecution' and item.get('processId') is not None:
+                self.terminals[item['id']] = item.get('command')
+            step = codex_step(item)
             if step:
                 await self.emit('step', dict(text=step, agent=child))
         elif method == 'item/completed':
             item = params.get('item') or {}
+            if not child and item.get('type') == 'commandExecution':
+                self.terminals.pop(item['id'], None)
+                if self.completed_during_list is not None:
+                    self.completed_during_list.add(item['id'])
+            if not child and item.get('type') == 'collabAgentToolCall':
+                # Some app servers report an agent only through its parent's
+                # tool call. Do not expose the agent prompt as its name.
+                for key, state in (item.get('agentsStates') or {}).items():
+                    if state.get('status') in ('pendingInit', 'running'):
+                        self.children.add(key)
+                    else:
+                        self.children.discard(key)
             questions = item.get('questions') if item.get('type') == 'agentMessage' else None
             if questions and not child:
                 # Codex asks in a message and accepts the answer as new input.
@@ -656,8 +746,10 @@ class CodexDriver(Driver):
             if started.get('id') and started['id'] != self.identity and self.identity:
                 name = shorten(started.get('agentNickname') or started.get('name') or 'Agent', 90)
                 self.names[started['id']] = name
+                self.children.add(started['id'])
                 await self.emit('agent', dict(agent=started['id'], name=name, state='started'))
         elif method == 'turn/completed' and child:
+            self.children.discard(child)
             await self.emit('agent', dict(agent=child, name=self.names.get(child, 'Agent'), state='ended'))
         elif method == 'serverRequest/resolved':
             key = str(params.get('requestId'))

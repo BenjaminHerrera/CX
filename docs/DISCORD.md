@@ -215,13 +215,18 @@ and nothing is missing, write in the channel to continue directly.
   **PHONE**. On a connected session the same SSH shell keeps its directory,
   environment, allocation, command IDs and mounted folder. A running remote
   command can finish during the switch. Poll its ID instead of starting it again.
-- **Phone to computer.** Press **Enter** on the PHONE screen. CX releases idle
-  conversations and pending questions. If work is active, wait or use **Stop**
-  on the phone first. If the assistant exits with an error on return, CX shows
-  its exit status and keeps the terminal and connection open. Press **Enter**
-  to retry the return. CX does not repeat your last message or remote command.
-  You can also open the channel description's command on
-  your computer. Starting another SSH terminal requires a new login.
+- **Phone to computer.** After the reply finishes, press **Enter** on PHONE
+  or run the command from the channel description in a new terminal. You can
+  bring an open question back with you. Local background commands, watches
+  and agents end with the Discord container. CX copies eligible `/tmp` files
+  and lists the ended tasks or their count in one silent channel message
+  and in the assistant's switch notice. The original terminal keeps its SSH
+  connection, shell and remote commands. A separate SSH terminal needs a new login.
+- **If PHONE stays open**, check the reason. Wait for the reply or use **Stop**
+  in Discord, resolve a waiting message in the channel, or let the current
+  switch finish. Each press of **Enter** checks again. If the assistant exits
+  with an error on return, CX shows its exit status and keeps the terminal and
+  connection open. CX never repeats your last message or remote command.
 - **Missing connection.** A closed, disconnected, older or unidentified terminal
   cannot share its shell. The card offers **Take over** without that state or
   **Leave it** to keep work on the computer. If only SSH disconnected, CX

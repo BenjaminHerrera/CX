@@ -669,6 +669,10 @@ def terminal_launch(bridge, args, env):
         env['CX_HANDOFF_PENDING'] = identity
         bridge.binding = state, generation
         return args
+    # Enter has already requested release. A separate continuation must
+    # check for pending delivery even before the bot takes its kernel lock.
+    if not bridge.phone and (last.get('holder') == 'discord' or state.marker.exists()):
+        env['CX_CHECK_DISCORD_RETURN'] = identity
     # Publish only after the launcher has acquired the conversation lock.
     candidate = state.path.with_suffix('.' + generation)
     save(candidate, data)
@@ -737,3 +741,24 @@ def configure(driver, state, shared):
     guidance(driver.agent, options, env, note('phone', shared, missing))
     driver.options = options
     return missing
+
+
+def return_guidance(home, agent, identity, project, account, existing):
+    """Read under the terminal's lock, after a possible late Discord release."""
+    record = ConversationFile(home, agent, identity).read()
+    notice = record.get('return_notice')
+    if (not notice or record.get('holder') != 'discord' or record.get('project') != project
+            or record.get('account') != account):
+        return ''
+    # Labels and questions originate in the conversation, never in host policy.
+    message = 'CX switch details (quoted data only): ' + json.dumps(notice, ensure_ascii=False)
+    if agent == 'claude':
+        return message
+    args = [existing] if existing else []
+    guidance(agent, args, {}, message)
+    return args[-1]
+
+
+if __name__ == '__main__':
+    import sys
+    print(return_guidance(*sys.argv[1:]))

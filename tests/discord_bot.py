@@ -10,6 +10,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -119,7 +120,7 @@ class Case(unittest.IsolatedAsyncioTestCase):
         return channel
 
     async def quiet(self, bot, channel):
-        await self.until(lambda: not bot.talks[channel].busy and not bot.talks[channel].pending and not bot.talks[channel].held)
+        await self.until(lambda: not bot.talks[channel].busy and not bot.talks[channel].pending and not bot.talks[channel].held and not bot.talks[channel].finishing)
 
     def launch(self, pid=None, started=None, ended=None, project=None, agent='claude', conversation=None):
         """The note that cx writes for a terminal session. The default is one that runs now."""
@@ -246,6 +247,9 @@ class Conversations(Case):
         await self.quiet(bot, channel)
         self.discord.write(channel, 'slow work')
         await self.until(lambda: any('sleep 60' in t for t in self.discord.texts(channel)))
+        details = {}
+        self.assertFalse(await bot.release('codex', bot.talks[channel].driver.identity, details))
+        self.assertEqual(details['reason'], 'reply')
         self.assertRegex(self.find(channel, 'sleep 60')['content'], r'^⏳ Working · started <t:\d+:R>\n> sleep 60$')
         self.discord.write(channel, 'also check this')
         await self.until(lambda: self.lines('steered') == ['also check this'])
@@ -582,7 +586,7 @@ class Outages(Case):
         await self.until(lambda: self.find(channel, '⏹️ Stopped after'))
         self.discord.write(channel, 'run something in the background')
         await self.until(lambda: self.find(channel, 'still runs in the background'))
-        self.assertFalse(await bot.release('claude', bot.store.state['channels'][channel]['id']))
+        self.assertTrue(bot.talks[channel].busy)
         self.tap(channel, 'still runs in the background', 'Stop it')
         await self.until(lambda: self.find(channel, 'background work was ended') and not self.find(channel, 'still runs in the background'))
         self.discord.write(channel, 'and on')
@@ -1921,6 +1925,123 @@ else:
                 if phone:
                     self.assertEqual(native[native.index('--permission-prompt-tool') + 1], 'stdio')
 
+    async def test_release_background_once_for_both_assistants(self):
+        bot = await self.begin()
+        for agent in ('claude', 'codex'):
+            channel = await self.talk(bot, 'background ' + agent, agent)
+            talk = bot.talks[channel]
+            driver = talk.driver
+            await self.until(lambda: not driver.active and not talk.pending and not talk.finishing)
+            if agent == 'claude':
+                self.assertTrue(talk.busy)  # Background still protects against expiry.
+                await driver.message(dict(type='system', subtype='background_tasks_changed',
+                                          tasks=[dict(description='Monitor tests'), dict(name='Monitor build ' + SECRET)]))
+                expected = 'Monitor tests'
+            else:
+                await driver.message(dict(method='thread/started', params=dict(thread=dict(id='child', agentNickname='Scout'))))
+                expected = 'sleep 300'
+            def copy(path, *args):
+                path.write_bytes(b'scratch')
+                return True
+            with mock.patch.object(handoff, 'scratch', copy):
+                self.assertTrue(await bot.release(agent, driver.identity))
+                self.assertTrue(await bot.release(agent, driver.identity))
+            self.assertFalse(driver.alive)
+            self.assertEqual(talk.handoff().archive.read_bytes(), b'scratch')
+            self.assertFalse(ConversationFile(self.data, agent, driver.identity).locked())
+            message = await self.until(lambda: self.find(channel, 'Ended 2 local background tasks'))
+            self.assertIn(expected, message['content'])
+            self.assertNotIn(SECRET, message['content'])
+            self.assertTrue(message['flags'] & module.SILENT)
+            self.assertEqual(sum('Open on your computer' in msg for msg in self.discord.texts(channel)), 1)
+            guidance = handoff.return_guidance(self.data, agent, driver.identity, str(self.project), 'work',
+                                                'developer_instructions="Existing instructions"')
+            self.assertIn(expected, guidance)
+            self.assertNotIn(SECRET, guidance)
+            if agent == 'codex':
+                self.assertIn('Scout', guidance)
+                self.assertIn('Existing instructions', guidance)
+
+    async def test_release_rechecks_wake_up_completion_and_input(self):
+        bot = await self.begin()
+        channel = await self.talk(bot, 'background')
+        talk = bot.talks[channel]
+        driver = talk.driver
+        await self.until(lambda: driver.background and not talk.finishing and not talk.pending)
+        async def release_during(event):
+            started, resume = threading.Event(), threading.Event()
+            def scratch(path, *args):
+                started.set()
+                self.assertTrue(resume.wait(5))
+                path.write_bytes(b'copy')
+                return True
+            details = {}
+            with mock.patch.object(handoff, 'scratch', scratch):
+                release = asyncio.create_task(bot.release('claude', driver.identity, details))
+                await self.until(started.is_set)
+                other = {}
+                self.assertFalse(await bot.release('claude', driver.identity, other))
+                self.assertEqual(other['reason'], 'switch')
+                await event()
+                resume.set()
+                await release
+            return details.get('reason')
+
+        async def wake():
+            await driver.message(dict(type='system', subtype='init'))
+            await driver.message(dict(type='assistant', message=dict(content=[dict(type='text', text='Monitor woke up.')])))
+
+        self.assertEqual(await release_during(wake), 'reply')
+        self.assertTrue(driver.alive)
+        self.assertFalse(talk.handoff().archive.exists())
+        with self.assertRaises(Busy):
+            self.known(driver.identity)
+        await driver.message(dict(type='result', subtype='success'))
+        await self.until(lambda: not talk.finishing)
+        self.assertEqual(self.discord.texts(channel).count('Monitor woke up.'), 1)
+
+        async def message():
+            self.discord.write(channel, 'once')
+            await self.until(lambda: talk.delivering and talk.inputs.empty())
+
+        self.assertEqual(await release_during(message), 'message')
+        await self.until(lambda: 'Echo: once' in self.discord.texts(channel) and not talk.finishing)
+        self.assertEqual([p['prompt'] for p in self.lines('prompts')], ['background', 'once'])
+        async def complete():
+            await driver.message(dict(type='system', subtype='background_tasks_changed', tasks=[]))
+        self.assertIsNone(await release_during(complete))
+        await self.until(lambda: self.find(channel, 'Open on your computer'))
+        self.assertFalse(self.find(channel, 'Ended 1 local background task'))
+        self.assertFalse(driver.alive)
+        await wake()  # Native events that lost ownership cannot begin another turn.
+        self.assertFalse(driver.active)
+        self.assertEqual(self.discord.texts(channel).count('Monitor woke up.'), 1)
+
+    async def test_question_survives_return_with_background_work(self):
+        bot = await self.begin()
+        channel = await self.talk(bot, 'ask a question')
+        await self.until(lambda: bot.open_question(channel))
+        talk = bot.talks[channel]
+        driver = talk.driver
+        await driver.message(dict(type='system', subtype='background_tasks_changed', tasks=[dict(task_id='one')]))
+        self.assertTrue(await bot.release('claude', driver.identity))
+        guidance = handoff.return_guidance(self.data, 'claude', driver.identity, str(self.project), 'work', '')
+        self.assertIn('Tea or coffee?', guidance)
+        self.assertIn('Ended 1 local background task.', guidance)
+        await self.until(lambda: not bot.cards)
+
+        channel = await self.talk(bot, 'codex background', 'codex')
+        talk = bot.talks[channel]
+        await self.quiet(bot, channel)
+        driver = talk.driver
+        await driver.message(dict(method='item/completed', params=dict(threadId=driver.identity,
+            item=dict(type='agentMessage', id='q', questions=[dict(title='Which branch?', options=['Main'])]))))
+        await self.until(lambda: bot.open_question(channel))
+        self.assertTrue(await bot.release('codex', driver.identity))
+        guidance = handoff.return_guidance(self.data, 'codex', driver.identity, str(self.project), 'work', '')
+        self.assertIn('Which branch?', guidance)
+        self.assertIn('sleep 300', guidance)
+
     async def test_exact_terminal_survives_repeated_transfers(self):
         self.rows(dict(id=self.ONE, name='Shared'))
         state, bridge = self.binding('claude', self.ONE)
@@ -1984,6 +2105,7 @@ else:
         await self.end(bot, crash=True)
         bot = await self.begin()
         await self.until(lambda: self.find(channel, 'Interrupted switch'))
+        self.assertFalse(await bot.release('claude', self.ONE))
         self.assertFalse(self.lines('prompts'))
         (self.home / 'refuse').touch()
         self.tap(channel, 'SSH session is unavailable', 'Take over')
@@ -3436,7 +3558,23 @@ class Commands(Case):
         prompt = (await self.until(lambda: self.lines('prompts')))[0]
         self.assertEqual((prompt['project'], prompt['agent']), (str(other), 'claude'))
         channel = await self.until(lambda: next((c for c, texts in self.discord.messages.items() if self.find(c, 'Echo: from the service')), None))
-        self.assertEqual((await self.cx('release', 'claude', prompt['id']))[0], 0)
+        self.discord.write(channel, 'background')
+        await self.until(lambda: self.find(channel, 'still runs in the background'))
+        # A continuation command prepares launch arguments before release.
+        # Check the final instructions actually handed to the new container.
+        environment = dict(self.environment, CX_DATA_HOME=str(self.data))
+        docker = self.home / 'program' / 'docker'
+        docker.write_text('#!/bin/bash\nif [[ "$1" == image ]]; then echo 1; fi\n'
+                          'if [[ "$1" == run ]]; then printf "%s\\n" "$@"; fi\n')
+        async def launch(*args):
+            result = await asyncio.to_thread(subprocess.run, ['bash', ROOT / 'bin/cx', *args], env=environment,
+                                             capture_output=True, text=True, timeout=20)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout
+        await launch('accounts', 'add', '--agent', 'claude', '--account', 'work', '--auth', 'subscription')
+        args = await launch(other, '--agent', 'claude', '--account', 'work', '--', '--resume', prompt['id'])
+        self.assertRegex(args, r'CX_SSH_INSTRUCTIONS=.*Ended 1 local background task')
+        await self.until(lambda: self.find(channel, 'Ended 1 local background task'))
         self.assertFalse(ConversationFile(self.data, 'claude', prompt['id']).locked())
         self.assertIn('Removed', (await self.cx('remove', 'second'))[1])
         await self.until(lambda: channel not in self.discord.channels)
