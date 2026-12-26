@@ -170,6 +170,29 @@ its name, so a new name can appear with a delay.
 The assistant has the same permissions as in a terminal. It works inside the CX
 container, with the project that you chose.
 
+<a id="follow-work-from-the-computer"></a>
+
+## 👀 Follow Work from the Computer
+
+Keep the channel of a conversation open to see what happens in the terminal. You do
+not have to take over.
+
+- **Messages.** Your prompts and each finished reply appear in gray boxes, normally
+  within 30 seconds and without a sound. Tool output and unfinished text stay out.
+  If more than 20 messages are new, **Load earlier** offers the rest.
+- **Status.** One message says that the conversation is open on your computer and
+  when it was last active. CX updates it at most once a minute and closes it when
+  the terminal ends or you take over.
+- **Questions.** If the assistant asks you something, Discord notifies you once.
+  Answer on the computer, or write in the channel and tap **Take over**. Claude Code
+  sometimes saves a question only together with your answer. Then CX cannot notify
+  you. A question inside an ordinary reply does not notify you either.
+
+Following a conversation never types into the terminal. After a restart of the bot or
+an outage of Discord, the messages that you missed follow in the same channel. If CX
+is not sure about a message, it waits until the terminal closes and then adds it from
+the saved history.
+
 <a id="switch-between-phone-and-computer"></a>
 
 ## 🔄 Switch between Phone and Computer
@@ -210,6 +233,15 @@ and nothing is missing, write in the channel to continue directly.
   again** to continue or **Leave it** to discard it. If CX reports an unknown
   outcome, inspect history and remote results before deciding what to do.
   CX never automatically repeats uncertain requests.
+
+Inside a terminal you can switch to another conversation, for example with `/resume`.
+CX cannot see which one. If a conversation changed while such a terminal was
+running, the bot asks before it continues. With several terminals it does not guess
+which one to end.
+
+<a id="what-comes-along"></a>
+
+### What Comes Along
 
 CX remembers added files and folders, the GitHub token file location, SSH mount
 mode and the SSH MCP choice for a matched launch. If a file disappears the bot
@@ -281,35 +313,6 @@ Keep important work in your project. CX tries to copy up to 256 MiB and 50,000
 regular files from the container's `/tmp` in each direction. Links, sockets,
 processes and executable permissions do not follow. A warning means the copy
 was incomplete or unavailable. The new `/tmp` still disallows execution.
-
-For a project you added with `cx discord add`, keep the conversation channel
-open to follow work from your computer. While the terminal owns the conversation,
-one status message shows when it was last active. CX updates that time at most
-once a minute. Completed prompts and replies
-normally appear in silent gray boxes within 30 seconds. For a large backlog, use
-**Load earlier** above the last 20 messages. CX leaves out tool output and
-unfinished text. If CX cannot verify a message or the conversation, it waits for
-the terminal to close and checks the saved history again.
-
-A recorded open question gets one notification. Answer on the computer, or send a
-message in the channel and choose **Take over**. Claude Code usually records
-`AskUserQuestion` right away, but sometimes it saves the question and answer
-together, so CX cannot alert you in time. Codex records a
-`request_user_input_async` call. Its immediate acknowledgment leaves the question
-open until your next message or the end of the turn. CX cannot alert you about
-questions kept only in memory.
-A question in ordinary reply text stays silent.
-
-Following the channel does not type into the terminal or change who controls the
-conversation. The status closes when the terminal exits or you take over. After a
-bot restart or a temporary Discord outage, CX resumes delivery in the same channel.
-You can open the channel during the first Codex turn. If you close the terminal
-or take over before the next update, CX checks saved history for the final reply.
-
-Inside a terminal you can switch to another conversation, for example with `/resume`.
-CX cannot see which one. If a conversation changed while such a terminal was
-running, the bot asks before it continues. With several terminals it does not guess
-which one to end.
 
 <a id="channels-expire"></a>
 
