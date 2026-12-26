@@ -365,7 +365,10 @@ class Reliability(Case):
         bot.store.state['channels'][channel]['last'] = str(int(bot.store.state['channels'][channel]['last']) - 1)
         self.discord.write(channel, 'a second request', at=time.time() - 3599)
         await self.until(lambda: self.find(channel, '> a second request'))
-        # Each card runs its own message, and only once.
+        talk = bot.talks[channel]
+        self.assertTrue(await bot.release('claude', talk.driver.identity))
+        self.assertEqual([entry['state'] for entry in talk.pending.values()], ['held', 'held'])
+        # Each card still runs its own message, and only once.
         run = self.tap(channel, '> an old request', 'Run it')
         await self.until(lambda: 'Echo: an old request' in self.discord.texts(channel))
         self.discord.press(channel, next(b['custom_id'] for b in self.discord.buttons(self.find(channel, '> an old request')) if b['label'] == 'Run it'))
@@ -560,6 +563,51 @@ class Outages(Case):
         await self.quiet(bot, channel)
         await self.until(lambda: not any('Working' in t for t in self.discord.texts(channel)))
         self.assertEqual(self.discord.texts(channel).count('Echo: after the outage'), 1)
+
+    async def test_return_while_discord_retries_a_finished_reply(self):
+        bot = await self.begin()
+        for agent in ('claude', 'codex'):
+            channel = await self.talk(bot, 'hello ' + agent, agent)
+            await self.quiet(bot, channel)
+            talk = bot.talks[channel]
+            before = len(self.discord.texts(channel))
+            self.discord.write(channel, 'during outage')
+            self.discord.outage = True
+            try:
+                await self.until(lambda: talk.finishing and not talk.driver.active)
+                self.assertFalse(self.find(channel, 'Echo: during outage'))
+                self.assertTrue(await bot.release(agent, talk.driver.identity))
+                self.assertIsNone(talk.driver)
+            finally:
+                self.discord.outage = False
+            await self.quiet(bot, channel)
+            replies = [t for t in self.discord.texts(channel)[before:] if t in ('First part.', 'Echo: during outage')]
+            self.assertEqual(replies, ['First part.', 'Echo: during outage'])
+
+    async def test_return_during_typed_answer_card_edit(self):
+        bot = await self.begin()
+        channel = await self.talk(bot, 'a question')
+        talk = bot.talks[channel]
+        token = await self.until(lambda: bot.open_question(channel))
+        card = bot.cards[token]
+        editing, resume = asyncio.Event(), asyncio.Event()
+        edit = bot.edit
+
+        async def delayed(channel, message, *args, **kwargs):
+            if message == card['message']:
+                editing.set()
+                await resume.wait()
+            return await edit(channel, message, *args, **kwargs)
+
+        with mock.patch.object(bot, 'edit', delayed):
+            self.discord.write(channel, 'Water')
+            try:
+                await self.until(editing.is_set)
+                await self.quiet(bot, channel)
+                self.assertTrue(await bot.release('claude', talk.driver.identity))
+            finally:
+                resume.set()
+        self.assertEqual(self.discord.texts(channel).count('You chose Water.'), 1)
 
     async def test_a_failed_answer_is_not_shown_as_delivered(self):
         bot = await self.begin()
@@ -2002,7 +2050,8 @@ else:
 
         async def message():
             self.discord.write(channel, 'once')
-            await self.until(lambda: talk.delivering and talk.inputs.empty())
+            await self.until(lambda: talk.pending and talk.inputs.empty())
+            self.assertEqual(next(iter(talk.pending.values()))['state'], 'queued')
 
         self.assertEqual(await release_during(message), 'message')
         await self.until(lambda: 'Echo: once' in self.discord.texts(channel) and not talk.finishing)
@@ -2105,7 +2154,7 @@ else:
         await self.end(bot, crash=True)
         bot = await self.begin()
         await self.until(lambda: self.find(channel, 'Interrupted switch'))
-        self.assertFalse(await bot.release('claude', self.ONE))
+        self.assertTrue(await bot.release('claude', self.ONE))
         self.assertFalse(self.lines('prompts'))
         (self.home / 'refuse').touch()
         self.tap(channel, 'SSH session is unavailable', 'Take over')
@@ -3575,6 +3624,19 @@ class Commands(Case):
         args = await launch(other, '--agent', 'claude', '--account', 'work', '--', '--resume', prompt['id'])
         self.assertRegex(args, r'CX_SSH_INSTRUCTIONS=.*Ended 1 local background task')
         await self.until(lambda: self.find(channel, 'Ended 1 local background task'))
+        # A Take over card remains usable even if the continuation command
+        # runs again after the previous terminal released its lock.
+        terminal = self.known(prompt['id'], other)
+        try:
+            self.discord.write(channel, 'wait for a decision')
+            await self.until(lambda: self.find(channel, 'Your message is waiting'))
+        finally:
+            terminal.release()
+        await launch(other, '--agent', 'claude', '--account', 'work', '--', '--resume', prompt['id'])
+        leave = self.tap(channel, 'Your message is waiting', 'Leave it')
+        response = await self.until(lambda: self.answer(leave))
+        self.assertIn('Nothing was sent', response['data']['content'])
+        self.assertFalse(any(p['prompt'] == 'wait for a decision' for p in self.lines('prompts')))
         self.assertFalse(ConversationFile(self.data, 'claude', prompt['id']).locked())
         self.assertIn('Removed', (await self.cx('remove', 'second'))[1])
         await self.until(lambda: channel not in self.discord.channels)

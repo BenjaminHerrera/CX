@@ -433,8 +433,10 @@ For a live takeover, the foreground child PID must still match. A matching
 park request keeps the supervisor in its event loop after the assistant exits.
 The bot must acquire the exclusive lock before launch. Enter on PHONE and
 the continuation command use the same release decision. Active replies,
-pending delivery and unfinished switches block release. An open question
-can follow the conversation. The bot checks again after copying eligible
+queued input, delivery to the assistant and unfinished switches block
+release. Held requests keep their decision cards. The bot can finish posting
+replies in order and editing cards after release. An open question can
+follow the conversation. The bot checks again after copying eligible
 `/tmp` files and querying Codex background terminals. It serializes the final
 check and shutdown decision with native events so a wake-up that starts
 a reply first retains ownership. Background work still prevents idle close

@@ -223,8 +223,10 @@ and nothing is missing, write in the channel to continue directly.
   and in the assistant's switch notice. The original terminal keeps its SSH
   connection, shell and remote commands. A separate SSH terminal needs a new login.
 - **If PHONE stays open**, check the reason. Wait for the reply or use **Stop**
-  in Discord, resolve a waiting message in the channel, or let the current
-  switch finish. Each press of **Enter** checks again. If the assistant exits
+  in Discord, let queued messages reach the assistant, or let the current
+  switch finish. Requests waiting for your decision stay in the channel.
+  You can return while the bot retries a reply or card update. Each press
+  of **Enter** checks again. If the assistant exits
   with an error on return, CX shows its exit status and keeps the terminal and
   connection open. CX never repeats your last message or remote command.
 - **Missing connection.** A closed, disconnected, older or unidentified terminal

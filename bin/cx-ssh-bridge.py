@@ -776,7 +776,7 @@ class Bridge:
         if status not in (0, 3) or ConversationFile(self.phone.home, key['agent'], key['id']).locked():
             reasons = {
                 5: 'The assistant is replying. Wait or use Stop in Discord, then press Enter.',
-                6: 'A message is waiting. Check delivery or resolve it in Discord, then press Enter.',
+                6: 'Wait for your message to reach the assistant, then press Enter.',
                 7: 'A switch is in progress. Wait for it to finish, then press Enter.',
             }
             self.notice(reasons.get(status, 'Cannot confirm release. Check Discord and press Enter to retry.'))

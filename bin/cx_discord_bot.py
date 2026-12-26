@@ -442,7 +442,7 @@ class Talk:
 
     @property
     def pending(self):
-        """Messages that are accepted and not finished: queued, held or sent."""
+        """Messages that are accepted and not finished: queued, held, sent or answered."""
         return self.record.setdefault('pending', {})
 
     def settle(self, identity):
@@ -593,11 +593,15 @@ class Talk:
             return 'switch'
         if driver and driver.replying:
             return 'reply'
-        if self.delivering or self.finishing or not self.inputs.empty() or driver and driver.queued:
+        if self.delivering or not self.inputs.empty() or driver and driver.queued:
             return 'message'
         # A blocking question keeps the prompt that led to it marked sent.
         waiting = bool(driver and driver.asks)
         for entry in self.pending.values():
+            # Held input needs an owner decision. Answered input only awaits
+            # Discord output, which the event loop retries after release.
+            if entry['state'] in ('held', 'answered'):
+                continue
             if waiting and entry['state'] == 'sent':
                 waiting = False
             else:
@@ -713,11 +717,7 @@ class Talk:
             if identity is None or self.gone:
                 return
             try:
-                self.delivering += 1
-                try:
-                    await self.handle(identity)
-                finally:
-                    self.delivering -= 1
+                await self.handle(identity)
             except asyncio.CancelledError:
                 raise
             except Fatal as error:
@@ -793,7 +793,11 @@ class Talk:
         entry['state'] = 'sent'
         self.bot.store.save()
         try:
-            await self.driver.prompt(content, images)
+            self.delivering += 1
+            try:
+                await self.driver.prompt(content, images)
+            finally:
+                self.delivering -= 1
         except (DriverError, OSError, asyncio.TimeoutError) as error:
             self.settle(identity)
             await self.say('⚠️ Delivery is unknown. CX will not send this message again.\n' + text.escape(redact(str(error), self.bot.secrets))[:900])

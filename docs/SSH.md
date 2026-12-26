@@ -52,9 +52,10 @@ after the reply finishes, even with an open question. The original SSH
 connection, shell and remote commands stay live. CX copies eligible `/tmp`
 files. Background commands, watches and agents in the Discord container end.
 CX reports them silently in the channel and in the assistant's switch notice.
-If a reply, delivery or switch is in progress, follow the PHONE instructions
-and press **Enter** to check again. The channel description's command uses
-the same return rules, but a separate SSH terminal needs a new login.
+If a reply, message delivery to the assistant or switch is in progress,
+follow the PHONE instructions and press **Enter** to check again. The channel
+description's command uses the same return rules, but a separate SSH terminal
+needs a new login.
 
 A new Codex conversation can share the shell
 only when both its launch and its history match uniquely. If CX cannot verify
