@@ -282,8 +282,29 @@ regular files from the container's `/tmp` in each direction. Links, sockets,
 processes and executable permissions do not follow. A warning means the copy
 was incomplete or unavailable. The new `/tmp` still disallows execution.
 
-The channel shows what you added on the computer a few seconds after you close the
-terminal. It can take up to five minutes if the conversation began in that terminal.
+For a project you added with `cx discord add`, keep the conversation channel
+open to follow work from your computer. While the terminal owns the conversation,
+one status message shows when it was last active. CX updates that time at most
+once a minute. Completed prompts and replies
+normally appear in silent gray boxes within 30 seconds. For a large backlog, use
+**Load earlier** above the last 20 messages. CX leaves out tool output and
+unfinished text. If CX cannot verify a message or the conversation, it waits for
+the terminal to close and checks the saved history again.
+
+A recorded open question gets one notification. Answer on the computer, or send a
+message in the channel and choose **Take over**. Claude Code usually records
+`AskUserQuestion` right away, but sometimes it saves the question and answer
+together, so CX cannot alert you in time. Codex records a
+`request_user_input_async` call. Its immediate acknowledgment leaves the question
+open until your next message or the end of the turn. CX cannot alert you about
+questions kept only in memory.
+A question in ordinary reply text stays silent.
+
+Following the channel does not type into the terminal or change who controls the
+conversation. The status closes when the terminal exits or you take over. After a
+bot restart or a temporary Discord outage, CX resumes delivery in the same channel.
+You can open the channel during the first Codex turn. If you close the terminal
+or take over before the next update, CX checks saved history for the final reply.
 
 Inside a terminal you can switch to another conversation, for example with `/resume`.
 CX cannot see which one. If a conversation changed while such a terminal was
