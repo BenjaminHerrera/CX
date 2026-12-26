@@ -2552,6 +2552,55 @@ else:
         for phrase in ('legacy prompt', 'new prompt', 'last reply'):
             self.assertEqual(words.count(phrase), 1, words)
 
+    async def test_revive_claude_with_deferred_message(self):
+        bot = await self.begin()
+        channel, path, terminal = await self.computer_channel(bot, 'claude', self.ONE)
+        await bot.forget(channel)
+        at = time.time()
+        path.write_text(self.claude_record('start', 'begin work') +
+                        self.claude_record('note', 'checking files', 'assistant', None))
+        item = dict(agent='claude', id=self.ONE, name='Desk', titled=True)
+        channel = await bot.revive(item, str(self.project), 'work')
+        self.assertTrue(self.find(channel, 'Open on your computer'))
+        self.assertNotIn('checking files', str(self.discord.texts(channel)))
+        launch, = conversation.launches(self.data / 'conversations')
+        self.launch(launch['pid'], launch['started'], int(time.time()), conversation=self.ONE)
+        terminal.release()
+        (self.home / 'messages.json').write_text(json.dumps([
+            dict(id='start', role='user', text='begin work', at=at),
+            dict(id='note', role='assistant', text='checking files', at=at),
+            dict(id='done', role='assistant', text='finished work', at=time.time())]))
+        await self.poll_computer(bot)
+        words = '\n'.join(self.discord.texts(channel))
+        for phrase in ('begin work', 'checking files', 'finished work'):
+            self.assertEqual(words.count(phrase), 1, words)
+
+    async def test_saved_codex_paging_with_generated_ids(self):
+        bot = await self.begin()
+        channel, path, terminal = await self.computer_channel(bot, 'codex', self.TWO)
+        at = time.time()
+        path.write_text(json.dumps(dict(type='session_meta', payload=dict(id=self.TWO))) + '\n' +
+                        ''.join(self.codex_item('UserMessage', str(i), f'prompt {i}.') for i in range(21)))
+        await self.poll_computer(bot)
+        launch, = conversation.launches(self.data / 'conversations')
+        self.launch(launch['pid'], launch['started'], int(time.time()), agent='codex', conversation=self.TWO)
+        terminal.release()
+        saved = self.home / 'messages.json'
+        rows = [dict(id=f'first-{i}', role='user', text=f'prompt {i}.', at=at) for i in range(21)]
+        saved.write_text(json.dumps(rows))
+        await self.poll_computer(bot)
+        button, = self.discord.buttons(self.find(channel, 'Check saved history'))
+        self.assertLessEqual(len(button['custom_id']), 100)
+        # The same prompt in a later turn must not move the boundary.
+        rows.append(dict(rows[1], at=at + 10))
+        saved.write_text(json.dumps([dict(row, id=f'second-{i}') for i, row in enumerate(rows)]))
+        action = self.tap(channel, 'Check saved history', 'Load earlier')
+        replies = await self.until(lambda: self.discord.followups.get('t' + action))
+        self.assertEqual(replies[0]['content'], '✅ Loaded.')
+        words = '\n'.join(self.discord.texts(channel))
+        for i in range(21):
+            self.assertEqual(words.count(f'prompt {i}.'), 1, words)
+
     async def test_revive_codex_exit_during_opening_turn(self):
         await self.opening_turn(exact=True)
 

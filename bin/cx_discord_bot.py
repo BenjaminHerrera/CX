@@ -1865,6 +1865,9 @@ class Bot:
         changed = page['stamp'][3] / 1e9
         copies = []
         if opening:
+            # A deferred record can predate the channel. Compare the whole
+            # saved page with the opening receipts on exit or takeover.
+            record['behind'] = 0
             record['checkpoint'] = []
             # Save the entire opening before the first POST, including the
             # status. A failed header or status must not strand older rows.
@@ -1951,7 +1954,10 @@ class Bot:
         else:
             # The Codex app server can generate IDs and uses turn timestamps.
             # Keep a second key that a resumed terminal can also reproduce.
-            anchor = '-'.join(('item', cls.item_anchor(first), digest(*cls.message_key(first)), cls.message_key(first)[1]))
+            # The saved turn time distinguishes repeated prompts when IDs
+            # change. Leave room for the earlier: prefix in Discord's 100 chars.
+            message = cls.message_key(first)
+            anchor = '-'.join(('item', cls.item_anchor(first), digest(*message), message[1], digest(first['at'])[:12]))
         return anchor
 
     @classmethod
@@ -1988,6 +1994,18 @@ class Bot:
         item_button = str(skip).startswith('item-')
         if item_button:
             key, _, alternate = skip[5:].partition('-')
+            stable, _, alternate = alternate.partition('-')
+            fingerprint, _, turn = alternate.partition('-')
+
+            def matches(item):
+                message = self.message_key(item)
+                if self.item_anchor(item) == key or digest(*message) == stable:
+                    return True
+                # Rollouts use event times. Only saved pages share a turn
+                # time, and older buttons carry no time fingerprint.
+                return (record['agent'] == 'codex' and message[1] == fingerprint
+                        and ('position' in item or not turn or digest(item['at'])[:12] == turn))
+
         if owner or str(skip).startswith('file-'):
             if owner == 'uncertain':
                 return dict(rows=[])
@@ -2000,14 +2018,11 @@ class Bot:
                 return await native(None)
             # An item button may predate the current terminal. Find its
             # boundary in the file instead of showing the latest page again.
-            stable, _, fingerprint = alternate.partition('-')
             before = None
             for _ in range(0, 5000, 20):
                 found = await native(before)
                 for item in found['rows']:
-                    message = self.message_key(item)
-                    if (self.item_anchor(item) == key or digest(*message) == stable
-                            or record['agent'] == 'codex' and message[1] == fingerprint):
+                    if matches(item):
                         return await native(item['position'])
                 if not found.get('more') or not found['rows']:
                     break
@@ -2018,7 +2033,7 @@ class Bot:
             for offset in range(0, 5000, 50):
                 found = await self.history('messages', agent=record['agent'], id=record['id'], limit=50, skip=offset)
                 for index, item in enumerate(reversed(found['rows'])):
-                    if self.item_anchor(item) == key:
+                    if matches(item):
                         skip = offset + index + 1
                         break
                 else:
