@@ -383,14 +383,14 @@ history listing, with Claude title lookup limited to the first and last
 256 KiB and the native title index. If the opening window lacks a timestamp,
 Discord leaves the launch time unknown. Later timestamps cannot establish it.
 
-The launcher resolves each added project’s environment store. A workflow
-without a unique allowed store stays out of the menu even if an earlier
-terminal match assigned it to an allowed project. The bot assigns ordinary
-conversations from launch records before checking the starter, regardless of
-listing order. The starter and participant assignments must agree with the
-store mapping. Only a path store identifies a workspace on its own. Named,
-adopted and Git origin stores can also serve unadded projects, so they require
-a matching project assignment for the starting user conversation. The visibility
+The launcher resolves each added project’s environment store. Only a path
+store identifies a workspace on its own. Named, adopted and Git origin stores
+can serve several projects, including unadded ones. For those stores the
+starting user conversation must identify one of the added projects using
+that store. The bot assigns ordinary conversations from launch records before
+checking the starter, regardless of listing order. An existing participant
+assignment must agree with the resolved project and cannot grant access on
+its own. The visibility
 setting in the bot’s state affects only display. Workflow conversations never count
 toward a provisional Codex handoff. The bot checks ownership again on menu
 actions, and the native history helper retains its mutation checks.

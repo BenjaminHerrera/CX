@@ -1117,6 +1117,24 @@ class Menu(Case):
             self.assertEqual(ConversationFile(self.data, agent, self.ONE).read()['project'], str(private))
         self.assertFalse(bot.rows)
 
+    async def test_shared_store_uses_starter_among_added_projects(self):
+        private = self.home / 'private'
+        private.mkdir()
+        self.config['projects'].append(dict(name='private', path=str(private)))
+        bot = await self.begin()
+        bot.environment['CX_ENV_STORE'] = 'team'
+        records = []
+        for agent in ('claude', 'codex'):
+            self.workflow(agent, 'completed', (self.TWO, 'reviewer'), project='named+team')
+            ConversationFile(self.data, agent, self.ONE).note(str(private), 'work')
+            records.append(dict(agent=agent, id=self.TWO, name='Reviewer'))
+        self.rows(*records)
+        await bot.refresh()
+        self.assertFalse(bot.visible())
+        bot.store.state['show_workflows'] = True
+        self.assertCountEqual([(row['agent'], row['path']) for row in bot.visible()],
+                              [('claude', str(private)), ('codex', str(private))])
+
     async def test_shared_store_needs_a_project_assignment(self):
         bot = await self.begin()
         bot.environment['CX_ENV_STORE'] = 'team'

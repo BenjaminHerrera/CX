@@ -192,20 +192,20 @@ def stored_workflows(env_home, roots):
 def workflow_membership(home, environment, stores, keys):
     """Join exact participants and original worktrees to host-authorized project stores."""
     workflows, participants = {}, {}
-    contexts = {hashlib.sha256(os.fsencode(home) + b'\0' + os.fsencode(store)).hexdigest(): path
-                for store, path in stores.items()}
+    contexts = {hashlib.sha256(os.fsencode(home) + b'\0' + os.fsencode(store)).hexdigest(): store
+                for store in stores}
     roots = {Path('/cx-env/workflows')}
     configured = environment.get('CX_WORKFLOW_HOME')
     if configured and Path(configured).is_absolute():
         roots.add(Path(configured))
 
-    def register(wid, path, status, task, sessions, agent=None, starter=None):
+    def register(wid, store, status, task, sessions, agent=None, starter=None):
         starters = workflows.get(wid, {}).get('starters', set())
         if isinstance(starter, str) and UUID.fullmatch(starter):
             starters.add((agent, starter))
-        if wid in workflows and workflows[wid]['path'] != path:
-            path = None  # Conflicting projects cannot grant access.
-        workflows[wid] = dict(id=wid, path=path, starters=starters, active=status not in ('completed', 'cancelled', 'failed'),
+        if wid in workflows and workflows[wid]['store'] != store:
+            store = None  # Conflicting stores cannot grant access.
+        workflows[wid] = dict(id=wid, store=store, path=None, starters=starters, active=status not in ('completed', 'cancelled', 'failed'),
                               task=task if isinstance(task, str) and task else 'Workflow')
         for session in sessions:
             if session.get('id'):
@@ -220,7 +220,7 @@ def workflow_membership(home, environment, stores, keys):
     for store, wid, state in stored_workflows(env_home.resolve(), roots):
         if state is None:
             if wid not in workflows:
-                register(wid, stores.get(store), 'unknown', '', [])
+                register(wid, store, 'unknown', '', [])
             continue
         with contextlib.suppress(ValueError, TypeError, AttributeError):
             brief = state.get('brief', {})
@@ -232,7 +232,7 @@ def workflow_membership(home, environment, stores, keys):
                 sessions.append(dict(agent=agent, id=state['coordinator']))
             issue = (brief.get('github') or {}).get('issue')
             task = f'Issue #{issue}' if isinstance(issue, int) else brief.get('task')
-            register(wid, stores.get(store), state.get('status'), task, sessions, agent, state.get('startingSession'))
+            register(wid, store, state.get('status'), task, sessions, agent, state.get('startingSession'))
 
     for key, wid in native_worktrees(home, keys - participants.keys(), roots).items():
         participants[key] = wid
@@ -1366,7 +1366,7 @@ class Bot:
                 continue
             if not code and (match := re.search(r'^Path: (/.+)$', output, re.M)):
                 store = Path(match[1])
-                stores[store] = None if store in stores else path
+                stores.setdefault(store, []).append(path)
                 if 'Rule: path' in output.splitlines():
                     exclusive_projects.add(path)
         # Keep the list and its classification in the same critical section.
@@ -1411,25 +1411,27 @@ class Bot:
 
         # Only the path rule identifies a single workspace. Named, adopted
         # and origin stores can also contain workflows from unadded projects.
-        workflows = {w['id']: w for w in membership.values() if w['path']}
+        workflows = {w['id']: w for w in membership.values() if w.get('store') in stores}
         for workflow in workflows.values():
-            path = workflow['path']
+            candidates = stores[workflow['store']]
+            path = candidates[0] if len(candidates) == 1 else None
             confirmed = path in exclusive_projects
             for key in workflow['starters']:
                 try:
                     if key not in records:
                         records[key] = ConversationFile(self.data_home, *key).read()
                 except (OSError, ValueError):
-                    confirmed = False
                     break
                 if 'project' in records[key]:
-                    if records[key]['project'] != path:
-                        confirmed = False
+                    project = records[key]['project']
+                    if project not in candidates or (path is not None and project != path):
                         break
+                    path = project
                     if key not in membership:
                         confirmed = True
-            if not confirmed:
-                workflow['path'] = None
+            else:
+                if confirmed:
+                    workflow['path'] = path
 
         for item in found:
             key = item['agent'], item['id']
