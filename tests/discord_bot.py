@@ -2011,6 +2011,24 @@ else:
                 self.assertIn('Scout', guidance)
                 self.assertIn('Existing instructions', guidance)
 
+    async def test_claude_child_approval_does_not_pause_parent_reply(self):
+        bot = await self.begin()
+        channel = await self.talk(bot, 'slow work')
+        talk = bot.talks[channel]
+        driver = talk.driver
+        await self.until(lambda: self.find(channel, 'sleep 60'))
+        await driver.message(dict(type='control_request', request_id='child', request=dict(
+            subtype='can_use_tool', agent_id='worker', tool_name='Bash', input=dict(command='ls'))))
+        await driver.message(dict(type='assistant', message=dict(content=[dict(type='text', text='Parent continued.')])))
+        details = {}
+        self.assertFalse(await bot.release('claude', driver.identity, details))
+        self.assertEqual(details['reason'], 'reply')
+        self.assertTrue(driver.alive)
+        self.assertTrue(talk.pending)
+        await driver.message(dict(type='result', subtype='success'))
+        await self.until(lambda: self.find(channel, 'Parent continued.') and not talk.pending)
+        self.assertTrue(await bot.release('claude', driver.identity))
+
     async def test_codex_child_approval_does_not_pause_parent_reply(self):
         bot = await self.begin()
         channel = await self.talk(bot, 'slow work', 'codex')

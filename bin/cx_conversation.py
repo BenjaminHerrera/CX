@@ -265,10 +265,6 @@ class Driver:
         """Nothing happens until the owner answers."""
         return bool(self.asks) and not self.background
 
-    @property
-    def replying(self):
-        return self.active and not self.asks
-
     def return_tasks(self):
         return self.background_names if len(self.background_names) == self.background else [None] * self.background
 
@@ -438,6 +434,11 @@ class ClaudeDriver(Driver):
         self.interrupted = False
         self.agents = {}
 
+    @property
+    def replying(self):
+        # A child can ask for permission while the parent keeps writing.
+        return self.active and all(ask['agent_id'] for ask in self.asks.values())
+
     def arguments(self):
         return ['-p', '--output-format', 'stream-json', '--input-format', 'stream-json', '--verbose',
                 '--permission-prompt-tool', 'stdio',
@@ -538,7 +539,7 @@ class ClaudeDriver(Driver):
             await self.send(dict(type='control_response', response=dict(subtype='error', request_id=key, error='Not supported by CX')))
             return
         given = request.get('input') or {}
-        self.asks[key] = given
+        self.asks[key] = dict(agent_id=request.get('agent_id'), params=given)
         if request.get('tool_name') == 'AskUserQuestion':
             await self.emit('ask', dict(key=key, kind='question', questions=[
                 dict(id=item['question'], header=item.get('header', ''), question=item['question'], many=bool(item.get('multiSelect')),
@@ -550,16 +551,18 @@ class ClaudeDriver(Driver):
 
     async def answer(self, key, answers):
         """answers maps question IDs to lists of texts."""
-        given = self.asks.pop(key, None)
-        if given is None:
+        ask = self.asks.pop(key, None)
+        if ask is None:
             raise DriverError('This request is no longer open')
+        given = ask['params']
         await self._reply(key, dict(behavior='allow', updatedInput=dict(
             given, answers={question: ', '.join(chosen) for question, chosen in answers.items()})))
 
     async def decide(self, key, allow, note=''):
-        given = self.asks.pop(key, None)
-        if given is None:
+        ask = self.asks.pop(key, None)
+        if ask is None:
             raise DriverError('This request is no longer open')
+        given = ask['params']
         await self._reply(key, dict(behavior='allow', updatedInput=given) if allow else
                           dict(behavior='deny', message=note or 'The owner denied this request.'))
 
