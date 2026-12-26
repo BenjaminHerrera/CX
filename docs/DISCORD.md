@@ -220,6 +220,13 @@ recorded value for each setting in Codex turn contexts or Claude main conversati
 records, even when a long tool response follows. Claude side conversations
 do not change your settings.
 
+Codex keeps live web search (`--search`) and local model selection (`--oss`
+with `--local-provider ollama` or `--local-provider lmstudio`). If you chose
+the provider interactively, CX checks the conversation header. If it cannot
+identify the local provider, the conversation stays on the computer to
+avoid sending your message to a different provider. Use `--local-provider`
+together with `--oss` to select a local provider.
+
 The Codex app server cannot open a named profile directly. CX reads supported
 settings from the selected account's `NAME.config.toml` and applies your
 launch options over them. The computer still uses the profile name. If CX

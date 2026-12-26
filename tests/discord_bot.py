@@ -1462,6 +1462,64 @@ class Handover(Case):
                 self.assertIn(sandbox, args)
                 self.assertIn(approval, args)
 
+    async def test_codex_app_server_search_and_local_provider(self):
+        state, _ = self.binding('codex', self.ONE)
+        driver = DRIVERS['codex']('cx', self.project, 'work', None, identity=self.ONE, environment={})
+        state.data['connect'] = []
+        for provider in ('ollama', 'lmstudio'):
+            args = ['--oss', '--local-provider', provider, '--search']
+            _, flags = handoff.options(['--', *args], 'codex', self.project)
+            state.data['flags'] = flags
+            self.assertEqual(handoff.configure(driver, state, False), [])
+            self.assertEqual(driver.options[-4:], ['--config', 'web_search="live"',
+                                                   '--config', 'model_provider=' + json.dumps(provider)])
+            self.assertFalse(set(args) & set(driver.options))
+            self.assertEqual(handoff.native_args(state.data['flags']), args)
+
+            if os.environ.get('CX_NATIVE_HISTORY') == '1':
+                home = self.home / provider
+                home.mkdir()
+                (home / 'config.toml').write_text('web_search="disabled"\n')
+                server = await asyncio.create_subprocess_exec(
+                    os.environ.get('CX_NATIVE_CODEX', 'codex'), *driver.options, *driver.arguments(),
+                    cwd=self.project, env=dict(PATH=os.environ['PATH'], HOME=str(home), CODEX_HOME=str(home)),
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+                async def rpc(key, method, params):
+                    server.stdin.write(json.dumps(dict(id=key, method=method, params=params)).encode() + b'\n')
+                    while True:
+                        reply = json.loads(await server.stdout.readline())
+                        if reply.get('id') == key:
+                            return reply['result']
+
+                try:
+                    async with asyncio.timeout(15):
+                        await rpc(1, 'initialize', dict(clientInfo=dict(name='cx-test', version='1')))
+                        server.stdin.write(b'{"method":"initialized"}\n')
+                        config = await rpc(2, 'config/read', {})
+                        self.assertEqual(config['config']['web_search'], 'live')
+                        started = await rpc(3, 'thread/start', dict(ephemeral=True))
+                        self.assertEqual(started['modelProvider'], provider)
+                finally:
+                    if server.returncode is None:
+                        server.kill()
+                    await server.wait()
+
+        # A provider chosen interactively is recorded in the rollout header.
+        state.data['flags'] = [['--oss', None]]
+        path = self.data / 'history/codex/sessions/2026/12/24' / f'rollout-{self.ONE}.jsonl'
+        path.parent.mkdir(parents=True)
+        for identity, provider in [(self.TWO, 'ollama'), (self.ONE, 'openai'), (self.ONE, 'ollama')]:
+            path.write_text(json.dumps(dict(type='session_meta', payload=dict(id=identity, model_provider=provider))))
+            if identity == self.ONE and provider == 'ollama':
+                self.assertEqual(handoff.configure(driver, state, False), [])
+                self.assertIn('model_provider="ollama"', driver.options)
+            else:
+                with self.assertRaisesRegex(conversation.DriverError, '--oss'):
+                    handoff.configure(driver, state, False)
+        state.data['flags'] = [['--local-provider', 'ollama']]
+        self.assertEqual(handoff.configure(driver, state, False), ['--local-provider'])
+
     async def test_codex_app_server_profile(self):
         state, _ = self.binding('codex', self.ONE)
         state.data['flags'] = [['--profile', 'owner']]

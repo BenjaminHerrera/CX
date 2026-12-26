@@ -135,7 +135,7 @@ def open_native(home, path):
         os.close(parent)
 
 
-def history(home, agent, identity):
+def history(home, agent, identity, *, provider_only=False):
     """Read only bounded native setting fields. No arbitrary arguments, paths or policy grants."""
     root = Path(home) / 'history' / agent
     pattern = f'sessions/*/*/*/*-{identity}.jsonl' if agent == 'codex' else f'projects/*/{identity}.jsonl'
@@ -156,7 +156,7 @@ def history(home, agent, identity):
                 line = stream.readline(min(remaining, LINE_LIMIT + 1))
                 if not line or len(line) > LINE_LIMIT:
                     raise ValueError('Could not verify conversation settings')
-                remaining -= len(line)
+                remaining = 0 if provider_only else remaining - len(line)
                 try:
                     row = json.loads(line)
                 except (ValueError, RecursionError):
@@ -165,6 +165,11 @@ def history(home, agent, identity):
                     continue
                 if agent == 'codex':
                     data = row.get('payload')
+                    if provider_only:
+                        if (row.get('type') == 'session_meta' and isinstance(data, dict)
+                                and data.get('id') == identity and data.get('model_provider') in ('ollama', 'lmstudio')):
+                            result['--local-provider'] = data['model_provider']
+                        break
                     if row.get('type') != 'turn_context' or not isinstance(data, dict):
                         continue
                     sandbox = data.get('sandbox_policy')
@@ -363,7 +368,31 @@ class Handoff:
         missing.extend(value for key, value in self.data.get('flags', []) if key == 'missing')
         return extra, missing
 
-    def phone_flags(self, flags=None):
+    def phone_flags(self):
+        flags = self.profile_flags()
+        if self.key['agent'] != 'codex':
+            return flags
+        # The app server accepts these TUI flags but ignores them. Apply
+        # explicit switches after profile and config defaults.
+        switches = dict(flags)
+        result = [[k, v] for k, v in flags if k not in ('--search', '--oss', '--local-provider')]
+        if '--search' in switches:
+            result.append(['--config', 'web_search="live"'])
+        if '--oss' in switches:
+            provider = switches.get('--local-provider')
+            if provider is None:
+                header = history(self.home, 'codex', self.key['id'], provider_only=True)
+                provider = header.get('--local-provider')
+            if provider in ('ollama', 'lmstudio'):
+                result.append(['--config', 'model_provider=' + json.dumps(provider)])
+            else:
+                # Never send a local conversation to the account default.
+                result.append(['unsupported', '--oss --local-provider'])
+        elif '--local-provider' in switches:
+            result.append(['missing', '--local-provider'])
+        return result
+
+    def profile_flags(self, flags=None):
         # Codex 0.180 rejects --profile on app-server. Layer supported values
         # below launch overrides. The computer uses the native profile name.
         if flags is None:
@@ -502,7 +531,7 @@ def terminal_launch(bridge, args, env):
     last = ConversationFile(menu.data_home, agent, identity).read()
     launch_flags = flags
     if not old and last.get('holder') == 'discord':
-        profile = state.phone_flags(flags)
+        profile = state.profile_flags(flags)
         if any(key == 'unsupported' and value.startswith('--profile') for key, value in profile):
             raise ValueError('Restore the original configuration on the computer.')
         flags = settings(agent, flags, history(menu.data_home, agent, identity), profile)
@@ -521,7 +550,7 @@ def terminal_launch(bridge, args, env):
                         and v not in ('danger-full-access', 'bypassPermissions', 'never')}
         # Native resume keeps the profile name. Check its actual limits before
         # adding explicit switches that would take precedence over the profile.
-        profile = state.phone_flags()
+        profile = state.profile_flags()
         if any(key == 'unsupported' for key, _ in profile):
             raise ValueError('Restore the original configuration on the computer.')
         launch_flags = settings(agent, old['flags'], restrictions, profile)
