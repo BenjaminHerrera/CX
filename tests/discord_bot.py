@@ -241,6 +241,7 @@ class Conversations(Case):
         bot = await self.begin()
         channel = await self.talk(bot, 'question please', agent='codex')
         card = await self.until(lambda: next((m for m in self.discord.messages[channel] if 'Run a command' in m['content']), None))
+        self.assertFalse(bot.talks[channel].driver.replying)
         self.assertIn('rm -rf build [redacted]', card['content'])
         self.discord.press(channel, next(b['custom_id'] for b in self.discord.buttons(card) if b['label'] == 'Deny'))
         await self.until(lambda: 'You chose decline.' in self.discord.texts(channel))
@@ -2009,6 +2010,28 @@ else:
             if agent == 'codex':
                 self.assertIn('Scout', guidance)
                 self.assertIn('Existing instructions', guidance)
+
+    async def test_codex_child_approval_does_not_pause_parent_reply(self):
+        bot = await self.begin()
+        channel = await self.talk(bot, 'slow work', 'codex')
+        talk = bot.talks[channel]
+        driver = talk.driver
+        await self.until(lambda: self.find(channel, 'sleep 60'))
+        await driver.message(dict(method='turn/started', params=dict(threadId='child', turn=dict(id='other'))))
+        await driver.message(dict(id=8, method='item/commandExecution/requestApproval',
+                                  params=dict(threadId='child', turnId='other', itemId='i', command='ls')))
+        await self.until(lambda: self.find(channel, 'Run a command'))
+        details = {}
+        self.assertFalse(await bot.release('codex', driver.identity, details))
+        self.assertEqual(details['reason'], 'reply')
+        self.assertTrue(driver.alive)
+        self.assertTrue(talk.pending)
+        await driver.message(dict(method='item/completed', params=dict(threadId=driver.identity,
+            item=dict(type='agentMessage', id='m', text='Parent continued.'))))
+        await driver.message(dict(method='turn/completed', params=dict(threadId=driver.identity,
+            turn=dict(id=driver.turn, status='completed'))))
+        await self.until(lambda: self.find(channel, 'Parent continued.') and not talk.pending)
+        self.assertTrue(await bot.release('codex', driver.identity))
 
     async def test_release_rechecks_wake_up_completion_and_input(self):
         bot = await self.begin()

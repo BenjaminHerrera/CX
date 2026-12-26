@@ -267,9 +267,7 @@ class Driver:
 
     @property
     def replying(self):
-        # A blocking question pauses the turn. Codex message questions can
-        # still be on screen while a subsequent turn is running.
-        return self.active and not any(not key.startswith('message:') for key in self.asks)
+        return self.active and not self.asks
 
     def return_tasks(self):
         return self.background_names if len(self.background_names) == self.background else [None] * self.background
@@ -596,7 +594,12 @@ class CodexDriver(Driver):
 
     @property
     def replying(self):
-        return super().replying or bool(self.turn and not self.active)
+        if not self.active:
+            return bool(self.turn)
+        # Only a server request on the parent thread pauses its reply.
+        # Child approvals and earlier message questions can coexist with it.
+        return not any(request.get('params', {}).get('threadId') == self.identity
+                       for request in self.asks.values())
 
     async def prepare_return(self):
         # The app server can keep unified-exec sessions after turn/completed.
