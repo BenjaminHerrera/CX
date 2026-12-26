@@ -29,7 +29,13 @@ function fixture({existing=true,head=a,requestMerge,checkpoint,localGit}={}){
    if(pathname.endsWith('/actions/runs/51/jobs'))return response(200,{jobs:[{id:201,name:'ci',head_sha:world.remote,run_id:51,status:'completed',conclusion:'success'}]});
    if(pathname.endsWith('/actions/runs/50/jobs'))return response(200,{jobs:[{id:101,name:'ci',head_sha:world.remote,run_id:50,status:'completed',conclusion:'success',...world.job},...(world.extraJobs||[])]});
    if(pathname.endsWith('/check-runs'))return response(200,{check_runs:[{id:100,name:'ci',app:{id:world.checkApp},head_sha:world.remote,status:world.checkStatus,conclusion:world.checkConclusion,started_at:'2026-01-01T00:00:00Z'}]});
-   if(pathname.endsWith('/actions/runs'))return response(200,{workflow_runs:[...(world.withPush?[{id:51,workflow_id:1,event:"push",head_sha:world.remote,status:"completed",conclusion:"success"}]:[]),{id:50,workflow_id:1,event:world.event||"pull_request",run_attempt:world.attempt,head_sha:world.remote,status:world.runStatus,conclusion:world.runConclusion}]});
+   if(pathname.endsWith('/actions/runs')){
+    const run={workflow_id:1,path:'.github/workflows/ci.yml',head_sha:world.remote};
+    const workflow_runs=[{...run,id:50,event:world.event||'pull_request',run_attempt:world.attempt,status:world.runStatus,conclusion:world.runConclusion}];
+    if(world.withPush||world.secondWorkflow)workflow_runs.unshift({...run,id:51,event:'push',status:'completed',conclusion:'success',
+      ...(world.secondWorkflow?{workflow_id:2,path:world.secondWorkflow,event:'pull_request'}:{})});
+    return response(200,{workflow_runs});
+   }
    if(pathname.endsWith('/pulls/'+(state.brief.github.pr||7)))return response(200,{number:state.brief.github.pr||7,node_id:'PR_fixture',html_url:'https://github.com/owner/repo/pull/'+(state.brief.github.pr||7),head:{sha:world.prHeads?.shift()??world.remote,ref:state.brief.github.branch,repo:{full_name:'owner/repo'}},base:{ref:'main',sha:world.merged?(world.commit||c):(world.prBase||b)},body:world.body,title:world.title,draft:world.draft,state:world.merged?'closed':'open',merged:world.merged,merge_commit_sha:world.merged?(world.commit||c):null,mergeable_state:world.mergeable??(world.strict && (world.tip||b)!==(world.includesTip||world.prBase||b)?'behind':'clean')});
    if(pathname.endsWith('/pulls'))return response(200,world.pr?[{number:7,body:world.body}]:[]);
    if(pathname.endsWith('/issues/25'))return response(200,{state:world.issueClosed?'closed':'open'});
@@ -781,7 +787,7 @@ await test('Free plan checks wait for late jobs, honor conditions and verify com
  const f=fixture();
  Object.assign(f.world,{free:true,denied:true,statuses:[{context:'external',state:'success',id:7}]});
  f.state.brief.github.requiredChecks=['ci','external','sometimes'];
- f.state.preset={plan:{discovery:{jobs:[{names:['sometimes'],conditional:true}]}}};
+ f.state.preset={plan:{discovery:{jobs:[{file:'.github/workflows/ci.yml',names:['sometimes'],conditional:true}]}}};
  const read=async()=> (await f.backend.reconcile(f.state)).checks;
  f.world.job={name:'not-ci'};
  let checks=await read();
@@ -817,6 +823,36 @@ await test('Free plan checks wait for late jobs, honor conditions and verify com
  f.world.statuses=[{context:'ci',state:'success'}];
  f.world.job={name:'other'};
  assert(!(await read()).successful);
+});
+for(const denied of [true,false])await test('discovered jobs require PR evidence from each workflow, denied='+denied,async()=>{
+ const f=fixture();
+ const files=['.github/workflows/ci.yml','.github/workflows/windows.yml'];
+ const discovery=await require('../container/cx-workflow-issue.cjs').discoverJobs(
+   files.map(file=>[file,'on: pull_request\njobs:\n  ci: {runs-on: ubuntu-latest}']),'main');
+ assert.deepEqual(discovery.jobs.map(job=>job.names),[['ci'],['ci']]);
+ f.state.brief.github.requiredChecks=['ci'];
+ f.state.preset={plan:{discovery}};
+ Object.assign(f.world,{free:true,denied,checkApp:15368,event:'push',statuses:[{context:'ci',state:'success',id:12}]});
+ const pending=async expected=>{
+   const {checks}=await f.backend.reconcile(f.state);
+   assert.deepEqual(checks.missing.map(check=>check.file),expected);
+   f.consume();
+   assert.equal(await f.approve(),false);
+   assert(!f.world.merged);
+ };
+ await pending(files);
+ f.world.event='pull_request';
+ f.world.job={name:'other'};
+ await pending(files);
+ f.world.job={};
+ await pending(files.slice(1));
+ f.world.withPush=true;
+ await pending(files.slice(1));
+ f.world.secondWorkflow=files[1];
+ await f.backend.reconcile(f.state);
+ f.consume();
+ assert(await f.approve());
+ assert(f.world.merged);
 });
 for(const matrix of [false,true])await test('shared Build prefix keeps docs conditional, matrix='+matrix,async()=>{
  const file='.github/workflows/ci.yml';
@@ -855,7 +891,7 @@ jobs:
 for(const denied of [true,false])await test('conditional-only run skipped on draft waits for readiness jobs, denied='+denied,async()=>{
  const f=fixture();
  Object.assign(f.world,{free:true,denied,draft:true,requiredApp:15368,checkApp:15368,runConclusion:'skipped',job:{conclusion:'skipped'},checkConclusion:'skipped'});
- const discovery=await require('../container/cx-workflow-issue.cjs').discoverJobs([['ci.yml',`on: pull_request
+ const discovery=await require('../container/cx-workflow-issue.cjs').discoverJobs([['.github/workflows/ci.yml',`on: pull_request
 jobs:
   ci:
     if: github.event.pull_request.draft == false

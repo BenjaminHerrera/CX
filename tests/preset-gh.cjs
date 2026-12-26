@@ -84,7 +84,7 @@ module.exports = function presetGh(base) {
         return send({message:'Upgrade to GitHub Pro or make this repository public to enable this feature.'},403);
     if (free && route.endsWith('/check-runs')) return send({message:'Resource not accessible'},403);
     if (free && route === '/actions/runs')
-        return list([{id:50,head_sha:sha(),workflow_id:1,event:'pull_request',status:'completed',conclusion:'success'}],'workflow_runs');
+        return list([{id:50,head_sha:sha(),workflow_id:1,path:'.github/workflows/test.yml',event:'pull_request',status:'completed',conclusion:'success'}],'workflow_runs');
     if (free && route === '/actions/runs/50/jobs')
         return list([{id:51,run_id:50,head_sha:sha(),name:'unit',status:'completed',conclusion:'success'}],'jobs');
     if (route === '/branches/trunk')

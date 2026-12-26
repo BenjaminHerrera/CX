@@ -53,7 +53,7 @@ function waitFor(state,reason) {
 }
 function pendingRequirements(state) {
   const {checks,mergeable}=state.github.snapshot;
-  const missing=(checks?.missing||[]).map(check=>'check '+check.context);
+  const missing=(checks?.missing||[]).map(check=>'check '+check.context+(check.file?' ('+check.file+')':''));
   for(const run of checks?.actions||[]) {
     if(run.status!=='completed'||run.conclusion!=='success')
       missing.push('Actions run '+run.id+' '+(run.conclusion||run.status));
@@ -67,6 +67,7 @@ function pendingRequirements(state) {
 }
 function matchesCheck(check, row) {
   return row.name === check.context && (!check.appId || row.appId === check.appId) &&
+    (check.file ? row.event === 'pull_request' && row.file === check.file : !row.actionsOnly) &&
     !(check.conditional && row.status === 'completed' && row.conclusion === 'skipped');
 }
 class NoCommitsError extends Error {}
@@ -266,43 +267,50 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     const configured=state.brief.github.requiredChecks.map(c=>typeof c==='string'?{context:c,appId:null}:{context:c.context,appId:c.appId||null});
     state.github.queueRequired=rules.some(rule=>rule.type==='merge_queue');
     const active=rules.filter(r=>r.type==='required_status_checks').flatMap(r=>(r.parameters?.required_status_checks||[]).map(c=>({context:c.context,appId:c.integration_id>0?c.integration_id:null})));
-    // A live rule always wins over a conditional job with the same name.
+    // The preset stores display names once, but each source workflow owes
+    // its own PR job. Keep live rules separate, including their app bindings.
     const jobs = state.preset?.plan?.discovery?.jobs || [];
-    for (const check of configured) {
+    const resolved = configured.flatMap(check => {
       const matching = jobs.filter(job => job.names.includes(check.context));
-      if (matching.length && matching.every(job => job.conditional) &&
-          ![...legacy,...active].some(rule => rule.context === check.context)) check.conditional = true;
-    }
-    return [...new Map([...configured,...legacy,...active].map(c=>[JSON.stringify(c),c])).values()].sort((a,b)=>JSON.stringify(a).localeCompare(JSON.stringify(b)));
+      if (!matching.length || check.appId) return [check];
+      return [...new Set(matching.map(job => job.file))].map(file => ({
+        context:check.context, appId:15368, file,
+        conditional:matching.every(job => job.file !== file || job.conditional)
+      }));
+    });
+    return [...new Map([...resolved,...legacy,...active].map(c=>[JSON.stringify(c),c])).values()].sort((a,b)=>JSON.stringify(a).localeCompare(JSON.stringify(b)));
   }
-  function latestActions(head,runs,byEvent){
+  function latestActions(head,runs,fallback,required){
     const latest=new Map();
     for(const run of runs){
       if(run.head_sha!==head)throw Error('Actions run returned another head');
+      // Keep a newer push from hiding the PR run for a discovered job.
+      const byEvent=fallback || required.some(check=>check.file && check.file===run.path);
       const key=byEvent?run.workflow_id+':'+run.event:run.workflow_id;
       const previous=latest.get(key),attempt=run.run_attempt||1;
       if(!previous||run.id>previous.id||run.id===previous.id&&attempt>previous.attempt)
         latest.set(key,{id:run.id,workflow:run.workflow_id,attempt,status:run.status,conclusion:run.conclusion,
-          ...(byEvent?{event:run.event}:{})});
+          ...(byEvent?{event:run.event,file:run.path}:{})});
     }
     return [...latest.values()].sort((a,b)=>a.id-b.id);
   }
   async function actionsJobs(root,head,actions,required,fallback){
     const jobs=[],notStarted=new Set();
-    const conditional=new Set(required.filter(check=>check.conditional).map(check=>check.context));
     for(const run of actions){
+      const discovered=required.filter(check=>check.file && run.event==='pull_request' && check.file===run.file);
+      const conditional=new Set(discovered.filter(check=>check.conditional).map(check=>check.context));
       const skipped=conditional.size && run.status==='completed' && run.conclusion==='skipped';
       const observe=fallback && ['pull_request','push'].includes(run.event);
-      if(!skipped && !observe)continue;
+      if(!discovered.length && !observe)continue;
       if(!Number.isSafeInteger(run.id)||!Number.isSafeInteger(run.workflow))throw Error('Invalid Actions run identity');
       const rows=await list(root+'/actions/runs/'+run.id+'/jobs?filter=latest','jobs');
       for(const job of rows){
         if(job.head_sha!==head||job.run_id!==run.id||!Number.isSafeInteger(job.id))
           throw Error('Actions job does not match the exact head and run');
-        if(!observe || !required.some(check=>check.context===job.name))continue;
+        if(!(observe ? required : discovered).some(check=>check.context===job.name))continue;
         // Feed the same completed/pending observations to merge and failure counting.
         const pending=['pending','queued','requested','waiting','in_progress'].includes(job.status);
-        jobs.push({id:job.id,name:job.name,appId:15368,workflow:run.workflow,event:run.event,
+        jobs.push({id:job.id,name:job.name,appId:15368,workflow:run.workflow,event:run.event,file:run.file,actionsOnly:!fallback,
           status:pending?job.status:'completed',updated:job.completed_at||job.started_at,
           conclusion:pending?null:job.status==='completed'?job.conclusion||'failure':'failure'});
       }
@@ -326,11 +334,11 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     }
     try{
       const runs=await list(root+'/actions/runs?head_sha='+head,'workflow_runs');
-      actions=latestActions(head,runs,source==='actions');
+      actions=latestActions(head,runs,source==='actions',required);
       if(required.length){
         const {jobs,started}=await actionsJobs(root,head,actions,required,source==='actions');
         actions=started;
-        if(source==='actions')observations=jobs;
+        observations=jobs;
       }
     }catch(error){
       if(error.githubRead)throw error;
@@ -339,7 +347,9 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     }
     const latest=new Map();for(const row of checkRuns){if(row.head_sha!==head)throw Error('Check run returned another head');const key=row.name+'\0'+row.app?.id;const previous=latest.get(key);if(!previous||row.id>previous.id)latest.set(key,{id:row.id,name:row.name,appId:row.app?.id||null,status:row.status,conclusion:row.conclusion,updated:row.completed_at||row.started_at});}
     const latestStatuses=new Map();for(const row of statuses){if(!latestStatuses.has(row.context))latestStatuses.set(row.context,{id:row.id,name:row.context,state:row.state,updated:row.updated_at});}
-    observations=(observations??[...latest.values()]).sort((a,b)=>a.id-b.id);
+    // Checks alone lack the workflow and trigger. Use the jobs endpoint
+    // for discovered checks and keep Checks evidence for ordinary rules.
+    observations=[...(observations||[]),...latest.values()].sort((a,b)=>a.id-b.id);
     const commits=[...latestStatuses.values()].sort((a,b)=>a.id-b.id);
     const missing=[];
     for(const check of required){
