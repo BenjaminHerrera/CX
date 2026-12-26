@@ -404,7 +404,9 @@ those pages, to skip copies when checking saved history.
 A full page of mirrored messages can still have deferred records before it,
 so saved history remains accessible through **Load earlier**. On exit or
 takeover, saved history fills gaps using message IDs and, for generated Codex
-IDs, one matching text fingerprint per delivered message. When a channel opens
+IDs, one matching text fingerprint per delivered message. When comparing
+two saved Codex pages, the fingerprint must also match the turn time so a
+later repetition of the same prompt remains visible. When a channel opens
 during a terminal session, the bot queues the header, status and history together
 before posting. On exit or takeover it compares the last 20 saved messages
 with the opening receipts, including deferred Claude messages and Codex turns

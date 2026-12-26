@@ -1942,6 +1942,15 @@ class Bot:
         # timestamp. Keep ordered fingerprints too, one per delivered instance.
         return [item.get('id'), digest(item['role'], item['text'][:3000])]
 
+    @classmethod
+    def saved_key(cls, record, item):
+        key = cls.message_key(item)
+        # Saved Codex pages share a stable turn time even when IDs change.
+        # Live rollout receipts only have event times, so keep them untimed.
+        if record['agent'] == 'codex' and 'position' not in item:
+            key.append(item['at'])
+        return key
+
     @staticmethod
     def item_anchor(item):
         return digest(item.get('id'), item['at'], item['role'], item['text'][:3000])
@@ -1970,10 +1979,11 @@ class Bot:
     def unseen(cls, record, rows, seen):
         missing = []
         for item in rows:
-            key = cls.message_key(item)
+            key = cls.saved_key(record, item)
             match = next((old for old in seen if old[0] and old[0] == key[0]), None)
             if not match and record['agent'] == 'codex':
-                match = next((old for old in seen if old[1] == key[1]), None)
+                match = next((old for old in seen if old[1] == key[1]
+                              and (len(old) == 2 or len(key) == 2 or old[2] == key[2])), None)
             if match:
                 seen.remove(match)
             elif key not in record.get('checkpoint', []):
@@ -2064,7 +2074,7 @@ class Bot:
             await self.post(channel, **header, silent=True)
         await self.show_messages(channel, rows)
         if opening:
-            record['checkpoint'] = [self.message_key(item) for item in rows]
+            record['checkpoint'] = [self.saved_key(record, item) for item in rows]
             self.store.save()
         return found
 
@@ -2125,7 +2135,7 @@ class Bot:
                 if len(prompts) > 1:
                     rows = rows[:prompts[1]]
                 ends = max((item['at'] for item in rows), default=0)
-            record['checkpoint'] = [self.message_key(item) for item in rows if item['at'] == ends]
+            record['checkpoint'] = [self.saved_key(record, item) for item in rows if item['at'] == ends]
             # The reply to a prompt from here. Part of it may have been posted before the restart.
             before = '\n'.join(message.get('content') or '' for message in await self.rest.request(
                 'GET', f'/channels/{channel}/messages', query=dict(limit=50)))
@@ -2137,7 +2147,8 @@ class Bot:
         else:
             seen = record.get('mirrored', []).copy()
             if record['agent'] == 'codex':
-                seen.extend(record.get('checkpoint', []))
+                # Match saved turns before consuming untimed live receipts.
+                seen[:0] = record.get('checkpoint', [])
             missing = self.unseen(record, rows, seen)
             # Deferred records can precede a page consisting entirely of
             # mirrored messages. Keep saved history reachable in that case.
@@ -2149,12 +2160,12 @@ class Bot:
                 heading = title + summary if missing else '📜 **Check saved history for earlier messages**'
                 record['copies'] = [dict(content=heading, components=self.earlier(found) if more else [])]
                 record['copies'].extend(dict(embeds=[box]) for box in self.boxes(missing))
-                record.setdefault('mirrored', []).extend(self.message_key(item) for item in missing)
+                record.setdefault('mirrored', []).extend(self.saved_key(record, item) for item in missing)
                 await self.drain_computer(channel, record)
             for name in ('behind', 'mirrored', 'tail'):
                 record.pop(name, None)
             baseline = found['rows'] if record['agent'] == 'codex' and 'checkpoint' not in record else rows
-            record['checkpoint'] = [self.message_key(item) for item in baseline]
+            record['checkpoint'] = [self.saved_key(record, item) for item in baseline]
             record['used'] = max([record.get('used', 0), *[item['at'] for item in rows]])
         if not saved or 'behind' not in record:
             record['shown'] = max(record.get('shown', 0), ends)

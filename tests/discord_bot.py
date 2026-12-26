@@ -2508,6 +2508,27 @@ else:
         for phrase in ('begin work', 'finished work'):
             self.assertEqual(words.count(phrase), 1, words)
 
+    async def test_codex_repeated_prompt_after_checkpoint_rolls_off_page(self):
+        bot = await self.begin()
+        at = int(time.time()) - 100
+        saved = self.home / 'messages.json'
+        rows = [dict(id=str(i), role='user' if i % 2 == 0 else 'assistant',
+                     text=f'old message {i}.', at=at + i // 2) for i in range(20)]
+        rows[0]['text'] = 'keep going'
+        saved.write_text(json.dumps(rows))
+        item = dict(agent='codex', id=self.TWO, name='Desk', titled=True)
+        channel = await bot.revive(item, str(self.project), 'work')
+        # Terminal exit before the next poll leaves only saved history.
+        rows.extend([dict(rows[0], at=at + 50), dict(rows[1], text='all done', at=at + 50)])
+        for read in (1, 2):
+            saved.write_text(json.dumps([dict(row, id=f'{read}-{i}') for i, row in enumerate(rows)]))
+            await bot.catch_up(channel)
+        words = '\n'.join(self.discord.texts(channel))
+        self.assertEqual(words.count('keep going'), 2, words)
+        self.assertEqual(words.count('all done'), 1, words)
+        self.assertEqual(words.count('old message'), 19, words)
+        self.assertLess(words.rindex('keep going'), words.index('all done'))
+
     async def test_codex_channel_from_an_earlier_version(self):
         # Version 2.5.0 kept only the time of the last message, no receipts.
         bot = await self.begin()
