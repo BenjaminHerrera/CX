@@ -2158,6 +2158,90 @@ else:
         self.launch(conversation=identity, agent=agent)
         return channel, path, terminal
 
+    def claude_record(self, key, content, role='user', stop='end_turn'):
+        return json.dumps(dict(type=role, uuid=str(key), sessionId=self.ONE,
+                               timestamp=module.datetime.datetime.now(module.datetime.timezone.utc).isoformat(),
+                               message=dict(role=role, content=content, stop_reason=stop))) + '\n'
+
+    async def test_large_tool_append_preserves_surrounding_messages(self):
+        bot = await self.begin()
+        channel, path, _ = await self.computer_channel(bot, 'claude', self.ONE)
+        path.write_text(self.claude_record('start', 'ready'))
+        await bot.look_for_work()
+        with path.open('a') as stream:
+            stream.write(self.claude_record('p', 'before tool'))
+            stream.write(self.claude_record('tool', [dict(type='tool_result', content='hidden' + 'x' * module.WINDOW)]))
+            stream.write(self.claude_record('a', 'after tool', 'assistant'))
+        await bot.look_for_work()
+        await bot.look_for_work()
+        words = '\n'.join(self.discord.texts(channel))
+        self.assertNotIn('hidden', words)
+        self.assertEqual(words.count('before tool'), 1)
+        self.assertEqual(words.count('after tool'), 1)
+        self.assertLess(words.index('before tool'), words.index('after tool'))
+
+    async def test_deferred_history_before_a_full_page_on_exit(self):
+        bot = await self.begin()
+        channel, path, terminal = await self.computer_channel(bot, 'claude', self.ONE)
+        at = time.time()
+        path.write_text(self.claude_record('pending', 'deferred', 'assistant', None) +
+                        ''.join(self.claude_record(i, f'prompt {i}.') for i in range(20)))
+        await bot.look_for_work()
+        self.assertNotIn('deferred', str(self.discord.texts(channel)))
+        launch = next(item for item in conversation.launches(self.data / 'conversations') if item['conversation'] == self.ONE)
+        self.launch(launch['pid'], launch['started'], int(time.time()), conversation=self.ONE)
+        terminal.release()
+        (self.home / 'messages.json').write_text(json.dumps([
+            dict(id='pending', role='assistant', text='deferred', at=at),
+            *[dict(id=str(i), role='user', text=f'prompt {i}.', at=at) for i in range(20)]]))
+        await bot.look_for_work()
+        self.tap(channel, 'Continued on your computer', 'Load earlier')
+        await self.until(lambda: 'deferred' in str(self.discord.texts(channel)))
+        words = '\n'.join(self.discord.texts(channel))
+        self.assertEqual(words.count('deferred'), 1)
+        for i in range(20):
+            self.assertEqual(words.count(f'prompt {i}.'), 1)
+
+    async def test_saved_history_button_after_terminal_resumes(self):
+        bot = await self.begin()
+        channel, _ = await bot.open_channel('claude', str(self.project), 'work', identity=self.ONE)
+        lines = [self.claude_record(i, f'prompt {i}.') for i in range(21)]
+        (self.home / 'messages.json').write_text(json.dumps([
+            dict(id=str(i), role='user', text=f'prompt {i}.',
+                 at=module.datetime.datetime.fromisoformat(json.loads(line)['timestamp']).timestamp())
+            for i, line in enumerate(lines)]))
+        await bot.show_history(channel, 0, opening=True)
+        terminal = self.known(self.ONE)
+        self.addCleanup(terminal.release)
+        path = self.data / 'history/claude/projects/-workspace' / f'{self.ONE}.jsonl'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(''.join(lines) + self.claude_record(21, 'new prompt'))
+        self.tap(channel, 'The last 20 messages', 'Load earlier')
+        await self.until(lambda: 'prompt 0.' in str(self.discord.texts(channel)))
+        words = '\n'.join(self.discord.texts(channel))
+        for i in range(21):
+            self.assertEqual(words.count(f'prompt {i}.'), 1)
+
+    async def test_question_completion_and_answer_during_outage(self):
+        bot = await self.begin()
+        channel, path, _ = await self.computer_channel(bot, 'claude', self.ONE)
+        ask = [dict(type='tool_use', name='AskUserQuestion', id='q', input=dict(questions=[dict(question='Ready?')]))]
+        path.write_text(self.claude_record('ask', ask, 'assistant', None))
+        await bot.look_for_work()
+        self.assertNotIn('Ready?', str(self.discord.texts(channel)))
+        with path.open('a') as stream:
+            stream.write(self.claude_record('ask', ask, 'assistant', 'tool_use'))
+        with mock.patch.object(bot, 'post', side_effect=ConnectionError('offline')):
+            await bot.look_for_work()
+        self.assertTrue(bot.store.state['channels'][channel]['copies'][0]['question'])
+        with path.open('a') as stream:
+            stream.write(self.claude_record('answer', [dict(type='tool_result', tool_use_id='q', content='yes')]))
+            stream.write(self.claude_record('next', 'continued work', 'assistant'))
+        bot.postponed.clear()
+        await bot.look_for_work()
+        self.assertNotIn('Ready?', str(self.discord.texts(channel)))
+        self.assertIn('continued work', str(self.discord.texts(channel)))
+
     async def test_follow_claude_through_restart_and_takeover(self):
         bot = await self.begin()
         channel, path, terminal = await self.computer_channel(bot, 'claude', self.ONE)
@@ -2191,7 +2275,8 @@ else:
         self.rows(dict(id=self.ONE, name='Desk'))
         await self.end(bot, crash=True)
         bot = await self.begin()
-        await self.until(lambda: bot.rows)
+        # Let the restart scan finish before simulating the next file update.
+        await self.until(lambda: bot.rows and channel in bot.catching and not bot.catching[channel].locked())
         with path.open('a') as stream:
             stream.write(line('a2', 'assistant', 'after restart'))
         os.utime(path, (at + 4, at + 4))
@@ -2240,6 +2325,7 @@ else:
         await bot.look_for_work()
         self.assertNotIn('hidden', str(self.discord.texts(channel)))
         path.write_text(line('session_meta', id=self.TWO) + line('event_msg', type='agent_message_delta', message='hidden') +
+                        line('event_msg', type='agent_message', isPartial=True, message='hidden') +
                         line('response_item', type='function_call_output', output='hidden') +
                         ''.join(line('event_msg', type='user_message', message=f'prompt {i}.') for i in range(25)) +
                         line('event_msg', type='agent_message', message='answer')[:-1])

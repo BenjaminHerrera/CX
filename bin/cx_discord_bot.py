@@ -131,26 +131,41 @@ def terminal_page(home, agent, identity, previous=None, before=None):
             if header.get('type') != 'session_meta' or not isinstance(meta, dict) or meta.get('id') != identity:
                 return None
         end = info.st_size if before is None else min(before, info.st_size)
-        offset = max(0, end - WINDOW)
         append = previous and previous['stamp'][:2] == stamp[:2] and previous['stamp'][2] < end
-        if append:
-            offset = max(offset, previous['offset'])
-        stream.seek(max(0, offset - 1))
-        data = stream.read(end - stream.tell())
-    if offset:
-        # The preceding byte tells us whether the suffix starts on a line.
-        _, separator, data = data.partition(b'\n')
-        if not separator:
-            return None
-        offset = end - len(data)
-    rows, questions = collections.deque(maxlen=21), {}
-    start = offset
-    for line in data.split(b'\n')[:-1]:
-        if not line:
-            offset += 1
-            continue
+        start = previous['offset'] if append else max(0, end - WINDOW)
+        if start and not append:
+            # Start on a line boundary. An earlier page can land entirely
+            # inside a large tool result, so step back past it if necessary.
+            boundary = end
+            while start:
+                stream.seek(start - 1)
+                prefix = stream.readline(boundary - start + 1)
+                if prefix.endswith(b'\n') and (not before or stream.tell() < end):
+                    start = stream.tell()
+                    break
+                if not before:
+                    return None
+                boundary, start = start, max(0, start - WINDOW)
+        stream.seek(start)
+        return read_terminal_rows(stream, agent, identity, start, end, stamp, bool(append))
+
+
+def read_terminal_rows(stream, agent, identity, start, end, stamp, append):
+    rows, questions, resolved = collections.deque(maxlen=21), {}, set()
+    offset, reset = start, not append
+    while offset < end:
+        # Follow every append in order, without buffering unbounded records.
         position = offset
-        offset += len(line) + 1
+        line = stream.readline(min(WINDOW, end - offset))
+        oversized = False
+        while line and not line.endswith(b'\n') and stream.tell() < end:
+            oversized = True
+            line = stream.readline(min(WINDOW, end - stream.tell()))
+        if not line.endswith(b'\n'):
+            break
+        offset = stream.tell()
+        if oversized:
+            continue
         entry = native_line(line)
         try:
             at = datetime.datetime.fromisoformat(entry['timestamp']).timestamp()
@@ -166,16 +181,17 @@ def terminal_page(home, agent, identity, previous=None, before=None):
                     or not isinstance(entry.get('uuid'), str) or not entry['uuid']):
                 continue
             role, key = kind, entry['uuid']
+            if role == 'assistant' and message.get('stop_reason') not in ('end_turn', 'tool_use', 'stop_sequence'):
+                continue
             content = message.get('content')
             blocks = [part for part in content if isinstance(part, dict)] if isinstance(content, list) else []
             for block in blocks:
                 if role == 'user' and block.get('type') == 'tool_result':
                     questions.pop(str(block.get('tool_use_id')), None)
+                    resolved.add(digest(block.get('tool_use_id')))
                 if (role == 'assistant' and block.get('type') == 'tool_use' and block.get('name') == 'AskUserQuestion'
                         and block.get('id') and isinstance(block.get('input'), dict)):
                     questions[str(block['id'])] = block['input'].get('questions')
-            if role == 'assistant' and message.get('stop_reason') not in ('end_turn', 'tool_use', 'stop_sequence'):
-                continue
             words = content if isinstance(content, str) else '\n\n'.join(
                 part['text'] for part in blocks if part.get('type') == 'text' and isinstance(part.get('text'), str))
             words = re.sub(r'<system-reminder>[\s\S]*?</system-reminder>', '', words).strip()
@@ -183,7 +199,8 @@ def terminal_page(home, agent, identity, previous=None, before=None):
                 continue
         else:
             payload = entry.get('payload')
-            if (not isinstance(payload, dict) or payload.get('partial') or payload.get('status', 'completed') != 'completed'
+            if (not isinstance(payload, dict) or payload.get('partial') or payload.get('isPartial')
+                    or payload.get('status', 'completed') != 'completed'
                     or payload.get('session_id', identity) != identity or payload.get('thread_id', identity) != identity):
                 continue
             if kind == 'session_meta' and payload.get('id') != identity:
@@ -197,8 +214,10 @@ def terminal_page(home, agent, identity, previous=None, before=None):
                     questions[str(payload['call_id'])] = native_line(args).get('questions')
             if kind == 'response_item' and event == 'function_call_output':
                 questions.pop(str(payload.get('call_id')), None)
+                resolved.add(digest(payload.get('call_id')))
             if kind == 'event_msg' and event in ('task_complete', 'turn_aborted', 'task_started'):
                 questions.clear()
+                reset = True
             # These are the completed events behind userMessage/agentMessage.
             # A rollout can also contain deltas, raw model input and tool output.
             if kind != 'event_msg' or event not in ('user_message', 'agent_message'):
@@ -209,7 +228,7 @@ def terminal_page(home, agent, identity, previous=None, before=None):
         if isinstance(words, str) and words.strip():
             rows.append(dict(id=str(key), role=role, text=words.strip(), at=at, position=position))
     return dict(rows=list(rows)[-20:], more=len(rows) > 20 or bool(start and not append), appended=bool(append),
-                stamp=stamp, offset=offset, questions=questions)
+                stamp=stamp, offset=offset, questions=questions, resolved=resolved, reset=reset)
 
 
 def workflow_words(item):
@@ -1668,13 +1687,25 @@ class Bot:
             return 'possible'
         return None
 
-    async def drain_computer(self, channel, record):
+    async def drain_computer(self, channel, record, page=None, live=False):
         """Acknowledge one durable post at a time, including after a lost reply."""
         queue = record.get('copies', [])
         while queue:
             if not self.computer_access(channel, record):
                 raise DriverError('The conversation is no longer available here')
             part = queue[0]
+            # Reconcile failed alerts against newer results before retrying.
+            # A closed terminal has no questions to answer on the computer.
+            call = part.get('question')
+            stale = call and not live
+            if call and page and (page['reset'] or call in page['resolved']):
+                stale = not any(digest(key) == call for key in page['questions'])
+            if stale:
+                queue.pop(0)
+                if not queue:
+                    record.pop('copies', None)
+                self.store.save()
+                continue
             if 'started' not in part:
                 part.update(started=time.time(), nonce=secrets.token_hex(12))
                 self.store.save()
@@ -1705,13 +1736,13 @@ class Bot:
             await self.drain_computer(channel, record)
 
     async def follow(self, channel, record, owner):
-        await self.drain_computer(channel, record)
         page = await asyncio.to_thread(terminal_page, self.data_home, record['agent'], record['id'], record.get('tail'))
         if not self.computer_access(channel, record):
             return
         talk = self.talks.get(channel)
         if not talk or talk.driver or talk.opening.locked():
             return
+        await self.drain_computer(channel, record, page, live=True)
         if not page:
             if owner == 'active' and 'computer' not in record:
                 opened = ConversationFile(self.data_home, record['agent'], record['id']).read().get('opened')
@@ -1746,7 +1777,7 @@ class Bot:
                 key = digest(call, index)
                 words = question.get('question') if isinstance(question, dict) else None
                 if key not in notified and isinstance(words, str) and words.strip():
-                    copies.append(dict(question=True, content='❓ **Your assistant is waiting**\n' +
+                    copies.append(dict(question=digest(call), content='❓ **Your assistant is waiting**\n' +
                                        text.escape(redact(words, self.secrets))[:1600] +
                                        '\nAnswer on your computer, or send a message here and choose **Take over**.'))
                     notified.append(key)
@@ -1755,7 +1786,7 @@ class Bot:
         if copies:
             record['copies'] = copies
         self.store.save()
-        await self.drain_computer(channel, record)
+        await self.drain_computer(channel, record, live=True)
 
     @staticmethod
     def message_key(item):
@@ -1764,26 +1795,55 @@ class Bot:
         return [item.get('id'), digest(item['role'], item['text'][:3000])]
 
     @staticmethod
-    def earlier(page):
+    def item_anchor(item):
+        return digest(item.get('id'), item['at'], item['role'], item['text'][:3000])
+
+    @classmethod
+    def earlier(cls, page):
         if not page.get('more') or not page['rows']:
             return []
         first = page['rows'][0]
-        anchor = 'file-' + str(first['position']) if 'position' in first else 'item-' + digest(first.get('id'), first['at'], first['role'], first['text'][:3000])
+        if 'position' in first:
+            anchor = 'file-' + str(first['position'])
+        else:
+            # The Codex app server can generate IDs and uses turn timestamps.
+            # Keep a second key that a resumed terminal can also reproduce.
+            anchor = '-'.join(('item', cls.item_anchor(first), digest(*cls.message_key(first)), cls.message_key(first)[1]))
         return [row(button('Load earlier', 'earlier:' + anchor))]
 
     async def page(self, record, skip=0, limit=20):
         owner = self.computer_owner(record, launches(self.data_home / 'conversations'))
+        item_button = str(skip).startswith('item-')
+        if item_button:
+            key, _, alternate = skip[5:].partition('-')
         if owner or str(skip).startswith('file-'):
             if owner == 'uncertain':
                 return dict(rows=[])
-            before = int(skip[5:]) if str(skip).startswith('file-') else None
-            return await asyncio.to_thread(terminal_page, self.data_home, record['agent'], record['id'], before=before) or dict(rows=[])
-        if str(skip).startswith('item-'):
+            async def native(before):
+                return await asyncio.to_thread(terminal_page, self.data_home, record['agent'], record['id'], before=before) or dict(rows=[])
+            if not item_button:
+                return await native(int(skip[5:]) if str(skip).startswith('file-') else None)
+            # An item button may predate the current terminal. Find its
+            # boundary in the file instead of showing the latest page again.
+            stable, _, fingerprint = alternate.partition('-')
+            before = None
+            for _ in range(0, 5000, 20):
+                found = await native(before)
+                for item in found['rows']:
+                    message = self.message_key(item)
+                    if (self.item_anchor(item) == key or digest(*message) == stable
+                            or record['agent'] == 'codex' and message[1] == fingerprint):
+                        return await native(item['position'])
+                if not found.get('more') or not found['rows']:
+                    break
+                before = found['rows'][0]['position']
+            raise DriverError('The history changed. Use /history to reload it')
+        if item_button:
             # An offset alone moves every time another message arrives.
             for offset in range(0, 5000, 50):
                 found = await self.history('messages', agent=record['agent'], id=record['id'], limit=50, skip=offset)
                 for index, item in enumerate(reversed(found['rows'])):
-                    if digest(item.get('id'), item['at'], item['role'], item['text'][:3000]) == skip[5:]:
+                    if self.item_anchor(item) == key:
                         skip = offset + index + 1
                         break
                 else:
@@ -1882,10 +1942,12 @@ class Bot:
                     seen.remove(match)
                 elif key not in record.get('checkpoint', []):
                     missing.append(item)
-            if missing:
-                more = found.get('more') and len(missing) == len(found['rows'])
-                record['copies'] = [dict(content=title + (f' (the last {len(missing)} messages)' if more else ''),
-                                         components=self.earlier(found) if more else [])]
+            # Deferred records can precede a page consisting entirely of
+            # mirrored messages. Keep saved history reachable in that case.
+            more = found.get('more') and rows and len(rows) == len(found['rows'])
+            if missing or more and record.get('mirrored'):
+                summary = f' (the last {len(rows)} messages)' if more else ''
+                record['copies'] = [dict(content=title + summary, components=self.earlier(found) if more else [])]
                 record['copies'].extend(dict(embeds=[box]) for box in self.boxes(missing))
                 record.setdefault('mirrored', []).extend(self.message_key(item) for item in missing)
                 await self.drain_computer(channel, record)

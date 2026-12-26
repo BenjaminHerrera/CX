@@ -377,17 +377,21 @@ with catch-up and takeover. The reader runs off the event loop, opens a unique
 native JSONL file without following links, and checks the Claude session ID or
 Codex rollout header. An unchanged file needs only a metadata check. The first
 read covers at most the last 4 MiB plus the Codex header. Later reads start at
-the last complete line. This path starts no container and writes no history.
+the last complete line and process appends in order, skipping records over
+4 MiB in bounded chunks. This path starts no container and writes no history.
 
 The reader accepts finished Claude messages and Codex user and agent message
 events. It ignores partial lines, deltas and tool output. It checks question
 calls against recorded results, redacts text before queuing it and sends no
-answer controls. Only a newly recorded open question can notify. The private
-channel state keeps the activity post ID, file position, message and question
+answer controls. Only a newly recorded open question can notify. Before
+retrying an alert the bot checks for a recorded answer or a closed session.
+The private channel state keeps the activity post ID, file position, message and question
 identities and outstanding posts with their Discord nonces. Earlier pages use
-the first displayed record as an anchor. On exit or takeover, saved history
-fills gaps using message IDs and, for generated Codex IDs, one matching text
-fingerprint per delivered message. Several messages can share a turn timestamp.
+the first displayed record as an anchor, even across a terminal resume.
+A full page of mirrored messages can still have deferred records before it,
+so saved history remains accessible through **Load earlier**. On exit or
+takeover, saved history fills gaps using message IDs and, for generated Codex
+IDs, one matching text fingerprint per delivered message. Several messages can share a turn timestamp.
 
 **Handoffs.** For an exact host-selected conversation, `bin/cx_handoff.py`
 stages a private launch record under `data/conversations/`. The launcher
