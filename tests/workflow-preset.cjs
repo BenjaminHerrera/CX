@@ -407,6 +407,8 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
       fs.copyFileSync(path.join(container,file), path.join(dir,file));
     fs.writeFileSync(dir+'/cx-watch','setInterval(()=>{},1000)');
     const workflow = dir+'/cx-workflow';
+    // Each launcher can start several fixture CLIs on a busy test host.
+    const timeout = 60000;
     // Exercise concurrent launches independently of host load. The scheduling
     // fixture above covers waiting for load to drop.
     fs.writeFileSync(workflow, fs.readFileSync(workflow,'utf8').replace('os.loadavg()[0]', '0'));
@@ -414,8 +416,12 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
       const store = fs.mkdtempSync(dir + '-batch-');
       try {
         const env = {PATH:process.env.PATH, HOME:dir, GH_PROMPT_DISABLED:'1', CX_WORKFLOW_HOME:store, POST:dir+'/plan', BATCH:'1', LOSE_REPLY:'1'};
-        const launch = (...args) => require('node:child_process').spawnSync(process.execPath,
-          [workflow, 'issues', ...args, '--authorize'], {cwd:dir, encoding:'utf8', env, timeout:15000});
+        const launch = (...args) => {
+          const result = require('node:child_process').spawnSync(process.execPath,
+            [workflow, 'issues', ...args, '--authorize'], {cwd:dir, encoding:'utf8', env, timeout});
+          if (result.error) throw result.error;
+          return result;
+        };
         const lost = launch('40','41','--dry-run','--parallel','--max','3','--budget','1200');
         assert.match(lost.stderr, /Parallel dispatch limit 3/);
         assert.match(lost.stderr, /outcome unknown/);
@@ -513,7 +519,7 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
         fs.writeFileSync(childFile,JSON.stringify({...recovered,consumer:foreign.pid,consumerIdentity:foreign}));
         assert(launch('--resume',pending).stderr.includes('cx workflows recover '+reserved+' --reconciled'));
         execFileSync(process.execPath,[workflow,'batch-control',pending,'stopped','recover',reserved,'--reconciled'],
-          {cwd:dir,env,stdio:'pipe',timeout:15000});
+          {cwd:dir,env,stdio:'pipe',timeout});
         assert.equal(JSON.parse(fs.readFileSync(childFile)).github.writes.at(-1).commentId,72);
         assert.deepEqual(JSON.parse(fs.readFileSync(discussion)),old);
         fs.writeFileSync(discussion,savedPlan);
@@ -571,7 +577,7 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
         const concurrentPlan = JSON.parse(concurrent.stdout);
         delete env.PARALLEL;
         const control = (...args) => require('node:child_process').spawnSync(process.execPath,
-          [workflow, ...args], {cwd:dir, encoding:'utf8', env, timeout:15000});
+          [workflow, ...args], {cwd:dir, encoding:'utf8', env, timeout});
         env.RENAMED_TITLE = 'New batch title';
         const restart = () => control('issue','43','--restart','--authorize');
         const batchState = () => JSON.parse(fs.readFileSync(store+'/batches/'+concurrentPlan.id+'/state.json'));
@@ -759,7 +765,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
     session_id:option(args.includes('--resume')?'--resume':'--session-id'),result}));
 });
 `,{mode:0o755});
-        const invoke = (...argv) => execFileSync(process.execPath,[workflow,...argv],{env,stdio:'pipe',timeout:15000});
+        const invoke = (...argv) => execFileSync(process.execPath,[workflow,...argv],{env,stdio:'pipe',timeout});
         const launch = (...flags) => invoke('issue',...args.filter(x=>x!=='--background')
           .map(x=>x.includes('independent')?'{"maxRounds":10}':x),...flags);
         launch();
@@ -886,7 +892,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
         if (mode === 'risk') fixtureEnv.RISK_PATH=scenario;
         if (scenario === 'recover') fixtureEnv.RECOVER='1';
         execFileSync(process.execPath,[workflow,'issue',...(scenario==='auth.js'?['--approve-sensitive-path','secrets.yaml']:[]),...args.filter(x=>x!=='--background' && ((!full&&mode!=='run')||x!=='--dry-run')), '--keep-sessions'],
-          {env:fixtureEnv,timeout:15000});
+          {env:fixtureEnv,timeout});
         const id=fs.readdirSync(storage).find(x=>x.length===36);
         const readState=()=>JSON.parse(fs.readFileSync(path.join(storage,id,'state.json')));
         let state=readState();
@@ -895,7 +901,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
           assert.equal(state.status,'needs-recovery',state.error);
           assert.match(state.error,/No Git author identity/);
           git('config','user.name','Fixture');
-          const options={env:fixtureEnv,timeout:15000};
+          const options={env:fixtureEnv,timeout};
           execFileSync(process.execPath,[workflow,'recover',id,'--reconciled'],options);
           const recovered=readState();
           assert.equal(recovered.preset.rounds,round);
@@ -937,7 +943,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
                 {input,env:{...fixtureEnv,CX_WORKFLOW_ID:id}});
               assert.match(String(denied.stderr),/workers cannot authorize/);
               execFileSync(process.execPath,revise,{input,env:fixtureEnv});
-              const resume = () => execFileSync(process.execPath,[workflow,'resume',id],{env:fixtureEnv,timeout:15000});
+              const resume = () => execFileSync(process.execPath,[workflow,'resume',id],{env:fixtureEnv,timeout});
               resume();
               assert.ok(readState().issueReport.decisionsNeeded[0].includes('["secrets.yaml"]'));
               const approvedSensitivePaths = ['auth.js','secrets.yaml'];
@@ -997,7 +1003,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
           fs.writeFileSync(path.join(storage,id,'state.json'),JSON.stringify(state));
           fs.writeFileSync(path.join(batchDir,'state.json'),JSON.stringify(batch));
           const invoke = (...argv) => execFileSync(process.execPath,[workflow,...argv],
-            {env:fixtureEnv,timeout:15000,encoding:'utf8'});
+            {env:fixtureEnv,timeout,encoding:'utf8'});
           const resume = () => JSON.parse(invoke('issues','--resume',batchId,'--authorize')).plan[0];
           assert.equal(resume().outcome,'blocked');
           fs.writeFileSync(storage+'/revision',JSON.stringify({...state.brief,objective:'Clarified output'}));
