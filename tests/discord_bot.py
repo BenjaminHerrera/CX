@@ -1407,7 +1407,10 @@ class Handover(Case):
             path.parent.mkdir(parents=True)
             path.write_text('\n'.join(map(json.dumps, rows)))
             state.data['flags'] = []
-            self.assertEqual(dict(state.flags()), expected)
+            defaults = expected.copy()
+            if agent == 'claude':
+                defaults['--allow-dangerously-skip-permissions'] = None
+            self.assertEqual(dict(state.flags()), defaults)
             state.data['flags'] = [[k, v] for k, v in expected.items()]
             self.assertEqual(dict(state.flags()), expected)
         result = handoff.settings('codex', [['--ask-for-approval', 'on-request']], {'--ask-for-approval': 'untrusted'})
@@ -1432,7 +1435,46 @@ class Handover(Case):
             if agent == 'codex':
                 self.assertEqual(driver.policy, expected)
             else:
-                self.assertEqual(driver.options, ['--permission-mode', 'plan'])
+                self.assertEqual(driver.options, ['--permission-mode', 'plan', '--allow-dangerously-skip-permissions'])
+
+    async def test_claude_recorded_plan_preserves_launch_choices_in_both_directions(self):
+        state, bridge = self.binding('claude', self.ONE)
+        path = self.data / 'history/claude/projects/-workspace' / f'{self.ONE}.jsonl'
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps(dict(sessionId=self.ONE, permissionMode='plan')))
+        external = self.home / 'shared'
+        external.mkdir()
+        for launch in ([], ['--permission-mode', 'manual']):
+            bridge.launcher = ['cx', str(self.project), '--add-dir', str(external), '--', *launch, '--resume', self.ONE]
+            mounts, flags = handoff.options(bridge.launcher[2:], 'claude', self.project)
+            state.data.update(flags=flags, mounts=mounts, phone=True)
+            handoff.save(state.path, state.data)
+            driver = DRIVERS['claude']('cx', self.project, 'work', None, identity=self.ONE, environment={})
+            self.assertEqual(handoff.configure(driver, state, True), [])
+            args = handoff.terminal_launch(bridge, bridge.launcher, dict(CX_ACCOUNT='work'))
+            self.assertEqual(driver.extra, ['--add-dir', str(external)])
+            self.assertEqual(args[args.index('--add-dir'):args.index('--')], driver.extra)
+            for options in (driver.options, args[args.index('--') + 1:]):
+                self.assertEqual(options[options.index('--permission-mode') + 1], 'plan')
+                self.assertEqual(options.count('--allow-dangerously-skip-permissions'), 0 if launch else 1)
+                self.assertNotIn('--dangerously-skip-permissions', options)
+
+    async def test_codex_legacy_search_is_reported_without_blocking_takeover(self):
+        state, bridge = self.binding('codex', self.ONE)
+        driver = DRIVERS['codex']('cx', self.project, 'work', None, identity=self.ONE, environment={})
+        bridge.launcher = ['cx', str(self.project), '--', '--strict-config', '-c', 'tools.web_search=true', 'resume', self.ONE]
+        _, flags = handoff.options(bridge.launcher[2:], 'codex', self.project)
+        state.data.update(flags=flags, phone=True)
+        handoff.save(state.path, state.data)
+        self.assertEqual(handoff.configure(driver, state, True), ['--config tools.web_search'])
+        args = handoff.terminal_launch(bridge, bridge.launcher, dict(CX_ACCOUNT='work'))
+        self.assertIn('--config tools.web_search', bridge.handoff_warning)
+        for options in (driver.options, args):
+            self.assertIn('--strict-config', options)
+            self.assertNotIn('tools.web_search=true', options)
+        _, state.data['flags'] = handoff.options(['--', '-c', 'tools.other=false'], 'codex', self.project)
+        with self.assertRaisesRegex(conversation.DriverError, 'tools.other'):
+            handoff.configure(driver, state, True)
 
     async def test_codex_profile_preserves_recorded_policy_in_both_directions(self):
         state, bridge = self.binding('codex', self.ONE)

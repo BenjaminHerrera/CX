@@ -14,6 +14,9 @@
 - CX carries supported settings, permission limits and up to 256 MiB of scratch
   files. Codex keeps the selected working directory, additional writable
   directories, live web search and local provider selection.
+  Claude sessions started with CX defaults can return to those permissions
+  after a plan. CX reports the obsolete Codex `tools.web_search` option
+  without blocking a switch.
   Conversations using the legacy Codex `untrusted` approval policy stay on
   Discord when the interactive CLI cannot enforce it.
   The takeover card explains what stops and offers a choice when the

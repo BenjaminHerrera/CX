@@ -218,7 +218,9 @@ and supported configuration overrides such as `model_provider`. Claude Code can
 carry its model, fallback model, effort and permission mode. CX uses the last
 recorded value for each setting in Codex turn contexts or Claude main conversation
 records, even when a long tool response follows. Claude side conversations
-do not change your settings.
+do not change your settings. If you started Claude with the CX default
+permissions, you can still return to that mode after accepting a plan on
+either device. An explicit launch mode keeps its original limits.
 
 Codex 0.180 supports the legacy `untrusted` approval policy through the
 Discord app server, but its interactive CLI rejects it. If this policy applies,
@@ -236,7 +238,9 @@ with `--local-provider ollama` or `--local-provider lmstudio`). If you chose
 the provider interactively, CX checks the conversation header. If it cannot
 identify the local provider, the conversation stays on the computer to
 avoid sending your message to a different provider. Use `--local-provider`
-together with `--oss` to select a local provider.
+together with `--oss` to select a local provider. Codex 0.180 ignores the
+legacy `tools.web_search` key. CX lists it as missing and continues the
+switch. The app server still enforces `--strict-config`.
 
 The Codex app server cannot open a named profile directly. CX reads supported
 settings from the selected account's `NAME.config.toml` and applies your

@@ -115,6 +115,10 @@ def options(args, agent, project):
             elif key == '--config' and not CONFIG.fullmatch(value):
                 name = value.partition('=')[0].strip()
                 label = name if re.fullmatch(r'[a-zA-Z][a-zA-Z0-9_.-]{0,80}', name) else ''
+                # Codex 0.180 ignores the legacy tools.web_search key.
+                if label == 'tools.web_search':
+                    flags.append(['missing', '--config tools.web_search'])
+                    continue
                 limiting = not label or re.search(r'sandbox|approval|permission|policy|instructions|tools|hooks|mcp|profile|network|rules', label)
                 flags.append(['unsupported' if limiting else 'missing', ('--config ' + redact(label)).strip()])
             elif key == '--settings' and value.lstrip().startswith('{'):
@@ -449,9 +453,18 @@ class Handoff:
                     layer.append([flag, setting])
         return layer + flags
 
-    def flags(self):
+    def resume_flags(self, launch, profile=()):
         agent = self.key['agent']
-        return settings(agent, self.phone_flags(), history(self.home, agent, self.key['id']))
+        recorded = history(self.home, agent, self.key['id'])
+        flags = settings(agent, launch, recorded, profile)
+        # An explicit mode suppresses cx-agent's default bypass. Keep that
+        # mode available after a recorded plan only for default launches.
+        if agent == 'claude' and '--permission-mode' in recorded and '--permission-mode' not in dict(launch):
+            flags.append(['--allow-dangerously-skip-permissions', None])
+        return flags
+
+    def flags(self):
+        return self.resume_flags(self.phone_flags())
 
 
 def note(destination, connected, missing):
@@ -553,7 +566,7 @@ def terminal_launch(bridge, args, env):
         profile = state.profile_flags(flags)
         if any(key == 'unsupported' and value.startswith('--profile') for key, value in profile):
             raise ValueError('Restore the original configuration on the computer.')
-        flags = settings(agent, flags, history(menu.data_home, agent, identity), profile)
+        flags = state.resume_flags(flags, profile)
         check_terminal_policy(profile + flags)
         if not any(key == 'unsupported' for key, _ in flags):
             guidance(agent, overrides, env, note('computer', bool(connect), []))
@@ -574,7 +587,7 @@ def terminal_launch(bridge, args, env):
         if any(key == 'unsupported' for key, _ in profile):
             raise ValueError('Restore the original configuration on the computer.')
         launch_flags = settings(agent, old['flags'], restrictions, profile)
-        flags = settings(agent, launch_flags, history(menu.data_home, agent, identity), profile)
+        flags = state.resume_flags(launch_flags, profile)
         check_terminal_policy(profile + flags)
         extra, missing = state.resources(env)
         if old.get('connect') and not connect:
