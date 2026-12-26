@@ -26,6 +26,17 @@ try {
     assert.ok(calls.some(x=>x.params.cursor==='next'));
     assert.ok(calls.some(x=>x.params.archived===true));
   });
+  await test('Discord bounds Claude metadata reads while terminal listing retains native titles',async()=>{
+    const saved=fs.readFileSync(transcript);
+    const padding=JSON.stringify({type:'progress',data:'x'.repeat(300000)})+'\n';
+    const title=customTitle=>JSON.stringify({type:'custom-title',sessionId:id,customTitle})+'\n';
+    fs.writeFileSync(transcript,saved+padding+title('Middle')+padding);
+    assert.equal((await listSessions({claudeRoot,discord:true}))[0].name,'Native Name');
+    assert.equal((await listSessions({claudeRoot}))[0].name,'Middle');
+    fs.appendFileSync(transcript,title('Recent'));
+    assert.equal((await listSessions({claudeRoot,discord:true}))[0].name,'Recent');
+    fs.writeFileSync(transcript,saved);
+  });
   await test('internal reviewer threads are hidden by source, with an explicit opt-in',async()=>{
     const guardian='33333333-3333-4333-8333-333333333333';
     const queries=[];

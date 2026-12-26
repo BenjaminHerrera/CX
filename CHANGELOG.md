@@ -2,6 +2,14 @@
 
 # 📜 Changelog
 
+<a id="unreleased"></a>
+
+## 🔄 Unreleased
+
+- Discord hides workflow conversations by default. Tap **🤖 Show workflows**
+  beside **Archived** to include them. Workflow conversations no longer
+  interfere with matching a new terminal conversation to its SSH session.
+
 <a id="251"></a>
 
 ## 🔄 2.5.1 — 2026-12-26

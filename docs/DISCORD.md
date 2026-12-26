@@ -120,10 +120,22 @@ CX.
 | **New** | Choose a project and an assistant, and write the first message |
 | **Rename, archive or delete** | Manage a conversation without opening it |
 | **Search**, **Archived**, **Refresh** | Change what the menu shows |
+| **🤖 Show workflows**, **🤖 Hide workflows** | Include or hide workflow conversations |
 | **Previous**, **Next** | Turn the page. They appear with more than six conversations |
 
 🟢 means working, 🟡 waiting for your answer, 🔵 open in Discord, ⚪ not open and
 📦 archived.
+
+The menu hides workflow conversations by default and shows how many it hid in
+the footer. Your own conversation stays visible when you start a workflow.
+Tap **🤖 Show workflows** beside **Archived** to include the assistants working
+on an issue or local task in an added project. The choice applies to search
+and archived conversations and survives a bot restart.
+
+Look for 🤖 and the issue number or task name. If cleanup removed the name,
+the menu says **Workflow**. While a workflow is in progress, follow it in
+**🔒-workflows**. You can open, rename, archive or delete its conversations
+once it finishes and releases them.
 
 <a id="work-in-a-conversation"></a>
 

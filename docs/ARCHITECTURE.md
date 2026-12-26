@@ -370,6 +370,24 @@ and the last change did not come from Discord. `Take over` ends only terminals t
 surely have the conversation, or the only possible one. These notes are optional: if
 CX cannot write them, sessions work as before.
 
+**Workflow conversations.** Before matching terminal launches, Discord joins
+exact CLI and conversation IDs from private workflow projections, state and
+ownership records. It ignores the starting user session and parent delivery
+target. After cleanup, the original working directory can still identify a
+workflow worktree by its UUID under the default or configured workflow root.
+The bot checks the Codex rollout header or the first Claude record with a
+working directory within 50 lines, with a 4 MiB limit per file. Launch source
+and entrypoint alone leave the conversation ordinary. Discord requests one
+history listing, with Claude title lookup limited to the first and last
+256 KiB and the native title index.
+
+The launcher resolves each added project’s environment store. A workflow
+without a unique allowed store stays out of the menu even if an earlier
+terminal match assigned it to an allowed project. The visibility setting in
+the bot’s state affects only display. Workflow conversations never count
+toward a provisional Codex handoff. The bot checks ownership again on menu
+actions, and the native history helper retains its mutation checks.
+
 **Computer activity.** Every five seconds the host checks open conversation
 channels in allowed projects. It checks the project against the conversation
 record and excludes workflow-owned IDs. Per-channel locks serialize delivery

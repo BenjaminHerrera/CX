@@ -3,6 +3,7 @@ import asyncio
 import base64
 import contextlib
 import faulthandler
+import hashlib
 import json
 import os
 import socket
@@ -107,6 +108,31 @@ class Case(unittest.IsolatedAsyncioTestCase):
 
     def rows(self, *rows):
         (self.home / 'rows.json').write_text(json.dumps([dict(dict(agent='claude', project='/workspace', updated=time.time() - 100, archived=False), **row) for row in rows]))
+
+    def workflow(self, agent, status, *sessions, project='demo', issue=None):
+        wid = str(uuid.uuid4())
+        root = self.home / '.local/share/cx/environments' / project / 'workflows' / wid
+        root.mkdir(parents=True)
+        for path in (root, root.parent, root.parent.parent):
+            path.chmod(0o700)
+        state = dict(id=wid, status=status, brief=dict(platform=agent, task='local audit', github=dict(issue=issue)),
+                     startingSession=self.ONE, sessions=[dict(agent=agent, id=identity, role=role) for identity, role in sessions])
+        file = root / 'state.json'
+        file.write_text(json.dumps(state))
+        file.chmod(0o600)
+        return root
+
+    def native_start(self, agent, identity, cwd, archived=False):
+        root = self.data / 'history' / agent
+        if agent == 'codex':
+            file = root / ('archived_sessions' if archived else 'sessions/2026/12/01') / f'rollout-2026-12-01T09-00-00-{identity}.jsonl'
+            records = [dict(type='session_meta', payload=dict(id=identity, source='exec', originator='codex_exec', cwd=cwd))]
+        else:
+            file = root / 'projects' / 'fixture' / (identity + '.jsonl')
+            records = [dict(type='progress')] * 49 + [dict(sessionId=identity, entrypoint='sdk-cli', cwd=cwd)]
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(''.join(json.dumps(row) + '\n' for row in records))
+        return file
 
     async def talk(self, bot, prompt='hello', agent='claude', title=''):
         """Start a conversation through the form, as the owner does."""
@@ -951,6 +977,119 @@ class Endings(Case):
 
 
 class Menu(Case):
+    async def test_workflow_visibility_and_ownership(self):
+        self.config['unknown'] = True
+        records = []
+        for agent in ('claude', 'codex'):
+            records.append(dict(agent=agent, id=self.ONE, name='My launch'))
+            self.native_start(agent, self.ONE, '/workspace')
+            ConversationFile(self.data, agent, self.ONE).note(str(self.project), 'work')
+            running = self.workflow(agent, 'running', (self.TWO, 'coordinator'), issue=42)
+            records.append(dict(agent=agent, id=self.TWO, name='Coordinator'))
+            self.native_start(agent, self.TWO, '/workspace')  # Exact session outside the worktree.
+            worker = str(uuid.uuid4())
+            records.append(dict(agent=agent, id=worker, name='Worker', archived=True))
+            self.native_start(agent, worker, f'/cx-env/workflows/{running.name}/worktree', archived=True)
+            foreign = str(uuid.uuid4())
+            self.workflow(agent, 'completed', (foreign, 'reviewer'), project='private', issue=888)
+            records.append(dict(agent=agent, id=foreign, name='Private'))
+            ConversationFile(self.data, agent, foreign).note(str(self.project), 'work')  # Earlier incorrect guess.
+        self.rows(*records)
+        bot = await self.begin()
+        await self.until(lambda: bot.rows)
+        menu = bot.store.state['menu']
+        self.assertEqual([row['name'] for row in bot.visible()], ['My launch'] * 2)
+        self.assertIn('4 workflow conversations hidden', bot.menu()['embeds'][0]['footer']['text'])
+        self.assertIn('Show workflows', str(bot.menu()))
+        self.discord.press(menu, 'menu:workflows')
+        await self.until(lambda: len(bot.visible()) == 4)
+        self.assertIn('🤖 Issue #42', str(bot.menu()))
+        self.assertNotIn('Private', str(bot.menu()))
+        self.assertNotIn('Issue #888', str(bot.menu()))
+        self.discord.submit(menu, 'search', dict(query='#42'))
+        await self.until(lambda: len(bot.visible()) == 2)
+        self.discord.press(menu, 'menu:archived')
+        await self.until(lambda: [row['name'] for row in bot.visible()] == ['Worker'] * 2)
+        self.discord.press(menu, 'menu:workflows')
+        await self.until(lambda: not bot.visible())
+        self.discord.press(menu, 'menu:workflows')
+        await self.until(lambda: bot.visible())
+        await self.end(bot)
+        bot = await self.begin()
+        await self.until(lambda: bot.rows)
+        self.assertIn('Hide workflows', str(bot.menu()))
+        for agent in ('codex', 'claude'):
+            value = agent + ':' + self.TWO
+            for action in ('menu:open', 'menu:manage', 'retitle:' + value, 'shelve:' + value, 'erase:' + value):
+                pressed = self.discord.press(menu, action, [value])
+                self.assertIn(module.BOARD, (await self.until(lambda: self.answer(pressed)))['data']['content'])
+        self.assertFalse(bot.store.state['channels'])
+        self.assertEqual({request['op'] for request in self.lines('history')}, {'list'})
+
+    async def test_projection_and_configured_worktree_without_claims(self):
+        bot = await self.begin()
+        store = self.home / '.local/share/cx/environments/demo'
+        context = hashlib.sha256(os.fsencode(self.data) + b'\0' + os.fsencode(store)).hexdigest()
+        directory = self.data / 'workflows' / context
+        directory.mkdir(parents=True)
+        directory.chmod(0o700)
+        directory.parent.chmod(0o700)
+        wid = str(uuid.uuid4())
+        file = directory / (wid + '.json')
+        row = dict(schema=1, id=wid, context=context, platform='codex', status='completed',
+                   updated=1, title='Check ' + SECRET, startingSession=self.ONE,
+                   sessions=[dict(agent='codex', id=self.TWO, role='coordinator')])
+        file.write_text(json.dumps(row))
+        file.chmod(0o600)
+        bot.environment['CX_WORKFLOW_HOME'] = '/cx-env/alternate'
+        self.native_start('codex', self.ONE, '/workspace')
+        self.native_start('codex', self.TWO, '/workspace')
+        worker = str(uuid.uuid4())
+        self.native_start('codex', worker, f'/cx-env/alternate/{wid}/worktree')
+        self.rows(dict(id=self.ONE, agent='codex', name='Mine'), dict(id=self.TWO, agent='codex', name='Coordinator'),
+                  dict(id=worker, agent='codex', internal=True, name='Worker'))
+        ConversationFile(self.data, 'codex', self.ONE).note(str(self.project), 'work')
+        await bot.refresh()
+        self.assertEqual([r['name'] for r in bot.visible()], ['Mine'])
+        bot.store.state['show_workflows'] = True
+        self.assertEqual([r['name'] for r in bot.visible()], ['Mine', 'Coordinator', 'Worker'])
+        self.assertNotIn(SECRET, str(bot.menu()))
+        self.assertIn('🤖 Check [redacted]', str(bot.menu()))
+
+    async def test_finished_workflows_and_uncertain_metadata(self):
+        records = []
+        for agent in ('claude', 'codex'):
+            self.workflow(agent, 'cancelled', (self.ONE, 'reviewer'))
+            done = self.workflow(agent, 'completed', (self.TWO, 'implementer'))
+            for identity in (self.ONE, self.TWO):
+                records.append(dict(agent=agent, id=identity, name='Finished'))
+                ConversationFile(self.data, agent, identity).note(str(self.project), 'work')
+            cleaned = self.workflow(agent, 'completed')
+            (cleaned / 'state.json').unlink()
+            identity = str(uuid.uuid4())
+            self.native_start(agent, identity, f'/cx-env/workflows/{cleaned.name}/worktree')
+            records.append(dict(agent=agent, id=identity, name='Cleaned'))
+            ordinary = str(uuid.uuid4())
+            self.native_start(agent, ordinary, f'/workspace/workflows/{done.name}/worktree')
+            ConversationFile(self.data, agent, ordinary).note(str(self.project), 'work')
+            records.append(dict(agent=agent, id=ordinary, name='Mine'))
+        self.rows(*records)
+        bot = await self.begin()
+        await self.until(lambda: bot.rows)
+        self.assertEqual([row['name'] for row in bot.visible()], ['Mine'] * 2)
+        bot.store.state['show_workflows'] = True
+        self.assertEqual([r.get('workflow') for r in bot.visible()], ['🤖 local audit', '🤖 local audit', '🤖 Workflow', None] * 2)
+        for agent in ('claude', 'codex'):
+            value = agent + ':' + self.ONE
+            self.assertEqual(bot.find(value)['name'], 'Finished')
+            claims = self.data / 'history' / agent / 'cx-workflow-owned'
+            claims.mkdir(mode=0o700)
+            (claims / (self.ONE + '.json')).write_text('{}')
+            with self.assertRaisesRegex(conversation.DriverError, module.BOARD):
+                bot.find(value)
+        self.config['projects'] = []
+        self.assertFalse(bot.visible())
+
     async def test_revive_hides_other_projects_and_loads_history(self):
         self.rows(dict(id=self.ONE, name='Old Plan'), dict(id=self.TWO, name='Private Things'), dict(id=str(uuid.uuid4()), name='Unknown Place'))
         self.known(self.ONE).release()
@@ -1352,6 +1491,21 @@ class Handover(Case):
         await self.until(lambda: self.lines('prompts'))
         self.assertEqual(bot.talks[channel].driver.policy['sandbox'], 'read-only')
         self.assertNotIn('CX_SSH_BRIDGE_DIR', bot.talks[channel].driver.environment)
+
+    async def test_workflow_overlap_keeps_the_unique_codex_handoff(self):
+        first, source, generation, _, _ = self.new_codex()
+        done = self.workflow('codex', 'completed')
+        self.native_start('codex', self.TWO, f'/cx-env/workflows/{done.name}/worktree')
+        self.rows(first, dict(first, id=self.TWO, name='Reviewer'))
+        bot = await self.begin()
+        await self.until(lambda: bot.rows)
+        self.assertEqual(source.resolved(generation).key['id'], self.ONE)
+        self.assertFalse(ConversationFile(self.data, 'codex', self.TWO).read())
+        bot.store.state['show_workflows'] = True
+        self.assertEqual(len(bot.visible()), 2)
+        record = dict(agent='codex', id=self.TWO, project=str(self.project), account='work')
+        self.assertEqual(await bot.terminals(record), ([], []))
+        self.assertFalse(handoff.Handoff(self.data, 'codex', self.TWO, self.project, 'work').data)
 
     async def test_new_codex_requires_a_unique_launch_and_conversation(self):
         first, source, generation, pid, start = self.new_codex()

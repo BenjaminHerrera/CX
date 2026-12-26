@@ -28,7 +28,7 @@ import cx_discord_text as text
 import cx_handoff as handoff
 from cx_conversation import Busy, ConversationFile, DRIVERS, DriverError, end_container, launches, match_launch, redact, shorten, terminals
 from cx_discord_net import DiscordError, Fatal, RateLimited, Uncertain
-from cx_workflows import displayed_claims
+from cx_workflows import UUID, displayed_claims, native_owned, private, projected_sessions, read_all_projections
 
 EPHEMERAL, SILENT, NO_PREVIEW = 1 << 6, 1 << 12, 1 << 2
 CATEGORY = '🤖 CX'
@@ -109,6 +109,141 @@ def native_line(line):
         return value if isinstance(value, dict) else {}
     except (ValueError, RecursionError):
         return {}
+
+
+def native_worktrees(home, keys, roots):
+    """Read just the starting directory. A later cd says nothing about membership."""
+    result, seen = {}, set()
+    for agent, patterns in [('codex', ('sessions/*/*/*/*.jsonl', 'archived_sessions/*.jsonl')),
+                            ('claude', ('projects/*/*.jsonl',))]:
+        directory = home / 'history' / agent
+        for pattern in patterns:
+            for source in directory.glob(pattern):
+                identity = source.stem[-36:] if agent == 'codex' else source.stem
+                key = agent, identity
+                if key not in keys:
+                    continue
+                if key in seen:
+                    result.pop(key, None)
+                    continue
+                seen.add(key)
+                with contextlib.suppress(OSError, ValueError), os.fdopen(handoff.open_native(home, source), 'rb') as stream:
+                    info = os.fstat(stream.fileno())
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                        continue
+                    for _ in range(1 if agent == 'codex' else 50):
+                        line = stream.readline(WINDOW - stream.tell())
+                        if not line or not line.endswith(b'\n'):
+                            break
+                        record = native_line(line)
+                        if agent == 'codex':
+                            meta = record.get('payload')
+                            if record.get('type') != 'session_meta' or not isinstance(meta, dict) or meta.get('id') != identity:
+                                break
+                            cwd = meta.get('cwd')
+                        else:
+                            if 'cwd' not in record:
+                                continue
+                            if record.get('sessionId') != identity:
+                                break
+                            cwd = record['cwd']
+                        if isinstance(cwd, str):
+                            path = Path(cwd)
+                            if path.name == 'worktree' and UUID.fullmatch(path.parent.name) and path.parent.parent in roots:
+                                result[key] = path.parent.name
+                        break
+    return result
+
+
+def stored_workflows(env_home, roots):
+    """Read local workflow records, including those without a Sessions projection."""
+    for store in env_home.glob('*'):
+        for location in roots:
+            if not location.is_relative_to('/cx-env') or '..' in location.parts:
+                continue
+            directory = store / location.relative_to('/cx-env')
+            try:
+                if not private(store, True) or not private(directory, True) or directory.resolve() != directory:
+                    continue
+            except (OSError, RuntimeError):
+                continue
+            for root in directory.glob('*'):
+                if not UUID.fullmatch(root.name):
+                    continue
+                try:
+                    if not private(root, True):
+                        continue
+                    file = root / 'state.json'
+                    if not file.exists():
+                        yield store, root.name, None
+                        continue
+                    if not private(file):
+                        continue
+                    with os.fdopen(handoff.open_native(store, file), 'rb') as stream:
+                        if os.fstat(stream.fileno()).st_size > 8 * 1024 * 1024:
+                            continue
+                        state = json.loads(stream.read(8 * 1024 * 1024))
+                    if state.get('id') == root.name:
+                        yield store, root.name, state
+                except (OSError, ValueError, AttributeError, RecursionError):
+                    continue
+
+
+def workflow_membership(home, environment, stores, keys):
+    """Join exact participants and original worktrees to host-authorized project stores."""
+    workflows, participants = {}, {}
+    contexts = {hashlib.sha256(os.fsencode(home) + b'\0' + os.fsencode(store)).hexdigest(): path
+                for store, path in stores.items()}
+    roots = {Path('/cx-env/workflows')}
+    configured = environment.get('CX_WORKFLOW_HOME')
+    if configured and Path(configured).is_absolute():
+        roots.add(Path(configured))
+
+    def register(wid, path, status, task, sessions):
+        if wid in workflows and workflows[wid]['path'] != path:
+            path = None  # Conflicting projects cannot grant access.
+        workflows[wid] = dict(id=wid, path=path, active=status not in ('completed', 'cancelled', 'failed'),
+                              task=task if isinstance(task, str) and task else 'Workflow')
+        for session in sessions:
+            if session.get('id'):
+                participants[session['agent'], session['id']] = wid
+
+    for row in read_all_projections(home):
+        register(row['id'], contexts.get(row['context']), row['status'], row['title'], row['sessions'])
+
+    # Never resolve a host project from a workflow brief or native cwd.
+    env_home = Path(environment.get('CX_ENV_HOME') or Path(environment.get('HOME') or Path.home()) / '.local/share/cx/environments')
+    for store, wid, state in stored_workflows(env_home.resolve(), roots):
+        if state is None:
+            if wid not in workflows:
+                register(wid, stores.get(store), 'unknown', '', [])
+            continue
+        with contextlib.suppress(ValueError, TypeError, AttributeError):
+            brief = state.get('brief', {})
+            agent = brief.get('platform')
+            if agent not in ('codex', 'claude'):
+                continue
+            sessions = projected_sessions(state.get('sessions', []), agent)
+            if UUID.fullmatch(str(state.get('coordinator'))):
+                sessions.append(dict(agent=agent, id=state['coordinator']))
+            issue = (brief.get('github') or {}).get('issue')
+            task = f'Issue #{issue}' if isinstance(issue, int) else brief.get('task')
+            register(wid, stores.get(store), state.get('status'), task, sessions)
+
+    for key, wid in native_worktrees(home, keys - participants.keys(), roots).items():
+        participants[key] = wid
+    for agent, identity in displayed_claims(home, keys):
+        key = agent, identity
+        if key not in participants:
+            participants[key] = None
+            file = home / 'history' / agent / 'cx-workflow-owned' / (identity + '.json')
+            with contextlib.suppress(OSError, ValueError, AttributeError, RecursionError):
+                if private(file) and file.stat().st_size <= 65536:
+                    claim = json.loads(file.read_bytes())
+                    if claim.get('agent') == agent and claim.get('id') == identity and UUID.fullmatch(str(claim.get('workflowId'))):
+                        participants[key] = claim['workflowId']
+    return {key: workflows.get(wid, dict(id=wid, path=None, active=True, task='Workflow'))
+            for key, wid in participants.items() if key in keys}
 
 
 def terminal_page(home, agent, identity, previous=None, before=None, floor=0):
@@ -1019,6 +1154,7 @@ class Bot:
         self.talks, self.cards, self.rows = {}, {}, []
         self.details = collections.OrderedDict()
         self.view = dict(page=0, archived=False, query='')
+        self.membership = {}
         self.history_lock, self.setup_lock = asyncio.Lock(), asyncio.Lock()
         self.jobs = set()
         self.ready, self.recovered = asyncio.Event(), asyncio.Event()
@@ -1214,38 +1350,52 @@ class Bot:
     async def refresh(self):
         """Read the native history and match it with projects and channels."""
         try:
-            found = (await self.history('list'))['rows']
+            found = (await self.history('list', discord=True, includeInternal=True))['rows']
         except DriverError as error:
             if 'No managed session history' not in str(error):
                 raise
             found = []
-        owned = displayed_claims(self.data_home, [(item['agent'], item['id']) for item in found])
         paths = {item['path'] for item in self.projects()}
+        stores = {}
+        for path in paths:
+            # The launcher resolves named, adopted, origin and legacy path stores.
+            try:
+                code, output, _ = await self.run('env', 'which', path, timeout=15)
+            except DriverError:
+                continue
+            if not code and (match := re.search(r'^Path: (/.+)$', output, re.M)):
+                store = Path(match[1])
+                stores[store] = None if store in stores else path
+        keys = {(item['agent'], item['id']) for item in found}
+        membership = await asyncio.to_thread(workflow_membership, self.data_home, self.environment, stores, keys)
         rows, hidden, ran = [], 0, launches(self.data_home / 'conversations')
-        # Count all conversations, including ones hidden from the phone. A
-        # filtered menu must never turn an ambiguous launch into a unique one.
+        # Count ordinary conversations even in hidden projects. Visibility
+        # must never turn an ambiguous launch into a unique one.
+        ordinary = [item for item in found if not item.get('internal') and (item['agent'], item['id']) not in membership]
         unique = {}
         codex = [launch for launch in ran if launch['agent'] == 'codex']
         for launch in codex:
             if launch['conversation'] or not launch['known'] or not (launch['running'] or launch.get('pending')):
                 continue
-            new = [item for item in found if item['agent'] == 'codex' and item.get('created')
+            new = [item for item in ordinary if item['agent'] == 'codex' and item.get('created')
                    and launch['started'] <= item['created'] <= launch['until'] + 1]
             if len(new) == 1 and not any(other is not launch and other['started'] <= new[0]['created'] <= other['until'] + 1
                                          for other in codex):
                 unique[new[0]['id']] = launch
         for item in found:
-            if (item['agent'], item['id']) in owned:
+            workflow = membership.get((item['agent'], item['id']))
+            if item.get('internal') and not workflow:
                 continue
             file = ConversationFile(self.data_home, item['agent'], item['id'])
             record = file.read()
-            if not record and item.get('created'):
+            if not workflow and not record and item.get('created'):
                 launch = match_launch(ran, item['agent'], item['created'])
                 if launch:
                     file.note(launch['project'], launch['account'])
                     record = file.read()
-            path = record.get('project')
-            if path not in paths and not (path is None and self.config.get('unknown')):
+            path = workflow['path'] if workflow else record.get('project')
+            unknown = not workflow and path is None and self.config.get('unknown')
+            if path not in paths and not unknown:
                 hidden += 1
                 continue
             item.pop('terminal', None)
@@ -1260,11 +1410,15 @@ class Bot:
             titled = not item['name'].startswith('Untitled Session [')
             if not titled:  # An ID means nothing on a phone. The start time does.
                 item = dict(item, name=time.strftime('Untitled · %b %d, %H:%M', time.localtime(item.get('created') or item['updated'])))
-            rows.append(dict(item, titled=titled, path=path, account=record.get('account')))
+            if workflow:
+                item['workflow'] = '🤖 ' + text.plain(redact(workflow['task'], self.secrets), 48)
+            account = record.get('account') if record.get('project') == path else None
+            rows.append(dict(item, titled=titled, path=path, account=account))
+        self.membership = membership
         self.rows, self.hidden, self.listed = rows, hidden, time.time()
         for channel, record in list(self.store.state['channels'].items()):
             current = next((item for item in rows if item['agent'] == record['agent'] and item['id'] == record.get('id')), None)
-            if not current:
+            if not current or current.get('workflow'):
                 continue
             title = current['name']
             if title != record.get('title') and current['titled'] and not record.get('untitled'):
@@ -1282,6 +1436,8 @@ class Bot:
         closed: only count terminals that surely had it open and have ended.
         """
         found = launches(self.data_home / 'conversations') if found is None else found
+        if (record['agent'], record.get('id')) in self.membership:
+            found = [item for item in found if item['conversation']]
         if closed:
             return 'behind' in record or any(
                 item['agent'] == record['agent'] and item['conversation'] == record['id'] and item['known'] and not item['running']
@@ -1303,7 +1459,7 @@ class Bot:
         if open_ended:
             await self.refresh()  # Only a fresh list tells what that terminal may have changed.
         current = next((item for item in self.rows if item['agent'] == record['agent'] and item['id'] == record['id']), {})
-        updated = current.get('updated', 0)
+        updated = 0 if (record['agent'], record['id']) in self.membership else current.get('updated', 0)
         surely, possibly = terminals(found, record['agent'], record['id'], record['project'], updated, record.get('own', 0))
         if open_ended and record['agent'] == 'codex' and not surely and current.get('terminal'):
             surely = [item for item in found if item['running'] and item['agent'] == 'codex'
@@ -1733,7 +1889,9 @@ class Bot:
             return False
         agent, identity = record['agent'], record['id']
         owner = ConversationFile(self.data_home, agent, identity).read()
-        return (owner.get('project', record['project']) == record['project']
+        workflow = self.membership.get((agent, identity))
+        return (not (workflow and (workflow['active'] or workflow['path'] != record['project']))
+                and owner.get('project', record['project']) == record['project']
                 and not displayed_claims(self.data_home, [(agent, identity)]))
 
     def computer_owner(self, record, found, changed=None):
@@ -1751,6 +1909,8 @@ class Bot:
             return 'active' if owner.get('holder') == 'terminal' and owner.get('project') == record['project'] else 'uncertain'
         if exact:
             return 'active'
+        if (agent, identity) in self.membership:
+            return None
         possible = [item for item in running if not item['conversation'] and item['project'] == record['project']]
         if changed is not None:
             # An ID-less launch may own a file changed during its lifetime,
@@ -2264,8 +2424,13 @@ class Bot:
 
     # Menu
 
+    def menu_title(self, item):
+        return (item['workflow'] + ' · ' if item.get('workflow') else '') + item['name']
+
     def shown(self, item):
         """A project can be removed at any time, also between two refreshes."""
+        if item.get('workflow') and not self.store.state.get('show_workflows'):
+            return False
         return self.allowed(item['path']) if item.get('path') else bool(self.config.get('unknown'))
 
     def visible(self):
@@ -2274,7 +2439,7 @@ class Bot:
         for item in self.rows:
             if bool(item.get('archived')) != self.view['archived'] or not self.shown(item):
                 continue
-            haystack = (item['name'] + ' ' + self.project_name(item.get('path') or '') + ' ' + item['agent']).lower()
+            haystack = (self.menu_title(item) + ' ' + self.project_name(item.get('path') or '') + ' ' + item['agent']).lower()
             if all(word in haystack for word in words):
                 rows.append(item)
         return rows
@@ -2299,11 +2464,14 @@ class Bot:
         for item in shown:
             channel = self.channel_of(item)
             title = f'<#{channel}>' if channel else '**' + text.escape(text.plain(item['name'], 70)) + '**'
+            if item.get('workflow'):
+                title = text.escape(item['workflow']) + ' · ' + title
             place = text.escape(self.project_name(item.get('path') or '') or 'unknown project')
             lines.append(f'{MARK[self.state_of(item)]} {title}\n-# {place} · {AGENTS[item["agent"]]} · <t:{int(item["updated"])}:R>')
         fresh = [f'{MARK[self.talks[channel].state()] if channel in self.talks else MARK["open"]} <#{channel}>\n-# {text.escape(self.project_name(record["project"]))} · '
                  f'{AGENTS[record["agent"]]} · new' for channel, record in self.store.state['channels'].items()
-                 if not any(self.channel_of(item) == channel for item in self.rows)]
+                 if self.allowed(record['project']) and (record['agent'], record.get('id')) not in self.membership
+                 and not any(self.channel_of(item) == channel for item in self.rows)]
         if not self.view['archived'] and not self.view['query'] and not page:
             lines = fresh[:5] + lines
         notes = []
@@ -2311,6 +2479,10 @@ class Bot:
             notes.append(f'Search: {text.plain(self.view["query"], 60)}')
         if pages > 1:
             notes.append(f'{len(rows)} conversations')
+        show = self.store.state.get('show_workflows', False)
+        hidden = sum(1 for item in self.rows if item.get('workflow') and self.allowed(item['path']))
+        if not show and hidden:
+            notes.append(f'{hidden} workflow conversation{"s" if hidden != 1 else ""} hidden')
         if self.hidden:
             notes.append(f'{self.hidden} from other projects are hidden')
         embed = dict(title='📦 Archived Conversations' if self.view['archived'] else '💬 Your Conversations', color=GREY if self.view['archived'] else BLUE,
@@ -2319,13 +2491,14 @@ class Bot:
             embed['footer'] = dict(text=' · '.join(notes))
         components = []
         if shown:
-            choices = [option(item['name'], f'{item["agent"]}:{item["id"]}', self.project_name(item.get('path') or '') or 'Choose the project next', MARK[self.state_of(item)])
+            choices = [option(self.menu_title(item), f'{item["agent"]}:{item["id"]}', self.project_name(item.get('path') or '') or 'Choose the project next', MARK[self.state_of(item)])
                        for item in shown]
             if not self.view['archived']:
                 components.append(select('menu:open', 'Open a conversation', choices))
             components.append(select('menu:manage', 'Rename, archive or delete' if not self.view['archived'] else 'Restore or delete', choices))
         components.append(row(button('New', 'menu:new', 3, '➕'), button('Search', 'menu:search', 2, '🔍'),
                               button('Active' if self.view['archived'] else 'Archived', 'menu:archived', 2, '💬' if self.view['archived'] else '📦'),
+                              button('Hide workflows' if show else 'Show workflows', 'menu:workflows', 2, '🤖'),
                               button('Refresh', 'menu:refresh', 2, '🔄')))
         if pages > 1:
             components.append(row(button('Previous', 'menu:previous', 2, '◀', page == 0), button(f'Page {page + 1} of {pages}', 'menu:page', 2, None, True),
@@ -2390,12 +2563,15 @@ class Bot:
         found = next((item for item in self.rows if item['agent'] == agent and item['id'] == identity and self.shown(item)), None)
         if not found:
             raise DriverError('This conversation is no longer in the list. Refresh the menu')
+        workflow = self.membership.get((agent, identity))
+        if (workflow and workflow['active']) or native_owned(self.data_home, agent, identity):
+            raise DriverError(f'This conversation belongs to a workflow. See {BOARD} for progress')
         return found
 
     async def suggest(self, act):
         query = str(act.options().get('conversation') or '').lower().split()
-        found = [item for item in self.rows if self.shown(item) and all(word in (item['name'] + ' ' + self.project_name(item.get('path') or '')).lower() for word in query)]
-        await act.respond(8, dict(choices=[dict(name=text.plain(('📦 ' if item.get('archived') else '') + item['name'] + ' · ' + (self.project_name(item.get('path') or '') or 'unknown'), 100),
+        found = [item for item in self.rows if self.shown(item) and all(word in (self.menu_title(item) + ' ' + self.project_name(item.get('path') or '')).lower() for word in query)]
+        await act.respond(8, dict(choices=[dict(name=text.plain(('📦 ' if item.get('archived') else '') + self.menu_title(item) + ' · ' + (self.project_name(item.get('path') or '') or 'unknown'), 100),
                                                 value=f'{item["agent"]}:{item["id"]}') for item in found[:25]]))
 
     async def command(self, act, name):
@@ -2447,7 +2623,7 @@ class Bot:
             item = self.find(act.values()[0])
             value = f'{item["agent"]}:{item["id"]}'
             archived = item.get('archived')
-            await act.reply(f'**{text.escape(item["name"])}**\n{text.escape(self.project_name(item.get("path") or "") or "unknown project")} · {AGENTS[item["agent"]]} · <t:{int(item["updated"])}:R>', [row(
+            await act.reply(f'**{text.escape(self.menu_title(item))}**\n{text.escape(self.project_name(item.get("path") or "") or "unknown project")} · {AGENTS[item["agent"]]} · <t:{int(item["updated"])}:R>', [row(
                 *([] if archived else [button('Rename', 'title:' + value, 2, '✏️')]),
                 button('Restore' if archived else 'Archive', ('restore:' if archived else 'shelve:') + value, 2, '📦'),
                 button('Delete', 'delete:' + value, 4, '🗑️'))])
@@ -2473,6 +2649,10 @@ class Bot:
             step = dict(previous=-1, next=1).get(action)
             if step:
                 self.view['page'] = max(0, self.view['page'] + step)
+            elif action == 'workflows':
+                self.store.state['show_workflows'] = not self.store.state.get('show_workflows')
+                self.store.save()
+                self.view.update(page=0)
             elif action == 'archived':
                 self.view.update(archived=not self.view['archived'], page=0)
             await act.acknowledge()
@@ -2516,7 +2696,10 @@ class Bot:
 
     async def on_place(self, act, value):
         await act.defer()
-        await self.bring_back(act, self.find(value), self.projects()[int(act.values()[0])]['path'])
+        item = self.find(value)
+        if item.get('path'):
+            raise DriverError('The project is already known. Refresh the menu')
+        await self.bring_back(act, item, self.projects()[int(act.values()[0])]['path'])
 
     async def bring_back(self, act, item, project):
         account = item.get('account')
