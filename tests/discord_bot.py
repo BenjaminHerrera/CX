@@ -1074,6 +1074,24 @@ class Menu(Case):
         self.assertEqual([item['name'] for item in bot.visible()], ['Mine'] * 2)
         self.assertNotIn('Private reviewer', str(bot.menu()))
 
+    async def test_shared_store_private_starter_only(self):
+        self.config['unknown'] = True
+        private = self.home / 'private'
+        private.mkdir()
+        records = []
+        for agent in ('claude', 'codex'):
+            self.workflow(agent, 'completed', (self.TWO, 'reviewer'))
+            ConversationFile(self.data, agent, self.ONE).note(str(private), 'work')
+            # Neither the reviewer nor its history identifies the host project.
+            records.append(dict(agent=agent, id=self.TWO, name='Private reviewer'))
+        self.rows(*records)
+        bot = await self.begin()
+        bot.store.state['show_workflows'] = True
+        await bot.refresh()
+        self.assertEqual(len(bot.membership), 2)
+        self.assertFalse(bot.rows)
+        self.assertNotIn('Private reviewer', str(bot.menu()))
+
     async def test_finished_workflows_and_uncertain_metadata(self):
         records = []
         for agent in ('claude', 'codex'):
@@ -1278,6 +1296,26 @@ class Menu(Case):
             self.discord.press(bot.store.state['menu'], 'menu:open', ['claude:' + self.ONE])
         await self.until(lambda: len(self.discord.followups) == 3 or sum(c['name'] == 'plan' for c in self.discord.channels.values()) > 1)
         self.assertEqual(sum(c['name'] == 'plan' for c in self.discord.channels.values()), 1)
+
+    async def test_rename_during_project_lookup(self):
+        bot = await self.begin()
+        channel = await self.talk(bot, title='Before')
+        await self.quiet(bot, channel)
+        record = bot.store.state['channels'][channel]
+        await self.until(lambda: not record.get('untitled'))
+        run = bot.run
+
+        async def rename_during_lookup(*args, **kwargs):
+            if args[:2] == ('env', 'which') and record['title'] == 'Before':
+                record.update(title='After', untitled=True)
+                await bot.sync_title(channel)
+            return await run(*args, **kwargs)
+
+        with mock.patch.object(bot, 'run', rename_during_lookup):
+            await bot.refresh()
+        self.assertEqual(record['title'], 'After')
+        self.assertEqual(bot.rows[0]['name'], 'After')
+        await self.until(lambda: self.discord.channels[channel]['name'] == 'after')
 
     async def test_a_late_update_does_not_undo_a_title(self):
         bot = await self.begin()

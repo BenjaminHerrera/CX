@@ -372,9 +372,10 @@ CX cannot write them, sessions work as before.
 
 **Workflow conversations.** Before matching terminal launches, Discord joins
 exact CLI and conversation IDs from private workflow projections, state and
-ownership records. It ignores the starting user session and parent delivery
-target. After cleanup, the original working directory can still identify a
-workflow worktree by its UUID under the default or configured workflow root.
+ownership records. It excludes the starting user session and parent delivery
+target from the participant list. After cleanup, the original working
+directory can still identify a workflow worktree by its UUID under the
+default or configured workflow root.
 The bot checks the Codex rollout header or the first Claude record with a
 working directory within 50 lines, with a 4 MiB limit per file. Launch source
 and entrypoint alone leave the conversation ordinary. Discord requests one
@@ -384,10 +385,10 @@ Discord leaves the launch time unknown. Later timestamps cannot establish it.
 
 The launcher resolves each added project’s environment store. A workflow
 without a unique allowed store stays out of the menu even if an earlier
-terminal match assigned it to an allowed project. A saved project assignment
-must also agree with the store mapping, since an unadded project can share
-the same store. The visibility setting in
-the bot’s state affects only display. Workflow conversations never count
+terminal match assigned it to an allowed project. Since an unadded project
+can share the same store, saved project assignments for the starting user
+session and the participant must agree with the store mapping. The visibility
+setting in the bot’s state affects only display. Workflow conversations never count
 toward a provisional Codex handoff. The bot checks ownership again on menu
 actions, and the native history helper retains its mutation checks.
 

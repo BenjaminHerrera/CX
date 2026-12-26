@@ -199,7 +199,15 @@ def workflow_membership(home, environment, stores, keys):
     if configured and Path(configured).is_absolute():
         roots.add(Path(configured))
 
-    def register(wid, path, status, task, sessions):
+    def register(wid, path, status, task, sessions, agent=None, starter=None):
+        # The starter is an ordinary conversation. Its assignment can rule
+        # out a shared store's apparent project, but cannot grant access.
+        if path and isinstance(starter, str) and UUID.fullmatch(starter):
+            try:
+                if ConversationFile(home, agent, starter).read().get('project', path) != path:
+                    path = None
+            except (OSError, ValueError):
+                path = None
         if wid in workflows and workflows[wid]['path'] != path:
             path = None  # Conflicting projects cannot grant access.
         workflows[wid] = dict(id=wid, path=path, active=status not in ('completed', 'cancelled', 'failed'),
@@ -209,7 +217,8 @@ def workflow_membership(home, environment, stores, keys):
                 participants[session['agent'], session['id']] = wid
 
     for row in read_all_projections(home):
-        register(row['id'], contexts.get(row['context']), row['status'], row['title'], row['sessions'])
+        register(row['id'], contexts.get(row['context']), row['status'], row['title'], row['sessions'],
+                 row['platform'], row.get('startingSession'))
 
     # Never resolve a host project from a workflow brief or native cwd.
     env_home = Path(environment.get('CX_ENV_HOME') or Path(environment.get('HOME') or Path.home()) / '.local/share/cx/environments')
@@ -228,7 +237,7 @@ def workflow_membership(home, environment, stores, keys):
                 sessions.append(dict(agent=agent, id=state['coordinator']))
             issue = (brief.get('github') or {}).get('issue')
             task = f'Issue #{issue}' if isinstance(issue, int) else brief.get('task')
-            register(wid, stores.get(store), state.get('status'), task, sessions)
+            register(wid, stores.get(store), state.get('status'), task, sessions, agent, state.get('startingSession'))
 
     for key, wid in native_worktrees(home, keys - participants.keys(), roots).items():
         participants[key] = wid
@@ -1333,7 +1342,10 @@ class Bot:
 
     async def history(self, op, **values):
         async with self.history_lock:
-            code, output, errors = await self.run('sessions', 'menu-backend', stdin=(json.dumps(dict(values, op=op)) + '\n').encode())
+            return await self._history_locked(op, **values)
+
+    async def _history_locked(self, op, **values):
+        code, output, errors = await self.run('sessions', 'menu-backend', stdin=(json.dumps(dict(values, op=op)) + '\n').encode())
         try:
             answer = json.loads(output)
         except ValueError:
@@ -1349,12 +1361,6 @@ class Bot:
 
     async def refresh(self):
         """Read the native history and match it with projects and channels."""
-        try:
-            found = (await self.history('list', discord=True, includeInternal=True))['rows']
-        except DriverError as error:
-            if 'No managed session history' not in str(error):
-                raise
-            found = []
         paths = {item['path'] for item in self.projects()}
         stores = {}
         for path in paths:
@@ -1366,8 +1372,18 @@ class Bot:
             if not code and (match := re.search(r'^Path: (/.+)$', output, re.M)):
                 store = Path(match[1])
                 stores[store] = None if store in stores else path
-        keys = {(item['agent'], item['id']) for item in found}
-        membership = await asyncio.to_thread(workflow_membership, self.data_home, self.environment, stores, keys)
+        # Keep the list and its classification in the same critical section.
+        # Otherwise a rename, archive or deletion can finish while membership
+        # is being read, then be overwritten by the older snapshot.
+        async with self.history_lock:
+            try:
+                found = (await self._history_locked('list', discord=True, includeInternal=True))['rows']
+            except DriverError as error:
+                if 'No managed session history' not in str(error):
+                    raise
+                found = []
+            keys = {(item['agent'], item['id']) for item in found}
+            membership = await asyncio.to_thread(workflow_membership, self.data_home, self.environment, stores, keys)
         rows, hidden, ran = [], 0, launches(self.data_home / 'conversations')
         # Count ordinary conversations even in hidden projects. Visibility
         # must never turn an ambiguous launch into a unique one.
