@@ -174,14 +174,46 @@ container, with the project that you chose.
 
 ## 🔄 Switch between Phone and Computer
 
-A conversation is open in one place at a time.
+A conversation is open on one side at a time. For the most complete transfer,
+open a saved conversation in [Sessions](SESSIONS.md) and keep that terminal open.
 
-- **Computer to phone.** Write in the channel. If the conversation is still open on
-  your computer, tap **Take over**. This ends the session there: work in progress
-  stops, and text that you did not send is lost.
-- **Phone to computer.** Open the conversation in [Sessions](SESSIONS.md). The bot
-  closes it if it is idle or waits for your answer. While the assistant works, CX
-  refuses to open it.
+- **Computer to phone.** Write in the channel. Read the card before tapping
+  **Take over**. CX stops the local assistant container, including background
+  tasks and watches. Unsent terminal drafts disappear. The terminal shows
+  **PHONE**. On a connected session the same SSH shell keeps its directory,
+  environment, allocation, command IDs and mounted folder. A running remote
+  command can finish during the switch. Poll its ID instead of starting it again.
+- **Phone to computer.** Press **Enter** on the PHONE screen. CX releases idle
+  conversations and pending questions. If work is active, wait or use **Stop**
+  on the phone first. You can also open the channel description's command on
+  your computer. Starting another SSH terminal requires a new login.
+- **Missing connection.** A closed, disconnected, older or unidentified terminal
+  cannot share its shell. The card offers **Take over** without that state or
+  **Leave it** to keep work on the computer. The bot never logs in. If a login
+  or other interaction is needed, use **Ctrl-] r** on your computer, complete
+  it there and press **Ctrl-] c**. Never put a password or MFA code in chat.
+- **Interrupted switch.** A waiting message has not been delivered. Use **Try
+  again** to continue or **Leave it** to discard it. If CX reports an unknown
+  outcome, inspect history and remote results before deciding what to do.
+  CX never automatically repeats uncertain requests.
+
+CX remembers added files and folders, the GitHub token file location, SSH mount
+mode and the SSH MCP choice for a matched launch. If a file disappears the bot
+warns you. The token stays out of the continuation command. On a switch the
+assistant receives a system notice separate from your message.
+
+Codex can carry its model, profile, reasoning effort, sandbox, approval policy
+and supported configuration overrides. Claude Code can carry its model, effort
+and permission mode. CX reads Codex turn contexts and Claude message records.
+A setting changed only in the interface, an unrecorded Claude effort choice or
+a one-time approval cannot be recovered from those records. Recorded settings
+cannot lift explicit launch restrictions. Inline settings or unsupported config
+overrides can require returning to the computer.
+
+Keep important work in your project. CX tries to copy up to 32 MiB and 4,096
+regular files from the container's `/tmp` in each direction. Links, sockets,
+processes and executable permissions do not follow. A warning means the copy
+was incomplete or unavailable. The new `/tmp` still disallows execution.
 
 The channel shows what you added on the computer a few seconds after you close the
 terminal. It can take up to five minutes if the conversation began in that terminal.

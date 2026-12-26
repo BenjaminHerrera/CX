@@ -42,6 +42,20 @@ Step 3 is needed when you start CX with a prompt or a session ID, when you use
 `RemoteCommand`. A server startup file that replaces `PROMPT_COMMAND` has the
 same effect.
 
+**Switching to Discord.** Leave the terminal running after [taking over on
+your phone](DISCORD.md#switch-between-phone-and-computer). The same supervisor
+owns the shell, SSHFS view and any allocation. The remote directory and exported
+variables survive repeated switches. Use the original command ID to check a
+running command. For manual input press **Ctrl-] r** on the computer, complete
+the interaction there and press **Ctrl-] c**. Press **Enter** on the PHONE screen
+to take the conversation back.
+
+Closing that terminal ends access. Disconnects can leave command outcomes
+unknown. Check the server before taking further action. Discord offers a local
+continuation or lets you leave the conversation on the computer. Opening it
+locally without SSH shows the connection command. A new login creates a fresh
+shell and cannot recover the original command registry.
+
 <a id="navigate-the-screens"></a>
 <a id="shortcut-help"></a>
 

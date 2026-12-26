@@ -25,6 +25,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from cx_screen import SessionDisplay
 from cx_agent import ssh_overrides
+from cx_handoff import terminal_launch, ConversationFile, save
 from cx_sessions import SessionMenu
 from cx_help import HelpMenu
 
@@ -326,6 +327,7 @@ class Bridge:
     def __init__(self, host, directory, launcher):
         self.host, self.directory, self.launcher = host, directory, launcher
         self.remote = self.local = None
+        self.phone = self.binding = self.returning = self.handoff_warning = None
         self.focus = 'remote'
         self.ready = False
         self.pending = None
@@ -378,7 +380,7 @@ class Bridge:
             self.interactive['ready'] = False
         self.focus = focus
         self.terminal.switch(self.remote if focus == 'remote' else self.local,
-                             'SSH' if focus == 'remote' else self.assistant_label)
+                             'SSH' if focus == 'remote' else 'PHONE · Enter to return' if self.phone else self.assistant_label)
 
     def notice(self, message):
         if self.help.opened:
@@ -526,6 +528,9 @@ class Bridge:
             self.open_requested_menu = False
             self.menu.open(start_if_empty=True)
         else:
+            if self.phone:
+                self.notice('Phone has control. Press Enter to return here.')
+                return
             self.notice('Remote shell ready. Starting/resuming assistant.')
             self.start_local()
 
@@ -607,6 +612,9 @@ class Bridge:
         else:
             self.switch_focus('local')
             self.resize()
+            if self.phone:
+                self.notice('Phone has control. Press Enter to return here.')
+                return
             if not self.local:
                 self.start_local()
             self.notice('Assistant terminal.')
@@ -685,6 +693,64 @@ class Bridge:
                         '. Unmount it manually before deleting the directory.')
         return safe
 
+    def spawn_assistant(self, args, env):
+        self.binding = None
+        args = terminal_launch(self, args, env)
+        item = self.spawn(args, env)
+        if self.binding:
+            state, generation = self.binding
+            save(state.path.with_suffix('.child-' + generation), item[1].pid)
+        self.phone = None
+        return item
+
+    def park(self):
+        if not self.binding:
+            return False
+        state, generation = self.binding
+        self.binding = None
+        state.path.with_suffix('.child-' + generation).unlink(missing_ok=True)
+        state.path.with_suffix('.' + generation).unlink(missing_ok=True)
+        if not state.marker.exists() or state.marker.read_text() != generation:
+            return False
+        # A request alone cannot lend this socket. Only the foreground
+        # assistant's actual exit acknowledges the generation.
+        state.ack.write_text(generation)
+        self.phone = state
+        if self.focus == 'local':
+            self.terminal.switch(None, 'PHONE · Enter to return')
+        if self.focus == 'remote':
+            self.notice('Phone has control. Press Ctrl-] c and then Enter to return.')
+        else:
+            self.notice('Phone has control. Press Enter to return here. Ctrl-] q closes CX.')
+        return True
+
+    def request_return(self):
+        if self.returning:
+            return
+        key = self.phone.key
+        self.returning = subprocess.Popen([sys.executable, '-B', str(Path(__file__).with_name('cx-discord.py')),
+                                          'release', str(self.phone.home), key['agent'], key['id']],
+                                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def poll_return(self):
+        if not self.returning or self.returning.poll() is None:
+            return
+        status, self.returning = self.returning.returncode, None
+        key = self.phone.key
+        if status not in (0, 3) or ConversationFile(self.phone.home, key['agent'], key['id']).locked():
+            self.notice('Discord is still working. Wait or stop it there, then press Enter.')
+            return
+        if self.host and not self.remote:
+            self.notice('SSH disconnected. Press Ctrl-] r to reconnect manually.')
+            return
+        try:
+            self.phone.ack.unlink(missing_ok=True)
+            self.phone.marker.unlink(missing_ok=True)
+            self.start_local()
+        except (OSError, ValueError):
+            self.menu.release()
+            self.notice('Return failed. The connection is retained. Press Enter to retry.')
+
     def start_local(self):
         if self.local:
             return
@@ -708,7 +774,7 @@ class Bridge:
         args = self.launcher[:2] + overrides + self.launcher[2:]
         if self.menu:
             self.menu.launched()
-        self.local = self.spawn(args, env)
+        self.local = self.spawn_assistant(args, env)
         if not self.help.opened and (not self.menu or not self.menu.opened):
             self.terminal.switch(self.local, self.assistant_label)
         self.resize()
@@ -1188,7 +1254,7 @@ class Bridge:
                     self.notice('Remote terminal. Complete login or interaction directly.')
                 elif byte == ord('c'):
                     self.activate()
-                elif byte == ord('s') and self.menu:
+                elif byte == ord('s') and self.menu and not self.phone:
                     self.menu.open()
                 elif byte == ord('q'):
                     self.result = 130
@@ -1205,6 +1271,9 @@ class Bridge:
                         os.write(item[0], bytes([29]))
             elif byte == 29:
                 self.escape = True
+            elif self.phone and self.focus == 'local':
+                if byte in (10, 13):
+                    self.request_return()
             else:
                 item = self.remote if self.focus == 'remote' else self.local
                 if item:
@@ -1218,6 +1287,10 @@ class Bridge:
 
     def loop(self):
         while self.running:
+            self.poll_return()
+            if self.handoff_warning:
+                self.notice(self.handoff_warning)
+                self.handoff_warning = None
             self.expire_cancel()
             self.watchers = [proc for proc in self.watchers if proc.poll() is None]
             if self.menu:
@@ -1298,8 +1371,11 @@ class Bridge:
                             self.terminal.display.paint(force=True)
                             self.result = item[1].wait()
                             self.local = None
+                            parked = self.park()
                             if self.menu:
                                 self.menu.release()
+                                if parked:
+                                    continue
                                 if self.menu.handoff(self.result):
                                     continue
                                 if (not self.menu.route_on_exit and not self.menu.saved and not self.menu.opened

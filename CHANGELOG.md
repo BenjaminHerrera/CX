@@ -2,6 +2,17 @@
 
 # 📜 Changelog
 
+<a id="unreleased"></a>
+
+## Unreleased
+
+- Switch a saved Claude Code or Codex conversation to Discord and press **Enter**
+  in the original terminal to take it back. Keep the terminal open to retain
+  SSH, its mounted folder, allocation and remote command IDs.
+- CX carries supported settings, permission limits and a bounded copy of scratch
+  files. The takeover card explains what stops and offers a choice when the
+  connection is unavailable. Interrupted messages show their delivery status.
+
 <a id="250"></a>
 
 ## 📱 2.5.0 — 2026-12-25

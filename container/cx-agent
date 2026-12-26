@@ -109,7 +109,11 @@ case "$agent" in
             fi
         fi
         # Add no -c here: it selects embedded mode, which --parent-current cannot use.
-        exec codex --sandbox danger-full-access "${NATIVE_ARGS[@]}" ;;
+        policy=(--sandbox danger-full-access)
+        for argument in "${NATIVE_ARGS[@]}"; do
+            case "$argument" in -s|-s?*|--sandbox|--sandbox=*|sandbox_mode=*|--profile|--profile=*|-p) policy=() ;; esac
+        done
+        exec codex "${policy[@]}" "${NATIVE_ARGS[@]}" ;;
     claude)
         command -v claude >/dev/null || fail 'Claude is missing from the image; run cx --rebuild.'
         profile="${CLAUDE_CONFIG_DIR:?Missing CLAUDE_CONFIG_DIR}"
@@ -241,7 +245,11 @@ case "$agent" in
         if ((${#trusted[@]})) && ! node "$(dirname -- "${BASH_SOURCE[0]}")/cx-claude-trust.mjs" "${trusted[@]}" 2>/dev/null; then
             printf 'cx-agent: Claude may ask again whether you trust this folder.\n' >&2
         fi
-        exec claude "${extra[@]}" --dangerously-skip-permissions --system-prompt-snapshot off \
+        policy=(--dangerously-skip-permissions)
+        for argument in "${NATIVE_ARGS[@]}"; do
+            case "$argument" in --permission-mode|--permission-mode=*) policy=() ;; esac
+        done
+        exec claude "${extra[@]}" "${policy[@]}" --system-prompt-snapshot off \
             --append-system-prompt "$guidance" "${NATIVE_ARGS[@]}" ;;
     *) fail 'Unknown CLI adapter.' ;;
 esac

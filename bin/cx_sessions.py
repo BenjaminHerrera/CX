@@ -488,7 +488,12 @@ class SessionMenu:
                        id=self.active[1] if self.active else 'live-'+str(uuid.uuid4()),
                        name='Running '+os.environ.get('CX_AGENT', 'codex').title()+' session',
                        project=self.bridge.launcher[1], updated=time.time(), local_only=not self.active)
-        self.saved[self.key(row)] = dict(row=row, item=self.bridge.local, lease=self.lease,
+        binding = getattr(self.bridge, 'binding', None)
+        if binding:
+            state, generation = binding
+            state.path.with_suffix('.child-' + generation).unlink(missing_ok=True)
+            self.bridge.binding = None
+        self.saved[self.key(row)] = dict(row=row, item=self.bridge.local, lease=self.lease, binding=binding,
                                         launcher=self.bridge.launcher[:], account=os.environ.get('CX_ACCOUNT'),
                                         active=self.active, label=self.bridge.assistant_label)
         self.bridge.local, self.lease, self.live_row = None, None, None
@@ -580,6 +585,10 @@ class SessionMenu:
         saved = self.saved.pop(self.key(row), None)
         if saved:
             self.bridge.local, self.lease = saved['item'], saved['lease']
+            self.bridge.binding = saved.get('binding')
+            if self.bridge.binding:
+                state, generation = self.bridge.binding
+                state.path.with_suffix('.child-' + generation).write_text(str(self.bridge.local[1].pid))
             self.bridge.launcher = saved['launcher']
             self.bridge.assistant_label = saved['label']
             self.active = saved['active']

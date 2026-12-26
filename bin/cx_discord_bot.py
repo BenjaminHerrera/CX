@@ -22,6 +22,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import cx_discord_text as text
+import cx_handoff as handoff
 from cx_conversation import Busy, ConversationFile, DRIVERS, DriverError, end_container, launches, match_launch, redact, shorten, terminals
 from cx_discord_net import DiscordError, Fatal, RateLimited, Uncertain
 from cx_workflows import displayed_claims
@@ -221,6 +222,8 @@ class Talk:
         self.typing = 0.0
         self.failed = -60.0
         self.gone = False
+        self.switching = asyncio.Lock()
+        self.shared = False
         self.tasks = [asyncio.create_task(self._inputs()), asyncio.create_task(self._events())]
 
     @property
@@ -247,6 +250,10 @@ class Talk:
 
     # Opening and closing
 
+    def handoff(self):
+        record = self.record
+        return handoff.Handoff(self.bot.data_home, record['agent'], record['id'], record['project'], record['account'])
+
     async def ensure(self):
         async with self.opening:
             if self.gone:
@@ -255,11 +262,24 @@ class Talk:
             if not self.bot.allowed(record['project']):
                 raise DriverError('This project is no longer allowed in Discord. Add it again on your computer')
             if self.driver and self.driver.alive and not self.driver.closing:
+                if self.shared and not await asyncio.to_thread(self.handoff().live):
+                    raise Busy(dict(holder='terminal', missing=True))
                 return
             if self.driver:  # It died, and its exit is not handled yet.
                 self.driver = None
                 self._unlock()
             await self._check_terminals()
+            state = self.handoff() if record.get('id') else None
+            shared = False
+            if state and state.data:
+                shared = bool(state.data.get('ssh') and state.data.get('phone') and record.get('without') != state.data['generation'] and
+                              state.parked() and await asyncio.to_thread(state.live))
+                if record.get('without') != state.data['generation']:
+                    if state.data.get('connect') and not shared:
+                        raise Busy(dict(holder='terminal', missing=True))
+                    if not state.data.get('phone'):
+                        raise Busy(dict(holder='terminal', closed=True))
+            from_terminal = state and ConversationFile(self.bot.data_home, record['agent'], record['id']).read().get('holder') == 'terminal'
             if record.get('id') and self.bot.used_elsewhere(record):
                 try:  # Show it before the reply to a new message, but never lose that message for it.
                     await self.bot.catch_up(self.channel)
@@ -269,8 +289,27 @@ class Talk:
                                               identity=record.get('id'), environment=self.bot.environment, log=self.bot.log)
             await self._lock(driver.identity)
             try:
+                if state and (state.data or from_terminal or record.get('fallback')):
+                    current = self.handoff()
+                    if current.data != state.data:
+                        raise DriverError('The computer session changed. Check it before trying again.')
+                    if shared and not await asyncio.to_thread(state.live):
+                        raise Busy(dict(holder='terminal', missing=True))
+                    try:
+                        missing = await asyncio.to_thread(handoff.configure, driver, state, shared)
+                    except (OSError, ValueError):
+                        raise DriverError('The saved configuration could not be verified on this computer.') from None
+                    if missing:
+                        await self.say('⚠️ Missing on the phone: ' + ', '.join(missing))
+                    if shared:
+                        await self.say('SSH stays on your computer. For login or manual interaction use Ctrl-] r there, then Ctrl-] c.', silent=True)
                 # The launcher keeps the lock too, in case the bot is killed.
                 await driver.start(keep=[self.lock.fd])
+                if state and state.data:
+                    with contextlib.suppress(OSError):
+                        state.archive.unlink(missing_ok=True)
+                    state.data.update(phone=True, scratch_lost=False)
+                    handoff.save(state.path, state.data)
                 if self.lock.path.name.startswith('.new-'):
                     self.lock.adopt(driver.identity)
             except BaseException:
@@ -278,6 +317,8 @@ class Talk:
                 self._unlock()
                 raise
             self.driver = driver
+            self.shared = shared
+            record.pop('fallback', None)
             if record.get('id') != driver.identity:
                 self.bot.spawn(self.bot.describe(self.channel))  # Now the ID is known.
             record.update(id=driver.identity, process=dict(pid=driver.process.pid, at=int(driver.started)))
@@ -309,11 +350,21 @@ class Talk:
             self.lock.release()
             self.lock = None
 
-    async def close(self, force=False):
+    async def close(self, force=False, returning=False):
         async with self.opening:
             driver, self.driver = self.driver, None
             if driver:
                 active = driver.active
+                if driver.alive and self.channel in self.bot.store.state['channels'] and self.record.get('id'):
+                    state = self.handoff()
+                    if state.data or returning:
+                        copied = await asyncio.to_thread(handoff.scratch, state.archive, driver.process.pid, driver.started)
+                        if state.data:
+                            state.data.update(scratch_lost=not copied)
+                            with contextlib.suppress(OSError):
+                                handoff.save(state.path, state.data)
+                        if not copied:
+                            self.bot.spawn(self.say('⚠️ ' + handoff.SCRATCH_WARNING))
                 await driver.close(force=force)
                 if active and self.channel in self.bot.store.state['channels']:
                     await self._emit('done', dict(status='interrupted'))
@@ -357,10 +408,22 @@ class Talk:
             except Fatal as error:
                 self.bot.fail(error)
             except Exception as error:  # One bad message must not end the channel.
-                self.bot.log(f'conversation error: {type(error).__name__}: {error}')
+                self.bot.log(f'conversation error: {type(error).__name__}')
                 with contextlib.suppress(Exception):
-                    self.settle(identity)
-                    await self.say(f'⚠️ Your message was not sent. {text.plain(redact(str(error), self.bot.secrets), 500) or type(error).__name__}')
+                    entry = self.pending.get(identity)
+                    if not entry:
+                        continue
+                    if entry['state'] in ('sent', 'answered'):
+                        self.settle(identity)
+                        await self.say('⚠️ Delivery is unknown. Check the conversation. CX will not repeat this message.')
+                    elif entry['state'] == 'queued' and not entry.get('confirmed'):
+                        self.settle(identity)
+                        await self.say('⚠️ Your message was not sent. ' + text.plain(redact(str(error), self.bot.secrets), 500))
+                    else:
+                        entry.update(state='held', reason='busy')
+                        self.bot.store.save()
+                        await self.say('⚠️ Your message was not sent. It is waiting.',
+                                       [row(button('Try again', 'takeover:' + self.channel), button('Leave it', f'leave:{self.channel}:busy'))])
 
     async def handle(self, identity):
         entry = self.pending.get(identity)
@@ -402,8 +465,14 @@ class Talk:
             await self._explain_busy(busy.record, waiting)
             return
         except (DriverError, OSError) as error:
-            self.settle(identity)
-            await self.say('⚠️ **The assistant could not start.** Your message was not sent.\n' + text.escape(redact(str(error), self.bot.secrets))[:900])
+            controls = []
+            if entry.get('confirmed') or record.get('id') and self.handoff().data:
+                entry.update(state='held', reason='busy')
+                self.bot.store.save()
+                controls = [row(button('Try again', 'takeover:' + self.channel), button('Leave it', f'leave:{self.channel}:busy'))]
+            else:
+                self.settle(identity)
+            await self.say('⚠️ **The assistant could not start.** Your message was not sent.\n' + text.escape(redact(str(error), self.bot.secrets))[:900], controls)
             return
         # From here on the assistant may have it. It is never sent again.
         entry['state'] = 'sent'
@@ -412,7 +481,7 @@ class Talk:
             await self.driver.prompt(content, images)
         except (DriverError, OSError, asyncio.TimeoutError) as error:
             self.settle(identity)
-            await self.say('⚠️ The assistant did not accept your message while it works.\n' + text.escape(redact(str(error), self.bot.secrets))[:900])
+            await self.say('⚠️ Delivery is unknown. CX will not send this message again.\n' + text.escape(redact(str(error), self.bot.secrets))[:900])
 
     async def _explain_busy(self, holder, waiting):
         leave = button('Leave it', f'leave:{self.channel}:busy')
@@ -427,9 +496,35 @@ class Talk:
                            'Close it there. If it is not open, continue here.',
                            [row(button('Continue here', 'anyway:' + self.channel, 1), leave)])
         else:
-            await self.say(f'💻 **This conversation {"is" if not possibly else "may be"} open on your computer.**\nTake over to continue here. That ends the '
-                           'session on the computer: work in progress stops, and text that was not sent is lost.',
-                           [row(button('Take over', 'takeover:' + self.channel, 1), *([button('It is not open', 'anyway:' + self.channel)] if possibly else []), leave)])
+            state = self.handoff()
+            linked = await self.compatible(state, surely, possibly)
+            where = 'is' if not possibly else 'may be'
+            title = f'💻 **This conversation {where} open on your computer.**'
+            if holder.get('closed'):
+                title = '💻 **The previous terminal is closed.**'
+            if holder.get('missing'):
+                title = '💻 **The previous SSH session is unavailable.**'
+            if linked:
+                what = ('The terminal stays open. SSH, the remote mount and command IDs stay with it.' if state.data['ssh']
+                        else 'The local terminal stays open for your return.')
+            else:
+                what = ('This terminal is closed, disconnected or incompatible. Take over only to continue without live SSH, '
+                        'the remote mount or any unavailable scratch files. Leave it to keep work on the computer.')
+            if not linked:
+                self.record['choice'] = dict(token=secrets.token_hex(6), generation=state.data.get('generation'),
+                                             terminals=[[i['pid'], i['started']] for i in surely or possibly])
+                self.bot.store.save()
+            control = 'takeover:' + self.channel if linked else f"without:{self.channel}:{self.record['choice']['token']}"
+            await self.say(title + '\n' + what + ' History stays. Container work, watches and unsent drafts stop. Your message is waiting.',
+                           [row(button('Take over', control, 1),
+                                *([button('It is not open', 'anyway:' + self.channel)] if possibly else []), leave)])
+
+    async def compatible(self, state, surely, possibly):
+        if len(surely) != 1 or possibly or not state.data:
+            return False
+        child = state.path.with_suffix('.child-' + state.data['generation'])
+        return (child.is_file() and child.read_text() == str(surely[0]['pid'])
+                and (not state.data['connect'] or state.data['ssh']) and await asyncio.to_thread(state.live))
 
     def release_held(self, identity=None):
         """Queue held messages again after the owner confirmed them."""
@@ -501,6 +596,9 @@ class Talk:
             self.bot.menu_changed()
 
     async def _event(self, kind, data):
+        if kind == 'scratch-warning':
+            await self.say('⚠️ Scratch restore failed. Some /tmp files may be missing.')
+            return
         if kind == 'tick':
             if self.held and time.monotonic() >= self.held[1]:
                 await self._flush(silent=True)
@@ -662,6 +760,8 @@ class Bot:
         self.application, self.guild, self.owner = str(config['application']), str(config['guild']), str(config['owner'])
         self.config, self.store, self.log = config, store, log
         self.environment = dict(os.environ if environment is None else environment)
+        for key in (*handoff.SSH_KEYS, 'CX_SCRATCH_COPY', 'CX_HANDOFF_CANDIDATE', 'CX_HANDOFF_ID', 'CX_HANDOFF_SCRATCH'):
+            self.environment.pop(key, None)
         self.secrets = tuple(known_secrets)
         self.cdn = cdn
         self.user = None
@@ -1155,6 +1255,9 @@ class Bot:
                     self.spawn(self.catch_up(channel, since=left.pop('answered'), title='💾 **This reply could not be sent before:**'))
                 record.pop('recover', None)
                 self.store.save()
+            if any(item.get('reason') == 'busy' for item in record.get('pending', {}).values()):
+                await self.post(channel, '⚠️ Interrupted switch. Waiting messages were not sent.',
+                                components=[row(button('Try again', 'takeover:' + channel), button('Leave it', f'leave:{channel}:busy'))])
             # These never reached an assistant.
             for identity, entry in list(record.get('pending', {}).items()):
                 if entry['state'] == 'queued' and channel in self.talks:
@@ -1292,6 +1395,9 @@ class Bot:
                  f'🤖 {AGENTS[agent]}, account {record["account"]}']
         if identity:
             command = f'cx {shlex.quote(project)} --agent {agent} --account {record["account"]} -- {"resume" if agent == "codex" else "--resume"} {identity}'
+            state = handoff.Handoff(self.data_home, agent, identity, project, record['account'])
+            if state.data:
+                command = state.command()
             lines += [f'🆔 {identity}', 'Continue it on the computer:', command]
         return redact('\n'.join(text.plain(line, 400) for line in lines), self.secrets)[:1024]
 
@@ -1844,6 +1950,11 @@ class Bot:
         if channel:
             await self.remove_channel(channel)
         await self.history('remove', agent=item['agent'], id=item['id'])
+        path = ConversationFile(self.data_home, item['agent'], item['id']).path
+        for copy in path.parent.glob(path.stem + '.*.scratch'):
+            copy.unlink(missing_ok=True)
+        for extension in ('.handoff', '.park', '.parked'):
+            path.with_suffix(extension).unlink(missing_ok=True)
         self.rows = [other for other in self.rows if other is not item]
         self.menu_changed()
         await act.reply('🗑️ Deleted.')
@@ -1893,6 +2004,9 @@ class Bot:
     async def on_leave(self, act, value):
         channel, _, identity = value.partition(':')
         talk = self.talks.get(channel)
+        if talk and talk.switching.locked():
+            await act.reply('The switch is in progress. Check the channel for the result.')
+            return
         if talk:
             for key, entry in list(talk.pending.items()):
                 if entry['state'] == 'held' and (key == identity or identity == 'busy' and entry.get('reason') == 'busy'):
@@ -1920,21 +2034,78 @@ class Bot:
         await act.update('✅ Continuing here.')
         talk.release_held()
 
-    async def on_takeover(self, act, channel):
-        record, talk = self.store.state['channels'][channel], self.talks[channel]
-        await act.update('💻 Ending the session on your computer…')
+    async def on_without(self, act, value):
+        channel, _, token = value.partition(':')
+        await self.on_takeover(act, channel, without=token)
+
+    async def on_takeover(self, act, channel, without=False):
+        talk = self.talks[channel]
+        async with talk.switching:
+            if not any(item.get('reason') == 'busy' for item in talk.pending.values()):
+                await act.update('Nothing is waiting.')
+                return
+            await self.takeover(act, channel, talk, without)
+
+    async def takeover(self, act, channel, talk, without):
+        record = talk.record
         surely, possibly = await self.terminals(record)
         chosen = surely or possibly
         if not surely and len(possibly) > 1:
             await talk._explain_busy(dict(holder='terminal', possibly=possibly), False)
             return
+        state = talk.handoff()
+        linked = await talk.compatible(state, surely, possibly)
+        if without and record.get('choice') != dict(token=without, generation=state.data.get('generation'),
+                                                     terminals=[[i['pid'], i['started']] for i in chosen]):
+            await act.update('This choice has expired. Your message was not sent.')
+            await talk._explain_busy(dict(holder='terminal', surely=surely, possibly=possibly), False)
+            return
+        consented = state.data.get('generation') and record.get('without') == state.data['generation']
+        if not without and not linked and (chosen or not consented and state.data.get('connect') and not await asyncio.to_thread(state.live)):
+            await act.update('Your message was not sent.')
+            await talk._explain_busy(dict(holder='terminal', surely=surely, possibly=possibly), False)
+            return
+        await act.update('💻 Switching to the phone. Your message has not been sent yet.')
+        if without:
+            if talk.shared and talk.driver:
+                if talk.busy and not talk.driver.waiting:
+                    await self.post(channel, 'The assistant is still working. Stop it before switching. Your message was not sent.')
+                    return
+                await talk.close(force=talk.driver.waiting)
+                state = talk.handoff()
+            record['fallback'] = True
+            self.store.save()
+        if state.data:
+            if any(key == 'unsupported' for key, _ in state.data['flags']):
+                await self.post(channel, '⚠️ This configuration cannot be transferred safely. Your message was not sent. Continue on the computer.')
+                return
+            if without:
+                record['without'] = state.data['generation']
+                self.store.save()
+            if linked and not without:
+                item = surely[0]
+                copied = await asyncio.to_thread(handoff.scratch, state.archive, item['pid'], item['started'])
+                if not copied:
+                    await self.post(channel, '⚠️ ' + handoff.SCRATCH_WARNING)
+                if not await talk.compatible(state, surely, possibly) or talk.handoff().data != state.data:
+                    await talk._explain_busy(dict(holder='terminal', surely=surely, possibly=possibly), False)
+                    return
+                state.marker.write_text(state.data['generation'])
+                state.data.update(phone=True, scratch_lost=not copied)
+                handoff.save(state.path, state.data)
         for item in chosen:
             await asyncio.to_thread(self.end_terminal, item['pid'], item['started'])
         lock = ConversationFile(self.data_home, record['agent'], record['id'])
         for _ in range(40):
             running = {(item['pid'], item['started']) for item in launches(self.data_home / 'conversations') if item['running']}
             if not lock.locked() and not any((item['pid'], item['started']) in running for item in chosen):
-                await self.post(channel, '✅ You have the conversation here now.', silent=True)
+                if linked and not without and not state.parked():
+                    if not await asyncio.to_thread(state.live):
+                        await talk._explain_busy(dict(holder='terminal', missing=True), False)
+                        return
+                    await asyncio.sleep(.1)
+                    continue
+                await self.post(channel, '✅ The computer side has released the conversation. Your message is queued.', silent=True)
                 talk.release_held()
                 return
             await asyncio.sleep(.5)
@@ -2302,10 +2473,10 @@ class Bot:
             if record['agent'] == agent and record.get('id') == identity:
                 talk = self.talks.get(channel)
                 waiting = bool(talk and talk.driver and talk.driver.waiting)
-                if talk and (talk.busy and not waiting or not talk.inputs.empty()):
+                if talk and (talk.switching.locked() or talk.opening.locked() or talk.busy and not waiting or not talk.inputs.empty()):
                     return False
                 if talk:
-                    await talk.close(force=waiting)
+                    await talk.close(force=waiting, returning=True)
                     self.spawn(self.post(channel, '💻 Open on your computer now.', silent=True))
                 return True
         return True

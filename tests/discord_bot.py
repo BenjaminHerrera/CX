@@ -18,6 +18,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT / 'bin'), str(ROOT / 'tests' / 'fixtures')]
 import cx_conversation as conversation
+import cx_handoff as handoff
+import cx_scratch as scratch
 import cx_discord_bot as module
 import cx_discord_net as net
 import cx_discord_text as text
@@ -1254,6 +1256,177 @@ class Menu(Case):
 
 
 class Handover(Case):
+    def binding(self, agent, identity):
+        path = self.data / 'conversations'
+        path.mkdir(mode=0o700, exist_ok=True)
+        state = handoff.Handoff(self.data, agent, identity, self.project, 'work')
+        env = dict(CX_ACCOUNT='work', CX_SSH_HOST='fixture', CX_SSH_MCP='0', CX_SSH_BRIDGE_DIR=str(self.home),
+                   CX_SSH_MOUNT_PATH=str(self.home / 'mount'), CX_SSH_MOUNT_MODE='ro',
+                   CX_GH_TOKEN_FILE=str(self.home / 'gh-file'))
+        (self.home / 'gh-file').write_text(SECRET)
+        (self.project / 'file').touch()
+        options = (['--profile', 'owner', '-sread-only', '-a', 'untrusted', '-c', 'features.test=true', 'resume']
+                   if agent == 'codex' else ['--permission-mode', 'plan', '--effort', 'low', '--resume'])
+        launcher = ['cx', str(self.project), '--add-file', 'file', '--add-dir', '.', '--', *options, identity]
+        bridge = mock.Mock(launcher=launcher, host='fixture', mount_mode='ro', phone=None, session_id='serial',
+                           interactive_root=None, directory='/work', menu=mock.Mock(active=(agent, identity), data_home=self.data))
+        handoff.terminal_launch(bridge, launcher, env)
+        Path(env['CX_HANDOFF_CANDIDATE']).replace(state.path)
+        state = handoff.Handoff(self.data, agent, identity, self.project, 'work')
+        state.path.with_suffix('.child-' + state.data['generation']).write_text(str(os.getpid()))
+        return state, bridge
+
+    async def test_exact_terminal_survives_repeated_transfers(self):
+        self.rows(dict(id=self.ONE, name='Shared'))
+        state, bridge = self.binding('claude', self.ONE)
+        terminal = self.known(self.ONE)
+        self.launch(conversation=self.ONE)
+        bot = await self.begin()
+        def stop(pid, started):
+            self.assertEqual(state.marker.read_text(), state.data['generation'])
+            self.assertFalse(state.parked())
+            state.ack.write_text(state.data['generation'])
+            self.launch(pid, started, int(time.time()), conversation=self.ONE)
+            terminal.release()
+        bot.end_terminal = stop
+        await self.until(lambda: bot.rows)
+        self.discord.press(bot.store.state['menu'], 'menu:open', ['claude:' + self.ONE])
+        channel = await self.until(lambda: next(iter(bot.store.state['channels']), None))
+        def copy(path, pid, started):
+            if pid == os.getpid() and n == 0:
+                return False
+            path.write_bytes(b'[]')
+            return True
+        with mock.patch.object(handoff.Handoff, 'live', return_value=True), mock.patch.object(handoff, 'scratch', copy):
+            for n in range(2):
+                prompt = f'phone {n}'
+                self.discord.write(channel, prompt)
+                await self.until(lambda: self.find(channel, 'terminal stays open'))
+                self.tap(channel, 'terminal stays open', 'Take over')
+                await self.until(lambda: 'Echo: ' + prompt in self.discord.texts(channel))
+                talk = bot.talks[channel]
+                self.assertEqual(talk.driver.environment['CX_SSH_MCP'], '0')
+                self.assertIn('switched to phone', talk.driver.environment['CX_SSH_INSTRUCTIONS'])
+                if n == 0:
+                    self.assertIn('Missing: scratch files', talk.driver.environment['CX_SSH_INSTRUCTIONS'])
+                    self.assertTrue(self.find(channel, handoff.SCRATCH_WARNING))
+                await self.quiet(bot, channel)
+                self.assertTrue(await bot.release('claude', self.ONE))
+                self.assertTrue(state.archive.exists())
+                bridge.phone = state
+                env = dict(CX_ACCOUNT='work', **state.data['ssh'])
+                args = handoff.terminal_launch(bridge, bridge.launcher, env)
+                self.assertIn('switched to computer', env['CX_SSH_INSTRUCTIONS'])
+                self.assertIn('plan', args)
+                self.assertEqual(env['CX_GH_TOKEN_FILE'], str(self.home / 'gh-file'))
+                self.assertEqual(env['CX_SCRATCH_COPY'], str(state.archive))
+                if n == 0:
+                    state, bridge = self.binding('claude', self.ONE)
+                    terminal = self.known(self.ONE)
+                    self.launch(conversation=self.ONE)
+        self.assertEqual([p['prompt'] for p in self.lines('prompts')], ['phone 0', 'phone 1'])
+
+    async def test_interrupted_switch_holds_unsent_input_and_never_replays(self):
+        self.rows(dict(id=self.ONE, name='Interrupted'))
+        self.known(self.ONE).release()
+        state, _ = self.binding('claude', self.ONE)
+        bot = await self.begin()
+        await self.until(lambda: bot.rows)
+        self.discord.press(bot.store.state['menu'], 'menu:open', ['claude:' + self.ONE])
+        channel = await self.until(lambda: next(iter(bot.store.state['channels']), None))
+        self.discord.write(channel, 'one message')
+        await self.until(lambda: self.find(channel, 'SSH session is unavailable'))
+        await self.end(bot, crash=True)
+        bot = await self.begin()
+        await self.until(lambda: self.find(channel, 'Interrupted switch'))
+        self.assertFalse(self.lines('prompts'))
+        (self.home / 'refuse').touch()
+        self.tap(channel, 'SSH session is unavailable', 'Take over')
+        await self.until(lambda: self.find(channel, 'could not start'))
+        self.assertEqual(next(iter(bot.talks[channel].pending.values()))['state'], 'held')
+        self.assertFalse(self.lines('prompts'))
+        (self.home / 'refuse').unlink()
+        self.tap(channel, 'could not start', 'Try again')
+        await self.until(lambda: self.lines('prompts'))
+        await self.quiet(bot, channel)
+        self.assertEqual([p['prompt'] for p in self.lines('prompts')], ['one message'])
+
+    async def test_closed_connection_needs_a_choice_before_sending(self):
+        self.rows(dict(id=self.ONE, name='Disconnected'))
+        self.known(self.ONE).release()
+        state, _ = self.binding('claude', self.ONE)
+        bot = await self.begin()
+        await self.until(lambda: bot.rows)
+        self.discord.press(bot.store.state['menu'], 'menu:open', ['claude:' + self.ONE])
+        channel = await self.until(lambda: next(iter(bot.store.state['channels']), None))
+        self.discord.write(channel, 'unsent')
+        await self.until(lambda: self.find(channel, 'SSH session is unavailable'))
+        self.assertFalse(self.lines('prompts'))
+        self.tap(channel, 'SSH session is unavailable', 'Leave it')
+        await self.until(lambda: not bot.talks[channel].pending)
+        old = bot.talks[channel].record['choice']['token']
+        self.discord.write(channel, 'local only')
+        await self.until(lambda: bot.talks[channel].record['choice']['token'] != old)
+        self.discord.press(channel, 'without:' + channel + ':' + old)
+        await self.until(lambda: len([m for m in self.discord.messages[channel] if 'Take over only' in m.get('content', '')]) >= 3)
+        self.assertFalse(self.lines('prompts'))
+        token = bot.talks[channel].record['choice']['token']
+        self.discord.press(channel, 'without:' + channel + ':' + token)
+        await self.until(lambda: self.lines('prompts'))
+        self.assertNotIn('CX_SSH_BRIDGE_DIR', bot.talks[channel].driver.environment)
+        self.assertEqual([p['prompt'] for p in self.lines('prompts')], ['local only'])
+
+    async def test_launch_limits_and_host_only_resources(self):
+        for agent in ('codex', 'claude'):
+            state, _ = self.binding(agent, self.ONE)
+            history = self.data / 'history' / agent
+            path = (history / 'sessions/2026/12/24' / f'rollout-{self.ONE}.jsonl' if agent == 'codex'
+                    else history / 'projects/-workspace' / f'{self.ONE}.jsonl')
+            path.parent.mkdir(parents=True)
+            values = dict(model='chosen', effort='high', approval_policy='never', sandbox_policy=dict(type='danger-full-access'),
+                          permissionMode='acceptEdits', ssh='other', token='/other', mounts=['/etc'])
+            path.write_text(json.dumps(dict(type='turn_context', sessionId=self.ONE, payload=values, **values)))
+            driver = DRIVERS[agent]('cx', self.project, 'work', None, identity=self.ONE, environment={})
+            self.assertEqual(handoff.configure(driver, state, True), [])
+            self.assertEqual(driver.environment['CX_SSH_HOST'], 'fixture')
+            self.assertEqual(driver.environment['CX_SSH_MOUNT_MODE'], 'ro')
+            self.assertNotIn(SECRET, state.path.read_text() + state.command() + str(driver.options))
+            self.assertNotIn('gh-file', state.command())
+            self.assertIn('--no-ssh-mcp', state.command())
+            self.assertIn(str(self.project / 'file'), driver.extra)
+            self.assertIn('high', str(driver.options))
+            if agent == 'codex':
+                self.assertEqual(driver.policy, dict(sandbox='read-only', approvalPolicy='untrusted', model='chosen'))
+                self.assertIn('owner', driver.options)
+                self.assertIn('features.test=true', driver.options)
+            else:
+                self.assertIn('plan', driver.options)
+                self.assertIn('chosen', driver.options)
+            (self.home / 'gh-file').unlink()
+            (self.project / 'file').unlink()
+            self.assertCountEqual(handoff.configure(driver, state, True), ['added file', 'GitHub token file'])
+            driver.identity = self.TWO
+            with self.assertRaises(conversation.DriverError):
+                handoff.configure(driver, state, True)
+
+    async def test_scratch_is_bounded_and_never_follows_links(self):
+        source, target = self.home / 'source', self.home / 'target'
+        target.mkdir()
+        (source / 'dir').mkdir(parents=True)
+        (source / 'dir' / 'work').write_text('safe')
+        (source / 'outside').symlink_to(self.home)
+        (source / 'alias').symlink_to(source / 'dir' / 'work')
+        raw = scratch.snapshot(source)
+        scratch.restore(raw, target)
+        self.assertEqual((target / 'dir' / 'work').read_text(), 'safe')
+        self.assertFalse((target / 'alias').exists())
+        self.assertFalse((target / 'outside').exists())
+        with self.assertRaises(ValueError):
+            scratch.restore(b'[[["..","outside"],""]]', target)
+        with mock.patch.object(scratch, 'LIMIT', 1), self.assertRaises(ValueError):
+            scratch.snapshot(source)
+
+
     """Terminals, the computer and workflows."""
 
     async def test_new_terminal_conversations_find_their_project(self):
@@ -1680,7 +1853,7 @@ class Commands(Case):
         (program / 'bin').mkdir(parents=True)
         for file in (ROOT / 'bin').glob('cx*discord*.py'):
             (program / 'bin' / file.name).write_bytes(file.read_bytes())
-        for name in ('cx_conversation.py', 'cx_workflows.py'):
+        for name in ('cx_conversation.py', 'cx_workflows.py', 'cx_handoff.py', 'cx_scratch.py', 'cx_agent.py'):
             (program / 'bin' / name).write_bytes((ROOT / 'bin' / name).read_bytes())
         (program / 'bin' / 'cx').write_text(f'#!/bin/sh\nexec {sys.executable} {ROOT}/tests/fixtures/discord-cx.py "$@"\n')
         (program / 'bin' / 'cx').chmod(0o755)

@@ -133,7 +133,10 @@ class ConversationFile:
     def adopt(self, identity):
         """Give the lock of a new conversation its final name. The lock is kept."""
         target = self.root / f'{self.agent}-{identity}.json'
-        os.replace(self.path, target)
+        # An ID returned by a new native process cannot displace a live
+        # terminal's lock (or appropriate a previous terminal's handoff).
+        os.link(self.path, target)
+        self.path.unlink()
         self.path = target
 
     def release(self):
@@ -229,6 +232,7 @@ class Driver:
     def __init__(self, cx, project, account, emit, *, identity=None, environment=None, log=lambda text: None):
         self.cx, self.project, self.account, self.emit = str(cx), str(project), account, emit
         self.identity, self.log = identity, log
+        self.options, self.extra, self.policy = [], [], dict(sandbox='danger-full-access')
         self.environment = dict(os.environ if environment is None else environment)
         self.process = None
         self.active = False
@@ -262,7 +266,7 @@ class Driver:
         for name in ('CX_SESSION_MENU', 'CX_SESSION_SUPERVISED', 'CX_SESSION_CHILD', 'CX_SESSION_OPEN', 'CX_SESSION_ROUTE'):
             environment.pop(name, None)
         self.process = await asyncio.create_subprocess_exec(
-            self.cx, self.project, '--agent', self.agent, '--account', self.account, '--', *self.arguments(),
+            self.cx, self.project, '--agent', self.agent, '--account', self.account, *self.extra, '--', *self.options, *self.arguments(),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env=environment, start_new_session=True, limit=LINE_LIMIT, pass_fds=tuple(keep))
         self.started = time.time()
@@ -288,6 +292,9 @@ class Driver:
                 continue
             if not line:
                 return
+            if line.startswith(b'cx: Scratch restore failed.'):
+                await self.emit('scratch-warning', {})
+                continue
             self.errors.append(re.sub(r'\x1b\[[0-9;?]*[A-Za-z]', '', line.decode('utf-8', 'replace')).strip())
 
     async def _read(self):
@@ -568,9 +575,9 @@ class CodexDriver(Driver):
         await self.rpc('initialize', dict(clientInfo=dict(name='cx-discord', version='1'), capabilities=dict(experimentalApi=True)))
         await self.send(dict(method='initialized'))
         if self.resuming:
-            result = await self.rpc('thread/resume', dict(threadId=self.identity, sandbox='danger-full-access', excludeTurns=True))
+            result = await self.rpc('thread/resume', dict(threadId=self.identity, excludeTurns=True, **self.policy))
         else:
-            result = await self.rpc('thread/start', dict(cwd='/workspace', sandbox='danger-full-access'))
+            result = await self.rpc('thread/start', dict(cwd='/workspace', **self.policy))
         found = str(((result or {}).get('thread') or {}).get('id', '')).lower()
         if not UUID.fullmatch(found) or self.resuming and found != self.identity:
             raise DriverError('Codex opened a different conversation')

@@ -263,7 +263,7 @@ prepare_shared_store() {
         [[ "$shared" != "$home" && "$shared" != "$home/"* && "$home" != "$shared/"* ]] ||
             die "Only shared/ may be used inside CX_ENV_HOME."
     fi
-    for protected in "$workspace" "$HOST_CACHE" "$HOST_CODEX_HOME" "$HOME/.codex" "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"                      "$DATA_HOME"/{profiles,history,shell-home,workflows}; do
+    for protected in "$workspace" "$HOST_CACHE" "$HOST_CODEX_HOME" "$HOME/.codex" "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"                      "$DATA_HOME"/{profiles,history,shell-home,workflows,conversations,discord}; do
         protected="$(realpath -m -- "$protected")"
         [[ "$shared" != "$protected" && "$shared" != "$protected/"* && "$protected" != "$shared/"* ]] ||
             die "CX_ENV_SHARED_HOME cannot overlap project, cache or account storage."
@@ -292,7 +292,7 @@ prepare_cache() {
     [[ "$HOST_CACHE" != / && "$HOST_CACHE" != *,* ]] ||
         die "CX_CACHE_HOME must be a dedicated directory without commas."
     for protected in "$@" "$HOST_ENV_HOME" "$HOST_CODEX_HOME" "$HOME/.codex" "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" \
-                     "$DATA_HOME"/{profiles,history,shell-home,workflows}; do
+                     "$DATA_HOME"/{profiles,history,shell-home,workflows,conversations,discord}; do
         protected="$(realpath -m -- "$protected")"
         [[ "$HOST_CACHE" != "$protected" && "$HOST_CACHE" != "$protected/"* && "$protected" != "$HOST_CACHE/"* ]] ||
             die "CX_CACHE_HOME cannot overlap project, environment or account storage."
@@ -478,7 +478,7 @@ prepare_environment_mount() {
     fi
 
     local private_path
-    for private_path in "$DATA_HOME/profiles" "$DATA_HOME/history" "$DATA_HOME/shell-home"; do
+    for private_path in "$DATA_HOME/profiles" "$DATA_HOME/history" "$DATA_HOME/shell-home" "$DATA_HOME/conversations" "$DATA_HOME/discord"; do
         private_path="$(realpath -m -- "$private_path")"
         if [[ "$environment_home" == "$private_path" || "$environment_home" == "$private_path/"* || "$private_path" == "$environment_home/"* ]]; then
             die "CX_ENV_HOME cannot overlap managed account/history storage."
@@ -883,6 +883,20 @@ hold_conversation() {
             die "This conversation is working in Discord. Wait until it finishes or stop it there, then open it again."
         fi
     fi
+    if [[ "${CX_HANDOFF_ID:-}" == "$identity" && -n "${CX_HANDOFF_CANDIDATE:-}" ]]; then
+        mv -f -- "$CX_HANDOFF_CANDIDATE" "$directory/$AGENT-$identity.handoff"
+        # A release requested above may have just produced the copy. Consume a
+        # distinct name so cleanup cannot remove the next switch's snapshot.
+        local copy="${CX_HANDOFF_SCRATCH:-}"
+        unset CX_SCRATCH_COPY
+        if [[ -f "$copy" && ! -L "$copy" ]]; then
+            if mv -- "$copy" "$CX_HANDOFF_CANDIDATE.restore"; then
+                CX_SCRATCH_COPY="$CX_HANDOFF_CANDIDATE.restore"
+            else
+                printf 'cx: Scratch restore unavailable. Continuing without /tmp files.\n' >&2
+            fi
+        fi
+    fi
     [[ ! "$workspace" =~ [[:cntrl:]] ]] || return 0
     { printf '{"holder":"terminal","project":"%s","account":"%s","opened":%s}\n' \
         "$(json_text "$workspace")" "$ACCOUNT" "$(date +%s)" >"$file"; } 2>/dev/null || true
@@ -906,6 +920,7 @@ note_launch() {
     [[ "$launch_mode" == --cx-session && "$LEGACY_ACCOUNT" == false && "${CX_CONVERSATION_LOCKED:-}" != 1 ]] || return 0
     [[ ! "$1" =~ [[:cntrl:]] ]] || return 0
     conversation_directory || return 0
+    find "$DATA_HOME/conversations" -maxdepth 1 \( -name '*.restore' -o -name '*.scratch' \) -mtime +1 -delete 2>/dev/null || true
     find "$DATA_HOME/conversations" -maxdepth 1 -name 'launch-*.json' -mtime +30 -delete 2>/dev/null || true
     conversation="$(conversation_argument "${@:2}")"
     [[ -z "$conversation" ]] || quoted="\"$conversation\""
@@ -965,7 +980,16 @@ run_container() {
 
     # --cx-shell performs the image's environment setup without adding a -c
     # override to Codex; the mounted system config supplies those instructions.
-    local -a ssh_args=()
+    local -a ssh_args=() entry_args=()
+    if [[ -n "${CX_SCRATCH_COPY:-}" && -f "$CX_SCRATCH_COPY" && ! -L "$CX_SCRATCH_COPY" ]]; then
+        ssh_args+=(--mount "type=bind,src=$CX_SCRATCH_COPY,dst=/cx-scratch,readonly"
+            --mount "type=bind,src=$CX_ROOT/bin/cx_scratch.py,dst=/cx-restore.py,readonly"
+            --entrypoint /usr/bin/python3)
+        entry_args=(-IS /cx-restore.py)
+    fi
+    if [[ -z "${CX_SSH_BRIDGE_DIR:-}" && -n "${CX_SSH_INSTRUCTIONS:-}" ]]; then
+        ssh_args+=(--env "CX_SSH_INSTRUCTIONS=$CX_SSH_INSTRUCTIONS")
+    fi
     if [[ -n "${CX_CLAUDE_PARENT_RUNTIME_SECONDS:-}" ]]; then
         ssh_args+=(--env "CX_CLAUDE_PARENT_RUNTIME_SECONDS=$CX_CLAUDE_PARENT_RUNTIME_SECONDS")
     fi
@@ -1037,13 +1061,16 @@ run_container() {
         --env TERM="${TERM:-xterm-256color}" \
         --env COLORTERM \
         "$IMAGE" \
-        "$launch_mode" \
+        "${entry_args[@]}" "$launch_mode" \
         "${CODEX_ARGS[@]}"; then
         docker_status=0
     else
         docker_status=$?
     fi
 
+    if [[ -n "${CX_HANDOFF_CANDIDATE:-}" && "${CX_SCRATCH_COPY:-}" == "$CX_HANDOFF_CANDIDATE.restore" ]]; then
+        rm -f -- "$CX_SCRATCH_COPY"
+    fi
     # Leave a conservative marker after a forced/crashed launcher; clear only
     # after Docker has returned normally, including a native nonzero exit.
     [[ -z "$writer_lease" ]] || rm -f -- "$writer_lease"
