@@ -1648,10 +1648,12 @@ class Handover(Case):
             self.assertIn(b'stdin is not a terminal', result.stderr)
 
     @contextlib.asynccontextmanager
-    async def codex_server(self, driver, home):
+    async def codex_server(self, driver, home, *mounted):
+        if binary := os.environ.get('CX_NATIVE_CODEX'):
+            (home / 'codex').symlink_to(Path(binary).resolve())
         server = await asyncio.create_subprocess_exec(
-            os.environ.get('CX_NATIVE_CODEX', 'codex'), *driver.options, *driver.arguments(),
-            cwd=self.project, env=dict(PATH=os.environ['PATH'], HOME=str(home), CODEX_HOME=str(home)),
+            'bash', ROOT / 'container/cx-agent', '--cx-session', *mounted, '--', *driver.options, *driver.arguments(),
+            cwd=self.project, env=dict(PATH=str(home) + ':' + os.environ['PATH'], HOME=str(home), CODEX_HOME=str(home)),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
         async def rpc(key, method, params):
@@ -1682,9 +1684,27 @@ class Handover(Case):
         self.assertEqual(handoff.configure(driver, state, False), [])
         self.assertEqual(driver.extra, ['--add-file', str(self.project / 'file'), '--add-dir', str(self.project)])
         self.assertNotIn('--cd', driver.options)
-        self.assertNotIn('--add-dir', driver.options)
-        self.assertIn('sandbox_workspace_write.writable_roots=["/owner", "/workspace/main/sub/relative", "/workspace/extra"]',
-                      driver.options)
+        # Exercise the final adapter with both CX-mapped and native directories.
+        # An explicit override replaces config.toml, while its absence inherits it.
+        (self.home / 'config.toml').write_text('[sandbox_workspace_write]\nwritable_roots=["/base"]\n')
+        with tempfile.TemporaryDirectory(dir=ROOT) as folder:
+            binary = Path(folder) / 'codex'
+            binary.write_text(f'#!{sys.executable}\nimport json, sys\nprint(json.dumps(sys.argv[1:]))\n')
+            binary.chmod(0o755)
+            for owner, launch in (('/owner', args), ('/base', args[2:])):
+                _, state.data['flags'] = handoff.options(['--', *launch], 'codex', self.project)
+                self.assertEqual(handoff.configure(driver, state, False), [])
+                result = await asyncio.to_thread(
+                    subprocess.run, ['bash', ROOT / 'container/cx-agent', '--cx-session', '--add-dir', '/workspace/main',
+                                     '--', *driver.options, *driver.arguments()],
+                    cwd=self.project, capture_output=True, text=True, timeout=10,
+                    env=dict(PATH=folder + ':' + os.environ['PATH'], HOME=str(self.home), CODEX_HOME=str(self.home)))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                native = json.loads(result.stdout)
+                self.assertNotIn('--add-dir', native)
+                key = 'sandbox_workspace_write.writable_roots='
+                roots, = [json.loads(arg[len(key):]) for arg in native if arg.startswith(key)]
+                self.assertCountEqual(roots, [owner, '/workspace/main', '/workspace/main/sub/relative', '/workspace/extra'])
         with mock.patch.object(driver, 'rpc', return_value=dict(thread=dict(id=self.ONE))) as rpc, \
                 mock.patch.object(driver, 'send'):
             await driver.handshake()
@@ -1704,15 +1724,17 @@ class Handover(Case):
                                     for kind, data in [('session_meta', meta), ('response_item', message)]))
             sub = self.project / 'sub'
             roots = [sub / 'relative', self.project / 'other directory']
-            for root in roots:
+            owner, mounted = self.project / 'owner', self.project / 'mounted'
+            for root in [*roots, owner, mounted]:
                 root.mkdir(parents=True)
+            (home / 'config.toml').write_text('[sandbox_workspace_write]\nwritable_roots=' + json.dumps([str(owner)]))
             args = ['--cd', str(sub), '--add-dir', 'relative', '--add-dir', str(roots[1]), '-sworkspace-write']
             _, state.data['flags'] = handoff.options(['--', *args], 'codex', self.project)
             self.assertEqual(handoff.configure(driver, state, False), [])
-            async with self.codex_server(driver, home) as rpc:
+            async with self.codex_server(driver, home, '--add-dir', str(mounted)) as rpc:
                 resumed = await rpc(2, 'thread/resume', dict(threadId=self.ONE, excludeTurns=True, **driver.policy))
                 self.assertEqual(resumed['cwd'], str(sub))
-                self.assertCountEqual(resumed['sandbox']['writableRoots'], list(map(str, roots)))
+                self.assertCountEqual(resumed['sandbox']['writableRoots'], list(map(str, [*roots, owner, mounted])))
 
     async def test_codex_app_server_search_and_local_provider(self):
         state, _ = self.binding('codex', self.ONE)

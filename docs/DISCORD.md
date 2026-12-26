@@ -218,8 +218,10 @@ assistant receives a system notice separate from your message.
 
 Codex can carry its model, profile, reasoning effort, sandbox, approval policy
 and supported configuration overrides such as `model_provider`. When resuming,
-CX includes added folders alongside your `sandbox_workspace_write.writable_roots`
-using their container paths. The sandbox mode stays in effect. Claude Code can
+CX adds the container paths of mounted folders and native `--add-dir` folders
+to `sandbox_workspace_write.writable_roots` from `config.toml`. If a profile or
+`-c` overrides that list, CX adds the folders to the override instead. The
+sandbox mode stays in effect. Claude Code can
 carry its model, fallback model, effort and permission mode. CX uses the last
 recorded value for each setting in Codex turn contexts or Claude main conversation
 records, even when a long tool response follows. Claude side conversations

@@ -401,17 +401,12 @@ class Handoff:
         # The app server accepts these TUI flags but ignores them. Apply
         # explicit switches after profile and config defaults.
         switches = dict(flags)
-        result = [[k, v] for k, v in flags if k not in ('--search', '--oss', '--local-provider', '--add-dir')]
-        # These are container paths, never host mount sources. Keep all
-        # repeated directories in a single TOML array so none are replaced.
+        # --cd goes to thread/resume, so resolve native directories here.
+        # Keep them after the CX separator for cx-agent to merge with mapped
+        # directories and the effective Codex config inside the container.
         cwd = Path('/workspace') / switches.get('--cd', '.')
-        roots = [str(cwd / v) for k, v in flags if k == '--add-dir']
-        if roots:
-            configured = [v for k, v in result if k == '--config' and v.startswith(WRITABLE_ROOTS + '=')]
-            if configured:
-                roots = json.loads(configured[-1].partition('=')[2]) + roots
-                result = [[k, v] for k, v in result if k != '--config' or v not in configured]
-            result.append(['--config', WRITABLE_ROOTS + '=' + json.dumps(roots, ensure_ascii=False)])
+        result = [[k, str(cwd / v) if k == '--add-dir' else v] for k, v in flags
+                  if k not in ('--search', '--oss', '--local-provider')]
         if '--search' in switches:
             result.append(['--config', 'web_search="live"'])
         if '--oss' in switches:
