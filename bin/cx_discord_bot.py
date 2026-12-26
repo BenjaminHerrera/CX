@@ -200,17 +200,12 @@ def workflow_membership(home, environment, stores, keys):
         roots.add(Path(configured))
 
     def register(wid, path, status, task, sessions, agent=None, starter=None):
-        # The starter is an ordinary conversation. Its assignment can rule
-        # out a shared store's apparent project, but cannot grant access.
-        if path and isinstance(starter, str) and UUID.fullmatch(starter):
-            try:
-                if ConversationFile(home, agent, starter).read().get('project', path) != path:
-                    path = None
-            except (OSError, ValueError):
-                path = None
+        starters = workflows.get(wid, {}).get('starters', set())
+        if isinstance(starter, str) and UUID.fullmatch(starter):
+            starters.add((agent, starter))
         if wid in workflows and workflows[wid]['path'] != path:
             path = None  # Conflicting projects cannot grant access.
-        workflows[wid] = dict(id=wid, path=path, active=status not in ('completed', 'cancelled', 'failed'),
+        workflows[wid] = dict(id=wid, path=path, starters=starters, active=status not in ('completed', 'cancelled', 'failed'),
                               task=task if isinstance(task, str) and task else 'Workflow')
         for session in sessions:
             if session.get('id'):
@@ -1362,7 +1357,7 @@ class Bot:
     async def refresh(self):
         """Read the native history and match it with projects and channels."""
         paths = {item['path'] for item in self.projects()}
-        stores = {}
+        stores, exclusive_projects = {}, set()
         for path in paths:
             # The launcher resolves named, adopted, origin and legacy path stores.
             try:
@@ -1372,6 +1367,8 @@ class Bot:
             if not code and (match := re.search(r'^Path: (/.+)$', output, re.M)):
                 store = Path(match[1])
                 stores[store] = None if store in stores else path
+                if 'Rule: path' in output.splitlines():
+                    exclusive_projects.add(path)
         # Keep the list and its classification in the same critical section.
         # Otherwise a rename, archive or deletion can finish while membership
         # is being read, then be overwritten by the older snapshot.
@@ -1398,19 +1395,48 @@ class Bot:
             if len(new) == 1 and not any(other is not launch and other['started'] <= new[0]['created'] <= other['until'] + 1
                                          for other in codex):
                 unique[new[0]['id']] = launch
-        for item in found:
-            workflow = membership.get((item['agent'], item['id']))
-            if item.get('internal') and not workflow:
-                continue
-            file = ConversationFile(self.data_home, item['agent'], item['id'])
+        # Resolve ordinary conversations first, even when a reviewer comes
+        # before its starter in the listing. Never infer a participant's project.
+        records = {}
+        for item in ordinary:
+            key = item['agent'], item['id']
+            file = ConversationFile(self.data_home, *key)
             record = file.read()
-            if not workflow and not record and item.get('created'):
+            if not record and item.get('created'):
                 launch = match_launch(ran, item['agent'], item['created'])
                 if launch:
                     file.note(launch['project'], launch['account'])
                     record = file.read()
-            # An added project can share its store with an unadded one.
-            # Both sources must agree when a conversation has an assignment.
+            records[key] = record
+
+        # Only the path rule identifies a single workspace. Named, adopted
+        # and origin stores can also contain workflows from unadded projects.
+        workflows = {w['id']: w for w in membership.values() if w['path']}
+        for workflow in workflows.values():
+            path = workflow['path']
+            confirmed = path in exclusive_projects
+            for key in workflow['starters']:
+                try:
+                    if key not in records:
+                        records[key] = ConversationFile(self.data_home, *key).read()
+                except (OSError, ValueError):
+                    confirmed = False
+                    break
+                if 'project' in records[key]:
+                    if records[key]['project'] != path:
+                        confirmed = False
+                        break
+                    if key not in membership:
+                        confirmed = True
+            if not confirmed:
+                workflow['path'] = None
+
+        for item in found:
+            key = item['agent'], item['id']
+            workflow = membership.get(key)
+            if item.get('internal') and not workflow:
+                continue
+            record = ConversationFile(self.data_home, *key).read() if workflow else records[key]
             path = workflow['path'] if workflow else record.get('project')
             if workflow and record.get('project', path) != path:
                 hidden += 1

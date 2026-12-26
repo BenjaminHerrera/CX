@@ -1092,6 +1092,48 @@ class Menu(Case):
         self.assertFalse(bot.rows)
         self.assertNotIn('Private reviewer', str(bot.menu()))
 
+    async def test_private_starter_assigned_during_refresh(self):
+        bot = await self.begin()
+        await self.until(lambda: bot.listed)
+        self.config['unknown'] = True
+        bot.store.state['show_workflows'] = True
+        private = self.home / 'private'
+        private.mkdir()
+        now = int(time.time())
+        records = []
+        for pid, agent in enumerate(('claude', 'codex'), 4000001):
+            self.launch(pid, now - 10, now, private, agent)
+            self.workflow(agent, 'completed', (self.TWO, 'reviewer'))
+            # Reviewers can precede their starters in the history list.
+            records.extend([dict(agent=agent, id=self.TWO, name='Private reviewer'),
+                            dict(agent=agent, id=self.ONE, created=now - 5, name='Private starter')])
+        self.rows(*records)
+        await bot.refresh()
+        for agent in ('claude', 'codex'):
+            self.assertEqual(ConversationFile(self.data, agent, self.ONE).read()['project'], str(private))
+        self.assertFalse(bot.rows)
+
+    async def test_shared_store_needs_a_project_assignment(self):
+        bot = await self.begin()
+        bot.environment['CX_ENV_STORE'] = 'team'
+        bot.store.state['show_workflows'] = True
+        records = []
+        for agent in ('claude', 'codex'):
+            root = self.workflow(agent, 'completed', (self.TWO, 'reviewer'), project='named+team')
+            file = root / 'state.json'
+            state = json.loads(file.read_text())
+            del state['startingSession']
+            file.write_text(json.dumps(state))
+            records.append(dict(agent=agent, id=self.TWO, name='Private reviewer'))
+            other = str(uuid.uuid4())
+            self.workflow(agent, 'completed', (other, 'reviewer'), project='named+team')
+            ConversationFile(self.data, agent, self.ONE).note(str(self.project), 'work')
+            records.append(dict(agent=agent, id=other, name='My reviewer'))
+        self.rows(*records)
+        await bot.refresh()
+        self.assertEqual(len(bot.membership), 4)
+        self.assertEqual([item['name'] for item in bot.visible()], ['My reviewer'] * 2)
+
     async def test_finished_workflows_and_uncertain_metadata(self):
         records = []
         for agent in ('claude', 'codex'):

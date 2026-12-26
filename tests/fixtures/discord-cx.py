@@ -22,7 +22,10 @@ def keep(value):
     os.replace(temporary, os.path.join(home, 'rows.json'))
 
 if arguments[:2] == ['env', 'which']:
-    print('Path: ' + os.path.join(home, '.local/share/cx/environments', os.path.basename(arguments[2]))); sys.exit()
+    store = os.environ.get('CX_ENV_STORE')
+    print('Rule: CX_ENV_STORE' if store else 'Rule: path')
+    print('Path: ' + os.path.join(home, '.local/share/cx/environments', 'named+' + store if store else os.path.basename(arguments[2])))
+    sys.exit()
 if arguments[:2] == ['accounts', 'list']:
     print('codex\twork\tsubscription\nclaude\twork\tsubscription'); sys.exit()
 if arguments[:2] == ['workflows', 'list']:

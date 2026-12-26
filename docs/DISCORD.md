@@ -132,6 +132,11 @@ Tap **🤖 Show workflows** beside **Archived** to include the assistants workin
 on an issue or local task in an added project. The choice applies to search
 and archived conversations and survives a bot restart.
 
+If your environment store can serve several projects, the menu only shows
+workflow conversations when it can match the starting user conversation to
+the added project. Workflows started directly from a shell can therefore
+stay hidden.
+
 Look for 🤖 and the issue number or task name. If cleanup removed the name,
 the menu says **Workflow**. While a workflow is in progress, follow it in
 **🔒-workflows**. You can open, rename, archive or delete its conversations

@@ -385,9 +385,12 @@ Discord leaves the launch time unknown. Later timestamps cannot establish it.
 
 The launcher resolves each added project’s environment store. A workflow
 without a unique allowed store stays out of the menu even if an earlier
-terminal match assigned it to an allowed project. Since an unadded project
-can share the same store, saved project assignments for the starting user
-session and the participant must agree with the store mapping. The visibility
+terminal match assigned it to an allowed project. The bot assigns ordinary
+conversations from launch records before checking the starter, regardless of
+listing order. The starter and participant assignments must agree with the
+store mapping. Only a path store identifies a workspace on its own. Named,
+adopted and Git origin stores can also serve unadded projects, so they require
+a matching project assignment for the starting user conversation. The visibility
 setting in the bot’s state affects only display. Workflow conversations never count
 toward a provisional Codex handoff. The bot checks ownership again on menu
 actions, and the native history helper retains its mutation checks.
