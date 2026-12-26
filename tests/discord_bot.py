@@ -1296,6 +1296,40 @@ class Handover(Case):
         file.write_text(json.dumps(dict(json.loads(file.read_text()), pending=env['CX_HANDOFF_PENDING'])))
         return first, source, generation, pid, start
 
+    async def test_ambiguous_closed_codex_launch_holds_input(self):
+        first, source, _, _, _ = self.new_codex(ended=int(time.time()) + 1)
+        source.child().unlink()
+        self.rows(first, dict(first, id=self.TWO))
+        bot = await self.begin()
+        await self.until(lambda: bot.rows)
+        self.discord.press(bot.store.state['menu'], 'menu:open', ['codex:' + self.ONE])
+        channel = await self.until(lambda: next(iter(bot.store.state['channels']), None))
+        self.discord.write(channel, 'unsent')
+        await self.until(lambda: self.find(channel, 'SSH and launch permissions'))
+        self.assertFalse(bot.talks[channel].handoff().data)
+        self.assertEqual(next(iter(bot.talks[channel].pending.values()))['state'], 'held')
+        self.assertFalse(self.lines('prompts'))
+        self.tap(channel, 'SSH and launch permissions', 'Leave it')
+        await self.until(lambda: not bot.talks[channel].pending)
+
+    async def test_ambiguous_ssh_without_limits_requires_consent(self):
+        first, source, _, _, _ = self.new_codex(ended=int(time.time()) + 1)
+        source.child().unlink()
+        source.data['flags'] = []
+        handoff.save(source.path, source.data)
+        self.rows(first, dict(first, id=self.TWO))
+        bot = await self.begin()
+        await self.until(lambda: bot.rows)
+        self.discord.press(bot.store.state['menu'], 'menu:open', ['codex:' + self.ONE])
+        channel = await self.until(lambda: next(iter(bot.store.state['channels']), None))
+        self.discord.write(channel, 'continue locally')
+        await self.until(lambda: self.find(channel, 'cannot match'))
+        self.assertFalse(self.lines('prompts'))
+        self.tap(channel, 'cannot match', 'Take over')
+        await self.until(lambda: self.lines('prompts'))
+        self.assertNotIn('CX_SSH_BRIDGE_DIR', bot.talks[channel].driver.environment)
+        self.assertFalse(bot.talks[channel].handoff().data)
+
     async def test_closed_before_first_refresh(self):
         _, source, _, _, _ = self.new_codex(ended=int(time.time()) + 1)
         source.child().unlink()
@@ -1399,6 +1433,32 @@ class Handover(Case):
             else:
                 self.assertEqual(driver.options, ['--permission-mode', 'plan'])
 
+    async def test_codex_profile_preserves_recorded_policy_in_both_directions(self):
+        state, bridge = self.binding('codex', self.ONE)
+        state.data.update(flags=[['--profile', 'owner']], phone=True)
+        handoff.save(state.path, state.data)
+        bridge.launcher = ['cx', str(self.project), '--', 'resume', self.ONE]
+        path = self.data / 'history/codex/sessions/2026/12/24' / f'rollout-{self.ONE}.jsonl'
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps(dict(type='turn_context', payload=dict(
+            sandbox_policy=dict(type='workspace-write'), approval_policy='on-request'))))
+        profile = self.data / 'profiles/codex/work/home/owner.config.toml'
+        for content, sandbox, approval in [
+                ('model="selected"', 'workspace-write', 'on-request'),
+                ('sandbox_mode="read-only"\napproval_policy="untrusted"', 'read-only', 'untrusted')]:
+            profile.write_text(content)
+            driver = DRIVERS['codex']('cx', self.project, 'work', None, identity=self.ONE, environment={})
+            handoff.configure(driver, state, False)
+            self.assertEqual(driver.policy, dict(sandbox=sandbox, approvalPolicy=approval))
+            args = handoff.terminal_launch(bridge, bridge.launcher, dict(CX_ACCOUNT='work'))
+            self.assertIn('--profile', args)
+            if sandbox == 'read-only':
+                self.assertNotIn('workspace-write', args)
+                self.assertNotIn('on-request', args)
+            else:
+                self.assertIn(sandbox, args)
+                self.assertIn(approval, args)
+
     async def test_codex_app_server_profile(self):
         state, _ = self.binding('codex', self.ONE)
         state.data['flags'] = [['--profile', 'owner']]
@@ -1460,6 +1520,36 @@ class Handover(Case):
             scratch.restore(archive, target)
         self.assertEqual(len(list(target.iterdir())), 4098)
         self.assertEqual((target / 'large').stat().st_size, 33 * 1024 * 1024)
+
+    async def test_disconnected_ssh_still_copies_scratch_and_parks(self):
+        self.rows(dict(id=self.ONE, name='Disconnected'))
+        state, _ = self.binding('claude', self.ONE)
+        terminal = self.known(self.ONE)
+        pid, started = self.launch(conversation=self.ONE)
+        bot = await self.begin()
+
+        def stop(pid, started):
+            self.assertEqual(state.marker.read_text(), state.data['generation'])
+            state.ack.write_text(state.data['generation'])
+            self.launch(pid, started, int(time.time()), conversation=self.ONE)
+            terminal.release()
+
+        bot.end_terminal = stop
+        await self.until(lambda: bot.rows)
+        self.discord.press(bot.store.state['menu'], 'menu:open', ['claude:' + self.ONE])
+        channel = await self.until(lambda: next(iter(bot.store.state['channels']), None))
+        with mock.patch.object(handoff, 'scratch', return_value=False) as copy:
+            self.discord.write(channel, 'local')
+            await self.until(lambda: self.find(channel, 'Take over only'))
+            copy.assert_not_called()
+            self.tap(channel, 'Take over only', 'Take over')
+            await self.until(lambda: self.lines('prompts'))
+            copy.assert_called_once_with(state.archive, pid, started)
+            self.assertTrue(state.parked())
+            env = bot.talks[channel].driver.environment
+            self.assertNotIn('CX_SSH_BRIDGE_DIR', env)
+            self.assertIn('Missing: scratch files', env['CX_SSH_INSTRUCTIONS'])
+            self.assertTrue(self.find(channel, handoff.SCRATCH_WARNING))
 
     async def test_exact_terminal_survives_repeated_transfers(self):
         self.rows(dict(id=self.ONE, name='Shared'))

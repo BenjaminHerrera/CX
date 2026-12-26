@@ -178,7 +178,10 @@ A conversation is open on one side at a time. For the most complete transfer,
 open a saved conversation in [Sessions](SESSIONS.md) and keep that terminal open.
 A new Codex conversation also works when only one terminal matches its creation
 time and it is the only new conversation from that launch. When several launches
-or conversations could match, CX asks before continuing without the connection.
+or conversations could match, CX asks before continuing without the connection
+and launch options. If the launch may have restricted permissions, CX holds
+your message. Resume the exact conversation on the computer with its original
+options and try again.
 If the terminal closed before Discord first found a matching conversation,
 CX still checks whether you would lose SSH. If you closed a local terminal
 and nothing is missing, write in the channel to continue directly.
@@ -195,7 +198,9 @@ and nothing is missing, write in the channel to continue directly.
   your computer. Starting another SSH terminal requires a new login.
 - **Missing connection.** A closed, disconnected, older or unidentified terminal
   cannot share its shell. The card offers **Take over** without that state or
-  **Leave it** to keep work on the computer. The bot never logs in. If a login
+  **Leave it** to keep work on the computer. If only SSH disconnected, CX
+  still copies scratch files and keeps the matching terminal open for return.
+  The bot never logs in. If a login
   or other interaction is needed, use **Ctrl-] r** on your computer, complete
   it there and press **Ctrl-] c**. Never put a password or MFA code in chat.
 - **Interrupted switch.** A waiting message has not been delivered. Use **Try

@@ -189,16 +189,15 @@ def history(home, agent, identity):
     return result
 
 
-def settings(agent, flags, recorded):
+def settings(agent, flags, recorded, profile_limits=()):
     pairs = [pair[:] for pair in flags]
-    limits = dict(pairs)
+    limits = dict(profile_limits)
+    limits.update(pairs)
     for key, value in recorded.items():
         limit = limits.get(key)
         if key in ('--sandbox', '--ask-for-approval'):
             levels = (('read-only', 'workspace-write', 'danger-full-access') if key == '--sandbox'
                       else ('untrusted', 'on-request', 'never'))
-            if limit is None and '--profile' in limits and value != levels[0]:
-                continue
             if limit is not None and (limit not in levels or levels.index(value) > levels.index(limit)):
                 continue
         if key == '--permission-mode' and limit not in (None, 'bypassPermissions'):
@@ -303,9 +302,13 @@ class Handoff:
         except OSError:
             return False
 
+    def supervisor_alive(self):
+        data = self.data
+        return bool(data and data.get('born') is not None and process_start(data['owner']) == data['born'])
+
     def live(self):
         data = self.data
-        if not data or data.get('born') is None or process_start(data['owner']) != data['born']:
+        if not self.supervisor_alive():
             return False
         ssh = data.get('ssh')
         if not ssh:
@@ -360,10 +363,11 @@ class Handoff:
         missing.extend(value for key, value in self.data.get('flags', []) if key == 'missing')
         return extra, missing
 
-    def phone_flags(self):
+    def phone_flags(self, flags=None):
         # Codex 0.180 rejects --profile on app-server. Layer supported values
         # below launch overrides. The computer uses the native profile name.
-        flags = self.data.get('flags', [])
+        if flags is None:
+            flags = self.data.get('flags', [])
         name = dict(flags).get('--profile')
         if self.key['agent'] != 'codex' or name is None:
             return flags
@@ -498,7 +502,10 @@ def terminal_launch(bridge, args, env):
     last = ConversationFile(menu.data_home, agent, identity).read()
     launch_flags = flags
     if not old and last.get('holder') == 'discord':
-        flags = settings(agent, flags, history(menu.data_home, agent, identity))
+        profile = state.phone_flags(flags)
+        if any(key == 'unsupported' and value.startswith('--profile') for key, value in profile):
+            raise ValueError('Restore the original configuration on the computer.')
+        flags = settings(agent, flags, history(menu.data_home, agent, identity), profile)
         if not any(key == 'unsupported' for key, _ in flags):
             guidance(agent, overrides, env, note('computer', bool(connect), []))
             native = native_args(flags)
@@ -512,10 +519,13 @@ def terminal_launch(bridge, args, env):
         # looser invocation must never undo the existing launch's limits.
         restrictions = {k: v for k, v in flags if k in ('--sandbox', '--permission-mode', '--ask-for-approval')
                         and v not in ('danger-full-access', 'bypassPermissions', 'never')}
-        launch_flags = settings(agent, old['flags'], restrictions)
-        flags = settings(agent, launch_flags, history(menu.data_home, agent, identity))
-        if any(key == 'unsupported' for key, _ in flags):
+        # Native resume keeps the profile name. Check its actual limits before
+        # adding explicit switches that would take precedence over the profile.
+        profile = state.phone_flags()
+        if any(key == 'unsupported' for key, _ in profile):
             raise ValueError('Restore the original configuration on the computer.')
+        launch_flags = settings(agent, old['flags'], restrictions, profile)
+        flags = settings(agent, launch_flags, history(menu.data_home, agent, identity), profile)
         extra, missing = state.resources(env)
         if old.get('connect') and not connect:
             missing.append('SSH')

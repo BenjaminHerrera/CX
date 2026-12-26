@@ -324,10 +324,36 @@ class Talk:
             record.update(id=driver.identity, process=dict(pid=driver.process.pid, at=int(driver.started)))
             self.bot.store.save()
 
+    def unresolved_launch(self, state):
+        """Never apply an unclaimed launch's privileges or resources to a guessed ID."""
+        if state.key['agent'] != 'codex' or state.data:
+            return None
+        created = next((row.get('created') for row in self.bot.rows
+                        if row['agent'] == 'codex' and row['id'] == state.key['id']), None)
+        if not created:
+            return None
+        generations = []
+        for item in launches(self.bot.data_home / 'conversations'):
+            if (item['agent'] != 'codex' or not item['pending'] or item['conversation']
+                    or not item['started'] - 1 <= created <= item['until'] + 1):
+                continue
+            source = handoff.Handoff(self.bot.data_home, 'codex', item['pending'],
+                                     item['project'], item['account'], provisional=True)
+            if any(key in ('unsupported', '--sandbox', '--ask-for-approval', '--profile', '--strict-config')
+                   or key == '--config' and value.startswith('sandbox_') for key, value in source.data.get('flags', [])):
+                raise Busy(dict(holder='terminal', ambiguous=True))
+            if any(source.data.get(key) for key in ('connect', 'flags', 'mounts', 'token')):
+                generations.append(source.data['generation'])
+        return sorted(generations) or None
+
     async def _check_terminals(self):
         """Refuse when a terminal has the conversation open, or may have it open."""
         record = self.record
         surely, possibly = await self.bot.terminals(record)
+        if record.get('id'):
+            unresolved = self.unresolved_launch(self.handoff())
+            if unresolved and record.get('without') != unresolved:
+                raise Busy(dict(holder='terminal', unresolved=unresolved, surely=surely, possibly=possibly))
         if surely or possibly:
             raise Busy(dict(holder='terminal', surely=surely, possibly=possibly))
 
@@ -488,6 +514,11 @@ class Talk:
         surely, possibly = holder.get('surely') or [], holder.get('possibly') or []
         if waiting:
             await self.say('💻 The conversation is still open on your computer. This message waits too.', silent=True)
+        elif holder.get('ambiguous'):
+            await self.say('⚠️ CX cannot match this conversation to one Codex launch. SSH and launch permissions '
+                           'cannot be verified. Resume the exact conversation on the computer with its original '
+                           'options before retrying. Your message was not sent.',
+                           [row(button('Try again', 'takeover:' + self.channel), leave)])
         elif holder.get('holder') == 'discord':
             await self.say('⚠️ Another copy of the bot has this conversation open. Your message waits.',
                            [row(button('Try again', 'takeover:' + self.channel, 1), leave)])
@@ -500,6 +531,8 @@ class Talk:
             linked = await self.compatible(state, surely, possibly)
             where = 'is' if not possibly else 'may be'
             title = f'💻 **This conversation {where} open on your computer.**'
+            if holder.get('unresolved'):
+                title = '💻 **CX cannot match this conversation to one Codex launch. Launch options and extra files cannot follow.**'
             if holder.get('closed'):
                 title = '💻 **The previous terminal is closed.**'
             if holder.get('missing'):
@@ -514,7 +547,7 @@ class Talk:
             if missing:
                 what += ' Missing: ' + text.escape(redact(', '.join(missing), self.bot.secrets))[:800] + '.'
             if not linked:
-                self.record['choice'] = dict(token=secrets.token_hex(6), generation=state.data.get('generation'),
+                self.record['choice'] = dict(token=secrets.token_hex(6), generation=holder.get('unresolved') or state.data.get('generation'),
                                              terminals=[[i['pid'], i['started']] for i in surely or possibly])
                 self.bot.store.save()
             control = 'takeover:' + self.channel if linked else f"without:{self.channel}:{self.record['choice']['token']}"
@@ -522,12 +555,17 @@ class Talk:
                            [row(button('Take over', control, 1),
                                 *([button('It is not open', 'anyway:' + self.channel)] if possibly else []), leave)])
 
-    async def compatible(self, state, surely, possibly):
+    @staticmethod
+    def matching_terminal(state, surely, possibly):
         if len(surely) != 1 or possibly or not state.data:
             return False
         child = state.child()
         return (state.data.get('pending') == surely[0].get('pending')
                 and child.is_file() and child.read_text() == str(surely[0]['pid'])
+                and state.supervisor_alive())
+
+    async def compatible(self, state, surely, possibly):
+        return (self.matching_terminal(state, surely, possibly)
                 and (not state.data['connect'] or state.data['ssh']) and await asyncio.to_thread(state.live))
 
     def release_held(self, identity=None):
@@ -2085,8 +2123,17 @@ class Bot:
             await talk._explain_busy(dict(holder='terminal', possibly=possibly), False)
             return
         state = talk.handoff()
+        try:
+            unresolved = talk.unresolved_launch(state)
+        except Busy as busy:
+            await talk._explain_busy(busy.record, False)
+            return
+        if unresolved and not without:
+            await talk._explain_busy(dict(holder='terminal', unresolved=unresolved, surely=surely, possibly=possibly), False)
+            return
         linked = await talk.compatible(state, surely, possibly)
-        if without and record.get('choice') != dict(token=without, generation=state.data.get('generation'),
+        park = talk.matching_terminal(state, surely, possibly)
+        if without and record.get('choice') != dict(token=without, generation=unresolved or state.data.get('generation'),
                                                      terminals=[[i['pid'], i['started']] for i in chosen]):
             await act.update('This choice has expired. Your message was not sent.')
             await talk._explain_busy(dict(holder='terminal', surely=surely, possibly=possibly), False)
@@ -2104,6 +2151,8 @@ class Bot:
                     return
                 await talk.close(force=talk.driver.waiting)
                 state = talk.handoff()
+            if unresolved:
+                record['without'] = unresolved
             record['fallback'] = True
             self.store.save()
         if state.data:
@@ -2115,14 +2164,15 @@ class Bot:
             if without:
                 record['without'] = state.data['generation']
                 self.store.save()
-            if linked and not without:
+            if park:
                 item = surely[0]
                 copied = await asyncio.to_thread(handoff.scratch, state.archive, item['pid'], item['started'])
                 if not copied:
                     await self.post(channel, '⚠️ ' + handoff.SCRATCH_WARNING)
                 if item.get('pending'):
                     surely, possibly = await self.terminals(record)
-                if not await talk.compatible(state, surely, possibly) or talk.handoff().data != state.data:
+                if (not talk.matching_terminal(state, surely, possibly) or talk.handoff().data != state.data
+                        or not without and not await talk.compatible(state, surely, possibly)):
                     await talk._explain_busy(dict(holder='terminal', surely=surely, possibly=possibly), False)
                     return
                 state.marker.write_text(state.data['generation'])
@@ -2134,8 +2184,8 @@ class Bot:
         for _ in range(40):
             running = {(item['pid'], item['started']) for item in launches(self.data_home / 'conversations') if item['running']}
             if not lock.locked() and not any((item['pid'], item['started']) in running for item in chosen):
-                if linked and not without and not state.parked():
-                    if not await asyncio.to_thread(state.live):
+                if park and not state.parked():
+                    if not without and not await asyncio.to_thread(state.live):
                         await talk._explain_busy(dict(holder='terminal', missing=True), False)
                         return
                     await asyncio.sleep(.1)
