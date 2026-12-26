@@ -218,7 +218,7 @@ def read_terminal_rows(stream, agent, identity, start, end, stamp, append, floor
                     resolved.add(digest(block.get('tool_use_id')))
                 if (role == 'assistant' and block.get('type') == 'tool_use' and block.get('name') == 'AskUserQuestion'
                         and block.get('id') and isinstance(block.get('input'), dict)):
-                    questions[str(block['id'])] = block['input'].get('questions')
+                    questions[str(block['id'])] = dict(position=position, items=block['input'].get('questions'))
             words = content if isinstance(content, str) else '\n\n'.join(
                 part['text'] for part in blocks if part.get('type') == 'text' and isinstance(part.get('text'), str))
             words = re.sub(r'<system-reminder>[\s\S]*?</system-reminder>', '', words).strip()
@@ -239,7 +239,7 @@ def read_terminal_rows(stream, agent, identity, start, end, stamp, append, floor
                     and payload.get('name') in ('request_user_input', 'request_user_input_async')):
                 args = payload.get('arguments')
                 if isinstance(args, str):
-                    questions[str(payload['call_id'])] = native_line(args).get('questions')
+                    questions[str(payload['call_id'])] = dict(position=position, items=native_line(args).get('questions'))
             if kind == 'response_item' and event == 'function_call_output':
                 output = payload.get('output')
                 result = native_line(output) if isinstance(output, str) else output
@@ -277,6 +277,9 @@ def read_terminal_rows(stream, agent, identity, start, end, stamp, append, floor
                 reset = True
         if isinstance(words, str) and words.strip():
             rows.append(dict(id=str(key), role=role, text=words.strip(), at=at, position=position))
+            if agent == 'codex' and role == 'assistant' and str(key) in questions:
+                # An open question can fall outside the last 20 spoken rows.
+                questions[str(key)]['message'] = rows[-1]
     return dict(rows=list(rows)[-20:], more=len(rows) > 20 or start > floor, floor=floor, appended=append,
                 stamp=stamp, offset=offset, questions=questions, resolved=resolved, reset=reset)
 
@@ -1830,7 +1833,8 @@ class Bot:
         known = {key[0] for key in seen + record.get('checkpoint', [])}
         notified = record.setdefault('notified', [])
         alerts = []
-        for call, questions in page['questions'].items():
+        for call, entry in page['questions'].items():
+            questions = entry['items']
             if not isinstance(questions, list):
                 continue
             for index, question in enumerate(questions):
@@ -1843,9 +1847,15 @@ class Bot:
                 options = question.get('options')
                 if isinstance(options, list):
                     words += ''.join('\n• ' + option for option in options if isinstance(option, str))
-                alerts.append(dict(question=digest(call), key=key, content='❓ **Your assistant is waiting**\n' +
-                                   text.escape(redact(words, self.secrets))[:1600] +
-                                   '\nAnswer on your computer, or send a message here and choose **Take over**.'))
+                alert = dict(question=digest(call), key=key, content='❓ **Your assistant is waiting**\n' +
+                             text.escape(redact(words, self.secrets))[:1600] +
+                             '\nAnswer on your computer, or send a message here and choose **Take over**.')
+                if index == 0 and 'message' in entry:
+                    item = entry['message']
+                    alert['fallback'] = list(self.boxes([item]))
+                    seen.append(self.message_key(item))
+                    known.add(item['id'])
+                alerts.append((entry['position'], alert))
                 notified.append(key)
         rows = []
         for item in page['rows']:
@@ -1855,9 +1865,6 @@ class Bot:
                 # history fingerprint but display only the alert.
                 if record['agent'] == 'codex' and item['role'] == 'assistant' and digest(item['id'], 0) in notified:
                     seen.append(self.message_key(item))
-                    for alert in alerts:
-                        if alert['key'] == digest(item['id'], 0):
-                            alert['fallback'] = list(self.boxes([item]))
                 else:
                     rows.append(item)
                 known.add(item['id'])
@@ -1865,10 +1872,18 @@ class Bot:
             if page['more']:
                 copies.append(dict(content=f'💻 **Continued on your computer:** (the last {len(rows)} messages)',
                                    components=self.earlier(page)))
-            copies.extend(dict(embeds=[box]) for box in self.boxes(rows))
             seen.extend(self.message_key(item) for item in rows)
         del seen[:-50]
-        copies.extend(alerts)
+        # Flush each run of gray boxes before the next recorded question.
+        start = 0
+        for position, alert in alerts:
+            end = start
+            while end < len(rows) and rows[end]['position'] <= position:
+                end += 1
+            copies.extend(dict(embeds=[box]) for box in self.boxes(rows[start:end]))
+            copies.append(alert)
+            start = end
+        copies.extend(dict(embeds=[box]) for box in self.boxes(rows[start:]))
         del notified[:-100]
         record.update(tail=dict(stamp=page['stamp'], offset=page['offset']), used=max(record.get('used', 0), changed))
         if copies:
@@ -1887,9 +1902,7 @@ class Bot:
         return digest(item.get('id'), item['at'], item['role'], item['text'][:3000])
 
     @classmethod
-    def earlier(cls, page):
-        if not page.get('more') or not page['rows']:
-            return []
+    def earlier_anchor(cls, page):
         first = page['rows'][0]
         if 'position' in first:
             anchor = f"file-{first['position']}-{page.get('floor', 0)}"
@@ -1897,7 +1910,36 @@ class Bot:
             # The Codex app server can generate IDs and uses turn timestamps.
             # Keep a second key that a resumed terminal can also reproduce.
             anchor = '-'.join(('item', cls.item_anchor(first), digest(*cls.message_key(first)), cls.message_key(first)[1]))
-        return [row(button('Load earlier', 'earlier:' + anchor))]
+        return anchor
+
+    @classmethod
+    def earlier(cls, page):
+        if not page.get('more') or not page['rows']:
+            return []
+        return [row(button('Load earlier', 'earlier:' + cls.earlier_anchor(page)))]
+
+    @classmethod
+    def unseen(cls, record, rows, seen):
+        missing = []
+        for item in rows:
+            key = cls.message_key(item)
+            match = next((old for old in seen if old[0] and old[0] == key[0]), None)
+            if not match and record['agent'] == 'codex':
+                match = next((old for old in seen if old[1] == key[1]), None)
+            if match:
+                seen.remove(match)
+            elif key not in record.get('checkpoint', []):
+                missing.append(item)
+        return missing
+
+    @classmethod
+    def remember_earlier(cls, record, page, seen):
+        # Carry only unmatched delivery receipts across the page boundary.
+        if seen and page.get('more') and page['rows']:
+            pages = record.setdefault('earlier_seen', {})
+            pages[cls.earlier_anchor(page)] = seen
+            while len(pages) > 50:
+                del pages[next(iter(pages))]
 
     async def page(self, record, skip=0, limit=20):
         owner = self.computer_owner(record, launches(self.data_home / 'conversations'))
@@ -2023,20 +2065,13 @@ class Bot:
                 await self.reply(channel, item['text'], silent=True)
         else:
             seen = record.get('mirrored', []).copy()
-            missing = []
-            for item in rows:
-                key = self.message_key(item)
-                match = next((old for old in seen if old[0] and old[0] == key[0]), None)
-                if not match and record['agent'] == 'codex':
-                    match = next((old for old in seen if old[1] == key[1]), None)
-                if match:
-                    seen.remove(match)
-                elif key not in record.get('checkpoint', []):
-                    missing.append(item)
+            missing = self.unseen(record, rows, seen)
             # Deferred records can precede a page consisting entirely of
             # mirrored messages. Keep saved history reachable in that case.
             more = found.get('more') and rows and len(rows) == len(found['rows'])
             if missing or more and record.get('mirrored'):
+                if more:
+                    self.remember_earlier(record, found, seen)
                 summary = f' (the last {len(rows)} messages)' if more else ''
                 record['copies'] = [dict(content=title + summary, components=self.earlier(found) if more else [])]
                 record['copies'].extend(dict(embeds=[box]) for box in self.boxes(missing))
@@ -2517,9 +2552,18 @@ class Bot:
         if not self.computer_access(act.channel, record):
             raise DriverError('The conversation is no longer available here')
         found = await self.page(record, value)
-        await self.post(act.channel, f'📜 **Earlier messages** ({len(found["rows"])})', silent=True)
-        await self.show_messages(act.channel, found['rows'])
-        await act.reply('✅ Loaded.' if found['rows'] else 'There is nothing earlier.',
+        rows = found['rows']
+        seen = record.get('earlier_seen', {}).get(value, []).copy()
+        if seen:
+            rows = self.unseen(record, rows, seen)
+            self.remember_earlier(record, found, seen)
+            self.store.save()
+        if record['agent'] == 'codex':
+            rows = [item for item in rows if item['role'] != 'assistant'
+                    or digest(item['id'], 0) not in record.get('notified', [])]
+        await self.post(act.channel, f'📜 **Earlier messages** ({len(rows)})', silent=True)
+        await self.show_messages(act.channel, rows)
+        await act.reply('✅ Loaded.' if rows else 'No new messages on this page.',
                         self.earlier(found))
 
     # Take over from the computer

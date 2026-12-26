@@ -2242,6 +2242,29 @@ else:
         self.assertEqual(words.count('after tool'), 1)
         self.assertLess(words.index('before tool'), words.index('after tool'))
 
+    async def test_earlier_after_exit_skips_previous_live_page(self):
+        bot = await self.begin()
+        channel, path, terminal = await self.computer_channel(bot, 'claude', self.ONE)
+        at = time.time()
+        path.write_text(self.claude_record('pending', 'deferred', 'assistant', None) +
+                        self.claude_record(0, 'prompt 0.'))
+        await bot.look_for_work()
+        with path.open('a') as stream:
+            stream.writelines(self.claude_record(i, f'prompt {i}.') for i in range(1, 21))
+        await bot.look_for_work()
+        launch = next(item for item in conversation.launches(self.data / 'conversations') if item['conversation'] == self.ONE)
+        self.launch(launch['pid'], launch['started'], int(time.time()), conversation=self.ONE)
+        terminal.release()
+        (self.home / 'messages.json').write_text(json.dumps([
+            dict(id='pending', role='assistant', text='deferred', at=at),
+            *[dict(id=str(i), role='user', text=f'prompt {i}.', at=at) for i in range(21)]]))
+        await bot.look_for_work()
+        self.tap(channel, 'Continued on your computer', 'Load earlier')
+        await self.until(lambda: 'deferred' in str(self.discord.texts(channel)))
+        words = '\n'.join(self.discord.texts(channel))
+        for i in range(21):
+            self.assertEqual(words.count(f'prompt {i}.'), 1)
+
     async def test_deferred_history_before_a_full_page_on_exit(self):
         bot = await self.begin()
         channel, path, terminal = await self.computer_channel(bot, 'claude', self.ONE)
@@ -2388,6 +2411,34 @@ else:
             module.datetime.timezone.utc).isoformat(), payload=payload)) + '\n' for payload in (
                 dict(type='function_call', name='request_user_input_async', call_id='ask', arguments=args),
                 dict(type='function_call_output', call_id='ask', output='{"accepted":true}')))
+
+    async def test_codex_question_precedes_commentary(self):
+        bot = await self.begin()
+        channel, path, _ = await self.computer_channel(bot, 'codex', self.TWO)
+        path.write_text(json.dumps(dict(type='session_meta', payload=dict(id=self.TWO))) + '\n' +
+                        self.codex_item('UserMessage', 'start', 'begin work') +
+                        self.codex_ask() + self.codex_item('AgentMessage', 'ask', 'Proceed?') +
+                        self.codex_item('AgentMessage', 'note', 'Continuing meanwhile', phase='commentary'))
+        await bot.look_for_work()
+        words = '\n'.join(self.discord.texts(channel))
+        self.assertEqual(words.count('Proceed?'), 1)
+        self.assertLess(words.index('begin work'), words.index('Proceed?'))
+        self.assertLess(words.index('Proceed?'), words.index('Continuing meanwhile'))
+
+    async def test_codex_earlier_skips_notified_question(self):
+        bot = await self.begin()
+        channel, path, _ = await self.computer_channel(bot, 'codex', self.TWO)
+        path.write_text(json.dumps(dict(type='session_meta', payload=dict(id=self.TWO))) + '\n' +
+                        self.codex_item('UserMessage', 'start', 'begin work') +
+                        self.codex_ask() + self.codex_item('AgentMessage', 'ask', 'Proceed?') +
+                        ''.join(self.codex_item('AgentMessage', str(i), f'note {i}.', phase='commentary')
+                                for i in range(20)))
+        await bot.look_for_work()
+        self.tap(channel, 'Continued on your computer', 'Load earlier')
+        await self.until(lambda: 'begin work' in str(self.discord.texts(channel)))
+        words = '\n'.join(self.discord.texts(channel))
+        self.assertEqual(words.count('Proceed?'), 1)
+        self.assertLess(words.index('Proceed?'), words.index('note 0.'))
 
     async def test_codex_answer_after_lost_alert_receipt(self):
         bot = await self.begin()
