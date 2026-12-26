@@ -2085,10 +2085,11 @@ class Bot:
             await self.computer_status(channel, record)
 
         found = await self.history('messages', agent=record['agent'], id=record['id'], limit=20, **(dict(size=200000) if saved else {}))
-        if not saved and record['agent'] == 'codex':
+        if not saved and record['agent'] == 'codex' and ('checkpoint' in record or 'mirrored' in record):
             # Codex dates an entire turn by its start. Compare the full page
             # with receipts even when the turn predates the channel. Only
             # prior phone work has a separate boundary, recorded by the driver.
+            # A channel from before 2.5.1 has no receipts and keeps its time.
             since = record.get('own', 0)
         rows = [item for item in found['rows'] if item['at'] >= since]
         ends = max([now, *[item['at'] for item in rows]])

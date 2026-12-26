@@ -2479,6 +2479,25 @@ else:
         for phrase in ('begin work', 'finished work'):
             self.assertEqual(words.count(phrase), 1, words)
 
+    async def test_codex_channel_from_an_earlier_version(self):
+        # Version 2.5.0 kept only the time of the last message, no receipts.
+        bot = await self.begin()
+        now = int(time.time())
+        saved = self.home / 'messages.json'
+        old = [dict(id=str(i), role='user', text=f'old message {i}.', at=now - 1000 + i) for i in range(3)]
+        saved.write_text(json.dumps(old))
+        item = dict(agent='codex', id=self.TWO, name='Desk', titled=True)
+        channel = await bot.revive(item, str(self.project), 'work')
+        record = bot.store.state['channels'][channel]
+        for name in ('checkpoint', 'mirrored', 'tail'):
+            record.pop(name, None)
+        record['shown'] = now - 500
+        saved.write_text(json.dumps([*old, dict(id='9', role='assistant', text='new message', at=now - 100)]))
+        await bot.catch_up(channel)
+        words = '\n'.join(self.discord.texts(channel))
+        for phrase in ('old message 0.', 'old message 1.', 'old message 2.', 'new message'):
+            self.assertEqual(words.count(phrase), 1, words)
+
     async def test_revive_codex_exit_during_opening_turn(self):
         await self.opening_turn(exact=True)
 
