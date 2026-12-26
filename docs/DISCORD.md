@@ -282,8 +282,24 @@ regular files from the container's `/tmp` in each direction. Links, sockets,
 processes and executable permissions do not follow. A warning means the copy
 was incomplete or unavailable. The new `/tmp` still disallows execution.
 
-The channel shows what you added on the computer a few seconds after you close the
-terminal. It can take up to five minutes if the conversation began in that terminal.
+For a project you added with `cx discord add`, keep the conversation channel
+open to follow work from your computer. While the terminal owns the conversation,
+one status message shows when it was last active. Completed prompts and replies
+normally appear in silent gray boxes within 30 seconds. For a large backlog, use
+**Load earlier** above the last 20 messages. CX leaves out tool output and
+unfinished text. If CX cannot verify a message or the conversation, it waits for
+the terminal to close and checks the saved history again.
+
+A recorded open question gets one notification. Answer on the computer, or send a
+message in the channel and choose **Take over**. Claude Code can record an open
+`AskUserQuestion`. Codex can show an alert only if it saves the
+`request_user_input` call before the answer. When a CLI keeps a question in
+memory or saves the call and answer together, CX cannot alert you while it waits.
+A question in ordinary reply text stays silent.
+
+Following the channel does not type into the terminal or change who controls the
+conversation. The status closes when the terminal exits or you take over. After a
+bot restart or a temporary Discord outage, CX resumes delivery in the same channel.
 
 Inside a terminal you can switch to another conversation, for example with `/resume`.
 CX cannot see which one. If a conversation changed while such a terminal was

@@ -8,6 +8,8 @@ import asyncio
 import base64
 import collections
 import contextlib
+import datetime
+import hashlib
 import json
 import os
 import re
@@ -15,6 +17,7 @@ import secrets
 import shlex
 import signal
 import socket
+import stat
 import subprocess
 import time
 import urllib.request
@@ -87,6 +90,126 @@ def modal(identity, title, fields):
 def copy_box(content):
     """A gray box marks what was said elsewhere: in a form, on the computer, or earlier."""
     return dict(description=content[:4000], color=GREY)
+
+
+# A poll never starts a CLI. Only inspect a bounded suffix on first contact,
+# then read appends from the last complete JSON line. Keep the byte position
+# of each message so a Load earlier button survives new messages.
+WINDOW = 4 * 1024 * 1024
+
+
+def digest(*parts):
+    return hashlib.sha256(json.dumps(parts, ensure_ascii=True).encode()).hexdigest()[:24]
+
+
+def native_line(line):
+    try:
+        value = json.loads(line)
+        return value if isinstance(value, dict) else {}
+    except (ValueError, RecursionError):
+        return {}
+
+
+def terminal_page(home, agent, identity, previous=None, before=None):
+    """Read a snapshot using the same spoken text as session-menu's readMessages."""
+    root = home / 'history' / agent
+    pattern = f'sessions/*/*/*/*-{identity}.jsonl' if agent == 'codex' else f'projects/*/{identity}.jsonl'
+    sources = root.glob(pattern)
+    source = next(sources, None)
+    if source is None or next(sources, None) is not None:
+        return None
+    with os.fdopen(handoff.open_native(home, source), 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            return None
+        stamp = [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
+        if previous and previous['stamp'] == stamp:
+            return None
+        if agent == 'codex':
+            header = native_line(stream.readline(WINDOW))
+            meta = header.get('payload')
+            if header.get('type') != 'session_meta' or not isinstance(meta, dict) or meta.get('id') != identity:
+                return None
+        end = info.st_size if before is None else min(before, info.st_size)
+        offset = max(0, end - WINDOW)
+        append = previous and previous['stamp'][:2] == stamp[:2] and previous['stamp'][2] < end
+        if append:
+            offset = max(offset, previous['offset'])
+        stream.seek(max(0, offset - 1))
+        data = stream.read(end - stream.tell())
+    if offset:
+        # The preceding byte tells us whether the suffix starts on a line.
+        _, separator, data = data.partition(b'\n')
+        if not separator:
+            return None
+        offset = end - len(data)
+    rows, questions = collections.deque(maxlen=21), {}
+    start = offset
+    for line in data.split(b'\n')[:-1]:
+        if not line:
+            offset += 1
+            continue
+        position = offset
+        offset += len(line) + 1
+        entry = native_line(line)
+        try:
+            at = datetime.datetime.fromisoformat(entry['timestamp']).timestamp()
+        except (KeyError, TypeError, ValueError, OverflowError, OSError):
+            continue
+        if any(entry.get(flag) for flag in ('partial', 'isPartial', 'isSidechain', 'isMeta', 'isCompactSummary')):
+            continue
+        kind, words, key = entry.get('type'), '', None
+        if agent == 'claude':
+            message = entry.get('message')
+            if (entry.get('sessionId') != identity or kind not in ('user', 'assistant') or not isinstance(message, dict)
+                    or message.get('role', kind) != kind or message.get('partial') or message.get('isPartial')
+                    or not isinstance(entry.get('uuid'), str) or not entry['uuid']):
+                continue
+            role, key = kind, entry['uuid']
+            content = message.get('content')
+            blocks = [part for part in content if isinstance(part, dict)] if isinstance(content, list) else []
+            for block in blocks:
+                if role == 'user' and block.get('type') == 'tool_result':
+                    questions.pop(str(block.get('tool_use_id')), None)
+                if (role == 'assistant' and block.get('type') == 'tool_use' and block.get('name') == 'AskUserQuestion'
+                        and block.get('id') and isinstance(block.get('input'), dict)):
+                    questions[str(block['id'])] = block['input'].get('questions')
+            if role == 'assistant' and message.get('stop_reason') not in ('end_turn', 'tool_use', 'stop_sequence'):
+                continue
+            words = content if isinstance(content, str) else '\n\n'.join(
+                part['text'] for part in blocks if part.get('type') == 'text' and isinstance(part.get('text'), str))
+            words = re.sub(r'<system-reminder>[\s\S]*?</system-reminder>', '', words).strip()
+            if re.match(r'<(?:command-|local-command|task-notification|bash-)', words) or words == '[Request interrupted by user]':
+                continue
+        else:
+            payload = entry.get('payload')
+            if (not isinstance(payload, dict) or payload.get('partial') or payload.get('status', 'completed') != 'completed'
+                    or payload.get('session_id', identity) != identity or payload.get('thread_id', identity) != identity):
+                continue
+            if kind == 'session_meta' and payload.get('id') != identity:
+                return None
+            if entry.get('sessionId', identity) != identity:
+                continue
+            event = payload.get('type')
+            if kind == 'response_item' and event == 'function_call' and payload.get('name') == 'request_user_input' and payload.get('call_id'):
+                args = payload.get('arguments')
+                if isinstance(args, str):
+                    questions[str(payload['call_id'])] = native_line(args).get('questions')
+            if kind == 'response_item' and event == 'function_call_output':
+                questions.pop(str(payload.get('call_id')), None)
+            if kind == 'event_msg' and event in ('task_complete', 'turn_aborted', 'task_started'):
+                questions.clear()
+            # These are the completed events behind userMessage/agentMessage.
+            # A rollout can also contain deltas, raw model input and tool output.
+            if kind != 'event_msg' or event not in ('user_message', 'agent_message'):
+                continue
+            role = 'user' if event == 'user_message' else 'assistant'
+            words = payload.get('message')
+            key = payload.get('id') or digest(position, role, at, words)
+        if isinstance(words, str) and words.strip():
+            rows.append(dict(id=str(key), role=role, text=words.strip(), at=at, position=position))
+    return dict(rows=list(rows)[-20:], more=len(rows) > 20 or bool(start and not append), appended=bool(append),
+                stamp=stamp, offset=offset, questions=questions)
 
 
 def workflow_words(item):
@@ -396,6 +519,7 @@ class Talk:
                     await self._emit('done', dict(status='interrupted'))
                 if self.channel in self.bot.store.state['channels']:
                     self.record.pop('process', None)
+                    self.record.pop('tail', None)
                     self.record['own'] = time.time()  # The CLI may write to its history when it ends.
                     self.bot.store.save()
             self._unlock()
@@ -902,14 +1026,16 @@ class Bot:
             return True
         return False
 
-    async def post(self, channel, content, *, components=(), embeds=(), files=None, silent=False, forever=False):
+    async def post(self, channel, content, *, components=(), embeds=(), files=None, silent=False, forever=False, receipt=None):
         body = dict(content=content, components=list(components), embeds=list(embeds), allowed_mentions=dict(parse=[]),
-                    flags=NO_PREVIEW | (SILENT if silent else 0), nonce=secrets.token_hex(12), enforce_nonce=True)
+                    flags=NO_PREVIEW | (SILENT if silent else 0), nonce=receipt['nonce'] if receipt else secrets.token_hex(12), enforce_nonce=True)
         if embeds:
             body['flags'] &= ~NO_PREVIEW
 
         async def delivered(began):
             for message in await self.rest.request('GET', f'/channels/{channel}/messages', query=dict(limit=20)):
+                if receipt and message.get('nonce') and message['nonce'] != receipt['nonce']:
+                    continue
                 if (str((message.get('author') or {}).get('id')) == self.user and sent_at(message['id']) > began - 5
                         and (message.get('content') or '').strip() == content.strip()
                         and len(message.get('attachments') or []) == len(files or ())
@@ -918,6 +1044,10 @@ class Bot:
                     return message
             return None
 
+        if receipt and time.time() - receipt['started'] > NONCE_VALID:
+            previous = await delivered(receipt['started'])
+            if previous:
+                return previous
         return await self.patiently(lambda: self.rest.request('POST', f'/channels/{channel}/messages', body, files=files), forever, delivered)
 
     async def reply(self, channel, content, silent=False):
@@ -1054,14 +1184,9 @@ class Bot:
                 self.store.save()
                 self.spawn(self.label(channel))
             talk = self.talks.get(channel)
-            if not (talk and (talk.driver or talk.opening.locked())) and current['updated'] > record.get('shown', record.get('used', 0)) + 5:
-                # An open terminal may be in the middle of a turn. Its work follows when it closes.
-                if not self.locked(record) and not any(terminals(ran, record['agent'], record['id'], record['project'], current['updated'], record.get('own', 0))):
-                    self.spawn(self.catch_up(channel))
+            if talk and not talk.driver and not talk.opening.locked():
+                self.spawn(self.check_computer(channel, record, ran, current['updated']))
         self.menu_changed()
-
-    def locked(self, record):
-        return ConversationFile(self.data_home, record['agent'], record['id']).locked()
 
     def used_elsewhere(self, record, closed=False, found=None):
         """Whether a terminal may have continued a conversation since Discord last showed it.
@@ -1073,7 +1198,7 @@ class Bot:
             return 'behind' in record or any(
                 item['agent'] == record['agent'] and item['conversation'] == record['id'] and item['known'] and not item['running']
                 and item['until'] >= record.get('shown', 0) for item in found)
-        if 'behind' in record:
+        if 'behind' in record or 'computer' in record or 'copies' in record:
             return True
         last = ConversationFile(self.data_home, record['agent'], record['id']).read()
         return last.get('holder') == 'terminal' and last.get('opened', 0) >= record.get('shown', 0) or any(
@@ -1510,29 +1635,190 @@ class Bot:
         channel, created = await self.open_channel(item['agent'], project, account, identity=item['id'],
                                                    title=item['name'] if item['titled'] else '')
         if created:
-            await self.show_history(channel, 0)
+            async with self.catching.setdefault(channel, asyncio.Lock()):
+                await self.show_history(channel, 0, opening=True)
         return channel
 
-    async def show_history(self, channel, skip, limit=20):
+    def computer_access(self, channel, record):
+        """A saved channel alone is never authority to follow a different project."""
+        if self.store.state['channels'].get(channel) is not record or not self.allowed(record['project']):
+            return False
+        agent, identity = record['agent'], record['id']
+        owner = ConversationFile(self.data_home, agent, identity).read()
+        return (owner.get('project', record['project']) == record['project']
+                and not displayed_claims(self.data_home, [(agent, identity)]))
+
+    def computer_owner(self, record, found):
+        """Exact launch/lock, or a project terminal which may have resumed this ID."""
+        agent, identity = record['agent'], record['id']
+        file = ConversationFile(self.data_home, agent, identity)
+        owner = file.read()
+        running = [item for item in found if item['agent'] == agent and item['running']]
+        exact = [item for item in running if item['conversation'] == identity]
+        if any(item['project'] != record['project'] for item in exact):
+            return 'uncertain'
+        if file.locked():
+            if owner.get('holder') == 'discord':
+                return None
+            return 'active' if owner.get('holder') == 'terminal' and owner.get('project') == record['project'] else 'uncertain'
+        if exact:
+            return 'active'
+        possible = [item for item in running if not item['conversation'] and item['project'] == record['project']]
+        if possible and owner.get('project') == record['project']:
+            return 'possible'
+        return None
+
+    async def drain_computer(self, channel, record):
+        """Acknowledge one durable post at a time, including after a lost reply."""
+        queue = record.get('copies', [])
+        while queue:
+            if not self.computer_access(channel, record):
+                raise DriverError('The conversation is no longer available here')
+            part = queue[0]
+            if 'started' not in part:
+                part.update(started=time.time(), nonce=secrets.token_hex(12))
+                self.store.save()
+            posted = await self.post(channel, part.get('content', ''), embeds=part.get('embeds', []),
+                                     components=part.get('components', []), silent=not part.get('question'),
+                                     receipt=part)
+            if 'activity' in part:
+                record['computer'] = dict(message=posted['id'], at=part['activity'])
+            queue.pop(0)
+            if not queue:
+                record.pop('copies', None)
+            self.store.save()
+
+    async def computer_status(self, channel, record, at=None):
+        card = record.get('computer')
+        if (not card and at is None) or (card and card['at'] == at):
+            return
+        words = f'💻 **Open on your computer** · Last activity <t:{at}:R>' if at is not None else '💻 Computer session ended.'
+        if card:
+            updated = await self.edit(channel, card['message'], words)
+            if not updated or at is None:
+                record.pop('computer')
+            else:
+                card['at'] = at
+            self.store.save()
+        if at is not None and 'computer' not in record:
+            record['copies'] = [dict(content=words, activity=at)]
+            await self.drain_computer(channel, record)
+
+    async def follow(self, channel, record, owner):
+        await self.drain_computer(channel, record)
+        page = await asyncio.to_thread(terminal_page, self.data_home, record['agent'], record['id'], record.get('tail'))
+        if not self.computer_access(channel, record):
+            return
+        talk = self.talks.get(channel)
+        if not talk or talk.driver or talk.opening.locked():
+            return
+        if not page:
+            if owner == 'active' and 'computer' not in record:
+                opened = ConversationFile(self.data_home, record['agent'], record['id']).read().get('opened')
+                await self.computer_status(channel, record, int(opened or record['used']))
+            return
+        changed = page['stamp'][3] / 1e9
+        since = record.get('shown', record.get('used', 0))
+        if owner == 'possible' and 'computer' not in record and changed <= max(since, record.get('own', 0)):
+            record['tail'] = dict(stamp=page['stamp'], offset=page['offset'])
+            return
+        await self.computer_status(channel, record, int(changed))
+        copies = []
+        seen = record.setdefault('mirrored', [])
+        known = {key[0] for key in seen + record.get('checkpoint', [])}
+        rows = []
+        for item in page['rows']:
+            if (page['appended'] or item['at'] >= since) and item['id'] not in known:
+                rows.append(item)
+                known.add(item['id'])
+        if rows:
+            if page['more']:
+                copies.append(dict(content=f'💻 **Continued on your computer:** (the last {len(rows)} messages)',
+                                   components=self.earlier(page)))
+            copies.extend(dict(embeds=[box]) for box in self.boxes(rows))
+            seen.extend(self.message_key(item) for item in rows)
+            del seen[:-50]
+        notified = record.setdefault('notified', [])
+        for call, questions in page['questions'].items():
+            if not isinstance(questions, list):
+                continue
+            for index, question in enumerate(questions):
+                key = digest(call, index)
+                words = question.get('question') if isinstance(question, dict) else None
+                if key not in notified and isinstance(words, str) and words.strip():
+                    copies.append(dict(question=True, content='❓ **Your assistant is waiting**\n' +
+                                       text.escape(redact(words, self.secrets))[:1600] +
+                                       '\nAnswer on your computer, or send a message here and choose **Take over**.'))
+                    notified.append(key)
+        del notified[:-100]
+        record.update(tail=dict(stamp=page['stamp'], offset=page['offset']), used=max(record.get('used', 0), changed))
+        if copies:
+            record['copies'] = copies
+        self.store.save()
+        await self.drain_computer(channel, record)
+
+    @staticmethod
+    def message_key(item):
+        # Native Codex list items can have generated IDs and share a turn
+        # timestamp. Keep ordered fingerprints too, one per delivered instance.
+        return [item.get('id'), digest(item['role'], item['text'][:3000])]
+
+    @staticmethod
+    def earlier(page):
+        if not page.get('more') or not page['rows']:
+            return []
+        first = page['rows'][0]
+        anchor = 'file-' + str(first['position']) if 'position' in first else 'item-' + digest(first.get('id'), first['at'], first['role'], first['text'][:3000])
+        return [row(button('Load earlier', 'earlier:' + anchor))]
+
+    async def page(self, record, skip=0, limit=20):
+        owner = self.computer_owner(record, launches(self.data_home / 'conversations'))
+        if owner or str(skip).startswith('file-'):
+            if owner == 'uncertain':
+                return dict(rows=[])
+            before = int(skip[5:]) if str(skip).startswith('file-') else None
+            return await asyncio.to_thread(terminal_page, self.data_home, record['agent'], record['id'], before=before) or dict(rows=[])
+        if str(skip).startswith('item-'):
+            # An offset alone moves every time another message arrives.
+            for offset in range(0, 5000, 50):
+                found = await self.history('messages', agent=record['agent'], id=record['id'], limit=50, skip=offset)
+                for index, item in enumerate(reversed(found['rows'])):
+                    if digest(item.get('id'), item['at'], item['role'], item['text'][:3000]) == skip[5:]:
+                        skip = offset + index + 1
+                        break
+                else:
+                    if found.get('more'):
+                        continue
+                    raise DriverError('The history changed. Use /history to reload it')
+                break
+            else:
+                raise DriverError('The history changed. Use /history to reload it')
+        return await self.history('messages', agent=record['agent'], id=record['id'], limit=limit, skip=int(skip))
+
+    async def show_history(self, channel, skip, limit=20, opening=False):
         record = self.store.state['channels'][channel]
-        found = await self.history('messages', agent=record['agent'], id=record['id'], limit=limit, skip=skip)
+        if not self.computer_access(channel, record):
+            raise DriverError('The conversation is no longer available here')
+        found = await self.page(record, skip, limit)
         rows = found['rows']
         if not skip:
             await self.post(channel, f'📂 **{text.escape(record.get("title") or "Untitled conversation")}**\n'
                             f'{text.escape(self.project_name(record["project"]))} · {AGENTS[record["agent"]]} ({record["account"]})\n'
                             + (f'The last {len(rows)} messages follow. Write below to continue.' if rows else 'No messages yet.'), silent=True,
-                            components=[row(button('Load earlier', f'earlier:{len(rows)}'))] if found.get('more') else [])
+                            components=self.earlier(found))
         await self.show_messages(channel, rows)
+        if opening:
+            record['checkpoint'] = [self.message_key(item) for item in rows]
+            self.store.save()
         return found
 
-    async def show_messages(self, channel, rows, posted=lambda at: None):
+    async def show_messages(self, channel, rows):
+        for box in self.boxes(rows):
+            await self.post(channel, '', embeds=[box], silent=True)
+
+    def boxes(self, rows):
         """Several short messages share one post, so that a revival stays quick."""
-        batch, last, speaker = '', 0, None
-
-        async def flush():
-            await self.post(channel, '', embeds=[copy_box(batch)], silent=True)
-            posted(last)
-
+        batch, speaker = '', None
         for item in rows:
             when = f' · <t:{int(item["at"])}:f>' if item.get('at') else ''
             body = text.convert(redact(item['text'], self.secrets))[0]
@@ -1541,13 +1827,12 @@ class Bot:
             entry = ('🧑 **You**' if item['role'] == 'user' else '🤖 **Assistant**') + when + '\n' + body
             follows = item['role'] == speaker  # One name for everything that someone says in a row.
             if batch and len(batch) + len(entry) > 3500:
-                await flush()
+                yield copy_box(batch)
                 batch = ''
             batch += ('\n\n' if batch else '') + (body if batch and follows else entry)
             speaker = item['role']
-            last = item.get('at') or last
         if batch:
-            await flush()
+            yield copy_box(batch)
 
     async def catch_up(self, channel, since=None, title='💻 **Continued on your computer:**'):
         """Show what was added since Discord last showed this conversation."""
@@ -1556,19 +1841,16 @@ class Bot:
 
     async def _catch_up(self, channel, since, title):
         record = self.store.state['channels'].get(channel)
-        if not record or not self.allowed(record['project']):
+        if not record or not self.computer_access(channel, record):
             return
         saved, now = since is not None, time.time()
         if not saved:
-            # Kept until everything is posted, so that an interruption neither repeats nor skips a message.
+            if self.computer_owner(record, launches(self.data_home / 'conversations')) in ('active', 'uncertain'):
+                return
+            await self.drain_computer(channel, record)
+            await self.computer_status(channel, record)
             record.setdefault('behind', record.get('shown', record.get('used', 0)))
-            since = record['behind'] + .001
-
-        def posted(at):
-            if not saved:
-                record['behind'] = max(record.get('behind', 0), at)
-            record['used'] = max(record.get('used', 0), at)
-            self.store.save()
+            since = record['behind']
 
         found = await self.history('messages', agent=record['agent'], id=record['id'], limit=20, **(dict(size=200000) if saved else {}))
         rows = [item for item in found['rows'] if item['at'] >= since]
@@ -1576,7 +1858,10 @@ class Bot:
         if saved:
             if self.used_elsewhere(record):  # Only the turn that began here is shown now. The rest follows.
                 prompts = [index for index, item in enumerate(rows) if item['role'] == 'user']
-                ends = max((item['at'] for item in (rows[:prompts[1]] if len(prompts) > 1 else rows)), default=0)
+                if len(prompts) > 1:
+                    rows = rows[:prompts[1]]
+                ends = max((item['at'] for item in rows), default=0)
+            record['checkpoint'] = [self.message_key(item) for item in rows if item['at'] == ends]
             # The reply to a prompt from here. Part of it may have been posted before the restart.
             before = '\n'.join(message.get('content') or '' for message in await self.rest.request(
                 'GET', f'/channels/{channel}/messages', query=dict(limit=50)))
@@ -1585,16 +1870,31 @@ class Bot:
                 await self.post(channel, title)
             for item in rows:
                 await self.reply(channel, item['text'], silent=True)
-        elif rows:
-            more = found.get('more') and len(rows) == len(found['rows'])
-            await self.post(channel, title + (f' (the last {len(rows)} messages)' if more else ''), silent=True,
-                            components=[row(button('Load earlier', f'earlier:{len(rows)}'))] if more else [])
-            await self.show_messages(channel, rows, posted)
-        if saved and 'behind' not in record:
+        else:
+            seen = record.get('mirrored', []).copy()
+            missing = []
+            for item in rows:
+                key = self.message_key(item)
+                match = next((old for old in seen if old[0] and old[0] == key[0]), None)
+                if not match and record['agent'] == 'codex':
+                    match = next((old for old in seen if old[1] == key[1]), None)
+                if match:
+                    seen.remove(match)
+                elif key not in record.get('checkpoint', []):
+                    missing.append(item)
+            if missing:
+                more = found.get('more') and len(missing) == len(found['rows'])
+                record['copies'] = [dict(content=title + (f' (the last {len(missing)} messages)' if more else ''),
+                                         components=self.earlier(found) if more else [])]
+                record['copies'].extend(dict(embeds=[box]) for box in self.boxes(missing))
+                record.setdefault('mirrored', []).extend(self.message_key(item) for item in missing)
+                await self.drain_computer(channel, record)
+            for name in ('behind', 'mirrored', 'tail'):
+                record.pop(name, None)
+            record['checkpoint'] = [self.message_key(item) for item in rows]
+            record['used'] = max([record.get('used', 0), *[item['at'] for item in rows]])
+        if not saved or 'behind' not in record:
             record['shown'] = max(record.get('shown', 0), ends)
-        if not saved:
-            record.pop('behind', None)
-            record['shown'] = max(record.get('shown', 0), now, *[item['at'] for item in rows])
         self.store.save()
 
     # Titles
@@ -2061,12 +2361,13 @@ class Bot:
         if not record:
             return
         await act.defer()
-        skip = int(value)
-        found = await self.history('messages', agent=record['agent'], id=record['id'], limit=20, skip=skip)
+        if not self.computer_access(act.channel, record):
+            raise DriverError('The conversation is no longer available here')
+        found = await self.page(record, value)
         await self.post(act.channel, f'📜 **Earlier messages** ({len(found["rows"])})', silent=True)
         await self.show_messages(act.channel, found['rows'])
         await act.reply('✅ Loaded.' if found['rows'] else 'There is nothing earlier.',
-                        [row(button('Load more', f'earlier:{skip + len(found["rows"])}'))] if found.get('more') else [])
+                        self.earlier(found))
 
     # Take over from the computer
 
@@ -2487,32 +2788,53 @@ class Bot:
                 self.log('removed a channel after a week without use')
                 await self.remove_channel(channel)
 
-    async def look_for_work(self):
-        """Show what was done on the computer soon after its terminal was closed."""
-        found = launches(self.data_home / 'conversations')
-        for channel, record in list(self.store.state['channels'].items()):
-            talk, (delay, again) = self.talks.get(channel), self.postponed.get(channel, (0, 0))
-            if not talk or talk.driver or talk.opening.locked() or not record.get('id') or time.monotonic() < again:
-                continue
-            if not self.used_elsewhere(record, True, found) or self.locked(record):
-                continue
-            try:
-                await self.catch_up(channel)
-            except (DriverError, DiscordError, RateLimited, Uncertain, ConnectionError, OSError) as error:
-                # Such as a conversation that was deleted on the computer. The others go on.
-                delay = min(max(delay * 2, 6 * LOOK), 3600)
-                self.postponed[channel] = delay, time.monotonic() + delay
-                self.log(f'work on the computer not shown yet: {type(error).__name__}')
-                continue
-            self.postponed.pop(channel, None)
-            self.spawn(self.refresh())  # Its time and title may have changed too.
+    async def check_computer(self, channel, record, found, updated=0):
+        talk = self.talks.get(channel)
+        delay, again = self.postponed.get(channel, (0, 0))
+        if not talk or talk.opening.locked() or not record.get('id') or time.monotonic() < again:
+            return
+        if talk.driver and 'copies' not in record and 'computer' not in record:
+            return
+        lock = self.catching.setdefault(channel, asyncio.Lock())
+        if lock.locked():
+            return
+        try:
+            async with lock:
+                if not self.computer_access(channel, record):
+                    return
+                if talk.driver:
+                    # A takeover may have succeeded while Discord was unavailable.
+                    await self.drain_computer(channel, record)
+                    await self.computer_status(channel, record)
+                    return
+                owner = self.computer_owner(record, found)
+                if owner:
+                    if owner != 'uncertain':
+                        await self.follow(channel, record, owner)
+                elif ('computer' in record or 'copies' in record or self.used_elsewhere(record, True, found)
+                      or updated > record.get('shown', record.get('used', 0)) + 5):
+                    await self._catch_up(channel, None, '💻 **Continued on your computer:**')
+        except (DriverError, DiscordError, RateLimited, Uncertain, ConnectionError, OSError) as error:
+            delay = min(max(delay * 2, 6 * LOOK), 3600)
+            self.postponed[channel] = delay, time.monotonic() + delay
+            self.log(f'work on the computer not shown yet: {type(error).__name__}')
+            return
+        self.postponed.pop(channel, None)
+
+    async def look_for_work(self, background=False):
+        """No slow channel holds up the next poll of the others."""
+        found = await asyncio.to_thread(launches, self.data_home / 'conversations')
+        jobs = [self.spawn(self.check_computer(channel, record, found))
+                for channel, record in self.store.state['channels'].items()]
+        if not background:
+            await asyncio.gather(*jobs)
 
     async def look_loop(self):
         await self.ready.wait()
         while True:
             await asyncio.sleep(LOOK)
             with contextlib.suppress(OSError):
-                await self.look_for_work()
+                await self.look_for_work(background=True)
 
     def activity(self):
         """(status, words) for the line under the bot's name. It never contains titles."""
