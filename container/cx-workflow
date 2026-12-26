@@ -1045,7 +1045,8 @@ function recordBashDenial(state, role, result) {
 function explainBlockedReview(state) {
   if (state.status !== 'blocked' || !state.active?.bashDenied) return;
   const hint = 'Claude could not run commands. Allow Bash in the Claude account settings or add the test with --check.';
-  state.error = hint + (state.error ? ' ' + state.error : '');
+  const reason = state.error || state.decisions;
+  state.error = hint + (reason ? ' ' + reason : '');
 }
 
 async function nativeTurn(state, role, context, signal, usage) {

@@ -5,6 +5,7 @@ delete process.env.CX_WORKFLOW_PROJECTION_DIR; delete process.env.CX_WORKFLOW_CO
 const assert = require('node:assert/strict');
 const {resolvePreset, requireIssueScope} = require('../container/cx-workflow-preset.cjs');
 const {validateBrief} = require('../container/cx-workflow');
+const {issueReport} = require('../container/cx-workflow-parent.cjs');
 const input = {repository: 'BenjaminHerrera/CX', issue: 33, title: 'CX-33: Add Issue Presets',
   baseBranch: 'main', base: 'a'.repeat(40), platform: process.env.CX_AGENT || 'codex', offline: true, docs: true};
 const plan = extra => resolvePreset({...input, ...extra});
@@ -219,17 +220,20 @@ async function scheduling() {
   const {recordBashDenial, explainBlockedReview} = require('../container/cx-workflow');
   for (const role of ['reviewer','coordinator','acceptance','implementer']) {
     for (const platform of ['claude','codex']) for (const tool_name of ['Bash','Read']) {
-      const state = {brief:{platform},active:{},status:'ready',decisions:'Original decision'};
-      recordBashDenial(state, role, {permission_denials:[{tool_name,tool_input:{command:'cat /private/path'}}]});
+      const question = 'Which validation should I run?';
+      const state = {brief:{platform},active:{},status:'ready',decisions:question};
+      recordBashDenial(state, role, {permission_denials:[{tool_name,tool_input:{command:'cat /private/path'}}],result:'raw worker output'});
       explainBlockedReview(state);
       assert.equal(state.error, undefined);
       state.status='blocked';
       explainBlockedReview(state);
       if (platform==='claude' && role!=='implementer' && tool_name==='Bash') {
-        assert.match(state.error,/Claude could not run commands.*Allow Bash.*Claude account settings.*--check/);
-        assert.doesNotMatch(JSON.stringify(state),/cat |private/);
+        const [message] = issueReport(state).decisionsNeeded;
+        assert.ok(message.includes(question), message);
+        assert.match(message,/Claude could not run commands.*Allow Bash.*Claude account settings.*--check/);
+        assert.doesNotMatch(JSON.stringify(state),/cat |private|raw worker output/);
       } else assert.equal(state.error,undefined);
-      assert.equal(state.decisions,'Original decision');
+      assert.equal(state.decisions,question);
     }
   }
 }
@@ -1033,7 +1037,6 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
     fs.rmSync(dir, {recursive: true, force: true});
   }
 }
-const {issueReport} = require('../container/cx-workflow-parent.cjs');
 const merged = issueReport({status:'completed',preset:{plan:{},rounds:2},
   report:'GitHub CI remains unverified',github:{merge:{commit:'b'.repeat(40)},
     snapshot:{checks:{successful:true,source:'actions',required:[{context:'CI'}]}}},
