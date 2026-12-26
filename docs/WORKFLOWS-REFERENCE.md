@@ -645,7 +645,9 @@ session's container, and its log is `batches/ID/consumer.log`.
 
 **Single issues of a batch.** `status`, `events`, `cancel`, `revise`, `recover`
 and `cleanup` work with the workflow ID. `pause`, `resume`, `revise --resume`
-and `recover --container-gone` do not.
+and `recover --container-gone` do not. After a restart, use the previous
+workflow ID with `status` or `events` to inspect the cancelled or failed run.
+Use the replacement workflow ID for controls.
 
 <a id="native-workers"></a>
 

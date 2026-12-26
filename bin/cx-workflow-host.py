@@ -469,6 +469,13 @@ def batch_command(workflow, operation):
     batch = record(root/'batches'/identity)
     selected = batch['identity']
     agent, account = selected['platform'], selected['account']
+    issue = child['brief']['github']['issue']
+    current = [item['issue'] for item in batch['plan'] if item.get('workflowId') == workflow]
+    # Restart replaces the plan's workflow ID. Retained terminal records are
+    # inspectable locally, but only the current ID can reach batch controls.
+    historical = (not current and operation in ('status', 'events')
+                  and child['status'] in ('cancelled', 'failed')
+                  and any(item['issue'] == issue and item.get('workflowId') for item in batch['plan']))
     if (batch['id'] != identity or agent not in ('codex', 'claude')
             or not re.fullmatch('[A-Za-z0-9][A-Za-z0-9._-]{0,63}', account or '')
             or selected['workflowContext'] != os.environ['CX_WORKFLOW_CONTEXT']
@@ -476,9 +483,10 @@ def batch_command(workflow, operation):
                    ('workflowContext', 'account', 'platform', 'selectedPlatform', 'authMode'))
             or batch['brief']['repository'] != child['brief']['repository']
             or batch['github']['repository'] != child['brief']['github']['repository']
-            or [item['issue'] for item in batch['plan'] if item.get('workflowId') == workflow]
-               != [child['brief']['github']['issue']]):
+            or (current != [issue] and not historical)):
         raise ValueError('Batch project, account or child mismatch')
+    if historical:
+        return []
     if operation == 'pause':
         raise ValueError('Cannot pause a single batch issue. Stop the batch service with docker stop CONTAINER '
                          'or Ctrl-C in the foreground. Continue with ' + resume_command(identity))
