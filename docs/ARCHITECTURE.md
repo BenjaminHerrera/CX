@@ -404,7 +404,10 @@ those pages, to skip copies when checking saved history.
 A full page of mirrored messages can still have deferred records before it,
 so saved history remains accessible through **Load earlier**. On exit or
 takeover, saved history fills gaps using message IDs and, for generated Codex
-IDs, one matching text fingerprint per delivered message. Several messages can share a turn timestamp.
+IDs, one matching text fingerprint per delivered message. When a channel opens
+during a terminal session, the bot queues the header, status and history together
+before posting. For Codex it reconciles the last 20 saved messages on exit or
+takeover, even if their turn started before the channel opened.
 
 **Handoffs.** For an exact host-selected conversation, `bin/cx_handoff.py`
 stages a private launch record under `data/conversations/`. The launcher

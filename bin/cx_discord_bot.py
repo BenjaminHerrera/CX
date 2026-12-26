@@ -1801,13 +1801,17 @@ class Bot:
                 record.pop('copies', None)
             self.store.save()
 
+    @staticmethod
+    def computer_words(at):
+        return f'💻 **Open on your computer** · Last activity <t:{at}:R>' if at is not None else '💻 Computer session ended.'
+
     async def computer_status(self, channel, record, at=None):
         card = record.get('computer')
         if (not card and at is None) or (card and card['at'] == at):
             return
         if card and at is not None and time.time() - card.get('edited', 0) < 60:
             return
-        words = f'💻 **Open on your computer** · Last activity <t:{at}:R>' if at is not None else '💻 Computer session ended.'
+        words = self.computer_words(at)
         if card:
             updated = await self.edit(channel, card['message'], words)
             if not updated or at is None:
@@ -1842,11 +1846,21 @@ class Bot:
             return
         await self.deliver_page(channel, record, page, since)
 
-    async def deliver_page(self, channel, record, page, since=None):
-        opening = since is None
+    async def deliver_page(self, channel, record, page, since=None, header=None):
+        opening = header is not None
         changed = page['stamp'][3] / 1e9
-        await self.computer_status(channel, record, int(changed))
         copies = []
+        if opening:
+            # Save the entire opening before the first POST, including the
+            # status. A failed header or status must not strand older rows.
+            copies.extend([header, dict(content=self.computer_words(int(changed)), activity=int(changed))])
+            if record['agent'] == 'codex':
+                # The saved page dates every item by turn start, which can
+                # predate this channel even for answers written after opening.
+                # Reconcile the full last page against the opening receipts.
+                record['behind'] = 0
+        else:
+            await self.computer_status(channel, record, int(changed))
         seen = record.setdefault('mirrored', [])
         known = {key[0] for key in seen + record.get('checkpoint', [])}
         notified = record.setdefault('notified', [])
@@ -2013,16 +2027,15 @@ class Bot:
         found = await self.page(record, skip, limit)
         rows = found['rows']
         if not skip:
-            await self.post(channel, f'📂 **{text.escape(record.get("title") or "Untitled conversation")}**\n'
-                            f'{text.escape(self.project_name(record["project"]))} · {AGENTS[record["agent"]]} ({record["account"]})\n'
-                            + (f'The last {len(rows)} messages follow. Write below to continue.' if rows else 'No messages yet.'), silent=True,
-                            components=self.earlier(found))
-        # A revived live conversation can already contain both a question
-        # and its spoken copy. Queue them together in their original order.
-        if (opening and found.get('questions') and self.computer_access(channel, record)
-                and self.computer_owner(record, launches(self.data_home / 'conversations')) == 'active'):
-            await self.deliver_page(channel, record, found)
-            return found
+            title = (f'📂 **{text.escape(record.get("title") or "Untitled conversation")}**\n'
+                     f'{text.escape(self.project_name(record["project"]))} · {AGENTS[record["agent"]]} ({record["account"]})\n'
+                     + (f'The last {len(rows)} messages follow. Write below to continue.' if rows else 'No messages yet.'))
+            header = dict(content=redact(title, self.secrets), components=self.earlier(found))
+            if (opening and 'stamp' in found and self.computer_access(channel, record)
+                    and self.computer_owner(record, launches(self.data_home / 'conversations')) == 'active'):
+                await self.deliver_page(channel, record, found, header=header)
+                return found
+            await self.post(channel, **header, silent=True)
         await self.show_messages(channel, rows)
         if opening:
             record['checkpoint'] = [self.message_key(item) for item in rows]

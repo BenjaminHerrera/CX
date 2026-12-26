@@ -2256,6 +2256,8 @@ else:
         await bot.look_for_work()
         self.tap(channel, 'Continued on your computer', 'Load earlier')
         await self.until(lambda: 'prompt 0.' in str(self.discord.texts(channel)))
+        # Discord can show the box before the bot releases the paging lock.
+        await self.until(lambda: not bot.catching[channel].locked())
         launch = next(item for item in conversation.launches(self.data / 'conversations') if item['conversation'] == self.ONE)
         self.launch(launch['pid'], launch['started'], int(time.time()), conversation=self.ONE)
         terminal.release()
@@ -2441,6 +2443,63 @@ else:
             module.datetime.timezone.utc).isoformat(), payload=payload)) + '\n' for payload in (
                 dict(type='function_call', name='request_user_input_async', call_id='ask', arguments=args),
                 dict(type='function_call_output', call_id='ask', output='{"accepted":true}')))
+
+    async def test_revive_codex_exit_during_opening_turn(self):
+        bot = await self.begin()
+        channel, path, terminal = await self.computer_channel(bot, 'codex', self.TWO)
+        await bot.forget(channel)
+        at = int(time.time()) - 30
+        path.write_text(json.dumps(dict(type='session_meta', payload=dict(id=self.TWO))) + '\n' +
+                        self.codex_item('UserMessage', 'start', 'begin work') +
+                        self.codex_item('AgentMessage', 'note', 'checking files', phase='commentary'))
+        item = dict(agent='codex', id=self.TWO, name='Desk', titled=True)
+        channel = await bot.revive(item, str(self.project), 'work')
+        with path.open('a') as stream:
+            stream.write(self.codex_item('AgentMessage', 'done', 'finished work', phase='final_answer'))
+        launch = next(item for item in conversation.launches(self.data / 'conversations') if item['conversation'] == self.TWO)
+        self.launch(launch['pid'], launch['started'], int(time.time()), agent='codex', conversation=self.TWO)
+        terminal.release()
+        (self.home / 'messages.json').write_text(json.dumps([
+            dict(id='1', role='user', text='begin work', at=at),
+            dict(id='2', role='assistant', text='checking files', at=at),
+            dict(id='3', role='assistant', text='finished work', at=at)]))
+        for _ in range(3):
+            await self.poll_computer(bot)
+        words = '\n'.join(self.discord.texts(channel))
+        for phrase in ('begin work', 'checking files', 'finished work', 'Computer session ended'):
+            self.assertEqual(words.count(phrase), 1, words)
+
+    async def test_revive_live_history_after_outage(self):
+        bot = await self.begin()
+        for agent, identity in (('claude', self.ONE), ('codex', self.TWO)):
+            with self.subTest(agent=agent):
+                channel, path, _ = await self.computer_channel(bot, agent, identity)
+                await bot.forget(channel)
+                if agent == 'codex':
+                    path.write_text(json.dumps(dict(type='session_meta', payload=dict(id=identity))) + '\n' +
+                                    self.codex_item('UserMessage', 'start', 'begin work') +
+                                    self.codex_item('AgentMessage', 'done', 'finished work', phase='final_answer'))
+                else:
+                    path.write_text(self.claude_record('start', 'begin work') +
+                                    self.claude_record('done', 'finished work', 'assistant'))
+                original = bot.post
+
+                async def offline(*args, **kwargs):
+                    if kwargs.get('embeds'):
+                        raise ConnectionError('offline')
+                    return await original(*args, **kwargs)
+
+                item = dict(agent=agent, id=identity, name='Desk', titled=True)
+                with mock.patch.object(bot, 'post', offline), self.assertRaises(ConnectionError):
+                    await bot.revive(item, str(self.project), 'work')
+                channel = next(key for key, record in bot.store.state['channels'].items() if record['id'] == identity)
+                await self.end(bot, crash=True)
+                bot = await self.begin()
+                for _ in range(3):
+                    await self.poll_computer(bot)
+                words = '\n'.join(self.discord.texts(channel))
+                for phrase in ('The last 2 messages', 'begin work', 'finished work', 'Open on your computer'):
+                    self.assertEqual(words.count(phrase), 1, words)
 
     async def test_revive_codex_open_question(self):
         bot = await self.begin()
