@@ -1257,6 +1257,8 @@ class Menu(Case):
 
 
 class Handover(Case):
+    """Terminals, the computer and workflows."""
+
     def binding(self, agent, identity):
         path = self.data / 'conversations'
         path.mkdir(mode=0o700, exist_ok=True)
@@ -2069,9 +2071,6 @@ else:
             scratch.restore(scratch.HEADER.pack(10, 0) + b'../outside', target)
         with mock.patch.object(scratch, 'LIMIT', 1), self.assertRaises(ValueError):
             scratch.snapshot(source)
-
-
-    """Terminals, the computer and workflows."""
 
     async def test_new_terminal_conversations_find_their_project(self):
         now = time.time()

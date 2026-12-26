@@ -8,25 +8,18 @@
 
 ### ✨ New
 
-- Switch a Claude Code or Codex conversation to Discord and press **Enter**
-  in the original terminal to take it back. Keep the terminal open to retain
-  SSH, its mounted folder, allocation and remote command IDs. If the assistant
-  fails to resume, press **Enter** to retry with the same connection.
-  A new computer command can add folders and files alongside saved mounts
-  and set or replace the GitHub token file for both devices.
-- CX carries supported settings, permission limits and up to 256 MiB of scratch
-  files. Codex keeps the selected working directory, additional writable
-  directories, live web search and local provider selection.
-  Claude sessions started with CX defaults can return to those permissions
-  after a plan. CX reports the obsolete Codex `tools.web_search` option
-  without blocking a switch.
-  Conversations using the legacy Codex `untrusted` approval policy stay on
-  Discord when the interactive CLI cannot enforce it.
-  The takeover card explains what stops and offers a choice when the
-  connection is unavailable. Interrupted messages show their delivery status.
+- **Switch between computer and phone without losing your place.** Tap **Take over**
+  in Discord, and press **Enter** in the terminal to take the conversation back. The
+  SSH connection, the remote shell and commands that still run stay the same while the
+  terminal is open. See [Switch between Phone and Computer](docs/DISCORD.md#switch-between-phone-and-computer).
+- Added folders, the GitHub token file, your settings and files in `/tmp` (up to 256 MiB)
+  come along. A switch never gives the assistant more permissions. If something cannot
+  come along, CX names it or asks first.
 
-### 🛠️ Fixed
+### 🐛 Fixed
 
+- Codex conversations resume again with folders from `--add-dir`. Codex 0.180.0 ended
+  them right after the start.
 - CX asks before Claude opens each external `--add-dir` folder. It remembers
   only yes, keeps trust records separate and recognizes more Claude task options.
 - Restart an issue even after renaming it. CX keeps the original branch name,
