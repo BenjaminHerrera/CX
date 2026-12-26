@@ -328,6 +328,7 @@ class Bridge:
         self.host, self.directory, self.launcher = host, directory, launcher
         self.remote = self.local = None
         self.phone = self.binding = self.returning = self.handoff_warning = None
+        self.returned = None
         self.focus = 'remote'
         self.ready = False
         self.pending = None
@@ -717,6 +718,8 @@ class Bridge:
             except OSError:
                 self.binding = None
                 self.handoff_warning = 'The assistant is running. Phone handoff is unavailable.'
+        # Associate retry with this exact child, never an unrelated Sessions launch.
+        self.returned = (item, self.phone) if self.phone else None
         self.phone = None
         return item
 
@@ -1406,10 +1409,20 @@ class Bridge:
                             self.terminal.display.paint(force=True)
                             self.result = item[1].wait()
                             self.local = None
+                            returned, self.returned = self.returned, None
                             parked = self.park()
                             if self.menu:
                                 self.menu.release()
                                 if parked:
+                                    continue
+                                if self.result and returned and returned[0] is item:
+                                    # The launcher may already have published a fresh
+                                    # generation. Retry through the normal release,
+                                    # lock and policy checks, never the original task.
+                                    self.phone = returned[1]
+                                    self.menu.queued = None
+                                    self.notice(f'Assistant return failed (exit {self.result}). '
+                                                'Terminal retained. Press Enter to retry or Ctrl-] q to quit.')
                                     continue
                                 if self.menu.handoff(self.result):
                                     continue

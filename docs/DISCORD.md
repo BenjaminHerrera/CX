@@ -194,7 +194,10 @@ and nothing is missing, write in the channel to continue directly.
   command can finish during the switch. Poll its ID instead of starting it again.
 - **Phone to computer.** Press **Enter** on the PHONE screen. CX releases idle
   conversations and pending questions. If work is active, wait or use **Stop**
-  on the phone first. You can also open the channel description's command on
+  on the phone first. If the assistant exits with an error on return, CX shows
+  its exit status and keeps the terminal and connection open. Press **Enter**
+  to retry the return. CX does not repeat your last message or remote command.
+  You can also open the channel description's command on
   your computer. Starting another SSH terminal requires a new login.
 - **Missing connection.** A closed, disconnected, older or unidentified terminal
   cannot share its shell. The card offers **Take over** without that state or
@@ -214,7 +217,9 @@ warns you. The token stays out of the continuation command. On a switch the
 assistant receives a system notice separate from your message.
 
 Codex can carry its model, profile, reasoning effort, sandbox, approval policy
-and supported configuration overrides such as `model_provider`. Claude Code can
+and supported configuration overrides such as `model_provider`. When resuming,
+CX includes added folders alongside your `sandbox_workspace_write.writable_roots`
+using their container paths. The sandbox mode stays in effect. Claude Code can
 carry its model, fallback model, effort and permission mode. CX uses the last
 recorded value for each setting in Codex turn contexts or Claude main conversation
 records, even when a long tool response follows. Claude side conversations

@@ -510,7 +510,13 @@ exec /bin/sh -c "${@: -1}"
 from pathlib import Path
 candidate = Path(os.environ['CX_HANDOFF_CANDIDATE'])
 candidate.replace(candidate.with_suffix('.handoff'))
-print('RESUMED' if 'switched to computer' in str(sys.argv) else 'ORIGINAL', flush=True)
+if 'switched to computer' in str(sys.argv):
+    if not candidate.parent.joinpath('attempted').exists():
+        candidate.parent.joinpath('attempted').touch()
+        sys.exit(2)
+    print('RESUMED', flush=True)
+else:
+    print('ORIGINAL', flush=True)
 input()
 """)
         launcher.chmod(0o755)
@@ -544,6 +550,10 @@ input()
                 until(b'PHONE')
                 self.assertTrue(state.live())
                 os.write(master, b'\r')
+                if not i:
+                    until(b'exit 2')
+                    self.assertIsNone(process.poll())
+                    os.write(master, b'\r')
                 until(b'RESUMED')
             os.write(master, b'\x1dq')
             process.wait(timeout=5)

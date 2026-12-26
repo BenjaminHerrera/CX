@@ -10,7 +10,8 @@
 
 - Switch a Claude Code or Codex conversation to Discord and press **Enter**
   in the original terminal to take it back. Keep the terminal open to retain
-  SSH, its mounted folder, allocation and remote command IDs.
+  SSH, its mounted folder, allocation and remote command IDs. If the assistant
+  fails to resume, press **Enter** to retry with the same connection.
   A new computer command can add folders and files alongside saved mounts
   and set or replace the GitHub token file for both devices.
 - CX carries supported settings, permission limits and up to 256 MiB of scratch

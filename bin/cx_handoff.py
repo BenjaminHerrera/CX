@@ -28,6 +28,7 @@ CLAUDE = {'--model', '--effort', '--permission-mode', '--settings', '--setting-s
           '--allowedTools', '--disallowedTools', '--tools', '--fallback-model', '--max-turns', '--max-budget-usd',
           '--plugin-dir', '--add-dir', '--agent', '--mcp-config'}
 CLAUDE_LISTS = {'--allowedTools', '--disallowedTools', '--tools', '--mcp-config', '--add-dir'}
+WRITABLE_ROOTS = 'sandbox_workspace_write.writable_roots'
 CONFIG = re.compile(
     r'(?:model|model_provider|model_reasoning_effort|model_reasoning_summary|model_context_window|'
     r'model_auto_compact_token_limit|approval_policy|sandbox_mode|model_verbosity|service_tier|'
@@ -112,6 +113,14 @@ def options(args, agent, project):
                     flags.append(['unsupported', key])
                 else:
                     flags.append([key, values])
+            elif key == '--config' and value.partition('=')[0].strip() == WRITABLE_ROOTS:
+                try:
+                    roots = tomllib.loads('paths=' + value.partition('=')[2])['paths']
+                    if not isinstance(roots, list) or not all(isinstance(path, str) and redact(path) == path for path in roots):
+                        raise ValueError
+                    flags.append([key, WRITABLE_ROOTS + '=' + json.dumps(roots, ensure_ascii=False)])
+                except ValueError:
+                    flags.append(['unsupported', '--config ' + WRITABLE_ROOTS])
             elif key == '--config' and not CONFIG.fullmatch(value):
                 name = value.partition('=')[0].strip()
                 label = name if re.fullmatch(r'[a-zA-Z][a-zA-Z0-9_.-]{0,80}', name) else ''
@@ -398,7 +407,11 @@ class Handoff:
         cwd = Path('/workspace') / switches.get('--cd', '.')
         roots = [str(cwd / v) for k, v in flags if k == '--add-dir']
         if roots:
-            result.append(['--config', 'sandbox_workspace_write.writable_roots=' + json.dumps(roots, ensure_ascii=False)])
+            configured = [v for k, v in result if k == '--config' and v.startswith(WRITABLE_ROOTS + '=')]
+            if configured:
+                roots = json.loads(configured[-1].partition('=')[2]) + roots
+                result = [[k, v] for k, v in result if k != '--config' or v not in configured]
+            result.append(['--config', WRITABLE_ROOTS + '=' + json.dumps(roots, ensure_ascii=False)])
         if '--search' in switches:
             result.append(['--config', 'web_search="live"'])
         if '--oss' in switches:
@@ -445,7 +458,11 @@ class Handoff:
                 field = key if child is None else key + '.' + child
                 # Apply the same allowlist as explicit -c settings. Report
                 # missing fields by name only, and block unsafe omissions.
-                argument = json.dumps(item) if isinstance(item, (bool, str, int)) else '[]'
+                if field == WRITABLE_ROOTS:
+                    argument = json.dumps(item, ensure_ascii=False) if isinstance(item, list) and all(
+                        isinstance(path, str) for path in item) else 'false'
+                else:
+                    argument = json.dumps(item) if isinstance(item, (bool, str, int)) else '[]'
                 _, parsed = options(['--', '--config', field + '=' + argument], 'codex', root)
                 for flag, setting in parsed:
                     if flag in ('missing', 'unsupported'):
@@ -602,6 +619,8 @@ def terminal_launch(bridge, args, env):
     ssh = {k: env[k] for k in SSH_KEYS if k in env and k != 'CX_SSH_INSTRUCTIONS'} if connect else {}
     old = state.data
     warning = ''
+    if bridge.phone and not old:
+        raise ValueError('Cannot restore the exact phone launch.')
     if old.get('connect') and not connect:
         warning = 'SSH is missing. Reopen with ' + state.command()
     last = ConversationFile(menu.data_home, agent, identity).read()

@@ -53,7 +53,7 @@ try {
   }
   // Some supported options are hidden from native help. Keep explicit arities
   // for these; an unknown option fails visibly rather than bypassing the check.
-  for (const flag of ['--max-turns', '--system-prompt-file', '--append-system-prompt-file']) {
+  for (const flag of ['--max-turns', '--permission-prompt-tool', '--system-prompt-file', '--append-system-prompt-file']) {
     if (!options.has(flag)) options.set(flag, {takesValue: true});
   }
   if (!options.has('--settings') || !options.has('--mcp-config')) {

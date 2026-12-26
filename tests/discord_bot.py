@@ -1675,14 +1675,15 @@ class Handover(Case):
         state, _ = self.binding('codex', self.ONE)
         state.data['connect'] = []
         driver = DRIVERS['codex']('cx', self.project, 'work', mock.AsyncMock(), identity=self.ONE, environment={})
-        args = ['--add-dir', 'relative', '-Cmain/sub', '--add-dir=/workspace/extra', '-sworkspace-write']
+        args = ['-c', 'sandbox_workspace_write.writable_roots=["/owner"]',
+                '--add-dir', 'relative', '-Cmain/sub', '--add-dir=/workspace/extra', '-sworkspace-write']
         mounts, state.data['flags'] = handoff.options(['--add-dir', '.', '--', *args], 'codex', self.project)
         self.assertEqual(mounts, [['--add-dir', str(self.project)]])
         self.assertEqual(handoff.configure(driver, state, False), [])
         self.assertEqual(driver.extra, ['--add-file', str(self.project / 'file'), '--add-dir', str(self.project)])
         self.assertNotIn('--cd', driver.options)
         self.assertNotIn('--add-dir', driver.options)
-        self.assertIn('sandbox_workspace_write.writable_roots=["/workspace/main/sub/relative", "/workspace/extra"]',
+        self.assertIn('sandbox_workspace_write.writable_roots=["/owner", "/workspace/main/sub/relative", "/workspace/extra"]',
                       driver.options)
         with mock.patch.object(driver, 'rpc', return_value=dict(thread=dict(id=self.ONE))) as rpc, \
                 mock.patch.object(driver, 'send'):
@@ -1793,7 +1794,7 @@ class Handover(Case):
             self.assertEqual(handoff.native_args(flags), options)
             self.assertIn(['missing', '--display-only'], flags)
             self.assertNotIn(SECRET, str(flags))
-        _, flags = handoff.options(['--', '--config', 'sandbox_workspace_write.writable_roots=["/other"]'], 'codex', self.project)
+        _, flags = handoff.options(['--', '--config', 'sandbox_workspace_write.writable_roots=[123]'], 'codex', self.project)
         self.assertIn(['unsupported', '--config sandbox_workspace_write.writable_roots'], flags)
         state, _ = self.binding('claude', self.ONE)
         state.data['mounts'] = [['--add-dir', str(self.project / name)] for name in ('analysis', 'reports')]
@@ -1843,6 +1844,58 @@ class Handover(Case):
             self.assertNotIn('CX_SSH_BRIDGE_DIR', env)
             self.assertIn('Missing: scratch files', env['CX_SSH_INSTRUCTIONS'])
             self.assertTrue(self.find(channel, handoff.SCRATCH_WARNING))
+
+    async def test_claude_phone_and_return_validate_with_ssh_mcp(self):
+        state, bridge = self.binding('claude', self.ONE)
+        state.data['ssh']['CX_SSH_MCP'] = '1'
+        handoff.save(state.path, state.data)
+        driver = conversation.ClaudeDriver('cx', self.project, 'work', None, identity=self.ONE, environment={})
+        handoff.configure(driver, state, True)
+        bridge.phone = state
+        env = dict(CX_ACCOUNT='work', **state.data['ssh'])
+        returned = handoff.terminal_launch(bridge, bridge.launcher, env)
+        # Claude 2.1.358 accepts --permission-prompt-tool but omits it from help.
+        with tempfile.TemporaryDirectory(dir=ROOT) as folder:
+            binary = Path(folder) / 'claude'
+            binary.write_text(f'#!{sys.executable}\n' + """import json, sys
+if sys.argv[1:] == ['--help']:
+    print('''  -p, --print
+  --settings <file>
+  --mcp-config <configs...>
+  --append-system-prompt <text>
+  --system-prompt-snapshot <mode>
+  --output-format <format>
+  --input-format <format>
+  --verbose
+  --resume [id]
+  --permission-mode <mode>
+  --effort <level>
+  --add-dir <directories...>''')
+else:
+    print(json.dumps(sys.argv[1:]))
+""")
+            binary.chmod(0o755)
+            if os.getuid() == 0:
+                uid = Path(folder) / 'id'
+                uid.write_text('#!/bin/sh\necho 1000\n')
+                uid.chmod(0o755)
+            for phone, args, environment in (
+                    (True, driver.options + driver.arguments(), driver.environment),
+                    (False, returned[returned.index('--') + 1:], env)):
+                result = await asyncio.to_thread(
+                    subprocess.run, ['bash', ROOT / 'container/cx-agent', '--cx-session', '--', *args],
+                    cwd=self.project, capture_output=True, text=True, timeout=10,
+                    env=dict(environment, CX_AGENT='claude', PATH=folder + ':' + os.environ['PATH'],
+                             HOME=str(self.home), CLAUDE_CONFIG_DIR=str(self.data), CX_PROJECT_ROOT=str(self.project),
+                             CX_GUIDANCE_FILE=str(ROOT / 'container/cx-guidance.txt'), CX_SSH_SOCKET='/cx-ssh/bridge.sock'))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                native = json.loads(result.stdout)
+                self.assertIn('cx_ssh', native[native.index('--mcp-config') + 1])
+                self.assertEqual(native[native.index('--resume') + 1], self.ONE)
+                self.assertEqual(native[native.index('--permission-mode') + 1], 'plan')
+                self.assertNotIn('--dangerously-skip-permissions', native)
+                if phone:
+                    self.assertEqual(native[native.index('--permission-prompt-tool') + 1], 'stdio')
 
     async def test_exact_terminal_survives_repeated_transfers(self):
         self.rows(dict(id=self.ONE, name='Shared'))
