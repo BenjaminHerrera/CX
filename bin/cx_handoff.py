@@ -40,6 +40,19 @@ LIMITING = {'--agents', '--system-prompt', '--append-system-prompt', '--system-p
             '--remote', '--cloud', '--worktree', '--permissions', '--permission-profile'}
 
 
+class UnsupportedApproval(ValueError):
+    """The RPC supports a policy that the interactive CLI cannot enforce."""
+
+
+APPROVAL_WARNING = ('Codex cannot resume on the computer with the untrusted approval policy. '
+                    'Continue in Discord. CX has kept your restrictions.')
+
+
+def check_terminal_policy(flags):
+    if dict(flags).get('--ask-for-approval') == 'untrusted':
+        raise UnsupportedApproval(APPROVAL_WARNING)
+
+
 def native_args(flags):
     result = []
     for flag, value in flags:
@@ -541,6 +554,7 @@ def terminal_launch(bridge, args, env):
         if any(key == 'unsupported' and value.startswith('--profile') for key, value in profile):
             raise ValueError('Restore the original configuration on the computer.')
         flags = settings(agent, flags, history(menu.data_home, agent, identity), profile)
+        check_terminal_policy(profile + flags)
         if not any(key == 'unsupported' for key, _ in flags):
             guidance(agent, overrides, env, note('computer', bool(connect), []))
             native = native_args(flags)
@@ -561,6 +575,7 @@ def terminal_launch(bridge, args, env):
             raise ValueError('Restore the original configuration on the computer.')
         launch_flags = settings(agent, old['flags'], restrictions, profile)
         flags = settings(agent, launch_flags, history(menu.data_home, agent, identity), profile)
+        check_terminal_policy(profile + flags)
         extra, missing = state.resources(env)
         if old.get('connect') and not connect:
             missing.append('SSH')

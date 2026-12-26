@@ -1446,6 +1446,7 @@ class Handover(Case):
         profile = self.data / 'profiles/codex/work/home/owner.config.toml'
         for content, sandbox, approval in [
                 ('model="selected"', 'workspace-write', 'on-request'),
+                ('sandbox_mode="read-only"', 'read-only', 'on-request'),
                 ('sandbox_mode="read-only"\napproval_policy="untrusted"', 'read-only', 'untrusted')]:
             profile.write_text(content)
             driver = DRIVERS['codex']('cx', self.project, 'work', None, identity=self.ONE, environment={})
@@ -1454,14 +1455,48 @@ class Handover(Case):
             self.assertIn('sandbox_mode=' + json.dumps(sandbox), driver.options)
             if approval == 'on-request':
                 self.assertIn('approval_policy="on-request"', driver.options)
+            if approval == 'untrusted':
+                with self.assertRaises(handoff.UnsupportedApproval):
+                    handoff.terminal_launch(bridge, bridge.launcher, dict(CX_ACCOUNT='work'))
+                continue
             args = handoff.terminal_launch(bridge, bridge.launcher, dict(CX_ACCOUNT='work'))
             self.assertIn('--profile', args)
             if sandbox == 'read-only':
                 self.assertNotIn('workspace-write', args)
-                self.assertNotIn('on-request', args)
             else:
                 self.assertIn(sandbox, args)
-                self.assertIn(approval, args)
+            self.assertIn(approval, args)
+
+    async def test_codex_legacy_approval_blocks_only_unsupported_returns(self):
+        state, bridge = self.binding('codex', self.ONE)
+        state.data.update(flags=[['--sandbox', 'read-only']], phone=True)
+        handoff.save(state.path, state.data)
+        bridge.launcher = ['cx', str(self.project), '--', 'resume', self.ONE]
+        path = self.data / 'history/codex/sessions/2026/12/24' / f'rollout-{self.ONE}.jsonl'
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps(dict(type='turn_context', payload=dict(approval_policy='untrusted'))))
+        driver = DRIVERS['codex']('cx', self.project, 'work', None, identity=self.ONE, environment={})
+        handoff.configure(driver, state, False)
+        self.assertEqual(driver.policy['approvalPolicy'], 'untrusted')
+        for saved in (True, False):
+            if not saved:
+                state.path.unlink()
+                lock = ConversationFile(self.data, 'codex', self.ONE)
+                lock.acquire('discord', self.project, 'work')
+                lock.release()
+            env = dict(CX_ACCOUNT='work')
+            with self.assertRaisesRegex(handoff.UnsupportedApproval, 'untrusted'):
+                handoff.terminal_launch(bridge, bridge.launcher, env)
+            self.assertNotIn('CX_HANDOFF_CANDIDATE', env)
+        with path.open('a') as output:
+            output.write('\n' + json.dumps(dict(type='turn_context', payload=dict(approval_policy='on-request'))))
+        args = handoff.terminal_launch(bridge, bridge.launcher, dict(CX_ACCOUNT='work'))
+        self.assertEqual(args[args.index('--ask-for-approval') + 1], 'on-request')
+        if os.environ.get('CX_NATIVE_HISTORY') == '1':
+            result = await asyncio.to_thread(subprocess.run, [os.environ.get('CX_NATIVE_CODEX', 'codex'),
+                *args[args.index('--') + 1:]], cwd=self.project, stdin=subprocess.DEVNULL, capture_output=True,
+                timeout=10, env=dict(PATH=os.environ['PATH'], HOME=str(self.home), CODEX_HOME=str(self.home)))
+            self.assertIn(b'stdin is not a terminal', result.stderr)
 
     @contextlib.asynccontextmanager
     async def codex_server(self, driver, home):

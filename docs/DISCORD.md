@@ -220,6 +220,11 @@ recorded value for each setting in Codex turn contexts or Claude main conversati
 records, even when a long tool response follows. Claude side conversations
 do not change your settings.
 
+Codex 0.180 supports the legacy `untrusted` approval policy through the
+Discord app server, but its interactive CLI rejects it. If this policy applies,
+pressing **Enter** leaves the conversation on Discord and shows a warning
+on the computer. CX will not substitute a less restrictive policy.
+
 Codex keeps the working directory selected with `--cd` or `-C` and the
 additional writable directories selected with `--add-dir` after the CX
 `--` separator. These paths refer to locations inside the container.

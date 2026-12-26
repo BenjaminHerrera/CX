@@ -12,6 +12,8 @@
 - CX carries supported settings, permission limits and up to 256 MiB of scratch
   files. Codex keeps the selected working directory, additional writable
   directories, live web search and local provider selection.
+  Conversations using the legacy Codex `untrusted` approval policy stay on
+  Discord when the interactive CLI cannot enforce it.
   The takeover card explains what stops and offers a choice when the
   connection is unavailable. Interrupted messages show their delivery status.
 

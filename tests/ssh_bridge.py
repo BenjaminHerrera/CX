@@ -255,6 +255,26 @@ exec /bin/sh -c "${@: -1}"
             self.assertTrue(bridge.park())
             self.assertTrue(state.path.is_file())
 
+    def test_legacy_approval_keeps_phone_and_connection_before_release(self):
+        self.park_phone()
+        bridge = self.bridge
+        original = bridge.remote
+        state = bridge.phone
+        path = self.home / 'history/codex/sessions/2026/12/24' / f"rollout-{state.key['id']}.jsonl"
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps(dict(type='turn_context', payload=dict(approval_policy='untrusted'))))
+        bridge.notice = Mock()
+        bridge.start_local = Mock()
+        bridge.request_return()
+        bridge.returning.wait(timeout=5)
+        bridge.poll_return()
+        bridge.notice.assert_called_once_with(module.APPROVAL_WARNING)
+        bridge.start_local.assert_not_called()
+        self.assertIs(bridge.phone, state)
+        self.assertIs(bridge.remote, original)
+        self.assertTrue(state.ack.exists())
+        self.assertTrue(state.marker.exists())
+
     def test_phone_switch_during_tracked_command(self):
         bridge = self.bridge
         key = str(module.uuid.uuid4())

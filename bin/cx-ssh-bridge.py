@@ -25,7 +25,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from cx_screen import SessionDisplay
 from cx_agent import ssh_overrides
-from cx_handoff import terminal_launch, ConversationFile, save
+from cx_handoff import APPROVAL_WARNING, UnsupportedApproval, terminal_launch, ConversationFile, save
 from cx_sessions import SessionMenu
 from cx_help import HelpMenu
 
@@ -697,12 +697,15 @@ class Bridge:
         self.binding = None
         try:
             args = terminal_launch(self, args, env)
-        except Exception:
+        except Exception as error:
             # All entry points, including automatic shell setup and menu startup,
             # must fail closed without taking down the authenticated supervisor.
             self.binding = None
             if self.menu:
                 self.menu.release()
+            if isinstance(error, UnsupportedApproval):
+                self.handoff_warning = APPROVAL_WARNING
+                return None
             self.handoff_warning = ('Cannot verify the saved launch options. The assistant was not started. '
                                     'The terminal is retained. Retry from Sessions or press Enter on PHONE.')
             return None
@@ -755,7 +758,8 @@ class Bridge:
             return
         key = self.phone.key
         self.returning = subprocess.Popen([sys.executable, '-B', str(Path(__file__).with_name('cx-discord.py')),
-                                          'release', str(self.phone.home), key['agent'], key['id']],
+                                          'release', str(self.phone.home), key['agent'], key['id'],
+                                          key['project'], key['account']],
                                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def poll_return(self):
@@ -763,6 +767,9 @@ class Bridge:
             return
         status, self.returning = self.returning.returncode, None
         key = self.phone.key
+        if status == 4:
+            self.notice(APPROVAL_WARNING)
+            return
         if status not in (0, 3) or ConversationFile(self.phone.home, key['agent'], key['id']).locked():
             self.notice('Discord is still working. Wait or stop it there, then press Enter.')
             return
