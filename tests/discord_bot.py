@@ -2803,10 +2803,11 @@ else:
         self.assertNotIn('answer', str(self.discord.texts(channel)))
         self.assertNotIn('prompt 4.', str(self.discord.texts(channel)))
         earlier = self.discord.buttons(self.find(channel, 'last 20 messages'))[0]['custom_id']
-        before = self.lines('history')
+        reads = lambda: [item for item in self.lines('history') if item['op'] == 'messages']  # The menu lists on its own.
+        before = reads()
         with mock.patch.object(module, 'native_line', side_effect=AssertionError('unchanged history was read')):
             await bot.look_for_work()
-        self.assertEqual(self.lines('history'), before)
+        self.assertEqual(reads(), before)
         with path.open('a') as stream:
             stream.write('\n' + self.codex_ask() + self.codex_item('AgentMessage', 'ask', 'Proceed?'))
         original = bot.post
@@ -2832,6 +2833,8 @@ else:
         self.assertEqual(live.count('answer'), 1)
         self.discord.press(channel, earlier)
         await self.until(lambda: 'prompt 0.' in str(self.discord.texts(channel)))
+        # The button holds the channel until its reply is out, and a check skips a busy channel.
+        await self.until(lambda: not any(lock.locked() for lock in bot.catching.values()))
         # The post can be visible while Load earlier still holds the lock.
         await self.until(lambda: not bot.catching[channel].locked())
         launch = next(item for item in conversation.launches(self.data / 'conversations') if item['conversation'] == self.TWO)
