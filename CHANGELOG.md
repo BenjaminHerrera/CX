@@ -2,6 +2,22 @@
 
 # 📜 Changelog
 
+<a id="unreleased"></a>
+
+## 🚧 Unreleased
+
+### 🛠️ Fixed
+
+- CX asks before Claude opens each external `--add-dir` folder. It remembers
+  only yes, keeps trust records separate and recognizes more Claude task options.
+- Restart an issue even after renaming it. CX keeps the original branch name,
+  including for issues in a batch.
+- Use a unique ID prefix of eight or more characters with `cx workflows status`
+  and `cx workflows events`. Commands that change a workflow explain when they
+  need the full ID.
+- When Claude cannot run commands during review, blocked workflows explain
+  how to allow Bash or add the test with `--check`.
+
 <a id="250"></a>
 
 ## 📱 2.5.0 — 2026-12-25

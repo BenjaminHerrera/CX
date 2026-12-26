@@ -86,6 +86,6 @@ module.exports = function presetGh(base) {
     if (route === '/issues/' + issue + '/comments') return list(comments);
     assert.equal(route, '/issues/' + issue);
     const titles = {33:'Improve Output', 40:'Fix test.yml', 41:'Edit .github/workflows/test.yml', 42:'Edit test.yml'};
-    return send({number:issue, title:titles[issue] || 'Improve component ' + issue, state:'open',
+    return send({number:issue, title:process.env.RENAMED_TITLE || titles[issue] || 'Improve component ' + issue, state:'open',
         comments:comments.length, body:issue === 33 ? 'Do not merge (SPEC.md)' : issue === 40 ? 'Depends on #41' : ''});
 };

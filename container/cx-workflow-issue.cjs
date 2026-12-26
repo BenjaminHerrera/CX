@@ -156,7 +156,7 @@ function ciCommands(text, required) {
   return checks;
 }
 
-async function discoverIssue(args, batch = false, inherited) {
+async function discoverIssue(args, batch = false, inherited, previous) {
   const invocation = parseIssue(args);
   if (inherited) {
     const original = parseIssue([String(invocation.issue), ...inherited]);
@@ -220,10 +220,24 @@ async function discoverIssue(args, batch = false, inherited) {
   if (workflows.length > 32) throw Error('Too many CI workflows to inspect');
   const ciChecks = offline || !requiredChecks.length ? [] : workflows.flatMap(file =>
     ciCommands(read(file), requiredChecks.map(c => typeof c === 'string' ? {context: c} : c)));
-  const plan = resolvePreset({repository, issue, baseBranch, base, title: item.title,
+  const inputs = {repository, issue, baseBranch, base, title: item.title,
     platform: process.env.CX_AGENT || 'codex', offline, docs: files.includes(docs), requiredChecks, ciChecks,
     host: hostDefaults(), project: files.includes(config) ? readToml(read(config)) : {},
-    processNotes: issueNotes(context.body), flags, owner});
+    processNotes: issueNotes(context.body), flags, owner};
+  const plan = resolvePreset(inputs);
+  let branchTitle = item.title;
+  if (previous?.preset && previous.brief.github.repository === repository && previous.brief.github.issue === issue) {
+    const original = previous.brief.github.branch;
+    // Reapply today's branch settings to the original title, even across repeated restarts.
+    // A batch member gets its inherited settings on the second pass under the batch lock.
+    if (previous.batchId && !inherited) plan.github.branch = original;
+    else if (original !== plan.github.branch) {
+      branchTitle = previous.preset.branchTitle ?? previous.preset.plan.github.title;
+      if (resolvePreset({...inputs, title:branchTitle}).github.branch !== original)
+        throw Error('Restart requires the same branch (previous ' + original + ', requested ' + plan.github.branch + ')');
+      plan.github.branch = original;
+    }
+  }
   if (invocation.approvedSensitivePaths) plan.approvedSensitivePaths = invocation.approvedSensitivePaths;
   // A leftover branch from an earlier run would stop this one at its first push.
   const work = plan.github.branch;
@@ -247,7 +261,7 @@ async function discoverIssue(args, batch = false, inherited) {
     context.blockers = links.filter(link => link.repository_url?.toLowerCase() ===
       ('https://api.github.com' + root).toLowerCase()).map(link => link.number);
   }
-  return {invocation, base, context, plan};
+  return {invocation, base, context, plan, branchTitle};
 }
 
 

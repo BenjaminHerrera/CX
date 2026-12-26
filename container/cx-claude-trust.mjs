@@ -1,5 +1,6 @@
 // Record folders that the owner trusts, as Claude's own folder dialog does.
 // The launcher asks the owner once per project and keeps the answers on the host.
+import {randomUUID} from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -13,9 +14,11 @@ const folders = process.argv.slice(2).filter(folder => data.projects?.[folder]?.
 if (folders.length) {
   data.projects ??= {};
   for (const folder of folders) data.projects[folder] = {...data.projects[folder], hasTrustDialogAccepted: true};
-  const temporary = `${file}.cx-${process.pid}`;
+  const temporary = `${file}.cx-${randomUUID()}`;
+  const fd = fs.openSync(temporary, 'wx', 0o600);
   try {
-    fs.writeFileSync(temporary, JSON.stringify(data, null, 2), {mode: 0o600, flag: 'wx'});
+    try { fs.writeFileSync(fd, JSON.stringify(data, null, 2)); }
+    finally { fs.closeSync(fd); }
     fs.renameSync(temporary, file);
   } finally { fs.rmSync(temporary, {force: true}); }
 }
