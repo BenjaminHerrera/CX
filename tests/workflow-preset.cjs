@@ -690,15 +690,21 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
         assert.match(issueReport(waiting).decisionsNeeded[0],/Claude could not run commands.*--check/);
         assert.doesNotMatch(JSON.stringify(issueReport(waiting)),/cat |private/);
         assert.match(waiting.error,/decisions.*workflow status/);
-        waiting.active={};
-        delete waiting.error;
-        Object.assign(checks,{required:[{context:'Offline checks'}],statuses:[],
-          observations:[1,2,3].map(id=>({id,name:'Offline checks',state:'failure'}))});
-        const repeated=await review();
-        Object.assign(waiting,{status:repeated.action,decisions:repeated.summary});
-        runtime.explainBlockedReview(waiting,repeated);
-        assert.match(issueReport(waiting).decisionsNeeded[0],
-          /^Three consecutive failures of Offline checks\. How should CX proceed\? Claude could not run commands.*--check/);
+        for (const context of ['Offline checks', 'Required check ' + 'x'.repeat(140)]) {
+          waiting.active={};
+          delete waiting.error;
+          Object.assign(checks,{required:[{context}],statuses:[],
+            observations:[1,2,3].map(id=>({id,name:context,state:'failure'}))});
+          const repeated=await review();
+          Object.assign(waiting,{status:repeated.action,decisions:repeated.summary});
+          runtime.explainBlockedReview(waiting,repeated);
+          const [message] = issueReport(waiting).decisionsNeeded;
+          assert.equal(waiting.decisions,'Three consecutive failures of ' + context + '. How should CX proceed?');
+          assert.match(message,context === 'Offline checks' ?
+            /^Three consecutive failures of Offline checks\. How should CX proceed\?/ :
+            /^Three consecutive failures of a required check.*decisions in workflow status/);
+          assert.match(message,/Claude could not run commands.*Allow Bash in the Claude account settings.*--check/);
+        }
         const updated = git('commit-tree',child.base+'^{tree}','-p',child.base,'-m','Merged');
         Object.assign(child,{status:'waiting',implemented:true,checks:[{head:implementation}],accepted:{head:implementation}});
         Object.assign(child.github,{pr:100,snapshot:{state:'open',base:updated},review:{head:implementation},mergeRequest:{}});

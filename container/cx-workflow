@@ -1052,7 +1052,10 @@ function explainBlockedReview(state, decision, {planningQuestion = false} = {}) 
   else if (decision?.action === 'blocked' && !decision[cxReason])
     state.error = hint + ' Read the saved question under decisions in workflow status. How should CX proceed?';
   else {
-    const reason = decision?.action === 'blocked' ? state.decisions : state.error;
+    let reason = decision?.action === 'blocked' ? state.decisions : state.error;
+    // Keep the full check name in decisions and both remedies in the 240-character report.
+    if (decision?.[cxReason]?.fallback && reason.length + 1 + hint.length > 240)
+      reason = decision[cxReason].fallback;
     state.error = reason ? reason + ' ' + hint : hint + ' How should CX proceed?';
   }
 }
@@ -1486,7 +1489,7 @@ function changeRisk(state, head) {
 
 async function reviewIssue(state, backend, head, signal, turn = native) {
   const p = state.preset;
-  const decision = (action, summary, feedback = '') => ({head, action, summary, feedback, [cxReason]:true});
+  const decision = (action, summary, feedback = '', fallback) => ({head, action, summary, feedback, [cxReason]:{fallback}});
   if (head === (state.reviewBase || state.base) || head === p.roundStartHead)
     return decision('blocked','Implementation produced no new commit. What should CX implement before publication?');
   const risk = changeRisk(state,head);
@@ -1508,7 +1511,8 @@ async function reviewIssue(state, backend, head, signal, turn = native) {
   if (reuse && p.review.head === head && p.review.bashDenied && state.brief.platform === 'claude')
     state.active.bashDenied = true;
   const {failures, novel, stuck} = failedRequired(p,ci);
-  if (stuck) return decision('blocked','Three consecutive failures of ' + stuck + '. How should CX proceed?');
+  if (stuck) return decision('blocked','Three consecutive failures of ' + stuck + '. How should CX proceed?', '',
+    'Three consecutive failures of a required check. See decisions in workflow status. How should CX proceed?');
   if (p.plan.stopAt === 'draft-pr') return decision('approve','Draft published');
   if (!reuse) {
     if (p.review?.round === p.rounds) p.rounds++;
