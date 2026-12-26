@@ -1,6 +1,7 @@
 'use strict';
 
 const fs = require('node:fs');
+const {createHash} = require('node:crypto');
 const path = require('node:path');
 const {parseArgs} = require('node:util');
 const {spawnSync} = require('node:child_process');
@@ -233,7 +234,7 @@ function metadata(text) {
     return result;
   }
   return block(lines,{on:{pull_request:{branches:false,'branches-ignore':false,
-    paths:true,'paths-ignore':true,types:true}},jobs:null});
+    paths:true,'paths-ignore':true,types:false}},jobs:null});
 }
 
 function targetsBranch(filters, branch) {
@@ -261,7 +262,9 @@ async function discoverJobs(workflows, branch, backend, root) {
       const filters = on.pull_request || {};
       if (!targetsBranch(filters,branch)) continue;
       if (!definitions || !Object.keys(definitions).length) throw Error('unrecognized jobs');
-      const conditions = Object.keys(filters).filter(key=>['paths','paths-ignore','types'].includes(key));
+      const conditions = Object.keys(filters).filter(key=>['paths','paths-ignore'].includes(key));
+      if (Object.hasOwn(filters,'types') && !(Array.isArray(filters.types) &&
+          ['opened','synchronize'].every(type=>filters.types.includes(type)))) conditions.push('types');
       const entries = Object.entries(definitions);
       const dynamic = [];
       for (const [id,job] of entries) {
@@ -281,9 +284,18 @@ async function discoverJobs(workflows, branch, backend, root) {
       const url = root+'/actions/workflows/'+encodeURIComponent(path.basename(file))+'/runs';
       const runs = await backend.api('GET',url+'?event=pull_request&status=success&per_page=10')
         .catch(error=>{ if (error.status===404) return {}; throw error; });
-      const run = runs.workflow_runs?.find(run => Number.isSafeInteger(run.id) &&
-        run.path === file && run.event === 'pull_request' && run.conclusion === 'success' &&
-        run.pull_requests?.some(pr=>pr.base?.ref===branch));
+      // Closed PRs often have no pull_requests entry. Match the workflow
+      // blob at the run's head instead, so old matrices cannot pin stale names.
+      const blob = createHash('sha1').update('blob '+Buffer.byteLength(text)+'\0').update(text).digest('hex');
+      const contents = root+'/contents/'+file.split('/').map(encodeURIComponent).join('/');
+      let run;
+      for (const candidate of runs.workflow_runs || []) {
+        if (!Number.isSafeInteger(candidate.id) || candidate.path !== file || candidate.event !== 'pull_request' ||
+            candidate.conclusion !== 'success' || !/^[a-f0-9]{40}$/.test(candidate.head_sha)) continue;
+        const version = await backend.api('GET',contents+'?ref='+candidate.head_sha)
+          .catch(error=>{ if (error.status===404) return null; throw error; });
+        if (version?.sha === blob) { run = candidate; break; }
+      }
       const previous = run ? await backend.list(root+'/actions/runs/'+run.id+'/jobs?filter=latest','jobs') : [];
       for (const {row,name} of dynamic) {
         const prefix = name.split('${{')[0];
@@ -455,6 +467,12 @@ function publicBrief(state) {
       const value = key === 'cli' ? plan.platform : key === 'branch' ? plan.github.branch : plan[key];
       return key + (value === undefined ? '' : '=' + value) + ' (' + source + ')';
     });
+  const remoteChecks = (plan.github.requiredChecks || []).flatMap(check => {
+    if (typeof check !== 'string') return [check.context+' (app '+check.appId+')'];
+    const jobs = plan.discovery?.jobs.filter(job=>job.names.includes(check)) || [];
+    return jobs.length ? jobs.map(job=>check+' ('+job.file+
+      (job.conditional ? ', only if it runs: '+job.conditions.join(', ') : '')+')') : [check];
+  });
   const summary = [
     ['Objective', objective],
     ['Acceptance criteria', acceptance.join(' • ')],
@@ -465,14 +483,15 @@ function publicBrief(state) {
     ['Actions', plan.actions.join(', ')],
     ['Checks', plan.checks.map(c => c.name + ' — ' + c.argv.join(' ') + ' (' + plan.sources['check.' + c.name] + ')').join(', ')],
     ['Remote checks', [...(plan.unavailableRules || []),
-      ...(plan.github.requiredChecks || []).map(check=>typeof check==='string'?check:check.context+' (app '+check.appId+')'),
+      ...remoteChecks,
       ...(plan.discovery?.uncertainties || [])].join(', ') || 'No named checks. Visible Actions runs must pass.'],
     ['Stop rules', (plan.dryRun ? 'Pause after posting' : plan.stopAt) + ', up to ' + plan.maxRounds +
       ' rounds. Ask about sensitive paths, stalls or repeated CI failures.'],
     ['Overrides', overrides.join(', ') || 'None'],
   ].map(([label, value]) => {
     const line = value.replace(/\s+/g, ' ').replace(/[<>&`*_\[\]\\]/g, '\\$&');
-    return '- **' + label + '** — ' + (line.length > 400 ? line.slice(0, 399) + '…' : line);
+    const limit = label === 'Remote checks' ? 4096 : 400;
+    return '- **' + label + '** — ' + (line.length > limit ? line.slice(0, limit-1) + '…' : line);
   }).join('\n');
   const render = indent => {
     const json = JSON.stringify(data, null, indent);

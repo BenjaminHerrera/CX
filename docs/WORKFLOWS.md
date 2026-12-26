@@ -125,8 +125,10 @@ shows what each step uses.
 
 If GitHub says your plan lacks rulesets or classic branch protection, CX
 records that in the issue plan. If drafts are unavailable, CX opens an
-ordinary PR with a work-in-progress notice. `--stop-at draft-pr` still stops
-after creation. **Anyone with merge access can merge it manually** unless
+ordinary PR with a work-in-progress notice. CX removes the notice after
+review and checks pass, before merging or handing the PR back with
+`--no-merge`. `--stop-at draft-pr` stops after creation and keeps the notice.
+**Anyone with merge access can merge it manually** unless
 GitHub enforces restrictions. CX applies its checks to its own merges.
 
 ### Branch Rules
@@ -136,8 +138,10 @@ GitHub enforces restrictions. CX applies its checks to its own merges.
   commit. It waits even for jobs that appear late. Use `--dry-run` to see
   uncertain names and `--owner '{"requiredChecks":["Build","External CI"]}'`
   to supply a replacement list. GitHub's own requirements always apply.
-- **Every Actions run on the PR's latest commit has to succeed**, including
-  optional ones. A skipped run does not count as a success.
+- **Every Actions run that starts on the PR's latest commit has to succeed**,
+  including optional ones. CX treats a skipped run as never started only
+  when every job in it was skipped and listed as conditional. GitHub-required
+  jobs always have to pass. CX checks again after marking a draft ready.
 - **Allow merge commits.** CX uses no other merge method for issues.
 - **Required approvals** have to come from another person. CX waits for them.
 - **Merge queues are not supported.** CX stops before merging. Use `--no-merge`

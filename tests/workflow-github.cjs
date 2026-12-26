@@ -37,6 +37,13 @@ function fixture({existing=true,head=a,requestMerge,checkpoint,localGit}={}){
    if(pathname.endsWith('/issues/7/comments'))return response(200,world.feedback);
    if(pathname.endsWith('/comments')||pathname.endsWith('/reviews'))return response(200,[]);
   }else{
+   if(method==='PATCH'&&pathname.endsWith('/pulls/7')){
+    assert.equal(state.github.intent.kind,'remove-notice');
+    assert(!world.merged);
+    world.body=body.body;
+    if(world.loseEdit)throw Error('lost edit response');
+    return response(200,{number:7});
+   }
    if(pathname.endsWith('/pulls')&&world.free&&body.draft)
     return response(422,{message:'Draft pull requests are not available for private repositories.'});
    if(pathname.endsWith('/pulls')){world.pr=true;world.body=body.body;world.draft=!!body.draft;if(world.throwPR)throw Error('lost PR response');return response(201,{number:7});}
@@ -810,6 +817,64 @@ await test('Free plan checks wait for late jobs, honor conditions and verify com
  f.world.statuses=[{context:'ci',state:'success'}];
  f.world.job={name:'other'};
  assert(!(await read()).successful);
+});
+for(const denied of [true,false])await test('conditional-only run skipped on draft waits for readiness jobs, denied='+denied,async()=>{
+ const f=fixture();
+ Object.assign(f.world,{free:true,denied,draft:true,requiredApp:15368,checkApp:15368,runConclusion:'skipped',job:{conclusion:'skipped'},checkConclusion:'skipped'});
+ f.state.brief.github.requiredChecks=['ci'];
+ f.state.preset={plan:{discovery:{jobs:[{names:['ci'],conditional:true}]}}};
+ const read=async()=> (await f.backend.reconcile(f.state)).checks;
+ f.world.free=false;
+ assert(!(await read()).successful,'live rules remain mandatory');
+ f.world.free=true;
+ f.world.extraJobs=[{id:102,run_id:50,head_sha:a,name:'other',status:'completed',conclusion:'skipped'}];
+ assert(!(await read()).successful,'a skipped unlisted job still blocks the run');
+ f.world.extraJobs=[];
+ const checks=await read();
+ assert(checks.successful);
+ assert.deepEqual(require('../container/cx-workflow').failedRequired({},checks).failures,[]);
+ f.consume();
+ assert.equal(await f.approve(),false);
+ assert(!f.world.draft && !f.world.merged);
+ Object.assign(f.world,{attempt:2,runStatus:'in_progress',runConclusion:null,job:{status:'queued',conclusion:null},
+   checkStatus:'queued',checkConclusion:null});
+ assert.equal(await f.backend.finish(f.state,{role:'coordinator'}),false);
+ assert(!f.world.merged);
+ assert.deepEqual(f.state.github.snapshot.checks.missing.map(row=>row.context),['ci']);
+ Object.assign(f.world,{runStatus:'completed',runConclusion:'success',job:{},checkStatus:'completed',checkConclusion:'success'});
+ await read();
+ f.consume();
+ assert(await f.approve());
+ assert(f.world.merged);
+});
+for(const stopAt of ['review','complete'])for(const loseEdit of [false,true])
+ await test('remove ordinary PR notice once at '+stopAt+', lost edit='+loseEdit,async()=>{
+ const f=fixture({existing:false});
+ Object.assign(f.world,{free:true,denied:true,loseEdit});
+ f.state.preset={plan:{stopAt}};
+ if(stopAt==='review')f.state.brief.actions.pop();
+ f.state.brief.github.requiredChecks=['ci'];
+ await f.backend.reconcile(f.state);
+ assert.equal(await f.approve(),false);
+ assert.match(f.world.body,/Work in progress/);
+ f.world.body+=' extra';
+ await f.backend.reconcile(f.state);
+ f.consume();
+ if(loseEdit){
+   await assert.rejects(f.approve(),/outcome unknown/);
+   assert.equal(f.state.github.intent.kind,'remove-notice');
+   const edited=f.world.body;
+   f.world.body='unexpected';
+   assert(!await f.backend.reconcileIntent(f.state));
+   f.world.body=edited;
+   assert(await f.backend.reconcileIntent(f.state));
+ }
+ assert(await f.approve());
+ assert.equal(f.world.merged,stopAt==='complete');
+ assert.equal(f.state.status,'completed');
+ assert.doesNotMatch(f.world.body,/Work in progress/);
+ assert.match(f.world.body,/^Refs #25[^]* extra$/);
+ assert.equal(f.world.requests.filter(row=>row.method==='PATCH').length,1);
 });
 await test('only plan-specific branch refusals and unavailable drafts allow continuation',async()=>{
  const denied=fixture();

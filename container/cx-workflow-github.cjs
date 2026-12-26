@@ -3,6 +3,8 @@
 const {createHash,randomUUID}=require('node:crypto');
 const digest=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const fullSha=value=>typeof value==='string'&&/^[a-f0-9]{40}$/.test(value);
+const workNotice='**Work in progress.** Drafts are unavailable. Please wait for CX review and checks.';
+const normalizeBody=body=>(body||'').replaceAll('\r\n','\n');
 const mergeBlocked='Merge confirmed; new evidence needs review before any issue closure';
 // Read raw URLs so user rewrite rules cannot make a different origin look authorized.
 function githubTransport(git, expected, checkPush=false) {
@@ -177,6 +179,7 @@ const REQUEST_CLASSES=[
   [/\/commits\/[^/]+\/check-runs$/,'check-runs','a classic token with repo scope or gh OAuth login; fine-grained tokens cannot call the Checks API'],
   [/\/actions\/runs\/\d+\/jobs$/,'actions-jobs','Actions: read'],
   [/\/actions\/(?:workflows\/[^/]+\/)?runs$/,'actions-runs','Actions: read'],
+  [/\/contents\//,'workflow-file','Contents: read'],
   [/\/git\/refs?\//,'git-ref','Contents: read'],
   [/\/pulls\/\d+\/(?:reviews|comments)$/,'pull-request-feedback','Pull requests: read'],
   [/\/issues\/\d+\/comments$/,'issue-comments','Issues: read'],
@@ -277,23 +280,31 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     }
     return [...latest.values()].sort((a,b)=>a.id-b.id);
   }
-  async function actionsJobs(root,head,actions,required){
-    const jobs=[];
+  async function actionsJobs(root,head,actions,required,fallback){
+    const jobs=[],notStarted=new Set();
+    const conditional=new Set(required.filter(check=>check.conditional).map(check=>check.context));
     for(const run of actions){
-      if(!['pull_request','push'].includes(run.event))continue;
+      const skipped=conditional.size && run.status==='completed' && run.conclusion==='skipped';
+      const observe=fallback && ['pull_request','push'].includes(run.event);
+      if(!skipped && !observe)continue;
       if(!Number.isSafeInteger(run.id)||!Number.isSafeInteger(run.workflow))throw Error('Invalid Actions run identity');
-      for(const job of await list(root+'/actions/runs/'+run.id+'/jobs?filter=latest','jobs')){
+      const rows=await list(root+'/actions/runs/'+run.id+'/jobs?filter=latest','jobs');
+      for(const job of rows){
         if(job.head_sha!==head||job.run_id!==run.id||!Number.isSafeInteger(job.id))
           throw Error('Actions job does not match the exact head and run');
-        if(!required.some(check=>check.context===job.name))continue;
+        if(!observe || !required.some(check=>check.context===job.name))continue;
         // Feed the same completed/pending observations to merge and failure counting.
         const pending=['pending','queued','requested','waiting','in_progress'].includes(job.status);
         jobs.push({id:job.id,name:job.name,appId:15368,workflow:run.workflow,event:run.event,
           status:pending?job.status:'completed',updated:job.completed_at||job.started_at,
           conclusion:pending?null:job.status==='completed'?job.conclusion||'failure':'failure'});
       }
+      // A workflow with only skipped conditional jobs never started. Verify
+      // the complete run, including jobs outside the configured list.
+      if(skipped && rows.length && rows.every(job=>job.status==='completed' &&
+          job.conclusion==='skipped' && conditional.has(job.name))) notStarted.add(run.id);
     }
-    return jobs;
+    return {jobs,started:actions.filter(run=>!notStarted.has(run.id))};
   }
   async function checks(state,head,required){
     const root=base(state);const status=await api('GET',root+'/commits/'+head+'/status');if(status.sha!==head)throw Error('Commit status returned another head');
@@ -309,7 +320,11 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     try{
       const runs=await list(root+'/actions/runs?head_sha='+head,'workflow_runs');
       actions=latestActions(head,runs,source==='actions');
-      if(source==='actions'&&required.length)observations=await actionsJobs(root,head,actions,required);
+      if(required.length){
+        const {jobs,started}=await actionsJobs(root,head,actions,required,source==='actions');
+        actions=started;
+        if(source==='actions')observations=jobs;
+      }
     }catch(error){
       if(error.githubRead)throw error;
       if(source==='actions')throw Error('GitHub Checks API rejected (403), Actions fallback failed: '+error.message);
@@ -519,6 +534,16 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     }
     else if(intent.kind==='push')confirmed=(await remote(state))===intent.payload.head;
     else if(intent.kind==='draft-pr'){const pr=await findPR(state);confirmed=!!pr&&(pr.body||'').includes(marker(state))&&pr.head?.sha===intent.payload.head;}
+    else if(intent.kind==='remove-notice'){
+      const pr=await findPR(state);
+      confirmed=pr?.head?.sha===intent.payload.head && digest(normalizeBody(pr.body))===intent.payload.hash;
+      // Advance only the expected body change. Reconciliation still detects
+      // any changes to the head, title, checks, base or feedback.
+      if(confirmed && g.fingerprint===intent.payload.before){
+        g.snapshot.body=redact(pr.body);
+        g.fingerprint=fingerprintOf(g.snapshot);
+      }
+    }
     else if(intent.kind==='ready'){const pr=await findPR(state);confirmed=!!pr&&!pr.draft&&pr.head?.sha===intent.payload.head;}
     else if(intent.kind==='merge'){const pr=await findPR(state);confirmed=!!pr&&pr.merged&&pr.head?.sha===intent.payload.head&&fullSha(pr.merge_commit_sha);
       if(confirmed){
@@ -573,7 +598,7 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
       // write intent. Unknown outcomes stay with the original intent.
       if (g.draftsUnavailable)
         await write(state,'draft-pr',{head,ordinary:true},()=>create({
-          body:'**Work in progress.** Drafts are unavailable. Please wait for CX review and checks.\n\n'+body}));
+          body:workNotice+'\n\n'+body}));
     }
   }
   async function advance(state,decision,{role='implementer',localAccept}={}){
@@ -593,9 +618,33 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     }
     if(g.snapshot.head!==decision.head||state.pending.length||!g.snapshot.checks?.successful){waitFor(state,pendingRequirements(state)||'Fresh review of published head');state.accepted=null;state.next='review';save(state);return false;}
     if(before!==g.fingerprint){state.accepted=null;state.next='review';save(state);return false;}
+    if(g.draftsUnavailable && normalizeBody(g.snapshot.body).startsWith(workNotice+'\n\n') &&
+        g.writes.some(w=>w.kind==='draft-pr' && w.payload.ordinary && w.outcome==='confirmed')){
+      requireAction(state,'draft-pr');
+      // Read the unredacted body for the edit, never store it in the intent.
+      const pr=await findPR(state);
+      if(pr.head?.sha!==decision.head || pr.state!=='open' || redact(pr.body)!==g.snapshot.body ||
+          !pr.body.includes(marker(state)))throw Error('Fallback PR changed before notice removal. Reconcile the PR.');
+      const body=normalizeBody(pr.body).slice(workNotice.length+2);
+      await write(state,'remove-notice',{head:decision.head,hash:digest(body),before:g.fingerprint},
+        ()=>api('PATCH',base(state)+'/pulls/'+g.pr,{body}));
+      await reconcile(state);
+      if(state.pending.length || !g.snapshot.checks?.successful){
+        state.accepted=null;state.status='ready';state.next='review';save(state);return false;
+      }
+    }
     g.review={head:decision.head,revision:state.revision,coordinator:state.coordinator,fingerprint:g.fingerprint,contentHash:digest([g.snapshot.title,g.snapshot.body]),checkGeneration:g.snapshot.checks.generation,feedbackGeneration:g.snapshot.feedbackGeneration,completeIssue:decision.completeIssue===true,at:new Date().toISOString()};state.accepted={...state.accepted,github:g.review};save(state);
     if(!state.brief.actions.includes('merge')){state.status='completed';save(state);return true;}
-    if(g.snapshot.draft){await write(state,'ready',{head:decision.head},()=>api('POST','graphql',{query:'mutation($id:ID!){markPullRequestReadyForReview(input:{pullRequestId:$id}){pullRequest{id isDraft}}}',variables:{id:g.snapshot.nodeId}}));}
+    if(g.snapshot.draft){
+      await write(state,'ready',{head:decision.head},()=>api('POST','graphql',{query:'mutation($id:ID!){markPullRequestReadyForReview(input:{pullRequestId:$id}){pullRequest{id isDraft}}}',variables:{id:g.snapshot.nodeId}}));
+      // Readiness can enqueue work after the mutation returns. Give those
+      // events a refresh cycle before considering a conditional run absent.
+      if(g.snapshot.checks.required.some(check=>check.conditional)){
+        waitFor(state,'Recheck conditional jobs after marking the PR ready');
+        save(state);
+        return false;
+      }
+    }
     return finish(state,{role});
   }
   async function completeMerge(state,review) {

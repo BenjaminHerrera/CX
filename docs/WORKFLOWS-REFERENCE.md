@@ -181,7 +181,8 @@ Without a list or GitHub-required checks, the issue preset reads
 It selects `pull_request` jobs targeting that branch. The plan records the
 file, job ID, display names, conditions and uncertainties. For matrix jobs,
 expressions and reusable workflows it may obtain names from an earlier
-successful PR run. It leaves unresolved names out and reports the gap.
+successful PR run if the workflow file at that run's head matches the base
+file exactly. It leaves unresolved names out and reports the gap.
 Check the plan for unsupported YAML or changed matrix combinations. Use
 `requiredChecks` to cover missing names. The list stays fixed through
 corrections and recovery, even if the PR edits workflow files.
@@ -554,14 +555,19 @@ All of this has to be true for the exact commit:
 - The commit contains the latest commit of the target branch.
 
 Missing, queued, failed, neutral and skipped required checks do not count as
-success. Discovered jobs with `if`, path filters or event type filters only
-have to succeed when they run. `waitReason` names outstanding checks. A
-failed job goes back to the implementer for correction.
+success. Discovered jobs with `if`, path filters or a `types` list missing
+either `opened` or `synchronize` only have to succeed when they run. CX
+ignores a skipped run only if all its jobs are skipped and listed as
+conditional. GitHub-required jobs remain mandatory. CX checks for newly
+started jobs after marking a draft ready. `waitReason` names outstanding
+checks. A failed job goes back to the implementer for correction.
 
 CX stops on unreadable branch rules unless GitHub explicitly says the plan
 or repository visibility prevents their use. The issue plan identifies those
 limits. If GitHub rejects drafts as unavailable, CX opens an ordinary PR
 marked as work in progress and applies the same review and merge checks.
+CX removes its notice after checks and review pass, including with
+`stopAt = "review"`. With `stopAt = "draft-pr"` the notice stays in place.
 
 If the target branch moves, CX merges it locally, tests, pushes and reviews
 again. A clean update does not use up a round. A conflict goes to an implementer

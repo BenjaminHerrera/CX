@@ -300,23 +300,47 @@ require(${JSON.stringify(require.resolve('./preset-gh.cjs'))})(${JSON.stringify(
     const {base, context, plan} = await discoverIssue(args);
     const {discoverJobs} = require('../container/cx-workflow-issue.cjs');
     const file='.github/workflows/pr.yml';
+    const matrix='on: [push, pull_request]\njobs:\n  build:\n    runs-on: [self-hosted, linux]\n    strategy:\n      matrix: {node: [22, 24]}';
+    const blob=execFileSync('git',['hash-object','--stdin'],{input:matrix,encoding:'utf8'}).trim();
     const found=await discoverJobs([
       [file,'on:\n  pull_request:\n    branches:\n      - "tr*"\njobs:\n  test:\n    name: "Test Code"\n  slow:\n    if: false'],
       ['other.yml','on: {pull_request: {branches-ignore: [trunk]}}\njobs:\n  other: {}'],
       ['push.yml','on: push\njobs:\n  push: {}'],
       ['paths.yml','on: {pull_request: {paths: ["src/*"]}}\njobs:\n  files: {}'],
       ['call.yml','on: pull_request\njobs:\n  call:\n    uses: ./.github/workflows/reuse.yml'],
-      ['matrix.yml','on: [push, pull_request]\njobs:\n  build:\n    strategy:\n      matrix: {node: [22, 24]}']
+      ['matrix.yml',matrix],
+      ['events.yml','on:\n  pull_request:\n    types: [opened, synchronize, reopened, ready_for_review]\njobs:\n  ci: {}'],
+      ['limited.yml','on:\n  pull_request:\n    types:\n      - opened\njobs:\n  limited: {}']
     ], 'trunk',{
-      api:async(method,url)=>({workflow_runs:url.includes('matrix.yml')?[{path:'matrix.yml',id:42,event:'pull_request',
-        conclusion:'success',pull_requests:[{base:{ref:'trunk'}}]}]:[]}),
-      list:async()=>[22,24].map(version=>({run_id:42,name:'build ('+version+')'}))
+      api:async(method,url)=>{
+        if(url.includes('/contents/'))return {sha:url.endsWith('b'.repeat(40))?blob:'d'.repeat(40)};
+        const path=url.split('/workflows/')[1].split('/')[0];
+        return {workflow_runs:(path==='matrix.yml'?[43,42]:[43]).map(id=>({path,id,event:'pull_request',
+          conclusion:'success',head_sha:(id===42?'b':'a').repeat(40),pull_requests:[]}))};
+      },
+      list:async url=>{
+        assert.match(url,/runs\/42\/jobs/);
+        return [22,24].map(version=>({run_id:42,name:'build ('+version+')'}));
+      }
     },'/repos/org/example');
     assert.deepEqual(found.jobs.map(job=>[job.id,job.conditional,job.names]),[
       ['test',false,['Test Code']],['slow',true,['slow']],['files',true,['files']],
-      ['call',false,[]],['build',false,['build (22)','build (24)']]]);
+      ['call',false,[]],['build',false,['build (22)','build (24)']],['ci',false,['ci']],['limited',true,['limited']]]);
     assert.match(found.uncertainties[0],/call.yml.*reusable/);
-    assert.equal(found.jobs.at(-1).run,42);
+    assert.equal(found.jobs.find(job=>job.id==='build').run,42);
+    const summary=publicBrief({id:'fixture',brief:{...scope,objective:'Test discovery'},
+      preset:{plan:resolvePreset({...input,discovery:found})}}).split('<details>')[0];
+    assert(summary.includes('Test Code ('+file+')'));
+    assert(summary.includes('slow ('+file+', only if it runs: if)'));
+    assert(summary.includes('files (paths.yml, only if it runs: paths)'));
+    const reusable='on: pull_request\njobs:\n  call:\n    uses: ./.github/workflows/reuse.yml';
+    const call=await discoverJobs([[file,reusable]],'trunk',{
+      api:async(method,url)=>url.includes('/contents/') ?
+        {sha:execFileSync('git',['hash-object','--stdin'],{input:reusable,encoding:'utf8'}).trim()} :
+        {workflow_runs:[{id:45,path:file,event:'pull_request',conclusion:'success',head_sha:head,pull_requests:[]}]},
+      list:async()=>[{run_id:45,name:'call / Test'}]
+    },'/repos/org/example');
+    assert.deepEqual(call.jobs[0].names,['call / Test']);
     const config={...input,discovery:found,host:{requiredChecks:['Host']}};
     assert.deepEqual(resolvePreset(config).github.requiredChecks,['Host']);
     config.project={requiredChecks:['External CI']};
@@ -1032,7 +1056,8 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
             const pull=JSON.parse(fs.readFileSync(fixtureEnv.POST+'.pr'));
             if(mode==='free'){
               assert(!pull.draft);
-              assert.match(pull.body,/Work in progress/);
+              assert.doesNotMatch(pull.body,/Work in progress/);
+              assert.equal(state.github.writes.filter(w=>w.kind==='remove-notice'&&w.outcome==='confirmed').length,1);
               assert.equal(state.github.merge.head,fs.readFileSync(fixtureEnv.POST+'.sha','utf8').trim());
               assert.deepEqual(state.brief.github.requiredChecks,['unit']);
               assert(fs.existsSync(fixtureEnv.POST+'.closed'));

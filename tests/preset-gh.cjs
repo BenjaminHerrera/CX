@@ -17,6 +17,15 @@ module.exports = function presetGh(base) {
     const send = (body, status = 200) => printGh(args, {status, body});
     assert.equal(process.env.GH_PROMPT_DISABLED, '1');
     const free = mode === 'free';
+    if (free && method === 'PATCH' && route === '/pulls/34') {
+        const pull = JSON.parse(read(post+'.pr'));
+        assert.match(pull.body,/Work in progress/);
+        assert(!fs.existsSync(post+'.merged'));
+        pull.body = JSON.parse(read(0)).body;
+        assert.match(pull.body,/^Refs #33/);
+        fs.writeFileSync(post+'.pr',JSON.stringify(pull));
+        return send(pull);
+    }
     if (free && method === 'PATCH') {
         assert.equal(route,'/issues/33');
         assert.equal(JSON.parse(read(0)).state,'closed');
