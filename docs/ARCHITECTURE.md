@@ -301,8 +301,9 @@ Claude asks about an added folder in every session, because CX starts it in
 `/workspace`. The launcher asks instead, once per folder, and keeps the answers in
 `data/trusted-projects`. This file is not mounted into containers. After a yes,
 `container/cx-claude-trust.mjs` marks `/workspace/main` as trusted in the settings of
-the account. That entry is shared by all projects of the account, so the question of
-the launcher is the one that protects you.
+the account. It also records accepted external folders at their container paths
+under `/workspace/cx-external`. Different host folders can share a container path,
+so the launcher checks the host path before every interactive Claude session.
 
 Remote execution uses the remote account's permissions and is not constrained
 by Docker's local filesystem boundary or resource limits. A read-only remote

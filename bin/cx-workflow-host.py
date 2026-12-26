@@ -384,7 +384,7 @@ def cancel_removed(root, row):
     return 0
 
 
-def stored_control(workflow, operation, container_id=None):
+def stored_control(workflow, operation, container_id=None, *, registered=True):
     store = os.environ.get('CX_WORKFLOW_HOST_STORE')
     if not store:
         raise ValueError('Workflow host mapping unavailable')
@@ -410,7 +410,8 @@ def stored_control(workflow, operation, container_id=None):
     elif operation == 'events':
         sys.stdout.write(read_regular(root/'events.jsonl', 16*1024*1024))
     else:
-        print(json.dumps(dict(child_display(store, state), service='stopped'), indent=2))
+        service = 'stopped' if registered or state.get('batchId') else 'unregistered'
+        print(json.dumps(dict(child_display(store, state), service=service), indent=2))
     return 0
 
 
@@ -461,12 +462,20 @@ def batch_command(workflow, operation):
         return None
     identity = child.get('batchId')
     if not identity:
-        return None
+        # Foreground workflows have stored records but no service registration.
+        return [] if operation in ('status', 'events') else None
     if not UUID.fullmatch(identity) or child['id'] != workflow:
         raise ValueError('Invalid batch child identity')
     batch = record(root/'batches'/identity)
     selected = batch['identity']
     agent, account = selected['platform'], selected['account']
+    issue = child['brief']['github']['issue']
+    current = [item['issue'] for item in batch['plan'] if item.get('workflowId') == workflow]
+    # Restart replaces the plan's workflow ID. Retained terminal records are
+    # inspectable locally, but only the current ID can reach batch controls.
+    historical = (not current and operation in ('status', 'events')
+                  and child['status'] in ('cancelled', 'failed')
+                  and any(item['issue'] == issue and item.get('workflowId') for item in batch['plan']))
     if (batch['id'] != identity or agent not in ('codex', 'claude')
             or not re.fullmatch('[A-Za-z0-9][A-Za-z0-9._-]{0,63}', account or '')
             or selected['workflowContext'] != os.environ['CX_WORKFLOW_CONTEXT']
@@ -474,9 +483,10 @@ def batch_command(workflow, operation):
                    ('workflowContext', 'account', 'platform', 'selectedPlatform', 'authMode'))
             or batch['brief']['repository'] != child['brief']['repository']
             or batch['github']['repository'] != child['brief']['github']['repository']
-            or [item['issue'] for item in batch['plan'] if item.get('workflowId') == workflow]
-               != [child['brief']['github']['issue']]):
+            or (current != [issue] and not historical)):
         raise ValueError('Batch project, account or child mismatch')
+    if historical:
+        return []
     if operation == 'pause':
         raise ValueError('Cannot pause a single batch issue. Stop the batch service with docker stop CONTAINER '
                          'or Ctrl-C in the foreground. Continue with ' + resume_command(identity))
@@ -509,9 +519,36 @@ def batch_command(workflow, operation):
             agent, account, identity, 'stopped']
 
 
+def control_identity(registry, operation, value):
+    if UUID.fullmatch(value):
+        return value
+    # Validate the separators too, before using any input in a path.
+    template = '00000000-0000-0000-0000-000000000000'
+    if not value or not UUID.fullmatch(value + template[len(value):]):
+        raise ValueError('Invalid workflow or batch ID')
+    if operation not in ('status', 'events'):
+        raise ValueError(operation+' requires the full workflow ID')
+    if len(value) < 8:
+        raise ValueError('Invalid prefix. Use at least eight characters of the workflow or batch ID')
+    workflows = {file.name.removesuffix('.service.json') for file in Path(registry).glob(value+'*.service.json')}
+    batches = set()
+    store = os.environ.get('CX_WORKFLOW_HOST_STORE')
+    if store:
+        root = Path(store)/'workflows'
+        for directory, matches in ((root, workflows), (root/'batches', batches)):
+            matches.update(entry.name for entry in directory.glob(value+'*') if entry.is_dir())
+    matches = [key for group in (workflows, batches) for key in group if UUID.fullmatch(key)]
+    if not matches:
+        raise ValueError('No workflow or batch in this project starts with '+value)
+    if len(matches) > 1:
+        raise ValueError('Ambiguous workflow or batch prefix '+value+'. Use the full ID')
+    return matches[0]
+
+
 def control(registry, operation, workflow, reconciled=False, cleanup_only=False, abandon_native=False, stop_leftovers=False, revision_options=(), container_gone=False):
-    if not UUID.fullmatch(workflow) or operation not in ('status', 'events', 'cleanup', 'pause', 'cancel', 'resume', 'recover', 'revise'):
+    if operation not in ('status', 'events', 'cleanup', 'pause', 'cancel', 'resume', 'recover', 'revise'):
         raise ValueError('Invalid workflow control')
+    workflow = control_identity(registry, operation, workflow)
     if operation == 'revise':
         candidate, resume = revision_candidate(revision_options)
     if container_gone and (operation != 'recover' or not reconciled or cleanup_only or abandon_native or stop_leftovers):
@@ -528,8 +565,12 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
         st = file.lstat()
     except FileNotFoundError:
         store = os.environ.get('CX_WORKFLOW_HOST_STORE')
-        if operation == 'status' and store and (Path(store)/'workflows'/'batches'/workflow).is_dir():
-            print(json.dumps(batch_snapshot(store, workflow)))
+        if operation in ('status', 'events') and store and (Path(store)/'workflows'/'batches'/workflow).is_dir():
+            snapshot = batch_snapshot(store, workflow)
+            if operation == 'events':
+                sys.stdout.write(read_regular(Path(store)/'workflows'/'batches'/workflow/'events.jsonl', 16*1024*1024))
+            else:
+                print(json.dumps(snapshot))
             return 0
         batch = batch_command(workflow, operation)
         if batch is None:
@@ -537,7 +578,7 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
         if container_gone or (operation == 'revise' and resume):
             raise ValueError('Use batch recovery or revision without --container-gone or --resume')
         if not batch:
-            return stored_control(workflow, operation)
+            return stored_control(workflow, operation, registered=False)
         return execute_control(batch, operation, workflow, reconciled, cleanup_only, abandon_native,
                                stop_leftovers, candidate if operation == 'revise' else None)
     if not file.is_file() or file.is_symlink() or st.st_uid != os.getuid() or st.st_mode & 0o077 or st.st_size > 4096:

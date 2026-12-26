@@ -64,6 +64,12 @@ function privateDir(dir) {
   const st = fs.lstatSync(dir);
   if (!st.isDirectory() || st.isSymbolicLink() || st.uid !== process.getuid() || (st.mode & 0o077)) throw Error('Workflow storage must be an owned private directory');
 }
+function commonDirectory(repository) {
+  return fs.realpathSync(path.resolve(repository, git(repository, ['rev-parse','--git-common-dir'])));
+}
+function taskOwnership(common, task) {
+  return path.join(root(), 'task-' + createHash('sha256').update(common + '\0' + task).digest('hex'));
+}
 function read(id) {
   const state = JSON.parse(fs.readFileSync(path.join(location(id), 'state.json'), 'utf8'));
   if (state.id !== id) throw Error('Invalid workflow identity');
@@ -1030,6 +1036,30 @@ async function native(state, role, context, signal) {
     save(state);
   }
 }
+// Keep only a flag. The worker's question can itself repeat the denied command.
+function recordBashDenial(state, role, result) {
+  if (state.brief.platform === 'claude' && ['coordinator','reviewer','acceptance'].includes(role) &&
+      Array.isArray(result.permission_denials) && result.permission_denials.some(row => row?.tool_name === 'Bash'))
+    state.active.bashDenied = true;
+}
+// Only CX can mark a decision with this symbol. Worker JSON cannot supply it.
+const cxReason = Symbol('CX blocking reason');
+function explainBlockedReview(state, decision, {planningQuestion = false} = {}) {
+  if (state.status !== 'blocked' || !state.active?.bashDenied) return;
+  const hint = 'Claude could not run commands. Allow Bash in the Claude account settings or add the test with --check.';
+  // Planning questions are not stored separately. Review questions remain in decisions.
+  if (planningQuestion) state.error = hint + ' How should CX proceed?';
+  else if (decision?.action === 'blocked' && !decision[cxReason])
+    state.error = hint + ' Read the saved question under decisions in workflow status. How should CX proceed?';
+  else {
+    let reason = decision?.action === 'blocked' ? state.decisions : state.error;
+    // Keep the full check name in decisions and both remedies in the 240-character report.
+    if (decision?.[cxReason]?.fallback && reason.length + 1 + hint.length > 240)
+      reason = decision[cxReason].fallback;
+    state.error = reason ? reason + ' ' + hint : hint + ' How should CX proceed?';
+  }
+}
+
 async function nativeTurn(state, role, context, signal, usage) {
   assertIdentity(state);
   const coordinating=['coordinator','dispatcher'].includes(role),cli=state.brief.platform,resume=coordinating&&state.coordinator;
@@ -1151,7 +1181,17 @@ async function nativeTurn(state, role, context, signal, usage) {
     if(cli==='codex'){
       for(const line of response.out.split('\n').filter(Boolean)){const item=JSON.parse(line);if(item.type==='thread.started')session=item.thread_id;if(item.type==='item.completed'&&item.item?.type==='agent_message')text=item.item.text;if(item.type==='turn.failed'||item.type==='error')throw Error('Native turn failed');}
       if(!observed)observe(session);
-    }else{const result=claudeProtocol?claudeResult:JSON.parse(response.out);if(!result||result.is_error||claudeProtocol&&(result.type!=='result'||result.subtype!=='success'||result.is_error!==false))throw Error('Native turn failed');Object.assign(usage,result.usage);observe(result.session_id);text=result.result;if(!claudeProtocol)showOutput(result);}
+    } else {
+      const result = claudeProtocol ? claudeResult : JSON.parse(response.out);
+      if (!result || result.is_error || claudeProtocol &&
+          (result.type !== 'result' || result.subtype !== 'success' || result.is_error !== false))
+        throw Error('Native turn failed');
+      recordBashDenial(state,role,result);
+      Object.assign(usage,result.usage);
+      observe(result.session_id);
+      text=result.result;
+      if (!claudeProtocol) showOutput(result);
+    }
     if(role==='dispatcher'){
       // On a forced Codex exit only the stable native history can establish
       // parent completion. Do not set parentCompleted until all proofs pass.
@@ -1447,9 +1487,9 @@ function changeRisk(state, head) {
   return {unapproved: sensitive.filter(file => !approved.has(file)), tiny: !sensitive.length && files.length === 1 && lines > 0 && lines <= 10};
 }
 
-async function reviewIssue(state, backend, head, signal) {
+async function reviewIssue(state, backend, head, signal, turn = native) {
   const p = state.preset;
-  const decision = (action, summary, feedback = '') => ({head, action, summary, feedback});
+  const decision = (action, summary, feedback = '', fallback) => ({head, action, summary, feedback, [cxReason]:{fallback}});
   if (head === (state.reviewBase || state.base) || head === p.roundStartHead)
     return decision('blocked','Implementation produced no new commit. What should CX implement before publication?');
   const risk = changeRisk(state,head);
@@ -1466,16 +1506,22 @@ async function reviewIssue(state, backend, head, signal) {
   const context = {head, base: (state.reviewBase || state.base), checks: state.checks, ci,
     issue: JSON.parse(fs.readFileSync(path.join(location(state.id),'issue.json'),'utf8')),
     brief: state.brief, ledger: p.ledger || [], diff: 'git diff ' + (state.reviewBase || state.base) + ' ' + head};
+  // Waiting for CI or PR feedback starts a new action but reuses this review.
+  const reuse = p.review && p.review.round === p.rounds && p.review.revision === state.revision;
+  if (reuse && p.review.head === head && p.review.bashDenied && state.brief.platform === 'claude')
+    state.active.bashDenied = true;
   const {failures, novel, stuck} = failedRequired(p,ci);
-  if (stuck) return decision('blocked','Three consecutive failures of ' + stuck + '. How should CX proceed?');
+  if (stuck) return decision('blocked','Three consecutive failures of ' + stuck + '. How should CX proceed?', '',
+    'Three consecutive failures of a required check. See decisions in workflow status. How should CX proceed?');
   if (p.plan.stopAt === 'draft-pr') return decision('approve','Draft published');
-  if (!p.review || p.review.round !== p.rounds || p.review.revision !== state.revision) {
+  if (!reuse) {
     if (p.review?.round === p.rounds) p.rounds++;
     if (chargedRounds(state) > correctionLimit(state)) return decision('blocked','Review limit reached. Raise limits.correctionRounds?');
-    const result = await native(state,'reviewer',context,signal);
+    const result = await turn(state,'reviewer',context,signal);
     if (head !== git(state.worktree,['rev-parse','HEAD']) || git(state.worktree,['status','--porcelain']))
       throw Error('Reviewer must leave implementation HEAD and worktree unchanged');
     p.review = reviewRecord(p, result, head, state.revision);
+    if (state.active.bashDenied) p.review.bashDenied = true;
   }
   const review = p.review;
   if (novel) review.novel = true;
@@ -1498,7 +1544,7 @@ async function reviewIssue(state, backend, head, signal) {
     return {...decision('approve','Tiny change covered by ' + coverage.check + ' ' + coverage.evidence),
       completeIssue:state.brief.github.completeIssue};
   }
-  return native(state,'acceptance',{...context, ledger:p.ledger, events:feedback},signal);
+  return turn(state,'acceptance',{...context, ledger:p.ledger, events:feedback},signal);
 }
 
 // Public review numbers also identify comments on clean sibling updates.
@@ -1554,6 +1600,8 @@ async function prepareIssue(state, backend, signal) {
     } catch (error) {
       state.status = 'blocked';
       state.error = redact(error.message).slice(0, 1000);
+      const planningQuestion = response?.question != null && response.question !== '';
+      explainBlockedReview(state, null, {planningQuestion});
       journal(state, 'issue-question', {question: state.error});
       state.active = null;
       save(state);
@@ -1987,6 +2035,7 @@ async function run(id, requestMerge, resumeClosure = false) {
             }
             else {state.next='implement';state.status='ready';state.dispatch={reviewAction:state.active.id,head,revision:state.revision,coordinator:state.coordinator,corrections:state.corrections,...(decision.assignments!==undefined?{assignments:nativeBatch.assignments(decision.assignments,state.brief)}:{})};}
           }
+          explainBlockedReview(state, decision);
         }
         if (state.active) journal(state,'action-complete',{id:state.active.id,head:git(state.worktree,['rev-parse','HEAD']),status:state.status});
         state.active=null;save(state);
@@ -2615,7 +2664,14 @@ async function main(args, dispatch) {
     if(!args.includes('--authorize'))throw Error('Explicit --authorize is required; discussion does not launch workers');
     let issue, brief;
     if (command === 'issue') {
-      issue = await preset.discoverIssue(args.slice(1), false, dispatch?.previous && dispatch.batch.shared);
+      const invocation = preset.parseIssue(args.slice(1));
+      let previous;
+      if (invocation.restart) {
+        const owner = taskOwnership(commonDirectory(invocation.project), 'issue-' + invocation.issue);
+        if (!fs.existsSync(owner)) throw Error('No previous issue workflow to restart');
+        previous = read(fs.readFileSync(owner, 'utf8'));
+      }
+      issue = await preset.discoverIssue(args.slice(1), false, dispatch?.previous && dispatch.batch.shared, previous);
       if (dispatch && (issue.plan.github.repository !== dispatch.batch.github.repository ||
           issue.plan.platform !== dispatch.batch.brief.platform || issue.plan.stopAt !== dispatch.row.stopAt))
         throw Error('Issue repository, platform or stop rule changed since planning');
@@ -2643,8 +2699,8 @@ async function main(args, dispatch) {
     const canonicalRoot=fs.realpathSync(root());
     if(canonicalRoot===brief.repository || canonicalRoot.startsWith(brief.repository+path.sep))throw Error('Workflow storage must be outside the project');
     const base=git(brief.repository,['rev-parse',brief.base+'^{commit}']);
-    const common=fs.realpathSync(path.resolve(brief.repository,git(brief.repository,['rev-parse','--git-common-dir'])));
-    const ownership=path.join(root(),'task-'+createHash('sha256').update(common+'\0'+brief.task).digest('hex'));
+    const common=commonDirectory(brief.repository);
+    const ownership=taskOwnership(common, brief.task);
     if (issue?.invocation.restart && !fs.existsSync(ownership)) throw Error('No previous issue workflow to restart');
     if (issue?.invocation.restart && !dispatch) {
       const previous = fs.readFileSync(ownership,'utf8');
@@ -2694,7 +2750,7 @@ async function main(args, dispatch) {
       const initialize = () => {
         privateDir(dir);
         if (issue) {
-          state.preset = {plan: issue.plan, authored: false, posted: false};
+          state.preset = {plan: issue.plan, branchTitle: issue.branchTitle, authored: false, posted: false};
           atomic(path.join(dir, 'issue.json'), issue.context);
         }
         save(state);
@@ -2724,8 +2780,10 @@ async function main(args, dispatch) {
           if (fs.readFileSync(ownership,'utf8') !== previous) refuse('unchanged task ownership');
           if (!prior.preset) refuse('a previous issue preset');
           if (prior.brief.task !== brief.task) refuse('the same task');
-          for (const key of ['repository','issue','branch'])
+          for (const key of ['repository','issue'])
             if (prior.brief.github[key] !== brief.github[key]) refuse('the same '+key);
+          if (prior.brief.github.branch !== brief.github.branch)
+            refuse('the same branch (previous ' + prior.brief.github.branch + ', requested ' + brief.github.branch + ')');
           if (!['cancelled','failed'].includes(prior.status))
             refuse('cancelled or failed status. Previous workflow is '+prior.status);
           for (const key of ['consumer','watcher','active'])
@@ -2987,5 +3045,5 @@ async function main(args, dispatch) {
   }
   throw Error('Unknown workflow command');
 }
-module.exports={answerJson,trackWait,batchContext,catchUp,withMergeLease,mergeScheduler,failedRequired,reviewRecord,reviewIssue,nativeOutput,cleanupSuccess,withShutdownGuard,redact,shortTemp,actionTiming,checkTiming,nativeFailure,environState,stopLeftovers,batchArguments,captureIdentity,validateBrief,prompt,accept,enqueue,native,capabilities,execute,groupAlive,run,main,revisionUI,briefDigest};
+module.exports={recordBashDenial,explainBlockedReview,answerJson,trackWait,batchContext,catchUp,withMergeLease,mergeScheduler,failedRequired,reviewRecord,reviewIssue,nativeOutput,cleanupSuccess,withShutdownGuard,redact,shortTemp,actionTiming,checkTiming,nativeFailure,environState,stopLeftovers,batchArguments,captureIdentity,validateBrief,prompt,accept,enqueue,native,capabilities,execute,groupAlive,run,main,revisionUI,briefDigest};
 if(require.main===module)main(process.argv.slice(2)).catch(error=>{console.error('cx-workflow: '+(process.argv[2]==='revision-ui'?'Sessions revision unavailable; inspect/reconcile before a fresh preview':redact(error.message)));process.exitCode=1;});

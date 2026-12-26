@@ -245,6 +245,11 @@ case "$agent" in
         trusted=()
         [[ "${CX_TRUST_PROJECT:-}" != 1 ]] || trusted+=("$project")
         [[ "${CX_TRUST_REMOTE:-}" != 1 ]] || trusted+=(/workspace/remote)
+        for ((i=0; ; i++)); do
+            key="CX_TRUST_DIR_$i"
+            [[ -n "${!key:-}" ]] || break
+            trusted+=("${!key}")
+        done
         if ((${#trusted[@]})) && ! node "$(dirname -- "${BASH_SOURCE[0]}")/cx-claude-trust.mjs" "${trusted[@]}" 2>/dev/null; then
             printf 'cx-agent: Claude may ask again whether you trust this folder.\n' >&2
         fi
