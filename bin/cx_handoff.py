@@ -453,6 +453,50 @@ class Handoff:
                     layer.append([flag, setting])
         return layer + flags
 
+    def return_flags(self, requested):
+        """Combine restrictions before applying any recorded conversation settings."""
+        saved = self.data['flags']
+        launch = list(saved)
+        limits = ('--sandbox', '--ask-for-approval', '--permission-mode')
+        missing = []
+        for key, value in requested:
+            if [key, value] in saved or key in limits:
+                continue
+            if key == '--profile':
+                if '--profile' in dict(launch):
+                    raise ValueError('Cannot combine different Codex profiles.')
+                launch.append([key, value])
+            elif key == '--disallowedTools':
+                denied = [tool for k, tools in launch if k == key for tool in tools]
+                launch = [pair for pair in launch if pair[0] != key]
+                launch.append([key, list(dict.fromkeys(denied + value))])
+            elif key in ('--strict-config', '--strict-mcp-config'):
+                launch.append([key, value])
+            elif key == '--config' and value.partition('=')[0].strip() == 'sandbox_workspace_write.network_access':
+                if value.partition('=')[2].strip() == 'false':
+                    launch.append([key, value])
+                else:
+                    missing.append('--config sandbox_workspace_write.network_access')
+            elif key in ('unsupported', '--settings', '--setting-sources', '--tools', '--mcp-config',
+                         '--disable', '--enable', '--plugin-dir', '--agent', '--max-turns', '--max-budget-usd'):
+                raise ValueError('Cannot verify combined launch restrictions.')
+            else:
+                missing.append(value if key == 'missing' else key)
+        profile = self.profile_flags([pair for pair in launch if pair[0] == '--profile'])
+        if any(key == 'unsupported' for key, _ in profile + launch):
+            raise ValueError('Restore the original configuration on the computer.')
+        agent = self.key['agent']
+        if '--profile' in dict(launch) and '--profile' not in dict(saved):
+            # Existing explicit switches would override a stricter new profile.
+            caps = {k: v for k, v in profile if k in limits and k in dict(saved)}
+            launch = settings(agent, launch, caps)
+            if ['--config', 'sandbox_workspace_write.network_access=false'] in profile:
+                launch = [[k, v] for k, v in launch if k != '--config' or
+                          v.partition('=')[0].strip() != 'sandbox_workspace_write.network_access']
+        restrictions = {k: v for k, v in requested if k in limits
+                        and v not in ('danger-full-access', 'bypassPermissions', 'never')}
+        return settings(agent, launch, restrictions, profile), profile, missing
+
     def resume_flags(self, launch, profile=()):
         agent = self.key['agent']
         recorded = history(self.home, agent, self.key['id'])
@@ -577,19 +621,11 @@ def terminal_launch(bridge, args, env):
     if old and (bridge.phone or old.get('phone')):
         mounts = old['mounts']
         token = old['token']
-        # Explicit restrictions on a new return command also apply. A
-        # looser invocation must never undo the existing launch's limits.
-        restrictions = {k: v for k, v in flags if k in ('--sandbox', '--permission-mode', '--ask-for-approval')
-                        and v not in ('danger-full-access', 'bypassPermissions', 'never')}
-        # Native resume keeps the profile name. Check its actual limits before
-        # adding explicit switches that would take precedence over the profile.
-        profile = state.profile_flags()
-        if any(key == 'unsupported' for key, _ in profile):
-            raise ValueError('Restore the original configuration on the computer.')
-        launch_flags = settings(agent, old['flags'], restrictions, profile)
+        launch_flags, profile, omitted = state.return_flags(flags)
         flags = state.resume_flags(launch_flags, profile)
         check_terminal_policy(profile + flags)
         extra, missing = state.resources(env)
+        missing.extend(omitted)
         if old.get('connect') and not connect:
             missing.append('SSH')
         if missing:

@@ -1476,6 +1476,48 @@ class Handover(Case):
         with self.assertRaisesRegex(conversation.DriverError, 'tools.other'):
             handoff.configure(driver, state, True)
 
+    async def test_stricter_return_profile_survives_next_takeover(self):
+        state, bridge = self.binding('codex', self.ONE)
+        profile = self.data / 'profiles/codex/work/home/restricted.config.toml'
+        profile.write_text('sandbox_mode="read-only"\nsandbox_workspace_write.network_access=false')
+        path = self.data / 'history/codex/sessions/2026/12/24' / f'rollout-{self.ONE}.jsonl'
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps(dict(type='turn_context', payload=dict(sandbox_policy=dict(type='danger-full-access')))))
+        bridge.launcher = ['cx', str(self.project), '--', '-p', 'restricted', 'resume', self.ONE]
+        for saved in ([], [['--sandbox', 'workspace-write'], ['--config', 'sandbox_workspace_write.network_access=true']]):
+            state.data.update(flags=saved, phone=True)
+            handoff.save(state.path, state.data)
+            env = dict(CX_ACCOUNT='work')
+            args = handoff.terminal_launch(bridge, bridge.launcher, env)
+            self.assertEqual(args[args.index('--profile') + 1], 'restricted')
+            self.assertNotIn('danger-full-access', args)
+            self.assertNotIn('workspace-write', args)
+            self.assertNotIn('sandbox_workspace_write.network_access=true', args)
+            state.data = json.loads(Path(env['CX_HANDOFF_CANDIDATE']).read_text())
+            driver = DRIVERS['codex']('cx', self.project, 'work', None, identity=self.ONE, environment={})
+            handoff.configure(driver, state, False)
+            self.assertEqual(driver.policy['sandbox'], 'read-only')
+            self.assertIn('sandbox_workspace_write.network_access=false', driver.options)
+        state.data.update(flags=[['--profile', 'owner']], phone=True)
+        handoff.save(state.path, state.data)
+        with self.assertRaisesRegex(ValueError, 'profile'):
+            handoff.terminal_launch(bridge, bridge.launcher, dict(CX_ACCOUNT='work'))
+
+    async def test_return_denied_tools_survive_next_takeover(self):
+        state, bridge = self.binding('claude', self.ONE)
+        bridge.launcher = ['cx', str(self.project), '--', '--disallowed-tools', 'Edit', '--resume', self.ONE]
+        for previous in ([], ['Write', 'Edit']):
+            saved = [['--disallowedTools', previous]] if previous else []
+            state.data.update(flags=saved, phone=True)
+            handoff.save(state.path, state.data)
+            env = dict(CX_ACCOUNT='work')
+            args = handoff.terminal_launch(bridge, bridge.launcher, env)
+            state.data = json.loads(Path(env['CX_HANDOFF_CANDIDATE']).read_text())
+            driver = DRIVERS['claude']('cx', self.project, 'work', None, identity=self.ONE, environment={})
+            handoff.configure(driver, state, False)
+            for options in (args[args.index('--') + 1:args.index('--resume')], driver.options):
+                self.assertEqual(options, ['--disallowedTools', *(previous or ['Edit'])])
+
     async def test_codex_profile_preserves_recorded_policy_in_both_directions(self):
         state, bridge = self.binding('codex', self.ONE)
         state.data.update(flags=[['--profile', 'owner']], phone=True)

@@ -222,6 +222,14 @@ do not change your settings. If you started Claude with the CX default
 permissions, you can still return to that mode after accepting a plan on
 either device. An explicit launch mode keeps its original limits.
 
+When you return with a new computer command, you can add a Codex profile
+if the conversation has none. CX keeps stricter sandbox and approval limits.
+If you specify a different profile for a conversation that already uses one,
+CX stops the return because it cannot safely combine two profiles. Retry
+with the continuation command from Discord. Claude Code adds any new
+`--disallowedTools` rules to the existing list. These limits also apply
+the next time you switch to Discord.
+
 Codex 0.180 supports the legacy `untrusted` approval policy through the
 Discord app server, but its interactive CLI rejects it. If this policy applies,
 pressing **Enter** leaves the conversation on Discord and shows a warning
