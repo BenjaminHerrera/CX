@@ -1042,9 +1042,19 @@ function recordBashDenial(state, role, result) {
       Array.isArray(result.permission_denials) && result.permission_denials.some(row => row?.tool_name === 'Bash'))
     state.active.bashDenied = true;
 }
-function explainBlockedReview(state) {
+// Only CX can mark a decision with this symbol. Worker JSON cannot supply it.
+const cxReason = Symbol('CX blocking reason');
+function explainBlockedReview(state, decision, {planningQuestion = false} = {}) {
   if (state.status !== 'blocked' || !state.active?.bashDenied) return;
-  state.error = 'Claude could not run commands. Allow Bash in the Claude account settings or add the test with --check. How should CX proceed?';
+  const hint = 'Claude could not run commands. Allow Bash in the Claude account settings or add the test with --check.';
+  // Planning questions are not stored separately. Review questions remain in decisions.
+  if (planningQuestion) state.error = hint + ' How should CX proceed?';
+  else if (decision?.action === 'blocked' && !decision[cxReason])
+    state.error = hint + ' Read the saved question under decisions in workflow status. How should CX proceed?';
+  else {
+    const reason = decision?.action === 'blocked' ? state.decisions : state.error;
+    state.error = reason ? reason + ' ' + hint : hint + ' How should CX proceed?';
+  }
 }
 
 async function nativeTurn(state, role, context, signal, usage) {
@@ -1476,7 +1486,7 @@ function changeRisk(state, head) {
 
 async function reviewIssue(state, backend, head, signal, turn = native) {
   const p = state.preset;
-  const decision = (action, summary, feedback = '') => ({head, action, summary, feedback});
+  const decision = (action, summary, feedback = '') => ({head, action, summary, feedback, [cxReason]:true});
   if (head === (state.reviewBase || state.base) || head === p.roundStartHead)
     return decision('blocked','Implementation produced no new commit. What should CX implement before publication?');
   const risk = changeRisk(state,head);
@@ -1586,7 +1596,8 @@ async function prepareIssue(state, backend, signal) {
     } catch (error) {
       state.status = 'blocked';
       state.error = redact(error.message).slice(0, 1000);
-      explainBlockedReview(state);
+      const planningQuestion = response?.question != null && response.question !== '';
+      explainBlockedReview(state, null, {planningQuestion});
       journal(state, 'issue-question', {question: state.error});
       state.active = null;
       save(state);
@@ -2020,8 +2031,8 @@ async function run(id, requestMerge, resumeClosure = false) {
             }
             else {state.next='implement';state.status='ready';state.dispatch={reviewAction:state.active.id,head,revision:state.revision,coordinator:state.coordinator,corrections:state.corrections,...(decision.assignments!==undefined?{assignments:nativeBatch.assignments(decision.assignments,state.brief)}:{})};}
           }
+          explainBlockedReview(state, decision);
         }
-        explainBlockedReview(state);
         if (state.active) journal(state,'action-complete',{id:state.active.id,head:git(state.worktree,['rev-parse','HEAD']),status:state.status});
         state.active=null;save(state);
       } finally {clearInterval(poll);childController=undefined;}

@@ -223,18 +223,30 @@ async function scheduling() {
       const question = 'Can I run cat /private/path? raw worker output';
       const state = {brief:{platform},active:{},status:'ready',decisions:question};
       recordBashDenial(state, role, {permission_denials:[{tool_name,tool_input:{command:'cat /private/path'}}],result:'raw worker output'});
-      explainBlockedReview(state);
+      explainBlockedReview(state,{action:'blocked'});
       assert.equal(state.error, undefined);
       state.status='blocked';
-      explainBlockedReview(state);
+      explainBlockedReview(state,{action:'blocked'});
       if (platform==='claude' && role!=='implementer' && tool_name==='Bash') {
         const report = issueReport(state);
         const [message] = report.decisionsNeeded;
+        assert.match(message,/decisions.*workflow status/);
         assert.match(message,/Claude could not run commands.*Allow Bash.*Claude account settings.*--check/);
         assert.doesNotMatch(JSON.stringify([state.error,report,state.active]),/cat |private|raw worker output/);
       } else assert.equal(state.error,undefined);
       assert.equal(state.decisions,question);
     }
+  }
+  for (const reason of [
+    'No new evidence in round 2. How should round 3 proceed?',
+    'Correction round limit reached (20). Authorize a higher limits.correctionRounds or clarify scope?',
+  ]) {
+    const state = {status:'blocked',active:{bashDenied:true},error:reason,decisions:'cat /private/path'};
+    explainBlockedReview(state,{action:'revise'});
+    const [message] = issueReport(state).decisionsNeeded;
+    assert.ok(message.startsWith(reason + ' Claude could not run commands.'));
+    assert.match(message,/Allow Bash.*Claude account settings.*--check/);
+    assert.doesNotMatch(message,/cat |private/);
   }
 }
 
@@ -665,7 +677,7 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
             runtime.recordBashDenial(state,role,{permission_denials:[{tool_name:'Bash'}]});
             return {head:implementation,summary:'Reviewed',notes:[],findings:[]};
           }
-          return {action:'blocked',summary:'Can I run cat /private/fixture?'};
+          return {action:'blocked',cxReason:true,summary:'Can I run cat /private/fixture?'};
         };
         const review=()=>runtime.reviewIssue(waiting,backend,implementation,undefined,turn);
         assert.equal((await review()).action,'wait');
@@ -674,9 +686,19 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
         const decision=await review();
         assert.deepEqual(roles,['reviewer','acceptance']);
         Object.assign(waiting,{status:decision.action,decisions:decision.summary});
-        runtime.explainBlockedReview(waiting);
+        runtime.explainBlockedReview(waiting,decision);
         assert.match(issueReport(waiting).decisionsNeeded[0],/Claude could not run commands.*--check/);
         assert.doesNotMatch(JSON.stringify(issueReport(waiting)),/cat |private/);
+        assert.match(waiting.error,/decisions.*workflow status/);
+        waiting.active={};
+        delete waiting.error;
+        Object.assign(checks,{required:[{context:'Offline checks'}],statuses:[],
+          observations:[1,2,3].map(id=>({id,name:'Offline checks',state:'failure'}))});
+        const repeated=await review();
+        Object.assign(waiting,{status:repeated.action,decisions:repeated.summary});
+        runtime.explainBlockedReview(waiting,repeated);
+        assert.match(issueReport(waiting).decisionsNeeded[0],
+          /^Three consecutive failures of Offline checks\. How should CX proceed\? Claude could not run commands.*--check/);
         const updated = git('commit-tree',child.base+'^{tree}','-p',child.base,'-m','Merged');
         Object.assign(child,{status:'waiting',implemented:true,checks:[{head:implementation}],accepted:{head:implementation}});
         Object.assign(child.github,{pr:100,snapshot:{state:'open',base:updated},review:{head:implementation},mergeRequest:{}});

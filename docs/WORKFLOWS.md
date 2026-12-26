@@ -96,7 +96,9 @@ CX fetches and pushes over HTTPS without changing `origin`.
 
 If a blocked workflow reports that Claude could not run commands, Claude
 was refused Bash access during planning, review or final acceptance. The
-message omits worker text that could repeat a command or private path.
+message keeps CX's reason for stopping and omits worker text that could
+repeat a command or private path. If a reviewer or coordinator asked a
+question saved in `decisions`, read it in `cx-workflow status ID`.
 You can allow Bash in the Claude account settings above or add the specific
 test with `--check` when starting the workflow. CX leaves the account
 permissions unchanged.
