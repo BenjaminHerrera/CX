@@ -7,12 +7,13 @@
 An upgrade replaces the program on your computer and rebuilds the Docker image.
 Your projects, accounts, conversations and environments stay where they are.
 
+<a id="upgrade-to-v251"></a>
 <a id="upgrade-to-v250"></a>
 <a id="upgrade-to-v240"></a>
 <a id="upgrade-to-v230"></a>
 <a id="update-from-an-earlier-cx-checkout"></a>
 
-## 🚀 Upgrade to 2.5.0
+## 🚀 Upgrade to 2.5.1
 
 1. Exit every running CX session.
 2. [Back up your data](#keep-the-right-data) if you have not done so recently.
@@ -24,12 +25,12 @@ Your projects, accounts, conversations and environments stay where they are.
    ./install.sh
    ```
 
-   From a release, extract `cx-2.5.0-install.tar.gz` and run `./install.sh`
+   From a release, extract `cx-2.5.1-install.tar.gz` and run `./install.sh`
    inside it. If you installed with `--prefix`, use the same prefix again.
 4. Check the result and start a new session:
 
    ```bash
-   cx --version     # cx 2.5.0
+   cx --version     # cx 2.5.1
    cx --doctor
    ```
 

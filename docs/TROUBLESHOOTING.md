@@ -69,7 +69,7 @@ cx --build       # portable: ./cx --build
 ```
 
 If the versions are still old, use `cx --rebuild`. To check them, run
-`cx --shell`, then `codex --version` and `claude --version`. CX 2.5.0 includes
+`cx --shell`, then `codex --version` and `claude --version`. CX 2.5.1 includes
 Codex CLI 0.180.0 and Claude Code 2.1.358. `cx --doctor` only checks that an
 image exists, not that it is current. If you set `CX_IMAGE`, build with the same
 value.
