@@ -1374,7 +1374,7 @@ class Bot:
         # is being read, then be overwritten by the older snapshot.
         async with self.history_lock:
             try:
-                found = (await self._history_locked('list', discord=True, includeInternal=True))['rows']
+                found = (await self._history_locked('list', includeInternal=True))['rows']
             except DriverError as error:
                 if 'No managed session history' not in str(error):
                     raise

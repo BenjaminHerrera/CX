@@ -379,9 +379,10 @@ default or configured workflow root.
 The bot checks the Codex rollout header or the first Claude record with a
 working directory within 50 lines, with a 4 MiB limit per file. Launch source
 and entrypoint alone leave the conversation ordinary. Discord requests one
-history listing, with Claude title lookup limited to the first and last
-256 KiB and the native title index. If the opening window lacks a timestamp,
-Discord leaves the launch time unknown. Later timestamps cannot establish it.
+history listing and uses the same title and creation time lookup as the
+terminal menu. For Claude, that lookup scans the full transcript so it can
+find the first timestamp and the latest explicit title even when the index
+is missing or stale. The read limits above apply only to workflow recognition.
 
 The launcher resolves each added project’s environment store. Only a path
 store identifies a workspace on its own. Named, adopted and Git origin stores

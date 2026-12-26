@@ -26,35 +26,29 @@ try {
     assert.ok(calls.some(x=>x.params.cursor==='next'));
     assert.ok(calls.some(x=>x.params.archived===true));
   });
-  await test('Discord bounds Claude metadata reads while terminal listing retains native titles',async()=>{
+  await test('Discord and terminal listings retain Claude creation time and later renames in long histories',async()=>{
     const saved=fs.readFileSync(transcript);
-    const padding=JSON.stringify({type:'progress',data:'x'.repeat(300000)})+'\n';
+    const indexFile=path.join(project,'sessions-index.json'),savedIndex=fs.readFileSync(indexFile);
     const title=customTitle=>JSON.stringify({type:'custom-title',sessionId:id,customTitle})+'\n';
-    fs.writeFileSync(transcript,saved+padding+title('Middle')+padding);
-    assert.equal((await listSessions({claudeRoot,discord:true}))[0].name,'Native Name');
-    assert.equal((await listSessions({claudeRoot}))[0].name,'Middle');
-    fs.appendFileSync(transcript,title('Recent'));
-    assert.equal((await listSessions({claudeRoot,discord:true}))[0].name,'Recent');
-    const indexFile=path.join(project,'sessions-index.json');
-    const savedIndex=fs.readFileSync(indexFile);
-    const index=JSON.parse(savedIndex);
-    index.entries[0].customTitle='Recent';
-    fs.writeFileSync(indexFile,JSON.stringify(index));
+    const timestamp='2026-01-01T00:00:00Z';
+    const opening=JSON.stringify({type:'user',message:{content:'x'.repeat(300000)},timestamp})+'\n';
     const reply=JSON.stringify({type:'assistant',message:{content:'x'.repeat(4096)}})+'\n';
+    async function checkListing(expected) {
+      const [terminal]=await listSessions({claudeRoot});
+      assert.equal(terminal.created,Date.parse(timestamp)/1000);
+      assert.equal(terminal.name,expected);
+      assert.deepEqual(await listSessions({claudeRoot,includeInternal:true}),[terminal]);
+    }
+    fs.writeFileSync(indexFile,JSON.stringify({entries:[]}));
+    fs.writeFileSync(transcript,title('Old title')+opening+title('New title'));
+    await checkListing('New title');
     fs.appendFileSync(transcript,reply.repeat(75));
-    assert.equal((await listSessions({claudeRoot,discord:true}))[0].name,'Recent');
-    assert.equal((await listSessions({claudeRoot}))[0].name,'Recent');
-    fs.appendFileSync(transcript,title('Newer than index'));
-    assert.equal((await listSessions({claudeRoot,discord:true}))[0].name,'Newer than index');
-    fs.writeFileSync(transcript,title('Small transcript'));
-    assert.equal((await listSessions({claudeRoot,discord:true}))[0].name,'Small transcript');
+    await checkListing('New title');
+    fs.writeFileSync(indexFile,JSON.stringify({entries:[{sessionId:id,customTitle:'Stale index'}]}));
+    await checkListing('New title');
+    fs.appendFileSync(transcript,title('Latest'));
+    await checkListing('Latest');
     fs.writeFileSync(indexFile,savedIndex);
-    const message=(day,length)=>JSON.stringify({type:'user',message:{content:'x'.repeat(length)},timestamp:`2026-01-0${day}T00:00:00Z`})+'\n';
-    fs.writeFileSync(transcript,message(1,300000)+message(2,300000)+message(3,5)+title('Latest'));
-    const [bounded]=await listSessions({claudeRoot,discord:true});
-    assert.equal(bounded.name,'Latest');
-    assert.equal(bounded.created,null,'a tail timestamp cannot establish the launch time');
-    assert.equal((await listSessions({claudeRoot}))[0].created,Date.parse('2026-01-01T00:00:00Z')/1000);
     fs.writeFileSync(transcript,saved);
   });
   await test('internal reviewer threads are hidden by source, with an explicit opt-in',async()=>{
