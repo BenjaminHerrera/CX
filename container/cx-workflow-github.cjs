@@ -191,7 +191,14 @@ function requestClass(method,url){
   const pathname=String(url).split('?')[0];for(const [pattern,name,permission] of REQUEST_CLASSES)if(pattern.test(pathname))return {name:name+' read',permission};
   return {name:'read',permission:null};
 }
-function rejection(method,url,status){const {name,permission}=requestClass(method,url);return 'GitHub '+name+' rejected ('+status+')'+([403,404].includes(status)&&permission?'; needs '+permission:'')+'; reconcile permissions, authentication or server state';}
+function rejection(method,url,{status,body}){
+  const {name,permission}=requestClass(method,url);
+  const message='GitHub '+name+' rejected ('+status+')';
+  if(status===403 && /\b(?:SAML|SSO|single sign[- ]on)\b/i.test(body?.message))
+    return new GitHubError(message+'; verify organization SSO authorization (SAML)',status);
+  const needs=[403,404].includes(status)&&permission?'; needs '+permission:'';
+  return new GitHubError(message+needs+'; reconcile permissions, authentication or server state',status,body);
+}
 function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=value=>value,request=ghTransport(execute),signal,shouldStop=()=>false}){
   let writingState;
   const grant = Symbol('batch merge grant');
@@ -206,7 +213,7 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
       error.rateLimited = true;
       throw error;
     }
-    if(response.status<200||response.status>=300)throw new GitHubError(rejection(method,url,response.status),response.status,response.body);
+    if(response.status<200||response.status>=300)throw rejection(method,url,response);
     return response.body;
   }
   async function list(url,field) {

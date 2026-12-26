@@ -631,8 +631,10 @@ commit status. Only Actions jobs can satisfy a binding to GitHub Actions
 
 For third-party check runs or bindings to other apps, use a classic token with
 the `repo` scope, plus `workflow` if workers change workflow files. When GitHub rejects a read,
-the message names the request and the missing permission, for example
+the message names the request and the permission it requires, for example
 `GitHub branch-protection read rejected (403); needs Administration: read`.
+If GitHub reports SAML enforcement, CX asks you to verify single sign-on
+authorization for the organization.
 
 <a id="batch-scheduling"></a>
 

@@ -288,7 +288,7 @@ async function discoverJobs(workflows, branch, backend, root) {
           ['opened','synchronize'].every(type=>filters.types.includes(type)))) conditions.push('types');
       const entries = Object.entries(definitions);
       const byJob = jobConditions(entries,conditions);
-      const dynamic = [];
+      const dynamic = [], staticNames = new Set();
       for (const [id,job] of entries) {
         const name = job.name ?? id;
         const reasons = byJob.get(id);
@@ -298,7 +298,10 @@ async function discoverJobs(workflows, branch, backend, root) {
         if (job.strategy || job.uses || name.includes('${{')) {
           row.runtime = job.uses ? 'reusable workflow' : job.strategy ? 'matrix' : 'expression';
           dynamic.push({row,name});
-        } else row.names.push(name);
+        } else {
+          row.names.push(name);
+          staticNames.add(name);
+        }
       }
       if (!dynamic.length) continue;
       // A single recent successful PR run is evidence of display names only.
@@ -323,6 +326,8 @@ async function discoverJobs(workflows, branch, backend, root) {
         const prefix = name.split('${{')[0];
         for (const job of previous) {
           if (job.run_id !== run.id || typeof job.name !== 'string' || !job.name.trim()) continue;
+          // An exact static name takes precedence over a shared runtime prefix.
+          if (staticNames.has(job.name)) continue;
           if (entries.length === 1 || prefix && (name.includes('${{') ?
             job.name.startsWith(prefix) : job.name.startsWith(name+' (') || job.name.startsWith(name+' / ')))
             row.names.push(job.name);

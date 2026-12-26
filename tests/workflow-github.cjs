@@ -818,6 +818,34 @@ await test('Free plan checks wait for late jobs, honor conditions and verify com
  f.world.job={name:'other'};
  assert(!(await read()).successful);
 });
+await test('matrix discovery leaves a static job with the same prefix conditional',async()=>{
+ const file='.github/workflows/ci.yml';
+ const text=`on: pull_request
+jobs:
+  build:
+    name: Build \${{ matrix.node }}
+    strategy:
+      matrix: {node: [22, 24]}
+  docs:
+    name: Build docs
+    if: github.event.pull_request.draft == false`;
+ const sha=require('node:child_process').execFileSync('git',['hash-object','--stdin'],{input:text,encoding:'utf8'}).trim();
+ const names=['Build 22','Build 24','Build docs'];
+ const discovery=await require('../container/cx-workflow-issue.cjs').discoverJobs([[file,text]],'main',{
+   api:async(method,url)=>url.includes('/contents/')?{sha}:
+     {workflow_runs:[{id:42,path:file,event:'pull_request',conclusion:'success',head_sha:b}]},
+   list:async()=>names.map(name=>({run_id:42,name}))
+ },'/repos/owner/repo');
+ assert.deepEqual(discovery.jobs.map(job=>job.names),[names.slice(0,2),['Build docs']]);
+ const f=fixture();
+ f.state.brief.github.requiredChecks=discovery.jobs.flatMap(job=>job.names);
+ f.state.preset={plan:{discovery}};
+ Object.assign(f.world,{free:true,denied:true,draft:true,job:{name:names[0]},
+   extraJobs:names.slice(1).map((name,i)=>({id:102+i,run_id:50,head_sha:a,name,status:'completed',conclusion:i?'skipped':'success'}))});
+ const {checks}=await f.backend.reconcile(f.state);
+ assert(checks.successful);
+ assert.deepEqual(require('../container/cx-workflow').failedRequired({},checks).failures,[]);
+});
 for(const denied of [true,false])await test('conditional-only run skipped on draft waits for readiness jobs, denied='+denied,async()=>{
  const f=fixture();
  Object.assign(f.world,{free:true,denied,draft:true,requiredApp:15368,checkApp:15368,runConclusion:'skipped',job:{conclusion:'skipped'},checkConclusion:'skipped'});
@@ -885,6 +913,18 @@ for(const stopAt of ['review','complete'])for(const loseEdit of [false,true])
  assert.doesNotMatch(f.world.body,/Work in progress/);
  assert.match(f.world.body,/^Refs #25[^]* extra$/);
  assert.equal(f.world.requests.filter(row=>row.method==='PATCH').length,1);
+});
+await test('branch rule refusals identify SSO enforcement without exposing server text',async()=>{
+ for(const path of ['/rules/branches/','/protection']){
+   const f=fixture();
+   f.world.fail={path,status:403,body:{message:'Resource protected by organization SAML enforcement. Visit private-url'}};
+   await assert.rejects(f.backend.reconcile(f.state),error=>{
+     assert.match(error.message,/branch-(rules|protection) read rejected \(403\).*SSO/);
+     assert.doesNotMatch(error.message,/private-url/);
+     return true;
+   });
+   assert(f.world.requests.every(row=>row.method==='GET'));
+ }
 });
 await test('only plan-specific branch refusals and unavailable drafts allow continuation',async()=>{
  const denied=fixture();
