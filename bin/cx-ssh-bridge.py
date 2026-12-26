@@ -695,11 +695,25 @@ class Bridge:
 
     def spawn_assistant(self, args, env):
         self.binding = None
-        args = terminal_launch(self, args, env)
+        try:
+            args = terminal_launch(self, args, env)
+        except Exception:
+            # All entry points, including automatic shell setup and menu startup,
+            # must fail closed without taking down the authenticated supervisor.
+            self.binding = None
+            if self.menu:
+                self.menu.release()
+            self.handoff_warning = ('Cannot verify the saved launch options. The assistant was not started. '
+                                    'The terminal is retained. Retry from Sessions or press Enter on PHONE.')
+            return None
         item = self.spawn(args, env)
         if self.binding:
             state, generation = self.binding
-            save(state.path.with_suffix('.child-' + generation), item[1].pid)
+            try:
+                save(state.path.with_suffix('.child-' + generation), item[1].pid)
+            except OSError:
+                self.binding = None
+                self.handoff_warning = 'The assistant is running. Phone handoff is unavailable.'
         self.phone = None
         return item
 
@@ -710,6 +724,16 @@ class Bridge:
         self.binding = None
         state.path.with_suffix('.child-' + generation).unlink(missing_ok=True)
         state.path.with_suffix('.' + generation).unlink(missing_ok=True)
+        if state.data.get('pending') == state.key['id']:
+            try:
+                resolved = state.resolved(generation)
+                if resolved is not state:
+                    self.menu.active = ('codex', resolved.key['id'])
+                state.path.unlink(missing_ok=True)
+                state.path.with_suffix('.bound').unlink(missing_ok=True)
+                state = resolved
+            except (OSError, ValueError):
+                return False
         if not state.marker.exists() or state.marker.read_text() != generation:
             return False
         # A request alone cannot lend this socket. Only the foreground
@@ -775,6 +799,8 @@ class Bridge:
         if self.menu:
             self.menu.launched()
         self.local = self.spawn_assistant(args, env)
+        if not self.local:
+            return
         if not self.help.opened and (not self.menu or not self.menu.opened):
             self.terminal.switch(self.local, self.assistant_label)
         self.resize()

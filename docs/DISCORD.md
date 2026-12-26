@@ -176,6 +176,11 @@ container, with the project that you chose.
 
 A conversation is open on one side at a time. For the most complete transfer,
 open a saved conversation in [Sessions](SESSIONS.md) and keep that terminal open.
+A new Codex conversation also works when only one terminal matches its creation
+time and it is the only new conversation from that launch. When several launches
+or conversations could match, CX asks before continuing without the connection.
+If you already closed a local terminal and nothing is missing, write in the
+channel to continue directly.
 
 - **Computer to phone.** Write in the channel. Read the card before tapping
   **Take over**. CX stops the local assistant container, including background
@@ -203,14 +208,18 @@ warns you. The token stays out of the continuation command. On a switch the
 assistant receives a system notice separate from your message.
 
 Codex can carry its model, profile, reasoning effort, sandbox, approval policy
-and supported configuration overrides. Claude Code can carry its model, effort
-and permission mode. CX reads Codex turn contexts and Claude message records.
+and supported configuration overrides such as `model_provider`. Claude Code can
+carry its model, fallback model, effort and permission mode. CX uses the last
+recorded value for each setting in Codex turn contexts or Claude main conversation
+records. Claude side conversations do not change your settings.
 A setting changed only in the interface, an unrecorded Claude effort choice or
 a one-time approval cannot be recovered from those records. Recorded settings
-cannot lift explicit launch restrictions. Inline settings or unsupported config
-overrides can require returning to the computer.
+cannot lift explicit launch restrictions. CX identifies missing added folders
+and files by name when possible. It lists options it cannot carry without
+showing their values. When an omitted option could restrict the assistant,
+such as inline Claude settings, CX leaves the conversation on the computer.
 
-Keep important work in your project. CX tries to copy up to 32 MiB and 4,096
+Keep important work in your project. CX tries to copy up to 256 MiB and 50,000
 regular files from the container's `/tmp` in each direction. Links, sockets,
 processes and executable permissions do not follow. A warning means the copy
 was incomplete or unavailable. The new `/tmp` still disallows execution.

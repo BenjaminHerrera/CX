@@ -373,7 +373,12 @@ CX cannot write them, sessions work as before.
 stages a private launch record under `data/conversations/`. The launcher
 publishes it under the lock. The agent, ID, account, project, launcher PID,
 supervisor start time and generation distinguish a live terminal from unrelated
-or stale launches. A matching park request keeps the supervisor in its event
+or stale launches. A new Codex launch has a private provisional UUID. The bot
+checks the full history list before filtering the menu. It requires one matching
+launch and one conversation created in that launch interval, with the same
+account and project. A host-only exclusive claim binds that launch once.
+The foreground child PID must still match before takeover. A matching park
+request keeps the supervisor in its event
 loop after the assistant exits. The bot must acquire the exclusive lock before
 launch. Enter requests release and the terminal checks the lock again. A held
 message stays pending across a failed switch. A sent message remains uncertain
@@ -388,7 +393,9 @@ tracking and unknown outcomes remain the supervisor's responsibility.
 
 `bin/cx_scratch.py` runs inside the source and destination containers. The host
 bounds an opaque stream in a private file and mounts it read-only for restore
-into fresh noexec tmpfs. Directory descriptors, no-follow opens and exclusive
+into fresh noexec tmpfs. Both endpoints enforce 256 MiB of file data and
+50,000 regular files. The host bound also accounts for pathname and length
+headers. Directory descriptors, no-follow opens and exclusive
 creation keep both ends inside the scratch tree. The copy is removed after
 handoff or container exit. Later launches prune abandoned copies. Snapshot
 failure is reported and does not authorize replay.

@@ -81,6 +81,22 @@ class SessionTests(unittest.TestCase):
         self.pump(lambda: not bridge.pending)
         self.assertIn(os.fsencode(self.home), bridge.jobs[next_key]['output'])
 
+    def test_launch_failure_preserves_the_authenticated_supervisor(self):
+        bridge = self.bridge
+        del bridge.start_local
+        bridge.launcher = ['cx', str(self.home)]
+        bridge.runtime = str(self.home)
+        bridge.menu = Mock(opened=False)
+        original = bridge.remote
+        with patch.object(module, 'terminal_launch', side_effect=OSError('unavailable')), patch.object(bridge, 'spawn') as spawn:
+            bridge.complete_shell_setup(0)
+            bridge.activate()
+            spawn.assert_not_called()
+        self.assertIs(bridge.remote, original)
+        self.assertIsNone(bridge.local)
+        self.assertIn('not started', bridge.handoff_warning)
+        self.assertTrue(bridge.ready)
+
     def test_initial_handoff_opens_menu_after_successful_shell_setup(self):
         bridge = self.bridge
         bridge.menu = Mock(opened=False)
@@ -197,6 +213,35 @@ exec /bin/sh -c "${@: -1}"
         self.bridge.binding = state, 'generation'
         self.assertTrue(self.bridge.park())
         self.assertIn('PHONE', self.bridge.terminal.display.header())
+
+    def test_new_codex_binds_once_and_returns_to_the_same_conversation(self):
+        import cx_handoff
+        bridge = self.bridge
+        bridge.launcher = ['cx', str(self.home), '--agent', 'codex', '--account', 'work']
+        bridge.menu = Mock(active=None, data_home=self.home)
+        env = dict(CX_AGENT='codex', CX_ACCOUNT='work', CX_SSH_HOST=bridge.host, CX_SSH_BRIDGE_DIR=str(self.home))
+        module.terminal_launch(bridge, bridge.launcher, env)
+        source, generation = bridge.binding
+        source.child().write_text(str(os.getpid()))
+        identity = str(module.uuid.uuid4())
+        launch = dict(running=True, conversation=None, pid=os.getpid(), account='work', project=str(self.home),
+                      pending=env['CX_HANDOFF_PENDING'])
+        cx_handoff.bind_new(self.home, launch, identity)
+        state = source.resolved(generation)
+        self.assertIsNot(state, source)
+        state.marker.write_text(generation)
+        state.data.update(phone=True)
+        module.save(state.path, state.data)
+        self.assertTrue(bridge.park())
+        self.assertEqual(bridge.menu.active, ('codex', identity))
+        self.assertTrue(bridge.phone.parked())
+        for _ in range(2):
+            args = module.terminal_launch(bridge, bridge.launcher, env)
+            self.assertEqual(args[-2:], ['resume', identity])
+            Path(env['CX_HANDOFF_CANDIDATE']).replace(state.path)
+            state.marker.write_text(bridge.binding[1])
+            self.assertTrue(bridge.park())
+            self.assertTrue(state.path.is_file())
 
     def test_phone_switch_during_tracked_command(self):
         bridge = self.bridge

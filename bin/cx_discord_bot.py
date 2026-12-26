@@ -277,7 +277,7 @@ class Talk:
                 if record.get('without') != state.data['generation']:
                     if state.data.get('connect') and not shared:
                         raise Busy(dict(holder='terminal', missing=True))
-                    if not state.data.get('phone'):
+                    if not state.data.get('phone') and state.resources({})[1]:
                         raise Busy(dict(holder='terminal', closed=True))
             from_terminal = state and ConversationFile(self.bot.data_home, record['agent'], record['id']).read().get('holder') == 'terminal'
             if record.get('id') and self.bot.used_elsewhere(record):
@@ -300,7 +300,7 @@ class Talk:
                     except (OSError, ValueError):
                         raise DriverError('The saved configuration could not be verified on this computer.') from None
                     if missing:
-                        await self.say('⚠️ Missing on the phone: ' + ', '.join(missing))
+                        await self.say('⚠️ Missing on the phone: ' + text.escape(redact(', '.join(missing), self.bot.secrets)))
                     if shared:
                         await self.say('SSH stays on your computer. For login or manual interaction use Ctrl-] r there, then Ctrl-] c.', silent=True)
                 # The launcher keeps the lock too, in case the bot is killed.
@@ -510,6 +510,9 @@ class Talk:
             else:
                 what = ('This terminal is closed, disconnected or incompatible. Take over only to continue without live SSH, '
                         'the remote mount or any unavailable scratch files. Leave it to keep work on the computer.')
+            missing = state.resources({})[1]
+            if missing:
+                what += ' Missing: ' + text.escape(redact(', '.join(missing), self.bot.secrets))[:800] + '.'
             if not linked:
                 self.record['choice'] = dict(token=secrets.token_hex(6), generation=state.data.get('generation'),
                                              terminals=[[i['pid'], i['started']] for i in surely or possibly])
@@ -522,8 +525,9 @@ class Talk:
     async def compatible(self, state, surely, possibly):
         if len(surely) != 1 or possibly or not state.data:
             return False
-        child = state.path.with_suffix('.child-' + state.data['generation'])
-        return (child.is_file() and child.read_text() == str(surely[0]['pid'])
+        child = state.child()
+        return (state.data.get('pending') == surely[0].get('pending')
+                and child.is_file() and child.read_text() == str(surely[0]['pid'])
                 and (not state.data['connect'] or state.data['ssh']) and await asyncio.to_thread(state.live))
 
     def release_held(self, identity=None):
@@ -760,7 +764,7 @@ class Bot:
         self.application, self.guild, self.owner = str(config['application']), str(config['guild']), str(config['owner'])
         self.config, self.store, self.log = config, store, log
         self.environment = dict(os.environ if environment is None else environment)
-        for key in (*handoff.SSH_KEYS, 'CX_SCRATCH_COPY', 'CX_HANDOFF_CANDIDATE', 'CX_HANDOFF_ID', 'CX_HANDOFF_SCRATCH'):
+        for key in (*handoff.SSH_KEYS, 'CX_SCRATCH_COPY', 'CX_HANDOFF_CANDIDATE', 'CX_HANDOFF_ID', 'CX_HANDOFF_SCRATCH', 'CX_HANDOFF_PENDING'):
             self.environment.pop(key, None)
         self.secrets = tuple(known_secrets)
         self.cdn = cdn
@@ -962,6 +966,18 @@ class Bot:
         owned = displayed_claims(self.data_home, [(item['agent'], item['id']) for item in found])
         paths = {item['path'] for item in self.projects()}
         rows, hidden, ran = [], 0, launches(self.data_home / 'conversations')
+        # Count all conversations, including ones hidden from the phone. A
+        # filtered menu must never turn an ambiguous launch into a unique one.
+        unique = {}
+        codex = [launch for launch in ran if launch['agent'] == 'codex']
+        for launch in codex:
+            if launch['conversation'] or not launch['running']:
+                continue
+            new = [item for item in found if item['agent'] == 'codex' and item.get('created')
+                   and launch['started'] <= item['created'] <= launch['until'] + 1]
+            if len(new) == 1 and not any(other is not launch and other['started'] <= new[0]['created'] <= other['until'] + 1
+                                         for other in codex):
+                unique[new[0]['id']] = launch
         for item in found:
             if (item['agent'], item['id']) in owned:
                 continue
@@ -976,6 +992,14 @@ class Bot:
             if path not in paths and not (path is None and self.config.get('unknown')):
                 hidden += 1
                 continue
+            item.pop('terminal', None)
+            if item['agent'] == 'codex' and item['id'] in unique:
+                launch = unique[item['id']]
+                if (record.get('holder') == 'terminal' and path == launch['project']
+                        and record.get('account') == launch['account']):
+                    with contextlib.suppress(OSError, ValueError):
+                        if not launch.get('pending') or handoff.bind_new(self.data_home, launch, item['id']):
+                            item = dict(item, terminal=(launch['pid'], launch['started']))
             titled = not item['name'].startswith('Untitled Session [')
             if not titled:  # An ID means nothing on a phone. The start time does.
                 item = dict(item, name=time.strftime('Untitled · %b %d, %H:%M', time.localtime(item.get('created') or item['updated'])))
@@ -1026,8 +1050,14 @@ class Bot:
                          and item['conversation'] is None for item in found)
         if open_ended:
             await self.refresh()  # Only a fresh list tells what that terminal may have changed.
-        updated = next((item['updated'] for item in self.rows if item['agent'] == record['agent'] and item['id'] == record['id']), 0)
+        current = next((item for item in self.rows if item['agent'] == record['agent'] and item['id'] == record['id']), {})
+        updated = current.get('updated', 0)
         surely, possibly = terminals(found, record['agent'], record['id'], record['project'], updated, record.get('own', 0))
+        if open_ended and record['agent'] == 'codex' and not surely and current.get('terminal'):
+            surely = [item for item in found if item['running'] and item['agent'] == 'codex'
+                      and item['project'] == record['project'] and item['account'] == record['account']
+                      and (item['pid'], item['started']) == current['terminal']]
+            possibly = [item for item in possibly if item not in surely]
         # What the owner said about a terminal holds until the conversation changes again.
         cleared = {(pid, started) for pid, started, then in record.get('cleared') or [] if updated <= then + 5}
         return surely, [item for item in possibly if (item['pid'], item['started']) not in cleared]
@@ -2076,8 +2106,10 @@ class Bot:
             record['fallback'] = True
             self.store.save()
         if state.data:
-            if any(key == 'unsupported' for key, _ in state.data['flags']):
-                await self.post(channel, '⚠️ This configuration cannot be transferred safely. Your message was not sent. Continue on the computer.')
+            blocked = [value for key, value in state.data['flags'] if key == 'unsupported']
+            if blocked:
+                await self.post(channel, '⚠️ Cannot safely transfer ' + text.escape(redact(', '.join(blocked), self.secrets)) +
+                                '. Your message was not sent. Continue on the computer.')
                 return
             if without:
                 record['without'] = state.data['generation']
@@ -2087,6 +2119,8 @@ class Bot:
                 copied = await asyncio.to_thread(handoff.scratch, state.archive, item['pid'], item['started'])
                 if not copied:
                     await self.post(channel, '⚠️ ' + handoff.SCRATCH_WARNING)
+                if item.get('pending'):
+                    surely, possibly = await self.terminals(record)
                 if not await talk.compatible(state, surely, possibly) or talk.handoff().data != state.data:
                     await talk._explain_busy(dict(holder='terminal', surely=surely, possibly=possibly), False)
                     return

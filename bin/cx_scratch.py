@@ -1,19 +1,43 @@
 """Run only inside a container. Copy regular files between two fresh noexec tmpfs mounts."""
-import base64
-import json
+import io
+import struct
 import os
 import stat
 import sys
 
-LIMIT = 32 * 1024 * 1024
+LIMIT = 256 * 1024 * 1024
+FILES = 50000
+# Byte lengths of a relative pathname and its payload. An empty pair ends
+# the stream, so a short read never silently restores a truncated snapshot.
+HEADER = struct.Struct('!II')
+ARCHIVE_LIMIT = LIMIT + FILES * (4096 + HEADER.size) + HEADER.size
 DIRECTORY = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
 
 
-def snapshot(root='/tmp'):
-    files, remaining = [], LIMIT
+def transfer(source, output, size):
+    while size:
+        block = source.read(min(size, 65536))
+        if not block:
+            raise ValueError
+        output.write(block)
+        size -= len(block)
+
+
+def snapshot(root='/tmp', output=None):
+    if output is None:
+        import tempfile
+        stream = tempfile.TemporaryFile()
+        try:
+            snapshot(root, stream)
+            stream.seek(0)
+            return stream
+        except BaseException:
+            stream.close()
+            raise
+    count, remaining = 0, LIMIT
 
     def visit(parent, path):
-        nonlocal remaining
+        nonlocal remaining, count
         if len(path) > 64:
             raise ValueError
         with os.scandir(parent) as entries:
@@ -32,28 +56,39 @@ def snapshot(root='/tmp'):
                         info = os.fstat(fd)
                         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                             continue
-                        data = stream.read(remaining + 1)
-                        remaining -= len(data)
-                        if remaining < 0 or len(files) >= 4096:
+                        name = os.fsencode('/'.join(path + [item.name]))
+                        count += 1
+                        remaining -= info.st_size
+                        if remaining < 0 or count > FILES or len(name) > 4096:
                             raise ValueError
-                        files.append([path + [item.name], base64.b64encode(data).decode()])
+                        output.write(HEADER.pack(len(name), info.st_size))
+                        output.write(name)
+                        transfer(stream, output, info.st_size)
     fd = os.open(root, DIRECTORY)
     try:
         visit(fd, [])
     finally:
         os.close(fd)
-    return json.dumps(files).encode()
+    output.write(HEADER.pack(0, 0))
 
 
-def restore(raw, root='/tmp'):
+def restore(source, root='/tmp'):
+    if isinstance(source, bytes):
+        source = io.BytesIO(source)
     remaining = LIMIT
-    for path, encoded in json.loads(raw):
-        if not isinstance(path, list) or not 1 <= len(path) <= 65 or any(
-                not isinstance(part, str) or part in ('', '.', '..') or '/' in part for part in path):
+    for count in range(FILES + 1):
+        header = source.read(HEADER.size)
+        if len(header) != HEADER.size:
             raise ValueError
-        data = base64.b64decode(encoded, validate=True)
-        remaining -= len(data)
-        if remaining < 0:
+        length, size = HEADER.unpack(header)
+        if not length and not size and not source.read(1):
+            return
+        remaining -= size
+        if remaining < 0 or count == FILES or not 1 <= length <= 4096:
+            raise ValueError
+        name = source.read(length)
+        path = os.fsdecode(name).split('/')
+        if len(name) != length or len(path) > 65 or any(part in ('', '.', '..') for part in path):
             raise ValueError
         parent = os.open(root, DIRECTORY)
         try:
@@ -67,18 +102,18 @@ def restore(raw, root='/tmp'):
                 parent = child
             fd = os.open(path[-1], os.O_WRONLY | os.O_NOFOLLOW | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent)
             with os.fdopen(fd, 'wb') as stream:
-                stream.write(data)
+                transfer(source, stream, size)
         finally:
             os.close(parent)
 
 
 if __name__ == '__main__':
     if sys.argv[1:] == ['snapshot']:
-        sys.stdout.buffer.write(snapshot())
+        snapshot(output=sys.stdout.buffer)
     else:
         try:
             with open('/cx-scratch', 'rb') as source:
-                restore(source.read())
+                restore(source)
         except Exception:
             print('cx: Scratch restore failed. Some /tmp files may be missing.', file=sys.stderr, flush=True)
         os.execv('/usr/local/bin/cx-entrypoint', ['cx-entrypoint', *sys.argv[1:]])

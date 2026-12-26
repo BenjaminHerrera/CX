@@ -916,7 +916,7 @@ json_text() {
 note_launch() {
     # A new conversation gets its ID inside the container. This note lets the
     # Discord bot find its project by time, and shows which terminals are open.
-    local conversation quoted=null
+    local conversation quoted=null pending=null
     [[ "$launch_mode" == --cx-session && "$LEGACY_ACCOUNT" == false && "${CX_CONVERSATION_LOCKED:-}" != 1 ]] || return 0
     [[ ! "$1" =~ [[:cntrl:]] ]] || return 0
     conversation_directory || return 0
@@ -924,9 +924,12 @@ note_launch() {
     find "$DATA_HOME/conversations" -maxdepth 1 -name 'launch-*.json' -mtime +30 -delete 2>/dev/null || true
     conversation="$(conversation_argument "${@:2}")"
     [[ -z "$conversation" ]] || quoted="\"$conversation\""
+    if [[ "$AGENT" == codex && -z "$conversation" && "${CX_HANDOFF_PENDING:-}" =~ ^[a-f0-9-]{36}$ ]]; then
+        pending="\"$CX_HANDOFF_PENDING\""
+    fi
     LAUNCH_STARTED="$(date +%s)"
-    LAUNCH_NOTE="$(printf '{"agent":"%s","project":"%s","account":"%s","pid":%s,"started":%s,"conversation":%s,"ended":' \
-        "$AGENT" "$(json_text "$1")" "$ACCOUNT" "$$" "$LAUNCH_STARTED" "$quoted")"
+    LAUNCH_NOTE="$(printf '{"agent":"%s","project":"%s","account":"%s","pid":%s,"started":%s,"conversation":%s,"pending":%s,"ended":' \
+        "$AGENT" "$(json_text "$1")" "$ACCOUNT" "$$" "$LAUNCH_STARTED" "$quoted" "$pending")"
     write_launch null
     # Bash also runs this after a signal, such as leaving CX with Ctrl-] q.
     trap 'write_launch "$(date +%s)"' EXIT

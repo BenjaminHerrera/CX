@@ -10,6 +10,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from cx_screen import wcwidth
+from cx_handoff import ALIASES, CLAUDE, CODEX, SWITCHES, CLAUDE_LISTS
 from cx_workflows import participant_tail, duration, elapsed_seconds
 from cx_workflows import read_projections, grouped, displayed_claims, native_owned, mark_notice_read, registry_for, read_all_projections
 
@@ -62,11 +63,18 @@ def relative_time(value, now=None):
 def prepare_claude_session(launcher):
     # Assign an identity only to an ordinary fresh launch. Native pickers,
     # continue/fork modes and unfamiliar arguments keep native selection.
-    values = {'--agent', '--account', '--add-dir', '--add-file', '--model', '-m',
-              '--settings', '--setting-sources', '--permission-mode', '--effort',
-              '--name', '-n', '--append-system-prompt', '--system-prompt'}
+    values = CLAUDE | {'--account', '--add-file', '-m', '--name', '-n', '--append-system-prompt',
+                       '--system-prompt', '--allowed-tools', '--disallowed-tools'}
     arguments = launcher[2:]
+    native = False
     while arguments:
+        if arguments[0] == '--' and not native:
+            native = True
+            arguments = arguments[1:]
+            continue
+        if arguments[0] in SWITCHES['claude']:
+            arguments = arguments[1:]
+            continue
         option = arguments[0].split('=', 1)[0]
         if option not in values:
             return
@@ -74,6 +82,9 @@ def prepare_claude_session(launcher):
         if len(arguments) < count:
             return
         arguments = arguments[count:]
+        if (option in CLAUDE_LISTS and (native or option != '--add-dir')) or option in ('--allowed-tools', '--disallowed-tools'):
+            while arguments and not arguments[0].startswith('-'):
+                arguments = arguments[1:]
     launcher.extend(['--session-id', str(uuid.uuid4())])
 
 
@@ -533,10 +544,12 @@ class SessionMenu:
         self.queued = None
         args = self.bridge.launcher
         mounts, config = [], []
-        config_flags = ({'-c', '--config', '--profile', '--enable', '--disable', '-C', '--cd', '--model', '-m', '-p', '--sandbox', '-s', '--ask-for-approval', '-a'}
-                        if row['agent'] == 'codex' else {'--settings', '--setting-sources', '--permission-mode', '--mcp-config', '--model', '-m', '--effort', '--agents', '--agent', '--append-system-prompt', '--system-prompt'})
+        config_flags = (CODEX | set(ALIASES) if row['agent'] == 'codex' else
+                        CLAUDE | {'-m', '--agents', '--append-system-prompt', '--system-prompt',
+                                  '--allowed-tools', '--disallowed-tools'})
         same_agent = row['agent'] == os.environ.get('CX_AGENT')
-        config_switches = {'--search', '--no-alt-screen'} if row['agent'] == 'codex' else {'--verbose'}
+        config_switches = SWITCHES[row['agent']] | ({'--no-alt-screen', '--approve-for-me'}
+                                                   if row['agent'] == 'codex' else {'--verbose'})
         index = 2
         native_boundary = False
         while index < len(args):
@@ -560,7 +573,7 @@ class SessionMenu:
                 if args[index].startswith(('--add-dir=', '--add-file=')):
                     target = config if native_boundary else mounts
                     target.append(args[index])
-                if same_agent:
+                elif same_agent:
                     flag = args[index].split('=', 1)[0]
                     if flag in config_switches:
                         config.append(args[index])
@@ -569,7 +582,11 @@ class SessionMenu:
                         if '=' not in args[index] and index+1 < len(args):
                             config.append(args[index+1])
                             index += 1
-                    elif row['agent'] == 'codex' and args[index].startswith(('-s', '-a')) and len(args[index]) > 2:
+                        if flag in CLAUDE_LISTS or flag in ('--allowed-tools', '--disallowed-tools'):
+                            while index + 1 < len(args) and not args[index + 1].startswith('-'):
+                                index += 1
+                                config.append(args[index])
+                    elif row['agent'] == 'codex' and args[index][:2] in ALIASES and len(args[index]) > 2:
                         config.append(args[index])
                 index += 1
         agent = row['agent']

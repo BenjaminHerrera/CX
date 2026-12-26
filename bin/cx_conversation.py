@@ -177,7 +177,7 @@ def launches(root):
             # but not after the computer restarted.
             unknown = boot if item['started'] < boot else item['started'] + 7 * 86400
             found.append(dict(agent=item['agent'], project=item['project'], account=item['account'], pid=int(item['pid']), started=item['started'],
-                              conversation=item.get('conversation'), running=running, known=running or bool(item['ended']), until=item['ended'] or (time.time() if running else unknown)))
+                              conversation=item.get('conversation'), pending=item.get('pending'), running=running, known=running or bool(item['ended']), until=item['ended'] or (time.time() if running else unknown)))
     return found
 
 

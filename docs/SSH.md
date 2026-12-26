@@ -48,7 +48,10 @@ owns the shell, SSHFS view and any allocation. The remote directory and exported
 variables survive repeated switches. Use the original command ID to check a
 running command. For manual input press **Ctrl-] r** on the computer, complete
 the interaction there and press **Ctrl-] c**. Press **Enter** on the PHONE screen
-to take the conversation back.
+to take the conversation back. A new Codex conversation can share the shell
+only when both its launch and its history match uniquely. If CX cannot verify
+the launch options on return, the assistant stays stopped and the supervisor
+keeps the connection open for a retry.
 
 Closing that terminal ends access. Disconnects can leave command outcomes
 unknown. Check the server before taking further action. Discord offers a local

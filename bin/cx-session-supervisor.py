@@ -30,6 +30,8 @@ class LocalBridge(module.Bridge):
             return
         self.menu.launched()
         self.local = self.spawn_assistant(self.launcher, dict(os.environ, CX_SESSION_SUPERVISED='1'))
+        if not self.local:
+            return
         if not self.help.opened and not self.menu.opened:
             self.terminal.switch(self.local, self.assistant_label)
         self.resize()

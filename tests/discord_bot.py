@@ -1276,6 +1276,107 @@ class Handover(Case):
         state.path.with_suffix('.child-' + state.data['generation']).write_text(str(os.getpid()))
         return state, bridge
 
+    async def test_new_codex_requires_a_unique_launch_and_conversation(self):
+        now = time.time()
+        first = dict(agent='codex', id=self.ONE, name='New', created=now, updated=now)
+        self.rows(first)
+        launcher = ['cx', str(self.project), '--agent', 'codex', '--account', 'work', '--', '-sread-only']
+        bridge = mock.Mock(launcher=launcher, host='fixture', mount_mode=None, phone=None, session_id='serial',
+                           interactive_root=None, directory='/work', menu=mock.Mock(active=None, data_home=self.data))
+        env = dict(CX_AGENT='codex', CX_ACCOUNT='work', CX_SSH_HOST='fixture', CX_SSH_BRIDGE_DIR=str(self.home))
+        handoff.terminal_launch(bridge, launcher, env)
+        source, generation = bridge.binding
+        source.path.with_suffix('.child-' + generation).write_text(str(os.getpid()))
+        pid, start = self.launch(started=int(now) - 5, agent='codex')
+        file = self.data / 'conversations' / f'launch-{pid}-{start}.json'
+        file.write_text(json.dumps(dict(json.loads(file.read_text()), pending=env['CX_HANDOFF_PENDING'])))
+        bot = await self.begin()
+        record = dict(agent='codex', id=self.ONE, project=str(self.project), account='work')
+        certain, possible = await bot.terminals(record)
+        self.assertEqual((len(certain), len(possible)), (1, 0))
+        state = source.resolved(generation)
+        self.assertEqual(state.key['id'], self.ONE)
+        self.assertEqual(state.data['ssh']['CX_SSH_HOST'], 'fixture')
+        self.assertEqual(state.flags(), [['--sandbox', 'read-only']])
+        self.assertEqual(state.child().read_text(), str(pid))
+        second = dict(first, id=self.TWO)
+        self.rows(first, second)
+        certain, possible = await bot.terminals(record)
+        self.assertEqual((len(certain), len(possible)), (0, 1))
+        self.rows(second)
+        certain, possible = await bot.terminals(dict(record, id=self.TWO))
+        self.assertEqual((len(certain), len(possible)), (0, 1))
+        self.assertFalse(handoff.Handoff(self.data, 'codex', self.TWO, self.project, 'work').data)
+        self.launch(4000002, start, int(now) + 1, agent='codex')
+        certain, possible = await bot.terminals(dict(record, id=self.TWO))
+        self.assertEqual((len(certain), len(possible)), (0, 1))
+
+    async def test_closed_local_session_continues_directly(self):
+        self.rows(dict(id=self.ONE, name='Local'))
+        self.known(self.ONE).release()
+        state, _ = self.binding('claude', self.ONE)
+        state.data.update(connect=[], ssh={}, token=None, mounts=[], flags=[])
+        handoff.save(state.path, state.data)
+        bot = await self.begin()
+        await self.until(lambda: bot.rows)
+        self.discord.press(bot.store.state['menu'], 'menu:open', ['claude:' + self.ONE])
+        channel = await self.until(lambda: next(iter(bot.store.state['channels']), None))
+        self.discord.write(channel, 'local')
+        await self.until(lambda: 'Echo: local' in self.discord.texts(channel))
+        self.assertFalse(self.find(channel, 'previous terminal is closed'))
+        self.assertEqual([p['prompt'] for p in self.lines('prompts')], ['local'])
+
+    async def test_last_main_conversation_settings_within_launch_limits(self):
+        for agent in ('codex', 'claude'):
+            state, _ = self.binding(agent, self.ONE)
+            root = self.data / 'history' / agent
+            if agent == 'codex':
+                path = root / 'sessions/2026/12/24' / f'rollout-{self.ONE}.jsonl'
+                rows = [dict(type='turn_context', payload=dict(sandbox_policy=dict(type=sandbox), approval_policy=approval))
+                        for sandbox, approval in [('read-only', 'untrusted'), ('danger-full-access', 'never')]]
+                expected = {'--sandbox': 'danger-full-access', '--ask-for-approval': 'never'}
+            else:
+                path = root / 'projects/-workspace' / f'{self.ONE}.jsonl'
+                rows = [dict(sessionId=self.ONE, type='assistant', message=dict(model=model), permissionMode=mode, isSidechain=side)
+                        for model, mode, side in [('first', 'plan', False), ('main', 'bypassPermissions', False), ('child', 'plan', True)]]
+                expected = {'--permission-mode': 'bypassPermissions', '--model': 'main'}
+            path.parent.mkdir(parents=True)
+            path.write_text('\n'.join(map(json.dumps, rows)))
+            state.data['flags'] = []
+            self.assertEqual(dict(state.flags()), expected)
+            state.data['flags'] = [[k, v] for k, v in expected.items()]
+            self.assertEqual(dict(state.flags()), expected)
+        result = handoff.settings('codex', [['--ask-for-approval', 'on-request']], {'--ask-for-approval': 'untrusted'})
+        self.assertEqual(result, [['--ask-for-approval', 'untrusted']])
+
+    async def test_options_and_distinct_missing_resources(self):
+        for agent, options in [('codex', ['--config', 'model_provider="example"', '--search']),
+                               ('claude', ['--fallback-model', 'sonnet', '--disallowedTools', 'Edit', 'Write'])]:
+            _, flags = handoff.options(['--', *options, '--display-only=' + SECRET], agent, self.project)
+            self.assertEqual(handoff.native_args(flags), options)
+            self.assertIn(['missing', '--display-only'], flags)
+            self.assertNotIn(SECRET, str(flags))
+        _, flags = handoff.options(['--', '--config', 'sandbox_workspace_write.writable_roots=["/other"]'], 'codex', self.project)
+        self.assertIn(['unsupported', '--config sandbox_workspace_write.writable_roots'], flags)
+        state, _ = self.binding('claude', self.ONE)
+        state.data['mounts'] = [['--add-dir', str(self.project / name)] for name in ('analysis', 'reports')]
+        self.assertEqual(state.resources({})[1], ['added directory (analysis)', 'added directory (reports)'])
+
+    async def test_scratch_stream_exceeds_previous_limits(self):
+        self.assertGreaterEqual(scratch.LIMIT, 256 * 1024 * 1024)
+        self.assertGreaterEqual(scratch.FILES, 50000)
+        source, target = self.home / 'source', self.home / 'target'
+        source.mkdir()
+        target.mkdir()
+        with (source / 'large').open('wb') as output:
+            output.truncate(33 * 1024 * 1024)
+        for i in range(4097):
+            (source / str(i)).touch()
+        with scratch.snapshot(source) as archive:
+            scratch.restore(archive, target)
+        self.assertEqual(len(list(target.iterdir())), 4098)
+        self.assertEqual((target / 'large').stat().st_size, 33 * 1024 * 1024)
+
     async def test_exact_terminal_survives_repeated_transfers(self):
         self.rows(dict(id=self.ONE, name='Shared'))
         state, bridge = self.binding('claude', self.ONE)
@@ -1404,7 +1505,7 @@ class Handover(Case):
                 self.assertIn('chosen', driver.options)
             (self.home / 'gh-file').unlink()
             (self.project / 'file').unlink()
-            self.assertCountEqual(handoff.configure(driver, state, True), ['added file', 'GitHub token file'])
+            self.assertCountEqual(handoff.configure(driver, state, True), ['added file (file)', 'GitHub token file'])
             driver.identity = self.TWO
             with self.assertRaises(conversation.DriverError):
                 handoff.configure(driver, state, True)
@@ -1416,13 +1517,13 @@ class Handover(Case):
         (source / 'dir' / 'work').write_text('safe')
         (source / 'outside').symlink_to(self.home)
         (source / 'alias').symlink_to(source / 'dir' / 'work')
-        raw = scratch.snapshot(source)
-        scratch.restore(raw, target)
+        with scratch.snapshot(source) as raw:
+            scratch.restore(raw, target)
         self.assertEqual((target / 'dir' / 'work').read_text(), 'safe')
         self.assertFalse((target / 'alias').exists())
         self.assertFalse((target / 'outside').exists())
         with self.assertRaises(ValueError):
-            scratch.restore(b'[[["..","outside"],""]]', target)
+            scratch.restore(scratch.HEADER.pack(10, 0) + b'../outside', target)
         with mock.patch.object(scratch, 'LIMIT', 1), self.assertRaises(ValueError):
             scratch.snapshot(source)
 

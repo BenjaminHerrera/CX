@@ -1,5 +1,6 @@
 """Host-only conversation handoffs. The SSH protocol has no handoff operations."""
 import contextlib
+from collections import deque
 import hashlib
 import json
 import os
@@ -14,22 +15,47 @@ import tempfile
 import time
 import uuid
 
-from cx_conversation import ConversationFile, process_start
+from cx_scratch import ARCHIVE_LIMIT
+from cx_conversation import ConversationFile, process_start, redact
 
+SCRATCH_WARNING = 'Scratch copy failed or exceeded 256 MiB or 50,000 files. Files in /tmp may be missing.'
 SSH_KEYS = ('CX_SSH_BRIDGE_DIR', 'CX_SSH_HOST', 'CX_SSH_MOUNT_PATH', 'CX_SSH_MOUNT_MODE',
             'CX_SSH_REMOTE_DIRECTORY', 'CX_SSH_MCP', 'CX_SSH_INSTRUCTIONS')
-ALIASES = {'-s': '--sandbox', '-a': '--ask-for-approval', '-m': '--model', '-p': '--profile', '-c': '--config'}
-CODEX = {'--config', '--profile', '--sandbox', '--ask-for-approval', '--model', '--enable', '--disable'}
+ALIASES = {'-s': '--sandbox', '-a': '--ask-for-approval', '-m': '--model', '-p': '--profile', '-c': '--config', '-C': '--cd'}
+CODEX = {'--config', '--profile', '--sandbox', '--ask-for-approval', '--model', '--enable', '--disable', '--cd', '--local-provider', '--add-dir'}
 CLAUDE = {'--model', '--effort', '--permission-mode', '--settings', '--setting-sources',
-          '--allowedTools', '--disallowedTools', '--tools'}
-SCRATCH_WARNING = 'Scratch copy failed or exceeded 32 MiB. Files in /tmp may be missing.'
+          '--allowedTools', '--disallowedTools', '--tools', '--fallback-model', '--max-turns', '--max-budget-usd',
+          '--plugin-dir', '--add-dir', '--agent', '--mcp-config'}
+CLAUDE_LISTS = {'--allowedTools', '--disallowedTools', '--tools', '--mcp-config', '--add-dir'}
+CONFIG = re.compile(
+    r'(?:model|model_provider|model_reasoning_effort|model_reasoning_summary|model_context_window|'
+    r'model_auto_compact_token_limit|approval_policy|sandbox_mode|model_verbosity|service_tier|'
+    r'web_search|personality|sandbox_workspace_write\.network_access|features\.[\w-]+)'
+    r'\s*=\s*["\047]?[\w.-]+["\047]?')
+SWITCHES = {'codex': {'--search', '--strict-config', '--oss'}, 'claude': {'--strict-mcp-config'}}
+# Missing values of these options can change the assistant's authority or instructions.
+LIMITING = {'--agents', '--system-prompt', '--append-system-prompt', '--system-prompt-file',
+            '--append-system-prompt-file', '--permission-prompt-tool', '--bare',
+            '--remote', '--cloud', '--worktree', '--permissions', '--permission-profile'}
+
+
+def native_args(flags):
+    result = []
+    for flag, value in flags:
+        if flag in ('missing', 'unsupported'):
+            continue
+        result.append(flag)
+        if value is not None:
+            result.extend(value if isinstance(value, list) else [value])
+    return result
 
 
 def options(args, agent, project):
     """Only host arguments may select mounts. Never persist positional text or inline credentials."""
     native, mounts, flags = False, [], []
-    args = iter(args)
-    for arg in args:
+    args = deque(args)
+    while args:
+        arg = args.popleft()
         if arg == '--':
             if native:
                 break
@@ -38,28 +64,58 @@ def options(args, agent, project):
         key, sep, value = arg.partition('=')
         if agent == 'codex' and arg[:2] in ALIASES and len(arg) > 2 and arg[2] != '=':
             key, sep, value = arg[:2], '=', arg[2:]
-        key = ALIASES.get(key, key)
-        if key == '--approve-for-me':
+        if agent == 'codex':
+            key = ALIASES.get(key, key)
+        elif key == '-m':
+            key = '--model'
+        if (not native and key in ('--account', '--agent')) or key in ('--resume', '--session-id', '-r'):
+            if not sep and args and not args[0].startswith('-'):
+                args.popleft()
+            continue
+        if key in SWITCHES[agent]:
+            flags.append([key, None])
+            continue
+        if key == '--dangerously-bypass-approvals-and-sandbox' and agent == 'codex':
+            flags += [['--sandbox', 'danger-full-access'], ['--ask-for-approval', 'never']]
+            continue
+        if key == '--dangerously-skip-permissions' and agent == 'claude':
+            flags.append(['--permission-mode', 'bypassPermissions'])
+            continue
+        if key == '--approve-for-me' and agent == 'codex':
             flags += [['--sandbox', 'workspace-write'], ['--ask-for-approval', 'on-request']]
             continue
         if key in ('--allowed-tools', '--disallowed-tools'):
             key = '--allowedTools' if key == '--allowed-tools' else '--disallowedTools'
         if key in ('--add-dir', '--add-file') and not native:
-            mounts.append([key, str((Path(project) / (value if sep else next(args, ''))).resolve())])
+            mounts.append([key, str((Path(project) / (value if sep or not args else args.popleft())).resolve())])
         elif key in (CODEX if agent == 'codex' else CLAUDE):
-            value = value if sep else next(args, '')
-            if key == '--config' and not re.fullmatch(
-                    r'(?:model|model_reasoning_effort|approval_policy|sandbox_mode|model_verbosity|service_tier|features\.[\w-]+)\s*=\s*["\047]?[\w.-]+["\047]?', value):
-                flags.append(['unsupported', 'config'])
+            value = value if sep or not args else args.popleft()
+            if agent == 'claude' and key in CLAUDE_LISTS:
+                values = [value]
+                while args and not args[0].startswith('-'):
+                    values.append(args.popleft())
+                if any(redact(item) != item or (key == '--mcp-config' and item.lstrip().startswith('{')) for item in values):
+                    flags.append(['unsupported', key])
+                else:
+                    flags.append([key, values])
+            elif key == '--config' and not CONFIG.fullmatch(value):
+                name = value.partition('=')[0].strip()
+                label = name if re.fullmatch(r'[a-zA-Z][a-zA-Z0-9_.-]{0,80}', name) else ''
+                limiting = not label or re.search(r'sandbox|approval|permission|policy|instructions|tools|hooks|mcp|profile|network|rules', label)
+                flags.append(['unsupported' if limiting else 'missing', ('--config ' + redact(label)).strip()])
             elif key == '--settings' and value.lstrip().startswith('{'):
-                flags.append(['unsupported', 'settings'])
+                flags.append(['unsupported', key])
+            elif redact(value) != value:
+                flags.append(['unsupported' if key in ('--profile', '--settings') else 'missing', key])
             elif key == '--config' and value.partition('=')[0].strip() in ('sandbox_mode', 'approval_policy'):
                 name, _, setting = value.partition('=')
                 flags.append(['--sandbox' if name.strip() == 'sandbox_mode' else '--ask-for-approval', setting.strip(' "\047')])
             else:
                 flags.append([key, value])
-        elif key in ('--agent', '--account', '--resume', '--session-id', '-r', '--name', '--append-system-prompt', '--system-prompt') and not sep:
-            next(args, None)
+        elif key.startswith('-') and key != '-':
+            label = key if re.fullmatch(r'--?[a-zA-Z][a-zA-Z0-9-]{0,70}', key) else 'CLI option'
+            limiting = key in LIMITING or re.search(r'permission|sandbox|approval|restrict|deny|policy|limit', key)
+            flags.append(['unsupported' if limiting else 'missing', redact(label)])
     return mounts, flags
 
 
@@ -98,17 +154,17 @@ def history(home, agent, identity):
                     if row.get('type') != 'turn_context' or not isinstance(data, dict):
                         continue
                     sandbox = data.get('sandbox_policy')
-                    if isinstance(sandbox, dict) and sandbox.get('type') in ('read-only', 'workspace-write'):
+                    if isinstance(sandbox, dict) and sandbox.get('type') in ('read-only', 'workspace-write', 'danger-full-access'):
                         result['--sandbox'] = sandbox['type']
                     if data.get('approval_policy') in ('untrusted', 'on-request', 'never'):
                         result['--ask-for-approval'] = data['approval_policy']
                 else:
-                    if row.get('sessionId') != identity:
+                    if row.get('sessionId') != identity or row.get('isSidechain'):
                         continue
                     data = dict(row)
                     if row.get('type') == 'assistant' and isinstance(row.get('message'), dict):
                         data['model'] = row['message'].get('model')
-                    if data.get('permissionMode') in ('default', 'manual', 'plan', 'dontAsk', 'acceptEdits', 'auto'):
+                    if data.get('permissionMode') in ('default', 'manual', 'plan', 'dontAsk', 'acceptEdits', 'auto', 'bypassPermissions'):
                         result['--permission-mode'] = 'manual' if data['permissionMode'] == 'default' else data['permissionMode']
                 model = data.get('model')
                 if isinstance(model, str) and re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9._-]{0,99}', model):
@@ -123,18 +179,23 @@ def settings(agent, flags, recorded):
     pairs = [pair[:] for pair in flags]
     limits = dict(pairs)
     for key, value in recorded.items():
-        if key == '--sandbox' and (limits.get(key) == 'read-only' or '--profile' in limits and value == 'workspace-write'):
-            continue
-        if key == '--ask-for-approval' and (key in limits or value == 'never'):
-            continue
-        if key == '--permission-mode':
-            mode = limits.get(key)
-            if mode in ('plan', 'dontAsk') or mode in ('manual', 'default') and value in ('acceptEdits', 'auto'):
+        limit = limits.get(key)
+        if key in ('--sandbox', '--ask-for-approval'):
+            levels = (('read-only', 'workspace-write', 'danger-full-access') if key == '--sandbox'
+                      else ('untrusted', 'on-request', 'never'))
+            if limit is None and '--profile' in limits and value != levels[0]:
                 continue
-            if mode in ('acceptEdits', 'auto') and value in ('acceptEdits', 'auto'):
+            if limit is not None and (limit not in levels or levels.index(value) > levels.index(limit)):
                 continue
+        if key == '--permission-mode' and limit not in (None, 'bypassPermissions'):
+            if limit in ('plan', 'dontAsk') or value == 'bypassPermissions':
+                continue
+            if value in ('acceptEdits', 'auto'):
+                continue
+        if key == '--model' and agent == 'codex':
+            pairs = [[k, v] for k, v in pairs if k != '--config' or v.partition('=')[0].strip() != 'model']
         if key == '--effort' and agent == 'codex':
-            pairs = [[k, v] for k, v in pairs if k != '--config' or not v.startswith('model_reasoning_effort=')]
+            pairs = [[k, v] for k, v in pairs if k != '--config' or v.partition('=')[0].strip() != 'model_reasoning_effort']
             pairs.append(['--config', 'model_reasoning_effort=' + json.dumps(value)])
         else:
             pairs = [[k, v] for k, v in pairs if k != key]
@@ -162,12 +223,13 @@ def scratch(path, pid, started):
             process = subprocess.Popen(['docker', 'exec', name, '/usr/bin/python3', '-IS', '-c', script, 'snapshot'],
                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
             try:
-                deadline = time.monotonic() + 15
-                while select.select([process.stdout], [], [], max(0, deadline - time.monotonic()))[0]:
+                deadline = time.monotonic() + 90
+                while time.monotonic() < deadline and select.select(
+                        [process.stdout], [], [], max(0, deadline - time.monotonic()))[0]:
                     data = os.read(process.stdout.fileno(), 65536)
                     if not data:
                         break
-                    if output.tell() + len(data) > 48 * 1024 * 1024:
+                    if output.tell() + len(data) > ARCHIVE_LIMIT:
                         return False
                     output.write(data)
                 else:
@@ -203,6 +265,23 @@ class Handoff:
             data = json.loads(self.path.read_text())
             if data.get('key') == self.key:
                 self.data = data
+
+    def child(self):
+        # A new Codex process has a private launch UUID until native history
+        # identifies the conversation. The supervisor owns this marker throughout.
+        pending = self.data.get('pending')
+        path = ConversationFile(self.home, 'codex', pending).path if pending else self.path
+        return path.with_suffix('.child-' + self.data['generation'])
+
+    def resolved(self, generation):
+        claim = self.path.with_suffix('.bound')
+        if not claim.exists():
+            return self
+        identity = claim.read_text()
+        state = Handoff(self.home, 'codex', identity, self.key['project'], self.key['account'])
+        if state.data.get('generation') != generation or state.data.get('pending') != self.key['id']:
+            return self
+        return state
 
     def parked(self):
         try:
@@ -245,12 +324,14 @@ class Handoff:
 
     def resources(self, env):
         missing, extra = [], []
-        for flag, path in self.data.get('mounts', []):
+        for index, (flag, path) in enumerate(self.data.get('mounts', []), 1):
             source = Path(path)
             if (source.is_dir() if flag == '--add-dir' else source.is_file()) and str(source.resolve()) == path:
                 extra += [flag, path]
             else:
-                missing.append('added directory' if flag == '--add-dir' else 'added file')
+                kind = 'added directory' if flag == '--add-dir' else 'added file'
+                name = redact(source.name) if re.fullmatch(r'[\w. -]{1,100}', source.name) else f'#{index}'
+                missing.append(f'{kind} ({name})')
         env.pop('CX_GH_TOKEN_FILE', None)
         token = self.data.get('token')
         if token:
@@ -262,6 +343,7 @@ class Handoff:
             env['CX_SCRATCH_COPY'] = str(self.archive)
         elif self.data.get('scratch_lost'):
             missing.append('scratch files')
+        missing.extend(value for key, value in self.data.get('flags', []) if key == 'missing')
         return extra, missing
 
     def flags(self):
@@ -270,6 +352,8 @@ class Handoff:
 
 
 def note(destination, connected, missing):
+    # Keep owner-controlled filenames out of assistant instructions.
+    missing = list(dict.fromkeys('CLI options' if item.startswith('-') else item.split(' (')[0] for item in missing))
     return (f'CX system notice: switched to {destination}. Conversation and project retained. '
             'Container processes and watches stopped. ' +
             ('SSH shell, command IDs and allocation state remain on the computer. Complete manual interaction there. '
@@ -292,12 +376,47 @@ def guidance(agent, args, env, message):
     args[:0] = ['-c', 'developer_instructions=' + json.dumps(base + ' ' + message)]
 
 
+def bind_new(home, launch, identity):
+    """Only the foreground host launch can lend its recorded resources, once."""
+    pending = launch.get('pending')
+    if not pending or launch['conversation'] or not launch['running']:
+        return False
+    project, account = launch['project'], launch['account']
+    source = Handoff(home, 'codex', pending, project, account)
+    state = Handoff(home, 'codex', identity, project, account)
+    if (not source.data or source.data.get('pending') != pending
+            or source.child().read_text() != str(launch['pid'])):
+        return False
+    if state.path.exists():
+        return state.data.get('pending') == pending and state.data.get('generation') == source.data['generation']
+    claim = source.path.with_suffix('.bound')
+    try:
+        with claim.open('x') as output:
+            output.write(identity)
+    except FileExistsError:
+        if claim.read_text() != identity:
+            return False
+    # Link without replacing a competing explicit launch.
+    candidate = state.path.with_suffix('.' + uuid.uuid4().hex)
+    try:
+        save(candidate, dict(source.data, key=state.key))
+        os.link(candidate, state.path)
+        return True
+    finally:
+        candidate.unlink(missing_ok=True)
+
+
 def terminal_launch(bridge, args, env):
-    """Bind only an exact host-selected identity. An unbound native picker cannot lend SSH."""
+    """Stage an exact launch, or give a new Codex terminal a private launch UUID."""
     menu = bridge.menu
-    if not menu or not menu.active or menu.active[0] not in ('codex', 'claude'):
+    if not menu:
         return args
-    agent, identity = menu.active
+    pending = not menu.active
+    if pending and (env.get('CX_AGENT') != 'codex' or any(arg in ('resume', 'fork') for arg in bridge.launcher[2:])):
+        return args
+    agent, identity = menu.active or ('codex', str(uuid.uuid4()))
+    if agent not in ('codex', 'claude'):
+        return args
     project, account = bridge.launcher[1], env['CX_ACCOUNT']
     state = Handoff(menu.data_home, agent, identity, project, account)
     state.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -321,11 +440,12 @@ def terminal_launch(bridge, args, env):
     if old.get('connect') and not connect:
         warning = 'SSH is missing. Reopen with ' + state.command()
     last = ConversationFile(menu.data_home, agent, identity).read()
+    launch_flags = flags
     if not old and last.get('holder') == 'discord':
         flags = settings(agent, flags, history(menu.data_home, agent, identity))
         if not any(key == 'unsupported' for key, _ in flags):
             guidance(agent, overrides, env, note('computer', bool(connect), []))
-            native = [arg for pair in flags for arg in pair]
+            native = native_args(flags)
             args = bridge.launcher[:2] + ['--agent', agent, '--account', account]
             args += [arg for pair in mounts for arg in pair] + ['--'] + overrides + native
             args += ['resume' if agent == 'codex' else '--resume', identity]
@@ -336,7 +456,8 @@ def terminal_launch(bridge, args, env):
         # looser invocation must never undo the existing launch's limits.
         restrictions = {k: v for k, v in flags if k in ('--sandbox', '--permission-mode', '--ask-for-approval')
                         and v not in ('danger-full-access', 'bypassPermissions', 'never')}
-        flags = settings(agent, state.flags(), restrictions)
+        launch_flags = settings(agent, old['flags'], restrictions)
+        flags = settings(agent, launch_flags, history(menu.data_home, agent, identity))
         if any(key == 'unsupported' for key, _ in flags):
             raise ValueError('Restore the original configuration on the computer.')
         extra, missing = state.resources(env)
@@ -345,15 +466,22 @@ def terminal_launch(bridge, args, env):
         if missing:
             warning = ('Missing: ' + ', '.join(missing) + '. ' + warning).strip()
         guidance(agent, overrides, env, note('computer', bool(connect), missing))
-        native = [arg for pair in flags for arg in pair]
+        native = native_args(flags)
         args = bridge.launcher[:2] + ['--agent', agent, '--account', account] + extra + ['--'] + overrides + native
         args += ['resume' if agent == 'codex' else '--resume', identity]
     if warning:
         bridge.handoff_warning = warning
     generation = uuid.uuid4().hex
     data = dict(key=state.key, owner=os.getpid(), born=process_start(os.getpid()), generation=generation,
-                session=bridge.session_id, mounts=mounts, token=token, flags=flags,
+                session=bridge.session_id, mounts=mounts, token=token, flags=launch_flags,
                 connect=connect or old.get('connect', []), ssh=ssh, directory=bridge.directory, interactive_root=bridge.interactive_root)
+    if pending:
+        data['pending'] = identity
+        state.data = data
+        save(state.path, data)
+        env['CX_HANDOFF_PENDING'] = identity
+        bridge.binding = state, generation
+        return args
     # Publish only after the launcher has acquired the conversation lock.
     candidate = state.path.with_suffix('.' + generation)
     save(candidate, data)
@@ -389,8 +517,10 @@ def configure(driver, state, shared):
         missing.append('SSH and any remote mount')
     pairs = state.flags()
     for flag, value in pairs:
+        if flag == 'missing':
+            continue
         if flag == 'unsupported':
-            raise DriverError('Restore the original CLI configuration on the computer before continuing.')
+            raise DriverError(f'Cannot safely transfer {value}. Restore the original CLI configuration on the computer.')
         if driver.agent == 'codex':
             if flag == '--profile' and not any(k == '--sandbox' for k, _ in pairs):
                 driver.policy.pop('sandbox', None)
@@ -400,7 +530,7 @@ def configure(driver, state, shared):
                 if name == 'sandbox':
                     options += ['--sandbox', value]
                 continue
-        options += [flag, value]
+        options += native_args([(flag, value)])
     guidance(driver.agent, options, env, note('phone', shared, missing))
     driver.options = options
     return missing

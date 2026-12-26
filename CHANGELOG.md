@@ -6,10 +6,10 @@
 
 ## Unreleased
 
-- Switch a saved Claude Code or Codex conversation to Discord and press **Enter**
+- Switch a Claude Code or Codex conversation to Discord and press **Enter**
   in the original terminal to take it back. Keep the terminal open to retain
   SSH, its mounted folder, allocation and remote command IDs.
-- CX carries supported settings, permission limits and a bounded copy of scratch
+- CX carries supported settings, permission limits and up to 256 MiB of scratch
   files. The takeover card explains what stops and offers a choice when the
   connection is unavailable. Interrupted messages show their delivery status.
 
