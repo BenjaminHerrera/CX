@@ -2,16 +2,14 @@
 
 # 📜 Changelog
 
-<a id="unreleased"></a>
+<a id="251"></a>
 
-## 🚧 Unreleased
+## 🔄 2.5.1 — 2026-12-26
+
+Move a conversation between your computer and your phone without losing your place,
+and see work from the computer in Discord while it happens.
 
 ### ✨ New
-
-- Follow Claude Code and Codex work in an open Discord channel while the terminal
-  stays in control. Completed messages appear silently with a last activity time.
-  Recorded open questions notify you once. Answer on the computer or choose
-  **Take over** in Discord.
 
 - **Switch between computer and phone without losing your place.** Tap **Take over**
   in Discord, and press **Enter** in the terminal to take the conversation back. The
@@ -20,20 +18,26 @@
 - Added folders, the GitHub token file, your settings and files in `/tmp` (up to 256 MiB)
   come along. A switch never gives the assistant more permissions. If something cannot
   come along, CX names it or asks first.
+- **Follow work from the computer on your phone.** While the terminal is open, the
+  channel shows your prompts and each finished reply. It stays silent until the
+  assistant asks you something. See [Follow Work from the Computer](docs/DISCORD.md#follow-work-from-the-computer).
+
+### 🔧 Changed
+
+- CX also asks whether you trust a folder that you add with `--add-dir` before it
+  starts Claude. It remembers only a yes.
+- The bot has a new banner. Run `cx discord appearance` to use it.
 
 ### 🐛 Fixed
 
 - Codex conversations resume again with folders from `--add-dir`. Codex 0.180.0 ended
   them right after the start.
-- CX asks before Claude opens each external `--add-dir` folder. It remembers
-  only yes, keeps trust records separate and recognizes more Claude task options.
-- Restart an issue even after renaming it. CX keeps the original branch name,
-  including for issues in a batch.
-- Use a unique ID prefix of eight or more characters with `cx workflows status`
-  and `cx workflows events`. Commands that change a workflow explain when they
-  need the full ID.
-- When Claude cannot run commands during review, blocked workflows explain
-  how to allow Bash or add the test with `--check`.
+- An issue workflow can be restarted after you rename the issue. CX keeps the original
+  branch name, also for issues in a batch.
+- `cx workflows status` and `cx workflows events` accept the first eight or more
+  characters of an ID. Commands that change a workflow say when they need the full ID.
+- If Claude may not run commands during a review, the blocked workflow explains how to
+  allow Bash or add the test with `--check`.
 
 <a id="250"></a>
 

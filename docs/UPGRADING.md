@@ -7,12 +7,13 @@
 An upgrade replaces the program on your computer and rebuilds the Docker image.
 Your projects, accounts, conversations and environments stay where they are.
 
+<a id="upgrade-to-v251"></a>
 <a id="upgrade-to-v250"></a>
 <a id="upgrade-to-v240"></a>
 <a id="upgrade-to-v230"></a>
 <a id="update-from-an-earlier-cx-checkout"></a>
 
-## 🚀 Upgrade to 2.5.0
+## 🚀 Upgrade to 2.5.1
 
 1. Exit every running CX session.
 2. [Back up your data](#keep-the-right-data) if you have not done so recently.
@@ -24,12 +25,12 @@ Your projects, accounts, conversations and environments stay where they are.
    ./install.sh
    ```
 
-   From a release, extract `cx-2.5.0-install.tar.gz` and run `./install.sh`
+   From a release, extract `cx-2.5.1-install.tar.gz` and run `./install.sh`
    inside it. If you installed with `--prefix`, use the same prefix again.
 4. Check the result and start a new session:
 
    ```bash
-   cx --version     # cx 2.5.0
+   cx --version     # cx 2.5.1
    cx --doctor
    ```
 
@@ -37,6 +38,16 @@ Your projects, accounts, conversations and environments stay where they are.
 
 - **The image has to be rebuilt.** `./install.sh` does this. If you use
   `./install.sh --no-build`, run `cx --build` afterwards.
+- **Restart the Discord bot and open terminals.** Run `cx discord stop`, then
+  `cx discord start`. Only sessions that you start with 2.5.1 can keep their SSH
+  connection when you [switch to your phone](DISCORD.md#switch-between-phone-and-computer).
+- **CX also asks about folders that you add with `--add-dir`** before it starts
+  Claude. It remembers only a yes. See [Trust a Project](WORKSPACES.md#trust-a-project).
+- **Issue workflows keep the version that they started with.** Let running ones
+  finish before you upgrade, or [start them again](WORKFLOWS.md#start-over-after-an-upgrade).
+
+**If you come from a version before 2.5.0,** these changes are new for you too:
+
 - **Newer assistants.** The image contains Codex CLI 0.180.0 and Claude Code 2.1.358.
   If you set `CX_CODEX_VERSION` or `CX_CLAUDE_VERSION` for an earlier release,
   remove them to get these versions.
@@ -45,11 +56,8 @@ Your projects, accounts, conversations and environments stay where they are.
   `--sandbox workspace-write` does the new version let an automatic reviewer decide
   about steps that leave the sandbox. To decide yourself, add
   `approvals_reviewer = "user"` to `config.toml`.
-- **Claude asks for trust before launch.** CX remembers only yes for the project
-  and asks separately for each external `--add-dir` folder. Any other answer
-  stops the launch and CX asks again next time. See [Trust a Project](WORKSPACES.md#trust-a-project).
-- **Issue workflows keep the version that they started with.** Let running ones
-  finish before you upgrade, or [start them again](WORKFLOWS.md#start-over-after-an-upgrade).
+- **CX asks whether you trust a project** before it starts Claude there for the
+  first time.
 - **The Discord bot is optional.** Nothing connects to Discord until you run
   `cx discord setup`. See [CX on Your Phone](DISCORD.md).
 
