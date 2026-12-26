@@ -227,7 +227,7 @@ function metadata(text) {
         if (wanted === true) result[key] = true;
         else if (value) result[key] = inline(value);
         else result[key] = block(lines.slice(i,end), key === 'jobs' ? null :
-          keys === null ? {name:false,if:true,uses:true,strategy:true} : wanted);
+          keys === null ? {name:false,if:true,needs:false,uses:true,strategy:true} : wanted);
       } else if (!keys && line) throw Error('unsupported job declaration');
       i = end;
     }
@@ -251,6 +251,27 @@ function targetsBranch(filters, branch) {
   return true;
 }
 
+function jobConditions(entries, filters) {
+  const reasons = new Map(), dependents = new Map(), conditional = new Set();
+  for (const [id,job] of entries) {
+    const direct = Object.hasOwn(job,'if') ? [...filters,'if'] : [...filters];
+    reasons.set(id,direct);
+    if (direct.length) conditional.add(id);
+    for (const need of [].concat(job.needs ?? [])) {
+      if (!dependents.has(need)) dependents.set(need,[]);
+      dependents.get(need).push(id);
+    }
+  }
+  // Set iteration visits newly added jobs once, regardless of declaration order.
+  for (const need of conditional) {
+    for (const id of dependents.get(need) || []) {
+      reasons.get(id).push('needs '+need);
+      conditional.add(id);
+    }
+  }
+  return reasons;
+}
+
 async function discoverJobs(workflows, branch, backend, root) {
   const jobs = [], uncertainties = [];
   for (const [file,text] of workflows) {
@@ -266,10 +287,11 @@ async function discoverJobs(workflows, branch, backend, root) {
       if (Object.hasOwn(filters,'types') && !(Array.isArray(filters.types) &&
           ['opened','synchronize'].every(type=>filters.types.includes(type)))) conditions.push('types');
       const entries = Object.entries(definitions);
+      const byJob = jobConditions(entries,conditions);
       const dynamic = [];
       for (const [id,job] of entries) {
         const name = job.name ?? id;
-        const reasons = Object.hasOwn(job,'if') ? [...conditions,'if'] : conditions;
+        const reasons = byJob.get(id);
         const row = {file,id,conditional:!!reasons.length,conditions:reasons,names:[]};
         jobs.push(row);
         if (typeof name !== 'string' || !name.trim()) throw Error('unsupported job name');

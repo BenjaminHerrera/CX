@@ -310,7 +310,21 @@ require(${JSON.stringify(require.resolve('./preset-gh.cjs'))})(${JSON.stringify(
       ['call.yml','on: pull_request\njobs:\n  call:\n    uses: ./.github/workflows/reuse.yml'],
       ['matrix.yml',matrix],
       ['events.yml','on:\n  pull_request:\n    types: [opened, synchronize, reopened, ready_for_review]\njobs:\n  ci: {}'],
-      ['limited.yml','on:\n  pull_request:\n    types:\n      - opened\njobs:\n  limited: {}']
+      ['limited.yml','on:\n  pull_request:\n    types:\n      - opened\njobs:\n  limited: {}'],
+      ['chain.yml',`on: pull_request
+jobs:
+  package:
+    needs:
+      - lint
+      - unit
+  unit:
+    needs: changes
+  changes:
+    name: Detect Changes
+    if: github.event.pull_request.draft == false
+  lint:
+    needs: [setup]
+  setup: {}`]
     ], 'trunk',{
       api:async(method,url)=>{
         if(url.includes('/contents/'))return {sha:url.endsWith('b'.repeat(40))?blob:'d'.repeat(40)};
@@ -325,7 +339,9 @@ require(${JSON.stringify(require.resolve('./preset-gh.cjs'))})(${JSON.stringify(
     },'/repos/org/example');
     assert.deepEqual(found.jobs.map(job=>[job.id,job.conditional,job.names]),[
       ['test',false,['Test Code']],['slow',true,['slow']],['files',true,['files']],
-      ['call',false,[]],['build',false,['build (22)','build (24)']],['ci',false,['ci']],['limited',true,['limited']]]);
+      ['call',false,[]],['build',false,['build (22)','build (24)']],['ci',false,['ci']],['limited',true,['limited']],
+      ['package',true,['package']],['unit',true,['unit']],['changes',true,['Detect Changes']],
+      ['lint',false,['lint']],['setup',false,['setup']]]);
     assert.match(found.uncertainties[0],/call.yml.*reusable/);
     assert.equal(found.jobs.find(job=>job.id==='build').run,42);
     const summary=publicBrief({id:'fixture',brief:{...scope,objective:'Test discovery'},
@@ -333,6 +349,8 @@ require(${JSON.stringify(require.resolve('./preset-gh.cjs'))})(${JSON.stringify(
     assert(summary.includes('Test Code ('+file+')'));
     assert(summary.includes('slow ('+file+', only if it runs: if)'));
     assert(summary.includes('files (paths.yml, only if it runs: paths)'));
+    assert(summary.includes('unit (chain.yml, only if it runs: needs changes)'));
+    assert(summary.includes('package (chain.yml, only if it runs: needs unit)'));
     const reusable='on: pull_request\njobs:\n  call:\n    uses: ./.github/workflows/reuse.yml';
     const call=await discoverJobs([[file,reusable]],'trunk',{
       api:async(method,url)=>url.includes('/contents/') ?

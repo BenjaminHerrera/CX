@@ -556,8 +556,10 @@ All of this has to be true for the exact commit:
 
 Missing, queued, failed, neutral and skipped required checks do not count as
 success. Discovered jobs with `if`, path filters or a `types` list missing
-either `opened` or `synchronize` only have to succeed when they run. CX
-ignores a skipped run only if all its jobs are skipped and listed as
+either `opened` or `synchronize` only have to succeed when they run. This also
+applies to jobs that depend on them through one or more `needs` declarations.
+The plan names the conditional prerequisites for each job. CX ignores
+a skipped run only if all its jobs are skipped and listed as
 conditional. GitHub-required jobs remain mandatory. CX checks for newly
 started jobs after marking a draft ready. `waitReason` names outstanding
 checks. A failed job goes back to the implementer for correction.

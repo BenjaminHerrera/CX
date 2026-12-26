@@ -821,15 +821,24 @@ await test('Free plan checks wait for late jobs, honor conditions and verify com
 for(const denied of [true,false])await test('conditional-only run skipped on draft waits for readiness jobs, denied='+denied,async()=>{
  const f=fixture();
  Object.assign(f.world,{free:true,denied,draft:true,requiredApp:15368,checkApp:15368,runConclusion:'skipped',job:{conclusion:'skipped'},checkConclusion:'skipped'});
- f.state.brief.github.requiredChecks=['ci'];
- f.state.preset={plan:{discovery:{jobs:[{names:['ci'],conditional:true}]}}};
+ const discovery=await require('../container/cx-workflow-issue.cjs').discoverJobs([['ci.yml',`on: pull_request
+jobs:
+  ci:
+    if: github.event.pull_request.draft == false
+  test:
+    needs: ci
+  package:
+    needs: [ci, test]`]],'main');
+ f.state.brief.github.requiredChecks=discovery.jobs.flatMap(job=>job.names);
+ assert.deepEqual(f.state.brief.github.requiredChecks,['ci','test','package']);
+ f.state.preset={plan:{discovery}};
  const read=async()=> (await f.backend.reconcile(f.state)).checks;
  f.world.free=false;
  assert(!(await read()).successful,'live rules remain mandatory');
  f.world.free=true;
  f.world.extraJobs=[{id:102,run_id:50,head_sha:a,name:'other',status:'completed',conclusion:'skipped'}];
  assert(!(await read()).successful,'a skipped unlisted job still blocks the run');
- f.world.extraJobs=[];
+ f.world.extraJobs=['test','package'].map((name,i)=>({id:103+i,run_id:50,head_sha:a,name,status:'completed',conclusion:'skipped'}));
  const checks=await read();
  assert(checks.successful);
  assert.deepEqual(require('../container/cx-workflow').failedRequired({},checks).failures,[]);
@@ -841,6 +850,7 @@ for(const denied of [true,false])await test('conditional-only run skipped on dra
  assert.equal(await f.backend.finish(f.state,{role:'coordinator'}),false);
  assert(!f.world.merged);
  assert.deepEqual(f.state.github.snapshot.checks.missing.map(row=>row.context),['ci']);
+ for(const job of f.world.extraJobs)job.conclusion='success';
  Object.assign(f.world,{runStatus:'completed',runConclusion:'success',job:{},checkStatus:'completed',checkConclusion:'success'});
  await read();
  f.consume();
