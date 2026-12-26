@@ -1036,7 +1036,7 @@ async function native(state, role, context, signal) {
     save(state);
   }
 }
-// Keep only a flag for this review action. Never copy denied tool inputs into a report.
+// Keep only a flag. The worker's question can itself repeat the denied command.
 function recordBashDenial(state, role, result) {
   if (state.brief.platform === 'claude' && ['coordinator','reviewer','acceptance'].includes(role) &&
       Array.isArray(result.permission_denials) && result.permission_denials.some(row => row?.tool_name === 'Bash'))
@@ -1044,9 +1044,7 @@ function recordBashDenial(state, role, result) {
 }
 function explainBlockedReview(state) {
   if (state.status !== 'blocked' || !state.active?.bashDenied) return;
-  const hint = 'Claude could not run commands. Allow Bash in the Claude account settings or add the test with --check.';
-  const reason = state.error || state.decisions;
-  state.error = hint + (reason ? ' ' + reason : '');
+  state.error = 'Claude could not run commands. Allow Bash in the Claude account settings or add the test with --check. How should CX proceed?';
 }
 
 async function nativeTurn(state, role, context, signal, usage) {
@@ -1476,7 +1474,7 @@ function changeRisk(state, head) {
   return {unapproved: sensitive.filter(file => !approved.has(file)), tiny: !sensitive.length && files.length === 1 && lines > 0 && lines <= 10};
 }
 
-async function reviewIssue(state, backend, head, signal) {
+async function reviewIssue(state, backend, head, signal, turn = native) {
   const p = state.preset;
   const decision = (action, summary, feedback = '') => ({head, action, summary, feedback});
   if (head === (state.reviewBase || state.base) || head === p.roundStartHead)
@@ -1495,16 +1493,21 @@ async function reviewIssue(state, backend, head, signal) {
   const context = {head, base: (state.reviewBase || state.base), checks: state.checks, ci,
     issue: JSON.parse(fs.readFileSync(path.join(location(state.id),'issue.json'),'utf8')),
     brief: state.brief, ledger: p.ledger || [], diff: 'git diff ' + (state.reviewBase || state.base) + ' ' + head};
+  // Waiting for CI or PR feedback starts a new action but reuses this review.
+  const reuse = p.review && p.review.round === p.rounds && p.review.revision === state.revision;
+  if (reuse && p.review.head === head && p.review.bashDenied && state.brief.platform === 'claude')
+    state.active.bashDenied = true;
   const {failures, novel, stuck} = failedRequired(p,ci);
   if (stuck) return decision('blocked','Three consecutive failures of ' + stuck + '. How should CX proceed?');
   if (p.plan.stopAt === 'draft-pr') return decision('approve','Draft published');
-  if (!p.review || p.review.round !== p.rounds || p.review.revision !== state.revision) {
+  if (!reuse) {
     if (p.review?.round === p.rounds) p.rounds++;
     if (chargedRounds(state) > correctionLimit(state)) return decision('blocked','Review limit reached. Raise limits.correctionRounds?');
-    const result = await native(state,'reviewer',context,signal);
+    const result = await turn(state,'reviewer',context,signal);
     if (head !== git(state.worktree,['rev-parse','HEAD']) || git(state.worktree,['status','--porcelain']))
       throw Error('Reviewer must leave implementation HEAD and worktree unchanged');
     p.review = reviewRecord(p, result, head, state.revision);
+    if (state.active.bashDenied) p.review.bashDenied = true;
   }
   const review = p.review;
   if (novel) review.novel = true;
@@ -1527,7 +1530,7 @@ async function reviewIssue(state, backend, head, signal) {
     return {...decision('approve','Tiny change covered by ' + coverage.check + ' ' + coverage.evidence),
       completeIssue:state.brief.github.completeIssue};
   }
-  return native(state,'acceptance',{...context, ledger:p.ledger, events:feedback},signal);
+  return turn(state,'acceptance',{...context, ledger:p.ledger, events:feedback},signal);
 }
 
 // Public review numbers also identify comments on clean sibling updates.

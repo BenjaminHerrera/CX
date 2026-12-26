@@ -384,7 +384,7 @@ def cancel_removed(root, row):
     return 0
 
 
-def stored_control(workflow, operation, container_id=None):
+def stored_control(workflow, operation, container_id=None, *, registered=True):
     store = os.environ.get('CX_WORKFLOW_HOST_STORE')
     if not store:
         raise ValueError('Workflow host mapping unavailable')
@@ -410,7 +410,8 @@ def stored_control(workflow, operation, container_id=None):
     elif operation == 'events':
         sys.stdout.write(read_regular(root/'events.jsonl', 16*1024*1024))
     else:
-        print(json.dumps(dict(child_display(store, state), service='stopped'), indent=2))
+        service = 'stopped' if registered or state.get('batchId') else 'unregistered'
+        print(json.dumps(dict(child_display(store, state), service=service), indent=2))
     return 0
 
 
@@ -461,7 +462,8 @@ def batch_command(workflow, operation):
         return None
     identity = child.get('batchId')
     if not identity:
-        return None
+        # Foreground workflows have stored records but no service registration.
+        return [] if operation in ('status', 'events') else None
     if not UUID.fullmatch(identity) or child['id'] != workflow:
         raise ValueError('Invalid batch child identity')
     batch = record(root/'batches'/identity)
@@ -568,7 +570,7 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
         if container_gone or (operation == 'revise' and resume):
             raise ValueError('Use batch recovery or revision without --container-gone or --resume')
         if not batch:
-            return stored_control(workflow, operation)
+            return stored_control(workflow, operation, registered=False)
         return execute_control(batch, operation, workflow, reconciled, cleanup_only, abandon_native,
                                stop_leftovers, candidate if operation == 'revise' else None)
     if not file.is_file() or file.is_symlink() or st.st_uid != os.getuid() or st.st_mode & 0o077 or st.st_size > 4096:

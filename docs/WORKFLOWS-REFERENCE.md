@@ -113,7 +113,10 @@ the run limit, or a pause or cancel request. `consumer-exited` records a crash.
 A process that was killed with SIGKILL cannot record its own stop.
 
 If the container is stopped or gone, `cx workflows status` and `events` read the
-saved files. `status` then includes `"service": "stopped"`.
+saved files. `status` then includes `"service": "stopped"`. For a standalone
+workflow without a registered service, both commands also read the saved files.
+In that case `status` shows `"service": "unregistered"` even if the workflow
+is running in the foreground.
 
 ### Notices
 

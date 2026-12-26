@@ -441,6 +441,22 @@ os.read(0, 1)
                 host.control(directory, 'status', B[:8])
             self.assertEqual(host.control_identity(directory, 'events', B[:10]), B)
 
+    def test_stored_workflow_without_service(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, CX_WORKFLOW_HOST_STORE=directory):
+            root = Path(directory)/'workflows'/A
+            root.mkdir(parents=True)
+            (root/'state.json').write_text(json.dumps(dict(id=A, status='completed')))
+            (root/'events.jsonl').write_text('{"kind":"done"}\n')
+            for value in (A[:8], A):
+                with patch('sys.stdout', new_callable=io.StringIO) as output:
+                    host.control(directory, 'status', value)
+                    self.assertEqual(json.loads(output.getvalue()), dict(id=A, status='completed', service='unregistered'))
+                with patch('sys.stdout', new_callable=io.StringIO) as output:
+                    host.control(directory, 'events', value)
+                    self.assertEqual(output.getvalue(), '{"kind":"done"}\n')
+            with self.assertRaisesRegex(ValueError, 'No workflow'):
+                host.control(directory, 'cleanup', A)
+
     def test_stopped_service_reads_and_cleanup(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, CX_WORKFLOW_HOST_STORE=directory):
             self.registry(directory)

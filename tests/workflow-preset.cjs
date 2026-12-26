@@ -220,7 +220,7 @@ async function scheduling() {
   const {recordBashDenial, explainBlockedReview} = require('../container/cx-workflow');
   for (const role of ['reviewer','coordinator','acceptance','implementer']) {
     for (const platform of ['claude','codex']) for (const tool_name of ['Bash','Read']) {
-      const question = 'Which validation should I run?';
+      const question = 'Can I run cat /private/path? raw worker output';
       const state = {brief:{platform},active:{},status:'ready',decisions:question};
       recordBashDenial(state, role, {permission_denials:[{tool_name,tool_input:{command:'cat /private/path'}}],result:'raw worker output'});
       explainBlockedReview(state);
@@ -228,10 +228,10 @@ async function scheduling() {
       state.status='blocked';
       explainBlockedReview(state);
       if (platform==='claude' && role!=='implementer' && tool_name==='Bash') {
-        const [message] = issueReport(state).decisionsNeeded;
-        assert.ok(message.includes(question), message);
+        const report = issueReport(state);
+        const [message] = report.decisionsNeeded;
         assert.match(message,/Claude could not run commands.*Allow Bash.*Claude account settings.*--check/);
-        assert.doesNotMatch(JSON.stringify(state),/cat |private|raw worker output/);
+        assert.doesNotMatch(JSON.stringify([state.error,report,state.active]),/cat |private|raw worker output/);
       } else assert.equal(state.error,undefined);
       assert.equal(state.decisions,question);
     }
@@ -401,12 +401,15 @@ console.log(JSON.stringify({type:'thread.started',thread_id}));
 console.log(JSON.stringify({type:'turn.completed',usage:{input_tokens:18,output_tokens:4,cached_input_tokens:3}}));
 console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text}}));
 `, {mode:0o755});
-    // Replace only the network watcher in a private runtime copy.
+    // Replace the network watcher in a private runtime copy.
     const container = path.resolve(__dirname, '../container');
     for (const file of fs.readdirSync(container).filter(name=>name.startsWith('cx-workflow')))
       fs.copyFileSync(path.join(container,file), path.join(dir,file));
     fs.writeFileSync(dir+'/cx-watch','setInterval(()=>{},1000)');
     const workflow = dir+'/cx-workflow';
+    // Exercise concurrent launches independently of host load. The scheduling
+    // fixture above covers waiting for load to drop.
+    fs.writeFileSync(workflow, fs.readFileSync(workflow,'utf8').replace('os.loadavg()[0]', '0'));
     {
       const store = fs.mkdtempSync(dir + '-batch-');
       try {
@@ -642,6 +645,32 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
         fs.writeFileSync(path.join(child.worktree,'SPEC.md'),'implementation');
         local('commit','-qam','Implement');
         const implementation = local('rev-parse','HEAD');
+        // A pending CI check ends the action, but acceptance reuses the reviewer.
+        const waiting = structuredClone(child);
+        Object.assign(waiting,{active:{},checks:[],pending:[]});
+        waiting.brief.platform='claude';
+        Object.assign(waiting.preset,{rounds:1,plan:{sources:{}}});
+        const checks={required:[],successful:false};
+        const backend={publishRound:async()=>({checks}),postReview:async()=>{}};
+        const roles=[];
+        const turn=async(state,role)=>{
+          roles.push(role);
+          if(role==='reviewer'){
+            runtime.recordBashDenial(state,role,{permission_denials:[{tool_name:'Bash'}]});
+            return {head:implementation,summary:'Reviewed',notes:[],findings:[]};
+          }
+          return {action:'blocked',summary:'Can I run cat /private/fixture?'};
+        };
+        const review=()=>runtime.reviewIssue(waiting,backend,implementation,undefined,turn);
+        assert.equal((await review()).action,'wait');
+        waiting.active={};
+        checks.successful=true;
+        const decision=await review();
+        assert.deepEqual(roles,['reviewer','acceptance']);
+        Object.assign(waiting,{status:decision.action,decisions:decision.summary});
+        runtime.explainBlockedReview(waiting);
+        assert.match(issueReport(waiting).decisionsNeeded[0],/Claude could not run commands.*--check/);
+        assert.doesNotMatch(JSON.stringify(issueReport(waiting)),/cat |private/);
         const updated = git('commit-tree',child.base+'^{tree}','-p',child.base,'-m','Merged');
         Object.assign(child,{status:'waiting',implemented:true,checks:[{head:implementation}],accepted:{head:implementation}});
         Object.assign(child.github,{pr:100,snapshot:{state:'open',base:updated},review:{head:implementation},mergeRequest:{}});
@@ -723,7 +752,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
   const prompt=event.message.content;
   const result=prompt.startsWith('CX execution preflight')?
     (process.env.DENY?'DENIED':require('node:child_process').execSync(prompt.split(String.fromCharCode(10)).pop(),{encoding:'utf8'}).slice(0,64)):
-    process.env.REFUSE_BASH ? JSON.stringify({question:'Can I validate this change?'}) :
+    process.env.REFUSE_BASH ? JSON.stringify({question:'Can I run cat /private/fixture?'}) :
     JSON.stringify({objective:'Improve output',scope:['Print IDs'],acceptance:['IDs appear on stdout']});
   console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,
     permission_denials:process.env.REFUSE_BASH?[{tool_name:'Bash',tool_input:{command:'cat /private/fixture'}}]:[],
@@ -780,7 +809,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
             launch('--restart');
             const blocked=read();
             assert.equal(blocked.status,'blocked');
-            assert.match(blocked.issueReport.decisionsNeeded[0],/Claude could not run commands.*--check.*Can I validate/);
+            assert.match(blocked.issueReport.decisionsNeeded[0],/Claude could not run commands.*--check/);
             assert.doesNotMatch(JSON.stringify(blocked),/cat \/private/);
             invoke('cancel',blocked.id);
             delete env.REFUSE_BASH;

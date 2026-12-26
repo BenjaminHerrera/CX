@@ -94,10 +94,12 @@ CX fetches and pushes over HTTPS without changing `origin`.
 {"permissions": {"allow": ["Bash"]}}
 ```
 
-If a blocked workflow reports that Claude could not run commands, a reviewer
-or coordinator was refused Bash access. You can allow Bash in the Claude
-account settings above or add the specific test with `--check` when starting
-the workflow. CX leaves the account permissions unchanged.
+If a blocked workflow reports that Claude could not run commands, Claude
+was refused Bash access during planning, review or final acceptance. The
+message omits worker text that could repeat a command or private path.
+You can allow Bash in the Claude account settings above or add the specific
+test with `--check` when starting the workflow. CX leaves the account
+permissions unchanged.
 
 <a id="github-token-permissions"></a>
 
