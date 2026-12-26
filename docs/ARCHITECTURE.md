@@ -406,7 +406,9 @@ so saved history remains accessible through **Load earlier**. On exit or
 takeover, saved history fills gaps using message IDs and, for generated Codex
 IDs, one matching text fingerprint per delivered message. When a channel opens
 during a terminal session, the bot queues the header, status and history together
-before posting. For Codex it reconciles the last 20 saved messages on exit or
+before posting. For a launch without a conversation ID, the bot checks that
+the native history file changed during the launch and after any Discord work.
+The channel can open after that change. For Codex it reconciles the last 20 saved messages on exit or
 takeover, even if their turn started before the channel opened.
 
 **Handoffs.** For an exact host-selected conversation, `bin/cx_handoff.py`

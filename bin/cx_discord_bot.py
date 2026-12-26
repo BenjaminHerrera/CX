@@ -1736,7 +1736,7 @@ class Bot:
         return (owner.get('project', record['project']) == record['project']
                 and not displayed_claims(self.data_home, [(agent, identity)]))
 
-    def computer_owner(self, record, found):
+    def computer_owner(self, record, found, changed=None):
         """Exact launch/lock, or a project terminal which may have resumed this ID."""
         agent, identity = record['agent'], record['id']
         file = ConversationFile(self.data_home, agent, identity)
@@ -1752,6 +1752,10 @@ class Bot:
         if exact:
             return 'active'
         possible = [item for item in running if not item['conversation'] and item['project'] == record['project']]
+        if changed is not None:
+            # An ID-less launch may own a file changed during its lifetime,
+            # including a turn already in progress when the channel opened.
+            possible = [item for item in possible if item['started'] <= changed + 1 and changed > record.get('own', 0)]
         if possible and owner.get('project') == record['project']:
             return 'possible'
         return None
@@ -1823,7 +1827,7 @@ class Bot:
             record['copies'] = [dict(content=words, activity=at)]
             await self.drain_computer(channel, record)
 
-    async def follow(self, channel, record, owner):
+    async def follow(self, channel, record, owner, found):
         page = await asyncio.to_thread(terminal_page, self.data_home, record['agent'], record['id'], record.get('tail'))
         if not self.computer_access(channel, record):
             return
@@ -1841,7 +1845,8 @@ class Bot:
             return
         changed = page['stamp'][3] / 1e9
         since = record.get('shown', record.get('used', 0))
-        if owner == 'possible' and 'computer' not in record and changed <= max(since, record.get('own', 0)):
+        if (owner == 'possible' and 'computer' not in record
+                and self.computer_owner(record, found, changed) not in ('active', 'possible')):
             record['tail'] = dict(stamp=page['stamp'], offset=page['offset'])
             return
         await self.deliver_page(channel, record, page, since)
@@ -1854,11 +1859,6 @@ class Bot:
             # Save the entire opening before the first POST, including the
             # status. A failed header or status must not strand older rows.
             copies.extend([header, dict(content=self.computer_words(int(changed)), activity=int(changed))])
-            if record['agent'] == 'codex':
-                # The saved page dates every item by turn start, which can
-                # predate this channel even for answers written after opening.
-                # Reconcile the full last page against the opening receipts.
-                record['behind'] = 0
         else:
             await self.computer_status(channel, record, int(changed))
         seen = record.setdefault('mirrored', [])
@@ -2032,7 +2032,8 @@ class Bot:
                      + (f'The last {len(rows)} messages follow. Write below to continue.' if rows else 'No messages yet.'))
             header = dict(content=redact(title, self.secrets), components=self.earlier(found))
             if (opening and 'stamp' in found and self.computer_access(channel, record)
-                    and self.computer_owner(record, launches(self.data_home / 'conversations')) == 'active'):
+                    and self.computer_owner(record, launches(self.data_home / 'conversations'),
+                                            found['stamp'][3] / 1e9) in ('active', 'possible')):
                 await self.deliver_page(channel, record, found, header=header)
                 return found
             await self.post(channel, **header, silent=True)
@@ -2077,12 +2078,18 @@ class Bot:
         if not saved:
             if self.computer_owner(record, launches(self.data_home / 'conversations')) in ('active', 'uncertain'):
                 return
+            # Persist the pending comparison when closing the status, even
+            # if the subsequent history request fails and the bot restarts.
+            since = record.setdefault('behind', record.get('shown', record.get('used', 0)))
             await self.drain_computer(channel, record)
             await self.computer_status(channel, record)
-            record.setdefault('behind', record.get('shown', record.get('used', 0)))
-            since = record['behind']
 
         found = await self.history('messages', agent=record['agent'], id=record['id'], limit=20, **(dict(size=200000) if saved else {}))
+        if not saved and record['agent'] == 'codex':
+            # Codex dates an entire turn by its start. Compare the full page
+            # with receipts even when the turn predates the channel. Only
+            # prior phone work has a separate boundary, recorded by the driver.
+            since = record.get('own', 0)
         rows = [item for item in found['rows'] if item['at'] >= since]
         ends = max([now, *[item['at'] for item in rows]])
         if saved:
@@ -2102,6 +2109,8 @@ class Bot:
                 await self.reply(channel, item['text'], silent=True)
         else:
             seen = record.get('mirrored', []).copy()
+            if record['agent'] == 'codex':
+                seen.extend(record.get('checkpoint', []))
             missing = self.unseen(record, rows, seen)
             # Deferred records can precede a page consisting entirely of
             # mirrored messages. Keep saved history reachable in that case.
@@ -3066,7 +3075,7 @@ class Bot:
                 owner = self.computer_owner(record, found)
                 if owner:
                     if owner != 'uncertain':
-                        await self.follow(channel, record, owner)
+                        await self.follow(channel, record, owner, found)
                 elif ('computer' in record or 'copies' in record or self.used_elsewhere(record, True, found)
                       or updated > record.get('shown', record.get('used', 0)) + 5):
                     await self._catch_up(channel, None, '💻 **Continued on your computer:**')

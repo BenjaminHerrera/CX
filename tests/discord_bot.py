@@ -2152,16 +2152,19 @@ else:
         await bot.look_for_work()
         await self.until(lambda: not any(lock.locked() for lock in bot.catching.values()))
 
-    async def computer_channel(self, bot, agent, identity):
+    async def computer_channel(self, bot, agent, identity, exact=True):
         channel, _ = await bot.open_channel(agent, str(self.project), 'work', identity=identity)
         terminal = ConversationFile(self.data, agent, identity)
-        terminal.acquire('terminal', self.project, 'work')
-        self.addCleanup(terminal.release)
+        if exact:
+            terminal.acquire('terminal', self.project, 'work')
+            self.addCleanup(terminal.release)
+        else:
+            terminal.note(str(self.project), 'work')
         root = self.data / 'history' / agent
         path = (root / 'sessions/2026/12/24' / f'rollout-{identity}.jsonl' if agent == 'codex'
                 else root / 'projects/-workspace' / f'{identity}.jsonl')
         path.parent.mkdir(parents=True, exist_ok=True)
-        self.launch(conversation=identity, agent=agent)
+        self.launch(conversation=identity if exact else None, agent=agent)
         return channel, path, terminal
 
     def claude_record(self, key, content, role='user', stop='end_turn'):
@@ -2444,9 +2447,50 @@ else:
                 dict(type='function_call', name='request_user_input_async', call_id='ask', arguments=args),
                 dict(type='function_call_output', call_id='ask', output='{"accepted":true}')))
 
-    async def test_revive_codex_exit_during_opening_turn(self):
+    async def test_new_launch_leaves_older_conversation_idle(self):
         bot = await self.begin()
-        channel, path, terminal = await self.computer_channel(bot, 'codex', self.TWO)
+        channel, path, _ = await self.computer_channel(bot, 'codex', self.TWO, exact=False)
+        await bot.forget(channel)
+        path.write_text(json.dumps(dict(type='session_meta', payload=dict(id=self.TWO))) + '\n' +
+                        self.codex_item('UserMessage', 'start', 'older work') + self.codex_ask())
+        old = time.time() - 600
+        os.utime(path, (old, old))
+        item = dict(agent='codex', id=self.TWO, name='Older', titled=True)
+        channel = await bot.revive(item, str(self.project), 'work')
+        await self.poll_computer(bot)
+        self.assertIn('older work', str(self.discord.texts(channel)))
+        self.assertFalse(self.find(channel, 'Open on your computer'))
+        self.assertFalse(self.find(channel, 'Proceed?'))
+
+    async def test_codex_catch_up_compares_receipts_across_reads(self):
+        bot = await self.begin()
+        at = int(time.time()) - 30
+        saved = self.home / 'messages.json'
+        prompt = dict(id='1', role='user', text='begin work', at=at)
+        saved.write_text(json.dumps([prompt]))
+        item = dict(agent='codex', id=self.TWO, name='Desk', titled=True)
+        channel = await bot.revive(item, str(self.project), 'work')
+        # A later read can generate different IDs for the same items.
+        for i in (2, 3):
+            saved.write_text(json.dumps([dict(prompt, id=str(i)),
+                                         dict(id='answer', role='assistant', text='finished work', at=at)]))
+            await bot.catch_up(channel)
+        words = '\n'.join(self.discord.texts(channel))
+        for phrase in ('begin work', 'finished work'):
+            self.assertEqual(words.count(phrase), 1, words)
+
+    async def test_revive_codex_exit_during_opening_turn(self):
+        await self.opening_turn(exact=True)
+
+    async def test_new_codex_exit_during_opening_turn(self):
+        await self.opening_turn(exact=False)
+
+    async def test_new_codex_takeover_during_opening_turn(self):
+        await self.opening_turn(exact=False, takeover=True)
+
+    async def opening_turn(self, exact, takeover=False):
+        bot = await self.begin()
+        channel, path, terminal = await self.computer_channel(bot, 'codex', self.TWO, exact)
         await bot.forget(channel)
         at = int(time.time()) - 30
         path.write_text(json.dumps(dict(type='session_meta', payload=dict(id=self.TWO))) + '\n' +
@@ -2454,15 +2498,29 @@ else:
                         self.codex_item('AgentMessage', 'note', 'checking files', phase='commentary'))
         item = dict(agent='codex', id=self.TWO, name='Desk', titled=True)
         channel = await bot.revive(item, str(self.project), 'work')
+        self.assertTrue(self.find(channel, 'Open on your computer'))
         with path.open('a') as stream:
             stream.write(self.codex_item('AgentMessage', 'done', 'finished work', phase='final_answer'))
-        launch = next(item for item in conversation.launches(self.data / 'conversations') if item['conversation'] == self.TWO)
-        self.launch(launch['pid'], launch['started'], int(time.time()), agent='codex', conversation=self.TWO)
-        terminal.release()
+        launch, = conversation.launches(self.data / 'conversations')
+
+        def close(pid, started):
+            self.launch(pid, started, int(time.time()), agent='codex', conversation=launch['conversation'])
+            if exact:
+                terminal.release()
+
         (self.home / 'messages.json').write_text(json.dumps([
             dict(id='1', role='user', text='begin work', at=at),
             dict(id='2', role='assistant', text='checking files', at=at),
             dict(id='3', role='assistant', text='finished work', at=at)]))
+        if takeover:
+            self.rows(dict(item, updated=time.time() + 16))
+            bot.end_terminal = close
+            self.discord.write(channel, 'from the phone')
+            await self.until(lambda: self.find(channel, 'may be open on your computer'))
+            self.tap(channel, 'may be open', 'Take over')
+            await self.until(lambda: self.lines('prompts'))
+        else:
+            close(launch['pid'], launch['started'])
         for _ in range(3):
             await self.poll_computer(bot)
         words = '\n'.join(self.discord.texts(channel))
@@ -2470,10 +2528,16 @@ else:
             self.assertEqual(words.count(phrase), 1, words)
 
     async def test_revive_live_history_after_outage(self):
+        await self.opening_outage(exact=True)
+
+    async def test_new_live_history_after_outage(self):
+        await self.opening_outage(exact=False)
+
+    async def opening_outage(self, exact):
         bot = await self.begin()
         for agent, identity in (('claude', self.ONE), ('codex', self.TWO)):
             with self.subTest(agent=agent):
-                channel, path, _ = await self.computer_channel(bot, agent, identity)
+                channel, path, _ = await self.computer_channel(bot, agent, identity, exact)
                 await bot.forget(channel)
                 if agent == 'codex':
                     path.write_text(json.dumps(dict(type='session_meta', payload=dict(id=identity))) + '\n' +
@@ -2502,8 +2566,14 @@ else:
                     self.assertEqual(words.count(phrase), 1, words)
 
     async def test_revive_codex_open_question(self):
+        await self.opening_question(exact=True)
+
+    async def test_new_codex_open_question(self):
+        await self.opening_question(exact=False)
+
+    async def opening_question(self, exact):
         bot = await self.begin()
-        channel, path, _ = await self.computer_channel(bot, 'codex', self.TWO)
+        channel, path, _ = await self.computer_channel(bot, 'codex', self.TWO, exact)
         await bot.forget(channel)
         path.write_text(json.dumps(dict(type='session_meta', payload=dict(id=self.TWO))) + '\n' +
                         self.codex_item('UserMessage', 'start', 'begin work') +

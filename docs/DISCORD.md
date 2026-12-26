@@ -303,6 +303,8 @@ A question in ordinary reply text stays silent.
 Following the channel does not type into the terminal or change who controls the
 conversation. The status closes when the terminal exits or you take over. After a
 bot restart or a temporary Discord outage, CX resumes delivery in the same channel.
+You can open the channel during the first Codex turn. If you close the terminal
+or take over before the next update, CX checks saved history for the final reply.
 
 Inside a terminal you can switch to another conversation, for example with `/resume`.
 CX cannot see which one. If a conversation changed while such a terminal was
