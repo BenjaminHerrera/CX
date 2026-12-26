@@ -10,7 +10,8 @@
   in the original terminal to take it back. Keep the terminal open to retain
   SSH, its mounted folder, allocation and remote command IDs.
 - CX carries supported settings, permission limits and up to 256 MiB of scratch
-  files. Codex keeps live web search and local provider selection.
+  files. Codex keeps the selected working directory, additional writable
+  directories, live web search and local provider selection.
   The takeover card explains what stops and offers a choice when the
   connection is unavailable. Interrupted messages show their delivery status.
 

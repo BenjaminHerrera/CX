@@ -1,6 +1,7 @@
 """The Discord bot against a local Discord with made-up IDs. No network, no accounts."""
 import asyncio
 import base64
+import contextlib
 import faulthandler
 import json
 import os
@@ -1462,6 +1463,72 @@ class Handover(Case):
                 self.assertIn(sandbox, args)
                 self.assertIn(approval, args)
 
+    @contextlib.asynccontextmanager
+    async def codex_server(self, driver, home):
+        server = await asyncio.create_subprocess_exec(
+            os.environ.get('CX_NATIVE_CODEX', 'codex'), *driver.options, *driver.arguments(),
+            cwd=self.project, env=dict(PATH=os.environ['PATH'], HOME=str(home), CODEX_HOME=str(home)),
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+        async def rpc(key, method, params):
+            server.stdin.write(json.dumps(dict(id=key, method=method, params=params)).encode() + b'\n')
+            while True:
+                reply = json.loads(await server.stdout.readline())
+                if reply.get('id') == key:
+                    return reply['result']
+
+        try:
+            async with asyncio.timeout(15):
+                await rpc(1, 'initialize', dict(clientInfo=dict(name='cx-test', version='1')))
+                server.stdin.write(b'{"method":"initialized"}\n')
+                yield rpc
+        finally:
+            if server.returncode is None:
+                server.kill()
+            await server.wait()
+
+    async def test_codex_app_server_resume_directories(self):
+        state, _ = self.binding('codex', self.ONE)
+        state.data['connect'] = []
+        driver = DRIVERS['codex']('cx', self.project, 'work', mock.AsyncMock(), identity=self.ONE, environment={})
+        args = ['--add-dir', 'relative', '-Cmain/sub', '--add-dir=/workspace/extra', '-sworkspace-write']
+        mounts, state.data['flags'] = handoff.options(['--add-dir', '.', '--', *args], 'codex', self.project)
+        self.assertEqual(mounts, [['--add-dir', str(self.project)]])
+        self.assertEqual(handoff.configure(driver, state, False), [])
+        self.assertEqual(driver.extra, ['--add-file', str(self.project / 'file'), '--add-dir', str(self.project)])
+        self.assertNotIn('--cd', driver.options)
+        self.assertNotIn('--add-dir', driver.options)
+        self.assertIn('sandbox_workspace_write.writable_roots=["/workspace/main/sub/relative", "/workspace/extra"]',
+                      driver.options)
+        with mock.patch.object(driver, 'rpc', return_value=dict(thread=dict(id=self.ONE))) as rpc, \
+                mock.patch.object(driver, 'send'):
+            await driver.handshake()
+            rpc.assert_awaited_with('thread/resume', dict(threadId=self.ONE, excludeTurns=True,
+                                    cwd='/workspace/main/sub', sandbox='workspace-write'))
+
+        if os.environ.get('CX_NATIVE_HISTORY') == '1':
+            home = self.home / 'resume'
+            day = home / 'sessions/2026/12/24'
+            day.mkdir(parents=True)
+            path = day / f'rollout-2026-12-24T12-00-00-{self.ONE}.jsonl'
+            stamp = '2026-12-24T12:00:00Z'
+            meta = dict(id=self.ONE, timestamp=stamp, cwd=str(self.project), originator='codex-tui',
+                        cli_version='0.180.0', source='cli', model_provider='openai')
+            message = dict(type='message', role='user', content=[dict(type='input_text', text='fixture')])
+            path.write_text(''.join(json.dumps(dict(timestamp=stamp, type=kind, payload=data)) + '\n'
+                                    for kind, data in [('session_meta', meta), ('response_item', message)]))
+            sub = self.project / 'sub'
+            roots = [sub / 'relative', self.project / 'other directory']
+            for root in roots:
+                root.mkdir(parents=True)
+            args = ['--cd', str(sub), '--add-dir', 'relative', '--add-dir', str(roots[1]), '-sworkspace-write']
+            _, state.data['flags'] = handoff.options(['--', *args], 'codex', self.project)
+            self.assertEqual(handoff.configure(driver, state, False), [])
+            async with self.codex_server(driver, home) as rpc:
+                resumed = await rpc(2, 'thread/resume', dict(threadId=self.ONE, excludeTurns=True, **driver.policy))
+                self.assertEqual(resumed['cwd'], str(sub))
+                self.assertCountEqual(resumed['sandbox']['writableRoots'], list(map(str, roots)))
+
     async def test_codex_app_server_search_and_local_provider(self):
         state, _ = self.binding('codex', self.ONE)
         driver = DRIVERS['codex']('cx', self.project, 'work', None, identity=self.ONE, environment={})
@@ -1480,30 +1547,11 @@ class Handover(Case):
                 home = self.home / provider
                 home.mkdir()
                 (home / 'config.toml').write_text('web_search="disabled"\n')
-                server = await asyncio.create_subprocess_exec(
-                    os.environ.get('CX_NATIVE_CODEX', 'codex'), *driver.options, *driver.arguments(),
-                    cwd=self.project, env=dict(PATH=os.environ['PATH'], HOME=str(home), CODEX_HOME=str(home)),
-                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-
-                async def rpc(key, method, params):
-                    server.stdin.write(json.dumps(dict(id=key, method=method, params=params)).encode() + b'\n')
-                    while True:
-                        reply = json.loads(await server.stdout.readline())
-                        if reply.get('id') == key:
-                            return reply['result']
-
-                try:
-                    async with asyncio.timeout(15):
-                        await rpc(1, 'initialize', dict(clientInfo=dict(name='cx-test', version='1')))
-                        server.stdin.write(b'{"method":"initialized"}\n')
-                        config = await rpc(2, 'config/read', {})
-                        self.assertEqual(config['config']['web_search'], 'live')
-                        started = await rpc(3, 'thread/start', dict(ephemeral=True))
-                        self.assertEqual(started['modelProvider'], provider)
-                finally:
-                    if server.returncode is None:
-                        server.kill()
-                    await server.wait()
+                async with self.codex_server(driver, home) as rpc:
+                    config = await rpc(2, 'config/read', {})
+                    self.assertEqual(config['config']['web_search'], 'live')
+                    started = await rpc(3, 'thread/start', dict(ephemeral=True))
+                    self.assertEqual(started['modelProvider'], provider)
 
         # A provider chosen interactively is recorded in the rollout header.
         state.data['flags'] = [['--oss', None]]

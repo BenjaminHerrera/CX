@@ -375,7 +375,13 @@ class Handoff:
         # The app server accepts these TUI flags but ignores them. Apply
         # explicit switches after profile and config defaults.
         switches = dict(flags)
-        result = [[k, v] for k, v in flags if k not in ('--search', '--oss', '--local-provider')]
+        result = [[k, v] for k, v in flags if k not in ('--search', '--oss', '--local-provider', '--add-dir')]
+        # These are container paths, never host mount sources. Keep all
+        # repeated directories in a single TOML array so none are replaced.
+        cwd = Path('/workspace') / switches.get('--cd', '.')
+        roots = [str(cwd / v) for k, v in flags if k == '--add-dir']
+        if roots:
+            result.append(['--config', 'sandbox_workspace_write.writable_roots=' + json.dumps(roots, ensure_ascii=False)])
         if '--search' in switches:
             result.append(['--config', 'web_search="live"'])
         if '--oss' in switches:
@@ -620,6 +626,9 @@ def configure(driver, state, shared):
         if flag == 'unsupported':
             raise DriverError(f'Cannot safely transfer {value}. Restore the original CLI configuration on the computer.')
         if driver.agent == 'codex':
+            if flag == '--cd':
+                driver.policy['cwd'] = str(Path('/workspace') / value)
+                continue
             if flag == '--profile':
                 if not any(k == '--sandbox' for k, _ in pairs):
                     driver.policy.pop('sandbox', None)

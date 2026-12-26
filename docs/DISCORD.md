@@ -220,6 +220,12 @@ recorded value for each setting in Codex turn contexts or Claude main conversati
 records, even when a long tool response follows. Claude side conversations
 do not change your settings.
 
+Codex keeps the working directory selected with `--cd` or `-C` and the
+additional writable directories selected with `--add-dir` after the CX
+`--` separator. These paths refer to locations inside the container.
+Relative additional directories start from the selected working directory.
+Use CX `--add-dir` before the separator to mount a folder from your computer.
+
 Codex keeps live web search (`--search`) and local model selection (`--oss`
 with `--local-provider ollama` or `--local-provider lmstudio`). If you chose
 the provider interactively, CX checks the conversation header. If it cannot
