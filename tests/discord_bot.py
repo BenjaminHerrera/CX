@@ -2163,6 +2163,37 @@ else:
                                timestamp=module.datetime.datetime.now(module.datetime.timezone.utc).isoformat(),
                                message=dict(role=role, content=content, stop_reason=stop))) + '\n'
 
+    async def test_earlier_stops_at_previous_delivery(self):
+        bot = await self.begin()
+        channel, path, _ = await self.computer_channel(bot, 'claude', self.ONE)
+        path.write_text(self.claude_record('start', 'already shown'))
+        await bot.look_for_work()
+        with path.open('a') as stream:
+            stream.writelines(self.claude_record(i, f'prompt {i}.') for i in range(21))
+        await bot.look_for_work()
+        self.tap(channel, 'Continued on your computer', 'Load earlier')
+        await self.until(lambda: 'prompt 0.' in str(self.discord.texts(channel)))
+        words = '\n'.join(self.discord.texts(channel))
+        self.assertEqual(words.count('already shown'), 1)
+        for i in range(21):
+            self.assertEqual(words.count(f'prompt {i}.'), 1)
+
+    async def test_first_poll_skips_tool_only_tail(self):
+        bot = await self.begin()
+        channel, path, _ = await self.computer_channel(bot, 'claude', self.ONE)
+        tool = [dict(type='tool_result', content='hidden' + 'x' * 1024**2)]
+        path.write_text(self.claude_record('p', 'original prompt') +
+                        self.claude_record('a', 'original reply', 'assistant') +
+                        ''.join(self.claude_record(i, tool) for i in range(6)))
+        await bot.look_for_work()
+        with path.open('a') as stream:
+            stream.write(self.claude_record('next', 'next prompt'))
+        await bot.look_for_work()
+        words = '\n'.join(self.discord.texts(channel))
+        for phrase in ('original prompt', 'original reply', 'next prompt'):
+            self.assertEqual(words.count(phrase), 1)
+        self.assertNotIn('hidden', words)
+
     async def test_earlier_skips_windows_of_tool_output(self):
         bot = await self.begin()
         channel, path, _ = await self.computer_channel(bot, 'claude', self.ONE)
@@ -2357,6 +2388,60 @@ else:
             module.datetime.timezone.utc).isoformat(), payload=payload)) + '\n' for payload in (
                 dict(type='function_call', name='request_user_input_async', call_id='ask', arguments=args),
                 dict(type='function_call_output', call_id='ask', output='{"accepted":true}')))
+
+    async def test_codex_answer_after_lost_alert_receipt(self):
+        bot = await self.begin()
+        channel, path, _ = await self.computer_channel(bot, 'codex', self.TWO)
+        path.write_text(json.dumps(dict(type='session_meta', payload=dict(id=self.TWO))) + '\n' +
+                        self.codex_ask() + self.codex_item('AgentMessage', 'ask', 'Proceed?'))
+        original = bot.post
+
+        async def lose_receipt(*args, **options):
+            message = await original(*args, **options)
+            if 'Proceed?' in message['content']:
+                raise ConnectionError('lost receipt')
+            return message
+
+        with mock.patch.object(bot, 'post', lose_receipt):
+            await bot.look_for_work()
+        self.assertIn(channel, bot.postponed)
+        self.discord.nonces.clear()
+        with path.open('a') as stream:
+            stream.write(self.codex_item('UserMessage', 'answer', 'yes'))
+        bot.postponed.clear()
+        await bot.look_for_work()
+        words = '\n'.join(self.discord.texts(channel))
+        self.assertEqual(words.count('Proceed?'), 1)
+        self.assertEqual(words.count('yes'), 1)
+
+    async def test_codex_answer_during_question_outage(self):
+        bot = await self.begin()
+        channel, path, terminal = await self.computer_channel(bot, 'codex', self.TWO)
+        at = time.time()
+        path.write_text(json.dumps(dict(type='session_meta', payload=dict(id=self.TWO))) + '\n' +
+                        self.codex_item('UserMessage', 'u', 'start work'))
+        await bot.look_for_work()
+        with path.open('a') as stream:
+            stream.write(self.codex_ask() + self.codex_item('AgentMessage', 'ask', 'Proceed?'))
+        with mock.patch.object(bot, 'post', side_effect=ConnectionError('offline')):
+            await bot.look_for_work()
+        with path.open('a') as stream:
+            stream.write(self.codex_item('UserMessage', 'answer', 'Mango'))
+        bot.postponed.clear()
+        await bot.look_for_work()
+        launch = next(item for item in conversation.launches(self.data / 'conversations') if item['conversation'] == self.TWO)
+        self.launch(launch['pid'], launch['started'], int(time.time()), agent='codex', conversation=self.TWO)
+        terminal.release()
+        (self.home / 'messages.json').write_text(json.dumps([
+            dict(id='u', role='user', text='start work', at=at),
+            dict(id='ask', role='assistant', text='Proceed?', at=at),
+            dict(id='answer', role='user', text='Mango', at=at)]))
+        await bot.look_for_work()
+        words = '\n'.join(self.discord.texts(channel))
+        for phrase in ('start work', 'Proceed?', 'Mango'):
+            self.assertEqual(words.count(phrase), 1)
+        self.assertLess(words.index('Proceed?'), words.index('Mango'))
+        self.assertNotIn('Your assistant is waiting', words)
 
     async def test_codex_question_ends_with_user_message_or_turn(self):
         bot = await self.begin()

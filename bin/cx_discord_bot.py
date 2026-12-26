@@ -92,7 +92,7 @@ def copy_box(content):
     return dict(description=content[:4000], color=GREY)
 
 
-# A poll never starts a CLI. Only inspect a bounded suffix on first contact,
+# A poll never starts a CLI. Search backwards in windows on first contact,
 # then read appends from the last complete JSON line. Keep the byte position
 # of each message so a Load earlier button survives new messages.
 WINDOW = 4 * 1024 * 1024
@@ -110,7 +110,7 @@ def native_line(line):
         return {}
 
 
-def terminal_page(home, agent, identity, previous=None, before=None):
+def terminal_page(home, agent, identity, previous=None, before=None, floor=0):
     """Read a snapshot using the same spoken text as session-menu's readMessages."""
     root = home / 'history' / agent
     pattern = f'sessions/*/*/*/*-{identity}.jsonl' if agent == 'codex' else f'projects/*/{identity}.jsonl'
@@ -131,34 +131,55 @@ def terminal_page(home, agent, identity, previous=None, before=None):
             if header.get('type') != 'session_meta' or not isinstance(meta, dict) or meta.get('id') != identity:
                 return None
         end = info.st_size if before is None else min(before, info.st_size)
+        if not 0 <= floor <= end:
+            return None
+        if floor:
+            stream.seek(floor - 1)
+            if stream.read(1) != b'\n':
+                return None
         append = previous and previous['stamp'][:2] == stamp[:2] and previous['stamp'][2] < end
-        start = previous['offset'] if append else max(0, end - WINDOW)
-        while True:
-            if start and not append:
-                # Start on a line boundary. An earlier page can land entirely
-                # inside a large tool result, so step back past it if necessary.
-                boundary = end
-                while start:
-                    stream.seek(start - 1)
-                    prefix = stream.readline(boundary - start + 1)
-                    if prefix.endswith(b'\n') and (not before or stream.tell() < end):
-                        start = stream.tell()
-                        break
-                    if not before:
-                        return None
-                    boundary, start = start, max(0, start - WINDOW)
+        if append:
+            start = previous['offset']
             stream.seek(start)
-            page = read_terminal_rows(stream, agent, identity, start, end, stamp, bool(append))
-            if not before or not start or not page or page['rows']:
+            return read_terminal_rows(stream, agent, identity, start, end, stamp, True, start)
+        # Step backwards over windows containing only tool output. Preserve
+        # the newest complete offset and apply later answers to earlier calls.
+        tail = None
+        while True:
+            start = max(floor, end - WINDOW)
+            boundary = end
+            while start > floor:
+                stream.seek(start - 1)
+                prefix = stream.readline(boundary - start + 1)
+                if prefix.endswith(b'\n') and stream.tell() < end:
+                    start = stream.tell()
+                    break
+                boundary, start = start, max(floor, start - WINDOW)
+            stream.seek(start)
+            page = read_terminal_rows(stream, agent, identity, start, end, stamp, False, floor)
+            if not page:
+                return None
+            if tail:
+                page['offset'] = tail['offset']
+                if tail['reset']:
+                    page['questions'].clear()
+                else:
+                    for key in list(page['questions']):
+                        if digest(key) in tail['resolved']:
+                            del page['questions'][key]
+                page['questions'].update(tail['questions'])
+                tail['resolved'].update(page['resolved'])
+                page['resolved'] = tail['resolved']
+                page['reset'] |= tail['reset']
+            if start == floor or page['rows']:
+                page['reset'] = True
                 return page
-            # An entire window may contain only tool results. Continue from
-            # its first complete line, preserving the byte anchor for paging.
-            end, start = start, max(0, start - WINDOW)
+            tail, end = page, start
 
 
-def read_terminal_rows(stream, agent, identity, start, end, stamp, append):
+def read_terminal_rows(stream, agent, identity, start, end, stamp, append, floor):
     rows, questions, resolved = collections.deque(maxlen=21), {}, set()
-    offset, reset = start, not append
+    offset, reset = start, False
     while offset < end:
         # Follow every append in order, without buffering unbounded records.
         position = offset
@@ -256,7 +277,7 @@ def read_terminal_rows(stream, agent, identity, start, end, stamp, append):
                 reset = True
         if isinstance(words, str) and words.strip():
             rows.append(dict(id=str(key), role=role, text=words.strip(), at=at, position=position))
-    return dict(rows=list(rows)[-20:], more=len(rows) > 20 or bool(start and not append), appended=bool(append),
+    return dict(rows=list(rows)[-20:], more=len(rows) > 20 or start > floor, floor=floor, appended=append,
                 stamp=stamp, offset=offset, questions=questions, resolved=resolved, reset=reset)
 
 
@@ -1074,6 +1095,18 @@ class Bot:
             return True
         return False
 
+    async def delivered(self, channel, began, content, embeds=(), files=None, receipt=None):
+        for message in await self.rest.request('GET', f'/channels/{channel}/messages', query=dict(limit=20)):
+            if receipt and message.get('nonce') and message['nonce'] != receipt['nonce']:
+                continue
+            if (str((message.get('author') or {}).get('id')) == self.user and sent_at(message['id']) > began - 5
+                    and (message.get('content') or '').strip() == content.strip()
+                    and len(message.get('attachments') or []) == len(files or ())
+                    and [(item.get('title'), (item.get('description') or '').strip()) for item in message.get('embeds') or []]
+                    == [(item.get('title'), (item.get('description') or '').strip()) for item in embeds]):
+                return message
+        return None
+
     async def post(self, channel, content, *, components=(), embeds=(), files=None, silent=False, forever=False, receipt=None):
         body = dict(content=content, components=list(components), embeds=list(embeds), allowed_mentions=dict(parse=[]),
                     flags=NO_PREVIEW | (SILENT if silent else 0), nonce=receipt['nonce'] if receipt else secrets.token_hex(12), enforce_nonce=True)
@@ -1081,16 +1114,7 @@ class Bot:
             body['flags'] &= ~NO_PREVIEW
 
         async def delivered(began):
-            for message in await self.rest.request('GET', f'/channels/{channel}/messages', query=dict(limit=20)):
-                if receipt and message.get('nonce') and message['nonce'] != receipt['nonce']:
-                    continue
-                if (str((message.get('author') or {}).get('id')) == self.user and sent_at(message['id']) > began - 5
-                        and (message.get('content') or '').strip() == content.strip()
-                        and len(message.get('attachments') or []) == len(files or ())
-                        and [(item.get('title'), (item.get('description') or '').strip()) for item in message.get('embeds') or []]
-                        == [(item.get('title'), (item.get('description') or '').strip()) for item in embeds]):
-                    return message
-            return None
+            return await self.delivered(channel, began, content, embeds, files, receipt)
 
         if receipt and time.time() - receipt['started'] > NONCE_VALID:
             previous = await delivered(receipt['started'])
@@ -1729,6 +1753,19 @@ class Bot:
             stale = call and not live
             if call and page and (page['reset'] or call in page['resolved']):
                 stale = not any(digest(key) == call for key in page['questions'])
+            if stale and record['agent'] == 'codex':
+                # Reconcile a lost alert response before substituting the
+                # completed AgentMessage. Its call ID can also arrive later.
+                sent = 'started' in part and await self.delivered(channel, part['started'], part['content'], receipt=part)
+                if not sent:
+                    if part.get('fallback'):
+                        queue[0] = dict(embeds=part['fallback'])
+                        if 'started' in part:
+                            queue[0].update(started=part['started'], nonce=part['nonce'])
+                        self.store.save()
+                        continue
+                    if part.get('key') in record.get('notified', []):
+                        record['notified'].remove(part['key'])
             if stale:
                 queue.pop(0)
                 if not queue:
@@ -1806,7 +1843,7 @@ class Bot:
                 options = question.get('options')
                 if isinstance(options, list):
                     words += ''.join('\n• ' + option for option in options if isinstance(option, str))
-                alerts.append(dict(question=digest(call), content='❓ **Your assistant is waiting**\n' +
+                alerts.append(dict(question=digest(call), key=key, content='❓ **Your assistant is waiting**\n' +
                                    text.escape(redact(words, self.secrets))[:1600] +
                                    '\nAnswer on your computer, or send a message here and choose **Take over**.'))
                 notified.append(key)
@@ -1818,6 +1855,9 @@ class Bot:
                 # history fingerprint but display only the alert.
                 if record['agent'] == 'codex' and item['role'] == 'assistant' and digest(item['id'], 0) in notified:
                     seen.append(self.message_key(item))
+                    for alert in alerts:
+                        if alert['key'] == digest(item['id'], 0):
+                            alert['fallback'] = list(self.boxes([item]))
                 else:
                     rows.append(item)
                 known.add(item['id'])
@@ -1852,7 +1892,7 @@ class Bot:
             return []
         first = page['rows'][0]
         if 'position' in first:
-            anchor = 'file-' + str(first['position'])
+            anchor = f"file-{first['position']}-{page.get('floor', 0)}"
         else:
             # The Codex app server can generate IDs and uses turn timestamps.
             # Keep a second key that a resumed terminal can also reproduce.
@@ -1867,10 +1907,13 @@ class Bot:
         if owner or str(skip).startswith('file-'):
             if owner == 'uncertain':
                 return dict(rows=[])
-            async def native(before):
-                return await asyncio.to_thread(terminal_page, self.data_home, record['agent'], record['id'], before=before) or dict(rows=[])
+            async def native(before, floor=0):
+                return await asyncio.to_thread(terminal_page, self.data_home, record['agent'], record['id'], before=before, floor=floor) or dict(rows=[])
             if not item_button:
-                return await native(int(skip[5:]) if str(skip).startswith('file-') else None)
+                if str(skip).startswith('file-'):
+                    before, _, floor = skip[5:].partition('-')
+                    return await native(int(before), int(floor or 0))
+                return await native(None)
             # An item button may predate the current terminal. Find its
             # boundary in the file instead of showing the latest page again.
             stable, _, fingerprint = alternate.partition('-')

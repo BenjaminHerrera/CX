@@ -376,7 +376,8 @@ record and excludes workflow-owned IDs. Per-channel locks serialize delivery
 with catch-up and takeover. The reader runs off the event loop, opens a unique
 native JSONL file without following links, and checks the Claude session ID or
 Codex rollout header. An unchanged file needs only a metadata check. The first
-read covers at most the last 4 MiB plus the Codex header. Later reads start at
+read checks the Codex header where applicable and searches backward in 4 MiB
+windows past tool output until it finds spoken messages. Later reads start at
 the last complete line and process appends in order, skipping records over
 4 MiB in bounded chunks. This path starts no container and writes no history.
 
@@ -389,9 +390,12 @@ The bot updates the activity time at most once a minute per channel.
 It redacts text before queuing it and sends no
 answer controls. Only a newly recorded open question can notify. Before
 retrying an alert the bot checks for a recorded answer or a closed session.
+If a Codex alert never arrived and the question has since closed, the completed
+agent message appears silently in its place.
 The private channel state keeps the activity post ID, file position, message and question
 identities and outstanding posts with their Discord nonces. Earlier pages use
 the first displayed record as an anchor, even across a terminal resume.
+For a burst of new messages, paging stops at the previous read position.
 A full page of mirrored messages can still have deferred records before it,
 so saved history remains accessible through **Load earlier**. On exit or
 takeover, saved history fills gaps using message IDs and, for generated Codex
