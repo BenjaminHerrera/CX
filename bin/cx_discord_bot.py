@@ -1834,6 +1834,20 @@ class Bot:
         talk = self.talks.get(channel)
         if not talk or talk.driver or talk.opening.locked():
             return
+        # An unrelated ID-less terminal can outlive the terminal we followed.
+        # Recheck even when the file is unchanged, before retrying any alerts.
+        latest = page or record.get('tail')
+        if owner == 'possible' and (latest or 'computer' in record):
+            changed = latest['stamp'][3] / 1e9 if latest else record['computer']['at']
+            current = self.computer_owner(record, found, changed)
+            if current == 'uncertain':
+                return
+            if not current:
+                if any(name in record for name in ('computer', 'copies', 'behind')):
+                    await self._catch_up(channel, None, '💻 **Continued on your computer:**')
+                elif page:
+                    record['tail'] = dict(stamp=page['stamp'], offset=page['offset'])
+                return
         await self.drain_computer(channel, record, page, live=True)
         if not page:
             if 'computer' in record and 'tail' in record:
@@ -1843,12 +1857,7 @@ class Bot:
                 opened = ConversationFile(self.data_home, record['agent'], record['id']).read().get('opened')
                 await self.computer_status(channel, record, int(opened or record['used']))
             return
-        changed = page['stamp'][3] / 1e9
         since = record.get('shown', record.get('used', 0))
-        if (owner == 'possible' and 'computer' not in record
-                and self.computer_owner(record, found, changed) not in ('active', 'possible')):
-            record['tail'] = dict(stamp=page['stamp'], offset=page['offset'])
-            return
         await self.deliver_page(channel, record, page, since)
 
     async def deliver_page(self, channel, record, page, since=None, header=None):
@@ -1856,6 +1865,7 @@ class Bot:
         changed = page['stamp'][3] / 1e9
         copies = []
         if opening:
+            record['checkpoint'] = []
             # Save the entire opening before the first POST, including the
             # status. A failed header or status must not strand older rows.
             copies.extend([header, dict(content=self.computer_words(int(changed)), activity=int(changed))])
@@ -2085,11 +2095,12 @@ class Bot:
             await self.computer_status(channel, record)
 
         found = await self.history('messages', agent=record['agent'], id=record['id'], limit=20, **(dict(size=200000) if saved else {}))
-        if not saved and record['agent'] == 'codex' and ('checkpoint' in record or 'mirrored' in record):
+        if not saved and record['agent'] == 'codex' and 'checkpoint' in record:
             # Codex dates an entire turn by its start. Compare the full page
             # with receipts even when the turn predates the channel. Only
             # prior phone work has a separate boundary, recorded by the driver.
-            # A channel from before 2.5.1 has no receipts and keeps its time.
+            # Live receipts alone cannot cover pre-upgrade history. Keep
+            # the old time boundary until we checkpoint the full saved page.
             since = record.get('own', 0)
         rows = [item for item in found['rows'] if item['at'] >= since]
         ends = max([now, *[item['at'] for item in rows]])
@@ -2127,7 +2138,8 @@ class Bot:
                 await self.drain_computer(channel, record)
             for name in ('behind', 'mirrored', 'tail'):
                 record.pop(name, None)
-            record['checkpoint'] = [self.message_key(item) for item in rows]
+            baseline = found['rows'] if record['agent'] == 'codex' and 'checkpoint' not in record else rows
+            record['checkpoint'] = [self.message_key(item) for item in baseline]
             record['used'] = max([record.get('used', 0), *[item['at'] for item in rows]])
         if not saved or 'behind' not in record:
             record['shown'] = max(record.get('shown', 0), ends)

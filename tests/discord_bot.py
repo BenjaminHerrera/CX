@@ -2462,6 +2462,35 @@ else:
         self.assertFalse(self.find(channel, 'Open on your computer'))
         self.assertFalse(self.find(channel, 'Proceed?'))
 
+    async def test_second_terminal_does_not_keep_first_status_open(self):
+        bot = await self.begin()
+        for agent, identity in (('claude', self.ONE), ('codex', self.TWO)):
+            with self.subTest(agent=agent):
+                channel, path, terminal = await self.computer_channel(bot, agent, identity)
+                if agent == 'codex':
+                    path.write_text(json.dumps(dict(type='session_meta', payload=dict(id=identity))) + '\n' +
+                                    self.codex_item('UserMessage', 'start', 'first terminal'))
+                else:
+                    path.write_text(self.claude_record('start', 'first terminal'))
+                await self.poll_computer(bot)
+                self.assertTrue(self.find(channel, 'Open on your computer'))
+                first = next(item for item in conversation.launches(self.data / 'conversations')
+                             if item['conversation'] == identity)
+                later = int(path.stat().st_mtime) + 5
+                self.launch(started=later, agent=agent)
+                self.launch(first['pid'], first['started'], later + 1, agent=agent, conversation=identity)
+                terminal.release()
+                (self.home / 'messages.json').write_text(json.dumps([
+                    dict(id='start', role='user', text='first terminal', at=time.time()),
+                    dict(id='end', role='assistant', text='last reply', at=time.time())]))
+                for _ in range(3):
+                    await self.poll_computer(bot)
+                self.assertFalse(self.find(channel, 'Open on your computer'))
+                self.assertTrue(self.find(channel, 'session ended'))
+                words = '\n'.join(self.discord.texts(channel))
+                for phrase in ('first terminal', 'last reply'):
+                    self.assertEqual(words.count(phrase), 1, words)
+
     async def test_codex_catch_up_compares_receipts_across_reads(self):
         bot = await self.begin()
         at = int(time.time()) - 30
@@ -2496,6 +2525,31 @@ else:
         await bot.catch_up(channel)
         words = '\n'.join(self.discord.texts(channel))
         for phrase in ('old message 0.', 'old message 1.', 'old message 2.', 'new message'):
+            self.assertEqual(words.count(phrase), 1, words)
+
+    async def test_legacy_codex_channel_after_live_delivery(self):
+        bot = await self.begin()
+        channel, path, terminal = await self.computer_channel(bot, 'codex', self.TWO)
+        record = bot.store.state['channels'][channel]
+        record.pop('checkpoint', None)
+        at = int(time.time())
+        record['shown'] = at - 500
+        old = dict(id='old', role='user', text='legacy prompt', at=at - 1000)
+        await bot.show_messages(channel, [old])
+        path.write_text(json.dumps(dict(type='session_meta', payload=dict(id=self.TWO))) + '\n' +
+                        self.codex_item('UserMessage', 'new', 'new prompt'))
+        await self.poll_computer(bot)
+        self.assertIn('new prompt', str(self.discord.texts(channel)))
+        launch, = conversation.launches(self.data / 'conversations')
+        self.launch(launch['pid'], launch['started'], int(time.time()), agent='codex', conversation=self.TWO)
+        terminal.release()
+        (self.home / 'messages.json').write_text(json.dumps([
+            old, dict(id='generated', role='user', text='new prompt', at=at),
+            dict(id='done', role='assistant', text='last reply', at=at)]))
+        await self.poll_computer(bot)
+        await bot.catch_up(channel)
+        words = '\n'.join(self.discord.texts(channel))
+        for phrase in ('legacy prompt', 'new prompt', 'last reply'):
             self.assertEqual(words.count(phrase), 1, words)
 
     async def test_revive_codex_exit_during_opening_turn(self):
@@ -2778,6 +2832,8 @@ else:
         self.assertEqual(live.count('answer'), 1)
         self.discord.press(channel, earlier)
         await self.until(lambda: 'prompt 0.' in str(self.discord.texts(channel)))
+        # The post can be visible while Load earlier still holds the lock.
+        await self.until(lambda: not bot.catching[channel].locked())
         launch = next(item for item in conversation.launches(self.data / 'conversations') if item['conversation'] == self.TWO)
         self.launch(launch['pid'], launch['started'], int(time.time()), agent='codex', conversation=self.TWO)
         terminal.release()
