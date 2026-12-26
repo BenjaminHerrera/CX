@@ -729,9 +729,11 @@ class Bridge:
                 resolved = state.resolved(generation)
                 if resolved is not state:
                     self.menu.active = ('codex', resolved.key['id'])
-                state.path.unlink(missing_ok=True)
-                state.path.with_suffix('.bound').unlink(missing_ok=True)
-                state = resolved
+                    state.path.unlink(missing_ok=True)
+                    state.path.with_suffix('.bound').unlink(missing_ok=True)
+                    state = resolved
+                # Otherwise Discord may discover the conversation only after
+                # exit. Keep its provisional launch for the closed-session choice.
             except (OSError, ValueError):
                 return False
         if not state.marker.exists() or state.marker.read_text() != generation:

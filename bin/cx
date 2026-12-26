@@ -921,7 +921,7 @@ note_launch() {
     [[ ! "$1" =~ [[:cntrl:]] ]] || return 0
     conversation_directory || return 0
     find "$DATA_HOME/conversations" -maxdepth 1 \( -name '*.restore' -o -name '*.scratch' \) -mtime +1 -delete 2>/dev/null || true
-    find "$DATA_HOME/conversations" -maxdepth 1 -name 'launch-*.json' -mtime +30 -delete 2>/dev/null || true
+    find "$DATA_HOME/conversations" -maxdepth 1 \( -name 'launch-*.json' -o -name 'codex-*.provisional' \) -mtime +30 -delete 2>/dev/null || true
     conversation="$(conversation_argument "${@:2}")"
     [[ -z "$conversation" ]] || quoted="\"$conversation\""
     if [[ "$AGENT" == codex && -z "$conversation" && "${CX_HANDOFF_PENDING:-}" =~ ^[a-f0-9-]{36}$ ]]; then
@@ -984,6 +984,9 @@ run_container() {
     # --cx-shell performs the image's environment setup without adding a -c
     # override to Codex; the mounted system config supplies those instructions.
     local -a ssh_args=() entry_args=()
+    if [[ "${CX_CONVERSATION_LOCKED:-}" == 1 && "${CX_CODEX_PROFILE_POLICY:-}" == 1 ]]; then
+        ssh_args+=(--env CX_CODEX_PROFILE_POLICY=1)
+    fi
     if [[ -n "${CX_SCRATCH_COPY:-}" && -f "$CX_SCRATCH_COPY" && ! -L "$CX_SCRATCH_COPY" ]]; then
         ssh_args+=(--mount "type=bind,src=$CX_SCRATCH_COPY,dst=/cx-scratch,readonly"
             --mount "type=bind,src=$CX_ROOT/bin/cx_scratch.py,dst=/cx-restore.py,readonly"

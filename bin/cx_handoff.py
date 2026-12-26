@@ -13,10 +13,11 @@ import stat
 import subprocess
 import tempfile
 import time
+import tomllib
 import uuid
 
 from cx_scratch import ARCHIVE_LIMIT
-from cx_conversation import ConversationFile, process_start, redact
+from cx_conversation import ConversationFile, LINE_LIMIT, process_start, redact
 
 SCRATCH_WARNING = 'Scratch copy failed or exceeded 256 MiB or 50,000 files. Files in /tmp may be missing.'
 SSH_KEYS = ('CX_SSH_BRIDGE_DIR', 'CX_SSH_HOST', 'CX_SSH_MOUNT_PATH', 'CX_SSH_MOUNT_MODE',
@@ -119,30 +120,43 @@ def options(args, agent, project):
     return mounts, flags
 
 
+def open_native(home, path):
+    """Open a file in the data home without following container-controlled links."""
+    parent = os.open(home, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        for part in path.relative_to(home).parts[:-1]:
+            if part == '..':
+                raise ValueError('Unexpected path outside data home')
+            child = os.open(part, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent)
+            os.close(parent)
+            parent = child
+        return os.open(path.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=parent)
+    finally:
+        os.close(parent)
+
+
 def history(home, agent, identity):
     """Read only bounded native setting fields. No arbitrary arguments, paths or policy grants."""
     root = Path(home) / 'history' / agent
     pattern = f'sessions/*/*/*/*-{identity}.jsonl' if agent == 'codex' else f'projects/*/{identity}.jsonl'
     result = {}
-    with contextlib.suppress(OSError, ValueError, RuntimeError):
+    with contextlib.suppress(OSError, RuntimeError):
         path = next(root.glob(pattern), None)
         if not path:
             return result
-        parent = os.open(home, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
-        try:
-            for part in path.relative_to(home).parts[:-1]:
-                child = os.open(part, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent)
-                os.close(parent)
-                parent = child
-            fd = os.open(path.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=parent)
-        finally:
-            os.close(parent)
+        fd = open_native(home, path)
         with os.fdopen(fd, 'rb') as stream:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode):
                 return result
-            stream.seek(max(0, info.st_size - 4 * 1024 * 1024))
-            for line in stream.read(4 * 1024 * 1024).splitlines():
+            # A long tool run can leave the last permission change far behind
+            # the tail. Bound memory per record and stop at the initial EOF.
+            remaining = info.st_size
+            while remaining:
+                line = stream.readline(min(remaining, LINE_LIMIT + 1))
+                if not line or len(line) > LINE_LIMIT:
+                    raise ValueError('Could not verify conversation settings')
+                remaining -= len(line)
                 try:
                     row = json.loads(line)
                 except (ValueError, RecursionError):
@@ -251,9 +265,9 @@ def scratch(path, pid, started):
 
 
 class Handoff:
-    def __init__(self, home, agent, identity, project, account):
+    def __init__(self, home, agent, identity, project, account, *, provisional=False):
         lock = ConversationFile(home, agent, identity)
-        self.path = lock.path.with_suffix('.handoff')
+        self.path = lock.path.with_suffix('.provisional' if provisional else '.handoff')
         self.marker = lock.path.with_suffix('.park')
         self.ack = lock.path.with_suffix('.parked')
         self.home = home
@@ -346,9 +360,46 @@ class Handoff:
         missing.extend(value for key, value in self.data.get('flags', []) if key == 'missing')
         return extra, missing
 
+    def phone_flags(self):
+        # Codex 0.180 rejects --profile on app-server. Layer supported values
+        # below launch overrides. The computer uses the native profile name.
+        flags = self.data.get('flags', [])
+        name = dict(flags).get('--profile')
+        if self.key['agent'] != 'codex' or name is None:
+            return flags
+        root = Path(self.home) / 'profiles/codex' / self.key['account'] / 'home'
+        path = root / (name + '.config.toml')
+        try:
+            if not re.fullmatch(r'[a-zA-Z0-9_.-]+', name):
+                raise ValueError
+            fd = open_native(self.home, path)
+            with os.fdopen(fd, 'rb') as stream:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise ValueError
+                raw = stream.read(65537)
+                if len(raw) > 65536:
+                    raise ValueError
+                profile = tomllib.loads(raw.decode())
+        except (OSError, ValueError, RuntimeError):
+            return [['unsupported', '--profile']]
+        layer = []
+        for key, value in profile.items():
+            entries = value.items() if isinstance(value, dict) else [(None, value)]
+            for child, item in entries:
+                field = key if child is None else key + '.' + child
+                # Apply the same allowlist as explicit -c settings. Report
+                # missing fields by name only, and block unsafe omissions.
+                argument = json.dumps(item) if isinstance(item, (bool, str, int)) else '[]'
+                _, parsed = options(['--', '--config', field + '=' + argument], 'codex', root)
+                for flag, setting in parsed:
+                    if flag in ('missing', 'unsupported'):
+                        setting = setting.replace('--config', '--profile', 1)
+                    layer.append([flag, setting])
+        return layer + flags
+
     def flags(self):
         agent = self.key['agent']
-        return settings(agent, self.data.get('flags', []), history(self.home, agent, self.key['id']))
+        return settings(agent, self.phone_flags(), history(self.home, agent, self.key['id']))
 
 
 def note(destination, connected, missing):
@@ -370,22 +421,21 @@ def guidance(agent, args, env, message):
         if arg.startswith('developer_instructions='):
             args[index] = 'developer_instructions=' + json.dumps(json.loads(arg.split('=', 1)[1]) + ' ' + message)
             return
-    import tomllib
     config = Path(os.environ.get('CX_CONFIG_DIR', Path(__file__).resolve().parents[1] / 'config'))
     base = tomllib.loads((config / 'config.toml').read_text()).get('developer_instructions', '')
     args[:0] = ['-c', 'developer_instructions=' + json.dumps(base + ' ' + message)]
 
 
 def bind_new(home, launch, identity):
-    """Only the foreground host launch can lend its recorded resources, once."""
+    """Claim a unique launch once. Only a foreground child can lend live SSH."""
     pending = launch.get('pending')
-    if not pending or launch['conversation'] or not launch['running']:
+    if not pending or launch['conversation'] or not (launch['running'] or launch.get('known')):
         return False
     project, account = launch['project'], launch['account']
-    source = Handoff(home, 'codex', pending, project, account)
+    source = Handoff(home, 'codex', pending, project, account, provisional=True)
     state = Handoff(home, 'codex', identity, project, account)
     if (not source.data or source.data.get('pending') != pending
-            or source.child().read_text() != str(launch['pid'])):
+            or launch['running'] and source.child().read_text() != str(launch['pid'])):
         return False
     if state.path.exists():
         return state.data.get('pending') == pending and state.data.get('generation') == source.data['generation']
@@ -399,8 +449,14 @@ def bind_new(home, launch, identity):
     # Link without replacing a competing explicit launch.
     candidate = state.path.with_suffix('.' + uuid.uuid4().hex)
     try:
-        save(candidate, dict(source.data, key=state.key))
+        data = dict(source.data, key=state.key)
+        if not launch['running']:
+            data.update(ssh={}, born=None)
+        save(candidate, data)
         os.link(candidate, state.path)
+        if not launch['running']:
+            source.path.unlink(missing_ok=True)
+            claim.unlink(missing_ok=True)
         return True
     finally:
         candidate.unlink(missing_ok=True)
@@ -418,7 +474,7 @@ def terminal_launch(bridge, args, env):
     if agent not in ('codex', 'claude'):
         return args
     project, account = bridge.launcher[1], env['CX_ACCOUNT']
-    state = Handoff(menu.data_home, agent, identity, project, account)
+    state = Handoff(menu.data_home, agent, identity, project, account, provisional=pending)
     state.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     if state.path.parent.is_symlink() or state.path.parent.stat().st_uid != os.getuid():
         raise ValueError('Unsafe conversation directory')
@@ -493,6 +549,7 @@ def terminal_launch(bridge, args, env):
 def configure(driver, state, shared):
     from cx_conversation import DriverError
     env = driver.environment
+    env.pop('CX_CODEX_PROFILE_POLICY', None)
     for key in SSH_KEYS:
         env.pop(key, None)
     data = state.data
@@ -518,19 +575,24 @@ def configure(driver, state, shared):
     pairs = state.flags()
     for flag, value in pairs:
         if flag == 'missing':
+            if value not in missing:
+                missing.append(value)
             continue
         if flag == 'unsupported':
             raise DriverError(f'Cannot safely transfer {value}. Restore the original CLI configuration on the computer.')
         if driver.agent == 'codex':
-            if flag == '--profile' and not any(k == '--sandbox' for k, _ in pairs):
-                driver.policy.pop('sandbox', None)
+            if flag == '--profile':
+                if not any(k == '--sandbox' for k, _ in pairs):
+                    driver.policy.pop('sandbox', None)
+                    env['CX_CODEX_PROFILE_POLICY'] = '1'
+                continue
             name = {'--sandbox': 'sandbox', '--ask-for-approval': 'approvalPolicy', '--model': 'model'}.get(flag)
             if name:
                 driver.policy[name] = value
-                if name == 'sandbox':
-                    options += ['--sandbox', value]
                 continue
         options += native_args([(flag, value)])
+    if driver.agent == 'codex' and any(k == '--sandbox' for k, _ in pairs):
+        options += ['--sandbox', driver.policy['sandbox']]
     guidance(driver.agent, options, env, note('phone', shared, missing))
     driver.options = options
     return missing

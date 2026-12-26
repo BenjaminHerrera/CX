@@ -556,6 +556,11 @@ check('conversation permission choices replace only the corresponding CX default
       return JSON.parse(result.stdout).args;
     };
     assert(native([]).includes(baseline));
+    if(cli==='codex'){
+      const profile=adapter(['--cx-session'],{CX_AGENT:cli,CX_CODEX_PROFILE_POLICY:'1'});
+      assert.equal(profile.status,0,profile.stderr);
+      assert.deepEqual(JSON.parse(profile.stdout).args,[]);
+    }
     const limited=native(flags);
     assert(!limited.includes(baseline));
     for(const option of flags)assert(limited.includes(option));

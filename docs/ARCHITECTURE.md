@@ -377,17 +377,22 @@ or stale launches. A new Codex launch has a private provisional UUID. The bot
 checks the full history list before filtering the menu. It requires one matching
 launch and one conversation created in that launch interval, with the same
 account and project. A host-only exclusive claim binds that launch once.
-The foreground child PID must still match before takeover. A matching park
-request keeps the supervisor in its event
-loop after the assistant exits. The bot must acquire the exclusive lock before
-launch. Enter requests release and the terminal checks the lock again. A held
-message stays pending across a failed switch. A sent message remains uncertain
-across interruption.
+A terminal that exits before discovery leaves its provisional record for
+matching against the completed launch interval. The bot removes the live
+bridge reference and asks before continuing without a recorded connection.
+For a live takeover, the foreground child PID must still match. A matching
+park request keeps the supervisor in its event loop after the assistant exits.
+The bot must acquire the exclusive lock before launch. Enter requests release and the
+terminal checks the lock again. A held message stays pending across a failed
+switch. A sent message remains uncertain across interruption.
 
 Only the host selects additional mounts, the token-file path and the existing
 bridge directory. No handoff control files are mounted. The bridge's existing
 status response can veto reuse but cannot supply new launch paths. Native
-history supplies bounded setting values only. Missing or ambiguous bindings
+history supplies bounded setting values only. CX scans the initial file length
+one record at a time so later output cannot hide earlier restrictions. The
+Codex app server receives supported named profile settings through the same
+configuration allowlist as launch overrides. Missing or ambiguous bindings
 cannot transfer SSH. Manual authentication, command serialization, allocation
 tracking and unknown outcomes remain the supervisor's responsibility.
 

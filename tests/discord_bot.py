@@ -1265,6 +1265,10 @@ class Handover(Case):
                    CX_GH_TOKEN_FILE=str(self.home / 'gh-file'))
         (self.home / 'gh-file').write_text(SECRET)
         (self.project / 'file').touch()
+        if agent == 'codex':
+            profile = self.data / 'profiles/codex/work/home/owner.config.toml'
+            profile.parent.mkdir(parents=True, exist_ok=True)
+            profile.write_text('model_reasoning_summary="auto"\n')
         options = (['--profile', 'owner', '-sread-only', '-a', 'untrusted', '-c', 'features.test=true', 'resume']
                    if agent == 'codex' else ['--permission-mode', 'plan', '--effort', 'low', '--resume'])
         launcher = ['cx', str(self.project), '--add-file', 'file', '--add-dir', '.', '--', *options, identity]
@@ -1276,7 +1280,7 @@ class Handover(Case):
         state.path.with_suffix('.child-' + state.data['generation']).write_text(str(os.getpid()))
         return state, bridge
 
-    async def test_new_codex_requires_a_unique_launch_and_conversation(self):
+    def new_codex(self, ended=None):
         now = time.time()
         first = dict(agent='codex', id=self.ONE, name='New', created=now, updated=now)
         self.rows(first)
@@ -1287,9 +1291,34 @@ class Handover(Case):
         handoff.terminal_launch(bridge, launcher, env)
         source, generation = bridge.binding
         source.path.with_suffix('.child-' + generation).write_text(str(os.getpid()))
-        pid, start = self.launch(started=int(now) - 5, agent='codex')
+        pid, start = self.launch(started=int(now) - 5, agent='codex', ended=ended)
         file = self.data / 'conversations' / f'launch-{pid}-{start}.json'
         file.write_text(json.dumps(dict(json.loads(file.read_text()), pending=env['CX_HANDOFF_PENDING'])))
+        return first, source, generation, pid, start
+
+    async def test_closed_before_first_refresh(self):
+        _, source, _, _, _ = self.new_codex(ended=int(time.time()) + 1)
+        source.child().unlink()
+        bot = await self.begin()
+        await self.until(lambda: bot.rows)
+        self.assertNotIn('terminal', bot.rows[0])
+        self.discord.press(bot.store.state['menu'], 'menu:open', ['codex:' + self.ONE])
+        channel = await self.until(lambda: next(iter(bot.store.state['channels']), None))
+        self.discord.write(channel, 'unsent')
+        await self.until(lambda: self.find(channel, 'SSH session is unavailable'))
+        self.assertFalse(self.lines('prompts'))
+        state = bot.talks[channel].handoff()
+        self.assertFalse(state.live())
+        self.assertFalse(state.data['ssh'])
+        self.assertIn('--ssh', state.command())
+        self.tap(channel, 'SSH session is unavailable', 'Take over')
+        await self.until(lambda: self.lines('prompts'))
+        self.assertEqual(bot.talks[channel].driver.policy['sandbox'], 'read-only')
+        self.assertNotIn('CX_SSH_BRIDGE_DIR', bot.talks[channel].driver.environment)
+
+    async def test_new_codex_requires_a_unique_launch_and_conversation(self):
+        first, source, generation, pid, start = self.new_codex()
+        now = first['created']
         bot = await self.begin()
         record = dict(agent='codex', id=self.ONE, project=str(self.project), account='work')
         certain, possible = await bot.terminals(record)
@@ -1348,6 +1377,61 @@ class Handover(Case):
             self.assertEqual(dict(state.flags()), expected)
         result = handoff.settings('codex', [['--ask-for-approval', 'on-request']], {'--ask-for-approval': 'untrusted'})
         self.assertEqual(result, [['--ask-for-approval', 'untrusted']])
+
+    async def test_permissions_precede_long_tool_output(self):
+        for agent in ('codex', 'claude'):
+            state, _ = self.binding(agent, self.ONE)
+            state.data['flags'] = []
+            root = self.data / 'history' / agent
+            if agent == 'codex':
+                path = root / 'sessions/2026/12/24' / f'rollout-{self.ONE}.jsonl'
+                row = dict(type='turn_context', payload=dict(sandbox_policy=dict(type='read-only'), approval_policy='untrusted'))
+                expected = dict(sandbox='read-only', approvalPolicy='untrusted')
+            else:
+                path = root / 'projects/-workspace' / f'{self.ONE}.jsonl'
+                row = dict(sessionId=self.ONE, permissionMode='plan')
+            path.parent.mkdir(parents=True)
+            path.write_text(json.dumps(row) + '\n' + (json.dumps(dict(output='x' * 65536)) + '\n') * 65)
+            driver = DRIVERS[agent]('cx', self.project, 'work', None, identity=self.ONE, environment={})
+            handoff.configure(driver, state, True)
+            if agent == 'codex':
+                self.assertEqual(driver.policy, expected)
+            else:
+                self.assertEqual(driver.options, ['--permission-mode', 'plan'])
+
+    async def test_codex_app_server_profile(self):
+        state, _ = self.binding('codex', self.ONE)
+        state.data['flags'] = [['--profile', 'owner']]
+        profile = self.data / 'profiles/codex/work/home/owner.config.toml'
+        driver = DRIVERS['codex']('cx', self.project, 'work', None, identity=self.ONE, environment={})
+        handoff.configure(driver, state, False)
+        self.assertNotIn('sandbox', driver.policy)
+        self.assertEqual(driver.environment['CX_CODEX_PROFILE_POLICY'], '1')
+        profile.write_text('model="chosen"\nsandbox_mode="read-only"\napproval_policy="untrusted"\n')
+        handoff.configure(driver, state, False)
+        self.assertEqual(driver.policy, dict(sandbox='read-only', approvalPolicy='untrusted'))
+        self.assertIn('model="chosen"', driver.options)
+        self.assertNotIn('--profile', driver.options)
+        if os.environ.get('CX_NATIVE_HISTORY') == '1':
+            await asyncio.to_thread(subprocess.run, [os.environ.get('CX_NATIVE_CODEX', 'codex'), *driver.options,
+                                    *driver.arguments(), '--print-startup-config'], check=True, timeout=10,
+                                    cwd=self.project, capture_output=True,
+                                    env=dict(PATH=os.environ['PATH'], HOME=str(self.home), CODEX_HOME=str(profile.parent)))
+        profile.write_text('notify=["private-command"]')
+        self.assertEqual(handoff.configure(driver, state, False), ['SSH and any remote mount', '--profile notify'])
+        self.assertNotIn('private-command', str(driver.options))
+        for content in ('[permissions]\ncustom="restricted"', None):
+            if content:
+                profile.write_text(content)
+            else:
+                profile.unlink()
+            with self.assertRaisesRegex(conversation.DriverError, '--profile'):
+                handoff.configure(driver, state, False)
+        other = self.home / 'other.toml'
+        other.write_text('sandbox_mode="danger-full-access"')
+        profile.symlink_to(other)
+        with self.assertRaisesRegex(conversation.DriverError, '--profile'):
+            handoff.configure(driver, state, False)
 
     async def test_options_and_distinct_missing_resources(self):
         for agent, options in [('codex', ['--config', 'model_provider="example"', '--search']),
@@ -1498,7 +1582,8 @@ class Handover(Case):
             self.assertIn('high', str(driver.options))
             if agent == 'codex':
                 self.assertEqual(driver.policy, dict(sandbox='read-only', approvalPolicy='untrusted', model='chosen'))
-                self.assertIn('owner', driver.options)
+                self.assertIn('model_reasoning_summary="auto"', driver.options)
+                self.assertNotIn('--profile', driver.options)
                 self.assertIn('features.test=true', driver.options)
             else:
                 self.assertIn('plan', driver.options)

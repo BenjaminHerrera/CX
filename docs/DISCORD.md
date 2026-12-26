@@ -179,8 +179,9 @@ open a saved conversation in [Sessions](SESSIONS.md) and keep that terminal open
 A new Codex conversation also works when only one terminal matches its creation
 time and it is the only new conversation from that launch. When several launches
 or conversations could match, CX asks before continuing without the connection.
-If you already closed a local terminal and nothing is missing, write in the
-channel to continue directly.
+If the terminal closed before Discord first found a matching conversation,
+CX still checks whether you would lose SSH. If you closed a local terminal
+and nothing is missing, write in the channel to continue directly.
 
 - **Computer to phone.** Write in the channel. Read the card before tapping
   **Take over**. CX stops the local assistant container, including background
@@ -211,7 +212,14 @@ Codex can carry its model, profile, reasoning effort, sandbox, approval policy
 and supported configuration overrides such as `model_provider`. Claude Code can
 carry its model, fallback model, effort and permission mode. CX uses the last
 recorded value for each setting in Codex turn contexts or Claude main conversation
-records. Claude side conversations do not change your settings.
+records, even when a long tool response follows. Claude side conversations
+do not change your settings.
+
+The Codex app server cannot open a named profile directly. CX reads supported
+settings from the selected account's `NAME.config.toml` and applies your
+launch options over them. The computer still uses the profile name. If CX
+cannot read the profile or preserve a restriction, continue on the computer.
+
 A setting changed only in the interface, an unrecorded Claude effort choice or
 a one-time approval cannot be recovered from those records. Recorded settings
 cannot lift explicit launch restrictions. CX identifies missing added folders

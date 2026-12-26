@@ -110,6 +110,9 @@ case "$agent" in
         fi
         # Add no -c here: it selects embedded mode, which --parent-current cannot use.
         policy=(--sandbox danger-full-access)
+        # Discord expands named profiles for app-server. Let the base config
+        # decide the sandbox when neither the profile nor the launch sets it.
+        if [[ "${CX_CODEX_PROFILE_POLICY:-}" == 1 ]]; then policy=(); fi
         for argument in "${NATIVE_ARGS[@]}"; do
             case "$argument" in -s|-s?*|--sandbox|--sandbox=*|sandbox_mode=*|--profile|--profile=*|-p) policy=() ;; esac
         done

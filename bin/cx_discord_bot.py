@@ -971,7 +971,7 @@ class Bot:
         unique = {}
         codex = [launch for launch in ran if launch['agent'] == 'codex']
         for launch in codex:
-            if launch['conversation'] or not launch['running']:
+            if launch['conversation'] or not launch['known'] or not (launch['running'] or launch.get('pending')):
                 continue
             new = [item for item in found if item['agent'] == 'codex' and item.get('created')
                    and launch['started'] <= item['created'] <= launch['until'] + 1]
@@ -998,7 +998,8 @@ class Bot:
                 if (record.get('holder') == 'terminal' and path == launch['project']
                         and record.get('account') == launch['account']):
                     with contextlib.suppress(OSError, ValueError):
-                        if not launch.get('pending') or handoff.bind_new(self.data_home, launch, item['id']):
+                        bound = not launch.get('pending') or handoff.bind_new(self.data_home, launch, item['id'])
+                        if bound and launch['running']:
                             item = dict(item, terminal=(launch['pid'], launch['started']))
             titled = not item['name'].startswith('Untitled Session [')
             if not titled:  # An ID means nothing on a phone. The start time does.
@@ -2106,7 +2107,7 @@ class Bot:
             record['fallback'] = True
             self.store.save()
         if state.data:
-            blocked = [value for key, value in state.data['flags'] if key == 'unsupported']
+            blocked = [value for key, value in await asyncio.to_thread(state.phone_flags) if key == 'unsupported']
             if blocked:
                 await self.post(channel, '⚠️ Cannot safely transfer ' + text.escape(redact(', '.join(blocked), self.secrets)) +
                                 '. Your message was not sent. Continue on the computer.')

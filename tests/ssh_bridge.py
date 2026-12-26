@@ -214,6 +214,18 @@ exec /bin/sh -c "${@: -1}"
         self.assertTrue(self.bridge.park())
         self.assertIn('PHONE', self.bridge.terminal.display.header())
 
+    def test_unclaimed_new_codex_preserves_closed_launch(self):
+        bridge = self.bridge
+        bridge.launcher = ['cx', str(self.home), '--agent', 'codex', '--account', 'work']
+        bridge.menu = Mock(active=None, data_home=self.home)
+        env = dict(CX_AGENT='codex', CX_ACCOUNT='work', CX_SSH_HOST=bridge.host, CX_SSH_BRIDGE_DIR=str(self.home))
+        module.terminal_launch(bridge, bridge.launcher, env)
+        source, generation = bridge.binding
+        source.child().write_text(str(os.getpid()))
+        self.assertFalse(bridge.park())
+        self.assertFalse(source.child().exists())
+        self.assertTrue(source.path.is_file())
+
     def test_new_codex_binds_once_and_returns_to_the_same_conversation(self):
         import cx_handoff
         bridge = self.bridge
