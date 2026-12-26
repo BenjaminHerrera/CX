@@ -5,6 +5,7 @@ delete process.env.CX_WORKFLOW_PROJECTION_DIR; delete process.env.CX_WORKFLOW_CO
 const assert = require('node:assert/strict');
 const {resolvePreset, requireIssueScope} = require('../container/cx-workflow-preset.cjs');
 const {validateBrief} = require('../container/cx-workflow');
+const {issueReport} = require('../container/cx-workflow-parent.cjs');
 const input = {repository: 'BenjaminHerrera/CX', issue: 33, title: 'CX-33: Add Issue Presets',
   baseBranch: 'main', base: 'a'.repeat(40), platform: process.env.CX_AGENT || 'codex', offline: true, docs: true};
 const plan = extra => resolvePreset({...input, ...extra});
@@ -215,6 +216,40 @@ async function scheduling() {
   assert.deepEqual(recovery.plan.map(r => r.outcome), ['needs-recovery','pending','pending','completed']);
 }
 
+{
+  const {recordBashDenial, explainBlockedReview} = require('../container/cx-workflow');
+  for (const role of ['reviewer','coordinator','acceptance','implementer']) {
+    for (const platform of ['claude','codex']) for (const tool_name of ['Bash','Read']) {
+      const question = 'Can I run cat /private/path? raw worker output';
+      const state = {brief:{platform},active:{},status:'ready',decisions:question};
+      recordBashDenial(state, role, {permission_denials:[{tool_name,tool_input:{command:'cat /private/path'}}],result:'raw worker output'});
+      explainBlockedReview(state,{action:'blocked'});
+      assert.equal(state.error, undefined);
+      state.status='blocked';
+      explainBlockedReview(state,{action:'blocked'});
+      if (platform==='claude' && role!=='implementer' && tool_name==='Bash') {
+        const report = issueReport(state);
+        const [message] = report.decisionsNeeded;
+        assert.match(message,/decisions.*workflow status/);
+        assert.match(message,/Claude could not run commands.*Allow Bash.*Claude account settings.*--check/);
+        assert.doesNotMatch(JSON.stringify([state.error,report,state.active]),/cat |private|raw worker output/);
+      } else assert.equal(state.error,undefined);
+      assert.equal(state.decisions,question);
+    }
+  }
+  for (const reason of [
+    'No new evidence in round 2. How should round 3 proceed?',
+    'Correction round limit reached (20). Authorize a higher limits.correctionRounds or clarify scope?',
+  ]) {
+    const state = {status:'blocked',active:{bashDenied:true},error:reason,decisions:'cat /private/path'};
+    explainBlockedReview(state,{action:'revise'});
+    const [message] = issueReport(state).decisionsNeeded;
+    assert.ok(message.startsWith(reason + ' Claude could not run commands.'));
+    assert.match(message,/Allow Bash.*Claude account settings.*--check/);
+    assert.doesNotMatch(message,/cat |private/);
+  }
+}
+
 async function discovery() {
   const dir = fs.mkdtempSync(path.join(process.env.CX_TEST_TMP || require('node:os').tmpdir(), 'issue-'));
   const env = process.env;
@@ -378,18 +413,27 @@ console.log(JSON.stringify({type:'thread.started',thread_id}));
 console.log(JSON.stringify({type:'turn.completed',usage:{input_tokens:18,output_tokens:4,cached_input_tokens:3}}));
 console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text}}));
 `, {mode:0o755});
-    // Replace only the network watcher in a private runtime copy.
+    // Replace the network watcher in a private runtime copy.
     const container = path.resolve(__dirname, '../container');
     for (const file of fs.readdirSync(container).filter(name=>name.startsWith('cx-workflow')))
       fs.copyFileSync(path.join(container,file), path.join(dir,file));
     fs.writeFileSync(dir+'/cx-watch','setInterval(()=>{},1000)');
     const workflow = dir+'/cx-workflow';
+    // Each launcher can start several fixture CLIs on a busy test host.
+    const timeout = 60000;
+    // Exercise concurrent launches independently of host load. The scheduling
+    // fixture above covers waiting for load to drop.
+    fs.writeFileSync(workflow, fs.readFileSync(workflow,'utf8').replace('os.loadavg()[0]', '0'));
     {
       const store = fs.mkdtempSync(dir + '-batch-');
       try {
         const env = {PATH:process.env.PATH, HOME:dir, GH_PROMPT_DISABLED:'1', CX_WORKFLOW_HOME:store, POST:dir+'/plan', BATCH:'1', LOSE_REPLY:'1'};
-        const launch = (...args) => require('node:child_process').spawnSync(process.execPath,
-          [workflow, 'issues', ...args, '--authorize'], {cwd:dir, encoding:'utf8', env, timeout:15000});
+        const launch = (...args) => {
+          const result = require('node:child_process').spawnSync(process.execPath,
+            [workflow, 'issues', ...args, '--authorize'], {cwd:dir, encoding:'utf8', env, timeout});
+          if (result.error) throw result.error;
+          return result;
+        };
         const lost = launch('40','41','--dry-run','--parallel','--max','3','--budget','1200');
         assert.match(lost.stderr, /Parallel dispatch limit 3/);
         assert.match(lost.stderr, /outcome unknown/);
@@ -487,7 +531,7 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
         fs.writeFileSync(childFile,JSON.stringify({...recovered,consumer:foreign.pid,consumerIdentity:foreign}));
         assert(launch('--resume',pending).stderr.includes('cx workflows recover '+reserved+' --reconciled'));
         execFileSync(process.execPath,[workflow,'batch-control',pending,'stopped','recover',reserved,'--reconciled'],
-          {cwd:dir,env,stdio:'pipe',timeout:15000});
+          {cwd:dir,env,stdio:'pipe',timeout});
         assert.equal(JSON.parse(fs.readFileSync(childFile)).github.writes.at(-1).commentId,72);
         assert.deepEqual(JSON.parse(fs.readFileSync(discussion)),old);
         fs.writeFileSync(discussion,savedPlan);
@@ -545,7 +589,8 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
         const concurrentPlan = JSON.parse(concurrent.stdout);
         delete env.PARALLEL;
         const control = (...args) => require('node:child_process').spawnSync(process.execPath,
-          [workflow, ...args], {cwd:dir, encoding:'utf8', env, timeout:15000});
+          [workflow, ...args], {cwd:dir, encoding:'utf8', env, timeout});
+        env.RENAMED_TITLE = 'New batch title';
         const restart = () => control('issue','43','--restart','--authorize');
         const batchState = () => JSON.parse(fs.readFileSync(store+'/batches/'+concurrentPlan.id+'/state.json'));
         assert.equal(batchState().reportChanges.length,3);
@@ -560,6 +605,10 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
         fs.writeFileSync(workflow, original.replace(switchOwner, switchOwner+' process.exit(73);'));
         assert.equal(restart().status,73);
         const intended = batchState().replacement.child.workflowId;
+        const replaced = JSON.parse(fs.readFileSync(store+'/'+intended+'/state.json'));
+        assert.equal(replaced.brief.github.branch,'cx-workflow/43-improve-component-43');
+        assert.equal(replaced.preset.plan.github.title,env.RENAMED_TITLE);
+        delete env.RENAMED_TITLE;
         fs.writeFileSync(workflow,original);
         const restarted = launch('--resume',concurrentPlan.id);
         assert.equal(restarted.status, 0, restarted.stderr);
@@ -614,6 +663,48 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
         fs.writeFileSync(path.join(child.worktree,'SPEC.md'),'implementation');
         local('commit','-qam','Implement');
         const implementation = local('rev-parse','HEAD');
+        // A pending CI check ends the action, but acceptance reuses the reviewer.
+        const waiting = structuredClone(child);
+        Object.assign(waiting,{active:{},checks:[],pending:[]});
+        waiting.brief.platform='claude';
+        Object.assign(waiting.preset,{rounds:1,plan:{sources:{}}});
+        const checks={required:[],successful:false};
+        const backend={publishRound:async()=>({checks}),postReview:async()=>{}};
+        const roles=[];
+        const turn=async(state,role)=>{
+          roles.push(role);
+          if(role==='reviewer'){
+            runtime.recordBashDenial(state,role,{permission_denials:[{tool_name:'Bash'}]});
+            return {head:implementation,summary:'Reviewed',notes:[],findings:[]};
+          }
+          return {action:'blocked',cxReason:true,summary:'Can I run cat /private/fixture?'};
+        };
+        const review=()=>runtime.reviewIssue(waiting,backend,implementation,undefined,turn);
+        assert.equal((await review()).action,'wait');
+        waiting.active={};
+        checks.successful=true;
+        const decision=await review();
+        assert.deepEqual(roles,['reviewer','acceptance']);
+        Object.assign(waiting,{status:decision.action,decisions:decision.summary});
+        runtime.explainBlockedReview(waiting,decision);
+        assert.match(issueReport(waiting).decisionsNeeded[0],/Claude could not run commands.*--check/);
+        assert.doesNotMatch(JSON.stringify(issueReport(waiting)),/cat |private/);
+        assert.match(waiting.error,/decisions.*workflow status/);
+        for (const context of ['Offline checks', 'Required check ' + 'x'.repeat(140)]) {
+          waiting.active={};
+          delete waiting.error;
+          Object.assign(checks,{required:[{context}],statuses:[],
+            observations:[1,2,3].map(id=>({id,name:context,state:'failure'}))});
+          const repeated=await review();
+          Object.assign(waiting,{status:repeated.action,decisions:repeated.summary});
+          runtime.explainBlockedReview(waiting,repeated);
+          const [message] = issueReport(waiting).decisionsNeeded;
+          assert.equal(waiting.decisions,'Three consecutive failures of ' + context + '. How should CX proceed?');
+          assert.match(message,context === 'Offline checks' ?
+            /^Three consecutive failures of Offline checks\. How should CX proceed\?/ :
+            /^Three consecutive failures of a required check.*decisions in workflow status/);
+          assert.match(message,/Claude could not run commands.*Allow Bash in the Claude account settings.*--check/);
+        }
         const updated = git('commit-tree',child.base+'^{tree}','-p',child.base,'-m','Merged');
         Object.assign(child,{status:'waiting',implemented:true,checks:[{head:implementation}],accepted:{head:implementation}});
         Object.assign(child.github,{pr:100,snapshot:{state:'open',base:updated},review:{head:implementation},mergeRequest:{}});
@@ -695,12 +786,14 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
   const prompt=event.message.content;
   const result=prompt.startsWith('CX execution preflight')?
     (process.env.DENY?'DENIED':require('node:child_process').execSync(prompt.split(String.fromCharCode(10)).pop(),{encoding:'utf8'}).slice(0,64)):
+    process.env.REFUSE_BASH ? JSON.stringify({question:'Can I run cat /private/fixture?'}) :
     JSON.stringify({objective:'Improve output',scope:['Print IDs'],acceptance:['IDs appear on stdout']});
   console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,
+    permission_denials:process.env.REFUSE_BASH?[{tool_name:'Bash',tool_input:{command:'cat /private/fixture'}}]:[],
     session_id:option(args.includes('--resume')?'--resume':'--session-id'),result}));
 });
 `,{mode:0o755});
-        const invoke = (...argv) => execFileSync(process.execPath,[workflow,...argv],{env,stdio:'pipe',timeout:15000});
+        const invoke = (...argv) => execFileSync(process.execPath,[workflow,...argv],{env,stdio:'pipe',timeout});
         const launch = (...flags) => invoke('issue',...args.filter(x=>x!=='--background')
           .map(x=>x.includes('independent')?'{"maxRounds":10}':x),...flags);
         launch();
@@ -720,6 +813,12 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
           assert.ok(!fs.existsSync(env.POST));
           assert.throws(()=>launch(),/already owned/);
           delete env.DENY;
+          env.RENAMED_TITLE='Changed title for '+platform;
+          fs.writeFileSync(env.POST+'.sha','b'.repeat(40));
+          assert.throws(()=>launch('--restart'),/Branch cx-workflow\/33-improve-output already exists/);
+          fs.unlinkSync(env.POST+'.sha');
+          assert.throws(()=>invoke('issue','33','--project',dir,'--authorize','--restart','--owner','{"branch":"custom/new"}'),
+            /previous cx-workflow\/33-improve-output, requested custom\/new/);
           launch('--restart');
           const next=read();
           assert.equal(next.restartOf,failed.id);
@@ -739,6 +838,16 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
             fs.unlinkSync(file);
           }
           assert.equal(current(),next.id);
+          if (platform==='claude') {
+            env.REFUSE_BASH='1';
+            launch('--restart');
+            const blocked=read();
+            assert.equal(blocked.status,'blocked');
+            assert.match(blocked.issueReport.decisionsNeeded[0],/Claude could not run commands.*--check/);
+            assert.doesNotMatch(JSON.stringify(blocked),/cat \/private/);
+            invoke('cancel',blocked.id);
+            delete env.REFUSE_BASH;
+          }
         }
         env.CX_AGENT='codex';
         env.CRASH='1';
@@ -811,7 +920,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
         if (mode === 'risk') fixtureEnv.RISK_PATH=scenario;
         if (scenario === 'recover') fixtureEnv.RECOVER='1';
         execFileSync(process.execPath,[workflow,'issue',...(scenario==='auth.js'?['--approve-sensitive-path','secrets.yaml']:[]),...args.filter(x=>x!=='--background' && ((!full&&mode!=='run')||x!=='--dry-run')), '--keep-sessions'],
-          {env:fixtureEnv,timeout:15000});
+          {env:fixtureEnv,timeout});
         const id=fs.readdirSync(storage).find(x=>x.length===36);
         const readState=()=>JSON.parse(fs.readFileSync(path.join(storage,id,'state.json')));
         let state=readState();
@@ -820,7 +929,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
           assert.equal(state.status,'needs-recovery',state.error);
           assert.match(state.error,/No Git author identity/);
           git('config','user.name','Fixture');
-          const options={env:fixtureEnv,timeout:15000};
+          const options={env:fixtureEnv,timeout};
           execFileSync(process.execPath,[workflow,'recover',id,'--reconciled'],options);
           const recovered=readState();
           assert.equal(recovered.preset.rounds,round);
@@ -862,7 +971,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
                 {input,env:{...fixtureEnv,CX_WORKFLOW_ID:id}});
               assert.match(String(denied.stderr),/workers cannot authorize/);
               execFileSync(process.execPath,revise,{input,env:fixtureEnv});
-              const resume = () => execFileSync(process.execPath,[workflow,'resume',id],{env:fixtureEnv,timeout:15000});
+              const resume = () => execFileSync(process.execPath,[workflow,'resume',id],{env:fixtureEnv,timeout});
               resume();
               assert.ok(readState().issueReport.decisionsNeeded[0].includes('["secrets.yaml"]'));
               const approvedSensitivePaths = ['auth.js','secrets.yaml'];
@@ -922,7 +1031,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
           fs.writeFileSync(path.join(storage,id,'state.json'),JSON.stringify(state));
           fs.writeFileSync(path.join(batchDir,'state.json'),JSON.stringify(batch));
           const invoke = (...argv) => execFileSync(process.execPath,[workflow,...argv],
-            {env:fixtureEnv,timeout:15000,encoding:'utf8'});
+            {env:fixtureEnv,timeout,encoding:'utf8'});
           const resume = () => JSON.parse(invoke('issues','--resume',batchId,'--authorize')).plan[0];
           assert.equal(resume().outcome,'blocked');
           fs.writeFileSync(storage+'/revision',JSON.stringify({...state.brief,objective:'Clarified output'}));
@@ -991,7 +1100,6 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
     fs.rmSync(dir, {recursive: true, force: true});
   }
 }
-const {issueReport} = require('../container/cx-workflow-parent.cjs');
 const merged = issueReport({status:'completed',preset:{plan:{},rounds:2},
   report:'GitHub CI remains unverified',github:{merge:{commit:'b'.repeat(40)},
     snapshot:{checks:{successful:true,source:'actions',required:[{context:'CI'}]}}},

@@ -167,6 +167,8 @@ Issue workflows:
   cx workflows issues 42 43 --parallel --authorize  Several issues at the same time
   cx-workflow --help        The same and local tasks, inside a CX session
   cx --agent claude . --claude-parent-runtime 3600  Opt-in finite owner reminders
+  Use a unique workflow or batch ID prefix (at least eight characters) for
+  status and events. Commands that change workflows require the full ID.
   See docs/WORKFLOWS.md for permissions, limits and recovery.
 
 Persistent environments:
@@ -231,6 +233,14 @@ canonical_directory() {
     )
 }
 
+resolve_mount_directory() {
+    # Protect trailing newlines from command substitution. Dropping even one
+    # can select a different directory and match its saved trust record.
+    local resolved
+    resolved="$(canonical_directory "$1" && printf .)" || exit 1
+    printf -v "$2" '%s' "${resolved%$'\n.'}"
+}
+
 valid_environment_name() {
     local name="$1"
     [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ && "$name" != "base" ]]
@@ -263,7 +273,7 @@ prepare_shared_store() {
         [[ "$shared" != "$home" && "$shared" != "$home/"* && "$home" != "$shared/"* ]] ||
             die "Only shared/ may be used inside CX_ENV_HOME."
     fi
-    for protected in "$workspace" "$HOST_CACHE" "$HOST_CODEX_HOME" "$HOME/.codex" "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"                      "$DATA_HOME"/{profiles,history,shell-home,workflows}; do
+    for protected in "$workspace" "$HOST_CACHE" "$HOST_CODEX_HOME" "$HOME/.codex" "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"                      "$DATA_HOME"/{profiles,history,shell-home,workflows,conversations,discord}; do
         protected="$(realpath -m -- "$protected")"
         [[ "$shared" != "$protected" && "$shared" != "$protected/"* && "$protected" != "$shared/"* ]] ||
             die "CX_ENV_SHARED_HOME cannot overlap project, cache or account storage."
@@ -292,7 +302,7 @@ prepare_cache() {
     [[ "$HOST_CACHE" != / && "$HOST_CACHE" != *,* ]] ||
         die "CX_CACHE_HOME must be a dedicated directory without commas."
     for protected in "$@" "$HOST_ENV_HOME" "$HOST_CODEX_HOME" "$HOME/.codex" "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" \
-                     "$DATA_HOME"/{profiles,history,shell-home,workflows}; do
+                     "$DATA_HOME"/{profiles,history,shell-home,workflows,conversations,discord}; do
         protected="$(realpath -m -- "$protected")"
         [[ "$HOST_CACHE" != "$protected" && "$HOST_CACHE" != "$protected/"* && "$protected" != "$HOST_CACHE/"* ]] ||
             die "CX_CACHE_HOME cannot overlap project, environment or account storage."
@@ -478,7 +488,7 @@ prepare_environment_mount() {
     fi
 
     local private_path
-    for private_path in "$DATA_HOME/profiles" "$DATA_HOME/history" "$DATA_HOME/shell-home"; do
+    for private_path in "$DATA_HOME/profiles" "$DATA_HOME/history" "$DATA_HOME/shell-home" "$DATA_HOME/conversations" "$DATA_HOME/discord"; do
         private_path="$(realpath -m -- "$private_path")"
         if [[ "$environment_home" == "$private_path" || "$environment_home" == "$private_path/"* || "$private_path" == "$environment_home/"* ]]; then
             die "CX_ENV_HOME cannot overlap managed account/history storage."
@@ -506,7 +516,7 @@ prepare_environment_mount() {
         [[ ! -L "$metadata_file" ]] || die "Unsafe workspace metadata."
         if [[ ! -e "$metadata_file" ]]; then
             ( set -C; printf '%s\n' "$workspace" >"$metadata_file" )
-        elif [[ ! -f "$metadata_file" || "$(<"$metadata_file")" != "$workspace" ]]; then
+        elif [[ ! -f "$metadata_file" ]] || ! cmp -s -- "$metadata_file" <(printf '%s\n' "$workspace"); then
             die "Workspace path store collision."
         fi
     fi
@@ -694,9 +704,9 @@ register_additional_directory() {
     local host_path container_path codex_home_path seen
 
     if [[ "$requested" == /* ]]; then
-        host_path="$(canonical_directory "$requested")"
+        resolve_mount_directory "$requested" host_path
     else
-        host_path="$(canonical_directory "${workspace}/${requested}")"
+        resolve_mount_directory "${workspace}/${requested}" host_path
     fi
 
     [[ "$host_path" != "/" ]] ||
@@ -732,6 +742,7 @@ register_additional_directory() {
         )
         collect_ignore_mounts "$host_path" "$container_path"
         ADDED_CONTAINER_PATHS+=("$container_path")
+        EXTERNAL_DIRECTORIES+=("$host_path" "$container_path")
     fi
 
     ADDED_HOST_PATHS+=("$host_path")
@@ -746,6 +757,7 @@ prepare_workspace_mounts() {
     IGNORE_MOUNT_ARGS=()
     ADDITIONAL_MOUNT_ARGS=()
     CODEX_ARGS=()
+    EXTERNAL_DIRECTORIES=()
     ADDED_HOST_PATHS=()
     ADDED_CONTAINER_PATHS=()
 
@@ -839,15 +851,18 @@ trust_folder() {
     # of the assistant. Succeeds only for a trusted folder.
     local entry="$1" shown="$2" file="$DATA_HOME/trusted-projects" answer=""
     [[ ! -L "$file" && ( ! -e "$file" || ( -f "$file" && -O "$file" ) ) ]] || die "Unsafe list of trusted projects: $file"
-    if [[ -e "$file" ]] && grep -Fxq -- "$entry" "$file"; then return 0; fi
+    if [[ ! "$entry" =~ [[:cntrl:]] && -e "$file" ]] && grep -Fxq -- "$entry" "$file"; then return 0; fi
     [[ -t 0 && -t 1 ]] || return 1
+    if [[ "$shown" =~ [[:cntrl:]] ]]; then printf -v shown '%q' "$shown"; fi
     printf '\nDo you trust this folder?\n  %s\n\n' "$shown"
-    printf 'Claude loads the skills, commands, plugins and settings of a project. They can\nrun commands without asking. Continue only if you created it or trust its source.\nCX remembers your answer for this folder.\n\n'
+    printf 'Claude loads the skills, commands, plugins and settings of a project. They can\nrun commands without asking. Continue only if you created it or trust its source.\nCX remembers only yes. Any other answer stops Claude and CX asks again next time.\nExternal --add-dir folders need their own yes. Paths with control characters are never saved.\n\n'
     read -r -p 'Trust this folder? [y/N] ' answer || true
     [[ "${answer,,}" == y || "${answer,,}" == yes ]] || die "Claude was not started, because you do not trust this folder."
     printf '\n'
     [[ ! "$entry" =~ [[:cntrl:]] ]] || return 0
-    (umask 077; printf '%s\n' "$entry" >>"$file") || printf 'cx: Your answer could not be saved in %s\n' "$file" >&2
+    local separator=""
+    if [[ -s "$file" && -n "$(tail -c 1 -- "$file")" ]]; then separator=$'\n'; fi
+    (umask 077; printf '%s%s\n' "$separator" "$entry" >>"$file") || printf 'cx: Your answer could not be saved in %s\n' "$file" >&2
 }
 
 trust_project() {
@@ -856,6 +871,13 @@ trust_project() {
     PROJECT_TRUST_ARGS=()
     [[ "$AGENT" == claude && "$launch_mode" == --cx-session ]] && interactive_session "$@" || return 0
     if trust_folder "$workspace" "$workspace"; then PROJECT_TRUST_ARGS+=(--env CX_TRUST_PROJECT=1); fi
+    local i count=0
+    for ((i=0; i<${#EXTERNAL_DIRECTORIES[@]}; i+=2)); do
+        if trust_folder "${EXTERNAL_DIRECTORIES[i]}" "${EXTERNAL_DIRECTORIES[i]}"; then
+            PROJECT_TRUST_ARGS+=(--env "CX_TRUST_DIR_$count=${EXTERNAL_DIRECTORIES[i+1]}")
+            count=$((count+1))
+        fi
+    done
     if [[ -n "${CX_SSH_MOUNT_PATH:-}" && -n "${CX_SSH_REMOTE_DIRECTORY:-}" ]] &&
         trust_folder "ssh://$CX_SSH_HOST$CX_SSH_REMOTE_DIRECTORY" "$CX_SSH_REMOTE_DIRECTORY on $CX_SSH_HOST"; then
         PROJECT_TRUST_ARGS+=(--env CX_TRUST_REMOTE=1)
@@ -883,6 +905,20 @@ hold_conversation() {
             die "This conversation is working in Discord. Wait until it finishes or stop it there, then open it again."
         fi
     fi
+    if [[ "${CX_HANDOFF_ID:-}" == "$identity" && -n "${CX_HANDOFF_CANDIDATE:-}" ]]; then
+        mv -f -- "$CX_HANDOFF_CANDIDATE" "$directory/$AGENT-$identity.handoff"
+        # A release requested above may have just produced the copy. Consume a
+        # distinct name so cleanup cannot remove the next switch's snapshot.
+        local copy="${CX_HANDOFF_SCRATCH:-}"
+        unset CX_SCRATCH_COPY
+        if [[ -f "$copy" && ! -L "$copy" ]]; then
+            if mv -- "$copy" "$CX_HANDOFF_CANDIDATE.restore"; then
+                CX_SCRATCH_COPY="$CX_HANDOFF_CANDIDATE.restore"
+            else
+                printf 'cx: Scratch restore unavailable. Continuing without /tmp files.\n' >&2
+            fi
+        fi
+    fi
     [[ ! "$workspace" =~ [[:cntrl:]] ]] || return 0
     { printf '{"holder":"terminal","project":"%s","account":"%s","opened":%s}\n' \
         "$(json_text "$workspace")" "$ACCOUNT" "$(date +%s)" >"$file"; } 2>/dev/null || true
@@ -902,16 +938,20 @@ json_text() {
 note_launch() {
     # A new conversation gets its ID inside the container. This note lets the
     # Discord bot find its project by time, and shows which terminals are open.
-    local conversation quoted=null
+    local conversation quoted=null pending=null
     [[ "$launch_mode" == --cx-session && "$LEGACY_ACCOUNT" == false && "${CX_CONVERSATION_LOCKED:-}" != 1 ]] || return 0
     [[ ! "$1" =~ [[:cntrl:]] ]] || return 0
     conversation_directory || return 0
-    find "$DATA_HOME/conversations" -maxdepth 1 -name 'launch-*.json' -mtime +30 -delete 2>/dev/null || true
+    find "$DATA_HOME/conversations" -maxdepth 1 \( -name '*.restore' -o -name '*.scratch' \) -mtime +1 -delete 2>/dev/null || true
+    find "$DATA_HOME/conversations" -maxdepth 1 \( -name 'launch-*.json' -o -name 'codex-*.provisional' \) -mtime +30 -delete 2>/dev/null || true
     conversation="$(conversation_argument "${@:2}")"
     [[ -z "$conversation" ]] || quoted="\"$conversation\""
+    if [[ "$AGENT" == codex && -z "$conversation" && "${CX_HANDOFF_PENDING:-}" =~ ^[a-f0-9-]{36}$ ]]; then
+        pending="\"$CX_HANDOFF_PENDING\""
+    fi
     LAUNCH_STARTED="$(date +%s)"
-    LAUNCH_NOTE="$(printf '{"agent":"%s","project":"%s","account":"%s","pid":%s,"started":%s,"conversation":%s,"ended":' \
-        "$AGENT" "$(json_text "$1")" "$ACCOUNT" "$$" "$LAUNCH_STARTED" "$quoted")"
+    LAUNCH_NOTE="$(printf '{"agent":"%s","project":"%s","account":"%s","pid":%s,"started":%s,"conversation":%s,"pending":%s,"ended":' \
+        "$AGENT" "$(json_text "$1")" "$ACCOUNT" "$$" "$LAUNCH_STARTED" "$quoted" "$pending")"
     write_launch null
     # Bash also runs this after a signal, such as leaving CX with Ctrl-] q.
     trap 'write_launch "$(date +%s)"' EXIT
@@ -965,7 +1005,19 @@ run_container() {
 
     # --cx-shell performs the image's environment setup without adding a -c
     # override to Codex; the mounted system config supplies those instructions.
-    local -a ssh_args=()
+    local -a ssh_args=() entry_args=()
+    if [[ "${CX_CONVERSATION_LOCKED:-}" == 1 && "${CX_CODEX_PROFILE_POLICY:-}" == 1 ]]; then
+        ssh_args+=(--env CX_CODEX_PROFILE_POLICY=1)
+    fi
+    if [[ -n "${CX_SCRATCH_COPY:-}" && -f "$CX_SCRATCH_COPY" && ! -L "$CX_SCRATCH_COPY" ]]; then
+        ssh_args+=(--mount "type=bind,src=$CX_SCRATCH_COPY,dst=/cx-scratch,readonly"
+            --mount "type=bind,src=$CX_ROOT/bin/cx_scratch.py,dst=/cx-restore.py,readonly"
+            --entrypoint /usr/bin/python3)
+        entry_args=(-IS /cx-restore.py)
+    fi
+    if [[ -z "${CX_SSH_BRIDGE_DIR:-}" && -n "${CX_SSH_INSTRUCTIONS:-}" ]]; then
+        ssh_args+=(--env "CX_SSH_INSTRUCTIONS=$CX_SSH_INSTRUCTIONS")
+    fi
     if [[ -n "${CX_CLAUDE_PARENT_RUNTIME_SECONDS:-}" ]]; then
         ssh_args+=(--env "CX_CLAUDE_PARENT_RUNTIME_SECONDS=$CX_CLAUDE_PARENT_RUNTIME_SECONDS")
     fi
@@ -1037,13 +1089,16 @@ run_container() {
         --env TERM="${TERM:-xterm-256color}" \
         --env COLORTERM \
         "$IMAGE" \
-        "$launch_mode" \
+        "${entry_args[@]}" "$launch_mode" \
         "${CODEX_ARGS[@]}"; then
         docker_status=0
     else
         docker_status=$?
     fi
 
+    if [[ -n "${CX_HANDOFF_CANDIDATE:-}" && "${CX_SCRATCH_COPY:-}" == "$CX_HANDOFF_CANDIDATE.restore" ]]; then
+        rm -f -- "$CX_SCRATCH_COPY"
+    fi
     # Leave a conservative marker after a forced/crashed launcher; clear only
     # after Docker has returned normally, including a native nonzero exit.
     [[ -z "$writer_lease" ]] || rm -f -- "$writer_lease"
@@ -1144,6 +1199,7 @@ run_shell() {
     IGNORE_MOUNT_ARGS=()
     ADDITIONAL_MOUNT_ARGS=()
     CODEX_ARGS=()
+    EXTERNAL_DIRECTORIES=()
     ADDED_HOST_PATHS=()
     ADDED_CONTAINER_PATHS=()
     validate_workspace "$workspace"
@@ -1389,16 +1445,35 @@ sessions_command() {
 }
 
 interactive_session() {
+    # Keep Claude value options in sync with container/cx-agent's exec translation.
+    if [[ "$AGENT" == claude ]]; then
+        local parsing=true wrapper_escaped=false
+        while (($#)); do
+            case "$1" in
+                --)
+                    [[ "$wrapper_escaped" == false ]] || return 0
+                    wrapper_escaped=true; parsing=false ;;
+                --help|-h|--version|-V|--print|-p) return 1 ;;
+                --model|--settings|--mcp-config|--append-system-prompt|--system-prompt|--agent|--agents|--name|-n|--resume|-r|--output-format|--input-format|--add-dir|--add-file|--max-turns|--max-budget-usd|--effort|--permission-mode|--setting-sources|--system-prompt-snapshot|--system-prompt-file|--append-system-prompt-file|--session-id|--plugin-dir|--fallback-model|--json-schema)
+                    shift
+                    if (($#)) && [[ "$1" != -* ]]; then shift; fi
+                    continue ;;
+                exec|e) [[ "$parsing" == false ]] || return 1 ;;
+                -*) ;;
+                *) parsing=false ;;
+            esac
+            shift
+        done
+        return 0
+    fi
     local escaped=false command_position=true
     while (($#)); do
         case "$1" in
             --)
                 if [[ "$escaped" == true ]]; then return 0; fi
-                [[ "$AGENT" != claude ]] || command_position=false
                 escaped=true; shift; continue ;;
             --help|-h|--version|-V|--print) return 1 ;;
             -p)
-                [[ "$AGENT" != claude ]] || return 1
                 shift; (($# == 0)) || shift; continue ;;
             --resume|-r)
                 shift
@@ -1620,7 +1695,7 @@ main() {
     local target="."
     if [[ $# -gt 0 && -d "$1" ]]; then target="$1"; shift; fi
     local workspace
-    workspace="$(canonical_directory "$target")"
+    resolve_mount_directory "$target" workspace
     validate_workspace "$workspace"
     if [[ "$launch_mode" == --cx-workflow-control ]]; then run_container "$workspace"; return; fi
     local ssh_host="" remote_dir="" saw_ssh=false saw_dir=false parse_remote=true mount_mode="" ssh_mcp=1 parent_runtime_explicit=false

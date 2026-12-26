@@ -35,7 +35,7 @@ class MenuTests(unittest.TestCase):
         self.bridge.notice = Mock()
         self.bridge.runtime = self.temp.name
         self.bridge.mount_files = Mock()
-        self.bridge.spawn = Mock(return_value=(88, Mock()))
+        self.bridge.spawn = Mock(return_value=(88, Mock(pid=321)))
         self.bridge.resize = Mock()
         self.menu = self.bridge.menu
         self.menu.request = Mock()
@@ -415,7 +415,7 @@ class MenuTests(unittest.TestCase):
         self.bridge.runtime = self.temp.name
         self.bridge.mount_files = Mock()
         self.bridge.resize = Mock()
-        self.bridge.spawn = Mock(return_value=(88, Mock()))
+        self.bridge.spawn = Mock(return_value=(88, Mock(pid=321)))
         remote = self.bridge.remote = (99, Mock())
         jobs = self.bridge.jobs
         self.menu.choose(self.menu.rows[1], 'claude-work')
@@ -613,7 +613,7 @@ class MenuTests(unittest.TestCase):
         spec.loader.exec_module(local_module)
         bridge=local_module.LocalBridge('','',['/cx','/project'])
         self.assertNotIn('SSH',bridge.terminal.display.header())
-        bridge.spawn=Mock(return_value=(88,Mock()))
+        bridge.spawn=Mock(return_value=(88,Mock(pid=321)))
         bridge.resize=Mock()
         bridge.start_local()
         self.assertIn('Ctrl-] ?: Help Menu',bridge.terminal.display.header())
@@ -658,7 +658,7 @@ class MenuTests(unittest.TestCase):
         self.bridge.local = None
         self.bridge.runtime = self.temp.name
         self.bridge.mount_files = Mock()
-        self.bridge.spawn = Mock(return_value=(88, Mock()))
+        self.bridge.spawn = Mock(return_value=(88, Mock(pid=321)))
         self.bridge.resize = Mock()
         self.bridge.start_local()
         self.assertIs(self.bridge.terminal.display.active, self.menu.owner)

@@ -301,8 +301,9 @@ Claude asks about an added folder in every session, because CX starts it in
 `/workspace`. The launcher asks instead, once per folder, and keeps the answers in
 `data/trusted-projects`. This file is not mounted into containers. After a yes,
 `container/cx-claude-trust.mjs` marks `/workspace/main` as trusted in the settings of
-the account. That entry is shared by all projects of the account, so the question of
-the launcher is the one that protects you.
+the account. It also records accepted external folders at their container paths
+under `/workspace/cx-external`. Different host folders can share a container path,
+so the launcher checks the host path before every interactive Claude session.
 
 Remote execution uses the remote account's permissions and is not constrained
 by Docker's local filesystem boundary or resource limits. A read-only remote
@@ -368,6 +369,42 @@ bot treats a conversation as possibly open if it changed while that terminal ran
 and the last change did not come from Discord. `Take over` ends only terminals that
 surely have the conversation, or the only possible one. These notes are optional: if
 CX cannot write them, sessions work as before.
+
+**Handoffs.** For an exact host-selected conversation, `bin/cx_handoff.py`
+stages a private launch record under `data/conversations/`. The launcher
+publishes it under the lock. The agent, ID, account, project, launcher PID,
+supervisor start time and generation distinguish a live terminal from unrelated
+or stale launches. A new Codex launch has a private provisional UUID. The bot
+checks the full history list before filtering the menu. It requires one matching
+launch and one conversation created in that launch interval, with the same
+account and project. A host-only exclusive claim binds that launch once.
+A terminal that exits before discovery leaves its provisional record for
+matching against the completed launch interval. The bot removes the live
+bridge reference and asks before continuing without a recorded connection.
+For a live takeover, the foreground child PID must still match. A matching
+park request keeps the supervisor in its event loop after the assistant exits.
+The bot must acquire the exclusive lock before launch. Enter requests release and the
+terminal checks the lock again. A held message stays pending across a failed
+switch. A sent message remains uncertain across interruption.
+
+Only the host selects additional mounts, the token-file path and the existing
+bridge directory. No handoff control files are mounted. The bridge's existing
+status response can veto reuse but cannot supply new launch paths. Native
+history supplies bounded setting values only. CX scans the initial file length
+one record at a time so later output cannot hide earlier restrictions. The
+Codex app server receives supported named profile settings through the same
+configuration allowlist as launch overrides. Missing or ambiguous bindings
+cannot transfer SSH. Manual authentication, command serialization, allocation
+tracking and unknown outcomes remain the supervisor's responsibility.
+
+`bin/cx_scratch.py` runs inside the source and destination containers. The host
+bounds an opaque stream in a private file and mounts it read-only for restore
+into fresh noexec tmpfs. Both endpoints enforce 256 MiB of file data and
+50,000 regular files. The host bound also accounts for pathname and length
+headers. Directory descriptors, no-follow opens and exclusive
+creation keep both ends inside the scratch tree. The copy is removed after
+handoff or container exit. Later launches prune abandoned copies. Snapshot
+failure is reported and does not authorize replay.
 
 <a id="background-watch-transport"></a>
 

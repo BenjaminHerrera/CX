@@ -71,6 +71,23 @@ await check('failed listing reports the error and never invokes native resume',(
   fs.writeFileSync(log,'');const result=pty('1\n',{CX_TEST_BAD_HISTORY:'1'});assert.equal(result.status,1,result.stdout+result.stderr);assert.match(result.stdout,/native listing denied/);
   const calls=fs.readFileSync(log,'utf8').trim().split('\n').map(JSON.parse);assert.equal(calls.some(x=>x.args?.includes('--sandbox')),false);
 });
+await check('Codex resume merges container directories with owner writable roots and preserves policy',()=>{
+  const key='sandbox_workspace_write.writable_roots=', shared='/workspace/cx-external/shared folder';
+  const launch=args=>{
+    const result=spawnSync('bash',[env.CX_TEST_ADAPTER,'--cx-session',...args],{env:{...env,CODEX_HOME:temp},encoding:'utf8'});
+    assert.equal(result.status,0,result.stderr);
+    return JSON.parse(fs.readFileSync(log,'utf8').trim().split('\n').at(-1)).args;
+  };
+  const original=['--add-dir',shared,'--','-s','workspace-write','-c',key+"['/owner']"];
+  const merged=['-s','workspace-write','-c',key+'["/owner", "'+shared+'", "/workspace/remote"]'];
+  assert.deepEqual(launch([...original,'resume',first,'--add-dir=/workspace/remote']),[...merged,'resume',first]);
+  assert.deepEqual(launch([...original,'--add-dir','/workspace/remote','app-server']),[...merged,'app-server']);
+  fs.writeFileSync(path.join(temp,'config.toml'),'[sandbox_workspace_write]\nwritable_roots=["/base"]\n');
+  assert.deepEqual(launch(['--add-dir',shared,'--sandbox=read-only','resume','--last']),
+    ['--sandbox=read-only','-c',key+'["/base", "'+shared+'"]','resume','--last']);
+  assert.deepEqual(launch([...original,'--model','resume']),[...original.slice(0,2),...original.slice(3),'--model','resume']);
+  assert.deepEqual(launch(['--add-dir',shared,'--','--','resume']),['--sandbox','danger-full-access','--add-dir',shared,'--','resume']);
+});
 await check('noninteractive resume and explicit IDs retain native behavior',()=>{
   fs.writeFileSync(log,'');
   let result=spawnSync('bash',[env.CX_TEST_ADAPTER,'--cx-session','resume'],{env,encoding:'utf8'});assert.equal(result.status,0,result.stderr);

@@ -1,6 +1,7 @@
 """The Discord bot against a local Discord with made-up IDs. No network, no accounts."""
 import asyncio
 import base64
+import contextlib
 import faulthandler
 import json
 import os
@@ -18,6 +19,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT / 'bin'), str(ROOT / 'tests' / 'fixtures')]
 import cx_conversation as conversation
+import cx_handoff as handoff
+import cx_scratch as scratch
 import cx_discord_bot as module
 import cx_discord_net as net
 import cx_discord_text as text
@@ -1256,6 +1259,819 @@ class Menu(Case):
 class Handover(Case):
     """Terminals, the computer and workflows."""
 
+    def binding(self, agent, identity):
+        path = self.data / 'conversations'
+        path.mkdir(mode=0o700, exist_ok=True)
+        state = handoff.Handoff(self.data, agent, identity, self.project, 'work')
+        env = dict(CX_ACCOUNT='work', CX_SSH_HOST='fixture', CX_SSH_MCP='0', CX_SSH_BRIDGE_DIR=str(self.home),
+                   CX_SSH_MOUNT_PATH=str(self.home / 'mount'), CX_SSH_MOUNT_MODE='ro',
+                   CX_GH_TOKEN_FILE=str(self.home / 'gh-file'))
+        (self.home / 'gh-file').write_text(SECRET)
+        (self.project / 'file').touch()
+        if agent == 'codex':
+            profile = self.data / 'profiles/codex/work/home/owner.config.toml'
+            profile.parent.mkdir(parents=True, exist_ok=True)
+            profile.write_text('model_reasoning_summary="auto"\n')
+        options = (['--profile', 'owner', '-sread-only', '-a', 'untrusted', '-c', 'features.test=true', 'resume']
+                   if agent == 'codex' else ['--permission-mode', 'plan', '--effort', 'low', '--resume'])
+        launcher = ['cx', str(self.project), '--add-file', 'file', '--add-dir', '.', '--', *options, identity]
+        bridge = mock.Mock(launcher=launcher, host='fixture', mount_mode='ro', phone=None, session_id='serial',
+                           interactive_root=None, directory='/work', menu=mock.Mock(active=(agent, identity), data_home=self.data))
+        handoff.terminal_launch(bridge, launcher, env)
+        Path(env['CX_HANDOFF_CANDIDATE']).replace(state.path)
+        state = handoff.Handoff(self.data, agent, identity, self.project, 'work')
+        state.path.with_suffix('.child-' + state.data['generation']).write_text(str(os.getpid()))
+        return state, bridge
+
+    def new_codex(self, ended=None):
+        now = time.time()
+        first = dict(agent='codex', id=self.ONE, name='New', created=now, updated=now)
+        self.rows(first)
+        launcher = ['cx', str(self.project), '--agent', 'codex', '--account', 'work', '--', '-sread-only']
+        bridge = mock.Mock(launcher=launcher, host='fixture', mount_mode=None, phone=None, session_id='serial',
+                           interactive_root=None, directory='/work', menu=mock.Mock(active=None, data_home=self.data))
+        env = dict(CX_AGENT='codex', CX_ACCOUNT='work', CX_SSH_HOST='fixture', CX_SSH_BRIDGE_DIR=str(self.home))
+        handoff.terminal_launch(bridge, launcher, env)
+        source, generation = bridge.binding
+        source.path.with_suffix('.child-' + generation).write_text(str(os.getpid()))
+        pid, start = self.launch(started=int(now) - 5, agent='codex', ended=ended)
+        file = self.data / 'conversations' / f'launch-{pid}-{start}.json'
+        file.write_text(json.dumps(dict(json.loads(file.read_text()), pending=env['CX_HANDOFF_PENDING'])))
+        return first, source, generation, pid, start
+
+    async def test_ambiguous_closed_codex_launch_holds_input(self):
+        first, source, _, _, _ = self.new_codex(ended=int(time.time()) + 1)
+        source.child().unlink()
+        self.rows(first, dict(first, id=self.TWO))
+        bot = await self.begin()
+        await self.until(lambda: bot.rows)
+        self.discord.press(bot.store.state['menu'], 'menu:open', ['codex:' + self.ONE])
+        channel = await self.until(lambda: next(iter(bot.store.state['channels']), None))
+        self.discord.write(channel, 'unsent')
+        await self.until(lambda: self.find(channel, 'SSH and launch permissions'))
+        self.assertFalse(bot.talks[channel].handoff().data)
+        self.assertEqual(next(iter(bot.talks[channel].pending.values()))['state'], 'held')
+        self.assertFalse(self.lines('prompts'))
+        self.tap(channel, 'SSH and launch permissions', 'Leave it')
+        await self.until(lambda: not bot.talks[channel].pending)
+
+    async def test_ambiguous_ssh_without_limits_requires_consent(self):
+        first, source, _, _, _ = self.new_codex(ended=int(time.time()) + 1)
+        source.child().unlink()
+        source.data['flags'] = []
+        handoff.save(source.path, source.data)
+        self.rows(first, dict(first, id=self.TWO))
+        bot = await self.begin()
+        await self.until(lambda: bot.rows)
+        self.discord.press(bot.store.state['menu'], 'menu:open', ['codex:' + self.ONE])
+        channel = await self.until(lambda: next(iter(bot.store.state['channels']), None))
+        self.discord.write(channel, 'continue locally')
+        await self.until(lambda: self.find(channel, 'cannot match'))
+        self.assertFalse(self.lines('prompts'))
+        self.tap(channel, 'cannot match', 'Take over')
+        await self.until(lambda: self.lines('prompts'))
+        self.assertNotIn('CX_SSH_BRIDGE_DIR', bot.talks[channel].driver.environment)
+        self.assertFalse(bot.talks[channel].handoff().data)
+
+    async def test_closed_before_first_refresh(self):
+        _, source, _, _, _ = self.new_codex(ended=int(time.time()) + 1)
+        source.child().unlink()
+        bot = await self.begin()
+        await self.until(lambda: bot.rows)
+        self.assertNotIn('terminal', bot.rows[0])
+        self.discord.press(bot.store.state['menu'], 'menu:open', ['codex:' + self.ONE])
+        channel = await self.until(lambda: next(iter(bot.store.state['channels']), None))
+        self.discord.write(channel, 'unsent')
+        await self.until(lambda: self.find(channel, 'SSH session is unavailable'))
+        self.assertFalse(self.lines('prompts'))
+        state = bot.talks[channel].handoff()
+        self.assertFalse(state.live())
+        self.assertFalse(state.data['ssh'])
+        self.assertIn('--ssh', state.command())
+        self.tap(channel, 'SSH session is unavailable', 'Take over')
+        await self.until(lambda: self.lines('prompts'))
+        self.assertEqual(bot.talks[channel].driver.policy['sandbox'], 'read-only')
+        self.assertNotIn('CX_SSH_BRIDGE_DIR', bot.talks[channel].driver.environment)
+
+    async def test_new_codex_requires_a_unique_launch_and_conversation(self):
+        first, source, generation, pid, start = self.new_codex()
+        now = first['created']
+        bot = await self.begin()
+        record = dict(agent='codex', id=self.ONE, project=str(self.project), account='work')
+        certain, possible = await bot.terminals(record)
+        self.assertEqual((len(certain), len(possible)), (1, 0))
+        state = source.resolved(generation)
+        self.assertEqual(state.key['id'], self.ONE)
+        self.assertEqual(state.data['ssh']['CX_SSH_HOST'], 'fixture')
+        self.assertEqual(state.flags(), [['--sandbox', 'read-only']])
+        self.assertEqual(state.child().read_text(), str(pid))
+        second = dict(first, id=self.TWO)
+        self.rows(first, second)
+        certain, possible = await bot.terminals(record)
+        self.assertEqual((len(certain), len(possible)), (0, 1))
+        self.rows(second)
+        certain, possible = await bot.terminals(dict(record, id=self.TWO))
+        self.assertEqual((len(certain), len(possible)), (0, 1))
+        self.assertFalse(handoff.Handoff(self.data, 'codex', self.TWO, self.project, 'work').data)
+        self.launch(4000002, start, int(now) + 1, agent='codex')
+        certain, possible = await bot.terminals(dict(record, id=self.TWO))
+        self.assertEqual((len(certain), len(possible)), (0, 1))
+
+    async def test_closed_local_session_continues_directly(self):
+        self.rows(dict(id=self.ONE, name='Local'))
+        self.known(self.ONE).release()
+        state, _ = self.binding('claude', self.ONE)
+        state.data.update(connect=[], ssh={}, token=None, mounts=[], flags=[])
+        handoff.save(state.path, state.data)
+        bot = await self.begin()
+        await self.until(lambda: bot.rows)
+        self.discord.press(bot.store.state['menu'], 'menu:open', ['claude:' + self.ONE])
+        channel = await self.until(lambda: next(iter(bot.store.state['channels']), None))
+        self.discord.write(channel, 'local')
+        await self.until(lambda: 'Echo: local' in self.discord.texts(channel))
+        self.assertFalse(self.find(channel, 'previous terminal is closed'))
+        self.assertEqual([p['prompt'] for p in self.lines('prompts')], ['local'])
+
+    async def test_last_main_conversation_settings_within_launch_limits(self):
+        for agent in ('codex', 'claude'):
+            state, _ = self.binding(agent, self.ONE)
+            root = self.data / 'history' / agent
+            if agent == 'codex':
+                path = root / 'sessions/2026/12/24' / f'rollout-{self.ONE}.jsonl'
+                rows = [dict(type='turn_context', payload=dict(sandbox_policy=dict(type=sandbox), approval_policy=approval))
+                        for sandbox, approval in [('read-only', 'untrusted'), ('danger-full-access', 'never')]]
+                expected = {'--sandbox': 'danger-full-access', '--ask-for-approval': 'never'}
+            else:
+                path = root / 'projects/-workspace' / f'{self.ONE}.jsonl'
+                rows = [dict(sessionId=self.ONE, type='assistant', message=dict(model=model), permissionMode=mode, isSidechain=side)
+                        for model, mode, side in [('first', 'plan', False), ('main', 'bypassPermissions', False), ('child', 'plan', True)]]
+                expected = {'--permission-mode': 'bypassPermissions', '--model': 'main'}
+            path.parent.mkdir(parents=True)
+            path.write_text('\n'.join(map(json.dumps, rows)))
+            state.data['flags'] = []
+            defaults = expected.copy()
+            if agent == 'claude':
+                defaults['--allow-dangerously-skip-permissions'] = None
+            self.assertEqual(dict(state.flags()), defaults)
+            state.data['flags'] = [[k, v] for k, v in expected.items()]
+            self.assertEqual(dict(state.flags()), expected)
+        result = handoff.settings('codex', [['--ask-for-approval', 'on-request']], {'--ask-for-approval': 'untrusted'})
+        self.assertEqual(result, [['--ask-for-approval', 'untrusted']])
+
+    async def test_permissions_precede_long_tool_output(self):
+        for agent in ('codex', 'claude'):
+            state, _ = self.binding(agent, self.ONE)
+            state.data['flags'] = []
+            root = self.data / 'history' / agent
+            if agent == 'codex':
+                path = root / 'sessions/2026/12/24' / f'rollout-{self.ONE}.jsonl'
+                row = dict(type='turn_context', payload=dict(sandbox_policy=dict(type='read-only'), approval_policy='untrusted'))
+                expected = dict(sandbox='read-only', approvalPolicy='untrusted')
+            else:
+                path = root / 'projects/-workspace' / f'{self.ONE}.jsonl'
+                row = dict(sessionId=self.ONE, permissionMode='plan')
+            path.parent.mkdir(parents=True)
+            path.write_text(json.dumps(row) + '\n' + (json.dumps(dict(output='x' * 65536)) + '\n') * 65)
+            driver = DRIVERS[agent]('cx', self.project, 'work', None, identity=self.ONE, environment={})
+            handoff.configure(driver, state, True)
+            if agent == 'codex':
+                self.assertEqual(driver.policy, expected)
+            else:
+                self.assertEqual(driver.options, ['--permission-mode', 'plan', '--allow-dangerously-skip-permissions'])
+
+    async def test_claude_recorded_plan_preserves_launch_choices_in_both_directions(self):
+        state, bridge = self.binding('claude', self.ONE)
+        path = self.data / 'history/claude/projects/-workspace' / f'{self.ONE}.jsonl'
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps(dict(sessionId=self.ONE, permissionMode='plan')))
+        external = self.home / 'shared'
+        external.mkdir()
+        for launch in ([], ['--permission-mode', 'manual']):
+            bridge.launcher = ['cx', str(self.project), '--add-dir', str(external), '--', *launch, '--resume', self.ONE]
+            mounts, flags = handoff.options(bridge.launcher[2:], 'claude', self.project)
+            state.data.update(flags=flags, mounts=mounts, phone=True)
+            handoff.save(state.path, state.data)
+            driver = DRIVERS['claude']('cx', self.project, 'work', None, identity=self.ONE, environment={})
+            self.assertEqual(handoff.configure(driver, state, True), [])
+            args = handoff.terminal_launch(bridge, bridge.launcher, dict(CX_ACCOUNT='work'))
+            self.assertEqual(driver.extra, ['--add-dir', str(external)])
+            self.assertEqual(args[args.index('--add-dir'):args.index('--')], driver.extra)
+            for options in (driver.options, args[args.index('--') + 1:]):
+                self.assertEqual(options[options.index('--permission-mode') + 1], 'plan')
+                self.assertEqual(options.count('--allow-dangerously-skip-permissions'), 0 if launch else 1)
+                self.assertNotIn('--dangerously-skip-permissions', options)
+
+    async def test_codex_legacy_search_is_reported_without_blocking_takeover(self):
+        state, bridge = self.binding('codex', self.ONE)
+        driver = DRIVERS['codex']('cx', self.project, 'work', None, identity=self.ONE, environment={})
+        bridge.launcher = ['cx', str(self.project), '--', '--strict-config', '-c', 'tools.web_search=true', 'resume', self.ONE]
+        _, flags = handoff.options(bridge.launcher[2:], 'codex', self.project)
+        state.data.update(flags=flags, phone=True)
+        handoff.save(state.path, state.data)
+        self.assertEqual(handoff.configure(driver, state, True), ['--config tools.web_search'])
+        args = handoff.terminal_launch(bridge, bridge.launcher, dict(CX_ACCOUNT='work'))
+        self.assertIn('--config tools.web_search', bridge.handoff_warning)
+        for options in (driver.options, args):
+            self.assertIn('--strict-config', options)
+            self.assertNotIn('tools.web_search=true', options)
+        _, state.data['flags'] = handoff.options(['--', '-c', 'tools.other=false'], 'codex', self.project)
+        with self.assertRaisesRegex(conversation.DriverError, 'tools.other'):
+            handoff.configure(driver, state, True)
+
+    async def test_stricter_return_profile_survives_next_takeover(self):
+        state, bridge = self.binding('codex', self.ONE)
+        profile = self.data / 'profiles/codex/work/home/restricted.config.toml'
+        profile.write_text('sandbox_mode="read-only"\nsandbox_workspace_write.network_access=false')
+        path = self.data / 'history/codex/sessions/2026/12/24' / f'rollout-{self.ONE}.jsonl'
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps(dict(type='turn_context', payload=dict(sandbox_policy=dict(type='danger-full-access')))))
+        bridge.launcher = ['cx', str(self.project), '--', '-p', 'restricted', 'resume', self.ONE]
+        for saved in ([], [['--sandbox', 'workspace-write'], ['--config', 'sandbox_workspace_write.network_access=true']]):
+            state.data.update(flags=saved, phone=True)
+            handoff.save(state.path, state.data)
+            env = dict(CX_ACCOUNT='work')
+            args = handoff.terminal_launch(bridge, bridge.launcher, env)
+            self.assertEqual(args[args.index('--profile') + 1], 'restricted')
+            self.assertNotIn('danger-full-access', args)
+            self.assertNotIn('workspace-write', args)
+            self.assertNotIn('sandbox_workspace_write.network_access=true', args)
+            state.data = json.loads(Path(env['CX_HANDOFF_CANDIDATE']).read_text())
+            driver = DRIVERS['codex']('cx', self.project, 'work', None, identity=self.ONE, environment={})
+            handoff.configure(driver, state, False)
+            self.assertEqual(driver.policy['sandbox'], 'read-only')
+            self.assertIn('sandbox_workspace_write.network_access=false', driver.options)
+        state.data.update(flags=[['--profile', 'owner']], phone=True)
+        handoff.save(state.path, state.data)
+        with self.assertRaisesRegex(ValueError, 'profile'):
+            handoff.terminal_launch(bridge, bridge.launcher, dict(CX_ACCOUNT='work'))
+
+    async def test_return_token_file_survives_next_takeover(self):
+        token = self.home / 'new-token'
+        token.write_text(SECRET)
+        for agent, resume in [('claude', '--resume'), ('codex', 'resume')]:
+            state, bridge = self.binding(agent, self.ONE)
+            bridge.launcher = ['cx', str(self.project), '--', resume, self.ONE]
+            for saved in (None, str(self.home / 'gh-file')):
+                with self.subTest(agent=agent, saved=bool(saved)):
+                    state.data.update(flags=[], token=saved, phone=True)
+                    handoff.save(state.path, state.data)
+                    env = dict(CX_ACCOUNT='work', CX_GH_TOKEN_FILE=str(token))
+                    args = handoff.terminal_launch(bridge, bridge.launcher, env)
+                    self.assertEqual(env.get('CX_GH_TOKEN_FILE'), str(token))
+                    candidate = Path(env['CX_HANDOFF_CANDIDATE']).read_text()
+                    self.assertNotIn(SECRET, candidate)
+                    state.data = json.loads(candidate)
+                    self.assertEqual(state.data['token'], str(token))
+                    self.assertNotIn(str(token), str(args) + state.command())
+                    driver = DRIVERS[agent]('cx', self.project, 'work', None, identity=self.ONE, environment={})
+                    handoff.configure(driver, state, False)
+                    self.assertEqual(driver.environment['CX_GH_TOKEN_FILE'], str(token))
+
+    async def test_parked_return_keeps_saved_token_path(self):
+        state, bridge = self.binding('claude', self.ONE)
+        bridge.phone = state
+        saved = self.home / 'gh-file'
+        saved.unlink()
+        saved.symlink_to(self.project / 'file')
+        env = dict(CX_ACCOUNT='work', CX_GH_TOKEN_FILE=str(saved))
+        handoff.terminal_launch(bridge, bridge.launcher, env)
+        self.assertNotIn('CX_GH_TOKEN_FILE', env)
+        self.assertIn('GitHub token file', bridge.handoff_warning)
+        self.assertNotIn(str(saved), bridge.handoff_warning)
+
+    async def test_return_mounts_survive_next_takeover(self):
+        folder, file = self.home / 'extra', self.home / 'notes'
+        folder.mkdir()
+        file.touch()
+        for agent, resume in [('claude', '--resume'), ('codex', 'resume')]:
+            with self.subTest(agent=agent):
+                state, bridge = self.binding(agent, self.ONE)
+                state.data.update(flags=[], phone=True)
+                handoff.save(state.path, state.data)
+                bridge.launcher = ['cx', str(self.project), '--add-file', 'file', '--add-dir=' + str(folder),
+                                   '--add-file', str(file), '--', resume, self.ONE]
+                env = dict(CX_ACCOUNT='work')
+                args = handoff.terminal_launch(bridge, bridge.launcher, env)
+                expected = ['--add-file', str(self.project / 'file'), '--add-dir', str(self.project),
+                            '--add-dir', str(folder), '--add-file', str(file)]
+                self.assertEqual(args[args.index('--account') + 2:args.index('--')], expected)
+                state.data = json.loads(Path(env['CX_HANDOFF_CANDIDATE']).read_text())
+                driver = DRIVERS[agent]('cx', self.project, 'work', None, identity=self.ONE, environment={})
+                handoff.configure(driver, state, False)
+                self.assertEqual(driver.extra, expected)
+
+    async def test_parked_return_does_not_follow_replaced_mount(self):
+        state, bridge = self.binding('claude', self.ONE)
+        bridge.phone = state
+        file = self.project / 'file'
+        file.unlink()
+        file.symlink_to(self.home / 'gh-file')
+        args = handoff.terminal_launch(bridge, bridge.launcher, dict(CX_ACCOUNT='work'))
+        self.assertNotIn('--add-file', args)
+        self.assertIn('added file (file)', bridge.handoff_warning)
+
+    async def test_return_denied_tools_survive_next_takeover(self):
+        state, bridge = self.binding('claude', self.ONE)
+        bridge.launcher = ['cx', str(self.project), '--', '--disallowed-tools', 'Edit', '--resume', self.ONE]
+        for previous in ([], ['Write', 'Edit']):
+            saved = [['--disallowedTools', previous]] if previous else []
+            state.data.update(flags=saved, phone=True)
+            handoff.save(state.path, state.data)
+            env = dict(CX_ACCOUNT='work')
+            args = handoff.terminal_launch(bridge, bridge.launcher, env)
+            state.data = json.loads(Path(env['CX_HANDOFF_CANDIDATE']).read_text())
+            driver = DRIVERS['claude']('cx', self.project, 'work', None, identity=self.ONE, environment={})
+            handoff.configure(driver, state, False)
+            for options in (args[args.index('--') + 1:args.index('--resume')], driver.options):
+                self.assertEqual(options, ['--disallowedTools', *(previous or ['Edit'])])
+
+    async def test_codex_profile_preserves_recorded_policy_in_both_directions(self):
+        state, bridge = self.binding('codex', self.ONE)
+        state.data.update(flags=[['--profile', 'owner']], phone=True)
+        handoff.save(state.path, state.data)
+        bridge.launcher = ['cx', str(self.project), '--', 'resume', self.ONE]
+        path = self.data / 'history/codex/sessions/2026/12/24' / f'rollout-{self.ONE}.jsonl'
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps(dict(type='turn_context', payload=dict(
+            sandbox_policy=dict(type='workspace-write'), approval_policy='on-request'))))
+        profile = self.data / 'profiles/codex/work/home/owner.config.toml'
+        for content, sandbox, approval in [
+                ('model="selected"', 'workspace-write', 'on-request'),
+                ('sandbox_mode="read-only"', 'read-only', 'on-request'),
+                ('sandbox_mode="read-only"\napproval_policy="untrusted"', 'read-only', 'untrusted')]:
+            profile.write_text(content)
+            driver = DRIVERS['codex']('cx', self.project, 'work', None, identity=self.ONE, environment={})
+            handoff.configure(driver, state, False)
+            self.assertEqual(driver.policy, dict(sandbox=sandbox, approvalPolicy=approval))
+            self.assertIn('sandbox_mode=' + json.dumps(sandbox), driver.options)
+            if approval == 'on-request':
+                self.assertIn('approval_policy="on-request"', driver.options)
+            if approval == 'untrusted':
+                with self.assertRaises(handoff.UnsupportedApproval):
+                    handoff.terminal_launch(bridge, bridge.launcher, dict(CX_ACCOUNT='work'))
+                continue
+            args = handoff.terminal_launch(bridge, bridge.launcher, dict(CX_ACCOUNT='work'))
+            self.assertIn('--profile', args)
+            if sandbox == 'read-only':
+                self.assertNotIn('workspace-write', args)
+            else:
+                self.assertIn(sandbox, args)
+            self.assertIn(approval, args)
+
+    async def test_codex_legacy_approval_blocks_only_unsupported_returns(self):
+        state, bridge = self.binding('codex', self.ONE)
+        state.data.update(flags=[['--sandbox', 'read-only']], phone=True)
+        handoff.save(state.path, state.data)
+        bridge.launcher = ['cx', str(self.project), '--', 'resume', self.ONE]
+        path = self.data / 'history/codex/sessions/2026/12/24' / f'rollout-{self.ONE}.jsonl'
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps(dict(type='turn_context', payload=dict(approval_policy='untrusted'))))
+        driver = DRIVERS['codex']('cx', self.project, 'work', None, identity=self.ONE, environment={})
+        handoff.configure(driver, state, False)
+        self.assertEqual(driver.policy['approvalPolicy'], 'untrusted')
+        for saved in (True, False):
+            if not saved:
+                state.path.unlink()
+                lock = ConversationFile(self.data, 'codex', self.ONE)
+                lock.acquire('discord', self.project, 'work')
+                lock.release()
+            env = dict(CX_ACCOUNT='work')
+            with self.assertRaisesRegex(handoff.UnsupportedApproval, 'untrusted'):
+                handoff.terminal_launch(bridge, bridge.launcher, env)
+            self.assertNotIn('CX_HANDOFF_CANDIDATE', env)
+        with path.open('a') as output:
+            output.write('\n' + json.dumps(dict(type='turn_context', payload=dict(approval_policy='on-request'))))
+        args = handoff.terminal_launch(bridge, bridge.launcher, dict(CX_ACCOUNT='work'))
+        self.assertEqual(args[args.index('--ask-for-approval') + 1], 'on-request')
+        if os.environ.get('CX_NATIVE_HISTORY') == '1':
+            result = await asyncio.to_thread(subprocess.run, [os.environ.get('CX_NATIVE_CODEX', 'codex'),
+                *args[args.index('--') + 1:]], cwd=self.project, stdin=subprocess.DEVNULL, capture_output=True,
+                timeout=10, env=dict(PATH=os.environ['PATH'], HOME=str(self.home), CODEX_HOME=str(self.home)))
+            self.assertIn(b'stdin is not a terminal', result.stderr)
+
+    @contextlib.asynccontextmanager
+    async def codex_server(self, driver, home, *mounted):
+        if binary := os.environ.get('CX_NATIVE_CODEX'):
+            (home / 'codex').symlink_to(Path(binary).resolve())
+        server = await asyncio.create_subprocess_exec(
+            'bash', ROOT / 'container/cx-agent', '--cx-session', *mounted, '--', *driver.options, *driver.arguments(),
+            cwd=self.project, env=dict(PATH=str(home) + ':' + os.environ['PATH'], HOME=str(home), CODEX_HOME=str(home)),
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+        async def rpc(key, method, params):
+            server.stdin.write(json.dumps(dict(id=key, method=method, params=params)).encode() + b'\n')
+            while True:
+                reply = json.loads(await server.stdout.readline())
+                if reply.get('id') == key:
+                    return reply['result']
+
+        try:
+            async with asyncio.timeout(15):
+                await rpc(1, 'initialize', dict(clientInfo=dict(name='cx-test', version='1')))
+                server.stdin.write(b'{"method":"initialized"}\n')
+                yield rpc
+        finally:
+            if server.returncode is None:
+                server.kill()
+            await server.wait()
+
+    async def test_codex_app_server_resume_directories(self):
+        state, _ = self.binding('codex', self.ONE)
+        state.data['connect'] = []
+        driver = DRIVERS['codex']('cx', self.project, 'work', mock.AsyncMock(), identity=self.ONE, environment={})
+        args = ['-c', 'sandbox_workspace_write.writable_roots=["/owner"]',
+                '--add-dir', 'relative', '-Cmain/sub', '--add-dir=/workspace/extra', '-sworkspace-write']
+        mounts, state.data['flags'] = handoff.options(['--add-dir', '.', '--', *args], 'codex', self.project)
+        self.assertEqual(mounts, [['--add-dir', str(self.project)]])
+        self.assertEqual(handoff.configure(driver, state, False), [])
+        self.assertEqual(driver.extra, ['--add-file', str(self.project / 'file'), '--add-dir', str(self.project)])
+        self.assertNotIn('--cd', driver.options)
+        # Exercise the final adapter with both CX-mapped and native directories.
+        # An explicit override replaces config.toml, while its absence inherits it.
+        (self.home / 'config.toml').write_text('[sandbox_workspace_write]\nwritable_roots=["/base"]\n')
+        with tempfile.TemporaryDirectory(dir=ROOT) as folder:
+            binary = Path(folder) / 'codex'
+            binary.write_text(f'#!{sys.executable}\nimport json, sys\nprint(json.dumps(sys.argv[1:]))\n')
+            binary.chmod(0o755)
+            for owner, launch in (('/owner', args), ('/base', args[2:])):
+                _, state.data['flags'] = handoff.options(['--', *launch], 'codex', self.project)
+                self.assertEqual(handoff.configure(driver, state, False), [])
+                result = await asyncio.to_thread(
+                    subprocess.run, ['bash', ROOT / 'container/cx-agent', '--cx-session', '--add-dir', '/workspace/main',
+                                     '--', *driver.options, *driver.arguments()],
+                    cwd=self.project, capture_output=True, text=True, timeout=10,
+                    env=dict(PATH=folder + ':' + os.environ['PATH'], HOME=str(self.home), CODEX_HOME=str(self.home)))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                native = json.loads(result.stdout)
+                self.assertNotIn('--add-dir', native)
+                key = 'sandbox_workspace_write.writable_roots='
+                roots, = [json.loads(arg[len(key):]) for arg in native if arg.startswith(key)]
+                self.assertCountEqual(roots, [owner, '/workspace/main', '/workspace/main/sub/relative', '/workspace/extra'])
+        with mock.patch.object(driver, 'rpc', return_value=dict(thread=dict(id=self.ONE))) as rpc, \
+                mock.patch.object(driver, 'send'):
+            await driver.handshake()
+            rpc.assert_awaited_with('thread/resume', dict(threadId=self.ONE, excludeTurns=True,
+                                    cwd='/workspace/main/sub', sandbox='workspace-write'))
+
+        if os.environ.get('CX_NATIVE_HISTORY') == '1':
+            home = self.home / 'resume'
+            day = home / 'sessions/2026/12/24'
+            day.mkdir(parents=True)
+            path = day / f'rollout-2026-12-24T12-00-00-{self.ONE}.jsonl'
+            stamp = '2026-12-24T12:00:00Z'
+            meta = dict(id=self.ONE, timestamp=stamp, cwd=str(self.project), originator='codex-tui',
+                        cli_version='0.180.0', source='cli', model_provider='openai')
+            message = dict(type='message', role='user', content=[dict(type='input_text', text='fixture')])
+            path.write_text(''.join(json.dumps(dict(timestamp=stamp, type=kind, payload=data)) + '\n'
+                                    for kind, data in [('session_meta', meta), ('response_item', message)]))
+            sub = self.project / 'sub'
+            roots = [sub / 'relative', self.project / 'other directory']
+            owner, mounted = self.project / 'owner', self.project / 'mounted'
+            for root in [*roots, owner, mounted]:
+                root.mkdir(parents=True)
+            (home / 'config.toml').write_text('[sandbox_workspace_write]\nwritable_roots=' + json.dumps([str(owner)]))
+            args = ['--cd', str(sub), '--add-dir', 'relative', '--add-dir', str(roots[1]), '-sworkspace-write']
+            _, state.data['flags'] = handoff.options(['--', *args], 'codex', self.project)
+            self.assertEqual(handoff.configure(driver, state, False), [])
+            async with self.codex_server(driver, home, '--add-dir', str(mounted)) as rpc:
+                resumed = await rpc(2, 'thread/resume', dict(threadId=self.ONE, excludeTurns=True, **driver.policy))
+                self.assertEqual(resumed['cwd'], str(sub))
+                self.assertCountEqual(resumed['sandbox']['writableRoots'], list(map(str, [*roots, owner, mounted])))
+
+    async def test_codex_app_server_search_and_local_provider(self):
+        state, _ = self.binding('codex', self.ONE)
+        driver = DRIVERS['codex']('cx', self.project, 'work', None, identity=self.ONE, environment={})
+        state.data['connect'] = []
+        for provider in ('ollama', 'lmstudio'):
+            args = ['--oss', '--local-provider', provider, '--search']
+            _, flags = handoff.options(['--', *args], 'codex', self.project)
+            state.data['flags'] = flags
+            self.assertEqual(handoff.configure(driver, state, False), [])
+            self.assertEqual(driver.options[-4:], ['--config', 'web_search="live"',
+                                                   '--config', 'model_provider=' + json.dumps(provider)])
+            self.assertFalse(set(args) & set(driver.options))
+            self.assertEqual(handoff.native_args(state.data['flags']), args)
+
+            if os.environ.get('CX_NATIVE_HISTORY') == '1':
+                home = self.home / provider
+                home.mkdir()
+                (home / 'config.toml').write_text('web_search="disabled"\n')
+                async with self.codex_server(driver, home) as rpc:
+                    config = await rpc(2, 'config/read', {})
+                    self.assertEqual(config['config']['web_search'], 'live')
+                    started = await rpc(3, 'thread/start', dict(ephemeral=True))
+                    self.assertEqual(started['modelProvider'], provider)
+
+        # A provider chosen interactively is recorded in the rollout header.
+        state.data['flags'] = [['--oss', None]]
+        path = self.data / 'history/codex/sessions/2026/12/24' / f'rollout-{self.ONE}.jsonl'
+        path.parent.mkdir(parents=True)
+        for identity, provider in [(self.TWO, 'ollama'), (self.ONE, 'openai'), (self.ONE, 'ollama')]:
+            path.write_text(json.dumps(dict(type='session_meta', payload=dict(id=identity, model_provider=provider))))
+            if identity == self.ONE and provider == 'ollama':
+                self.assertEqual(handoff.configure(driver, state, False), [])
+                self.assertIn('model_provider="ollama"', driver.options)
+            else:
+                with self.assertRaisesRegex(conversation.DriverError, '--oss'):
+                    handoff.configure(driver, state, False)
+        state.data['flags'] = [['--local-provider', 'ollama']]
+        self.assertEqual(handoff.configure(driver, state, False), ['--local-provider'])
+
+    async def test_codex_app_server_profile(self):
+        state, _ = self.binding('codex', self.ONE)
+        state.data['flags'] = [['--profile', 'owner']]
+        profile = self.data / 'profiles/codex/work/home/owner.config.toml'
+        driver = DRIVERS['codex']('cx', self.project, 'work', None, identity=self.ONE, environment={})
+        handoff.configure(driver, state, False)
+        self.assertNotIn('sandbox', driver.policy)
+        self.assertEqual(driver.environment['CX_CODEX_PROFILE_POLICY'], '1')
+        profile.write_text('model="chosen"\nsandbox_mode="read-only"\napproval_policy="untrusted"\n')
+        handoff.configure(driver, state, False)
+        self.assertEqual(driver.policy, dict(sandbox='read-only', approvalPolicy='untrusted'))
+        self.assertIn('model="chosen"', driver.options)
+        self.assertNotIn('--profile', driver.options)
+        if os.environ.get('CX_NATIVE_HISTORY') == '1':
+            await asyncio.to_thread(subprocess.run, [os.environ.get('CX_NATIVE_CODEX', 'codex'), *driver.options,
+                                    *driver.arguments(), '--print-startup-config'], check=True, timeout=10,
+                                    cwd=self.project, capture_output=True,
+                                    env=dict(PATH=os.environ['PATH'], HOME=str(self.home), CODEX_HOME=str(profile.parent)))
+        profile.write_text('notify=["private-command"]')
+        self.assertEqual(handoff.configure(driver, state, False), ['SSH and any remote mount', '--profile notify'])
+        self.assertNotIn('private-command', str(driver.options))
+        for content in ('[permissions]\ncustom="restricted"', None):
+            if content:
+                profile.write_text(content)
+            else:
+                profile.unlink()
+            with self.assertRaisesRegex(conversation.DriverError, '--profile'):
+                handoff.configure(driver, state, False)
+        other = self.home / 'other.toml'
+        other.write_text('sandbox_mode="danger-full-access"')
+        profile.symlink_to(other)
+        with self.assertRaisesRegex(conversation.DriverError, '--profile'):
+            handoff.configure(driver, state, False)
+
+    async def test_options_and_distinct_missing_resources(self):
+        for agent, options in [('codex', ['--config', 'model_provider="example"', '--search']),
+                               ('claude', ['--fallback-model', 'sonnet', '--disallowedTools', 'Edit', 'Write'])]:
+            _, flags = handoff.options(['--', *options, '--display-only=' + SECRET], agent, self.project)
+            self.assertEqual(handoff.native_args(flags), options)
+            self.assertIn(['missing', '--display-only'], flags)
+            self.assertNotIn(SECRET, str(flags))
+        _, flags = handoff.options(['--', '--config', 'sandbox_workspace_write.writable_roots=[123]'], 'codex', self.project)
+        self.assertIn(['unsupported', '--config sandbox_workspace_write.writable_roots'], flags)
+        state, _ = self.binding('claude', self.ONE)
+        state.data['mounts'] = [['--add-dir', str(self.project / name)] for name in ('analysis', 'reports')]
+        self.assertEqual(state.resources({})[1], ['added directory (analysis)', 'added directory (reports)'])
+
+    async def test_scratch_stream_exceeds_previous_limits(self):
+        self.assertGreaterEqual(scratch.LIMIT, 256 * 1024 * 1024)
+        self.assertGreaterEqual(scratch.FILES, 50000)
+        source, target = self.home / 'source', self.home / 'target'
+        source.mkdir()
+        target.mkdir()
+        with (source / 'large').open('wb') as output:
+            output.truncate(33 * 1024 * 1024)
+        for i in range(4097):
+            (source / str(i)).touch()
+        with scratch.snapshot(source) as archive:
+            scratch.restore(archive, target)
+        self.assertEqual(len(list(target.iterdir())), 4098)
+        self.assertEqual((target / 'large').stat().st_size, 33 * 1024 * 1024)
+
+    async def test_disconnected_ssh_still_copies_scratch_and_parks(self):
+        self.rows(dict(id=self.ONE, name='Disconnected'))
+        state, _ = self.binding('claude', self.ONE)
+        terminal = self.known(self.ONE)
+        pid, started = self.launch(conversation=self.ONE)
+        bot = await self.begin()
+
+        def stop(pid, started):
+            self.assertEqual(state.marker.read_text(), state.data['generation'])
+            state.ack.write_text(state.data['generation'])
+            self.launch(pid, started, int(time.time()), conversation=self.ONE)
+            terminal.release()
+
+        bot.end_terminal = stop
+        await self.until(lambda: bot.rows)
+        self.discord.press(bot.store.state['menu'], 'menu:open', ['claude:' + self.ONE])
+        channel = await self.until(lambda: next(iter(bot.store.state['channels']), None))
+        with mock.patch.object(handoff, 'scratch', return_value=False) as copy:
+            self.discord.write(channel, 'local')
+            await self.until(lambda: self.find(channel, 'Take over only'))
+            copy.assert_not_called()
+            self.tap(channel, 'Take over only', 'Take over')
+            await self.until(lambda: self.lines('prompts'))
+            copy.assert_called_once_with(state.archive, pid, started)
+            self.assertTrue(state.parked())
+            env = bot.talks[channel].driver.environment
+            self.assertNotIn('CX_SSH_BRIDGE_DIR', env)
+            self.assertIn('Missing: scratch files', env['CX_SSH_INSTRUCTIONS'])
+            self.assertTrue(self.find(channel, handoff.SCRATCH_WARNING))
+
+    async def test_claude_phone_and_return_validate_with_ssh_mcp(self):
+        state, bridge = self.binding('claude', self.ONE)
+        state.data['ssh']['CX_SSH_MCP'] = '1'
+        handoff.save(state.path, state.data)
+        driver = conversation.ClaudeDriver('cx', self.project, 'work', None, identity=self.ONE, environment={})
+        handoff.configure(driver, state, True)
+        bridge.phone = state
+        env = dict(CX_ACCOUNT='work', **state.data['ssh'])
+        returned = handoff.terminal_launch(bridge, bridge.launcher, env)
+        # Claude 2.1.358 accepts --permission-prompt-tool but omits it from help.
+        with tempfile.TemporaryDirectory(dir=ROOT) as folder:
+            binary = Path(folder) / 'claude'
+            binary.write_text(f'#!{sys.executable}\n' + """import json, sys
+if sys.argv[1:] == ['--help']:
+    print('''  -p, --print
+  --settings <file>
+  --mcp-config <configs...>
+  --append-system-prompt <text>
+  --system-prompt-snapshot <mode>
+  --output-format <format>
+  --input-format <format>
+  --verbose
+  --resume [id]
+  --permission-mode <mode>
+  --effort <level>
+  --add-dir <directories...>''')
+else:
+    print(json.dumps(sys.argv[1:]))
+""")
+            binary.chmod(0o755)
+            if os.getuid() == 0:
+                uid = Path(folder) / 'id'
+                uid.write_text('#!/bin/sh\necho 1000\n')
+                uid.chmod(0o755)
+            for phone, args, environment in (
+                    (True, driver.options + driver.arguments(), driver.environment),
+                    (False, returned[returned.index('--') + 1:], env)):
+                result = await asyncio.to_thread(
+                    subprocess.run, ['bash', ROOT / 'container/cx-agent', '--cx-session', '--', *args],
+                    cwd=self.project, capture_output=True, text=True, timeout=10,
+                    env=dict(environment, CX_AGENT='claude', PATH=folder + ':' + os.environ['PATH'],
+                             HOME=str(self.home), CLAUDE_CONFIG_DIR=str(self.data), CX_PROJECT_ROOT=str(self.project),
+                             CX_GUIDANCE_FILE=str(ROOT / 'container/cx-guidance.txt'), CX_SSH_SOCKET='/cx-ssh/bridge.sock'))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                native = json.loads(result.stdout)
+                self.assertIn('cx_ssh', native[native.index('--mcp-config') + 1])
+                self.assertEqual(native[native.index('--resume') + 1], self.ONE)
+                self.assertEqual(native[native.index('--permission-mode') + 1], 'plan')
+                self.assertNotIn('--dangerously-skip-permissions', native)
+                if phone:
+                    self.assertEqual(native[native.index('--permission-prompt-tool') + 1], 'stdio')
+
+    async def test_exact_terminal_survives_repeated_transfers(self):
+        self.rows(dict(id=self.ONE, name='Shared'))
+        state, bridge = self.binding('claude', self.ONE)
+        terminal = self.known(self.ONE)
+        self.launch(conversation=self.ONE)
+        bot = await self.begin()
+        def stop(pid, started):
+            self.assertEqual(state.marker.read_text(), state.data['generation'])
+            self.assertFalse(state.parked())
+            state.ack.write_text(state.data['generation'])
+            self.launch(pid, started, int(time.time()), conversation=self.ONE)
+            terminal.release()
+        bot.end_terminal = stop
+        await self.until(lambda: bot.rows)
+        self.discord.press(bot.store.state['menu'], 'menu:open', ['claude:' + self.ONE])
+        channel = await self.until(lambda: next(iter(bot.store.state['channels']), None))
+        def copy(path, pid, started):
+            if pid == os.getpid() and n == 0:
+                return False
+            path.write_bytes(b'[]')
+            return True
+        with mock.patch.object(handoff.Handoff, 'live', return_value=True), mock.patch.object(handoff, 'scratch', copy):
+            for n in range(2):
+                prompt = f'phone {n}'
+                self.discord.write(channel, prompt)
+                await self.until(lambda: self.find(channel, 'terminal stays open'))
+                self.tap(channel, 'terminal stays open', 'Take over')
+                await self.until(lambda: 'Echo: ' + prompt in self.discord.texts(channel))
+                talk = bot.talks[channel]
+                self.assertEqual(talk.driver.environment['CX_SSH_MCP'], '0')
+                self.assertIn('switched to phone', talk.driver.environment['CX_SSH_INSTRUCTIONS'])
+                if n == 0:
+                    self.assertIn('Missing: scratch files', talk.driver.environment['CX_SSH_INSTRUCTIONS'])
+                    self.assertTrue(self.find(channel, handoff.SCRATCH_WARNING))
+                await self.quiet(bot, channel)
+                self.assertTrue(await bot.release('claude', self.ONE))
+                self.assertTrue(state.archive.exists())
+                bridge.phone = state
+                env = dict(CX_ACCOUNT='work', **state.data['ssh'])
+                args = handoff.terminal_launch(bridge, bridge.launcher, env)
+                self.assertIn('switched to computer', env['CX_SSH_INSTRUCTIONS'])
+                self.assertIn('plan', args)
+                self.assertEqual(env['CX_GH_TOKEN_FILE'], str(self.home / 'gh-file'))
+                self.assertEqual(env['CX_SCRATCH_COPY'], str(state.archive))
+                if n == 0:
+                    state, bridge = self.binding('claude', self.ONE)
+                    terminal = self.known(self.ONE)
+                    self.launch(conversation=self.ONE)
+        self.assertEqual([p['prompt'] for p in self.lines('prompts')], ['phone 0', 'phone 1'])
+
+    async def test_interrupted_switch_holds_unsent_input_and_never_replays(self):
+        self.rows(dict(id=self.ONE, name='Interrupted'))
+        self.known(self.ONE).release()
+        state, _ = self.binding('claude', self.ONE)
+        bot = await self.begin()
+        await self.until(lambda: bot.rows)
+        self.discord.press(bot.store.state['menu'], 'menu:open', ['claude:' + self.ONE])
+        channel = await self.until(lambda: next(iter(bot.store.state['channels']), None))
+        self.discord.write(channel, 'one message')
+        await self.until(lambda: self.find(channel, 'SSH session is unavailable'))
+        await self.end(bot, crash=True)
+        bot = await self.begin()
+        await self.until(lambda: self.find(channel, 'Interrupted switch'))
+        self.assertFalse(self.lines('prompts'))
+        (self.home / 'refuse').touch()
+        self.tap(channel, 'SSH session is unavailable', 'Take over')
+        await self.until(lambda: self.find(channel, 'could not start'))
+        self.assertEqual(next(iter(bot.talks[channel].pending.values()))['state'], 'held')
+        self.assertFalse(self.lines('prompts'))
+        (self.home / 'refuse').unlink()
+        self.tap(channel, 'could not start', 'Try again')
+        await self.until(lambda: self.lines('prompts'))
+        await self.quiet(bot, channel)
+        self.assertEqual([p['prompt'] for p in self.lines('prompts')], ['one message'])
+
+    async def test_closed_connection_needs_a_choice_before_sending(self):
+        self.rows(dict(id=self.ONE, name='Disconnected'))
+        self.known(self.ONE).release()
+        state, _ = self.binding('claude', self.ONE)
+        bot = await self.begin()
+        await self.until(lambda: bot.rows)
+        self.discord.press(bot.store.state['menu'], 'menu:open', ['claude:' + self.ONE])
+        channel = await self.until(lambda: next(iter(bot.store.state['channels']), None))
+        self.discord.write(channel, 'unsent')
+        await self.until(lambda: self.find(channel, 'SSH session is unavailable'))
+        self.assertFalse(self.lines('prompts'))
+        self.tap(channel, 'SSH session is unavailable', 'Leave it')
+        await self.until(lambda: not bot.talks[channel].pending)
+        old = bot.talks[channel].record['choice']['token']
+        self.discord.write(channel, 'local only')
+        await self.until(lambda: bot.talks[channel].record['choice']['token'] != old)
+        self.discord.press(channel, 'without:' + channel + ':' + old)
+        await self.until(lambda: len([m for m in self.discord.messages[channel] if 'Take over only' in m.get('content', '')]) >= 3)
+        self.assertFalse(self.lines('prompts'))
+        token = bot.talks[channel].record['choice']['token']
+        self.discord.press(channel, 'without:' + channel + ':' + token)
+        await self.until(lambda: self.lines('prompts'))
+        self.assertNotIn('CX_SSH_BRIDGE_DIR', bot.talks[channel].driver.environment)
+        self.assertEqual([p['prompt'] for p in self.lines('prompts')], ['local only'])
+
+    async def test_launch_limits_and_host_only_resources(self):
+        for agent in ('codex', 'claude'):
+            state, _ = self.binding(agent, self.ONE)
+            history = self.data / 'history' / agent
+            path = (history / 'sessions/2026/12/24' / f'rollout-{self.ONE}.jsonl' if agent == 'codex'
+                    else history / 'projects/-workspace' / f'{self.ONE}.jsonl')
+            path.parent.mkdir(parents=True)
+            values = dict(model='chosen', effort='high', approval_policy='never', sandbox_policy=dict(type='danger-full-access'),
+                          permissionMode='acceptEdits', ssh='other', token='/other', mounts=['/etc'])
+            path.write_text(json.dumps(dict(type='turn_context', sessionId=self.ONE, payload=values, **values)))
+            driver = DRIVERS[agent]('cx', self.project, 'work', None, identity=self.ONE, environment={})
+            self.assertEqual(handoff.configure(driver, state, True), [])
+            self.assertEqual(driver.environment['CX_SSH_HOST'], 'fixture')
+            self.assertEqual(driver.environment['CX_SSH_MOUNT_MODE'], 'ro')
+            self.assertNotIn(SECRET, state.path.read_text() + state.command() + str(driver.options))
+            self.assertNotIn('gh-file', state.command())
+            self.assertIn('--no-ssh-mcp', state.command())
+            self.assertIn(str(self.project / 'file'), driver.extra)
+            self.assertIn('high', str(driver.options))
+            if agent == 'codex':
+                self.assertEqual(driver.policy, dict(sandbox='read-only', approvalPolicy='untrusted', model='chosen'))
+                self.assertIn('model_reasoning_summary="auto"', driver.options)
+                self.assertNotIn('--profile', driver.options)
+                self.assertIn('features.test=true', driver.options)
+            else:
+                self.assertIn('plan', driver.options)
+                self.assertIn('chosen', driver.options)
+            (self.home / 'gh-file').unlink()
+            (self.project / 'file').unlink()
+            self.assertCountEqual(handoff.configure(driver, state, True), ['added file (file)', 'GitHub token file'])
+            driver.identity = self.TWO
+            with self.assertRaises(conversation.DriverError):
+                handoff.configure(driver, state, True)
+
+    async def test_scratch_is_bounded_and_never_follows_links(self):
+        source, target = self.home / 'source', self.home / 'target'
+        target.mkdir()
+        (source / 'dir').mkdir(parents=True)
+        (source / 'dir' / 'work').write_text('safe')
+        (source / 'outside').symlink_to(self.home)
+        (source / 'alias').symlink_to(source / 'dir' / 'work')
+        with scratch.snapshot(source) as raw:
+            scratch.restore(raw, target)
+        self.assertEqual((target / 'dir' / 'work').read_text(), 'safe')
+        self.assertFalse((target / 'alias').exists())
+        self.assertFalse((target / 'outside').exists())
+        with self.assertRaises(ValueError):
+            scratch.restore(scratch.HEADER.pack(10, 0) + b'../outside', target)
+        with mock.patch.object(scratch, 'LIMIT', 1), self.assertRaises(ValueError):
+            scratch.snapshot(source)
+
     async def test_new_terminal_conversations_find_their_project(self):
         now = time.time()
         self.launch(1001, int(now - 5000), int(now - 4000))
@@ -1680,7 +2496,7 @@ class Commands(Case):
         (program / 'bin').mkdir(parents=True)
         for file in (ROOT / 'bin').glob('cx*discord*.py'):
             (program / 'bin' / file.name).write_bytes(file.read_bytes())
-        for name in ('cx_conversation.py', 'cx_workflows.py'):
+        for name in ('cx_conversation.py', 'cx_workflows.py', 'cx_handoff.py', 'cx_scratch.py', 'cx_agent.py'):
             (program / 'bin' / name).write_bytes((ROOT / 'bin' / name).read_bytes())
         (program / 'bin' / 'cx').write_text(f'#!/bin/sh\nexec {sys.executable} {ROOT}/tests/fixtures/discord-cx.py "$@"\n')
         (program / 'bin' / 'cx').chmod(0o755)

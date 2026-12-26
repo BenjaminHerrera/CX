@@ -693,8 +693,22 @@ def logs(where, arguments, data_home):
 
 def release(where, arguments, data_home):
     """Used by the launcher before a terminal opens a conversation."""
-    state = call(where, 'release', timeout=40, agent=arguments[0], id=arguments[1])
-    return 0 if state and state.get('ok') else 1
+    # Check in this helper so scanning history cannot block the SSH event loop.
+    # A parked terminal supplies the project and account of its exact launch.
+    if len(arguments) == 4 and arguments[0] == 'codex':
+        from cx_handoff import Handoff, UnsupportedApproval, check_terminal_policy
+        try:
+            check_terminal_policy(Handoff(Path(data_home), *arguments).flags())
+        except UnsupportedApproval:
+            return 4
+        except (OSError, ValueError):
+            return 1
+    state = call(where, 'release', timeout=130, agent=arguments[0], id=arguments[1])
+    # A parked terminal can recover after a bot crash only when the
+    # service is absent and no process still holds the conversation lock.
+    if state is None:
+        return 3
+    return 0 if state.get('ok') else 1
 
 
 def main(arguments):
