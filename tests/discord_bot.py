@@ -2163,6 +2163,37 @@ else:
                                timestamp=module.datetime.datetime.now(module.datetime.timezone.utc).isoformat(),
                                message=dict(role=role, content=content, stop_reason=stop))) + '\n'
 
+    async def test_earlier_skips_windows_of_tool_output(self):
+        bot = await self.begin()
+        channel, path, _ = await self.computer_channel(bot, 'claude', self.ONE)
+        tool = [dict(type='tool_result', content='hidden' + 'x' * 1024**2)]
+        path.write_text(self.claude_record('p', 'original prompt') +
+                        ''.join(self.claude_record(i, tool) for i in range(6)) +
+                        self.claude_record('a', 'final reply', 'assistant'))
+        await bot.look_for_work()
+        self.assertNotIn('original prompt', str(self.discord.texts(channel)))
+        self.tap(channel, 'Continued on your computer', 'Load earlier')
+        await self.until(lambda: 'original prompt' in str(self.discord.texts(channel)))
+        self.assertNotIn('hidden', str(self.discord.texts(channel)))
+
+    async def test_computer_activity_edits_once_a_minute(self):
+        bot = await self.begin()
+        channel, path, _ = await self.computer_channel(bot, 'claude', self.ONE)
+        start = int(time.time())
+        with mock.patch.object(bot, 'edit', wraps=bot.edit) as edit:
+            for i in range(4):
+                with path.open('a') as stream:
+                    stream.write(self.claude_record(i, f'prompt {i}'))
+                os.utime(path, (start + 5*i, start + 5*i))
+                await bot.look_for_work()
+            self.assertEqual(edit.await_count, 1)
+            card = self.find(channel, 'Last activity')
+            self.assertIn(f'<t:{start + 5}:R>', card['content'])
+            bot.store.state['channels'][channel]['computer']['edited'] -= 61
+            await bot.look_for_work()
+            self.assertEqual(edit.await_count, 2)
+            self.assertIn(f'<t:{start + 15}:R>', card['content'])
+
     async def test_large_tool_append_preserves_surrounding_messages(self):
         bot = await self.begin()
         channel, path, _ = await self.computer_channel(bot, 'claude', self.ONE)
@@ -2313,6 +2344,36 @@ else:
         self.assertLess(words.index('desk prompt'), words.index('desk reply'))
         self.assertEqual([p['prompt'] for p in self.lines('prompts')], ['from the phone'])
 
+    def codex_item(self, kind, key, words, **extra):
+        content = dict(type='text', text=words, text_elements=[]) if kind == 'UserMessage' else dict(type='Text', text=words)
+        item = dict(type=kind, id=key, content=[content], **extra)
+        return json.dumps(dict(timestamp=module.datetime.datetime.now(module.datetime.timezone.utc).isoformat(),
+                               type='event_msg', payload=dict(type='item_completed', thread_id=self.TWO,
+                                                              turn_id='turn', item=item))) + '\n'
+
+    def codex_ask(self):
+        args = json.dumps(dict(questions=[dict(title='Proceed?', options=['Mango', 'Plum'])]))
+        return ''.join(json.dumps(dict(type='response_item', timestamp=module.datetime.datetime.now(
+            module.datetime.timezone.utc).isoformat(), payload=payload)) + '\n' for payload in (
+                dict(type='function_call', name='request_user_input_async', call_id='ask', arguments=args),
+                dict(type='function_call_output', call_id='ask', output='{"accepted":true}')))
+
+    async def test_codex_question_ends_with_user_message_or_turn(self):
+        bot = await self.begin()
+        channel, path, _ = await self.computer_channel(bot, 'codex', self.TWO)
+        header = json.dumps(dict(type='session_meta', payload=dict(id=self.TWO))) + '\n'
+        path.write_text(header + self.codex_ask())
+        await bot.look_for_work()
+        with path.open('a') as stream:
+            stream.write(self.codex_item('AgentMessage', 'ask', 'Proceed?'))
+        await bot.look_for_work()
+        self.assertEqual(str(self.discord.texts(channel)).count('Proceed?'), 1)
+        for answer in (self.codex_item('UserMessage', 'answer', 'Mango'),
+                       json.dumps(dict(type='event_msg', timestamp='2026-12-26T08:26:06Z',
+                                       payload=dict(type='task_complete'))) + '\n'):
+            path.write_text(header + self.codex_ask() + answer)
+            self.assertFalse(module.terminal_page(self.data, 'codex', self.TWO)['questions'])
+
     async def test_follow_codex_shared_turn_time_outage_and_earlier(self):
         bot = await self.begin()
         channel, path, terminal = await self.computer_channel(bot, 'codex', self.TWO)
@@ -2321,14 +2382,19 @@ else:
 
         def line(kind, **payload):
             return json.dumps(dict(timestamp=stamp, type=kind, payload=payload)) + '\n'
-        path.write_text(line('session_meta', id=self.ONE) + line('event_msg', type='user_message', message='hidden'))
+        path.write_text(line('session_meta', id=self.ONE) + self.codex_item('UserMessage', 'u', 'hidden'))
         await bot.look_for_work()
         self.assertNotIn('hidden', str(self.discord.texts(channel)))
         path.write_text(line('session_meta', id=self.TWO) + line('event_msg', type='agent_message_delta', message='hidden') +
-                        line('event_msg', type='agent_message', isPartial=True, message='hidden') +
+                        self.codex_item('AgentMessage', 'bad', 'hidden', isPartial=True) +
+                        self.codex_item('AgentMessage', 'bad2', 'hidden').replace(self.TWO, self.ONE) +
+                        line('response_item', type='message', role='user', content=[dict(type='input_text', text='hidden')]) +
+                        ''.join(self.codex_item('UserMessage', str(i), f'prompt {i}.') for i in range(25)) +
+                        self.codex_item('AgentMessage', 'note', 'checking', phase='commentary') +
+                        self.codex_item('CommandExecution', 'cmd', 'hidden') +
+                        self.codex_item('Reasoning', 'reason', 'hidden') +
                         line('response_item', type='function_call_output', output='hidden') +
-                        ''.join(line('event_msg', type='user_message', message=f'prompt {i}.') for i in range(25)) +
-                        line('event_msg', type='agent_message', message='answer')[:-1])
+                        self.codex_item('AgentMessage', 'final', 'answer', phase='final_answer')[:-1])
         await bot.look_for_work()
         self.assertNotIn('answer', str(self.discord.texts(channel)))
         self.assertNotIn('prompt 4.', str(self.discord.texts(channel)))
@@ -2338,8 +2404,7 @@ else:
             await bot.look_for_work()
         self.assertEqual(self.lines('history'), before)
         with path.open('a') as stream:
-            stream.write('\n' + line('response_item', type='function_call', name='request_user_input', call_id='id',
-                                     arguments=json.dumps(dict(questions=[dict(question='Proceed?')]))))
+            stream.write('\n' + self.codex_ask() + self.codex_item('AgentMessage', 'ask', 'Proceed?'))
         original = bot.post
         async def lost(*args, **kwargs):
             message = await original(*args, **kwargs)
@@ -2352,6 +2417,15 @@ else:
         await self.end(bot, crash=True)
         bot = await self.begin()
         await bot.look_for_work()
+        card = self.find(channel, 'Proceed?')
+        self.assertFalse(card['flags'] & module.SILENT)
+        for word in ('Mango', 'Plum', 'Take over'):
+            self.assertIn(word, card['content'])
+        live = '\n'.join(self.discord.texts(channel))
+        self.assertNotIn('hidden', live)
+        self.assertLess(live.index('prompt 24.'), live.index('checking'))
+        self.assertLess(live.index('checking'), live.index('answer'))
+        self.assertEqual(live.count('answer'), 1)
         self.discord.press(channel, earlier)
         await self.until(lambda: 'prompt 0.' in str(self.discord.texts(channel)))
         launch = next(item for item in conversation.launches(self.data / 'conversations') if item['conversation'] == self.TWO)
@@ -2359,6 +2433,8 @@ else:
         terminal.release()
         (self.home / 'messages.json').write_text(json.dumps([
             dict(id='generated', role='user', text='prompt 24.', at=at),
+            dict(id='note', role='assistant', text='checking', at=at),
+            dict(id='ask', role='assistant', text='Proceed?', at=at),
             dict(id='one', role='assistant', text='answer', at=at),
             dict(id='two', role='assistant', text='answer', at=at)]))
         await bot.look_for_work()
@@ -2366,6 +2442,7 @@ else:
         self.assertNotIn('hidden', words)
         self.assertEqual(words.count('answer'), 2, words)
         self.assertEqual(words.count('Proceed?'), 1)
+        self.assertEqual(words.count('checking'), 1)
         for i in range(25):
             self.assertEqual(words.count(f'prompt {i}.'), 1, words)
 
@@ -2377,7 +2454,7 @@ else:
         huge.write_text('x' * (module.WINDOW * 2) + '\n' + json.dumps(dict(type='user', uuid='q', sessionId=self.ONE,
                          timestamp=stamp, message=dict(content='large history'))) + '\n')
         small.write_text(json.dumps(dict(type='session_meta', payload=dict(id=self.TWO))) + '\n' +
-                         json.dumps(dict(type='event_msg', timestamp=stamp, payload=dict(type='user_message', message='small history'))) + '\n')
+                         self.codex_item('UserMessage', 'p', 'small history'))
         projects = bot.config.pop('projects')
         with mock.patch.object(module, 'terminal_page') as read:
             await bot.look_for_work()

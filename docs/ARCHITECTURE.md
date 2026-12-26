@@ -380,9 +380,13 @@ read covers at most the last 4 MiB plus the Codex header. Later reads start at
 the last complete line and process appends in order, skipping records over
 4 MiB in bounded chunks. This path starts no container and writes no history.
 
-The reader accepts finished Claude messages and Codex user and agent message
-events. It ignores partial lines, deltas and tool output. It checks question
-calls against recorded results, redacts text before queuing it and sends no
+The reader accepts finished Claude messages and Codex `item_completed` events
+for `UserMessage` and `AgentMessage`. It ignores raw model messages, partial
+lines, deltas and tool output. Codex acknowledges `request_user_input_async`
+before the answer. The reader matches the question to its agent message by
+call ID and waits for a user message or turn boundary to mark it resolved.
+The bot updates the activity time at most once a minute per channel.
+It redacts text before queuing it and sends no
 answer controls. Only a newly recorded open question can notify. Before
 retrying an alert the bot checks for a recorded answer or a closed session.
 The private channel state keeps the activity post ID, file position, message and question

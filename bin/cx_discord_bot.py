@@ -133,21 +133,27 @@ def terminal_page(home, agent, identity, previous=None, before=None):
         end = info.st_size if before is None else min(before, info.st_size)
         append = previous and previous['stamp'][:2] == stamp[:2] and previous['stamp'][2] < end
         start = previous['offset'] if append else max(0, end - WINDOW)
-        if start and not append:
-            # Start on a line boundary. An earlier page can land entirely
-            # inside a large tool result, so step back past it if necessary.
-            boundary = end
-            while start:
-                stream.seek(start - 1)
-                prefix = stream.readline(boundary - start + 1)
-                if prefix.endswith(b'\n') and (not before or stream.tell() < end):
-                    start = stream.tell()
-                    break
-                if not before:
-                    return None
-                boundary, start = start, max(0, start - WINDOW)
-        stream.seek(start)
-        return read_terminal_rows(stream, agent, identity, start, end, stamp, bool(append))
+        while True:
+            if start and not append:
+                # Start on a line boundary. An earlier page can land entirely
+                # inside a large tool result, so step back past it if necessary.
+                boundary = end
+                while start:
+                    stream.seek(start - 1)
+                    prefix = stream.readline(boundary - start + 1)
+                    if prefix.endswith(b'\n') and (not before or stream.tell() < end):
+                        start = stream.tell()
+                        break
+                    if not before:
+                        return None
+                    boundary, start = start, max(0, start - WINDOW)
+            stream.seek(start)
+            page = read_terminal_rows(stream, agent, identity, start, end, stamp, bool(append))
+            if not before or not start or not page or page['rows']:
+                return page
+            # An entire window may contain only tool results. Continue from
+            # its first complete line, preserving the byte anchor for paging.
+            end, start = start, max(0, start - WINDOW)
 
 
 def read_terminal_rows(stream, agent, identity, start, end, stamp, append):
@@ -208,23 +214,46 @@ def read_terminal_rows(stream, agent, identity, start, end, stamp, append):
             if entry.get('sessionId', identity) != identity:
                 continue
             event = payload.get('type')
-            if kind == 'response_item' and event == 'function_call' and payload.get('name') == 'request_user_input' and payload.get('call_id'):
+            if (kind == 'response_item' and event == 'function_call' and payload.get('call_id')
+                    and payload.get('name') in ('request_user_input', 'request_user_input_async')):
                 args = payload.get('arguments')
                 if isinstance(args, str):
                     questions[str(payload['call_id'])] = native_line(args).get('questions')
             if kind == 'response_item' and event == 'function_call_output':
-                questions.pop(str(payload.get('call_id')), None)
-                resolved.add(digest(payload.get('call_id')))
-            if kind == 'event_msg' and event in ('task_complete', 'turn_aborted', 'task_started'):
+                output = payload.get('output')
+                result = native_line(output) if isinstance(output, str) else output
+                # An asynchronous call returns a receipt before the user answers.
+                if not isinstance(result, dict) or result.get('accepted') is not True:
+                    questions.pop(str(payload.get('call_id')), None)
+                    resolved.add(digest(payload.get('call_id')))
+            if kind != 'event_msg':
+                continue
+            if event in ('task_complete', 'turn_complete', 'turn_aborted', 'task_started', 'turn_started'):
                 questions.clear()
                 reset = True
-            # These are the completed events behind userMessage/agentMessage.
-            # A rollout can also contain deltas, raw model input and tool output.
-            if kind != 'event_msg' or event not in ('user_message', 'agent_message'):
+            # Only completed spoken items. Raw response_item messages can
+            # repeat these and include model-only environment information.
+            if event == 'item_completed':
+                item = payload.get('item')
+                if (payload.get('thread_id') != identity or not isinstance(item, dict)
+                        or item.get('type') not in ('UserMessage', 'AgentMessage')
+                        or not isinstance(item.get('id'), str) or not item['id']
+                        or item.get('partial') or item.get('isPartial') or item.get('status', 'completed') != 'completed'
+                        or not isinstance(item.get('content'), list)):
+                    continue
+                role = 'user' if item['type'] == 'UserMessage' else 'assistant'
+                key = item['id']
+                words = '\n\n'.join(part['text'] for part in item['content'] if isinstance(part, dict)
+                                    and part.get('type') in ('text', 'Text') and isinstance(part.get('text'), str))
+            elif event in ('user_message', 'agent_message'):
+                role = 'user' if event == 'user_message' else 'assistant'
+                words = payload.get('message')
+                key = payload.get('id') or digest(position, role, at, words)
+            else:
                 continue
-            role = 'user' if event == 'user_message' else 'assistant'
-            words = payload.get('message')
-            key = payload.get('id') or digest(position, role, at, words)
+            if role == 'user':
+                questions.clear()
+                reset = True
         if isinstance(words, str) and words.strip():
             rows.append(dict(id=str(key), role=role, text=words.strip(), at=at, position=position))
     return dict(rows=list(rows)[-20:], more=len(rows) > 20 or bool(start and not append), appended=bool(append),
@@ -1723,13 +1752,15 @@ class Bot:
         card = record.get('computer')
         if (not card and at is None) or (card and card['at'] == at):
             return
+        if card and at is not None and time.time() - card.get('edited', 0) < 60:
+            return
         words = f'💻 **Open on your computer** · Last activity <t:{at}:R>' if at is not None else '💻 Computer session ended.'
         if card:
             updated = await self.edit(channel, card['message'], words)
             if not updated or at is None:
                 record.pop('computer')
             else:
-                card['at'] = at
+                card.update(at=at, edited=time.time())
             self.store.save()
         if at is not None and 'computer' not in record:
             record['copies'] = [dict(content=words, activity=at)]
@@ -1744,7 +1775,10 @@ class Bot:
             return
         await self.drain_computer(channel, record, page, live=True)
         if not page:
-            if owner == 'active' and 'computer' not in record:
+            if 'computer' in record and 'tail' in record:
+                # Flush a throttled update even if the file has gone quiet.
+                await self.computer_status(channel, record, int(record['tail']['stamp'][3] / 1e9))
+            elif owner == 'active' and 'computer' not in record:
                 opened = ConversationFile(self.data_home, record['agent'], record['id']).read().get('opened')
                 await self.computer_status(channel, record, int(opened or record['used']))
             return
@@ -1757,10 +1791,35 @@ class Bot:
         copies = []
         seen = record.setdefault('mirrored', [])
         known = {key[0] for key in seen + record.get('checkpoint', [])}
+        notified = record.setdefault('notified', [])
+        alerts = []
+        for call, questions in page['questions'].items():
+            if not isinstance(questions, list):
+                continue
+            for index, question in enumerate(questions):
+                key = digest(call, index)
+                if key in notified or not isinstance(question, dict):
+                    continue
+                words = question.get('question') or question.get('title')
+                if not isinstance(words, str) or not words.strip():
+                    continue
+                options = question.get('options')
+                if isinstance(options, list):
+                    words += ''.join('\n• ' + option for option in options if isinstance(option, str))
+                alerts.append(dict(question=digest(call), content='❓ **Your assistant is waiting**\n' +
+                                   text.escape(redact(words, self.secrets))[:1600] +
+                                   '\nAnswer on your computer, or send a message here and choose **Take over**.'))
+                notified.append(key)
         rows = []
         for item in page['rows']:
             if (page['appended'] or item['at'] >= since) and item['id'] not in known:
-                rows.append(item)
+                # Codex also records the question as an AgentMessage with
+                # the call ID, sometimes in a later poll. Keep its saved
+                # history fingerprint but display only the alert.
+                if record['agent'] == 'codex' and item['role'] == 'assistant' and digest(item['id'], 0) in notified:
+                    seen.append(self.message_key(item))
+                else:
+                    rows.append(item)
                 known.add(item['id'])
         if rows:
             if page['more']:
@@ -1768,19 +1827,8 @@ class Bot:
                                    components=self.earlier(page)))
             copies.extend(dict(embeds=[box]) for box in self.boxes(rows))
             seen.extend(self.message_key(item) for item in rows)
-            del seen[:-50]
-        notified = record.setdefault('notified', [])
-        for call, questions in page['questions'].items():
-            if not isinstance(questions, list):
-                continue
-            for index, question in enumerate(questions):
-                key = digest(call, index)
-                words = question.get('question') if isinstance(question, dict) else None
-                if key not in notified and isinstance(words, str) and words.strip():
-                    copies.append(dict(question=digest(call), content='❓ **Your assistant is waiting**\n' +
-                                       text.escape(redact(words, self.secrets))[:1600] +
-                                       '\nAnswer on your computer, or send a message here and choose **Take over**.'))
-                    notified.append(key)
+        del seen[:-50]
+        copies.extend(alerts)
         del notified[:-100]
         record.update(tail=dict(stamp=page['stamp'], offset=page['offset']), used=max(record.get('used', 0), changed))
         if copies:
