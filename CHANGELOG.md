@@ -11,6 +11,8 @@
 - Switch a Claude Code or Codex conversation to Discord and press **Enter**
   in the original terminal to take it back. Keep the terminal open to retain
   SSH, its mounted folder, allocation and remote command IDs.
+  A new computer command can add folders and files alongside saved mounts
+  for both devices.
 - CX carries supported settings, permission limits and up to 256 MiB of scratch
   files. Codex keeps the selected working directory, additional writable
   directories, live web search and local provider selection.

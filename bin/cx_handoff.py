@@ -619,6 +619,12 @@ def terminal_launch(bridge, args, env):
             args += [arg for pair in mounts for arg in pair] + ['--'] + overrides + native
             args += ['resume' if agent == 'codex' else '--resume', identity]
     if old and (bridge.phone or old.get('phone')):
+        # Only a new host command can add mounts. Enter reuses the original
+        # launcher, whose relative paths may now point to different targets.
+        if not bridge.phone:
+            for mount in mounts:
+                if mount not in old['mounts']:
+                    old['mounts'].append(mount)
         mounts = old['mounts']
         token = old['token']
         launch_flags, profile, omitted = state.return_flags(flags)

@@ -1503,6 +1503,37 @@ class Handover(Case):
         with self.assertRaisesRegex(ValueError, 'profile'):
             handoff.terminal_launch(bridge, bridge.launcher, dict(CX_ACCOUNT='work'))
 
+    async def test_return_mounts_survive_next_takeover(self):
+        folder, file = self.home / 'extra', self.home / 'notes'
+        folder.mkdir()
+        file.touch()
+        for agent, resume in [('claude', '--resume'), ('codex', 'resume')]:
+            with self.subTest(agent=agent):
+                state, bridge = self.binding(agent, self.ONE)
+                state.data.update(flags=[], phone=True)
+                handoff.save(state.path, state.data)
+                bridge.launcher = ['cx', str(self.project), '--add-file', 'file', '--add-dir=' + str(folder),
+                                   '--add-file', str(file), '--', resume, self.ONE]
+                env = dict(CX_ACCOUNT='work')
+                args = handoff.terminal_launch(bridge, bridge.launcher, env)
+                expected = ['--add-file', str(self.project / 'file'), '--add-dir', str(self.project),
+                            '--add-dir', str(folder), '--add-file', str(file)]
+                self.assertEqual(args[args.index('--account') + 2:args.index('--')], expected)
+                state.data = json.loads(Path(env['CX_HANDOFF_CANDIDATE']).read_text())
+                driver = DRIVERS[agent]('cx', self.project, 'work', None, identity=self.ONE, environment={})
+                handoff.configure(driver, state, False)
+                self.assertEqual(driver.extra, expected)
+
+    async def test_parked_return_does_not_follow_replaced_mount(self):
+        state, bridge = self.binding('claude', self.ONE)
+        bridge.phone = state
+        file = self.project / 'file'
+        file.unlink()
+        file.symlink_to(self.home / 'gh-file')
+        args = handoff.terminal_launch(bridge, bridge.launcher, dict(CX_ACCOUNT='work'))
+        self.assertNotIn('--add-file', args)
+        self.assertIn('added file (file)', bridge.handoff_warning)
+
     async def test_return_denied_tools_survive_next_takeover(self):
         state, bridge = self.binding('claude', self.ONE)
         bridge.launcher = ['cx', str(self.project), '--', '--disallowed-tools', 'Edit', '--resume', self.ONE]
