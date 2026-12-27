@@ -145,7 +145,8 @@ class Case(unittest.IsolatedAsyncioTestCase):
         known = set(bot.store.state['channels'])
         self.discord.submit(menu, f'start:{index}', dict(prompt=prompt, title=title))
         channel = await self.until(lambda: next(iter(set(bot.store.state['channels']) - known), None))
-        await self.until(lambda: any(p['prompt'] == prompt for p in self.lines('prompts')))
+        await self.until(lambda: any(p['prompt'] == prompt and p['id'] == bot.talks[channel].record.get('id')
+                                     for p in self.lines('prompts')))
         return channel
 
     async def quiet(self, bot, channel):

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Stands in for the cx launcher and both assistants. Records every prompt."""
-import json, os, sys, threading, time, uuid
+import contextlib, fcntl, json, os, sys, threading, time, uuid
 home = os.environ['CX_TEST_HOME']
 arguments = sys.argv[1:]
 
@@ -21,6 +21,14 @@ def keep(value):
         json.dump(value, target)
     os.replace(temporary, os.path.join(home, 'rows.json'))
 
+@contextlib.contextmanager
+def editing():
+    # A menu rename and another assistant's first turn can overlap. Lock
+    # the whole update on a file that survives replacement of rows.json.
+    with open(os.path.join(home, 'rows.lock'), 'a') as lockfile:
+        fcntl.flock(lockfile, fcntl.LOCK_EX)
+        yield rows()
+
 if arguments[:2] == ['env', 'which']:
     store = os.environ.get('CX_ENV_STORE')
     print('Rule: CX_ENV_STORE' if store else 'Rule: path')
@@ -37,22 +45,24 @@ if arguments[:2] == ['workflows', 'list']:
 if arguments[:1] == ['workflows']:
     record('workflow-commands', arguments); print(json.dumps(dict(id='aaaaaaaa-0000-4000-8000-000000000001', started=True))); sys.exit()
 if arguments[:2] == ['sessions', 'menu-backend']:
-    request = json.loads(sys.stdin.readline()); record('history', request); saved = rows()
+    request = json.loads(sys.stdin.readline()); record('history', request)
     if request['op'] == 'list':
-        print(json.dumps(dict(rows=saved))); sys.exit()
+        print(json.dumps(dict(rows=rows()))); sys.exit()
     if request['op'] == 'messages':
         if os.path.exists(os.path.join(home, 'gone-' + request['id'])):
             print(json.dumps(dict(error='Session no longer exists; refresh the menu.'))); sys.exit(1)
         found = json.load(open(os.path.join(home, 'messages.json'))) if os.path.exists(os.path.join(home, 'messages.json')) else []
         end = len(found) - request.get('skip', 0); first = max(0, end - request['limit'])
         print(json.dumps(dict(more=first > 0, rows=found[first:end]))); sys.exit()
-    row = next((r for r in saved if r['id'] == request['id']), None)
-    if not row:
-        print(json.dumps(dict(error='Session no longer exists; refresh the menu.'))); sys.exit(1)
-    if request['op'] == 'rename': row['name'] = request['value']
-    if request['op'] in ('archive', 'restore'): row['archived'] = request['op'] == 'archive'
-    if request['op'] == 'remove': saved.remove(row)
-    keep(saved); print(json.dumps(dict(ok=True))); sys.exit()
+    with editing() as saved:
+        row = next((r for r in saved if r['id'] == request['id']), None)
+        if not row:
+            print(json.dumps(dict(error='Session no longer exists; refresh the menu.'))); sys.exit(1)
+        if request['op'] == 'rename': row['name'] = request['value']
+        if request['op'] in ('archive', 'restore'): row['archived'] = request['op'] == 'archive'
+        if request['op'] == 'remove': saved.remove(row)
+        keep(saved)
+    print(json.dumps(dict(ok=True))); sys.exit()
 
 project, agent, native = arguments[0], arguments[2], arguments[6:]
 if os.path.exists(os.path.join(home, 'slow-start')):
@@ -64,9 +74,9 @@ def send(value):
     with lock:
         print(json.dumps(value), flush=True)
 def save(identity):
-    saved = rows()
-    if not any(r['id'] == identity for r in saved):
-        saved.append(dict(agent=agent, id=identity, name=f'Untitled Session [{identity[:8]}]', project='/workspace', updated=time.time(), archived=False)); keep(saved)
+    with editing() as saved:
+        if not any(r['id'] == identity for r in saved):
+            saved.append(dict(agent=agent, id=identity, name=f'Untitled Session [{identity[:8]}]', project='/workspace', updated=time.time(), archived=False)); keep(saved)
 stopped = threading.Event()
 waiting = {}
 
