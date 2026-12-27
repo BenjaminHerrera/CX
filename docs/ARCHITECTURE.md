@@ -378,10 +378,8 @@ directory can still identify a workflow worktree by its UUID under the
 default or configured workflow root.
 The bot checks the Codex rollout header or the first Claude record with a
 working directory within 50 lines, with a 4 MiB limit per file. For Codex,
-the session UUID precedes any optional rollout UUID suffix. The bot streams
-compressed headers through the host’s `libzstd.so.1`, limiting both input and
-output to 4 MiB. If decoding is unavailable, the header supplies no evidence.
-Launch source
+the session UUID precedes any optional rollout UUID suffix. The bot does not
+read compressed rollouts, so they supply no evidence. Launch source
 and entrypoint alone leave the conversation ordinary. Discord requests one
 history listing and uses the same title and creation time lookup as the
 terminal menu. For Claude, that lookup scans the full transcript so it can
