@@ -1225,7 +1225,7 @@ class Bot:
         A nonce protects a repeated post for a few minutes. After a longer
         outage the channel itself shows whether the first attempt arrived.
         """
-        began, delay, errors, failed = time.time(), self.rest.pause, None, False
+        began, delay, errors, failed, back = time.time(), self.rest.pause, None, False, False
         while True:
             try:
                 if delivered and failed and time.time() - began > NONCE_VALID:
@@ -1238,8 +1238,13 @@ class Bot:
                     raise  # Discord understood the request and refuses it.
                 failed = True
                 errors = (errors or time.time()) if isinstance(error, DiscordError) else None
-                if errors and time.time() - errors > STUCK and await self.reachable():
-                    raise  # Discord works. Only this request fails, and others wait behind it.
+                if errors and time.time() - errors > STUCK:
+                    # The outage can end during this look. Only a request that fails
+                    # again afterwards is refused, and others wait behind it.
+                    works = await self.reachable()
+                    if works and back:
+                        raise
+                    back = works
                 if self.closing or not forever and time.time() - began > PATIENCE:
                     raise
                 await asyncio.sleep(error.retry_after if isinstance(error, RateLimited) else delay)
