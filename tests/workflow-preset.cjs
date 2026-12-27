@@ -450,7 +450,8 @@ if(process.env.MODE && fs.existsSync(process.env.POST)){
     thread_id=fs.readFileSync(post+'.thread','utf8');
     text=JSON.stringify({head,action:'implement',summary:'start',feedback:''});
   }else if(prompt.includes('role implementer.')){
-    if(mode==='loop' && round===2 && (!prompt.includes('F1') || !prompt.includes('failedCI')))throw Error('missing feedback');
+    if(mode==='loop' && prompt.includes('First worker only')!==(round===1))throw Error('issue feedback repeated or missed');
+    if(mode==='loop' && round===2 && (!prompt.includes('F1') || !prompt.includes('failedCI') || !prompt.includes('Check spacing')))throw Error('missing feedback');
     const file=process.env.RISK_PATH || 'out';
     if(mode==='free')fs.writeFileSync('.github/workflows/test.yml','on: push\\njobs: {}\\n');
     if(file==='auth.js') {
@@ -472,6 +473,7 @@ if(process.env.MODE && fs.existsSync(process.env.POST)){
     if(prompt.includes('Fresh reviewer')){
       const findings=mode==='loop'?[round===1?{id:'F1',status:'open',kind:'wrong-output',evidence:'expected two IDs, got one'}:
         {id:'F1',status:'fixed-with-evidence',kind:'passing-test',evidence:'two IDs printed'}]:[];
+      if(mode==='loop'&&!prompt.includes('Check spacing'))throw Error('reviewer missing feedback');
       if(mode==='loop'&&round===2&&context.ledger[0].status!=='open')throw Error('missing ledger');
       text=JSON.stringify({head,findings,summary:'results',notes:[],coverage:mode==='stall'?'incomplete':
         {full:true,check:'CI unit 1',evidence:'IDs printed on stdout'}});
@@ -756,7 +758,7 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
         waiting.brief.platform='claude';
         Object.assign(waiting.preset,{rounds:1,plan:{sources:{}}});
         const checks={required:[],successful:false};
-        const backend={publishRound:async()=>({checks}),postReview:async()=>{}};
+        const backend={publishRound:async()=>({checks,feedbackGeneration:'initial'}),postReview:async()=>{}};
         const roles=[];
         const turn=async(state,role)=>{
           roles.push(role);
@@ -792,6 +794,11 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
             /^Three consecutive failures of a required check.*decisions in workflow status/);
           assert.match(message,/Claude could not run commands.*Allow Bash in the Claude account settings.*--check/);
         }
+        checks.required=[];
+        checks.successful=false;
+        backend.publishRound=async()=>({checks,feedbackGeneration:'late feedback'});
+        assert.equal((await review()).action,'wait');
+        assert.deepEqual(roles,['reviewer','acceptance','reviewer']);
         const updated = git('commit-tree',child.base+'^{tree}','-p',child.base,'-m','Merged');
         Object.assign(child,{status:'waiting',implemented:true,checks:[{head:implementation}],accepted:{head:implementation}});
         Object.assign(child.github,{pr:100,snapshot:{state:'open',base:updated},review:{head:implementation},mergeRequest:{}});
@@ -1020,6 +1027,9 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
           execFileSync(process.execPath,[workflow,'recover',id,'--reconciled'],options);
           const recovered=readState();
           assert.equal(recovered.preset.rounds,round);
+          assert.equal(recovered.github.workerCursor,round);
+          assert.equal(state.active.feedbackEnd,round);
+          assert.equal(state.active.feedbackStart,round-1);
           assert.equal(recovered.error,null);
           if (round === 2) {
             // Simulate an older workflow that retained a stale error on resume.
@@ -1103,6 +1113,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
             assert.equal(state.issueReport.measurements.reviewer.input,rounds*5);
             const audit=fs.readFileSync(path.join(storage,id,'events.jsonl'),'utf8').trim().split('\n').map(JSON.parse);
             assert.equal(audit.filter(x=>x.purpose==='acceptance').length,mode==='free'?1:rounds-1);
+            if(scenario==='loop')assert(fs.existsSync(fixtureEnv.POST+'.transient'));
             if(mode==='loop')assert.equal(state.preset.ledger[0].status,'fixed-with-evidence');
           }
           continue;
@@ -1250,9 +1261,19 @@ async function interruptedComment() {
   const fresh = structuredClone(state);
   direct.initialize(fresh);
   await direct.postBrief(fresh,brief);
-  fresh.preset = {posted:true,rounds:1};
+  fresh.preset = {posted:true,rounds:1,ledger:[{status:'open'}]};
   fresh.github.pr = 34;
-  await direct.postReview(fresh,{head:'abc',round:1,body:'[CX reviewer] round 1\nabc\n`code`'+escapes});
+  fresh.lastFailures=[{outputFile:'/private/test.log',tail:'tests/parser.py\ntest_parser_rejects_empty\nExpected a token, got EOF\nFAIL tests/parser.py::test_parser_fails timed out\noops\nAssertionError: private assertion detail'}];
+  const quoted = {head:'abc',round:1,blocked:true,body:'[CX reviewer] round 1\nabc\n`code`'+escapes+
+    '\nF1 failing-test tests/parser.py test_parser_rejects_empty: Expected a token, got EOF (/private/test.log)\nFAIL tests/parser.py::test_parser_fails timed out\nError: oops\nReviewer observed private assertion detail\nF9 wrong-output test_index returned 3 instead of 4'};
+  await direct.postReview(fresh,quoted);
+  fresh.lastFailures=[{tail:'Another diagnostic'}];
+  await direct.postReview(fresh,quoted);
+  assert.match(posts[1],/tests\/parser.py test_parser_rejects_empty: \[see the private check output\]/);
+  assert.match(posts[1],/tests\/parser.py::test_parser_fails \[see the private check output\]/);
+  assert.match(posts[1],/Reviewer observed private assertion detail\nF9 wrong-output test_index returned 3 instead of 4/);
+  assert.doesNotMatch(posts[1],/Expected a token|private\/test.log|timed out|oops/);
+  await assert.rejects(direct.postReview(fresh,{...quoted,body:quoted.body+' changed'}),/different content/);
   fresh.plan = [{issue:44}];
   await direct.postDispatchPlan(fresh,44,'`plan`'+escapes+'\n<!-- cx-batch:fixture -->');
   assert.equal(posts.length,3);

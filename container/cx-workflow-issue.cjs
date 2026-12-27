@@ -5,7 +5,7 @@ const {createHash} = require('node:crypto');
 const path = require('node:path');
 const {parseArgs} = require('node:util');
 const {spawnSync} = require('node:child_process');
-const {createBackend, githubTransport} = require('./cx-workflow-github.cjs');
+const {createBackend, githubTransport, maintainerComment, feedbackText, feedbackLocation} = require('./cx-workflow-github.cjs');
 const {resolvePreset, requireIssueScope} = require('./cx-workflow-preset.cjs');
 
 function validateApprovals(paths) {
@@ -414,9 +414,12 @@ async function discoverIssue(args, batch = false, inherited, previous) {
   const item = await backend.api('GET', target);
   if (item.number !== issue || item.pull_request || item.state !== 'open') throw Error('Expected an open issue');
   if (item.comments > 100) throw Error('Issue exceeds 100 comments');
-  const comments = (await backend.list(target + '/comments')).map(c => ({author: c.user?.login, body: c.body}));
+  const discussion = await backend.list(target + '/comments');
+  const comments = discussion.filter(c => maintainerComment(c)).map(c => ({
+    author:c.user?.login, association:c.author_association,
+    body:feedbackText(c.body || '',feedbackLocation(repository,issue,'issue',c.id))}));
   const context = {title: item.title, body: item.body || '', comments};
-  if (comments.length !== item.comments || Buffer.byteLength(JSON.stringify(context)) > 65536)
+  if (discussion.length !== item.comments || Buffer.byteLength(JSON.stringify(context)) > 65536)
     throw Error('Issue discussion changed or exceeds 64 KiB');
   const github = {repository};
   const requiredChecks = (await backend.requirements({github, brief: {github: {requiredChecks: []}}},

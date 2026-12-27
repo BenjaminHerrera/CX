@@ -6,6 +6,79 @@ const fullSha=value=>typeof value==='string'&&/^[a-f0-9]{40}$/.test(value);
 const workNotice='**Work in progress.** Drafts are unavailable. Please wait for CX review and checks.';
 const normalizeBody=body=>(body||'').replaceAll('\r\n','\n');
 const mergeBlocked='Merge confirmed; new evidence needs review before any issue closure';
+function maintainerComment(row, writes = [], kind = 'issue') {
+  if (!['OWNER','MEMBER','COLLABORATOR'].includes(row.author_association)) return false;
+  if (/<!--\s*cx-(?:brief|review|batch|workflow):[^>]*-->/i.test(row.body || '')) return false;
+  // Issue and PR discussion IDs share a namespace. Reviews and inline
+  // comments have their own IDs, which may overlap recorded CX posts.
+  return !['issue','comment'].includes(kind) || !writes.some(w =>
+    w.commentId && w.commentId === row.id && w.outcome === 'confirmed');
+}
+
+function feedbackText(text, link, limit = 4096) {
+  if (Buffer.byteLength(text) <= limit) return text;
+  return Buffer.from(text).subarray(0,limit).toString().replace(/\ufffd$/,'') +
+    '\n[Truncated. Read the full comment at ' + link + ']';
+}
+
+function feedbackLocation(repository, number, kind, id) {
+  const anchor = kind === 'review' ? 'pullrequestreview-' : kind === 'review-comment' ? 'discussion_r' : 'issuecomment-';
+  return 'https://github.com/' + repository + (kind === 'issue' ? '/issues/' : '/pull/') + number + '#' + anchor + id;
+}
+
+function appendFeedback(g, content) {
+  const inbox = g.maintainerFeedback ||= [];
+  const delivered = Math.min(g.workerCursor || 0,g.reviewerCursor ?? Infinity);
+  const size = row => Buffer.byteLength(JSON.stringify(row)) + 1;
+  let bytes = Buffer.byteLength(JSON.stringify(inbox)) + size(content);
+  // Keep the newest context intact. Even when attribution alone no longer
+  // fits, feedbackSeen still prevents replay of the omitted versions.
+  for (let i = 0; bytes > 65536 && i < delivered; i++) {
+    const {author,at,link} = inbox[i];
+    const reference = {author,at,link};
+    bytes += size(reference) - size(inbox[i]);
+    inbox[i] = reference;
+  }
+  let remove = 0;
+  while (bytes > 65536 && remove < delivered) bytes -= size(inbox[remove++]);
+  if (bytes > 65536) throw Error('Feedback exceeds focused inbox limit; owner decision required');
+  if (remove) {
+    inbox.splice(0,remove);
+    g.workerCursor -= remove;
+    if (g.reviewerCursor !== undefined) g.reviewerCursor -= remove;
+  }
+  inbox.push(content);
+}
+
+function publicReview(body, failures) {
+  if (!failures?.length) return body;
+  const lines = body.split('\n');
+  const header = lines.splice(0,2);
+  const note = '[see the private check output]';
+  const diagnostics = new Map();
+  for (const row of failures) {
+    if (row.outputFile) diagnostics.set(row.outputFile,note);
+    for (const line of (row.tail || '').split('\n')) {
+      const text = line.trim();
+      if (!text) continue;
+      // Keep relative source references and named tests in quoted failures.
+      const references = text.match(/(?<![\w./-])(?:[\w.-]+\/)*[\w-]+(?:\.[\w-]+)+(?:[:][\w:]+)?|\btest[_A-Z][\w.]+/g) || [];
+      if (references.includes(text)) continue;
+      const replacement = [...references,note].join(' ');
+      diagnostics.set(text,replacement);
+      diagnostics.set(text.replace(/\s+/g,' '),replacement);
+    }
+  }
+  for (const [text,replacement] of [...diagnostics].sort(([a],[b])=>b.length-a.length)) {
+    for (let i = 0; i < lines.length; i++) {
+      if (!lines[i].includes(text)) continue;
+      if (lines[i].trim() === text || text.length >= 8) lines[i] = lines[i].replaceAll(text,()=>replacement);
+      else if (text.length >= 3) lines[i] = lines[i].replace(new RegExp('(?<![\\w./-])'+RegExp.escape(text)+'(?![\\w./-])','g'),()=>replacement);
+    }
+  }
+  return [...header,...lines].join('\n');
+}
+
 // Read raw URLs so user rewrite rules cannot make a different origin look authorized.
 function githubTransport(git, expected, checkPush=false) {
   const rows=git(['config','--null','--get-regexp','^(remote[.]origin[.](url|pushurl)|url[.].*[.](push)?insteadof)$'])
@@ -200,7 +273,7 @@ function rejection(method,url,{status,body}){
   const needs=[403,404].includes(status)&&permission?'; needs '+permission:'';
   return new GitHubError(message+needs+'; reconcile permissions, authentication or server state',status,body);
 }
-function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=value=>value,request=ghTransport(execute),signal,shouldStop=()=>false}){
+function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=value=>value,sanitizeFeedback=redact,request=ghTransport(execute),signal,shouldStop=()=>false}){
   let writingState;
   const grant = Symbol('batch merge grant');
   async function api(method,url,body,options={}){
@@ -369,19 +442,39 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     return {head,source,required,observations,statuses:commits,actions,successful,missing,generation:digest({source,required,observations,commits,actions})};
   }
   async function feedback(state,head){const reviews=new Map();const g=state.github,root=base(state);const sources=[];
+    let bytes = 0;
     if(g.issue)sources.push(['issue',root+'/issues/'+g.issue+'/comments']);
     if(g.pr)sources.push(['comment',root+'/issues/'+g.pr+'/comments'],['review',root+'/pulls/'+g.pr+'/reviews'],['review-comment',root+'/pulls/'+g.pr+'/comments']);
-    let bytes=0;for(const [kind,url]of sources)for(const row of await list(url)){
-      if (kind === 'issue' && g.writes.some(w => w.kind === 'issue-brief' &&
-          w.outcome === 'confirmed' && (w.commentId ? w.commentId === row.id : w.payload.hash === digest(row.body || '')))) continue;
-      if (kind === 'comment' && g.writes.some(w => w.kind === 'review-comment' &&
-          w.outcome === 'confirmed' && (w.commentId ? w.commentId === row.id : w.payload.hash === digest(row.body || '')))) continue;
+    for(const [kind,url]of sources)for(const row of await list(url)){
       if(kind==='review'&&row.user?.login&&['APPROVED','CHANGES_REQUESTED','DISMISSED'].includes(row.state))
         reviews.set(row.user.login,row);
-      const content={id:row.id,kind,at:row.updated_at||row.submitted_at||row.created_at,author:row.user?.login||null,body:redact(String(row.body||'')),state:row.state||null,commit:row.commit_id||null,path:row.path||null};
-      const key=kind+':'+row.id+':'+digest(content);if(g.feedbackSeen.includes(key))continue;
-      bytes+=Buffer.byteLength(JSON.stringify(content));if(bytes>49152||g.feedbackSeen.length>=4096)throw Error('Feedback exceeds focused inbox limit; owner decision required');
-      enqueue(state,{source:'github',target:g.repository+'#'+(kind==='issue'?g.issue:g.pr),event:kind,deliveryId:key,data:content});g.feedbackSeen.push(key);state.accepted=null;g.review=null;save(state);
+      if (!maintainerComment(row,g.writes,kind)) continue;
+      const number = kind === 'issue' ? g.issue : g.pr;
+      const link = feedbackLocation(g.repository, number, kind, row.id);
+      const at = row.updated_at || row.submitted_at || row.created_at;
+      const raw = String(row.body || '');
+      // Hash the whole original version, even if an edit only changes the omitted suffix.
+      const prefix = kind + ':' + row.id + ':';
+      const key = prefix + digest([at,raw,row.state,row.commit_id]);
+      // Reviews can revert to earlier text without a new submission time.
+      // Only the latest observation of this item suppresses delivery.
+      if (g.feedbackSeen.findLast(version => version.startsWith(prefix)) === key) continue;
+      const content = {id:row.id,kind,at,author:row.user?.login,association:row.author_association,
+        link,body:feedbackText(sanitizeFeedback(raw),link),state:row.state||null,commit:row.commit_id||null,
+        path:row.path ? sanitizeFeedback(row.path) : null,line:row.line ?? row.original_line ?? null};
+      bytes += Buffer.byteLength(JSON.stringify(content));
+      if (bytes > 48 * 1024 || g.feedbackSeen.length >= 4096)
+        throw Error('Feedback exceeds focused inbox limit; owner decision required');
+      // enqueue may persist immediately. Make the delivery and revocation
+      // visible in the very same snapshot, even across a consumer crash.
+      if (state.preset) g.reviewerCursor ??= 0;
+      appendFeedback(g,content);
+      g.feedbackSeen.push(key);
+      state.accepted=null;
+      g.review=null;
+      const deliveryId = key + ':' + g.feedbackSeen.length;
+      enqueue(state,{source:'github',target:g.repository+'#'+number,event:kind,deliveryId,data:content});
+      save(state);
     }
     const latest=[...reviews.values()];
     g.reviewStatus.approvals=latest.filter(row=>row.state==='APPROVED'&&row.commit_id===head).length;
@@ -520,19 +613,25 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
   async function postReview(state, {round, head, body}) {
     coordinator(state, 'coordinator');
     const g = state.github;
+    // Bind retries to the original review as well as its public rendering.
+    // The latest check tail can change between confirmation and recovery.
+    const reviewHash = digest(body);
     if (!state.preset?.posted || !g.pr || round !== state.preset.rounds ||
         !body.startsWith('[CX reviewer] round ' + round + '\n') ||
         Buffer.byteLength(body) > 16384 || redact(body) !== body || closingReferences(body))
       throw Error('Invalid or unsafe public review');
+    body = publicReview(body,state.lastFailures);
+    if (Buffer.byteLength(body) > 16384) throw Error('Public review exceeds size limit');
     const hash = digest(body);
     const prior = g.writes.find(w => w.kind === 'review-comment' && w.payload.round === round && w.outcome === 'confirmed');
     if (prior) {
-      if (prior.payload.hash !== hash) throw Error('Review round already posted with different content');
+      if (prior.payload.reviewHash ? prior.payload.reviewHash !== reviewHash : prior.payload.hash !== hash)
+        throw Error('Review round already posted with different content');
       return;
     }
     const pr = await findPR(state);
     if (pr?.head?.sha !== head || pr.state !== 'open') throw Error('PR changed before review');
-    await postComment(state, 'review-comment', {round, head, hash}, base(state) + '/issues/' + g.pr, body);
+    await postComment(state, 'review-comment', {round, head, hash, reviewHash}, base(state) + '/issues/' + g.pr, body);
   }
   async function reconcileIntent(state){const g=initialize(state),intent=g.intent;if(!intent)return true;let confirmed=false;
     if(['issue-brief','review-comment','dispatch-plan'].includes(intent.kind)){
@@ -772,6 +871,6 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     const issue=await api('GET',base(state)+'/issues/'+g.issue);if(issue.state==='closed')return;
     await write(state,'close-issue',{issue:g.issue,head:review.head},()=>api('PATCH',base(state)+'/issues/'+g.issue,{state:'closed'}));
   }
-  return {initialize,resumeClosure,postDispatchPlan,postBrief,publishRound,postReview,reconcile,reconcileIntent,advance,finish,api,list,requirements};
+  return {initialize,feedback,resumeClosure,postDispatchPlan,postBrief,publishRound,postReview,reconcile,reconcileIntent,advance,finish,api,list,requirements};
 }
-module.exports={matchesCheck,githubTransport,closureReview,waitFor,pendingRequirements,closingReferences,validateGitHub,createBackend,ghTransport,parseResponse,GitHubError,NoCommitsError};
+module.exports={maintainerComment,feedbackText,feedbackLocation,matchesCheck,githubTransport,closureReview,waitFor,pendingRequirements,closingReferences,validateGitHub,createBackend,ghTransport,parseResponse,GitHubError,NoCommitsError};

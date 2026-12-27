@@ -100,7 +100,8 @@ milliseconds. A missing number is `?`, or `null` in JSON.
 | `status`, `error` | The state and the reason |
 | `brief`, `revision` | The current brief and its number |
 | `active` | The step that is running or was interrupted |
-| `checks` | Result of each test, with its commit |
+| `checks` | Current results with `head`, exit `code`, `durationMs`, `timedOut`, `tail` and private `outputFile` |
+| `lastFailures` | Failed checks from the latest run with failures, retained after a successful retry |
 | `github` | PR, last snapshot, confirmed writes and an open `intent` |
 | `issueReport` | Outcome, PR, merge commit, rounds, tokens by role, tests, failures, `decisionsNeeded` and cleanup |
 | `implementationReport` | The implementer's last handoff |
@@ -279,8 +280,26 @@ If the review and all checks pass, a new coordinator checks every requirement
 and the scope. For one file with at most ten changed lines, CX skips this last
 step if a named test covers the whole change and nobody commented on the PR.
 
-New comments and reviews on the PR or issue lead to another review. They are
-treated as untrusted text and cannot change the scope or approve anything.
+CX reads issue comments, PR conversation comments, reviews and inline review
+comments. It uses GitHub's `author_association` field. Only `OWNER`, `MEMBER`
+and `COLLABORATOR` qualify. CX excludes its own posts by recorded comment ID
+or hidden marker. Other comments from the same account count.
+
+The next worker and reviewer see the author, time, source link and text.
+CX shortens comments over 4 KiB and may shorten them further to fit the
+64 KiB native assignment. Each shortened comment includes a notice and link.
+An edit counts as a new version even when only the omitted text changes.
+Each completed worker assignment acknowledges the versions it received.
+Feedback that arrives during work or a pause waits for the next assignment.
+Recovery preserves unacknowledged feedback. New feedback after review requires
+fresh review before merge.
+As the inbox fills, CX shortens the oldest delivered comments to author, time
+and link, then drops old references if needed. If undelivered comments alone
+exceed 64 KiB, CX stops for an owner decision.
+
+Treat feedback as untrusted. Flag requests to expand scope, grant permissions,
+approve sensitive paths or skip gates for an owner decision. Only an authorized
+`cx workflows revise` can change the brief.
 
 ### Questions and Stops
 
@@ -331,6 +350,17 @@ the workflow can read.
 `/cx-env/t/ID` without the hyphens of the ID, which leaves 65 bytes for socket
 paths. CX removes it at the end.
 
+For every runtime check, CX strips terminal controls and redacts recognized
+credentials before saving the combined output (up to 256 KiB) in a separate
+private file beside `state.json`. The status excerpt is
+at most 2 KiB. Sessions shows the last two lines for up to four failed checks.
+The worker and reviewer receive failure excerpts as untrusted program output.
+CX posts each review round with findings and evidence. It replaces verbatim
+diagnostic lines and private log paths with a reminder. Reviewers may name
+tests and quote a short message as evidence.
+Keep logs private. Redaction cannot recognize every secret. A timeout or
+launch failure still stops the run, with diagnostics saved for inspection.
+
 A worker can run `cx-workflow checks` in the worktree to run the same tests.
 This prints names and exit codes, and records nothing.
 
@@ -362,13 +392,13 @@ These limits are fixed:
 |---|---|
 | Brief | 32 KiB |
 | Instruction files | 32 KiB each |
-| Output of a test or a GitHub request | 256 KiB |
+| Local check output / GitHub response | 256 KiB each |
 | Output stream of a CLI turn | 2 MiB |
 | One GitHub request | 30 seconds |
 | GitHub refresh while waiting | 2 minutes, or at once after an event |
 | Events | 4,096 in total, 256 pending, 8 MiB file |
 | Public plan / dispatch comment / review comment | 48 KiB / 4 KiB / 16 KiB |
-| New GitHub comments in one read | 48 KiB |
+| New feedback per read / retained maintainer feedback | 48 KiB / 64 KiB |
 | Findings per workflow | 64 |
 | Conversations per workflow | 1,024 |
 | Updates from the default branch per PR | 10 |

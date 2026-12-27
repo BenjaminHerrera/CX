@@ -985,8 +985,11 @@ class WorkflowMenuTests(unittest.TestCase):
         self.bridge.terminal.display.resize(40, 160)
         self.menu.mode = 'workflow'
         self.menu.target = dict(kind='workflow', agent='codex', id=OTHER, name='Task', status='ready', recovery='Native worker outcome abandoned by owner (child-started, batch); Git lock: index.lock')
+        self.menu.target['checkFailures'] = ['Failed lint @ 1234567890 (1)', '  bad indent']
         self.menu.draw()
         text = '\n'.join(self.bridge.terminal.display.pane(self.menu.owner).screen.display)
+        self.assertIn('Failed lint @ 1234567890 (1)', text)
+        self.assertIn('bad indent', text)
         self.assertIn('Recovery: Native worker outcome abandoned by owner (child-started, batch); Git lock: index.lock', text)
         self.menu.target = dict(kind='workflow', agent='codex', id=OTHER, name='Task', status='ready')
         self.menu.draw()

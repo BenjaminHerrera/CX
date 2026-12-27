@@ -11,6 +11,11 @@
 - Delete a conversation with its subagents and workflows, or remove one ended
   workflow separately. CX asks before discarding unsaved work.
 - Discord warns about outdated bots, explains hidden conversations and alerts you when Claude Code asks a question in an open terminal.
+- **See why a check of a workflow failed.** `cx workflows status` and the details in
+  Sessions show its last lines, and the assistant gets them too.
+- **Guide a running workflow with comments.** Comments of owners, members and
+  collaborators on the issue or the pull request reach the assistant and the reviewer in
+  the next round. They cannot change the plan or skip a check.
 
 ### 🐛 Fixed
 

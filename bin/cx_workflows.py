@@ -98,6 +98,9 @@ def read_projections(directory, context):
                         # UI needs only IDs/counts, never native payload or caller receipt data.
                         row['parent'] = dict(threadId=parent['threadId'], pending=parent['pending'], receivedTurn=receipt['turnId'] if receipt else None)
                 row['sessions'] = projected_sessions(row.get('sessions', []), row['platform'])
+                failures = row.get('checkFailures')
+                row['checkFailures'] = [display_text(line, 242) for line in failures[:12]
+                                        if isinstance(line, str)] if isinstance(failures, list) else []
                 notice = row.get('notice')
                 if notice is not None and (not isinstance(notice, dict) or any(not isinstance(notice.get(field, ''), str) or len(notice.get(field, '')) > 240 for field in ('id', 'status', 'summary', 'delivery'))):
                     continue
@@ -138,6 +141,7 @@ def grouped(native, projections, expanded, predicate, sort_key, reverse=False, s
         header = dict(kind='workflow', batchId=batch, archived=archived, agent=agent, id=wid,
                       name=title or 'Unknown workflow '+wid[:8], project='', updated=workflow.get('updated', 0),
                       status=status, summary=workflow.get('summary', ''), recovery=workflow.get('recovery', ''),
+                      checkFailures=workflow.get('checkFailures', []),
                       sessions=workflow['sessions'], delivery=workflow.get('delivery', 'awaiting-user-interaction'),
                       parent_delivery=workflow.get('parent'), unread=workflow.get('unread', False),
                       notice=workflow.get('notice'), workflow_context=context, **common)
