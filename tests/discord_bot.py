@@ -470,14 +470,37 @@ class Outages(Case):
         bot = await self.begin()
         channel = await self.talk(bot)
         await self.quiet(bot, channel)
-        stuck, module.STUCK = module.STUCK, .2
-        self.discord.failures['.*'] = [503] * 40  # All of Discord, not only this post.
+        stuck, module.STUCK = module.STUCK, -1
+        self.discord.failures['.*'] = [503] * 47  # All of Discord, not only this post.
+        # Five tries for the post and five for each look. The outage ends during the fifth look.
         try:
             await bot.post(channel, 'after the outage', forever=True)
         finally:
             module.STUCK = stuck
         self.assertEqual(self.discord.failures['.*'], [])
         self.assertEqual(self.discord.texts(channel).count('after the outage'), 1)
+
+    async def test_an_outage_can_end_while_the_bot_looks(self):
+        bot = await self.begin()
+        stuck, module.STUCK = module.STUCK, -1
+        try:
+            for failures in (1, 9):
+                tries = []
+
+                async def attempt():
+                    tries.append(1)
+                    if len(tries) <= failures:
+                        raise net.DiscordError(503, None, 'Error')
+                    return 'posted'
+
+                if failures == 1:
+                    self.assertEqual(await bot.patiently(attempt, True), 'posted')
+                else:  # Discord works, but never takes this request.
+                    with self.assertRaises(net.DiscordError):
+                        await bot.patiently(attempt, True)
+                self.assertEqual(len(tries), 2)
+        finally:
+            module.STUCK = stuck
 
     async def test_no_second_post_without_a_look(self):
         bot = await self.begin()
@@ -580,7 +603,7 @@ class Outages(Case):
             self.discord.write(channel, 'during outage')
             self.discord.outage = True
             try:
-                await self.until(lambda: talk.finishing and not talk.driver.active)
+                await self.until(lambda: talk.finishing and not talk.refusal())
                 self.assertFalse(self.find(channel, 'Echo: during outage'))
                 self.assertTrue(await bot.release(agent, talk.driver.identity))
                 self.assertIsNone(talk.driver)
@@ -596,6 +619,7 @@ class Outages(Case):
         talk = bot.talks[channel]
         token = await self.until(lambda: bot.open_question(channel))
         card = bot.cards[token]
+        await self.until(lambda: card['message'])  # The user answers a question that is on the screen.
         editing, resume = asyncio.Event(), asyncio.Event()
         edit = bot.edit
 
