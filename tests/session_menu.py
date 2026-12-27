@@ -8,6 +8,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import Mock, patch
@@ -228,6 +229,19 @@ class MenuTests(unittest.TestCase):
         self.menu.request.assert_called_with('remove', agent=target['agent'], id=target['id'])
         self.menu.replace([]); self.menu.draw()
         self.assertIsNone(self.menu.selected())
+
+    def test_a_short_claude_cleanup_only_delays_a_start(self):
+        history = self.menu.data_home/'history/claude'
+        lock = history/'cx-delete-lock'
+        lock.mkdir(parents=True)
+        timer = threading.Timer(.4, lock.rmdir)
+        timer.start()
+        with patch.dict(os.environ, CX_AGENT='claude', CX_ACCOUNT='work'):
+            self.menu.launched()
+        timer.join()
+        self.assertEqual(json.loads(self.menu.lease.read_text())['account'], 'work')
+        self.menu.lease.unlink()
+        self.menu.lease = None
 
     def test_rename_target_and_pasted_shortcut_do_not_leak(self):
         self.menu.handle(b'r'); self.menu.handle(b'\x15')
