@@ -1395,9 +1395,9 @@ function redactEnv(text) {
   return text;
 }
 // Text the runtime stores or reports also loses token-shaped strings (the same
-// patterns the Sessions projection uses).
+// families the Sessions projection uses). Avoid matching sk- inside words like task-scheduler.
 function redactTokens(text) {
-  return redactEnv(text).replace(/(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,}|bearer\s+\S+)/gi,'[REDACTED]');
+  return redactEnv(text).replace(/(?:(?<![a-z0-9])sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,}|bearer\s+\S+)/gi,'[REDACTED]');
 }
 function redact(text) {
   return redactTokens(text).replace(/((?:api[_-]?key|access[_-]?token|password|secret)\s*[:=]\s*)\S+/gi,'$1[REDACTED]');
@@ -1407,12 +1407,19 @@ function safeOutput(value, feedback = false) {
   // Scrub before cutting the tail, including credentials spanning a cut.
   const text = require('node:util').stripVTControlCharacters(redactEnv(value))
     .replace(/\r\n?/g,'\n').replace(/\t/g,' ').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\p{Cf}]/gu,'');
+  const flag = /(--(?:[\w-]{0,40}token|password|passwd|api-key|secret)\s+).*/gi;
   const assignment = /((?:token|secret|secret[_-]?access[_-]?key|password|passwd|api[_-]?key|authorization|cookie)["']?\s*[:=]\s*)(.*)/gi;
   return redactTokens(text
     .replace(/-----BEGIN [\w ]*PRIVATE KEY-----[\s\S]*?(?:-----END [\w ]*PRIVATE KEY-----|$)/g,'[REDACTED]')
     .replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^\s/]+@/gi,'$1[REDACTED]@')
     .replace(/\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\beyJ[\w-]+\.[\w-]+\.[\w-]+/g,'[REDACTED]')
-    .replace(/(--(?:[\w-]{0,40}token|password|passwd|api-key|secret)\s+).*/gi,'$1[REDACTED]')
+    .replace(flag,(match,label,index,input) => {
+      // A reference to the option in prose can precede actual CLI arguments.
+      const rest = match.slice(label.length);
+      if (feedback && /\bthe +$/i.test(input.slice(0,index)) && /^(?:flag|option)[.,!?]?(?: |$)/i.test(rest))
+        return label + rest.replace(flag,'$1[REDACTED]');
+      return label+'[REDACTED]';
+    })
     .replace(assignment,(match,label,rest,index,input) => {
       // In maintainer prose a field name can introduce a requirement.
       // Keep scrubbing later assignments, headers and all program output.

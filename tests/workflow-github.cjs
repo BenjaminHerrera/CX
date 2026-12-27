@@ -1145,15 +1145,20 @@ await test('full-SHA checks, app identities and same-head attempts are authorita
 await test('maintainer prose about tokens and passwords survives credential filtering in both assignments',async()=>{
  const {sanitizeFeedback,prompt}=require('../container/cx-workflow');
  const {state,world,backend}=fixture({sanitizeFeedback});
- const guidance='For the parser token: reject trailing whitespace and add a regression test.\n'+
+ const guidance='Please document the --password flag and add a regression test for empty input.\n'+
+   'Please update task-scheduler.js and run task-scheduler.test.js\n'+
+   'For the parser token: reject trailing whitespace and add a regression test.\n'+
    'For the password: require at least 12 characters and add a regression test.';
  world.issue=[{id:1,author_association:'OWNER',user:{login:'owner'},created_at:'today',
-   body:guidance+' Test with password=hiddenPassword\nMy password: hidden words here\ntoken=hiddenInline\ntoken: hiddenValue\nAPI_TOKEN=hiddenAssignment\npostgres://user:hiddenDatabase@example.org/db'}];
+   body:guidance+' Test with password=hiddenPassword\n'+
+     'Test the --api-key option with --password hiddenFlag\nUse sk-hiddenCredential\n'+
+     'My password: hidden words here\ntoken=hiddenInline\ntoken: hiddenValue\nAPI_TOKEN=hiddenAssignment\npostgres://user:hiddenDatabase@example.org/db'}];
  await backend.reconcile(state);
  for(const role of ['implementer','reviewer']){
    const text=prompt(state,role,{});
    assert(text.includes(JSON.stringify(guidance).slice(1,-1)));
-   assert.doesNotMatch(text,/hiddenValue|hidden words|hiddenPassword|hiddenInline|hiddenAssignment|hiddenDatabase/);
+   assert(text.includes('Test the --api-key option with --password [REDACTED]'));
+   assert.doesNotMatch(text,/hiddenFlag|hiddenCredential|hiddenValue|hidden words|hiddenPassword|hiddenInline|hiddenAssignment|hiddenDatabase/);
  }
 });
 await test('one feedback read stops at 48 KiB across sources and resumes without losing versions',async()=>{
