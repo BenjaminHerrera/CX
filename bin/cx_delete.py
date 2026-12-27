@@ -691,23 +691,50 @@ def cleanup_records(item):
     display.unlink()
 
 
+def companions(home, key):
+    path = ConversationFile(home, *key).path
+    exists(path.parent)
+    for file in [home/'history'/key[0]/'cx-names'/(key[1]+'.json'),
+                 *(path.with_suffix(ext) for ext in ('.handoff', '.park', '.parked')),
+                 *path.parent.glob(path.stem+'.*.scratch'), path, path.with_suffix('.deleting')]:
+        if exists(file):
+            require(file.is_file(), 'Unsafe conversation metadata')
+            yield file
+
+
 def metadata(home, conversations, stack, idle_discord):
     files = {}
     exists(home/'conversations')
     active = {(row['agent'], row['conversation']) for row in launches(home/'conversations') if row['running']}
     for key in conversations:
         require(key not in active, 'This conversation is open in a terminal. Close it first.')
-        files[key] = []
         path = ConversationFile(home, *key).path
         if exists(path) and key not in idle_discord:
             lock(path, stack)
-        for file in [path, home/'history'/key[0]/'cx-names'/(key[1]+'.json'),
-                     *(path.with_suffix(ext) for ext in ('.handoff', '.park', '.parked')),
-                     *path.parent.glob(path.stem+'.*.scratch')]:
-            if exists(file):
-                require(file.is_file(), 'Unsafe conversation metadata')
-                files[key].append(file)
+        files[key] = list(companions(home, key))
     return files
+
+
+def finish_interrupted(home, helper, notice):
+    # Only revisit previously confirmed deletions. A marker alone never proves
+    # that native deletion succeeded, and a failed check must leave it intact.
+    with contextlib.ExitStack() as stack:
+        helpers = {helper.agent: helper}
+        for marker in (home/'conversations').glob('*.deleting'):
+            cli, _, child = marker.stem.partition('-')
+            if cli not in ('codex', 'claude') or not UUID.fullmatch(child):
+                continue
+            with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError), contextlib.ExitStack() as locks:
+                key = cli, child
+                files = metadata(home, [key], locks, set())[key]
+                if marker not in files:
+                    continue
+                if helper.agent and cli not in helpers:
+                    helpers[cli] = stack.enter_context(contextlib.closing(History(cli)))
+                if helpers.get(cli, helper).native(cli, child, True) is None:
+                    notice(marker.stem)
+                    for file in files:
+                        file.unlink(missing_ok=True)
 
 
 def plan_deletion(home, environment, request, stack, helper):
@@ -719,6 +746,7 @@ def plan_deletion(home, environment, request, stack, helper):
     workflows = discover(home, environment, sid if wid else None)
     plan = dict(workflows=[], conversations=[], warnings=[], unsaved=[], descriptions={}, running=[])
     main = set()
+    retry = False
     if wid:
         require(sid in workflows and request.get('context', workflows[sid]['context']) == workflows[sid]['context'],
                 'Workflow unavailable. Check its full ID and environment store.')
@@ -727,12 +755,24 @@ def plan_deletion(home, environment, request, stack, helper):
         agent = helper.agent = workflows[sid]['agent']
     else:
         result = native(agent, sid, True)
-        require(result, 'Unknown starting conversation')
-        require(result['agent'] in ('codex', 'claude') and (not agent or result['agent'] == agent)
-                and sid in result['ids'], 'History identity mismatch')
-        agent = result['agent']
-        main = {(agent, identity(i)) for i in result['ids']}
-        selected = {i: w for i, w in sorted(workflows.items()) if (w['agent'], w['starter']) in main}
+        if result is None:
+            matches = [cli for cli in ('codex', 'claude') if (not agent or cli == agent)
+                       and any(companions(home, (cli, sid)))]
+            require(matches, 'Unknown starting conversation')
+            require(len(matches) == 1, 'Specify --agent codex or --agent claude.')
+            agent = matches[0]
+            main = {(agent, sid)}
+            require(all((w['agent'], w['starter']) not in main and not w['participants'].intersection(main)
+                        for w in workflows.values()), 'Remove the remaining workflow separately first.')
+            selected = {}
+            retry = True
+            plan['warnings'].append('History already removed. Finish removing leftover conversation files.')
+        else:
+            require(result['agent'] in ('codex', 'claude') and (not agent or result['agent'] == agent)
+                    and sid in result['ids'], 'History identity mismatch')
+            agent = result['agent']
+            main = {(agent, identity(i)) for i in result['ids']}
+            selected = {i: w for i, w in sorted(workflows.items()) if (w['agent'], w['starter']) in main}
     plan['workflows'] = list(selected)
     plan['labels'] = {i: label(w) for i, w in selected.items()}
     conversations = main.union(*(w['participants'] for w in selected.values()))
@@ -880,11 +920,19 @@ def plan_deletion(home, environment, request, stack, helper):
         if owners and any(w['agent'] == 'claude' for w in owners.values()) and exists(home/'history'/'claude'):
             cleanup_claude()
         if not wid:
-            deferred |= native(agent, sid)
+            if not retry:
+                for key in main:
+                    marker = ConversationFile(home, *key).path.with_suffix('.deleting')
+                    if files[key] and marker not in files[key]:
+                        marker.parent.mkdir(mode=0o700, exist_ok=True)
+                        marker.touch(mode=0o600, exist_ok=False)
+                        files[key].append(marker)
+                deferred |= native(agent, sid)
             for cli, child in main:
+                notice(cli+'-'+child)
                 for file in files[cli, child]:
                     file.unlink(missing_ok=True)
-                notice(cli+'-'+child)
+        finish_interrupted(home, helper, notice)
         if agent == 'claude':
             # Launcher lease recovery checks all writable Docker mounts. Let
             # the helper exit first so its own mount cannot count as a writer.

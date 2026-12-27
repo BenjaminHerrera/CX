@@ -194,6 +194,10 @@ and wait for it to end. If a restart stopped the service, follow the
 [recovery steps](WORKFLOWS.md#clean-up) in order. If cleanup stops, inspect
 the remaining row before repeating the deletion. CX never retries a native
 deletion automatically when its outcome is unknown.
+If the row disappeared before CX finished removing scratch copies and other
+local files, repeat `cx sessions remove ID`. The next deletion also checks
+for interrupted cleanup and removes marked files once the conversation is
+absent from history and its lock is free.
 
 `cx accounts remove NAME` removes an account and keeps its conversations. See
 [Remove an Account](ACCOUNTS.md#remove-an-account).

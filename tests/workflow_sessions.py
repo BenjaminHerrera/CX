@@ -1642,6 +1642,62 @@ if tool in args:
         self.assertFalse(gate.exists())
         self.assertEqual(self.deleted, [C, A])
 
+    def test_interrupted_main_companions(self):
+        directory = self.home/'conversations'
+        directory.mkdir()
+        native = self.delete.History.native
+
+        def interrupt(helper, cli, sid, check=False):
+            result = native(helper, cli, sid, check)
+            if not check:
+                raise InterruptedError()
+            return result
+
+        for cli, other in [('codex', 'claude'), ('claude', 'codex')]:
+            for retry in (True, False):
+                with self.subTest(cli=cli, retry=retry):
+                    self.history.update([(cli, A), (other, B), (cli, C)])
+                    files = [directory/(cli+'-'+A+ext) for ext in
+                             ('.json', '.handoff', '.park', '.parked', '.copy.scratch')]
+                    for file in files:
+                        file.touch()
+                    retained = directory/(cli+'-'+C+'.json')
+                    retained.touch()
+                    with patch.object(self.delete.History, 'native', interrupt), self.assertRaises(InterruptedError):
+                        self.remove(A, cli)
+                    self.assertNotIn((cli, A), self.history)
+                    with files[0].open('rb') as held:
+                        self.delete.fcntl.flock(held, self.delete.fcntl.LOCK_EX)
+                        with self.assertRaisesRegex(ValueError, 'Active lock'):
+                            self.remove(A, cli)
+                        self.assertTrue(all(file.exists() for file in files))
+                    if retry:
+                        self.remove(A, None)
+                    else:
+                        self.remove(B, other)
+                    self.assertFalse(any(file.exists() for file in files))
+                    self.assertFalse(list(directory.glob('*.deleting')))
+                    self.assertTrue(retained.exists())
+                    self.assertIn((cli, C), self.history)
+
+    def test_marker_never_authorizes_native_deletion(self):
+        directory = self.home/'conversations'
+        directory.mkdir()
+        marker = directory/('codex-'+A+'.deleting')
+        scratch = marker.with_suffix('.copy.scratch')
+        marker.touch()
+        scratch.touch()
+        self.history.update([('codex', A), ('codex', B)])
+        self.remove(B)
+        self.assertEqual(self.deleted, [B])
+        self.assertTrue(marker.exists() and scratch.exists())
+        marker.unlink()
+        self.history.clear()
+        self.remove(A)
+        self.assertFalse(scratch.exists())
+        with self.assertRaisesRegex(ValueError, 'Unknown starting conversation'):
+            self.remove(A)
+
     def test_retry_after_each_cleanup_boundary(self):
         root = self.workflow()
         self.checkout(root)
