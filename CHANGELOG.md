@@ -4,7 +4,7 @@
 
 <a id="252"></a>
 
-## 🔄 2.5.2 — 2026-12-26
+## 🔄 2.5.2 — 2026-12-27
 
 Run issue workflows in private repositories on GitHub's Free plan, and keep the
 Discord menu to your own conversations.
