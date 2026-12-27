@@ -298,6 +298,12 @@ require(${JSON.stringify(require.resolve('./preset-gh.cjs'))})(${JSON.stringify(
     const args = ['org/example#33', '--project', dir, '--authorize', '--background', '--dry-run',
       '--max-rounds', '9', '--owner', '{"maxRounds":10,"dispatch":"independent"}', '--check', 'extra=echo x=y'];
     const {base, context, plan} = await discoverIssue(args);
+    const {localChecks} = require('../container/cx-workflow-issue.cjs');
+    // Two files with a job named test, one of them with another command as well.
+    const local = localChecks([['node','test.js'],['node','test.js'],['npm','test']].map(argv=>({name:'CI test 1',argv})));
+    assert.deepEqual(local, [{name:'CI test 1',argv:['node','test.js']},{name:'CI test 1 (2)',argv:['npm','test']}]);
+    assert.deepEqual(resolvePreset({...input,offline:false,discovery:{jobs:[{file:'a.yml',names:['test']},{file:'b.yml',names:['test']}],uncertainties:[]},inferChecks:()=>local})
+      .checks.filter(check=>check.name.startsWith('CI ')), local);
     const {discoverJobs} = require('../container/cx-workflow-issue.cjs');
     const file='.github/workflows/pr.yml';
     const matrix='on: [push, pull_request]\njobs:\n  build:\n    runs-on: [self-hosted, linux]\n    strategy:\n      matrix: {node: [22, 24]}';

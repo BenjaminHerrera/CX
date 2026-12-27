@@ -157,6 +157,20 @@ function ciCommands(text, required) {
   return checks;
 }
 
+// Two workflow files can use the same job name or run the same command.
+function localChecks(checks) {
+  const commands = new Set(), names = new Set();
+  return checks.flatMap(({name,argv}) => {
+    const command = JSON.stringify(argv);
+    if (commands.has(command)) return [];
+    commands.add(command);
+    let unique = name;
+    for (let number = 2; names.has(unique); number++) unique = name + ' (' + number + ')';
+    names.add(unique);
+    return [{name:unique,argv}];
+  });
+}
+
 // Read only workflow metadata. Ignore step bodies, never expand expressions,
 // and surface unsupported YAML rather than inventing a required context.
 function metadata(text) {
@@ -425,7 +439,7 @@ async function discoverIssue(args, batch = false, inherited, previous) {
     platform: process.env.CX_AGENT || 'codex', offline, docs: files.includes(docs), requiredChecks,
     discovery, unavailableRules:github.unavailableRules, host, project:settings,
     processNotes: issueNotes(context.body), flags, owner,
-    inferChecks:required => workflows.flatMap(file => ciCommands(read(file), required))};
+    inferChecks:required => localChecks(workflows.flatMap(file => ciCommands(read(file), required)))};
   const plan = resolvePreset(inputs);
   let branchTitle = item.title;
   if (previous?.preset && previous.brief.github.repository === repository && previous.brief.github.issue === issue) {
@@ -689,4 +703,4 @@ function batchComment(batch, row) {
   ].filter(Boolean).join('\n\n');
 }
 
-module.exports = {discoverJobs, validateApprovals, schedule, dispatchPlan, batchComment, ciCommands, parseIssue, discoverIssue, initialBrief, authorPrompt, authoredBrief, publicBrief, issueNotes};
+module.exports = {localChecks, discoverJobs, validateApprovals, schedule, dispatchPlan, batchComment, ciCommands, parseIssue, discoverIssue, initialBrief, authorPrompt, authoredBrief, publicBrief, issueNotes};
