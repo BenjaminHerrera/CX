@@ -36,6 +36,8 @@ Discord menu to your own conversations.
 - An open Codex question with an emoji no longer stops the return to the computer.
 - The bot no longer gives up a message when a long Discord outage ends while it checks
   the connection.
+- The Discord menu shows a new name, an archived or a deleted conversation at once, also
+  while it refreshes.
 
 <a id="251"></a>
 
