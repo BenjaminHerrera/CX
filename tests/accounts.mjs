@@ -4,7 +4,7 @@ import {tmpdir} from 'node:os';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import {execFileSync,spawnSync} from 'node:child_process';
+import {execFileSync,spawn,spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
@@ -703,6 +703,10 @@ check('managed Claude exec holds a writer lease and deletion gates refuse new wr
   ok(pair('claude','work','exec','fixture'),{CX_TEST_LIVE_DIR:live});
   assert.deepEqual(fs.readdirSync(live),[]);
   const failed=run(pair('claude','work','exec','fixture'),{CX_TEST_EXIT:'29'});assert.equal(failed.status,29);assert.deepEqual(fs.readdirSync(live),[]);
+  fs.mkdirSync(lock);clear();
+  spawn('sh',['-c','sleep 1; rmdir "$1"','sh',lock],{stdio:'ignore'});
+  ok(pair('claude','work','exec','fixture'));assert.equal(fs.existsSync(lock),false);
+  assert.ok(calls().some(x=>x[0]==='run'),'a short cleanup only delays the start');
   fs.mkdirSync(lock);clear();
   try {
     const refused=run(pair('claude','work','exec','fixture'));assert.notEqual(refused.status,0);assert.match(refused.stderr,/deletion is in progress/);
