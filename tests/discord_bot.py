@@ -1299,7 +1299,7 @@ class Menu(Case):
         self.config['projects'] = []
         self.assertFalse(bot.visible())
 
-    async def test_completed_workflow_channels_follow_native_titles(self):
+    async def test_completed_workflow_channels_follow_native_titles_and_replies(self):
         agents = ('claude', 'codex')
         for agent in agents:
             self.workflow(agent, 'completed', (self.TWO, 'reviewer'))
@@ -1314,13 +1314,24 @@ class Menu(Case):
 
         # Hiding workflows in the menu should not stop updates to open channels.
         bot.store.state['show_workflows'] = False
-        self.rows(*(dict(agent=agent, id=self.TWO, name='New ' + agent) for agent in agents))
+        # An ID-less terminal opened and closed between polls. Only the saved
+        # history timestamp signals new work on these conversations.
+        now = int(time.time())
+        for index, (agent, channel) in enumerate(channels.items()):
+            bot.store.state['channels'][channel].update(shown=now - 60, own=now - 60)
+            self.launch(4000001 + index, now - 40, now - 10, agent=agent)
+        (self.home / 'messages.json').write_text(json.dumps([
+            dict(id='reply', role='assistant', text='Saved reply', at=now - 20)]))
+        self.rows(*(dict(agent=agent, id=self.TWO, name='New ' + agent, updated=now - 20) for agent in agents))
         await bot.refresh()
+        await self.until(lambda: not bot.jobs)
+        await bot.look_for_work()
         for agent, channel in channels.items():
             with self.subTest(agent=agent):
                 self.assertEqual(bot.store.state['channels'][channel]['title'], 'New ' + agent)
                 await self.until(lambda: self.discord.channels[channel]['name'] == 'new-' + agent)
                 self.assertEqual(self.discord.channels[channel]['topic'].splitlines()[0], 'New ' + agent)
+                self.assertEqual(sum('Saved reply' in t for t in self.discord.texts(channel)), 1)
 
     async def test_revive_hides_other_projects_and_loads_history(self):
         self.rows(dict(id=self.ONE, name='Old Plan'), dict(id=self.TWO, name='Private Things'), dict(id=str(uuid.uuid4()), name='Unknown Place'))

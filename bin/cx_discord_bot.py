@@ -1573,8 +1573,6 @@ class Bot:
                 record['title'] = title
                 self.store.save()
                 self.spawn(self.label(channel))
-            if current.get('workflow'):
-                continue
             talk = self.talks.get(channel)
             if talk and not talk.driver and not talk.opening.locked():
                 self.spawn(self.check_computer(channel, record, ran, current['updated']))
