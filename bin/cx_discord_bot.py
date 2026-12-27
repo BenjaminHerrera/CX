@@ -115,6 +115,14 @@ def native_line(line):
 ROLLOUT = re.compile(r'rollout-(?:\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-)?([0-9a-f-]{36})(?:_[0-9a-f-]{36})?\.jsonl', re.I)
 
 
+def unattended(agent, start):
+    """Workers run without a terminal. A user can open a worktree in one, to look at the work."""
+    if agent == 'claude':
+        return str(start.get('entrypoint')).startswith('sdk')
+    source = start.get('source')
+    return source == 'exec' or isinstance(source, dict) and 'subagent' in source
+
+
 def native_worktrees(home, keys, roots):
     """Read just the starting directory. A later cd says nothing about membership."""
     result, seen = {}, set()
@@ -149,14 +157,14 @@ def native_worktrees(home, keys, roots):
                             meta = record.get('payload')
                             if record.get('type') != 'session_meta' or not isinstance(meta, dict) or meta.get('id') != identity:
                                 break
-                            cwd = meta.get('cwd')
+                            start, cwd = meta, meta.get('cwd')
                         else:
                             if 'cwd' not in record:
                                 continue
                             if record.get('sessionId') != identity:
                                 break
-                            cwd = record['cwd']
-                        if isinstance(cwd, str):
+                            start, cwd = record, record['cwd']
+                        if isinstance(cwd, str) and unattended(agent, start):
                             path = Path(cwd)
                             if path.name == 'worktree' and UUID.fullmatch(path.parent.name) and path.parent.parent in roots:
                                 result[key] = path.parent.name

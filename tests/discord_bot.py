@@ -135,14 +135,14 @@ class Case(unittest.IsolatedAsyncioTestCase):
         file.chmod(0o600)
         return root
 
-    def native_start(self, agent, identity, cwd, archived=False):
+    def native_start(self, agent, identity, cwd, archived=False, source=None):
         root = self.data / 'history' / agent
         if agent == 'codex':
             file = root / ('archived_sessions' if archived else 'sessions/2026/12/01') / f'rollout-2026-12-01T09-00-00-{identity}.jsonl'
-            records = [dict(type='session_meta', payload=dict(id=identity, source='exec', originator='codex_exec', cwd=cwd))]
+            records = [dict(type='session_meta', payload=dict(id=identity, source=source or 'exec', originator='codex_exec', cwd=cwd))]
         else:
             file = root / 'projects' / 'fixture' / (identity + '.jsonl')
-            records = [dict(type='progress')] * 49 + [dict(sessionId=identity, entrypoint='sdk-cli', cwd=cwd)]
+            records = [dict(type='progress')] * 49 + [dict(sessionId=identity, entrypoint=source or 'sdk-cli', cwd=cwd)]
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_text(''.join(json.dumps(row) + '\n' for row in records))
         return file
@@ -1298,6 +1298,22 @@ class Menu(Case):
                 bot.find(value)
         self.config['projects'] = []
         self.assertFalse(bot.visible())
+
+    async def test_looking_into_a_worktree_keeps_your_conversation(self):
+        records = []
+        for agent, sources in dict(codex=('cli', 'vscode', 'exec', dict(subagent=dict(other='review'))), claude=('cli', 'sdk-cli')).items():
+            cancelled = self.workflow(agent, 'cancelled', (str(uuid.uuid4()), 'reviewer'), issue=42)
+            for source in sources:
+                identity = str(uuid.uuid4())
+                mine = source in ('cli', 'vscode')
+                records.append(dict(agent=agent, id=identity, name=f'{agent} {"mine" if mine else "worker"}'))
+                self.native_start(agent, identity, f'/cx-env/workflows/{cancelled.name}/worktree', source=source)
+                ConversationFile(self.data, agent, identity).note(str(self.project), 'work')
+        self.rows(*records)
+        bot = await self.begin()
+        await self.until(lambda: bot.rows)
+        self.assertEqual([row['name'] for row in bot.visible()], ['codex mine', 'codex mine', 'claude mine'])
+        self.assertEqual([row['name'] for row in bot.rows if row.get('workflow')], ['codex worker', 'codex worker', 'claude worker'])
 
     async def test_cleaned_archived_codex_rollouts(self):
         records = []
