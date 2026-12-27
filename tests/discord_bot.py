@@ -1149,7 +1149,7 @@ class Menu(Case):
         directory.parent.chmod(0o700)
         wid = str(uuid.uuid4())
         file = directory / (wid + '.json')
-        row = dict(schema=1, id=wid, context=context, platform='codex', status='completed',
+        row = dict(schema=1, id=wid, context=context, platform='codex', status='running',
                    updated=1, title='Check ' + SECRET, startingSession=self.ONE,
                    sessions=[dict(agent='codex', id=self.TWO, role='coordinator')])
         file.write_text(json.dumps(row))
@@ -1300,20 +1300,39 @@ class Menu(Case):
         self.assertFalse(bot.visible())
 
     async def test_looking_into_a_worktree_keeps_your_conversation(self):
-        records = []
-        for agent, sources in dict(codex=('cli', 'vscode', 'exec', dict(subagent=dict(other='review'))), claude=('cli', 'sdk-cli')).items():
-            cancelled = self.workflow(agent, 'cancelled', (str(uuid.uuid4()), 'reviewer'), issue=42)
-            for source in sources:
-                identity = str(uuid.uuid4())
-                mine = source in ('cli', 'vscode')
-                records.append(dict(agent=agent, id=identity, name=f'{agent} {"mine" if mine else "worker"}'))
-                self.native_start(agent, identity, f'/cx-env/workflows/{cancelled.name}/worktree', source=source)
-                ConversationFile(self.data, agent, identity).note(str(self.project), 'work')
+        records, mine, workers = [], [], []
+
+        def start(agent, root, source, user):
+            identity, name = str(uuid.uuid4()), f'{agent} {len(records)}'
+            records.append(dict(agent=agent, id=identity, name=name))
+            (mine if user else workers).append(name)
+            self.native_start(agent, identity, f'/cx-env/workflows/{root.name}/worktree', source=source)
+            ConversationFile(self.data, agent, identity).note(str(self.project), 'work')
+            return identity
+
+        for agent, interactive, unattended in ('codex', 'vscode', 'exec'), ('claude', 'cli', 'sdk-cli'):
+            # A finished workflow knows its workers. You can also use exec or --print in its folder.
+            for status in ('cancelled', 'completed', 'failed'):
+                root = self.workflow(agent, status, issue=42)
+                state = json.loads((root / 'state.json').read_text())
+                state['sessions'] = [dict(agent=agent, id=start(agent, root, unattended, False), role='reviewer')]
+                (root / 'state.json').write_text(json.dumps(state))
+                start(agent, root, interactive, True)
+                start(agent, root, unattended, True)
+            # A new worker can be missing in the record for a moment.
+            root = self.workflow(agent, 'running', issue=43)
+            start(agent, root, unattended, False)
+            start(agent, root, interactive, True)
+            # After a cleanup only the folder name is left.
+            root = self.workflow(agent, 'completed', issue=44)
+            (root / 'state.json').unlink()
+            start(agent, root, unattended, False)
+            start(agent, root, interactive, True)
         self.rows(*records)
         bot = await self.begin()
         await self.until(lambda: bot.rows)
-        self.assertEqual([row['name'] for row in bot.visible()], ['codex mine', 'codex mine', 'claude mine'])
-        self.assertEqual([row['name'] for row in bot.rows if row.get('workflow')], ['codex worker', 'codex worker', 'claude worker'])
+        self.assertEqual([row['name'] for row in bot.visible()], mine)
+        self.assertEqual([row['name'] for row in bot.rows if row.get('workflow')], workers)
 
     async def test_cleaned_archived_codex_rollouts(self):
         records = []
@@ -1793,7 +1812,7 @@ class Handover(Case):
 
     async def test_workflow_overlap_keeps_the_unique_codex_handoff(self):
         first, source, generation, _, _ = self.new_codex()
-        done = self.workflow('codex', 'completed')
+        done = self.workflow('codex', 'completed', (self.TWO, 'reviewer'))
         self.native_start('codex', self.TWO, f'/cx-env/workflows/{done.name}/worktree')
         self.rows(first, dict(first, id=self.TWO, name='Reviewer'))
         bot = await self.begin()

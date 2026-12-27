@@ -208,7 +208,7 @@ def stored_workflows(env_home, roots):
 
 def workflow_membership(home, environment, stores, keys):
     """Join exact participants and original worktrees to host-authorized project stores."""
-    workflows, participants = {}, {}
+    workflows, participants, recorded = {}, {}, set()
     contexts = {hashlib.sha256(os.fsencode(home) + b'\0' + os.fsencode(store)).hexdigest(): store
                 for store in stores}
     roots = {Path('/cx-env/workflows')}
@@ -231,6 +231,7 @@ def workflow_membership(home, environment, stores, keys):
     for row in read_all_projections(home):
         register(row['id'], contexts.get(row['context']), row['status'], row['title'], row['sessions'],
                  row['platform'], row.get('startingSession'))
+        recorded.add(row['id'])
 
     # Never resolve a host project from a workflow brief or native cwd.
     env_home = Path(environment.get('CX_ENV_HOME') or Path(environment.get('HOME') or Path.home()) / '.local/share/cx/environments')
@@ -250,9 +251,14 @@ def workflow_membership(home, environment, stores, keys):
             issue = (brief.get('github') or {}).get('issue')
             task = f'Issue #{issue}' if isinstance(issue, int) else brief.get('task')
             register(wid, store, state.get('status'), task, sessions, agent, state.get('startingSession'))
+            recorded.add(wid)
 
+    # A finished workflow has recorded its participants. Anyone else in its folder
+    # is a user. The folder counts while the workflow runs, because a new worker can
+    # be missing for a moment, and after a cleanup, when the records are gone.
     for key, wid in native_worktrees(home, keys - participants.keys(), roots).items():
-        participants[key] = wid
+        if wid not in recorded or workflows[wid]['active']:
+            participants[key] = wid
     for agent, identity in displayed_claims(home, keys):
         key = agent, identity
         if key not in participants:

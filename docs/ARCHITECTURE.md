@@ -381,9 +381,11 @@ working directory within 50 lines, with a 4 MiB limit per file. For Codex,
 the session UUID precedes any optional rollout UUID suffix. The bot does not
 read compressed rollouts, so they supply no evidence. The directory counts
 only for a conversation that started without a terminal, as workers do
-(`codex exec` with its agents, or `claude --print`). A user who opens a
-worktree to look at the work keeps an ordinary conversation. Launch source
-and entrypoint alone leave the conversation ordinary. Discord requests one
+(`codex exec` with its agents, or `claude --print`), and only while the
+workflow runs or after its records are gone. A finished workflow has recorded
+all its participants, so a user who works in its worktree keeps an ordinary
+conversation. Launch source and entrypoint alone leave the conversation
+ordinary. Discord requests one
 history listing and uses the same title and creation time lookup as the
 terminal menu. For Claude, that lookup scans the full transcript so it can
 find the first timestamp and the latest explicit title even when the index
