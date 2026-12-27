@@ -6,6 +6,9 @@
 
 ## 🔄 Unreleased
 
+### ✨ New
+
+- Discord warns about outdated bots, explains hidden conversations and alerts you when Claude Code asks a question in an open terminal.
 - Workflows show failed checks in status and Sessions and pass diagnostics and maintainer feedback to workers and reviewers.
 
 ### 🐛 Fixed
