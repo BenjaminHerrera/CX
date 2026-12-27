@@ -134,8 +134,8 @@ checks the login and sends one short request. This can count toward your usage.
 
 ### Claude Reports "History Deletion Is in Progress"
 
-A deletion is running, or an earlier one was interrupted. Wait a moment and try
-again. If the message stays:
+A deletion is running, or an earlier one was interrupted. CX already waited ten
+seconds. Try again in a moment. If the message stays:
 
 1. Exit all CX sessions.
 2. Check with `docker ps` that no CX container is running.
