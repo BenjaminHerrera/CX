@@ -46,7 +46,7 @@ Your projects, accounts, conversations and environments stay where they are.
   release on, the installer, `cx discord status` and the menu remind you.
 - **Deleting a conversation can delete more than before.** The issue workflows that
   you started from it go too. CX lists them and asks first. See
-  [Sessions](SESSIONS.md).
+  [Delete a Conversation](SESSIONS.md#delete-a-conversation-with-everything-beneath-it).
 - **Issue workflows keep the version that they started with.** Let running ones
   finish before you upgrade, or [start them again](WORKFLOWS.md#start-over-after-an-upgrade).
 
