@@ -273,10 +273,15 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     const resolved = configured.flatMap(check => {
       const matching = jobs.filter(job => job.names.includes(check.context));
       if (!matching.length || check.appId) return [check];
-      return [...new Set(matching.map(job => job.file))].map(file => ({
-        context:check.context, appId:15368, file,
-        conditional:matching.every(job => job.file !== file || job.conditional)
-      }));
+      return [...new Set(matching.map(job => job.file))].map(file => {
+        const mandatory = matching.filter(job => job.file === file && !job.conditional);
+        // Each static job needs its own success. Tied dynamic prefixes share
+        // the same historical rows, so count those occurrences only once.
+        const minimum = mandatory.filter(job => !job.runtime).length +
+          Math.max(0,...mandatory.filter(job => job.runtime).map(job =>
+            job.names.filter(name => name === check.context).length));
+        return {context:check.context, appId:15368, file, conditional:!minimum, minimum};
+      });
     });
     return [...new Map([...resolved,...legacy,...active].map(c=>[JSON.stringify(c),c])).values()].sort((a,b)=>JSON.stringify(a).localeCompare(JSON.stringify(b)));
   }
@@ -355,7 +360,8 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     for(const check of required){
       const candidates=observations.filter(row=>matchesCheck(check,row));
       const commit=!check.appId?latestStatuses.get(check.context):null;
-      if(!check.conditional&&!candidates.length&&!commit ||
+      const count=new Set(candidates.map(row=>row.id)).size;
+      if(count<(check.minimum??1)&&!commit ||
          candidates.some(row=>row.status!=='completed'||row.conclusion!=='success') ||
          commit && commit.state!=='success') missing.push(check);
     }

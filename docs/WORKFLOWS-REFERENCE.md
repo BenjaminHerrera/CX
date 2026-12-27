@@ -190,8 +190,9 @@ Check the plan for unsupported YAML or changed matrix combinations. Use
 corrections and recovery, even if the PR edits workflow files.
 CX verifies each discovered job against the Actions jobs of its source
 workflow's `pull_request` run on the exact head commit. If two workflows
-declare the same required name, both must pass. A push job or commit
-status with that name cannot satisfy either requirement.
+declare the same required name, both must pass. Within one workflow, two
+mandatory jobs with the same name need two distinct successful job IDs.
+A push job or commit status with that name cannot satisfy either requirement.
 
 **The defaults file** has to be a regular file with an absolute path and at most
 32 KiB. It applies only to workflows started with `cx workflows`. In the CX

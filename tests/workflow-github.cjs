@@ -854,6 +854,32 @@ for(const denied of [true,false])await test('discovered jobs require PR evidence
  assert(await f.approve());
  assert(f.world.merged);
 });
+for(const denied of [true,false])await test('same-name mandatory jobs in one workflow need distinct successes, denied='+denied,async()=>{
+ const f=fixture();
+ const file='.github/workflows/ci.yml';
+ const discovery=await require('../container/cx-workflow-issue.cjs').discoverJobs([[file,`on: pull_request
+jobs:
+  linux: {name: ci, runs-on: ubuntu-latest}
+  windows: {name: ci, runs-on: windows-latest}`]],'main');
+ assert.deepEqual(discovery.jobs.map(job=>job.id),['linux','windows']);
+ f.state.brief.github.requiredChecks=['ci'];
+ f.state.preset={plan:{discovery}};
+ Object.assign(f.world,{free:true,denied,checkApp:15368,withPush:true});
+ const second={id:102,run_id:50,head_sha:a,name:'ci',status:'completed',conclusion:'success'};
+ for(const extraJobs of [[],[{...second,id:101}],[{...second,conclusion:'skipped'}]]){
+   f.world.extraJobs=extraJobs;
+   const {checks}=await f.backend.reconcile(f.state);
+   assert.deepEqual(checks.missing.map(check=>check.file),[file]);
+   f.consume();
+   assert.equal(await f.approve(),false);
+   assert(!f.world.merged);
+ }
+ f.world.extraJobs=[second];
+ await f.backend.reconcile(f.state);
+ f.consume();
+ assert(await f.approve());
+ assert(f.world.merged);
+});
 for(const matrix of [false,true])await test('shared Build prefix keeps docs conditional, matrix='+matrix,async()=>{
  const file='.github/workflows/ci.yml';
  const text=`on: pull_request
