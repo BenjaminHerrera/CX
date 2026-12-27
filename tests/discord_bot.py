@@ -75,6 +75,10 @@ class Case(unittest.IsolatedAsyncioTestCase):
     async def end(self, bot, crash=False):
         self.bots.remove(bot)
         if not crash:
+            # READY can precede the first store lookup and history subprocesses.
+            # Let those finish before tearing down the fixture event loop.
+            if not bot.listed and bot.starting and not bot.starting.done():
+                await asyncio.wait({bot.starting}, timeout=2)
             await bot.gateway.stop()
             await bot.shutdown()
         for task in [*bot.tasks, *bot.jobs]:
