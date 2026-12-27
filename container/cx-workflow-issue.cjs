@@ -239,9 +239,10 @@ function metadata(text) {
         const key = match[2], wanted = keys?.[key];
         const value = uncomment(match[3]);
         if (wanted === true) result[key] = true;
+        else if (wanted === 'text') result[key] = [value,...lines.slice(i,end)].join('\n');
         else if (value) result[key] = inline(value);
         else result[key] = block(lines.slice(i,end), key === 'jobs' ? null :
-          keys === null ? {name:false,if:true,needs:false,uses:true,strategy:true} : wanted);
+          keys === null ? {name:false,if:true,needs:false,uses:true,strategy:'text'} : wanted);
       } else if (!keys && line) throw Error('unsupported job declaration');
       i = end;
     }
@@ -286,6 +287,14 @@ function jobConditions(entries, filters) {
   return reasons;
 }
 
+// Values such as the PR number or the outputs of another job differ in every
+// run. Names or matrices built from them cannot be learned from an earlier PR.
+function changesPerRun(text = '') {
+  return [...text.matchAll(/\$\{\{(.*?)\}\}/gs)].some(([,expression]) =>
+    /(?<![\w.-])(?:(?:needs|inputs|env|secrets|steps|job|runner)\b|github\b(?!\.(?:event_name|workflow|repository|base_ref)\b))/i
+      .test(expression.replace(/'(?:[^']|'')*'/g,"''")));
+}
+
 async function discoverJobs(workflows, branch, backend, root) {
   const jobs = [], uncertainties = [];
   for (const [file,text] of workflows) {
@@ -312,7 +321,7 @@ async function discoverJobs(workflows, branch, backend, root) {
         if (job.strategy || job.uses || name.includes('${{')) {
           row.runtime = job.uses ? 'reusable workflow' : job.strategy ? 'matrix' : 'expression';
           const prefixes = name.includes('${{') ? [name.split('${{')[0]] : [name+' (',name+' / '];
-          dynamic.push({row,prefixes});
+          dynamic.push({row,prefixes,changing:changesPerRun(name) || changesPerRun(job.strategy)});
         } else {
           row.names.push(name);
           staticNames.add(name);
@@ -341,20 +350,19 @@ async function discoverJobs(workflows, branch, backend, root) {
       // Keep equally specific matches together so a mandatory check stays mandatory.
       for (const job of previous) {
         if (job.run_id !== run.id || typeof job.name !== 'string' || !job.name.trim() || staticNames.has(job.name)) continue;
-        if (entries.length === 1) {
-          dynamic[0].row.names.push(job.name);
-          continue;
-        }
         let longest = 0;
         const matches = [];
-        for (const {row,prefixes} of dynamic) {
-          const prefix = prefixes.find(value=>value && job.name.startsWith(value));
+        for (const candidate of dynamic) {
+          const prefix = entries.length === 1 ? job.name :
+            candidate.prefixes.find(value=>value && job.name.startsWith(value));
           if (!prefix || prefix.length < longest) continue;
           if (prefix.length > longest) matches.length = 0;
           longest = prefix.length;
-          matches.push(row);
+          matches.push(candidate);
         }
-        for (const row of matches) row.names.push(job.name);
+        // Waiting for the name of another PR would never end.
+        if (matches.some(({changing}) => changing)) continue;
+        for (const {row} of matches) row.names.push(job.name);
       }
       for (const {row} of dynamic) {
         if (row.names.length) row.run = run.id;

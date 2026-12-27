@@ -880,6 +880,30 @@ jobs:
  assert(await f.approve());
  assert(f.world.merged);
 });
+for(const [label,jobs,names,expected] of [
+ ['a PR number','  ci: {name: "CI for PR ${{ github.event.pull_request.number }}"}',['CI for PR 6'],[[]]],
+ ['a matrix from another job',`  plan: {name: Plan}
+  test:
+    needs: plan
+    strategy:
+      matrix: "\${{ fromJSON(needs.plan.outputs.matrix) }}"`,['Plan','test (22)'],[['Plan'],[]]],
+ ['a PR number beside a matrix',`  ci: {name: "CI for PR \${{ github.event.pull_request.number }}"}
+  build:
+    name: CI \${{ matrix.node }}
+    strategy:
+      matrix: {node: [22, 24]}`,['CI for PR 6','CI 22','CI 24'],[[],['CI 22','CI 24']]]
+])await test('names with '+label+' are never learned from another PR',async()=>{
+ const file='.github/workflows/ci.yml',text='on: pull_request\njobs:\n'+jobs;
+ const sha=require('node:child_process').execFileSync('git',['hash-object','--stdin'],{input:text,encoding:'utf8'}).trim();
+ const {jobs:found,uncertainties}=await require('../container/cx-workflow-issue.cjs').discoverJobs([[file,text]],'main',{
+   api:async(method,url)=>url.includes('/contents/')?{sha}:
+     {workflow_runs:[{id:42,path:file,event:'pull_request',conclusion:'success',head_sha:b}]},
+   list:async()=>names.map(name=>({run_id:42,name}))
+ },'/repos/owner/repo');
+ assert.deepEqual(found.map(job=>job.names),expected);
+ assert.equal(uncertainties.length,1);
+ assert.match(uncertainties[0],/Set requiredChecks/);
+});
 for(const matrix of [false,true])await test('shared Build prefix keeps docs conditional, matrix='+matrix,async()=>{
  const file='.github/workflows/ci.yml';
  const text=`on: pull_request

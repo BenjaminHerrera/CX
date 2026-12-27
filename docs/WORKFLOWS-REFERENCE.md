@@ -184,7 +184,9 @@ expressions and reusable workflows it may obtain names from an earlier
 successful PR run if the workflow file at that run's head matches the base
 file exactly. CX matches exact static names first, then the longest matching
 literal prefix. When prefixes tie, any unconditional match keeps the check
-mandatory. CX leaves unresolved names out and reports the gap.
+mandatory. CX leaves unresolved names out and reports the gap. That includes
+names or matrices that change with each pull request, such as names with the
+pull request number or a matrix that another job creates.
 Check the plan for unsupported YAML or changed matrix combinations. Use
 `requiredChecks` to cover missing names. The list stays fixed through
 corrections and recovery, even if the PR edits workflow files.
