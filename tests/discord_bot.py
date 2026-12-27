@@ -1713,6 +1713,41 @@ class Menu(Case):
         await self.until(lambda: json.loads((self.home / 'rows.json').read_text()) == [])
 
 
+    async def test_changes_during_a_refresh_stay_in_the_menu(self):
+        self.rows(dict(id=self.ONE, name='Plan'), dict(agent='codex', id=self.TWO, name='Notes'))
+        for agent, identity in ('claude', self.ONE), ('codex', self.TWO):
+            ConversationFile(self.data, agent, identity).note(str(self.project), 'work')
+        bot = await self.begin()
+        await self.until(lambda: len(bot.rows) == 2)
+        menu, locked, read, go_on = bot.store.state['menu'], bot._history_locked, asyncio.Event(), asyncio.Event()
+
+        async def slow(op, **values):
+            answer = await locked(op, **values)
+            if op == 'list':  # The list is read, and the change of the user waits for the refresh.
+                read.set()
+                await go_on.wait()
+            return answer
+
+        def row(value):
+            return next((item for item in bot.rows if item['agent'] + ':' + item['id'] == value), None)
+
+        with mock.patch.object(bot, '_history_locked', slow):
+            for value in ('claude:' + self.ONE, 'codex:' + self.TWO):
+                for action, title, done in (('retitle:', 'New', lambda: row(value)['name'] == 'New'), ('shelve:', None, lambda: row(value)['archived']),
+                                            ('restore:', None, lambda: not row(value)['archived']), ('erase:', None, lambda: not row(value))):
+                    with self.subTest(value=value, action=action):
+                        read.clear()
+                        go_on.clear()
+                        refresh = asyncio.create_task(bot.refresh())
+                        await self.until(read.is_set)
+                        pressed = self.discord.submit(menu, action + value, dict(title=title)) if title else self.discord.press(menu, action + value)
+                        await self.until(lambda: self.answer(pressed))
+                        go_on.set()
+                        await refresh
+                        await self.until(done, limit=3)
+        self.assertEqual(json.loads((self.home / 'rows.json').read_text()), [])
+
+
 class Handover(Case):
     """Terminals, the computer and workflows."""
 

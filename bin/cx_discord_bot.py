@@ -2881,8 +2881,12 @@ class Bot:
             raise DriverError(f'No {AGENTS[item["agent"]]} account is set up on this computer')
         if item.get('archived'):
             await self.history('restore', agent=item['agent'], id=item['id'])
-            item['archived'] = False
+            item['archived'] = self.current(item)['archived'] = False
         await act.reply(f'➡️ <#{await self.revive(item, project, account)}>')
+
+    def current(self, item):
+        """The same conversation in the newest list. A refresh can replace the list while a change waits for it."""
+        return next((row for row in self.rows if row['agent'] == item['agent'] and row['id'] == item['id']), item)
 
     async def on_title(self, act, value):
         item = self.find(value)
@@ -2896,7 +2900,7 @@ class Bot:
             return
         await act.defer()
         await self.history('rename', agent=item['agent'], id=item['id'], value=title)
-        item.update(name=title, titled=True)
+        self.current(item).update(name=title, titled=True)
         self.menu_changed()
         await act.reply('✅ Renamed.')
 
@@ -2922,7 +2926,7 @@ class Bot:
             return
         await act.defer()
         await self.history('archive', agent=item['agent'], id=item['id'])
-        item['archived'] = True
+        self.current(item)['archived'] = True
         self.menu_changed()
         await act.reply('📦 Archived. You find it under **Archived** in the menu.')
 
@@ -2930,7 +2934,7 @@ class Bot:
         item = self.find(value)
         await act.defer()
         await self.history('restore', agent=item['agent'], id=item['id'])
-        item['archived'] = False
+        self.current(item)['archived'] = False
         self.menu_changed()
         await act.reply('✅ Restored.')
 
@@ -2972,7 +2976,8 @@ class Bot:
             copy.unlink(missing_ok=True)
         for extension in ('.handoff', '.park', '.parked'):
             path.with_suffix(extension).unlink(missing_ok=True)
-        self.rows = [other for other in self.rows if other is not item]
+        gone = self.current(item)
+        self.rows = [other for other in self.rows if other is not gone]
         self.menu_changed()
         await act.reply('🗑️ Deleted.')
 
