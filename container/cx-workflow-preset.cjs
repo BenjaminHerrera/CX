@@ -26,6 +26,8 @@ function validateSetting(source, key, value) {
   if (key === 'maxRounds' || key === 'maxParallel' && ['host', 'project'].includes(source)) ok = Number.isSafeInteger(value) && value > 0 && value <= 20;
   if (key === 'stallSeconds' && source !== 'issue') ok = Number.isSafeInteger(value) && value >= 60 && value <= 604800;
   if (key === 'branch') ok = validText(value);
+  if (key === 'requiredChecks') ok = ['owner','project','host'].includes(source) &&
+    Array.isArray(value) && value.every(validText);
   if (lists.includes(key)) ok = Array.isArray(value) && value.every(validText);
   if (key === 'checks') {
     ok = Array.isArray(value) && value.every(c => validText(c?.name) && c.name.length <= 120 &&
@@ -44,7 +46,7 @@ function validateSetting(source, key, value) {
 // Inputs are normalized by the dispatcher. Only explicit issue process notes
 // belong in processNotes, never linked material or comment suggestions.
 function resolvePreset({repository, issue, title, base, baseBranch, platform,
-  offline = false, docs = false, ciChecks = [], requiredChecks = [],
+  offline = false, docs = false, ciChecks = [], requiredChecks = [], discovery, unavailableRules, inferChecks,
   host = {}, project = {}, processNotes = {}, flags = {}, owner = {}}) {
   if (!validText(title) || !validText(repository) || !validText(baseBranch) ||
       !Number.isSafeInteger(issue) || issue < 1 || typeof base !== 'string' || !/^[a-f0-9]{40}$/.test(base))
@@ -52,6 +54,13 @@ function resolvePreset({repository, issue, title, base, baseBranch, platform,
   const slug = title.toLowerCase().replace(/^cx-\d+\s*[:–—-]?\s*/, '')
     .replace(/[^a-z0-9]+/g, '-').slice(0, 64).replace(/^-|-$/g, '') || 'issue';
   const prefix = repository.toLowerCase() === 'benjaminherrera/cx' ? 'feature/cx-' : 'cx-workflow/';
+  const override = owner?.requiredChecks ?? project?.requiredChecks ?? host?.requiredChecks;
+  if (override !== undefined) discovery = undefined;
+  const selected = override ?? discovery?.jobs.flatMap(job=>job.names) ?? [];
+  if (Array.isArray(selected)) requiredChecks = [...requiredChecks,...new Set(selected.filter(name=>
+    validText(name) && !requiredChecks.some(rule=>(rule.context || rule) === name)))];
+  if (!offline && inferChecks && requiredChecks.length)
+    ciChecks = inferChecks(requiredChecks.map(check=>typeof check==='string'?{context:check}:check));
   const defaults = {cli: platform, dispatch: 'native', cleanup: 'on-success', maxRounds: 5, stopAt: 'complete',
     dryRun: false, closeIssue: true, docs, report: 'full', branch: prefix + issue + '-' + slug,
     checks: offline ? [{name: 'offline', argv: ['cx-env', 'run', '--', 'bash', 'scripts/offline-checks.sh', 'all']}] : ciChecks};
@@ -117,7 +126,7 @@ function resolvePreset({repository, issue, title, base, baseBranch, platform,
     exclusions.push('Sensitive path ' + path);
     sources['path.' + path] = source;
   }
-  return {platform: cli, ...(settings.stallSeconds && {stallSeconds:settings.stallSeconds}), ...(settings.maxParallel && {maxParallel:settings.maxParallel}), ...execution, dispatch: settings.dispatch, cleanup, dryRun, maxRounds, stopAt, report, github, actions,
+  return {discovery, unavailableRules, platform: cli, ...(settings.stallSeconds && {stallSeconds:settings.stallSeconds}), ...(settings.maxParallel && {maxParallel:settings.maxParallel}), ...execution, dispatch: settings.dispatch, cleanup, dryRun, maxRounds, stopAt, report, github, actions,
     checks: [...checks.values()], exclusions, allowed, sources};
 }
 
