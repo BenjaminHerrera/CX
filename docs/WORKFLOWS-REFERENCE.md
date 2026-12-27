@@ -351,12 +351,13 @@ the workflow can read.
 paths. CX removes it at the end.
 
 For every runtime check, CX strips terminal controls and redacts recognized
-credentials before keeping up to 64 KiB of the last complete lines of combined
-output in a separate private file beside `state.json`. The status excerpt is
+credentials before saving the combined output (up to 256 KiB) in a separate
+private file beside `state.json`. The status excerpt is
 at most 2 KiB. Sessions shows the last two lines for up to four failed checks.
 The worker and reviewer receive failure excerpts as untrusted program output.
-When the reviewer receives a private excerpt, CX posts only the round, commit
-and blocking finding count on GitHub. The detailed findings stay local.
+CX posts each review round with findings and evidence. It replaces verbatim
+diagnostic lines and private log paths with a reminder. Reviewers may name
+tests and quote a short message as evidence.
 Keep logs private. Redaction cannot recognize every secret. A timeout or
 launch failure still stops the run, with diagnostics saved for inspection.
 

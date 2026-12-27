@@ -385,7 +385,7 @@ await test('checks keep private line-bounded diagnostics across failure, timeout
  const planted='Value-'+randomUUID();
  process.env.TEST_SECRET=planted;
  try{
-  const script="console.error('line-start '+('x'.repeat(117)+'\\nline-start ').repeat(1500));"+
+  const script="console.error('FAIL earlyCase\\nline-start '+('x'.repeat(117)+'\\nline-start ').repeat(1500));"+
     "console.error('--password hiddenFlag\\nAWS_SECRET_ACCESS_KEY=hiddenKey\\nhttps://fixture:hiddenURL@example.org\\npostgresql://user:dbPrivate@example.org/db');"+
     "console.error('\\x1b[31mFAILED\\x1b[0m\\x00\\u202e '+process.argv[1]+' password=plantedPass');process.exitCode=13";
   const first=await run([process.execPath,'-e',script,planted]);
@@ -394,8 +394,8 @@ await test('checks keep private line-bounded diagnostics across failure, timeout
   assert(Buffer.byteLength(first.tail)<=2048);
   assert(first.tail.startsWith('line-start '));
   const log=fs.readFileSync(first.outputFile,'utf8');
-  assert(log.startsWith('line-start '));
-  assert(Buffer.byteLength(log)>64*1024-256 && Buffer.byteLength(log)<=64*1024);
+  assert(log.startsWith('FAIL earlyCase\nline-start '));
+  assert(Buffer.byteLength(log)>180*1024 && Buffer.byteLength(log)<=256*1024);
   assert.equal(fs.statSync(first.outputFile).mode&0o777,0o600);
   const success=await run(['true']);
   assert.equal(success.code,0);

@@ -164,8 +164,9 @@ If a test fails, open **Workflow details** in Sessions or run
 `cx workflows status ID`. Look under `lastFailures` for the commit, the last
 lines and the path to a private log. A successful retry leaves that failure
 visible. The worker and reviewer get the same short excerpt. Keep it off GitHub.
-When the reviewer receives an excerpt, CX posts the review outcome on the PR
-and keeps the detailed findings private.
+The private log holds up to 256 KiB of output. Each PR review still includes
+findings and test evidence. CX replaces repeated diagnostic lines and log paths
+with a reminder to consult the private output.
 
 To guide the next assignment, comment on the issue or PR, submit a review or
 leave an inline comment. CX passes along feedback from GitHub owners, members

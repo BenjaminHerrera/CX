@@ -1142,17 +1142,18 @@ await test('Actions fallback rejects other apps, wrong heads and inaccessible ru
  }
 });
 await test('full-SHA checks, app identities and same-head attempts are authoritative',async()=>{const f=fixture();let snapshot=await f.backend.reconcile(f.state);assert(snapshot.checks.successful);const first=f.state.github.fingerprint;f.world.attempt=2;f.world.runStatus='queued';f.world.runConclusion=null;snapshot=await f.backend.reconcile(f.state);assert(!snapshot.checks.successful);assert.notEqual(f.state.github.fingerprint,first);assert.equal(snapshot.checks.actions[0].attempt,2);assert.equal(f.state.pending.length,1);f.consume();f.world.runStatus='completed';f.world.runConclusion='success';f.world.checkApp=20;snapshot=await f.backend.reconcile(f.state);assert(!snapshot.checks.successful);assert.equal(snapshot.checks.missing[0].appId,10);});
-await test('maintainer prose about tokens survives credential filtering in both assignments',async()=>{
+await test('maintainer prose about tokens and passwords survives credential filtering in both assignments',async()=>{
  const {sanitizeFeedback,prompt}=require('../container/cx-workflow');
  const {state,world,backend}=fixture({sanitizeFeedback});
- const guidance='For the parser token: reject trailing whitespace and add a regression test.';
+ const guidance='For the parser token: reject trailing whitespace and add a regression test.\n'+
+   'For the password: require at least 12 characters and add a regression test.';
  world.issue=[{id:1,author_association:'OWNER',user:{login:'owner'},created_at:'today',
-   body:guidance+' Test with token=hiddenInline\ntoken: hiddenValue\nAPI_TOKEN=hiddenAssignment\npostgres://user:hiddenDatabase@example.org/db'}];
+   body:guidance+' Test with password=hiddenPassword\nMy password: hidden words here\ntoken=hiddenInline\ntoken: hiddenValue\nAPI_TOKEN=hiddenAssignment\npostgres://user:hiddenDatabase@example.org/db'}];
  await backend.reconcile(state);
  for(const role of ['implementer','reviewer']){
    const text=prompt(state,role,{});
-   assert(text.includes(guidance));
-   assert.doesNotMatch(text,/hiddenValue|hiddenInline|hiddenAssignment|hiddenDatabase/);
+   assert(text.includes(JSON.stringify(guidance).slice(1,-1)));
+   assert.doesNotMatch(text,/hiddenValue|hidden words|hiddenPassword|hiddenInline|hiddenAssignment|hiddenDatabase/);
  }
 });
 await test('one feedback read stops at 48 KiB across sources and resumes without losing versions',async()=>{

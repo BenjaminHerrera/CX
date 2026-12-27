@@ -50,6 +50,35 @@ function appendFeedback(g, content) {
   inbox.push(content);
 }
 
+function publicReview(body, failures) {
+  if (!failures?.length) return body;
+  const lines = body.split('\n');
+  const header = lines.splice(0,2);
+  const note = '[see the private check output]';
+  const diagnostics = new Map();
+  for (const row of failures) {
+    if (row.outputFile) diagnostics.set(row.outputFile,note);
+    for (const line of (row.tail || '').split('\n')) {
+      const text = line.trim();
+      if (!text) continue;
+      // Keep relative source references and named tests in quoted failures.
+      const references = text.match(/(?<![\w./-])(?:[\w.-]+\/)*[\w-]+(?:\.[\w-]+)+(?:[:][\w:]+)?|\btest[_A-Z][\w.]+/g) || [];
+      if (references.includes(text)) continue;
+      const replacement = [...references,note].join(' ');
+      diagnostics.set(text,replacement);
+      diagnostics.set(text.replace(/\s+/g,' '),replacement);
+    }
+  }
+  for (const [text,replacement] of [...diagnostics].sort(([a],[b])=>b.length-a.length)) {
+    for (let i = 0; i < lines.length; i++) {
+      if (!lines[i].includes(text)) continue;
+      if (lines[i].trim() === text || text.length >= 8) lines[i] = lines[i].replaceAll(text,()=>replacement);
+      else if (text.length >= 3) lines[i] = lines[i].replace(new RegExp('(?<![\\w./-])'+RegExp.escape(text)+'(?![\\w./-])','g'),()=>replacement);
+    }
+  }
+  return [...header,...lines].join('\n');
+}
+
 // Read raw URLs so user rewrite rules cannot make a different origin look authorized.
 function githubTransport(git, expected, checkPush=false) {
   const rows=git(['config','--null','--get-regexp','^(remote[.]origin[.](url|pushurl)|url[.].*[.](push)?insteadof)$'])
@@ -587,14 +616,8 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
         !body.startsWith('[CX reviewer] round ' + round + '\n') ||
         Buffer.byteLength(body) > 16384 || redact(body) !== body || closingReferences(body))
       throw Error('Invalid or unsafe public review');
-    // A reviewer may quote any fragment of a private diagnostic. Once the
-    // reviewer has seen failures, publish only runtime-generated fields.
-    if (state.lastFailures?.length) {
-      const open = state.preset.ledger?.filter(row => row.status === 'open').length;
-      const result = open === undefined ? 'Review recorded.' : 'Blocking findings: ' + open + '.';
-      body = ['[CX reviewer] round ' + round, head, result,
-        'Review details remain private because the reviewer received local check output.'].join('\n');
-    }
+    body = publicReview(body,state.lastFailures);
+    if (Buffer.byteLength(body) > 16384) throw Error('Public review exceeds size limit');
     const hash = digest(body);
     const prior = g.writes.find(w => w.kind === 'review-comment' && w.payload.round === round && w.outcome === 'confirmed');
     if (prior) {
