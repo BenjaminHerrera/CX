@@ -48,6 +48,10 @@ two-factor login: whoever controls it can give commands to your computer.
    cx discord start
    ```
 
+If the menu warns that the bot is outdated, check `cx discord status` for the
+running and installed versions and builds. Run `cx discord stop`, then
+`cx discord start`, and reopen your terminals.
+
 Setup saves the token in `~/.config/cx/discord-token`, readable only by you.
 Never paste the token into Discord or a conversation. If it leaks, choose **Reset
 Token** in the developer portal and run setup again.
@@ -99,7 +103,14 @@ cx discord remove backend
 Without `--agent` and `--account` you choose them for each new conversation.
 Removing a project also removes its channels. The conversations stay in CX.
 
-The menu hides conversations of all other projects and says how many it hides.
+The menu counts hidden conversations by reason. Only `cx discord status` on your
+computer lists the unadded project folders. Run `cx discord add PROJECT` for each
+folder you want to share. For an unknown project, open the conversation once from
+[Sessions](SESSIONS.md). Internal threads are available there with **F2**.
+Workflow conversations have their own count and **Show workflows** button.
+If CX cannot verify a workflow project or finds conflicting assignments, check
+the starting conversation and project on your computer.
+
 CX knows the project of conversations that you start or open in a terminal from this
 version on. Close terminals that you started before the upgrade, because the bot
 cannot see them. If terminals of two projects ran when a conversation began, CX does
@@ -203,9 +214,15 @@ not have to take over.
   when it was last active. CX updates it at most once a minute and closes it when
   the terminal ends or you take over.
 - **Questions.** If the assistant asks you something, Discord notifies you once.
-  Answer on the computer, or write in the channel and tap **Take over**. Claude Code
-  sometimes saves a question only together with your answer. Then CX cannot notify
-  you. A question inside an ordinary reply does not notify you either.
+  Answer on the computer, or write in the channel and tap **Take over**. A question
+  inside an ordinary reply does not notify you.
+
+Start the bot before opening Claude Code. CX adds a session-only plugin that reports
+questions as Claude asks them, even if Claude saves them only with your answer.
+It leaves your settings and hooks in place and cannot answer or approve a call.
+CX removes the private question text after the answer or terminal exit. If your
+organization disables hooks, CX can alert only when the question reaches history
+while it is still open.
 
 Following a conversation never types into the terminal. After a restart of the bot or
 an outage of Discord, the messages that you missed follow in the same channel. If CX

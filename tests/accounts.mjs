@@ -990,6 +990,26 @@ check('launch notes survive a signal and never stop a session',()=>{
   assert.deepEqual([note.agent,note.project,note.account],['claude',quoted,'work']);
   assert.ok(note.started<=note.ended&&note.ended-note.started<60);
 });
+check('Claude adds a session-only Discord plugin alongside native settings and plugins',()=>{
+  const folder=path.join(data,'discord'),socket=path.join(folder,'control.sock');
+  fs.mkdirSync(folder,{recursive:true,mode:0o700});
+  const settings=path.join(project,'hooks.json'),before='{"hooks":{"PreToolUse":[]}}';
+  fs.writeFileSync(settings,before);
+  const args=['--settings',settings,'--setting-sources','project','--plugin-dir','user-plugin'];
+  const command=pair('claude','work',...args);
+  ok(command);assert.ok(!last().includes('/cx-questions'));
+  execFileSync('python3',['-c','import socket; socket.socket(socket.AF_UNIX).bind("control.sock")'],{cwd:folder});
+  try {
+    ok(command);assert.ok(!last().includes('/cx-questions')); // Stale socket.
+    const result=spawnSync('flock',[path.join(folder,'service.lock'),'bash',launcher,...command],{cwd:project,env,encoding:'utf8'});
+    assert.equal(result.status,0,result.stderr);
+    const docker=last(),mount=docker.find(arg=>arg.endsWith(',dst=/cx-questions'));
+    assert.deepEqual(docker.slice(docker.indexOf('--cx-session')+1),['--plugin-dir','/cx-questions',...args]);
+    assert.ok(!fs.existsSync(mount.split('src=')[1].split(',')[0]));
+    assert.equal(fs.readFileSync(settings,'utf8'),before);
+    ok([...command,'--print','task']);assert.ok(!last().includes('/cx-questions'));
+  } finally {fs.unlinkSync(settings);fs.unlinkSync(socket);}
+});
 check('the handoff archive restores privately into noexec tmpfs and is removed on exit',()=>{
   const id='11111111-1234-4123-8123-111111111111';
   const base=path.join(data,'conversations','codex-'+id);

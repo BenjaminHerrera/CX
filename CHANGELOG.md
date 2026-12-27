@@ -2,6 +2,12 @@
 
 # 📜 Changelog
 
+<a id="unreleased"></a>
+
+## 🔄 Unreleased
+
+- Discord warns about outdated bots, explains hidden conversations and alerts you when Claude Code asks a question in an open terminal.
+
 <a id="252"></a>
 
 ## 🔄 2.5.2 — 2026-12-27

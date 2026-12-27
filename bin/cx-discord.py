@@ -5,8 +5,10 @@ import base64
 import contextlib
 import fcntl
 import getpass
+import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -98,6 +100,51 @@ def save(where, config):
 
 def version():
     return (ROOT / 'VERSION').read_text().strip()
+
+
+def installed():
+    build = hashlib.sha256()
+    for name in ('cx', 'cx-discord.py', 'cx_discord_bot.py', 'cx_discord_text.py', 'cx_discord_net.py',
+                 'cx_discord_questions.py', 'cx_conversation.py', 'cx_handoff.py', 'cx_scratch.py', 'cx_workflows.py', 'cx_agent.py'):
+        # A downgrade can remove a module that this process still has loaded.
+        with contextlib.suppress(FileNotFoundError):
+            build.update(hashlib.sha256((ROOT / 'bin' / name).read_bytes()).digest())
+    return dict(version=version(), build=build.hexdigest()[:16])
+
+
+def running_version(where, state):
+    if not state.get('build'):
+        # Legacy status rereads VERSION on disk. Prefer the startup log.
+        with contextlib.suppress(OSError), os.fdopen(os.open(
+                where['log'], os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), 'rb') as log:
+            log.seek(max(0, os.fstat(log.fileno()).st_size - 65536))
+            starts = re.findall(rb'cx ([0-9.]+) bot starts with', log.read(65536))
+            if starts:
+                return starts[-1].decode()
+    return state.get('version') or 'unknown'
+
+
+def warn_outdated(running):
+    current = installed()
+    if all(running.get(key) == value for key, value in current.items()):
+        return
+    print(f'Warning: Discord bot is outdated (running cx {running["version"]}, '
+          f'build {running.get("build") or "unknown"}). Installed cx {current["version"]}, build {current["build"]}.')
+    print('Run cx discord stop followed by cx discord start.')
+
+
+def install_check(where, arguments, data_home):
+    # A live service holds this lock. Never contact or wait for it.
+    with open(os.open(where['lock'], os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), 'rb') as lock:
+        info = os.fstat(lock.fileno())
+        if info.st_uid != os.getuid() or not stat.S_ISREG(info.st_mode):
+            return
+        try:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            state = json.loads(lock.read(512) or b'{}')
+            state['version'] = running_version(where, state)
+            warn_outdated(state)
 
 
 def rest(token):
@@ -456,7 +503,7 @@ def known_secrets(data_home, token):
     return tuple(value for value in found if value)
 
 
-async def serve(where, data_home):
+async def serve(where, data_home, running):
     from cx_discord_bot import Bot, Store
     from cx_conversation import DriverError
     from cx_discord_net import DiscordError, Fatal, Gateway, RateLimited, Uncertain
@@ -474,6 +521,7 @@ async def serve(where, data_home):
     config, token = settings(), read_token()
     store, client = Store(where['root']), rest(token)
     bot = Bot(CX, data_home, client, config, store, known_secrets=known_secrets(data_home, token), log=log, cdn=os.environ.get('CX_DISCORD_CDN'))
+    bot.outdated = lambda: installed() != running
     gateway = Gateway(token, client, bot.event, log)
     bot.show_presence = gateway.show_presence
     ending = asyncio.Event()
@@ -487,7 +535,7 @@ async def serve(where, data_home):
             request = json.loads(await asyncio.wait_for(reader.readline(), 5))
             op = request.get('op')
             if op == 'status':
-                answer = dict(ok=True, connected=gateway.connected, ready=bot.ready.is_set(), pid=os.getpid(), version=version(), **bot.status())
+                answer = dict(ok=True, connected=gateway.connected, ready=bot.ready.is_set(), pid=os.getpid(), **running, **bot.status())
             elif op == 'stop':
                 ending.set()
                 answer = dict(ok=True)
@@ -513,7 +561,7 @@ async def serve(where, data_home):
     where['socket'].unlink(missing_ok=True)
     here = os.open(where['root'], os.O_RDONLY | os.O_DIRECTORY)
     server = await asyncio.start_unix_server(control, f'/proc/self/fd/{here}/control.sock')
-    log(f'cx {version()} bot starts with {len(config["projects"])} project(s)')
+    log(f'cx {running["version"]} bot starts with {len(config["projects"])} project(s)')
     tasks = [asyncio.create_task(work, name=name) for name, work in dict(
         gateway=gateway.run(), menu=bot.menu_loop(), sweep=bot.sweep_loop(), look=bot.look_loop(), presence=bot.presence_loop(), workflows=bot.workflow_loop(),
         failed=bot.failed.wait(), ending=ending.wait()).items()]
@@ -552,7 +600,11 @@ def run(where, arguments, data_home):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         raise Problem('The bot already runs on this computer') from None
-    return asyncio.run(serve(where, data_home))
+    running = installed()
+    lock.truncate(0)
+    lock.write(json.dumps(running))
+    lock.flush()
+    return asyncio.run(serve(where, data_home, running))
 
 
 def tail(where, count):
@@ -614,12 +666,18 @@ def status(where, arguments, data_home):
             print('Last messages:\n  ' + '\n  '.join(last))
         return 1
     words = 'Not connected, retrying' if not state['connected'] else 'Connected' if state['ready'] and not state.get('trouble') else 'Connected, but not ready yet'
+    state['version'] = running_version(where, state)
     print(f'{words} (cx {state["version"]}, process {state["pid"]})')
+    warn_outdated(state)
     if state.get('trouble'):
         print(f'Problem: {state["trouble"]}')
     print(f'Channels: {state["channels"]} open, {state["working"]} working')
     print(f'Projects: {", ".join(state["projects"]) or "none"}')
-    print(f'Conversations: {state["conversations"]} listed, {state["hidden"]} hidden from other projects')
+    print(f'Conversations: {state["conversations"]} listed, {state["hidden"]} hidden by project or source')
+    for line in state.get('reasons', []):
+        print(line)
+    for folder, count in sorted(state.get('unadded', {}).items()):
+        print(f'  {count} in {folder!r} — cx discord add {shlex.quote(folder)}')
     return 0
 
 
@@ -727,7 +785,7 @@ def main(arguments):
         raise Problem('Run this through: cx discord')
     where = paths(data_home)
     simple = dict(setup=setup, add=add, remove=remove, projects=projects, appearance=appearance)
-    service = dict(run=run, start=start, stop=stop, status=status, enable=enable, disable=disable, logs=logs, release=release)
+    service = dict(install_check=install_check, run=run, start=start, stop=stop, status=status, enable=enable, disable=disable, logs=logs, release=release)
     if command in simple:
         simple[command](where, rest_arguments)
         return 0

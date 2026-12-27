@@ -1089,7 +1089,19 @@ run_container() {
             die "Claude history deletion is in progress; retry launch after it completes."
         fi
     fi
+    LAUNCH_STARTED=
     note_launch "$workspace" "${CODEX_ARGS[@]}"
+    # Only a live bot needs immediate reports. Give this terminal its own
+    # private plugin directory, never the bot's data or control socket.
+    if [[ "$AGENT" == claude && -n "${LAUNCH_STARTED:-}" && -S "$DATA_HOME/discord/control.sock" ]] &&
+        interactive_session "${CODEX_ARGS[@]}"; then
+        local questions="$DATA_HOME/conversations/questions-$$-$LAUNCH_STARTED"
+        if python3 -IS "$CX_ROOT/bin/cx_discord_questions.py" prepare "$questions" 2>/dev/null; then
+            trap 'write_launch "$(date +%s)"; rm -rf -- "$DATA_HOME/conversations/questions-$$-$LAUNCH_STARTED" || true' EXIT
+            ssh_args+=(--mount "type=bind,src=$questions,dst=/cx-questions")
+            CODEX_ARGS=(--plugin-dir /cx-questions "${CODEX_ARGS[@]}")
+        fi
+    fi
     if run_with_watch run --rm "${DOCKER_TERMINAL_ARGS[@]}" \
         "${ssh_args[@]}" \
         "${github_mount[@]}" \
