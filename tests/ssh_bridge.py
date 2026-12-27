@@ -275,6 +275,28 @@ exec /bin/sh -c "${@: -1}"
         self.assertTrue(state.ack.exists())
         self.assertTrue(state.marker.exists())
 
+    def test_phone_refusals_recheck_each_enter(self):
+        bridge = self.bridge
+        self.park_phone()
+        original = bridge.remote
+        bridge.start_local = Mock()
+        bridge.notice = Mock()
+        with patch.object(module.subprocess, 'Popen') as launch:
+            for status, words in ((5, 'replying'), (6, 'message'), (7, 'switch'), (1, 'Check Discord')):
+                launch.return_value = Mock(returncode=status)
+                bridge.keyboard(b'\r')
+                bridge.poll_return()
+                shown = bridge.notice.call_args.args[0]
+                self.assertIn(words, shown)
+                self.assertIn('Enter', shown)
+                self.assertIs(bridge.remote, original)
+                bridge.start_local.assert_not_called()
+            launch.return_value = Mock(returncode=0)
+            bridge.keyboard(b'\r')
+            bridge.poll_return()
+            self.assertEqual(launch.call_count, 5)
+            bridge.start_local.assert_called_once()
+
     def test_phone_switch_during_tracked_command(self):
         bridge = self.bridge
         key = str(module.uuid.uuid4())

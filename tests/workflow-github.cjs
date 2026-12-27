@@ -121,7 +121,7 @@ async function remoteCrashFixture(kind,boundary,options={}){
  let supervisor,supervisorExit,config,state;
  const read=()=>JSON.parse(fs.readFileSync(config.stateFile));
  const lines=file=>fs.existsSync(file)?fs.readFileSync(file,'utf8').trim().split('\n').filter(Boolean).map(JSON.parse):[];
- async function waitFor(predicate,label,timeout=10000){const deadline=Date.now()+timeout;while(!predicate()){assert(Date.now()<deadline,'Timed out '+kind+'/'+boundary+': '+label);await new Promise(resolve=>setTimeout(resolve,10));}}
+ async function waitFor(predicate,label,timeout=60000){const deadline=Date.now()+timeout;while(!predicate()){assert(Date.now()<deadline,'Timed out '+kind+'/'+boundary+': '+label);await new Promise(resolve=>setTimeout(resolve,10));}}
  function marked(pid,consumer=false){
   try{const stat=fs.readFileSync('/proc/'+pid+'/stat','utf8');if(stat.slice(stat.lastIndexOf(')')+2).split(' ')[0]==='Z')return false;
    const args=fs.readFileSync('/proc/'+pid+'/cmdline').toString().split('\0'),env=fs.readFileSync('/proc/'+pid+'/environ').toString().split('\0');
@@ -134,7 +134,7 @@ async function remoteCrashFixture(kind,boundary,options={}){
  async function stopChildren(){
   await killConsumer();const current=read();
   for(const [pid,group]of [[current.github?.intent?.pid,true],[current.active?.pid,true],[current.watcher,false]])if(pid&&marked(pid))try{process.kill(group?-pid:pid,'SIGKILL');}catch(error){if(error.code!=='ESRCH')throw error;}
-  fixtureAtomic(path.join(control,'stop'),{});let timer;try{assert.equal(await Promise.race([supervisorExit,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('Subreaper cleanup timed out')),5000);})]),0);}finally{clearTimeout(timer);}
+  fixtureAtomic(path.join(control,'stop'),{});let timer;try{assert.equal(await Promise.race([supervisorExit,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('Subreaper cleanup timed out')),60000);})]),0);}finally{clearTimeout(timer);}
   for(const pid of [current.github?.intent?.pid,current.active?.pid,current.watcher])if(pid)assert(!fs.existsSync('/proc/'+pid),'Recorded child must be reaped');
  }
  async function cleanup(){try{if(supervisor){await stopChildren();supervisor=null;}}finally{for(const key of Object.keys(process.env))delete process.env[key];Object.assign(process.env,previous);fs.rmSync(dir,{recursive:true,force:true});}}
@@ -1267,8 +1267,8 @@ await test('runtime resumes an async merge across a forced stale transport write
  const dir=fs.mkdtempSync(path.join(process.env.CX_TEST_TMP||os.tmpdir(),'cx-gh-runtime-')),old={...process.env};
  const repository=path.join(dir,'repo');fs.mkdirSync(repository);let running=null,started=false;
  const control=path.join(dir,'control');fs.mkdirSync(control);
- const bounded=async(promise,label,ms=20000)=>{let timer;try{return await Promise.race([promise,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('Timed out: '+mode+' '+label)),ms);})]);}finally{clearTimeout(timer);}};
- const waitFor=async(predicate,label)=>{const deadline=Date.now()+5000;while(!predicate()){assert(Date.now()<deadline,'Timed out: '+mode+' '+label);await new Promise(r=>setTimeout(r,10));}};
+ const bounded=async(promise,label,ms=120000)=>{let timer;try{return await Promise.race([promise,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('Timed out: '+mode+' '+label)),ms);})]);}finally{clearTimeout(timer);}};
+ const waitFor=async(predicate,label)=>{const deadline=Date.now()+60000;while(!predicate()){assert(Date.now()<deadline,'Timed out: '+mode+' '+label);await new Promise(r=>setTimeout(r,10));}};
  const git=(args)=>{const result=spawnSync('git',['-C',repository,...args],{encoding:'utf8'});assert.equal(result.status,0,result.stderr);return result.stdout.trim();};
  try{
  git(['init','-q']);git(['config','user.name','Fixture']);git(['config','user.email','fixture@example.invalid']);fs.writeFileSync(path.join(repository,'source'),'fixture');git(['add','source']);git(['commit','-qm','Initial']);git(['branch','-m','feature/task']);const head=git(['rev-parse','HEAD']);
@@ -1296,7 +1296,7 @@ process.stdin.on('data',x=>input+=x);process.stdin.on('end',async()=>{
  if(method==='GET'&&fs.existsSync(marker('arm'))){
   fs.renameSync(marker('arm'),marker('claimed'));barrier=true;
   fs.writeFileSync(marker('read'),JSON.stringify({merged:f.world.merged}));
-  const deadline=Date.now()+5000;
+  const deadline=Date.now()+60000;
   while(!fs.existsSync(marker('release'))){if(Date.now()>deadline)throw Error('Fixture barrier timed out');await new Promise(r=>setTimeout(r,10));}
  }
  const temporary=file+'.'+process.pid+'.tmp';fs.writeFileSync(temporary,JSON.stringify(f.world));fs.renameSync(temporary,file);

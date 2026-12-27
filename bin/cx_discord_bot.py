@@ -431,6 +431,8 @@ class Talk:
         self.failed = -60.0
         self.gone = False
         self.switching = asyncio.Lock()
+        self.delivering = self.finishing = 0
+        self.returning = False
         self.shared = False
         self.tasks = [asyncio.create_task(self._inputs()), asyncio.create_task(self._events())]
 
@@ -440,7 +442,7 @@ class Talk:
 
     @property
     def pending(self):
-        """Messages that are accepted and not finished: queued, held or sent."""
+        """Messages that are accepted and not finished: queued, held, sent or answered."""
         return self.record.setdefault('pending', {})
 
     def settle(self, identity):
@@ -584,21 +586,90 @@ class Talk:
             self.lock.release()
             self.lock = None
 
-    async def close(self, force=False, returning=False):
+    def refusal(self):
+        """Return is independent of the idle/expiry definition of busy."""
+        driver = self.driver
+        if self.gone or driver and driver.closing:
+            return 'switch'
+        if driver and driver.replying:
+            return 'reply'
+        if self.delivering or not self.inputs.empty() or driver and driver.queued:
+            return 'message'
+        # A blocking question keeps the prompt that led to it marked sent.
+        waiting = bool(driver and driver.asks)
+        for entry in self.pending.values():
+            # Held input needs an owner decision. Answered input only awaits
+            # Discord output, which the event loop retries after release.
+            if entry['state'] in ('held', 'answered'):
+                continue
+            if waiting and entry['state'] == 'sent':
+                waiting = False
+            else:
+                return 'message'
+        return None
+
+    def return_notice(self, driver):
+        tasks = driver.return_tasks()
+        ended = ''
+        if tasks:
+            count = len(tasks)
+            ended = f'Ended {count} local background task' + ('s' if count != 1 else '')
+            names = [text.plain(redact(name, self.bot.secrets), 90) for name in tasks
+                     if isinstance(name, str) and name.strip()]
+            if names:
+                ended += ' — ' + ', '.join(names[:6])
+                if count > min(len(names), 6):
+                    ended += f' and {count - min(len(names), 6)} more'
+            ended += '.'
+        # The card may still be in the Discord delivery queue. Use the
+        # native request so the question survives even in that window.
+        questions = []
+        for ask in driver.asks.values():
+            for question in (ask.get('params') or ask).get('questions') or []:
+                label = question.get('question') or question.get('title')
+                if label:
+                    questions.append(label)
+        notice = ended
+        if questions:
+            notice += ' Open question: ' + text.plain(redact(' / '.join(questions), self.bot.secrets), 600)
+        return ended, notice.strip()
+
+    async def close(self, force=False, returning=None):
         async with self.opening:
-            driver, self.driver = self.driver, None
+            driver = self.driver
             if driver:
-                active = driver.active
+                state, copied = None, False
                 if driver.alive and self.channel in self.bot.store.state['channels'] and self.record.get('id'):
                     state = self.handoff()
-                    if state.data or returning:
+                    if state.data or returning is not None:
                         copied = await asyncio.to_thread(handoff.scratch, state.archive, driver.process.pid, driver.started)
-                        if state.data:
-                            state.data.update(scratch_lost=not copied)
-                            with contextlib.suppress(OSError):
-                                handoff.save(state.path, state.data)
-                        if not copied:
-                            self.bot.spawn(self.say('⚠️ ' + handoff.SCRATCH_WARNING))
+                if returning is not None:
+                    await driver.prepare_return()
+                    # Scratch and native queries can take time. Keep reading wake-ups
+                    # until the final check, then seal the stream before yielding.
+                    async with driver.ownership:
+                        reason = self.refusal() if self.driver is driver else 'switch'
+                        if reason:
+                            if copied:
+                                with contextlib.suppress(OSError):
+                                    state.archive.unlink(missing_ok=True)
+                            returning['reason'] = reason
+                            return False
+                        ended, notice = self.return_notice(driver)
+                        if notice:
+                            self.lock.remember_return(notice)
+                        returning['ended'] = ended
+                        force = bool(driver.asks or ended)
+                        driver.released = self.returning = True
+                self.driver = None
+                active = driver.active
+                if state and (state.data or returning is not None):
+                    if state.data:
+                        state.data.update(scratch_lost=not copied)
+                        with contextlib.suppress(OSError):
+                            handoff.save(state.path, state.data)
+                    if not copied:
+                        self.bot.spawn(self.say('⚠️ ' + handoff.SCRATCH_WARNING))
                 await driver.close(force=force)
                 if active and self.channel in self.bot.store.state['channels']:
                     await self._emit('done', dict(status='interrupted'))
@@ -608,6 +679,8 @@ class Talk:
                     self.record['own'] = time.time()  # The CLI may write to its history when it ends.
                     self.bot.store.save()
             self._unlock()
+            self.returning = False
+            return True
 
     async def shutdown(self):
         """Stop taking work first. Otherwise a waiting message could start an assistant again."""
@@ -627,7 +700,14 @@ class Talk:
     def accept(self, identity, content, attachments=(), **details):
         """Save a message before anything else happens with it."""
         self.pending[identity] = dict(details, content=content, attachments=list(attachments), at=time.time(), state='queued')
+        if self.returning:
+            self.pending[identity].update(state='held', reason='busy')
         self.bot.store.save()
+        if self.returning:
+            self.bot.spawn(self.say('💻 Returning to your computer. Your message is waiting.',
+                                    [row(button('Try again', 'takeover:' + self.channel),
+                                         button('Leave it', f'leave:{self.channel}:busy'))]))
+            return
         self.inputs.put_nowait(identity)
 
     async def _inputs(self):
@@ -713,7 +793,11 @@ class Talk:
         entry['state'] = 'sent'
         self.bot.store.save()
         try:
-            await self.driver.prompt(content, images)
+            self.delivering += 1
+            try:
+                await self.driver.prompt(content, images)
+            finally:
+                self.delivering -= 1
         except (DriverError, OSError, asyncio.TimeoutError) as error:
             self.settle(identity)
             await self.say('⚠️ Delivery is unknown. CX will not send this message again.\n' + text.escape(redact(str(error), self.bot.secrets))[:900])
@@ -821,6 +905,7 @@ class Talk:
             record['used'] = record['own'] = record['shown'] = time.time()
             self.bot.store.save()
             data = dict(data, finished=finished)
+            self.finishing += 1
         self.events.put_nowait((kind, data))
 
     async def _events(self):
@@ -885,7 +970,10 @@ class Talk:
         elif kind == 'ask-ended':
             await self.bot.end_ask(self.channel, data['key'])
         elif kind == 'done':
-            await self._done(data)
+            try:
+                await self._done(data)
+            finally:
+                self.finishing -= 1
         elif kind == 'exit':
             await self._exited(data)
 
@@ -1085,7 +1173,7 @@ class Bot:
         A nonce protects a repeated post for a few minutes. After a longer
         outage the channel itself shows whether the first attempt arrived.
         """
-        began, delay, errors, failed = time.time(), self.rest.pause, None, False
+        began, delay, errors, failed, back = time.time(), self.rest.pause, None, False, False
         while True:
             try:
                 if delivered and failed and time.time() - began > NONCE_VALID:
@@ -1098,8 +1186,13 @@ class Bot:
                     raise  # Discord understood the request and refuses it.
                 failed = True
                 errors = (errors or time.time()) if isinstance(error, DiscordError) else None
-                if errors and time.time() - errors > STUCK and await self.reachable():
-                    raise  # Discord works. Only this request fails, and others wait behind it.
+                if errors and time.time() - errors > STUCK:
+                    # The outage can end during this look. Only a request that fails
+                    # again afterwards is refused, and others wait behind it.
+                    works = await self.reachable()
+                    if works and back:
+                        raise
+                    back = works
                 if self.closing or not forever and time.time() - began > PATIENCE:
                     raise
                 await asyncio.sleep(error.retry_after if isinstance(error, RateLimited) else delay)
@@ -2867,7 +2960,7 @@ class Bot:
 
     def card(self, token):
         card = self.cards.get(token)
-        if not card or card['closed'] or not self.talks.get(card['channel']):
+        if not card or card['closed'] or not self.talks.get(card['channel']) or self.talks[card['channel']].returning:
             raise DriverError('This request is no longer open')
         return card, self.talks[card['channel']]
 
@@ -2907,9 +3000,11 @@ class Bot:
 
     async def conclude(self, act, card, content, delivery):
         """Show a result only after the assistant has it. Discord wants a reaction within 3 seconds."""
-        if act:
-            await act.acknowledge()
+        talk = self.talks[card['channel']]
+        talk.delivering += 1
         try:
+            if act:
+                await act.acknowledge()
             if delivery is None:
                 raise DriverError('The assistant is not running')
             await asyncio.wait_for(delivery, 30)
@@ -2917,6 +3012,8 @@ class Bot:
             content = content[:1500] + '\n⚠️ CX does not know whether the assistant got this answer.'
         except (DriverError, OSError) as error:
             content = content[:1500] + '\n⚠️ The assistant did not get this answer. ' + text.escape(text.plain(redact(str(error), self.secrets), 200))
+        finally:
+            talk.delivering -= 1
         if card['message']:
             await self.edit(card['channel'], card['message'], content, [], forever=True)
 
@@ -3197,17 +3294,34 @@ class Bot:
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(self.workflows_due.wait(), 10 if any(item.get('running') for item in self.workflows) else 45)
 
-    async def release(self, agent, identity):
-        """Give an idle conversation back to a terminal. Refuse a working one."""
+    async def release(self, agent, identity, details=None):
+        """Serialize terminal return with takeover, launch and native output."""
+        details = {} if details is None else details
         for channel, record in list(self.store.state['channels'].items()):
-            if record['agent'] == agent and record.get('id') == identity:
-                talk = self.talks.get(channel)
-                waiting = bool(talk and talk.driver and talk.driver.waiting)
-                if talk and (talk.switching.locked() or talk.opening.locked() or talk.busy and not waiting or not talk.inputs.empty()):
+            if record['agent'] != agent or record.get('id') != identity:
+                continue
+            talk = self.talks.get(channel)
+            if not talk:
+                return True
+            if talk.switching.locked() or talk.opening.locked():
+                details['reason'] = 'switch'
+                return False
+            async with talk.switching:
+                if talk.driver:
+                    async with talk.driver.ownership:
+                        reason = talk.refusal()
+                else:
+                    reason = talk.refusal()
+                if reason:
+                    details['reason'] = reason
                     return False
-                if talk:
-                    await talk.close(force=waiting, returning=True)
-                    self.spawn(self.post(channel, '💻 Open on your computer now.', silent=True))
+                if talk.driver:
+                    if not await talk.close(returning=details):
+                        return False
+                    message = '💻 Open on your computer now.'
+                    if details.get('ended'):
+                        message += ' ' + text.escape(details['ended'])
+                    self.spawn(self.post(channel, message, silent=True, forever=True))
                 return True
         return True
 

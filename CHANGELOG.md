@@ -2,6 +2,17 @@
 
 # 📜 Changelog
 
+<a id="unreleased"></a>
+
+## 🔄 Unreleased
+
+- Take a conversation back from Discord after the reply finishes, even with
+  background work running. Press **Enter** on PHONE or use the channel
+  description's command. CX reports which local tasks ended and keeps the
+  original SSH session and remote commands running. PHONE explains when
+  you need to wait. Discord retries and requests waiting for your decision
+  do not delay your return.
+
 <a id="251"></a>
 
 ## 🔄 2.5.1 — 2026-12-26

@@ -65,6 +65,8 @@ class Discord:
                 writer.write(f'HTTP/1.1 {status} X\r\n'.encode() + ''.join(f'{k}: {v}\r\n' for k, v in extra.items()).encode() + b'\r\n' + data)
                 await writer.drain()
         except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+        finally:
             writer.close()
 
     async def answer(self, method, target, headers, body):
