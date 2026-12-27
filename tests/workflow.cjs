@@ -383,12 +383,16 @@ await test('checks keep private line-bounded diagnostics across failure, timeout
   return state.checks[0];
  };
  const planted='Value-'+randomUUID();
+ const curlPass='Fixture-'+randomUUID();
  process.env.TEST_SECRET=planted;
  try{
   const script="console.error('FAIL earlyCase\\nline-start '+('x'.repeat(117)+'\\nline-start ').repeat(1500));"+
+    "console.error(process.argv[2]);"+
     "console.error('--password hiddenFlag\\nAWS_SECRET_ACCESS_KEY=hiddenKey\\nhttps://fixture:hiddenURL@example.org\\npostgresql://user:dbPrivate@example.org/db');"+
     "console.error('\\x1b[31mFAILED\\x1b[0m\\x00\\u202e '+process.argv[1]+' password=plantedPass');process.exitCode=13";
-  const first=await run([process.execPath,'-e',script,planted]);
+  const commands=[`-u alice:${curlPass}`,`-u'alice:two ${curlPass}'`,`--user "alice:two ${curlPass}"`,
+    `--user=alice:${curlPass}`,`--user='alice:two ${curlPass}'`].map(arg=>'curl '+arg);
+  const first=await run([process.execPath,'-e',script,planted,commands.join('\n')]);
   assert.equal(first.code,13);
   assert(first.durationMs>=0 && !first.timedOut);
   assert(Buffer.byteLength(first.tail)<=2048);
@@ -411,6 +415,8 @@ await test('checks keep private line-bounded diagnostics across failure, timeout
     return text;
   })]){
     assert.match(value,/FAILED/);
+    assert.equal(value.match(/curl (?:-u ?|--user[ =])\[REDACTED\]/g)?.length,commands.length);
+    assert(!value.includes(curlPass));
     assert(!value.includes(planted));
     assert.doesNotMatch(value,/plantedPass|hiddenFlag|hiddenKey|hiddenURL|dbPrivate|\x1b|\u202e|\\u001b|\\u0000/);
   }

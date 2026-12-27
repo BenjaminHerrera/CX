@@ -1405,8 +1405,14 @@ function redact(text) {
 function sanitizeFeedback(value) { return safeOutput(value,true); }
 function safeOutput(value, feedback = false) {
   // Scrub before cutting the tail, including credentials spanning a cut.
-  const text = require('node:util').stripVTControlCharacters(redactEnv(value))
+  let text = require('node:util').stripVTControlCharacters(redactEnv(value))
     .replace(/\r\n?/g,'\n').replace(/\t/g,' ').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\p{Cf}]/gu,'');
+  if (!feedback) {
+    // curl accepts attached and quoted user:password arguments. As with
+    // password flags, scrub the rest of the line to cover shell escaping.
+    text = text.replace(/((?:^|\s)(?:--user(?: +|=)|-u *))([^\n]*)/g,
+      (match,label,rest) => rest.includes(':') ? label+'[REDACTED]' : match);
+  }
   const flag = /(--(?:[\w-]{0,40}token|password|passwd|api-key|secret)\s+).*/gi;
   const assignment = /((?:token|secret|secret[_-]?access[_-]?key|password|passwd|api[_-]?key|authorization|cookie)["']?\s*[:=]\s*)(.*)/gi;
   return redactTokens(text
