@@ -177,23 +177,33 @@ function metadata(text) {
   const scalar = value => {
     if (value.startsWith('"')) return JSON.parse(value);
     if (value.startsWith("'") && value.endsWith("'")) return value.slice(1,-1).replaceAll("''","'");
-    if (/^[&*|>!]/.test(value)) throw Error('unsupported YAML scalar');
+    if (/^(?:['&*|>!%@`]|[-?:] |~$|null$)/i.test(value)) throw Error('unsupported YAML scalar');
     return value;
   };
+  // A quote opens a string only at the start of a value. Elsewhere it is an
+  // apostrophe. Two single quotes in a string stand for one.
+  function* unquoted(value) {
+    let quote;
+    for (let i = 0; i < value.length; i++) {
+      const char = value[i];
+      if (quote) {
+        if (quote === '"' && char === '\\' || quote === "'" && char === quote && value[i+1] === quote) i++;
+        else if (char === quote) quote = null;
+      } else if (/['"]/.test(char) && (!i || /^[[{]/.test(value) && /[\s,[{:]/.test(value[i-1]))) quote = char;
+      else yield [char,i];
+    }
+    if (quote) throw Error('incomplete string');
+  }
   function inline(value, depth = 0) {
     if (depth > 8) throw Error('deep workflow metadata');
     if (!value.startsWith('{') && !value.startsWith('[')) return scalar(value);
     const map = value.startsWith('{');
     if (!value.endsWith(map ? '}' : ']')) throw Error('multiline flow collection');
     const result = map ? Object.create(null) : [];
-    let start = 1, quote, nesting = 0;
-    for (let i = 1; i < value.length; i++) {
-      const char = value[i];
-      if (quote) {
-        if (char === quote) quote = null;
-        else if (char === '\\' && quote === '"') i++;
-      } else if (char === "'" || char === '"') quote = char;
-      else if (char === '[' || char === '{') nesting++;
+    let start = 1, nesting = 0;
+    for (const [char,i] of unquoted(value)) {
+      if (!i) continue;
+      if (char === '[' || char === '{') nesting++;
       else if (i === value.length - 1 || char === ',' && !nesting) {
         const item = value.slice(start,i).trim();
         start = i + 1;
@@ -206,20 +216,12 @@ function metadata(text) {
         }
       } else if (char === ']' || char === '}') nesting--;
     }
-    if (nesting || quote) throw Error('incomplete collection');
+    if (nesting) throw Error('incomplete collection');
     return result;
   }
   function uncomment(value) {
-    // A hash in a quoted display name is literal.
-    let quote;
-    for (let i = 0; i < value.length; i++) {
-      const char = value[i];
-      if (quote) {
-        if (char === quote) quote = null;
-        else if (char === '\\' && quote === '"') i++;
-      } else if (char === "'" || char === '"') quote = char;
-      else if (char === '#' && (!i || /\s/.test(value[i-1]))) return value.slice(0,i).trimEnd();
-    }
+    for (const [char,i] of unquoted(value))
+      if (char === '#' && (!i || /\s/.test(value[i-1]))) return value.slice(0,i).trimEnd();
     return value;
   }
   const lines = text.replace(/^\uFEFF/,'').split(/\r?\n/).map(line => line.trimEnd())
@@ -237,11 +239,16 @@ function metadata(text) {
       const match = /^(['"]?)([\w-]+)\1:\s*(.*)$/.exec(line);
       if (match && (!keys || Object.hasOwn(keys,match[2]))) {
         const key = match[2], wanted = keys?.[key];
-        const value = uncomment(match[3]);
+        const rest = lines.slice(i,end), first = match[3].startsWith('#') ? '' : match[3];
         if (wanted === true) result[key] = true;
-        else if (wanted === 'text') result[key] = [value,...lines.slice(i,end)].join('\n');
-        else if (value) result[key] = inline(value);
-        else result[key] = block(lines.slice(i,end), key === 'jobs' ? null :
+        else if (wanted === 'text') result[key] = [first,...rest].join('\n');
+        else if (first) {
+          // YAML joins the lines of a value with spaces. Comments and empty
+          // lines have other rules in a string, so such a value stays unread.
+          const joined = [first,...rest.map(line => line.trim())].join(' ');
+          if (rest.length && (joined.includes('#') || /^['"]/.test(first))) throw Error('unsupported multiline value');
+          result[key] = inline(uncomment(joined));
+        } else result[key] = block(rest, key === 'jobs' ? null :
           keys === null ? {name:false,if:true,needs:false,uses:true,strategy:'text'} : wanted);
       } else if (!keys && line) throw Error('unsupported job declaration');
       i = end;

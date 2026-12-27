@@ -880,6 +880,31 @@ jobs:
  assert(await f.approve());
  assert(f.world.merged);
 });
+await test('job names are read like YAML or reported as unknown',async()=>{
+ const {discoverJobs}=require('../container/cx-workflow-issue.cjs');
+ for(const [job,expected] of [
+  ['name: Run unit and integration tests\n      on Linux','Run unit and integration tests on Linux'],
+  ["name: Check user's changes  # Linux runner","Check user's changes"],
+  ["name: Check user's and maintainer's changes # note","Check user's and maintainer's changes"],
+  ["name: 'It''s # 1' # note","It's # 1"],
+  ['name: "Say \\"hi\\" # 1" # note','Say "hi" # 1'],
+  ['name: C#','C#'],
+  ['name: # none',null],
+  ["{name: Check user's changes, runs-on: x}","Check user's changes"],
+  ["{name: 'a, b', runs-on: x}",'a, b'],
+  ['name: "Two\n      lines"',null],
+  ['name: Tests\n      # note\n      on #1',null],
+  ['name: >\n      Folded',null],
+  ['name: ~',null],
+  ['name: &anchor Tests',null]
+ ]) {
+  const inline=job.startsWith('{');
+  const {jobs,uncertainties}=await discoverJobs([['.github/workflows/ci.yml',
+    'on: pull_request\njobs:\n  j:'+(inline?' ':'\n    ')+job+(inline?'':'\n    runs-on: x')]],'main');
+  assert.deepEqual(jobs.flatMap(row=>row.names),expected===null?[]:[expected],job);
+  assert.equal(uncertainties.length,expected===null?1:0,job);
+ }
+});
 for(const [label,jobs,names,expected] of [
  ['a PR number','  ci: {name: "CI for PR ${{ github.event.pull_request.number }}"}',['CI for PR 6'],[[]]],
  ['a matrix from another job',`  plan: {name: Plan}
