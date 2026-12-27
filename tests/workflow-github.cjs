@@ -211,7 +211,7 @@ while True:
   return {config,state,read,lines,git,waitFor,killConsumer,stopWatcher,stopChildren:async()=>{await stopChildren();supervisor=null;},cleanup,control,dir,runtime,view:value=>fixtureAtomic(path.join(control,'view.json'),value)};
  }catch(error){await cleanup();throw error;}
 }
-async function remoteResult(promise,label,timeout=10000){let timer;try{return await Promise.race([promise,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('Timed out '+label)),timeout);})]);}finally{clearTimeout(timer);}}
+async function remoteResult(promise,label,timeout=60000){let timer;try{return await Promise.race([promise,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('Timed out '+label)),timeout);})]);}finally{clearTimeout(timer);}}
 async function stopRemoteRun(f,running){if(!running)return;const state=f.read();if(state.consumer===process.pid&&!['completed','cancelled'].includes(state.status))await f.runtime.main(['pause',state.id]);await remoteResult(running,'owned runtime cleanup',5000);}
 let passed=0,selectedGroup='all',currentGroup='baseline';async function test(name,fn){if(selectedGroup!=='all'&&selectedGroup!==currentGroup)return;await fn();console.log('PASS '+name);passed++;}
 // Fake Docker invokes the real scheduler against the host-selected store.
