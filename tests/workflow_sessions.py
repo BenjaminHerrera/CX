@@ -1791,7 +1791,7 @@ fs.rmSync = (file, ...args) => {
                 with self.subTest(cli=cli, retry=retry):
                     self.history.update([(cli, A), (other, B), (cli, C)])
                     files = [directory/(cli+'-'+A+ext) for ext in
-                             ('.json', '.handoff', '.park', '.parked', '.copy.scratch')]
+                             ('.json', '.handoff', '.park', '.parked', '.copy.scratch', '.0123abcd.restore', '.child-0123abcd')]
                     for file in files:
                         file.touch()
                     retained = directory/(cli+'-'+C+'.json')
