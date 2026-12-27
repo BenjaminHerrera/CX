@@ -214,7 +214,8 @@ class Checkout:
                         'Workflow checkout points to another repository')
                 args = ['--git-dir='+str(admin), '--work-tree='+str(self.tree)]
                 require(git(repo, *args, 'symbolic-ref', 'HEAD') == self.ref, 'Workflow branch changed')
-                changes = git(repo, *args, 'status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none')
+                changes = git(repo, *args, 'status', '--porcelain', '--untracked-files=all',
+                              '--ignored', '--ignore-submodules=none')
                 if changes:
                     count = len(changes.split('\n'))
                     unsaved(plan, wid, 'worktree:'+wid, f"{count} changed file{'s' if count != 1 else ''} in the worktree")
@@ -583,19 +584,23 @@ def preflight_workflow(home, item, plan, stack, batches):
 
 
 def check_gate(directory, *, recover=False):
-    gate = directory/'.mutation'
-    if not exists(gate):
+    # Only links to the locked release file identify recoverable gates.
+    # Native ownership changes and launcher reconciliation still use directories.
+    gates = [(directory/'.mutation', 'History ownership is busy. Reconcile it before deletion.')]
+    if directory.parent.name == 'claude':
+        gates.append((directory.parent/'cx-delete-lock', 'Claude history cleanup is busy'))
+    pending = [(gate, busy) for gate, busy in gates if exists(gate)]
+    if not pending:
         return
-    # Native writers own directories. Only a hard link to our unlocked
-    # release file proves that a host release was interrupted.
     marker = directory/'.release.lock'
-    busy = 'History ownership is busy. Reconcile it before deletion.'
-    require(gate.is_file() and exists(marker) and gate.samefile(marker), busy)
     with contextlib.ExitStack() as stack:
+        require(exists(marker), pending[0][1])
         lock(marker, stack)
-        require(exists(gate) and gate.samefile(marker), busy)
+        for gate, busy in pending:
+            require(exists(gate) and gate.is_file() and gate.samefile(marker), busy)
         if recover:
-            gate.unlink()
+            for gate, _ in reversed(pending):
+                gate.unlink()
 
 
 def claim_files(history, agent, selected, conversations):
@@ -620,7 +625,6 @@ def claim_files(history, agent, selected, conversations):
         require(selected[owner]['agent'] == agent, 'Wrong history owner')
         selected[owner]['claims'].append((file, claim))
     if agent == 'claude':
-        require(not exists(history/'cx-delete-lock'), 'Claude history cleanup is busy')
         exists(history/'cx-live')
         for pending in children(history/'cx-pending-delete'):
             if pending.suffix == '.json' and UUID.fullmatch(pending.stem):
@@ -870,7 +874,7 @@ def plan_deletion(home, environment, request, stack, helper):
         # undiscoverable as soon as their parent is deleted.
         for key in keys:
             marker = ConversationFile(home, *key).path.with_suffix('.deleting')
-            if files[key] and marker not in files[key]:
+            if marker not in files[key]:
                 marker.parent.mkdir(mode=0o700, exist_ok=True)
                 marker.touch(mode=0o600, exist_ok=False)
                 files[key].append(marker)

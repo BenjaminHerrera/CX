@@ -210,7 +210,6 @@ export async function removeSession({id,agent,codexRoot,claudeRoot,codexHome,def
   id=id.toLowerCase();
   if(agent&&!['codex','claude'].includes(agent))throw new Error('Invalid --agent.');
   let codex;
-  let claudeLock;
   const staged=[],guards=[],workflowGuards=[];
   try{
     // Complete discovery and validation before deleting anything. A collision
@@ -226,11 +225,8 @@ export async function removeSession({id,agent,codexRoot,claudeRoot,codexHome,def
     }
     if(!codex&&!claude)throw new Error(`Unknown session: ${id}`);
     const selected=codex||claude;
-    workflowGuards.push(workflowSessions.mutation(codex?codexRoot:claudeRoot,codex?'codex':'claude',codex?[...codex.ids]:[id]));
+    workflowGuards.push(workflowSessions.mutation(codex?codexRoot:claudeRoot,codex?'codex':'claude',codex?[...codex.ids]:[id],{deleting:true}));
     if(claude){
-      const lock=path.join(claudeRoot,'cx-delete-lock');
-      fs.mkdirSync(lock,{mode:0o700});
-      claudeLock=lock;
       const live=path.join(claudeRoot,'cx-live');
       if(directory(live)&&fs.readdirSync(live).length) {
         if(!deferClaude)throw new Error('A Claude instance may still be writing shared history; exit it cleanly before deletion.');
@@ -266,7 +262,6 @@ export async function removeSession({id,agent,codexRoot,claudeRoot,codexHome,def
     finally{
       for(const file of guards)fs.rmSync(file,{force:true});
       for(const {temporary} of staged)fs.rmSync(temporary,{force:true});
-      if(claudeLock)fs.rmdirSync(claudeLock);
       for(const close of workflowGuards)close();
     }
   }

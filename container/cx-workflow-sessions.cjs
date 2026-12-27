@@ -24,9 +24,26 @@ function atomic(file,data) {
   finally {fs.rmSync(temp,{force:true});}
 }
 function identity(agent,id) {if(!['codex','claude'].includes(agent)||!UUID.test(id||''))throw Error('Invalid native workflow identity');return id.toLowerCase();}
-function gate(root) {
+function gate(root,deleting) {
   const dir=path.join(root,'cx-workflow-owned');privateDir(dir);
   const lock=path.join(dir,'.mutation');
+  if(deleting){
+    // flock on inherited fd 3 stays held by this process until close or death.
+    // Publish both gates with the same recoverable identity as host claim release.
+    const marker=path.join(dir,'.release.lock'),links=[];
+    const fd=fs.openSync(marker,fs.constants.O_CREAT|fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK,0o600);
+    const close=()=>{try{for(const file of links.reverse())fs.unlinkSync(file);}finally{fs.closeSync(fd);}};
+    try{
+      const st=fs.fstatSync(fd);
+      if(!st.isFile()||st.uid!==process.getuid()||(st.mode&0o077))throw Error('Unsafe history release lock');
+      if(require('node:child_process').spawnSync('flock',['-n','3'],{stdio:['ignore','ignore','ignore',fd]}).status!==0)
+        throw Error('History ownership is busy or locking is unavailable');
+      const publish=file=>{fs.linkSync(marker,file);links.push(file);};
+      publish(lock);
+      if(deleting==='claude')publish(path.join(root,'cx-delete-lock'));
+      return {dir,close};
+    }catch(error){close();throw error;}
+  }
   try {fs.mkdirSync(lock,{mode:0o700});}catch {throw Error('Workflow ownership is busy or requires reconciliation; retry after inspection');}
   return {dir,close:()=>fs.rmdirSync(lock)};
 }
@@ -79,8 +96,8 @@ function releaseStopped({root,workflowId,sessions}) {
     if(!retained)fs.rmSync(path.join(root,'cx-live','workflow-'+workflowId+'.json'),{force:true});
   }finally {lock.close();}
 }
-function mutation(root,agent,ids) {
-  const lock=gate(root);
+function mutation(root,agent,ids,{deleting=false}={}) {
+  const lock=gate(root,deleting&&agent);
   try {if(fs.readdirSync(lock.dir).some(name=>name.endsWith('.starting')))throw Error('A workflow native context is starting or requires reconciliation');for(const id of ids){identity(agent,id);const file=path.join(lock.dir,id.toLowerCase()+'.json');if(fs.existsSync(file)){record(file);throw Error('Conversation is owned by a workflow; cancel or reconcile the workflow before history changes');}}}
   catch(error){lock.close();throw error;}
   return lock.close;

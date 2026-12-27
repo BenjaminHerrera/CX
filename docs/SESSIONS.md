@@ -178,7 +178,8 @@ The terminal asks for confirmation. Without a terminal, a conversation with
 no workflows can still be removed directly. If workflows are involved, review
 the list first and add `--yes`. Each changed worktree and each branch with
 unsaved commits needs its own `--discard ITEM` using the exact item CX prints.
-Check the file or commit count before agreeing. If Git cannot establish
+The file count includes files Git ignores. Check the file or commit count
+before agreeing. If Git cannot establish
 whether a worktree was saved, CX asks before discarding it too. Keeping even
 one item cancels the entire deletion.
 

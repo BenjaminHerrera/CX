@@ -131,10 +131,11 @@ For each ended workflow CX removes its own claims and chats, exact Git
 registration and verified local ref, stopped container and records. It retains
 `state.json` until the other records are gone and the display row until last.
 The main conversation goes last overall. Users can inspect and resume partial
-cleanup from the remaining row. Host claim release publishes a hard link
-to a locked file as the history mutation gate. After a crash, a confirmed
-retry can reclaim that link once the lock is free. Native mutation
-directories still require reconciliation. The bot retains exact-ID deletion notices
+cleanup from the remaining row. Host claim release and the history
+deletion helper publish a hard link to a locked file as the history mutation
+gate. Claude deletion also links its writer gate to that file. After a crash,
+a confirmed retry can reclaim those links once the kernel lock is free.
+Other mutation directories still require reconciliation. The bot retains exact-ID deletion notices
 until the associated channel or card is gone.
 
 A network-disabled Node helper handles a selection in one container. It

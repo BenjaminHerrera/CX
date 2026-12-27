@@ -1231,6 +1231,25 @@ class RemovalTests(unittest.TestCase):
         self.assertFalse(hook.with_suffix('.ran').exists())
         self.assertEqual(self.deleted, [C, A])
 
+    def test_ignored_worktree_files_require_discard_even_with_yes(self):
+        root = self.workflow()
+        self.checkout(root)
+        with (self.repo/'.git/info/exclude').open('a') as exclude:
+            exclude.write('notes.local\nprivate/\n')
+        tree = root/'worktree'
+        (tree/'private').mkdir()
+        for name in ('notes.local', 'private/one', 'private/two'):
+            (tree/name).write_text('only copy')
+        plan = self.request()
+        self.assertEqual(plan['unsaved'], ['worktree:'+B])
+        self.assertIn('3 changed files', plan['descriptions']['worktree:'+B])
+        with patch('sys.stdin.isatty', return_value=False), patch('sys.stdout', io.StringIO()), self.assertRaisesRegex(ValueError, '--discard worktree:'+B):
+            self.delete.handle(self.home, self.env, dict(id=A, agent='codex', yes=True, discard=[]), False)
+        self.assertEqual((tree/'notes.local').read_text(), 'only copy')
+        self.assertFalse(self.deleted)
+        self.remove()
+        self.assertFalse(root.exists())
+
     def test_links_inside_owned_trees_are_unlinked_without_following(self):
         root = self.workflow()
         self.checkout(root)
@@ -1472,7 +1491,7 @@ class RemovalTests(unittest.TestCase):
         self.assertEqual(self.deleted, [])
         self.assertTrue((self.home/'history/codex/cx-workflow-owned'/(C+'.json')).exists())
 
-    def test_claude_launcher_requires_confirmation_then_removes_only_selected_chats(self):
+    def claude_launcher(self):
         import uuid
         other = str(uuid.uuid4())
         root = self.workflow(agent='claude')
@@ -1501,6 +1520,44 @@ if tool in args:
         def run(*extra):
             return subprocess.run([ROOT/'bin/cx', 'sessions', 'remove', A, *extra], stdin=subprocess.DEVNULL,
                                   capture_output=True, text=True, env=env, timeout=30)
+        return root, history, projects, other, launcher, env, run
+
+    def test_retry_after_claude_helper_kill(self):
+        root, history, projects, other, launcher, env, run = self.claude_launcher()
+        launcher.unlink()
+        # Kill the real helper with both gates held, first before the child
+        # transcript removal and then just after the final transcript removal.
+        preload = self.base/'interrupt.cjs'
+        preload.write_text("""
+const fs = require('node:fs'), remove = fs.rmSync;
+fs.rmSync = (file, ...args) => {
+    if (file !== process.env.TARGET) return remove(file, ...args);
+    const lock = process.env.CX_DATA_HOME+'/history/claude/cx-delete-lock';
+    if (require('node:child_process').spawnSync('flock', ['-n', lock, 'true']).status !== 1)
+        throw Error('missing live lock');
+    if (process.env.AFTER) remove(file, ...args);
+    process.kill(process.pid, 'SIGKILL');
+};
+""")
+        gates = [history/'cx-workflow-owned/.mutation', history/'cx-delete-lock']
+        for sid, after in [(C, ''), (A, '1')]:
+            target = projects/(sid+'.jsonl')
+            env.update(NODE_OPTIONS='--require='+str(preload), TARGET=str(target), AFTER=after)
+            result = run('--yes')
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(target.exists(), not after, result.stderr)
+            self.assertTrue(all(gate.is_file() for gate in gates), result.stderr)
+            self.assertEqual(root.exists(), not after)
+        del env['NODE_OPTIONS']
+        result = run('--yes')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(any(gate.exists() for gate in gates))
+        self.assertEqual([file.stem for file in projects.glob('*.jsonl')], [other])
+
+    def test_claude_launcher_requires_confirmation_then_removes_only_selected_chats(self):
+        import uuid
+        root, history, projects, other, launcher, env, run = self.claude_launcher()
+        live = history/'cx-live'
         link = self.base/'linked-data'
         link.symlink_to(self.home)
         env['CX_DATA_HOME'] = str(link)
