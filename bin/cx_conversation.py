@@ -185,7 +185,8 @@ def launches(root):
             # but not after the computer restarted.
             unknown = boot if item['started'] < boot else item['started'] + 7 * 86400
             found.append(dict(agent=item['agent'], project=item['project'], account=item['account'], pid=int(item['pid']), started=item['started'],
-                              conversation=item.get('conversation'), pending=item.get('pending'), running=running, known=running or bool(item['ended']), until=item['ended'] or (time.time() if running else unknown)))
+                              join=item.get('join') is True, conversation=item.get('conversation'), pending=item.get('pending'),
+                              running=running, known=running or bool(item['ended']), until=item['ended'] or (time.time() if running else unknown)))
     return found
 
 
@@ -236,6 +237,7 @@ def shorten(text, limit):
 
 class Driver:
     agent = None
+    joined = False
 
     def __init__(self, cx, project, account, emit, *, identity=None, environment=None, log=lambda text: None):
         self.cx, self.project, self.account, self.emit = str(cx), str(project), account, emit
@@ -340,7 +342,7 @@ class Driver:
         for key in list(self.asks):
             self.asks.pop(key)
             await self.emit('ask-ended', dict(key=key))
-        if interrupted and not self.closing:
+        if interrupted and not self.closing and not self.joined:
             await self.emit('done', dict(status='failed', error='The assistant ended before it finished'))
         await self.emit('exit', dict(error=None if self.closing else self.failure() or 'The assistant ended'))
 
@@ -663,10 +665,14 @@ class CodexDriver(Driver):
         self.identity = found
         await self.emit('ready', dict(id=found))
 
-    async def deliver(self, text, images):
+    @staticmethod
+    def input_items(text, images):
         given = [dict(type='text', text=text, text_elements=[])] if text else []
         given += [dict(type='image', url=f'data:{kind};base64,{data}') for kind, data in images]
-        await self._input(given)
+        return given
+
+    async def deliver(self, text, images):
+        await self._input(self.input_items(text, images))
 
     async def _input(self, given):
         """Add to the running turn, as in the terminal, or start the next one."""
@@ -746,7 +752,7 @@ class CodexDriver(Driver):
                          options=[dict(label=option, description='') for option in question.get('options') or []])
                     for index, question in enumerate(questions)]))
             elif item.get('type') == 'agentMessage' and item.get('text', '').strip():
-                await self.emit('text', dict(text=item['text'], agent=child))
+                await self.emit('text', dict(text=item['text'], agent=child, id=item.get('id')))
         elif method == 'thread/started' and child is None:
             started = params.get('thread') or {}
             if started.get('id') and started['id'] != self.identity and self.identity:

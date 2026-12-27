@@ -21,7 +21,8 @@ import uuid
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path[:0] = [str(ROOT / 'bin'), str(ROOT / 'tests' / 'fixtures')]
+sys.path[:0] = [str(ROOT / 'container'), str(ROOT / 'bin'), str(ROOT / 'tests' / 'fixtures')]
+import cx_codex_open as relay
 import cx_conversation as conversation
 import cx_handoff as handoff
 import cx_scratch as scratch
@@ -1850,6 +1851,309 @@ class Menu(Case):
 
 class Handover(Case):
     """Terminals, the computer and workflows."""
+
+    async def shared_codex(self, active=False):
+        """A real private relay and pipe, with a stand-in for the Codex app server."""
+        bot = await self.begin()
+        channel, _ = await bot.open_channel('codex', str(self.project), 'work', identity=self.ONE)
+        self.launch(agent='codex', conversation=self.ONE)
+        note = next((self.data / 'conversations').glob('launch-*.json'))
+        note.write_text(json.dumps(dict(json.loads(note.read_text()), join=True)))
+        self.note = note
+        self.view = relay.Display()
+        self.view.select(self.ONE)
+        self.rpc = []
+
+        async def server(reader, writer):
+            header = await reader.readuntil(b'\r\n\r\n')
+            key = header.split(b'Sec-WebSocket-Key: ')[1].split(b'\r')[0]
+            accept = base64.b64encode(hashlib.sha1(key + b'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest())
+            writer.write(b'HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: ' + accept + b'\r\n\r\n')
+            self.ws = writer
+            frames = relay.Frames(False)
+            while chunk := await reader.read(65536):
+                for _, body in frames.feed(chunk):
+                    request = json.loads(body)
+                    if request.get('id') == 'terminal':
+                        self.terminal = writer
+                        identity = request['params']['threadId']
+                        self.packet(dict(id='terminal', result=dict(thread=dict(id=identity))), writer)
+                        continue
+                    self.rpc.append(request)
+                    method = request.get('method')
+                    if not method or 'id' not in request:
+                        continue
+                    result = {}
+                    if method == 'thread/resume':
+                        result = dict(thread=dict(id=self.ONE, status=dict(type='active' if active else 'idle')))
+                    elif method == 'thread/turns/list':
+                        result = dict(data=[dict(id='turn', status='inProgress')])
+                    elif method in ('turn/start', 'turn/steer'):
+                        if getattr(self, 'drop_before_ack', False):
+                            writer.close()
+                            return
+                        params = request['params']
+                        if method == 'turn/start':
+                            self.event('turn/started', turn=dict(id='turn'))
+                        result = dict(turn=dict(id='turn'))
+                        self.event('item/completed', item=dict(type='userMessage', id=str(uuid.uuid4()),
+                                                              clientId=params['clientUserMessageId'], content=params['input']))
+                    elif method == 'turn/interrupt':
+                        self.event('turn/completed', turn=dict(id='turn', status='interrupted'))
+                    self.packet(dict(id=request['id'], result=result))
+            writer.close()
+
+        self.addCleanup(setattr, relay, 'ROOT', relay.ROOT)
+        relay.ROOT = self.home
+        for name, handler in [('server', server), ('client', self.view.client)]:
+            listener = await asyncio.start_unix_server(handler, self.home / name)
+            self.addCleanup(listener.close)
+        peer = ('import sys;sys.path.insert(0,sys.argv[1]);import cx_codex_open as r;'
+                'r.ROOT=r.Path(sys.argv[2]);r.peer(*sys.argv[3:])')
+        patch = mock.patch.object(module.sessions, 'command', return_value=[
+            sys.executable, '-IBc', peer, str(ROOT / 'container'), str(self.home)])
+        patch.start()
+        self.addCleanup(patch.stop)
+        return bot, channel, bot.talks[channel]
+
+    def packet(self, packet, target=None):
+        data = json.dumps(packet).encode()
+        (target or self.ws).write(bytes([129, 126]) + struct.pack('>H', len(data)) + data)
+
+    def event(self, method, **params):
+        event = dict(method=method, params=dict(threadId=self.ONE, **params))
+        self.packet(event)
+        if hasattr(self, 'terminal'):
+            self.packet(event, self.terminal)
+
+    async def test_live_terminal_receives_one_copy_and_can_switch(self):
+        bot, channel, talk = await self.shared_codex()
+        self.view.select()
+        async with await asyncio.start_unix_server(self.view.terminal, self.home / 'terminal'):
+            reader, writer = await asyncio.open_unix_connection(self.home / 'terminal')
+            self.addCleanup(writer.close)
+            writer.write(b'GET / HTTP/1.1\r\nSec-WebSocket-Key: abc\r\n\r\n')
+            await reader.readuntil(b'\r\n\r\n')
+
+            async def receive():
+                header = await asyncio.wait_for(reader.readexactly(4), 3)
+                return json.loads(await reader.readexactly(int.from_bytes(header[2:], 'big')))
+
+            def resume(identity):
+                writer.write(relay.frame(json.dumps(dict(method='thread/resume', id='terminal',
+                                                         params=dict(threadId=identity))).encode()))
+
+            resume(self.ONE)
+            await receive()
+            self.assertEqual(self.view.thread, self.ONE)
+            self.discord.write(channel, 'from the phone')
+            self.assertEqual((await receive())['method'], 'turn/started')
+            prompt = (await receive())['params']['item']
+            self.assertEqual(prompt['content'][0]['text'], 'from the phone')
+            self.assertEqual(prompt['clientId'], self.rpc[-1]['params']['clientUserMessageId'])
+            self.event('turn/completed', turn=dict(id='turn', status='completed'))
+            self.assertEqual((await receive())['method'], 'turn/completed')
+            await self.quiet(bot, channel)
+            resume(self.TWO)
+            self.assertEqual((await receive())['result']['thread']['id'], self.TWO)
+            await self.until(lambda: not talk.joined)
+            self.assertEqual(self.view.thread, self.TWO)
+            writer.close()
+            await self.until(lambda: self.view.thread is None)
+
+    async def test_join_codex_both_directions(self):
+        bot, channel, talk = await self.shared_codex()
+        self.discord.write(channel, 'same')
+        await self.until(lambda: any(r.get('method') == 'turn/start' for r in self.rpc))
+        self.assertEqual(self.rpc[2]['params'], dict(threadId=self.ONE, excludeTurns=True))
+        self.assertTrue(talk.joined)
+        self.assertIsNone(talk.lock)
+        self.assertNotIn('process', talk.record)
+        self.event('item/completed', item=dict(id='pc', type='userMessage', content=[dict(type='text', text='same')]))
+        self.event('item/started', item=dict(id='task', type='commandExecution', command='do work'))
+        self.event('item/completed', item=dict(id='one', type='agentMessage', text='Phone reply'))
+        self.event('turn/completed', turn=dict(id='turn', status='completed'))
+        await self.quiet(bot, channel)
+        self.assertFalse(self.find(channel, 'Phone reply')['flags'] & module.SILENT)
+        self.assertEqual(sum('same' in t for t in self.discord.texts(channel)), 2)
+        self.assertEqual([s for _, s in talk.steps], ['do work'])
+        self.assertIn('Take over', [b['label'] for b in self.discord.buttons(self.find(channel, 'Joined'))])
+        self.event('turn/started', turn=dict(id='two'))
+        self.event('item/completed', item=dict(id='two', type='agentMessage', text='Computer reply'))
+        self.event('turn/completed', turn=dict(id='two', status='completed'))
+        await self.until(lambda: self.find(channel, 'Computer reply'))
+        self.assertTrue(self.find(channel, 'Computer reply')['flags'] & module.SILENT)
+        talk.driver.last_used = 0
+        await bot.sweep()
+        self.assertTrue(talk.joined)
+        rows = [dict(id=str(i), role=role, text=body, at=time.time()) for i, (role, body) in enumerate([
+            ('user', 'same'), ('user', 'same'), ('assistant', 'Phone reply'), ('assistant', 'Computer reply'),
+            ('user', 'same')])]
+        self.assertEqual(bot.unseen(talk.record, rows, talk.record['mirrored'].copy(), False), rows[-1:])
+
+    async def test_join_active_images_questions_stop_and_disconnect(self):
+        bot, channel, talk = await self.shared_codex(True)
+        await talk.ensure()
+        driver = talk.driver
+        await driver.prompt('', [('image/png', 'YWJj')])
+        request = self.rpc[-1]
+        self.assertEqual(request['method'], 'turn/steer')
+        self.assertEqual(request['params']['expectedTurnId'], 'turn')
+        self.assertEqual(request['params']['input'][0]['url'], 'data:image/png;base64,YWJj')
+        for key, secret in [(10, True), (11, False)]:
+            self.packet(dict(id=key, method='item/tool/requestUserInput', params=dict(threadId=self.ONE, questions=[
+                dict(id='q', isSecret=secret, question='Private' if secret else 'Which one?')])))
+        self.packet(dict(id=12, method='another/request', params=dict(threadId=self.ONE)))
+        await self.until(lambda: self.find(channel, 'Which one?'))
+        self.assertFalse(self.find(channel, 'Private'))
+        self.assertEqual(set(driver.asks), {'11'})
+        self.event('serverRequest/resolved', requestId=11)
+        await self.until(lambda: self.find(channel, 'No longer open'))
+        with self.assertRaises(conversation.DriverError):
+            await driver.answer('11', {'q': ['late']})
+        self.packet(dict(id=15, method='item/commandExecution/requestApproval',
+                         params=dict(threadId=self.ONE, command='read file')))
+        await self.until(lambda: self.find(channel, 'read file'))
+        token = next(iter(bot.cards))
+        self.discord.press(channel, 'allow:' + token)
+        await self.until(lambda: any(p.get('id') == 15 for p in self.rpc))
+        self.event('serverRequest/resolved', requestId=15)
+        self.assertEqual([p for p in self.rpc if not p.get('method')], [dict(id=15, result=dict(decision='accept'))])
+        await talk.stop()
+        self.assertEqual(self.rpc[-1]['params'], dict(threadId=self.ONE, turnId='turn'))
+        self.assertTrue(driver.alive)
+        self.discord.write(channel, 'switch now')
+        await self.until(lambda: any(r.get('method') == 'turn/start' for r in self.rpc))
+        self.view.observe(True, dict(id=51, method='thread/resume'))
+        await self.until(lambda: self.find(channel, 'Delivery is unknown'))
+        self.assertFalse(driver.alive)
+        self.view.observe(False, dict(id=51, result=dict(thread=dict(id=self.TWO))))
+        self.discord.write(channel, 'held')
+        await self.until(lambda: self.find(channel, 'message is waiting'))
+        self.assertEqual(sum(r.get('method') == 'turn/start' for r in self.rpc), 1)
+        self.assertFalse(talk.joined)
+
+    async def test_live_display_requires_one_matching_account_and_project(self):
+        bot, channel, talk = await self.shared_codex()
+        first = json.loads(self.note.read_text())
+        for change in [dict(account='other'), dict(project='/different')]:
+            self.note.write_text(json.dumps(dict(first, **change)))
+            self.assertIsNone(await module.sessions.locate(bot, channel, talk.record))
+        self.note.write_text(json.dumps(first))
+        second = self.note.with_name('launch-second.json')
+        second.write_text(json.dumps(dict(first, pid=os.getppid())))
+        self.assertIsNone(await module.sessions.locate(bot, channel, talk.record))
+        second.unlink()
+        await talk.ensure()
+        driver = talk.driver
+        bot.config['join'] = False
+        with self.assertRaises(Busy):
+            await talk.ensure()
+        self.assertFalse(driver.alive)
+        self.assertFalse(self.rpc[-1].get('method') == 'turn/interrupt')
+
+    async def test_connection_loss_before_ack_and_new_delivery(self):
+        bot, channel, talk = await self.shared_codex()
+        self.drop_before_ack = True
+        self.discord.write(channel, 'lost acknowledgement')
+        await self.until(lambda: self.find(channel, 'Delivery is unknown'))
+        self.assertFalse(talk.pending)
+        self.drop_before_ack = False
+        self.discord.write(channel, 'new message')
+        await self.until(lambda: sum(p.get('method') == 'turn/start' for p in self.rpc) == 2)
+        self.event('turn/completed', turn=dict(id='turn', status='completed'))
+        await self.quiet(bot, channel)
+        self.assertEqual([p['params']['input'][0]['text'] for p in self.rpc if p.get('method') == 'turn/start'],
+                         ['lost acknowledgement', 'new message'])
+        self.assertEqual(sum('Delivery is unknown' in t for t in self.discord.texts(channel)), 1)
+
+    async def test_join_optional_takeover_uses_normal_park(self):
+        bot, channel, talk = await self.shared_codex()
+        state, _ = self.binding('codex', self.ONE)
+        state.data.update(flags=[], connect=False, ssh=None)
+        handoff.save(state.path, state.data)
+
+        def end(pid, started):
+            self.assertEqual(pid, os.getpid())
+            self.assertEqual(state.marker.read_text(), state.data['generation'])
+            state.ack.write_text(state.data['generation'])
+            self.note.unlink()
+
+        bot.end_terminal = end
+        with mock.patch.object(handoff, 'scratch', return_value=True) as scratch:
+            await talk.ensure()
+            self.assertFalse(scratch.called)
+            self.assertFalse(state.marker.exists())
+            await self.until(lambda: self.find(channel, 'Joined'))
+            pressed = self.tap(channel, 'Joined', 'Take over')
+            confirm = (await self.until(lambda: self.answer(pressed)))['data']
+            self.assertIn('unsent drafts', confirm['content'])
+            self.discord.press(channel, self.discord.buttons(confirm)[0]['custom_id'])
+            await self.until(lambda: self.find(channel, 'Write here to continue'))
+            scratch.assert_called_once()
+            self.assertFalse(talk.joined)
+            self.assertTrue(state.parked())
+
+    async def test_attach_protocol_error_falls_back_without_content(self):
+        bot, channel, talk = await self.shared_codex()
+        with mock.patch.object(module.sessions.OpenCodex, 'handshake', side_effect=conversation.DriverError('prompt-private')):
+            self.discord.write(channel, 'held')
+            await self.until(lambda: self.find(channel, 'message is waiting'))
+        self.assertFalse(talk.joined)
+        self.assertFalse(self.rpc)
+        self.assertTrue(any('normal handoff' in line for line in self.logs))
+        self.assertNotIn('prompt-private', str(self.logs))
+
+    async def test_join_restart_and_return_to_phone_only(self):
+        bot, channel, talk = await self.shared_codex()
+        self.discord.write(channel, 'once only')
+        await self.until(lambda: any(r.get('method') == 'turn/start' for r in self.rpc))
+        await self.end(bot, crash=True)
+        with mock.patch.object(module, 'end_container', side_effect=AssertionError):
+            bot = await self.begin()
+            await self.until(lambda: self.find(channel, 'outcome is unknown'))
+            await bot.recovered.wait()
+            self.assertEqual(sum(r.get('method') == 'turn/start' for r in self.rpc), 1)
+            self.note.unlink()
+            self.discord.write(channel, 'continue here')
+            await self.until(lambda: self.find(channel, 'Echo: continue here'))
+            await self.quiet(bot, channel)
+            await self.until(lambda: not bot.history_lock.locked())
+            self.assertFalse(bot.talks[channel].joined)
+            self.assertEqual(len(self.lines('prompts')), 1)
+
+    async def test_switches_disable_delivery_but_forward_every_byte(self):
+        view = relay.Display()
+
+        class Sink:
+            data = b''
+
+            def write(self, chunk):
+                self.data += chunk
+
+            async def drain(self):
+                pass
+
+        async def forward(outgoing, packet):
+            wire = b'HTTP/1.1 101 Upgrade\r\n\r\n' + relay.frame(packet)
+            reader, sink = asyncio.StreamReader(), Sink()
+            reader.feed_data(wire)
+            reader.feed_eof()
+            await view.pipe(reader, sink, outgoing)
+            self.assertEqual(sink.data, wire)
+
+        for index, method in enumerate(('thread/start', 'thread/resume', 'thread/fork')):
+            await forward(True, json.dumps(dict(id=index, method=method)).encode())
+            self.assertIsNone(view.thread)
+            await forward(False, json.dumps(dict(id=index, result=dict(thread=dict(id=self.ONE), text='x' * 90000))).encode())
+            self.assertEqual(view.thread, self.ONE)
+        await forward(True, json.dumps(dict(method='thread/unsubscribe', params=dict(threadId=self.ONE))).encode())
+        self.assertIsNone(view.thread)
+        view.select(self.ONE)
+        await forward(False, b'invalid')
+        self.assertTrue(view.disabled)
+        self.assertIsNone(view.thread)
+        await forward(True, b'unchanged')
 
     def binding(self, agent, identity):
         path = self.data / 'conversations'
@@ -4186,6 +4490,42 @@ else:
 
 
 class Parts(unittest.TestCase):
+    def test_open_codex_option_routing_and_startup_failure(self):
+        common = ['-s', 'read-only', '--model=m', '-aon-request', '-C', '/workspace', '-i', 'image name',
+                  '--no-alt-screen', 'resume', 'id', '--', '-c', 'literal']
+        config = ['-c', 'mcp_servers.cx_ssh.enabled=true', '--config=foo=1', '-cbar=2', '--enable', 'a', '--disable=b']
+        key = 'sandbox_workspace_write.writable_roots='
+        with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, CODEX_HOME=folder):
+            Path(folder, 'config.toml').write_text('[sandbox_workspace_write]\nwritable_roots=["/base"]')
+            args = [*config, '--add-dir', 'a b', '--add-dir=/base', *common]
+            server, terminal = relay.options(args)
+            self.assertEqual(terminal, common)
+            self.assertEqual(server, [*config, '-c', key + '["/base", "/workspace/a b"]'])
+            server, terminal = relay.options(['-c' + key + '["/specified"]', '--add-dir=/foo'])
+            self.assertEqual(server, ['-c', key + '["/specified", "/foo"]'])
+            for arg in ('--profile=x', '-pwork', '--strict-config', '--search', '--remote', '--oss',
+                        '--local-provider', '--no-daemon', '--cloud', '--worktree', '--version', '--help',
+                        '--dangerously-bypass-hook-trust', 'exec', 'app-server', 'review', 'login', 'help'):
+                self.assertIsNone(relay.options([arg]))
+            with mock.patch.object(relay, 'ROOT', Path(folder) / 'session'), \
+                    mock.patch.object(relay.subprocess, 'Popen', side_effect=OSError), \
+                    mock.patch.object(relay.os, 'execvp') as launch:
+                relay.launch(args)
+                launch.assert_called_once_with('codex', ['codex', *args])
+            root = Path(folder) / 'ready'
+            child = mock.Mock()
+            child.stdout.readline.return_value = b'ready\n'
+            child.poll.return_value = None
+            with mock.patch.object(relay, 'ROOT', root), \
+                    mock.patch.object(relay.subprocess, 'Popen', return_value=child) as start, \
+                    mock.patch.object(relay.select, 'select', return_value=([child.stdout], [], [])), \
+                    mock.patch.object(relay.os, 'execvp', side_effect=SystemExit) as launch:
+                with self.assertRaises(SystemExit):
+                    relay.launch(args)
+                self.assertEqual(start.call_args_list[0].args[0],
+                                 ['codex', 'app-server', *relay.options(args)[0], '--listen', 'unix://' + str(root / 'server')])
+                launch.assert_called_once_with('codex', ['codex', '--remote', 'unix://' + str(root / 'terminal'), *common])
+
     def test_a_reused_process_id_is_not_a_terminal(self):
         with tempfile.TemporaryDirectory() as folder:
             def note(name, **values):
@@ -4285,7 +4625,7 @@ class Commands(Case):
         (program / 'bin').mkdir(parents=True)
         for file in (ROOT / 'bin').glob('cx*discord*.py'):
             (program / 'bin' / file.name).write_bytes(file.read_bytes())
-        for name in ('cx_conversation.py', 'cx_workflows.py', 'cx_handoff.py', 'cx_scratch.py', 'cx_agent.py'):
+        for name in ('cx_conversation.py', 'cx_open_session.py', 'cx_workflows.py', 'cx_handoff.py', 'cx_scratch.py', 'cx_agent.py'):
             (program / 'bin' / name).write_bytes((ROOT / 'bin' / name).read_bytes())
         (program / 'bin' / 'cx').write_text(f'#!/bin/sh\nexec {sys.executable} {ROOT}/tests/fixtures/discord-cx.py "$@"\n')
         (program / 'bin' / 'cx').chmod(0o755)
@@ -4308,6 +4648,14 @@ class Commands(Case):
                                                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         output = (await asyncio.wait_for(process.communicate(), 60))[0].decode()
         return process.returncode, output
+
+    async def test_join_setting(self):
+        module.Store(self.data / 'discord').write('config.json', self.config)
+        self.assertIn('on', (await self.cx('join'))[1])
+        for value in ('off', 'on'):
+            self.assertIn(value, (await self.cx('join', value))[1])
+            self.assertEqual(json.loads((self.data / 'discord/config.json').read_text())['join'], value == 'on')
+        self.assertNotEqual((await self.cx('join', 'invalid'))[0], 0)
 
     async def type(self, *answers):
         """Run setup in a terminal and answer its questions."""
