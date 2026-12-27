@@ -1054,6 +1054,10 @@ class Talk:
         for identity in data['finished']:
             self.pending.pop(identity, None)
         await self._final_status(data['status'], elapsed)  # Also saves.
+        # Closing the driver can itself finish a turn. Don't launch history
+        # subprocesses just as shutdown cancels this event task.
+        if self.gone:
+            return
         if record.get('title') and record.get('untitled') and record.get('id'):
             await self.bot.sync_title(self.channel)
         if not any(self.bot.channel_of(item) == self.channel for item in self.bot.rows):

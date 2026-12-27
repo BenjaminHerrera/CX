@@ -953,6 +953,27 @@ class Endings(Case):
         await asyncio.sleep(.5)
         self.assertEqual(len(self.lines('prompts')), prompts)
 
+    async def test_stopping_during_a_turn_starts_no_history_commands(self):
+        bot = await self.begin()
+        channel = await self.talk(bot, 'ask a question', title='Private Title')
+        await self.until(lambda: bot.open_question(channel))
+        talk = bot.talks[channel]
+        # An interrupted turn can finish inside close(), before shutdown
+        # cancels the event task. Deliver it there without racing the driver.
+        close = talk.close
+
+        async def finish_turn(force):
+            await talk._done(dict(status='interrupted', finished=list(talk.pending)))
+            await close(force=force)
+
+        talk.close = finish_turn
+        with mock.patch.object(bot, 'sync_title') as rename, mock.patch.object(bot, 'refresh') as refresh:
+            await self.end(bot)
+            rename.assert_not_called()
+            refresh.assert_not_called()
+        self.assertEqual(talk.record['title'], 'Private Title')
+        self.assertTrue(talk.record['untitled'])
+
     async def test_stopping_cuts_open_requests(self):
         silent = await asyncio.start_server(lambda reader, writer: asyncio.sleep(60), '127.0.0.1', 0)
         rest = net.Rest(TOKEN, base=f'http://127.0.0.1:{silent.sockets[0].getsockname()[1]}')
