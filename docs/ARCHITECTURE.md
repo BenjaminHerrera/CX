@@ -109,8 +109,39 @@ for open live integration gates; fixtures do not prove live terminal or site par
 
 ## 🔄 Session Data Flow
 
-`cx sessions remove ID` starts a separate, network-disabled Node utility in the
-existing image. The host mounts `cx-sessions.mjs` and its app-server client
+Sessions, `cx sessions remove ID`, `cx workflows remove ID` and the Discord
+menu share the host planner in `bin/cx_delete.py`. It checks native descendants
+and joins exact `startingSession` IDs to CX workflow records. The host binds
+project paths to the data home and environment store by context hash. The
+brief supplies only the path within a known mount.
+
+The planner checks the full selection and collects consent for each changed
+worktree and unsaved branch before releasing ownership. It rejects symbolic
+links below the launcher’s canonical data home on paths to managed directories.
+Within worktrees and saved artifacts
+it unlinks symbolic links as entries and never follows their targets. Live
+processes, locks, running services, pending writes or unreadable records block
+cleanup. CX skips protected process environments after retries. For ended
+workflows each uncertain GitHub write record needs separate consent. A display
+alone never authorizes deletion of conversations. A service receipt can still
+identify a stopped container through its instance label and store mount.
+An absent project leaves its
+Git entries for later inspection.
+For each ended workflow CX removes its own claims and chats, exact Git
+registration and verified local ref, stopped container and records. It retains
+`state.json` until the other records are gone and the display row until last.
+The main conversation goes last overall. Users can inspect and resume partial
+cleanup from the remaining row. Host claim release and the history
+deletion helper publish a hard link to a locked file as the history mutation
+gate. Claude deletion also links its writer gate to that file. After a crash,
+a confirmed retry can reclaim those links once the kernel lock is free.
+Other mutation directories still require reconciliation. The bot retains exact-ID deletion notices
+until the associated channel or card is gone.
+
+A network-disabled Node helper handles a selection in one container. It
+returns a result for each conversation and checks the descendant IDs again
+before native deletion. A failed or uncertain request stops the batch without
+automatic replay. The host mounts `cx-sessions.mjs` and its app-server client
 read-only, alongside only the requested CLI histories; no profiles or project
 directories are exposed. Codex uses a temporary empty home linked to shared
 history and native deletion with exact-lookup guards. Claude deletes exact-ID

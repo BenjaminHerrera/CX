@@ -135,7 +135,9 @@ checks the login and sends one short request. This can count toward your usage.
 ### Claude Reports "History Deletion Is in Progress"
 
 A deletion is running, or an earlier one was interrupted. CX already waited ten
-seconds. Try again in a moment. If the message stays:
+seconds. Try again in a moment. If a deletion stopped, inspect the remaining
+conversation or workflow and repeat the deletion to release abandoned locks.
+If an empty lock directory remains:
 
 1. Exit all CX sessions.
 2. Check with `docker ps` that no CX container is running.
@@ -146,7 +148,7 @@ seconds. Try again in a moment. If the message stays:
    ```
 
 For a portable bundle, use its `data/` directory instead of
-`~/.local/share/cx/data`. CX never removes this lock by itself. If a crash left other markers, CX clears
+`~/.local/share/cx/data`. CX leaves this directory in place. If a crash left other markers, CX clears
 them once it has checked that no Claude assistant is running.
 
 <a id="text-selection-scrolling-or-stray-input"></a>

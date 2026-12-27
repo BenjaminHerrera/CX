@@ -59,6 +59,13 @@ if(args[0]==='inspect'){
 if(args[0]==='image'&&args.includes('--format'))console.log(args.some(a=>a.includes('io.cx.ssh-agents'))?(process.env.CX_TEST_OLD_SSH_IMAGE?'1':'2'):(process.env.CX_TEST_OLD_IMAGE?'0':'1'));
 if(args.includes('/opt/cx-mcp-check.mjs')&&process.env.CX_TEST_PREFLIGHT_FAIL){console.error('adapter_permission: EACCES fixture');process.exit(31);}
 if(args.includes('/cx-connection')&&args.includes('CX_AGENT='+process.env.CX_TEST_CONNECTION_FAIL))process.exit(31);
+if(args.includes('/opt/cx-session-tools/cx-sessions.mjs')&&args.includes('batch')){
+  const agent=args.includes('CX_SESSION_CODEX_HISTORY=/cx-history')?'codex':'claude';
+  require('node:readline').createInterface({input:process.stdin}).on('line',line=>{
+    const {op,id}=JSON.parse(line);
+    console.log(JSON.stringify({op,id,result:op==='check'?{agent,ids:[id]}:agent,queued:false}));
+  });
+}
 if(args.includes('/opt/cx-session-tools/cx-session-menu.mjs'))console.log('{"rows":[]}');
 if(args[0]==='run'&&process.env.CX_TEST_CONVERSATION)
   // Can Discord (exclusive) and a second terminal (shared) open it now?
@@ -230,7 +237,8 @@ check('session removal mounts only shared histories and read-only tools without 
   const id='01234567-89ab-cdef-0123-456789abcdef';
   for(const agent of ['codex','claude'])fs.mkdirSync(path.join(data,'history',agent),{recursive:true});
   clear();ok(['sessions','remove',id]);
-  let a=last();assert.deepEqual(a.slice(-2),['remove',id]);
+  let a=last();assert.equal(a.at(-1),'batch');assert.ok(a.includes('-i'));
+  assert.equal(calls().filter(args=>args.includes('batch')).length,1);
   assert.ok(a.includes('none'));assert.equal(a[a.indexOf('--network')+1],'none');
   assert.equal(a[a.indexOf('--entrypoint')+1],'node');
   for(const agent of ['codex','claude'])assert.ok(a.some(x=>x.startsWith(`type=bind,src=${data}/history/${agent},`)));
@@ -243,7 +251,7 @@ check('session removal mounts only shared histories and read-only tools without 
   assert.equal(menu.some(x=>x.includes('/profiles/')||x.includes('dst=/workspace/main')),false);
   clear();assert.notEqual(run(['sessions','select']).status,0);assert.equal(calls().length,0);
   clear();ok(['sessions','remove',id,'--agent','claude']);a=last();
-  assert.deepEqual(a.slice(-4),['remove',id,'--agent','claude']);
+  assert.equal(a.at(-1),'batch');
   assert.equal(a.some(x=>x.startsWith(`type=bind,src=${data}/history/codex,`)),false);
   for(const args of [[],['remove'],['remove','short'],['remove',id,'extra'],['remove',id,'--account','alpha'],['list']]){
     clear();assert.notEqual(run(['sessions',...args]).status,0);assert.equal(calls().length,0);
@@ -436,7 +444,7 @@ check('managed data cannot be exposed through an environment store or unexpected
 });
 check('fresh portable and installed editions select their managed data defaults',()=>{
   const bundle=path.join(temp,'portable');fs.mkdirSync(path.join(bundle,'bin'),{recursive:true});fs.mkdirSync(path.join(bundle,'container'));
-  for(const name of ['cx','VERSION','bin/cx','bin/cx-watch-launch.py','bin/cx-workflow-host.py','bin/cx-ssh-watch.py','bin/cx-accounts.sh','container/cx-sessions.mjs','container/cx-codex-resume.mjs','config'])fs.cpSync(path.join(root,name),path.join(bundle,name),{recursive:true});
+  for(const name of ['cx','VERSION','bin/cx','bin/cx-watch-launch.py','bin/cx-workflow-host.py','bin/cx_delete.py','bin/cx_workflows.py','bin/cx_conversation.py','bin/cx-ssh-watch.py','bin/cx-accounts.sh','container/cx-sessions.mjs','container/cx-codex-resume.mjs','config'])fs.cpSync(path.join(root,name),path.join(bundle,name),{recursive:true});
   const portable=(args)=>spawnSync('bash',[path.join(bundle,'cx'),...args],{cwd:project,env:{...env,CX_DATA_HOME:''},encoding:'utf8'});
   let r=portable(['accounts','add','--agent','codex','--account','fresh','--auth','subscription']);assert.equal(r.status,0,r.stderr);
   clear();r=portable(['--agent','codex','--account','fresh',project]);assert.equal(r.status,0,r.stderr);
@@ -742,7 +750,7 @@ check('dead Claude leases recover only after host and Docker checks, including m
     fs.writeFileSync(lease,'{}');ok(remove);assert.ok(fs.existsSync(lease));
     fs.unlinkSync(lease);const target=path.join(temp,'lease-target');fs.writeFileSync(target,dead);fs.symlinkSync(target,lease);
     ok(remove);assert.equal(fs.readFileSync(target,'utf8'),dead);assert.ok(fs.lstatSync(lease).isSymbolicLink());fs.unlinkSync(lease);
-    fs.writeFileSync(lease,dead);fs.mkdirSync(path.join(history,'cx-delete-lock'));ok(remove);assert.ok(fs.existsSync(lease));fs.rmdirSync(path.join(history,'cx-delete-lock'));
+    fs.writeFileSync(lease,dead);fs.mkdirSync(path.join(history,'cx-delete-lock'));assert.notEqual(run(remove).status,0);assert.ok(fs.existsSync(lease));fs.rmdirSync(path.join(history,'cx-delete-lock'));
     for(const state of ['exited','dead']){
       fs.writeFileSync(lease,dead);ok(remove,{CX_TEST_CONTAINER_STATE:state,CX_TEST_CONTAINER_MOUNT:history});assert.equal(fs.existsSync(lease),false);
     }
