@@ -1564,13 +1564,17 @@ class Bot:
         self.rows, self.hidden, self.listed = rows, hidden, time.time()
         for channel, record in list(self.store.state['channels'].items()):
             current = next((item for item in rows if item['agent'] == record['agent'] and item['id'] == record.get('id')), None)
-            if not current or current.get('workflow'):
+            if not current:
                 continue
             title = current['name']
             if title != record.get('title') and current['titled'] and not record.get('untitled'):
+                if current.get('workflow') and not self.computer_access(channel, record):
+                    continue
                 record['title'] = title
                 self.store.save()
                 self.spawn(self.label(channel))
+            if current.get('workflow'):
+                continue
             talk = self.talks.get(channel)
             if talk and not talk.driver and not talk.opening.locked():
                 self.spawn(self.check_computer(channel, record, ran, current['updated']))

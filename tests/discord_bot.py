@@ -1299,6 +1299,29 @@ class Menu(Case):
         self.config['projects'] = []
         self.assertFalse(bot.visible())
 
+    async def test_completed_workflow_channels_follow_native_titles(self):
+        agents = ('claude', 'codex')
+        for agent in agents:
+            self.workflow(agent, 'completed', (self.TWO, 'reviewer'))
+        self.rows(*(dict(agent=agent, id=self.TWO, name='Old title') for agent in agents))
+        bot = await self.begin()
+        await self.until(lambda: bot.rows)
+        bot.store.state['show_workflows'] = True
+        channels = {}
+        for agent in agents:
+            item = bot.find(agent + ':' + self.TWO)
+            channels[agent] = await bot.revive(item, item['path'], 'work')
+
+        # Hiding workflows in the menu should not stop updates to open channels.
+        bot.store.state['show_workflows'] = False
+        self.rows(*(dict(agent=agent, id=self.TWO, name='New ' + agent) for agent in agents))
+        await bot.refresh()
+        for agent, channel in channels.items():
+            with self.subTest(agent=agent):
+                self.assertEqual(bot.store.state['channels'][channel]['title'], 'New ' + agent)
+                await self.until(lambda: self.discord.channels[channel]['name'] == 'new-' + agent)
+                self.assertEqual(self.discord.channels[channel]['topic'].splitlines()[0], 'New ' + agent)
+
     async def test_revive_hides_other_projects_and_loads_history(self):
         self.rows(dict(id=self.ONE, name='Old Plan'), dict(id=self.TWO, name='Private Things'), dict(id=str(uuid.uuid4()), name='Unknown Place'))
         self.known(self.ONE).release()
