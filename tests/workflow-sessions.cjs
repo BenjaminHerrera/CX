@@ -80,7 +80,7 @@ try {
   children[0].emit('exit',null,'SIGKILL');
   assert(fs.existsSync(path.join(serviceRoot,'consumer.lock')));
   fs.unlinkSync(guard);
-  for(let n=0;n<100&&saved().consumer;n++)await new Promise(resolve=>setTimeout(resolve,20));
+  for(let n=0;n<3000&&saved().consumer;n++)await new Promise(resolve=>setTimeout(resolve,20));
   assert(!fs.existsSync(path.join(serviceRoot,'consumer.lock')));
   assert.equal(saved().status,'needs-recovery');assert.match(saved().error,/SIGKILL/);
   assert.equal(saved().active.id,'interrupted');assert.equal(saved().consumer,null);

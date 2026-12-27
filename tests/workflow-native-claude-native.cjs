@@ -95,7 +95,7 @@ const result=(body,call)=>(body.messages||[]).flatMap(message=>Array.isArray(mes
    if(refusal){
     const intentFile=path.dirname(final.active.nativeSpawn.file)+(batch?'/worker-first-intent.json':'/spawn-intent.json'),intentBefore=fs.readFileSync(intentFile),lock=path.resolve(final.worktree,spawnSync('git',['-C',final.worktree,'rev-parse','--git-path','index.lock'],{encoding:'utf8'}).stdout.trim());
     assert.equal(jobExits.resume,1);assert.deepEqual(fs.readFileSync(stateFile),before);await pause(300);assert.equal(requests.length,beforeRequests);
-    const allEvents=()=>fs.readFileSync(storage+'/'+workflow+'/events.jsonl','utf8').split('\n').filter(Boolean).map(JSON.parse),stoppedBy=rows=>(rows.find(row=>row.kind==='leftovers-stopped')?.processes||[]).map(row=>({reason:row.reason,signals:row.signals,outcome:row.outcome}));
+    const allEvents=()=>fs.readFileSync(storage+'/'+workflow+'/events.jsonl','utf8').split('\n').slice(0,-1).filter(Boolean).map(JSON.parse),stoppedBy=rows=>(rows.find(row=>row.kind==='leftovers-stopped')?.processes||[]).map(row=>({reason:row.reason,signals:row.signals,outcome:row.outcome}));
         if(resolve==='cancel'){
           supervisor.stdin.write(JSON.stringify({op:'cancel',session:workflow,input:''})+'\n');await until(()=>jobExits.cancel!==undefined);assert.equal(jobExits.cancel,0);
           const after=state();assert.equal(after.status,'cancelled',after.error);assert(!fs.readdirSync('/proc').filter(x=>/^\d+$/.test(x)).some(marked));assert.deepEqual(fs.readFileSync(intentFile),intentBefore);assert.equal(requests.length,beforeRequests);

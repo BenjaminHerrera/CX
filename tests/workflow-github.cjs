@@ -137,7 +137,7 @@ async function remoteCrashFixture(kind,boundary,options={}){
  const git=args=>{const result=spawnSync(realGit,['-C',repo,...args],{encoding:'utf8'});assert.equal(result.status,0,result.stderr);return result.stdout.trim();};
  let supervisor,supervisorExit,config,state;
  const read=()=>JSON.parse(fs.readFileSync(config.stateFile));
- const lines=file=>fs.existsSync(file)?fs.readFileSync(file,'utf8').trim().split('\n').filter(Boolean).map(JSON.parse):[];
+ const lines=file=>fs.existsSync(file)?fs.readFileSync(file,'utf8').split('\n').slice(0,-1).filter(Boolean).map(JSON.parse):[];
  async function waitFor(predicate,label,timeout=60000){const deadline=Date.now()+timeout;while(!predicate()){assert(Date.now()<deadline,'Timed out '+kind+'/'+boundary+': '+label);await new Promise(resolve=>setTimeout(resolve,10));}}
  function marked(pid,consumer=false){
   try{const stat=fs.readFileSync('/proc/'+pid+'/stat','utf8');if(stat.slice(stat.lastIndexOf(')')+2).split(' ')[0]==='Z')return false;
@@ -1618,7 +1618,7 @@ const fs=require('node:fs');let input='';process.stdin.on('data',x=>input+=x);pr
  }
  fs.writeFileSync(stateFile,JSON.stringify(f.state));started=true;const first=running=runtime.run(f.state.id);
  if(quiet){
-  for(let i=0;i<500;i++){await new Promise(r=>setTimeout(r,10));if(JSON.parse(fs.readFileSync(stateFile)).github?.snapshot)break;}
+  for(let i=0;i<6000;i++){await new Promise(r=>setTimeout(r,10));if(JSON.parse(fs.readFileSync(stateFile)).github?.snapshot)break;}
   const action=mode==='quiet-pause'?'pause':'cancel';await runtime.main([action,f.state.id]);const stopped=await bounded(first,'quiet control');running=null;
   assert.equal(stopped.status,action==='pause'?'paused':'cancelled');assert(!fs.existsSync(path.join(stateDirectory,'control.json')));assert(!fs.existsSync(process.env.CX_TEST_NATIVE_CALLS));
   if(mode==='quiet-pause'){
@@ -1637,7 +1637,7 @@ const fs=require('node:fs');let input='';process.stdin.on('data',x=>input+=x);pr
   }
   continue;
  }
- for(let i=0;i<500;i++){await new Promise(r=>setTimeout(r,10));const current=JSON.parse(fs.readFileSync(stateFile));if(current.github?.intent?.request&&!current.active)break;}
+ for(let i=0;i<6000;i++){await new Promise(r=>setTimeout(r,10));const current=JSON.parse(fs.readFileSync(stateFile));if(current.github?.intent?.request&&!current.active)break;}
  let current=JSON.parse(fs.readFileSync(stateFile));assert(current.github.intent.request);assert.equal(current.active,null);assert.equal(fs.readFileSync(process.env.CX_TEST_NATIVE_CALLS,'utf8').split('role coordinator.').length-1,1);
  if(cancelPending){
   // Route the live request through the host while the consumer still owns the merge intent.

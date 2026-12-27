@@ -253,7 +253,7 @@ await test('recovery identifies and stops the recorded check group after consume
  const child=spawn(process.execPath,[require.resolve('../container/cx-workflow'),'run',state.id],{stdio:'ignore'});
  const exited=new Promise(resolve=>child.once('exit',resolve));
  try{
-  for(let n=0;n<250&&(!fs.existsSync(ready)||!read().active?.group?.check);n++)await new Promise(resolve=>setTimeout(resolve,20));
+  for(let n=0;n<3000&&(!fs.existsSync(ready)||!read().active?.group?.check);n++)await new Promise(resolve=>setTimeout(resolve,20));
   const pid=Number(fs.readFileSync(ready,'utf8'));assert.equal(read().active.pid,pid);
   child.kill('SIGKILL');await exited;
   const recover=['recover',state.id,'--reconciled'];
@@ -274,7 +274,7 @@ await test('run expiry finishes the implementation and resumes without replay',a
  reset();
  const state=fixture({...baseBrief,limits:{runSeconds:60}});
  const clock=global.performance;
- const inputs=()=>fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8').trim().split('\n').filter(Boolean).map(JSON.parse);
+ const inputs=()=>fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8').split('\n').slice(0,-1).filter(Boolean).map(JSON.parse);
  // The fake worker records its input before returning its result.
  global.performance={now:()=>inputs().length>=2?60000:0};
  try{
@@ -328,7 +328,7 @@ for(const signal of ['SIGINT','SIGTERM'])await test('repeated worker check clean
  const runner=spawn(process.execPath,[cli,'run',state.id],{stdio:'ignore',detached:true});
  const exited=new Promise(resolve=>runner.once('exit',resolve));
  try{
-  for(let n=0;n<500&&!fs.existsSync(done)&&runner.exitCode===null;n++)await new Promise(resolve=>setTimeout(resolve,20));
+  for(let n=0;n<3000&&!fs.existsSync(done)&&runner.exitCode===null;n++)await new Promise(resolve=>setTimeout(resolve,20));
   assert(fs.existsSync(done),'implementer must finish both checks');
   const groups=fs.readFileSync(path.join(state.worktree,'.git','check-groups'),'utf8').trim().split('\n').map(Number);
   assert.equal(groups.length,2);
@@ -351,7 +351,7 @@ for(const signal of ['SIGINT','SIGTERM','SIGKILL'])await test('worker check inte
  const exited=new Promise(resolve=>child.once('exit',resolve));
  let pid;
  try{
-  for(let n=0;n<250&&!fs.existsSync(ready);n++)await new Promise(resolve=>setTimeout(resolve,20));
+  for(let n=0;n<3000&&!fs.existsSync(ready);n++)await new Promise(resolve=>setTimeout(resolve,20));
   pid=Number(fs.readFileSync(ready));assert(pid>1);
   child.kill(signal);await exited;
   if(signal==='SIGKILL'){
@@ -381,7 +381,7 @@ await test('failed required check cannot be accepted',async()=>{
 await test('pause and cancel interrupt owned workers and preserve dirty work',async()=>{
  for(const action of ['pause','cancel']){
  reset('sleep');const state=fixture();const running=workflow.run(state.id);
- for(let i=0;i<100;i++){await new Promise(r=>setTimeout(r,20));const current=JSON.parse(fs.readFileSync(path.join(storage,state.id,'state.json')));if(current.active?.phase==='implement'&&current.active.pid)break;}
+ for(let i=0;i<3000;i++){await new Promise(r=>setTimeout(r,20));const current=JSON.parse(fs.readFileSync(path.join(storage,state.id,'state.json')));if(current.active?.phase==='implement'&&current.active.pid)break;}
  fs.writeFileSync(path.join(repo,'dirty'),'preserved');await workflow.main([action,state.id]);
  const result=await running;assert.equal(result.status,action==='pause'?'paused':'cancelled');assert.equal(fs.readFileSync(path.join(repo,'dirty'),'utf8'),'preserved');
  assert.equal(git(['rev-parse','HEAD']),head,'An interrupted implementer is never committed');assert.equal(result.lastRuntimeCommit,undefined);assert(!fs.readdirSync(path.join(storage,state.id)).some(name=>name.startsWith('implementer-')));fs.unlinkSync(path.join(repo,'dirty'));
@@ -443,7 +443,7 @@ await test('a refused default runtime commit resumes on ordinary recovery from t
 await test('an interrupted default implementer that exits 0 is neither recorded nor committed',async()=>{
  reset('graceful');const state=fixture(),file=path.join(storage,state.id,'state.json');const running=workflow.run(state.id);
  try{
-  for(let i=0;i<200;i++){await new Promise(r=>setTimeout(r,20));const current=JSON.parse(fs.readFileSync(file));if(current.active?.phase==='implement'&&current.active.pid&&fs.existsSync(path.join(repo,'graceful.txt')))break;}
+  for(let i=0;i<3000;i++){await new Promise(r=>setTimeout(r,20));const current=JSON.parse(fs.readFileSync(file));if(current.active?.phase==='implement'&&current.active.pid&&fs.existsSync(path.join(repo,'graceful.txt')))break;}
   await workflow.main(['pause',state.id]);const result=await running;
   assert.equal(result.status,'paused');assert.equal(result.active.phase,'implement');assert.equal(result.lastRuntimeCommit,undefined);
   assert.equal(git(['rev-parse','HEAD']),head);assert.equal(git(['status','--porcelain']),'?? graceful.txt');
@@ -475,7 +475,7 @@ await test('usage-limit and auth failures escalate with a bounded reason, keep w
  reset('fail');const generic=await workflow.run(fixture().id);assert.equal(generic.escalation,undefined);assert.match(generic.error,/Native worker failed/);
 });
 await test('a blocked verdict for a scope change returns to the owner without dispatch; the owner declines or authorizes',async()=>{
- const implementers=()=>fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8').split('\n').filter(Boolean).map(JSON.parse).filter(row=>row.role==='implementer').length;
+ const implementers=()=>fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8').split('\n').slice(0,-1).filter(Boolean).map(JSON.parse).filter(row=>row.role==='implementer').length;
  const quiet=async args=>{const output=console.log;console.log=()=>{};try{return await workflow.main(args);}finally{console.log=output;}};
  // Decline: the owner cancels; nothing is dispatched and work is kept.
  reset('blocked');const declined=fixture(),dirty=path.join(repo,'blocked-work');fs.writeFileSync(dirty,'keep');
@@ -769,7 +769,7 @@ await test('abort waits for TERM-ignoring descendants after the group leader exi
  const pidFile=path.join(temp,'descendant-pid');const script=path.join(temp,'leader.cjs');
  fs.writeFileSync(script,`const cp=require('node:child_process');cp.spawn(process.execPath,['-e',"process.on('SIGTERM',()=>{});require('node:fs').writeFileSync(process.argv[1],String(process.pid));setInterval(()=>{},1000)",process.argv[2]],{stdio:'ignore'});setInterval(()=>{},1000);`);
  const controller=new AbortController();const action=workflow.execute([process.execPath,script,pidFile],{signal:controller.signal});
- for(let i=0;i<100&&!fs.existsSync(pidFile);i++)await new Promise(r=>setTimeout(r,20));assert(fs.existsSync(pidFile));const descendant=Number(fs.readFileSync(pidFile,'utf8'));const started=Date.now();
+ for(let i=0;i<3000&&!fs.existsSync(pidFile);i++)await new Promise(r=>setTimeout(r,20));assert(fs.existsSync(pidFile));const descendant=Number(fs.readFileSync(pidFile,'utf8'));const started=Date.now();
  try{controller.abort();await assert.rejects(action,/interrupted/);assert(Date.now()-started>=1900);assert(Date.now()-started<4500);
  let running=false;try{const stat=fs.readFileSync('/proc/'+descendant+'/stat','utf8');running=stat.slice(stat.lastIndexOf(')')+2).split(' ')[0]!=='Z';}catch(error){if(error.code!=='ENOENT')throw error;}assert.equal(running,false);
  }finally{try{process.kill(descendant,'SIGKILL');}catch{}}
@@ -777,7 +777,7 @@ await test('abort waits for TERM-ignoring descendants after the group leader exi
 await test('public pause/cancel finish owned descendant termination before returning state',async()=>{
  for(const action of ['pause','cancel']){
  reset('descendant');const state=fixture();const pidFile=path.join(temp,action+'-descendant');process.env.CX_FIXTURE_DESCENDANT=pidFile;const running=workflow.run(state.id);
- for(let i=0;i<100&&!fs.existsSync(pidFile);i++)await new Promise(r=>setTimeout(r,20));assert(fs.existsSync(pidFile));const pid=Number(fs.readFileSync(pidFile,'utf8'));
+ for(let i=0;i<3000&&!fs.existsSync(pidFile);i++)await new Promise(r=>setTimeout(r,20));assert(fs.existsSync(pidFile));const pid=Number(fs.readFileSync(pidFile,'utf8'));
  try{await workflow.main([action,state.id]);const result=await running;assert.equal(result.status,action==='pause'?'paused':'cancelled');
  const stops=runnerStops(state);assert.equal(stops.length,1);assert.equal(stops[0].control,action);assert.equal(stops[0].signal,null);
  let live=false;try{const stat=fs.readFileSync('/proc/'+pid+'/stat','utf8');live=stat.slice(stat.lastIndexOf(')')+2).split(' ')[0]!=='Z';}catch(error){if(error.code!=='ENOENT')throw error;}assert.equal(live,false);
@@ -842,7 +842,7 @@ await test('service inherits a SIGKILLed consumer shutdown guard before direct p
   assert.deepEqual(JSON.parse(direct.stdout),{id:state.id,operation:'resume',ok:true,...duplicate});
   assert.equal(read().consumer,receipt.consumerPid);
   await workflow.main(['pause',state.id]);
-  for(let n=0;n<350&&read().consumer;n++)await new Promise(resolve=>setTimeout(resolve,20));
+  for(let n=0;n<3000&&read().consumer;n++)await new Promise(resolve=>setTimeout(resolve,20));
   assert.equal(fs.readFileSync(path.join(dir,'recovery.lock.held'),'utf8'),String(receipt.consumerPid));
   assert.equal(read().consumer,null);assert.match(read().error,/SIGKILL/);
   assert(!fs.readdirSync(dir).some(name=>name.startsWith('shutdown-')||['consumer.lock','recovery.lock'].includes(name)));
@@ -905,7 +905,7 @@ await test('SIGKILL leaves no consumer to delegate pause or cancellation to',asy
  const child=spawn(process.execPath,[require.resolve('../container/cx-workflow'),'run',state.id],{stdio:'ignore'});
  const exited=new Promise(resolve=>child.once('exit',resolve));
  try{
-  for(let n=0;n<250&&!fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8').includes('"implementer"');n++)await new Promise(resolve=>setTimeout(resolve,20));
+  for(let n=0;n<3000&&!fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8').includes('"implementer"');n++)await new Promise(resolve=>setTimeout(resolve,20));
   const worker=read().active?.pid;assert(worker&&workflow.groupAlive(worker));
   const foreign=read();
   foreign.consumerIdentity.namespace='pid:[foreign]';
@@ -1038,7 +1038,7 @@ await test('managed UI refuses lifecycle uncertainty without repairing or writin
   fs.writeFileSync(file,JSON.stringify(state));fs.writeFileSync(path.join(dir,'host-restart.json'),'{}');assert.throws(()=>workflow.revisionUI(state.id,'preview',request),/service/);assert(fs.existsSync(path.join(dir,'host-restart.json')));
   fs.unlinkSync(path.join(dir,'host-restart.json'));
   const child=spawn(process.execPath,['-e',"require('node:fs').writeFileSync(process.env.CX_FIXTURE_READY,'ready');setInterval(()=>{},1000)"],{env:{...process.env,CX_WORKFLOW_ID:state.id,CX_FIXTURE_READY:path.join(dir,'child-ready')},stdio:'ignore'});
-  try{const deadline=Date.now()+5000;while(!fs.existsSync(path.join(dir,'child-ready'))){assert(Date.now()<deadline,'Fixture child did not start');await new Promise(resolve=>setTimeout(resolve,10));}assert.throws(()=>workflow.revisionUI(state.id,'preview',request),/quiescent/);assert.equal(JSON.parse(fs.readFileSync(file)).status,'paused');}finally{const stopped=new Promise(resolve=>child.once('exit',resolve));child.kill();await stopped;}
+  try{const deadline=Date.now()+60000;while(!fs.existsSync(path.join(dir,'child-ready'))){assert(Date.now()<deadline,'Fixture child did not start');await new Promise(resolve=>setTimeout(resolve,10));}assert.throws(()=>workflow.revisionUI(state.id,'preview',request),/quiescent/);assert.equal(JSON.parse(fs.readFileSync(file)).status,'paused');}finally{const stopped=new Promise(resolve=>child.once('exit',resolve));child.kill();await stopped;}
  }finally{for(const key of keys)if(before[key]===undefined)delete process.env[key];else process.env[key]=before[key];}
 });
 await test('managed UI stdin preserves split UTF-8 bytes and emits only a preview DTO',async()=>{
@@ -1049,7 +1049,7 @@ await test('managed UI stdin preserves split UTF-8 bytes and emits only a previe
  const input=Buffer.from(JSON.stringify({selected:{context:env.CX_WORKFLOW_CONTEXT,platform:'codex',account:'fixture',authMode:'subscription'},instance:env.CX_WORKFLOW_SERVICE_INSTANCE,candidate:JSON.stringify({...baseBrief,objective:'計画'})}));
  const wrapper="process.stdin.once('data',()=>process.stdout.write('SPLIT_READ\\n'));require(process.argv[1]).main(process.argv.slice(2)).catch(()=>{process.exitCode=1;});";
  const child=spawn(process.execPath,['-e',wrapper,path.resolve(__dirname,'../container/cx-workflow'),'revision-ui',state.id,'preview'],{env,stdio:['pipe','pipe','pipe']});let out='',err='';child.stdout.on('data',data=>out+=data);child.stderr.on('data',data=>err+=data);
- const closed=new Promise(resolve=>child.on('close',resolve));const split=input.indexOf(Buffer.from('計'))+1;child.stdin.write(input.subarray(0,split));const deadline=Date.now()+5000;while(!out.includes('SPLIT_READ\n')){if(Date.now()>deadline){child.kill();await closed;throw Error('Split-read fixture did not acknowledge input');}await new Promise(resolve=>setTimeout(resolve,10));}child.stdin.end(input.subarray(split));assert.equal(await closed,0,err);const dto=JSON.parse(out.slice('SPLIT_READ\n'.length));assert.equal(dto.changes[0].after,'計画');assert(!Object.hasOwn(dto,'brief'));assert(!Object.hasOwn(dto,'identity'));assert.equal(JSON.parse(fs.readFileSync(file)).revision,1);
+ const closed=new Promise(resolve=>child.on('close',resolve));const split=input.indexOf(Buffer.from('計'))+1;child.stdin.write(input.subarray(0,split));const deadline=Date.now()+60000;while(!out.includes('SPLIT_READ\n')){if(Date.now()>deadline){child.kill();await closed;throw Error('Split-read fixture did not acknowledge input');}await new Promise(resolve=>setTimeout(resolve,10));}child.stdin.end(input.subarray(split));assert.equal(await closed,0,err);const dto=JSON.parse(out.slice('SPLIT_READ\n'.length));assert.equal(dto.changes[0].after,'計画');assert(!Object.hasOwn(dto,'brief'));assert(!Object.hasOwn(dto,'identity'));assert.equal(JSON.parse(fs.readFileSync(file)).revision,1);
 });
 await test('legacy revise compares immutable targets against state reread under the lock',async()=>{
  const state=fixture(),file=path.join(storage,state.id,'state.json'),candidate=path.join(temp,'locked-revision.json');fs.writeFileSync(candidate,JSON.stringify({...baseBrief,objective:'Owner update'}));

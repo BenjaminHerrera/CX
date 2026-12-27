@@ -34,7 +34,7 @@ async function fixture(batch=false){
  const sock=path.join(dir,'server.sock');await new Promise(resolve=>server.listen(sock,resolve));
  const target={schema:1,mode:'codex-unix-idle',endpoint:'unix://'+sock,threadId:thread,idleParentOnly:true};
  const read=()=>parent.record(file),save=()=>parent.atomic(file,state),api={read,captureIdentity:runtime.captureIdentity,execute:runtime.execute,groupAlive:runtime.groupAlive};
- const queue=()=>fs.existsSync(path.join(dir,'queue.jsonl'))?fs.readFileSync(path.join(dir,'queue.jsonl'),'utf8').trim().split('\n').filter(Boolean).map(JSON.parse):[];
+ const queue=()=>fs.existsSync(path.join(dir,'queue.jsonl'))?fs.readFileSync(path.join(dir,'queue.jsonl'),'utf8').split('\n').slice(0,-1).filter(Boolean).map(JSON.parse):[];
  const cleanup=[];
  return {dir,state,file,world,target,thread,origin,api,read,save,queue,cleanup,server,async close(){let failure;try{for(const fn of cleanup.reverse())try{await fn();}catch(error){failure||=error;}}finally{for(const socket of sockets)socket.destroy();await new Promise(resolve=>server.close(resolve));for(const key of Object.keys(process.env))delete process.env[key];Object.assign(process.env,saved);fs.rmSync(dir,{recursive:true,force:true});}if(failure)throw failure;}};
 }

@@ -19,7 +19,8 @@ const shortIdentity=value=>({pid:value.pid,ppid:value.ppid,start:value.start,boo
 let globalDeadline;
 async function until(predicate,label,timeout=18000){const end=Math.min(performance.now()+timeout,globalDeadline);while(!predicate()){assert(performance.now()<end,'Timed out: '+label);await new Promise(resolve=>setTimeout(resolve,10));}}
 async function waitReaped(identity,label){await until(()=>{const current=birth(identity.pid);if(!current)return true;assert(same(current,identity),'PID birth changed during reap wait');return false;},label);}
-function rows(file){if(!fs.existsSync(file))return [];const text=fs.readFileSync(file,'utf8');assert(Buffer.byteLength(text)<=256*1024,'Fixture evidence must remain bounded');return text.trim().split('\n').filter(Boolean).map(JSON.parse);}
+// A line without its newline is still being written by another process.
+function rows(file){if(!fs.existsSync(file))return [];const text=fs.readFileSync(file,'utf8');assert(Buffer.byteLength(text)<=256*1024,'Fixture evidence must remain bounded');return text.split('\n').slice(0,-1).filter(Boolean).map(JSON.parse);}
 function fixtureEnvironment(config){return {
  PATH:path.dirname(config.fakeCodex),HOME:config.home,USER:'joint-fixture',LANG:'C.UTF-8',
  GIT_CONFIG_GLOBAL:'/dev/null',GIT_CONFIG_NOSYSTEM:'1',XDG_CONFIG_HOME:path.join(config.home,'config'),XDG_DATA_HOME:path.join(config.home,'data'),XDG_CACHE_HOME:path.join(config.home,'cache'),
