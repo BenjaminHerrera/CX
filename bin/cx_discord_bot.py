@@ -24,9 +24,10 @@ import urllib.request
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import cx_discord_questions as claude
 import cx_discord_text as text
 import cx_handoff as handoff
-from cx_conversation import Busy, ConversationFile, DRIVERS, DriverError, end_container, launches, match_launch, redact, shorten, terminals
+from cx_conversation import Busy, ConversationFile, DRIVERS, DriverError, end_container, launches, match_launch, process_start, redact, shorten, terminals
 from cx_discord_net import DiscordError, Fatal, RateLimited, Uncertain
 from cx_workflows import UUID, displayed_claims, native_owned, private, projected_sessions, read_all_projections
 
@@ -1296,6 +1297,8 @@ class Bot:
         self.listed = 0.0
         self.renames, self.sent_names = {}, {}
         self.hidden = 0
+        self.reasons, self.unadded = {}, {}
+        self.outdated = lambda: False
         self.accounts = []
 
     def set_aside(self):
@@ -1399,6 +1402,14 @@ class Bot:
             previous = await delivered(receipt['started'])
             if previous:
                 return previous
+        if receipt and receipt.get('claude_alert'):
+            # A rate limit or outage can outlast the question. Recheck before
+            # every retry, including one after a lost response.
+            async def send_alert():
+                record = self.store.state['channels'].get(channel)
+                if record and await self.pending_claude_alert(channel, record, receipt):
+                    return await self.rest.request('POST', f'/channels/{channel}/messages', body, attempts=1, max_wait=0)
+            return await self.patiently(send_alert, forever, delivered)
         return await self.patiently(lambda: self.rest.request('POST', f'/channels/{channel}/messages', body, files=files), forever, delivered)
 
     async def reply(self, channel, content, silent=False):
@@ -1508,7 +1519,8 @@ class Bot:
                 found = []
             keys = {(item['agent'], item['id']) for item in found}
             membership = await asyncio.to_thread(workflow_membership, self.data_home, self.environment, stores, keys)
-        rows, hidden, ran = [], 0, launches(self.data_home / 'conversations')
+        rows, reasons, unadded = [], collections.Counter(), collections.Counter()
+        ran = launches(self.data_home / 'conversations')
         # Count ordinary conversations even in hidden projects. Visibility
         # must never turn an ambiguous launch into a unique one.
         ordinary = [item for item in found if not item.get('internal') and (item['agent'], item['id']) not in membership]
@@ -1564,15 +1576,22 @@ class Bot:
             key = item['agent'], item['id']
             workflow = membership.get(key)
             if item.get('internal') and not workflow:
+                reasons['internal'] += 1
                 continue
             record = ConversationFile(self.data_home, *key).read() if workflow else records[key]
             path = workflow['path'] if workflow else record.get('project')
             if workflow and record.get('project', path) != path:
-                hidden += 1
+                reasons['conflict'] += 1
                 continue
             unknown = not workflow and path is None and self.config.get('unknown')
             if path not in paths and not unknown:
-                hidden += 1
+                if workflow:
+                    reasons['unmatched'] += 1
+                elif path is None:
+                    reasons['unknown'] += 1
+                else:
+                    reasons['unadded'] += 1
+                    unadded[path] += 1
                 continue
             item.pop('terminal', None)
             if item['agent'] == 'codex' and item['id'] in unique:
@@ -1592,7 +1611,8 @@ class Bot:
             rows.append(dict(item, titled=titled, path=path, account=account))
         await self.removed_items()
         self.membership = membership
-        self.rows, self.hidden, self.listed = rows, hidden, time.time()
+        self.reasons, self.unadded = reasons, unadded
+        self.rows, self.hidden, self.listed = rows, sum(reasons.values()), time.time()
         for channel, record in list(self.store.state['channels'].items()):
             current = next((item for item in rows if item['agent'] == record['agent'] and item['id'] == record.get('id')), None)
             if not current:
@@ -1998,6 +2018,8 @@ class Bot:
         channel = created['id']
         channels[channel] = dict(agent=agent, id=identity, project=project, account=account, title=title, name=created['name'],
                                  seen=created['name'], used=time.time(), shown=time.time(), last=channel, untitled=not identity, pending={})
+        if agent == 'claude' and identity:
+            channels[channel].update(self.store.state.get('claude_receipts', {}).pop(digest(identity), {}))
         self.store.save()
         self.talks[channel] = Talk(self, channel)
         self.menu_changed()
@@ -2047,6 +2069,16 @@ class Bot:
         talk = self.talks.pop(channel, None)
         record = self.store.state['channels'].pop(channel, None)
         if record is not None:
+            if record['agent'] == 'claude' and record.get('id'):
+                # A terminal question can outlive the Discord channel. Preserve
+                # only hashes, excluding queued alerts we never tried to send.
+                unsent = {part['key'] for part in record.get('copies', [])
+                          if part.get('claude_alert') and 'started' not in part}
+                notified = [key for key in record.get('notified', []) if key not in unsent]
+                answered = record.get('answered', [])
+                if notified or answered:
+                    self.store.state.setdefault('claude_receipts', {})[digest(record['id'])] = dict(
+                        notified=notified, answered=answered)
             self.store.save()
         for token in [token for token, card in self.cards.items() if card['channel'] == channel]:
             self.cards.pop(token)
@@ -2090,14 +2122,70 @@ class Bot:
             return 'active'
         if (agent, identity) in self.membership:
             return None
-        possible = [item for item in running if not item['conversation'] and item['project'] == record['project']]
+        possible = [item for item in running if item['project'] == record['project']
+                    and (not item['conversation']
+                         or (agent == 'claude' and claude.reported_session(self.data_home, item, identity)))]
         if changed is not None:
-            # An ID-less launch may own a file changed during its lifetime,
+            # A possible launch may own a file changed during its lifetime,
             # including a turn already in progress when the channel opened.
             possible = [item for item in possible if item['started'] <= changed + 1 and changed > record.get('own', 0)]
         if possible and owner.get('project') == record['project']:
             return 'possible'
         return None
+
+    async def claude_questions(self, record, found, page):
+        """Join hook reports to the native page, even before a history append."""
+        resolved = set(record.get('answered', ()))
+        if page:
+            resolved.update(page['resolved'])
+        pending, answered = await asyncio.to_thread(claude.reports, self.data_home, found, record,
+                                                    lambda call: digest(call) in resolved)
+        resolved.update(digest(call) for call in answered)
+        if len(resolved) > len(record.get('answered', ())):
+            record['answered'] = sorted(resolved)
+            self.store.save()
+        for call, (items, at) in pending.items():
+            if digest(call) in resolved:
+                continue
+            if not page:
+                # Keep the real history cursor. A first hook can even arrive
+                # before Claude creates its transcript.
+                cursor = record.get('tail') or dict(stamp=[0, 0, 0, at], offset=0)
+                page = dict(cursor, rows=[], questions={}, resolved=set(), reset=False, appended=False, more=False)
+            page['questions'].setdefault(call, dict(position=page['offset'], items=items))
+            page['reported'] = max(page.get('reported', 0), at / 1e9)
+        if page:
+            for call in list(page['questions']):
+                if digest(call) in resolved:
+                    del page['questions'][call]
+        return page
+
+    async def pending_claude_alert(self, channel, record, part):
+        # Recheck both sources after slow posts, outages or a bot restart.
+        # Only hashes and the delivery nonce need to survive in state.json.
+        found = await asyncio.to_thread(launches, self.data_home / 'conversations')
+        page = await asyncio.to_thread(terminal_page, self.data_home, 'claude', record['id'])
+        page = await self.claude_questions(record, found, page)
+        if not page or not self.computer_access(channel, record):
+            return
+        changed = max(page.get('reported', 0), page['stamp'][3] / 1e9)
+        if self.computer_owner(record, found, changed) not in ('active', 'possible'):
+            return
+        for call, entry in page['questions'].items():
+            if digest(call) == part['question'] and isinstance(entry['items'], list):
+                for index, question in enumerate(entry['items']):
+                    if digest(call, index) == part['key'] and isinstance(question, dict):
+                        return self.question_words(question)
+
+    def question_words(self, question):
+        words = question.get('question') or question.get('title')
+        if not isinstance(words, str) or not words.strip():
+            return
+        options = question.get('options')
+        if isinstance(options, list):
+            words += ''.join('\n• ' + option for option in options if isinstance(option, str))
+        return ('❓ **Your assistant is waiting**\n' + text.escape(redact(words, self.secrets))[:1600] +
+                '\nAnswer on your computer, or send a message here and choose **Take over**.')
 
     async def drain_computer(self, channel, record, page=None, live=False):
         """Acknowledge one durable post at a time, including after a lost reply."""
@@ -2110,7 +2198,11 @@ class Bot:
             # A closed terminal has no questions to answer on the computer.
             call = part.get('question')
             stale = call and not live
-            if call and page and (page['reset'] or call in page['resolved']):
+            content = part.get('content', '')
+            if call and live and record['agent'] == 'claude':
+                content = await self.pending_claude_alert(channel, record, part)
+                stale = not content
+            elif call and page and (page['reset'] or call in page['resolved']):
                 stale = not any(digest(key) == call for key in page['questions'])
             if stale and record['agent'] == 'codex':
                 # Reconcile a lost alert response before substituting the
@@ -2134,7 +2226,7 @@ class Bot:
             if 'started' not in part:
                 part.update(started=time.time(), nonce=secrets.token_hex(12))
                 self.store.save()
-            posted = await self.post(channel, part.get('content', ''), embeds=part.get('embeds', []),
+            posted = await self.post(channel, content, embeds=part.get('embeds', []),
                                      components=part.get('components', []), silent=not part.get('question'),
                                      receipt=part)
             if 'activity' in part:
@@ -2175,9 +2267,11 @@ class Bot:
             return
         # An unrelated ID-less terminal can outlive the terminal we followed.
         # Recheck even when the file is unchanged, before retrying any alerts.
+        if record['agent'] == 'claude':
+            page = await self.claude_questions(record, found, page)
         latest = page or record.get('tail')
         if owner == 'possible' and (latest or 'computer' in record):
-            changed = latest['stamp'][3] / 1e9 if latest else record['computer']['at']
+            changed = max(latest.get('reported', 0), latest['stamp'][3] / 1e9) if latest else record['computer']['at']
             current = self.computer_owner(record, found, changed)
             if current == 'uncertain':
                 return
@@ -2201,7 +2295,9 @@ class Bot:
 
     async def deliver_page(self, channel, record, page, since=None, header=None):
         opening = header is not None
-        changed = page['stamp'][3] / 1e9
+        if opening and record['agent'] == 'claude':
+            await self.claude_questions(record, launches(self.data_home / 'conversations'), page)
+        changed = max(page.get('reported', 0), page['stamp'][3] / 1e9)
         copies = []
         if opening:
             # A deferred record can predate the channel. Compare the whole
@@ -2226,15 +2322,14 @@ class Bot:
                 key = digest(call, index)
                 if key in notified or not isinstance(question, dict):
                     continue
-                words = question.get('question') or question.get('title')
-                if not isinstance(words, str) or not words.strip():
+                content = self.question_words(question)
+                if not content:
                     continue
-                options = question.get('options')
-                if isinstance(options, list):
-                    words += ''.join('\n• ' + option for option in options if isinstance(option, str))
-                alert = dict(question=digest(call), key=key, content='❓ **Your assistant is waiting**\n' +
-                             text.escape(redact(words, self.secrets))[:1600] +
-                             '\nAnswer on your computer, or send a message here and choose **Take over**.')
+                alert = dict(question=digest(call), key=key)
+                if record['agent'] == 'claude':
+                    alert['claude_alert'] = True
+                else:
+                    alert['content'] = content
                 if index == 0 and 'message' in entry:
                     item = entry['message']
                     alert['fallback'] = list(self.boxes([item]))
@@ -2271,7 +2366,8 @@ class Bot:
             copies.append(alert)
             start = end
         copies.extend(dict(embeds=[box]) for box in self.boxes(rows[start:]))
-        del notified[:-100]
+        if record['agent'] == 'codex':
+            del notified[:-100]
         record.update(tail=dict(stamp=page['stamp'], offset=page['offset']), used=max(record.get('used', 0), changed))
         if copies:
             record['copies'] = copies
@@ -2634,6 +2730,23 @@ class Bot:
             return talk.state() if talk else 'open'
         return 'archived' if item.get('archived') else 'closed'
 
+    def hidden_notes(self):
+        # Never include paths or conversation names in the shared summary.
+        notes = []
+        hidden = len(self.visible(True)) - len(self.visible())
+        if hidden:
+            notes.append(f'{hidden} workflow conversation{"s" if hidden != 1 else ""} hidden — tap Show workflows')
+        for key, message in (
+            ('unadded', 'hidden in unadded projects — run cx discord add PROJECT'),
+            ('unknown', 'hidden with unknown project — open once from Sessions'),
+            ('unmatched', 'hidden for unverified workflow projects — check Sessions'),
+            ('conflict', 'hidden by workflow project conflicts — check Sessions'),
+            ('internal', 'hidden as internal — use F2 in Sessions'),
+        ):
+            if count := self.reasons.get(key):
+                notes.append(f'{count} {message}')
+        return notes
+
     def menu(self):
         rows = self.visible()
         pages = max(1, -(-len(rows) // PAGE))
@@ -2659,12 +2772,10 @@ class Bot:
         if pages > 1:
             notes.append(f'{len(rows)} conversations')
         show = self.store.state.get('show_workflows', False)
-        # Exactly what the button would add to this view.
-        hidden = len(self.visible(True)) - len(rows)
-        if hidden:
-            notes.append(f'{hidden} workflow conversation{"s" if hidden != 1 else ""} hidden')
-        if self.hidden:
-            notes.append(f'{self.hidden} from other projects are hidden')
+        notes.extend(self.hidden_notes())
+        with contextlib.suppress(OSError, UnicodeError):
+            if self.outdated():
+                notes.append('⚠️ Bot outdated — run cx discord stop then cx discord start')
         embed = dict(title='📦 Archived Conversations' if self.view['archived'] else '💬 Your Conversations', color=GREY if self.view['archived'] else BLUE,
                      description='\n\n'.join(lines)[:4000] or ('Nothing found.' if self.view['query'] else 'Nothing here yet. Tap **New** to start.'))
         if notes:
@@ -2705,7 +2816,9 @@ class Bot:
     async def menu_loop(self):
         await self.ready.wait()
         while True:
-            await self.menu_due.wait()
+            with contextlib.suppress(asyncio.TimeoutError):
+                async with asyncio.timeout(30):  # Also detect upgrades while idle.
+                    await self.menu_due.wait()
             self.menu_due.clear()
             try:
                 await self.draw_menu()
@@ -3611,20 +3724,27 @@ class Bot:
             return
         self.postponed.pop(channel, None)
 
-    async def look_for_work(self, background=False):
+    async def look_for_work(self, background=False, claude_only=False):
         """No slow channel holds up the next poll of the others."""
         found = await asyncio.to_thread(launches, self.data_home / 'conversations')
         jobs = [self.spawn(self.check_computer(channel, record, found))
-                for channel, record in self.store.state['channels'].items()]
+                for channel, record in self.store.state['channels'].items() if not claude_only or record['agent'] == 'claude']
         if not background:
             await asyncio.gather(*jobs)
 
     async def look_loop(self):
         await self.ready.wait()
+        previous, due = {}, time.monotonic() + LOOK
         while True:
-            await asyncio.sleep(LOOK)
+            await asyncio.sleep(1)
             with contextlib.suppress(OSError):
-                await self.look_for_work(background=True)
+                changed = await asyncio.to_thread(claude.changes, self.data_home, process_start)
+                if time.monotonic() >= due:
+                    await self.look_for_work(background=True)
+                    due = time.monotonic() + LOOK
+                elif changed != previous:
+                    await self.look_for_work(background=True, claude_only=True)
+                previous = changed
 
     def activity(self):
         """(status, words) for the line under the bot's name. It never contains titles."""
@@ -3697,7 +3817,8 @@ class Bot:
 
     def status(self):
         return dict(channels=len(self.store.state['channels']), working=sum(talk.busy for talk in self.talks.values()),
-                    projects=[item['name'] for item in self.projects()], conversations=len(self.rows), hidden=self.hidden, trouble=self.trouble)
+                    projects=[item['name'] for item in self.projects()], conversations=len(self.rows), hidden=self.hidden,
+                    reasons=self.hidden_notes(), unadded=self.unadded, trouble=self.trouble)
 
     async def shutdown(self):
         """Close every conversation at the same time. Queued messages stay for the next start."""
