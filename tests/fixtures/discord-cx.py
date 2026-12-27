@@ -70,8 +70,11 @@ def save(identity):
 stopped = threading.Event()
 waiting = {}
 
-def turn(prompt, identity, say, step, ask, done, agents):
+def take(prompt, identity):
+    # Before the thread starts, so that the notes keep the order of the messages.
     record('prompts', dict(agent=agent, id=identity, prompt=prompt, project=project)); save(identity); stopped.clear()
+
+def turn(prompt, identity, say, step, ask, done, agents):
     if 'question' in prompt:
         say('You chose ' + ask() + '.')
     elif 'slow' in prompt:
@@ -124,6 +127,7 @@ if agent == 'claude':
             item = waiting.get(value['response']['request_id'])
             if item: item[1] = value['response']['response']; item[0].set()
         else:
+            take(value['message']['content'][0]['text'], identity)
             threading.Thread(target=work, args=(value['message']['content'][0]['text'],), daemon=True).start()
 else:
     state = dict(id=None, turn=0)
@@ -144,6 +148,7 @@ else:
             state['id'] = (value['params'].get('threadId') or str(uuid.uuid4())); send(dict(id=value['id'], result=dict(thread=dict(id=state['id']))))
         elif method == 'turn/start':
             send(dict(id=value['id'], result=dict(turn=dict(id='turn')))); send(dict(method='turn/started', params=dict(threadId=state['id'], turn=dict(id='turn'))))
+            take(value['params']['input'][0]['text'], state['id'])
             threading.Thread(target=work, args=(value['params']['input'][0]['text'],), daemon=True).start()
         elif method == 'turn/steer':
             record('steered', value['params']['input'][0]['text']); send(dict(id=value['id'], result=dict(turnId='turn')))
