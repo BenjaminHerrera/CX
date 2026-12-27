@@ -283,7 +283,9 @@ export async function cleanupClaudeRemovals(root) {
   if(!root)return;
   const live=path.join(root,'cx-live');
   if(directory(live)&&fs.readdirSync(live).length)return;
-  for(const id of pendingClaudeRemovals(root)) {
+  const pending=pendingClaudeRemovals(root);
+  if(pending.length)workflowSessions.recoverClaudeDeletion(root);
+  for(const id of pending) {
     try {
       await removeSession({id,agent:'claude',claudeRoot:root});
     } catch(error) {

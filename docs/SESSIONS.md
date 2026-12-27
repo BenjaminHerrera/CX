@@ -199,6 +199,10 @@ If the row disappeared before CX finished removing scratch copies and other
 local files, repeat `cx sessions remove ID`. The next deletion also checks
 for interrupted cleanup and removes marked files once the conversation is
 absent from history and its lock is free.
+If queued Claude cleanup stops unexpectedly, close all Claude assistants and
+run `cx sessions cleanup-claude --agent claude`. It resumes pending requests
+and clears their stale deletion locks. If cleanup still reports a busy
+history, inspect the active writers and ownership before trying again.
 
 `cx accounts remove NAME` removes an account and keeps its conversations. See
 [Remove an Account](ACCOUNTS.md#remove-an-account).

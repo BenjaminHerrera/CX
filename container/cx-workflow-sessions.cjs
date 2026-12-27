@@ -24,7 +24,7 @@ function atomic(file,data) {
   finally {fs.rmSync(temp,{force:true});}
 }
 function identity(agent,id) {if(!['codex','claude'].includes(agent)||!UUID.test(id||''))throw Error('Invalid native workflow identity');return id.toLowerCase();}
-function gate(root,deleting) {
+function gate(root,deleting,recoverOnly=false) {
   const dir=path.join(root,'cx-workflow-owned');privateDir(dir);
   const lock=path.join(dir,'.mutation');
   if(deleting){
@@ -38,6 +38,20 @@ function gate(root,deleting) {
       if(!st.isFile()||st.uid!==process.getuid()||(st.mode&0o077))throw Error('Unsafe history release lock');
       if(require('node:child_process').spawnSync('flock',['-n','3'],{stdio:['ignore','ignore','ignore',fd]}).status!==0)
         throw Error('History ownership is busy or locking is unavailable');
+      if(recoverOnly){
+        // A queued cleanup may have lost its last transcript before the
+        // helper died. Only reclaim links to this exclusively locked inode.
+        const held=fs.fstatSync(fd,{bigint:true});
+        const stale=[];
+        for(const file of [lock,path.join(root,'cx-delete-lock')]){
+          const entry=fs.lstatSync(file,{bigint:true,throwIfNoEntry:false});
+          if(!entry)continue;
+          if(entry.dev!==held.dev||entry.ino!==held.ino)throw Error('History ownership is busy or requires reconciliation');
+          stale.push(file);
+        }
+        links.push(...stale);
+        return {dir,close};
+      }
       const publish=file=>{fs.linkSync(marker,file);links.push(file);};
       publish(lock);
       if(deleting==='claude')publish(path.join(root,'cx-delete-lock'));
@@ -179,6 +193,10 @@ function publish(state) {
     updated:Date.now()/1000,title:clean(state.brief.task),platform:state.brief.platform,status:clean(state.status),sessions,archived:!!state.cleanup?.finished&&state.cleanup.sessions.every(row=>row.outcome!=='unverified'),summary,...(recovery?{recovery}:{}),notice:outbox.entries.at(-1)||null,...parent});
 }
 module.exports={claim,release,releaseStopped,beginNative,mutation,publish,record,persist:atomic,observeClaudeSubagent};
+module.exports.recoverClaudeDeletion = function(root) {
+  gate(root,'claude',true).close();
+};
+
 // Only an already-authorized, persisted workflow UUID crosses the host boundary.
 module.exports.handoff = function handoff(id) {
   if(!UUID.test(id||''))throw Error('Invalid workflow identity');

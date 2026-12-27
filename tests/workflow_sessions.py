@@ -1520,11 +1520,7 @@ if tool in args:
                                   capture_output=True, text=True, env=env, timeout=30)
         return root, history, projects, other, launcher, env, run
 
-    def test_retry_after_claude_helper_kill(self):
-        root, history, projects, other, launcher, env, run = self.claude_launcher()
-        launcher.unlink()
-        # Kill the real helper with both gates held, first before the child
-        # transcript removal and then just after the final transcript removal.
+    def interrupt_claude(self, history, env):
         preload = self.base/'interrupt.cjs'
         preload.write_text("""
 const fs = require('node:fs'), remove = fs.rmSync;
@@ -1537,10 +1533,57 @@ fs.rmSync = (file, ...args) => {
     process.kill(process.pid, 'SIGKILL');
 };
 """)
-        gates = [history/'cx-workflow-owned/.mutation', history/'cx-delete-lock']
+        env.update(NODE_OPTIONS='--require='+str(preload))
+        return [history/'cx-workflow-owned/.mutation', history/'cx-delete-lock']
+
+    def test_retry_after_queued_claude_cleanup_kill(self):
+        import fcntl
+        root, history, projects, other, launcher, env, run = self.claude_launcher()
+        result = run('--yes')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        launcher.unlink()
+        gates = self.interrupt_claude(history, env)
+        pending = history/'cx-pending-delete'
+
+        def cleanup(**extra):
+            return subprocess.run([ROOT/'bin/cx', 'sessions', 'cleanup-claude', '--agent', 'claude'],
+                                  capture_output=True, text=True, env=dict(env, **extra), timeout=30)
+
+        first, last = sorted(file.stem for file in pending.glob('*.json'))
+        for sid, after in [(first, ''), (last, '1')]:
+            target = projects/(sid+'.jsonl')
+            result = cleanup(TARGET=str(target), AFTER=after)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(target.exists(), not after, result.stderr)
+            self.assertTrue(all(gate.is_file() for gate in gates), result.stderr)
+            self.assertTrue((pending/(sid+'.json')).is_file())
+            with gates[0].open() as held:
+                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.assertNotEqual(cleanup().returncode, 0)
+                self.assertTrue(all(gate.is_file() for gate in gates))
+                self.assertTrue((pending/(sid+'.json')).is_file())
+        # A different gate must stop recovery before either entry is removed.
+        for gate in gates:
+            gate.unlink()
+            gate.write_text('unrelated')
+            self.assertNotEqual(cleanup().returncode, 0)
+            self.assertEqual(gate.read_text(), 'unrelated')
+            self.assertTrue(all(entry.is_file() for entry in gates))
+            gate.unlink()
+            gate.hardlink_to(history/'cx-workflow-owned/.release.lock')
+        result = cleanup()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(any(gate.exists() for gate in gates))
+        self.assertFalse(list(pending.glob('*.json')))
+        self.assertEqual([file.stem for file in projects.glob('*.jsonl')], [other])
+
+    def test_retry_after_claude_helper_kill(self):
+        root, history, projects, other, launcher, env, run = self.claude_launcher()
+        launcher.unlink()
+        gates = self.interrupt_claude(history, env)
         for sid, after in [(C, ''), (A, '1')]:
             target = projects/(sid+'.jsonl')
-            env.update(NODE_OPTIONS='--require='+str(preload), TARGET=str(target), AFTER=after)
+            env.update(TARGET=str(target), AFTER=after)
             result = run('--yes')
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(target.exists(), not after, result.stderr)
