@@ -258,7 +258,7 @@ To be able to undo a deletion, stop CX and copy the `history` directory first.
 | It belongs to an issue workflow | CX refuses until the [workflow](WORKFLOWS.md) has ended and released it |
 | Another Claude assistant is running | CX hides the conversation at once and deletes the files after all Claude assistants have exited. Until then, Claude's own list can still show it. Do not resume it |
 | CX was killed and Claude still counts as running | CX clears the leftover entry in `history/claude/cx-live` once the process is gone and no container uses the history. If it cannot confirm this, the deletion stays queued |
-| A Claude deletion was interrupted | A `cx-delete-lock` directory can remain in `history/claude`. It blocks further deletions and new Claude sessions, and CX never removes it. Check that no CX process or container is running, then remove it yourself |
+| A Claude deletion was interrupted | Inspect the remaining row and repeat the deletion to clear abandoned locks. If an empty `cx-delete-lock` directory remains in `history/claude`, check that no CX process or container is running before removing that directory |
 | "Multiple Codex state database versions found" | Back up the history and keep only the `state_*.sqlite` file that your Codex version uses |
 | The deletion failed halfway | Part of the data can be gone. Read the error and check Sessions. CX does not try again by itself |
 
