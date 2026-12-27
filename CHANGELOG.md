@@ -2,6 +2,16 @@
 
 # 📜 Changelog
 
+<a id="unreleased"></a>
+
+## 🔄 Unreleased
+
+### 🐛 Fixed
+
+- The conversation menu loads again in Sessions and Discord when many conversations
+  start with a very long prompt, such as those of issue workflows. A slow computer
+  gets 60 instead of 15 seconds to read the Codex history.
+
 <a id="252"></a>
 
 ## 🔄 2.5.2 — 2026-12-27
