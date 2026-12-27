@@ -8,6 +8,14 @@
 
 - Workflows show failed checks in status and Sessions and pass diagnostics and maintainer feedback to workers and reviewers.
 
+### 🐛 Fixed
+
+- The conversation menu loads again in Sessions and Discord when many conversations
+  start with a very long prompt, such as those of issue workflows. A slow computer
+  gets 60 instead of 15 seconds to read the Codex history.
+- Claude Code no longer refuses to start with *history deletion is in progress* while
+  CX tidies up for a moment. CX waits up to ten seconds first.
+
 <a id="252"></a>
 
 ## 🔄 2.5.2 — 2026-12-27

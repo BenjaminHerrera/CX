@@ -652,6 +652,10 @@ class SessionMenu:
         self.lease = root / (str(uuid.uuid4())+'.json')
         with self.lease.open('x') as target:
             json.dump({'pid': os.getpid(), 'account': os.environ.get('CX_ACCOUNT')}, target)
+        # A cleanup ends in a moment. The lease keeps the next one from starting.
+        deadline = time.monotonic() + 10
+        while (root.parent / 'cx-delete-lock').exists() and time.monotonic() < deadline:
+            time.sleep(.1)
         if (root.parent / 'cx-delete-lock').exists():
             self.release()
             raise ValueError('Claude history deletion is in progress; retry launch after it completes.')
