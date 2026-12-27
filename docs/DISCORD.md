@@ -371,7 +371,21 @@ Discord allows 50 channels in a category. When they are all used, the bot remove
 the channel that you have not used for the longest time.
 
 If you delete a channel yourself, the conversation stays too. To delete a
-conversation for good, use the menu.
+conversation for good, use the menu. The confirmation shows how many
+conversations and workflows will go, including subagents and archived
+participants. Check each issue or task and short ID. Confirm each unsaved
+worktree or branch separately with **Discard**. Check any uncertain write
+on GitHub before discarding its local record. **Keep it** cancels the entire
+deletion.
+
+The bot closes its own idle assistant after confirmation. Busy assistants,
+pending messages and open terminals prevent deletion. If CX refuses, the
+channel stays. When **Cancel** is available, wait for the workflow to stop
+and review its outcome before trying deletion again. For a stopped service,
+follow the [recovery commands](WORKFLOWS.md#clean-up) on the computer in the
+order shown. The bot removes associated channels and workflow cards even for
+deletions started in Sessions. If Discord is unavailable it retries cleanup
+on a later menu refresh.
 
 <a id="follow-issue-workflows"></a>
 

@@ -6,7 +6,7 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {DatabaseSync} from 'node:sqlite';
 import {spawn,spawnSync} from 'node:child_process';
-import {removeSession,pendingClaudeRemovals,cleanupClaudeRemovals} from '../container/cx-sessions.mjs';
+import {historyBatch,removeSession,pendingClaudeRemovals,cleanupClaudeRemovals} from '../container/cx-sessions.mjs';
 import {historyClient} from '../container/cx-codex-resume.mjs';
 
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
@@ -65,6 +65,50 @@ await check('Codex native deletion also removes exact index/history rows and pre
   assert.equal(fs.readFileSync(path.join(f.codexRoot,'session_index.jsonl'),'utf8'),keep+'malformed fixture\n');
   assert.equal(fs.readFileSync(path.join(f.codexRoot,'history.jsonl'),'utf8'),JSON.stringify({session_id:other,text:id}));
   assert.deepEqual(client.calls.find(x=>x.method==='thread/delete').params,{threadId:id});assert.equal(client.closed,1);
+});
+await check('preflight lists descendant IDs without deleting archived history or queueing Claude',async()=>{
+  const f=fixture(),file=transcript(f,id,true),client=native(file);
+  const db=new DatabaseSync(path.join(f.codexRoot,'sqlite','state_5.sqlite'));
+  db.exec('CREATE TABLE thread_spawn_edges(parent_thread_id TEXT, child_thread_id TEXT)');
+  db.prepare('INSERT INTO thread_spawn_edges VALUES(?,?)').run(id,other);
+  db.close();
+  assert.deepEqual(await removeSession({...f,id,agent:'codex',createClient:client.createClient,checkOnly:true}),
+    {agent:'codex',ids:[id,other]});
+  assert.equal(client.calls.some(call=>call.method==='thread/delete'),false);
+  assert.ok(fs.existsSync(file));
+  const claude=claudeTranscript(f);
+  assert.deepEqual(await removeSession({...f,id,agent:'claude',checkOnly:true}),{agent:'claude',ids:[id]});
+  assert.ok(fs.existsSync(claude));
+  assert.deepEqual(pendingClaudeRemovals(f.claudeRoot),[]);
+});
+await check('one batch checks and deletes distinct active and archived conversations with one native client',async()=>{
+  for(const agent of ['codex','claude']){
+    const f=fixture(),ids=[id,other],replies=[],calls=[];
+    const paths=new Map(ids.map(key=>[key,agent==='codex'?transcript(f,key,key===other):claudeTranscript(f,key)]));
+    const createClient=()=>({
+      async rpc(method,{threadId}){
+        calls.push(method);
+        if(method==='thread/read')return {thread:{id:threadId,path:paths.get(threadId)}};
+        if(method==='thread/delete')fs.unlinkSync(paths.get(threadId));
+      },notify(){},async close(){calls.push('close');},
+    });
+    const lines=['check','remove'].flatMap(op=>ids.map(id=>JSON.stringify({op,id,agent,expected:op==='remove'?[id]:undefined})));
+    await historyBatch(lines,value=>replies.push(value),{...f,createClient});
+    assert.deepEqual(replies.map(row=>row.id),[...ids,...ids]);
+    assert.deepEqual(replies.slice(0,2).map(row=>row.result),ids.map(id=>({agent,ids:[id]})));
+    for(const file of paths.values())assert.equal(fs.existsSync(file),false);
+    if(agent==='codex')assert.deepEqual(calls.filter(call=>call!=='thread/read'),['initialize','thread/delete','thread/delete','close']);
+  }
+});
+await check('a changed descendant set or uncertain RPC stops the batch without replay',async()=>{
+  for(const expected of [[id,other],[id]]){
+    const f=fixture(),file=transcript(f),client=native(file,{failure:'outcome unknown'});
+    const line=JSON.stringify({op:'remove',id,agent:'codex',expected});
+    await assert.rejects(historyBatch([line,line],()=>assert.fail(),{...f,createClient:client.createClient}),
+      expected.length===1?/outcome unknown/:/descendants changed/);
+    assert.equal(client.calls.filter(call=>call.method==='thread/delete').length,expected.length===1?1:0);
+    assert.ok(fs.existsSync(file));assert.equal(client.closed,1);
+  }
 });
 await check('archived Codex transcripts use native deletion too',async()=>{
   const f=fixture(),file=transcript(f,id,true),client=native(file);
@@ -212,6 +256,16 @@ await check('Codex discovery refuses a different transcript path before deletion
   assert.equal(fs.existsSync(file),true);assert.equal(client.calls.some(x=>x.method==='thread/delete'),false);
 });
 if(process.env.CX_NATIVE_HISTORY==='1'){
+  await check('one real Codex helper checks and removes a mixed active and archived batch',async()=>{
+    const f=fixture(),ids=[id,other],replies=[];
+    const files=ids.map(key=>transcript(f,key,key===other));
+    const kept=transcript(f,'21234567-89ab-cdef-0123-456789abcdef');
+    const lines=['check','remove'].flatMap(op=>ids.map(id=>JSON.stringify({op,id,agent:'codex',expected:op==='remove'?[id]:undefined})));
+    await historyBatch(lines,value=>replies.push(value),{...f,createClient:realNativeClient});
+    assert.deepEqual(replies.map(row=>row.id),[...ids,...ids]);
+    for(const file of files)assert.equal(fs.existsSync(file),false);
+    assert.ok(fs.existsSync(kept));
+  });
   await check('real native Codex deletes active and archived fixtures and their SQLite rows',async()=>{
     for(const archived of [false,true]){
       const f=fixture(),file=transcript(f,id,archived),kept=transcript(f,other);

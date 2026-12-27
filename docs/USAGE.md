@@ -38,7 +38,7 @@ Run these on your computer, outside CX.
 | `cx --login`, `--auth-status`, `--logout` | [Sign in or out](ACCOUNTS.md#authentication) |
 | `cx accounts list`, `add`, `default`, `remove` | [Manage accounts](#accounts-and-cli-selection) |
 | `cx sessions select [DIR]` | [Open Sessions](#named-session-menu) |
-| `cx sessions remove ID [--agent CLI]` | [Delete a conversation](ACCOUNTS.md#remove-a-session) |
+| `cx sessions remove ID [--agent CLI] [--yes] [--discard ITEM]...` | [Delete a conversation](ACCOUNTS.md#remove-a-session) |
 | `cx workflows ...` | [Run and control issue workflows](#issue-workflows) |
 | `cx discord ...` | [Use CX from your phone](DISCORD.md) |
 | `cx env which`, `adopt` | [Show or change a project's environment store](#environment-stores) |
@@ -642,6 +642,7 @@ This section lists the commands.
 | `cx workflows pause`, `resume` or `cancel ID [PROJECT]` | Control a workflow |
 | `cx workflows revise ID [PROJECT] --brief FILE --authorize [--resume]` | Replace the brief of a stopped workflow |
 | `cx workflows recover ID [PROJECT] --reconciled` | Recover after an interruption that you have [checked](WORKFLOWS.md#explicit-recovery-and-storage). The work continues, unless the workflow was paused or cancelled |
+| `cx workflows remove ID [--yes] [--discard ITEM]...` | [Delete an ended workflow](WORKFLOWS.md#clean-up) |
 | `cx workflows cleanup ID [PROJECT]` | Remove the stopped container of a finished workflow |
 
 `PROJECT` is the directory in which the workflow was started. It defaults to the

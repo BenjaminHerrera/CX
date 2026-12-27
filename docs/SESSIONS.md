@@ -167,6 +167,43 @@ cx sessions remove SESSION_ID
 cx sessions remove SESSION_ID --agent claude     # if both assistants use this ID
 ```
 
+Deleting a main conversation also removes its subagents and the workflows
+started from any of them, including batch members and archived workflow chats.
+Check the conversation and workflow counts. Each workflow shows its issue
+number or task name and short ID. Use **↑** and **↓** to see a long list.
+To keep the starting conversation, press **d** on an ended workflow or its
+coordinator row instead.
+
+The terminal asks for confirmation. Without a terminal, a conversation with
+no workflows can still be removed directly. If workflows are involved, review
+the list first and add `--yes`. Each changed worktree and each branch with
+unsaved commits needs its own `--discard ITEM` using the exact item CX prints.
+Files that Git ignores, such as `node_modules`, do not count and go with the
+worktree. Check the file or commit count before agreeing. If Git cannot establish
+whether a worktree was saved, CX asks before discarding it too. Keeping even
+one item cancels the entire deletion.
+
+If a workflow's records are gone, CX offers to remove its leftover display
+files and any stopped container verified through the service receipt.
+Conversations named only in the display stay in history.
+If an ended workflow has an uncertain GitHub write, check GitHub first.
+Discarding its local record needs a separate confirmation or the exact
+`--discard ITEM` shown. CX never repeats the write.
+
+Close open chats first. Press **c** when offered to cancel a running workflow
+and wait for it to end. If a restart stopped the service, follow the
+[recovery steps](WORKFLOWS.md#clean-up) in order. If cleanup stops, inspect
+the remaining row before repeating the deletion. CX never retries a native
+deletion automatically when its outcome is unknown.
+If the row disappeared before CX finished removing scratch copies and other
+local files, repeat `cx sessions remove ID`. The next deletion also checks
+for interrupted cleanup and removes marked files once the conversation is
+absent from history and its lock is free.
+If queued Claude cleanup stops unexpectedly, close all Claude assistants and
+run `cx sessions cleanup-claude --agent claude`. It resumes pending requests
+and clears their stale deletion locks. If cleanup still reports a busy
+history, inspect the active writers and ownership before trying again.
+
 `cx accounts remove NAME` removes an account and keeps its conversations. See
 [Remove an Account](ACCOUNTS.md#remove-an-account).
 

@@ -7,6 +7,7 @@ import re
 import subprocess
 import sys
 import time
+import textwrap
 import uuid
 from datetime import datetime, timezone
 from cx_screen import wcwidth
@@ -193,6 +194,14 @@ class SessionMenu:
         setattr(self, attribute, values[(values.index(getattr(self, attribute))+direction) % len(values)])
         self.apply_filters()
 
+    def plan_removal(self, row):
+        self.mode, self.target, self.deletion = 'delete', dict(row), None
+        self.deletion_offset = 0
+        self.removal = dict(id=row['id'], agent=row['agent'])
+        if row.get('kind') == 'workflow':
+            self.removal.update(workflow=True, context=row['workflow_context'])
+        self.request('plan', **self.removal)
+
     def activate_selected(self):
         row = self.selected()
         if not row:
@@ -240,7 +249,9 @@ class SessionMenu:
             values['protectedSessions'] = [dict(agent=agent,id=id) for agent,id in protected]
         try:
             command = [self.bridge.launcher[0], 'sessions', 'menu-backend']
-            if op in ('workflow-pause', 'workflow-cancel'):
+            if op in ('plan', 'remove'):
+                command[-1] = 'deletion-backend'
+            elif op in ('workflow-pause', 'workflow-cancel'):
                 registry = registry_for(self.data_home, values.get('context'))
                 if registry is None:
                     self.message = 'Workflow registry unavailable; inspect the owning workspace before control.'
@@ -305,9 +316,12 @@ class SessionMenu:
             self.buffer += chunk
         except BlockingIOError:
             chunk = None
-        if len(self.buffer) > 4*1024*1024 or time.monotonic()-self.started > 120:
+        timeout = 600 if self.operation in ('plan', 'remove') else 120
+        if len(self.buffer) > 4*1024*1024 or time.monotonic()-self.started > timeout:
             self.worker.terminate()
             self.restore_then_resume = None
+            if self.operation == 'plan':
+                self.mode = 'list'
             self.message = 'History operation timed out/exceeded its limit; outcome unknown. No automatic retry.'
             self.worker.stdout.close()
             self.worker = None
@@ -327,7 +341,12 @@ class SessionMenu:
             if response.get('error') or process.returncode:
                 raise ValueError(response.get('error', 'History operation failed.'))
             self.message = ''
-            if self.operation.startswith('revision-'):
+            if self.operation == 'plan':
+                if self.mode == 'delete':
+                    self.deletion, self.discard_index = response, -1
+                    if any(tuple(key) in self.saved or tuple(key) == self.active for key in response['conversations']):
+                        self.mode, self.message = 'list', 'Close the running assistant before deleting.'
+            elif self.operation.startswith('revision-'):
                 if self.operation == 'revision-preview' and self.mode == 'revision-wait' and self.revision:
                     preview = response['preview']
                     if preview.get('id') != self.revision['target']['id'] or not isinstance(preview.get('changes'), list) or not preview['changes']:
@@ -346,6 +365,9 @@ class SessionMenu:
                 if self.deferred_notice:
                     self.message = 'Removed from CX. Disk cleanup is queued until all Claude assistants exit.'
                     self.deferred_notice = False
+                if getattr(self, 'removal_warning', ''):
+                    self.message = self.removal_warning
+                    self.removal_warning = ''
                 rows = response['rows']
                 if not isinstance(rows, list):
                     raise ValueError('Invalid history list.')
@@ -367,10 +389,15 @@ class SessionMenu:
                 self.select_account(row)
             else:
                 self.restore_then_resume = None
+                if self.operation == 'remove':
+                    self.workflow_refreshed = 0
+                    self.removal_warning = ' '.join(response.get('warnings', []))
                 self.deferred_notice = bool(response.get('deferred'))
                 self.request('list')  # Discovery only; mutations are never replayed.
         except (ValueError, KeyError, TypeError):
             self.restore_then_resume = None
+            if self.operation == 'plan':
+                self.mode = 'list'
             self.message = clean(response.get('error', 'History operation failed; refresh before another action.') if 'response' in locals() else 'Invalid history response; outcome unknown. No automatic retry.')
             if self.operation.startswith('revision-'):
                 self.revision = None
@@ -850,9 +877,21 @@ class SessionMenu:
             elif len(packet) == 1 and packet[0] >= 32:
                 self.text = (self.text + self.decoder.decode(packet))[:200]
         elif self.mode == 'delete':
-            if packet == b'y':
-                self.request('remove', agent=self.target['agent'], id=self.target['id'])
-                self.mode = 'list'
+            plan = getattr(self, 'deletion', None)
+            if plan and packet in (b'\x1b[A', b'\x1b[B'):
+                count = self.deletion_lines
+                self.deletion_offset = max(0, min(count-1, self.deletion_offset + (1 if packet.endswith(b'B') else -1)))
+            elif plan and plan['running'] and packet == b'c':
+                run = next((r for r in plan['running'] if r['cancel']), None)
+                if run:
+                    self.request('workflow-cancel', id=run['id'], context=run['context'])
+                    self.mode = 'list'
+            elif plan and not plan['running'] and packet == b'y':
+                self.deletion_offset = 0
+                self.discard_index += 1
+                if self.discard_index == len(plan['unsaved']):
+                    self.request('remove', plan=plan, **self.removal)
+                    self.mode = 'list'
             elif packet in (b'n', b'q'):
                 self.mode = 'list'
         elif self.mode == 'account':
@@ -874,6 +913,10 @@ class SessionMenu:
                 else:
                     self.expanded_workflows.add(tree)
                 self.apply_filters()
+                self.draw()
+                return
+            if packet in (b'd', b'\x1b[3~') and (row.get('kind') == 'workflow' or row.get('details')):
+                self.plan_removal(row.get('details') or row)
                 self.draw()
                 return
             if row.get('kind') == 'workflow' or row.get('view_only'):
@@ -905,7 +948,7 @@ class SessionMenu:
                 if self.key(row) == self.active or self.key(row) in self.saved or row.get('local_only'):
                     self.message = 'Exit the running assistant before deleting this conversation.'
                 else:
-                    self.mode, self.target = 'delete', dict(row)
+                    self.plan_removal(row)
             elif packet in (b'\r', b'\n'):
                 self.activate_selected()
         self.draw()
@@ -1057,7 +1100,27 @@ class SessionMenu:
         elif self.mode == 'delete':
             lines = ['\033[1m Delete session?\033[0m', '', fit(' '+self.display_name(self.target), width), '',
                      fit(' CLI: '+self.target['agent'], width), fit(' '+self.target['id'], width)]
-            status = ' This cannot be undone.'
+            plan = getattr(self, 'deletion', None)
+            status = ' This cannot be undone. Checking…'
+            if plan:
+                status = f" Delete {len(plan['conversations'])} conversations and {len(plan['workflows'])} workflows?"
+                lines = [fit(status, width), fit(' '+self.display_name(self.target), width),
+                         fit(' '+self.target['agent']+' · '+self.target['id'], width)]
+                details = list(plan['labels'].values()) + plan['warnings']
+                if plan['running']:
+                    lines = [' Deletion blocked']
+                    details = [line for run in plan['running'] for line in [plan['labels'][run['id']], *run['guidance']]]
+                    cancel = next((r for r in plan['running'] if r['cancel']), None)
+                    status = ' Cancel '+plan['labels'][cancel['id']] if cancel else ' Resolve these workflows first.'
+                elif self.discard_index >= 0:
+                    item = plan['unsaved'][self.discard_index]
+                    prompt = ' Discard the local write record?' if item.startswith('github:') else ' Discard unsaved work?'
+                    lines = [fit(status, width), prompt]
+                    details = [plan['descriptions'][item]]
+                    status = ' Keeping this item cancels all deletion.'
+                details = [line for value in details for line in textwrap.wrap(clean(value), max(1, width-2))]
+                self.deletion_lines = len(details)
+                lines.extend(fit(' '+i, width) for i in details[self.deletion_offset:])
             identity = ' Shared by ALL accounts of this CLI.'
         elif self.mode == 'account':
             lines = ['\033[1m Choose an account\033[0m', '', fit(' '+self.display_name(self.target), width), '']
@@ -1076,11 +1139,15 @@ class SessionMenu:
             hints, secondary = '', ''
         elif self.mode == 'list' and selected and (selected.get('view_only') or 'tree' in selected):
             hints = ' Enter watch output' if selected.get('view_only') else ' Space toggle · + expand · - collapse'
-            secondary = ' Tab/←→ filters · / search · Esc/q close'
+            secondary = ' d delete · Tab/←→ filters · / search · Esc/q close'
         elif self.mode.startswith('revision-'):
             hints, secondary = ' Esc cancel · no automatic resume or retry', ''
         elif self.mode in ('rename', 'delete', 'account'):
             hints = ' y confirm · n/Esc cancel' if self.mode == 'delete' else status
+            if self.mode == 'delete' and plan and len(details) > height-8:
+                hints += ' · ↑↓ workflows'
+            if self.mode == 'delete' and plan and plan['running']:
+                hints = ' ↑↓ scroll · Esc go back' + (' · c cancel workflow' if cancel else '')
             secondary = ''
         else:
             hints = ' Enter resume/restore · n new · a archive · u restore · r rename · d delete · Esc/q close'

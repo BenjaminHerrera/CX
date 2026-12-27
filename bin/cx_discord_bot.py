@@ -797,7 +797,7 @@ class Talk:
             notice += ' Open question: ' + text.plain(redact(' / '.join(questions), self.bot.secrets), 600)
         return ended, notice.strip()
 
-    async def close(self, force=False, returning=None):
+    async def close(self, force=False, returning=None, only_idle=False):
         async with self.opening:
             driver = self.driver
             if driver:
@@ -824,6 +824,8 @@ class Talk:
                         returning['ended'] = ended
                         force = bool(driver.asks or ended)
                         driver.released = self.returning = True
+                if only_idle and (driver.busy or self.pending):
+                    raise DriverError('The assistant is still working. Stop it first')
                 self.driver = None
                 active = driver.active
                 if state and (state.data or returning is not None):
@@ -1272,6 +1274,7 @@ class Bot:
         self.cdn = cdn
         self.user = None
         self.talks, self.cards, self.rows = {}, {}, []
+        self.deletions = {}
         self.details = collections.OrderedDict()
         self.view = dict(page=0, archived=False, query='')
         self.membership = {}
@@ -1453,8 +1456,11 @@ class Bot:
 
     # Commands on this computer
 
-    async def run(self, *arguments, stdin=None, timeout=120):
+    async def run(self, *arguments, stdin=None, timeout=120, starter=None):
         environment = {key: value for key, value in self.environment.items() if not key.startswith('CX_SESSION_')}
+        environment.pop('CX_DISCORD_STARTER', None)
+        if starter and UUID.fullmatch(starter):
+            environment['CX_DISCORD_STARTER'] = starter
         process = await asyncio.create_subprocess_exec(
             self.cx, *arguments, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, env=environment, start_new_session=True)
@@ -1471,7 +1477,8 @@ class Bot:
             return await self._history_locked(op, **values)
 
     async def _history_locked(self, op, **values):
-        code, output, errors = await self.run('sessions', 'menu-backend', stdin=(json.dumps(dict(values, op=op)) + '\n').encode())
+        backend = 'deletion-backend' if op in ('plan', 'remove') else 'menu-backend'
+        code, output, errors = await self.run('sessions', backend, timeout=600 if backend == 'deletion-backend' else 120, stdin=(json.dumps(dict(values, op=op)) + '\n').encode())
         try:
             answer = json.loads(output)
         except ValueError:
@@ -1602,6 +1609,7 @@ class Bot:
                 item['workflow'] = '🤖 ' + text.plain(redact(workflow['task'], self.secrets), 48)
             account = record.get('account') if record.get('project') == path else None
             rows.append(dict(item, titled=titled, path=path, account=account))
+        await self.removed_items()
         self.membership = membership
         self.reasons, self.unadded = reasons, unadded
         self.rows, self.hidden, self.listed = rows, sum(reasons.values()), time.time()
@@ -2843,13 +2851,14 @@ class Bot:
     async def unknown(self, act, _value):
         await act.reply('This button is from an older version. Use the menu.')
 
-    def find(self, value):
+    def find(self, value, *, deletion=False):
         agent, _, identity = value.partition(':')
         found = next((item for item in self.rows if item['agent'] == agent and item['id'] == identity and self.shown(item)), None)
         if not found:
             raise DriverError('This conversation is no longer in the list. Refresh the menu')
         workflow = self.membership.get((agent, identity))
-        if (workflow and workflow['active']) or native_owned(self.data_home, agent, identity):
+        # Deletion alone has a host preflight for stale claims on ended workflows.
+        if (workflow and workflow['active']) or (not (deletion and workflow) and native_owned(self.data_home, agent, identity)):
             raise DriverError(f'This conversation belongs to a workflow. See {BOARD} for progress')
         return found
 
@@ -2905,7 +2914,7 @@ class Bot:
         if action == 'open':
             await self.open_item(act, act.values()[0])
         elif action == 'manage':
-            item = self.find(act.values()[0])
+            item = self.find(act.values()[0], deletion=True)
             value = f'{item["agent"]}:{item["id"]}'
             archived = item.get('archived')
             await act.reply(f'**{text.escape(self.menu_title(item))}**\n{text.escape(self.project_name(item.get("path") or "") or "unknown project")} · {AGENTS[item["agent"]]} · <t:{int(item["updated"])}:R>', [row(
@@ -3064,35 +3073,128 @@ class Bot:
         await self.remove_channel(channel)
         await self.refresh()
 
-    async def on_delete(self, act, value):
-        item = self.find(value)
-        await act.reply(f'🗑️ **Delete “{text.escape(item["name"])}” for good?**\nThis removes it from CX and from {AGENTS[item["agent"]]}, not only from Discord.',
-                        [row(button('Delete for good', 'erase:' + value, 4), button('Keep it', 'keep:'))])
+    async def removed_items(self):
+        # Each receipt remains on disk until its own cleanup succeeds. The
+        # regular menu refresh retries it even after the bot restarts.
+        for file in self.store.root.glob('deleted-*'):
+            kind, _, identity = file.name.removeprefix('deleted-').partition('-')
+            try:
+                if not UUID.fullmatch(identity) or not private(file):
+                    continue
+                if kind == 'workflow':
+                    cards = self.store.state['workflows']
+                    card = cards.get(identity)
+                    if card and card.get('message'):
+                        await self.delete_receipt_target(f"/channels/{card['channel']}/messages/{card['message']}")
+                    cards.pop(identity, None)
+                    self.store.save()
+                elif kind in AGENTS:
+                    channel = self.channel_of(dict(agent=kind, id=identity))
+                    if channel:
+                        talk = self.talks.get(channel)
+                        if talk and (talk.busy or talk.pending or talk.driver):
+                            continue
+                        await self.delete_receipt_target('/channels/'+channel)
+                        await self.forget(channel)
+                file.unlink(missing_ok=True)
+            except (DiscordError, RateLimited, Uncertain, OSError):
+                self.log('Could not remove a deleted item from Discord. Will retry on refresh.')
 
-    async def on_keep(self, act, _value):
+    async def delete_receipt_target(self, path):
+        try:
+            await self.rest.request('DELETE', path, max_wait=2, attempts=1)
+        except DiscordError as error:
+            if error.status != 404:
+                raise
+
+    async def on_delete(self, act, value):
+        item = self.find(value, deletion=True)
+        await act.defer()
+        idle = [[t.record['agent'], t.record['id']] for t in self.talks.values()
+                if t.lock and not t.busy and not t.pending and t.record.get('id')]
+        plan = await self.history('plan', agent=item['agent'], id=item['id'], idleDiscord=idle)
+        chats, runs = len(plan['conversations']), len(plan['workflows'])
+        counts = f"{chats} conversation{'s' if chats != 1 else ''} and {runs} workflow{'s' if runs != 1 else ''}"
+        name = text.escape(redact(item['name'], self.secrets))
+        heading = f'🗑️ **Delete “{name}” for good?**\nThis removes {counts} from CX.'
+        details = list(plan['labels'].values()) + plan['warnings']
+        if plan['running']:
+            heading = f'Deletion blocked for {counts}.'
+            details = [line for run in plan['running'] for line in [plan['labels'][run['id']], *run['guidance']]]
+        pages = [heading]
+        for line in details:
+            line = text.escape(redact(line, self.secrets))
+            if len(pages[-1])+len(line) > 1900:
+                pages.append(heading)
+            pages[-1] += '\n'+line
+        # A stale button must never approve a newer selection of the same chat.
+        key = value+':'+secrets.token_hex(6)
+        if len(self.deletions) >= 64:
+            self.deletions.pop(next(iter(self.deletions)))
+        self.deletions[key] = plan, 0, pages
+        await self.on_reviewdelete(act, key)
+
+    async def on_reviewdelete(self, act, key):
+        if key not in self.deletions or not self.deletions[key][2]:
+            raise DriverError('Review the deletion again')
+        plan, _, pages = self.deletions[key]
+        page = pages.pop(0)
+        controls = [button('Keep it', 'keep:'+key)]
+        if pages:
+            controls.insert(0, button('Next', 'reviewdelete:'+key))
+        elif plan['running']:
+            run = next((r for r in plan['running'] if r['cancel']), None)
+            if run:
+                controls.insert(0, button('Cancel '+run['id'][:8], 'flow:cancel:'+run['id'], 4))
+            self.deletions.pop(key)
+        else:
+            controls.insert(0, button('Delete for good', 'erase:'+key, 4))
+        await (act.reply if act.deferred else act.update)(page, [row(*controls)])
+
+    async def on_keep(self, act, value):
+        self.deletions.pop(value, None)
         await act.update('Kept.')
 
-    async def on_erase(self, act, value):
-        item = self.find(value)
-        channel = self.channel_of(item)
-        talk = self.talks.get(channel) if channel else None
-        if talk and talk.busy:
-            raise DriverError('The assistant is still working. Stop it first')
-        if ConversationFile(self.data_home, item['agent'], item['id']).locked() and not (talk and talk.lock):
-            raise DriverError('This conversation is open on your computer. Close it there first')
+    async def on_discard(self, act, value):
+        index, _, key = value.partition(':')
+        if key not in self.deletions or str(self.deletions[key][1]) != index:
+            raise DriverError('Review the deletion again')
+        await self.on_erase(act, key, True)
+
+    async def on_erase(self, act, value, discard=False):
+        item = self.find(value.rsplit(':', 1)[0] if value.count(':') == 2 else value, deletion=True)
+        if value not in self.deletions:
+            raise DriverError('Review the deletion again')
+        plan, index, pages = self.deletions[value]
+        if pages or (index and not discard):
+            raise DriverError('Review the deletion again')
+        drivers = []
+        for agent, identity in plan['conversations']:
+            talk = self.talks.get(self.channel_of(dict(agent=agent, id=identity)))
+            if talk and (talk.busy or talk.pending):
+                raise DriverError('The assistant is still working. Stop it first')
+            if talk and talk.lock:
+                drivers.append(talk)
+            elif ConversationFile(self.data_home, agent, identity).locked():
+                raise DriverError('This conversation is open on your computer. Close it first')
+        if index < len(plan['unsaved']):
+            self.deletions[value] = plan, index+1, pages
+            description = text.escape(redact(plan['descriptions'][plan['unsaved'][index]], self.secrets))
+            await act.update('Discard '+description+'? Keeping it cancels the whole deletion.',
+                             [row(button('Discard', f'discard:{index+1}:' + value, 4), button('Keep it', 'keep:' + value))])
+            return
+        self.deletions.pop(value)
         await act.defer()
-        if channel:
-            await self.remove_channel(channel)
-        await self.history('remove', agent=item['agent'], id=item['id'])
-        path = ConversationFile(self.data_home, item['agent'], item['id']).path
-        for copy in path.parent.glob(path.stem + '.*.scratch'):
-            copy.unlink(missing_ok=True)
-        for extension in ('.handoff', '.park', '.parked'):
-            path.with_suffix(extension).unlink(missing_ok=True)
+        for talk in drivers:
+            if talk.busy or talk.pending:
+                raise DriverError('The assistant is still working. Stop it first')
+            await talk.close(only_idle=True)
+        await self.history('remove', agent=item['agent'], id=item['id'], plan=plan)
+        await self.removed_items()
         gone = self.current(item)
         self.rows = [other for other in self.rows if other is not gone]
         self.menu_changed()
-        await act.reply('🗑️ Deleted.')
+        await act.reply('🗑️ Deleted. ' + ' '.join(plan['warnings']))
 
     async def on_remove(self, act, channel):
         talk = self.talks.get(channel)
@@ -3473,7 +3575,7 @@ class Bot:
     async def start_workflow(self, act, record, issue):
         await act.defer()
         code, output, errors = await self.run('workflows', 'issue', str(issue), '--project', record['project'], '--cli', record['agent'],
-                                              '--account', record['account'], '--authorize', '--background', timeout=180)
+                                              '--account', record['account'], '--authorize', '--background', timeout=180, starter=record.get('id'))
         if code:
             raise DriverError(shorten((errors.strip() or output.strip()).split('\n')[-1].removeprefix('cx: '), 500) or 'The workflow did not start')
         found = re.search(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', output)
@@ -3494,6 +3596,7 @@ class Bot:
                     found = value.get('workflows', []) if isinstance(value, dict) else value
                     items += [dict(item, path=project['path']) for item in found if isinstance(item, dict) and item.get('id')]
         self.workflows = items
+        await self.removed_items()
         cards = self.store.state['workflows']
         for item in items:
             card = cards.get(item['id'])
