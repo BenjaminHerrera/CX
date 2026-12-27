@@ -29,7 +29,7 @@ import cx_discord_questions as claude
 import cx_discord_text as text
 import cx_handoff as handoff
 import cx_open_session as sessions
-from cx_conversation import Busy, ConversationFile, DRIVERS, DriverError, end_container, launches, match_launch, process_start, redact, shorten, terminals
+from cx_conversation import Busy, ConversationFile, DRIVERS, DriverError, RpcRefused, end_container, launches, match_launch, process_start, redact, shorten, terminals
 from cx_discord_net import DiscordError, Fatal, RateLimited, Uncertain
 from cx_workflows import UUID, displayed_claims, native_owned, private, projected_sessions, read_all_projections
 
@@ -1045,7 +1045,10 @@ class Talk:
             if identity not in self.pending:
                 return
             self.settle(identity)
-            await self.say('⚠️ Delivery is unknown. CX will not send this message again.\n' + text.escape(redact(str(error), self.bot.secrets))[:900])
+            if isinstance(error, RpcRefused):
+                await self.say('⚠️ Codex refused the message. It was not sent.')
+            else:
+                await self.say('⚠️ Delivery is unknown. CX will not send this message again.\n' + text.escape(redact(str(error), self.bot.secrets))[:900])
 
     async def _explain_busy(self, holder, waiting):
         leave = button('Leave it', f'leave:{self.channel}:busy')

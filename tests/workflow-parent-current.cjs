@@ -27,6 +27,49 @@ async function register(f){return quiet(()=>runtime.main(['parent','register',f.
 function reg(f){return parent.record(path.join(path.dirname(f.file),'parent.json'));}
 function briefFixture(f,task){const repository=path.join(f.dir,'project');fs.mkdirSync(repository);const git=args=>{const result=cp.spawnSync('git',['-C',repository,...args],{encoding:'utf8'});assert.equal(result.status,0,result.stderr);return result.stdout.trim();};git(['init','-q']);fs.writeFileSync(path.join(repository,'source'),'Fixture');git(['add','.']);git(['-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qm','Initial']);const brief={task,objective:'Fixture',repository,base:git(['rev-parse','HEAD']),platform:'codex',scope:['Fixture'],exclusions:[],constraints:[],acceptance:['Fixture'],decisions:[],actions:['implement']},file=path.join(f.dir,'brief.json');parent.atomic(file,brief);return {file,git};}
 async function main(){
+ await test('shared parent queues once on the bound socket after completion',async()=>{
+  const f=await fixture();
+  try{
+   process.env.CX_CODEX_PARENT_DIR=f.dir;
+   process.env.CODEX_THREAD_ID=f.thread;
+   f.world.status='active';
+   const socket=path.join(f.dir,f.thread);
+   fs.symlinkSync(f.target.endpoint.slice(7),socket);
+   await register(f);
+   f.state.status='completed';
+   f.save();
+   f.world.turns[0].status='completed';
+   f.world.status='idle';
+   await parent.run(f.state.id,f.api);
+   assert.equal(reg(f).status,'received');
+   assert.equal(f.queue().length,1);
+   const [notice]=f.queue();
+   assert.equal(notice.thread,f.thread);
+   assert.equal(notice.argv[notice.argv.indexOf('--remote')+1],'unix://'+socket);
+  }finally{await f.close();}
+ });
+ await test('shared current binds the exact displayed active thread without daemon metadata',async()=>{
+  const f=await fixture();
+  try{
+   process.env.CX_CODEX_PARENT_DIR=f.dir;
+   process.env.CODEX_THREAD_ID=randomUUID();
+   f.world.status='active';
+   const socket=path.join(f.dir,f.thread);
+   fs.symlinkSync(f.target.endpoint.slice(7),socket);
+   await assert.rejects(register(f),/ENOENT/);
+   process.env.CODEX_THREAD_ID=f.thread;
+   f.world.status='idle';
+   await assert.rejects(register(f),/exact loaded active/);
+   f.world.status='active';
+   await register(f);
+   assert.equal(reg(f).source,'current-shared');
+   assert.equal(reg(f).target.url,'unix://'+socket);
+   assert.equal(reg(f).target.originTurnId,f.origin);
+   fs.unlinkSync(socket);
+   await assert.rejects(parent.run(f.state.id,f.api),/ENOENT/);
+   assert.equal(f.queue().length,0);
+  }finally{await f.close();}
+ });
  await test('missing exact native ID, worker, named profile and conflicting public flags refuse before native probes',async()=>{const f=await fixture();try{const before=f.world.calls.length;for(const value of [undefined,'not-a-uuid']){if(value)process.env.CODEX_THREAD_ID=value;else delete process.env.CODEX_THREAD_ID;await assert.rejects(register(f),/owner Codex thread/);}process.env.CODEX_THREAD_ID=f.thread;process.env.CX_WORKFLOW_ID=randomUUID();await assert.rejects(register(f),/workers/);delete process.env.CX_WORKFLOW_ID;f.state.brief.profile='named';f.state.identity=runtime.captureIdentity('codex','named');f.save();await assert.rejects(register(f),/default local profile/);await assert.rejects(runtime.main(['parent','register',f.state.id,'--current','--target','missing','--authorize']),/Choose/);assert.equal(f.world.calls.length,before);assert.equal(f.queue().length,0);assert(!fs.existsSync(path.join(path.dirname(f.file),'parent.json')));}finally{await f.close();}});
  await test('alias present but PID record absent or disappearing refuses before peer/RPC without native startup',async()=>{const f=await nativeFixture();try{fs.unlinkSync(f.pidFile);await assert.rejects(register(f),/metadata missing/);assert.equal(f.world.calls.length,0);assert.equal(f.queue().length,0);assert(fs.existsSync(f.alias));}finally{await f.close();}});
  await test('public current registration binds active exact thread and main history remains unclaimed',async()=>{const f=await nativeFixture();try{await register(f);const value=reg(f);assert.equal(value.source,'current-default');assert.equal(value.target.threadId,f.thread);assert.equal(value.target.originTurnId,f.origin);assert.equal(value.nativeDaemon.daemon.pid,process.pid);assert.equal(value.nativeDaemon.package.version,'0.180.0');assert.equal(value.nativeDaemon.socket.path,f.canonical);assert.equal(f.queue().length,0);assert(!fs.existsSync(path.join(f.home,'cx-workflow-owned')));assert.deepEqual(f.read().sessions,[]);}finally{await f.close();}});

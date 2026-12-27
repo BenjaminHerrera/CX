@@ -390,10 +390,21 @@ Incompatible arguments such as `--profile` and server startup failures keep
 the ordinary launch path.
 
 All sockets are private Unix sockets under the container's temporary directory.
-A relay passes the terminal stream through unchanged and observes thread start,
-resume, fork and unsubscribe. A switch or a failed observation disconnects the
-second client. The host uses the launcher PID and start time to address the
-container through Docker. `cx_open_session.py` verifies a unique display, project
+A relay tracks terminal starts, resumes, forks and unsubscribes. It ignores
+background title generation and suspends joining during side conversations.
+Remote resume and fork cannot take CLI permission flags. The relay fills missing
+launch permissions in terminal requests and checks the sandbox and approval
+policy in replies before forwarding them. Unreadable requests and mismatched
+permissions close the connection. Other frames pass through unchanged.
+
+For `cx-workflow --parent-current`, the relay exposes a private socket named
+for the displayed conversation. Switching away closes that socket and its
+connections. The receiver checks the exact active origin and binds the socket
+identity as it does for an explicit local target.
+
+Switching conversations also disconnects Discord. The host uses the launcher
+PID and start time to address the container through Docker.
+`cx_open_session.py` verifies a unique display, project
 and account, then resumes by ID with turns excluded and no policy overrides.
 The relay rechecks the display before forwarding requests. The bot starts or
 steers a turn and recognizes its own prompts by client ID. It never answers

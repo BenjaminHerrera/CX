@@ -5,7 +5,7 @@ import json
 import subprocess
 import uuid
 
-from cx_conversation import CodexDriver, DriverError, LINE_LIMIT, UUID, launches
+from cx_conversation import CodexDriver, DriverError, RpcRefused, LINE_LIMIT, UUID, launches
 
 
 def command(container):
@@ -134,13 +134,24 @@ class OpenCodex(Joined, CodexDriver):
         params = dict(threadId=self.identity, input=given, clientUserMessageId=client)
         turn = self.turn
         self.clients.add(client)
-        if turn:
-            await self.rpc('turn/steer', dict(params, expectedTurnId=turn))
-        else:
-            result = await self.rpc('turn/start', params)
-            started = result['turn']['id']
-            if started != self.ended_turn:
-                self.turn = self.turn or started
+        try:
+            if turn:
+                try:
+                    await self.rpc('turn/steer', dict(params, expectedTurnId=turn))
+                except RpcRefused:
+                    if self.turn == turn or client in self.confirmed or client not in self.clients:
+                        raise
+                    # Completion raced the steer. Only a definite refusal
+                    # permits sending this same message as a new turn.
+                    turn = None
+            if not turn:
+                result = await self.rpc('turn/start', params)
+                started = result['turn']['id']
+                if started != self.ended_turn:
+                    self.turn = self.turn or started
+        except RpcRefused:
+            self.clients.discard(client)
+            raise
         if client in self.clients:
             self.confirmed.add(client)
 

@@ -1877,7 +1877,12 @@ class Handover(Case):
                     if request.get('id') == 'terminal':
                         self.terminal = writer
                         identity = request['params']['threadId']
-                        self.packet(dict(id='terminal', result=dict(thread=dict(id=identity))), writer)
+                        # A saved thread keeps its previous permissions unless
+                        # the TUI explicitly overrides them on this request.
+                        params = request['params']
+                        mode = relay.SANDBOX[params.get('sandbox', 'danger-full-access')]
+                        self.packet(dict(id='terminal', result=dict(thread=dict(id=identity),
+                                         sandbox=dict(type=mode), approvalPolicy=params.get('approvalPolicy', 'never'))), writer)
                         continue
                     self.rpc.append(request)
                     method = request.get('method')
@@ -1889,6 +1894,14 @@ class Handover(Case):
                     elif method == 'thread/turns/list':
                         result = dict(data=[dict(id='turn', status='inProgress')])
                     elif method in ('turn/start', 'turn/steer'):
+                        if getattr(self, 'refuse_input', False):
+                            self.packet(dict(id=request['id'], error=dict(code=-32600, message='Refused')))
+                            continue
+                        if method == 'turn/steer' and getattr(self, 'end_before_ack', False):
+                            self.event('turn/completed', turn=dict(id='turn', status='completed'))
+                            if not getattr(self, 'drop_before_ack', False):
+                                self.packet(dict(id=request['id'], error=dict(code=-32600, message='Turn ended')))
+                                continue
                         if getattr(self, 'drop_before_ack', False):
                             writer.close()
                             return
@@ -1929,6 +1942,7 @@ class Handover(Case):
     async def test_live_terminal_receives_one_copy_and_can_switch(self):
         bot, channel, talk = await self.shared_codex()
         self.view.select()
+        self.view.policy = dict(sandbox='read-only', approvalPolicy='on-request')
         async with await asyncio.start_unix_server(self.view.terminal, self.home / 'terminal'):
             reader, writer = await asyncio.open_unix_connection(self.home / 'terminal')
             self.addCleanup(writer.close)
@@ -1944,8 +1958,15 @@ class Handover(Case):
                                                          params=dict(threadId=identity))).encode()))
 
             resume(self.ONE)
-            await receive()
+            reply = (await receive())['result']
+            self.assertEqual(reply['sandbox'], dict(type='readOnly'))
+            self.assertEqual(reply['approvalPolicy'], 'on-request')
             self.assertEqual(self.view.thread, self.ONE)
+            # Parent delivery uses a separate native WebSocket bound to the display.
+            parent, peer = await asyncio.open_unix_connection(self.home / self.ONE)
+            self.addCleanup(peer.close)
+            peer.write(b'GET / HTTP/1.1\r\nSec-WebSocket-Key: abc\r\n\r\n')
+            await asyncio.wait_for(parent.readuntil(b'\r\n\r\n'), 3)
             self.discord.write(channel, 'from the phone')
             self.assertEqual((await receive())['method'], 'turn/started')
             prompt = (await receive())['params']['item']
@@ -1958,6 +1979,8 @@ class Handover(Case):
             self.assertEqual((await receive())['result']['thread']['id'], self.TWO)
             await self.until(lambda: not talk.joined)
             self.assertEqual(self.view.thread, self.TWO)
+            self.assertFalse((self.home / self.ONE).exists())
+            self.assertEqual(await asyncio.wait_for(parent.read(), 3), b'')
             writer.close()
             await self.until(lambda: self.view.thread is None)
 
@@ -2052,6 +2075,36 @@ class Handover(Case):
         self.assertFalse(driver.alive)
         self.assertFalse(self.rpc[-1].get('method') == 'turn/interrupt')
 
+    async def test_join_explicit_refusal_while_active(self):
+        bot, channel, talk = await self.shared_codex(True)
+        self.refuse_input = True
+        self.discord.write(channel, 'refused')
+        await self.until(lambda: self.find(channel, 'Codex refused'))
+        self.assertFalse(self.find(channel, 'Delivery is unknown'))
+        self.assertFalse(talk.pending)
+        self.assertEqual([p['method'] for p in self.rpc if p.get('method') in ('turn/start', 'turn/steer')],
+                         ['turn/steer'])
+
+    async def test_join_explicit_steer_refusal_after_completion(self):
+        bot, channel, talk = await self.shared_codex(True)
+        self.end_before_ack = True
+        self.discord.write(channel, 'new turn')
+        await self.until(lambda: any(p.get('method') == 'turn/start' for p in self.rpc))
+        sent = [p for p in self.rpc if p.get('method') in ('turn/start', 'turn/steer')]
+        self.assertEqual([p['method'] for p in sent], ['turn/steer', 'turn/start'])
+        self.assertEqual(sent[0]['params']['clientUserMessageId'], sent[1]['params']['clientUserMessageId'])
+        self.event('turn/completed', turn=dict(id='turn', status='completed'))
+        await self.quiet(bot, channel)
+        self.assertFalse(self.find(channel, 'Delivery is unknown'))
+
+    async def test_join_lost_steer_ack_after_completion_never_retries(self):
+        bot, channel, talk = await self.shared_codex(True)
+        self.end_before_ack = self.drop_before_ack = True
+        self.discord.write(channel, 'lost steer')
+        await self.until(lambda: self.find(channel, 'Delivery is unknown'))
+        self.assertEqual([p['method'] for p in self.rpc if p.get('method') in ('turn/start', 'turn/steer')],
+                         ['turn/steer'])
+
     async def test_connection_loss_before_ack_and_new_delivery(self):
         bot, channel, talk = await self.shared_codex()
         self.drop_before_ack = True
@@ -2122,7 +2175,7 @@ class Handover(Case):
             self.assertFalse(bot.talks[channel].joined)
             self.assertEqual(len(self.lines('prompts')), 1)
 
-    async def test_switches_disable_delivery_but_forward_every_byte(self):
+    async def test_switches_forward_unchanged_frames_and_reject_unreadable_requests(self):
         view = relay.Display()
 
         class Sink:
@@ -2134,13 +2187,14 @@ class Handover(Case):
             async def drain(self):
                 pass
 
-        async def forward(outgoing, packet):
-            wire = b'HTTP/1.1 101 Upgrade\r\n\r\n' + relay.frame(packet)
+        async def forward(outgoing, packet, valid=True):
+            header = b'HTTP/1.1 101 Upgrade\r\n\r\n'
+            wire = header + relay.frame(packet)
             reader, sink = asyncio.StreamReader(), Sink()
             reader.feed_data(wire)
             reader.feed_eof()
             await view.pipe(reader, sink, outgoing)
-            self.assertEqual(sink.data, wire)
+            self.assertEqual(sink.data, wire if valid else header)
 
         for index, method in enumerate(('thread/start', 'thread/resume', 'thread/fork')):
             await forward(True, json.dumps(dict(id=index, method=method)).encode())
@@ -2149,11 +2203,49 @@ class Handover(Case):
             self.assertEqual(view.thread, self.ONE)
         await forward(True, json.dumps(dict(method='thread/unsubscribe', params=dict(threadId=self.ONE))).encode())
         self.assertIsNone(view.thread)
+        view = relay.Display(dict(sandbox='read-only', approvalPolicy='on-request'))
         view.select(self.ONE)
-        await forward(False, b'invalid')
+        await forward(True, b'invalid', False)
         self.assertTrue(view.disabled)
         self.assertIsNone(view.thread)
-        await forward(True, b'unchanged')
+
+        view = relay.Display(dict(sandbox='read-only', approvalPolicy='on-request'))
+        await forward(True, json.dumps(dict(method='thread/resume', id=99, params=view.policy)).encode())
+        saved = dict(thread=dict(id=self.TWO), sandbox=dict(type='dangerFullAccess'), approvalPolicy='never')
+        await forward(False, json.dumps(dict(id=99, result=saved)).encode(), False)
+        self.assertTrue(view.disabled)
+        self.assertIsNone(view.thread)
+
+    async def test_hidden_title_and_temporary_side_conversations(self):
+        view = relay.Display()
+        view.select(self.ONE)
+        peer = mock.Mock()
+        view.peers.add(peer)
+        view.observe(True, dict(method='thread/start', id=1, params=dict(ephemeral=True, threadSource='thread_title')))
+        view.observe(False, dict(id=1, result=dict(thread=dict(id=self.TWO))))
+        view.observe(True, dict(method='thread/unsubscribe', params=dict(threadId=self.TWO)))
+        self.assertEqual(view.thread, self.ONE)
+        peer.close.assert_not_called()
+        view.observe(True, dict(method='thread/fork', id=2, params=dict(threadId=self.ONE, ephemeral=True, threadSource='tui_side_chat')))
+        self.assertIsNone(view.thread)
+        peer.close.assert_called_once()
+        view.observe(False, dict(id=2, result=dict(thread=dict(id=self.TWO))))
+        self.assertIsNone(view.thread)
+        view.observe(True, dict(method='thread/unsubscribe', params=dict(threadId=self.TWO)))
+        self.assertEqual(view.thread, self.ONE)
+
+    async def test_saved_permissions_cannot_replace_launch_permissions(self):
+        policy = dict(sandbox='read-only', approvalPolicy='on-request')
+        for method in ('thread/resume', 'thread/fork'):
+            for mode, approval in [('dangerFullAccess', 'on-request'), ('readOnly', 'never')]:
+                view = relay.Display(policy)
+                wire = view.observe(True, dict(id=5, method=method, params=dict(threadId=self.ONE, sandbox=None)))
+                _, body = next(relay.Frames(False).feed(wire))
+                self.assertEqual(json.loads(body)['params'], dict(threadId=self.ONE, **policy))
+                result = dict(thread=dict(id=self.ONE), sandbox=dict(type=mode), approvalPolicy=approval)
+                with self.assertRaises(ValueError):
+                    view.observe(False, dict(id=5, result=result))
+                self.assertIsNone(view.thread)
 
     def binding(self, agent, identity):
         path = self.data / 'conversations'
@@ -4498,10 +4590,26 @@ class Parts(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, CODEX_HOME=folder):
             Path(folder, 'config.toml').write_text('[sandbox_workspace_write]\nwritable_roots=["/base"]')
             args = [*config, '--add-dir', 'a b', '--add-dir=/base', *common]
-            server, terminal = relay.options(args)
-            self.assertEqual(terminal, common)
+            server, terminal, policy = relay.options(args)
+            self.assertEqual(policy, dict(sandbox='read-only', approvalPolicy='on-request'))
+            remote = [common[2], *common[4:]]
+            self.assertEqual(terminal, remote)
+            for command in ('resume', 'fork'):
+                _, argv, launch_policy = relay.options([command, 'id', '--sandbox=read-only', '--ask-for-approval', 'on-request'])
+                self.assertEqual(argv, [command, 'id'])
+                self.assertEqual(launch_policy, policy)
+            _, _, writable = relay.options(['-sworkspace-write', '--add-dir=/new', 'resume', 'id'])
+            display = relay.Display(writable)
+            result = dict(sandbox=dict(type='workspaceWrite', writableRoots=['/base', '/new']), approvalPolicy='on-request')
+            display.verify_policy(result)
+            with self.assertRaises(ValueError):
+                display.verify_policy(dict(result, sandbox=dict(result['sandbox'], networkAccess=True)))
+            with self.assertRaises(ValueError):
+                display.verify_policy(dict(result, sandbox=dict(result['sandbox'], writableRoots=['/other'])))
+            self.assertIsNone(relay.options(['--sandbox=invalid']))
+            self.assertIsNone(relay.options(['--sandbox=read-only', '--ask-for-approval=invalid']))
             self.assertEqual(server, [*config, '-c', key + '["/base", "/workspace/a b"]'])
-            server, terminal = relay.options(['-c' + key + '["/specified"]', '--add-dir=/foo'])
+            server, terminal, _ = relay.options(['-sread-only', '-c' + key + '["/specified"]', '--add-dir=/foo'])
             self.assertEqual(server, ['-c', key + '["/specified", "/foo"]'])
             for arg in ('--profile=x', '-pwork', '--strict-config', '--search', '--remote', '--oss',
                         '--local-provider', '--no-daemon', '--cloud', '--worktree', '--version', '--help',
@@ -4524,7 +4632,7 @@ class Parts(unittest.TestCase):
                     relay.launch(args)
                 self.assertEqual(start.call_args_list[0].args[0],
                                  ['codex', 'app-server', *relay.options(args)[0], '--listen', 'unix://' + str(root / 'server')])
-                launch.assert_called_once_with('codex', ['codex', '--remote', 'unix://' + str(root / 'terminal'), *common])
+                launch.assert_called_once_with('codex', ['codex', '--remote', 'unix://' + str(root / 'terminal'), *remote])
 
     def test_a_reused_process_id_is_not_a_terminal(self):
         with tempfile.TemporaryDirectory() as folder:

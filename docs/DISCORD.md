@@ -217,8 +217,10 @@ The first answer counts and closes the request. Answer secret questions only
 on the computer. **Stop** interrupts just the running turn.
 
 CX checks that exactly one terminal displays this conversation with the same
-project and account. Switching conversations in Codex ends the link. Closing
-the terminal leaves the next message to the normal handoff checks below.
+project and account. Switching conversations in Codex ends the link. While
+a `/side` conversation is open, CX pauses joining. Close it before sending the
+next message to the main conversation. Closing the terminal leaves the next
+message to the normal handoff checks below.
 Use `cx discord join` to see the setting, `cx discord join off` to disable it or
 `cx discord join on` to restore the default. The change applies to new terminals
 and the next message. Reopen the terminal after enabling it.

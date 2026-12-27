@@ -214,6 +214,10 @@ class DriverError(Exception):
     pass
 
 
+class RpcRefused(DriverError):
+    """A definite error response, distinct from a lost connection or timeout."""
+
+
 def end_container(pid, started=None, grace=10):
     """Stop the one container that a launcher process started.
 
@@ -699,7 +703,7 @@ class CodexDriver(Driver):
             reply = self.replies.get(value.get('id'))
             if reply and not reply.done():
                 if value.get('error'):
-                    reply.set_exception(DriverError(shorten(value['error'].get('message') or 'Codex refused the request', 400)))
+                    reply.set_exception(RpcRefused(shorten(value['error'].get('message') or 'Codex refused the request', 400)))
                 else:
                     reply.set_result(value.get('result'))
             return
