@@ -3804,9 +3804,11 @@ class Commands(Case):
         control.write_text(f'#!/bin/sh\necho "$*" >> {self.home}/systemctl\n')
         control.chmod(0o755)
         self.environment.update(CX_MEMORY='16g', GH_TOKEN='never-in-the-unit', CX_IMAGE='a $b %c "d"')
+        self.environment['CX_WORKFLOW_HOME'] = '/cx-env/alternate'
         self.assertEqual((await self.cx('enable'))[0], 0)
         unit = (self.home / 'user' / '.config' / 'systemd' / 'user' / 'cx-discord.service').read_text()
         self.assertIn('Environment="CX_MEMORY=16g"', unit)
+        self.assertIn('Environment="CX_WORKFLOW_HOME=/cx-env/alternate"', unit)
         self.assertIn('Environment="CX_IMAGE=a $b %%c \\"d\\""', unit)
         self.assertIn('RestartPreventExitStatus=2', unit)
         for secret in ('never-in-the-unit', 'no-longer-valid'):

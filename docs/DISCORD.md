@@ -62,6 +62,8 @@ loginctl enable-linger   # also run while you are not signed in
 ```
 
 This needs systemd. `cx discord disable` stops the bot and the automatic start.
+If you use a custom workflow directory, set `CX_WORKFLOW_HOME` when you run
+`cx discord enable` so the bot can recognize workflow conversations after restart.
 
 <a id="change-how-the-bot-looks"></a>
 

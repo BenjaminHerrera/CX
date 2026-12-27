@@ -658,7 +658,8 @@ def enable(where, arguments, data_home):
     if not shutil.which('systemctl'):
         raise Problem('This computer has no systemd. Start the bot with: cx discord start')
     # Settings only. The unit file is readable by others, so secrets never go into it.
-    names = ('CX_DATA_HOME', 'CX_ENV_HOME', 'CX_CACHE_HOME', 'CX_IMAGE', 'CX_MEMORY', 'CX_CPUS', 'CX_PIDS', 'CX_WORKFLOW_DEFAULTS', 'CX_GH_TOKEN_FILE',
+    names = ('CX_DATA_HOME', 'CX_ENV_HOME', 'CX_CACHE_HOME', 'CX_IMAGE', 'CX_MEMORY', 'CX_CPUS', 'CX_PIDS',
+             'CX_WORKFLOW_HOME', 'CX_WORKFLOW_DEFAULTS', 'CX_GH_TOKEN_FILE',
              'CX_DISCORD_TOKEN_FILE', 'DOCKER_HOST', 'DOCKER_CONTEXT', 'DOCKER_CONFIG', 'XDG_CONFIG_HOME', 'PATH')
     environment = ''.join(f'Environment={quoted(f"{name}={os.environ[name]}")}\n' for name in names if os.environ.get(name))
     unit = unit_file()
