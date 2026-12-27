@@ -2476,17 +2476,17 @@ class Bot:
     def menu_title(self, item):
         return (item['workflow'] + ' · ' if item.get('workflow') else '') + item['name']
 
-    def shown(self, item):
+    def shown(self, item, workflows=False):
         """A project can be removed at any time, also between two refreshes."""
-        if item.get('workflow') and not self.store.state.get('show_workflows'):
+        if item.get('workflow') and not (workflows or self.store.state.get('show_workflows')):
             return False
         return self.allowed(item['path']) if item.get('path') else bool(self.config.get('unknown'))
 
-    def visible(self):
+    def visible(self, workflows=False):
         words = self.view['query'].lower().split()
         rows = []
         for item in self.rows:
-            if bool(item.get('archived')) != self.view['archived'] or not self.shown(item):
+            if bool(item.get('archived')) != self.view['archived'] or not self.shown(item, workflows):
                 continue
             haystack = (self.menu_title(item) + ' ' + self.project_name(item.get('path') or '') + ' ' + item['agent']).lower()
             if all(word in haystack for word in words):
@@ -2529,8 +2529,9 @@ class Bot:
         if pages > 1:
             notes.append(f'{len(rows)} conversations')
         show = self.store.state.get('show_workflows', False)
-        hidden = sum(1 for item in self.rows if item.get('workflow') and self.allowed(item['path']))
-        if not show and hidden:
+        # Exactly what the button would add to this view.
+        hidden = len(self.visible(True)) - len(rows)
+        if hidden:
             notes.append(f'{hidden} workflow conversation{"s" if hidden != 1 else ""} hidden')
         if self.hidden:
             notes.append(f'{self.hidden} from other projects are hidden')
