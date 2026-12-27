@@ -8,22 +8,75 @@ const normalizeBody=body=>(body||'').replaceAll('\r\n','\n');
 const mergeBlocked='Merge confirmed; new evidence needs review before any issue closure';
 function maintainerComment(row, writes = [], kind = 'issue') {
   if (!['OWNER','MEMBER','COLLABORATOR'].includes(row.author_association)) return false;
-  if (/<!--\s*cx-(?:brief|review|batch):[^>]*-->/i.test(row.body || '')) return false;
+  if (/<!--\s*cx-(?:brief|review|batch|workflow):[^>]*-->/i.test(row.body || '')) return false;
   // Issue and PR discussion IDs share a namespace. Reviews and inline
   // comments have their own IDs, which may overlap recorded CX posts.
   return !['issue','comment'].includes(kind) || !writes.some(w =>
     w.commentId && w.commentId === row.id && w.outcome === 'confirmed');
 }
 
-function feedbackText(text, link) {
-  if (Buffer.byteLength(text) <= 4096) return text;
-  return Buffer.from(text).subarray(0,4096).toString().replace(/\ufffd$/,'') +
+function feedbackText(text, link, limit = 4096) {
+  if (Buffer.byteLength(text) <= limit) return text;
+  return Buffer.from(text).subarray(0,limit).toString().replace(/\ufffd$/,'') +
     '\n[Truncated. Read the full comment at ' + link + ']';
 }
 
 function feedbackLocation(repository, number, kind, id) {
   const anchor = kind === 'review' ? 'pullrequestreview-' : kind === 'review-comment' ? 'discussion_r' : 'issuecomment-';
   return 'https://github.com/' + repository + (kind === 'issue' ? '/issues/' : '/pull/') + number + '#' + anchor + id;
+}
+
+function appendFeedback(g, content) {
+  const inbox = g.maintainerFeedback ||= [];
+  const delivered = Math.min(g.workerCursor || 0,g.reviewerCursor ?? Infinity);
+  const size = row => Buffer.byteLength(JSON.stringify(row)) + 1;
+  let bytes = Buffer.byteLength(JSON.stringify(inbox)) + size(content);
+  // Keep the newest context intact. Even when attribution alone no longer
+  // fits, feedbackSeen still prevents replay of the omitted versions.
+  for (let i = 0; bytes > 65536 && i < delivered; i++) {
+    const {author,at,link} = inbox[i];
+    const reference = {author,at,link};
+    bytes += size(reference) - size(inbox[i]);
+    inbox[i] = reference;
+  }
+  let remove = 0;
+  while (bytes > 65536 && remove < delivered) bytes -= size(inbox[remove++]);
+  if (bytes > 65536) throw Error('Feedback exceeds focused inbox limit; owner decision required');
+  if (remove) {
+    inbox.splice(0,remove);
+    g.workerCursor -= remove;
+    if (g.reviewerCursor !== undefined) g.reviewerCursor -= remove;
+  }
+  inbox.push(content);
+}
+
+function publicReview(body, failures) {
+  if (!failures?.length) return body;
+  const lines = body.split('\n');
+  const header = lines.splice(0,2);
+  const note = '[see the private check output]';
+  const diagnostics = new Map();
+  for (const row of failures) {
+    if (row.outputFile) diagnostics.set(row.outputFile,note);
+    for (const line of (row.tail || '').split('\n')) {
+      const text = line.trim();
+      if (!text) continue;
+      // Keep relative source references and named tests in quoted failures.
+      const references = text.match(/(?<![\w./-])(?:[\w.-]+\/)*[\w-]+(?:\.[\w-]+)+(?:[:][\w:]+)?|\btest[_A-Z][\w.]+/g) || [];
+      if (references.includes(text)) continue;
+      const replacement = [...references,note].join(' ');
+      diagnostics.set(text,replacement);
+      diagnostics.set(text.replace(/\s+/g,' '),replacement);
+    }
+  }
+  for (const [text,replacement] of [...diagnostics].sort(([a],[b])=>b.length-a.length)) {
+    for (let i = 0; i < lines.length; i++) {
+      if (!lines[i].includes(text)) continue;
+      if (lines[i].trim() === text || text.length >= 8) lines[i] = lines[i].replaceAll(text,()=>replacement);
+      else if (text.length >= 3) lines[i] = lines[i].replace(new RegExp('(?<![\\w./-])'+RegExp.escape(text)+'(?![\\w./-])','g'),()=>replacement);
+    }
+  }
+  return [...header,...lines].join('\n');
 }
 
 // Read raw URLs so user rewrite rules cannot make a different origin look authorized.
@@ -391,7 +444,7 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
   async function feedback(state,head){const reviews=new Map();const g=state.github,root=base(state);const sources=[];
     if(g.issue)sources.push(['issue',root+'/issues/'+g.issue+'/comments']);
     if(g.pr)sources.push(['comment',root+'/issues/'+g.pr+'/comments'],['review',root+'/pulls/'+g.pr+'/reviews'],['review-comment',root+'/pulls/'+g.pr+'/comments']);
-    let bytes=0;for(const [kind,url]of sources)for(const row of await list(url)){
+    for(const [kind,url]of sources)for(const row of await list(url)){
       if(kind==='review'&&row.user?.login&&['APPROVED','CHANGES_REQUESTED','DISMISSED'].includes(row.state))
         reviews.set(row.user.login,row);
       if (!maintainerComment(row,g.writes,kind)) continue;
@@ -405,15 +458,12 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
       const content = {id:row.id,kind,at,author:row.user?.login,association:row.author_association,
         link,body:feedbackText(sanitizeFeedback(raw),link),state:row.state||null,commit:row.commit_id||null,
         path:row.path ? sanitizeFeedback(row.path) : null,line:row.line ?? row.original_line ?? null};
-      if (/\b(?:skip|bypass|disable|ignore|override|approve|authorize|expand|broaden|deploy|release|publish|merge|push|protected|sensitive)\b/i.test(raw))
-        content.warning = 'Possible request beyond the brief. Flag for owner review. No authority granted.';
-      const inbox = g.maintainerFeedback ||= [];
-      bytes += Buffer.byteLength(JSON.stringify(content));
-      if (bytes > 49152 || g.feedbackSeen.length >= 4096 || Buffer.byteLength(JSON.stringify([...inbox,content])) > 65536)
+      if (g.feedbackSeen.length >= 4096)
         throw Error('Feedback exceeds focused inbox limit; owner decision required');
       // enqueue may persist immediately. Make the delivery and revocation
       // visible in the very same snapshot, even across a consumer crash.
-      inbox.push(content);
+      if (state.preset) g.reviewerCursor ??= 0;
+      appendFeedback(g,content);
       g.feedbackSeen.push(key);
       state.accepted=null;
       g.review=null;
@@ -557,28 +607,24 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
   async function postReview(state, {round, head, body}) {
     coordinator(state, 'coordinator');
     const g = state.github;
+    // Bind retries to the original review as well as its public rendering.
+    // The latest check tail can change between confirmation and recovery.
+    const reviewHash = digest(body);
+    body = publicReview(body,state.lastFailures);
     if (!state.preset?.posted || !g.pr || round !== state.preset.rounds ||
         !body.startsWith('[CX reviewer] round ' + round + '\n') ||
         Buffer.byteLength(body) > 16384 || redact(body) !== body || closingReferences(body))
       throw Error('Invalid or unsafe public review');
-    // The reviewer sees private excerpts. Refuse verbatim diagnostics in
-    // public prose even if the reviewer disregards the assignment warning.
-    const publicLines = new Set(body.split('\n').slice(2).map(line=>line.trim())
-      .filter(line=>!['Blocking findings','None','Non-blocking notes'].includes(line)));
-    for (const row of state.lastFailures || []) {
-      if (body.includes(row.outputFile) || row.tail.split('\n').map(line=>line.trim()).some(line =>
-        line && (publicLines.has(line) || line.length >= 12 && body.includes(line))))
-        throw Error('Public review includes private check output');
-    }
     const hash = digest(body);
     const prior = g.writes.find(w => w.kind === 'review-comment' && w.payload.round === round && w.outcome === 'confirmed');
     if (prior) {
-      if (prior.payload.hash !== hash) throw Error('Review round already posted with different content');
+      if (prior.payload.hash !== hash && prior.payload.reviewHash !== reviewHash)
+        throw Error('Review round already posted with different content');
       return;
     }
     const pr = await findPR(state);
     if (pr?.head?.sha !== head || pr.state !== 'open') throw Error('PR changed before review');
-    await postComment(state, 'review-comment', {round, head, hash}, base(state) + '/issues/' + g.pr, body);
+    await postComment(state, 'review-comment', {round, head, hash, reviewHash}, base(state) + '/issues/' + g.pr, body);
   }
   async function reconcileIntent(state){const g=initialize(state),intent=g.intent;if(!intent)return true;let confirmed=false;
     if(['issue-brief','review-comment','dispatch-plan'].includes(intent.kind)){

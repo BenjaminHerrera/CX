@@ -1113,6 +1113,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
             assert.equal(state.issueReport.measurements.reviewer.input,rounds*5);
             const audit=fs.readFileSync(path.join(storage,id,'events.jsonl'),'utf8').trim().split('\n').map(JSON.parse);
             assert.equal(audit.filter(x=>x.purpose==='acceptance').length,mode==='free'?1:rounds-1);
+            if(scenario==='loop')assert(fs.existsSync(fixtureEnv.POST+'.transient'));
             if(mode==='loop')assert.equal(state.preset.ledger[0].status,'fixed-with-evidence');
           }
           continue;
@@ -1262,7 +1263,15 @@ async function interruptedComment() {
   await direct.postBrief(fresh,brief);
   fresh.preset = {posted:true,rounds:1};
   fresh.github.pr = 34;
-  await direct.postReview(fresh,{head:'abc',round:1,body:'[CX reviewer] round 1\nabc\n`code`'+escapes});
+  fresh.lastFailures=[{outputFile:'/private/test.log',tail:'tests/parser.py\ntest_parser_rejects_empty\nExpected a token, got EOF\nFAIL tests/parser.py::test_parser_fails timed out\noops'}];
+  const quoted = {head:'abc',round:1,body:'[CX reviewer] round 1\nabc\n`code`'+escapes+
+    '\nF1 failing-test tests/parser.py test_parser_rejects_empty: Expected a token, got EOF (/private/test.log)\nFAIL tests/parser.py::test_parser_fails timed out\nError: oops'};
+  await direct.postReview(fresh,quoted);
+  fresh.lastFailures=[{tail:'Another diagnostic'}];
+  await direct.postReview(fresh,quoted);
+  assert.match(posts[1],/tests\/parser.py test_parser_rejects_empty: \[see the private check output\]/);
+  assert.match(posts[1],/tests\/parser.py::test_parser_fails \[see the private check output\]/);
+  assert.doesNotMatch(posts[1],/Expected a token|private\/test.log|timed out|oops/);
   fresh.plan = [{issue:44}];
   await direct.postDispatchPlan(fresh,44,'`plan`'+escapes+'\n<!-- cx-batch:fixture -->');
   assert.equal(posts.length,3);

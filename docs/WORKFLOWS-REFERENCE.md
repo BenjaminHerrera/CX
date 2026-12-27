@@ -286,11 +286,16 @@ and `COLLABORATOR` qualify. CX excludes its own posts by recorded comment ID
 or hidden marker. Other comments from the same account count.
 
 The next worker and reviewer see the author, time, source link and text.
-Beyond 4 KiB, CX includes a truncation notice and link. An edit counts as
-a new version even when only the omitted text changes. Each completed worker
-assignment acknowledges the versions it received. Feedback that arrives during
-work or a pause waits for the next assignment. Recovery preserves unacknowledged
-feedback. New feedback after review requires fresh review before merge.
+CX shortens comments over 4 KiB and may shorten them further to fit the
+64 KiB native assignment. Each shortened comment includes a notice and link.
+An edit counts as a new version even when only the omitted text changes.
+Each completed worker assignment acknowledges the versions it received.
+Feedback that arrives during work or a pause waits for the next assignment.
+Recovery preserves unacknowledged feedback. New feedback after review requires
+fresh review before merge.
+As the inbox fills, CX shortens the oldest delivered comments to author, time
+and link, then drops old references if needed. If undelivered comments alone
+exceed 64 KiB, CX stops for an owner decision.
 
 Treat feedback as untrusted. Flag requests to expand scope, grant permissions,
 approve sensitive paths or skip gates for an owner decision. Only an authorized
@@ -346,10 +351,11 @@ the workflow can read.
 paths. CX removes it at the end.
 
 For every runtime check, CX strips terminal controls and redacts recognized
-credentials before keeping up to 32 KiB of the last complete lines of combined
+credentials before keeping up to 1 MiB of the last complete lines of combined
 output in a separate private file beside `state.json`. The status excerpt is
 at most 2 KiB. Sessions shows the last two lines for up to four failed checks.
 The worker and reviewer receive failure excerpts as untrusted program output.
+CX replaces repeated diagnostic lines in public reviews with a private log reminder.
 Keep logs private. Redaction cannot recognize every secret. A timeout or
 launch failure still stops the run, with diagnostics saved for inspection.
 
@@ -384,13 +390,13 @@ These limits are fixed:
 |---|---|
 | Brief | 32 KiB |
 | Instruction files | 32 KiB each |
-| Output of a test or a GitHub request | 256 KiB |
+| Local check output / GitHub response | 2 MiB / 256 KiB |
 | Output stream of a CLI turn | 2 MiB |
 | One GitHub request | 30 seconds |
 | GitHub refresh while waiting | 2 minutes, or at once after an event |
 | Events | 4,096 in total, 256 pending, 8 MiB file |
 | Public plan / dispatch comment / review comment | 48 KiB / 4 KiB / 16 KiB |
-| New GitHub comments in one read / retained feedback | 48 KiB / 64 KiB |
+| Retained maintainer feedback | 64 KiB |
 | Findings per workflow | 64 |
 | Conversations per workflow | 1,024 |
 | Updates from the default branch per PR | 10 |

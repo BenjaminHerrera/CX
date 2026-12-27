@@ -385,7 +385,8 @@ await test('checks keep private line-bounded diagnostics across failure, timeout
  const planted='Value-'+randomUUID();
  process.env.TEST_SECRET=planted;
  try{
-  const script="console.error('line-start '+('x'.repeat(117)+'\\nline-start ').repeat(1500));"+
+  const script="console.error('line-start '+('x'.repeat(117)+'\\nline-start ').repeat(9200));"+
+    "console.error('--password hiddenFlag\\nAWS_SECRET_ACCESS_KEY=hiddenKey\\nhttps://fixture:hiddenURL@example.org');"+
     "console.error('\\x1b[31mFAILED\\x1b[0m\\x00\\u202e '+process.argv[1]+' password=plantedPass');process.exitCode=13";
   const first=await run([process.execPath,'-e',script,planted]);
   assert.equal(first.code,13);
@@ -393,7 +394,8 @@ await test('checks keep private line-bounded diagnostics across failure, timeout
   assert(Buffer.byteLength(first.tail)<=2048);
   assert(first.tail.startsWith('line-start '));
   const log=fs.readFileSync(first.outputFile,'utf8');
-  assert(log.startsWith('line-start ') && Buffer.byteLength(log)<=32768);
+  assert(log.startsWith('line-start '));
+  assert(Buffer.byteLength(log)>1024*1024-256 && Buffer.byteLength(log)<=1024*1024);
   assert.equal(fs.statSync(first.outputFile).mode&0o777,0o600);
   const success=await run(['true']);
   assert.equal(success.code,0);
@@ -410,7 +412,7 @@ await test('checks keep private line-bounded diagnostics across failure, timeout
   })]){
     assert.match(value,/FAILED/);
     assert(!value.includes(planted));
-    assert.doesNotMatch(value,/plantedPass|\x1b|\u202e|\\u001b|\\u0000/);
+    assert.doesNotMatch(value,/plantedPass|hiddenFlag|hiddenKey|hiddenURL|\x1b|\u202e|\\u001b|\\u0000/);
   }
   state.brief={...baseBrief,limits:{checkSeconds:0.1}};
   await assert.rejects(run(['sh','-c','echo waiting; exec sleep 10']),/runtime limit/);

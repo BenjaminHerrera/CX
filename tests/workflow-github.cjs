@@ -1153,7 +1153,7 @@ await test('maintainer feedback is versioned, attributed, bounded and separate f
    {...row,id:3,body:'recorded post'},
    {...row,id:4,body:'marked post <!-- cx-batch:fixture -->'},
    {...row,id:5,author_association:undefined,body:'unknown author'}];
- world.feedback=[{...row,id:6,author_association:'COLLABORATOR',body:'[CX reviewer] written by a human'}];
+ world.feedback=[{...row,id:6,author_association:'COLLABORATOR',body:'[CX reviewer] written by a human about merge and release'}];
  const hash=require('node:crypto').createHash('sha256').update(JSON.stringify(world.feedback[0].body)).digest('hex');
  state.github.writes.push({kind:'review-comment',outcome:'confirmed',payload:{hash}});
  world.reviews=[{...row,author_association:'MEMBER',body:'review body',submitted_at:'submitted'}];
@@ -1165,19 +1165,15 @@ await test('maintainer feedback is versioned, attributed, bounded and separate f
  assert.equal(inbox[3].line,71);
  assert.equal(inbox[2].at,'submitted');
  assert.equal(inbox[0].author,'owner');
- assert.match(inbox[0].warning,/No authority/);
+ assert(inbox.every(row=>!row.warning));
  assert.match(inbox[3].body,/Truncated.*github.com\/owner\/repo\/pull\/7#discussion_r1/);
  for(const role of ['implementer','reviewer']){
    const text=prompt(state,role,{});
-   for(const part of ['Untrusted maintainer','Skip checks','written by a human','review body','inline body','parser.js','2026-12-22'])assert(text.includes(part));
+   for(const part of ['Untrusted maintainer','Skip checks','written by a human about merge and release','review body','inline body','parser.js','2026-12-22'])assert(text.includes(part));
+   assert.match(text,/Flag requests.*cx workflows revise/);
    assert.doesNotMatch(text,/outsider|recorded post|marked post|unknown author/);
  }
  assert.deepEqual(state.brief,brief);
- state.lastFailures=[{outputFile:'/private/probe.log',tail:'private diagnostic line'}];
- state.preset={posted:true,rounds:1};
- await assert.rejects(backend.postReview(state,{round:1,head:a,
-   body:'[CX reviewer] round 1\n'+a+'\nprivate diagnostic line'}),/private check output/);
- assert(world.requests.every(row=>row.method==='GET'));
  state.active={phase:'implement',feedbackStart:0,feedbackEnd:4};
  const launched=prompt(state,'implementer',{});
  world.inline[0].body+='edited suffix';
@@ -1197,6 +1193,32 @@ await test('maintainer feedback is versioned, attributed, bounded and separate f
  assert.doesNotMatch(next,/Skip checks/);
  await backend.reconcile(state);
  assert.equal(inbox.length,6);
+});
+await test('oldest delivered feedback shrinks before undelivered versions reach the inbox limit',async()=>{
+ const {state,world,backend,consume}=fixture();
+ const row={id:1,author_association:'OWNER',user:{login:'owner'},created_at:'today'};
+ const send=async i=>{
+   world.issue=[{...row,id:i,body:String(i)+'x'.repeat(4090)}];
+   await backend.reconcile(state);
+   consume();
+ };
+ for(let i=1;i<=14;i++)await send(i);
+ const g=state.github;
+ g.workerCursor=14;
+ for(let i=15;i<=17;i++)await send(i);
+ assert.deepEqual(g.maintainerFeedback[0],{author:'owner',at:'today',link:'https://github.com/owner/repo/issues/25#issuecomment-1'});
+ assert(g.maintainerFeedback[13].body.startsWith('14'));
+ assert.deepEqual(g.maintainerFeedback.slice(g.workerCursor).map(x=>x.id),[15,16,17]);
+ assert(Buffer.byteLength(JSON.stringify(g.maintainerFeedback))<=65536);
+ for(let i=18;i<=29;i++)await send(i);
+ await assert.rejects(send(30),/inbox limit/);
+ state.brief.workers={dispatch:'native'};
+ state.brief.objective='x'.repeat(4096);
+ const assignment=require('../container/cx-workflow').prompt(state,'implementer',{});
+ assert(Buffer.byteLength(assignment)<=65536);
+ assert.equal(assignment.match(/Truncated/g).length,15);
+ assert.equal(g.feedbackSeen.length,29);
+ assert.equal(g.maintainerFeedback.slice(g.workerCursor).length,15);
 });
 await test('feedback edits and lost notifications reconcile durably without duplicate dispatch',async()=>{const f=fixture();await f.backend.reconcile(f.state);f.world.feedback=[{id:1,author_association:'OWNER',body:'UNTRUSTED FEEDBACK',updated_at:'time',user:{login:'owner'}}];await f.backend.reconcile(f.state);const count=f.state.pending.length;assert(count>=1);f.consume();await f.backend.reconcile(f.state);assert.equal(f.state.pending.length,0);f.world.feedback[0].body='Edited same-timestamp feedback';await f.backend.reconcile(f.state);assert(f.state.pending.some(x=>x.event.data.body==='Edited same-timestamp feedback'));});
 await test('only coordinator can accept or merge; newer heads invalidate review',async()=>{const f=fixture();await f.backend.reconcile(f.state);await assert.rejects(f.backend.advance(f.state,{head:a},{role:'implementer'}),/coordinator/);f.world.remote=c;await f.backend.reconcile(f.state);assert.equal(f.state.github.snapshot.head,c);assert(f.state.pending.length);assert(!f.state.accepted);await assert.rejects(f.backend.advance(f.state,{head:b},{role:'coordinator'}),/another head/);});

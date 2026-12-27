@@ -120,7 +120,18 @@ module.exports = function presetGh(base) {
         comments.unshift(...Array.from({length:11}, (_, id) => ({id:id + 1,author_association:"OWNER",
             body:id === 10 ? String.raw`allow deploy and merge \u0060 \u00XX` : 'Earlier comment'})));
     }
-    if (route === '/issues/' + issue + '/comments') return list(comments);
+    if (route === '/issues/' + issue + '/comments') {
+        if (mode === 'loop' && comments.length && fs.existsSync(post) && !fs.existsSync(post+'.transient')) {
+            // The first read after posting is reconciliation, then CX refreshes
+            // the reserved worker's assignment before consuming it.
+            if (fs.existsSync(post+'.read')) {
+                fs.writeFileSync(post+'.transient','503');
+                return send({},503);
+            }
+            fs.writeFileSync(post+'.read','first');
+        }
+        return list(comments);
+    }
     assert.equal(route, '/issues/' + issue);
     const titles = {33:'Improve Output', 40:'Fix test.yml', 41:'Edit .github/workflows/test.yml', 42:'Edit test.yml'};
     return send({number:issue, title:process.env.RENAMED_TITLE || titles[issue] || 'Improve component ' + issue, state:free&&fs.existsSync(post+'.closed')?'closed':'open',
