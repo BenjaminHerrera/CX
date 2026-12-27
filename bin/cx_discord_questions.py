@@ -1,6 +1,5 @@
 """Session-only Claude plugin. No Discord access, settings changes or hook responses."""
 import contextlib
-import fcntl
 import hashlib
 import json
 import os
@@ -12,16 +11,6 @@ import sys
 import tempfile
 
 LIMIT = 65536
-
-
-def running(lock):
-    # A crashed service can leave its socket behind.
-    with os.fdopen(os.open(lock, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)) as stream:
-        try:
-            fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return True
-    return False
 
 
 def prepare(root):
@@ -133,8 +122,6 @@ if __name__ == '__main__':
     os.umask(0o077)
     if len(sys.argv) == 3 and sys.argv[1] == 'prepare':
         folder = Path(sys.argv[2])
-        if not running(folder.parents[1] / 'discord/service.lock'):
-            sys.exit(1)
         prepare(folder)
     else:
         with contextlib.suppress(Exception):

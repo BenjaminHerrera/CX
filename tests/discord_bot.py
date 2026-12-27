@@ -1113,7 +1113,8 @@ class Menu(Case):
         self.assertEqual([row['name'] for row in bot.visible()], ['My launch'] * 2)
         self.assertIn('2 workflow conversations hidden', bot.menu()['embeds'][0]['footer']['text'])
         self.assertIn('Show workflows', str(bot.menu()))
-        self.assertIn('2 hidden with conflicting workflow projects', str(bot.menu()))
+        self.assertIn('2 hidden by workflow project conflicts', str(bot.menu()))
+        self.assertIn('2 hidden by workflow project conflicts', str(bot.status()['reasons']))
         self.assertIn('2 workflow conversations hidden', str(bot.status()['reasons']))
         self.discord.press(menu, 'menu:workflows')
         await self.until(lambda: len(bot.visible()) == 4)
@@ -1265,7 +1266,8 @@ class Menu(Case):
             records.append(dict(agent=agent, id=other, name='My reviewer'))
         self.rows(*records)
         await bot.refresh()
-        self.assertIn('2 hidden without a verified workflow project', str(bot.menu()))
+        self.assertIn('2 hidden for unverified workflow projects', str(bot.menu()))
+        self.assertIn('2 hidden for unverified workflow projects', str(bot.status()['reasons']))
         self.assertEqual(len(bot.membership), 4)
         self.assertEqual([item['name'] for item in bot.visible()], ['My reviewer'] * 2)
 
@@ -1397,11 +1399,15 @@ class Menu(Case):
         bot = await self.begin()
         await self.until(lambda: bot.listed)
         self.assertIn('1 hidden as internal', str(bot.status()['reasons']))
-        self.assertIn('F2 in Sessions', str(bot.menu()))
+        self.assertIn('F2 in Sessions', str(bot.status()['reasons']))
+        self.assertNotIn('internal', str(bot.menu()))
+        self.assertNotIn('F2 in Sessions', str(bot.menu()))
         self.assertNotIn('Private agent', str(bot.menu()))
         self.assertNotIn('Bot outdated', str(bot.menu()))
         bot.outdated = lambda: True
         self.assertIn('Bot outdated', str(bot.menu()))
+        bot.outdated = lambda: False
+        self.assertNotIn('Bot outdated', str(bot.menu()))
 
     async def test_revive_hides_other_projects_and_loads_history(self):
         self.rows(dict(id=self.ONE, name='Old Plan'), dict(id=self.TWO, name='Private Things'), dict(id=str(uuid.uuid4()), name='Unknown Place'))
@@ -3087,7 +3093,10 @@ else:
         history('third')
         history('third', True)
         await self.poll_computer(bot)
+        await self.end(bot, crash=True)
         report('third')  # Late hook after a previously consumed history answer.
+        bot = await self.begin()
+        await self.until(lambda: bot.rows and channel in bot.catching and not bot.catching[channel].locked())
         report('fourth', 'PostToolUse')
         report('fourth')
         history('fourth')
@@ -3104,6 +3113,30 @@ else:
         self.assertNotIn('Choose third?', ''.join(f.read_text() for f in root.glob('*.json')))
         module.claude.changes(self.data, lambda pid: None)  # A killed launcher cannot run its exit trap.
         self.assertFalse(root.exists())
+
+    async def test_terminal_reports_while_bot_is_stopped(self):
+        bot = await self.begin()
+        channel, _ = await bot.open_channel('claude', str(self.project), 'work', identity=self.ONE)
+        self.rows(dict(id=self.ONE, name='Desk'))
+        await self.end(bot, crash=True)
+
+        # The terminal and its hook start before the bot. There is no history yet.
+        self.known(self.ONE).release()
+        pid, start = self.launch()
+        root = self.data / 'conversations' / f'questions-{pid}-{start}'
+        module.claude.prepare(root)
+        event = dict(session_id=self.ONE, tool_name='AskUserQuestion', hook_event_name='PreToolUse')
+        module.claude.report(root, dict(event, tool_use_id='waiting',
+                                        tool_input=dict(questions=[dict(question='Which OS?'), dict(question='Which CPU?')])))
+        module.claude.report(root, dict(event, tool_use_id='done', tool_input=dict(questions=[dict(question='Too late?')])))
+        module.claude.report(root, dict(event, tool_use_id='done', hook_event_name='PostToolUse'))
+        bot = await self.begin()
+        await self.until(lambda: self.find(channel, 'Which CPU?'))
+        await self.poll_computer(bot)
+        messages = str(self.discord.texts(channel))
+        for question in ('Which OS?', 'Which CPU?'):
+            self.assertEqual(messages.count(question), 1)
+        self.assertNotIn('Too late?', messages)
 
     async def test_hook_answer_during_discord_retry(self):
         bot = await self.begin()

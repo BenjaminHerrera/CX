@@ -1091,9 +1091,8 @@ run_container() {
     fi
     LAUNCH_STARTED=
     note_launch "$workspace" "${CODEX_ARGS[@]}"
-    # Only a live bot needs immediate reports. Give this terminal its own
-    # private plugin directory, never the bot's data or control socket.
-    if [[ "$AGENT" == claude && -n "${LAUNCH_STARTED:-}" && -S "$DATA_HOME/discord/control.sock" ]] &&
+    # The bot may start later. Mount only this terminal's private plugin.
+    if [[ "$AGENT" == claude && -n "${LAUNCH_STARTED:-}" && -f "$DATA_HOME/discord/config.json" ]] &&
         interactive_session "${CODEX_ARGS[@]}"; then
         local questions="$DATA_HOME/conversations/questions-$$-$LAUNCH_STARTED"
         if python3 -IS "$CX_ROOT/bin/cx_discord_questions.py" prepare "$questions" 2>/dev/null; then

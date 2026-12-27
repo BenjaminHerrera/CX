@@ -103,9 +103,9 @@ cx discord remove backend
 Without `--agent` and `--account` you choose them for each new conversation.
 Removing a project also removes its channels. The conversations stay in CX.
 
-The menu counts hidden conversations by reason. Only `cx discord status` on your
-computer lists the unadded project folders. Run `cx discord add PROJECT` for each
-folder you want to share. For an unknown project, open the conversation once from
+The menu counts hidden conversations you can make visible. On your computer,
+`cx discord status` also counts internal threads and lists unadded folders.
+Run `cx discord add PROJECT` for each folder you want to share. For an unknown project, open the conversation once from
 [Sessions](SESSIONS.md). Internal threads are available there with **F2**.
 Workflow conversations have their own count and **Show workflows** button.
 If CX cannot verify a workflow project or finds conflicting assignments, check
@@ -217,8 +217,9 @@ not have to take over.
   Answer on the computer, or write in the channel and tap **Take over**. A question
   inside an ordinary reply does not notify you.
 
-Start the bot before opening Claude Code. CX adds a session-only plugin that reports
-questions as Claude asks them, even if Claude saves them only with your answer.
+After `cx discord setup`, new Claude Code terminals load a session-only plugin,
+even if you start the bot later. It reports questions as Claude asks them,
+even if Claude saves them only with your answer.
 It leaves your settings and hooks in place and cannot answer or approve a call.
 CX removes the private question text after the answer or terminal exit. If your
 organization disables hooks, CX can alert only when the question reaches history

@@ -2708,7 +2708,7 @@ class Bot:
             return talk.state() if talk else 'open'
         return 'archived' if item.get('archived') else 'closed'
 
-    def hidden_notes(self):
+    def hidden_notes(self, *, local=False):
         # Never include paths or conversation names in the shared summary.
         notes = []
         hidden = len(self.visible(True)) - len(self.visible())
@@ -2717,12 +2717,13 @@ class Bot:
         for key, message in (
             ('unadded', 'hidden in unadded projects — run cx discord add PROJECT'),
             ('unknown', 'hidden with unknown project — open once from Sessions'),
-            ('unmatched', 'hidden without a verified workflow project — check the starting conversation in Sessions'),
-            ('conflict', 'hidden with conflicting workflow projects — check project assignments on the computer'),
-            ('internal', 'hidden as internal — use F2 in Sessions'),
+            ('unmatched', 'hidden for unverified workflow projects — check Sessions'),
+            ('conflict', 'hidden by workflow project conflicts — check Sessions'),
         ):
             if count := self.reasons.get(key):
                 notes.append(f'{count} {message}')
+        if local and (count := self.reasons.get('internal')):
+            notes.append(f'{count} hidden as internal — use F2 in Sessions')
         return notes
 
     def menu(self):
@@ -3701,7 +3702,7 @@ class Bot:
     def status(self):
         return dict(channels=len(self.store.state['channels']), working=sum(talk.busy for talk in self.talks.values()),
                     projects=[item['name'] for item in self.projects()], conversations=len(self.rows), hidden=self.hidden,
-                    reasons=self.hidden_notes(), unadded=self.unadded, trouble=self.trouble)
+                    reasons=self.hidden_notes(local=True), unadded=self.unadded, trouble=self.trouble)
 
     async def shutdown(self):
         """Close every conversation at the same time. Queued messages stay for the next start."""
