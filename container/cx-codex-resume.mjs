@@ -41,8 +41,10 @@ export function historyClient(request,{binary='codex',env=process.env}={}){
   child.stdin.on('error',()=>fail(new Error('Codex history service disconnected.')));
   child.stdout.setEncoding('utf8');
   child.stdout.on('data',chunk=>{
-    buffer+=chunk.toString();
-    if(Buffer.byteLength(buffer)>4*1024*1024){fail(new Error('Codex history response exceeded the output limit.'));child.kill();return;}
+    buffer+=chunk;
+    // A page of 100 conversations has the whole first prompt of each. One of a workflow can have 100 KB.
+    if(buffer.length>64*1024*1024){fail(new Error('Codex history response exceeded the output limit.'));child.kill();return;}
+    if(!chunk.includes('\n'))return;
     while(buffer.includes('\n')){
       const end=buffer.indexOf('\n'),line=buffer.slice(0,end);buffer=buffer.slice(end+1);
       let message;try{message=JSON.parse(line);}catch{fail(new Error('Invalid Codex history response.'));child.kill();return;}
@@ -56,7 +58,7 @@ export function historyClient(request,{binary='codex',env=process.env}={}){
     rpc(method,params){
       if(failure)return Promise.reject(failure);
       return new Promise((resolve,reject)=>{
-        const id=++next,timer=setTimeout(()=>{pending.delete(id);reject(new Error('Codex history request timed out.'));},15000);
+        const id=++next,timer=setTimeout(()=>{pending.delete(id);reject(new Error('Codex history request timed out.'));},60000);
         pending.set(id,{resolve,reject,timer});child.stdin.write(JSON.stringify({id,method,params})+'\n');
       });
     },

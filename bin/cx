@@ -1099,7 +1099,13 @@ run_container() {
         private_directory "$writer_directory"
         writer_lease="$(mktemp "$writer_directory/launcher.XXXXXXXX")"
         printf '{"pid":%s,"account":"%s"}\n' "$$" "$ACCOUNT" >"$writer_lease"
-        if [[ -e "$DATA_HOME/history/claude/cx-delete-lock" || -L "$DATA_HOME/history/claude/cx-delete-lock" ]]; then
+        # A cleanup ends in a moment. The lease keeps the next one from starting.
+        local delete_lock="$DATA_HOME/history/claude/cx-delete-lock" attempt
+        for ((attempt = 0; attempt < 40; attempt++)); do
+            [[ -e "$delete_lock" || -L "$delete_lock" ]] || break
+            sleep .25
+        done
+        if [[ -e "$delete_lock" || -L "$delete_lock" ]]; then
             rm -f -- "$writer_lease"
             die "Claude history deletion is in progress; retry launch after it completes."
         fi
