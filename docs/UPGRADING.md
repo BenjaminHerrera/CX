@@ -13,7 +13,7 @@ Your projects, accounts, conversations and environments stay where they are.
 <a id="upgrade-to-v230"></a>
 <a id="update-from-an-earlier-cx-checkout"></a>
 
-## 🚀 Upgrade to 2.5.1
+## 🚀 Upgrade to 2.5.2
 
 1. Exit every running CX session.
 2. [Back up your data](#keep-the-right-data) if you have not done so recently.
@@ -25,12 +25,12 @@ Your projects, accounts, conversations and environments stay where they are.
    ./install.sh
    ```
 
-   From a release, extract `cx-2.5.1-install.tar.gz` and run `./install.sh`
+   From a release, extract `cx-2.5.2-install.tar.gz` and run `./install.sh`
    inside it. If you installed with `--prefix`, use the same prefix again.
 4. Check the result and start a new session:
 
    ```bash
-   cx --version     # cx 2.5.1
+   cx --version     # cx 2.5.2
    cx --doctor
    ```
 
@@ -39,12 +39,21 @@ Your projects, accounts, conversations and environments stay where they are.
 - **The image has to be rebuilt.** `./install.sh` does this. If you use
   `./install.sh --no-build`, run `cx --build` afterwards.
 - **Restart the Discord bot and open terminals.** Run `cx discord stop`, then
-  `cx discord start`. Only sessions that you start with 2.5.1 can keep their SSH
-  connection when you [switch to your phone](DISCORD.md#switch-between-phone-and-computer).
-- **CX also asks about folders that you add with `--add-dir`** before it starts
-  Claude. It remembers only a yes. See [Trust a Project](WORKSPACES.md#trust-a-project).
+  `cx discord start`. A bot that keeps running uses the old version, and
+  conversations can lose their SSH connection when you
+  [switch to your phone](DISCORD.md#switch-between-phone-and-computer).
+- **Issue workflows look for the CI jobs that have to pass.** This happens only if
+  GitHub names no required checks. The plan on the issue lists the jobs. To choose
+  them yourself, set [`requiredChecks`](WORKFLOWS-REFERENCE.md#issue-settings).
 - **Issue workflows keep the version that they started with.** Let running ones
   finish before you upgrade, or [start them again](WORKFLOWS.md#start-over-after-an-upgrade).
+
+**If you come from a version before 2.5.1,** these changes are new for you too:
+
+- **Sessions keep their connection when you switch to your phone.** This works for
+  terminals that you start with 2.5.1 or newer.
+- **CX also asks about folders that you add with `--add-dir`** before it starts
+  Claude. It remembers only a yes. See [Trust a Project](WORKSPACES.md#trust-a-project).
 
 **If you come from a version before 2.5.0,** these changes are new for you too:
 

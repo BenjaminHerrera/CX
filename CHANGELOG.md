@@ -2,22 +2,42 @@
 
 # 📜 Changelog
 
-<a id="unreleased"></a>
+<a id="252"></a>
 
-## 🔄 Unreleased
+## 🔄 2.5.2 — 2026-12-27
 
-- Discord hides workflow conversations by default. Tap **🤖 Show workflows**
-  beside **Archived** to include them. Workflow conversations no longer
-  interfere with matching a new terminal conversation to its SSH session.
-- Run [issue workflows](docs/WORKFLOWS.md) in private repositories on GitHub
-  Free with a fine-grained token. CX discovers pull request jobs, accepts a
-  `requiredChecks` list and opens a work-in-progress PR if drafts are unavailable.
-- Take a conversation back from Discord after the reply finishes, even with
-  background work running. Press **Enter** on PHONE or use the channel
-  description's command. CX reports which local tasks ended and keeps the
-  original SSH session and remote commands running. PHONE explains when
-  you need to wait. Discord retries and requests waiting for your decision
-  do not delay your return.
+Run issue workflows in private repositories on GitHub's Free plan, and keep the
+Discord menu to your own conversations.
+
+### ✨ New
+
+- **Issue workflows run in private repositories on GitHub Free.** A fine-grained token
+  is enough. CX finds the jobs that run on your pull requests, shows them in the plan
+  and waits for all of them before it merges, also when GitHub does not let it read
+  the branch rules. A failed job goes back to the assistant. See
+  [Private Repositories on GitHub Free](docs/WORKFLOWS.md#private-repositories-on-github-free).
+- `requiredChecks` in `.cx/workflow.toml` or your defaults file replaces the list that
+  CX found. Checks that GitHub itself requires always stay required.
+- **The Discord menu hides workflow conversations.** Tap **🤖 Show workflows** beside
+  **Archived** to see them, with their issue number or task name. The bot remembers
+  your choice.
+
+### 🔧 Changed
+
+- CX opens a normal pull request marked as work in progress if GitHub refuses a draft.
+  It removes the mark before it merges.
+
+### 🐛 Fixed
+
+- **Enter** takes a conversation back from your phone while background work still runs.
+  CX names the local tasks that ended. If you have to wait, the terminal says why.
+- Conversations of a workflow no longer keep CX from finding the new conversation of a
+  terminal, so the SSH connection stays with it more reliably.
+- An open Codex question with an emoji no longer stops the return to the computer.
+- The bot no longer gives up a message when a long Discord outage ends while it checks
+  the connection.
+- The Discord menu shows a new name, an archived or a deleted conversation at once, also
+  while it refreshes.
 
 <a id="251"></a>
 
