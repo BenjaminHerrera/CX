@@ -1261,21 +1261,21 @@ async function interruptedComment() {
   const fresh = structuredClone(state);
   direct.initialize(fresh);
   await direct.postBrief(fresh,brief);
-  fresh.preset = {posted:true,rounds:1};
+  fresh.preset = {posted:true,rounds:1,ledger:[{status:'open'}]};
   fresh.github.pr = 34;
-  fresh.lastFailures=[{outputFile:'/private/test.log',tail:'tests/parser.py\ntest_parser_rejects_empty\nExpected a token, got EOF\nFAIL tests/parser.py::test_parser_fails timed out\noops'}];
-  const quoted = {head:'abc',round:1,body:'[CX reviewer] round 1\nabc\n`code`'+escapes+
-    '\nF1 failing-test tests/parser.py test_parser_rejects_empty: Expected a token, got EOF (/private/test.log)\nFAIL tests/parser.py::test_parser_fails timed out\nError: oops'};
+  fresh.lastFailures=[{outputFile:'/private/test.log',tail:'tests/parser.py\ntest_parser_rejects_empty\nExpected a token, got EOF\nFAIL tests/parser.py::test_parser_fails timed out\noops\nAssertionError: private assertion detail'}];
+  const quoted = {head:'abc',round:1,blocked:true,body:'[CX reviewer] round 1\nabc\n`code`'+escapes+
+    '\nF1 failing-test tests/parser.py test_parser_rejects_empty: Expected a token, got EOF (/private/test.log)\nFAIL tests/parser.py::test_parser_fails timed out\nError: oops\nReviewer observed private assertion detail'};
   await direct.postReview(fresh,quoted);
   fresh.lastFailures=[{tail:'Another diagnostic'}];
   await direct.postReview(fresh,quoted);
-  assert.match(posts[1],/tests\/parser.py test_parser_rejects_empty: \[see the private check output\]/);
-  assert.match(posts[1],/tests\/parser.py::test_parser_fails \[see the private check output\]/);
-  assert.doesNotMatch(posts[1],/Expected a token|private\/test.log|timed out|oops/);
+  assert.match(posts[1],/Blocking findings: 1\.\nReview details remain private/);
+  assert.doesNotMatch(posts[1],/private assertion detail|Expected a token|private\/test.log|timed out|oops/);
+  await assert.rejects(direct.postReview(fresh,{...quoted,body:quoted.body+' changed'}),/different content/);
   fresh.plan = [{issue:44}];
   await direct.postDispatchPlan(fresh,44,'`plan`'+escapes+'\n<!-- cx-batch:fixture -->');
   assert.equal(posts.length,3);
-  assert.ok(posts.every(body=>body.includes('\\u0060') && body.includes('\\u00XX') && body.includes('`')));
+  assert.ok([posts[0],posts[2]].every(body=>body.includes('\\u0060') && body.includes('\\u00XX') && body.includes('`')));
   assert.deepEqual(saved,[51,52,53]);
   assert.deepEqual(fresh.github.writes.map(w=>w.commentId),saved);
   const events = [], comments = [];

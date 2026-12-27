@@ -6,7 +6,7 @@ const assert=require('node:assert/strict');
 const {createBackend,validateGitHub,parseResponse,ghTransport,closingReferences}=require('../container/cx-workflow-github.cjs');
 const {randomUUID}=require('node:crypto');
 const a='a'.repeat(40),b='b'.repeat(40),c='c'.repeat(40),uuid='11111111-1111-1111-1111-111111111111';
-function fixture({existing=true,head=a,requestMerge,checkpoint,localGit}={}){
+function fixture({existing=true,head=a,requestMerge,checkpoint,localGit,sanitizeFeedback}={}){
  const state={id:randomUUID(),revision:1,base:b,coordinator:uuid,active:{phase:'review'},worktree:'/fixture',implemented:true,pending:[],seen:[],checks:[],brief:{actions:['implement','check','push','draft-pr','merge'],github:{repository:'owner/repo',branch:'feature/task',baseBranch:'main',pr:existing?7:undefined,issue:25,title:'Fix the Parser',body:'Refs #25',requiredChecks:[{context:'ci',appId:10}]}}};
  const world={remote:existing?head:null,local:head,pr:existing,title:'Fix the Parser',body:'Refs #25',draft:false,merged:false,attempt:1,runStatus:'completed',runConclusion:'success',checkStatus:'completed',checkConclusion:'success',checkApp:10,feedback:[],requiredApp:10,queue:false,async:'immediate',issueClosed:false,requests:[],saves:[],fail:null,pushes:0,commitMessage:'Refs #25'};
  const save=()=>{world.saves.push(structuredClone(state));checkpoint?.(state,world);};
@@ -63,7 +63,7 @@ function fixture({existing=true,head=a,requestMerge,checkpoint,localGit}={}){
   throw Error('Unexpected fake GitHub operation '+method+' '+url);
  }
  const execute=async argv=>{assert.equal(argv.at(-2),'https://github.com/owner/repo.git');world.pushArgs=argv;assert(state.github.intent);world.pushes++;world.includesTip=state.reviewBase;world.remote=world.local;if(world.pendingPush){world.checkStatus='in_progress';world.checkConclusion=null;}if(world.throwPush)throw Error('lost push response');return {code:0,out:''};};
- const backend=createBackend({requestMerge,request,execute,git:localGit||git,save,journal(s,kind,data){(world.events||=[]).push({kind,data});},enqueue,redact:text=>text});
+ const backend=createBackend({requestMerge,request,execute,git:localGit||git,save,journal(s,kind,data){(world.events||=[]).push({kind,data});},enqueue,sanitizeFeedback,redact:text=>text});
  const approve=()=>backend.advance(state,{head:world.local,completeIssue:state.brief.github.completeIssue===true},{role:'coordinator',localAccept(s,d,h){assert.equal(d.head,h);assert(!s.pending.length);s.accepted={head:h,revision:s.revision,coordinator:s.coordinator};s.status='completed';}});
  const consume=()=>{state.pending=[];state.active={phase:'review'};};
  return {state,world,backend,approve,consume,request};
@@ -1142,6 +1142,29 @@ await test('Actions fallback rejects other apps, wrong heads and inaccessible ru
  }
 });
 await test('full-SHA checks, app identities and same-head attempts are authoritative',async()=>{const f=fixture();let snapshot=await f.backend.reconcile(f.state);assert(snapshot.checks.successful);const first=f.state.github.fingerprint;f.world.attempt=2;f.world.runStatus='queued';f.world.runConclusion=null;snapshot=await f.backend.reconcile(f.state);assert(!snapshot.checks.successful);assert.notEqual(f.state.github.fingerprint,first);assert.equal(snapshot.checks.actions[0].attempt,2);assert.equal(f.state.pending.length,1);f.consume();f.world.runStatus='completed';f.world.runConclusion='success';f.world.checkApp=20;snapshot=await f.backend.reconcile(f.state);assert(!snapshot.checks.successful);assert.equal(snapshot.checks.missing[0].appId,10);});
+await test('maintainer prose about tokens survives credential filtering in both assignments',async()=>{
+ const {sanitizeFeedback,prompt}=require('../container/cx-workflow');
+ const {state,world,backend}=fixture({sanitizeFeedback});
+ const guidance='For the parser token: reject trailing whitespace and add a regression test.';
+ world.issue=[{id:1,author_association:'OWNER',user:{login:'owner'},created_at:'today',
+   body:guidance+' Test with token=hiddenInline\ntoken: hiddenValue\nAPI_TOKEN=hiddenAssignment\npostgres://user:hiddenDatabase@example.org/db'}];
+ await backend.reconcile(state);
+ for(const role of ['implementer','reviewer']){
+   const text=prompt(state,role,{});
+   assert(text.includes(guidance));
+   assert.doesNotMatch(text,/hiddenValue|hiddenInline|hiddenAssignment|hiddenDatabase/);
+ }
+});
+await test('one feedback read stops at 48 KiB across sources and resumes without losing versions',async()=>{
+ const {state,world,backend}=fixture();
+ const rows=Array.from({length:13},(_,id)=>({id:id+1,author_association:'OWNER',user:{login:'owner'},body:'x'.repeat(4000)}));
+ world.issue=rows.slice(0,7);
+ world.feedback=rows.slice(7);
+ await assert.rejects(backend.reconcile(state),/inbox limit/);
+ assert(Buffer.byteLength(JSON.stringify(state.github.maintainerFeedback))<=49152);
+ await backend.reconcile(state);
+ assert.deepEqual(state.github.maintainerFeedback.map(row=>row.id),rows.map(row=>row.id));
+});
 await test('maintainer feedback is versioned, attributed, bounded and separate from permission',async()=>{
  const {prompt}=require('../container/cx-workflow');
  const f=fixture(),{state,world,backend}=f;

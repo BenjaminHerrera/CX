@@ -351,11 +351,12 @@ the workflow can read.
 paths. CX removes it at the end.
 
 For every runtime check, CX strips terminal controls and redacts recognized
-credentials before keeping up to 1 MiB of the last complete lines of combined
+credentials before keeping up to 64 KiB of the last complete lines of combined
 output in a separate private file beside `state.json`. The status excerpt is
 at most 2 KiB. Sessions shows the last two lines for up to four failed checks.
 The worker and reviewer receive failure excerpts as untrusted program output.
-CX replaces repeated diagnostic lines in public reviews with a private log reminder.
+When the reviewer receives a private excerpt, CX posts only the round, commit
+and blocking finding count on GitHub. The detailed findings stay local.
 Keep logs private. Redaction cannot recognize every secret. A timeout or
 launch failure still stops the run, with diagnostics saved for inspection.
 
@@ -390,13 +391,13 @@ These limits are fixed:
 |---|---|
 | Brief | 32 KiB |
 | Instruction files | 32 KiB each |
-| Local check output / GitHub response | 2 MiB / 256 KiB |
+| Local check output / GitHub response | 256 KiB each |
 | Output stream of a CLI turn | 2 MiB |
 | One GitHub request | 30 seconds |
 | GitHub refresh while waiting | 2 minutes, or at once after an event |
 | Events | 4,096 in total, 256 pending, 8 MiB file |
 | Public plan / dispatch comment / review comment | 48 KiB / 4 KiB / 16 KiB |
-| Retained maintainer feedback | 64 KiB |
+| New feedback per read / retained maintainer feedback | 48 KiB / 64 KiB |
 | Findings per workflow | 64 |
 | Conversations per workflow | 1,024 |
 | Updates from the default branch per PR | 10 |

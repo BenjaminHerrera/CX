@@ -50,35 +50,6 @@ function appendFeedback(g, content) {
   inbox.push(content);
 }
 
-function publicReview(body, failures) {
-  if (!failures?.length) return body;
-  const lines = body.split('\n');
-  const header = lines.splice(0,2);
-  const note = '[see the private check output]';
-  const diagnostics = new Map();
-  for (const row of failures) {
-    if (row.outputFile) diagnostics.set(row.outputFile,note);
-    for (const line of (row.tail || '').split('\n')) {
-      const text = line.trim();
-      if (!text) continue;
-      // Keep relative source references and named tests in quoted failures.
-      const references = text.match(/(?<![\w./-])(?:[\w.-]+\/)*[\w-]+(?:\.[\w-]+)+(?:[:][\w:]+)?|\btest[_A-Z][\w.]+/g) || [];
-      if (references.includes(text)) continue;
-      const replacement = [...references,note].join(' ');
-      diagnostics.set(text,replacement);
-      diagnostics.set(text.replace(/\s+/g,' '),replacement);
-    }
-  }
-  for (const [text,replacement] of [...diagnostics].sort(([a],[b])=>b.length-a.length)) {
-    for (let i = 0; i < lines.length; i++) {
-      if (!lines[i].includes(text)) continue;
-      if (lines[i].trim() === text || text.length >= 8) lines[i] = lines[i].replaceAll(text,()=>replacement);
-      else if (text.length >= 3) lines[i] = lines[i].replace(new RegExp('(?<![\\w./-])'+RegExp.escape(text)+'(?![\\w./-])','g'),()=>replacement);
-    }
-  }
-  return [...header,...lines].join('\n');
-}
-
 // Read raw URLs so user rewrite rules cannot make a different origin look authorized.
 function githubTransport(git, expected, checkPush=false) {
   const rows=git(['config','--null','--get-regexp','^(remote[.]origin[.](url|pushurl)|url[.].*[.](push)?insteadof)$'])
@@ -442,6 +413,7 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     return {head,source,required,observations,statuses:commits,actions,successful,missing,generation:digest({source,required,observations,commits,actions})};
   }
   async function feedback(state,head){const reviews=new Map();const g=state.github,root=base(state);const sources=[];
+    let bytes = 0;
     if(g.issue)sources.push(['issue',root+'/issues/'+g.issue+'/comments']);
     if(g.pr)sources.push(['comment',root+'/issues/'+g.pr+'/comments'],['review',root+'/pulls/'+g.pr+'/reviews'],['review-comment',root+'/pulls/'+g.pr+'/comments']);
     for(const [kind,url]of sources)for(const row of await list(url)){
@@ -458,7 +430,8 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
       const content = {id:row.id,kind,at,author:row.user?.login,association:row.author_association,
         link,body:feedbackText(sanitizeFeedback(raw),link),state:row.state||null,commit:row.commit_id||null,
         path:row.path ? sanitizeFeedback(row.path) : null,line:row.line ?? row.original_line ?? null};
-      if (g.feedbackSeen.length >= 4096)
+      bytes += Buffer.byteLength(JSON.stringify(content));
+      if (bytes > 48 * 1024 || g.feedbackSeen.length >= 4096)
         throw Error('Feedback exceeds focused inbox limit; owner decision required');
       // enqueue may persist immediately. Make the delivery and revocation
       // visible in the very same snapshot, even across a consumer crash.
@@ -610,15 +583,22 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     // Bind retries to the original review as well as its public rendering.
     // The latest check tail can change between confirmation and recovery.
     const reviewHash = digest(body);
-    body = publicReview(body,state.lastFailures);
     if (!state.preset?.posted || !g.pr || round !== state.preset.rounds ||
         !body.startsWith('[CX reviewer] round ' + round + '\n') ||
         Buffer.byteLength(body) > 16384 || redact(body) !== body || closingReferences(body))
       throw Error('Invalid or unsafe public review');
+    // A reviewer may quote any fragment of a private diagnostic. Once the
+    // reviewer has seen failures, publish only runtime-generated fields.
+    if (state.lastFailures?.length) {
+      const open = state.preset.ledger?.filter(row => row.status === 'open').length;
+      const result = open === undefined ? 'Review recorded.' : 'Blocking findings: ' + open + '.';
+      body = ['[CX reviewer] round ' + round, head, result,
+        'Review details remain private because the reviewer received local check output.'].join('\n');
+    }
     const hash = digest(body);
     const prior = g.writes.find(w => w.kind === 'review-comment' && w.payload.round === round && w.outcome === 'confirmed');
     if (prior) {
-      if (prior.payload.hash !== hash && prior.payload.reviewHash !== reviewHash)
+      if (prior.payload.reviewHash ? prior.payload.reviewHash !== reviewHash : prior.payload.hash !== hash)
         throw Error('Review round already posted with different content');
       return;
     }
