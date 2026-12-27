@@ -214,8 +214,8 @@ class Checkout:
                         'Workflow checkout points to another repository')
                 args = ['--git-dir='+str(admin), '--work-tree='+str(self.tree)]
                 require(git(repo, *args, 'symbolic-ref', 'HEAD') == self.ref, 'Workflow branch changed')
-                changes = git(repo, *args, 'status', '--porcelain', '--untracked-files=all',
-                              '--ignored', '--ignore-submodules=none')
+                # As with git worktree remove, ignored files such as node_modules are no unsaved work.
+                changes = git(repo, *args, 'status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none')
                 if changes:
                     count = len(changes.split('\n'))
                     unsaved(plan, wid, 'worktree:'+wid, f"{count} changed file{'s' if count != 1 else ''} in the worktree")

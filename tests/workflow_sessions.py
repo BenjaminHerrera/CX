@@ -1231,22 +1231,20 @@ class RemovalTests(unittest.TestCase):
         self.assertFalse(hook.with_suffix('.ran').exists())
         self.assertEqual(self.deleted, [C, A])
 
-    def test_ignored_worktree_files_require_discard_even_with_yes(self):
+    def test_ignored_worktree_files_are_no_unsaved_work(self):
         root = self.workflow()
         self.checkout(root)
         with (self.repo/'.git/info/exclude').open('a') as exclude:
-            exclude.write('notes.local\nprivate/\n')
+            exclude.write('node_modules/\n')
         tree = root/'worktree'
-        (tree/'private').mkdir()
-        for name in ('notes.local', 'private/one', 'private/two'):
-            (tree/name).write_text('only copy')
+        (tree/'node_modules').mkdir()
+        for name in ('one.js', 'two.js'):
+            (tree/'node_modules'/name).touch()
+        self.assertFalse(self.request()['unsaved'])
+        (tree/'notes.local').write_text('only copy')
         plan = self.request()
         self.assertEqual(plan['unsaved'], ['worktree:'+B])
-        self.assertIn('3 changed files', plan['descriptions']['worktree:'+B])
-        with patch('sys.stdin.isatty', return_value=False), patch('sys.stdout', io.StringIO()), self.assertRaisesRegex(ValueError, '--discard worktree:'+B):
-            self.delete.handle(self.home, self.env, dict(id=A, agent='codex', yes=True, discard=[]), False)
-        self.assertEqual((tree/'notes.local').read_text(), 'only copy')
-        self.assertFalse(self.deleted)
+        self.assertIn('1 changed file ', plan['descriptions']['worktree:'+B])
         self.remove()
         self.assertFalse(root.exists())
 
