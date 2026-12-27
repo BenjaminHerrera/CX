@@ -359,7 +359,7 @@ it longer.
 **Ownership.** `data/conversations/AGENT-ID.json` holds a kernel lock and records
 project and account. Terminals share the lock, and the bot needs it alone. The
 launcher of the bot's container holds it too, so it outlives a killed bot. A
-terminal asks the bot to release an idle conversation.
+terminal asks the bot to release the conversation after a reply finishes.
 
 The launcher also notes each terminal session with its time, project and
 conversation ID in `launch-PID-TIME.json`. A new conversation has no ID yet when
@@ -431,8 +431,23 @@ matching against the completed launch interval. The bot removes the live
 bridge reference and asks before continuing without a recorded connection.
 For a live takeover, the foreground child PID must still match. A matching
 park request keeps the supervisor in its event loop after the assistant exits.
-The bot must acquire the exclusive lock before launch. Enter requests release and the
-terminal checks the lock again. A held message stays pending across a failed
+The bot must acquire the exclusive lock before launch. Enter on PHONE and
+the continuation command use the same release decision. Active replies,
+queued input, delivery to the assistant and unfinished switches block
+release. Held requests keep their decision cards. The bot can finish posting
+replies in order and editing cards after release. An open question can
+follow the conversation. The bot checks again after copying eligible
+`/tmp` files and querying Codex background terminals. It serializes the final
+check and shutdown decision with native events so a wake-up that starts
+a reply first retains ownership. Background work still prevents idle close
+and expiry.
+
+Container-local commands, watches and agents end. The bot sends one silent
+channel message with the ended tasks or a count, and leaves the same details
+and any open question in the conversation record. The launcher reads them
+under the lock for the assistant's switch notice before replacing that record.
+The original supervisor retains its SSH connection, shell and remote commands.
+A separate SSH terminal needs its own login. A held message stays pending across a failed
 switch. A sent message remains uncertain across interruption.
 
 Only the host selects additional mounts, the token-file path and the existing

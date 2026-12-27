@@ -898,12 +898,21 @@ hold_conversation() {
     [[ ! -L "$file" && ( ! -e "$file" || -f "$file" ) ]] || die "Unsafe conversation record: $file"
     [[ ! -e "$file" || -w "$file" ]] || return 0
     exec {CONVERSATION_FD}<>"$file"
-    if ! flock -s -n "$CONVERSATION_FD"; then
-        # The bot closes an idle conversation at once and keeps a working one.
-        if ! { command -v python3 >/dev/null && python3 -B "$CX_ROOT/bin/cx-discord.py" release "$DATA_HOME" "$AGENT" "$identity" &&
-               flock -s -w 20 "$CONVERSATION_FD"; }; then
-            die "This conversation is working in Discord. Wait until it finishes or stop it there, then open it again."
-        fi
+    local locked=false status=0
+    if flock -s -n "$CONVERSATION_FD"; then locked=true; fi
+    # A waiting message or a switch can predate the bot's exclusive lock.
+    # A separate terminal must check those too. A stale socket is harmless
+    # only if we already hold the conversation.
+    if [[ "$locked" == false || ( -S "$DATA_HOME/discord/control.sock" && "${CX_CHECK_DISCORD_RETURN:-}" == "$identity" ) ]]; then
+        python3 -B "$CX_ROOT/bin/cx-discord.py" release "$DATA_HOME" "$AGENT" "$identity" || status=$?
+        case "$status" in
+            0) [[ "$locked" == true ]] || flock -s -w 20 "$CONVERSATION_FD" || die "Conversation still locked. Check Discord and retry." ;;
+            3) [[ "$locked" == true ]] || die "This conversation is working in Discord. Check the bot and retry." ;;
+            5) die "The assistant is replying in Discord. Wait or use Stop there, then open it again." ;;
+            6) die "A message is waiting. Check delivery or resolve it in Discord, then open it again." ;;
+            7) die "A switch is in progress. Wait for it to finish, then open the conversation again." ;;
+            *) die "This conversation is working in Discord. Check the bot and retry." ;;
+        esac
     fi
     if [[ "${CX_HANDOFF_ID:-}" == "$identity" && -n "${CX_HANDOFF_CANDIDATE:-}" ]]; then
         mv -f -- "$CX_HANDOFF_CANDIDATE" "$directory/$AGENT-$identity.handoff"
@@ -916,6 +925,27 @@ hold_conversation() {
                 CX_SCRATCH_COPY="$CX_HANDOFF_CANDIDATE.restore"
             else
                 printf 'cx: Scratch restore unavailable. Continuing without /tmp files.\n' >&2
+            fi
+        fi
+    fi
+    # A fresh terminal prepares its arguments before requesting release. Add
+    # the final task list under the lock, before replacing the Discord record.
+    if grep -q '"return_notice":' "$file"; then
+        local index existing="" returned
+        for index in "${!CODEX_ARGS[@]}"; do
+            if [[ "${CODEX_ARGS[index]}" == developer_instructions=* ]]; then
+                existing="${CODEX_ARGS[index]}"
+                break
+            fi
+        done
+        returned="$(python3 -B "$CX_ROOT/bin/cx_handoff.py" "$DATA_HOME" "$AGENT" "$identity" "$workspace" "$ACCOUNT" "$existing")"
+        if [[ -n "$returned" ]]; then
+            if [[ "$AGENT" == claude ]]; then
+                CX_SSH_INSTRUCTIONS="${CX_SSH_INSTRUCTIONS:-} $returned"
+            elif [[ -n "$existing" ]]; then
+                CODEX_ARGS[index]="$returned"
+            else
+                CODEX_ARGS=(-c "$returned" "${CODEX_ARGS[@]}")
             fi
         fi
     fi

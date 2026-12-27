@@ -9,6 +9,12 @@
 - Run [issue workflows](docs/WORKFLOWS.md) in private repositories on GitHub
   Free with a fine-grained token. CX discovers pull request jobs, accepts a
   `requiredChecks` list and opens a work-in-progress PR if drafts are unavailable.
+- Take a conversation back from Discord after the reply finishes, even with
+  background work running. Press **Enter** on PHONE or use the channel
+  description's command. CX reports which local tasks ended and keeps the
+  original SSH session and remote commands running. PHONE explains when
+  you need to wait. Discord retries and requests waiting for your decision
+  do not delay your return.
 
 <a id="251"></a>
 
