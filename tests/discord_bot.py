@@ -42,6 +42,7 @@ class Case(unittest.IsolatedAsyncioTestCase):
         return lock
 
     async def asyncSetUp(self):
+        faulthandler.dump_traceback_later(100, exit=True)  # For each test. A whole group can need longer on a busy computer.
         self.folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.home = Path(self.folder.name)
         self.project = self.home / 'demo'
@@ -60,6 +61,12 @@ class Case(unittest.IsolatedAsyncioTestCase):
             await self.end(bot)
         await self.discord.stop()
         self.folder.cleanup()
+        # Python 3.11 can lose a cancellation that arrives together with a result.
+        # The loop would then wait for that task forever.
+        while tasks := asyncio.all_tasks() - {asyncio.current_task()}:
+            for task in tasks:
+                task.cancel()
+            await asyncio.wait(tasks, timeout=1)
 
     async def begin(self):
         environment = dict(PATH=os.environ['PATH'], HOME=str(self.home), CX_TEST_HOME=str(self.home), CX_TEST_SECRET=SECRET)
