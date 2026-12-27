@@ -762,8 +762,8 @@ def plan_deletion(home, environment, request, stack, helper):
             require(len(matches) == 1, 'Specify --agent codex or --agent claude.')
             agent = matches[0]
             main = {(agent, sid)}
-            require(all((w['agent'], w['starter']) not in main and not w['participants'].intersection(main)
-                        for w in workflows.values()), 'Remove the remaining workflow separately first.')
+            require(all((w['agent'], w['starter']) not in main for w in workflows.values()),
+                    'Remove the remaining workflow separately first.')
             selected = {}
             retry = True
             plan['warnings'].append('History already removed. Finish removing leftover conversation files.')
@@ -865,6 +865,16 @@ def plan_deletion(home, environment, request, stack, helper):
     def cleanup_claude():
         helper.exchange('cleanup')
 
+    def mark_companions(keys):
+        # Native descendants may be absent from workflow records and become
+        # undiscoverable as soon as their parent is deleted.
+        for key in keys:
+            marker = ConversationFile(home, *key).path.with_suffix('.deleting')
+            if files[key] and marker not in files[key]:
+                marker.parent.mkdir(mode=0o700, exist_ok=True)
+                marker.touch(mode=0o600, exist_ok=False)
+                files[key].append(marker)
+
     def execute():
         deferred = False
         for item in owners.values():
@@ -891,6 +901,7 @@ def plan_deletion(home, environment, request, stack, helper):
                 item['claims'] = []
         for item in selected.values():
             release(home/'history'/item['agent'], item)
+            mark_companions(item['owned'])
             # Native Codex deletion includes descendants. Delete larger families
             # first and never send a second RPC for one of their members.
             removed = set()
@@ -921,12 +932,7 @@ def plan_deletion(home, environment, request, stack, helper):
             cleanup_claude()
         if not wid:
             if not retry:
-                for key in main:
-                    marker = ConversationFile(home, *key).path.with_suffix('.deleting')
-                    if files[key] and marker not in files[key]:
-                        marker.parent.mkdir(mode=0o700, exist_ok=True)
-                        marker.touch(mode=0o600, exist_ok=False)
-                        files[key].append(marker)
+                mark_companions(main)
                 deferred |= native(agent, sid)
             for cli, child in main:
                 notice(cli+'-'+child)

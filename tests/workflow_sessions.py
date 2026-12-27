@@ -1642,9 +1642,7 @@ if tool in args:
         self.assertFalse(gate.exists())
         self.assertEqual(self.deleted, [C, A])
 
-    def test_interrupted_main_companions(self):
-        directory = self.home/'conversations'
-        directory.mkdir()
+    def interrupt_after_native(self):
         native = self.delete.History.native
 
         def interrupt(helper, cli, sid, check=False):
@@ -1653,6 +1651,43 @@ if tool in args:
                 raise InterruptedError()
             return result
 
+        return patch.object(self.delete.History, 'native', interrupt)
+
+    def test_interrupted_workflow_descendant_companions(self):
+        import uuid
+        root = self.workflow()
+        child = str(uuid.uuid4())
+        self.db[C] = [child]
+        self.history.add(('codex', child))
+        name = self.home/'history/codex/cx-names'/(child+'.json')
+        name.parent.mkdir()
+        name.touch()
+        with self.interrupt_after_native(), self.assertRaises(InterruptedError):
+            self.remove()
+        self.assertEqual(self.history, {('codex', A)})
+        self.assertTrue(name.exists())
+        self.remove()
+        self.assertFalse(name.exists())
+        self.assertFalse(root.exists())
+        self.assertEqual(self.deleted, [C, A])
+
+    def test_interrupted_standalone_participant_companions(self):
+        root = self.workflow()
+        path = self.home/'conversations'/('codex-'+C+'.json')
+        path.parent.mkdir()
+        path.touch()
+        with self.interrupt_after_native(), self.assertRaises(InterruptedError):
+            self.remove(C)
+        self.assertTrue(path.exists())
+        self.remove(C)
+        self.assertFalse(path.exists())
+        self.assertTrue((root/'state.json').exists())
+        self.assertEqual(self.history, {('codex', A)})
+        self.assertEqual(self.deleted, [C])
+
+    def test_interrupted_main_companions(self):
+        directory = self.home/'conversations'
+        directory.mkdir()
         for cli, other in [('codex', 'claude'), ('claude', 'codex')]:
             for retry in (True, False):
                 with self.subTest(cli=cli, retry=retry):
@@ -1663,7 +1698,7 @@ if tool in args:
                         file.touch()
                     retained = directory/(cli+'-'+C+'.json')
                     retained.touch()
-                    with patch.object(self.delete.History, 'native', interrupt), self.assertRaises(InterruptedError):
+                    with self.interrupt_after_native(), self.assertRaises(InterruptedError):
                         self.remove(A, cli)
                     self.assertNotIn((cli, A), self.history)
                     with files[0].open('rb') as held:
