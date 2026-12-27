@@ -8,6 +8,7 @@ import asyncio
 import base64
 import collections
 import contextlib
+import ctypes
 import datetime
 import hashlib
 import json
@@ -111,15 +112,66 @@ def native_line(line):
         return {}
 
 
+# Match the session UUID, never the optional trailing rollout UUID.
+ROLLOUT = re.compile(r'rollout-(?:\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-)?([0-9a-f-]{36})(?:_[0-9a-f-]{36})?\.jsonl(?:\.zst)?', re.I)
+
+
+class ZstdBuffer(ctypes.Structure):
+    _fields_ = [('data', ctypes.c_void_p), ('size', ctypes.c_size_t), ('pos', ctypes.c_size_t)]
+
+
+def zstd_header(stream):
+    """Stream the first line with system libzstd (Python 3.11 has no zstd module)."""
+    lib = ctypes.CDLL('libzstd.so.1')
+    lib.ZSTD_createDStream.restype = ctypes.c_void_p
+    lib.ZSTD_initDStream.argtypes = [ctypes.c_void_p]
+    lib.ZSTD_initDStream.restype = ctypes.c_size_t
+    lib.ZSTD_freeDStream.argtypes = [ctypes.c_void_p]
+    lib.ZSTD_decompressStream.argtypes = [ctypes.c_void_p, ctypes.POINTER(ZstdBuffer), ctypes.POINTER(ZstdBuffer)]
+    lib.ZSTD_decompressStream.restype = ctypes.c_size_t
+    lib.ZSTD_isError.argtypes = [ctypes.c_size_t]
+    decoder = lib.ZSTD_createDStream()
+    if not decoder:
+        return b''
+    try:
+        if lib.ZSTD_isError(lib.ZSTD_initDStream(decoder)):
+            return b''
+        line = bytearray()
+        block = ctypes.create_string_buffer(8192)
+        while chunk := stream.read(min(8192, WINDOW - stream.tell())):
+            source = ZstdBuffer(ctypes.cast(chunk, ctypes.c_void_p), len(chunk))
+            while len(line) < WINDOW:
+                output = ZstdBuffer(ctypes.addressof(block), min(len(block), WINDOW - len(line)))
+                status = lib.ZSTD_decompressStream(decoder, output, source)
+                if lib.ZSTD_isError(status):
+                    return b''
+                data = block[:output.pos]
+                if b'\n' in data:
+                    return bytes(line) + data[:data.index(b'\n') + 1]
+                line.extend(data)
+                if source.pos == source.size and output.pos < output.size:
+                    break
+            if len(line) >= WINDOW:
+                break
+        return b''
+    finally:
+        lib.ZSTD_freeDStream(decoder)
+
+
 def native_worktrees(home, keys, roots):
     """Read just the starting directory. A later cd says nothing about membership."""
     result, seen = {}, set()
-    for agent, patterns in [('codex', ('sessions/*/*/*/*.jsonl', 'archived_sessions/*.jsonl')),
+    for agent, patterns in [('codex', ('sessions/*/*/*/*.jsonl*', 'archived_sessions/*.jsonl*')),
                             ('claude', ('projects/*/*.jsonl',))]:
         directory = home / 'history' / agent
         for pattern in patterns:
             for source in directory.glob(pattern):
-                identity = source.stem[-36:] if agent == 'codex' else source.stem
+                identity = source.stem
+                if agent == 'codex':
+                    match = ROLLOUT.fullmatch(source.name)
+                    if not match:
+                        continue
+                    identity = match[1].lower()
                 key = agent, identity
                 if key not in keys:
                     continue
@@ -132,7 +184,7 @@ def native_worktrees(home, keys, roots):
                     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                         continue
                     for _ in range(1 if agent == 'codex' else 50):
-                        line = stream.readline(WINDOW - stream.tell())
+                        line = zstd_header(stream) if source.suffix == '.zst' else stream.readline(WINDOW - stream.tell())
                         if not line or not line.endswith(b'\n'):
                             break
                         record = native_line(line)

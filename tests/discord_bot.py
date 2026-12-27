@@ -1299,6 +1299,33 @@ class Menu(Case):
         self.config['projects'] = []
         self.assertFalse(bot.visible())
 
+    async def test_cleaned_archived_codex_rollouts(self):
+        records = []
+        cleaned = self.workflow('codex', 'completed')
+        (cleaned / 'state.json').unlink()
+        cwd = f'/cx-env/workflows/{cleaned.name}/worktree'
+        for name in ('mine', 'suffix', 'compressed', 'both', 'invalid'):
+            identity = self.ONE if name == 'mine' else str(uuid.uuid4())
+            ConversationFile(self.data, 'codex', identity).note(str(self.project), 'work')
+            records.append(dict(agent='codex', id=identity, name=name, archived=True))
+            file = self.native_start('codex', identity, '/workspace' if name == 'mine' else cwd, archived=True)
+            if name in ('suffix', 'both'):
+                file = file.rename(file.with_name(f'{file.stem}_{self.ONE}.jsonl'))
+            if name in ('compressed', 'both', 'invalid'):
+                data = b'invalid frame'
+                if name != 'invalid':
+                    data = await asyncio.to_thread(subprocess.check_output, [
+                        'node', '-e', 'process.stdout.write(require("node:zlib").zstdCompressSync(require("fs").readFileSync(0)))'
+                    ], input=file.read_bytes())
+                file.rename(file.with_suffix('.jsonl.zst')).write_bytes(data)
+        self.rows(*records)
+        bot = await self.begin()
+        await self.until(lambda: bot.rows)
+        bot.view['archived'] = True
+        self.assertEqual([row['name'] for row in bot.visible()], ['mine', 'invalid'])
+        bot.store.state['show_workflows'] = True
+        self.assertEqual([row['name'] for row in bot.visible() if row.get('workflow')], ['suffix', 'compressed', 'both'])
+
     async def test_completed_workflow_channels_follow_native_titles_and_replies(self):
         agents = ('claude', 'codex')
         for agent in agents:
