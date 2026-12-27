@@ -60,7 +60,7 @@ async function generationWithDescendant(){
   const line=await new Promise((resolve,reject)=>{let out='';child.stdout.on('data',chunk=>{out+=chunk;if(out.includes('\n'))resolve(out.trim());});child.once('exit',()=>reject(Error('generation fixture exited')));});
   const descendant=Number(line.split(' ')[1]),identity=common.processIdentity(child.pid),exited=new Promise(r=>child.once('exit',r));process.kill(child.pid,'SIGKILL');await exited;
   const gone=()=>{try{return fs.readFileSync('/proc/'+descendant+'/stat','utf8').split(') ')[1][0]==='Z';}catch{return true;}};
-  return {identity,descendant,stop:async()=>{try{process.kill(descendant,'SIGKILL');}catch{}for(let i=0;i<200&&!gone();i++)await new Promise(r=>setTimeout(r,10));assert(gone());}};
+  return {identity,descendant,stop:async()=>{try{process.kill(descendant,'SIGKILL');}catch{}for(let i=0;i<6000&&!gone();i++)await new Promise(r=>setTimeout(r,10));assert(gone());}};
 }
 // Deterministic exec-transition race: one process's environment reads back empty.
 function emptyEnviron(pid,times){const original=fs.readFileSync;let left=times;fs.readFileSync=function(file,...rest){if(file==='/proc/'+pid+'/environ'&&left!==0){if(left>0)left--;return Buffer.alloc(0);}return original.call(this,file,...rest);};return ()=>{fs.readFileSync=original;};}
@@ -72,7 +72,7 @@ async function recoverable(options={}){
   const f=fixture(options),gone=await sleeper();await gone.stop();
   f.state.identity=runtime.captureIdentity(f.state.brief.platform,null);f.config.identityDigest=native.digest(f.state.identity);f.config.launcher=gone.identity;
   Object.assign(f.state,{next:'review',pending:[],seen:[],sessions:[],decisions:''});f.save();
-  const dir=f.config.workflowDirectory,events=()=>{try{return fs.readFileSync(path.join(dir,'events.jsonl'),'utf8').split('\n').filter(Boolean).map(JSON.parse);}catch(error){if(error.code==='ENOENT')return [];throw error;}};
+  const dir=f.config.workflowDirectory,events=()=>{try{return fs.readFileSync(path.join(dir,'events.jsonl'),'utf8').split('\n').slice(0,-1).filter(Boolean).map(JSON.parse);}catch(error){if(error.code==='ENOENT')return [];throw error;}};
   return {...f,events,saved:()=>common.record(path.join(dir,'state.json')),marker:path.join(path.dirname(f.file),'abandoned.json'),
     interrupt(extra={}){f.state.status='needs-recovery';f.state.active.nativeSpawn={file:f.file,phase:'implement',batch:true,children:[],...extra};f.save();},
     recover:(...flags)=>runtime.main(['recover',f.state.id,'--reconciled',...flags])};

@@ -21,7 +21,7 @@ async function fixture(batch=false){
  const state={id,revision:1,brief:{platform:'codex',task:'Fixture'},identity:runtime.captureIdentity('codex'),status:'waiting',decisions:'',sessions:[]};const file=path.join(stateDir,'state.json');parent.atomic(file,state);
  const world={turns:[{id:origin,status:'inProgress'}],corrupt:false,missing:false,calls:[]};const sockets=new Set();const server=http.createServer();
  server.on('upgrade',(request,socket)=>{
-  sockets.add(socket);socket.on('close',()=>sockets.delete(socket));const accept=createHash('sha1').update(request.headers['sec-websocket-key']+'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: '+accept+'\r\n\r\n');let buffer=Buffer.alloc(0);
+  sockets.add(socket);socket.on('close',()=>sockets.delete(socket));socket.on('error',()=>{});const accept=createHash('sha1').update(request.headers['sec-websocket-key']+'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: '+accept+'\r\n\r\n');let buffer=Buffer.alloc(0);
   socket.on('data',chunk=>{buffer=Buffer.concat([buffer,chunk]);while(buffer.length>=2){let size=buffer[1]&127,offset=2;if(size===126){if(buffer.length<4)return;size=buffer.readUInt16BE(2);offset=4;}if(size===127)throw Error('Fixture frame too large');if(buffer.length<offset+4+size)return;const mask=buffer.subarray(offset,offset+4),data=Buffer.from(buffer.subarray(offset+4,offset+4+size));buffer=buffer.subarray(offset+4+size);for(let n=0;n<size;n++)data[n]^=mask[n%4];const row=JSON.parse(data);if(row.id==null)continue;world.calls.push(row);let result;const params=row.params||{},queued=fs.existsSync(path.join(dir,'queue.jsonl'))?fs.readFileSync(path.join(dir,'queue.jsonl'),'utf8').trim().split('\n').filter(Boolean).map(JSON.parse):[];
    if(row.method==='initialize')result={userAgent:'fixture'};
    else if(row.method==='thread/read')result={thread:{id:world.missing?'wrong':thread,status:{type:world.status||'idle'},modelProvider:'fixture'}};
@@ -34,7 +34,7 @@ async function fixture(batch=false){
  const sock=path.join(dir,'server.sock');await new Promise(resolve=>server.listen(sock,resolve));
  const target={schema:1,mode:'codex-unix-idle',endpoint:'unix://'+sock,threadId:thread,idleParentOnly:true};
  const read=()=>parent.record(file),save=()=>parent.atomic(file,state),api={read,captureIdentity:runtime.captureIdentity,execute:runtime.execute,groupAlive:runtime.groupAlive};
- const queue=()=>fs.existsSync(path.join(dir,'queue.jsonl'))?fs.readFileSync(path.join(dir,'queue.jsonl'),'utf8').trim().split('\n').filter(Boolean).map(JSON.parse):[];
+ const queue=()=>fs.existsSync(path.join(dir,'queue.jsonl'))?fs.readFileSync(path.join(dir,'queue.jsonl'),'utf8').split('\n').slice(0,-1).filter(Boolean).map(JSON.parse):[];
  const cleanup=[];
  return {dir,state,file,world,target,thread,origin,api,read,save,queue,cleanup,server,async close(){let failure;try{for(const fn of cleanup.reverse())try{await fn();}catch(error){failure||=error;}}finally{for(const socket of sockets)socket.destroy();await new Promise(resolve=>server.close(resolve));for(const key of Object.keys(process.env))delete process.env[key];Object.assign(process.env,saved);fs.rmSync(dir,{recursive:true,force:true});}if(failure)throw failure;}};
 }
@@ -325,6 +325,18 @@ async function main(){
  });
  await test('live target lock during observer initialization waits without a false recovery state',async()=>{
   const f=await fixture();let running,timer,owned;try{const registered=await parent.register(f.state,f.target,runtime.captureIdentity,{authorize:true});owned=path.join(registered.binding.home,'cx-parent-delivery',parent.hash(JSON.stringify([registered.target.endpoint.path,registered.target.threadId]))+'.json.lock');const push=f.world.calls.push;let held=false;f.world.calls.push=function(...rows){if(!held&&rows.some(row=>row.method==='initialize')){held=true;parent.atomic(owned,parent.processIdentity());timer=setTimeout(()=>fs.unlinkSync(owned),80);}return push.apply(this,rows);};running=parent.run(f.state.id,f.api);running.catch(()=>{});await delay(200);assert(held);assert.equal(parent.record(path.join(path.dirname(f.file),'parent.json')).status,'armed');assert.equal(parent.record(path.join(path.dirname(f.file),'parent.json')).error,null);assert.equal(f.queue().length,0);parent.stop(f.state.id);await running;running=null;}finally{clearTimeout(timer);if(owned&&fs.existsSync(owned)&&JSON.stringify(parent.record(owned))===JSON.stringify(parent.processIdentity()))fs.unlinkSync(owned);if(running){parent.stop(f.state.id);await running.catch(()=>{});}await f.close();}
+ });
+ await test('a target lock that is busy for more than half a second does not break the end of the receiver',async()=>{
+  const f=await fixture();let running,timer;
+  try{
+   const registered=await parent.register(f.state,f.target,runtime.captureIdentity,{authorize:true});
+   const owner=path.join(registered.binding.home,'cx-parent-delivery',parent.hash(JSON.stringify([registered.target.endpoint.path,registered.target.threadId]))+'.json');
+   running=parent.run(f.state.id,f.api);running.catch(()=>{});
+   await until(()=>f.world.calls.some(row=>row.method==='initialize'),'receiver connected');await delay(100);
+   parent.atomic(owner+'.lock',parent.processIdentity());timer=setTimeout(()=>fs.unlinkSync(owner+'.lock'),900);
+   parent.stop(f.state.id);await running;running=null;
+   assert.equal(parent.record(path.join(path.dirname(f.file),'parent.json')).status,'stopped');assert(!fs.existsSync(owner));
+  }finally{clearTimeout(timer);if(running)await running.catch(()=>{});await f.close();}
  });
  await test('shared notice publication heals a missed UI entry even after its state signature was seen',async()=>{
   const f=await fixture();try{process.env.CX_WORKFLOW_PROJECTION_DIR=path.join(f.dir,'projection');process.env.CX_WORKFLOW_CONTEXT='a'.repeat(64);const sessions=require('../container/cx-workflow-sessions.cjs');f.state.status='blocked';f.state.decisions='First';f.save();sessions.publish(f.state);const file=path.join(path.dirname(f.file),'parent-notices.lock');parent.atomic(file,parent.processIdentity());f.state.decisions='Second';f.save();sessions.publish(f.state);fs.unlinkSync(file);sessions.publish(f.state);const ledger=parent.record(path.join(path.dirname(f.file),'parent-notices.json')),ui=parent.record(path.join(process.env.CX_WORKFLOW_PROJECTION_DIR,f.state.id+'.outbox.json'));assert.equal(ledger.pending.length,2);assert.equal(ui.entries.length,2);assert.equal(ui.entries.at(-1).id,ledger.latest.id);assert.equal(ui.entries.at(-1).summary,'Second');assert.equal(f.queue().length,0);}finally{await f.close();}

@@ -6,6 +6,9 @@
 
 ## 🔄 Unreleased
 
+- Discord hides workflow conversations by default. Tap **🤖 Show workflows**
+  beside **Archived** to include them. Workflow conversations no longer
+  interfere with matching a new terminal conversation to its SSH session.
 - Run [issue workflows](docs/WORKFLOWS.md) in private repositories on GitHub
   Free with a fine-grained token. CX discovers pull request jobs, accepts a
   `requiredChecks` list and opens a work-in-progress PR if drafts are unavailable.

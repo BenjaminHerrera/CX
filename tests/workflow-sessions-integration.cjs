@@ -42,7 +42,7 @@ function state(platform='codex'){
 }
 function file(s){return path.join(home,s.id,'state.json');}
 function write(s){fs.writeFileSync(file(s),JSON.stringify(s),{mode:0o600});}
-function rows(){return fs.existsSync(process.env.CX_HOOK_INPUTS)?fs.readFileSync(process.env.CX_HOOK_INPUTS,'utf8').trim().split('\n').filter(Boolean).map(JSON.parse):[];}
+function rows(){return fs.existsSync(process.env.CX_HOOK_INPUTS)?fs.readFileSync(process.env.CX_HOOK_INPUTS,'utf8').split('\n').slice(0,-1).filter(Boolean).map(JSON.parse):[];}
 const history=cli=>process.env['CX_WORKFLOW_'+cli.toUpperCase()+'_HISTORY'];
 const claims=(cli,s)=>{const dir=path.join(history(cli),'cx-workflow-owned');return fs.existsSync(dir)?fs.readdirSync(dir).filter(name=>name.endsWith('.json')&&ownership.record(path.join(dir,name)).workflowId===s.id):[];};
 const starts=(cli,s)=>{const dir=path.join(history(cli),'cx-workflow-owned');return fs.existsSync(dir)?fs.readdirSync(dir).filter(name=>name.endsWith('.starting')&&ownership.record(path.join(dir,name)).workflowId===s.id):[];};

@@ -370,6 +370,39 @@ and the last change did not come from Discord. `Take over` ends only terminals t
 surely have the conversation, or the only possible one. These notes are optional: if
 CX cannot write them, sessions work as before.
 
+**Workflow conversations.** Before matching terminal launches, Discord joins
+exact CLI and conversation IDs from private workflow projections, state and
+ownership records. It excludes the starting user session and parent delivery
+target from the participant list. After cleanup, the original working
+directory can still identify a workflow worktree by its UUID under the
+default or configured workflow root.
+The bot checks the Codex rollout header or the first Claude record with a
+working directory within 50 lines, with a 4 MiB limit per file. For Codex,
+the session UUID precedes any optional rollout UUID suffix. The bot does not
+read compressed rollouts, so they supply no evidence. The directory counts
+only for a conversation that started without a terminal, as workers do
+(`codex exec` with its agents, or `claude --print`), and only while the
+workflow runs or after its records are gone. A finished workflow has recorded
+all its participants, so a user who works in its worktree keeps an ordinary
+conversation. Launch source and entrypoint alone leave the conversation
+ordinary. Discord requests one
+history listing and uses the same title and creation time lookup as the
+terminal menu. For Claude, that lookup scans the full transcript so it can
+find the first timestamp and the latest explicit title even when the index
+is missing or stale. The read limits above apply only to workflow recognition.
+
+The launcher resolves each added project’s environment store. Only a path
+store identifies a workspace on its own. Named, adopted and Git origin stores
+can serve several projects, including unadded ones. For those stores the
+starting user conversation must identify one of the added projects using
+that store. The bot assigns ordinary conversations from launch records before
+checking the starter, regardless of listing order. An existing participant
+assignment must agree with the resolved project and cannot grant access on
+its own. The visibility
+setting in the bot’s state affects only display. Workflow conversations never count
+toward a provisional Codex handoff. The bot checks ownership again on menu
+actions, and the native history helper retains its mutation checks.
+
 **Computer activity.** Every five seconds the host checks open conversation
 channels in allowed projects. It checks the project against the conversation
 record and excludes workflow-owned IDs. Per-channel locks serialize delivery

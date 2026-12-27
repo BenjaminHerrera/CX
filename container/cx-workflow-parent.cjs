@@ -240,7 +240,7 @@ function targetLock(file){try{return lock(file+'.lock');}catch(error){if(error.c
 function targetMutation(reg,change){const file=ownership(reg),close=targetLock(file);try{return change(file);}finally{close();}}
 function claim(reg){targetMutation(reg,file=>{if(fs.existsSync(file)){const prior=record(file);if(prior.workflow!==reg.workflow||prior.registration!==reg.id)throw Error('Parent target already registered to another receiver');}else atomic(file,{workflow:reg.workflow,registration:reg.id});});}
 function release(reg,{strict=true}={}){targetMutation(reg,file=>{if(fs.existsSync(file)){const prior=record(file);if(prior.workflow!==reg.workflow||prior.registration!==reg.id){if(strict)throw Error('Parent target ownership changed');return;}fs.unlinkSync(file);}});}
-async function retryTarget(change,check=()=>{}){for(let n=0;n<10;n++){check();try{return change();}catch(error){if(error.code!=='PARENT_TARGET_BUSY'||n===9)throw error;await new Promise(resolve=>setTimeout(resolve,50));}}}
+async function retryTarget(change,check=()=>{}){for(let n=0;n<100;n++){check();try{return change();}catch(error){if(error.code!=='PARENT_TARGET_BUSY'||n===99)throw error;await new Promise(resolve=>setTimeout(resolve,50));}}}
 async function headers(rpc,threadId,{boundary,origin,latestOnly=false}={}){
   const result=[];let cursor;
   for(let n=0;n<16;n++){
@@ -377,7 +377,7 @@ async function run(id,{read,captureIdentity,execute,publish,signal}={}){
       await new Promise(resolve=>{const wake=()=>{clearTimeout(timer);rpc.wake.off('wake',wake);resolve();},timer=setTimeout(wake,1000);rpc.wake.once('wake',wake);});
     }
   }catch(error){reg.status=reg.intent?'needs-recovery':stopped||controller.signal.aborted?'stopped':'needs-recovery';reg.error=clean(error.message);audit(reg,'stopped',{status:reg.status});save();if(!stopped&&!controller.signal.aborted)throw error;}
-  finally{clearInterval(poll);rpc?.close();signal?.removeEventListener('abort',abort);process.removeListener('SIGTERM',abort);process.removeListener('SIGINT',abort);reg.receiver=null;try{save();if(reg.status==='stopped'&&!reg.intent)release(reg);}finally{close();}}
+  finally{clearInterval(poll);rpc?.close();signal?.removeEventListener('abort',abort);process.removeListener('SIGTERM',abort);process.removeListener('SIGINT',abort);reg.receiver=null;try{save();if(reg.status==='stopped'&&!reg.intent)await retryTarget(()=>release(reg));}finally{close();}}
   return projection(id);
 }
 async function recover(id,{read,captureIdentity,groupAlive}={}){
@@ -393,7 +393,7 @@ async function recover(id,{read,captureIdentity,groupAlive}={}){
     clearStale(path.join(dir,'parent-run.lock'));clearStale(path.join(dir,'parent-notices.lock'));
     if(reg.nativeDaemon)currentParent.peer(reg.nativeDaemon,processIdentity);rpc=await connect(reg.target.endpoint.path);checkBinding(state,reg,captureIdentity,{revision:false,claimTarget:false});await checkTarget(rpc,reg.target);
     if(reg.intent){const proof=await receipt(rpc,reg);if(!proof)throw Error('Parent send remains unknown; never automatically replay');commitReceipt(reg,proof);}
-    reg.status=fs.existsSync(path.join(dir,'parent-stop.json'))||state.revision!==reg.revision?'stopped':'registered';reg.error=state.revision!==reg.revision?'Brief changed; explicit parent registration required':null;reg.receiver=null;audit(reg,'explicit-recovery');atomic(file,reg);for(const name of ['parent-start.json','parent-started.json'])fs.rmSync(path.join(dir,name),{force:true});observe(read(id));if(reg.status==='stopped')release(reg,{strict:false});return projection(id);
+    reg.status=fs.existsSync(path.join(dir,'parent-stop.json'))||state.revision!==reg.revision?'stopped':'registered';reg.error=state.revision!==reg.revision?'Brief changed; explicit parent registration required':null;reg.receiver=null;audit(reg,'explicit-recovery');atomic(file,reg);for(const name of ['parent-start.json','parent-started.json'])fs.rmSync(path.join(dir,name),{force:true});observe(read(id));if(reg.status==='stopped')await retryTarget(()=>release(reg,{strict:false}));return projection(id);
   }finally{rpc?.close();close();}
 }
 function stop(id){const dir=base(id),close=lock(path.join(dir,'parent-control.lock'));try{const file=path.join(dir,'parent.json'),reg=registration(file,id);atomic(path.join(dir,'parent-stop.json'),{at:new Date().toISOString()});if(!fs.existsSync(path.join(dir,'parent-run.lock'))){if(reg.intent){reg.status='needs-recovery';}else{reg.status='stopped';release(reg,{strict:false});}atomic(file,reg);}return projection(id);}finally{close();}}

@@ -26,6 +26,31 @@ try {
     assert.ok(calls.some(x=>x.params.cursor==='next'));
     assert.ok(calls.some(x=>x.params.archived===true));
   });
+  await test('Discord and terminal listings retain Claude creation time and later renames in long histories',async()=>{
+    const saved=fs.readFileSync(transcript);
+    const indexFile=path.join(project,'sessions-index.json'),savedIndex=fs.readFileSync(indexFile);
+    const title=customTitle=>JSON.stringify({type:'custom-title',sessionId:id,customTitle})+'\n';
+    const timestamp='2026-01-01T00:00:00Z';
+    const opening=JSON.stringify({type:'user',message:{content:'x'.repeat(300000)},timestamp})+'\n';
+    const reply=JSON.stringify({type:'assistant',message:{content:'x'.repeat(4096)}})+'\n';
+    async function checkListing(expected) {
+      const [terminal]=await listSessions({claudeRoot});
+      assert.equal(terminal.created,Date.parse(timestamp)/1000);
+      assert.equal(terminal.name,expected);
+      assert.deepEqual(await listSessions({claudeRoot,includeInternal:true}),[terminal]);
+    }
+    fs.writeFileSync(indexFile,JSON.stringify({entries:[]}));
+    fs.writeFileSync(transcript,title('Old title')+opening+title('New title'));
+    await checkListing('New title');
+    fs.appendFileSync(transcript,reply.repeat(75));
+    await checkListing('New title');
+    fs.writeFileSync(indexFile,JSON.stringify({entries:[{sessionId:id,customTitle:'Stale index'}]}));
+    await checkListing('New title');
+    fs.appendFileSync(transcript,title('Latest'));
+    await checkListing('Latest');
+    fs.writeFileSync(indexFile,savedIndex);
+    fs.writeFileSync(transcript,saved);
+  });
   await test('internal reviewer threads are hidden by source, with an explicit opt-in',async()=>{
     const guardian='33333333-3333-4333-8333-333333333333';
     const queries=[];
