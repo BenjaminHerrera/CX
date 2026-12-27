@@ -151,58 +151,66 @@ restore it, or Enter to restore and resume it.
 messages and imports, and all accounts of that assistant see them. See
 [Session Names and Menu Safety](ACCOUNTS.md#session-names-and-menu-safety).
 
-**Deleting is permanent and affects every account of that assistant.** Check the
-name, the assistant and the ID before you confirm. You cannot delete a running
-conversation.
-
-If another Claude assistant is running, the row disappears at once, but CX
-deletes the files after all Claude assistants have exited. Claude's own history
-can list the conversation until then. Do not resume it there.
-
-You can also delete by ID. Close the conversation, then run this in your
-terminal:
+**Deleting is permanent and affects every account of that assistant.** Press **d**
+on a conversation, check what CX lists, and confirm. You cannot delete a running
+conversation. You can also delete by ID in your terminal:
 
 ```bash
 cx sessions remove SESSION_ID
 cx sessions remove SESSION_ID --agent claude     # if both assistants use this ID
 ```
 
-Deleting a main conversation also removes its subagents and the workflows
-started from any of them, including batch members and archived workflow chats.
-Check the conversation and workflow counts. Each workflow shows its issue
-number or task name and short ID. Use **↑** and **↓** to see a long list.
-To keep the starting conversation, press **d** on an ended workflow or its
-coordinator row instead.
+If another Claude assistant is running, the row disappears at once, but CX
+deletes the files after all Claude assistants have exited. Claude's own history
+can list the conversation until then. Do not resume it there.
 
-The terminal asks for confirmation. Without a terminal, a conversation with
-no workflows can still be removed directly. If workflows are involved, review
-the list first and add `--yes`. Each changed worktree and each branch with
-unsaved commits needs its own `--discard ITEM` using the exact item CX prints.
-Files that Git ignores, such as `node_modules`, do not count and go with the
-worktree. Check the file or commit count before agreeing. If Git cannot establish
-whether a worktree was saved, CX asks before discarding it too. Keeping even
-one item cancels the entire deletion.
+<a id="delete-a-conversation-with-everything-beneath-it"></a>
 
-If a workflow's records are gone, CX offers to remove its leftover display
-files and any stopped container verified through the service receipt.
-Conversations named only in the display stay in history.
-If an ended workflow has an uncertain GitHub write, check GitHub first.
-Discarding its local record needs a separate confirmation or the exact
-`--discard ITEM` shown. CX never repeats the write.
+### Delete a Conversation with Everything Beneath It
 
-Close open chats first. Press **c** when offered to cancel a running workflow
-and wait for it to end. If a restart stopped the service, follow the
-[recovery steps](WORKFLOWS.md#clean-up) in order. If cleanup stops, inspect
-the remaining row before repeating the deletion. CX never retries a native
-deletion automatically when its outcome is unknown.
-If the row disappeared before CX finished removing scratch copies and other
-local files, repeat `cx sessions remove ID`. The next deletion also checks
-for interrupted cleanup and removes marked files once the conversation is
-absent from history and its lock is free.
-If queued Claude cleanup stops unexpectedly, close all Claude assistants and
-run `cx sessions cleanup-claude --agent claude`. It resumes pending requests
-and clears their stale deletion locks. If cleanup still reports a busy
-history, inspect the active writers and ownership before trying again.
+Deleting a main conversation also deletes its subagents and every issue workflow
+that was started from it:
+
+- the conversations of the workflow, also archived ones
+- its worktree, its local branch `cx-workflow/ID` and its stopped container
+- its records and saved files, and its cards and channels in Discord
+
+Everything on GitHub stays, and so do your own files and branches and the workflows
+that you started elsewhere.
+
+**To delete only a workflow** and keep the conversation, press **d** on the row of
+the workflow, or run `cx workflows remove ID`. This also works if its main
+conversation is already gone.
+
+### What CX Asks First
+
+CX shows the number of conversations and names each workflow. It then asks
+separately about work that would be lost:
+
+- changed files in a worktree
+- commits that are not on GitHub
+- a change on GitHub whose result CX does not know. Check it there first
+
+**If you keep one of them, CX deletes nothing.** Files that Git ignores, such as
+`node_modules`, do not count and go with the worktree.
+
+In a script, CX deletes a conversation without workflows at once. If there are
+workflows, it prints the list and deletes nothing. Add `--yes`, and `--discard ITEM`
+for each of the items above.
+
+### If CX Refuses or Stops
+
+| Situation | What to do |
+|---|---|
+| The conversation is open | Close it on the computer or in Discord |
+| A workflow is running | Press **c** to cancel it, and wait until it has ended |
+| A workflow was cut off, for example by a restart of the computer | Follow the [recovery steps](WORKFLOWS.md#clean-up) that CX shows |
+| The deletion was interrupted | Delete the same conversation or workflow again. CX removes the rest |
+| The row is gone, but files are left | Run `cx sessions remove ID` again. The next deletion also looks for such files |
+| A Claude deletion stays queued | Close all Claude assistants, then run `cx sessions cleanup-claude --agent claude` |
+| Only the row of a workflow is left | Press **d** on it. CX removes the row and a leftover container, and no conversations |
+
+CX never repeats a deletion by itself if it does not know the result.
 
 `cx accounts remove NAME` removes an account and keeps its conversations. See
 [Remove an Account](ACCOUNTS.md#remove-an-account).

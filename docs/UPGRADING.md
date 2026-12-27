@@ -7,13 +7,14 @@
 An upgrade replaces the program on your computer and rebuilds the Docker image.
 Your projects, accounts, conversations and environments stay where they are.
 
+<a id="upgrade-to-v252"></a>
 <a id="upgrade-to-v251"></a>
 <a id="upgrade-to-v250"></a>
 <a id="upgrade-to-v240"></a>
 <a id="upgrade-to-v230"></a>
 <a id="update-from-an-earlier-cx-checkout"></a>
 
-## 🚀 Upgrade to 2.5.2
+## 🚀 Upgrade to 2.5.3
 
 1. Exit every running CX session.
 2. [Back up your data](#keep-the-right-data) if you have not done so recently.
@@ -25,12 +26,12 @@ Your projects, accounts, conversations and environments stay where they are.
    ./install.sh
    ```
 
-   From a release, extract `cx-2.5.2-install.tar.gz` and run `./install.sh`
+   From a release, extract `cx-2.5.3-install.tar.gz` and run `./install.sh`
    inside it. If you installed with `--prefix`, use the same prefix again.
 4. Check the result and start a new session:
 
    ```bash
-   cx --version     # cx 2.5.2
+   cx --version     # cx 2.5.3
    cx --doctor
    ```
 
@@ -39,20 +40,21 @@ Your projects, accounts, conversations and environments stay where they are.
 - **The image has to be rebuilt.** `./install.sh` does this. If you use
   `./install.sh --no-build`, run `cx --build` afterwards.
 - **Restart the Discord bot and open terminals.** Run `cx discord stop`, then
-  `cx discord start`. The installer checks for your running bot without waiting
-  for it or restarting it. If the check fails, installation still succeeds.
-  `cx discord status` compares builds even when the version numbers match.
-  Restart if the build is unknown. New terminals can report Claude questions
-  immediately unless your organization disables hooks, in which case history
-  still works. Check the menu for hidden counts and status for project folders.
-  A bot that keeps running uses the old version, and
+  `cx discord start`. A bot that keeps running uses the old version, and
   conversations can lose their SSH connection when you
-  [switch to your phone](DISCORD.md#switch-between-phone-and-computer).
+  [switch to your phone](DISCORD.md#switch-between-phone-and-computer). From this
+  release on, the installer, `cx discord status` and the menu remind you.
+- **Deleting a conversation can delete more than before.** The issue workflows that
+  you started from it go too. CX lists them and asks first. See
+  [Delete a Conversation](SESSIONS.md#delete-a-conversation-with-everything-beneath-it).
+- **Issue workflows keep the version that they started with.** Let running ones
+  finish before you upgrade, or [start them again](WORKFLOWS.md#start-over-after-an-upgrade).
+
+**If you come from a version before 2.5.2,** this change is new for you too:
+
 - **Issue workflows look for the CI jobs that have to pass.** This happens only if
   GitHub names no required checks. The plan on the issue lists the jobs. To choose
   them yourself, set [`requiredChecks`](WORKFLOWS-REFERENCE.md#issue-settings).
-- **Issue workflows keep the version that they started with.** Let running ones
-  finish before you upgrade, or [start them again](WORKFLOWS.md#start-over-after-an-upgrade).
 
 **If you come from a version before 2.5.1,** these changes are new for you too:
 

@@ -2,26 +2,40 @@
 
 # 📜 Changelog
 
-<a id="unreleased"></a>
+<a id="253"></a>
 
-## 🔄 Unreleased
+## 🔄 2.5.3 — 2026-12-27
+
+Delete a conversation with everything beneath it, and see at once when the Discord bot
+or an issue workflow needs you.
 
 ### ✨ New
 
-- Delete a conversation with its subagents and workflows, or remove one ended
-  workflow separately. CX asks before discarding unsaved work.
-- Discord warns about outdated bots, explains hidden conversations and alerts you when Claude Code asks a question in an open terminal.
+- **Delete a conversation with everything beneath it.** Its issue workflows go too, with
+  their conversations, worktrees, local branches, containers and records. CX lists them
+  first and asks separately about work that is not on GitHub. It works in Sessions, in
+  Discord and with `cx sessions remove`. See
+  [Delete a Conversation](docs/SESSIONS.md#delete-a-conversation-with-everything-beneath-it).
+- **Delete a single workflow,** with **d** on its row in Sessions or with
+  `cx workflows remove ID`.
 - **See why a check of a workflow failed.** `cx workflows status` and the details in
-  Sessions show its last lines, and the assistant gets them too.
+  Sessions show its last lines. The assistant gets them too.
 - **Guide a running workflow with comments.** Comments of owners, members and
   collaborators on the issue or the pull request reach the assistant and the reviewer in
   the next round. They cannot change the plan or skip a check.
+
+### 🔧 Changed
+
+- **CX tells you when the Discord bot is outdated,** in `cx discord status`, in the menu
+  and after `./install.sh`.
+- The Discord menu and `cx discord status` say why conversations are hidden and what to do.
 
 ### 🐛 Fixed
 
 - The conversation menu loads again in Sessions and Discord when many conversations
   start with a very long prompt, such as those of issue workflows. A slow computer
   gets 60 instead of 15 seconds to read the Codex history.
+- Every question of Claude Code in an open terminal reaches your phone at once.
 - Claude Code no longer refuses to start with *history deletion is in progress* while
   CX tidies up for a moment. CX waits up to ten seconds first.
 
