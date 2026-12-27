@@ -6,6 +6,10 @@
 
 ## 🔄 Unreleased
 
+### ✨ New
+
+- Discord warns about outdated bots, explains hidden conversations and alerts you when Claude Code asks a question in an open terminal.
+
 ### 🐛 Fixed
 
 - The conversation menu loads again in Sessions and Discord when many conversations

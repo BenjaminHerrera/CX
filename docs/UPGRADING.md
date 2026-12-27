@@ -39,7 +39,13 @@ Your projects, accounts, conversations and environments stay where they are.
 - **The image has to be rebuilt.** `./install.sh` does this. If you use
   `./install.sh --no-build`, run `cx --build` afterwards.
 - **Restart the Discord bot and open terminals.** Run `cx discord stop`, then
-  `cx discord start`. A bot that keeps running uses the old version, and
+  `cx discord start`. The installer checks for your running bot without waiting
+  for it or restarting it. If the check fails, installation still succeeds.
+  `cx discord status` compares builds even when the version numbers match.
+  Restart if the build is unknown. New terminals can report Claude questions
+  immediately unless your organization disables hooks, in which case history
+  still works. Check the menu for hidden counts and status for project folders.
+  A bot that keeps running uses the old version, and
   conversations can lose their SSH connection when you
   [switch to your phone](DISCORD.md#switch-between-phone-and-computer).
 - **Issue workflows look for the CI jobs that have to pass.** This happens only if

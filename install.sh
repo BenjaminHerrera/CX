@@ -105,3 +105,9 @@ case ":$PATH:" in
 esac
 if [[ "$build" == false ]]; then printf 'Build next: %q --build\n' "$launcher"; fi
 printf 'Create an account: %q accounts add --agent codex --account personal --auth subscription\nThen sign in: %q --agent codex --account personal --login\nRun a project: %q /path/to/project\n' "$launcher" "$launcher" "$launcher"
+# Optional and local only. A missing interpreter, old service or unreadable
+# lock must never turn a successful installation into a failure.
+data_home="${CX_DATA_HOME:-$HOME/.local/share/cx/data}"
+if [[ -f "$data_home/discord/service.lock" ]] && data_home="$(realpath -m -- "$data_home" 2>/dev/null)"; then
+    python3 -B "$program/bin/cx-discord.py" install_check "$data_home" 2>/dev/null || true
+fi
