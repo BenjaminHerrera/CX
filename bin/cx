@@ -28,7 +28,8 @@ Usage:
   cx accounts add --agent codex|claude --account NAME --auth subscription|api-key
   cx accounts default --agent codex|claude --account NAME
   cx accounts remove NAME [--agent codex|claude]
-  cx sessions remove ID [--agent codex|claude]
+  cx sessions remove ID [--agent codex|claude] [--yes] [--discard ITEM]...
+  cx workflows remove ID [--yes] [--discard ITEM]...
   cx sessions select [PROJECT] [--agent codex|claude --account NAME]
   cx discord setup|start|stop|status|enable|disable|logs
   cx discord add PROJECT | remove PROJECT | projects | appearance
@@ -527,6 +528,15 @@ prepare_environment_mount() {
     workflow_registry="$DATA_HOME/workflows/$workflow_context"
     private_directory "$DATA_HOME/workflows"
     private_directory "$workflow_registry"
+    # Keep the host mapping outside the writable container projection mount.
+    private_directory "$DATA_HOME/workflow-projects"
+    local mapping="$DATA_HOME/workflow-projects/$workflow_context"
+    if [[ ! -e "$mapping" && ! -L "$mapping" ]]; then
+        ( set -C; printf '%s\n' "$workspace" >"$mapping" ) || true
+    elif [[ -f "$mapping" && ! -L "$mapping" ]] && ! cmp -s -- "$mapping" <(printf '%s\n' "$workspace"); then
+        # Named and origin stores can be shared between multiple checkouts.
+        ( set -C; : >"$mapping.shared" ) 2>/dev/null || true
+    fi
     export CX_WORKFLOW_STORE_RULE="$STORE_RULE"
     export CX_WORKFLOW_CONTEXT="$workflow_context" CX_WORKFLOW_PROJECTION_DIR="$workflow_registry" CX_WORKFLOW_HOST_STORE="$HOST_WORKSPACE_ENV"
     ENVIRONMENT_DOCKER_ARGS=(
@@ -1020,6 +1030,11 @@ run_container() {
     prepare_workspace_mounts "$workspace" "$@"
     if [[ "$launch_mode" == --cx-workflow-control ]]; then
         CODEX_ARGS=("$issue_command" "${issue_args[@]}")
+        if [[ "$issue_command" == issue && "${CX_DISCORD_STARTER:-}" =~ ^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$ ]]; then
+            local session_variable=CODEX_THREAD_ID
+            [[ "$AGENT" != claude ]] || session_variable=CLAUDE_CODE_SESSION_ID
+            github_mount+=(--env "$session_variable=$CX_DISCORD_STARTER")
+        fi
         if [[ -n "${CX_WORKFLOW_DEFAULTS:-}" ]]; then
             [[ "$CX_WORKFLOW_DEFAULTS" == /* && -f "$CX_WORKFLOW_DEFAULTS" && ! -L "$CX_WORKFLOW_DEFAULTS" &&
                "$CX_WORKFLOW_DEFAULTS" != *,* && "$CX_WORKFLOW_DEFAULTS" != *\"* ]] || die "Expected an absolute regular workflow defaults file."
@@ -1418,7 +1433,15 @@ sessions_command() {
         [[ -z "${CX_CODEX_HOME:-}" ]] || die "Session menu supports managed history only; unset CX_CODEX_HOME."
         exec env CX_SESSION_OPEN=1 "$CX_ROOT/bin/cx" "$@"
     fi
-    local action="${1:-}" session_id=""
+    if [[ "${1:-}" == remove || "${1:-}" == deletion-backend ]]; then
+        check_data_home
+        exec python3 -B "$CX_ROOT/bin/cx_delete.py" "$DATA_HOME" "$HOST_ENV_HOME" "$@"
+    fi
+    local action="${1:-}" session_id="" native_action=remove
+    if [[ "$action" == native-check || "$action" == native-remove ]]; then
+        native_action="${action#native-}"
+        action=remove
+    fi
     [[ "$action" == remove || "$action" == menu-backend || "$action" == cleanup-claude ]] || die "Usage: cx sessions select [PROJECT] [--agent CLI --account NAME] | cx sessions remove ID [--agent CLI]"
     shift
     account_options "$@"
@@ -1449,7 +1472,7 @@ sessions_command() {
     [[ "$found" == true ]] || die "No managed session history found."
     require_docker
     ensure_image
-    recover_claude_leases
+    [[ "$native_action" == check ]] || recover_claude_leases
     local -a selection=()
     [[ -z "$AGENT" ]] || selection=(--agent "$AGENT")
     local -a utility_args=() utility_terminal=()
@@ -1459,7 +1482,7 @@ sessions_command() {
         utility_terminal=(-i)
         utility_args=(/opt/cx-session-tools/cx-session-menu.mjs)
     else
-        utility_args=(/opt/cx-session-tools/cx-sessions.mjs remove "$session_id" "${selection[@]}")
+        utility_args=(/opt/cx-session-tools/cx-sessions.mjs "$native_action" "$session_id" "${selection[@]}")
     fi
     docker run --rm "${utility_terminal[@]}" --user "$(id -u):$(id -g)" \
         --network none --read-only --cap-drop ALL --security-opt no-new-privileges=true \
@@ -1625,6 +1648,11 @@ main() {
     if [[ "${1:-}" == workflows ]]; then
         shift
         local operation="${1:-}" workflow_id="${2:-}" workflow_project="${3:-$PWD}"
+        if [[ "$operation" == remove ]]; then
+            check_data_home
+            shift
+            exec python3 -B "$CX_ROOT/bin/cx_delete.py" "$DATA_HOME" "$HOST_ENV_HOME" workflow "$@"
+        fi
         if [[ "$operation" == list || "$operation" == watch ]]; then
             shift
             local all=false json=false project="" argument store batch=""

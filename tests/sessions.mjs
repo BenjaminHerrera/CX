@@ -66,6 +66,21 @@ await check('Codex native deletion also removes exact index/history rows and pre
   assert.equal(fs.readFileSync(path.join(f.codexRoot,'history.jsonl'),'utf8'),JSON.stringify({session_id:other,text:id}));
   assert.deepEqual(client.calls.find(x=>x.method==='thread/delete').params,{threadId:id});assert.equal(client.closed,1);
 });
+await check('preflight lists descendant IDs without deleting archived history or queueing Claude',async()=>{
+  const f=fixture(),file=transcript(f,id,true),client=native(file);
+  const db=new DatabaseSync(path.join(f.codexRoot,'sqlite','state_5.sqlite'));
+  db.exec('CREATE TABLE thread_spawn_edges(parent_thread_id TEXT, child_thread_id TEXT)');
+  db.prepare('INSERT INTO thread_spawn_edges VALUES(?,?)').run(id,other);
+  db.close();
+  assert.deepEqual(await removeSession({...f,id,agent:'codex',createClient:client.createClient,checkOnly:true}),
+    {agent:'codex',ids:[id,other]});
+  assert.equal(client.calls.some(call=>call.method==='thread/delete'),false);
+  assert.ok(fs.existsSync(file));
+  const claude=claudeTranscript(f);
+  assert.deepEqual(await removeSession({...f,id,agent:'claude',checkOnly:true}),{agent:'claude',ids:[id]});
+  assert.ok(fs.existsSync(claude));
+  assert.deepEqual(pendingClaudeRemovals(f.claudeRoot),[]);
+});
 await check('archived Codex transcripts use native deletion too',async()=>{
   const f=fixture(),file=transcript(f,id,true),client=native(file);
   await removeSession({...f,id,agent:'codex',createClient:client.createClient});assert.equal(fs.existsSync(file),false);

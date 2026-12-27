@@ -2,6 +2,13 @@
 
 # 📜 Changelog
 
+<a id="unreleased"></a>
+
+## 🔄 Unreleased
+
+- Delete a conversation with its subagents and workflows, or remove one ended
+  workflow separately. CX asks before discarding unsaved work.
+
 <a id="252"></a>
 
 ## 🔄 2.5.2 — 2026-12-27

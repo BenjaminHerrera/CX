@@ -15,6 +15,7 @@ const rolloutId=file=>path.basename(file).match(rolloutName)?.[1].toLowerCase();
 function stat(file){
   let value;
   try{value=fs.lstatSync(file);}catch(error){if(error.code==='ENOENT')return null;throw error;}
+  if(value.uid!==process.getuid())throw new Error('Refusing foreign history owner');
   if(value.isSymbolicLink())throw new Error(`Refusing symlinked history: ${file}`);
   if(!value.isFile()&&!value.isDirectory())throw new Error(`Invalid history entry: ${file}`);
   return value;
@@ -88,7 +89,7 @@ function exactLookupGuards(root,ids,transcripts,guards){
     }
   }
 }
-function claudeSession(root,id,{defer=false}={}){
+function claudeSession(root,id,{defer=false,checkOnly=false}={}){
   if(!root)return null;
   directory(root);
   const live=path.join(root,'cx-live');
@@ -106,7 +107,7 @@ function claudeSession(root,id,{defer=false}={}){
         const tree=path.join(project,entry);files(tree);trees.push(tree);
       }
     }
-    if(writing)continue; // A live Claude may be replacing this shared index.
+    if(writing&&!checkOnly)continue; // A live Claude may be replacing this shared index.
     const index=path.join(project,'sessions-index.json');
     const value=stat(index);if(!value)continue;
     if(!value.isFile())throw new Error('Invalid Claude session index.');
@@ -184,7 +185,7 @@ async function codexSession(root,id,home,createClient){
   }catch(error){await client.close();throw error;}
 }
 
-export async function removeSession({id,agent,codexRoot,claudeRoot,codexHome,deferClaude=false,createClient=historyClient}){
+export async function removeSession({id,agent,codexRoot,claudeRoot,codexHome,deferClaude=false,checkOnly=false,createClient=historyClient}){
   if(!uuid.test(id))throw new Error('Use the full session UUID.');
   id=id.toLowerCase();
   if(agent&&!['codex','claude'].includes(agent))throw new Error('Invalid --agent.');
@@ -194,9 +195,10 @@ export async function removeSession({id,agent,codexRoot,claudeRoot,codexHome,def
   try{
     // Complete discovery and validation before deleting anything. A collision
     // across CLIs must never implicitly remove both conversations.
-    const claude=agent==='codex'?null:claudeSession(claudeRoot,id,{defer:deferClaude});
+    const claude=agent==='codex'?null:claudeSession(claudeRoot,id,{defer:deferClaude,checkOnly});
     codex=agent==='claude'?null:await codexSession(codexRoot,id,codexHome,createClient);
     if(codex&&claude)throw new Error('Session ID exists for both CLIs; specify --agent codex or --agent claude.');
+    if(checkOnly)return codex?{agent:'codex',ids:[...codex.ids]}:claude?{agent:'claude',ids:[id]}:null;
     if(!codex&&!claude)throw new Error(`Unknown session: ${id}`);
     const selected=codex||claude;
     workflowGuards.push(workflowSessions.mutation(codex?codexRoot:claudeRoot,codex?'codex':'claude',codex?[...codex.ids]:[id]));
@@ -283,8 +285,9 @@ async function main(){
   if(args[0]==='cleanup'&&args.length===1) {
     await cleanupClaudeRemovals(process.env.CX_SESSION_CLAUDE_HISTORY);return;
   }
-  if(args[0]!=='remove'||![2,4].includes(args.length)||(args.length===4&&args[2]!=='--agent'))throw new Error('Usage: cx sessions remove ID [--agent codex|claude]');
-  const agent=await removeSession({id:args[1],agent:args[3],codexRoot:process.env.CX_SESSION_CODEX_HISTORY,claudeRoot:process.env.CX_SESSION_CLAUDE_HISTORY,codexHome:process.env.CODEX_HOME,deferClaude:true});
+  if(!['check','remove'].includes(args[0])||![2,4].includes(args.length)||(args.length===4&&args[2]!=='--agent'))throw new Error('Usage: cx sessions remove ID [--agent codex|claude]');
+  const agent=await removeSession({checkOnly:args[0]==='check',id:args[1],agent:args[3],codexRoot:process.env.CX_SESSION_CODEX_HISTORY,claudeRoot:process.env.CX_SESSION_CLAUDE_HISTORY,codexHome:process.env.CODEX_HOME,deferClaude:true});
+  if(args[0]==='check'){console.log(JSON.stringify(agent));return;}
   if(agent==='claude'&&pendingClaudeRemovals(process.env.CX_SESSION_CLAUDE_HISTORY).includes(args[1].toLowerCase())) {
     console.log('Removed from CX. Claude disk cleanup is queued until all Claude assistants exit.');return;
   }

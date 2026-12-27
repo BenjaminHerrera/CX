@@ -1271,6 +1271,7 @@ class Bot:
         self.cdn = cdn
         self.user = None
         self.talks, self.cards, self.rows = {}, {}, []
+        self.deletions = {}
         self.details = collections.OrderedDict()
         self.view = dict(page=0, archived=False, query='')
         self.membership = {}
@@ -1442,8 +1443,11 @@ class Bot:
 
     # Commands on this computer
 
-    async def run(self, *arguments, stdin=None, timeout=120):
+    async def run(self, *arguments, stdin=None, timeout=120, starter=None):
         environment = {key: value for key, value in self.environment.items() if not key.startswith('CX_SESSION_')}
+        environment.pop('CX_DISCORD_STARTER', None)
+        if starter and UUID.fullmatch(starter):
+            environment['CX_DISCORD_STARTER'] = starter
         process = await asyncio.create_subprocess_exec(
             self.cx, *arguments, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, env=environment, start_new_session=True)
@@ -1460,7 +1464,8 @@ class Bot:
             return await self._history_locked(op, **values)
 
     async def _history_locked(self, op, **values):
-        code, output, errors = await self.run('sessions', 'menu-backend', stdin=(json.dumps(dict(values, op=op)) + '\n').encode())
+        backend = 'deletion-backend' if op in ('plan', 'remove') else 'menu-backend'
+        code, output, errors = await self.run('sessions', backend, timeout=600 if backend == 'deletion-backend' else 120, stdin=(json.dumps(dict(values, op=op)) + '\n').encode())
         try:
             answer = json.loads(output)
         except ValueError:
@@ -1583,6 +1588,7 @@ class Bot:
                 item['workflow'] = '🤖 ' + text.plain(redact(workflow['task'], self.secrets), 48)
             account = record.get('account') if record.get('project') == path else None
             rows.append(dict(item, titled=titled, path=path, account=account))
+        await self.removed_items()
         self.membership = membership
         self.rows, self.hidden, self.listed = rows, hidden, time.time()
         for channel, record in list(self.store.state['channels'].items()):
@@ -2951,35 +2957,86 @@ class Bot:
         await self.remove_channel(channel)
         await self.refresh()
 
+    async def removed_items(self):
+        # Only explicit host receipts authorize removal. A failed list is never evidence.
+        for file in self.store.root.glob('deleted-*'):
+            kind, _, identity = file.name.removeprefix('deleted-').partition('-')
+            if not UUID.fullmatch(identity) or not file.is_file() or file.is_symlink() or file.stat().st_uid != os.getuid():
+                continue
+            if kind == 'workflow':
+                cards = self.store.state['workflows']
+                card = cards.get(identity)
+                if card and card.get('message'):
+                    try:
+                        await self.rest.request('DELETE', f"/channels/{card['channel']}/messages/{card['message']}")
+                    except DiscordError as error:
+                        if error.status != 404:
+                            raise
+                cards.pop(identity, None)
+                self.store.save()
+            elif kind in AGENTS:
+                channel = self.channel_of(dict(agent=kind, id=identity))
+                if channel and channel in self.talks and self.talks[channel].busy:
+                    continue
+                if channel:
+                    await self.remove_channel(channel)
+            file.unlink(missing_ok=True)
+
     async def on_delete(self, act, value):
         item = self.find(value)
-        await act.reply(f'🗑️ **Delete “{text.escape(item["name"])}” for good?**\nThis removes it from CX and from {AGENTS[item["agent"]]}, not only from Discord.',
-                        [row(button('Delete for good', 'erase:' + value, 4), button('Keep it', 'keep:'))])
+        await act.defer()
+        plan = await self.history('plan', agent=item['agent'], id=item['id'])
+        if plan['running']:
+            wid = plan['running'][0]['id']
+            await act.reply(f'Workflow {wid} is running. Verify cancellation before deleting.',
+                            [row(button('Cancel workflow', 'flow:cancel:' + wid, 4), button('Keep it', 'keep:'))])
+            return
+        self.deletions[value] = (plan, 0)
+        if len(self.deletions) > 64:
+            self.deletions.pop(next(iter(self.deletions)))
+        name = text.escape(redact(item['name'], self.secrets))
+        chats, runs = len(plan['conversations']), len(plan['workflows'])
+        counts = f"{chats} conversation{'s' if chats != 1 else ''} and {runs} workflow{'s' if runs != 1 else ''}"
+        details = '\n'.join(plan['workflows'] + plan['warnings'])
+        await act.reply(f'🗑️ **Delete “{name}” for good?**\nThis removes {counts} from CX.\n{details}',
+                        [row(button('Delete for good', 'erase:' + value, 4), button('Keep it', 'keep:' + value))])
 
-    async def on_keep(self, act, _value):
+    async def on_keep(self, act, value):
+        self.deletions.pop(value, None)
         await act.update('Kept.')
 
-    async def on_erase(self, act, value):
+    async def on_discard(self, act, value):
+        index, _, key = value.partition(':')
+        if key not in self.deletions or str(self.deletions[key][1]) != index:
+            raise DriverError('Review the deletion again')
+        await self.on_erase(act, key, True)
+
+    async def on_erase(self, act, value, discard=False):
         item = self.find(value)
         channel = self.channel_of(item)
         talk = self.talks.get(channel) if channel else None
         if talk and talk.busy:
             raise DriverError('The assistant is still working. Stop it first')
-        if ConversationFile(self.data_home, item['agent'], item['id']).locked() and not (talk and talk.lock):
-            raise DriverError('This conversation is open on your computer. Close it there first')
+        if ConversationFile(self.data_home, item['agent'], item['id']).locked():
+            raise DriverError('This conversation is open on your computer or in Discord. Close it first')
+        if value not in self.deletions:
+            raise DriverError('Review the deletion again')
+        plan, index = self.deletions[value]
+        if index and not discard:
+            raise DriverError('Review the unsaved work first')
+        if index < len(plan['unsaved']):
+            self.deletions[value] = plan, index+1
+            await act.update('Discard unsaved ' + plan['unsaved'][index] + '? Keeping it cancels the whole deletion.',
+                             [row(button('Discard', f'discard:{index+1}:' + value, 4), button('Keep it', 'keep:' + value))])
+            return
+        self.deletions.pop(value)
         await act.defer()
-        if channel:
-            await self.remove_channel(channel)
-        await self.history('remove', agent=item['agent'], id=item['id'])
-        path = ConversationFile(self.data_home, item['agent'], item['id']).path
-        for copy in path.parent.glob(path.stem + '.*.scratch'):
-            copy.unlink(missing_ok=True)
-        for extension in ('.handoff', '.park', '.parked'):
-            path.with_suffix(extension).unlink(missing_ok=True)
+        await self.history('remove', agent=item['agent'], id=item['id'], plan=plan)
+        await self.removed_items()
         gone = self.current(item)
         self.rows = [other for other in self.rows if other is not gone]
         self.menu_changed()
-        await act.reply('🗑️ Deleted.')
+        await act.reply('🗑️ Deleted. ' + ' '.join(plan['warnings']))
 
     async def on_remove(self, act, channel):
         talk = self.talks.get(channel)
@@ -3360,7 +3417,7 @@ class Bot:
     async def start_workflow(self, act, record, issue):
         await act.defer()
         code, output, errors = await self.run('workflows', 'issue', str(issue), '--project', record['project'], '--cli', record['agent'],
-                                              '--account', record['account'], '--authorize', '--background', timeout=180)
+                                              '--account', record['account'], '--authorize', '--background', timeout=180, starter=record.get('id'))
         if code:
             raise DriverError(shorten((errors.strip() or output.strip()).split('\n')[-1].removeprefix('cx: '), 500) or 'The workflow did not start')
         found = re.search(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', output)
@@ -3381,6 +3438,7 @@ class Bot:
                     found = value.get('workflows', []) if isinstance(value, dict) else value
                     items += [dict(item, path=project['path']) for item in found if isinstance(item, dict) and item.get('id')]
         self.workflows = items
+        await self.removed_items()
         cards = self.store.state['workflows']
         for item in items:
             card = cards.get(item['id'])

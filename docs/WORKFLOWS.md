@@ -512,8 +512,24 @@ After a cancelled or failed run, everything stays for you to inspect:
 - To remove the worktree, run this inside a CX session of the project:
   `git -C /workspace/main worktree remove /cx-env/workflows/ID/worktree`.
 
-CX keeps the records of every workflow, in `workflows/` below the path that
-`cx env which` shows.
+To delete a completed, cancelled or failed workflow permanently, run
+`cx workflows remove ID` with its full ID or press **d** on its Sessions row.
+This removes its conversations, saved artifacts, stopped container, worktree,
+local `cx-workflow/ID` branch and records. It leaves the starting conversation
+alone and works even if that conversation is gone. GitHub stays unchanged.
+
+Review the [confirmation options](SESSIONS.md#rename-or-delete). Each changed
+checkout and each branch without evidence of a saved copy needs separate
+consent. A confirmed workflow push or merge, a remote-tracking branch or the
+current project branch can establish that a commit is saved.
+
+If the workflow is active, use `cx workflows cancel ID` and verify that it
+ended. Reconcile any interrupted action or pending GitHub write before using
+`cx workflows recover ID --reconciled`. Restore Docker or fix unreadable
+records or Git metadata before retrying. A missing container is fine. If a
+project is unavailable, CX reports Git entries it cannot remove. Inspect
+those entries when you regain access. After an interruption, check the
+remaining resources and repeat the same deletion from the remaining row.
 
 <a id="more-detail"></a>
 

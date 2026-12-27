@@ -109,7 +109,22 @@ for open live integration gates; fixtures do not prove live terminal or site par
 
 ## 🔄 Session Data Flow
 
-`cx sessions remove ID` starts a separate, network-disabled Node utility in the
+Sessions, `cx sessions remove ID`, `cx workflows remove ID` and the Discord
+menu share the host planner in `bin/cx_delete.py`. It checks native descendants
+and joins exact `startingSession` IDs to CX workflow records. The host binds
+project paths to the data home and environment store by context hash. The
+brief supplies only the path within a known mount.
+
+The planner checks the full selection before releasing ownership. Live
+processes, locks, running services, uncertain writes or inspection failures
+block cleanup. An absent project leaves its Git entries for later inspection.
+For each ended workflow CX removes its own claims and chats, exact Git
+registration and verified local ref, stopped container and records. It retains
+`state.json` until the other records are gone and the display row until last.
+The main conversation goes last overall. Users can inspect and resume partial
+cleanup from the remaining row. The bot consumes exact-ID deletion notices.
+
+For conversation history CX starts a separate, network-disabled Node utility in the
 existing image. The host mounts `cx-sessions.mjs` and its app-server client
 read-only, alongside only the requested CLI histories; no profiles or project
 directories are exposed. Codex uses a temporary empty home linked to shared

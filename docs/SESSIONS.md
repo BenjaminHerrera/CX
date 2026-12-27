@@ -167,6 +167,21 @@ cx sessions remove SESSION_ID
 cx sessions remove SESSION_ID --agent claude     # if both assistants use this ID
 ```
 
+Deleting a main conversation also removes its subagents and the workflows
+started from any of them, including batch members and archived workflow chats.
+CX shows the counts and workflow IDs first. To keep the conversation, press
+**d** on a workflow or its coordinator row instead.
+
+The terminal asks for confirmation. Without a terminal, a conversation with
+no workflows can still be removed directly. If workflows are involved, review
+the list first and add `--yes`. Each changed worktree and each branch with
+unsaved commits needs its own `--discard ITEM` using the exact item CX prints.
+Keeping even one cancels the entire deletion.
+
+Close open chats first. Cancel a running workflow, wait for it to end and
+check any unknown outcome before [recovery](WORKFLOWS.md#clean-up).
+If cleanup stops, inspect the remaining row and repeat the deletion.
+
 `cx accounts remove NAME` removes an account and keeps its conversations. See
 [Remove an Account](ACCOUNTS.md#remove-an-account).
 

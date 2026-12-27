@@ -1685,6 +1685,32 @@ class Menu(Case):
         await asyncio.sleep(.2)
         self.assertEqual(json.loads((self.home / 'rows.json').read_text())[0]['name'], 'Third Title: Final!')
 
+    async def test_deleting_a_tree_requires_each_discard_and_offers_cancellation(self):
+        self.rows(dict(id=self.ONE, name='Plan'))
+        self.known(self.ONE).release()
+        bot = await self.begin()
+        menu, value = bot.store.state['menu'], 'claude:' + self.ONE
+        await self.until(lambda: bot.rows)
+        plan = dict(conversations=[['claude', self.ONE]], workflows=[self.TWO], warnings=[],
+                    running=[dict(id=self.TWO)], unsaved=['worktree:'+self.TWO, 'branch:'+self.TWO])
+        fixture = self.home/'deletion.json'
+        fixture.write_text(json.dumps(plan))
+        asked = self.discord.press(menu, 'delete:'+value)
+        reply = await self.until(lambda: self.discord.followups.get('t'+asked))
+        self.assertIn('flow:cancel:'+self.TWO, str(reply))
+        plan['running'] = []
+        fixture.write_text(json.dumps(plan))
+        asked = self.discord.press(menu, 'delete:'+value)
+        reply = await self.until(lambda: self.discord.followups.get('t'+asked))
+        self.assertIn(self.TWO, str(reply))
+        for i, button in enumerate(['erase:', 'discard:1:']):
+            asked = self.discord.press(menu, button+value)
+            reply = await self.until(lambda: self.answer(asked))
+            self.assertIn(plan['unsaved'][i], str(reply))
+        asked = self.discord.press(menu, 'keep:'+value)
+        await self.until(lambda: self.answer(asked))
+        self.assertFalse(any(item['op'] == 'remove' for item in self.lines('history')))
+
     async def test_archive_restore_and_delete(self):
         self.rows(dict(id=self.ONE, name='Untitled Session [11111111]', created=1798228952))
         self.known(self.ONE).release()
@@ -1704,7 +1730,9 @@ class Menu(Case):
         self.discord.press(menu, 'restore:' + value)
         await self.until(lambda: not json.loads((self.home / 'rows.json').read_text())[0]['archived'])
         asked = self.discord.press(menu, 'delete:' + value)
-        self.assertIn('for good', (await self.until(lambda: self.answer(asked)))['data']['content'])
+        confirmation = (await self.until(lambda: self.discord.followups.get('t'+asked)))[0]
+        self.assertIn('for good', confirmation['content'])
+        self.assertIn('1 conversation and 0 workflows', confirmation['content'])
         held = self.known(self.ONE)
         refused = self.discord.press(menu, 'erase:' + value)
         self.assertIn('open on your computer', (await self.until(lambda: self.answer(refused)))['data']['content'])
@@ -3875,6 +3903,13 @@ else:
         # The conversation that asked for it gets one message, and the card stays quiet.
         self.assertEqual(sum('Finished' in t for t in self.discord.texts(channel)), 1)
         self.assertEqual(sum('Finished' in t for t in self.discord.texts(board)), 0)
+        receipt = bot.store.root/('deleted-workflow-'+identity)
+        receipt.touch()
+        await bot.removed_items()
+        self.assertFalse(receipt.exists())
+        self.assertNotIn(identity, bot.store.state['workflows'])
+        self.assertNotIn(card, self.discord.messages[board])
+        self.assertIn(channel, self.discord.channels)
 
     async def test_many_workflows_leave_the_menu_alone(self):
         self.rows(dict(id=self.ONE, name='Plan'))

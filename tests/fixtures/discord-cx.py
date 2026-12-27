@@ -44,8 +44,12 @@ if arguments[:2] == ['workflows', 'list']:
     sys.exit()
 if arguments[:1] == ['workflows']:
     record('workflow-commands', arguments); print(json.dumps(dict(id='aaaaaaaa-0000-4000-8000-000000000001', started=True))); sys.exit()
-if arguments[:2] == ['sessions', 'menu-backend']:
+if arguments[:2] in (['sessions', 'menu-backend'], ['sessions', 'deletion-backend']):
     request = json.loads(sys.stdin.readline()); record('history', request)
+    if request['op'] == 'plan':
+        if os.path.exists(os.path.join(home, 'deletion.json')):
+            print(open(os.path.join(home, 'deletion.json')).read()); sys.exit()
+        print(json.dumps(dict(conversations=[[request['agent'], request['id']]], workflows=[], running=[], warnings=[], unsaved=[]))); sys.exit()
     if request['op'] == 'list':
         print(json.dumps(dict(rows=rows()))); sys.exit()
     if request['op'] == 'messages':
