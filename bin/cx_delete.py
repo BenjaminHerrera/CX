@@ -698,9 +698,10 @@ def cleanup_records(item):
 def companions(home, key):
     path = ConversationFile(home, *key).path
     exists(path.parent)
-    for file in [home/'history'/key[0]/'cx-names'/(key[1]+'.json'),
-                 *(path.with_suffix(ext) for ext in ('.handoff', '.park', '.parked')),
-                 *path.parent.glob(path.stem+'.*.scratch'), path, path.with_suffix('.deleting')]:
+    # A start that was killed can leave more files, such as a scratch copy
+    # with the suffix .restore. The two that make a retry possible go last.
+    files = sorted(path.parent.glob(path.stem+'.*'), key=lambda file: (file.suffix == '.deleting', file == path))
+    for file in [home/'history'/key[0]/'cx-names'/(key[1]+'.json'), *files]:
         if exists(file):
             require(file.is_file(), 'Unsafe conversation metadata')
             yield file
