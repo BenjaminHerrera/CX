@@ -4,7 +4,7 @@ import {tmpdir} from 'node:os';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import {execFileSync,spawnSync} from 'node:child_process';
+import {execFileSync,spawn,spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
@@ -704,6 +704,10 @@ check('managed Claude exec holds a writer lease and deletion gates refuse new wr
   assert.deepEqual(fs.readdirSync(live),[]);
   const failed=run(pair('claude','work','exec','fixture'),{CX_TEST_EXIT:'29'});assert.equal(failed.status,29);assert.deepEqual(fs.readdirSync(live),[]);
   fs.mkdirSync(lock);clear();
+  spawn('sh',['-c','sleep 1; rmdir "$1"','sh',lock],{stdio:'ignore'});
+  ok(pair('claude','work','exec','fixture'));assert.equal(fs.existsSync(lock),false);
+  assert.ok(calls().some(x=>x[0]==='run'),'a short cleanup only delays the start');
+  fs.mkdirSync(lock);clear();
   try {
     const refused=run(pair('claude','work','exec','fixture'));assert.notEqual(refused.status,0);assert.match(refused.stderr,/deletion is in progress/);
     assert.equal(calls().some(x=>x[0]==='run'),false);assert.deepEqual(fs.readdirSync(live),[]);
@@ -989,6 +993,26 @@ check('launch notes survive a signal and never stop a session',()=>{
   const [note]=launches().map(name=>JSON.parse(fs.readFileSync(path.join(data,'conversations',name),'utf8')));  // but the time is noted.
   assert.deepEqual([note.agent,note.project,note.account],['claude',quoted,'work']);
   assert.ok(note.started<=note.ended&&note.ended-note.started<60);
+});
+check('Claude adds a session-only Discord plugin alongside native settings and plugins',()=>{
+  const folder=path.join(data,'discord'),config=path.join(folder,'config.json');
+  fs.mkdirSync(folder,{recursive:true,mode:0o700});
+  const settings=path.join(project,'hooks.json'),before='{"hooks":{"PreToolUse":[]}}';
+  fs.writeFileSync(settings,before);
+  const args=['--settings',settings,'--setting-sources','project','--plugin-dir','user-plugin'];
+  const command=pair('claude','work',...args);
+  ok(command);assert.ok(!last().includes('/cx-questions'));
+  fs.writeFileSync(config,'{"guild":"123","owner":"456","application":"789"}',{mode:0o600});
+  try {
+    ok(command);assert.ok(last().includes('/cx-questions')); // Configured, bot stopped.
+    const result=spawnSync('flock',[path.join(folder,'service.lock'),'bash',launcher,...command],{cwd:project,env,encoding:'utf8'});
+    assert.equal(result.status,0,result.stderr);
+    const docker=last(),mount=docker.find(arg=>arg.endsWith(',dst=/cx-questions'));
+    assert.deepEqual(docker.slice(docker.indexOf('--cx-session')+1),['--plugin-dir','/cx-questions',...args]);
+    assert.ok(!fs.existsSync(mount.split('src=')[1].split(',')[0]));
+    assert.equal(fs.readFileSync(settings,'utf8'),before);
+    ok([...command,'--print','task']);assert.ok(!last().includes('/cx-questions'));
+  } finally {fs.unlinkSync(settings);fs.unlinkSync(config);}
 });
 check('the handoff archive restores privately into noexec tmpfs and is removed on exit',()=>{
   const id='11111111-1234-4123-8123-111111111111';

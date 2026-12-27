@@ -40,11 +40,13 @@ Your projects, accounts, conversations and environments stay where they are.
 - **The image has to be rebuilt.** `./install.sh` does this. If you use
   `./install.sh --no-build`, run `cx --build` afterwards.
 - **Restart the Discord bot and open terminals.** Run `cx discord stop`, then
-  `cx discord start`. A bot that keeps running uses the old version. From this
-  release on, CX reminds you.
+  `cx discord start`. A bot that keeps running uses the old version, and
+  conversations can lose their SSH connection when you
+  [switch to your phone](DISCORD.md#switch-between-phone-and-computer). From this
+  release on, the installer, `cx discord status` and the menu remind you.
 - **Deleting a conversation can delete more than before.** The issue workflows that
   you started from it go too. CX lists them and asks first. See
-  [Delete a Conversation](SESSIONS.md).
+  [Sessions](SESSIONS.md).
 - **Issue workflows keep the version that they started with.** Let running ones
   finish before you upgrade, or [start them again](WORKFLOWS.md#start-over-after-an-upgrade).
 

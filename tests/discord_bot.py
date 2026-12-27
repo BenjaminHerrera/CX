@@ -3,6 +3,7 @@ import asyncio
 import base64
 import contextlib
 import faulthandler
+import fcntl
 import hashlib
 import json
 import os
@@ -1112,6 +1113,9 @@ class Menu(Case):
         self.assertEqual([row['name'] for row in bot.visible()], ['My launch'] * 2)
         self.assertIn('2 workflow conversations hidden', bot.menu()['embeds'][0]['footer']['text'])
         self.assertIn('Show workflows', str(bot.menu()))
+        self.assertIn('2 hidden by workflow project conflicts', str(bot.menu()))
+        self.assertIn('2 hidden by workflow project conflicts', str(bot.status()['reasons']))
+        self.assertIn('2 workflow conversations hidden', str(bot.status()['reasons']))
         self.discord.press(menu, 'menu:workflows')
         await self.until(lambda: len(bot.visible()) == 4)
         self.assertIn('🤖 Issue #42', str(bot.menu()))
@@ -1262,6 +1266,8 @@ class Menu(Case):
             records.append(dict(agent=agent, id=other, name='My reviewer'))
         self.rows(*records)
         await bot.refresh()
+        self.assertIn('2 hidden for unverified workflow projects', str(bot.menu()))
+        self.assertIn('2 hidden for unverified workflow projects', str(bot.status()['reasons']))
         self.assertEqual(len(bot.membership), 4)
         self.assertEqual([item['name'] for item in bot.visible()], ['My reviewer'] * 2)
 
@@ -1388,6 +1394,21 @@ class Menu(Case):
                 self.assertEqual(self.discord.channels[channel]['topic'].splitlines()[0], 'New ' + agent)
                 self.assertEqual(sum('Saved reply' in t for t in self.discord.texts(channel)), 1)
 
+    async def test_internal_sessions_and_outdated_bot(self):
+        self.rows(dict(id=self.ONE, name='Private agent', internal=True))
+        bot = await self.begin()
+        await self.until(lambda: bot.listed)
+        self.assertIn('1 hidden as internal', str(bot.status()['reasons']))
+        self.assertIn('F2 in Sessions', str(bot.status()['reasons']))
+        self.assertIn('1 hidden as internal', str(bot.menu()))
+        self.assertIn('F2 in Sessions', str(bot.menu()))
+        self.assertNotIn('Private agent', str(bot.menu()))
+        self.assertNotIn('Bot outdated', str(bot.menu()))
+        bot.outdated = lambda: True
+        self.assertIn('Bot outdated', str(bot.menu()))
+        bot.outdated = lambda: False
+        self.assertNotIn('Bot outdated', str(bot.menu()))
+
     async def test_revive_hides_other_projects_and_loads_history(self):
         self.rows(dict(id=self.ONE, name='Old Plan'), dict(id=self.TWO, name='Private Things'), dict(id=str(uuid.uuid4()), name='Unknown Place'))
         self.known(self.ONE).release()
@@ -1399,7 +1420,12 @@ class Menu(Case):
         shown = json.dumps(self.discord.messages[menu])
         self.assertNotIn('Private Things', shown)
         self.assertNotIn('Unknown Place', shown)
-        self.assertIn('2 from other projects are hidden', shown)
+        self.assertNotIn(str(self.home / 'other'), shown)
+        self.assertIn('1 hidden in unadded projects', shown)
+        self.assertIn('cx discord add PROJECT', shown)
+        self.assertIn('1 hidden with unknown project', shown)
+        self.assertIn('open once from Sessions', shown)
+        self.assertEqual(bot.status()['unadded'], {str(self.home / 'other'): 1})
         self.discord.press(menu, 'menu:open', ['claude:' + self.ONE])
         channel = await self.until(lambda: next(iter(bot.store.state['channels']), None))
         await self.until(lambda: any('message 29' in t for t in self.discord.texts(channel)))
@@ -3012,6 +3038,172 @@ else:
         for i in range(21):
             self.assertEqual(words.count(f'prompt {i}.'), 1)
 
+    async def test_claude_reports_join_history_by_tool_id(self):
+        bot = await self.begin()
+        channel, path, _ = await self.computer_channel(bot, 'claude', self.ONE)
+        pid, start = self.launch(conversation=self.ONE)
+        root = self.data / 'conversations' / f'questions-{pid}-{start}'
+        module.claude.prepare(root)
+        hooks = json.loads((root / 'hooks/hooks.json').read_text())['hooks']
+
+        def question(call):
+            return dict(questions=[dict(question=f'Choose {call}? {SECRET}')])
+
+        def report(call, event='PreToolUse'):
+            spec = hooks[event][0]
+            self.assertEqual(spec['matcher'], 'AskUserQuestion')
+            hook = spec['hooks'][0]
+            self.assertTrue(hook['async'])
+            payload = dict(session_id=self.ONE, tool_name='AskUserQuestion', tool_use_id=call,
+                           hook_event_name=event, tool_input=dict(question(call), answers={'choice': 'excluded'}))
+            result = subprocess.run(['sh', '-c', hook['command']], text=True, capture_output=True, timeout=3,
+                                    env=dict(os.environ, CLAUDE_PLUGIN_ROOT=str(root)), input=json.dumps(payload))
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, '', ''))
+
+        def history(call, answer=False):
+            with path.open('a') as stream:
+                if answer:
+                    stream.write(self.claude_record('answer-' + call, [dict(type='tool_result', tool_use_id=call)]))
+                else:
+                    block = dict(type='tool_use', name='AskUserQuestion', id=call, input=question(call))
+                    stream.write(self.claude_record(call, [block], 'assistant', 'tool_use'))
+
+        report('first')
+        file, = root.glob('*.json')
+        self.assertEqual(file.stat().st_mode & 0o777, 0o600)
+        self.assertLessEqual(file.stat().st_size, module.claude.LIMIT)
+        self.assertNotIn('excluded', file.read_text())
+        await self.poll_computer(bot)
+        self.assertIn('Choose first?', str(self.discord.texts(channel)))
+        self.assertNotIn('Choose first?', (self.data / 'discord/state.json').read_text())
+        self.rows(dict(id=self.ONE, name='Desk'))
+        await self.end(bot, crash=True)
+        bot = await self.begin()
+        await self.until(lambda: bot.rows and channel in bot.catching and not bot.catching[channel].locked())
+        await self.poll_computer(bot)
+        report('first', 'PostToolUse')
+        self.assertNotIn('Choose', file.read_text())
+        history('first')
+        history('first', True)
+        history('second')
+        await self.poll_computer(bot)
+        report('second')
+        await self.poll_computer(bot)
+        history('second', True)
+        history('third')
+        history('third', True)
+        await self.poll_computer(bot)
+        await self.end(bot, crash=True)
+        report('third')  # Late hook after a previously consumed history answer.
+        bot = await self.begin()
+        await self.until(lambda: bot.rows and channel in bot.catching and not bot.catching[channel].locked())
+        report('fourth', 'PostToolUse')
+        report('fourth')
+        history('fourth')
+        report('fifth')
+        await self.poll_computer(bot)
+        history('fifth')
+        await self.poll_computer(bot)
+        messages = str(self.discord.texts(channel))
+        self.assertNotIn(SECRET, messages)
+        for call in ('first', 'second', 'fifth'):
+            self.assertEqual(messages.count(f'Choose {call}?'), 1)
+        self.assertNotIn('Choose third?', messages)
+        self.assertNotIn('Choose fourth?', messages)
+        self.assertNotIn('Choose third?', ''.join(f.read_text() for f in root.glob('*.json')))
+        module.claude.changes(self.data, lambda pid: None)  # A killed launcher cannot run its exit trap.
+        self.assertFalse(root.exists())
+
+    async def test_claude_question_survives_channel_removal(self):
+        bot = await self.begin()
+        channel, path, _ = await self.computer_channel(bot, 'claude', self.ONE)
+
+        def ask(call):
+            block = dict(type='tool_use', name='AskUserQuestion', id=call,
+                         input=dict(questions=[dict(question='Ready?')]))
+            return self.claude_record(call, [block], 'assistant', 'tool_use')
+
+        path.write_text(ask('first'))
+        await self.poll_computer(bot)
+        self.assertEqual(str(self.discord.texts(channel)).count('Ready?'), 1)
+        await bot.on_remove(mock.AsyncMock(), channel)
+        await self.end(bot, crash=True)
+        bot = await self.begin()
+        channel, _ = await bot.open_channel('claude', str(self.project), 'work', identity=self.ONE)
+        await self.poll_computer(bot)
+        self.assertNotIn('Ready?', str(self.discord.texts(channel)))
+        with path.open('a') as stream:
+            stream.write(self.claude_record('answer', [dict(type='tool_result', tool_use_id='first')]))
+            stream.write(ask('second'))
+        await self.poll_computer(bot)
+        self.assertEqual(str(self.discord.texts(channel)).count('Ready?'), 1)
+
+    async def test_terminal_reports_while_bot_is_stopped(self):
+        bot = await self.begin()
+        channel, _ = await bot.open_channel('claude', str(self.project), 'work', identity=self.ONE)
+        self.rows(dict(id=self.ONE, name='Desk'))
+        await self.end(bot, crash=True)
+
+        # The terminal and its hook start before the bot. There is no history yet.
+        self.known(self.ONE).release()
+        pid, start = self.launch()
+        root = self.data / 'conversations' / f'questions-{pid}-{start}'
+        module.claude.prepare(root)
+        event = dict(session_id=self.ONE, tool_name='AskUserQuestion', hook_event_name='PreToolUse')
+        module.claude.report(root, dict(event, tool_use_id='waiting',
+                                        tool_input=dict(questions=[dict(question='Which OS?'), dict(question='Which CPU?')])))
+        module.claude.report(root, dict(event, tool_use_id='done', tool_input=dict(questions=[dict(question='Too late?')])))
+        module.claude.report(root, dict(event, tool_use_id='done', hook_event_name='PostToolUse'))
+        bot = await self.begin()
+        await self.until(lambda: self.find(channel, 'Which CPU?'))
+        await self.poll_computer(bot)
+        messages = str(self.discord.texts(channel))
+        for question in ('Which OS?', 'Which CPU?'):
+            self.assertEqual(messages.count(question), 1)
+        self.assertNotIn('Too late?', messages)
+
+    async def test_claude_question_after_resume_in_an_identified_terminal(self):
+        bot = await self.begin()
+        channel, _ = await bot.open_channel('claude', str(self.project), 'work', identity=self.ONE)
+        self.known(self.ONE).release()
+        pid, start = self.launch(conversation=self.TWO)
+        root = self.data / 'conversations' / f'questions-{pid}-{start}'
+        module.claude.prepare(root)
+        event = dict(tool_name='AskUserQuestion', hook_event_name='PreToolUse', tool_use_id='waiting',
+                     tool_input=dict(questions=[dict(question='Resume here?')]))
+        module.claude.report(root, dict(event, session_id=self.TWO))
+        await self.poll_computer(bot)
+        self.assertFalse(self.find(channel, 'Resume here?'))
+        # /resume changes the hook session ID without changing the launch note.
+        module.claude.report(root, dict(event, session_id=self.ONE))
+        await self.poll_computer(bot)
+        await self.poll_computer(bot)
+        self.assertEqual(str(self.discord.texts(channel)).count('Resume here?'), 1)
+
+    async def test_hook_answer_during_discord_retry(self):
+        bot = await self.begin()
+        channel, _, _ = await self.computer_channel(bot, 'claude', self.ONE)
+        pid, start = self.launch(conversation=self.ONE)
+        root = self.data / 'conversations' / f'questions-{pid}-{start}'
+        module.claude.prepare(root)
+        event = dict(session_id=self.ONE, tool_name='AskUserQuestion', tool_use_id='waiting',
+                     tool_input=dict(questions=[dict(question='Already answered?')]))
+        module.claude.report(root, dict(event, hook_event_name='PreToolUse'))
+        request, attempts = bot.rest.request, []
+
+        async def interrupted(method, path, body=None, **options):
+            if 'Already answered?' in str(body) and not attempts:
+                attempts.append(body['nonce'])
+                module.claude.report(root, dict(event, hook_event_name='PostToolUse'))
+                raise ConnectionError('interrupted')
+            return await request(method, path, body, **options)
+
+        with mock.patch.object(bot.rest, 'request', interrupted):
+            await self.poll_computer(bot)
+        self.assertTrue(attempts)
+        self.assertNotIn('Already answered?', str(self.discord.texts(channel)))
+        self.assertNotIn('copies', bot.store.state['channels'][channel])
+
     async def test_question_completion_and_answer_during_outage(self):
         bot = await self.begin()
         channel, path, _ = await self.computer_channel(bot, 'claude', self.ONE)
@@ -4062,6 +4254,44 @@ class Commands(Case):
         os.close(main)
         return await asyncio.wait_for(process.wait(), 10), shown.decode('utf-8', 'replace')
 
+    async def test_legacy_status_prefers_startup_version(self):
+        root = self.data / 'discord'
+        root.mkdir()
+        (root / 'service.log').write_text('cx 1.2.3 bot starts with 1 project(s)\n')
+
+        async def legacy(reader, writer):
+            await reader.readline()
+            state = dict(connected=True, ready=True, channels=0, working=0, projects=[], pid=123,
+                         version='9.9.9', conversations=0, hidden=0)
+            writer.write(json.dumps(state).encode() + b'\n')
+            await writer.drain()
+            writer.close()
+
+        descriptor = os.open(root, os.O_DIRECTORY)
+        try:
+            async with await asyncio.start_unix_server(legacy, f'/proc/self/fd/{descriptor}/control.sock'):
+                code, shown = await self.cx('status')
+                self.assertEqual(code, 0, shown)
+                self.assertIn('running cx 1.2.3, build unknown', shown)
+                self.assertIn('Installed cx 9.9.9', shown)
+                self.assertIn('cx discord stop followed by cx discord start', shown)
+        finally:
+            os.close(descriptor)
+
+    async def test_legacy_install_warning_is_local_and_nonblocking(self):
+        root = self.data / 'discord'
+        root.mkdir()
+        (root / 'service.log').write_text('cx 1.2.3 bot starts with 1 project(s)\n')
+        with (root / 'service.lock').open('w') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            result = await asyncio.to_thread(subprocess.run, ['bash', ROOT / 'install.sh', '--no-build'],
+                                             env=dict(self.environment, CX_DATA_HOME=str(self.data)),
+                                             capture_output=True, timeout=10, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('running cx 1.2.3', result.stdout)
+            self.assertTrue(result.stdout.strip().endswith('cx discord stop followed by cx discord start.'))
+        self.assertEqual(await self.cx('install_check'), (0, ''))
+
     async def test_setup_and_service(self):
         self.assertIn('Run: cx discord setup', (await self.cx('start'))[1])
         self.discord.permissions = 1 << 10
@@ -4084,13 +4314,35 @@ class Commands(Case):
         self.assertEqual((config['guild'], config['owner'], config['unknown'], config['projects'][0]['path']), (GUILD, OWNER, False, str(self.project)))
         self.assertEqual({oct(p.stat().st_mode & 0o777) for p in (self.token, self.data / 'discord' / 'config.json')}, {'0o600'})
 
+        self.rows(dict(id=self.ONE, name='Private Title'), dict(id=self.TWO, name='Unknown Title'))
+        self.known(self.ONE, self.home / 'unadded folder').release()
         code, shown = await self.cx('start')
         self.assertEqual((code, 'is running' in shown), (0, True), shown)
+        await self.until(lambda: 'unadded projects' in str(self.discord.messages))
+        self.assertNotIn('Private Title', str(self.discord.messages))
+        self.assertNotIn('unadded folder', str(self.discord.messages))
         self.assertIn('already running', (await self.cx('start'))[1])
         self.assertIn('already runs', (await self.cx('run'))[1])
         code, shown = await self.cx('status')
         self.assertEqual(code, 0)
         self.assertRegex(shown, r'Connected \(cx 9\.9\.9, process \d+\)')
+        self.assertNotIn('outdated', shown)
+        self.assertIn('cx discord add PROJECT', shown)
+        self.assertIn(str(self.home / 'unadded folder'), shown)
+        self.assertIn('open once from Sessions', shown)
+        self.assertEqual(await self.cx('install_check'), (0, ''))
+        program = self.home / 'program'
+        for source, change, expected in ((program / 'VERSION', '10.0.0', '10.0.0'),
+                                         (program / 'bin/cx_discord_text.py', '# different build', '9.9.9')):
+            before = source.read_text()
+            source.write_text(change if source.name == 'VERSION' else before + '\n' + change)
+            for command in ('status', 'install_check'):
+                code, warning = await self.cx(command)
+                self.assertEqual(code, 0)
+                self.assertIn('running cx 9.9.9', warning)
+                self.assertIn('Installed cx ' + expected, warning)
+                self.assertIn('cx discord stop followed by cx discord start', warning)
+            source.write_text(before)
         pid = int(shown.split('process ')[1].split(')')[0])
         for part in ('cmdline', 'environ'):
             self.assertNotIn(TOKEN.encode(), Path(f'/proc/{pid}/{part}').read_bytes())
@@ -4122,6 +4374,8 @@ class Commands(Case):
         await launch('accounts', 'add', '--agent', 'claude', '--account', 'work', '--auth', 'subscription')
         args = await launch(other, '--agent', 'claude', '--account', 'work', '--', '--resume', prompt['id'])
         self.assertRegex(args, r'CX_SSH_INSTRUCTIONS=.*Ended 1 local background task')
+        self.assertIn('--plugin-dir\n/cx-questions\n', args)
+        self.assertFalse(list((self.data / 'conversations').glob('questions-*')))
         await self.until(lambda: self.find(channel, 'Ended 1 local background task'))
         # A Take over card remains usable even if the continuation command
         # runs again after the previous terminal released its lock.

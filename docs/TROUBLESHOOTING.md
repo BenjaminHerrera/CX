@@ -134,8 +134,8 @@ checks the login and sends one short request. This can count toward your usage.
 
 ### Claude Reports "History Deletion Is in Progress"
 
-A deletion is running, or an earlier one was interrupted. Wait a moment and try
-again. If the message stays:
+A deletion is running, or an earlier one was interrupted. CX already waited ten
+seconds. Try again in a moment. If the message stays:
 
 1. Exit all CX sessions.
 2. Check with `docker ps` that no CX container is running.
@@ -288,7 +288,9 @@ Run `cx discord status` and `cx discord logs` first.
 | Symptom | What to do |
 |---|---|
 | The bot stops with *Discord rejected the bot token* | Reset the token in the developer portal and run `cx discord setup` |
-| The menu hides your conversations | Add their project with `cx discord add PROJECT`. Open an older conversation once in a terminal so that CX learns its project |
+| The menu warns that the bot is outdated | Check both builds with `cx discord status`. Run `cx discord stop`, then `cx discord start`, even if the version matches but the build differs or is unknown |
+| The menu hides conversations | Check the counts by reason. Run `cx discord status` for folders and `cx discord add PROJECT` to add one. For unknown projects open the conversation once from Sessions. Use **F2** there for internal threads, or **Show workflows** in Discord for verified workflow projects |
+| Claude questions arrive late or never | Open the terminal after `cx discord setup`, start the bot and keep the Discord channel open. If organization policy disables hooks, CX uses history alone and cannot alert when Claude records a question together with its answer |
 | The terminal says *This conversation is working in Discord* | Wait until it finishes or tap **Stop** there |
 | A new channel name does not appear | Discord limits renames. The bot applies the last one as soon as Discord allows it |
 | The bot stops when you sign out | Run `loginctl enable-linger` and `cx discord enable` |

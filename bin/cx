@@ -1084,12 +1084,29 @@ run_container() {
         private_directory "$writer_directory"
         writer_lease="$(mktemp "$writer_directory/launcher.XXXXXXXX")"
         printf '{"pid":%s,"account":"%s"}\n' "$$" "$ACCOUNT" >"$writer_lease"
-        if [[ -e "$DATA_HOME/history/claude/cx-delete-lock" || -L "$DATA_HOME/history/claude/cx-delete-lock" ]]; then
+        # A cleanup ends in a moment. The lease keeps the next one from starting.
+        local delete_lock="$DATA_HOME/history/claude/cx-delete-lock" attempt
+        for ((attempt = 0; attempt < 40; attempt++)); do
+            [[ -e "$delete_lock" || -L "$delete_lock" ]] || break
+            sleep .25
+        done
+        if [[ -e "$delete_lock" || -L "$delete_lock" ]]; then
             rm -f -- "$writer_lease"
             die "Claude history deletion is in progress; retry launch after it completes."
         fi
     fi
+    LAUNCH_STARTED=
     note_launch "$workspace" "${CODEX_ARGS[@]}"
+    # The bot may start later. Mount only this terminal's private plugin.
+    if [[ "$AGENT" == claude && -n "${LAUNCH_STARTED:-}" && -f "$DATA_HOME/discord/config.json" ]] &&
+        interactive_session "${CODEX_ARGS[@]}"; then
+        local questions="$DATA_HOME/conversations/questions-$$-$LAUNCH_STARTED"
+        if python3 -IS "$CX_ROOT/bin/cx_discord_questions.py" prepare "$questions" 2>/dev/null; then
+            trap 'write_launch "$(date +%s)"; rm -rf -- "$DATA_HOME/conversations/questions-$$-$LAUNCH_STARTED" || true' EXIT
+            ssh_args+=(--mount "type=bind,src=$questions,dst=/cx-questions")
+            CODEX_ARGS=(--plugin-dir /cx-questions "${CODEX_ARGS[@]}")
+        fi
+    fi
     if run_with_watch run --rm "${DOCKER_TERMINAL_ARGS[@]}" \
         "${ssh_args[@]}" \
         "${github_mount[@]}" \

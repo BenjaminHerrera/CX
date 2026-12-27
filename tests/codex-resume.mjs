@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
-import {pickerRequest,chooseHistory,listParams} from '../container/cx-codex-resume.mjs';
+import {pickerRequest,chooseHistory,listParams,historyClient} from '../container/cx-codex-resume.mjs';
 
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 const temp=fs.mkdtempSync(path.join(root,'.cx-test-resume-'));
@@ -46,6 +46,8 @@ if(args.includes('app-server')){
  const input=readline.createInterface({input:process.stdin});input.on('line',line=>{
   const message=JSON.parse(line);fs.appendFileSync(process.env.CX_TEST_LOG,JSON.stringify(message)+'\\n');
   if(message.method==='thread/list'&&process.env.CX_TEST_BAD_HISTORY){console.log(JSON.stringify({id:message.id,error:{message:'native listing denied'}}));return;}
+  if(message.method==='thread/list'&&process.env.CX_TEST_LONG_PROMPTS){const preview='x'.repeat(200*1024);
+   process.stdout.write(JSON.stringify({id:message.id,result:{data:Array.from({length:100},()=>({id:'${first}',preview})),nextCursor:null}})+'\\n'+JSON.stringify({id:'next',result:{}})+'\\n');return;}
   if(message.id){const result=message.method==='thread/list'?{data:[{id:'${first}',preview:'conversation from the first account'}],nextCursor:null}:{};console.log(JSON.stringify({id:message.id,result}));}
  });
 }else if(args.includes('--version'))console.log('codex-cli 0.169.0');
@@ -55,6 +57,14 @@ const runner=path.join(temp,'runner');fs.writeFileSync(runner,'#!/bin/bash\nexec
 const env=Object.fromEntries(Object.entries(process.env).filter(([k])=>!k.startsWith('CX_')&&!/^(CODEX|OPENAI|CLAUDE|ANTHROPIC)/.test(k)));
 Object.assign(env,{PATH:bin+path.delimiter+process.env.PATH,CX_MANAGED_HISTORY:'1',CODEX_SQLITE_HOME:path.join(temp,'sqlite'),CX_AGENT:'codex',CX_TEST_LOG:log,CX_TEST_RUNNER:runner,CX_TEST_ADAPTER:path.join(root,'container/cx-agent')});
 const pty=(input,extra={})=>spawnSync('script',['-q','-e','-c','exec "$CX_TEST_RUNNER"','/dev/null'],{env:{...env,...extra},input,encoding:'utf8',timeout:15000});
+await check('a page of conversations with very long first prompts is read',async()=>{
+  const client=historyClient({config:[]},{binary:path.join(bin,'codex'),env:{...env,CX_TEST_LONG_PROMPTS:'1',CX_TEST_LOG:log+'-long'}});
+  try{
+    const page=await client.rpc('thread/list',listParams({noninteractive:true},null));
+    assert.equal(page.data.length,100);assert.equal(page.data[99].preview.length,200*1024);
+    assert.deepEqual(await client.rpc('initialize',{}),{});
+  }finally{await client.close();}
+});
 await check('selected ID is passed to native Codex with original checks and exit status',()=>{
   const result=pty('1\n',{CX_TEST_EXIT:'27'});assert.equal(result.status,27,result.stdout+result.stderr);
   const calls=fs.readFileSync(log,'utf8').trim().split('\n').map(JSON.parse),native=calls.findLast(x=>x.args?.includes('--sandbox'));
