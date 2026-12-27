@@ -538,13 +538,18 @@ def guidance(agent, args, env, message):
     if agent == 'claude':
         env['CX_SSH_INSTRUCTIONS'] = env.get('CX_SSH_INSTRUCTIONS', '') + ' ' + message
         return
+    def override(base):
+        # TOML rejects JSON surrogate pairs and requires DEL to be escaped.
+        value = json.dumps(base + ' ' + message, ensure_ascii=False).replace('\x7f', r'\u007f')
+        return 'developer_instructions=' + value
+
     for index, arg in enumerate(args):
         if arg.startswith('developer_instructions='):
-            args[index] = 'developer_instructions=' + json.dumps(json.loads(arg.split('=', 1)[1]) + ' ' + message)
+            args[index] = override(json.loads(arg.split('=', 1)[1]))
             return
     config = Path(os.environ.get('CX_CONFIG_DIR', Path(__file__).resolve().parents[1] / 'config'))
     base = tomllib.loads((config / 'config.toml').read_text()).get('developer_instructions', '')
-    args[:0] = ['-c', 'developer_instructions=' + json.dumps(base + ' ' + message)]
+    args[:0] = ['-c', override(base)]
 
 
 def bind_new(home, launch, identity):

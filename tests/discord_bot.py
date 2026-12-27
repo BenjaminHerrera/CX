@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 import unittest
 from unittest import mock
 import uuid
@@ -2128,13 +2129,17 @@ else:
         talk = bot.talks[channel]
         await self.quiet(bot, channel)
         driver = talk.driver
+        question = 'Which branch? 🚀'
         await driver.message(dict(method='item/completed', params=dict(threadId=driver.identity,
-            item=dict(type='agentMessage', id='q', questions=[dict(title='Which branch?', options=['Main'])]))))
+            item=dict(type='agentMessage', id='q', questions=[dict(title=question, options=['Main'])]))))
         await self.until(lambda: bot.open_question(channel))
         self.assertTrue(await bot.release('codex', driver.identity))
-        guidance = handoff.return_guidance(self.data, 'codex', driver.identity, str(self.project), 'work', '')
-        self.assertIn('Which branch?', guidance)
-        self.assertIn('sleep 300', guidance)
+        for existing in ('', 'developer_instructions="Existing instructions"'):
+            with self.subTest(existing=existing):
+                guidance = handoff.return_guidance(self.data, 'codex', driver.identity, str(self.project), 'work', existing)
+                instructions = tomllib.loads(guidance)['developer_instructions']
+                self.assertIn(question, instructions)
+                self.assertIn('sleep 300', instructions)
 
     async def test_exact_terminal_survives_repeated_transfers(self):
         self.rows(dict(id=self.ONE, name='Shared'))
