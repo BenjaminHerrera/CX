@@ -503,8 +503,15 @@ def preflight_workflow(home, item, plan, stack, batches):
     if state is None:
         require(not root or not exists(root) or (root.is_dir() and not children(root)),
                 wid+' has no readable state. Restore it before deleting.')
-        service(root, registry, wid, store)
-        plan['warnings'].append(wid[:8]+': workflow records are gone. Remove only the leftover display files.')
+        instance, item['container'], _ = service(root, registry, wid, store)
+        item['instance'] = instance
+        if instance:
+            watch = registry/('watch-'+instance)
+            validate_tree(watch)
+            item['files'].append(watch)
+        action = ('Remove the verified stopped container and leftover display files.'
+                  if item['container'] else 'Remove only the leftover display files.')
+        plan['warnings'].append(wid[:8]+': workflow records are gone. '+action)
         return
     status = state['status']
     require(status in ENDED, wid+' interrupted. Reconcile outcomes and use cx workflows recover before deletion.')
@@ -575,11 +582,27 @@ def preflight_workflow(home, item, plan, stack, batches):
     item['files'] = files
 
 
+def check_gate(directory, *, recover=False):
+    gate = directory/'.mutation'
+    if not exists(gate):
+        return
+    # Native writers own directories. Only a hard link to our unlocked
+    # release file proves that a host release was interrupted.
+    marker = directory/'.release.lock'
+    busy = 'History ownership is busy. Reconcile it before deletion.'
+    require(gate.is_file() and exists(marker) and gate.samefile(marker), busy)
+    with contextlib.ExitStack() as stack:
+        lock(marker, stack)
+        require(exists(gate) and gate.samefile(marker), busy)
+        if recover:
+            gate.unlink()
+
+
 def claim_files(history, agent, selected, conversations):
     directory = history/'cx-workflow-owned'
     if exists(directory):
         require(directory.is_dir() and not directory.stat().st_mode & 0o077, 'Unsafe workflow ownership directory')
-    require(not exists(directory/'.mutation'), 'History ownership is busy. Reconcile it before deletion.')
+    check_gate(directory)
     for file in children(directory):
         if file.suffix not in ('.starting', '.json'):
             continue
@@ -616,14 +639,20 @@ def release(history, item):
     gate = history/'cx-workflow-owned'/'.mutation'
     if not exists(gate.parent):
         gate.parent.mkdir(mode=0o700)
-    gate.mkdir(mode=0o700)
-    try:
-        for file, expected in item['claims']:
-            require(record(file) == expected, 'Ownership changed. Recheck before deleting.')
-        for file, expected in item['claims']:
-            file.unlink()
-    finally:
-        gate.rmdir()
+    marker = gate.parent/'.release.lock'
+    if not exists(marker):
+        marker.touch(mode=0o600, exist_ok=False)
+    with contextlib.ExitStack() as stack:
+        lock(marker, stack)
+        # Publish an already locked gate atomically, excluding native mkdir.
+        gate.hardlink_to(marker)
+        try:
+            for file, expected in item['claims']:
+                require(record(file) == expected, 'Ownership changed. Recheck before deleting.')
+            for file, expected in item['claims']:
+                file.unlink()
+        finally:
+            gate.unlink()
 
 
 def mark_deleting(item):
@@ -644,13 +673,13 @@ def mark_deleting(item):
 def cleanup_records(item):
     root, wid = item['root'], item['id']
     display = item['registry']/(wid+'.json')
+    if item.get('temporary') and exists(item['temporary']):
+        walk_owned(None, item['temporary'], remove=True, links=True)
+    for file in item['files']:
+        if file.name.startswith('task-') and exists(file):
+            require(read(file, 4096) == wid, 'Task ownership changed. Review the workflow again.')
+        remove_tree(file)
     if item['state']:
-        if item.get('temporary') and exists(item['temporary']):
-            walk_owned(None, item['temporary'], remove=True, links=True)
-        for file in item['files']:
-            if file.name.startswith('task-') and exists(file):
-                require(read(file, 4096) == wid, 'Task ownership changed. Review the workflow again.')
-            remove_tree(file)
         for file in children(root):
             if file.name != 'state.json':
                 remove_tree(file)
@@ -766,10 +795,12 @@ def plan_deletion(home, environment, request, stack, helper):
     # The removal request must acquire every lock after the bot closes it.
     idle_discord = request.get('idleDiscord', []) if request.get('op') == 'plan' else []
     files = metadata(home, conversations, stack, {tuple(key) for key in idle_discord})
+    histories = []
     for cli in {k[0] for k in conversations} | {w['agent'] for w in selected.values()}:
         history = home/'history'/cli
         if exists(history):
             claim_files(history, cli, owners, conversations)
+            histories.append(history)
 
     discord = home/'discord'
     notify = exists(discord) and exists(discord/'state.json')
@@ -799,14 +830,18 @@ def plan_deletion(home, environment, request, stack, helper):
         for item in owners.values():
             root = item['store']/'workflows'/item['id']
             require(record(root/'state.json') == item['state'], 'Workflow changed. Review deletion again.')
-            if item.get('container'):
-                _, current, _ = service(root, item['registry'], item['id'], item['store'])
-                require(not current or current == item['container'], 'Workflow service changed. Review deletion again.')
-                item['container'] = current
         for item in selected.values():
+            root = item['root']
             if item['state'] is None:
                 require(record(item['registry']/(item['id']+'.json')) == item['display']
-                        and (not item['root'] or not children(item['root'])), 'Workflow changed. Review deletion again.')
+                        and (not root or not children(root)), 'Workflow changed. Review deletion again.')
+            if item['container'] or item['state'] is None:
+                instance, current, _ = service(root, item['registry'], item['id'], item['store'])
+                require(instance == item.get('instance', instance), 'Workflow receipt changed. Review deletion again.')
+                require(not current or current == item['container'], 'Workflow service changed. Review deletion again.')
+                item['container'] = current
+        for history in histories:
+            check_gate(history/'cx-workflow-owned', recover=True)
         for item in selected.values():
             if item['state']:
                 mark_deleting(item)
@@ -834,8 +869,8 @@ def plan_deletion(home, environment, request, stack, helper):
                         and set(current['warnings']).issubset(plan['warnings']),
                         'Git state changed. Inspect the remaining workflow before retrying.')
                 checkout.remove()
-                if item['container']:
-                    require(not command('docker', 'rm', item['container']).returncode, 'Container removal failed. Inspect and retry.')
+            if item['container']:
+                require(not command('docker', 'rm', item['container']).returncode, 'Container removal failed. Inspect and retry.')
             notice('workflow-'+item['id'])
             for cli, child in item['owned']:
                 notice(cli+'-'+child)

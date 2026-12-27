@@ -123,13 +123,18 @@ it unlinks symbolic links as entries and never follows their targets. Live
 processes, locks, running services, pending writes or unreadable records block
 cleanup. CX skips protected process environments after retries. For ended
 workflows each uncertain GitHub write record needs separate consent. A display
-alone never authorizes deletion of conversations. An absent project leaves its
+alone never authorizes deletion of conversations. A service receipt can still
+identify a stopped container through its instance label and store mount.
+An absent project leaves its
 Git entries for later inspection.
 For each ended workflow CX removes its own claims and chats, exact Git
 registration and verified local ref, stopped container and records. It retains
 `state.json` until the other records are gone and the display row until last.
 The main conversation goes last overall. Users can inspect and resume partial
-cleanup from the remaining row. The bot retains exact-ID deletion notices
+cleanup from the remaining row. Host claim release publishes a hard link
+to a locked file as the history mutation gate. After a crash, a confirmed
+retry can reclaim that link once the lock is free. Native mutation
+directories still require reconciliation. The bot retains exact-ID deletion notices
 until the associated channel or card is gone.
 
 A network-disabled Node helper handles a selection in one container. It

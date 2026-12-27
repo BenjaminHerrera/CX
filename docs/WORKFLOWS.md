@@ -538,7 +538,9 @@ An interrupted local step in an ended workflow is safe to remove once the
 container is stopped or gone and CX finds no active owner. Pending GitHub
 writes block removal. If the outcome is unknown, verify it on GitHub before
 confirming removal of the local write record. If the workflow folder is gone,
-CX offers to remove only the remaining display files.
+CX offers to remove the remaining display files and any stopped container
+it can verify from the service receipt. If container removal fails, the row
+and receipt remain available for retry.
 
 If the project is unavailable, CX lists Git entries it cannot remove. Inspect those
 entries when you regain access. After an interruption, check the remaining

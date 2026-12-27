@@ -1422,6 +1422,32 @@ class RemovalTests(unittest.TestCase):
         self.assertFalse(self.deleted)
         self.assertTrue((self.home/'history/codex/cx-workflow-owned'/(C+'.json')).exists())
 
+    def test_display_only_removes_verified_service_before_receipt(self):
+        import shutil
+        shutil.rmtree(self.workflow())
+        instance = 'a'*32
+        receipt = self.registry/(B+'.service.json')
+        receipt.write_text(json.dumps(dict(id=B, instance=instance, container='cx-workflow-'+instance)))
+        watch = self.registry/('watch-'+instance)
+        watch.mkdir()
+        (watch/'log').touch()
+        self.container = self.running = True
+        with self.assertRaisesRegex(ValueError, 'service is running'):
+            self.remove(B, workflow=True)
+        self.running = False
+        self.assertIn('stopped container', self.request(B, workflow=True)['warnings'][0])
+        original = self.delete.command
+        def refuse(*args):
+            return SimpleNamespace(returncode=1) if args[:2] == ('docker', 'rm') else original(*args)
+        with patch.object(self.delete, 'command', refuse), self.assertRaisesRegex(ValueError, 'Container removal failed'):
+            self.remove(B, workflow=True)
+        self.assertTrue(receipt.exists() and (self.registry/(B+'.json')).exists())
+        self.remove(B, workflow=True)
+        self.assertIn(('docker', 'rm', 'b'*64), self.calls)
+        self.assertFalse(self.container)
+        self.assertFalse(list(self.registry.iterdir()))
+        self.assertFalse(self.deleted)
+
     def test_blockers_before_any_deletion(self):
         root = self.workflow()
         state = root/'state.json'
@@ -1581,6 +1607,40 @@ if tool in args:
         with self.assertRaisesRegex(ValueError, 'Git'):
             self.remove()
         self.assertFalse(self.deleted)
+
+    def test_retry_after_process_death_during_claim_release(self):
+        import signal
+        self.workflow()
+        directory = self.home/'history/codex/cx-workflow-owned'
+        gate = directory/'.mutation'
+        gate.mkdir()
+        with self.assertRaisesRegex(ValueError, 'ownership is busy'):
+            self.remove()
+        gate.rmdir()
+        claim = directory/(C+'.json')
+        original = Path.unlink
+        def interrupt(file, **kwargs):
+            original(file, **kwargs)
+            if file == claim:
+                os.kill(os.getpid(), signal.SIGKILL)
+        pid = os.fork()
+        if not pid:
+            try:
+                with patch.object(Path, 'unlink', interrupt):
+                    self.remove()
+            finally:
+                os._exit(1)
+        self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), -signal.SIGKILL)
+        self.assertFalse(claim.exists())
+        with gate.open('rb') as active:
+            self.delete.fcntl.flock(active, self.delete.fcntl.LOCK_EX)
+            with self.assertRaisesRegex(ValueError, 'Active lock'):
+                self.remove()
+        self.request()
+        self.assertTrue(gate.exists())
+        self.remove()
+        self.assertFalse(gate.exists())
+        self.assertEqual(self.deleted, [C, A])
 
     def test_retry_after_each_cleanup_boundary(self):
         root = self.workflow()
