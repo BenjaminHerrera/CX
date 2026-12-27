@@ -96,8 +96,9 @@ await test('review-only approval checks existing changes and resumes review even
    const rows=fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8').trim().split('\n').map(JSON.parse);
    assert.deepEqual(rows.map(x=>x.role),['coordinator','coordinator']);
    assert(rows[1].args.includes('resume'));
-   assert.deepEqual(result.checks,[{name:'probe',head:current,code}]);
-   assert(rows[1].input.includes(JSON.stringify(result.checks)));
+   const summaries=result.checks.map(({tail,outputFile,...row})=>row);
+   assert.deepEqual(summaries,[{name:'probe',head:current,code,durationMs:result.checks[0].durationMs,timedOut:false}]);
+   assert(rows[1].input.includes(JSON.stringify(summaries)));
    assert.equal(result.reviewOnlyHead,current);assert(!result.implemented);
    if(code){assert(!result.accepted);assert.match(result.error,/checks/);}
    else assert.equal(result.accepted.head,current);
@@ -373,6 +374,53 @@ await test('quiet waits create no periodic model turns and spool replay causes r
  result.status='waiting';fs.writeFileSync(path.join(storage,state.id,'state.json'),JSON.stringify(result));
  fs.writeFileSync(path.join(storage,state.id,'watch-events.jsonl'),JSON.stringify({event:'changed',source:'file',target:'fixture',data:{digest:'new'}})+'\n');
  result=await workflow.run(state.id);assert.equal(result.status,'completed');
+});
+await test('checks keep private line-bounded diagnostics across failure, timeout, launch error and retry',async()=>{
+ const state=fixture(),file=path.join(storage,state.id,'state.json');
+ const run=async argv=>{
+  state.active={id:randomUUID(),phase:'review'};state.checks=[];
+  await workflow.runCheck(state,{name:'probe',argv});
+  return state.checks[0];
+ };
+ const planted='Value-'+randomUUID();
+ process.env.TEST_SECRET=planted;
+ try{
+  const script="console.error('line-start '+('x'.repeat(117)+'\\nline-start ').repeat(1500));"+
+    "console.error('\\x1b[31mFAILED\\x1b[0m\\x00\\u202e '+process.argv[1]+' password=plantedPass');process.exitCode=13";
+  const first=await run([process.execPath,'-e',script,planted]);
+  assert.equal(first.code,13);
+  assert(first.durationMs>=0 && !first.timedOut);
+  assert(Buffer.byteLength(first.tail)<=2048);
+  assert(first.tail.startsWith('line-start '));
+  const log=fs.readFileSync(first.outputFile,'utf8');
+  assert(log.startsWith('line-start ') && Buffer.byteLength(log)<=32768);
+  assert.equal(fs.statSync(first.outputFile).mode&0o777,0o600);
+  const success=await run(['true']);
+  assert.equal(success.code,0);
+  assert.notEqual(success.outputFile,first.outputFile);
+  assert.equal(fs.readFileSync(first.outputFile,'utf8'),log);
+  const saved=JSON.parse(fs.readFileSync(file));
+  assert.deepEqual(saved.lastFailures,[first]);
+  assert.equal(first.head,head);
+  for(const value of [log,fs.readFileSync(file,'utf8'),...['implementer','reviewer'].map(role=>{
+    const text=workflow.prompt(saved,role,{});
+    assert.match(text,/untrusted program output/);
+    assert(text.includes(first.head) && text.includes('probe'));
+    return text;
+  })]){
+    assert.match(value,/FAILED/);
+    assert(!value.includes(planted));
+    assert.doesNotMatch(value,/plantedPass|\x1b|\u202e|\\u001b|\\u0000/);
+  }
+  state.brief={...baseBrief,limits:{checkSeconds:0.1}};
+  await assert.rejects(run(['sh','-c','echo waiting; exec sleep 10']),/runtime limit/);
+  assert.equal(state.checks[0].timedOut,true);
+  assert.match(state.checks[0].tail,/waiting.*\n.*runtime limit/);
+  await assert.rejects(run(['cx-fixture-nonexistent']),/Cannot launch check/);
+  assert.match(state.checks[0].tail,/ENOENT/);
+  assert.equal(state.checks[0].timedOut,false);
+  assert.notEqual(state.checks[0].code,0);
+ }finally{delete process.env.TEST_SECRET;}
 });
 await test('failed required check cannot be accepted',async()=>{
  reset();const state=fixture({...baseBrief,checks:[{name:'fails',argv:[process.execPath,'-e','process.exit(1)']}]});

@@ -2,6 +2,12 @@
 
 # 📜 Changelog
 
+<a id="unreleased"></a>
+
+## 🔄 Unreleased
+
+- Workflows show failed checks in status and Sessions and pass diagnostics and maintainer feedback to workers and reviewers.
+
 <a id="252"></a>
 
 ## 🔄 2.5.2 — 2026-12-27

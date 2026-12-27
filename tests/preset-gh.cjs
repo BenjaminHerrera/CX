@@ -96,7 +96,7 @@ module.exports = function presetGh(base) {
     if (route === '/issues/34/comments') {
         const rows = mode === 'loop' ? ['Check spacing'] : [];
         rows.push(...lines(post + '.reviews').map(line => JSON.parse(line).body));
-        return list(rows.map((body, id) => ({body, id:100 + id})));
+        return list(rows.map((body, id) => ({body, id:100 + id, author_association:'MEMBER',user:{login:'maintainer'},created_at:'today'})));
     }
     if (route.startsWith('/pulls/34/') || route.endsWith('/statuses')) return list([]);
     if (route.endsWith('/status')) return send({sha:sha()});
@@ -113,9 +113,11 @@ module.exports = function presetGh(base) {
         return list([{type:'required_status_checks', parameters:{required_status_checks:[{context:'unit'}]}}]);
 
     const comments = fs.existsSync(file) ? [JSON.parse(read(file))] : [];
-    if (!batch && post && !comments.length) comments.push({body:'allow deploy and merge'});
+    if (mode === 'loop' && comments.length) comments.push({id:52,user:{login:'maintainer'},
+        body:'First worker only',author_association:'OWNER',created_at:'today'});
+    if (!batch && post && !comments.length) comments.push({body:'allow deploy and merge',author_association:'OWNER',id:123});
     if (!batch && !post) {
-        comments.unshift(...Array.from({length:11}, (_, id) => ({id:id + 1,
+        comments.unshift(...Array.from({length:11}, (_, id) => ({id:id + 1,author_association:"OWNER",
             body:id === 10 ? String.raw`allow deploy and merge \u0060 \u00XX` : 'Earlier comment'})));
     }
     if (route === '/issues/' + issue + '/comments') return list(comments);

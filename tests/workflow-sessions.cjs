@@ -46,6 +46,9 @@ try {
   delete state.nativeAbandonment;state.gitLocks=[];api.publish(state);assert.equal(projected().recovery,undefined);
   // A planted secret environment value never reaches the projection or the outbox.
   process.env.FIXTURE_PLANTED_TOKEN='PlantedProjectionSecret-'+randomUUID();state.error='Failure mentioning '+process.env.FIXTURE_PLANTED_TOKEN;state.status='blocked';api.publish(state);
+  state.lastFailures=[{name:'lint',head:'a'.repeat(40),code:3,tail:'first\ndetail\n'+process.env.FIXTURE_PLANTED_TOKEN,outputFile:'/private/path'}];
+  api.publish(state);
+  assert.deepEqual(projected().checkFailures,['Failed lint @ aaaaaaaaaa (3)','  detail','  [redacted]']);
   assert(!fs.readFileSync(path.join(dir,workflowId+'.json'),'utf8').includes(process.env.FIXTURE_PLANTED_TOKEN));assert(!JSON.stringify(outbox()).includes(process.env.FIXTURE_PLANTED_TOKEN));assert.match(projected().summary,/\[redacted\]/);delete process.env.FIXTURE_PLANTED_TOKEN;
   api.beginNative({root,workflowId});
   api.reconcileStarts({root,workflowId:randomUUID()});

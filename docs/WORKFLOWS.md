@@ -160,6 +160,17 @@ The tests run in a new worktree. Files that Git ignores, such as `node_modules`,
 are missing at first. Tokens and other variables of your shell are not passed
 on. See [Check Environment](WORKFLOWS-REFERENCE.md#check-environment).
 
+If a test fails, open **Workflow details** in Sessions or run
+`cx workflows status ID`. Look under `lastFailures` for the commit, the last
+lines and the path to a private log. A successful retry leaves that failure
+visible. The worker and reviewer get the same short excerpt. Keep it off GitHub.
+
+To guide the next assignment, comment on the issue or PR, submit a review or
+leave an inline comment. CX passes along feedback from GitHub owners, members
+and collaborators. An edit counts as new feedback. Comments cannot change
+the plan, approve sensitive files or skip checks. Use `cx workflows revise`
+to authorize a change to the brief.
+
 <a id="start-from-a-github-issue"></a>
 <a id="start-one-issue"></a>
 

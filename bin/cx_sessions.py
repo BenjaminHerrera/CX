@@ -1001,6 +1001,7 @@ class SessionMenu:
         elif self.mode == 'workflow':
             row = self.target
             lines = ['\033[1m Workflow details\033[0m', '', fit(' '+workflow_name(row['name']), width), fit(' '+row['id'], width), fit(' Last reported status: '+str(row.get('status', row.get('workflow_status', 'unknown'))), width), fit(' '+str(row.get('summary', '')), width)] + ([fit(' Recovery: '+row['recovery'], width)] if row.get('recovery') else []) + [fit(' Parent delivery: '+row.get('delivery', 'awaiting-user-interaction'), width), fit(' Service liveness: unverified until control confirms owning instance', width)]
+            lines += [fit(' '+line, width) for line in row.get('checkFailures', [])]
             if isinstance(row.get('parent_delivery'), dict):
                 delivery = row['parent_delivery']
                 target = delivery.get('sessionId') if delivery.get('platform') == 'claude' else delivery.get('threadId')
