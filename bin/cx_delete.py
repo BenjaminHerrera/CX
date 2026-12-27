@@ -230,17 +230,18 @@ class Checkout:
 
 def service(root, registry, wid, store, *, allow_running=False):
     file = registry/(wid+'.service.json')
-    boot = root/'host-service.json'
-    instance = record(boot)['instance'] if exists(boot) else None
+    boot = root/'host-service.json' if root else None
+    instance = record(boot)['instance'] if boot and exists(boot) else None
     if exists(file):
         row = record(file)
+        store_hash = hashlib.sha256(os.fsencode(store)).hexdigest() if store else None
         require(row['id'] == wid and row['container'] == 'cx-workflow-'+row['instance']
                 and (not instance or instance == row['instance'])
-                and row.get('store', hashlib.sha256(os.fsencode(store)).hexdigest()) == hashlib.sha256(os.fsencode(store)).hexdigest(),
+                and (not store or row.get('store', store_hash) == store_hash),
                 'Service identity changed')
         instance = row['instance']
     if not instance:
-        require(not exists(boot) and not exists(file), 'Missing service instance')
+        require((not boot or not exists(boot)) and not exists(file), 'Missing service instance')
         return None, None, False
     require(re.fullmatch('[a-f0-9]{32}', instance), 'Invalid service instance')
     name = 'cx-workflow-' + instance
@@ -250,22 +251,32 @@ def service(root, registry, wid, store, *, allow_running=False):
         return instance, None, False
     require(not result.returncode, 'Docker unavailable. Check the Docker service before retrying.')
     cid, label, running, mount = result.stdout.strip().split(' ', 3)
-    require(HASH.fullmatch(cid) and label == instance and json.loads(mount) == str(store), 'Container identity changed')
+    mounted = json.loads(mount)
+    if not store:
+        # For a display-only row the mount must still belong to its context.
+        context = hashlib.sha256(os.fsencode(registry.parent.parent)+b'\0'+os.fsencode(mounted)).hexdigest()
+        require(context == registry.name, 'Container context changed')
+    require(HASH.fullmatch(cid) and label == instance and (not store or mounted == str(store)), 'Container identity changed')
     require(running in ('true', 'false'), 'Invalid service status')
     require(allow_running or running == 'false', wid + ' service is running. Wait for exit before deleting.')
     return instance, cid, running == 'true'
 
 
-def uncertain(state):
+def unresolved_writes(state):
     github = state.get('github') or {}
-    return (state.get('active') or state.get('intent') or github.get('intent') or state.get('issueIntent') or
-            (state.get('preset') or {}).get('intent') or state['status'] in ('needs-recovery', 'interrupted') or
-            any(w.get('outcome') not in ('confirmed', 'rejected') for w in github.get('writes', [])))
+    intents = [github.get('intent'), state.get('issueIntent'), (state.get('preset') or {}).get('intent')]
+    return [i for i in intents if i] + [w for w in github.get('writes', [])
+                                       if w.get('outcome') not in ('confirmed', 'rejected')]
+
+
+def uncertain(state):
+    return (state.get('active') or state.get('intent') or state['status'] in ('needs-recovery', 'interrupted')
+            or unresolved_writes(state))
 
 
 def blocker(item):
     state, wid, store = item['state'], item['id'], item['store']
-    if not state or (state['status'] in ENDED and not uncertain(state)):
+    if not state or state['status'] in ENDED:
         return None
     require(store, 'Workflow store missing. Restore its CX_ENV_HOME before deleting.')
     instance, container, running = service(store/'workflows'/wid, item['registry'], wid, store, allow_running=True)
@@ -279,11 +290,10 @@ def blocker(item):
         instruction = (recover+' --container-gone' if state['status'] in ('waiting', 'needs-recovery')
                        else 'Inside CX run cx-workflow cancel '+wid)
         guidance = ['Container missing. Reconcile stopped workers and GitHub writes first.', instruction]
-    elif (instance and not running) or state['status'] in (*ENDED, 'needs-recovery', 'interrupted'):
+    elif (instance and not running) or state['status'] in ('needs-recovery', 'interrupted'):
         can_cancel = False
         guidance = ['Inspect interrupted steps and reconcile GitHub writes before recovery.', recover]
-        if state['status'] not in ENDED:
-            guidance.extend(['Then cancel if still active.', cancel])
+        guidance.extend(['Then cancel if still active.', cancel])
     else:
         guidance = ['Cancel and verify the workflow ended before deleting.', cancel]
         if uncertain(state):
@@ -303,10 +313,20 @@ def parent_idle(root):
                 ' and reconcile uncertain sends before stopping or recovering the receiver.')
 
 
-def idle(state, root):
+def idle(state, root, plan=None):
     wid = state['id']
     parent_idle(root)
-    require(not uncertain(state), wid+' has an unresolved step or GitHub write. Reconcile outcomes before deletion.')
+    # An ended local step cannot continue once the service, locks and
+    # processes are gone. Remote writes can still have lasting effects.
+    for write in unresolved_writes(state):
+        require(plan is not None, wid+' has an uncertain GitHub write. Review the workflow before deleting its participants.')
+        require((write.get('request') or {}).get('status') not in ('pending', 'enqueued')
+                and write.get('outcome') != 'pending', wid+' has a pending GitHub write. Check its outcome before deletion.')
+        kind = write.get('kind', '')
+        name = kind if re.fullmatch('[a-z-]{1,40}', kind) else 'write'
+        digest = hashlib.sha256(json.dumps(write, sort_keys=True).encode()).hexdigest()[:16]
+        unsaved(plan, wid, 'github:'+wid+':'+digest,
+                'the local record of an uncertain GitHub '+name+' (check GitHub first, CX will never repeat it)')
     require(not state.get('consumer') and not state.get('consumerIdentity') and not state.get('watcher') and
             not any(exists(root/name) for name in ('consumer.lock', 'recovery.lock', 'control.json', 'host-restart.json')),
             wid + ' is busy. Verify stopped processes and recover first.')
@@ -322,9 +342,10 @@ def idle(state, root):
             except (FileNotFoundError, ProcessLookupError):
                 break
             except PermissionError:
-                # Linux can briefly deny access during exec or process exit.
+                # Retry transient exec races, then skip protected same-user
+                # processes such as systemd --user and sshd-session.
                 if attempt == 4:
-                    raise ValueError('Cannot verify workflow process ownership. Check access to /proc before deleting.') from None
+                    break
                 time.sleep(.025)
 
 
@@ -362,16 +383,12 @@ def discover(home, environment, target=None):
                     'Workflow does not belong to this CX context')
             if display and state:
                 require(agent == display['platform'] and starter == display.get('startingSession'), 'Inconsistent workflow origin')
-            sessions = source.get('sessions', [])
+            sessions = state.get('sessions', []) if state else []
             rows = projected_sessions(sessions, agent)
             require(len(rows) == len(sessions), 'Invalid workflow participants')
             require(all(r.get('role') in ('coordinator', 'implementer', 'reviewer', 'acceptance', 'worker', 'subagent')
                         for r in rows if r.get('id')), 'Unrecognized workflow participant role')
             participants = {(agent, r['id']) for r in rows if r.get('id')}
-            if not state:
-                # A retry after state.json removal can only remove the empty
-                # directory and display. Never authorize chats from a display.
-                participants.clear()
             if state and state.get('coordinator'):
                 coordinator = identity(state['coordinator'])
                 require(not sessions or any(r.get('id') == coordinator and r.get('role') == 'coordinator' for r in rows),
@@ -475,19 +492,23 @@ def project_for(home, item):
 
 def preflight_workflow(home, item, plan, stack, batches):
     wid, store, registry = item['id'], item['store'], item['registry']
-    require(store, wid + ' environment store missing. Restore its CX_ENV_HOME before deleting.')
-    root = store/'workflows'/wid
+    root = store/'workflows'/wid if store else None
     state = item['state']
-    item.update(root=root, files=[], claims=[])
-    if not state:
-        require(item['display'].get('deleting') is True and not children(root),
+    # Retain the visible JSON until every sidecar, including partial writes
+    # and the output tail, has been removed. Never recurse into a sidecar.
+    sidecars = [p for p in children(registry) if p.name.startswith(wid+'.') and p.name != wid+'.json']
+    for file in sidecars:
+        require(exists(file) and file.is_file(), 'Unsafe workflow display file')
+    item.update(root=root, files=[], claims=[], sidecars=sidecars)
+    if state is None:
+        require(not root or not exists(root) or (root.is_dir() and not children(root)),
                 wid+' has no readable state. Restore it before deleting.')
+        service(root, registry, wid, store)
+        plan['warnings'].append(wid[:8]+': workflow records are gone. Remove only the leftover display files.')
         return
-    temporary = registry/(wid+'.deleting')
-    require(not exists(temporary) or temporary.is_file(), 'Unsafe pending deletion record')
     status = state['status']
     require(status in ENDED, wid+' interrupted. Reconcile outcomes and use cx workflows recover before deletion.')
-    idle(state, root)
+    idle(state, root, plan)
     for entry in children(root):
         if entry.name in ('worktree', 'artifacts'):
             require(exists(entry) and entry.is_dir(), 'Unsafe workflow directory')
@@ -525,7 +546,7 @@ def preflight_workflow(home, item, plan, stack, batches):
     instance, item['container'], _ = service(root, registry, wid, store)
     item['project'] = project_for(home, item)
     item['checkout'] = Checkout(store, item['project'], state, plan)
-    files = [registry/(wid+suffix) for suffix in ('.read', '.outbox.json', '.service.log', '.service.json')]
+    files = []
     if item.get('empty_batch'):
         files.append(item['empty_batch'])
     if instance:
@@ -634,8 +655,10 @@ def cleanup_records(item):
             if file.name != 'state.json':
                 remove_tree(file)
         (root/'state.json').unlink()
-    if exists(root):
+    if root and exists(root):
         root.rmdir()
+    for file in item['sidecars']:
+        file.unlink(missing_ok=True)
     display.unlink()
 
 
@@ -781,6 +804,10 @@ def plan_deletion(home, environment, request, stack, helper):
                 require(not current or current == item['container'], 'Workflow service changed. Review deletion again.')
                 item['container'] = current
         for item in selected.values():
+            if item['state'] is None:
+                require(record(item['registry']/(item['id']+'.json')) == item['display']
+                        and (not item['root'] or not children(item['root'])), 'Workflow changed. Review deletion again.')
+        for item in selected.values():
             if item['state']:
                 mark_deleting(item)
         for item in owners.values():
@@ -827,10 +854,13 @@ def plan_deletion(home, environment, request, stack, helper):
             # Launcher lease recovery checks all writable Docker mounts. Let
             # the helper exit first so its own mount cannot count as a writer.
             live = home/'history/claude/cx-live'
-            if children(live):
+            if (owners or conversations) and children(live):
                 helper.close()
                 require(not command(CX, 'sessions', 'cleanup-claude', '--agent', 'claude').returncode,
                         'Inspect queued Claude cleanup before retrying.')
+            if deferred:
+                pending = home/'history/claude/cx-pending-delete'
+                deferred = any(exists(pending/(child+'.json')) for _, child in conversations)
         return dict(deferred=deferred, warnings=plan['warnings'])
 
     return plan, execute
@@ -884,10 +914,6 @@ def main():
     home, environment, mode, *args = sys.argv[1:]
     ui = mode == 'deletion-backend'
     try:
-        # The launcher canonicalizes DATA_HOME. Reject links in the original
-        # spelling too, before using that canonical path as a managed root.
-        configured = os.environ.get('CX_DATA_HOME') or Path.home()/'.local/share/cx/data'
-        require(os.path.abspath(configured) == home, 'Unsafe CX_DATA_HOME path. Use the original managed directory.')
         if ui:
             request = json.loads(sys.stdin.readline(4*1024*1024))
             require(request['op'] in ('plan', 'remove'), 'Invalid removal request')
@@ -899,7 +925,7 @@ def main():
                 parser.add_argument('--agent', choices=['codex', 'claude'])
             parser.add_argument('--yes', action='store_true', help='confirm deletion of the selection')
             parser.add_argument('--discard', action='append', default=[], metavar='ITEM',
-                                help='discard this exact unsaved item, repeat for each one')
+                                help='discard this exact unsaved item or uncertain write record, repeat for each one')
             request = dict(vars(parser.parse_args(args)), workflow=mode == 'workflow')
         answer = handle(Path(home), Path(environment).absolute(), request, ui)
         if ui:

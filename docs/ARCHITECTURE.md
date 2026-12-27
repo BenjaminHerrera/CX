@@ -117,10 +117,14 @@ brief supplies only the path within a known mount.
 
 The planner checks the full selection and collects consent for each changed
 worktree and unsaved branch before releasing ownership. It rejects symbolic
-links leading to managed directories. Within worktrees and saved artifacts
+links below the launcher’s canonical data home on paths to managed directories.
+Within worktrees and saved artifacts
 it unlinks symbolic links as entries and never follows their targets. Live
-processes, locks, running services, uncertain writes or inspection failures
-block cleanup. An absent project leaves its Git entries for later inspection.
+processes, locks, running services, pending writes or unreadable records block
+cleanup. CX skips protected process environments after retries. For ended
+workflows each uncertain GitHub write record needs separate consent. A display
+alone never authorizes deletion of conversations. An absent project leaves its
+Git entries for later inspection.
 For each ended workflow CX removes its own claims and chats, exact Git
 registration and verified local ref, stopped container and records. It retains
 `state.json` until the other records are gone and the display row until last.

@@ -1109,7 +1109,8 @@ class SessionMenu:
                     status = ' Cancel '+plan['labels'][cancel['id']] if cancel else ' Resolve these workflows first.'
                 elif self.discard_index >= 0:
                     item = plan['unsaved'][self.discard_index]
-                    lines = [fit(status, width), ' Discard unsaved work?']
+                    prompt = ' Discard the local write record?' if item.startswith('github:') else ' Discard unsaved work?'
+                    lines = [fit(status, width), prompt]
                     details = [plan['descriptions'][item]]
                     status = ' Keeping this item cancels all deletion.'
                 details = [line for value in details for line in textwrap.wrap(clean(value), max(1, width-2))]

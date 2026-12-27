@@ -355,8 +355,9 @@ If you delete a channel yourself, the conversation stays too. To delete a
 conversation for good, use the menu. The confirmation shows how many
 conversations and workflows will go, including subagents and archived
 participants. Check each issue or task and short ID. Confirm each unsaved
-worktree or branch separately with **Discard**. **Keep it** cancels the
-entire deletion.
+worktree or branch separately with **Discard**. Check any uncertain write
+on GitHub before discarding its local record. **Keep it** cancels the entire
+deletion.
 
 The bot closes its own idle assistant after confirmation. Busy assistants,
 pending messages and open terminals prevent deletion. If CX refuses, the

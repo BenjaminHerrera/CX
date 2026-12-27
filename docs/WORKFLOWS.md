@@ -534,8 +534,13 @@ cx workflows cancel ID                 # only if still active
 ```
 
 Restore Docker or fix unreadable records or Git metadata before retrying.
-An ended workflow can be removed when its container is already gone. If the
-project is unavailable, CX lists Git entries it cannot remove. Inspect those
+An interrupted local step in an ended workflow is safe to remove once the
+container is stopped or gone and CX finds no active owner. Pending GitHub
+writes block removal. If the outcome is unknown, verify it on GitHub before
+confirming removal of the local write record. If the workflow folder is gone,
+CX offers to remove only the remaining display files.
+
+If the project is unavailable, CX lists Git entries it cannot remove. Inspect those
 entries when you regain access. After an interruption, check the remaining
 resources and repeat the deletion from the remaining row.
 

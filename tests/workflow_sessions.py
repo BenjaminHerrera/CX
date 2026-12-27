@@ -1351,12 +1351,84 @@ class RemovalTests(unittest.TestCase):
                              ['cx workflows recover '+B+' --reconciled', 'cx workflows cancel '+B])
         self.assertFalse(self.deleted)
 
+    def test_permanently_unreadable_process_does_not_hide_a_running_worker(self):
+        self.workflow()
+        environ = Path('/proc')/str(os.getpid())/'environ'
+        original = Path.read_bytes
+        reads = []
+        def protected(path):
+            if path == environ:
+                reads.append(path)
+                raise PermissionError()
+            return original(path)
+        with patch.object(Path, 'read_bytes', protected):
+            self.assertFalse(self.request()['running'])
+        self.assertEqual(len(reads), 5)
+        with patch.object(Path, 'read_bytes', return_value=('CX_WORKFLOW_ID='+B).encode()), \
+                self.assertRaisesRegex(ValueError, 'running process'):
+            self.remove()
+        self.assertFalse(self.deleted)
+
+    def test_ended_workflow_interrupted_step_and_uncertain_write(self):
+        root = self.workflow(active=dict(id=A))
+        (root/'host-service.json').write_text(json.dumps(dict(instance='a'*32)))
+        state = root/'state.json'
+        data = json.loads(state.read_text())
+        for status in ('cancelled', 'failed', 'completed'):
+            state.write_text(json.dumps(dict(data, status=status)))
+            plan = self.request()
+            self.assertFalse(plan['running'])
+            self.assertFalse(plan['unsaved'])
+        self.running = self.container = True
+        with self.assertRaisesRegex(ValueError, 'running'):
+            self.remove()
+        self.container = False
+        for github in [dict(intent=dict(kind='push')), dict(writes=[dict(kind='push', outcome='unknown')])]:
+            state.write_text(json.dumps(dict(data, github=github)))
+            plan = self.request()
+            item, = plan['unsaved']
+            self.assertIn('uncertain GitHub push', plan['descriptions'][item])
+            request = dict(id=A, agent='codex', yes=True, discard=[])
+            with patch('sys.stdin.isatty', return_value=False), patch('sys.stdout', io.StringIO()), \
+                    self.assertRaisesRegex(ValueError, 'requires --discard'):
+                self.delete.handle(self.home, self.env, request, False)
+            self.assertFalse(self.deleted)
+            self.assertTrue((self.home/'history/codex/cx-workflow-owned'/(C+'.json')).exists())
+        with patch('sys.stdin.isatty', return_value=False), patch('sys.stdout', io.StringIO()):
+            self.delete.handle(self.home, self.env, dict(request, discard=[item]), False)
+        self.assertEqual(self.deleted, [C, A])
+
+    def test_display_only_cleanup_never_uses_projected_participants(self):
+        root = self.workflow()
+        (root/'state.json').unlink()
+        with self.assertRaisesRegex(ValueError, 'no readable state'):
+            self.remove(B, workflow=True)
+        (root/'consumer.flock').unlink()
+        root.rmdir()
+        for path in (self.store, self.base/'missing'):
+            if path != self.store:
+                self.store.rename(path)
+            plan = self.request(B, workflow=True)
+            self.assertFalse(plan['conversations'])
+            self.assertIn('only the leftover display files', plan['warnings'][0])
+            with patch('sys.stdin.isatty', return_value=False), patch('sys.stdout', io.StringIO()), \
+                    self.assertRaisesRegex(ValueError, '--yes'):
+                self.delete.handle(self.home, self.env, dict(id=B, workflow=True, yes=False), False)
+        (self.registry/(B+'.tail')).touch()
+        other = self.registry/(A+'.tail')
+        other.touch()
+        self.remove(B, workflow=True)
+        self.assertEqual(list(self.registry.iterdir()), [other])
+        self.assertFalse(self.deleted)
+        self.assertTrue((self.home/'history/codex/cx-workflow-owned'/(C+'.json')).exists())
+
     def test_blockers_before_any_deletion(self):
         root = self.workflow()
         state = root/'state.json'
         data = json.loads(state.read_text())
-        for edits in [dict(status='running'), dict(github=dict(intent=dict(kind='merge'))),
-                      dict(github=dict(writes=[dict(outcome='unknown')])), dict(active=dict(id=A))]:
+        for edits in [dict(status='running'), dict(status='interrupted', active=dict(id=A)),
+                      dict(github=dict(intent=dict(kind='merge', request=dict(status='pending')))),
+                      dict(github=dict(writes=[dict(outcome='pending')]))]:
             state.write_text(json.dumps(dict(data, **edits)))
             with self.assertRaises(ValueError):
                 self.remove()
@@ -1394,7 +1466,7 @@ tool = '/opt/cx-session-tools/cx-sessions.mjs'
 if tool in args:
     with open(os.environ['HOME']+'/helpers','a') as log:
         print(args[args.index(tool)+1], file=log)
-    os.environ['CX_SESSION_CLAUDE_HISTORY'] = os.environ['CX_DATA_HOME']+'/history/claude'
+    os.environ['CX_SESSION_CLAUDE_HISTORY'] = os.path.realpath(os.environ['CX_DATA_HOME'])+'/history/claude'
     os.execvp('node', ['node', os.environ['FIXTURE_TOOL'], *args[args.index(tool)+1:]])
 """)
         docker.chmod(0o700)
@@ -1403,6 +1475,9 @@ if tool in args:
         def run(*extra):
             return subprocess.run([ROOT/'bin/cx', 'sessions', 'remove', A, *extra], stdin=subprocess.DEVNULL,
                                   capture_output=True, text=True, env=env, timeout=30)
+        link = self.base/'linked-data'
+        link.symlink_to(self.home)
+        env['CX_DATA_HOME'] = str(link)
         denied = run()
         self.assertNotEqual(denied.returncode, 0)
         self.assertIn('--yes', denied.stderr)
@@ -1431,6 +1506,19 @@ if tool in args:
                                 capture_output=True, text=True, env=env, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(root.exists())
+        self.assertEqual([file.stem for file in projects.glob('*.jsonl')], [other])
+        self.assertFalse(list((history/'cx-pending-delete').glob('*.json')))
+
+        # The first participant queues while the second workflow still
+        # holds its lease. The final cleanup drains that request.
+        another = str(uuid.uuid4())
+        self.workflow(agent='claude')
+        self.workflow(wid=second, agent='claude', child=another)
+        for sid in (A, C, another):
+            (projects/(sid+'.jsonl')).touch()
+        result = run('--yes')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('queued', result.stdout)
         self.assertEqual([file.stem for file in projects.glob('*.jsonl')], [other])
         self.assertFalse(list((history/'cx-pending-delete').glob('*.json')))
 
@@ -1504,6 +1592,8 @@ if tool in args:
         (artifacts/'saved').touch()
         artifacts.chmod(0o500)
         display = self.registry/(B+'.json')
+        tail = self.registry/(B+'.tail')
+        tail.write_text('last output')
         def interrupt(module, name, match):
             original = getattr(module, name)
             def fail(*args, **kwargs):
@@ -1522,6 +1612,10 @@ if tool in args:
         interrupt(self.delete, 'remove_tree', lambda file: file == artifacts)
         interrupt(Path, 'unlink', lambda path, **kw: path == root/'state.json')
         self.assertTrue(display.exists())
+        self.assertTrue(tail.exists())
+        interrupt(Path, 'unlink', lambda path, **kw: path == tail)
+        self.assertTrue(display.exists())
+        self.assertFalse(tail.exists())
         interrupt(Path, 'unlink', lambda path, **kw: path == display)
         self.remove()
         self.assertEqual(self.deleted, [C, A])

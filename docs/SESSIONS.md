@@ -182,6 +182,12 @@ Check the file or commit count before agreeing. If Git cannot establish
 whether a worktree was saved, CX asks before discarding it too. Keeping even
 one item cancels the entire deletion.
 
+If a workflow's records are gone, CX offers to remove only its leftover
+display files. Conversations named only in the display stay in history.
+If an ended workflow has an uncertain GitHub write, check GitHub first.
+Discarding its local record needs a separate confirmation or the exact
+`--discard ITEM` shown. CX never repeats the write.
+
 Close open chats first. Press **c** when offered to cancel a running workflow
 and wait for it to end. If a restart stopped the service, follow the
 [recovery steps](WORKFLOWS.md#clean-up) in order. If cleanup stops, inspect
