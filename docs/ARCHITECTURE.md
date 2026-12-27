@@ -359,7 +359,7 @@ it longer.
 **Ownership.** `data/conversations/AGENT-ID.json` holds a kernel lock and records
 project and account. Terminals share the lock, and the bot needs it alone. The
 launcher of the bot's container holds it too, so it outlives a killed bot. A
-terminal asks the bot to release an idle conversation.
+terminal asks the bot to release the conversation after a reply finishes.
 
 The launcher also notes each terminal session with its time, project and
 conversation ID in `launch-PID-TIME.json`. A new conversation has no ID yet when
@@ -369,6 +369,39 @@ bot treats a conversation as possibly open if it changed while that terminal ran
 and the last change did not come from Discord. `Take over` ends only terminals that
 surely have the conversation, or the only possible one. These notes are optional: if
 CX cannot write them, sessions work as before.
+
+**Workflow conversations.** Before matching terminal launches, Discord joins
+exact CLI and conversation IDs from private workflow projections, state and
+ownership records. It excludes the starting user session and parent delivery
+target from the participant list. After cleanup, the original working
+directory can still identify a workflow worktree by its UUID under the
+default or configured workflow root.
+The bot checks the Codex rollout header or the first Claude record with a
+working directory within 50 lines, with a 4 MiB limit per file. For Codex,
+the session UUID precedes any optional rollout UUID suffix. The bot does not
+read compressed rollouts, so they supply no evidence. The directory counts
+only for a conversation that started without a terminal, as workers do
+(`codex exec` with its agents, or `claude --print`), and only while the
+workflow runs or after its records are gone. A finished workflow has recorded
+all its participants, so a user who works in its worktree keeps an ordinary
+conversation. Launch source and entrypoint alone leave the conversation
+ordinary. Discord requests one
+history listing and uses the same title and creation time lookup as the
+terminal menu. For Claude, that lookup scans the full transcript so it can
+find the first timestamp and the latest explicit title even when the index
+is missing or stale. The read limits above apply only to workflow recognition.
+
+The launcher resolves each added project’s environment store. Only a path
+store identifies a workspace on its own. Named, adopted and Git origin stores
+can serve several projects, including unadded ones. For those stores the
+starting user conversation must identify one of the added projects using
+that store. The bot assigns ordinary conversations from launch records before
+checking the starter, regardless of listing order. An existing participant
+assignment must agree with the resolved project and cannot grant access on
+its own. The visibility
+setting in the bot’s state affects only display. Workflow conversations never count
+toward a provisional Codex handoff. The bot checks ownership again on menu
+actions, and the native history helper retains its mutation checks.
 
 **Computer activity.** Every five seconds the host checks open conversation
 channels in allowed projects. It checks the project against the conversation
@@ -431,8 +464,23 @@ matching against the completed launch interval. The bot removes the live
 bridge reference and asks before continuing without a recorded connection.
 For a live takeover, the foreground child PID must still match. A matching
 park request keeps the supervisor in its event loop after the assistant exits.
-The bot must acquire the exclusive lock before launch. Enter requests release and the
-terminal checks the lock again. A held message stays pending across a failed
+The bot must acquire the exclusive lock before launch. Enter on PHONE and
+the continuation command use the same release decision. Active replies,
+queued input, delivery to the assistant and unfinished switches block
+release. Held requests keep their decision cards. The bot can finish posting
+replies in order and editing cards after release. An open question can
+follow the conversation. The bot checks again after copying eligible
+`/tmp` files and querying Codex background terminals. It serializes the final
+check and shutdown decision with native events so a wake-up that starts
+a reply first retains ownership. Background work still prevents idle close
+and expiry.
+
+Container-local commands, watches and agents end. The bot sends one silent
+channel message with the ended tasks or a count, and leaves the same details
+and any open question in the conversation record. The launcher reads them
+under the lock for the assistant's switch notice before replacing that record.
+The original supervisor retains its SSH connection, shell and remote commands.
+A separate SSH terminal needs its own login. A held message stays pending across a failed
 switch. A sent message remains uncertain across interruption.
 
 Only the host selects additional mounts, the token-file path and the existing

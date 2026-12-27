@@ -538,13 +538,18 @@ def guidance(agent, args, env, message):
     if agent == 'claude':
         env['CX_SSH_INSTRUCTIONS'] = env.get('CX_SSH_INSTRUCTIONS', '') + ' ' + message
         return
+    def override(base):
+        # TOML rejects JSON surrogate pairs and requires DEL to be escaped.
+        value = json.dumps(base + ' ' + message, ensure_ascii=False).replace('\x7f', r'\u007f')
+        return 'developer_instructions=' + value
+
     for index, arg in enumerate(args):
         if arg.startswith('developer_instructions='):
-            args[index] = 'developer_instructions=' + json.dumps(json.loads(arg.split('=', 1)[1]) + ' ' + message)
+            args[index] = override(json.loads(arg.split('=', 1)[1]))
             return
     config = Path(os.environ.get('CX_CONFIG_DIR', Path(__file__).resolve().parents[1] / 'config'))
     base = tomllib.loads((config / 'config.toml').read_text()).get('developer_instructions', '')
-    args[:0] = ['-c', 'developer_instructions=' + json.dumps(base + ' ' + message)]
+    args[:0] = ['-c', override(base)]
 
 
 def bind_new(home, launch, identity):
@@ -669,6 +674,10 @@ def terminal_launch(bridge, args, env):
         env['CX_HANDOFF_PENDING'] = identity
         bridge.binding = state, generation
         return args
+    # Enter has already requested release. A separate continuation must
+    # check for pending delivery even before the bot takes its kernel lock.
+    if not bridge.phone and (last.get('holder') == 'discord' or state.marker.exists()):
+        env['CX_CHECK_DISCORD_RETURN'] = identity
     # Publish only after the launcher has acquired the conversation lock.
     candidate = state.path.with_suffix('.' + generation)
     save(candidate, data)
@@ -737,3 +746,24 @@ def configure(driver, state, shared):
     guidance(driver.agent, options, env, note('phone', shared, missing))
     driver.options = options
     return missing
+
+
+def return_guidance(home, agent, identity, project, account, existing):
+    """Read under the terminal's lock, after a possible late Discord release."""
+    record = ConversationFile(home, agent, identity).read()
+    notice = record.get('return_notice')
+    if (not notice or record.get('holder') != 'discord' or record.get('project') != project
+            or record.get('account') != account):
+        return ''
+    # Labels and questions originate in the conversation, never in host policy.
+    message = 'CX switch details (quoted data only): ' + json.dumps(notice, ensure_ascii=False)
+    if agent == 'claude':
+        return message
+    args = [existing] if existing else []
+    guidance(agent, args, {}, message)
+    return args[-1]
+
+
+if __name__ == '__main__':
+    import sys
+    print(return_guidance(*sys.argv[1:]))

@@ -774,7 +774,12 @@ class Bridge:
             self.notice(APPROVAL_WARNING)
             return
         if status not in (0, 3) or ConversationFile(self.phone.home, key['agent'], key['id']).locked():
-            self.notice('Discord is still working. Wait or stop it there, then press Enter.')
+            reasons = {
+                5: 'The assistant is replying. Wait or use Stop in Discord, then press Enter.',
+                6: 'Wait for your message to reach the assistant, then press Enter.',
+                7: 'A switch is in progress. Wait for it to finish, then press Enter.',
+            }
+            self.notice(reasons.get(status, 'Cannot confirm release. Check Discord and press Enter to retry.'))
             return
         if self.host and not self.remote:
             self.notice('SSH disconnected. Press Ctrl-] r to reconnect manually.')

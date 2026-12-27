@@ -500,7 +500,9 @@ async def serve(where, data_home):
                 bot.spawn(bot.refresh())
                 answer = dict(ok=True)
             elif op == 'release':
-                answer = dict(ok=await bot.release(str(request.get('agent')), str(request.get('id'))))
+                details = {}
+                ok = await bot.release(str(request.get('agent')), str(request.get('id')), details)
+                answer = dict(ok=ok, reason=details.get('reason'))
         except (ValueError, OSError, asyncio.TimeoutError, Problem, DiscordError, RateLimited, Uncertain, DriverError) as error:
             log(f'control request failed: {type(error).__name__}')
         with contextlib.suppress(OSError):
@@ -658,7 +660,8 @@ def enable(where, arguments, data_home):
     if not shutil.which('systemctl'):
         raise Problem('This computer has no systemd. Start the bot with: cx discord start')
     # Settings only. The unit file is readable by others, so secrets never go into it.
-    names = ('CX_DATA_HOME', 'CX_ENV_HOME', 'CX_CACHE_HOME', 'CX_IMAGE', 'CX_MEMORY', 'CX_CPUS', 'CX_PIDS', 'CX_WORKFLOW_DEFAULTS', 'CX_GH_TOKEN_FILE',
+    names = ('CX_DATA_HOME', 'CX_ENV_HOME', 'CX_CACHE_HOME', 'CX_IMAGE', 'CX_MEMORY', 'CX_CPUS', 'CX_PIDS',
+             'CX_WORKFLOW_HOME', 'CX_WORKFLOW_DEFAULTS', 'CX_GH_TOKEN_FILE',
              'CX_DISCORD_TOKEN_FILE', 'DOCKER_HOST', 'DOCKER_CONTEXT', 'DOCKER_CONFIG', 'XDG_CONFIG_HOME', 'PATH')
     environment = ''.join(f'Environment={quoted(f"{name}={os.environ[name]}")}\n' for name in names if os.environ.get(name))
     unit = unit_file()
@@ -708,7 +711,9 @@ def release(where, arguments, data_home):
     # service is absent and no process still holds the conversation lock.
     if state is None:
         return 3
-    return 0 if state.get('ok') else 1
+    if state.get('ok'):
+        return 0
+    return {'reply': 5, 'message': 6, 'switch': 7}.get(state.get('reason'), 1)
 
 
 def main(arguments):

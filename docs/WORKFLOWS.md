@@ -46,8 +46,8 @@ To allow less, add one of these options:
 | Option | CX stops |
 |---|---|
 | `--dry-run` | After it posted the plan |
-| `--stop-at draft-pr` | After it opened the draft PR. No reviewer checks it |
-| `--no-merge` | After the review and passing checks. The PR stays a draft for you to merge |
+| `--stop-at draft-pr` | After it opened the PR. No reviewer checks it |
+| `--no-merge` | After the review and passing checks. The PR stays open for you to merge |
 | `--stop-at merge` | After the merge. The issue stays open |
 
 CX does not bypass branch rules, delete branches on GitHub or repeat a GitHub
@@ -116,18 +116,32 @@ repositories. A fine-grained token for one repository needs:
 | Actions, Commit statuses | Read |
 | Administration | Read, if the default branch is protected |
 
-In a private repository, a fine-grained token works only if you have required
-checks and all of them are bound to GitHub Actions. Otherwise use a classic
-token. The [full list](WORKFLOWS-REFERENCE.md#token-permissions) shows what each
-step uses.
+A fine-grained token works for private repositories on GitHub Free with
+Actions jobs and commit statuses. To read third-party check runs, use a
+classic token with the `repo` scope. The [full list](WORKFLOWS-REFERENCE.md#token-permissions)
+shows what each step uses.
+
+### Private Repositories on GitHub Free
+
+If GitHub says your plan lacks rulesets or classic branch protection, CX
+records that in the issue plan. If drafts are unavailable, CX opens an
+ordinary PR with a work-in-progress notice. CX removes the notice after
+review and checks pass, before merging or handing the PR back with
+`--no-merge`. `--stop-at draft-pr` stops after creation and keeps the notice.
+**Anyone with merge access can merge it manually** unless
+GitHub enforces restrictions. CX applies its checks to its own merges.
 
 ### Branch Rules
 
-- **Set required checks** for the default branch. Without them, CX waits only
-  for Actions runs that GitHub already shows, and can merge before a late one
-  starts.
-- **Every Actions run on the PR's latest commit has to succeed**, including
-  optional ones. A skipped run does not count as a success.
+- **Check the plan before starting.** When GitHub names no required checks,
+  CX looks for pull request jobs targeting the default branch at the base
+  commit. It waits even for jobs that appear late. Use `--dry-run` to see
+  uncertain names and `--owner '{"requiredChecks":["Build","External CI"]}'`
+  to supply a replacement list. GitHub's own requirements always apply.
+- **Every Actions run that starts on the PR's latest commit has to succeed**,
+  including optional ones. CX treats a skipped run as never started only
+  when every job in it was skipped and listed as conditional. GitHub-required
+  jobs always have to pass. CX checks again after marking a draft ready.
 - **Allow merge commits.** CX uses no other merge method for issues.
 - **Required approvals** have to come from another person. CX waits for them.
 - **Merge queues are not supported.** CX stops before merging. Use `--no-merge`

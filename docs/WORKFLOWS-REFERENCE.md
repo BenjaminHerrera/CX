@@ -150,6 +150,7 @@ checks = [{name = "unit", argv = ["npm", "test"]}]
 | `closeIssue` | `true`, `false` | `true` |
 | `maxRounds` | 1 to 20 | 5 |
 | `checks` | List of `{name, argv}`. Not in the issue text | See [below](#how-cx-finds-tests) |
+| `requiredChecks` | List of GitHub check or status names. Only in `--owner` or the two files | Discover pull request jobs when GitHub requires no checks |
 | `docs` | `true`, `false`. Runs `node scripts/docs.mjs --check` | `true` if the script exists |
 | `branch` | Branch name. `{issue}` and `{slug}` are replaced | `cx-workflow/{issue}-{slug}` |
 | `cleanup` | `none`, `on-success` | `on-success` |
@@ -168,6 +169,32 @@ checks = [{name = "unit", argv = ["npm", "test"]}]
 different names and all `sensitivePaths` add up. The tests `offline`, `docs` and
 `diff` cannot be replaced. The plan on the issue shows the source of each
 setting.
+
+**Remote checks.** Set `requiredChecks = ["Build", "External CI"]` to replace
+job discovery. The first list supplied wins, in order of `--owner`,
+`.cx/workflow.toml`, then `CX_WORKFLOW_DEFAULTS`. An empty list disables
+discovery. Every list preserves required checks and app bindings from GitHub.
+The local `checks` commands are separate.
+
+Without a list or GitHub-required checks, the issue preset reads
+`.github/workflows/*.yml` and `*.yaml` at the default branch's base commit.
+It selects `pull_request` jobs targeting that branch. The plan records the
+file, job ID, display names, conditions and uncertainties. For matrix jobs,
+expressions and reusable workflows it may obtain names from an earlier
+successful PR run if the workflow file at that run's head matches the base
+file exactly. CX matches exact static names first, then the longest matching
+literal prefix. When prefixes tie, any unconditional match keeps the check
+mandatory. CX leaves unresolved names out and reports the gap. That includes
+names or matrices that change with each pull request, such as names with the
+pull request number or a matrix that another job creates.
+Check the plan for unsupported YAML or changed matrix combinations. Use
+`requiredChecks` to cover missing names. The list stays fixed through
+corrections and recovery, even if the PR edits workflow files.
+CX verifies each discovered job against the Actions jobs of its source
+workflow's `pull_request` run on the exact head commit. If two workflows
+declare the same required name, both must pass. Within one workflow, two
+mandatory jobs with the same name need two distinct successful job IDs.
+A push job or commit status with that name cannot satisfy either requirement.
 
 **The defaults file** has to be a regular file with an absolute path and at most
 32 KiB. It applies only to workflows started with `cx workflows`. In the CX
@@ -536,9 +563,22 @@ All of this has to be true for the exact commit:
 - GitHub reports the PR as open and mergeable, and required approvals are there.
 - The commit contains the latest commit of the target branch.
 
-Missing, queued, failed, neutral and skipped checks do not count as success. If
-CX cannot read the branch rules, it stops. While it waits, `waitReason` lists
-what is missing.
+Missing, queued, failed, neutral and skipped required checks do not count as
+success. Discovered jobs with `if`, path filters or a `types` list missing
+either `opened` or `synchronize` only have to succeed when they run. This also
+applies to jobs that depend on them through one or more `needs` declarations.
+The plan names the conditional prerequisites for each job. CX ignores
+a skipped run only if all its jobs are skipped and listed as
+conditional. GitHub-required jobs remain mandatory. CX checks for newly
+started jobs after marking a draft ready. `waitReason` names outstanding
+checks. A failed job goes back to the implementer for correction.
+
+CX stops on unreadable branch rules unless GitHub explicitly says the plan
+or repository visibility prevents their use. The issue plan identifies those
+limits. If GitHub rejects drafts as unavailable, CX opens an ordinary PR
+marked as work in progress and applies the same review and merge checks.
+CX removes its notice after checks and review pass, including with
+`stopAt = "review"`. With `stopAt = "draft-pr"` the notice stays in place.
 
 If the target branch moves, CX merges it locally, tests, pushes and reviews
 again. A clean update does not use up a round. A conflict goes to an implementer
@@ -593,15 +633,17 @@ These are the names that GitHub uses for fine-grained tokens:
 | `merge` | Merge | Contents: write |
 | `close-issue` | Close the issue | Issues: write |
 
-If GitHub refuses to show check runs (403), CX uses GitHub Actions jobs instead.
-This needs at least one required check, and all of them have to be bound to
-GitHub Actions (app ID 15368). CX then compares the job names of the latest push
-and pull request runs. `status` shows the source as `checks` or `actions`.
+If GitHub refuses to show check runs (403), CX compares the latest push and
+pull request jobs for the exact commit. An unbound name can also match a
+commit status. Only Actions jobs can satisfy a binding to GitHub Actions
+(app ID 15368) in this mode. `status` shows the source as `checks` or `actions`.
 
-For other apps or unbound checks, use a classic token with the `repo` scope,
-plus `workflow` if workers change workflow files. When GitHub rejects a read,
-the message names the request and the missing permission, for example
+For third-party check runs or bindings to other apps, use a classic token with
+the `repo` scope, plus `workflow` if workers change workflow files. When GitHub rejects a read,
+the message names the request and the permission it requires, for example
 `GitHub branch-protection read rejected (403); needs Administration: read`.
+If GitHub reports SAML enforcement, CX asks you to verify single sign-on
+authorization for the organization.
 
 <a id="batch-scheduling"></a>
 

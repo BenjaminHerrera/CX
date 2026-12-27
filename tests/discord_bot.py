@@ -3,6 +3,7 @@ import asyncio
 import base64
 import contextlib
 import faulthandler
+import hashlib
 import json
 import os
 import socket
@@ -10,7 +11,9 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import tomllib
 import unittest
 from unittest import mock
 import uuid
@@ -39,6 +42,7 @@ class Case(unittest.IsolatedAsyncioTestCase):
         return lock
 
     async def asyncSetUp(self):
+        faulthandler.dump_traceback_later(100, exit=True)  # For each test. A whole group can need longer on a busy computer.
         self.folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.home = Path(self.folder.name)
         self.project = self.home / 'demo'
@@ -57,6 +61,12 @@ class Case(unittest.IsolatedAsyncioTestCase):
             await self.end(bot)
         await self.discord.stop()
         self.folder.cleanup()
+        # Python 3.11 can lose a cancellation that arrives together with a result.
+        # The loop would then wait for that task forever.
+        while tasks := asyncio.all_tasks() - {asyncio.current_task()}:
+            for task in tasks:
+                task.cancel()
+            await asyncio.wait(tasks, timeout=1)
 
     async def begin(self):
         environment = dict(PATH=os.environ['PATH'], HOME=str(self.home), CX_TEST_HOME=str(self.home), CX_TEST_SECRET=SECRET)
@@ -74,6 +84,10 @@ class Case(unittest.IsolatedAsyncioTestCase):
     async def end(self, bot, crash=False):
         self.bots.remove(bot)
         if not crash:
+            # READY can precede the first store lookup and history subprocesses.
+            # Let those finish before tearing down the fixture event loop.
+            if not bot.listed and bot.starting and not bot.starting.done():
+                await asyncio.wait({bot.starting}, timeout=2)
             await bot.gateway.stop()
             await bot.shutdown()
         for task in [*bot.tasks, *bot.jobs]:
@@ -108,6 +122,31 @@ class Case(unittest.IsolatedAsyncioTestCase):
     def rows(self, *rows):
         (self.home / 'rows.json').write_text(json.dumps([dict(dict(agent='claude', project='/workspace', updated=time.time() - 100, archived=False), **row) for row in rows]))
 
+    def workflow(self, agent, status, *sessions, project='demo', issue=None):
+        wid = str(uuid.uuid4())
+        root = self.home / '.local/share/cx/environments' / project / 'workflows' / wid
+        root.mkdir(parents=True)
+        for path in (root, root.parent, root.parent.parent):
+            path.chmod(0o700)
+        state = dict(id=wid, status=status, brief=dict(platform=agent, task='local audit', github=dict(issue=issue)),
+                     startingSession=self.ONE, sessions=[dict(agent=agent, id=identity, role=role) for identity, role in sessions])
+        file = root / 'state.json'
+        file.write_text(json.dumps(state))
+        file.chmod(0o600)
+        return root
+
+    def native_start(self, agent, identity, cwd, archived=False, source=None):
+        root = self.data / 'history' / agent
+        if agent == 'codex':
+            file = root / ('archived_sessions' if archived else 'sessions/2026/12/01') / f'rollout-2026-12-01T09-00-00-{identity}.jsonl'
+            records = [dict(type='session_meta', payload=dict(id=identity, source=source or 'exec', originator='codex_exec', cwd=cwd))]
+        else:
+            file = root / 'projects' / 'fixture' / (identity + '.jsonl')
+            records = [dict(type='progress')] * 49 + [dict(sessionId=identity, entrypoint=source or 'sdk-cli', cwd=cwd)]
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(''.join(json.dumps(row) + '\n' for row in records))
+        return file
+
     async def talk(self, bot, prompt='hello', agent='claude', title=''):
         """Start a conversation through the form, as the owner does."""
         menu = bot.store.state['menu']
@@ -115,11 +154,12 @@ class Case(unittest.IsolatedAsyncioTestCase):
         known = set(bot.store.state['channels'])
         self.discord.submit(menu, f'start:{index}', dict(prompt=prompt, title=title))
         channel = await self.until(lambda: next(iter(set(bot.store.state['channels']) - known), None))
-        await self.until(lambda: any(p['prompt'] == prompt for p in self.lines('prompts')))
+        await self.until(lambda: any(p['prompt'] == prompt and p['id'] == bot.talks[channel].record.get('id')
+                                     for p in self.lines('prompts')))
         return channel
 
     async def quiet(self, bot, channel):
-        await self.until(lambda: not bot.talks[channel].busy and not bot.talks[channel].pending and not bot.talks[channel].held)
+        await self.until(lambda: not bot.talks[channel].busy and not bot.talks[channel].pending and not bot.talks[channel].held and not bot.talks[channel].finishing)
 
     def launch(self, pid=None, started=None, ended=None, project=None, agent='claude', conversation=None):
         """The note that cx writes for a terminal session. The default is one that runs now."""
@@ -240,12 +280,16 @@ class Conversations(Case):
         bot = await self.begin()
         channel = await self.talk(bot, 'question please', agent='codex')
         card = await self.until(lambda: next((m for m in self.discord.messages[channel] if 'Run a command' in m['content']), None))
+        self.assertFalse(bot.talks[channel].driver.replying)
         self.assertIn('rm -rf build [redacted]', card['content'])
         self.discord.press(channel, next(b['custom_id'] for b in self.discord.buttons(card) if b['label'] == 'Deny'))
         await self.until(lambda: 'You chose decline.' in self.discord.texts(channel))
         await self.quiet(bot, channel)
         self.discord.write(channel, 'slow work')
         await self.until(lambda: any('sleep 60' in t for t in self.discord.texts(channel)))
+        details = {}
+        self.assertFalse(await bot.release('codex', bot.talks[channel].driver.identity, details))
+        self.assertEqual(details['reason'], 'reply')
         self.assertRegex(self.find(channel, 'sleep 60')['content'], r'^⏳ Working · started <t:\d+:R>\n> sleep 60$')
         self.discord.write(channel, 'also check this')
         await self.until(lambda: self.lines('steered') == ['also check this'])
@@ -361,7 +405,10 @@ class Reliability(Case):
         bot.store.state['channels'][channel]['last'] = str(int(bot.store.state['channels'][channel]['last']) - 1)
         self.discord.write(channel, 'a second request', at=time.time() - 3599)
         await self.until(lambda: self.find(channel, '> a second request'))
-        # Each card runs its own message, and only once.
+        talk = bot.talks[channel]
+        self.assertTrue(await bot.release('claude', talk.driver.identity))
+        self.assertEqual([entry['state'] for entry in talk.pending.values()], ['held', 'held'])
+        # Each card still runs its own message, and only once.
         run = self.tap(channel, '> an old request', 'Run it')
         await self.until(lambda: 'Echo: an old request' in self.discord.texts(channel))
         self.discord.press(channel, next(b['custom_id'] for b in self.discord.buttons(self.find(channel, '> an old request')) if b['label'] == 'Run it'))
@@ -457,14 +504,37 @@ class Outages(Case):
         bot = await self.begin()
         channel = await self.talk(bot)
         await self.quiet(bot, channel)
-        stuck, module.STUCK = module.STUCK, .2
-        self.discord.failures['.*'] = [503] * 40  # All of Discord, not only this post.
+        stuck, module.STUCK = module.STUCK, -1
+        self.discord.failures['.*'] = [503] * 47  # All of Discord, not only this post.
+        # Five tries for the post and five for each look. The outage ends during the fifth look.
         try:
             await bot.post(channel, 'after the outage', forever=True)
         finally:
             module.STUCK = stuck
         self.assertEqual(self.discord.failures['.*'], [])
         self.assertEqual(self.discord.texts(channel).count('after the outage'), 1)
+
+    async def test_an_outage_can_end_while_the_bot_looks(self):
+        bot = await self.begin()
+        stuck, module.STUCK = module.STUCK, -1
+        try:
+            for failures in (1, 9):
+                tries = []
+
+                async def attempt():
+                    tries.append(1)
+                    if len(tries) <= failures:
+                        raise net.DiscordError(503, None, 'Error')
+                    return 'posted'
+
+                if failures == 1:
+                    self.assertEqual(await bot.patiently(attempt, True), 'posted')
+                else:  # Discord works, but never takes this request.
+                    with self.assertRaises(net.DiscordError):
+                        await bot.patiently(attempt, True)
+                self.assertEqual(len(tries), 2)
+        finally:
+            module.STUCK = stuck
 
     async def test_no_second_post_without_a_look(self):
         bot = await self.begin()
@@ -557,6 +627,52 @@ class Outages(Case):
         await self.until(lambda: not any('Working' in t for t in self.discord.texts(channel)))
         self.assertEqual(self.discord.texts(channel).count('Echo: after the outage'), 1)
 
+    async def test_return_while_discord_retries_a_finished_reply(self):
+        bot = await self.begin()
+        for agent in ('claude', 'codex'):
+            channel = await self.talk(bot, 'hello ' + agent, agent)
+            await self.quiet(bot, channel)
+            talk = bot.talks[channel]
+            before = len(self.discord.texts(channel))
+            self.discord.write(channel, 'during outage')
+            self.discord.outage = True
+            try:
+                await self.until(lambda: talk.finishing and not talk.refusal())
+                self.assertFalse(self.find(channel, 'Echo: during outage'))
+                self.assertTrue(await bot.release(agent, talk.driver.identity))
+                self.assertIsNone(talk.driver)
+            finally:
+                self.discord.outage = False
+            await self.quiet(bot, channel)
+            replies = [t for t in self.discord.texts(channel)[before:] if t in ('First part.', 'Echo: during outage')]
+            self.assertEqual(replies, ['First part.', 'Echo: during outage'])
+
+    async def test_return_during_typed_answer_card_edit(self):
+        bot = await self.begin()
+        channel = await self.talk(bot, 'a question')
+        talk = bot.talks[channel]
+        token = await self.until(lambda: bot.open_question(channel))
+        card = bot.cards[token]
+        await self.until(lambda: card['message'])  # The user answers a question that is on the screen.
+        editing, resume = asyncio.Event(), asyncio.Event()
+        edit = bot.edit
+
+        async def delayed(channel, message, *args, **kwargs):
+            if message == card['message']:
+                editing.set()
+                await resume.wait()
+            return await edit(channel, message, *args, **kwargs)
+
+        with mock.patch.object(bot, 'edit', delayed):
+            self.discord.write(channel, 'Water')
+            try:
+                await self.until(editing.is_set)
+                await self.quiet(bot, channel)
+                self.assertTrue(await bot.release('claude', talk.driver.identity))
+            finally:
+                resume.set()
+        self.assertEqual(self.discord.texts(channel).count('You chose Water.'), 1)
+
     async def test_a_failed_answer_is_not_shown_as_delivered(self):
         bot = await self.begin()
         channel = await self.talk(bot, 'question please', agent='codex')
@@ -582,7 +698,7 @@ class Outages(Case):
         await self.until(lambda: self.find(channel, '⏹️ Stopped after'))
         self.discord.write(channel, 'run something in the background')
         await self.until(lambda: self.find(channel, 'still runs in the background'))
-        self.assertFalse(await bot.release('claude', bot.store.state['channels'][channel]['id']))
+        self.assertTrue(bot.talks[channel].busy)
         self.tap(channel, 'still runs in the background', 'Stop it')
         await self.until(lambda: self.find(channel, 'background work was ended') and not self.find(channel, 'still runs in the background'))
         self.discord.write(channel, 'and on')
@@ -900,6 +1016,27 @@ class Endings(Case):
         await asyncio.sleep(.5)
         self.assertEqual(len(self.lines('prompts')), prompts)
 
+    async def test_stopping_during_a_turn_starts_no_history_commands(self):
+        bot = await self.begin()
+        channel = await self.talk(bot, 'ask a question', title='Private Title')
+        await self.until(lambda: bot.open_question(channel))
+        talk = bot.talks[channel]
+        # An interrupted turn can finish inside close(), before shutdown
+        # cancels the event task. Deliver it there without racing the driver.
+        close = talk.close
+
+        async def finish_turn(force):
+            await talk._done(dict(status='interrupted', finished=list(talk.pending)))
+            await close(force=force)
+
+        talk.close = finish_turn
+        with mock.patch.object(bot, 'sync_title') as rename, mock.patch.object(bot, 'refresh') as refresh:
+            await self.end(bot)
+            rename.assert_not_called()
+            refresh.assert_not_called()
+        self.assertEqual(talk.record['title'], 'Private Title')
+        self.assertTrue(talk.record['untitled'])
+
     async def test_stopping_cuts_open_requests(self):
         silent = await asyncio.start_server(lambda reader, writer: asyncio.sleep(60), '127.0.0.1', 0)
         rest = net.Rest(TOKEN, base=f'http://127.0.0.1:{silent.sockets[0].getsockname()[1]}')
@@ -951,6 +1088,306 @@ class Endings(Case):
 
 
 class Menu(Case):
+    async def test_workflow_visibility_and_ownership(self):
+        self.config['unknown'] = True
+        records = []
+        for agent in ('claude', 'codex'):
+            records.append(dict(agent=agent, id=self.ONE, name='My launch'))
+            self.native_start(agent, self.ONE, '/workspace')
+            ConversationFile(self.data, agent, self.ONE).note(str(self.project), 'work')
+            running = self.workflow(agent, 'running', (self.TWO, 'coordinator'), issue=42)
+            records.append(dict(agent=agent, id=self.TWO, name='Coordinator'))
+            self.native_start(agent, self.TWO, '/workspace')  # Exact session outside the worktree.
+            worker = str(uuid.uuid4())
+            records.append(dict(agent=agent, id=worker, name='Worker', archived=True))
+            self.native_start(agent, worker, f'/cx-env/workflows/{running.name}/worktree', archived=True)
+            foreign = str(uuid.uuid4())
+            self.workflow(agent, 'completed', (foreign, 'reviewer'), project='private', issue=888)
+            records.append(dict(agent=agent, id=foreign, name='Private'))
+            ConversationFile(self.data, agent, foreign).note(str(self.project), 'work')  # Earlier incorrect guess.
+        self.rows(*records)
+        bot = await self.begin()
+        await self.until(lambda: bot.rows)
+        menu = bot.store.state['menu']
+        self.assertEqual([row['name'] for row in bot.visible()], ['My launch'] * 2)
+        self.assertIn('2 workflow conversations hidden', bot.menu()['embeds'][0]['footer']['text'])
+        self.assertIn('Show workflows', str(bot.menu()))
+        self.discord.press(menu, 'menu:workflows')
+        await self.until(lambda: len(bot.visible()) == 4)
+        self.assertIn('🤖 Issue #42', str(bot.menu()))
+        self.assertNotIn('Private', str(bot.menu()))
+        self.assertNotIn('Issue #888', str(bot.menu()))
+        self.discord.submit(menu, 'search', dict(query='#42'))
+        await self.until(lambda: len(bot.visible()) == 2)
+        self.discord.press(menu, 'menu:archived')
+        await self.until(lambda: [row['name'] for row in bot.visible()] == ['Worker'] * 2)
+        self.assertNotIn('workflow conversations hidden', str(bot.menu()))
+        self.discord.press(menu, 'menu:workflows')
+        await self.until(lambda: not bot.visible())
+        self.assertIn('2 workflow conversations hidden', bot.menu()['embeds'][0]['footer']['text'])
+        self.discord.press(menu, 'menu:workflows')
+        await self.until(lambda: bot.visible())
+        await self.end(bot)
+        bot = await self.begin()
+        await self.until(lambda: bot.rows)
+        self.assertIn('Hide workflows', str(bot.menu()))
+        for agent in ('codex', 'claude'):
+            value = agent + ':' + self.TWO
+            for action in ('menu:open', 'menu:manage', 'retitle:' + value, 'shelve:' + value, 'erase:' + value):
+                pressed = self.discord.press(menu, action, [value])
+                self.assertIn(module.BOARD, (await self.until(lambda: self.answer(pressed)))['data']['content'])
+        self.assertFalse(bot.store.state['channels'])
+        self.assertEqual({request['op'] for request in self.lines('history')}, {'list'})
+
+    async def test_projection_and_configured_worktree_without_claims(self):
+        bot = await self.begin()
+        store = self.home / '.local/share/cx/environments/demo'
+        context = hashlib.sha256(os.fsencode(self.data) + b'\0' + os.fsencode(store)).hexdigest()
+        directory = self.data / 'workflows' / context
+        directory.mkdir(parents=True)
+        directory.chmod(0o700)
+        directory.parent.chmod(0o700)
+        wid = str(uuid.uuid4())
+        file = directory / (wid + '.json')
+        row = dict(schema=1, id=wid, context=context, platform='codex', status='running',
+                   updated=1, title='Check ' + SECRET, startingSession=self.ONE,
+                   sessions=[dict(agent='codex', id=self.TWO, role='coordinator')])
+        file.write_text(json.dumps(row))
+        file.chmod(0o600)
+        bot.environment['CX_WORKFLOW_HOME'] = '/cx-env/alternate'
+        self.native_start('codex', self.ONE, '/workspace')
+        self.native_start('codex', self.TWO, '/workspace')
+        worker = str(uuid.uuid4())
+        self.native_start('codex', worker, f'/cx-env/alternate/{wid}/worktree')
+        self.rows(dict(id=self.ONE, agent='codex', name='Mine'), dict(id=self.TWO, agent='codex', name='Coordinator'),
+                  dict(id=worker, agent='codex', internal=True, name='Worker'))
+        ConversationFile(self.data, 'codex', self.ONE).note(str(self.project), 'work')
+        await bot.refresh()
+        self.assertEqual([r['name'] for r in bot.visible()], ['Mine'])
+        bot.store.state['show_workflows'] = True
+        self.assertEqual([r['name'] for r in bot.visible()], ['Mine', 'Coordinator', 'Worker'])
+        self.assertNotIn(SECRET, str(bot.menu()))
+        self.assertIn('🤖 Check [redacted]', str(bot.menu()))
+
+    async def test_shared_store_private_record(self):
+        self.config['unknown'] = True
+        private = self.home / 'private'
+        private.mkdir()
+        records = []
+        for agent in ('claude', 'codex'):
+            # The store resolves to the only added project, but is shared with private.
+            self.workflow(agent, 'completed', (self.TWO, 'reviewer'))
+            ConversationFile(self.data, agent, self.TWO).note(str(private), 'work')
+            records.append(dict(agent=agent, id=self.TWO, name='Private reviewer'))
+            records.append(dict(agent=agent, id=self.ONE, name='Mine'))
+        self.rows(*records)
+        bot = await self.begin()
+        await self.until(lambda: bot.rows)
+        bot.store.state['show_workflows'] = True
+        self.assertEqual([item['name'] for item in bot.visible()], ['Mine'] * 2)
+        self.assertNotIn('Private reviewer', str(bot.menu()))
+
+    async def test_shared_store_private_starter_only(self):
+        self.config['unknown'] = True
+        private = self.home / 'private'
+        private.mkdir()
+        records = []
+        for agent in ('claude', 'codex'):
+            self.workflow(agent, 'completed', (self.TWO, 'reviewer'))
+            ConversationFile(self.data, agent, self.ONE).note(str(private), 'work')
+            # Neither the reviewer nor its history identifies the host project.
+            records.append(dict(agent=agent, id=self.TWO, name='Private reviewer'))
+        self.rows(*records)
+        bot = await self.begin()
+        bot.store.state['show_workflows'] = True
+        await bot.refresh()
+        self.assertEqual(len(bot.membership), 2)
+        self.assertFalse(bot.rows)
+        self.assertNotIn('Private reviewer', str(bot.menu()))
+
+    async def test_private_starter_assigned_during_refresh(self):
+        bot = await self.begin()
+        await self.until(lambda: bot.listed)
+        self.config['unknown'] = True
+        bot.store.state['show_workflows'] = True
+        private = self.home / 'private'
+        private.mkdir()
+        now = int(time.time())
+        records = []
+        for pid, agent in enumerate(('claude', 'codex'), 4000001):
+            self.launch(pid, now - 10, now, private, agent)
+            self.workflow(agent, 'completed', (self.TWO, 'reviewer'))
+            # Reviewers can precede their starters in the history list.
+            records.extend([dict(agent=agent, id=self.TWO, name='Private reviewer'),
+                            dict(agent=agent, id=self.ONE, created=now - 5, name='Private starter')])
+        self.rows(*records)
+        await bot.refresh()
+        for agent in ('claude', 'codex'):
+            self.assertEqual(ConversationFile(self.data, agent, self.ONE).read()['project'], str(private))
+        self.assertFalse(bot.rows)
+
+    async def test_shared_store_uses_starter_among_added_projects(self):
+        private = self.home / 'private'
+        private.mkdir()
+        self.config['projects'].append(dict(name='private', path=str(private)))
+        bot = await self.begin()
+        bot.environment['CX_ENV_STORE'] = 'team'
+        records = []
+        for agent in ('claude', 'codex'):
+            self.workflow(agent, 'completed', (self.TWO, 'reviewer'), project='named+team')
+            ConversationFile(self.data, agent, self.ONE).note(str(private), 'work')
+            records.append(dict(agent=agent, id=self.TWO, name='Reviewer'))
+        self.rows(*records)
+        await bot.refresh()
+        self.assertFalse(bot.visible())
+        bot.store.state['show_workflows'] = True
+        self.assertCountEqual([(row['agent'], row['path']) for row in bot.visible()],
+                              [('claude', str(private)), ('codex', str(private))])
+
+    async def test_shared_store_needs_a_project_assignment(self):
+        bot = await self.begin()
+        bot.environment['CX_ENV_STORE'] = 'team'
+        bot.store.state['show_workflows'] = True
+        records = []
+        for agent in ('claude', 'codex'):
+            root = self.workflow(agent, 'completed', (self.TWO, 'reviewer'), project='named+team')
+            file = root / 'state.json'
+            state = json.loads(file.read_text())
+            del state['startingSession']
+            file.write_text(json.dumps(state))
+            records.append(dict(agent=agent, id=self.TWO, name='Private reviewer'))
+            other = str(uuid.uuid4())
+            self.workflow(agent, 'completed', (other, 'reviewer'), project='named+team')
+            ConversationFile(self.data, agent, self.ONE).note(str(self.project), 'work')
+            records.append(dict(agent=agent, id=other, name='My reviewer'))
+        self.rows(*records)
+        await bot.refresh()
+        self.assertEqual(len(bot.membership), 4)
+        self.assertEqual([item['name'] for item in bot.visible()], ['My reviewer'] * 2)
+
+    async def test_finished_workflows_and_uncertain_metadata(self):
+        records = []
+        for agent in ('claude', 'codex'):
+            self.workflow(agent, 'cancelled', (self.ONE, 'reviewer'))
+            done = self.workflow(agent, 'completed', (self.TWO, 'implementer'))
+            for identity in (self.ONE, self.TWO):
+                records.append(dict(agent=agent, id=identity, name='Finished'))
+                ConversationFile(self.data, agent, identity).note(str(self.project), 'work')
+            cleaned = self.workflow(agent, 'completed')
+            (cleaned / 'state.json').unlink()
+            identity = str(uuid.uuid4())
+            self.native_start(agent, identity, f'/cx-env/workflows/{cleaned.name}/worktree')
+            records.append(dict(agent=agent, id=identity, name='Cleaned'))
+            ordinary = str(uuid.uuid4())
+            self.native_start(agent, ordinary, f'/workspace/workflows/{done.name}/worktree')
+            ConversationFile(self.data, agent, ordinary).note(str(self.project), 'work')
+            records.append(dict(agent=agent, id=ordinary, name='Mine'))
+        self.rows(*records)
+        bot = await self.begin()
+        await self.until(lambda: bot.rows)
+        self.assertEqual([row['name'] for row in bot.visible()], ['Mine'] * 2)
+        bot.store.state['show_workflows'] = True
+        self.assertEqual([r.get('workflow') for r in bot.visible()], ['🤖 local audit', '🤖 local audit', '🤖 Workflow', None] * 2)
+        for agent in ('claude', 'codex'):
+            value = agent + ':' + self.ONE
+            self.assertEqual(bot.find(value)['name'], 'Finished')
+            claims = self.data / 'history' / agent / 'cx-workflow-owned'
+            claims.mkdir(mode=0o700)
+            (claims / (self.ONE + '.json')).write_text('{}')
+            with self.assertRaisesRegex(conversation.DriverError, module.BOARD):
+                bot.find(value)
+        self.config['projects'] = []
+        self.assertFalse(bot.visible())
+
+    async def test_looking_into_a_worktree_keeps_your_conversation(self):
+        records, mine, workers = [], [], []
+
+        def start(agent, root, source, user):
+            identity, name = str(uuid.uuid4()), f'{agent} {len(records)}'
+            records.append(dict(agent=agent, id=identity, name=name))
+            (mine if user else workers).append(name)
+            self.native_start(agent, identity, f'/cx-env/workflows/{root.name}/worktree', source=source)
+            ConversationFile(self.data, agent, identity).note(str(self.project), 'work')
+            return identity
+
+        for agent, interactive, unattended in ('codex', 'vscode', 'exec'), ('claude', 'cli', 'sdk-cli'):
+            # A finished workflow knows its workers. You can also use exec or --print in its folder.
+            for status in ('cancelled', 'completed', 'failed'):
+                root = self.workflow(agent, status, issue=42)
+                state = json.loads((root / 'state.json').read_text())
+                state['sessions'] = [dict(agent=agent, id=start(agent, root, unattended, False), role='reviewer')]
+                (root / 'state.json').write_text(json.dumps(state))
+                start(agent, root, interactive, True)
+                start(agent, root, unattended, True)
+            # A new worker can be missing in the record for a moment.
+            root = self.workflow(agent, 'running', issue=43)
+            start(agent, root, unattended, False)
+            start(agent, root, interactive, True)
+            # After a cleanup only the folder name is left.
+            root = self.workflow(agent, 'completed', issue=44)
+            (root / 'state.json').unlink()
+            start(agent, root, unattended, False)
+            start(agent, root, interactive, True)
+        self.rows(*records)
+        bot = await self.begin()
+        await self.until(lambda: bot.rows)
+        self.assertEqual([row['name'] for row in bot.visible()], mine)
+        self.assertEqual([row['name'] for row in bot.rows if row.get('workflow')], workers)
+
+    async def test_cleaned_archived_codex_rollouts(self):
+        records = []
+        cleaned = self.workflow('codex', 'completed')
+        (cleaned / 'state.json').unlink()
+        cwd = f'/cx-env/workflows/{cleaned.name}/worktree'
+        for name in ('mine', 'suffix', 'plain'):
+            identity = self.ONE if name == 'mine' else str(uuid.uuid4())
+            ConversationFile(self.data, 'codex', identity).note(str(self.project), 'work')
+            records.append(dict(agent='codex', id=identity, name=name, archived=True))
+            file = self.native_start('codex', identity, '/workspace' if name == 'mine' else cwd, archived=True)
+            if name == 'suffix':
+                file.rename(file.with_name(f'{file.stem}_{self.ONE}.jsonl'))
+        self.rows(*records)
+        bot = await self.begin()
+        await self.until(lambda: bot.rows)
+        bot.view['archived'] = True
+        self.assertEqual([row['name'] for row in bot.visible()], ['mine'])
+        bot.store.state['show_workflows'] = True
+        self.assertEqual([row['name'] for row in bot.visible() if row.get('workflow')], ['suffix', 'plain'])
+
+    async def test_completed_workflow_channels_follow_native_titles_and_replies(self):
+        agents = ('claude', 'codex')
+        for agent in agents:
+            self.workflow(agent, 'completed', (self.TWO, 'reviewer'))
+        self.rows(*(dict(agent=agent, id=self.TWO, name='Old title') for agent in agents))
+        bot = await self.begin()
+        await self.until(lambda: bot.rows)
+        bot.store.state['show_workflows'] = True
+        channels = {}
+        for agent in agents:
+            item = bot.find(agent + ':' + self.TWO)
+            channels[agent] = await bot.revive(item, item['path'], 'work')
+
+        # Hiding workflows in the menu should not stop updates to open channels.
+        bot.store.state['show_workflows'] = False
+        # An ID-less terminal opened and closed between polls. Only the saved
+        # history timestamp signals new work on these conversations.
+        now = int(time.time())
+        for index, (agent, channel) in enumerate(channels.items()):
+            bot.store.state['channels'][channel].update(shown=now - 60, own=now - 60)
+            self.launch(4000001 + index, now - 40, now - 10, agent=agent)
+        (self.home / 'messages.json').write_text(json.dumps([
+            dict(id='reply', role='assistant', text='Saved reply', at=now - 20)]))
+        self.rows(*(dict(agent=agent, id=self.TWO, name='New ' + agent, updated=now - 20) for agent in agents))
+        await bot.refresh()
+        await self.until(lambda: not bot.jobs)
+        await bot.look_for_work()
+        for agent, channel in channels.items():
+            with self.subTest(agent=agent):
+                self.assertEqual(bot.store.state['channels'][channel]['title'], 'New ' + agent)
+                await self.until(lambda: self.discord.channels[channel]['name'] == 'new-' + agent)
+                self.assertEqual(self.discord.channels[channel]['topic'].splitlines()[0], 'New ' + agent)
+                self.assertEqual(sum('Saved reply' in t for t in self.discord.texts(channel)), 1)
+
     async def test_revive_hides_other_projects_and_loads_history(self):
         self.rows(dict(id=self.ONE, name='Old Plan'), dict(id=self.TWO, name='Private Things'), dict(id=str(uuid.uuid4()), name='Unknown Place'))
         self.known(self.ONE).release()
@@ -1122,6 +1559,26 @@ class Menu(Case):
         await self.until(lambda: len(self.discord.followups) == 3 or sum(c['name'] == 'plan' for c in self.discord.channels.values()) > 1)
         self.assertEqual(sum(c['name'] == 'plan' for c in self.discord.channels.values()), 1)
 
+    async def test_rename_during_project_lookup(self):
+        bot = await self.begin()
+        channel = await self.talk(bot, title='Before')
+        await self.quiet(bot, channel)
+        record = bot.store.state['channels'][channel]
+        await self.until(lambda: not record.get('untitled'))
+        run = bot.run
+
+        async def rename_during_lookup(*args, **kwargs):
+            if args[:2] == ('env', 'which') and record['title'] == 'Before':
+                record.update(title='After', untitled=True)
+                await bot.sync_title(channel)
+            return await run(*args, **kwargs)
+
+        with mock.patch.object(bot, 'run', rename_during_lookup):
+            await bot.refresh()
+        self.assertEqual(record['title'], 'After')
+        self.assertEqual(bot.rows[0]['name'], 'After')
+        await self.until(lambda: self.discord.channels[channel]['name'] == 'after')
+
     async def test_a_late_update_does_not_undo_a_title(self):
         bot = await self.begin()
         channel = await self.talk(bot, title='First Title')
@@ -1256,6 +1713,41 @@ class Menu(Case):
         await self.until(lambda: json.loads((self.home / 'rows.json').read_text()) == [])
 
 
+    async def test_changes_during_a_refresh_stay_in_the_menu(self):
+        self.rows(dict(id=self.ONE, name='Plan'), dict(agent='codex', id=self.TWO, name='Notes'))
+        for agent, identity in ('claude', self.ONE), ('codex', self.TWO):
+            ConversationFile(self.data, agent, identity).note(str(self.project), 'work')
+        bot = await self.begin()
+        await self.until(lambda: len(bot.rows) == 2)
+        menu, locked, read, go_on = bot.store.state['menu'], bot._history_locked, asyncio.Event(), asyncio.Event()
+
+        async def slow(op, **values):
+            answer = await locked(op, **values)
+            if op == 'list':  # The list is read, and the change of the user waits for the refresh.
+                read.set()
+                await go_on.wait()
+            return answer
+
+        def row(value):
+            return next((item for item in bot.rows if item['agent'] + ':' + item['id'] == value), None)
+
+        with mock.patch.object(bot, '_history_locked', slow):
+            for value in ('claude:' + self.ONE, 'codex:' + self.TWO):
+                for action, title, done in (('retitle:', 'New', lambda: row(value)['name'] == 'New'), ('shelve:', None, lambda: row(value)['archived']),
+                                            ('restore:', None, lambda: not row(value)['archived']), ('erase:', None, lambda: not row(value))):
+                    with self.subTest(value=value, action=action):
+                        read.clear()
+                        go_on.clear()
+                        refresh = asyncio.create_task(bot.refresh())
+                        await self.until(read.is_set)
+                        pressed = self.discord.submit(menu, action + value, dict(title=title)) if title else self.discord.press(menu, action + value)
+                        await self.until(lambda: self.answer(pressed))
+                        go_on.set()
+                        await refresh
+                        await self.until(done, limit=3)
+        self.assertEqual(json.loads((self.home / 'rows.json').read_text()), [])
+
+
 class Handover(Case):
     """Terminals, the computer and workflows."""
 
@@ -1352,6 +1844,21 @@ class Handover(Case):
         await self.until(lambda: self.lines('prompts'))
         self.assertEqual(bot.talks[channel].driver.policy['sandbox'], 'read-only')
         self.assertNotIn('CX_SSH_BRIDGE_DIR', bot.talks[channel].driver.environment)
+
+    async def test_workflow_overlap_keeps_the_unique_codex_handoff(self):
+        first, source, generation, _, _ = self.new_codex()
+        done = self.workflow('codex', 'completed', (self.TWO, 'reviewer'))
+        self.native_start('codex', self.TWO, f'/cx-env/workflows/{done.name}/worktree')
+        self.rows(first, dict(first, id=self.TWO, name='Reviewer'))
+        bot = await self.begin()
+        await self.until(lambda: bot.rows)
+        self.assertEqual(source.resolved(generation).key['id'], self.ONE)
+        self.assertFalse(ConversationFile(self.data, 'codex', self.TWO).read())
+        bot.store.state['show_workflows'] = True
+        self.assertEqual(len(bot.visible()), 2)
+        record = dict(agent='codex', id=self.TWO, project=str(self.project), account='work')
+        self.assertEqual(await bot.terminals(record), ([], []))
+        self.assertFalse(handoff.Handoff(self.data, 'codex', self.TWO, self.project, 'work').data)
 
     async def test_new_codex_requires_a_unique_launch_and_conversation(self):
         first, source, generation, pid, start = self.new_codex()
@@ -1921,6 +2428,168 @@ else:
                 if phone:
                     self.assertEqual(native[native.index('--permission-prompt-tool') + 1], 'stdio')
 
+    async def test_release_background_once_for_both_assistants(self):
+        bot = await self.begin()
+        for agent in ('claude', 'codex'):
+            channel = await self.talk(bot, 'background ' + agent, agent)
+            talk = bot.talks[channel]
+            driver = talk.driver
+            await self.until(lambda: not driver.active and not talk.pending and not talk.finishing)
+            if agent == 'claude':
+                self.assertTrue(talk.busy)  # Background still protects against expiry.
+                await driver.message(dict(type='system', subtype='background_tasks_changed',
+                                          tasks=[dict(description='Monitor tests'), dict(name='Monitor build ' + SECRET)]))
+                expected = 'Monitor tests'
+            else:
+                await driver.message(dict(method='thread/started', params=dict(thread=dict(id='child', agentNickname='Scout'))))
+                expected = 'sleep 300'
+            def copy(path, *args):
+                path.write_bytes(b'scratch')
+                return True
+            with mock.patch.object(handoff, 'scratch', copy):
+                self.assertTrue(await bot.release(agent, driver.identity))
+                self.assertTrue(await bot.release(agent, driver.identity))
+            self.assertFalse(driver.alive)
+            self.assertEqual(talk.handoff().archive.read_bytes(), b'scratch')
+            self.assertFalse(ConversationFile(self.data, agent, driver.identity).locked())
+            message = await self.until(lambda: self.find(channel, 'Ended 2 local background tasks'))
+            self.assertIn(expected, message['content'])
+            self.assertNotIn(SECRET, message['content'])
+            self.assertTrue(message['flags'] & module.SILENT)
+            self.assertEqual(sum('Open on your computer' in msg for msg in self.discord.texts(channel)), 1)
+            guidance = handoff.return_guidance(self.data, agent, driver.identity, str(self.project), 'work',
+                                                'developer_instructions="Existing instructions"')
+            self.assertIn(expected, guidance)
+            self.assertNotIn(SECRET, guidance)
+            if agent == 'codex':
+                self.assertIn('Scout', guidance)
+                self.assertIn('Existing instructions', guidance)
+
+    async def test_claude_child_approval_does_not_pause_parent_reply(self):
+        bot = await self.begin()
+        channel = await self.talk(bot, 'slow work')
+        talk = bot.talks[channel]
+        driver = talk.driver
+        await self.until(lambda: self.find(channel, 'sleep 60'))
+        await driver.message(dict(type='control_request', request_id='child', request=dict(
+            subtype='can_use_tool', agent_id='worker', tool_name='Bash', input=dict(command='ls'))))
+        await driver.message(dict(type='assistant', message=dict(content=[dict(type='text', text='Parent continued.')])))
+        details = {}
+        self.assertFalse(await bot.release('claude', driver.identity, details))
+        self.assertEqual(details['reason'], 'reply')
+        self.assertTrue(driver.alive)
+        self.assertTrue(talk.pending)
+        await driver.message(dict(type='result', subtype='success'))
+        await self.until(lambda: self.find(channel, 'Parent continued.') and not talk.pending)
+        self.assertTrue(await bot.release('claude', driver.identity))
+
+    async def test_codex_child_approval_does_not_pause_parent_reply(self):
+        bot = await self.begin()
+        channel = await self.talk(bot, 'slow work', 'codex')
+        talk = bot.talks[channel]
+        driver = talk.driver
+        await self.until(lambda: self.find(channel, 'sleep 60'))
+        await driver.message(dict(method='turn/started', params=dict(threadId='child', turn=dict(id='other'))))
+        await driver.message(dict(id=8, method='item/commandExecution/requestApproval',
+                                  params=dict(threadId='child', turnId='other', itemId='i', command='ls')))
+        await self.until(lambda: self.find(channel, 'Run a command'))
+        details = {}
+        self.assertFalse(await bot.release('codex', driver.identity, details))
+        self.assertEqual(details['reason'], 'reply')
+        self.assertTrue(driver.alive)
+        self.assertTrue(talk.pending)
+        await driver.message(dict(method='item/completed', params=dict(threadId=driver.identity,
+            item=dict(type='agentMessage', id='m', text='Parent continued.'))))
+        await driver.message(dict(method='turn/completed', params=dict(threadId=driver.identity,
+            turn=dict(id=driver.turn, status='completed'))))
+        await self.until(lambda: self.find(channel, 'Parent continued.') and not talk.pending)
+        self.assertTrue(await bot.release('codex', driver.identity))
+
+    async def test_release_rechecks_wake_up_completion_and_input(self):
+        bot = await self.begin()
+        channel = await self.talk(bot, 'background')
+        talk = bot.talks[channel]
+        driver = talk.driver
+        await self.until(lambda: driver.background and not talk.finishing and not talk.pending)
+        async def release_during(event):
+            started, resume = threading.Event(), threading.Event()
+            def scratch(path, *args):
+                started.set()
+                self.assertTrue(resume.wait(5))
+                path.write_bytes(b'copy')
+                return True
+            details = {}
+            with mock.patch.object(handoff, 'scratch', scratch):
+                release = asyncio.create_task(bot.release('claude', driver.identity, details))
+                await self.until(started.is_set)
+                other = {}
+                self.assertFalse(await bot.release('claude', driver.identity, other))
+                self.assertEqual(other['reason'], 'switch')
+                await event()
+                resume.set()
+                await release
+            return details.get('reason')
+
+        async def wake():
+            await driver.message(dict(type='system', subtype='init'))
+            await driver.message(dict(type='assistant', message=dict(content=[dict(type='text', text='Monitor woke up.')])))
+
+        self.assertEqual(await release_during(wake), 'reply')
+        self.assertTrue(driver.alive)
+        self.assertFalse(talk.handoff().archive.exists())
+        with self.assertRaises(Busy):
+            self.known(driver.identity)
+        await driver.message(dict(type='result', subtype='success'))
+        await self.until(lambda: not talk.finishing)
+        self.assertEqual(self.discord.texts(channel).count('Monitor woke up.'), 1)
+
+        async def message():
+            self.discord.write(channel, 'once')
+            await self.until(lambda: talk.pending and talk.inputs.empty())
+            self.assertEqual(next(iter(talk.pending.values()))['state'], 'queued')
+
+        self.assertEqual(await release_during(message), 'message')
+        await self.until(lambda: 'Echo: once' in self.discord.texts(channel) and not talk.finishing)
+        self.assertEqual([p['prompt'] for p in self.lines('prompts')], ['background', 'once'])
+        async def complete():
+            await driver.message(dict(type='system', subtype='background_tasks_changed', tasks=[]))
+        self.assertIsNone(await release_during(complete))
+        await self.until(lambda: self.find(channel, 'Open on your computer'))
+        self.assertFalse(self.find(channel, 'Ended 1 local background task'))
+        self.assertFalse(driver.alive)
+        await wake()  # Native events that lost ownership cannot begin another turn.
+        self.assertFalse(driver.active)
+        self.assertEqual(self.discord.texts(channel).count('Monitor woke up.'), 1)
+
+    async def test_question_survives_return_with_background_work(self):
+        bot = await self.begin()
+        channel = await self.talk(bot, 'ask a question')
+        await self.until(lambda: bot.open_question(channel))
+        talk = bot.talks[channel]
+        driver = talk.driver
+        await driver.message(dict(type='system', subtype='background_tasks_changed', tasks=[dict(task_id='one')]))
+        self.assertTrue(await bot.release('claude', driver.identity))
+        guidance = handoff.return_guidance(self.data, 'claude', driver.identity, str(self.project), 'work', '')
+        self.assertIn('Tea or coffee?', guidance)
+        self.assertIn('Ended 1 local background task.', guidance)
+        await self.until(lambda: not bot.cards)
+
+        channel = await self.talk(bot, 'codex background', 'codex')
+        talk = bot.talks[channel]
+        await self.quiet(bot, channel)
+        driver = talk.driver
+        question = 'Which branch? 🚀'
+        await driver.message(dict(method='item/completed', params=dict(threadId=driver.identity,
+            item=dict(type='agentMessage', id='q', questions=[dict(title=question, options=['Main'])]))))
+        await self.until(lambda: bot.open_question(channel))
+        self.assertTrue(await bot.release('codex', driver.identity))
+        for existing in ('', 'developer_instructions="Existing instructions"'):
+            with self.subTest(existing=existing):
+                guidance = handoff.return_guidance(self.data, 'codex', driver.identity, str(self.project), 'work', existing)
+                instructions = tomllib.loads(guidance)['developer_instructions']
+                self.assertIn(question, instructions)
+                self.assertIn('sleep 300', instructions)
+
     async def test_exact_terminal_survives_repeated_transfers(self):
         self.rows(dict(id=self.ONE, name='Shared'))
         state, bridge = self.binding('claude', self.ONE)
@@ -1984,6 +2653,7 @@ else:
         await self.end(bot, crash=True)
         bot = await self.begin()
         await self.until(lambda: self.find(channel, 'Interrupted switch'))
+        self.assertTrue(await bot.release('claude', self.ONE))
         self.assertFalse(self.lines('prompts'))
         (self.home / 'refuse').touch()
         self.tap(channel, 'SSH session is unavailable', 'Take over')
@@ -3436,7 +4106,36 @@ class Commands(Case):
         prompt = (await self.until(lambda: self.lines('prompts')))[0]
         self.assertEqual((prompt['project'], prompt['agent']), (str(other), 'claude'))
         channel = await self.until(lambda: next((c for c, texts in self.discord.messages.items() if self.find(c, 'Echo: from the service')), None))
-        self.assertEqual((await self.cx('release', 'claude', prompt['id']))[0], 0)
+        self.discord.write(channel, 'background')
+        await self.until(lambda: self.find(channel, 'still runs in the background'))
+        # A continuation command prepares launch arguments before release.
+        # Check the final instructions actually handed to the new container.
+        environment = dict(self.environment, CX_DATA_HOME=str(self.data))
+        docker = self.home / 'program' / 'docker'
+        docker.write_text('#!/bin/bash\nif [[ "$1" == image ]]; then echo 1; fi\n'
+                          'if [[ "$1" == run ]]; then printf "%s\\n" "$@"; fi\n')
+        async def launch(*args):
+            result = await asyncio.to_thread(subprocess.run, ['bash', ROOT / 'bin/cx', *args], env=environment,
+                                             capture_output=True, text=True, timeout=20)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout
+        await launch('accounts', 'add', '--agent', 'claude', '--account', 'work', '--auth', 'subscription')
+        args = await launch(other, '--agent', 'claude', '--account', 'work', '--', '--resume', prompt['id'])
+        self.assertRegex(args, r'CX_SSH_INSTRUCTIONS=.*Ended 1 local background task')
+        await self.until(lambda: self.find(channel, 'Ended 1 local background task'))
+        # A Take over card remains usable even if the continuation command
+        # runs again after the previous terminal released its lock.
+        terminal = self.known(prompt['id'], other)
+        try:
+            self.discord.write(channel, 'wait for a decision')
+            await self.until(lambda: self.find(channel, 'Your message is waiting'))
+        finally:
+            terminal.release()
+        await launch(other, '--agent', 'claude', '--account', 'work', '--', '--resume', prompt['id'])
+        leave = self.tap(channel, 'Your message is waiting', 'Leave it')
+        response = await self.until(lambda: self.answer(leave))
+        self.assertIn('Nothing was sent', response['data']['content'])
+        self.assertFalse(any(p['prompt'] == 'wait for a decision' for p in self.lines('prompts')))
         self.assertFalse(ConversationFile(self.data, 'claude', prompt['id']).locked())
         self.assertIn('Removed', (await self.cx('remove', 'second'))[1])
         await self.until(lambda: channel not in self.discord.channels)
@@ -3505,9 +4204,11 @@ class Commands(Case):
         control.write_text(f'#!/bin/sh\necho "$*" >> {self.home}/systemctl\n')
         control.chmod(0o755)
         self.environment.update(CX_MEMORY='16g', GH_TOKEN='never-in-the-unit', CX_IMAGE='a $b %c "d"')
+        self.environment['CX_WORKFLOW_HOME'] = '/cx-env/alternate'
         self.assertEqual((await self.cx('enable'))[0], 0)
         unit = (self.home / 'user' / '.config' / 'systemd' / 'user' / 'cx-discord.service').read_text()
         self.assertIn('Environment="CX_MEMORY=16g"', unit)
+        self.assertIn('Environment="CX_WORKFLOW_HOME=/cx-env/alternate"', unit)
         self.assertIn('Environment="CX_IMAGE=a $b %%c \\"d\\""', unit)
         self.assertIn('RestartPreventExitStatus=2', unit)
         for secret in ('never-in-the-unit', 'no-longer-valid'):

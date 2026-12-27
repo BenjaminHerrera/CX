@@ -1,6 +1,7 @@
 'use strict';
 
 const fs = require('node:fs');
+const {createHash} = require('node:crypto');
 const path = require('node:path');
 const {parseArgs} = require('node:util');
 const {spawnSync} = require('node:child_process');
@@ -156,6 +157,232 @@ function ciCommands(text, required) {
   return checks;
 }
 
+// Two workflow files can use the same job name or run the same command.
+function localChecks(checks) {
+  const commands = new Set(), names = new Set();
+  return checks.flatMap(({name,argv}) => {
+    const command = JSON.stringify(argv);
+    if (commands.has(command)) return [];
+    commands.add(command);
+    let unique = name;
+    for (let number = 2; names.has(unique); number++) unique = name + ' (' + number + ')';
+    names.add(unique);
+    return [{name:unique,argv}];
+  });
+}
+
+// Read only workflow metadata. Ignore step bodies, never expand expressions,
+// and surface unsupported YAML rather than inventing a required context.
+function metadata(text) {
+  const scalar = value => {
+    if (value.startsWith('"')) return JSON.parse(value);
+    if (value.startsWith("'") && value.endsWith("'")) return value.slice(1,-1).replaceAll("''","'");
+    if (/^(?:['&*|>!%@`]|[-?:] |~$|null$)/i.test(value)) throw Error('unsupported YAML scalar');
+    return value;
+  };
+  // A quote opens a string only at the start of a value. Elsewhere it is an
+  // apostrophe. Two single quotes in a string stand for one.
+  function* unquoted(value) {
+    let quote;
+    for (let i = 0; i < value.length; i++) {
+      const char = value[i];
+      if (quote) {
+        if (quote === '"' && char === '\\' || quote === "'" && char === quote && value[i+1] === quote) i++;
+        else if (char === quote) quote = null;
+      } else if (/['"]/.test(char) && (!i || /^[[{]/.test(value) && /[\s,[{:]/.test(value[i-1]))) quote = char;
+      else yield [char,i];
+    }
+    if (quote) throw Error('incomplete string');
+  }
+  function inline(value, depth = 0) {
+    if (depth > 8) throw Error('deep workflow metadata');
+    if (!value.startsWith('{') && !value.startsWith('[')) return scalar(value);
+    const map = value.startsWith('{');
+    if (!value.endsWith(map ? '}' : ']')) throw Error('multiline flow collection');
+    const result = map ? Object.create(null) : [];
+    let start = 1, nesting = 0;
+    for (const [char,i] of unquoted(value)) {
+      if (!i) continue;
+      if (char === '[' || char === '{') nesting++;
+      else if (i === value.length - 1 || char === ',' && !nesting) {
+        const item = value.slice(start,i).trim();
+        start = i + 1;
+        if (!item) continue;
+        if (!map) result.push(scalar(item));
+        else {
+          const colon = item.indexOf(':');
+          if (colon < 1) throw Error('invalid flow key');
+          result[scalar(item.slice(0,colon).trim())] = inline(item.slice(colon+1).trim(),depth+1);
+        }
+      } else if (char === ']' || char === '}') nesting--;
+    }
+    if (nesting) throw Error('incomplete collection');
+    return result;
+  }
+  function uncomment(value) {
+    for (const [char,i] of unquoted(value))
+      if (char === '#' && (!i || /\s/.test(value[i-1]))) return value.slice(0,i).trimEnd();
+    return value;
+  }
+  const lines = text.replace(/^\uFEFF/,'').split(/\r?\n/).map(line => line.trimEnd())
+    .filter(line => line && !/^ *(?:#|---$|\.\.\.$)/.test(line));
+  function block(lines, keys) {
+    const result = Object.create(null);
+    if (!lines.length) return result;
+    const indent = lines[0].search(/\S/);
+    if (lines[0].trimStart().startsWith('- ')) return lines.map(line=>scalar(uncomment(line.trim().slice(2))));
+    for (let i = 0; i < lines.length;) {
+      const line = lines[i++].slice(indent);
+      let end = i;
+      while (end < lines.length && (lines[end].search(/\S/) > indent ||
+        lines[end].slice(indent).startsWith('- '))) end++;
+      const match = /^(['"]?)([\w-]+)\1:\s*(.*)$/.exec(line);
+      if (match && (!keys || Object.hasOwn(keys,match[2]))) {
+        const key = match[2], wanted = keys?.[key];
+        const rest = lines.slice(i,end), first = match[3].startsWith('#') ? '' : match[3];
+        if (wanted === true) result[key] = true;
+        else if (wanted === 'text') result[key] = [first,...rest].join('\n');
+        else if (first) {
+          // YAML joins the lines of a value with spaces. Comments and empty
+          // lines have other rules in a string, so such a value stays unread.
+          const joined = [first,...rest.map(line => line.trim())].join(' ');
+          if (rest.length && (joined.includes('#') || /^['"]/.test(first))) throw Error('unsupported multiline value');
+          result[key] = inline(uncomment(joined));
+        } else result[key] = block(rest, key === 'jobs' ? null :
+          keys === null ? {name:false,if:true,needs:false,uses:true,strategy:'text'} : wanted);
+      } else if (!keys && line) throw Error('unsupported job declaration');
+      i = end;
+    }
+    return result;
+  }
+  return block(lines,{on:{pull_request:{branches:false,'branches-ignore':false,
+    paths:true,'paths-ignore':true,types:false}},jobs:null});
+}
+
+function targetsBranch(filters, branch) {
+  for (const key of ['branches','branches-ignore']) {
+    if (!Object.hasOwn(filters,key)) continue;
+    if (!Array.isArray(filters[key])) throw Error('unsupported branch filter');
+    let matches = false;
+    for (const pattern of filters[key]) {
+      const exclude = pattern.startsWith('!');
+      if (path.matchesGlob(branch,exclude ? pattern.slice(1) : pattern)) matches = !exclude;
+    }
+    if (matches !== (key === 'branches')) return false;
+  }
+  return true;
+}
+
+function jobConditions(entries, filters) {
+  const reasons = new Map(), dependents = new Map(), conditional = new Set();
+  for (const [id,job] of entries) {
+    const direct = Object.hasOwn(job,'if') ? [...filters,'if'] : [...filters];
+    reasons.set(id,direct);
+    if (direct.length) conditional.add(id);
+    for (const need of [].concat(job.needs ?? [])) {
+      if (!dependents.has(need)) dependents.set(need,[]);
+      dependents.get(need).push(id);
+    }
+  }
+  // Set iteration visits newly added jobs once, regardless of declaration order.
+  for (const need of conditional) {
+    for (const id of dependents.get(need) || []) {
+      reasons.get(id).push('needs '+need);
+      conditional.add(id);
+    }
+  }
+  return reasons;
+}
+
+// Values such as the PR number or the outputs of another job differ in every
+// run. Names or matrices built from them cannot be learned from an earlier PR.
+function changesPerRun(text = '') {
+  return [...text.matchAll(/\$\{\{(.*?)\}\}/gs)].some(([,expression]) =>
+    /(?<![\w.-])(?:(?:needs|inputs|env|secrets|steps|job|runner)\b|github\b(?!\.(?:event_name|workflow|repository|base_ref)\b))/i
+      .test(expression.replace(/'(?:[^']|'')*'/g,"''")));
+}
+
+async function discoverJobs(workflows, branch, backend, root) {
+  const jobs = [], uncertainties = [];
+  for (const [file,text] of workflows) {
+    try {
+      const {on,jobs:definitions} = metadata(text);
+      if (on === undefined) throw Error('unrecognized workflow trigger');
+      const events = Array.isArray(on) ? on : [on];
+      if (!events.includes('pull_request') && !Object.hasOwn(on,'pull_request')) continue;
+      const filters = on.pull_request || {};
+      if (!targetsBranch(filters,branch)) continue;
+      if (!definitions || !Object.keys(definitions).length) throw Error('unrecognized jobs');
+      const conditions = Object.keys(filters).filter(key=>['paths','paths-ignore'].includes(key));
+      if (Object.hasOwn(filters,'types') && !(Array.isArray(filters.types) &&
+          ['opened','synchronize'].every(type=>filters.types.includes(type)))) conditions.push('types');
+      const entries = Object.entries(definitions);
+      const byJob = jobConditions(entries,conditions);
+      const dynamic = [], staticNames = new Set();
+      for (const [id,job] of entries) {
+        const name = job.name ?? id;
+        const reasons = byJob.get(id);
+        const row = {file,id,conditional:!!reasons.length,conditions:reasons,names:[]};
+        jobs.push(row);
+        if (typeof name !== 'string' || !name.trim()) throw Error('unsupported job name');
+        if (job.strategy || job.uses || name.includes('${{')) {
+          row.runtime = job.uses ? 'reusable workflow' : job.strategy ? 'matrix' : 'expression';
+          const prefixes = name.includes('${{') ? [name.split('${{')[0]] : [name+' (',name+' / '];
+          dynamic.push({row,prefixes,changing:changesPerRun(name) || changesPerRun(job.strategy)});
+        } else {
+          row.names.push(name);
+          staticNames.add(name);
+        }
+      }
+      if (!dynamic.length) continue;
+      // A single recent successful PR run is evidence of display names only.
+      // It never supplies success for this PR or authorizes a local command.
+      const url = root+'/actions/workflows/'+encodeURIComponent(path.basename(file))+'/runs';
+      const runs = await backend.api('GET',url+'?event=pull_request&status=success&per_page=10')
+        .catch(error=>{ if (error.status===404) return {}; throw error; });
+      // Closed PRs often have no pull_requests entry. Match the workflow
+      // blob at the run's head instead, so old matrices cannot pin stale names.
+      const blob = createHash('sha1').update('blob '+Buffer.byteLength(text)+'\0').update(text).digest('hex');
+      const contents = root+'/contents/'+file.split('/').map(encodeURIComponent).join('/');
+      let run;
+      for (const candidate of runs.workflow_runs || []) {
+        if (!Number.isSafeInteger(candidate.id) || candidate.path !== file || candidate.event !== 'pull_request' ||
+            candidate.conclusion !== 'success' || !/^[a-f0-9]{40}$/.test(candidate.head_sha)) continue;
+        const version = await backend.api('GET',contents+'?ref='+candidate.head_sha)
+          .catch(error=>{ if (error.status===404) return null; throw error; });
+        if (version?.sha === blob) { run = candidate; break; }
+      }
+      const previous = run ? await backend.list(root+'/actions/runs/'+run.id+'/jobs?filter=latest','jobs') : [];
+      // Exact static names win, then the longest matching literal prefix.
+      // Keep equally specific matches together so a mandatory check stays mandatory.
+      for (const job of previous) {
+        if (job.run_id !== run.id || typeof job.name !== 'string' || !job.name.trim() || staticNames.has(job.name)) continue;
+        let longest = 0;
+        const matches = [];
+        for (const candidate of dynamic) {
+          const prefix = entries.length === 1 ? job.name :
+            candidate.prefixes.find(value=>value && job.name.startsWith(value));
+          if (!prefix || prefix.length < longest) continue;
+          if (prefix.length > longest) matches.length = 0;
+          longest = prefix.length;
+          matches.push(candidate);
+        }
+        // Waiting for the name of another PR would never end.
+        if (matches.some(({changing}) => changing)) continue;
+        for (const {row} of matches) row.names.push(job.name);
+      }
+      for (const {row} of dynamic) {
+        if (row.names.length) row.run = run.id;
+        else uncertainties.push(file+' '+row.id+' has unresolved '+row.runtime+' names. Set requiredChecks to require them.');
+      }
+    } catch (error) {
+      if (error.status || error.githubRead) throw error;
+      uncertainties.push(file+' has unsupported workflow metadata. Verify requiredChecks.');
+    }
+  }
+  return {jobs,uncertainties};
+}
+
 async function discoverIssue(args, batch = false, inherited, previous) {
   const invocation = parseIssue(args);
   if (inherited) {
@@ -191,16 +418,17 @@ async function discoverIssue(args, batch = false, inherited, previous) {
   const context = {title: item.title, body: item.body || '', comments};
   if (comments.length !== item.comments || Buffer.byteLength(JSON.stringify(context)) > 65536)
     throw Error('Issue discussion changed or exceeds 64 KiB');
-  const requiredChecks = (await backend.requirements({github: {repository}, brief: {github: {requiredChecks: []}}},
+  const github = {repository};
+  const requiredChecks = (await backend.requirements({github, brief: {github: {requiredChecks: []}}},
     baseBranch, branch)).map(c => c.appId ? c : c.context);
   if (run(project, ['git', 'cat-file', '-e', base + '^{commit}']).code)
     git(...options,
       'fetch', '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules', url, base);
   const config = '.cx/workflow.toml', script = 'scripts/offline-checks.sh', docs = 'scripts/docs.mjs';
-  const files = git('ls-tree', '-r', base, '--', config, script, docs, '.github/workflows').trimEnd()
-    .split('\n').filter(Boolean).map(line => {
+  const files = git('ls-tree', '-rz', base, '--', config, script, docs, '.github/workflows')
+    .split('\0').filter(Boolean).map(line => {
       if (!line.startsWith('100')) throw Error('Expected regular files for workflow inputs');
-      return line.split('\t')[1];
+      return line.slice(line.indexOf('\t')+1);
     });
   const read = file => git('cat-file', 'blob', base + ':' + file);
   const documents = new Set(['AGENTS.md', 'CONTRIBUTING.md']);
@@ -216,14 +444,17 @@ async function discoverIssue(args, batch = false, inherited, previous) {
     if (Buffer.byteLength(JSON.stringify(context)) > 98304) throw Error('Issue and linked documents exceed 96 KiB');
   }
   const offline = files.includes(script);
-  const workflows = files.filter(f => /^\.github\/workflows\/[\w.-]+\.ya?ml$/.test(f));
+  const workflows = files.filter(f => /^\.github\/workflows\/[^/]+\.ya?ml$/.test(f));
   if (workflows.length > 32) throw Error('Too many CI workflows to inspect');
-  const ciChecks = offline || !requiredChecks.length ? [] : workflows.flatMap(file =>
-    ciCommands(read(file), requiredChecks.map(c => typeof c === 'string' ? {context: c} : c)));
+  const host = hostDefaults(), settings = files.includes(config) ? readToml(read(config)) : {};
+  const override = owner?.requiredChecks ?? settings.requiredChecks ?? host.requiredChecks;
+  const discovery = requiredChecks.length || override !== undefined ? undefined :
+    await discoverJobs(workflows.map(file=>[file,read(file)]),baseBranch,backend,root);
   const inputs = {repository, issue, baseBranch, base, title: item.title,
-    platform: process.env.CX_AGENT || 'codex', offline, docs: files.includes(docs), requiredChecks, ciChecks,
-    host: hostDefaults(), project: files.includes(config) ? readToml(read(config)) : {},
-    processNotes: issueNotes(context.body), flags, owner};
+    platform: process.env.CX_AGENT || 'codex', offline, docs: files.includes(docs), requiredChecks,
+    discovery, unavailableRules:github.unavailableRules, host, project:settings,
+    processNotes: issueNotes(context.body), flags, owner,
+    inferChecks:required => localChecks(workflows.flatMap(file => ciCommands(read(file), required)))};
   const plan = resolvePreset(inputs);
   let branchTitle = item.title;
   if (previous?.preset && previous.brief.github.repository === repository && previous.brief.github.issue === issue) {
@@ -303,6 +534,12 @@ function publicBrief(state) {
       const value = key === 'cli' ? plan.platform : key === 'branch' ? plan.github.branch : plan[key];
       return key + (value === undefined ? '' : '=' + value) + ' (' + source + ')';
     });
+  const remoteChecks = (plan.github.requiredChecks || []).flatMap(check => {
+    if (typeof check !== 'string') return [check.context+' (app '+check.appId+')'];
+    const jobs = plan.discovery?.jobs.filter(job=>job.names.includes(check)) || [];
+    return jobs.length ? jobs.map(job=>check+' ('+job.file+
+      (job.conditional ? ', only if it runs: '+job.conditions.join(', ') : '')+')') : [check];
+  });
   const summary = [
     ['Objective', objective],
     ['Acceptance criteria', acceptance.join(' • ')],
@@ -312,12 +549,16 @@ function publicBrief(state) {
     ...(plan.approvedSensitivePaths?.length ? [['Approved sensitive paths', JSON.stringify(plan.approvedSensitivePaths)]] : []),
     ['Actions', plan.actions.join(', ')],
     ['Checks', plan.checks.map(c => c.name + ' — ' + c.argv.join(' ') + ' (' + plan.sources['check.' + c.name] + ')').join(', ')],
+    ['Remote checks', [...(plan.unavailableRules || []),
+      ...remoteChecks,
+      ...(plan.discovery?.uncertainties || [])].join(', ') || 'No named checks. Visible Actions runs must pass.'],
     ['Stop rules', (plan.dryRun ? 'Pause after posting' : plan.stopAt) + ', up to ' + plan.maxRounds +
       ' rounds. Ask about sensitive paths, stalls or repeated CI failures.'],
     ['Overrides', overrides.join(', ') || 'None'],
   ].map(([label, value]) => {
     const line = value.replace(/\s+/g, ' ').replace(/[<>&`*_\[\]\\]/g, '\\$&');
-    return '- **' + label + '** — ' + (line.length > 400 ? line.slice(0, 399) + '…' : line);
+    const limit = label === 'Remote checks' ? 4096 : 400;
+    return '- **' + label + '** — ' + (line.length > limit ? line.slice(0, limit-1) + '…' : line);
   }).join('\n');
   const render = indent => {
     const json = JSON.stringify(data, null, indent);
@@ -477,4 +718,4 @@ function batchComment(batch, row) {
   ].filter(Boolean).join('\n\n');
 }
 
-module.exports = {validateApprovals, schedule, dispatchPlan, batchComment, ciCommands, parseIssue, discoverIssue, initialBrief, authorPrompt, authoredBrief, publicBrief, issueNotes};
+module.exports = {localChecks, discoverJobs, validateApprovals, schedule, dispatchPlan, batchComment, ciCommands, parseIssue, discoverIssue, initialBrief, authorPrompt, authoredBrief, publicBrief, issueNotes};
