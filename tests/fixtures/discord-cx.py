@@ -49,7 +49,7 @@ if arguments[:2] in (['sessions', 'menu-backend'], ['sessions', 'deletion-backen
     if request['op'] == 'plan':
         if os.path.exists(os.path.join(home, 'deletion.json')):
             print(open(os.path.join(home, 'deletion.json')).read()); sys.exit()
-        print(json.dumps(dict(conversations=[[request['agent'], request['id']]], workflows=[], running=[], warnings=[], unsaved=[]))); sys.exit()
+        print(json.dumps(dict(conversations=[[request['agent'], request['id']]], workflows=[], labels={}, running=[], warnings=[], unsaved=[]))); sys.exit()
     if request['op'] == 'list':
         print(json.dumps(dict(rows=rows()))); sys.exit()
     if request['op'] == 'messages':
@@ -64,7 +64,12 @@ if arguments[:2] in (['sessions', 'menu-backend'], ['sessions', 'deletion-backen
             print(json.dumps(dict(error='Session no longer exists; refresh the menu.'))); sys.exit(1)
         if request['op'] == 'rename': row['name'] = request['value']
         if request['op'] in ('archive', 'restore'): row['archived'] = request['op'] == 'archive'
-        if request['op'] == 'remove': saved.remove(row)
+        if request['op'] == 'remove':
+            if os.path.exists(os.path.join(home, 'refuse-delete')):
+                print(json.dumps(dict(error='Deletion refused'))); sys.exit(1)
+            saved.remove(row)
+            receipt = os.path.join(home, 'data', 'discord', 'deleted-'+request['agent']+'-'+request['id'])
+            os.close(os.open(receipt, os.O_CREAT | os.O_WRONLY, 0o600))
         keep(saved)
     print(json.dumps(dict(ok=True))); sys.exit()
 

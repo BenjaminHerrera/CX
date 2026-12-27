@@ -1437,22 +1437,12 @@ sessions_command() {
         check_data_home
         exec python3 -B "$CX_ROOT/bin/cx_delete.py" "$DATA_HOME" "$HOST_ENV_HOME" "$@"
     fi
-    local action="${1:-}" session_id="" native_action=remove
-    if [[ "$action" == native-check || "$action" == native-remove ]]; then
-        native_action="${action#native-}"
-        action=remove
-    fi
-    [[ "$action" == remove || "$action" == menu-backend || "$action" == cleanup-claude ]] || die "Usage: cx sessions select [PROJECT] [--agent CLI --account NAME] | cx sessions remove ID [--agent CLI]"
+    local action="${1:-}"
+    [[ "$action" == history-batch || "$action" == menu-backend || "$action" == cleanup-claude ]] || die "Usage: cx sessions select [PROJECT] [--agent CLI --account NAME] | cx sessions remove ID [--agent CLI]"
     shift
     account_options "$@"
     local cli directory destination found=false
-    if [[ "$action" == remove ]]; then
-        ((${#SELECTION_ARGS[@]} == 1)) && [[ -z "$ACCOUNT" ]] || die "Usage: cx sessions remove ID [--agent codex|claude]"
-        session_id="${SELECTION_ARGS[0]}"
-        [[ "$session_id" =~ ^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$ ]] || die "Use the full session UUID."
-    else
-        ((${#SELECTION_ARGS[@]} == 0)) || die "Unexpected menu backend arguments."
-    fi
+    ((${#SELECTION_ARGS[@]} == 0)) || die "Unexpected menu backend arguments."
     [[ -z "${CX_CODEX_HOME:-}" ]] || die "Session removal supports managed history only. Unset CX_CODEX_HOME first."
     check_data_home
     [[ ! -L "$DATA_HOME/history" ]] || die "Refusing symlinked history storage."
@@ -1472,17 +1462,20 @@ sessions_command() {
     [[ "$found" == true ]] || die "No managed session history found."
     require_docker
     ensure_image
-    [[ "$native_action" == check ]] || recover_claude_leases
-    local -a selection=()
-    [[ -z "$AGENT" ]] || selection=(--agent "$AGENT")
+    [[ "$action" == history-batch ]] || recover_claude_leases
     local -a utility_args=() utility_terminal=()
     if [[ "$action" == cleanup-claude ]]; then
+        # There can be no eligible queued cleanup while a writer is present.
+        if [[ -d "$DATA_HOME/history/claude/cx-live" ]]; then
+            ( shopt -s nullglob dotglob; entries=("$DATA_HOME/history/claude/cx-live/"*); ((${#entries[@]})) ) && return 0
+        fi
         utility_args=(/opt/cx-session-tools/cx-sessions.mjs cleanup)
     elif [[ "$action" == menu-backend ]]; then
         utility_terminal=(-i)
         utility_args=(/opt/cx-session-tools/cx-session-menu.mjs)
     else
-        utility_args=(/opt/cx-session-tools/cx-sessions.mjs "$native_action" "$session_id" "${selection[@]}")
+        utility_terminal=(-i)
+        utility_args=(/opt/cx-session-tools/cx-sessions.mjs batch)
     fi
     docker run --rm "${utility_terminal[@]}" --user "$(id -u):$(id -g)" \
         --network none --read-only --cap-drop ALL --security-opt no-new-privileges=true \

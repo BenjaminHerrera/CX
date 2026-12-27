@@ -1692,24 +1692,64 @@ class Menu(Case):
         menu, value = bot.store.state['menu'], 'claude:' + self.ONE
         await self.until(lambda: bot.rows)
         plan = dict(conversations=[['claude', self.ONE]], workflows=[self.TWO], warnings=[],
-                    running=[dict(id=self.TWO)], unsaved=['worktree:'+self.TWO, 'branch:'+self.TWO])
+                    labels={self.TWO:'Issue #12 (22222222)'}, running=[dict(id=self.TWO, cancel=True, guidance=[])],
+                    unsaved=['worktree:'+self.TWO, 'branch:'+self.TWO],
+                    descriptions={'worktree:'+self.TWO:'2 changed files', 'branch:'+self.TWO:'1 unsaved commit'})
         fixture = self.home/'deletion.json'
         fixture.write_text(json.dumps(plan))
         asked = self.discord.press(menu, 'delete:'+value)
         reply = await self.until(lambda: self.discord.followups.get('t'+asked))
         self.assertIn('flow:cancel:'+self.TWO, str(reply))
-        plan['running'] = []
+        guidance = ['cx workflows recover '+self.TWO+' --reconciled', 'cx workflows cancel '+self.TWO]
+        plan['running'][0].update(cancel=False, guidance=guidance)
         fixture.write_text(json.dumps(plan))
         asked = self.discord.press(menu, 'delete:'+value)
         reply = await self.until(lambda: self.discord.followups.get('t'+asked))
-        self.assertIn(self.TWO, str(reply))
+        self.assertIn('\n'.join(guidance), reply[0]['content'])
+        self.assertNotIn('flow:cancel:', str(reply))
+        plan['running'] = []
+        plan['labels'][self.TWO] = SECRET+' (22222222)'
+        fixture.write_text(json.dumps(plan))
+        asked = self.discord.press(menu, 'delete:'+value)
+        reply = await self.until(lambda: self.discord.followups.get('t'+asked))
+        self.assertIn('22222222', str(reply))
+        self.assertNotIn(SECRET, str(reply))
+        value = self.discord.buttons(reply[0])[0]['custom_id'].removeprefix('erase:')
         for i, button in enumerate(['erase:', 'discard:1:']):
             asked = self.discord.press(menu, button+value)
             reply = await self.until(lambda: self.answer(asked))
-            self.assertIn(plan['unsaved'][i], str(reply))
+            self.assertIn(plan['descriptions'][plan['unsaved'][i]], str(reply))
         asked = self.discord.press(menu, 'keep:'+value)
         await self.until(lambda: self.answer(asked))
         self.assertFalse(any(item['op'] == 'remove' for item in self.lines('history')))
+
+    async def test_delete_idle_conversation_preserves_channel_on_refusal_and_retries_cleanup(self):
+        bot = await self.begin()
+        channel = await self.talk(bot, title='Plan')
+        await self.quiet(bot, channel)
+        await bot.refresh()
+        talk = bot.talks[channel]
+        menu, value = bot.store.state['menu'], 'claude:'+talk.record['id']
+        refusal = self.home/'refuse-delete'
+        refusal.touch()
+        async def confirm():
+            asked = self.discord.press(menu, 'delete:'+value)
+            reply = await self.until(lambda: self.discord.followups.get('t'+asked))
+            return self.discord.buttons(reply[0])[0]['custom_id']
+        button = await confirm()
+        self.assertTrue(talk.lock)
+        self.assertIn(value.split(':'), next(r['idleDiscord'] for r in self.lines('history') if r['op'] == 'plan'))
+        pressed = self.discord.press(menu, button)
+        await self.until(lambda: self.discord.followups.get('t'+pressed))
+        self.assertFalse(talk.lock)
+        self.assertIn(channel, self.discord.channels)
+        refusal.unlink()
+        self.discord.failures[f'DELETE /channels/{channel}'] = [503]
+        pressed = self.discord.press(menu, await confirm())
+        await self.until(lambda: self.discord.followups.get('t'+pressed))
+        self.assertIn(channel, self.discord.channels)
+        await bot.refresh()
+        self.assertNotIn(channel, self.discord.channels)
 
     async def test_archive_restore_and_delete(self):
         self.rows(dict(id=self.ONE, name='Untitled Session [11111111]', created=1798228952))
@@ -1733,6 +1773,7 @@ class Menu(Case):
         confirmation = (await self.until(lambda: self.discord.followups.get('t'+asked)))[0]
         self.assertIn('for good', confirmation['content'])
         self.assertIn('1 conversation and 0 workflows', confirmation['content'])
+        value = self.discord.buttons(confirmation)[0]['custom_id'].removeprefix('erase:')
         held = self.known(self.ONE)
         refused = self.discord.press(menu, 'erase:' + value)
         self.assertIn('open on your computer', (await self.until(lambda: self.answer(refused)))['data']['content'])
@@ -1764,11 +1805,16 @@ class Menu(Case):
                 for action, title, done in (('retitle:', 'New', lambda: row(value)['name'] == 'New'), ('shelve:', None, lambda: row(value)['archived']),
                                             ('restore:', None, lambda: not row(value)['archived']), ('erase:', None, lambda: not row(value))):
                     with self.subTest(value=value, action=action):
+                        target = action+value
+                        if action == 'erase:':
+                            asked = self.discord.press(menu, 'delete:'+value)
+                            reply = await self.until(lambda: self.discord.followups.get('t'+asked))
+                            target = self.discord.buttons(reply[0])[0]['custom_id']
                         read.clear()
                         go_on.clear()
                         refresh = asyncio.create_task(bot.refresh())
                         await self.until(read.is_set)
-                        pressed = self.discord.submit(menu, action + value, dict(title=title)) if title else self.discord.press(menu, action + value)
+                        pressed = self.discord.submit(menu, action + value, dict(title=title)) if title else self.discord.press(menu, target)
                         await self.until(lambda: self.answer(pressed))
                         go_on.set()
                         await refresh
@@ -3904,7 +3950,10 @@ else:
         self.assertEqual(sum('Finished' in t for t in self.discord.texts(channel)), 1)
         self.assertEqual(sum('Finished' in t for t in self.discord.texts(board)), 0)
         receipt = bot.store.root/('deleted-workflow-'+identity)
-        receipt.touch()
+        receipt.touch(mode=0o600)
+        self.discord.failures[f'DELETE /channels/{board}/messages/{card["id"]}'] = [503]
+        await bot.refresh()
+        self.assertTrue(receipt.exists())
         await bot.removed_items()
         self.assertFalse(receipt.exists())
         self.assertNotIn(identity, bot.store.state['workflows'])

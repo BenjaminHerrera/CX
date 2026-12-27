@@ -523,13 +523,21 @@ checkout and each branch without evidence of a saved copy needs separate
 consent. A confirmed workflow push or merge, a remote-tracking branch or the
 current project branch can establish that a commit is saved.
 
-If the workflow is active, use `cx workflows cancel ID` and verify that it
-ended. Reconcile any interrupted action or pending GitHub write before using
-`cx workflows recover ID --reconciled`. Restore Docker or fix unreadable
-records or Git metadata before retrying. A missing container is fine. If a
-project is unavailable, CX reports Git entries it cannot remove. Inspect
-those entries when you regain access. After an interruption, check the
-remaining resources and repeat the same deletion from the remaining row.
+For an active service, use `cx workflows cancel ID` and verify that it ended.
+If a restart stopped the service while the workflow was paused or interrupted,
+inspect the worktree, events and any pending GitHub writes first. Only after
+reconciling their outcomes, run these commands from the project directory.
+
+```bash
+cx workflows recover ID --reconciled
+cx workflows cancel ID                 # only if still active
+```
+
+Restore Docker or fix unreadable records or Git metadata before retrying.
+An ended workflow can be removed when its container is already gone. If the
+project is unavailable, CX lists Git entries it cannot remove. Inspect those
+entries when you regain access. After an interruption, check the remaining
+resources and repeat the deletion from the remaining row.
 
 <a id="more-detail"></a>
 

@@ -7,6 +7,7 @@ import re
 import subprocess
 import sys
 import time
+import textwrap
 import uuid
 from datetime import datetime, timezone
 from cx_screen import wcwidth
@@ -874,12 +875,15 @@ class SessionMenu:
         elif self.mode == 'delete':
             plan = getattr(self, 'deletion', None)
             if plan and packet in (b'\x1b[A', b'\x1b[B'):
-                count = len(plan['workflows']) + len(plan['warnings'])
+                count = self.deletion_lines
                 self.deletion_offset = max(0, min(count-1, self.deletion_offset + (1 if packet.endswith(b'B') else -1)))
             elif plan and plan['running'] and packet == b'c':
-                self.request('workflow-cancel', **plan['running'][0])
-                self.mode = 'list'
+                run = next((r for r in plan['running'] if r['cancel']), None)
+                if run:
+                    self.request('workflow-cancel', id=run['id'], context=run['context'])
+                    self.mode = 'list'
             elif plan and not plan['running'] and packet == b'y':
+                self.deletion_offset = 0
                 self.discard_index += 1
                 if self.discard_index == len(plan['unsaved']):
                     self.request('remove', plan=plan, **self.removal)
@@ -1097,14 +1101,20 @@ class SessionMenu:
                 status = f" Delete {len(plan['conversations'])} conversations and {len(plan['workflows'])} workflows?"
                 lines = [fit(status, width), fit(' '+self.display_name(self.target), width),
                          fit(' '+self.target['agent']+' · '+self.target['id'], width)]
-                details = plan['workflows'] + plan['warnings']
-                lines.extend(fit(' '+i, width) for i in details[self.deletion_offset:])
+                details = list(plan['labels'].values()) + plan['warnings']
                 if plan['running']:
-                    status = ' Running. Press c to cancel '+plan['running'][0]['id']
+                    lines = [' Deletion blocked']
+                    details = [line for run in plan['running'] for line in [plan['labels'][run['id']], *run['guidance']]]
+                    cancel = next((r for r in plan['running'] if r['cancel']), None)
+                    status = ' Cancel '+plan['labels'][cancel['id']] if cancel else ' Resolve these workflows first.'
                 elif self.discard_index >= 0:
                     item = plan['unsaved'][self.discard_index]
-                    lines = [' Discard unsaved work?', *(' '+x for x in item.split(':'))]
+                    lines = [fit(status, width), ' Discard unsaved work?']
+                    details = [plan['descriptions'][item]]
                     status = ' Keeping this item cancels all deletion.'
+                details = [line for value in details for line in textwrap.wrap(clean(value), max(1, width-2))]
+                self.deletion_lines = len(details)
+                lines.extend(fit(' '+i, width) for i in details[self.deletion_offset:])
             identity = ' Shared by ALL accounts of this CLI.'
         elif self.mode == 'account':
             lines = ['\033[1m Choose an account\033[0m', '', fit(' '+self.display_name(self.target), width), '']
@@ -1131,7 +1141,7 @@ class SessionMenu:
             if self.mode == 'delete' and plan and len(details) > height-8:
                 hints += ' · ↑↓ workflows'
             if self.mode == 'delete' and plan and plan['running']:
-                hints = ' c cancel workflow · Esc go back'
+                hints = ' ↑↓ scroll · Esc go back' + (' · c cancel workflow' if cancel else '')
             secondary = ''
         else:
             hints = ' Enter resume/restore · n new · a archive · u restore · r rename · d delete · Esc/q close'

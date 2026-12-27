@@ -7,10 +7,13 @@ import json
 import os
 from pathlib import Path
 import re
+import select
+import stat
 import subprocess
 import sys
+import time
 
-from cx_conversation import ConversationFile, launches
+from cx_conversation import ConversationFile, launches, redact
 from cx_workflows import UUID, projected_sessions
 
 CX = Path(__file__).with_name('cx')
@@ -30,12 +33,14 @@ def identity(value):
 
 
 def exists(path):
+    require(path.is_absolute() and '..' not in path.parts, 'Unsafe managed path')
     try:
-        info = path.lstat()
-    except FileNotFoundError:
+        for entry in (*reversed(path.parents), path):
+            info = entry.lstat()
+            require(not stat.S_ISLNK(info.st_mode), 'Unsafe path: '+entry.name)
+    except (FileNotFoundError, NotADirectoryError):
         return False
-    require(info.st_uid == os.getuid() and not path.is_symlink() and path.resolve() == path.absolute(),
-            'Unsafe path or foreign owner: ' + path.name)
+    require(info.st_uid == os.getuid(), 'Unsafe path or foreign owner: ' + path.name)
     return True
 
 
@@ -54,27 +59,37 @@ def record(path):
     return data
 
 
+def walk_owned(parent, name, *, remove, links):
+    # Keep directory handles while descending. Never resolve, chmod or open a
+    # symlink found among checked-out files or saved artifacts.
+    info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    require(info.st_uid == os.getuid(), 'Foreign workflow file owner')
+    if not stat.S_ISDIR(info.st_mode):
+        require(stat.S_ISREG(info.st_mode) or stat.S_ISSOCK(info.st_mode)
+                or (links and stat.S_ISLNK(info.st_mode)), 'Unsafe workflow file')
+        if remove:
+            os.unlink(name, dir_fd=parent)
+        return
+    fd = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        if remove:
+            os.fchmod(fd, info.st_mode | 0o700)
+        for child in sorted(os.listdir(fd), key=lambda entry: entry == 'state.json'):
+            walk_owned(fd, child, remove=remove, links=links)
+    finally:
+        os.close(fd)
+    if remove:
+        os.rmdir(name, dir_fd=parent)
+
+
 def validate_tree(path):
     if exists(path):
-        if path.is_dir():
-            for child in path.iterdir():
-                validate_tree(child)
-        else:
-            require(path.is_file() or path.is_socket(), 'Unsafe workflow file')
+        walk_owned(None, path, remove=False, links=False)
 
 
 def remove_tree(path):
-    if not exists(path):
-        return
-    if path.is_dir():
-        # Saved ignored artifacts may include read-only directories.
-        path.chmod(path.stat().st_mode | 0o700)
-        # A batch uses the same last-record convention as a workflow.
-        for child in sorted(path.iterdir(), key=lambda entry: entry.name == 'state.json'):
-            remove_tree(child)
-        path.rmdir()
-    else:
-        path.unlink()
+    if exists(path):
+        walk_owned(None, path, remove=True, links=path.name in ('worktree', 'artifacts'))
 
 
 def lock(file, stack):
@@ -89,7 +104,7 @@ def lock(file, stack):
 def command(*args):
     env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
     return subprocess.run(args, env=dict(env, LC_ALL='C', GIT_OPTIONAL_LOCKS='0', GIT_NO_LAZY_FETCH='1',
-                                         GIT_NO_REPLACE_OBJECTS='1', GIT_TERMINAL_PROMPT='0'),
+                                         GIT_NO_REPLACE_OBJECTS='1', GIT_TERMINAL_PROMPT='0', GIT_ALLOW_PROTOCOL=''),
                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
 
 
@@ -103,15 +118,37 @@ def git(repo, *args, absence=False):
     return result.stdout.rstrip('\n')
 
 
-def saved(repo, head, state):
+def label(item):
+    state = item['state'] or {}
+    brief = state.get('brief', {})
+    issue = (brief.get('github') or {}).get('issue') or (state.get('github') or {}).get('issue')
+    task = (item['display'] or {}).get('title') or redact(brief.get('task') or 'Workflow')
+    name = f'Issue #{issue}' if type(issue) is int else ''.join(c if c.isprintable() else ' ' for c in task)[:80]
+    return f"{name} ({item['id'][:8]})"
+
+
+def unsaved_commits(repo, head, state):
     github = state.get('github') or {}
     confirmed = [w.get('payload', {}).get('head') for w in github.get('writes', [])
                  if w.get('outcome') == 'confirmed' and w.get('kind') in ('push', 'merge')]
     confirmed.append((github.get('merge') or {}).get('head'))
-    if head in confirmed or git(repo, 'for-each-ref', '--contains', head, '--format=%(refname)', 'refs/remotes/'):
-        return True
+    if head in confirmed:
+        return 0
+    # An earlier confirmed push can cover some of the commits. Only locally
+    # available objects can establish ancestry without contacting a remote.
+    saved = []
+    for commit in confirmed:
+        if commit and SHA.fullmatch(commit) and git(repo, 'rev-parse', '--verify', '--quiet', commit+'^{commit}', absence=True):
+            saved.append(commit)
     branch = git(repo, 'symbolic-ref', '-q', 'HEAD', absence=True)
-    return bool(branch) and git(repo, 'merge-base', '--is-ancestor', head, branch, absence=True) is not None
+    if branch:
+        saved.append(branch)
+    return int(git(repo, 'rev-list', '--count', head, '--not', '--remotes', *saved))
+
+
+def unsaved(plan, wid, item, description):
+    plan['unsaved'].append(item)
+    plan['descriptions'][item] = description+' of '+plan['labels'][wid]
 
 
 class Checkout:
@@ -134,7 +171,7 @@ class Checkout:
         if not repo or not exists(repo) or not repo.is_dir() or not exists(repo/'.git'):
             plan['warnings'].append(wid + ' project unavailable. Git entries cannot be removed.')
             if present:
-                plan['unsaved'].append('worktree:' + wid)
+                unsaved(plan, wid, 'worktree:'+wid, 'Worktree with unknown save status')
             return
         self.repo = repo
         require(git(repo, 'rev-parse', '--show-toplevel') == str(repo), 'Unexpected Git checkout')
@@ -159,8 +196,10 @@ class Checkout:
             require(SHA.fullmatch(self.head) and git(repo, 'symbolic-ref', '-q', self.ref, absence=True) is None,
                     'Invalid workflow branch')
             git(repo, 'cat-file', '-e', self.head+'^{commit}')
-            if not saved(repo, self.head, state):
-                plan['unsaved'].append('branch:' + wid + ':' + self.head)
+            count = unsaved_commits(repo, self.head, state)
+            if count:
+                unsaved(plan, wid, 'branch:'+wid+':'+self.head,
+                        f"{count} unsaved commit{'s' if count != 1 else ''} on the local branch")
         if self.registration:
             require(self.head and not os.path.lexists(self.location), 'Unexpected host path or missing workflow branch')
             matches = [p for p in children(common/'worktrees') if exists(p/'gitdir') and
@@ -175,10 +214,12 @@ class Checkout:
                         'Workflow checkout points to another repository')
                 args = ['--git-dir='+str(admin), '--work-tree='+str(self.tree)]
                 require(git(repo, *args, 'symbolic-ref', 'HEAD') == self.ref, 'Workflow branch changed')
-                if git(repo, *args, 'status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none'):
-                    plan['unsaved'].append('worktree:' + wid)
+                changes = git(repo, *args, 'status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none')
+                if changes:
+                    count = len(changes.split('\n'))
+                    unsaved(plan, wid, 'worktree:'+wid, f"{count} changed file{'s' if count != 1 else ''} in the worktree")
         elif present:
-            plan['unsaved'].append('worktree:' + wid)
+            unsaved(plan, wid, 'worktree:'+wid, 'Worktree with unknown save status')
 
     def remove(self):
         if self.registration:
@@ -187,7 +228,7 @@ class Checkout:
             git(self.repo, 'update-ref', '--no-deref', '-d', self.ref, self.head)
 
 
-def service(root, registry, wid, store):
+def service(root, registry, wid, store, *, allow_running=False):
     file = registry/(wid+'.service.json')
     boot = root/'host-service.json'
     instance = record(boot)['instance'] if exists(boot) else None
@@ -200,38 +241,91 @@ def service(root, registry, wid, store):
         instance = row['instance']
     if not instance:
         require(not exists(boot) and not exists(file), 'Missing service instance')
-        return None, None
+        return None, None, False
     require(re.fullmatch('[a-f0-9]{32}', instance), 'Invalid service instance')
     name = 'cx-workflow-' + instance
     result = command('docker', 'inspect', '--format',
                      '{{.Id}} {{index .Config.Labels "io.cx.workflow.instance"}} {{.State.Running}} {{range .Mounts}}{{if eq .Destination "/cx-env"}}{{json .Source}}{{end}}{{end}}', name)
     if result.returncode == 1 and re.fullmatch(r'(?:Error(?: response from daemon)?: )?No such (?:object|container): '+name, result.stderr.strip(), re.I):
-        return instance, None
+        return instance, None, False
     require(not result.returncode, 'Docker unavailable. Check the Docker service before retrying.')
     cid, label, running, mount = result.stdout.strip().split(' ', 3)
     require(HASH.fullmatch(cid) and label == instance and json.loads(mount) == str(store), 'Container identity changed')
-    require(running == 'false', wid + ' service is running. Wait for exit before deleting.')
-    return instance, cid
+    require(running in ('true', 'false'), 'Invalid service status')
+    require(allow_running or running == 'false', wid + ' service is running. Wait for exit before deleting.')
+    return instance, cid, running == 'true'
+
+
+def uncertain(state):
+    github = state.get('github') or {}
+    return (state.get('active') or state.get('intent') or github.get('intent') or state.get('issueIntent') or
+            (state.get('preset') or {}).get('intent') or state['status'] in ('needs-recovery', 'interrupted') or
+            any(w.get('outcome') not in ('confirmed', 'rejected') for w in github.get('writes', [])))
+
+
+def blocker(item):
+    state, wid, store = item['state'], item['id'], item['store']
+    if not state or (state['status'] in ENDED and not uncertain(state)):
+        return None
+    require(store, 'Workflow store missing. Restore its CX_ENV_HOME before deleting.')
+    instance, container, running = service(store/'workflows'/wid, item['registry'], wid, store, allow_running=True)
+    host = bool(instance or state.get('batchId'))
+    command = 'cx workflows' if host else 'cx-workflow'
+    cancel = f'{command} cancel {wid}'
+    recover = f'{command} recover {wid} --reconciled'
+    can_cancel = running or bool(state.get('batchId'))
+    if instance and not container:
+        can_cancel = False
+        instruction = (recover+' --container-gone' if state['status'] in ('waiting', 'needs-recovery')
+                       else 'Inside CX run cx-workflow cancel '+wid)
+        guidance = ['Container missing. Reconcile stopped workers and GitHub writes first.', instruction]
+    elif (instance and not running) or state['status'] in (*ENDED, 'needs-recovery', 'interrupted'):
+        can_cancel = False
+        guidance = ['Inspect interrupted steps and reconcile GitHub writes before recovery.', recover]
+        if state['status'] not in ENDED:
+            guidance.extend(['Then cancel if still active.', cancel])
+    else:
+        guidance = ['Cancel and verify the workflow ended before deleting.', cancel]
+        if uncertain(state):
+            guidance.extend(['Reconcile unresolved steps and GitHub writes before recovery.', recover])
+    return dict(id=wid, context=item['context'], cancel=can_cancel, guidance=guidance)
+
+
+def parent_idle(root):
+    for name in ('parent-run.lock', 'parent-control.lock', 'parent-notices.lock'):
+        require(not exists(root/name), 'Parent delivery is busy. Inspect cx-workflow parent status '+root.name)
+    if exists(root/'parent.json'):
+        registration = record(root/'parent.json')
+        require(registration['workflow'] == root.name and not registration.get('receiver')
+                and not registration.get('intent')
+                and registration.get('status') in ('finished', 'received', 'response-observed', 'expired', 'stopped'),
+                'Check parent delivery before deleting. Inspect cx-workflow parent status '+root.name+
+                ' and reconcile uncertain sends before stopping or recovering the receiver.')
 
 
 def idle(state, root):
     wid = state['id']
-    github = state.get('github') or {}
-    require(not (state.get('active') or github.get('intent') or state.get('issueIntent') or
-                 (state.get('preset') or {}).get('intent') or state['status'] == 'needs-recovery' or
-                 any(w.get('outcome') not in ('confirmed', 'rejected') for w in github.get('writes', []))),
-            wid + ' has an unresolved step or GitHub write. Reconcile outcomes and use cx workflows recover before deletion.')
+    parent_idle(root)
+    require(not uncertain(state), wid+' has an unresolved step or GitHub write. Reconcile outcomes before deletion.')
     require(not state.get('consumer') and not state.get('consumerIdentity') and not state.get('watcher') and
             not any(exists(root/name) for name in ('consumer.lock', 'recovery.lock', 'control.json', 'host-restart.json')),
             wid + ' is busy. Verify stopped processes and recover first.')
     markers = {os.fsencode('CX_WORKFLOW_ID='+wid), os.fsencode('TMPDIR='+state.get('tmpdir', str(Path(state['worktree']).parent/'tmp')))}
     for process in Path('/proc').iterdir():
-        if process.name.isdigit():
+        if not process.name.isdigit():
+            continue
+        for attempt in range(5):
             try:
                 if process.stat().st_uid == os.getuid():
                     require(not markers.intersection((process/'environ').read_bytes().split(b'\0')), wid+' still has a running process')
-            except (FileNotFoundError, ProcessLookupError, PermissionError):
-                pass
+                break
+            except (FileNotFoundError, ProcessLookupError):
+                break
+            except PermissionError:
+                # Linux can briefly deny access during exec or process exit.
+                if attempt == 4:
+                    raise ValueError('Cannot verify workflow process ownership. Check access to /proc before deleting.') from None
+                time.sleep(.025)
 
 
 def discover(home, environment, target=None):
@@ -271,13 +365,18 @@ def discover(home, environment, target=None):
             sessions = source.get('sessions', [])
             rows = projected_sessions(sessions, agent)
             require(len(rows) == len(sessions), 'Invalid workflow participants')
+            require(all(r.get('role') in ('coordinator', 'implementer', 'reviewer', 'acceptance', 'worker', 'subagent')
+                        for r in rows if r.get('id')), 'Unrecognized workflow participant role')
             participants = {(agent, r['id']) for r in rows if r.get('id')}
             if not state:
                 # A retry after state.json removal can only remove the empty
                 # directory and display. Never authorize chats from a display.
                 participants.clear()
             if state and state.get('coordinator'):
-                participants.add((agent, identity(state['coordinator'])))
+                coordinator = identity(state['coordinator'])
+                require(not sessions or any(r.get('id') == coordinator and r.get('role') == 'coordinator' for r in rows),
+                        'Workflow coordinator does not match its participants')
+                participants.add((agent, coordinator))
             if state and display and 'sessions' in display:
                 shown = {(agent, r['id']) for r in projected_sessions(display['sessions'], agent) if r.get('id')}
                 require(shown <= participants, 'Inconsistent workflow participants')
@@ -286,11 +385,60 @@ def discover(home, environment, target=None):
     return workflows
 
 
-def native(agent, sid, check=False):
-    result = command(CX, 'sessions', 'native-check' if check else 'native-remove', sid,
-                     *(['--agent', agent] if agent else []))
-    require(not result.returncode, result.stderr.strip().split('\n')[-1].removeprefix('cx: ')[:500] or 'History unavailable. Inspect before retrying.')
-    return json.loads(result.stdout) if check else result.stdout.strip()
+class History:
+    """One helper per selection. The history store determines the assistant."""
+
+    def __init__(self, agent):
+        self.agent = agent
+        self.process = None
+        self.expected = {}
+
+    def close(self):
+        if self.process:
+            process, self.process = self.process, None
+            process.stdin.close()
+            process.stdout.close()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+
+    def exchange(self, op, **params):
+        if self.process is None:
+            args = [CX, 'sessions', 'history-batch']
+            if self.agent:
+                args += ['--agent', self.agent]
+            self.process = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        process = self.process
+        failure = 'History helper unavailable. Check Docker and inspect history. Outcome unknown, no automatic retry.'
+        try:
+            process.stdin.write((json.dumps(dict(op=op, **params))+'\n').encode())
+            process.stdin.flush()
+        except BrokenPipeError:
+            raise ValueError(failure) from None
+        deadline = time.monotonic()+120
+        line = bytearray()
+        while not line.endswith(b'\n'):
+            require(select.select([process.stdout], [], [], max(0, deadline-time.monotonic()))[0], failure)
+            chunk = os.read(process.stdout.fileno(), 65536)
+            require(chunk and len(line)+len(chunk) <= 4*1024*1024, failure)
+            line.extend(chunk)
+        reply = json.loads(line)
+        if 'error' in reply:
+            raise ValueError(reply['error']+' No automatic retry.')
+        require(reply.get('id') == params.get('id') and reply.get('op') == op, failure)
+        return reply
+
+    def native(self, agent, sid, check=False):
+        if check:
+            result = self.exchange('check', agent=agent, id=sid)['result']
+            if result:
+                self.expected[result['agent'], sid] = result['ids']
+            return result
+        reply = self.exchange('remove', agent=agent, id=sid, expected=self.expected[agent, sid])
+        require(reply['result'] == agent, 'Unknown history outcome. Inspect before retrying.')
+        return reply['queued']
 
 
 def project_for(home, item):
@@ -340,22 +488,33 @@ def preflight_workflow(home, item, plan, stack, batches):
     status = state['status']
     require(status in ENDED, wid+' interrupted. Reconcile outcomes and use cx workflows recover before deletion.')
     idle(state, root)
-    validate_tree(root)
+    for entry in children(root):
+        if entry.name in ('worktree', 'artifacts'):
+            require(exists(entry) and entry.is_dir(), 'Unsafe workflow directory')
+            walk_owned(None, entry, remove=False, links=True)
+        else:
+            validate_tree(entry)
     if exists(root/'consumer.flock'):
         lock(root/'consumer.flock', stack)
     if state.get('batchId'):
         batch = root.parent/'batches'/identity(state['batchId'])
+        retry = (item['display'] or {}).get('deleting') is True
+        require(exists(batch) or retry, 'Missing batch record. Restore it before deleting.')
         if batch not in batches and exists(batch):
             for name in ('consumer.lock', 'handoff.lock'):
                 if exists(batch/name):
                     lock(batch/name, stack)
+            parent_idle(batch)
             if exists(batch/'state.json'):
                 data = record(batch/'state.json')
-                require(data.get('status', 'finished') in ('finished', 'cancelled', 'completed') and not data.get('intent'),
+                require(data.get('status') in ('finished', 'cancelled', 'completed') and not uncertain(data),
                         'Batch is active or interrupted. Reconcile the batch before deletion.')
+                binding = data.get('identity') or {}
+                require(binding.get('workflowContext', item['context']) == item['context']
+                        and binding.get('platform', item['agent']) == item['agent'], 'Batch context mismatch')
                 batches[batch] = data
             else:
-                require(not children(batch) and item['display'].get('deleting'), 'Missing batch record')
+                require(not children(batch) and retry, 'Missing batch record')
                 item['empty_batch'] = batch
         if batch in batches:
             data = batches[batch]
@@ -363,7 +522,7 @@ def preflight_workflow(home, item, plan, stack, batches):
                     and (any(row.get('workflowId') == wid for row in data['plan']) or
                          status in ('failed', 'cancelled') and any(row.get('issue') == state['brief'].get('github', {}).get('issue')
                                                                    for row in data['plan'])), 'Batch membership mismatch')
-    instance, item['container'] = service(root, registry, wid, store)
+    instance, item['container'], _ = service(root, registry, wid, store)
     item['project'] = project_for(home, item)
     item['checkout'] = Checkout(store, item['project'], state, plan)
     files = [registry/(wid+suffix) for suffix in ('.read', '.outbox.json', '.service.log', '.service.json')]
@@ -373,10 +532,23 @@ def preflight_workflow(home, item, plan, stack, batches):
         files.append(registry/('watch-'+instance))
     short = wid.replace('-', '')
     if state.get('tmpdir') == '/cx-env/t/'+short:
-        files.append(store/'t'/short)
+        temporary = store/'t'/short
+        if exists(temporary):
+            require(temporary.is_dir(), 'Unsafe workflow temporary directory')
+            walk_owned(None, temporary, remove=False, links=True)
+            item['temporary'] = temporary
     for file in children(root.parent):
         if re.fullmatch('task-[a-f0-9]{64}', file.name) and read(file, 4096) == wid:
             files.append(file)
+    # The merge scheduler consults the previous owner's state on its next
+    # acquisition. Retire only our own pointer under its persistent flock.
+    repository = (state['brief'].get('github') or {}).get('repository')
+    if repository:
+        owner = root.parent/('merge-'+hashlib.sha256(repository.lower().encode()).hexdigest())
+        if exists(owner) and record(owner)['id'] == wid:
+            lock(owner.with_suffix('.lock'), stack)
+            require(record(owner)['id'] == wid, 'Merge ownership changed. Recheck the workflow.')
+            files.append(owner)
     for file in files:
         validate_tree(file)
     item['files'] = files
@@ -384,6 +556,8 @@ def preflight_workflow(home, item, plan, stack, batches):
 
 def claim_files(history, agent, selected, conversations):
     directory = history/'cx-workflow-owned'
+    if exists(directory):
+        require(directory.is_dir() and not directory.stat().st_mode & 0o077, 'Unsafe workflow ownership directory')
     require(not exists(directory/'.mutation'), 'History ownership is busy. Reconcile it before deletion.')
     for file in children(directory):
         if file.suffix not in ('.starting', '.json'):
@@ -391,6 +565,7 @@ def claim_files(history, agent, selected, conversations):
         claim = record(file)
         owner = identity(claim['workflowId'])
         if file.suffix == '.starting':
+            identity(file.stem)
             require(owner in selected, 'A workflow is starting. Wait for it to finish or reconcile ownership.')
         else:
             key = agent, identity(file.stem)
@@ -402,6 +577,10 @@ def claim_files(history, agent, selected, conversations):
         selected[owner]['claims'].append((file, claim))
     if agent == 'claude':
         require(not exists(history/'cx-delete-lock'), 'Claude history cleanup is busy')
+        exists(history/'cx-live')
+        for pending in children(history/'cx-pending-delete'):
+            if pending.suffix == '.json' and UUID.fullmatch(pending.stem):
+                require(record(pending).get('id') == pending.stem, 'Invalid queued Claude deletion')
         for wid, item in selected.items():
             file = history/'cx-live'/('workflow-'+wid+'.json')
             if exists(file):
@@ -426,21 +605,30 @@ def release(history, item):
         gate.rmdir()
 
 
+def mark_deleting(item):
+    # Preserve a retry row even for a workflow whose projection was missing.
+    wid = item['id']
+    display = item['registry']/(wid+'.json')
+    data = item['display'] or dict(schema=1, context=item['context'], platform=item['agent'], id=wid,
+                                   title=label(item), updated=0, status=item['state']['status'], sessions=[],
+                                   startingSession=item['starter'])
+    temporary = display.with_suffix('.deleting')
+    if exists(temporary):
+        temporary.unlink()
+    with os.fdopen(os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'w') as output:
+        json.dump(dict(data, deleting=True), output)
+    temporary.replace(display)
+
+
 def cleanup_records(item):
     root, wid = item['root'], item['id']
     display = item['registry']/(wid+'.json')
     if item['state']:
-        # The display is the retry handle after state.json has gone.
-        data = item['display'] or dict(schema=1, context=item['context'], platform=item['agent'], id=wid,
-                                      title='', updated=0, status=item['state']['status'], sessions=[],
-                                      startingSession=item['starter'])
-        temporary = display.with_suffix('.deleting')
-        if exists(temporary):
-            temporary.unlink()
-        with os.fdopen(os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'w') as output:
-            json.dump(dict(data, deleting=True), output)
-        temporary.replace(display)
+        if item.get('temporary') and exists(item['temporary']):
+            walk_owned(None, item['temporary'], remove=True, links=True)
         for file in item['files']:
+            if file.name.startswith('task-') and exists(file):
+                require(read(file, 4096) == wid, 'Task ownership changed. Review the workflow again.')
             remove_tree(file)
         for file in children(root):
             if file.name != 'state.json':
@@ -451,7 +639,7 @@ def cleanup_records(item):
     display.unlink()
 
 
-def metadata(home, conversations, stack):
+def metadata(home, conversations, stack, idle_discord):
     files = {}
     exists(home/'conversations')
     active = {(row['agent'], row['conversation']) for row in launches(home/'conversations') if row['running']}
@@ -459,7 +647,7 @@ def metadata(home, conversations, stack):
         require(key not in active, 'This conversation is open in a terminal. Close it first.')
         files[key] = []
         path = ConversationFile(home, *key).path
-        if exists(path):
+        if exists(path) and key not in idle_discord:
             lock(path, stack)
         for file in [path, home/'history'/key[0]/'cx-names'/(key[1]+'.json'),
                      *(path.with_suffix(ext) for ext in ('.handoff', '.park', '.parked')),
@@ -470,18 +658,21 @@ def metadata(home, conversations, stack):
     return files
 
 
-def plan_deletion(home, environment, request, stack):
+def plan_deletion(home, environment, request, stack, helper):
+    native = helper.native
     wid = request.get('workflow')
     sid = identity(request['id'])
     agent = request.get('agent')
     require(agent in (None, 'codex', 'claude'), 'Invalid assistant')
     workflows = discover(home, environment, sid if wid else None)
-    plan = dict(workflows=[], conversations=[], warnings=[], unsaved=[], running=[])
+    plan = dict(workflows=[], conversations=[], warnings=[], unsaved=[], descriptions={}, running=[])
     main = set()
     if wid:
         require(sid in workflows and request.get('context', workflows[sid]['context']) == workflows[sid]['context'],
                 'Workflow unavailable. Check its full ID and environment store.')
         selected = {sid: workflows[sid]}
+        require(not agent or agent == workflows[sid]['agent'], 'Workflow assistant changed')
+        agent = helper.agent = workflows[sid]['agent']
     else:
         result = native(agent, sid, True)
         require(result, 'Unknown starting conversation')
@@ -491,11 +682,12 @@ def plan_deletion(home, environment, request, stack):
         main = {(agent, identity(i)) for i in result['ids']}
         selected = {i: w for i, w in sorted(workflows.items()) if (w['agent'], w['starter']) in main}
     plan['workflows'] = list(selected)
+    plan['labels'] = {i: label(w) for i, w in selected.items()}
     conversations = main.union(*(w['participants'] for w in selected.values()))
     for item in selected.values():
-        state = item['state']
-        if state and state['status'] not in (*ENDED, 'needs-recovery', 'interrupted'):
-            plan['running'].append(dict(id=item['id'], context=item['context']))
+        reason = blocker(item)
+        if reason:
+            plan['running'].append(reason)
     if plan['running']:
         plan['conversations'] = [list(key) for key in sorted(conversations)]
         return plan, None
@@ -505,13 +697,15 @@ def plan_deletion(home, environment, request, stack):
     require(not selected or not command('docker', 'info', '--format', '{{.ServerVersion}}').returncode,
             'Docker unavailable. Check the Docker service before retrying.')
     for batch, data in batches.items():
-        if all(not row.get('workflowId') or row['workflowId'] in selected or
-               not exists(batch.parent.parent/identity(row['workflowId'])) for row in data['plan']):
+        retained = any(wid not in selected and (w['state'] or {}).get('batchId') == batch.name
+                       for wid, w in workflows.items())
+        if not retained and all(not row.get('workflowId') or row['workflowId'] in selected or
+                                not exists(batch.parent.parent/identity(row['workflowId'])) for row in data['plan']):
             validate_tree(batch)
             members = [item for item in selected.values() if (item['state'] or {}).get('batchId') == batch.name]
             members[-1]['files'].append(batch)
     for item in selected.values():
-        existing = item['existing'] = []
+        existing = item['existing'] = {}
         item['owned'] = set(item['participants'])
         for cli, child in sorted(item['participants']):
             if not exists(home/'history'/cli):
@@ -519,7 +713,7 @@ def plan_deletion(home, environment, request, stack):
             found = native(cli, child, True)
             if found:
                 require(found['agent'] == cli and child in found['ids'], 'Workflow history identity mismatch')
-                existing.append((cli, child))
+                existing[cli, child] = found['ids']
                 item['owned'].update((cli, identity(i)) for i in found['ids'])
         conversations.update(item['owned'])
     # Deleting a released participant by itself keeps its workflow and all
@@ -542,10 +736,13 @@ def plan_deletion(home, environment, request, stack):
     for item in selected.values():
         require(not owned.intersection(item['owned']), 'Overlapping workflow participants')
         owned.update(item['owned'])
-    require((agent, sid) not in owned and all((w['agent'], w['starter']) not in owned for w in workflows.values()),
+    require(not owned.intersection(main) and all((w['agent'], w['starter']) not in owned for w in workflows.values()),
             'Starting conversation overlaps workflow participants')
     plan['conversations'] = [list(key) for key in sorted(conversations)]
-    files = metadata(home, conversations, stack)
+    # An idle Discord driver can keep its own lock during the preview only.
+    # The removal request must acquire every lock after the bot closes it.
+    idle_discord = request.get('idleDiscord', []) if request.get('op') == 'plan' else []
+    files = metadata(home, conversations, stack, {tuple(key) for key in idle_discord})
     for cli in {k[0] for k in conversations} | {w['agent'] for w in selected.values()}:
         history = home/'history'/cli
         if exists(history):
@@ -555,6 +752,11 @@ def plan_deletion(home, environment, request, stack):
     notify = exists(discord) and exists(discord/'state.json')
     if notify:
         require(discord.is_dir() and not discord.stat().st_mode & 0o077, 'Unsafe Discord store')
+        require(os.access(discord, os.W_OK), 'Cannot save Discord cleanup requests')
+        notices = ['workflow-'+wid for wid in selected] + [cli+'-'+child for cli, child in conversations]
+        for key in notices:
+            receipt = discord/('deleted-'+key)
+            require(not exists(receipt) or receipt.is_file(), 'Unsafe Discord cleanup request')
         for channel in record(discord/'state.json').get('channels', {}).values():
             if (channel.get('agent'), channel.get('id')) in conversations:
                 require(not channel.get('pending'), 'A Discord message is pending. Resolve delivery before deletion.')
@@ -563,90 +765,118 @@ def plan_deletion(home, environment, request, stack):
         if notify:
             file = discord/('deleted-'+key)
             if not exists(file):
-                with file.open('x'):
+                with os.fdopen(os.open(file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'w'):
                     pass
 
     def cleanup_claude():
-        require(not command(CX, 'sessions', 'cleanup-claude', '--agent', 'claude').returncode,
-                'Inspect queued Claude cleanup before retrying.')
+        helper.exchange('cleanup')
 
     def execute():
         deferred = False
+        for item in owners.values():
+            root = item['store']/'workflows'/item['id']
+            require(record(root/'state.json') == item['state'], 'Workflow changed. Review deletion again.')
+            if item.get('container'):
+                _, current, _ = service(root, item['registry'], item['id'], item['store'])
+                require(not current or current == item['container'], 'Workflow service changed. Review deletion again.')
+                item['container'] = current
+        for item in selected.values():
+            if item['state']:
+                mark_deleting(item)
         for item in owners.values():
             if item['id'] not in selected or any(file.suffix == '.starting' for file, _ in item['claims']):
                 release(home/'history'/item['agent'], item)
                 item['claims'] = []
         for item in selected.values():
             release(home/'history'/item['agent'], item)
-            for cli, child in item['existing']:
-                # A previous native deletion can already have removed this descendant.
-                if native(cli, child, True):
-                    deferred |= 'queued' in native(cli, child)
+            # Native Codex deletion includes descendants. Delete larger families
+            # first and never send a second RPC for one of their members.
+            removed = set()
+            for (cli, child), descendants in sorted(item['existing'].items(), key=lambda pair: -len(pair[1])):
+                if child not in removed:
+                    deferred |= native(cli, child)
+                    removed.update(descendants)
             if item['state']:
                 # Native cleanup may take time. Never unregister a checkout
                 # whose owner, commit or unsaved-work requirements changed.
-                current = dict(unsaved=[], warnings=[])
+                current = dict(unsaved=[], warnings=[], descriptions={}, labels=plan['labels'])
                 checkout = Checkout(item['store'], item['project'], item['state'], current)
                 previous = item['checkout']
                 require((checkout.head, checkout.registration) == (previous.head, previous.registration)
-                        and set(current['unsaved']).issubset(plan['unsaved'])
+                        and current['descriptions'].items() <= plan['descriptions'].items()
                         and set(current['warnings']).issubset(plan['warnings']),
                         'Git state changed. Inspect the remaining workflow before retrying.')
                 checkout.remove()
                 if item['container']:
                     require(not command('docker', 'rm', item['container']).returncode, 'Container removal failed. Inspect and retry.')
-            if item['agent'] == 'claude' and exists(home/'history'/'claude'):
-                cleanup_claude()
             notice('workflow-'+item['id'])
             for cli, child in item['owned']:
                 notice(cli+'-'+child)
                 for file in files[cli, child]:
                     file.unlink(missing_ok=True)
             cleanup_records(item)
+        if owners and any(w['agent'] == 'claude' for w in owners.values()) and exists(home/'history'/'claude'):
+            cleanup_claude()
         if not wid:
-            if agent == 'claude' and owners and not selected:
-                cleanup_claude()
-            output = native(agent, sid)
-            deferred |= 'queued' in output
+            deferred |= native(agent, sid)
             for cli, child in main:
                 for file in files[cli, child]:
                     file.unlink(missing_ok=True)
                 notice(cli+'-'+child)
+        if agent == 'claude':
+            # Launcher lease recovery checks all writable Docker mounts. Let
+            # the helper exit first so its own mount cannot count as a writer.
+            live = home/'history/claude/cx-live'
+            if children(live):
+                helper.close()
+                require(not command(CX, 'sessions', 'cleanup-claude', '--agent', 'claude').returncode,
+                        'Inspect queued Claude cleanup before retrying.')
         return dict(deferred=deferred, warnings=plan['warnings'])
 
     return plan, execute
 
 
-def summary(plan):
-    return [f"Delete {len(plan['conversations'])} conversation(s) and {len(plan['workflows'])} workflow(s)?",
-            *plan['workflows'], *plan['warnings'],
-            *('Unsaved work requires --discard '+item for item in plan['unsaved'])]
+def summary(plan, interactive):
+    chats, runs = len(plan['conversations']), len(plan['workflows'])
+    return [f"Delete {chats} conversation{'s' if chats != 1 else ''} and {runs} workflow{'s' if runs != 1 else ''}?",
+            *plan['labels'].values(), *plan['warnings'],
+            *(plan['descriptions'][item]+('' if interactive else ' requires --discard '+item) for item in plan['unsaved'])]
 
 
 def handle(home, environment, request, ui):
     require(not os.environ.get('CX_CODEX_HOME'), 'Session removal supports managed history only. Unset CX_CODEX_HOME first.')
+    with contextlib.closing(History(request.get('agent'))) as helper:
+        return confirm(home, environment, request, ui, helper)
+
+
+def confirm(home, environment, request, ui, helper):
     with contextlib.ExitStack() as stack:
-        plan, execute = plan_deletion(home, environment, request, stack)
+        plan, execute = plan_deletion(home, environment, request, stack, helper)
         if ui and request['op'] == 'plan':
             return plan
         if plan['running']:
-            raise ValueError('Running workflow. Cancel first with cx workflows cancel '+plan['running'][0]['id']+' and verify it ended.')
+            if not ui:
+                for reason in plan['running']:
+                    print(plan['labels'][reason['id']], *reason['guidance'], sep='\n', file=sys.stderr)
+            raise ValueError('Nothing deleted. Resolve these workflows first.')
         if ui:
             require(request.get('plan') == plan, 'Selection changed. Review deletion again.')
         else:
             interactive = sys.stdin.isatty() and sys.stdout.isatty()
             if interactive or plan['workflows']:
-                print(*summary(plan), sep='\n', flush=True)
+                print(*summary(plan, interactive), sep='\n', flush=True)
                 if not request['yes']:
                     require(interactive, 'Nothing deleted. Confirm with --yes.')
                     require(input('Delete for good? [y/N] ').lower() in ('y', 'yes'), 'Nothing deleted.')
                 for item in plan['unsaved']:
                     if item not in request['discard']:
                         require(interactive, 'Nothing deleted. Unsaved work requires --discard '+item)
-                        require(input('Discard unsaved '+item+'? [y/N] ').lower() in ('y', 'yes'), 'Nothing deleted.')
+                        require(input('Discard '+plan['descriptions'][item]+'? [y/N] ').lower() in ('y', 'yes'), 'Nothing deleted.')
                 if interactive:
                     stack.close()
-                    return handle(home, environment, dict(request, op='remove', plan=plan), True)
+                    if helper.process:
+                        helper.exchange('reset')
+                    return confirm(home, environment, dict(request, op='remove', plan=plan), True, helper)
         return execute()
 
 
@@ -654,6 +884,10 @@ def main():
     home, environment, mode, *args = sys.argv[1:]
     ui = mode == 'deletion-backend'
     try:
+        # The launcher canonicalizes DATA_HOME. Reject links in the original
+        # spelling too, before using that canonical path as a managed root.
+        configured = os.environ.get('CX_DATA_HOME') or Path.home()/'.local/share/cx/data'
+        require(os.path.abspath(configured) == home, 'Unsafe CX_DATA_HOME path. Use the original managed directory.')
         if ui:
             request = json.loads(sys.stdin.readline(4*1024*1024))
             require(request['op'] in ('plan', 'remove'), 'Invalid removal request')

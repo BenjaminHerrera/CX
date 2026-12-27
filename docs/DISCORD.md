@@ -354,14 +354,18 @@ the channel that you have not used for the longest time.
 If you delete a channel yourself, the conversation stays too. To delete a
 conversation for good, use the menu. The confirmation shows how many
 conversations and workflows will go, including subagents and archived
-participants. Review the workflow IDs and confirm each unsaved worktree or
-branch separately. **Keep it** cancels the entire deletion.
+participants. Check each issue or task and short ID. Confirm each unsaved
+worktree or branch separately with **Discard**. **Keep it** cancels the
+entire deletion.
 
-Close the conversation first. If CX shows **Cancel workflow**, wait for the
-workflow to stop and review its outcome before trying deletion again.
-[Resolve interrupted work](WORKFLOWS.md#clean-up) on the computer. The bot
-removes associated channels and workflow cards when connected, including for
-deletions started in Sessions.
+The bot closes its own idle assistant after confirmation. Busy assistants,
+pending messages and open terminals prevent deletion. If CX refuses, the
+channel stays. When **Cancel** is available, wait for the workflow to stop
+and review its outcome before trying deletion again. For a stopped service,
+follow the [recovery commands](WORKFLOWS.md#clean-up) on the computer in the
+order shown. The bot removes associated channels and workflow cards even for
+deletions started in Sessions. If Discord is unavailable it retries cleanup
+on a later menu refresh.
 
 <a id="follow-issue-workflows"></a>
 

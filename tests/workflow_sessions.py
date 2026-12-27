@@ -1134,7 +1134,7 @@ class RemovalTests(unittest.TestCase):
                 self.container = False
             return SimpleNamespace(returncode=0 if self.docker else 1)
 
-        def native(agent, sid, check=False):
+        def native(helper, agent, sid, check=False):
             if (agent, sid) not in self.history:
                 self.assertTrue(check)
                 return None
@@ -1143,10 +1143,15 @@ class RemovalTests(unittest.TestCase):
                 return dict(agent=agent, ids=ids)
             self.deleted.append(sid)
             self.history.difference_update((agent, i) for i in ids)
-            return 'Removed'
+            return False
 
-        for name, value in [('command', fake), ('native', native)]:
-            hook = patch.object(deletion, name, value)
+        def exchange(helper, op):
+            self.assertEqual(op, 'cleanup')
+            self.calls.append(('cleanup-claude',))
+
+        for target, name, value in [(deletion, 'command', fake), (deletion.History, 'native', native),
+                                    (deletion.History, 'exchange', exchange)]:
+            hook = patch.object(target, name, value)
             hook.start()
             self.addCleanup(hook.stop)
 
@@ -1159,7 +1164,7 @@ class RemovalTests(unittest.TestCase):
         root.mkdir(parents=True)
         (root/'consumer.flock').touch()
         state = dict(id=wid, status='completed', worktree='/cx-env/workflows/'+wid+'/worktree',
-                     brief=dict(repository='/workspace/main/nested', platform=agent),
+                     brief=dict(repository='/workspace/main/nested', platform=agent, github=dict(issue=12)),
                      sessions=[dict(id=child, agent=agent, status='completed', role='coordinator')] if child else [], **extra)
         if starter:
             state['startingSession'] = starter
@@ -1170,7 +1175,7 @@ class RemovalTests(unittest.TestCase):
         (self.registry/(wid+'.json')).write_text(json.dumps(dict(state, platform=agent, context=self.context, archived=True)))
         history = self.home/'history'/agent
         claims = history/'cx-workflow-owned'
-        claims.mkdir(exist_ok=True, parents=True)
+        claims.mkdir(mode=0o700, exist_ok=True, parents=True)
         if child:
             (claims/(child+'.json')).write_text(json.dumps(dict(agent=agent, workflowId=wid, id=child)))
         if agent == 'claude':
@@ -1211,6 +1216,9 @@ class RemovalTests(unittest.TestCase):
         hook.chmod(0o700)
         plan = self.request()
         self.assertEqual(len(plan['unsaved']), 2)
+        self.assertIn('Issue #12 ('+B[:8]+')', plan['labels'][B])
+        self.assertIn('1 unsaved commit', plan['descriptions'][plan['unsaved'][0]])
+        self.assertIn('1 changed file', plan['descriptions'][plan['unsaved'][1]])
         for options in [[], plan['unsaved'][:1], plan['unsaved'][1:]]:
             with patch('sys.stdin.isatty', return_value=False), patch('sys.stdout', io.StringIO()), self.assertRaisesRegex(ValueError, 'Nothing deleted'):
                 self.delete.handle(self.home, self.env, dict(id=A, agent='codex', yes=bool(options), discard=options), False)
@@ -1223,6 +1231,69 @@ class RemovalTests(unittest.TestCase):
         self.assertFalse(hook.with_suffix('.ran').exists())
         self.assertEqual(self.deleted, [C, A])
 
+    def test_links_inside_owned_trees_are_unlinked_without_following(self):
+        root = self.workflow()
+        self.checkout(root)
+        outside = self.base/'keep'
+        outside.write_text('untouched')
+        outside.chmod(0o400)
+        for name in ('worktree', 'artifacts'):
+            directory = root/name/'node_modules'/'.bin'
+            directory.mkdir(parents=True)
+            (directory.parent/'which').touch()
+            (directory/'node-which').symlink_to('../which')
+            (directory/'external').symlink_to(outside)
+            (directory/'missing').symlink_to('../../missing')
+            directory.chmod(0o500)
+        self.remove()
+        self.assertEqual(outside.read_text(), 'untouched')
+        self.assertEqual(outside.stat().st_mode & 0o777, 0o400)
+        self.assertFalse(root.exists())
+
+    def test_interactive_keep_cancels_the_whole_selection(self):
+        root = self.workflow()
+        self.checkout(root, dirty=True, commit=True)
+        request = dict(id=A, agent='codex', yes=False, discard=[])
+        with patch('sys.stdin.isatty', return_value=True), patch('sys.stdout.isatty', return_value=True), \
+                patch('builtins.print'), patch('builtins.input', side_effect=['yes', 'yes', 'n']) as prompts, \
+                self.assertRaisesRegex(ValueError, 'Nothing deleted'):
+            self.delete.handle(self.home, self.env, request, False)
+        self.assertIn('1 unsaved commit', prompts.call_args_list[1].args[0])
+        self.assertIn('1 changed file', prompts.call_args_list[2].args[0])
+        self.assertIn('Issue #12 ('+B[:8]+')', prompts.call_args_list[2].args[0])
+        self.assertFalse(self.deleted)
+        self.assertTrue((root/'worktree/new-file').exists())
+
+    def test_discord_preview_never_bypasses_locks_during_removal(self):
+        self.workflow()
+        active = self.delete.ConversationFile(self.home, 'codex', A)
+        active.acquire('discord', self.project, 'work')
+        try:
+            with self.assertRaisesRegex(ValueError, 'Active lock'):
+                self.request()
+            plan = self.request(idleDiscord=[['codex', A]])
+            request = dict(id=A, agent='codex', op='remove', plan=plan, idleDiscord=[['codex', A]])
+            with self.assertRaisesRegex(ValueError, 'Active lock'):
+                self.delete.handle(self.home, self.env, request, True)
+            self.assertFalse(self.deleted)
+        finally:
+            active.release()
+        self.delete.handle(self.home, self.env, request, True)
+        self.assertEqual(self.deleted, [C, A])
+
+    def test_unsafe_boundary_or_foreign_origin_stops_before_any_deletion(self):
+        root = self.workflow()
+        for name in ('worktree', 'artifacts'):
+            (root/name).symlink_to(self.project)
+            with self.assertRaisesRegex(ValueError, 'Unsafe'):
+                self.remove()
+            (root/name).unlink()
+        display = self.registry/(B+'.json')
+        display.write_text(json.dumps(dict(json.loads(display.read_text()), startingSession=C)))
+        with self.assertRaisesRegex(ValueError, 'origin'):
+            self.remove()
+        self.assertFalse(self.deleted)
+
     def test_subagent_batch_and_unrelated_conversation(self):
         import uuid
         parent, second, other, terminal, batch = (str(uuid.uuid4()) for _ in range(5))
@@ -1233,7 +1304,7 @@ class RemovalTests(unittest.TestCase):
         self.db[A] = [parent]
         directory = self.store/'workflows'/'batches'/batch
         directory.mkdir(parents=True)
-        (directory/'state.json').write_text(json.dumps(dict(id=batch, startingSession=parent, plan=[dict(workflowId=i) for i in [B, second]])))
+        (directory/'state.json').write_text(json.dumps(dict(id=batch, status='finished', startingSession=parent, plan=[dict(workflowId=i) for i in [B, second]])))
         self.assertCountEqual(self.request()['workflows'], [B, second])
         self.remove()
         self.assertTrue((self.store/'workflows'/terminal).exists())
@@ -1266,6 +1337,19 @@ class RemovalTests(unittest.TestCase):
         self.remove()
         self.assertFalse(root.exists())
         self.assertTrue((self.base/'moved/nested/.git').exists())
+
+    def test_stopped_workflows_require_recovery_before_cancellation(self):
+        root = self.workflow()
+        (root/'host-service.json').write_text(json.dumps(dict(instance='a'*32)))
+        self.container = True
+        state = root/'state.json'
+        for status in ('paused', 'interrupted', 'needs-recovery'):
+            state.write_text(json.dumps(dict(json.loads(state.read_text()), status=status)))
+            reason, = self.request()['running']
+            self.assertFalse(reason['cancel'])
+            self.assertEqual([line for line in reason['guidance'] if line.startswith('cx ')],
+                             ['cx workflows recover '+B+' --reconciled', 'cx workflows cancel '+B])
+        self.assertFalse(self.deleted)
 
     def test_blockers_before_any_deletion(self):
         root = self.workflow()
@@ -1308,6 +1392,8 @@ import os, sys
 args = sys.argv[1:]
 tool = '/opt/cx-session-tools/cx-sessions.mjs'
 if tool in args:
+    with open(os.environ['HOME']+'/helpers','a') as log:
+        print(args[args.index(tool)+1], file=log)
     os.environ['CX_SESSION_CLAUDE_HISTORY'] = os.environ['CX_DATA_HOME']+'/history/claude'
     os.execvp('node', ['node', os.environ['FIXTURE_TOOL'], *args[args.index(tool)+1:]])
 """)
@@ -1320,18 +1406,33 @@ if tool in args:
         denied = run()
         self.assertNotEqual(denied.returncode, 0)
         self.assertIn('--yes', denied.stderr)
-        self.assertIn(B, denied.stdout)
+        self.assertIn(B[:8], denied.stdout)
         self.assertTrue(root.exists())
         self.assertTrue((live/('workflow-'+B+'.json')).is_file())
         self.assertFalse((history/'cx-pending-delete').exists())
         confirmed = run('--yes')
         self.assertEqual(confirmed.returncode, 0, confirmed.stderr)
         self.assertIn('queued', confirmed.stdout)
+        self.assertEqual((self.base/'helpers').read_text().splitlines(), ['batch', 'batch'])
         self.assertFalse(root.exists())
         self.assertCountEqual([file.stem for file in (history/'cx-pending-delete').glob('*.json')], [A, C])
         launcher.unlink()
         subprocess.run([ROOT/'bin/cx', 'sessions', 'cleanup-claude'], env=env, check=True, timeout=30)
         self.assertEqual([file.stem for file in projects.glob('*.jsonl')], [other])
+
+        # Removing an ended workflow independently must drain eligible Claude
+        # deletions after releasing its stale lease. Its starter is absent.
+        second, queued = str(uuid.uuid4()), str(uuid.uuid4())
+        root = self.workflow(wid=second, agent='claude')
+        (projects/(C+'.jsonl')).touch()
+        (projects/(queued+'.jsonl')).touch()
+        (history/'cx-pending-delete'/(queued+'.json')).write_text(json.dumps(dict(id=queued)))
+        result = subprocess.run([ROOT/'bin/cx', 'workflows', 'remove', second, '--yes'],
+                                capture_output=True, text=True, env=env, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(root.exists())
+        self.assertEqual([file.stem for file in projects.glob('*.jsonl')], [other])
+        self.assertFalse(list((history/'cx-pending-delete').glob('*.json')))
 
     def test_independent_environment_repository_keeps_the_starter_and_foreign_claims(self):
         import uuid
@@ -1360,6 +1461,26 @@ if tool in args:
         self.assertTrue((root/'state.json').exists())
         self.assertEqual(self.history, {('codex', A)})
         self.assertFalse((self.home/'history/codex/cx-workflow-owned'/(C+'.json')).exists())
+
+    def test_merge_owner_and_parent_receiver_are_checked_before_release(self):
+        root = self.workflow()
+        state = json.loads((root/'state.json').read_text())
+        state['brief']['github']['repository'] = 'Owner/Project'
+        (root/'state.json').write_text(json.dumps(state))
+        owner = root.parent/('merge-'+hashlib.sha256(b'owner/project').hexdigest())
+        owner.write_text(json.dumps(dict(id=B)))
+        guard = owner.with_suffix('.lock')
+        guard.touch()
+        parent = root/'parent.json'
+        parent.write_text(json.dumps(dict(workflow=B, status='needs-recovery', intent=dict(id=A))))
+        with self.assertRaisesRegex(ValueError, 'parent status'):
+            self.remove()
+        self.assertFalse(self.deleted)
+        self.assertTrue(owner.exists())
+        parent.write_text(json.dumps(dict(workflow=B, status='finished', intent=None)))
+        self.remove()
+        self.assertFalse(owner.exists())
+        self.assertTrue(guard.exists())
 
     def test_unreadable_git_or_busy_workflow_stops_the_whole_selection(self):
         import fcntl
@@ -1394,7 +1515,7 @@ if tool in args:
                 self.remove()
             self.assertIn(('codex', A), self.history)
         interrupt(self.delete, 'release', lambda *_: True)
-        interrupt(self.delete, 'native', lambda cli, sid, check=False: not check)
+        interrupt(self.delete.History, 'native', lambda helper, cli, sid, check=False: not check)
         interrupt(self.delete, 'git', lambda *args, **kw: 'remove' in args)
         interrupt(self.delete, 'git', lambda *args, **kw: 'update-ref' in args)
         interrupt(self.delete, 'command', lambda *args: 'rm' in args)

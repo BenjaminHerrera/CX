@@ -225,7 +225,8 @@ class MenuTests(unittest.TestCase):
         self.menu.handle(b'n')
         self.menu.request.assert_called_with('plan', agent=target['agent'], id=target['id'])
         self.menu.handle(b'd')
-        plan = self.menu.deletion = dict(conversations=[], workflows=[], warnings=[], running=[], unsaved=['worktree:'+ID])
+        plan = self.menu.deletion = dict(conversations=[], workflows=[], labels={}, warnings=[], running=[], unsaved=['worktree:'+ID],
+                                         descriptions={'worktree:'+ID: '2 changed files in the worktree of Issue #12 (abcdef01)'})
         self.menu.discard_index = -1
         self.menu.handle(b'y')
         self.assertEqual(self.menu.request.call_args.args[0], 'plan')
@@ -1188,7 +1189,17 @@ class WorkflowMenuTests(unittest.TestCase):
         menu.replace([])
         menu.handle(b'd')
         menu.request.assert_called_with('plan', agent='codex', id=OTHER, context='a'*64, workflow=True)
-        menu.deletion = dict(workflows=[OTHER], conversations=[], running=[dict(id=OTHER, context='a'*64)], warnings=[])
+        menu.request.reset_mock()
+        guidance = ['cx workflows recover '+OTHER+' --reconciled', 'cx workflows cancel '+OTHER]
+        menu.deletion = dict(workflows=[OTHER], labels={OTHER:'Issue #12 (abcdef01)'}, conversations=[],
+                             running=[dict(id=OTHER, context='a'*64, cancel=False, guidance=guidance)], warnings=[])
+        display = self.bridge.terminal.display
+        display.resize(30, 120)
+        menu.handle(b'c')
+        shown = '\n'.join(display.pane(menu.owner).screen.display)
+        self.assertLess(shown.index(guidance[0]), shown.index(guidance[1]))
+        menu.request.assert_not_called()
+        menu.deletion['running'][0].update(cancel=True, guidance=[])
         menu.handle(b'y')
         self.assertEqual(menu.mode, 'delete')
         menu.handle(b'c')

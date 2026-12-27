@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Local history maintenance. The host mounts histories, never account homes.
 import fs from 'node:fs';
+import {createInterface} from 'node:readline';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {randomUUID} from 'node:crypto';
@@ -127,40 +128,35 @@ function claudeSession(root,id,{defer=false,checkOnly=false}={}){
   }
   return {transcripts,trees,edits};
 }
-async function codexSession(root,id,home,createClient){
+async function codexSession(root,id,home,createClient,batch,checkOnly){
   if(!root)return null;
   directory(root);
   // Validate paths before starting native discovery/deletion. Never follow a
   // user-provided history symlink, including SQLite/WAL and archive entries.
-  const allTranscripts=['sessions','archived_sessions'].flatMap(name=>files(path.join(root,name)));
+  // Share the read-only inventory across a preflight. Always revalidate it
+  // before mutation, including when the native lookup guards are needed.
+  let allTranscripts=checkOnly&&batch?.inventory;
+  if(!allTranscripts){
+    allTranscripts=['sessions','archived_sessions'].flatMap(name=>files(path.join(root,name)));
+    files(path.join(root,'sqlite'));
+    files(path.join(root,'thread-writer-locks'));
+    if(checkOnly&&batch)batch.inventory=allTranscripts;
+  }
   const transcripts=allTranscripts.filter(file=>rolloutId(file)===id);
-  files(path.join(root,'sqlite'));
-  files(path.join(root,'thread-writer-locks'));
-  // Validate index files before native discovery can touch them.
-  for(const name of ['session_index.jsonl','history.jsonl'])jsonlEdit(path.join(root,name),new Set([id]),name==='history.jsonl'?'session_id':'id');
+  for(const name of ['session_index.jsonl','history.jsonl']){
+    const file=path.join(root,name),value=stat(file);
+    if(value){
+      if(!value.isFile())throw Error('Expected history file: '+file);
+      fs.accessSync(file,fs.constants.R_OK);
+    }
+  }
   const stored=storedThread(root,id);
   // Do not let native fuzzy discovery mistake another conversation for an
   // absent ID, especially when inferring Claude against an existing Codex store.
   if(!transcripts.length&&!stored)return null;
-  fs.mkdirSync(home,{recursive:true,mode:0o700});
-  for(const name of ['sessions','archived_sessions','thread-writer-locks','history.jsonl','session_index.jsonl']){
-    const link=path.join(home,name),target=path.join(root,name);
-    if(fs.existsSync(link)||fs.lstatSync(home).isSymbolicLink())throw new Error('Session maintenance requires an empty temporary Codex home.');
-    fs.symlinkSync(target,link);
-  }
-  const client=createClient({config:[]},{env:{...process.env,HOME:home,CODEX_HOME:home,CODEX_SQLITE_HOME:path.join(root,'sqlite')}});
-  const close=client.close.bind(client);
-  const interrupted=()=>{void client.close();};
-  // Closing the RPC client rejects pending work, allowing the outer finally to
-  // clean staged files and lookup guards after ordinary terminal interrupts.
-  client.close=async()=>{
-    process.removeListener('SIGINT',interrupted);process.removeListener('SIGTERM',interrupted);
-    await close();
-  };
-  process.once('SIGINT',interrupted);process.once('SIGTERM',interrupted);
+  const client=batch?.client||await openCodex(root,home,createClient);
+  if(batch)batch.client=client;
   try{
-    await client.rpc('initialize',{clientInfo:{name:'cx-session-removal',version:'1.0.0'},capabilities:{experimentalApi:true}});
-    client.notify('initialized');
     let result;
     try{result=await client.rpc('thread/read',{threadId:id,includeTurns:false});}
     catch(error){
@@ -180,12 +176,36 @@ async function codexSession(root,id,home,createClient){
       if(!roots.some(base=>['sessions','archived_sessions'].some(name=>actual.startsWith(path.join(base,name)+path.sep)))||rolloutId(actual)!==id)throw new Error('Codex session points outside its exact managed transcripts.');
     }
     const ids=deletionIds(root,id);
-    const edits=[jsonlEdit(path.join(root,'session_index.jsonl'),ids,'id'),jsonlEdit(path.join(root,'history.jsonl'),ids,'session_id')].filter(Boolean);
+    const edits=checkOnly?[]:[jsonlEdit(path.join(root,'session_index.jsonl'),ids,'id'),jsonlEdit(path.join(root,'history.jsonl'),ids,'session_id')].filter(Boolean);
     return {client,transcripts:[],allTranscripts,edits,ids};
+  }catch(error){if(!batch)await client.close();throw error;}
+}
+
+async function openCodex(root,home,createClient){
+  fs.mkdirSync(home,{recursive:true,mode:0o700});
+  for(const name of ['sessions','archived_sessions','thread-writer-locks','history.jsonl','session_index.jsonl']){
+    const link=path.join(home,name),target=path.join(root,name);
+    if(fs.existsSync(link)||fs.lstatSync(home).isSymbolicLink())throw new Error('Session maintenance requires an empty temporary Codex home.');
+    fs.symlinkSync(target,link);
+  }
+  const client=createClient({config:[]},{env:{...process.env,HOME:home,CODEX_HOME:home,CODEX_SQLITE_HOME:path.join(root,'sqlite')}});
+  const close=client.close.bind(client);
+  const interrupted=()=>{void client.close();};
+  // Closing the RPC client rejects pending work, allowing the outer finally to
+  // clean staged files and lookup guards after ordinary terminal interrupts.
+  client.close=async()=>{
+    process.removeListener('SIGINT',interrupted);process.removeListener('SIGTERM',interrupted);
+    await close();
+  };
+  process.once('SIGINT',interrupted);process.once('SIGTERM',interrupted);
+  try{
+    await client.rpc('initialize',{clientInfo:{name:'cx-session-removal',version:'1.0.0'},capabilities:{experimentalApi:true}});
+    client.notify('initialized');
+    return client;
   }catch(error){await client.close();throw error;}
 }
 
-export async function removeSession({id,agent,codexRoot,claudeRoot,codexHome,deferClaude=false,checkOnly=false,createClient=historyClient}){
+export async function removeSession({id,agent,codexRoot,claudeRoot,codexHome,deferClaude=false,checkOnly=false,batch,expected,createClient=historyClient}){
   if(!uuid.test(id))throw new Error('Use the full session UUID.');
   id=id.toLowerCase();
   if(agent&&!['codex','claude'].includes(agent))throw new Error('Invalid --agent.');
@@ -196,9 +216,14 @@ export async function removeSession({id,agent,codexRoot,claudeRoot,codexHome,def
     // Complete discovery and validation before deleting anything. A collision
     // across CLIs must never implicitly remove both conversations.
     const claude=agent==='codex'?null:claudeSession(claudeRoot,id,{defer:deferClaude,checkOnly});
-    codex=agent==='claude'?null:await codexSession(codexRoot,id,codexHome,createClient);
+    codex=agent==='claude'?null:await codexSession(codexRoot,id,codexHome,createClient,batch,checkOnly);
     if(codex&&claude)throw new Error('Session ID exists for both CLIs; specify --agent codex or --agent claude.');
     if(checkOnly)return codex?{agent:'codex',ids:[...codex.ids]}:claude?{agent:'claude',ids:[id]}:null;
+    if(expected){
+      const ids=codex?[...codex.ids]:claude?[id]:[];
+      if(!Array.isArray(expected)||ids.length!==expected.length||ids.some(child=>!expected.includes(child)))
+        throw Error('Conversation descendants changed. Review deletion again.');
+    }
     if(!codex&&!claude)throw new Error(`Unknown session: ${id}`);
     const selected=codex||claude;
     workflowGuards.push(workflowSessions.mutation(codex?codexRoot:claudeRoot,codex?'codex':'claude',codex?[...codex.ids]:[id]));
@@ -237,7 +262,7 @@ export async function removeSession({id,agent,codexRoot,claudeRoot,codexHome,def
     for(const {temporary,file} of staged)fs.renameSync(temporary,file);
     return codex?'codex':'claude';
   }finally{
-    try{if(codex)await codex.client.close();}
+    try{if(codex&&!batch)await codex.client.close();}
     finally{
       for(const file of guards)fs.rmSync(file,{force:true});
       for(const {temporary} of staged)fs.rmSync(temporary,{force:true});
@@ -280,14 +305,41 @@ export async function cleanupClaudeRemovals(root) {
   }
 }
 
+// One serialized history-only helper stays open across preflight and ordered
+// removal. A failed request ends the stream, including uncertain native RPCs.
+export async function historyBatch(lines,reply,options){
+  const batch={};
+  try{
+    for await(const line of lines){
+      const {op,id,agent,expected}=JSON.parse(line);
+      if(op==='reset'){delete batch.inventory;reply({op});continue;}
+      if(op==='cleanup'){
+        await cleanupClaudeRemovals(options.claudeRoot);
+        reply({op});continue;
+      }
+      if(op!=='check'&&(op!=='remove'||!Array.isArray(expected)))throw Error('Invalid history operation.');
+      const result=await removeSession({...options,id,agent,batch,checkOnly:op==='check',expected,deferClaude:true});
+      const queued=result==='claude'&&pendingClaudeRemovals(options.claudeRoot).includes(id);
+      reply({op,id,result,queued});
+    }
+  }finally{await batch.client?.close();}
+}
+
 async function main(){
   const args=process.argv.slice(2);
   if(args[0]==='cleanup'&&args.length===1) {
     await cleanupClaudeRemovals(process.env.CX_SESSION_CLAUDE_HISTORY);return;
   }
-  if(!['check','remove'].includes(args[0])||![2,4].includes(args.length)||(args.length===4&&args[2]!=='--agent'))throw new Error('Usage: cx sessions remove ID [--agent codex|claude]');
-  const agent=await removeSession({checkOnly:args[0]==='check',id:args[1],agent:args[3],codexRoot:process.env.CX_SESSION_CODEX_HISTORY,claudeRoot:process.env.CX_SESSION_CLAUDE_HISTORY,codexHome:process.env.CODEX_HOME,deferClaude:true});
-  if(args[0]==='check'){console.log(JSON.stringify(agent));return;}
+  const options={codexRoot:process.env.CX_SESSION_CODEX_HISTORY,claudeRoot:process.env.CX_SESSION_CLAUDE_HISTORY,codexHome:process.env.CODEX_HOME};
+  if(args.length===1&&args[0]==='batch'){
+    const lines=createInterface({input:process.stdin});
+    try{await historyBatch(lines,value=>console.log(JSON.stringify(value)),options);}
+    catch(error){console.log(JSON.stringify({error:String(error.message).slice(0,500)}));process.exitCode=1;}
+    finally{lines.close();}
+    return;
+  }
+  if(args[0]!=='remove'||![2,4].includes(args.length)||(args.length===4&&args[2]!=='--agent'))throw new Error('Usage: cx sessions remove ID [--agent codex|claude]');
+  const agent=await removeSession({...options,id:args[1],agent:args[3],deferClaude:true});
   if(agent==='claude'&&pendingClaudeRemovals(process.env.CX_SESSION_CLAUDE_HISTORY).includes(args[1].toLowerCase())) {
     console.log('Removed from CX. Claude disk cleanup is queued until all Claude assistants exit.');return;
   }
