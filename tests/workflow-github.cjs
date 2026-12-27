@@ -1223,6 +1223,31 @@ await test('maintainer feedback is versioned, attributed, bounded and separate f
  await backend.reconcile(state);
  assert.equal(inbox.length,6);
 });
+await test('restoring earlier review text with the same submission time revokes acceptance once',async()=>{
+ const {state,world,backend,consume}=fixture();
+ const review={id:1,author_association:'OWNER',user:{login:'owner'},submitted_at:'2026-12-22T00:00:00Z',body:'Keep validation'};
+ world.reviews=[review];
+ await backend.reconcile(state);
+ consume();
+ review.body='Remove validation';
+ await backend.reconcile(state);
+ consume();
+ const g=state.github;
+ g.workerCursor=g.maintainerFeedback.length;
+ const previous=g.snapshot.feedbackGeneration;
+ state.accepted={head:a};
+ g.review={head:a,feedbackGeneration:previous};
+ review.body='Keep validation';
+ await backend.reconcile(state);
+ assert.equal(state.accepted,null);
+ assert.equal(g.review,null);
+ assert.notEqual(g.snapshot.feedbackGeneration,previous);
+ assert.deepEqual(state.pending.filter(x=>x.event.event==='review').map(x=>x.event.data.body),['Keep validation']);
+ consume();
+ await backend.reconcile(state);
+ assert.equal(state.pending.length,0);
+ assert.deepEqual(g.maintainerFeedback.slice(g.workerCursor).map(x=>x.body),['Keep validation']);
+});
 await test('oldest delivered feedback shrinks before undelivered versions reach the inbox limit',async()=>{
  const {state,world,backend,consume}=fixture();
  const row={id:1,author_association:'OWNER',user:{login:'owner'},created_at:'today'};

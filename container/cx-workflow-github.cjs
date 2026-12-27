@@ -454,8 +454,11 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
       const at = row.updated_at || row.submitted_at || row.created_at;
       const raw = String(row.body || '');
       // Hash the whole original version, even if an edit only changes the omitted suffix.
-      const key = kind + ':' + row.id + ':' + digest([at,raw,row.state,row.commit_id]);
-      if (g.feedbackSeen.includes(key)) continue;
+      const prefix = kind + ':' + row.id + ':';
+      const key = prefix + digest([at,raw,row.state,row.commit_id]);
+      // Reviews can revert to earlier text without a new submission time.
+      // Only the latest observation of this item suppresses delivery.
+      if (g.feedbackSeen.findLast(version => version.startsWith(prefix)) === key) continue;
       const content = {id:row.id,kind,at,author:row.user?.login,association:row.author_association,
         link,body:feedbackText(sanitizeFeedback(raw),link),state:row.state||null,commit:row.commit_id||null,
         path:row.path ? sanitizeFeedback(row.path) : null,line:row.line ?? row.original_line ?? null};
@@ -469,7 +472,8 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
       g.feedbackSeen.push(key);
       state.accepted=null;
       g.review=null;
-      enqueue(state,{source:'github',target:g.repository+'#'+number,event:kind,deliveryId:key,data:content});
+      const deliveryId = key + ':' + g.feedbackSeen.length;
+      enqueue(state,{source:'github',target:g.repository+'#'+number,event:kind,deliveryId,data:content});
       save(state);
     }
     const latest=[...reviews.values()];
