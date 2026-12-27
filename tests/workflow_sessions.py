@@ -229,6 +229,7 @@ os.read(0, 1)
             value['sessions'][1]['nativeId'] = C
             value['sessions'][1]['transcript'] = 'PRIVATE_PAYLOAD'
             value['sessions'][0]['prompt'] = 'PRIVATE_PAYLOAD'
+            value['checkFailures'] = ['Failed lint', 'detail\x00 password=PRIVATE_PAYLOAD']
             file.write_text(json.dumps(value)); file.chmod(0o600)
             projections = read_projections(directory, 'a'*64)
             self.assertEqual(len(projections), 1)
@@ -243,6 +244,7 @@ os.read(0, 1)
             rows = grouped(native, projections, {B}, lambda row: True, lambda row: row['name'])
             self.assertEqual([row['id'] for row in rows], [B, A, C, C])
             self.assertEqual(rows[0]['sessions'][1], child)
+            self.assertEqual(rows[0]['checkFailures'], ['Failed lint', 'detail password=[REDACTED]'])
             self.assertTrue(rows[1]['workflow_owned'])
             self.assertTrue(rows[2]['view_only'])
             self.assertNotIn('workflow_owned', rows[3])
@@ -1791,7 +1793,7 @@ fs.rmSync = (file, ...args) => {
                 with self.subTest(cli=cli, retry=retry):
                     self.history.update([(cli, A), (other, B), (cli, C)])
                     files = [directory/(cli+'-'+A+ext) for ext in
-                             ('.json', '.handoff', '.park', '.parked', '.copy.scratch')]
+                             ('.json', '.handoff', '.park', '.parked', '.copy.scratch', '.0123abcd.restore', '.child-0123abcd')]
                     for file in files:
                         file.touch()
                     retained = directory/(cli+'-'+C+'.json')
