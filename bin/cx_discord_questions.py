@@ -79,12 +79,26 @@ def changes(home, process_start):
     return stamps
 
 
+def reported_session(home, item, identity):
+    """A /resume can change Claude's session without changing the launch note."""
+    root = home / 'conversations' / f'questions-{item["pid"]}-{item["started"]}'
+    with contextlib.suppress(OSError):
+        if not root.parent.is_symlink():
+            directory = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                with os.scandir(directory) as entries:
+                    return any(entry.name.startswith(identity + '-') and entry.name.endswith('.json')
+                               for entry in entries)
+            finally:
+                os.close(directory)
+    return False
+
+
 def reports(home, launches, record, resolved):
     """Read only private reports for this session from its live terminal(s)."""
     pending, answered = {}, set()
     for item in launches:
-        if (item['agent'] != 'claude' or not item['running'] or item['project'] != record['project']
-                or item['conversation'] not in (None, record['id'])):
+        if item['agent'] != 'claude' or not item['running'] or item['project'] != record['project']:
             continue
         root = home / 'conversations' / f'questions-{item["pid"]}-{item["started"]}'
         with contextlib.suppress(OSError):

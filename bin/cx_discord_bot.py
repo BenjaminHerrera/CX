@@ -2114,9 +2114,11 @@ class Bot:
             return 'active'
         if (agent, identity) in self.membership:
             return None
-        possible = [item for item in running if not item['conversation'] and item['project'] == record['project']]
+        possible = [item for item in running if item['project'] == record['project']
+                    and (not item['conversation']
+                         or (agent == 'claude' and claude.reported_session(self.data_home, item, identity)))]
         if changed is not None:
-            # An ID-less launch may own a file changed during its lifetime,
+            # A possible launch may own a file changed during its lifetime,
             # including a turn already in progress when the channel opened.
             possible = [item for item in possible if item['started'] <= changed + 1 and changed > record.get('own', 0)]
         if possible and owner.get('project') == record['project']:

@@ -3162,6 +3162,24 @@ else:
             self.assertEqual(messages.count(question), 1)
         self.assertNotIn('Too late?', messages)
 
+    async def test_claude_question_after_resume_in_an_identified_terminal(self):
+        bot = await self.begin()
+        channel, _ = await bot.open_channel('claude', str(self.project), 'work', identity=self.ONE)
+        self.known(self.ONE).release()
+        pid, start = self.launch(conversation=self.TWO)
+        root = self.data / 'conversations' / f'questions-{pid}-{start}'
+        module.claude.prepare(root)
+        event = dict(tool_name='AskUserQuestion', hook_event_name='PreToolUse', tool_use_id='waiting',
+                     tool_input=dict(questions=[dict(question='Resume here?')]))
+        module.claude.report(root, dict(event, session_id=self.TWO))
+        await self.poll_computer(bot)
+        self.assertFalse(self.find(channel, 'Resume here?'))
+        # /resume changes the hook session ID without changing the launch note.
+        module.claude.report(root, dict(event, session_id=self.ONE))
+        await self.poll_computer(bot)
+        await self.poll_computer(bot)
+        self.assertEqual(str(self.discord.texts(channel)).count('Resume here?'), 1)
+
     async def test_hook_answer_during_discord_retry(self):
         bot = await self.begin()
         channel, _, _ = await self.computer_channel(bot, 'claude', self.ONE)
