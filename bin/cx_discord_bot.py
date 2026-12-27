@@ -2010,6 +2010,8 @@ class Bot:
         channel = created['id']
         channels[channel] = dict(agent=agent, id=identity, project=project, account=account, title=title, name=created['name'],
                                  seen=created['name'], used=time.time(), shown=time.time(), last=channel, untitled=not identity, pending={})
+        if agent == 'claude' and identity:
+            channels[channel].update(self.store.state.get('claude_receipts', {}).pop(digest(identity), {}))
         self.store.save()
         self.talks[channel] = Talk(self, channel)
         self.menu_changed()
@@ -2059,6 +2061,16 @@ class Bot:
         talk = self.talks.pop(channel, None)
         record = self.store.state['channels'].pop(channel, None)
         if record is not None:
+            if record['agent'] == 'claude' and record.get('id'):
+                # A terminal question can outlive the Discord channel. Preserve
+                # only hashes, excluding queued alerts we never tried to send.
+                unsent = {part['key'] for part in record.get('copies', [])
+                          if part.get('claude_alert') and 'started' not in part}
+                notified = [key for key in record.get('notified', []) if key not in unsent]
+                answered = record.get('answered', [])
+                if notified or answered:
+                    self.store.state.setdefault('claude_receipts', {})[digest(record['id'])] = dict(
+                        notified=notified, answered=answered)
             self.store.save()
         for token in [token for token, card in self.cards.items() if card['channel'] == channel]:
             self.cards.pop(token)
@@ -2708,7 +2720,7 @@ class Bot:
             return talk.state() if talk else 'open'
         return 'archived' if item.get('archived') else 'closed'
 
-    def hidden_notes(self, *, local=False):
+    def hidden_notes(self):
         # Never include paths or conversation names in the shared summary.
         notes = []
         hidden = len(self.visible(True)) - len(self.visible())
@@ -2719,11 +2731,10 @@ class Bot:
             ('unknown', 'hidden with unknown project — open once from Sessions'),
             ('unmatched', 'hidden for unverified workflow projects — check Sessions'),
             ('conflict', 'hidden by workflow project conflicts — check Sessions'),
+            ('internal', 'hidden as internal — use F2 in Sessions'),
         ):
             if count := self.reasons.get(key):
                 notes.append(f'{count} {message}')
-        if local and (count := self.reasons.get('internal')):
-            notes.append(f'{count} hidden as internal — use F2 in Sessions')
         return notes
 
     def menu(self):
@@ -3702,7 +3713,7 @@ class Bot:
     def status(self):
         return dict(channels=len(self.store.state['channels']), working=sum(talk.busy for talk in self.talks.values()),
                     projects=[item['name'] for item in self.projects()], conversations=len(self.rows), hidden=self.hidden,
-                    reasons=self.hidden_notes(local=True), unadded=self.unadded, trouble=self.trouble)
+                    reasons=self.hidden_notes(), unadded=self.unadded, trouble=self.trouble)
 
     async def shutdown(self):
         """Close every conversation at the same time. Queued messages stay for the next start."""

@@ -103,8 +103,8 @@ cx discord remove backend
 Without `--agent` and `--account` you choose them for each new conversation.
 Removing a project also removes its channels. The conversations stay in CX.
 
-The menu counts hidden conversations you can make visible. On your computer,
-`cx discord status` also counts internal threads and lists unadded folders.
+The menu and `cx discord status` count hidden conversations by reason, including
+internal threads. Only `cx discord status` lists unadded folders.
 Run `cx discord add PROJECT` for each folder you want to share. For an unknown project, open the conversation once from
 [Sessions](SESSIONS.md). Internal threads are available there with **F2**.
 Workflow conversations have their own count and **Show workflows** button.
@@ -214,6 +214,7 @@ not have to take over.
   when it was last active. CX updates it at most once a minute and closes it when
   the terminal ends or you take over.
 - **Questions.** If the assistant asks you something, Discord notifies you once.
+  Reopening the channel does not repeat a pending Claude Code alert.
   Answer on the computer, or write in the channel and tap **Take over**. A question
   inside an ordinary reply does not notify you.
 

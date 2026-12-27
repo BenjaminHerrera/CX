@@ -1400,8 +1400,8 @@ class Menu(Case):
         await self.until(lambda: bot.listed)
         self.assertIn('1 hidden as internal', str(bot.status()['reasons']))
         self.assertIn('F2 in Sessions', str(bot.status()['reasons']))
-        self.assertNotIn('internal', str(bot.menu()))
-        self.assertNotIn('F2 in Sessions', str(bot.menu()))
+        self.assertIn('1 hidden as internal', str(bot.menu()))
+        self.assertIn('F2 in Sessions', str(bot.menu()))
         self.assertNotIn('Private agent', str(bot.menu()))
         self.assertNotIn('Bot outdated', str(bot.menu()))
         bot.outdated = lambda: True
@@ -3113,6 +3113,30 @@ else:
         self.assertNotIn('Choose third?', ''.join(f.read_text() for f in root.glob('*.json')))
         module.claude.changes(self.data, lambda pid: None)  # A killed launcher cannot run its exit trap.
         self.assertFalse(root.exists())
+
+    async def test_claude_question_survives_channel_removal(self):
+        bot = await self.begin()
+        channel, path, _ = await self.computer_channel(bot, 'claude', self.ONE)
+
+        def ask(call):
+            block = dict(type='tool_use', name='AskUserQuestion', id=call,
+                         input=dict(questions=[dict(question='Ready?')]))
+            return self.claude_record(call, [block], 'assistant', 'tool_use')
+
+        path.write_text(ask('first'))
+        await self.poll_computer(bot)
+        self.assertEqual(str(self.discord.texts(channel)).count('Ready?'), 1)
+        await bot.on_remove(mock.AsyncMock(), channel)
+        await self.end(bot, crash=True)
+        bot = await self.begin()
+        channel, _ = await bot.open_channel('claude', str(self.project), 'work', identity=self.ONE)
+        await self.poll_computer(bot)
+        self.assertNotIn('Ready?', str(self.discord.texts(channel)))
+        with path.open('a') as stream:
+            stream.write(self.claude_record('answer', [dict(type='tool_result', tool_use_id='first')]))
+            stream.write(ask('second'))
+        await self.poll_computer(bot)
+        self.assertEqual(str(self.discord.texts(channel)).count('Ready?'), 1)
 
     async def test_terminal_reports_while_bot_is_stopped(self):
         bot = await self.begin()
