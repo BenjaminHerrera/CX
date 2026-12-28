@@ -2218,6 +2218,22 @@ class Handover(Case):
         self.assertTrue(view.disabled)
         self.assertIsNone(view.thread)
 
+        launch = dict(sandbox='read-only', approvalPolicy='on-request')
+        for method in ('thread/start', 'thread/resume', 'thread/fork'):
+            for choice, mode, approval in (
+                (dict(approvalPolicy='untrusted'), 'dangerFullAccess', 'untrusted'),
+                (dict(sandbox='workspace-write'), 'workspaceWrite', 'never'),
+            ):
+                with self.subTest(method=method, choice=choice):
+                    view = relay.Display(launch)
+                    params = dict(choice) if method == 'thread/start' else dict(choice, threadId=self.TWO)
+                    await forward(True, json.dumps(dict(method=method, id=100, params=params)).encode())
+                    saved = dict(thread=dict(id=self.TWO), sandbox=dict(type=mode), approvalPolicy=approval)
+                    await forward(False, json.dumps(dict(id=100, result=saved)).encode(), False)
+                    self.assertTrue(view.disabled)
+                    self.assertIsNone(view.thread)
+                    self.assertEqual(view.policy, launch)
+
     async def test_hidden_title_and_temporary_side_conversations(self):
         view = relay.Display()
         view.select(self.ONE)
@@ -2269,6 +2285,10 @@ class Handover(Case):
         view.observe(True, dict(id=1, method='thread/start', params=dict(permissions='custom', approvalPolicy='untrusted')))
         result = dict(thread=dict(id=self.ONE), sandbox=dict(type='readOnly'), approvalPolicy='untrusted')
         view.observe(False, dict(id=1, result=result))
+        view.observe(True, dict(id=5, method='thread/resume', params=dict(threadId=self.TWO, approvalPolicy='on-request')))
+        with self.assertRaises(ValueError):
+            saved = dict(result, sandbox=dict(type='dangerFullAccess'), approvalPolicy='on-request')
+            view.observe(False, dict(id=5, result=saved))
         view.observe(True, dict(id=2, method='thread/fork', params=dict(sandbox='workspace-write')))
         view.observe(False, dict(id=2, error=dict(message='refused')))
         for override in (dict(activePermissionProfile=dict(id='other')), dict(sandbox=dict(type='dangerFullAccess'))):

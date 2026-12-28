@@ -332,17 +332,21 @@ class Display:
                 result = packet['result']
                 thread = result['thread']['id']
                 if self.policy:
-                    self.verify_policy(result, choice or self.policy)
+                    # A partial choice must not let a saved thread replace
+                    # the other setting. Profiles and sandboxes are alternatives.
+                    expected = self.policy | choice
+                    if 'permissions' in choice:
+                        expected.pop('sandbox', None)
+                    elif 'sandbox' in choice:
+                        expected.pop('permissions', None)
+                    self.verify_policy(result, expected)
                     # Commit only successful choices on the main display.
                     if choice and not side:
                         if 'permissions' in choice:
-                            self.policy.pop('sandbox', None)
                             self.profile_sandbox = result['sandbox']
-                        elif 'sandbox' in choice:
-                            self.policy.pop('permissions', None)
-                            if choice['sandbox'] == 'workspace-write' and self.workspace is None:
-                                self.workspace = result['sandbox']
-                        self.policy.update(choice)
+                        elif choice.get('sandbox') == 'workspace-write' and self.workspace is None:
+                            self.workspace = result['sandbox']
+                        self.policy = expected
                 if side:
                     self.sides.add(thread)
                 else:

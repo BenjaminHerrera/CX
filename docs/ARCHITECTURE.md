@@ -395,8 +395,9 @@ background title generation and suspends joining during side conversations.
 Remote resume and fork cannot take CLI permission flags. The relay forwards
 explicit terminal choices unchanged, including named permission profiles.
 When a start, resume or fork specifies no permissions, the relay supplies the
-launch settings with any later choices accepted on the main display. It checks
-the requested settings in replies before forwarding them. Unreadable requests
+launch settings with any later choices accepted on the main display. Before
+forwarding a reply, it checks the approval policy and the active sandbox
+or named profile, even when the terminal changed only one. Unreadable requests
 and mismatched permissions close the connection. Other frames pass through unchanged.
 
 For `cx-workflow --parent-current`, the relay exposes a private socket named
