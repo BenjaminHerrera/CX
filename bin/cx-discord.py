@@ -27,6 +27,7 @@ CX = ROOT / 'bin' / 'cx'
 USAGE = '''Usage: cx discord COMMAND
 
   setup                     Connect your own bot. Asks for its token
+  join [on|off]             Share open Codex sessions (default on)
   start | stop | status     Control the bot on this computer
   enable | disable          Start the bot when the computer starts (systemd)
   add PROJECT [--name NAME] [--agent codex|claude] [--account NAME]
@@ -105,7 +106,7 @@ def version():
 def installed():
     build = hashlib.sha256()
     for name in ('cx', 'cx-discord.py', 'cx_discord_bot.py', 'cx_discord_text.py', 'cx_discord_net.py',
-                 'cx_discord_questions.py', 'cx_conversation.py', 'cx_handoff.py', 'cx_scratch.py', 'cx_workflows.py', 'cx_agent.py'):
+                 'cx_discord_questions.py', 'cx_conversation.py', 'cx_open_session.py', 'cx_handoff.py', 'cx_scratch.py', 'cx_workflows.py', 'cx_agent.py'):
         # A downgrade can remove a module that this process still has loaded.
         with contextlib.suppress(FileNotFoundError):
             build.update(hashlib.sha256((ROOT / 'bin' / name).read_bytes()).digest())
@@ -419,6 +420,17 @@ def holds_secrets(path, data_home):
     path = Path(path).resolve()
     return Path.home().resolve().is_relative_to(path) or any(
         private.is_relative_to(path) or path.is_relative_to(private) for private in (token_file().resolve(), Path(data_home).resolve()))
+
+
+def join(where, arguments):
+    config = load(where)
+    if arguments:
+        if arguments not in (['on'], ['off']):
+            raise Problem('Usage: cx discord join [on|off]')
+        config['join'] = arguments == ['on']
+        save(where, config)
+        call(where, 'reload')
+    print('Join open Codex sessions: ' + ('on' if config.get('join', True) else 'off'))
 
 
 def add_project(config, data_home, given, name=None, agent=None, account=None):
@@ -784,7 +796,7 @@ def main(arguments):
     if not data_home.startswith('/'):
         raise Problem('Run this through: cx discord')
     where = paths(data_home)
-    simple = dict(setup=setup, add=add, remove=remove, projects=projects, appearance=appearance)
+    simple = dict(join=join, setup=setup, add=add, remove=remove, projects=projects, appearance=appearance)
     service = dict(install_check=install_check, run=run, start=start, stop=stop, status=status, enable=enable, disable=disable, logs=logs, release=release)
     if command in simple:
         simple[command](where, rest_arguments)

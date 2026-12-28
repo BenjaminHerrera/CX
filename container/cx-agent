@@ -116,6 +116,10 @@ case "$agent" in
         for argument in "${NATIVE_ARGS[@]}"; do
             case "$argument" in -s|-s?*|--sandbox|--sandbox=*|sandbox_mode=*|--profile|--profile=*|-p) policy=() ;; esac
         done
+        native=(codex)
+        if [[ "${CX_OPEN_SESSION:-}" == 1 && -t 0 && -t 1 ]]; then
+            native=(/usr/bin/python3 -I "$(dirname -- "${BASH_SOURCE[0]}")/cx_codex_open.py" launch)
+        fi
         # Codex 0.180 rejects --add-dir on resume and ignores it on app-server.
         # Translate after mount mapping and history selection, using the image
         # Python for TOML parsing even when the project selects another Python.
@@ -125,9 +129,10 @@ case "$agent" in
 import json, os, sys, tomllib
 from pathlib import Path
 
-args = sys.argv[1:]
+size = int(sys.argv[1])
+native, args = sys.argv[2:2+size], sys.argv[2+size:]
 def launch(argv):
-    os.execvp("codex", ["codex", *argv])
+    os.execvp(native[0], [*native, *argv])
 
 key = "sandbox_workspace_write.writable_roots"
 values = {"-c", "--config", "-C", "--cd", "-p", "--profile", "-m", "--model", "-s", "--sandbox",
@@ -192,9 +197,9 @@ if not isinstance(roots, list) or not all(isinstance(root, str) for root in root
 merged = dict.fromkeys(roots + [str(cwd / directory) for directory in added])
 out[resume:resume] = ["-c", key + "=" + json.dumps(list(merged), ensure_ascii=False)]
 launch(out)
-' "${policy[@]}" "${NATIVE_ARGS[@]}"
+' "${#native[@]}" "${native[@]}" "${policy[@]}" "${NATIVE_ARGS[@]}"
         fi
-        exec codex "${policy[@]}" "${NATIVE_ARGS[@]}" ;;
+        exec "${native[@]}" "${policy[@]}" "${NATIVE_ARGS[@]}" ;;
     claude)
         command -v claude >/dev/null || fail 'Claude is missing from the image; run cx --rebuild.'
         profile="${CLAUDE_CONFIG_DIR:?Missing CLAUDE_CONFIG_DIR}"

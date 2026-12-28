@@ -2,6 +2,14 @@
 
 # 📜 Changelog
 
+<a id="unreleased"></a>
+
+## 🔄 Unreleased
+
+- Send messages and images from Discord into an open Codex terminal. Keep typing
+  on the computer, answer requests on either device, or choose **Take over** for
+  phone-only use. Turn sharing off with `cx discord join off`.
+
 <a id="253"></a>
 
 ## 🔄 2.5.3 — 2026-12-27

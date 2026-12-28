@@ -1002,6 +1002,24 @@ check('launch notes survive a signal and never stop a session',()=>{
   assert.deepEqual([note.agent,note.project,note.account],['claude',quoted,'work']);
   assert.ok(note.started<=note.ended&&note.ended-note.started<60);
 });
+check('configured Discord enables open Codex only on terminal launches',()=>{
+  const folder=path.join(data,'discord'),config=path.join(folder,'config.json');
+  fs.mkdirSync(folder,{recursive:true,mode:0o700});
+  const args=pair('codex','alpha','--','-c','features.test=true','resume','11111111-1234-4123-8123-111111111111');
+  const enabled=()=>last().includes('CX_OPEN_SESSION=1');
+  ok(args);assert.equal(enabled(),false);
+  try {
+    fs.writeFileSync(config,JSON.stringify({owner:'123',application:'456',guild:'789'}),{mode:0o600});
+    ok(args);assert.equal(enabled(),true);
+    const name=last()[last().indexOf('--name')+1], [,started,pid]=name.split('-');
+    const note=JSON.parse(fs.readFileSync(path.join(data,'conversations',`launch-${pid}-${started}.json`)));
+    assert.equal(note.join,true);
+    ok(pair('codex','alpha','exec','test'));assert.equal(enabled(),false);
+    ok(args,{CX_CONVERSATION_LOCKED:'1'});assert.equal(enabled(),false);
+    fs.writeFileSync(config,JSON.stringify({join:false}));
+    ok(args);assert.equal(enabled(),false);
+  } finally {fs.unlinkSync(config);}
+});
 check('Claude adds a session-only Discord plugin alongside native settings and plugins',()=>{
   const folder=path.join(data,'discord'),config=path.join(folder,'config.json');
   fs.mkdirSync(folder,{recursive:true,mode:0o700});
