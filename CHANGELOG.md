@@ -2,6 +2,15 @@
 
 # 📜 Changelog
 
+<a id="unreleased"></a>
+
+## Unreleased
+
+New issue workflows allow 10 correction rounds by default, manual briefs allow
+3, and both accept up to 25. CX retries a failed local check once on an unchanged
+commit, excludes confirmed non-starts and sends revised work back to the
+implementer after a round without a commit.
+
 <a id="260"></a>
 
 ## 🔄 2.6.0 — 2026-12-28

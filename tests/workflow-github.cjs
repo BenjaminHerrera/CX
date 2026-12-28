@@ -639,8 +639,10 @@ await test('external base updates during catch-up use the live branch with and w
     await backend.reconcile(state);
     await runtime.catchUp(state);
     assert.equal(state.next,'implement');
-    assert.equal(state.corrections,1);
+    assert.equal(state.corrections,0);
+    assert.equal(state.dispatch.correction,true);
     assert.match(state.feedback,/resolve conflicts/);
+    state.corrections=1;
     state.next='review';
     state.brief.limits={correctionRounds:1};
     await runtime.catchUp(state);

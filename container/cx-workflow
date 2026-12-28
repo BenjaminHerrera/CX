@@ -34,6 +34,8 @@ const usage = `Usage: cx-workflow issue NN [--repo OWNER/REPO] [--project DIR] [
 Run inside the selected CX account environment. State defaults to /cx-env/workflows
 (or CX_WORKFLOW_HOME). Recovery requires reconciliation of recorded actions and worktree.
 Supports local tasks and scoped GitHub draft/review/check/merge workflows.
+Correction rounds: 1–25. New issues default to 10 (--max-rounds N or maxRounds).
+Manual briefs default to 3 (limits.correctionRounds). The initial implementation is separate.
 Optional limits.stallSeconds: 60–604800 seconds before a wait notice (default 900).
 Optional limits.runSeconds: 60–604800 seconds per run or batch child (default 43200).
 Optional cleanup: none (default), on-success or on-success-delete.
@@ -327,8 +329,8 @@ function validateBrief(brief) {
       throw Error('Brief limits must specify at least one limit');
     for (const [key, seconds] of Object.entries(limits)) {
       if (key === 'correctionRounds') {
-        if (!Number.isInteger(seconds) || seconds < 1 || seconds > 20)
-          throw Error('limits.correctionRounds must be an integer from 1 through 20');
+        if (!Number.isInteger(seconds) || seconds < 1 || seconds > 25)
+          throw Error('limits.correctionRounds must be an integer from 1 through 25');
         continue;
       }
       if (!Object.hasOwn(maxima, key)) throw Error('Brief limits accept only actionSeconds, correctionRounds, runSeconds, stallSeconds and checkSeconds');
@@ -406,6 +408,8 @@ function reviseState(state,brief) {
   const revisions=path.join(location(state.id),'revisions');privateDir(revisions);atomic(path.join(revisions,String(state.revision)+'.json'),{revision:state.revision,brief:state.brief,acceptance:state.accepted||null,at:state.updated});
   if (state.runLimitPause) { delete state.runLimitPause; delete state.error; }
   if (state.batchId) { state.batchRevisionPending = true; delete state.error; }
+  if (state.preset?.roundStartHead && state.implemented && state.preset.roundStartHead === state.currentHead && !state.active)
+    state.preset.retryImplementation = true;
   if (state.preset) state.preset.plan.approvedSensitivePaths = brief.approvedSensitivePaths || [];
   state.brief=brief;state.revision++;state.accepted=null;state.checks=[];delete state.reviewOnlyHead;if(state.github)state.github.review=null;
   state.status=state.active||state.github?.intent?'needs-recovery':'paused';state.next='review';state.dispatch=null;journal(state,'brief-revised',{revision:state.revision,authorization:'owner --authorize'});save(state);
@@ -1169,6 +1173,7 @@ async function nativeTurn(state, role, context, signal, usage) {
       }
     }
     const response=await execute(args,{...(context.probe ? {timeout:60000,timeoutMessage:'Issue execution preflight timed out'} : actionTiming(state.brief,role)),cwd:state.worktree,input:prompt(state,role,context),signal,workflowId:state.id,outputLimit:NATIVE_STREAM_LIMIT,...((claudeProtocol||spawnConfig?.batch)?{onInput:(stdin,fail)=>{claudeFail=fail;if(claudeProtocol)claudeProtocol.start(stdin,fail);else stdin.end(prompt(state,role,context));}}:{}),onSpawn:(pid,terminate)=>{
+      if (role === 'implementer' && pid) state.active.workerLaunched = true;
       if(role==='dispatcher'){
         const childrenDone=async()=>{
           for(const slot of spawnConfig.batch?.slots||[null]){
@@ -1454,7 +1459,7 @@ function checkSummary(checks) {
   return checks.map(({name,head,code,durationMs,timedOut})=>({name,head,code,durationMs,timedOut}));
 }
 
-async function runCheck(state, check, signal) {
+async function runCheck(state, check, signal, retry = false) {
   const head = git(state.worktree,['rev-parse','HEAD']);
   const start = performance.now();
   state.active.checkRunning = true;
@@ -1472,10 +1477,11 @@ async function runCheck(state, check, signal) {
   const output = safeOutput(captured).trimEnd();
   const reason = failure ? safeOutput(failure.checkOutput === undefined ? 'Cannot start check' : failure.message) : '';
   const log = lineTail([output,reason].filter(Boolean).join('\n'),LIMIT);
-  const outputFile = path.join(location(state.id),'check-'+state.active.id+'-'+state.checks.length+'.log');
+  const outputFile = path.join(location(state.id),'check-'+state.active.id+'-'+state.checks.length+(retry?'-retry':'')+'.log');
   atomic(outputFile,log,true);
   const row = {name:check.name,head,code:result?.code ?? null,durationMs,timedOut:!!failure?.timedOut,
     tail:lineTail(log,2048),outputFile};
+  if (retry) state.checks.pop();
   state.checks.push(row);
   if (row.code !== 0) state.lastFailures = state.checks.filter(check=>check.code !== 0);
   delete state.active.checkRunning;
@@ -1605,8 +1611,12 @@ function changeRisk(state, head) {
 async function reviewIssue(state, backend, head, signal, turn = native) {
   const p = state.preset;
   const decision = (action, summary, feedback = '', fallback) => ({head, action, summary, feedback, [cxReason]:{fallback}});
-  if (head === (state.reviewBase || state.base) || head === p.roundStartHead)
-    return decision('blocked','Implementation produced no new commit. What should CX implement before publication?');
+  if (head === (state.reviewBase || state.base) || head === p.roundStartHead) {
+    if (state.corrections >= correctionLimit(state)) return decision('blocked',limitMessage(state),state.feedback);
+    if (p.retryImplementation && head === p.roundStartHead)
+      return decision('revise','Implement the revised brief',state.feedback || 'Complete the outstanding work in the revised brief.');
+    return decision('blocked','Implementation produced no new commit. Revise the brief to clarify what to implement.',state.feedback);
+  }
   const risk = changeRisk(state,head);
   if (risk.unapproved.length) return decision('blocked',
     'Approve sensitive paths ' + JSON.stringify(risk.unapproved) + '? Add to approvedSensitivePaths in the brief and run ' +
@@ -1636,7 +1646,6 @@ async function reviewIssue(state, backend, head, signal, turn = native) {
   if (p.plan.stopAt === 'draft-pr') return decision('approve','Pull request published');
   if (!reuse) {
     if (p.review?.round === p.rounds) p.rounds++;
-    if (chargedRounds(state) > correctionLimit(state)) return decision('blocked','Review limit reached. Raise limits.correctionRounds?');
     const result = await turn(state,'reviewer',context,signal);
     if (head !== git(state.worktree,['rev-parse','HEAD']) || git(state.worktree,['status','--porcelain']))
       throw Error('Reviewer must leave implementation HEAD and worktree unchanged');
@@ -1669,10 +1678,10 @@ async function reviewIssue(state, backend, head, signal, turn = native) {
   return turn(state,'acceptance',{...context, ledger:p.ledger},signal);
 }
 
-// Public review numbers also identify comments on clean sibling updates.
-function chargedRounds(state) {
-  const p = state.preset;
-  return (p?.rounds || 0) - (p?.cleanUpdates || 0);
+function limitMessage(state) {
+  const limit = correctionLimit(state);
+  return 'Correction round limit reached (' + state.corrections + ' used, limit ' + limit + '). ' +
+    (Math.max(state.corrections,limit) < 25 ? 'Revise limits.correctionRounds up to 25 or finish manually?' : 'Review and finish the remaining work manually?');
 }
 
 function correctionLimit(state) {
@@ -1684,7 +1693,7 @@ function assertImplementationDispatch(state) {
   if(!dispatch || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(dispatch.reviewAction||'') ||
       dispatch.head!==git(state.worktree,['rev-parse','HEAD']) || dispatch.revision!==state.revision ||
       !state.coordinator || dispatch.coordinator!==state.coordinator || dispatch.corrections!==state.corrections ||
-      !Number.isSafeInteger(dispatch.corrections) || dispatch.corrections<0 || dispatch.corrections>correctionLimit(state) || state.github?.intent)
+      !Number.isSafeInteger(dispatch.corrections) || dispatch.corrections<0 || dispatch.corrections + (dispatch.correction ? 1 : 0) > correctionLimit(state) || state.github?.intent)
     throw Error('Implementation dispatch is missing or stale; owner reconciliation or brief revision is required');
 }
 async function prepareIssue(state, backend, signal) {
@@ -1749,13 +1758,13 @@ function conflictCorrection(state,head,tip,action) {
   delete state.github.mergeRequest;
   state.checks = [];
   state.status = 'ready';
-  if (++state.corrections > correctionLimit(state) || chargedRounds(state) >= correctionLimit(state)) {
+  if (state.corrections >= correctionLimit(state)) {
     state.status = 'blocked';
-    state.error = 'PR merge conflict exceeds correction limit. How should CX proceed?';
+    state.error = 'PR merge conflict. ' + limitMessage(state);
   } else {
     state.next = 'implement';
     state.feedback = 'Merge ' + tip + ' into HEAD and resolve conflicts within scope. Stop and ask if unsafe. Do not push.';
-    state.dispatch = {reviewAction:action,head,revision:state.revision,coordinator:state.coordinator,corrections:state.corrections};
+    state.dispatch = {correction:true,reviewAction:action,head,revision:state.revision,coordinator:state.coordinator,corrections:state.corrections};
   }
   save(state);
 }
@@ -2094,9 +2103,21 @@ async function run(id, requestMerge, resumeClosure = false) {
         if (fs.existsSync(control)) continue;
       }
       // Consume a committed reservation with the action intent, before any native process starts.
-      let assignments;if(phase==='implement'){assertImplementationDispatch(state);delete state.reviewOnlyHead;delete state.nativeAbandonment;assignments=nativeBatch.assignments(state.dispatch.assignments,state.brief);state.dispatch=null;}
+      let assignments, correction;
+      if (phase === 'implement') {
+        assertImplementationDispatch(state);
+        delete state.reviewOnlyHead;delete state.nativeAbandonment;
+        assignments=nativeBatch.assignments(state.dispatch.assignments,state.brief);
+        // Legacy reservations already charged their round. Charge new ones with the action intent.
+        if (state.dispatch.correction) {
+          correction = nativeSpawn.enabled(state.brief) ? 'native' : 'independent';
+          state.corrections++;
+        }
+        if (state.preset) delete state.preset.retryImplementation;
+        state.dispatch=null;
+      }
       state.currentHead = head;
-      state.active = {id:randomUUID(),phase,head,...(assignments?{assignments}:{}),eventKeys:delivered.map(x=>x.key),events:delivered};
+      state.active = {id:randomUUID(),phase,head,...(correction?{correction}:{}),...(assignments?{assignments}:{}),eventKeys:delivered.map(x=>x.key),events:delivered};
       if (phase === 'implement' && state.github?.maintainerFeedback) {
         state.active.feedbackStart = state.github.workerCursor || 0;
         state.active.feedbackEnd = state.github.maintainerFeedback.length;
@@ -2107,7 +2128,12 @@ async function run(id, requestMerge, resumeClosure = false) {
       try {
         if(phase==='implement') {
           const role=nativeSpawn.enabled(state.brief)?'dispatcher':'implementer';
-          state.implementationReport = state.report = await native(state,role,{head,feedback:state.feedback,decisions:state.decisions},childController.signal);
+          try {
+            state.implementationReport = state.report = await native(state,role,{head,feedback:state.feedback,decisions:state.decisions},childController.signal);
+          } catch (error) {
+            if (role === 'implementer' && !state.active.workerLaunched) state.active.notStarted = true;
+            throw error;
+          }
           // A default implementer's completion is its successful, uninterrupted final
           // result; it is saved before the commit so a refused commit can resume.
           if(role==='implementer'){if(childController.signal.aborted)throw Error('Implementation was interrupted before its result was recorded');saveImplementerResult(state);}
@@ -2121,6 +2147,12 @@ async function run(id, requestMerge, resumeClosure = false) {
           if(!reviewOnly)delete state.reviewOnlyHead;
           if(state.implemented || reviewOnly)for(const check of state.brief.checks || []) {
             await runCheck(state,check,childController.signal);
+            // Retry only a known failing exit, once, with the same clean tree.
+            const failed = state.checks.at(-1);
+            if (failed.code > 0 && failed.head === head && git(state.worktree,['rev-parse','HEAD']) === head &&
+                !git(state.worktree,['status','--porcelain'])) {
+              await runCheck(state,check,childController.signal,true);
+            }
           }
           const decision = state.preset && state.implemented
             ? await reviewIssue(state,backend,head,childController.signal)
@@ -2161,14 +2193,15 @@ async function run(id, requestMerge, resumeClosure = false) {
             }
           }
           else {
-            if (state.preset?.review && chargedRounds(state) === 2 && !state.preset.review.novel) {
+            if (state.implemented && state.corrections >= correctionLimit(state)) {
+              state.status='blocked';state.error=limitMessage(state);
+            }
+            else if (state.preset?.review && !state.preset.retryImplementation &&
+                state.preset.rounds - (state.preset.cleanUpdates || 0) === 2 && !state.preset.review.novel) {
               state.status='blocked';
               state.error='No new evidence in round 2. How should round 3 proceed?';
             }
-            else if(state.implemented && (++state.corrections > correctionLimit(state) || chargedRounds(state) >= correctionLimit(state))) {
-              state.status='blocked';state.error='Correction round limit reached ('+correctionLimit(state)+'). Authorize a higher limits.correctionRounds or clarify scope?';
-            }
-            else {state.next='implement';state.status='ready';state.dispatch={reviewAction:state.active.id,head,revision:state.revision,coordinator:state.coordinator,corrections:state.corrections,...(decision.assignments!==undefined?{assignments:nativeBatch.assignments(decision.assignments,state.brief)}:{})};}
+            else {state.next='implement';state.status='ready';state.dispatch={correction:!!state.implemented,reviewAction:state.active.id,head,revision:state.revision,coordinator:state.coordinator,corrections:state.corrections,...(decision.assignments!==undefined?{assignments:nativeBatch.assignments(decision.assignments,state.brief)}:{})};}
           }
           explainBlockedReview(state, decision);
         }
@@ -3207,6 +3240,13 @@ async function main(args, dispatch) {
         if(!confirmed&&!mergePending)throw Error('GitHub write outcome unresolved; never replay uncertain operations');
         if(state.github&&!mergePending)state.github.review=null;
       }
+      // After reaping, native completion returns null only for unconsumed intents.
+      // A killed independent launcher with no recorded result remains uncertain.
+      const action = state.active;
+      if (action?.phase === 'implement' && !implementation && !abandonment &&
+          (action.correction === 'independent' && action.notStarted && !action.workerLaunched ||
+           action.correction === 'native' && !action.nativeSpawn?.child && !action.nativeSpawn?.children?.length))
+        state.corrections--;
       if(state.active?.events)state.pending.unshift(...state.active.events);
       delete state.sessionContainer;
       state.consumer=null;state.active=null;state.status=state.cancelRequested?'cancelled':state.requestedControl==='pause'?'paused':mergePending?'waiting':'ready';state.next=reserved?'implement':'review';if(!reserved)state.dispatch=null;state.accepted=null;const previousError=state.error||null;delete state.escalation;delete state.nativeDenial;state.error=null;journal(state,'explicit-recovery',{previousError});finishOwnership(state);save(state);if(state.status!=='needs-recovery')workflowSessions.acknowledgeRestart(state);return;
