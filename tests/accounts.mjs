@@ -649,6 +649,7 @@ check('Claude exec translates print mode, forwards resume, streams stdin and ret
   assert.match(guidance,/cx-watch github --repo/);assert.match(guidance,/cx-watch remote --host/);
   assert.match(guidance,/local container shell/);assert.match(guidance,/--state PATH/);
   assert.match(guidance,/--once/);assert.match(guidance,/--max-runtime 1700/);
+  assert.match(guidance,/Scheduled tasks, automations and cloud agents[^\n]*run outside this container/);
   r=adapter(['--cx-session','--model','exec','literal']);assert.equal(r.status,0,r.stderr);assert.equal(JSON.parse(r.stdout).args.includes('--print'),false);
   r=adapter(['--cx-session','--','exec']);assert.equal(JSON.parse(r.stdout).args.includes('--print'),false);
   r=adapter(['--cx-session','--add-dir','/other','exec','a task']);assert.equal(r.status,0,r.stderr);assert.ok(JSON.parse(r.stdout).args.includes('--print'));
