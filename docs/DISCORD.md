@@ -139,6 +139,11 @@ CX.
 🟢 means working, 🟡 waiting for your answer, 🔵 open in Discord, ⚪ not open and
 📦 archived.
 
+When the bot is connected, changes in Sessions and CX commands normally appear
+within about ten seconds. Renaming updates the menu and the open channel.
+Archiving moves the conversation to **Archived** and removes its channel.
+Restoring brings it back to **Active**. Open it to create a channel again.
+
 The menu hides workflow conversations by default and shows how many it hid in
 the footer. Your own conversation stays visible when you start a workflow.
 Tap **🤖 Show workflows** beside **Archived** to include the assistants working
@@ -416,12 +421,17 @@ deletion.
 
 The bot closes its own idle assistant after confirmation. Busy assistants,
 pending messages and open terminals prevent deletion. If CX refuses, the
-channel stays. When **Cancel** is available, wait for the workflow to stop
-and review its outcome before trying deletion again. For a stopped service,
-follow the [recovery commands](WORKFLOWS.md#clean-up) on the computer in the
-order shown. The bot removes associated channels and workflow cards even for
-deletions started in Sessions. If Discord is unavailable it retries cleanup
-on a later menu refresh.
+channel stays. **Delete for good** ends the listed open workflows, even
+after a restart. You can delete directly without recovery commands. CX checks
+for unsaved work after stopping them. **Keep it** leaves the workflows ended.
+The bot removes associated channels and workflow cards even for
+deletions started in Sessions or with a command. The bot waits for replies,
+queued messages and open questions to finish, then checks again. It catches
+up after a restart or when Discord access returns. If the connection drops,
+the bot waits for missed messages before removing a channel. Hiding a conversation,
+changing filters or losing access to history never requests deletion.
+For older deletions without a receipt, the bot checks the full history
+and the exact ID more than once before removing a channel.
 
 <a id="follow-issue-workflows"></a>
 

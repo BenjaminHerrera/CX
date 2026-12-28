@@ -104,7 +104,8 @@ try {
     for(const name of ['history.jsonl','session_index.jsonl'])fs.writeFileSync(path.join(store,name),'');
     const relative=(uuid,archived)=>`${archived?'archived_sessions':'sessions'}/rollout-2026-11-15T00-00-00-${uuid}.jsonl`;
     const active=relative(id,false),archived=relative(other,true);
-    for(const file of [active,archived])fs.writeFileSync(path.join(store,file),'fixture\n');
+    for(const [file,uuid] of [[active,id],[archived,other]])
+      fs.writeFileSync(path.join(store,file),JSON.stringify({type:'session_meta',payload:{id:uuid}})+'\n');
     const rows=[{id,path:active,archived:false},{id:other,path:archived,archived:true}];
     fs.writeFileSync(path.join(bin,'codex'),'#!'+process.execPath+'\n'+`
 const fs=require('node:fs'),path=require('node:path'),readline=require('node:readline');
@@ -129,6 +130,28 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
       return JSON.parse(result.stdout);
     };
     assert.equal(request({op:'list'}).rows.length,2,fs.existsSync(env.CX_TEST_CALLS)?fs.readFileSync(env.CX_TEST_CALLS,'utf8'):'Fixture CLI was not called');
+    // Both menu and command callers use these helpers. Each successful
+    // mutation replaces one private marker. Reads never publish changes.
+    env.CX_SESSION_CLAUDE_HISTORY=claudeRoot;
+    fs.writeFileSync(transcript,'{}\n');
+    for(const [agent,history] of [['codex',store],['claude',claudeRoot]]){
+      const marker=path.join(history,'.cx-session-change');
+      let previous;
+      for(const op of ['rename','archive','restore']){
+        assert.equal(request({op,agent,id,value:'Updated'}).ok,true);
+        const stat=fs.statSync(marker);
+        assert.equal(stat.mode&0o777,0o600);
+        assert.notEqual(stat.ino,previous);
+        previous=stat.ino;
+      }
+    }
+    const absent=[['codex',other],['claude',other]];
+    env.CX_TEST_ROWS='[]'; // A native filter hides real Codex rollouts.
+    const check=()=>request({op:'list',includeInternal:true,checkAbsent:absent}).absent;
+    assert.deepEqual(check(),[['claude',other]]);
+    env.CX_SESSION_CLAUDE_HISTORY='';
+    assert.deepEqual(check(),[]);
+    env.CX_TEST_ROWS=JSON.stringify(rows);
     for(const row of rows){
       // Every menu operation starts a new container with an empty /codex-home tmpfs.
       fs.rmSync(home,{recursive:true});fs.mkdirSync(home);
@@ -136,6 +159,8 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
       assert.equal(fs.existsSync(path.join(store,row.path)),false);
       if(row.id===id)assert.ok(fs.existsSync(path.join(store,archived)));
     }
+    env.CX_TEST_ROWS='[]';
+    assert.deepEqual(check(),[['codex',other]]);
     const deletes=fs.readFileSync(env.CX_TEST_CALLS,'utf8').trim().split('\n').map(line=>JSON.parse(line)).filter(call=>call.method==='thread/delete');
     assert.deepEqual(deletes.map(call=>call.params.threadId),[id,other]);
     assert.ok(deletes.every(call=>call.home===home));

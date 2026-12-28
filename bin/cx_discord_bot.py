@@ -1442,6 +1442,7 @@ class Bot:
         self.history_lock, self.setup_lock = asyncio.Lock(), asyncio.Lock()
         self.jobs = set()
         self.ready, self.recovered = asyncio.Event(), asyncio.Event()
+        self.gateway = None
         self.trouble = ''
         self.closing, self.starting = False, None
         self.open_lock, self.board_lock = asyncio.Lock(), asyncio.Lock()
@@ -1456,6 +1457,12 @@ class Bot:
         self.origins = {}
         self.menu_shown = None
         self.listed = 0.0
+        self.history_stamp = None
+        self.missing, self.deferred = {}, {}
+        self.unreadable = set()
+        self.sync_job = None
+        self.retry_at, self.retry_delay = 0, 0
+        self.cleanup_lock = asyncio.Lock()
         self.renames, self.sent_names = {}, {}
         self.hidden = 0
         self.reasons, self.unadded = {}, {}
@@ -1465,6 +1472,10 @@ class Bot:
     def set_aside(self):
         """Separate what a previous run left behind from anything that arrives now."""
         for record in self.store.state['channels'].values():
+            # Older bots did not distinguish an unsaved first turn from a
+            # conversation opened out of history. Allow a full refresh interval.
+            if 'new' not in record and record.get('untitled') and time.time() - record.get('used', 0) < 300:
+                record['new'] = True
             left = record.setdefault('recover', {})
             if record.get('unknown'):
                 left.update(sent=record.pop('unknown'), participating=True)
@@ -1674,12 +1685,27 @@ class Bot:
         # Otherwise a rename, archive or deletion can finish while membership
         # is being read, then be overwritten by the older snapshot.
         async with self.history_lock:
+            stamp = self.change_stamp()
+            check = [(r['agent'], r['id']) for r in self.store.state['channels'].values()
+                     if r.get('id') and self.allowed(r['project'])
+                     and (not r.get('new') or time.time() - r.get('used', 0) >= 300)]
             try:
-                found = (await self._history_locked('list', includeInternal=True))['rows']
+                snapshot = await self._history_locked('list', includeInternal=True, checkAbsent=check)
+                found = snapshot.get('rows')
+                if not isinstance(found, list) or any(not isinstance(row, dict) or row.get('agent') not in AGENTS
+                                                     or not UUID.fullmatch(str(row.get('id')))
+                                                     or not isinstance(row.get('archived'), bool) for row in found):
+                    raise DriverError('Incomplete session history')
             except DriverError as error:
+                self.missing.clear()
                 if 'No managed session history' not in str(error):
                     raise
-                found = []
+                # No mounted history is not an empty, successful list.
+                self.listed = time.time()
+                self.history_stamp = stamp
+                self.deferred.clear()
+                self.retry_at = 0
+                return
             keys = {(item['agent'], item['id']) for item in found}
             membership = await asyncio.to_thread(workflow_membership, self.data_home, self.environment, stores, keys)
         rows, reasons, unadded = [], collections.Counter(), collections.Counter()
@@ -1772,25 +1798,49 @@ class Bot:
                 item['workflow'] = '🤖 ' + text.plain(redact(workflow['task'], self.secrets), 48)
             account = record.get('account') if record.get('project') == path else None
             rows.append(dict(item, titled=titled, path=path, account=account))
-        await self.removed_items()
+        if stamp != self.change_stamp():
+            return  # A computer mutation crossed the read. Leave the newer signal pending.
+        self.history_stamp = stamp
         self.membership = membership
         self.reasons, self.unadded = reasons, unadded
+        previous = self.rows
         self.rows, self.hidden, self.listed = rows, sum(reasons.values()), time.time()
+        targets = {}
+        absent = set(check).intersection(map(tuple, snapshot.get('absent', []))) - keys
+        self.missing = {key: since for key, since in self.missing.items() if key in absent}
         for channel, record in list(self.store.state['channels'].items()):
+            key = record['agent'], record.get('id')
+            if record.get('new') and (key in keys or key in absent):
+                record['new'] = False
+                self.store.save()
+            if key in absent:
+                targets[channel] = 'missing'
             current = next((item for item in rows if item['agent'] == record['agent'] and item['id'] == record.get('id')), None)
             if not current:
                 continue
+            if current.get('archived') and current.get('path') in (None, record['project']) and not current.get('internal'):
+                targets[channel] = 'archived'
+                continue
             title = current['name']
-            if title != record.get('title') and current['titled'] and not record.get('untitled'):
+            if title != record.get('title') and current['titled'] and not (record.get('untitled') and record.get('title')):
                 if current.get('workflow') and not self.computer_access(channel, record):
                     continue
-                record['title'] = title
+                record.update(title=title, untitled=False, relabel=True)
                 self.store.save()
                 self.spawn(self.label(channel))
             talk = self.talks.get(channel)
             if talk and not talk.driver and not talk.opening.locked():
                 self.spawn(self.check_computer(channel, record, ran, current['updated']))
+        # A native account filter or an incomplete mount may hide a saved
+        # conversation. Keep its last known menu entry while it is unverified.
+        uncertain = set(check) - keys - absent
+        for item in previous:
+            key = item['agent'], item['id']
+            if (key in uncertain and not item.get('workflow') and self.shown(item)
+                    and self.store.root / ('deleted-'+'-'.join(key)) not in stamp[1]):
+                rows.append(item)
         self.menu_changed()
+        await self.removed_items(targets, keys, stamp)
 
     def used_elsewhere(self, record, closed=False, found=None):
         """Whether a terminal may have continued a conversation since Discord last showed it.
@@ -1891,7 +1941,7 @@ class Bot:
                     if 'seen' in record:
                         self.renamed(channel, channels[channel]['name'])  # Perhaps while the bot was not running.
                     record['seen'] = channels[channel]['name']
-                    if (channels[channel].get('topic') or '') != self.topic(record):
+                    if record.get('relabel') or (channels[channel].get('topic') or '') != self.topic(record):
                         self.spawn(self.label(channel))
             self.menu_changed()
 
@@ -2088,9 +2138,11 @@ class Bot:
 
         await asyncio.gather(*(guarded(channel, record) for channel, record in list(self.store.state['channels'].items())))
 
-    async def missed(self):
+    async def missed(self, only=None):
         """After a new gateway session, read what the owner wrote in the meantime."""
         for channel, record in list(self.store.state['channels'].items()):
+            if only and channel != only:
+                continue
             last, before, found = int(record.get('last') or 0), None, []
             try:
                 for _ in range(20):  # The bot's own posts count as well.
@@ -2105,8 +2157,10 @@ class Bot:
                 elif error.status >= 500:
                     raise
                 else:  # One channel must not stop the others.
+                    self.unreadable.add(channel)
                     self.log(f'a channel cannot be read: {error}')
                 continue
+            self.unreadable.discard(channel)
             for item in sorted(found, key=lambda message: int(message['id'])):
                 self.message(dict(item, guild_id=self.guild), old=True)
 
@@ -2124,6 +2178,10 @@ class Bot:
             return
         # From here on a replay of the same event is recognized.
         record['last'] = identity
+        if not self.allowed(record['project']):
+            self.store.save()
+            self.spawn(talk.say('This project is no longer allowed in Discord. Add it again on your computer'))
+            return
         if data.get('message_snapshots') and not data.get('content'):
             self.store.save()
             self.spawn(talk.say('⚠️ I cannot read forwarded messages. Copy the text into a message.'))
@@ -2195,7 +2253,7 @@ class Bot:
         created = await self.create_channel(dict(name=name, type=0, parent_id=self.store.state['category'], topic=self.topic(dict(agent=agent, project=project, account=account, title=title, id=identity))))
         channel = created['id']
         channels[channel] = dict(agent=agent, id=identity, project=project, account=account, title=title, name=created['name'],
-                                 seen=created['name'], used=time.time(), shown=time.time(), last=channel, untitled=not identity, pending={})
+                                 seen=created['name'], used=time.time(), shown=time.time(), last=channel, untitled=not identity, new=not identity, pending={})
         if agent == 'claude' and identity:
             channels[channel].update(self.store.state.get('claude_receipts', {}).pop(digest(identity), {}))
         self.store.save()
@@ -2226,7 +2284,7 @@ class Bot:
         channels = self.store.state['channels']
         while len(channels) >= SLOTS:
             idle = sorted((record.get('used', 0), channel) for channel, record in channels.items()
-                          if not record.get('pinned') and not record.get('pending') and not (self.talks.get(channel) and self.talks[channel].busy))
+                          if self.allowed(record['project']) and not record.get('pinned') and not self.occupied(channel))
             if not idle:
                 raise DriverError('All channels are in use. Close or unpin one first')
             await self.remove_channel(idle[0][1])
@@ -2244,6 +2302,8 @@ class Bot:
         await self.forget(channel)
 
     async def forget(self, channel):
+        self.unreadable.discard(channel)
+        self.deferred.pop(channel, None)
         talk = self.talks.pop(channel, None)
         record = self.store.state['channels'].pop(channel, None)
         if record is not None:
@@ -2813,7 +2873,7 @@ class Bot:
     def renamed(self, channel, name):
         """Tell a rename by the owner from the echo of the bot's own updates."""
         record = self.store.state['channels'].get(channel)
-        if not record:
+        if not record or not self.allowed(record['project']):
             return
         own = self.sent_names.get(channel) or []
         if name in own:
@@ -2868,14 +2928,21 @@ class Bot:
                 # Without a new name, leave it out. The owner may be changing it right now.
                 changed = name != record.get('seen')
                 if changed:
-                    self.sent_names.setdefault(channel, []).append(name)
+                    sent = self.sent_names.setdefault(channel, [])
+                    if not sent or sent[-1] != name:
+                        sent.append(name)
                 try:
                     await self.rest.request('PATCH', f'/channels/{channel}', dict(topic=topic, **(dict(name=name) if changed else {})), max_wait=1)
+                    if not self.renames[channel] and record.pop('relabel', None):
+                        self.store.save()
                 except (RateLimited, ConnectionError, Uncertain) as error:
                     await asyncio.sleep(error.retry_after + 1 if isinstance(error, RateLimited) else 15)
                     self.renames[channel] = True
                 except DiscordError as error:
-                    if error.status != 404:
+                    if error.status == 403 or error.status >= 500:
+                        self.renames[channel] = True
+                        await asyncio.sleep(5)
+                    elif error.status != 404:
                         raise
         finally:
             self.renames.pop(channel, None)
@@ -2945,7 +3012,8 @@ class Bot:
             lines.append(f'{MARK[self.state_of(item)]} {title}\n-# {place} · {AGENTS[item["agent"]]} · <t:{int(item["updated"])}:R>')
         fresh = [f'{MARK[self.talks[channel].state()] if channel in self.talks else MARK["open"]} <#{channel}>\n-# {text.escape(self.project_name(record["project"]))} · '
                  f'{AGENTS[record["agent"]]} · new' for channel, record in self.store.state['channels'].items()
-                 if self.allowed(record['project']) and (record['agent'], record.get('id')) not in self.membership
+                 if (not record.get('id') or record.get('new')) and self.allowed(record['project'])
+                 and (record['agent'], record.get('id')) not in self.membership
                  and not any(self.channel_of(item) == channel for item in self.rows)]
         if not self.view['archived'] and not self.view['query'] and not page:
             lines = fresh[:5] + lines
@@ -3007,6 +3075,7 @@ class Bot:
                 await self.draw_menu()
             except (DiscordError, RateLimited, ConnectionError, Uncertain) as error:
                 self.log(f'menu not updated: {error}')
+                self.menu_changed()
             await asyncio.sleep(2)
 
     # Interactions
@@ -3018,6 +3087,9 @@ class Bot:
                 await act.reply('This bot only works for its owner.')
             return
         try:
+            record = self.store.state['channels'].get(act.channel)
+            if record and not self.allowed(record['project']):
+                raise DriverError('This project is no longer allowed in Discord')
             kind = act.data.get('type')
             if kind == 4:
                 await self.suggest(act)
@@ -3245,43 +3317,139 @@ class Bot:
 
     async def on_archive(self, act, channel):
         record, talk = self.store.state['channels'][channel], self.talks.get(channel)
-        if talk and talk.busy:
+        if self.occupied(channel):
             raise DriverError('The assistant is still working. Stop it first')
         await act.defer()
         if talk:
-            await talk.close()
+            await talk.close(only_idle=True)
         if record.get('id'):
             await self.history('archive', agent=record['agent'], id=record['id'])
         await act.reply('📦 Archived. You find it under **Archived** in the menu.')
-        await self.remove_channel(channel)
+        if not record.get('id'):
+            await self.remove_channel(channel)
         await self.refresh()
 
-    async def removed_items(self):
-        # Each receipt remains on disk until its own cleanup succeeds. The
-        # regular menu refresh retries it even after the bot restarts.
-        for file in self.store.root.glob('deleted-*'):
-            kind, _, identity = file.name.removeprefix('deleted-').partition('-')
+    def change_stamp(self):
+        """Only stat change markers and inspect the small private receipt directory."""
+        markers = []
+        for agent in AGENTS:
             try:
-                if not UUID.fullmatch(identity) or not private(file):
-                    continue
-                if kind == 'workflow':
-                    cards = self.store.state['workflows']
-                    card = cards.get(identity)
-                    if card and card.get('message'):
-                        await self.delete_receipt_target(f"/channels/{card['channel']}/messages/{card['message']}")
-                    cards.pop(identity, None)
-                    self.store.save()
-                elif kind in AGENTS:
-                    channel = self.channel_of(dict(agent=kind, id=identity))
-                    if channel:
-                        talk = self.talks.get(channel)
-                        if talk and (talk.busy or talk.pending or talk.driver):
+                info = (self.data_home / 'history' / agent / '.cx-session-change').lstat()
+                markers.append((info.st_ino, info.st_ctime_ns))
+            except FileNotFoundError:
+                markers.append(None)
+        return tuple(markers), frozenset(self.store.root.glob('deleted-*'))
+
+    def occupied(self, channel):
+        # REST may still work while owner messages await gateway replay or a
+        # new session's history read. Keep the channel until both are safe.
+        if not self.gateway or not self.gateway.connected or not self.caught_up:
+            return True
+        record = self.store.state['channels'].get(channel)
+        if not record or record.get('pending') or record.get('copies') or record.get('recover'):
+            return True
+        talk = self.talks.get(channel)
+        return (talk and (talk.busy or talk.finishing or talk.held or talk.switching.locked() or talk.refusal())
+                or channel in self.catching and self.catching[channel].locked()
+                or any(card['channel'] == channel and not card.get('closed') for card in self.cards.values()))
+
+    async def removed_items(self, targets=None, keys=(), stamp=None):
+        """Use only unfiltered, fresh history or explicit deletion receipts."""
+        async with self.cleanup_lock:
+            if stamp and stamp != self.history_stamp:
+                return
+            if targets is not None:
+                self.deferred.clear()
+            targets = dict(targets or {})
+            receipts = {}
+            failed = False
+            files = stamp[1] if stamp else self.store.root.glob('deleted-*')
+            for file in files:
+                kind, _, identity = file.name.removeprefix('deleted-').partition('-')
+                try:
+                    if not UUID.fullmatch(identity) or not private(file):
+                        continue
+                    if kind == 'workflow':
+                        cards = self.store.state['workflows']
+                        card = cards.get(identity)
+                        if card and card.get('message'):
+                            await self.delete_receipt_target(f"/channels/{card['channel']}/messages/{card['message']}")
+                        cards.pop(identity, None)
+                        self.store.save()
+                    elif kind in AGENTS:
+                        if (kind, identity) in keys:
                             continue
-                        await self.delete_receipt_target('/channels/'+channel)
-                        await self.forget(channel)
-                file.unlink(missing_ok=True)
-            except (DiscordError, RateLimited, Uncertain, OSError):
-                self.log('Could not remove a deleted item from Discord. Will retry on refresh.')
+                        channel = self.channel_of(dict(agent=kind, id=identity))
+                        if channel:
+                            targets[channel] = 'deleted'
+                            receipts[channel] = file
+                            continue
+                    file.unlink(missing_ok=True)
+                except (DiscordError, RateLimited, Uncertain, OSError):
+                    failed = True
+            for channel, reason in targets.items():
+                record = self.store.state['channels'].get(channel)
+                if not record or not self.allowed(record['project']):
+                    continue
+                key = record['agent'], record['id']
+                try:
+                    if (key[0], record.get('account')) not in self.accounts or not self.computer_access(channel, record):
+                        continue
+                    if channel in self.unreadable:
+                        await self.missed(only=channel)
+                        if channel in self.unreadable:
+                            failed = True
+                            continue
+                    if reason == 'missing':
+                        since = self.missing.setdefault(key, time.monotonic())
+                        if time.monotonic() < since + 2:
+                            self.deferred[channel] = since + 2
+                            continue
+                    if self.occupied(channel):
+                        self.deferred[channel] = 0
+                        continue
+                    talk = self.talks.get(channel)
+                    if talk and talk.driver:
+                        await talk.close(only_idle=True)
+                    if self.occupied(channel) or not self.computer_access(channel, record):
+                        self.deferred[channel] = 0
+                        continue
+                    if stamp and self.change_stamp()[0] != stamp[0]:
+                        break
+                    await self.delete_receipt_target('/channels/'+channel)
+                    await self.forget(channel)
+                    if channel in receipts:
+                        receipts[channel].unlink(missing_ok=True)
+                except (DriverError, DiscordError, RateLimited, Uncertain, OSError):
+                    failed = True
+            if failed:
+                self.log('Could not remove an item from Discord. Will retry.')
+                self.retry_delay = min(300, max(4, 2*self.retry_delay))
+                self.retry_at = time.monotonic() + self.retry_delay
+            elif stamp:
+                self.retry_at = self.retry_delay = 0
+            if stamp:
+                # Acknowledge our own unlinks, never a concurrent new receipt.
+                self.history_stamp = stamp[0], stamp[1] & self.change_stamp()[1]
+
+    def sync_changes(self):
+        if (not self.caught_up or self.history_lock.locked() or self.cleanup_lock.locked()
+                or self.sync_job and not self.sync_job.done()):
+            return
+        now = time.monotonic()
+        if (self.change_stamp() != self.history_stamp or self.retry_at and now >= self.retry_at
+                or any(now >= due and not self.occupied(c) for c, due in self.deferred.items())):
+            self.sync_job = self.spawn(self.sync_history())
+
+    async def sync_history(self):
+        try:
+            await self.refresh()
+        except (DriverError, ValueError, OSError):
+            # Leave notifications unacknowledged, but back off while history is down.
+            self.missing.clear()
+            self.retry_delay = min(300, max(4, 2*self.retry_delay))
+            await asyncio.sleep(self.retry_delay)
+            raise
 
     async def delete_receipt_target(self, path):
         try:
@@ -3301,9 +3469,6 @@ class Bot:
         name = text.escape(redact(item['name'], self.secrets))
         heading = f'🗑️ **Delete “{name}” for good?**\nThis removes {counts} from CX.'
         details = list(plan['labels'].values()) + plan['warnings']
-        if plan['running']:
-            heading = f'Deletion blocked for {counts}.'
-            details = [line for run in plan['running'] for line in [plan['labels'][run['id']], *run['guidance']]]
         pages = [heading]
         for line in details:
             line = text.escape(redact(line, self.secrets))
@@ -3325,11 +3490,6 @@ class Bot:
         controls = [button('Keep it', 'keep:'+key)]
         if pages:
             controls.insert(0, button('Next', 'reviewdelete:'+key))
-        elif plan['running']:
-            run = next((r for r in plan['running'] if r['cancel']), None)
-            if run:
-                controls.insert(0, button('Cancel '+run['id'][:8], 'flow:cancel:'+run['id'], 4))
-            self.deletions.pop(key)
         else:
             controls.insert(0, button('Delete for good', 'erase:'+key, 4))
         await (act.reply if act.deferred else act.update)(page, [row(*controls)])
@@ -3354,7 +3514,7 @@ class Bot:
         drivers = []
         for agent, identity in plan['conversations']:
             talk = self.talks.get(self.channel_of(dict(agent=agent, id=identity)))
-            if talk and (talk.busy or talk.pending):
+            if talk and self.occupied(talk.channel):
                 raise DriverError('The assistant is still working. Stop it first')
             if talk and talk.lock:
                 drivers.append(talk)
@@ -3369,13 +3529,20 @@ class Bot:
         self.deletions.pop(value)
         await act.defer()
         for talk in drivers:
-            if talk.busy or talk.pending:
+            if self.occupied(talk.channel):
                 raise DriverError('The assistant is still working. Stop it first')
             await talk.close(only_idle=True)
-        await self.history('remove', agent=item['agent'], id=item['id'], plan=plan)
-        await self.removed_items()
-        gone = self.current(item)
-        self.rows = [other for other in self.rows if other is not gone]
+        result = await self.history('remove', agent=item['agent'], id=item['id'], plan=plan)
+        if result.get('review'):
+            plan = result['review']
+            self.deletions[value] = plan, 1, []
+            description = text.escape(redact(plan['descriptions'][plan['unsaved'][0]], self.secrets))
+            await act.reply('Workflows ended. Discard '+description+'? Keeping it cancels the whole deletion.',
+                            [row(button('Discard', 'discard:1:'+value, 4), button('Keep it', 'keep:'+value))])
+            return
+        removed = set(map(tuple, plan['conversations']))
+        self.rows = [row for row in self.rows if (row['agent'], row['id']) not in removed]
+        await self.removed_items(keys={(row['agent'], row['id']) for row in self.rows})
         self.menu_changed()
         await act.reply('🗑️ Deleted. ' + ' '.join(plan['warnings']))
 
@@ -3812,7 +3979,6 @@ class Bot:
                     found = value.get('workflows', []) if isinstance(value, dict) else value
                     items += [dict(item, path=project['path']) for item in found if isinstance(item, dict) and item.get('id')]
         self.workflows = items
-        await self.removed_items()
         cards = self.store.state['workflows']
         for item in items:
             card = cards.get(item['id'])
@@ -3823,8 +3989,8 @@ class Bot:
             if card.get('ended') and not item.get('running'):
                 continue
             await self.draw_workflow(item, card)
-        for identity in [identity for identity, card in cards.items() if card.get('ended') and not any(item['id'] == identity for item in items)]:
-            cards.pop(identity)
+        # Keep message IDs until a deletion receipt has been delivered.
+        # A failed poll or a removed project can omit even a finished workflow.
         self.store.save()
 
     async def draw_workflow(self, item, card):
@@ -3903,7 +4069,7 @@ class Bot:
             talk = self.talks.get(channel)
             if talk and talk.driver and not talk.joined and not talk.busy and time.monotonic() - talk.driver.last_used > IDLE_CLOSE:
                 await talk.close()
-            if not record.get('pinned') and now - record.get('used', now) > EXPIRY and not (talk and talk.busy) and not record.get('pending'):
+            if self.allowed(record['project']) and not record.get('pinned') and now - record.get('used', now) > EXPIRY and not self.occupied(channel):
                 self.log('removed a channel after a week without use')
                 await self.remove_channel(channel)
 
@@ -3954,6 +4120,7 @@ class Bot:
         while True:
             await asyncio.sleep(1)
             with contextlib.suppress(OSError):
+                self.sync_changes()
                 changed = await asyncio.to_thread(claude.changes, self.data_home, process_start)
                 if time.monotonic() >= due:
                     await self.look_for_work(background=True)
@@ -3986,7 +4153,7 @@ class Bot:
         while True:
             await asyncio.sleep(30)
             self.spawn(self.sweep())
-            if time.time() - self.listed > 300:
+            if time.time() - self.listed > 300 and not (self.sync_job and not self.sync_job.done()):
                 self.spawn(self.refresh())
 
     async def workflow_loop(self):

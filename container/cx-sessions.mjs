@@ -302,6 +302,20 @@ export async function cleanupClaudeRemovals(root) {
   }
 }
 
+// A changed inode wakes the host bot. Keep one private marker per history,
+// without giving the history helper access to the Discord store or credentials.
+export function signalChange(root) {
+  if(!root)return;
+  const temporary=path.join(root,'.cx-change-'+randomUUID());
+  try {
+    fs.writeFileSync(temporary,'',{flag:'wx',mode:0o600});
+    fs.renameSync(temporary,path.join(root,'.cx-session-change'));
+  } catch {
+    // The mutation already succeeded. The periodic listing is the fallback.
+    try{fs.rmSync(temporary,{force:true});}catch{}
+  }
+}
+
 // One serialized history-only helper stays open across preflight and ordered
 // removal. A failed request ends the stream, including uncertain native RPCs.
 export async function historyBatch(lines,reply,options){
@@ -316,6 +330,8 @@ export async function historyBatch(lines,reply,options){
       }
       if(op!=='check'&&(op!=='remove'||!Array.isArray(expected)))throw Error('Invalid history operation.');
       const result=await removeSession({...options,id,agent,batch,checkOnly:op==='check',expected,deferClaude:true});
+      // Wake the bot even if the host exits before publishing its receipts.
+      if(op==='remove')signalChange(result==='codex'?options.codexRoot:options.claudeRoot);
       const queued=result==='claude'&&pendingClaudeRemovals(options.claudeRoot).includes(id);
       reply({op,id,result,queued});
     }
@@ -337,6 +353,7 @@ async function main(){
   }
   if(args[0]!=='remove'||![2,4].includes(args.length)||(args.length===4&&args[2]!=='--agent'))throw new Error('Usage: cx sessions remove ID [--agent codex|claude]');
   const agent=await removeSession({...options,id:args[1],agent:args[3],deferClaude:true});
+  signalChange(agent==='codex'?options.codexRoot:options.claudeRoot);
   if(agent==='claude'&&pendingClaudeRemovals(process.env.CX_SESSION_CLAUDE_HISTORY).includes(args[1].toLowerCase())) {
     console.log('Removed from CX. Claude disk cleanup is queued until all Claude assistants exit.');return;
   }

@@ -119,9 +119,10 @@ The planner checks the full selection and collects consent for each changed
 worktree and unsaved branch before releasing ownership. It rejects symbolic
 links below the launcher’s canonical data home on paths to managed directories.
 Within worktrees and saved artifacts
-it unlinks symbolic links as entries and never follows their targets. Live
-processes, locks, running services, pending writes or unreadable records block
-cleanup. CX skips protected process environments after retries. For ended
+it unlinks symbolic links as entries and never follows their targets. After confirmation CX queues cancellation, verifies service identity
+before stopping a dedicated container and signals only exactly marked workers
+through PID file descriptors. It checks final losses before deleting anything.
+Unverified ownership, live locks or unreadable records block cleanup. CX skips protected process environments after retries. For ended
 workflows each uncertain GitHub write record needs separate consent. A display
 alone never authorizes deletion of conversations. A service receipt can still
 identify a stopped container through its instance label and store mount.
@@ -364,8 +365,16 @@ The optional bot is a host service written with the Python standard library.
 gateway and REST client, `cx_discord_bot.py` the channels and cards,
 `cx_discord_text.py` the formatting and `cx_conversation.py` the assistants. The
 service makes outgoing connections only. A private Unix socket in
-`data/discord/` accepts `status`, `stop`, `reload` and `release` from the same
+`data/discord/` accepts `status`, `stop`, `reload`, `idle` and `release` from the same
 user. The token stays in the memory of the service and is never passed on.
+
+**History changes.** The history helpers replace a private marker in the
+affected assistant’s shared history. The bot checks the markers and deletion
+receipts in its existing polling loop. A change triggers a full listing.
+Without a receipt, cleanup requires a verified archive or two successful
+listings with separate exact absence checks. The `idle` request lets the
+deletion planner check for work and, after consent, close an idle driver.
+The planner still acquires the conversation lock before deleting history.
 
 **Input.** The bot drops every event that does not come from the configured user in
 the configured server. It saves each message with its ID in `state.json` before it
