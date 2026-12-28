@@ -28,7 +28,7 @@ files=(
     .github/ISSUE_TEMPLATE/question.yml .github/ISSUE_TEMPLATE/config.yml
     .github/PULL_REQUEST_TEMPLATE.md .github/workflows/ci.yml
     bin/cx bin/cx_help.py bin/cx_sessions.py bin/cx-session-supervisor.py bin/cx_agent.py bin/cx-accounts.sh bin/cx-ssh-bridge.py bin/cx-slurm-setup.py bin/cx_screen.py config/config.toml
-    container/cx-mcp-check.mjs container/cx-connection container/cx-agent container/cx-gh container/cx-claude-config.mjs container/cx-claude-trust.mjs container/cx-codex-resume.mjs container/cx-codex-config.mjs container/cx-guidance.txt container/Dockerfile container/cx-entrypoint container/cx-env-profile.sh container/cx-env container/cx-remote container/.dockerignore
+    container/cx-mcp-check.mjs container/cx-connection container/cx-agent container/cx_codex_open.py container/cx-gh container/cx-claude-config.mjs container/cx-claude-trust.mjs container/cx-codex-resume.mjs container/cx-codex-config.mjs container/cx-guidance.txt container/Dockerfile container/cx-entrypoint container/cx-env-profile.sh container/cx-env container/cx-remote container/.dockerignore
     container/mcp/package.json container/mcp/package-lock.json container/mcp/server.mjs
     container/cx-sessions.mjs container/cx-session-menu.mjs tests/sessions.mjs tests/session-menu.mjs tests/session_menu.py tests/session-archive.mjs tests/session-routing.py
     container/cx-workflow container/cx-workflow-github.cjs tests/workflow-github.cjs container/skills/cx-workflow/SKILL.md tests/workflow.cjs tests/workflow-native.cjs
@@ -46,7 +46,7 @@ files=(
     container/cx-workflow-claude-owner.cjs container/cx-workflow-claude-peer.py container/cx-workflow-parent-claude.cjs tests/workflow-parent-claude.cjs tests/workflow-parent-claude-managed-native.cjs
     tests/fixtures/workflow-claude-managed-hook.cjs tests/fixtures/workflow_claude_managed_tui.py
     tests/workflow-parent-claude-native.cjs tests/fixtures/workflow-claude-hook.cjs tests/fixtures/workflow_claude_tui.py tests/fixtures/workflow_claude_startup.py
-    bin/cx-discord.py bin/cx_discord_questions.py bin/cx_discord_bot.py bin/cx_discord_net.py bin/cx_discord_text.py bin/cx_conversation.py bin/cx_handoff.py bin/cx_scratch.py tests/discord_bot.py tests/fixtures/discord_server.py tests/fixtures/discord-cx.py
+    bin/cx-discord.py bin/cx_discord_questions.py bin/cx_discord_bot.py bin/cx_discord_net.py bin/cx_discord_text.py bin/cx_conversation.py bin/cx_open_session.py bin/cx_handoff.py bin/cx_scratch.py tests/discord_bot.py tests/fixtures/discord_server.py tests/fixtures/discord-cx.py
     bin/cx-ssh-watch.py bin/cx-watch-launch.py container/cx-watch container/cx-watch-github.cjs tests/watch.cjs
     scripts/import-sessions.mjs tests/import-sessions.mjs
     tests/accounts.mjs tests/codex-config.mjs tests/codex-resume.mjs tests/native-history.mjs tests/codex-account-history.mjs tests/mcp.mjs tests/mcp-preflight.mjs tests/slurm_setup.py

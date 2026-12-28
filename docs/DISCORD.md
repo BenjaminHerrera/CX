@@ -139,6 +139,11 @@ CX.
 🟢 means working, 🟡 waiting for your answer, 🔵 open in Discord, ⚪ not open and
 📦 archived.
 
+When the bot is connected, changes in Sessions and CX commands normally appear
+within about ten seconds. Renaming updates the menu and the open channel.
+Archiving moves the conversation to **Archived** and removes its channel.
+Restoring brings it back to **Active**. Open it to create a channel again.
+
 The menu hides workflow conversations by default and shows how many it hid in
 the footer. Your own conversation stays visible when you start a workflow.
 Tap **🤖 Show workflows** beside **Archived** to include the assistants working
@@ -165,7 +170,7 @@ its work.
 
 - **Progress.** One message shows the current step. **Details** lists the steps.
 - **Stop.** The assistant stops and keeps the conversation. If it does not react
-  within 10 seconds, CX ends it. Your next message starts it again.
+  within 10 seconds, CX ends a phone-only assistant. Your next message starts it again.
 - **Notifications.** Discord notifies you about the final reply, a question or an
   error. Everything else is silent.
 - **Gray boxes.** A gray box is a copy of something that was said elsewhere: in the
@@ -204,8 +209,31 @@ container, with the project that you chose.
 
 ## 👀 Follow Work from the Computer
 
-Keep the channel of a conversation open to see what happens in the terminal. You do
-not have to take over.
+**Join an open Codex session.** After `cx discord setup`, open a new CX terminal
+and write in its conversation channel. A message or image starts a turn or joins
+the running one. You can keep typing on the computer. Your draft, background
+work, temporary files and SSH connection stay there. A **Joined** message offers
+**Take over** if you want to switch to phone-only use.
+
+While joined, Discord shows prompts from the computer, replies and progress.
+Computer work is silent except for questions and approvals. Replies to your
+Discord messages keep their usual notifications. Answer on either device.
+The first answer counts and closes the request. Answer secret questions only
+on the computer. **Stop** interrupts just the running turn. Use `/permissions`
+in the terminal to change permissions. Codex keeps your choice when you
+start, resume or fork a conversation there.
+
+CX checks that exactly one terminal displays this conversation with the same
+project and account. Switching conversations in Codex ends the link. While
+a `/side` conversation is open, CX pauses joining. Close it before sending the
+next message to the main conversation. Closing the terminal leaves the next
+message to the normal handoff checks below.
+Use `cx discord join` to see the setting, `cx discord join off` to disable it or
+`cx discord join on` to restore the default. The change applies to new terminals
+and the next message. Reopen the terminal after enabling it.
+
+**Follow without joining.** Keep a channel open to follow the computer before
+writing, with sharing off or when joining is unavailable.
 
 - **Messages.** Your prompts and each finished reply appear in gray boxes, normally
   within 30 seconds and without a sound. Tool output and unfinished text stay out.
@@ -235,7 +263,7 @@ the saved history.
 
 ## 🔄 Switch between Phone and Computer
 
-A conversation is open on one side at a time. For the most complete transfer,
+For phone-only use, choose **Take over**. For the most complete transfer,
 open a saved conversation in [Sessions](SESSIONS.md) and keep that terminal open.
 A new Codex conversation also works when only one terminal matches its creation
 time and it is the only new conversation from that launch. When several launches
@@ -384,8 +412,13 @@ channel stays. **Delete for good** ends the listed open workflows, even
 after a restart. You can delete directly without recovery commands. CX checks
 for unsaved work after stopping them. **Keep it** leaves the workflows ended.
 The bot removes associated channels and workflow cards even for
-deletions started in Sessions. If Discord is unavailable it retries cleanup
-on a later menu refresh.
+deletions started in Sessions or with a command. The bot waits for replies,
+queued messages and open questions to finish, then checks again. It catches
+up after a restart or when Discord access returns. If the connection drops,
+the bot waits for missed messages before removing a channel. Hiding a conversation,
+changing filters or losing access to history never requests deletion.
+For older deletions without a receipt, the bot checks the full history
+and the exact ID more than once before removing a channel.
 
 <a id="follow-issue-workflows"></a>
 

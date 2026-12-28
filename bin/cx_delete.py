@@ -1049,15 +1049,25 @@ def companions(home, key):
             yield file
 
 
-def metadata(home, conversations, stack, idle_discord):
+def metadata(home, conversations, stack, idle_discord, discord_action=None):
     files = {}
     exists(home/'conversations')
     active = {(row['agent'], row['conversation']) for row in launches(home/'conversations') if row['running']}
     for key in conversations:
         require(key not in active, 'This conversation is open in a terminal. Close it first.')
-        path = ConversationFile(home, *key).path
+        conversation = ConversationFile(home, *key)
+        path = conversation.path
         if exists(path) and key not in idle_discord:
-            lock(path, stack)
+            # An idle phone assistant can retain the lock between turns. Ask
+            # the bot to close it, then always take the lock before removal.
+            if (discord_action and exists(home/'discord/control.sock') and conversation.locked()
+                    and conversation.read().get('holder') == 'discord'):
+                reply = command(sys.executable, '-B', CX.with_name('cx-discord.py'), 'idle', home, *key, discord_action)
+                require(not reply.returncode, 'A Discord conversation is busy. Finish its messages and questions first.')
+                if discord_action == 'check':
+                    idle_discord.add(key)
+            if key not in idle_discord:
+                lock(path, stack)
         files[key] = list(companions(home, key))
     return files
 
@@ -1203,8 +1213,8 @@ def plan_deletion(home, environment, request, stack, helper):
     plan['conversations'] = [list(key) for key in sorted(conversations)]
     # An idle Discord driver can keep its own lock during the preview only.
     # The removal request must acquire every lock after the bot closes it.
-    idle_discord = request.get('idleDiscord', []) if request.get('op') == 'plan' else []
-    files = metadata(home, conversations, stack, {tuple(key) for key in idle_discord})
+    idle_discord = {tuple(key) for key in request.get('idleDiscord', [])} if request.get('op') == 'plan' else set()
+    files = metadata(home, conversations, stack, idle_discord, 'check')
     discord = home/'discord'
     notify = exists(discord) and exists(discord/'state.json')
     if notify:
@@ -1261,6 +1271,10 @@ def plan_deletion(home, environment, request, stack, helper):
                 files[key].append(marker)
 
     def execute():
+        # Only after consent. The second pass always acquires every deferred
+        # lock and collects scratch files created while closing the driver.
+        if idle_discord:
+            files.update(metadata(home, idle_discord, stack, set(), 'close'))
         deferred = False
         for item in owners.values():
             root = item['store']/'workflows'/item['id']

@@ -215,6 +215,14 @@ before supplying their exact IDs.
 
 CX never repeats a deletion by itself if it does not know the result.
 
+If you use [Discord](DISCORD.md), the bot normally shows changes from Sessions
+and CX commands within about ten seconds. Names change in both places.
+Archiving removes the channel, and restoring lets you open it again from the
+menu. Confirmed deletions remove the affected channels and workflow cards.
+The bot waits for outstanding messages, questions and replies, then checks
+again. It catches up after downtime and keeps channels when history is
+unreadable or a conversation is only hidden.
+
 `cx accounts remove NAME` removes an account and keeps its conversations. See
 [Remove an Account](ACCOUNTS.md#remove-an-account).
 
