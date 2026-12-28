@@ -51,7 +51,8 @@ if arguments[:2] in (['sessions', 'menu-backend'], ['sessions', 'deletion-backen
             print(open(os.path.join(home, 'deletion.json')).read()); sys.exit()
         print(json.dumps(dict(conversations=[[request['agent'], request['id']]], workflows=[], labels={}, running=[], warnings=[], unsaved=[]))); sys.exit()
     if request['op'] == 'list':
-        print(json.dumps(dict(rows=rows()))); sys.exit()
+        checked = request.get('checkAbsent', []) if os.path.exists(os.path.join(home, 'confirm-absent')) else []
+        print(json.dumps(dict(rows=rows(), absent=checked))); sys.exit()
     if request['op'] == 'messages':
         if os.path.exists(os.path.join(home, 'gone-' + request['id'])):
             print(json.dumps(dict(error='Session no longer exists; refresh the menu.'))); sys.exit(1)
@@ -71,6 +72,11 @@ if arguments[:2] in (['sessions', 'menu-backend'], ['sessions', 'deletion-backen
             receipt = os.path.join(home, 'data', 'discord', 'deleted-'+request['agent']+'-'+request['id'])
             os.close(os.open(receipt, os.O_CREAT | os.O_WRONLY, 0o600))
         keep(saved)
+        if request['op'] in ('rename', 'archive', 'restore'):
+            root = os.path.join(home, 'data', 'history', request['agent'])
+            os.makedirs(root, exist_ok=True)
+            with open(os.path.join(root, '.cx-session-change'), 'w'):
+                pass
     print(json.dumps(dict(ok=True))); sys.exit()
 
 project, agent, native = arguments[0], arguments[2], arguments[6:]

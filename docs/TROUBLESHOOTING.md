@@ -132,6 +132,26 @@ checks the login and sends one short request. This can count toward your usage.
 | A deleted Claude conversation still appears in Claude | CX deletes the files when all Claude assistants have exited |
 | `History operation timed out` or `outcome unknown` | Press **f** to refresh and look at the list before you repeat the action |
 
+### Deleting a Conversation with Open Workflows
+
+Close the conversation in your terminal or Discord and resolve pending messages.
+Choose **d** in Sessions, **Delete** in Discord or `cx sessions remove ID`.
+To keep the conversation, use `cx workflows remove ID` instead. Confirm the
+listed workflows to end them directly, even after a restart. If you keep any
+work, nothing is deleted and the workflows stay ended. Check GitHub for pending
+merges or uncertain writes. CX never repeats them.
+
+If another workflow is starting a conversation, CX waits up to 15 seconds
+when previewing or confirming deletion. If startup takes longer, CX names
+the workflow. Try again after it finishes starting the conversation.
+
+If Docker or Git stops responding, check Docker and inspect the repository.
+CX removes leftover Git locks for the ended workflow’s own worktree and branch
+when you delete it. If CX names a shared lock such as `packed-refs.lock` or
+`config.lock`, wait for Git to finish and inspect any remaining lock before retrying.
+Restore damaged records from backup. After an interruption, refresh and retry
+the same row. CX checks what remains before continuing.
+
 ### Claude Reports "History Deletion Is in Progress"
 
 A deletion is running, or an earlier one was interrupted. CX already waited ten
@@ -286,6 +306,16 @@ and use `srun` or your site's method. See
 ## 📱 Discord Bot
 
 Run `cx discord status` and `cx discord logs` first.
+
+Allow about ten seconds for changes from Sessions or CX commands. If the
+menu, a channel or a workflow card stays out of date, check history in
+Sessions and restore the bot’s Discord permissions. The bot retries after
+an outage or restart. You can also tap **Refresh**. Finish pending replies,
+questions and waiting messages before expecting a channel to disappear.
+The bot keeps channels when history is hidden or unreadable.
+Running `cx discord remove PROJECT` removes that project’s channels.
+For an interrupted deletion, check the result in Sessions first. The bot
+can retry Discord cleanup without repeating the deletion on your computer.
 
 | Symptom | What to do |
 |---|---|
