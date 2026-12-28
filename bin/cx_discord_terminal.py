@@ -180,6 +180,10 @@ class Delivery:
                 return True
             if frame[1]:
                 self.stashed = True
+        if frame[1] and self.stashed and not self.pasted and screen.cursor.x == 2:
+            # The stash took the draft and CX holds the keyboard. Any text
+            # at the start is a new suggestion, which the paste replaces.
+            return True
         return frame[1] == self.stashed and self.matches(frame[0])
 
     def advance(self, bridge, now):

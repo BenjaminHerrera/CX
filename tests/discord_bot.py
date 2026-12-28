@@ -2153,6 +2153,22 @@ class Handover(Case):
         self.assertEqual(term.prompts, ['first', 'second'])
         self.assertEqual(term.draft, draft)
 
+    async def test_open_claude_suggestion_after_stash(self):
+        await self.shared_claude()
+        term = self.term
+        for number, at_start in enumerate((False, True)):
+            term.draft, term.hint, term.at_start = 'keep me', 'Run the tests', at_start
+            await self.send(f'message {number}')
+            term.tick()
+            self.assertEqual((term.draft, term.stashed), ('', 'keep me'))
+            for _ in range(4):
+                term.tick()
+            self.assertEqual(term.prompts, [f'message {i}' for i in range(number+1)])
+            self.assertEqual((term.draft, term.stashed), ('keep me', ''))
+            term.hook('Stop')
+            await self.quiet(self.bot, self.channel)
+        self.assertEqual(term.writes.count(b'\r'), 2)
+
     async def test_open_claude_busy_before_enter(self):
         await self.shared_claude()
         term = self.term
