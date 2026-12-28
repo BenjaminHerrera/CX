@@ -513,8 +513,11 @@ os.read(0, 1)
                     else:
                         file.write_text(json.dumps(dict(instance=instance)))
                         file.chmod(0o600)
-                for pending in (False, True):
-                    row['active']['nativeSpawn'] = dict(phase='implement', child=A, parentCompleted=not pending)
+                row['brief']['platform'] = 'codex'
+                for completed, waited in ((False, False), (True, False), (True, True)):
+                    pending = not waited
+                    row['active']['nativeSpawn'] = dict(phase='implement', child=A, parentCompleted=completed,
+                                                       waitObserved=waited)
                     projection = dict(row, unresolvedChild=pending)
                     del projection['active']
                     for file, data in ((root/(B+'.json'), projection), (store/'state.json', row)):

@@ -205,8 +205,8 @@ function unresolvedChild(state) {
   const spawn=state.active?.nativeSpawn;
   if(spawn?.phase!=='implement' || state.github?.intent)return false;
   if(spawn.parentCompleted){
-    // Codex can reverify history. Claude needs a durable foreground result.
-    if(state.brief.platform!=='claude')return false;
+    // Only Codex with an observed wait can reverify missing completion evidence.
+    if(state.brief.platform==='codex'&&spawn.waitObserved)return false;
     const dir=path.join(path.resolve(process.env.CX_WORKFLOW_HOME||'/cx-env/workflows'),state.id,'native-'+state.active.id);
     if(spawn.childCompleted&&(fs.existsSync(path.join(dir,'completion.json'))||
       spawn.batch&&fs.existsSync(path.join(dir,'proven.json'))))return false;

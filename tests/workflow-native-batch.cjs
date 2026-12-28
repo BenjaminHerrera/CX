@@ -225,6 +225,7 @@ function abandoned(f,window){
   const f=await recoverable(),context={head:f.state.active.head,feedback:undefined,decisions:'Accepted decision'};f.state.decisions='Accepted decision';
   f.config.boundary=randomUUID();f.config.dispatchDigest=native.digest(runtime.prompt(f.state,'dispatcher',context));f.save();
   const ids=await children(f);f.interrupt({parentCompleted:true,waitObserved:true});
+  assert(!require('../container/cx-workflow-sessions.cjs').unresolvedChild(f.state));
   const bin=path.join(root,'fake-app-server-'+randomUUID()),data=path.join(bin,'data.json'),turnIds=Object.fromEntries([f.config.coordinator,...ids].map(id=>[id,randomUUID()]));fs.mkdirSync(bin);
   fs.writeFileSync(path.join(bin,'codex'),'#!'+process.execPath+'\n'+FAKE_APP_SERVER,{mode:0o755});
   const thread=(id,parent)=>({id,parentThreadId:parent,forkedFromId:null,cwd:f.state.worktree,cliVersion:'0.180.0'});
@@ -387,7 +388,7 @@ function abandoned(f,window){
    const f=await recoverable({platform});await children(f);
    if(window==='child-stopped')for(const row of batch.starts(f.config,f.file)){const {slot,...record}=row;batch.once(batch.target(f.file,slot,'stop'),record);}
    f.interrupt({parentCompleted:window!=='child-started'});
-   if(platform==='claude')assert(require('../container/cx-workflow-sessions.cjs').unresolvedChild(f.state));
+   assert(require('../container/cx-workflow-sessions.cjs').unresolvedChild(f.state));
    await assert.rejects(f.recover(),/unresolved/);
    await f.recover('--abandon-native');assert(abandoned(f,window).slots.every(slot=>slot.consumed&&slot.started));
   }

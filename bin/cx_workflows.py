@@ -114,11 +114,14 @@ def next_command(row, status, managed=True, root=None):
         spawn = (row.get('active') or {}).get('nativeSpawn') or {}
         unresolved = row.get('unresolvedChild') is True
         if spawn.get('phase') == 'implement':
-            if not spawn.get('parentCompleted'):
-                unresolved = spawn.get('child') or spawn.get('children') or pending_intent(root, row['active'])
-            elif (row.get('brief') or {}).get('platform') == 'claude':
-                # Parent success precedes the durable foreground proof.
+            # Match reverifyCompletion. Parent success alone cannot recover a missing proof.
+            codex = (row.get('brief') or {}).get('platform') == 'codex'
+            if codex and spawn.get('parentCompleted') and spawn.get('waitObserved'):
+                unresolved = False
+            elif spawn.get('parentCompleted') and spawn.get('childCompleted'):
                 unresolved = pending_intent(root, row['active'])
+            else:
+                unresolved = spawn.get('child') or spawn.get('children') or pending_intent(root, row['active'])
         abandon = ' --abandon-native' if unresolved and not (row.get('github') or {}).get('intent') else ''
         return f"{prefix} recover {row['id']} --reconciled{abandon}"
     return None
