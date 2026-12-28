@@ -648,7 +648,6 @@ await test('only matching passes are reusable and satisfy exact-head acceptance'
   for(const change of [
    ()=>state.brief.limits={checkSeconds:60},
    ()=>state.reviewBase='a'.repeat(40),
-   ()=>state.github={snapshot:{base:'b'.repeat(40)}},
    ()=>process.env.CX_VERSION='fixture-update',
    ()=>process.env.CX_ENV_NAME='private-selection',
    ()=>process.env.LANG='private-locale'
@@ -658,6 +657,12 @@ await test('only matching passes are reusable and satisfy exact-head acceptance'
    assert.deepEqual(await run(),miss);
    assert.deepEqual(await run(),hit);
   }
+  // Another pull request can be merged between the checks and the acceptance.
+  state.implemented=true;state.github={snapshot:{base:'b'.repeat(40)}};
+  workflow.accept(state,{head},head);
+  assert.equal(state.accepted.head,head);
+  state.github.snapshot.base='c'.repeat(40);
+  assert.deepEqual(await run(),hit);
   assert.doesNotMatch(JSON.stringify(state),/private-selection|private-locale/);
   fs.writeFileSync(dirty,'');
   assert.deepEqual(await run(),miss);

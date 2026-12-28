@@ -1482,11 +1482,13 @@ function runtimeVersion() {
 
 // cx-env run also consults the persistent selection under the reduced check
 // environment. Keep only a digest, excluding per-action markers and TMPDIR.
+// The tip of the default branch does not count: it can move during a review and
+// changes nothing for this commit. Merging it makes a new commit.
 function checkDigest(state, check, head) {
   const {CX_ENV_NAME,CX_ENV_PREFIX,CX_ENV_AVAILABLE} = process.env;
   const active = fs.existsSync('/cx-env/active') ? fs.readFileSync('/cx-env/active','utf8').trim() : null;
   return createHash('sha256').update(JSON.stringify([
-    state.id, head, state.base, state.reviewBase || state.base, state.github?.snapshot?.base || state.reviewBase || state.base,
+    state.id, head, state.base, state.reviewBase || state.base,
     check.name, check.argv, checkTiming(state.brief,check).timeout, runtimeVersion(),
     CX_ENV_NAME, CX_ENV_PREFIX, CX_ENV_AVAILABLE, active, checkEnvironment()
   ])).digest('hex');
