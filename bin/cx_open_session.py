@@ -13,6 +13,7 @@ from pathlib import Path
 
 import cx_discord_questions as plugin
 import cx_discord_terminal as terminal
+import cx_discord_text as markup
 from cx_handoff import save
 from cx_conversation import ClaudeDriver, claude_step, CodexDriver, DriverError, RpcRefused, LINE_LIMIT, UUID, launches
 
@@ -349,19 +350,20 @@ class OpenClaude(Joined, ClaudeDriver):
         event = row['event']
         if event == 'UserPromptSubmit':
             self.turn = row['turn']
+            words = markup.unpaste(row['prompt'])
             mine = bool(self.pending and row.get('client') == self.pending)
             if mine:
                 # A lost Enter must not let a later computer prompt
                 # acknowledge an uncertain Discord submission.
-                prompt = row['prompt']
+                prompt = words.strip()
                 for _ in self.images:
                     prompt = re.sub(r'^\[Image #\d+\]\s*', '', prompt, count=1)
-                mine = prompt.strip() == self.expected
+                mine = prompt.split() == markup.unpaste(self.expected).split()
             if mine:
                 self.client = self.pending
                 self._cleanup()
             await self.begin()
-            await self.emit('prompt', dict(id=None, text=row['prompt'], mine=mine))
+            await self.emit('prompt', dict(id=None, text=words, mine=mine))
         elif event == 'PreToolUse':
             await self.emit('step', dict(text=claude_step(row['tool'], row['input']), agent=None))
         elif event in ('Stop', 'StopFailure', 'Interrupt') and self.active:

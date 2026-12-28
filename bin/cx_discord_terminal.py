@@ -12,7 +12,9 @@ from cx_screen import wcwidth
 
 DELIVERY_TIMEOUT = 10
 QUIET = 1  # Typing may reach the screen late. Start only after a pause.
-RULE = re.compile('─{12,}|─── ([↑↓]) (\\d+) more ─{3,}')
+# The upper rule can count hidden rows and show the name of the session.
+RULE = re.compile('(?=.{12})(?:─── ([↑↓]) (\\d+) more )?─{3,}(?: .+ ─+)?')
+GREY = 'brightblack', 'idx:240', '5f5f5f'  # Suggestions in the light themes
 
 
 class Changed(Exception):
@@ -45,6 +47,9 @@ def shortcut(home, account):
 
 
 def command(text):
+    # Claude also takes these words as commands.
+    if text.strip().lower() in ('exit', 'quit', ':q', ':q!', ':wq', ':wq!'):
+        return True
     return bool(re.search(r'[\x00-\x09\x0b-\x1f\x7f-\x9f]', text)
                 or re.match(r'^[\s\ufeff\u200b-\u200f\u2060]*[/!#&?]', text))
 
@@ -70,11 +75,13 @@ def composer(screen):
         return
     draft = '\n'.join([first[1:].strip(), *(line.rstrip() for line in lines[top+2:bottom])])
     if (screen.cursor.y, screen.cursor.x) == (top+1, 2) and not hidden:
-        # Claude dims a suggestion. The cursor can cover its first cell.
+        # Claude dims a suggestion or greys it. The cursor can cover its first cell.
         rest = [screen.buffer[y][x] for y in range(top+1, bottom) for x in range(3 if y == top+1 else 0, screen.columns)]
         rest = [cell for cell in rest if cell.data.strip()]
-        if rest and all(cell.dim for cell in rest):
+        if rest and all(cell.dim or cell.fg in GREY for cell in rest):
             draft = ''
+    if not draft.strip():
+        draft = ''  # A left-over blank line is no draft.
     if not draft and screen.cursor.x != 2:
         return
     return draft, 'draft stashed' in ' '.join(lines[max(0, top-2):top]).lower(), bottom-top-1+hidden, hidden
@@ -124,7 +131,8 @@ class Delivery:
         if self.pasted and not self.submitted:
             # Text from Discord may still stand in the input. An Enter that
             # the user typed meanwhile must not submit it with their own.
-            data = re.sub(rb'(\x1b\[200~.*?\x1b\[201~)|\r', lambda match: match[1] or b'', data, flags=re.S)
+            # Keep line breaks, which are pastes and Alt+Enter.
+            data = re.sub(rb'(\x1b\[200~.*?(?:\x1b\[201~|\Z)|\x1b\r)|\r', lambda match: match[1] or b'', data, flags=re.S)
         if data and owner is bridge.local:
             bridge.keyboard(data)
 
@@ -165,7 +173,11 @@ class Delivery:
         key = shortcut(home, request['account'])
         self.parts = [f'/cx-questions/{name}' for name in request['images']]
         if text:
-            self.parts.append(text)
+            # A backslash before Enter would start a new line.
+            self.parts.append(text + ' ' if text.endswith('\\') else text)
+        # In a theme with other colours a suggestion looks like a draft with
+        # the cursor at its start. Then the stash leaves it unchanged.
+        self.hint = draft if draft and screen.cursor.x == 2 and not stashed else None
         self.stashed = bool(draft or stashed)
         self.deadline = now + DELIVERY_TIMEOUT
         self.submitted = False
@@ -178,21 +190,30 @@ class Delivery:
         else:
             self.advance(bridge, now)
 
-    def ready(self, frame, columns):
+    def ready(self, frame, columns, start):
         """Never submit a partial paste, a failed image or another editor's text."""
-        if not frame or frame[1] != self.stashed:
+        if not frame:
             return False
-        draft, _, rows, hidden = frame
+        draft, stashed, rows, hidden = frame
+        if not self.pasted and draft and start and (stashed and self.stashed or not stashed and draft == self.hint):
+            # CX holds the keyboard, so this is a suggestion. The paste replaces it.
+            self.stashed = stashed
+            return True
+        if stashed and self.hint:
+            self.stashed = True  # The stash was drawn late.
+        if stashed != self.stashed:
+            return False
         text, images = self.request['text'], len(self.request['images'])
         if self.pasted <= images:
             # A failed image conversion leaves a slash-prefixed path.
-            return bool(re.fullmatch(r'(?:\[Image #\d+\]\s*){%d}' % self.pasted, draft))
+            return bool(re.fullmatch(r'(?:\[Image #\d+\]\s*){%d}' % self.pasted, draft.strip()))
         if hidden:
             # The images were checked before the text. Its visible end has to
             # match, and the hidden rows have to fit the rest.
             width = columns-2
             fewest = sum(max(1, -(-sum(max(0, wcwidth(char)) for char in line)//width)) for line in text.split('\n'))
             return bool(plain(draft)) and plain(text).endswith(plain(draft)) and fewest-1 <= rows <= fewest*3//2+2
+        draft = draft.strip()
         match = re.match(r'(?:\[Image #\d+\]\s*){%d}' % images, draft)
         rest = match and draft[match.end():].strip()
         return bool(rest) and (plain(rest) == plain(text) or bool(re.fullmatch(r'\[Pasted text #\d+[^\]]*\]', rest)))
@@ -219,7 +240,7 @@ class Delivery:
                         return
                 else:
                     self.checked(state)
-                    if not self.ready(frame, screen.columns):
+                    if not self.ready(frame, screen.columns, screen.cursor.x == 2):
                         return
                     if not self.parts:
                         state['submission'] = self.request['client']

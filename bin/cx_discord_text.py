@@ -9,6 +9,11 @@ LINK = re.compile(r'\[([^\]\n]+)\]\(\s*<?(https?://[^\s)>]+)>?(?:\s+(?:"[^"\n]*"
 EXTENSIONS = dict(python='py', javascript='js', typescript='ts', bash='sh', shell='sh', markdown='md', text='txt', console='txt', yaml='yml')
 
 
+def unpaste(text):
+    """Claude Code marks a collapsed paste with a tag. Keep what was written."""
+    return re.sub(r'\n*<pasted_content id="([^"<>]{1,64})">\n(.*?)\n</pasted_content id="\1">\n*', r'\n\2\n', text, flags=re.S)
+
+
 def width(text):
     return sum(2 if unicodedata.east_asian_width(c) in 'WF' else 0 if unicodedata.combining(c) else 1 for c in text)
 
