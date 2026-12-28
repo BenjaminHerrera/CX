@@ -662,7 +662,7 @@ the issue. These options limit or change that:
 | `--cli CLI`, `--account NAME` | Choose the account. Otherwise CX uses the [default](ACCOUNTS.md#selection-and-automation) |
 | `--repo OWNER/REPO` | Check that the checkout belongs to this repository |
 | `--check 'NAME=COMMAND'` | Add a local check. Repeatable |
-| `--max-rounds N` | Allow 1 to 20 implementation rounds. The default is 5 |
+| `--max-rounds N` | Allow 1 to 25 correction rounds after initial implementation. New issues default to 10 |
 | `--keep-sessions` | Keep the conversations and the checkout after success, instead of cleaning up |
 | `--owner JSON` | Set [any other setting](WORKFLOWS.md#issue-overrides), such as `'{"closeIssue":false}'` |
 | `--approve-sensitive-path PATH` | Approve one exact repository-relative path. Repeat for each file. `issue` only |

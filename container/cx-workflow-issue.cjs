@@ -34,6 +34,9 @@ function parseIssue(args, batch = false) {
     if (seen.has(token.name) || token.value === '') throw Error('Duplicate or empty option --' + token.name);
     seen.add(token.name);
   }
+  const rounds = v['max-rounds'];
+  if (rounds !== undefined && (!/^\d+$/.test(rounds) || +rounds < 1 || +rounds > 25))
+    throw Error('--max-rounds must be an integer from 1 through 25');
   if (batch) {
     if (positionals.length < 2 || positionals.length > 20 || new Set(positionals).size !== positionals.length ||
         positionals.some(n => !/^[1-9]\d*$/.test(n) || !Number.isSafeInteger(+n)))
@@ -60,7 +63,7 @@ function parseIssue(args, batch = false) {
   if (v.cli) flags.cli = v.cli;
   if (v['dry-run']) flags.dryRun = true;
   if (v['keep-sessions']) flags.cleanup = 'none';
-  if (v['max-rounds']) flags.maxRounds = /^\d+$/.test(v['max-rounds']) ? Number(v['max-rounds']) : NaN;
+  if (rounds !== undefined) flags.maxRounds = Number(rounds);
   if (v['stop-at']) {
     if (!['draft-pr', 'review', 'merge'].includes(v['stop-at'])) throw Error('Invalid stop stage');
     flags.stopAt = v['stop-at'];
@@ -556,7 +559,7 @@ function publicBrief(state) {
       ...remoteChecks,
       ...(plan.discovery?.uncertainties || [])].join(', ') || 'No named checks. Visible Actions runs must pass.'],
     ['Stop rules', (plan.dryRun ? 'Pause after posting' : plan.stopAt) + ', up to ' + plan.maxRounds +
-      ' rounds. Ask about sensitive paths, stalls or repeated CI failures.'],
+      ' correction rounds. Ask about sensitive paths, stalls or repeated CI failures.'],
     ['Overrides', overrides.join(', ') || 'None'],
   ].map(([label, value]) => {
     const line = value.replace(/\s+/g, ' ').replace(/[<>&`*_\[\]\\]/g, '\\$&');

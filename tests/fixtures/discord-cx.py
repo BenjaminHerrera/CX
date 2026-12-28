@@ -95,7 +95,16 @@ def save(identity):
 stopped = threading.Event()
 waiting = {}
 
+models = ['alpha', 'simple', 'restricted'] + [f'extra-{i}' for i in range(23)]
+levels = ['low', 'high', 'ultra', 'persistent']
+model = native[native.index('--model')+1] if '--model' in native else 'alpha'
+effort = native[native.index('--effort')+1] if '--effort' in native else 'low'
+for arg in native:
+    if arg.startswith('model_reasoning_effort='):
+        effort = json.loads(arg.partition('=')[2])
+
 def take(prompt, identity):
+    record('settings', dict(agent=agent, model=model, effort=effort))
     # Before the thread starts, so that the notes keep the order of the messages.
     record('prompts', dict(agent=agent, id=identity, prompt=prompt, project=project)); save(identity); stopped.clear()
 
@@ -146,8 +155,25 @@ if agent == 'claude':
     for line in sys.stdin:
         value = json.loads(line)
         if value['type'] == 'control_request':
-            if value['request']['subtype'] == 'interrupt': stopped.set()
-            send(dict(type='control_response', response=dict(subtype='success', request_id=value['request_id'], response={})))
+            request = value['request']
+            kind = request['subtype']
+            result = {}
+            if kind == 'interrupt': stopped.set()
+            if kind == 'initialize':
+                result = dict(models=[dict(value=name, resolvedModel='claude-'+name, displayName=name,
+                                           supportsEffort=name != 'simple', supportedEffortLevels=levels[:2]) for name in models])
+            if kind == 'get_settings':
+                result = dict(applied=dict(model=model if model.startswith('claude-') else 'claude-'+model, effort=effort))
+            if kind == 'set_model':
+                if request['model'] == 'restricted':
+                    send(dict(type='control_response', response=dict(subtype='error', request_id=value['request_id'], error='Model unavailable')))
+                    continue
+                model = 'claude-'+request['model']
+                result = dict(model=model)
+            if kind == 'apply_flag_settings':
+                effort = request['settings']['effortLevel']
+                result = None
+            send(dict(type='control_response', response=dict(subtype='success', request_id=value['request_id'], response=result)))
         elif value['type'] == 'control_response':
             item = waiting.get(value['response']['request_id'])
             if item: item[1] = value['response']['response']; item[0].set()
@@ -172,7 +198,22 @@ else:
         if method is None:
             waiting[str(value['id'])][1] = value.get('result'); waiting[str(value['id'])][0].set()
         elif method in ('thread/start', 'thread/resume'):
-            state['id'] = (value['params'].get('threadId') or str(uuid.uuid4())); send(dict(id=value['id'], result=dict(thread=dict(id=state['id']))))
+            state['id'] = value['params'].get('threadId') or str(uuid.uuid4())
+            model = value['params'].get('model', model)
+            send(dict(id=value['id'], result=dict(thread=dict(id=state['id']), model=model, reasoningEffort=effort)))
+        elif method == 'model/list':
+            second = value['params'].get('cursor') == 'second'
+            data = [dict(id=name, displayName=name, defaultReasoningEffort=None if name == 'simple' else 'low',
+                         supportedReasoningEfforts=[] if name == 'simple' else [dict(reasoningEffort=l) for l in levels])
+                    for name in (models[20:] if second else models[:20])]
+            send(dict(id=value['id'], result=dict(data=data+[dict(id='hidden', hidden=True)], nextCursor=None if second else 'second')))
+        elif method == 'thread/settings/update':
+            if value['params']['model'] == 'restricted':
+                send(dict(id=value['id'], error=dict(message='Model unavailable')))
+                continue
+            model, effort = value['params']['model'], value['params']['effort']
+            send(dict(id=value['id'], result={}))
+            send(dict(method='thread/settings/updated', params=dict(threadId=state['id'], threadSettings=dict(model=model, effort=effort))))
         elif method == 'thread/backgroundTerminals/list':
             send(dict(id=value['id'], result=dict(data=state['terminals'], nextCursor=None)))
         elif method == 'turn/start':

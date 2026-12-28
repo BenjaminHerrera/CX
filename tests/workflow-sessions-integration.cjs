@@ -120,14 +120,14 @@ await test('SIGKILL after a committed third correction preserves its unlaunched 
  for(const cli of ['codex','claude']){
  const s=state(cli);s.active=null;s.implemented=true;s.corrections=2;s.revision=4;write(s);
  const hook=path.join(temporary,'dispatch-kill.cjs');
- fs.writeFileSync(hook,`const fs=require('node:fs'),rename=fs.renameSync;fs.renameSync=function(from,to){const result=rename.call(fs,from,to);if(to===${JSON.stringify(file(s))}){const state=JSON.parse(fs.readFileSync(to));if(state.next==='implement'&&!state.active&&state.corrections===3)process.kill(process.pid,'SIGKILL');}return result;};`);
+ fs.writeFileSync(hook,`const fs=require('node:fs'),rename=fs.renameSync;fs.renameSync=function(from,to){const result=rename.call(fs,from,to);if(to===${JSON.stringify(file(s))}){const state=JSON.parse(fs.readFileSync(to));if(state.next==='implement'&&!state.active&&state.dispatch?.correction===true)process.kill(process.pid,'SIGKILL');}return result;};`);
  const before=rows().length;
  const killed=spawnSync(process.execPath,['--require',hook,path.resolve(__dirname,'../container/cx-workflow'),'run',s.id],{env:{...process.env,CX_HOOK_ACTION:'revise'},encoding:'utf8',timeout:15000,maxBuffer:256*1024});
  assert.equal(killed.signal,'SIGKILL',killed.stderr);const committed=JSON.parse(fs.readFileSync(file(s)));
- assert.equal(committed.next,'implement');assert.equal(committed.active,null);assert.equal(committed.corrections,3);assert(committed.coordinator);
+ assert.equal(committed.next,'implement');assert.equal(committed.active,null);assert.equal(committed.corrections,2);assert(committed.coordinator);
  runtime.enqueue(committed,{event:'review',deliveryId:'reserved-feedback',data:{body:'RESERVED_FEEDBACK'}});const pending=structuredClone(committed.pending),seen=[...committed.seen],dirty=path.join(repo,'reserved-dirty');fs.writeFileSync(dirty,'Keep unlaunched work');
  await runtime.main(['recover',s.id,'--reconciled']);const recovered=JSON.parse(fs.readFileSync(file(s)));
- assert.equal(recovered.next,'implement','the committed third correction must execute before another verdict');assert.equal(recovered.corrections,3);assert.equal(recovered.revision,4);assert.equal(recovered.coordinator,committed.coordinator);assert.deepEqual(recovered.pending,pending);assert.deepEqual(recovered.seen,seen);assert.equal(fs.readFileSync(dirty,'utf8'),'Keep unlaunched work');fs.unlinkSync(dirty);
+ assert.equal(recovered.next,'implement','the committed third correction must execute before another verdict');assert.equal(recovered.corrections,2);assert.equal(recovered.revision,4);assert.equal(recovered.coordinator,committed.coordinator);assert.deepEqual(recovered.pending,pending);assert.deepEqual(recovered.seen,seen);assert.equal(fs.readFileSync(dirty,'utf8'),'Keep unlaunched work');fs.unlinkSync(dirty);
  await runtime.main(['pause',s.id]);assert.equal(JSON.parse(fs.readFileSync(file(s))).status,'paused');
  process.env.CX_HOOK_ACTION='approve';try{await quiet(()=>runtime.main(['resume',s.id]));}finally{delete process.env.CX_HOOK_ACTION;}const result=JSON.parse(fs.readFileSync(file(s)));
  assert.equal(result.status,'completed');assert.equal(result.corrections,3);assert.equal(result.coordinator,committed.coordinator);assert.equal(result.dispatch,null);

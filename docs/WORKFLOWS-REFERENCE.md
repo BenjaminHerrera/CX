@@ -149,7 +149,7 @@ checks = [{name = "unit", argv = ["npm", "test"]}]
 | `stopAt` | `draft-pr`, `review`, `merge`, `complete` | `complete` |
 | `dryRun` | `true`, `false` | `false` |
 | `closeIssue` | `true`, `false` | `true` |
-| `maxRounds` | 1 to 20 | 5 |
+| `maxRounds` | 1 to 25 | 10 |
 | `checks` | List of `{name, argv}`. Not in the issue text | See [below](#how-cx-finds-tests) |
 | `requiredChecks` | List of GitHub check or status names. Only in `--owner` or the two files | Discover pull request jobs when GitHub requires no checks |
 | `docs` | `true`, `false`. Runs `node scripts/docs.mjs --check` | `true` if the script exists |
@@ -303,13 +303,18 @@ approve sensitive paths or skip gates for an owner decision. Only an authorized
 
 ### Questions and Stops
 
+The initial implementation is separate from the correction limit. Each subsequent
+implementation attempt normally counts once, even if it produces no commit. Review comments
+have their own round numbers. New reviews alone cost no correction rounds.
+Existing workflows keep their saved limits and usage when CX is upgraded.
+
 | Reason | What helps |
 |---|---|
 | The issue is unclear, or has no testable requirements | Answer it, or improve the issue and restart |
 | A [sensitive path](#sensitive-paths) changed | Review the files and approve exact paths in the brief |
-| The implementer made no new commit | Say what to implement |
+| The implementer made no new commit | Revise the brief. CX reviews the existing implementation again and sends remaining findings to the implementer |
 | Round 2 brought no new evidence | Say how to continue |
-| The round limit is reached | Raise `limits.correctionRounds` |
+| The round limit is reached | Raise `limits.correctionRounds` up to 25 or finish manually |
 | A required check failed three times in a row | Rerun it until it passes. A new brief alone does not reset the count |
 | Ten updates from the default branch | Say how to continue |
 | GitHub still reports the branch as behind after six reads | Check your branch rules |
@@ -350,6 +355,16 @@ the workflow can read.
 `/cx-env/t/ID` without the hyphens of the ID, which leaves 65 bytes for socket
 paths. CX removes it at the end.
 
+When a local check exits with a failure code on a clean, unchanged commit,
+CX retries that check once before review. A pass lets review continue without
+using a correction round. A second failure goes to review with diagnostics.
+If the worker then makes no commit and all local checks pass on that same
+commit, CX returns the correction round and requests a fresh review, even at
+the limit. If a worker commits before an interruption and the replacement
+worker makes no changes, CX reviews the unreviewed commit after recovery.
+If there is no implementation commit to review, a revised brief
+goes directly to the implementer within the remaining budget.
+
 For every runtime check, CX strips terminal controls and redacts recognized
 credentials before saving the combined output (up to 256 KiB) in a separate
 private file beside `state.json`. The status excerpt is
@@ -377,7 +392,7 @@ Set these in the `limits` object of a brief:
 | `checkSeconds` | 60 to 7200, for each test | 1800 |
 | `runSeconds` | 60 to 604800 | 43200 (12 hours) |
 | `stallSeconds` | 60 to 604800 | 900 |
-| `correctionRounds` | 1 to 20 | 5 for issues, 3 for manual workflows |
+| `correctionRounds` | 1 to 25 | 10 for new issues, 3 for manual workflows |
 
 `actionSeconds` replaces both defaults. When `runSeconds` is over, CX finishes
 the current step and pauses. `resume` starts a new interval. In a batch, each
@@ -974,7 +989,9 @@ interrupted step. CX then:
 4. Cancels earlier approvals and returns to the review. A step that was approved
    but had not started yet is kept.
 
-It never repeats a worker turn or a GitHub write, and never gives back a round.
+Recovery never repeats a worker turn or a GitHub write. A correction counts
+unless CX can confirm that the worker never started. A consumed native intent
+with an unknown outcome still counts.
 On your computer, a single workflow then continues by itself, unless it was
 paused or cancelled. Inside CX, use `cx-workflow run ID`. For an issue in a
 batch, resume the batch.

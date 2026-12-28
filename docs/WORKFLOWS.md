@@ -347,7 +347,7 @@ Two questions need more than an answer:
 | Option | Effect |
 |---|---|
 | `--check 'NAME=COMMAND'` | Add a local test. Repeatable |
-| `--max-rounds N` | Allow 1 to 20 implementation rounds. The default is 5 |
+| `--max-rounds N` | Allow 1 to 25 correction rounds after initial implementation. New issues default to 10 |
 | `--keep-sessions` | Keep the conversations and the worktree after success |
 | `--owner JSON` | Set anything else, such as `'{"closeIssue":false}'` |
 
@@ -511,7 +511,7 @@ If a cancelled workflow still shows `needs-recovery`, recover it once.
 | One run, before it pauses | 12 hours |
 | One implementation turn / one review turn | 15 minutes / 10 minutes |
 | One local test | 30 minutes |
-| Implementation rounds | 5 |
+| Correction rounds | 10 for new issues, 3 for manual briefs |
 | Updates of a PR after the default branch moved | 10 |
 | Notice when nothing moves | After 15 minutes |
 

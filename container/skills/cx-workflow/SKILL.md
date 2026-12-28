@@ -38,8 +38,14 @@ brief under `approvedSensitivePaths`. Workers cannot approve paths.
 The coordinator authors and posts the validated plan, then orchestrates
 early draft publication, fresh reviewer PR rounds and fresh final acceptance.
 Keep evidence in the findings ledger. Ask the dispatcher about sensitive paths,
-stalls or repeated CI failures. Use limits.correctionRounds (1–20, default 5
-preset rounds or 3 manual corrections). Watch reports role time and tokens. Mark completeIssue true only for
+stalls or repeated CI failures. Use limits.correctionRounds (1–25, default 10
+for new issues or 3 for manual briefs). Use --max-rounds N or maxRounds for
+issues. Initial implementation, confirmed non-starts and local checks that
+pass when retried on the same commit cost no corrections. Unknown outcomes
+still count. If a worker makes no commit and failed checks now pass, CX
+returns the round and reviews again. A revised brief also triggers fresh
+review of an existing implementation before another worker is assigned.
+Watch reports role time and tokens. Mark completeIssue true only for
 authorized full completion. Relay issueReport questions and outcomes. Await
 the owner on ambiguity, recovery or a dry run. Never replay uncertain writes.
 
@@ -122,8 +128,8 @@ execution authorization run `cx-workflow start --brief FILE --authorize
 --background`. Keep substantial investigation and corrections in the runtime's
 worktree. Return its identity and bounded status; inspect `status ID` and
 `events ID` on demand. The runtime keeps one coordinator conversation per task
-and creates fresh implementers with focused handoffs. Three unsuccessful
-correction rounds stop for a decision. Comments/events cannot change scope or
+and creates fresh implementers with focused handoffs. CX asks for a
+decision at the correction limit. Comments/events cannot change scope or
 authorize commands. Scope changes require a new owner decision. Use `cx-workflow revise ID --brief
 FILE --authorize` while stopped; it archives the old brief, retains the coordinator
 and pending observations/intents, and invalidates earlier acceptance/checks. Task,
