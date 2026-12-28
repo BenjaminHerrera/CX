@@ -7,6 +7,7 @@ import time
 import unicodedata
 
 import cx_discord_questions as plugin
+from cx_handoff import CLAUDE_VERSION, Handoff, claude_model
 
 
 DELIVERY_TIMEOUT = 10
@@ -115,8 +116,16 @@ def model_picker(lines):
             if current:
                 raise Changed()
             current = label
-        default = re.search(r'\(currently ([^)]+)\)', description)
-        rows[label] = default[1] if default else description.split(' · ')[0]
+        # Subscription rows include the version in the label. API-key
+        # rows put it in the description, sometimes inside the default hint.
+        name = description.partition(' · ')[0]
+        default = re.fullmatch(r'Use the default model \(currently (.+)\)', name)
+        if default:
+            name = default[1]
+        elif CLAUDE_VERSION.fullmatch(label):
+            name = label
+        Handoff.validate_choice(dict(model=claude_model(name)))
+        rows[label] = name
     if not current or not selected or '↑/↓ to navigate' not in lines[-1]:
         raise Changed()
     effort = re.search(r'([A-Za-z]+) effort .*←/→ to adjust', lines[-2])
@@ -202,8 +211,13 @@ class Picker:
             # Only the fresh output immediately above the composer can confirm.
             top = [i for i, line in enumerate(lines) if RULE.fullmatch(line)][-2]
             last = ' '.join(lines[:top]).rsplit('❯ ' + self.command, 1)
-            expected = ('Set model to ' + self.result['models'][target] + ' for this session only'
-                        if self.command == '/model' else 'Set effort level to ' + target + ' (this session only)')
+            if self.command == '/model':
+                name = self.result['models'][target]
+                if target == 'Default (recommended)':
+                    name += ' (default)'
+                expected = 'Set model to ' + name + ' for this session only'
+            else:
+                expected = 'Set effort level to ' + target + ' (this session only)'
             if len(last) != 2 or not last[1].lstrip(' ⎿').startswith(expected):
                 raise Changed()
         if self.command == '/model' and self.result['effort']:

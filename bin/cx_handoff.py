@@ -174,19 +174,26 @@ def claude_choice(data):
     content = data['message'].get('content')
     if not isinstance(content, str) or len(content) > 500:
         return
-    match = re.fullmatch(r'<local-command-stdout>Set model to `([^\n`]+)`(?: for this session only)?'
+    match = re.fullmatch(r'<local-command-stdout>Set model to `([^\n`]+)`'
+                         r'(?: for this session only| and saved as your default for new sessions)?'
                          r'(?: with `([a-z]+)` effort)?</local-command-stdout>', content)
     if match:
         data.update(model=claude_model(match[1]), effort=match[2])
-    match = re.fullmatch(r'<local-command-stdout>Set effort level to `?([a-z]+)`?(?: \(this session only\))?(?:: [^<]*)?</local-command-stdout>', content)
+    match = re.fullmatch(r'<local-command-stdout>Set effort level to `?([a-z]+)`?'
+                         r'(?: \((?:this session only|saved as your default for new sessions)\))?'
+                         r'(?:: [^<]*)?</local-command-stdout>', content)
     if match:
         data['effort'] = match[1]
 
 
+CLAUDE_VERSION = re.compile(r'([A-Za-z]+) (\d+\.\d+)( \(1M context\))?(?: \(default\))?')
+
+
 def claude_model(label):
-    version = re.fullmatch(r'([A-Za-z]+) (\d+\.\d+)', label)
+    version = CLAUDE_VERSION.fullmatch(label)
     if version:
-        return 'claude-' + version[1].lower() + '-' + version[2].replace('.', '-')
+        model = 'claude-' + version[1].lower() + '-' + version[2].replace('.', '-')
+        return model + '[1m]' if version[3] else model
     return label
 
 
@@ -251,8 +258,10 @@ def history(home, agent, identity, *, provider_only=False, choice=None):
                 if agent == 'claude':
                     claude_choice(data)
                 model = data.get('model')
-                if isinstance(model, str) and re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9._-]{0,99}', model):
-                    result['--model'] = model
+                if isinstance(model, str):
+                    base = model.removesuffix('[1m]') if agent == 'claude' else model
+                    if re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9._-]{0,99}', base):
+                        result['--model'] = model
                 effort = data.get('effort', data.get('effortLevel'))
                 if effort in ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'):
                     result['--effort'] = effort

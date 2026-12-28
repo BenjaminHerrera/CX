@@ -2155,15 +2155,27 @@ class ClaudeTerminal:
 class ClaudePicker(ClaudeTerminal):
     """Use the selected and current markers, the slider and the session-only key."""
     model, effort = 'Opus', 'high'
+    default = 'Default (recommended)'
+    rows = {default: 'Use the default model (currently Opus 5.6) · $4/$20 per Mtok',
+            'Opus': 'Opus 5.6 · For complex work and everyday tasks · $4/$20 per Mtok',
+            'Fable': 'Fable 5.2 · For your toughest challenges'}
+    team = {default: 'Opus 5.6 · For complex work and everyday tasks',
+            'Opus 5.6': 'For complex work and everyday tasks',
+            'Fable 5.2': 'For your toughest challenges',
+            'Sonnet 5.6': 'Most efficient for simpler tasks',
+            'Haiku 5.5': 'Fastest for quick answers',
+            'Opus 5.6 (1M context)': 'For long conversations'}
     picker = output = ''
     broken = False
 
     def pane(self, owner):
         if self.picker == '/model':
             lines = ['Select model', 'Your pick is the default for new sessions.']
-            for i, name in enumerate(('Opus', 'Fable')):
+            for i, (name, description) in enumerate(self.rows.items()):
                 lines.append(('❯ ' if name == self.selected else '  ') + str(i+1) + '. ' + name +
-                             (' ✔' if self.model == name else '') + '  ' + name + ' 5.2 · Description')
+                             (' ✔' if self.model == name else '') + '  ' + description)
+            if self.rows is self.team:
+                lines.append('  ▸   More models')
             lines += ['◉ ' + self.effort + ' effort ←/→ to adjust',
                       '↑/↓ to navigate · s to use this session only · enter to save · esc to cancel']
         elif self.picker:
@@ -2178,7 +2190,7 @@ class ClaudePicker(ClaudeTerminal):
             return view
         if self.broken:
             lines[-1] = 'enter to save · esc to cancel'
-        view = screen.Pane(90, 24, lambda data: None)
+        view = screen.Pane(120, 24, lambda data: None)
         view.feed('\r\n'.join(lines).encode())
         return view
 
@@ -2193,8 +2205,9 @@ class ClaudePicker(ClaudeTerminal):
             assert self.draft in ('/model', '/effort') and not self.picker
             self.picker = self.draft
             self.selected = self.model if self.picker == '/model' else self.effort
-        elif data == b'\x1b[B':
-            self.selected = 'Fable'
+        elif data in (b'\x1b[B', b'\x1b[A'):
+            names = list(self.rows)
+            self.selected = names[names.index(self.selected) + (1 if data == b'\x1b[B' else -1)]
         elif data == b'\x1b[D':
             self.selected = 'low'
         else:
@@ -2204,7 +2217,8 @@ class ClaudePicker(ClaudeTerminal):
                 assert not self.broken
                 if self.picker == '/model':
                     self.model = self.selected
-                    self.output = '❯ /model ⎿ Set model to Fable 5.2 for this session only'
+                    name = {self.default: 'Opus 5.6 (default)', 'Fable': 'Fable 5.2'}.get(self.model, self.model)
+                    self.output = f'❯ /model ⎿ Set model to {name} for this session only'
                 else:
                     self.effort = self.selected
                     self.output = '❯ /effort ⎿ Set effort level to low (this session only)'
@@ -2885,13 +2899,27 @@ class Handover(Case):
 
         card = await select()
         self.assertIn('Opus', card['content'])
-        self.assertEqual(len(card['components'][0]['components'][0]['options']), 2)
-        card = await select(card, 0, 1)
+        self.assertEqual(len(card['components'][0]['components'][0]['options']), 3)
+        card = await select(card, 0, 2)
         self.assertIn('Fable', card['content'])
+        card = await select(card, 0, 0)
+        self.assertIn('Accepted', card['content'])
+        self.assertEqual(self.talk.handoff().choice()['model'], 'claude-opus-5-6')
+        term.rows = term.team
+        card = await select()
+        self.assertEqual(len(card['components'][0]['components'][0]['options']), len(term.team))
+        for index, model in [(2, 'claude-fable-5-2'), (5, 'claude-opus-5-6[1m]')]:
+            card = await select(card, 0, index)
+            self.assertIn('Accepted', card['content'])
+            self.assertEqual(self.talk.handoff().choice()['model'], model)
         card = await select(card, 1, 0)
         self.assertIn('low', card['content'])
         self.assertEqual(self.talk.handoff().choice()['effort'], 'low')
         self.assertTrue(self.talk.joined)
+        term.rows = {**term.team, 'Other': 'An unrecognized model description'}
+        self.assertIn('computer', (await select())['content'])
+        self.assertEqual(term.writes[-1], b'\x1b')
+        term.rows = term.team
         term.broken = True
         self.assertIn('computer', (await select())['content'])
         self.assertEqual(term.writes[-1], b'\x1b')
@@ -2902,7 +2930,23 @@ class Handover(Case):
         term.hook('UserPromptSubmit', prompt='active')
         self.assertIn('computer', (await select())['content'])
         self.assertEqual(len(term.writes), writes)
-        self.assertEqual(term.writes.count(b's'), 2)
+        self.assertEqual(term.writes.count(b's'), 5)
+
+    async def test_model_local_confirmations(self):
+        (self.data / 'conversations').mkdir(exist_ok=True)
+        path = self.native_start('claude', self.ONE, '/workspace')
+        session = handoff.Handoff(self.data, 'claude', self.ONE, str(self.project), 'work')
+        session.remember_model('claude-fable-5-2', 'high')
+        for output, model, effort in [
+                ('Set model to `Opus 5.6 (default)` for this session only', 'claude-opus-5-6', 'high'),
+                ('Set model to `Opus 5.6 (1M context)` for this session only', 'claude-opus-5-6[1m]', 'high'),
+                ('Set model to `Haiku 5.5` and saved as your default for new sessions', 'claude-haiku-5-5', 'high'),
+                ('Set effort level to low (saved as your default for new sessions): Quick', 'claude-haiku-5-5', 'low')]:
+            with path.open('a') as stream:
+                print(json.dumps(dict(sessionId=self.ONE, type='user', rowSource='local',
+                                      message=dict(content=f'<local-command-stdout>{output}</local-command-stdout>'))), file=stream)
+            flags = handoff.history(self.data, 'claude', self.ONE, choice=session.choice())
+            self.assertEqual((flags['--model'], flags['--effort']), (model, effort))
 
     async def test_model_restart_and_newer_native_settings(self):
         bot = await self.begin()
