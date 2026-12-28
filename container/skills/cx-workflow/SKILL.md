@@ -42,7 +42,9 @@ stalls or repeated CI failures. Use limits.correctionRounds (1–25, default 10
 for new issues or 3 for manual briefs). Use --max-rounds N or maxRounds for
 issues. Initial implementation, confirmed non-starts and local checks that
 pass when retried on the same commit cost no corrections. Unknown outcomes
-still count. Revise the brief to continue after a worker made no commit.
+still count. If a worker makes no commit and failed checks now pass, CX
+returns the round and reviews again. A revised brief also triggers fresh
+review of an existing implementation before another worker is assigned.
 Watch reports role time and tokens. Mark completeIssue true only for
 authorized full completion. Relay issueReport questions and outcomes. Await
 the owner on ambiguity, recovery or a dry run. Never replay uncertain writes.

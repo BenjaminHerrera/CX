@@ -1611,6 +1611,18 @@ function changeRisk(state, head) {
 async function reviewIssue(state, backend, head, signal, turn = native) {
   const p = state.preset;
   const decision = (action, summary, feedback = '', fallback) => ({head, action, summary, feedback, [cxReason]:{fallback}});
+  // A completed worker may have had nothing to fix. Compare against the
+  // review that requested it, not a failed first try from the current action.
+  if (head === p.roundStartHead && head !== (state.reviewBase || state.base) && p.review?.head === head) {
+    const failed = p.review.failedChecks ?? state.lastFailures?.filter(row => row.head === head).map(row => row.name);
+    const recovered = failed?.length && state.checks.every(row => row.head === head && row.code === 0) &&
+      failed.every(name => state.checks.some(row => row.name === name));
+    if (recovered || p.review.revision !== state.revision) {
+      if (recovered && state.corrections > 0) state.corrections--;
+      // Consume the exception once, including across CI waits and recovery.
+      delete p.roundStartHead;
+    }
+  }
   if (head === (state.reviewBase || state.base) || head === p.roundStartHead) {
     if (state.corrections >= correctionLimit(state)) return decision('blocked',limitMessage(state),state.feedback);
     if (p.retryImplementation && head === p.roundStartHead)
@@ -1659,7 +1671,8 @@ async function reviewIssue(state, backend, head, signal, turn = native) {
   save(state);
   if (review.head !== head) throw Error('Review round HEAD changed');
   await backend.postReview(state,review);
-  if (review.blocked || failures.length || state.checks.some(row => row.code !== 0))
+  review.failedChecks = state.checks.filter(row => row.code !== 0).map(row => row.name);
+  if (review.blocked || failures.length || review.failedChecks.length)
     return decision('revise','Resolve findings and check failures',
       review.body + '\n' + JSON.stringify({checks:checkSummary(state.checks), failedCI:failures}));
   if (!ci.successful) return decision('wait','Waiting for exact-head CI');

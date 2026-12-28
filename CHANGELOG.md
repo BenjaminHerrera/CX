@@ -8,8 +8,9 @@
 
 New issue workflows allow 10 correction rounds by default, manual briefs allow
 3, and both accept up to 25. CX retries a failed local check once on an unchanged
-commit, excludes confirmed non-starts and sends revised work back to the
-implementer after a round without a commit.
+commit and excludes confirmed non-starts. After a worker makes no commit,
+CX reviews the existing implementation again if the brief changes or failed
+checks pass. Passing checks also return that round to the budget.
 
 <a id="260"></a>
 

@@ -304,7 +304,7 @@ approve sensitive paths or skip gates for an owner decision. Only an authorized
 ### Questions and Stops
 
 The initial implementation is separate from the correction limit. Each subsequent
-implementation attempt counts once, even if it produces no commit. Review comments
+implementation attempt normally counts once, even if it produces no commit. Review comments
 have their own round numbers. New reviews alone cost no correction rounds.
 Existing workflows keep their saved limits and usage when CX is upgraded.
 
@@ -312,7 +312,7 @@ Existing workflows keep their saved limits and usage when CX is upgraded.
 |---|---|
 | The issue is unclear, or has no testable requirements | Answer it, or improve the issue and restart |
 | A [sensitive path](#sensitive-paths) changed | Review the files and approve exact paths in the brief |
-| The implementer made no new commit | Revise the brief to send the outstanding work back to the implementer |
+| The implementer made no new commit | Revise the brief. CX reviews the existing implementation again and sends remaining findings to the implementer |
 | Round 2 brought no new evidence | Say how to continue |
 | The round limit is reached | Raise `limits.correctionRounds` up to 25 or finish manually |
 | A required check failed three times in a row | Rerun it until it passes. A new brief alone does not reset the count |
@@ -358,6 +358,10 @@ paths. CX removes it at the end.
 When a local check exits with a failure code on a clean, unchanged commit,
 CX retries that check once before review. A pass lets review continue without
 using a correction round. A second failure goes to review with diagnostics.
+If the worker then makes no commit and all local checks pass on that same
+commit, CX returns the correction round and requests a fresh review, even at
+the limit. If there is no implementation commit to review, a revised brief
+goes directly to the implementer within the remaining budget.
 
 For every runtime check, CX strips terminal controls and redacts recognized
 credentials before saving the combined output (up to 256 KiB) in a separate
