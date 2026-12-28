@@ -20,10 +20,12 @@ const head=git(['rev-parse','HEAD']);
 const bin=path.join(temp,'bin');fs.mkdirSync(bin);
 fs.writeFileSync(path.join(bin,'codex'),`#!/usr/bin/env node
 const fs=require('node:fs'),cp=require('node:child_process'),path=require('node:path');
+const claude=path.basename(process.argv[1])==='claude';
 if(process.argv.includes('--version')){console.log('codex-cli fixture');process.exit();}
-if(process.argv.includes('--help')){console.log('--json resume');process.exit();}
+if(process.argv.includes('--help')){console.log('--json resume --print --output-format --resume --session-id');process.exit();}
 let input='';process.stdin.on('data',x=>input+=x);process.stdin.on('end',()=>{
- const role=input.includes('role coordinator.')?'coordinator':'implementer';
+ const role=input.includes('Fresh reviewer.')?'reviewer':input.includes('Fresh coordinator acceptance.')?'acceptance':
+  input.includes('role coordinator.')?'coordinator':'implementer';
  fs.appendFileSync(process.env.CX_FIXTURE_INPUT,JSON.stringify({role,workflowId:process.env.CX_WORKFLOW_ID,service:[process.env.CX_WORKFLOW_SHUTDOWN_ID,process.env.CX_WORKFLOW_SERVICE_INSTANCE,process.env.CX_WORKFLOW_HOST_SOCKET],tmpdir:process.env.TMPDIR,args:process.argv.slice(2),input,account:process.env.CX_ACCOUNT,auth:process.env.CX_AUTH_MODE,platform:process.env.CX_AGENT,nativeHome:process.env.CODEX_HOME})+'\\n');
  if(process.env.CX_FIXTURE_MODE==='descendant' && role==='implementer'){require('node:child_process').spawn(process.execPath,['-e',"process.on('SIGTERM',()=>{});require('node:fs').writeFileSync(process.env.CX_FIXTURE_DESCENDANT,String(process.pid));setInterval(()=>{},1000)"],{stdio:'ignore'});setInterval(()=>{},1000);return;}
  if(process.env.CX_FIXTURE_MODE==='checks' && role==='implementer'){
@@ -36,6 +38,11 @@ let input='';process.stdin.on('data',x=>input+=x);process.stdin.on('end',()=>{
  }
  if(process.env.CX_FIXTURE_MODE==='sleep' && role==='implementer'){setInterval(()=>{},1000);return;}
  if(process.env.CX_FIXTURE_MODE==='fail' && role==='implementer')process.exit(1);
+ if(process.env.CX_FIXTURE_MODE==='interrupted-correction' && role==='implementer'){
+  fs.appendFileSync('README','correction');
+  cp.execFileSync('git',['-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qam','Correct output']);
+  process.exit(1);
+ }
  // A worker that answers SIGTERM with a well-formed result and exit 0.
  if(process.env.CX_FIXTURE_MODE==='graceful' && role==='implementer'){fs.writeFileSync(path.join(process.cwd(),'graceful.txt'),'partial');console.log(JSON.stringify({type:'thread.started',thread_id:require('node:crypto').randomUUID()}));process.on('SIGTERM',()=>{console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'Stopped cleanly'}}));process.exit(0);});setInterval(()=>{},1000);return;}
  if(process.env.CX_FIXTURE_MODE==='write' && role==='implementer')fs.writeFileSync(path.join(process.cwd(),'default writer.txt'),'Default writer\\n');
@@ -43,6 +50,15 @@ let input='';process.stdin.on('data',x=>input+=x);process.stdin.on('end',()=>{
  if(['limit','auth'].includes(process.env.CX_FIXTURE_MODE) && role==='coordinator'){fs.writeFileSync(process.env.CX_FIXTURE_COUNT,String(Number(fs.existsSync(process.env.CX_FIXTURE_COUNT)?fs.readFileSync(process.env.CX_FIXTURE_COUNT):0)+1));console.log(JSON.stringify({type:'turn.started'}));console.log(JSON.stringify({type:'turn.failed',error:{message:process.env.CX_FIXTURE_MODE==='limit'?'You\u2019ve hit your usage limit. Upgrade to Pro or try again later. token=sk-SECRETSECRET1234':'unexpected status 401 Unauthorized: Incorrect API key provided'}}));process.exit(1);}
  const head=cp.execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim();
  let text='Implemented no-op fixture at '+head+(process.env.CX_FIXTURE_MODE==='leak'?' '+process.env.CX_FIXTURE_LEAK:'');
+ if(role==='reviewer'){
+  const findings=process.env.CX_FIXTURE_MODE==='interrupted-correction' && fs.readFileSync('README','utf8').endsWith('correction')?
+   [{id:'F1',status:'fixed-with-evidence',kind:'passing-test',evidence:'Corrected output'}]:
+   ['flaky','interrupted'].includes(process.env.CX_FIXTURE_MODE)?[]:input.includes('Treat as a note')?
+   [{id:'F1',status:'withdrawn',kind:'withdrawal',evidence:'Owner clarification'}]:
+   [{id:'F1',status:'open',kind:'wrong-output',evidence:'Missing output'}];
+  text=JSON.stringify({head,summary:'Fixture review',notes:[],findings});
+ }
+ if(role==='acceptance')text=JSON.stringify({head,action:'approve',summary:'Accepted',feedback:''});
  if(role==='coordinator'){
  const countFile=path.join(process.cwd(),'.git-fixture-review');
  const count=Number(fs.existsSync(process.env.CX_FIXTURE_COUNT)?fs.readFileSync(process.env.CX_FIXTURE_COUNT):0);
@@ -52,10 +68,16 @@ let input='';process.stdin.on('data',x=>input+=x);process.stdin.on('end',()=>{
  const leak=process.env.CX_FIXTURE_MODE==='leak'?' '+process.env.CX_FIXTURE_LEAK:'';
  text=JSON.stringify({action,head,summary:leak?'Fixture verdict'+leak:action==='blocked'?'Scope change needs an owner decision: also refactor the parser':'Fixture verdict',feedback:leak?'Feedback'+leak:action==='blocked'?'Unresolved: widen scope to the parser refactor?':'Stay in accepted scope'});
  }
+ if(claude){
+  const option=process.argv.includes('--resume')?'--resume':'--session-id';
+  console.log(JSON.stringify({session_id:process.argv[process.argv.indexOf(option)+1],result:text}));
+  return;
+ }
  console.log(JSON.stringify({type:'thread.started',thread_id:process.argv.includes('resume')?process.argv[process.argv.indexOf('resume')+1]:require('node:crypto').randomUUID()}));
  console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text}}));
 });
 `,{mode:0o755});
+fs.symlinkSync('codex',path.join(bin,'claude'));
 process.env.PATH=bin+path.delimiter+process.env.PATH;
 process.env.CX_FIXTURE_INPUT=path.join(temp,'inputs');process.env.CX_FIXTURE_COUNT=path.join(temp,'count');
 const baseBrief={task:'local-task',objective:'Fixture',repository:repo,base:head,platform:'codex',scope:['No-op'],exclusions:[],constraints:[],acceptance:['Reviewed no-op'],decisions:['PROJECT_DECISION'],actions:['implement','check'],checks:[{name:'node',argv:[process.execPath,'-e','process.exit(0)']}]};
@@ -246,6 +268,174 @@ await test('all three correction rounds run, fourth verdict escalates',async()=>
  const inputs=fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8').trim().split('\n').map(JSON.parse);
  assert.equal(inputs.filter(x=>x.role==='implementer').length,4);
 });
+for(const platform of ['codex','claude']){
+ await test(platform+' retries one failed check on unchanged HEAD without charging a correction',async()=>{
+  reset();
+  const marker=path.join(temp,randomUUID());
+  const script="const fs=require('node:fs');fs.appendFileSync(process.argv[1],'x');if(fs.statSync(process.argv[1]).size===1)process.exit(1)";
+  const state=fixture({...baseBrief,platform,checks:[{name:'probe',argv:[process.execPath,'-e',script,marker]},...baseBrief.checks]});
+  const result=await workflow.run(state.id);
+  assert.equal(result.status,'completed',result.error);
+  assert.equal(result.corrections,0);
+  assert.equal(fs.readFileSync(marker,'utf8'),'xx');
+  assert.deepEqual(result.checks.map(row=>row.code),[0,0]);
+  assert.equal(result.lastFailures[0].head,result.accepted.head);
+  assert.equal(new Set([...result.lastFailures,...result.checks].map(row=>row.outputFile)).size,3);
+ });
+ await test(platform+' refunds a manual no-op correction once when checks recover at the limit',async()=>{
+  reset('corrections');
+  const marker=path.join(temp,randomUUID());
+  const script="const fs=require('node:fs');fs.appendFileSync(process.argv[1],'x');if(fs.statSync(process.argv[1]).size<=2)process.exit(1)";
+  const state=fixture({...baseBrief,platform,limits:{correctionRounds:1},
+   checks:[{name:'probe',argv:[process.execPath,'-e',script,marker]}]});
+  const result=await workflow.run(state.id);
+  assert.equal(result.status,'blocked',result.error);
+  assert.match(result.error,/1 used, limit 1/);
+  assert.equal(result.corrections,1);
+  // Initial worker, refunded no-op, then a real correction request on green checks.
+  const inputs=fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8').trim().split('\n').map(JSON.parse);
+  assert.equal(inputs.filter(row=>row.role==='implementer').length,3);
+  assert.equal(fs.readFileSync(marker,'utf8'),'xxxx');
+  assert.equal(result.currentHead,head);
+ });
+ await test(platform+' retains 2.6.0 usage and bounds persistent failures at the stored limit',async()=>{
+  for(const limit of [5,25]){
+   reset('corrections');
+   const state=fixture({...baseBrief,platform,limits:{correctionRounds:limit},checks:[{name:'fails',argv:['false']}]});
+   Object.assign(state,{implemented:true,corrections:limit-1,coordinator:randomUUID(),next:'implement'});
+   // A 2.6.0 reservation has already charged its worker.
+   state.dispatch={head,reviewAction:randomUUID(),coordinator:state.coordinator,revision:1,corrections:state.corrections};
+   fs.writeFileSync(path.join(storage,state.id,'state.json'),JSON.stringify(state));
+   const result=await workflow.run(state.id);
+   assert.equal(result.status,'blocked',result.error);
+   assert.equal(result.corrections,limit);
+   assert(result.error.includes(limit+' used, limit '+limit));
+   if(limit===25)assert.doesNotMatch(result.error,/higher|increase|raise|revise/i);
+   else assert.match(result.error,/limits.correctionRounds/);
+   assert.equal(fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8').trim().split('\n').map(JSON.parse).filter(row=>row.role==='implementer').length,2);
+  }
+ });
+ await test(platform+' reviews interrupted commits, recovered checks and revised findings',async()=>{
+  // Keep real checks, worker turns and revision routing, with a local stand-in for GitHub.
+  const github=require('../container/cx-workflow-github.cjs'),original=github.createBackend;
+  const modulePath=require.resolve('../container/cx-workflow'),cached=require.cache[modulePath];
+  let runtime;
+  try{
+   github.createBackend=()=>({initialize(){},reconcile(){},reconcileIntent:()=>true,feedback(){},postReview(){},
+    publishRound:()=>({checks:{required:[],successful:true}}),
+    advance:(state,decision,{localAccept})=>localAccept(state,decision,decision.head)});
+   delete require.cache[modulePath];runtime=require(modulePath);
+  }finally{github.createBackend=original;require.cache[modulePath]=cached;}
+  for(const mode of ['interrupted','interrupted-correction','flaky','settled','open']){
+   reset(mode);
+   const marker=path.join(temp,randomUUID());
+   const script="const fs=require('node:fs');fs.appendFileSync(process.argv[1],'x');if(fs.statSync(process.argv[1]).size<=2)process.exit(1)";
+   const state=fixture({...baseBrief,platform,limits:{correctionRounds:mode==='flaky'?1:2},
+    checks:mode==='flaky'?[{name:'probe',argv:[process.execPath,'-e',script,marker]}]:baseBrief.checks,
+    github:{repository:'owner/repo',branch:'feature/task',pr:7,requiredChecks:[]},watch:['file','--path',path.join(repo,'README')]});
+   const dir=path.join(storage,state.id),file=path.join(dir,'state.json');
+   git(['clone','-q',repo,path.join(dir,'worktree')]);
+   state.worktree=path.join(dir,'worktree');
+   fs.appendFileSync(path.join(state.worktree,'README'),'implementation');
+   git(['-C',state.worktree,'-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qam','Implement']);
+   const implementation=git(['-C',state.worktree,'rev-parse','HEAD']);
+   Object.assign(state,{implemented:true,currentHead:implementation,coordinator:randomUUID(),github:{pr:7,writes:[]},
+    preset:{posted:true,plan:{sources:{}},rounds:1,roundStartHead:head}});
+   if(mode==='interrupted'){
+    // The worker committed before interruption, but never recorded a result.
+    Object.assign(state,{status:'needs-recovery',implemented:false,currentHead:head,next:'implement',
+     active:{id:randomUUID(),phase:'implement',head,workerLaunched:true},preset:{posted:true,plan:{sources:{}},rounds:0}});
+   }
+   fs.writeFileSync(path.join(dir,'issue.json'),'{}');
+   fs.writeFileSync(file,JSON.stringify(state));
+   if(mode==='interrupted')await runtime.main(['recover',state.id,'--reconciled']);
+   let result=await runtime.run(state.id);
+   if(mode==='interrupted'){
+    const turns=fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8').trim().split('\n').map(JSON.parse);
+    assert.deepEqual(turns.map(row=>row.role),['coordinator','implementer','reviewer','acceptance'],result.error || result.decisions);
+    assert.equal(result.accepted.head,implementation);
+    assert.equal(result.corrections,0);
+    continue;
+   }
+   if(mode==='interrupted-correction'){
+    assert.equal(result.status,'needs-recovery',result.error);
+    const corrected=git(['-C',state.worktree,'rev-parse','HEAD']);
+    assert.notEqual(corrected,implementation);
+    assert.equal(result.preset.review.head,implementation);
+    await runtime.main(['recover',state.id,'--reconciled']);
+    result=await runtime.run(state.id);
+    const turns=fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8').trim().split('\n').map(JSON.parse);
+    assert.deepEqual(turns.map(row=>row.role),['reviewer','implementer','reviewer','acceptance'],result.error);
+    assert.equal(result.preset.review.head,corrected);
+    assert.equal(result.accepted.head,corrected);
+    assert.equal(result.corrections,1);
+    continue;
+   }
+   if(mode==='flaky'){
+    assert.equal(fs.readFileSync(marker,'utf8'),'xxx');
+    assert.equal(result.corrections,0);
+   }else{
+    assert.equal(result.status,'blocked',result.error);
+    assert.match(result.decisions,/no new commit/);
+    const brief=path.join(dir,'updated.json'),log=console.log;
+    fs.writeFileSync(brief,JSON.stringify({...state.brief,objective:mode==='settled'?'Treat as a note':'Still fix the output'}));
+    try{
+     console.log=()=>{};
+     await runtime.main(['revise',state.id,'--brief',brief,'--authorize']);
+     await runtime.main(['resume',state.id]);
+    }finally{console.log=log;}
+    result=JSON.parse(fs.readFileSync(file));
+    assert.equal(result.corrections,mode==='open'?2:1);
+   }
+   const turns=fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8').trim().split('\n').map(JSON.parse);
+   assert.deepEqual(turns.map(row=>row.role),['reviewer','implementer','reviewer',mode==='open'?'implementer':'acceptance'],result.error);
+   if(mode==='open'){
+    assert.match(turns.at(-1).input,/Still fix the output/);
+    assert.equal(result.status,'blocked');
+    assert.match(result.decisions,/2 used, limit 2/);
+   }else assert.equal(result.accepted.head,implementation);
+  }
+ });
+ await test(platform+' revises an empty 2.6.0 issue round without losing its preset limit',async()=>{
+  reset();
+  const state=fixture({...baseBrief,platform}),file=path.join(storage,state.id,'state.json');
+  Object.assign(state,{implemented:true,currentHead:head,status:'blocked',coordinator:randomUUID(),corrections:4,
+   preset:{posted:true,plan:{maxRounds:5},rounds:5,roundStartHead:head}});
+  fs.writeFileSync(file,JSON.stringify(state));
+  const cli=(...args)=>spawnSync(process.execPath,[require.resolve('../container/cx-workflow'),...args],
+   {input:JSON.stringify({...state.brief,objective:'Complete the missing work'}),encoding:'utf8',timeout:10000});
+  const revision=cli('revise',state.id,'--brief-stdin','--authorize');
+  assert.equal(revision.status,0,revision.stderr);
+  const resumed=cli('resume',state.id);
+  assert.equal(resumed.status,0,resumed.stderr);
+  const result=JSON.parse(fs.readFileSync(file));
+  assert.equal(result.status,'blocked',result.error);
+  assert.equal(result.corrections,5);
+  assert.match(result.issueReport.decisionsNeeded[0],/5 used, limit 5/);
+  const worker=JSON.parse(fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8'));
+  assert.equal(worker.role,'implementer');
+  assert.match(worker.input,/Complete the missing work/);
+ });
+ await test(platform+' recovery refunds only a confirmed unstarted native correction',async()=>{
+  const state=fixture({...baseBrief,platform,workers:{dispatch:'native',hookAuthorization:'authorize'}});
+  const dir=path.join(storage,state.id),file=path.join(dir,'state.json');
+  Object.assign(state,{status:'needs-recovery',error:'Action runtime limit reached',implemented:true,corrections:2,coordinator:randomUUID()});
+  const id=randomUUID(),nativeDir=path.join(dir,'native-'+id);
+  fs.mkdirSync(nativeDir);
+  state.active={id,phase:'implement',head,correction:'native',nativeSpawn:{phase:'implement',file:path.join(nativeDir,'config.json')}};
+  fs.writeFileSync(file,JSON.stringify(state));
+  const intent=path.join(nativeDir,'spawn-intent.json');
+  fs.writeFileSync(intent,'{}');
+  await assert.rejects(workflow.main(['recover',state.id,'--reconciled']));
+  assert.equal(JSON.parse(fs.readFileSync(file)).corrections,2);
+  fs.unlinkSync(intent);
+  await workflow.main(['recover',state.id,'--reconciled']);
+  const recovered=JSON.parse(fs.readFileSync(file));
+  assert.equal(recovered.corrections,1);
+  assert.equal(recovered.next,'review');
+  assert.equal(recovered.active,null);
+ });
+}
 await test('duplicate delivery ignores observation time, same-head CI attempts differ',async()=>{
  const state=fixture();const event={source:'github',target:'pr:1',event:'ci',data:{sha:head,generation:'1',status:'done'},time:'a'};
  assert.equal(workflow.enqueue(state,event),true);assert.equal(workflow.enqueue(state,{...event,time:'b'}),false);
@@ -801,8 +991,10 @@ await test('watcher durable spool retains replay identity and repeated transitio
  const state=fixture();assert(workflow.enqueue(state,replayed[0]));assert(!workflow.enqueue(state,replayed[1]));
 });
 await test('action limits accept only integer seconds in the supported range',()=>{
- for(const correctionRounds of [1,5,20])workflow.validateBrief({...baseBrief,limits:{correctionRounds}});
- for(const correctionRounds of [0,21,1.5,'5'])assert.throws(()=>workflow.validateBrief({...baseBrief,limits:{correctionRounds}}),/correctionRounds/);
+ for(const platform of ['codex','claude']){
+  for(const correctionRounds of [1,5,20,25])workflow.validateBrief({...baseBrief,platform,limits:{correctionRounds}});
+  for(const correctionRounds of [0,26,1.5,'5'])assert.throws(()=>workflow.validateBrief({...baseBrief,platform,limits:{correctionRounds}}),/correctionRounds.*1 through 25/);
+ }
  for(const runSeconds of [60,43200,604800])workflow.validateBrief({...baseBrief,limits:{runSeconds}});
  for(const runSeconds of [59,604801,60.5,'60',null,true])
   assert.throws(()=>workflow.validateBrief({...baseBrief,limits:{runSeconds}}),/limits.runSeconds/);

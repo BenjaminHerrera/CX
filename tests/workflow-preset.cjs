@@ -17,6 +17,9 @@ for (const platform of ['codex', 'claude']) {
   assert.equal(platform === 'codex' ? brief.sandbox : brief.permissionMode,
     platform === 'codex' ? 'danger-full-access' : 'acceptEdits');
   assert.equal(resolved.sources.hookAuthorization,'preset');
+  assert.equal(brief.limits.correctionRounds,10);
+  for (const maxRounds of [1,25]) assert.equal(plan({platform,owner:{maxRounds}}).maxRounds,maxRounds);
+  for (const maxRounds of [0,26,1.5,'5']) assert.throws(()=>plan({platform,owner:{maxRounds}}),/maxRounds.*1 through 25/);
 }
 assert.throws(() => plan({processNotes:{sandbox:'danger-full-access'}}), /permissions/);
 assert.equal(plan({platform:'codex',host:{sandbox:'read-only'},owner:{sandbox:'workspace-write'}}).sources.sandbox,'owner');
@@ -26,7 +29,7 @@ assert.equal(initial.github.mergeMethod, 'merge');
 assert.equal(initial.github.completeIssue, true);
 assert.deepEqual(initial.actions, ['implement', 'check', 'push', 'draft-pr', 'merge', 'close-issue']);
 assert.equal(initial.cleanup, 'on-success');
-assert.equal(initial.maxRounds, 5);
+assert.equal(initial.maxRounds, 10);
 assert.deepEqual(initial.checks.map(c => c.argv), [
   ['cx-env', 'run', '--', 'bash', 'scripts/offline-checks.sh', 'all'],
   ['node', 'scripts/docs.mjs', '--check'], ['git', 'diff', '--check', input.base, 'HEAD']]);
@@ -127,6 +130,12 @@ const fs = require('node:fs');
 const path = require('node:path');
 const {execFileSync} = require('node:child_process');
 assert.throws(() => parseIssue(['33']), /authorize/);
+for (const platform of ['codex','claude']) {
+  const args = ['33','--authorize','--cli',platform,'--max-rounds'];
+  for (const value of ['1','25']) assert.equal(parseIssue([...args,value]).flags.maxRounds,+value);
+  for (const value of ['0','26','2.5']) assert.throws(()=>parseIssue([...args,value]),/max-rounds.*1 through 25/);
+}
+assert.throws(()=>plan({host:{maxParallel:21}}),/maxParallel/);
 assert.throws(() => parseIssue(['33', '--authorize', '--no-merge', '--stop-at', 'merge']), /Conflicting/);
 assert.equal(parseIssue(['https://github.com/org/example/issues/33', '--authorize']).repo, 'org/example');
 {
@@ -239,7 +248,7 @@ async function scheduling() {
   }
   for (const reason of [
     'No new evidence in round 2. How should round 3 proceed?',
-    'Correction round limit reached (20). Authorize a higher limits.correctionRounds or clarify scope?',
+    'Correction round limit reached (25 used, limit 25). Review and finish the remaining work manually?',
   ]) {
     const state = {status:'blocked',active:{bashDenied:true},error:reason,decisions:'cat /private/path'};
     explainBlockedReview(state,{action:'revise'});
@@ -838,7 +847,8 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
         child.github.snapshot.base = git('commit-tree','HEAD^{tree}','-p',sibling,'-m','Conflict');
         await runtime.catchUp(child,undefined,fetch);
         assert.equal(child.next,'implement');
-        assert.equal(child.dispatch.corrections,1);
+        assert.equal(child.dispatch.corrections,0);
+        assert.equal(child.dispatch.correction,true);
         assert.equal(child.accepted,null);
         assert.equal(child.github.review,null);
         assert.equal(child.github.mergeRequest,undefined);
@@ -1061,6 +1071,15 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
             assert.equal(fs.existsSync(fixtureEnv.POST+'.pushes'),mode==='rejected');
             assert.equal(fs.existsSync(fixtureEnv.POST+'.pr'),false);
             assert.equal(fs.existsSync(fixtureEnv.POST+'.reviews'),false);
+            const input=JSON.stringify({...state.brief,objective:'Finish the missing change',limits:{correctionRounds:state.corrections+1}});
+            execFileSync(process.execPath,[workflow,'revise',id,'--brief-stdin','--authorize'],{input,env:fixtureEnv});
+            execFileSync(process.execPath,[workflow,'resume',id],{env:fixtureEnv,timeout});
+            const stopped=readState();
+            assert.equal(stopped.status,'blocked',stopped.error);
+            assert.equal(stopped.preset.rounds,state.preset.rounds+1);
+            assert.equal(stopped.corrections,state.corrections+1);
+            assert.match(stopped.issueReport.decisionsNeeded[0],/Correction round limit reached/);
+            assert.deepEqual(stopped.github.writes,state.github.writes);
           } else if(mode==='risk') {
             assert.ok(reason.startsWith('Approve sensitive paths ' + JSON.stringify([scenario]) + '?'),reason);
             assert.ok(reason.includes('cx workflows revise '+id+' --brief ~/brief.json --authorize --resume'));
@@ -1176,7 +1195,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
           const {body}=JSON.parse(fs.readFileSync(fixtureEnv.POST));
           assert.match(body, /Objective.*Improve output[\s\S]*Acceptance criteria.*IDs appear on stdout/);
           assert.match(body, /Actions.*implement[\s\S]*Checks.*CI unit 1 .*npm test \(ci\)/);
-          assert.match(body, /Stop rules.*10 rounds[\s\S]*Overrides.*maxRounds=10 \(owner\)/);
+          assert.match(body, /Stop rules.*10 correction rounds[\s\S]*Overrides.*maxRounds=10 \(owner\)/);
           assert.match(body, /<details>[\s\S]*```json[\s\S]*<\/details>\n<!-- cx-brief:.* -->$/);
           assert.match(body,/"maxRounds": "owner"/);
           assert.ok(!body.includes(dir));
