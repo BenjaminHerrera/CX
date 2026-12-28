@@ -132,6 +132,19 @@ checks the login and sends one short request. This can count toward your usage.
 | A deleted Claude conversation still appears in Claude | CX deletes the files when all Claude assistants have exited |
 | `History operation timed out` or `outcome unknown` | Press **f** to refresh and look at the list before you repeat the action |
 
+### Deleting a Conversation with Open Workflows
+
+Close the conversation in your terminal or Discord and resolve pending messages.
+Choose **d** in Sessions, **Delete** in Discord or `cx sessions remove ID`.
+To keep the conversation, use `cx workflows remove ID` instead. Confirm the
+listed workflows to end them directly, even after a restart. If you keep any
+work, nothing is deleted and the workflows stay ended. Check GitHub for pending
+merges or uncertain writes. CX never repeats them.
+
+If Docker or Git stops responding, check Docker and inspect the repository.
+Restore damaged records from backup. After an interruption, refresh and retry
+the same row. CX checks what remains before continuing.
+
 ### Claude Reports "History Deletion Is in Progress"
 
 A deletion is running, or an earlier one was interrupted. CX already waited ten

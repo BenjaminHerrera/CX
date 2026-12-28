@@ -1156,6 +1156,10 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
           const before=fs.readFileSync(path.join(storage,id,'events.jsonl'),'utf8');
           assert.equal(resume().outcome,'blocked');
           assert.equal(fs.readFileSync(path.join(storage,id,'events.jsonl'),'utf8'),before);
+          fs.writeFileSync(path.join(batchDir,'removed-'+id+'.json'), JSON.stringify({id,batchId,tokens:12}));
+          fs.renameSync(path.join(storage,id),path.join(storage,'deleted'));
+          assert.equal(resume().outcome,'cancelled');
+          assert.equal(fs.existsSync(path.join(storage,id)),false);
         }
         if(ask) assert.match(state.error,/Which output/);
         else {

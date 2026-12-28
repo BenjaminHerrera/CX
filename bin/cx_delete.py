@@ -8,10 +8,13 @@ import os
 from pathlib import Path
 import re
 import select
+import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import time
+from datetime import datetime, timezone
 
 from cx_conversation import ConversationFile, launches, redact
 from cx_workflows import UUID, projected_sessions
@@ -54,7 +57,10 @@ def read(path, limit=8*1024*1024):
 
 
 def record(path):
-    data = json.loads(read(path))
+    try:
+        data = json.loads(read(path))
+    except json.JSONDecodeError:
+        raise ValueError('Damaged '+path.name+'. Restore the record before retrying.') from None
     require(isinstance(data, dict), 'Invalid record: ' + path.name)
     return data
 
@@ -98,14 +104,14 @@ def lock(file, stack):
     try:
         fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
-        raise ValueError('Active lock on ' + file.name + '. Close the assistant or stop the workflow first.') from None
+        raise ValueError('Active lock on ' + file.name + '. Close it in the terminal or Discord, then retry.') from None
 
 
 def command(*args):
     env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
     return subprocess.run(args, env=dict(env, LC_ALL='C', GIT_OPTIONAL_LOCKS='0', GIT_NO_LAZY_FETCH='1',
                                          GIT_NO_REPLACE_OBJECTS='1', GIT_TERMINAL_PROMPT='0', GIT_ALLOW_PROTOCOL=''),
-                          stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+                          stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15 if args[0] == 'docker' else 120)
 
 
 def git(repo, *args, absence=False):
@@ -260,94 +266,382 @@ def service(root, registry, wid, store, *, allow_running=False):
     require(HASH.fullmatch(cid) and label == instance and (not store or mounted == str(store)), 'Container identity changed')
     require(running in ('true', 'false'), 'Invalid service status')
     require(allow_running or running == 'false', wid + ' service is running. Wait for exit before deleting.')
+    result = command('docker', 'inspect', '--format', '{{json .Config.Cmd}}', cid)
+    require(not result.returncode and json.loads(result.stdout) == ['--cx-workflow-service', wid],
+            'Cannot verify the workflow container. Inspect Docker before retrying.')
     return instance, cid, running == 'true'
 
 
 def unresolved_writes(state):
     github = state.get('github') or {}
-    intents = [github.get('intent'), state.get('issueIntent'), (state.get('preset') or {}).get('intent')]
+    intents = [state.get('intent'), github.get('intent'), state.get('issueIntent'), (state.get('preset') or {}).get('intent')]
     return [i for i in intents if i] + [w for w in github.get('writes', [])
                                        if w.get('outcome') not in ('confirmed', 'rejected')]
 
 
-def uncertain(state):
-    return (state.get('active') or state.get('intent') or state['status'] in ('needs-recovery', 'interrupted')
-            or unresolved_writes(state))
+MARKERS = ('consumer.lock', 'recovery.lock', 'control.json', 'host-restart.json')
+PARENT_LOCKS = ('parent-run.lock', 'parent-control.lock', 'parent-notices.lock')
 
 
-def blocker(item):
-    state, wid, store = item['state'], item['id'], item['store']
-    if not state or state['status'] in ENDED:
-        return None
-    require(store, 'Workflow store missing. Restore its CX_ENV_HOME before deleting.')
-    instance, container, running = service(store/'workflows'/wid, item['registry'], wid, store, allow_running=True)
-    host = bool(instance or state.get('batchId'))
-    command = 'cx workflows' if host else 'cx-workflow'
-    cancel = f'{command} cancel {wid}'
-    recover = f'{command} recover {wid} --reconciled'
-    can_cancel = running or bool(state.get('batchId'))
-    if instance and not container:
-        can_cancel = False
-        instruction = (recover+' --container-gone' if state['status'] in ('waiting', 'needs-recovery')
-                       else 'Inside CX run cx-workflow cancel '+wid)
-        guidance = ['Container missing. Reconcile stopped workers and GitHub writes first.', instruction]
-    elif (instance and not running) or state['status'] in ('needs-recovery', 'interrupted'):
-        can_cancel = False
-        guidance = ['Inspect interrupted steps and reconcile GitHub writes before recovery.', recover]
-        guidance.extend(['Then cancel if still active.', cancel])
-    else:
-        guidance = ['Cancel and verify the workflow ended before deleting.', cancel]
-        if uncertain(state):
-            guidance.extend(['Reconcile unresolved steps and GitHub writes before recovery.', recover])
-    return dict(id=wid, context=item['context'], cancel=can_cancel, guidance=guidance)
+def save(path, data):
+    exists(path)
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode='w', delete=False) as output:
+        json.dump(data, output)
+        output.flush()
+        os.fsync(output.fileno())
+    os.replace(output.name, path)
+
+
+def held(file):
+    if not exists(file):
+        return False
+    require(file.is_file(), 'Damaged lock. Restore '+file.name+' before retrying.')
+    with file.open('rb') as stream:
+        try:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+    return False
+
+
+def marked(state, sig=None):
+    """Use the runtime's exact worker markers, never a command line or process group."""
+    wid = state['id']
+    legacy = '/cx-env/workflows/'+wid+'/tmp'
+    tmp = state.get('tmpdir', legacy)
+    require(tmp in (legacy, '/cx-env/t/'+wid.replace('-', '')), 'Invalid workflow temporary directory')
+    markers = {os.fsencode('CX_WORKFLOW_ID='+wid), os.fsencode('TMPDIR='+tmp)}
+
+    def matches(process):
+        env = (process/'environ').read_bytes().split(b'\0')
+        if not markers.intersection(env):
+            return False
+        require(not any(v.startswith(b'CX_WORKFLOW_ID=') and v not in markers for v in env),
+                'Conflicting worker identity. Check the running processes first.')
+        require(int(process.name) not in (1, os.getpid(), os.getppid()),
+                'Cannot safely stop the running process. Check the workflow environment.')
+        return True
+
+    found = False
+    for process in Path('/proc').iterdir():
+        if not process.name.isdigit():
+            continue
+        for attempt in range(5):
+            matched = False
+            try:
+                if process.stat().st_uid != os.getuid():
+                    break
+                if matches(process):
+                    found = matched = True
+                    if sig:
+                        # A PID can be reused between enumeration and signalling.
+                        fd = os.pidfd_open(int(process.name))
+                        try:
+                            if matches(process):
+                                signal.pidfd_send_signal(fd, sig)
+                        finally:
+                            os.close(fd)
+                break
+            except (FileNotFoundError, ProcessLookupError):
+                break
+            except PermissionError:
+                if sig and matched:
+                    raise
+                if attempt < 4:
+                    time.sleep(.025)
+    return found
+
+
+def owner_alive(owner):
+    """Resolve a recorded container PID through its boot, namespace and start time."""
+    if not owner:
+        return False
+    require(type(owner.get('pid')) is int and owner['pid'] > 0 and owner.get('boot')
+            and owner.get('namespace') and owner.get('start'),
+            'Incomplete process identity. Check the workflow records before retrying.')
+    if owner['boot'] != Path('/proc/sys/kernel/random/boot_id').read_text().strip():
+        return False
+    for process in Path('/proc').iterdir():
+        if not process.name.isdigit():
+            continue
+        try:
+            if process.stat().st_uid != os.getuid():
+                continue
+            fields = (process/'stat').read_text().rsplit(')', 1)[1].split()
+            if fields[0] == 'Z' or fields[19] != str(owner['start']):
+                continue
+            for line in (process/'status').read_text().splitlines():
+                if line.startswith('NSpid:') and int(line.split()[-1]) == owner['pid']:
+                    if os.readlink(process/'ns/pid') == owner['namespace']:
+                        return True
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+    return False
+
+
+def receiver(root):
+    live = any(owner_alive(record(root/name)) for name in PARENT_LOCKS if exists(root/name))
+    if exists(root/'parent-start.json'):
+        start = record(root/'parent-start.json')
+        require(start['workflow'] == root.name, 'Notice receiver startup identity changed.')
+        live |= owner_alive(start.get('process'))
+    if exists(root/'parent.json'):
+        reg = record(root/'parent.json')
+        require(reg['workflow'] == root.name, 'Notice receiver identity changed. Check the workflow records.')
+        live |= owner_alive(reg.get('receiver')) or owner_alive((reg.get('intent') or {}).get('process'))
+    return live
+
+
+def stop_receiver(root):
+    if receiver(root):
+        save(root/'parent-stop.json', dict(at=time.time()))
+        deadline = time.monotonic()+3
+        while receiver(root):
+            require(time.monotonic() < deadline, 'Notice receiver still running. Wait for it to exit and retry.')
+            time.sleep(.1)
+    for name in PARENT_LOCKS:
+        if exists(root/name):
+            (root/name).unlink()
+    if exists(root/'parent.json'):
+        reg = record(root/'parent.json')
+        # Preserve uncertain sends as evidence. Never restart delivery.
+        save(root/'parent.json', dict(reg, receiver=None, status='stopped'))
+
+
+def needs_end(item):
+    state = item['state']
+    root = item['store']/'workflows'/item['id']
+    return (state['status'] not in ENDED or state.get('consumer') or state.get('watcher')
+            or state.get('consumerIdentity') or any(exists(root/n) for n in MARKERS)
+            or pending_receiver(root) or marked(state))
+
+
+def pending_receiver(root):
+    if any(exists(root/n) for n in PARENT_LOCKS):
+        return True
+    if exists(root/'parent.json'):
+        reg = record(root/'parent.json')
+        if reg.get('receiver') or reg.get('status') not in (
+                'finished', 'received', 'response-observed', 'expired', 'stopped'):
+            return True
+    return receiver(root)
+
+
+def inspect_end(item):
+    wid, store, state = item['id'], item['store'], item['state']
+    root = store/'workflows'/wid
+    require(state['status'] in ENDED+('ready','running','paused','waiting','waiting-for-user','blocked',
+                                      'interrupted','needs-recovery','starting','initializing'),
+            'Unknown workflow status. Check state.json before retrying.')
+    require(state['worktree'] == '/cx-env/workflows/'+wid+'/worktree', 'Workflow worktree identity changed')
+    instance, cid, running = service(root, item['registry'], wid, store, allow_running=True)
+    item.update(root=root, instance=instance, container=cid, live=running)
+    return (running or held(root/'consumer.flock') or owner_alive(state.get('consumerIdentity'))
+            or marked(state) or receiver(root))
+
+
+def lock_owner_possible(root, pid):
+    # Old control locks contain only a PID in the writer's namespace. The
+    # host PID alone cannot rule out an in-container control with that PID.
+    for process in Path('/proc').iterdir():
+        if not process.name.isdigit():
+            continue
+        try:
+            if process.stat().st_uid != os.getuid():
+                continue
+            status = (process/'status').read_text().splitlines()
+            ids = next((line.split()[1:] for line in status if line.startswith('NSpid:')), [])
+            if not ids or ids[-1] != pid:
+                continue
+            if (process/'stat').read_text().rsplit(')', 1)[1].split()[0] == 'Z':
+                continue
+            if process.name == pid:
+                return True
+            # A namespace-local PID can belong to several different sessions.
+            # Commands for another project are never signalled or stopped.
+            args = (process/'cmdline').read_bytes().split(b'\0')
+            if not args[0] or os.fsencode(root.name) in args:
+                return True
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+    return False
+
+
+def settle(root, stack, *, terminal_only=False):
+    if not exists(root/'consumer.flock'):
+        (root/'consumer.flock').touch(mode=0o600, exist_ok=False)
+    lock(root/'consumer.flock', stack)
+    state = record(root/'state.json')
+    require(not terminal_only or state['status'] in ENDED, 'Workflow changed. Inspect its status before retrying.')
+    require(state['id'] == root.name and not owner_alive(state.get('consumerIdentity')) and not marked(state)
+            and not owner_alive((state.get('active') or {}).get('group')),
+            'A workflow process is still running. Wait for it to exit and retry.')
+    stale_guard = None
+    for name in ('consumer.lock', 'recovery.lock'):
+        if exists(root/name):
+            if name == 'recovery.lock':
+                stale_guard = (root/name).stat()
+            pid = read(root/name, 64).strip()
+            require(pid.isdigit() and int(pid) > 0, 'Damaged '+name+'. Inspect the workflow records before retrying.')
+            # A bare PID has no birth time. Refuse an ambiguous live owner.
+            verified = name == 'consumer.lock' and (state.get('consumerIdentity') or {}).get('pid') == int(pid)
+            require(verified or not lock_owner_possible(root, pid),
+                    'Cannot verify the owner of '+name+'. Check the process and retry.')
+    # Exclude concurrent controls using the same guard as the runtime.
+    guard = root/'recovery.lock'
+    with tempfile.NamedTemporaryFile(dir=root, mode='w') as output:
+        output.write(str(os.getpid()))
+        output.flush()
+        os.fsync(output.fileno())
+        if stale_guard:
+            require(os.path.samestat(guard.stat(), stale_guard), 'Control lock changed. Review deletion again.')
+            guard.unlink()
+        try:
+            guard.hardlink_to(output.name)
+        except FileExistsError:
+            raise ValueError('Workflow control is busy. Wait for it to finish and retry.') from None
+        try:
+            require(record(root/'state.json') == state, 'Workflow changed. Review deletion again.')
+            return save_end(root, state)
+        finally:
+            guard.unlink()
+
+
+def save_end(root, state):
+    if state['status'] not in ENDED:
+        at = datetime.now(timezone.utc).isoformat()
+        events = root/'events.jsonl'
+        exists(events)
+        with os.fdopen(os.open(events, os.O_WRONLY|os.O_APPEND|os.O_CREAT|os.O_NOFOLLOW|os.O_NONBLOCK, 0o600), 'w') as log:
+            info = os.fstat(log.fileno())
+            require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, 'Unsafe workflow journal')
+            log.write(json.dumps(dict(kind='cancelled-for-deletion', at=at, previousStatus=state['status']))+'\n')
+            log.flush()
+            os.fsync(log.fileno())
+        state.update(status='cancelled', updated=at, cancelRequested=True, requestedControl='cancel',
+                     interruptedAction=state.get('active'), active=None)
+        for row in state.get('sessions', []):
+            if row.get('status') in ('running','starting'):
+                row['status'] = 'cancelled'
+        if state.get('issueReport'):
+            state['issueReport']['outcome'] = 'cancelled'
+            state['report'] = json.dumps(state['issueReport'])
+    # Keep the recorded PID generation until its matching marker is gone.
+    (root/'consumer.lock').unlink(missing_ok=True)
+    state.update(consumer=None, watcher=None)
+    state.pop('consumerIdentity', None)
+    save(root/'state.json', state)
+    for name in ('control.json', 'host-restart.json'):
+        if exists(root/name):
+            (root/name).unlink()
+    return state
+
+
+def recover_ended(root, registry, cleanup_only):
+    with contextlib.ExitStack() as locks:
+        state = settle(root, locks, terminal_only=True)
+        if cleanup_only:
+            require(not state.get('active') and not unresolved_writes(state),
+                    'Unresolved action or GitHub write. Check the outcome before releasing history.')
+            home = registry.parent.parent
+            context = hashlib.sha256(os.fsencode(home)+b'\0'+os.fsencode(root.parent.parent)).hexdigest()
+            require(registry.name == context and registry.parent.name == 'workflows',
+                    'Cannot verify the history store. Check the workflow project.')
+            agent = state['brief']['platform']
+            require(agent in ('codex', 'claude'), 'Invalid workflow assistant')
+            participants = {(agent, identity(row['id'])) for row in state.get('sessions', []) if row.get('id')}
+            item = dict(agent=agent, participants=participants, claims=[])
+            history = home/'history'/agent
+            claim_files(history, agent, {root.name: item}, participants)
+            release(history, item)
+        return state
+
+
+def end_workflows(items, batches, stack):
+    for item in items:
+        current = record(item['root']/'state.json')
+        require(current['id'] == item['id'] and current.get('startingSession') == item['starter']
+                and current.get('batchId') == item['state'].get('batchId')
+                and current['brief']['platform'] == item['agent'],
+                'Workflow changed. Review deletion again.')
+    for batch in batches:
+        save(batch/'cancel.json', dict(at=datetime.now(timezone.utc).isoformat()))
+    for item in items:
+        root = item['root']
+        if item['state']['status'] not in ENDED:
+            save(root/'control.json', dict(action='cancel'))
+    deadline = time.monotonic()+3
+    for item in items:
+        root, wid = item['root'], item['id']
+        while time.monotonic() < deadline and (held(root/'consumer.flock') or
+                (item['live'] and record(root/'state.json')['status'] not in ENDED)):
+            time.sleep(.1)
+        if item['live']:
+            _, cid, running = service(root, item['registry'], wid, item['store'], allow_running=True)
+            require(not cid or cid == item['container'], 'Workflow container changed. Review deletion again.')
+            if running:
+                command('docker', 'stop', '--time', '3', cid)
+        service(root, item['registry'], wid, item['store'])
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            if not marked(item['state'], sig):
+                break
+            until = time.monotonic()+1
+            while time.monotonic() < until and marked(item['state']):
+                time.sleep(.05)
+        stop_receiver(root)
+        state = settle(root, stack)
+        display = item['registry']/(wid+'.json')
+        if exists(display):
+            data = record(display)
+            require(data['id'] == wid, 'Workflow display changed. Check the remaining records.')
+            save(display, dict(data, status=state['status'], summary='Workflow ended', recovery='',
+                               reportedAt=state.get('updated'), phase='', action=None))
+    for batch in batches:
+        deadline = time.monotonic()+4
+        while held(batch/'consumer.lock'):
+            require(time.monotonic() < deadline, 'Batch is still ending. Wait and retry the same deletion.')
+            time.sleep(.1)
+        stop_receiver(batch)
+        data = record(batch/'state.json')
+        require(data['id'] == batch.name, 'Batch changed. Check its members and retry.')
+        save(batch/'state.json', dict(data, status='cancelled'))
 
 
 def parent_idle(root):
-    for name in ('parent-run.lock', 'parent-control.lock', 'parent-notices.lock'):
+    for name in PARENT_LOCKS:
         require(not exists(root/name), 'Parent delivery is busy. Inspect cx-workflow parent status '+root.name)
     if exists(root/'parent.json'):
         registration = record(root/'parent.json')
         require(registration['workflow'] == root.name and not registration.get('receiver')
-                and not registration.get('intent')
                 and registration.get('status') in ('finished', 'received', 'response-observed', 'expired', 'stopped'),
                 'Check parent delivery before deleting. Inspect cx-workflow parent status '+root.name+
                 ' and reconcile uncertain sends before stopping or recovering the receiver.')
 
 
-def idle(state, root, plan=None):
-    wid = state['id']
-    parent_idle(root)
+def review_writes(state, wid, plan):
     # An ended local step cannot continue once the service, locks and
     # processes are gone. Remote writes can still have lasting effects.
     for write in unresolved_writes(state):
         require(plan is not None, wid+' has an uncertain GitHub write. Review the workflow before deleting its participants.')
-        require((write.get('request') or {}).get('status') not in ('pending', 'enqueued')
-                and write.get('outcome') != 'pending', wid+' has a pending GitHub write. Check its outcome before deletion.')
         kind = write.get('kind', '')
         name = kind if re.fullmatch('[a-z-]{1,40}', kind) else 'write'
         digest = hashlib.sha256(json.dumps(write, sort_keys=True).encode()).hexdigest()[:16]
+        hint = 'check GitHub first, CX will never repeat it'
+        if name == 'merge':
+            hint = 'GitHub may still merge it, check GitHub first'
         unsaved(plan, wid, 'github:'+wid+':'+digest,
-                'the local record of an uncertain GitHub '+name+' (check GitHub first, CX will never repeat it)')
+                'the local record of an uncertain GitHub '+name+' ('+hint+')')
+
+
+def idle(state, root, plan=None):
+    wid = state['id']
+    parent_idle(root)
+    review_writes(state, wid, plan)
     require(not state.get('consumer') and not state.get('consumerIdentity') and not state.get('watcher') and
-            not any(exists(root/name) for name in ('consumer.lock', 'recovery.lock', 'control.json', 'host-restart.json')),
-            wid + ' is busy. Verify stopped processes and recover first.')
-    markers = {os.fsencode('CX_WORKFLOW_ID='+wid), os.fsencode('TMPDIR='+state.get('tmpdir', str(Path(state['worktree']).parent/'tmp')))}
-    for process in Path('/proc').iterdir():
-        if not process.name.isdigit():
-            continue
-        for attempt in range(5):
-            try:
-                if process.stat().st_uid == os.getuid():
-                    require(not markers.intersection((process/'environ').read_bytes().split(b'\0')), wid+' still has a running process')
-                break
-            except (FileNotFoundError, ProcessLookupError):
-                break
-            except PermissionError:
-                # Retry transient exec races, then skip protected same-user
-                # processes such as systemd --user and sshd-session.
-                if attempt == 4:
-                    break
-                time.sleep(.025)
+            not any(exists(root/name) for name in MARKERS),
+            wid + ' is busy. Wait for the workflow to stop and retry.')
+    if plan is None:
+        require(not marked(state), wid+' still has a running process')
 
 
 def discover(home, environment, target=None):
@@ -491,7 +785,7 @@ def project_for(home, item):
     return project
 
 
-def preflight_workflow(home, item, plan, stack, batches):
+def preflight_workflow(home, item, plan, stack, batches, whole):
     wid, store, registry = item['id'], item['store'], item['registry']
     root = store/'workflows'/wid if store else None
     state = item['state']
@@ -515,7 +809,7 @@ def preflight_workflow(home, item, plan, stack, batches):
         plan['warnings'].append(wid[:8]+': workflow records are gone. '+action)
         return
     status = state['status']
-    require(status in ENDED, wid+' interrupted. Reconcile outcomes and use cx workflows recover before deletion.')
+    require(status in ENDED, wid+' changed. Review deletion again.')
     idle(state, root, plan)
     for entry in children(root):
         if entry.name in ('worktree', 'artifacts'):
@@ -530,14 +824,13 @@ def preflight_workflow(home, item, plan, stack, batches):
         retry = (item['display'] or {}).get('deleting') is True
         require(exists(batch) or retry, 'Missing batch record. Restore it before deleting.')
         if batch not in batches and exists(batch):
-            for name in ('consumer.lock', 'handoff.lock'):
-                if exists(batch/name):
-                    lock(batch/name, stack)
-            parent_idle(batch)
+            if batch in whole:
+                for name in ('consumer.lock', 'handoff.lock'):
+                    if exists(batch/name):
+                        lock(batch/name, stack)
+                parent_idle(batch)
             if exists(batch/'state.json'):
                 data = record(batch/'state.json')
-                require(data.get('status') in ('finished', 'cancelled', 'completed') and not uncertain(data),
-                        'Batch is active or interrupted. Reconcile the batch before deletion.')
                 binding = data.get('identity') or {}
                 require(binding.get('workflowContext', item['context']) == item['context']
                         and binding.get('platform', item['agent']) == item['agent'], 'Batch context mismatch')
@@ -547,11 +840,14 @@ def preflight_workflow(home, item, plan, stack, batches):
                 item['empty_batch'] = batch
         if batch in batches:
             data = batches[batch]
+            if batch not in whole:
+                item['retained_batch'] = batch
             require(data['id'] == batch.name and data.get('startingSession') == item['starter']
                     and (any(row.get('workflowId') == wid for row in data['plan']) or
                          status in ('failed', 'cancelled') and any(row.get('issue') == state['brief'].get('github', {}).get('issue')
                                                                    for row in data['plan'])), 'Batch membership mismatch')
     instance, item['container'], _ = service(root, registry, wid, store)
+    item['instance'] = instance
     item['project'] = project_for(home, item)
     item['checkout'] = Checkout(store, item['project'], state, plan)
     files = []
@@ -677,6 +973,16 @@ def mark_deleting(item):
 def cleanup_records(item):
     root, wid = item['root'], item['id']
     display = item['registry']/(wid+'.json')
+    if item.get('retained_batch'):
+        # The live scheduler exclusively owns the plan. A durable receipt
+        # distinguishes deliberate removal from a missing or interrupted child.
+        batch = item['retained_batch']
+        state = item['state']
+        count = state.get('measuredTokens')
+        if count is None:
+            count = sum((role.get('input') or 0)+(role.get('output') or 0)
+                        for role in state.get('measurements', {}).values())
+        save(batch/('removed-'+wid+'.json'), dict(id=wid, batchId=batch.name, tokens=count))
     if item.get('temporary') and exists(item['temporary']):
         walk_owned(None, item['temporary'], remove=True, links=True)
     for file in item['files']:
@@ -779,28 +1085,51 @@ def plan_deletion(home, environment, request, stack, helper):
             main = {(agent, identity(i)) for i in result['ids']}
             selected = {i: w for i, w in sorted(workflows.items()) if (w['agent'], w['starter']) in main}
     plan['workflows'] = list(selected)
+    plan['main'] = [list(key) for key in sorted(main)]
     plan['labels'] = {i: label(w) for i, w in selected.items()}
     conversations = main.union(*(w['participants'] for w in selected.values()))
-    for item in selected.values():
-        reason = blocker(item)
-        if reason:
-            plan['running'].append(reason)
-    if plan['running']:
-        plan['conversations'] = [list(key) for key in sorted(conversations)]
-        return plan, None
-    batches = {}
-    for item in selected.values():
-        preflight_workflow(home, item, plan, stack, batches)
     require(not selected or not command('docker', 'info', '--format', '{{.ServerVersion}}').returncode,
             'Docker unavailable. Check the Docker service before retrying.')
-    for batch, data in batches.items():
-        retained = any(wid not in selected and (w['state'] or {}).get('batchId') == batch.name
-                       for wid, w in workflows.items())
-        if not retained and all(not row.get('workflowId') or row['workflowId'] in selected or
-                                not exists(batch.parent.parent/identity(row['workflowId'])) for row in data['plan']):
-            validate_tree(batch)
-            members = [item for item in selected.values() if (item['state'] or {}).get('batchId') == batch.name]
-            members[-1]['files'].append(batch)
+    plan['contexts'] = {i: w['context'] for i, w in selected.items()}
+    ending = []
+    whole, stopping = set(), set()
+    for item in selected.values():
+        state, wid_selected = item['state'], item['id']
+        if not state:
+            continue
+        root = item['store']/'workflows'/wid_selected
+        batch_end = False
+        if state.get('batchId'):
+            batch = root.parent/'batches'/identity(state['batchId'])
+            if exists(batch/'state.json'):
+                data = record(batch/'state.json')
+                require(data['id'] == batch.name and data.get('startingSession') == item['starter']
+                        and (data.get('identity') or {}).get('workflowContext', item['context']) == item['context'],
+                        'Batch identity changed. Inspect the workflow records.')
+                members = {identity(row['workflowId']) for row in data['plan'] if row.get('workflowId')}
+                require(wid_selected in members or state['status'] in ('cancelled','failed'), 'Batch membership mismatch')
+                queued = any(not row.get('workflowId') and row.get('outcome') in ('pending','running')
+                             for row in data['plan'])
+                retained = any(i not in selected and (other['state'] or {}).get('batchId') == batch.name
+                               for i, other in workflows.items())
+                if (not retained and not (wid and queued)
+                        and all(i in selected or not exists(root.parent/i) for i in members)):
+                    whole.add(batch)
+                    batch_end = data['status'] not in ('cancelled','finished','completed') or pending_receiver(batch)
+            else:
+                require((item['display'] or {}).get('deleting'), 'Missing batch record. Restore it before deleting.')
+        required = needs_end(item) or batch_end
+        if not required and (exists(root/'host-service.json') or exists(item['registry']/(wid_selected+'.service.json'))):
+            required = service(root, item['registry'], wid_selected, item['store'], allow_running=True)[2]
+        if required:
+            live = inspect_end(item)
+            if batch_end:
+                stopping.add(batch)
+                live |= held(batch/'consumer.lock') or receiver(batch)
+            ending.append(item)
+            plan['running'].append(dict(id=wid_selected, live=live))
+            if state['status'] not in ENDED:
+                plan['labels'][wid_selected] += ' (open)'
     for item in selected.values():
         existing = item['existing'] = {}
         item['owned'] = set(item['participants'])
@@ -840,13 +1169,6 @@ def plan_deletion(home, environment, request, stack, helper):
     # The removal request must acquire every lock after the bot closes it.
     idle_discord = request.get('idleDiscord', []) if request.get('op') == 'plan' else []
     files = metadata(home, conversations, stack, {tuple(key) for key in idle_discord})
-    histories = []
-    for cli in {k[0] for k in conversations} | {w['agent'] for w in selected.values()}:
-        history = home/'history'/cli
-        if exists(history):
-            claim_files(history, cli, owners, conversations)
-            histories.append(history)
-
     discord = home/'discord'
     notify = exists(discord) and exists(discord/'state.json')
     if notify:
@@ -859,6 +1181,28 @@ def plan_deletion(home, environment, request, stack, helper):
         for channel in record(discord/'state.json').get('channels', {}).values():
             if (channel.get('agent'), channel.get('id')) in conversations:
                 require(not channel.get('pending'), 'A Discord message is pending. Resolve delivery before deletion.')
+
+    if ending:
+        plan['warnings'].append('End open workflows and delete this selection? Workflows stay ended even if you keep work later.')
+        return plan, lambda: end_workflows(ending, stopping, stack)
+    batches = {}
+    for item in selected.values():
+        preflight_workflow(home, item, plan, stack, batches, whole)
+    for batch, data in batches.items():
+        if batch in whole:
+            require(all(not row.get('workflowId') or row['workflowId'] in selected or
+                        not exists(batch.parent.parent/identity(row['workflowId'])) for row in data['plan']),
+                    'The batch changed. Review deletion again.')
+            validate_tree(batch)
+            members = [item for item in selected.values() if (item['state'] or {}).get('batchId') == batch.name]
+            review_writes(data, members[-1]['id'], plan)
+            members[-1]['files'].append(batch)
+    histories = []
+    for cli in {k[0] for k in conversations} | {w['agent'] for w in selected.values()}:
+        history = home/'history'/cli
+        if exists(history):
+            claim_files(history, cli, owners, conversations)
+            histories.append(history)
 
     def notice(key):
         if notify:
@@ -884,17 +1228,17 @@ def plan_deletion(home, environment, request, stack, helper):
         deferred = False
         for item in owners.values():
             root = item['store']/'workflows'/item['id']
-            require(record(root/'state.json') == item['state'], 'Workflow changed. Review deletion again.')
+            require(record(root/'state.json') == item['state'] and not marked(item['state']),
+                    'Workflow changed. Review deletion again.')
         for item in selected.values():
             root = item['root']
             if item['state'] is None:
                 require(record(item['registry']/(item['id']+'.json')) == item['display']
                         and (not root or not children(root)), 'Workflow changed. Review deletion again.')
-            if item['container'] or item['state'] is None:
-                instance, current, _ = service(root, item['registry'], item['id'], item['store'])
-                require(instance == item.get('instance', instance), 'Workflow receipt changed. Review deletion again.')
-                require(not current or current == item['container'], 'Workflow service changed. Review deletion again.')
-                item['container'] = current
+            instance, current, _ = service(root, item['registry'], item['id'], item['store'])
+            require(instance == item['instance'], 'Workflow receipt changed. Review deletion again.')
+            require(not current or current == item['container'], 'Workflow service changed. Review deletion again.')
+            item['container'] = current
         for history in histories:
             check_gate(history/'cx-workflow-owned', recover=True)
         for item in selected.values():
@@ -973,35 +1317,53 @@ def handle(home, environment, request, ui):
         return confirm(home, environment, request, ui, helper)
 
 
-def confirm(home, environment, request, ui, helper):
+def confirm(home, environment, request, ui, helper, ended=None):
     with contextlib.ExitStack() as stack:
         plan, execute = plan_deletion(home, environment, request, stack, helper)
         if ui and request['op'] == 'plan':
             return plan
-        if plan['running']:
-            if not ui:
-                for reason in plan['running']:
-                    print(plan['labels'][reason['id']], *reason['guidance'], sep='\n', file=sys.stderr)
-            raise ValueError('Nothing deleted. Resolve these workflows first.')
-        if ui:
+        if ended:
+            require(not plan['running'] and plan['contexts'] == ended['contexts']
+                    and plan['workflows'] == ended['workflows'] and plan['main'] == ended['main'],
+                    'Workflows changed while ending. Review the remaining selection and retry.')
+            if ui and plan['unsaved']:
+                return dict(review=plan)
+        if ui and not ended:
             require(request.get('plan') == plan, 'Selection changed. Review deletion again.')
-        else:
+        if not ui:
             interactive = sys.stdin.isatty() and sys.stdout.isatty()
             if interactive or plan['workflows']:
-                print(*summary(plan, interactive), sep='\n', flush=True)
-                if not request['yes']:
-                    require(interactive, 'Nothing deleted. Confirm with --yes.')
-                    require(input('Delete for good? [y/N] ').lower() in ('y', 'yes'), 'Nothing deleted.')
+                if not ended:
+                    print(*summary(plan, interactive), sep='\n', flush=True)
+                    if not request['yes']:
+                        require(interactive, 'Nothing deleted. Confirm with --yes.')
+                        require(input('Confirm this selection? [y/N] ').lower() in ('y', 'yes'), 'Nothing deleted.')
+                    elif any(r['live'] for r in plan['running']):
+                        require(request.get('end_running'), 'A workflow is running. Use --yes --end-running to end it.')
+                elif plan['unsaved']:
+                    print(*summary(plan, interactive), sep='\n', flush=True)
                 for item in plan['unsaved']:
                     if item not in request['discard']:
                         require(interactive, 'Nothing deleted. Unsaved work requires --discard '+item)
                         require(input('Discard '+plan['descriptions'][item]+'? [y/N] ').lower() in ('y', 'yes'), 'Nothing deleted.')
-                if interactive:
+                if interactive and not plan['running']:
                     stack.close()
                     if helper.process:
                         helper.exchange('reset')
                     return confirm(home, environment, dict(request, op='remove', plan=plan), True, helper)
-        return execute()
+        if not plan['running']:
+            return execute()
+        if not ui and interactive:
+            # The workflow may have started or changed while waiting for input.
+            stack.close()
+            if helper.process:
+                helper.exchange('reset')
+            current, execute = plan_deletion(home, environment, request, stack, helper)
+            require(current == plan, 'Selection changed. Review deletion again.')
+        execute()
+    if helper.process:
+        helper.exchange('reset')
+    return confirm(home, environment, request, ui, helper, plan)
 
 
 def main():
@@ -1018,6 +1380,7 @@ def main():
             if mode == 'remove':
                 parser.add_argument('--agent', choices=['codex', 'claude'])
             parser.add_argument('--yes', action='store_true', help='confirm deletion of the selection')
+            parser.add_argument('--end-running', action='store_true', help='also end live workflows with --yes')
             parser.add_argument('--discard', action='append', default=[], metavar='ITEM',
                                 help='discard this exact unsaved item or uncertain write record, repeat for each one')
             request = dict(vars(parser.parse_args(args)), workflow=mode == 'workflow')
@@ -1027,6 +1390,10 @@ def main():
         else:
             print('Removed from CX.' + (' Claude disk cleanup is queued until all Claude assistants exit.' if answer['deferred'] else ''))
     except (ValueError, TypeError, KeyError, AttributeError, OSError, subprocess.SubprocessError, EOFError, RecursionError) as error:
+        if isinstance(error, subprocess.TimeoutExpired):
+            error = 'Docker or Git did not respond. Check the service and repository before retrying. Outcome unknown.'
+        elif isinstance(error, (KeyError, TypeError, AttributeError)):
+            error = 'Damaged workflow records. Restore them before retrying.'
         message = str(error)[:500] or 'Deletion interrupted. Inspect remaining records before retrying.'
         if ui:
             print(json.dumps(dict(error=message)))

@@ -3118,9 +3118,6 @@ class Bot:
         name = text.escape(redact(item['name'], self.secrets))
         heading = f'🗑️ **Delete “{name}” for good?**\nThis removes {counts} from CX.'
         details = list(plan['labels'].values()) + plan['warnings']
-        if plan['running']:
-            heading = f'Deletion blocked for {counts}.'
-            details = [line for run in plan['running'] for line in [plan['labels'][run['id']], *run['guidance']]]
         pages = [heading]
         for line in details:
             line = text.escape(redact(line, self.secrets))
@@ -3142,11 +3139,6 @@ class Bot:
         controls = [button('Keep it', 'keep:'+key)]
         if pages:
             controls.insert(0, button('Next', 'reviewdelete:'+key))
-        elif plan['running']:
-            run = next((r for r in plan['running'] if r['cancel']), None)
-            if run:
-                controls.insert(0, button('Cancel '+run['id'][:8], 'flow:cancel:'+run['id'], 4))
-            self.deletions.pop(key)
         else:
             controls.insert(0, button('Delete for good', 'erase:'+key, 4))
         await (act.reply if act.deferred else act.update)(page, [row(*controls)])
@@ -3189,7 +3181,14 @@ class Bot:
             if talk.busy or talk.pending:
                 raise DriverError('The assistant is still working. Stop it first')
             await talk.close(only_idle=True)
-        await self.history('remove', agent=item['agent'], id=item['id'], plan=plan)
+        result = await self.history('remove', agent=item['agent'], id=item['id'], plan=plan)
+        if result.get('review'):
+            plan = result['review']
+            self.deletions[value] = plan, 1, []
+            description = text.escape(redact(plan['descriptions'][plan['unsaved'][0]], self.secrets))
+            await act.reply('Workflows ended. Discard '+description+'? Keeping it cancels the whole deletion.',
+                            [row(button('Discard', 'discard:1:'+value, 4), button('Keep it', 'keep:'+value))])
+            return
         await self.removed_items()
         gone = self.current(item)
         self.rows = [other for other in self.rows if other is not gone]

@@ -184,27 +184,30 @@ conversation is already gone.
 
 ### What CX Asks First
 
-CX shows the number of conversations and names each workflow. It then asks
-separately about work that would be lost:
+CX lists the workflows and marks open ones. Decline to leave everything as it
+is. Confirm once to end them all and delete the selection. This works even
+after a restart, with no recovery or cancellation commands. CX then checks
+the final work and asks separately before discarding
 
 - changed files in a worktree
 - commits that are not on GitHub
 - a change on GitHub whose result CX does not know. Check it there first
 
-**If you keep one of them, CX deletes nothing.** Files that Git ignores, such as
+**If you keep one of them, CX deletes nothing. Workflows stay ended.** Files that Git ignores, such as
 `node_modules`, do not count and go with the worktree.
 
 In a script, CX deletes a conversation without workflows at once. If there are
 workflows, it prints the list and deletes nothing. Add `--yes`, and `--discard ITEM`
-for each of the items above.
+for each of the items above. With `--yes` CX can end a stopped workflow. To
+end a live one in a script, also pass `--end-running`. Check the printed items
+before supplying their exact IDs.
 
 ### If CX Refuses or Stops
 
 | Situation | What to do |
 |---|---|
 | The conversation is open | Close it on the computer or in Discord |
-| A workflow is running | Press **c** to cancel it, and wait until it has ended |
-| A workflow was cut off, for example by a restart of the computer | Follow the [recovery steps](WORKFLOWS.md#clean-up) that CX shows |
+| A workflow is running or was interrupted | Press **d** on its row or the starting conversation. Review which workflows will end |
 | The deletion was interrupted | Delete the same conversation or workflow again. CX removes the rest |
 | The row is gone, but files are left | Run `cx sessions remove ID` again. The next deletion also looks for such files |
 | A Claude deletion stays queued | Close all Claude assistants, then run `cx sessions cleanup-claude --agent claude` |

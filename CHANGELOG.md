@@ -2,6 +2,12 @@
 
 # 📜 Changelog
 
+<a id="unreleased"></a>
+
+## Unreleased
+
+- End open workflows when deleting a conversation, even after a restart. CX asks before discarding work or uncertain GitHub records.
+
 <a id="253"></a>
 
 ## 🔄 2.5.3 — 2026-12-27
