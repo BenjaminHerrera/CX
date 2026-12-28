@@ -662,10 +662,10 @@ os.read(0, 1)
             inspect = SimpleNamespace(returncode=0, stdout='a'*32+' true\n')
             started = dict(accepted=True, consumerStarted=True, pid=123, instance='a'*32, boot=C)
             running = dict(alreadyRunning=True, status='waiting')
-            for response, extra in ((started, {}), (running, running)):
+            for response, extra, flags in ((started, {}, []), (running, running, []), (started, {}, ['--fresh-checks'])):
                 service = SimpleNamespace(returncode=0, stdout=json.dumps(response)+'\n')
                 with self.subTest(response=response), patch.object(host.subprocess, 'run', side_effect=[inspect, service]) as run, \
-                        patch.object(sys, 'argv', ['host', 'control', directory, 'resume', B]), \
+                        patch.object(sys, 'argv', ['host', 'control', directory, 'resume', B, *flags]), \
                         patch('sys.stdout', new_callable=io.StringIO) as output:
                     self.assertEqual(host.main(), 0)
                     receipt = dict(id=B, operation='resume', ok=True, **extra)
@@ -673,7 +673,7 @@ os.read(0, 1)
                     self.assertEqual(run.call_count, 2)
                     command = run.call_args_list[1].args[0]
                     self.assertIn('/usr/local/bin/cx-workflow-service.cjs', command)
-                    self.assertEqual(command[-2:], ['--resume', B])
+                    self.assertEqual(command[-2:], ['--resume-fresh-checks' if flags else '--resume', B])
                     self.assertNotIn('/usr/local/bin/cx-workflow', command)
 
     def test_terminal_recovery_clears_markers_without_starting(self):

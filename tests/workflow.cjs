@@ -163,8 +163,8 @@ await test('review-only approval checks existing changes and resumes review even
    const rows=fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8').trim().split('\n').map(JSON.parse);
    assert.deepEqual(rows.map(x=>x.role),['coordinator','coordinator']);
    assert(rows[1].args.includes('resume'));
-   const summaries=result.checks.map(({tail,outputFile,...row})=>row);
-   assert.deepEqual(summaries,[{name:'probe',head:current,code,durationMs:result.checks[0].durationMs,timedOut:false}]);
+   const summaries=result.checks.map(({tail,outputFile,digest,...row})=>row);
+   assert.deepEqual(summaries,[{name:'probe',head:current,code,durationMs:result.checks[0].durationMs,timedOut:false,...(code?{}:{passedAt:result.checks[0].passedAt})}]);
    assert(rows[1].input.includes(JSON.stringify(summaries)));
    assert.equal(result.reviewOnlyHead,current);assert(!result.implemented);
    if(code){assert(!result.accepted);assert.match(result.error,/checks/);}
@@ -295,7 +295,8 @@ for(const platform of ['codex','claude']){
   // Initial worker, refunded no-op, then a real correction request on green checks.
   const inputs=fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8').trim().split('\n').map(JSON.parse);
   assert.equal(inputs.filter(row=>row.role==='implementer').length,3);
-  assert.equal(fs.readFileSync(marker,'utf8'),'xxxx');
+  assert.equal(fs.readFileSync(marker,'utf8'),'xxx');
+  assert(result.checks[0].reused);
   assert.equal(result.currentHead,head);
  });
  await test(platform+' retains 2.6.0 usage and bounds persistent failures at the stored limit',async()=>{
@@ -449,7 +450,11 @@ await test('stale head, dirty work, missing checks, approval before implementati
  const state=fixture();state.implemented=true;
  assert.throws(()=>workflow.accept(state,{head:'0'.repeat(40)},head),/head/);
  assert.throws(()=>workflow.accept(state,{head},head),/checks/);
- state.checks=[{name:'node',head,code:0}];state.implemented=false;
+ state.checks=[{name:'node',head,code:0}];
+ assert.throws(()=>workflow.accept(state,{head},head),/checks/);
+ state.active={id:randomUUID()};state.checks=[];
+ await workflow.runCheck(state,state.brief.checks[0]);
+ state.implemented=false;
  assert.throws(()=>workflow.accept(state,{head},head),/Implementation/);
  state.implemented=true;fs.writeFileSync(path.join(repo,'dirty'),'keep');
  assert.throws(()=>workflow.accept(state,{head},head),/clean/);fs.unlinkSync(path.join(repo,'dirty'));
@@ -484,14 +489,19 @@ await test('unlaunched correction recovery refuses missing/stale bindings and pr
 await test('recovery identifies and stops the recorded check group after consumer SIGKILL',async()=>{
  reset();
  const ready=path.join(temp,'check-ready');
- const state=fixture({...baseBrief,checks:[{name:'slow',argv:['sh','-c','trap "" TERM; echo $$ > "$1"; sleep 60; true','sh',ready]}]});
+ const state=fixture({...baseBrief,checks:[{name:'slow',argv:['sh','-c','if test -f "$1"; then echo rerun > "$1"; exit 0; fi; trap "" TERM; echo $$ > "$1"; sleep 60; true','sh',ready]}]});
  const dir=path.join(storage,state.id),file=path.join(dir,'state.json'),read=()=>JSON.parse(fs.readFileSync(file));
+ state.active={id:randomUUID()};state.checks=[];
+ await workflow.runCheck(state,{name:'slow',argv:['true']});
+ assert.equal(state.checkPasses.length,1);
+ state.active=null;state.checks=[];fs.writeFileSync(file,JSON.stringify(state));
  const child=spawn(process.execPath,[require.resolve('../container/cx-workflow'),'run',state.id],{stdio:'ignore'});
  const exited=new Promise(resolve=>child.once('exit',resolve));
  try{
   for(let n=0;n<3000&&(!fs.existsSync(ready)||!read().active?.group?.check);n++)await new Promise(resolve=>setTimeout(resolve,20));
   const pid=Number(fs.readFileSync(ready,'utf8'));assert.equal(read().active.pid,pid);
   child.kill('SIGKILL');await exited;
+  assert.deepEqual(read().checkPasses,[]);
   const recover=['recover',state.id,'--reconciled'];
   await assert.rejects(workflow.main(recover),new RegExp('group '+pid+'.*--stop-leftovers'));
   const original=read(),stale=read();stale.active.group.start='0';fs.writeFileSync(file,JSON.stringify(stale));
@@ -499,6 +509,9 @@ await test('recovery identifies and stops the recorded check group after consume
   assert(workflow.groupAlive(pid));fs.writeFileSync(file,JSON.stringify(original));
   await workflow.main([...recover,'--stop-leftovers']);
   assert(!workflow.groupAlive(pid));assert.equal(read().status,'ready');
+  const resumed=await workflow.run(state.id);
+  assert.equal(resumed.status,'completed',resumed.error);
+  assert.equal(fs.readFileSync(ready,'utf8').trim(),'rerun');
   const event=fs.readFileSync(path.join(dir,'events.jsonl'),'utf8').trim().split('\n').map(JSON.parse).find(row=>row.kind==='leftovers-stopped');
   assert.equal(event.remaining,0);assert.deepEqual(event.processes.find(row=>row.pid===pid).signals,['TERM','KILL']);
  }finally{child.kill('SIGKILL');await exited;if(read().active?.group?.check&&workflow.groupAlive(read().active.pid))process.kill(-read().active.pid,'SIGKILL');}
@@ -609,6 +622,87 @@ await test('quiet waits create no periodic model turns and spool replay causes r
  result.status='waiting';fs.writeFileSync(path.join(storage,state.id,'state.json'),JSON.stringify(result));
  fs.writeFileSync(path.join(storage,state.id,'watch-events.jsonl'),JSON.stringify({event:'changed',source:'file',target:'fixture',data:{digest:'new'}})+'\n');
  result=await workflow.run(state.id);assert.equal(result.status,'completed');
+});
+await test('only matching passes are reusable and satisfy exact-head acceptance',async()=>{
+ const keys=['CX_VERSION','CX_ENV_NAME','LANG','TMPDIR','CX_SSH_SOCKET'];
+ const saved=keys.map(key=>process.env[key]);
+ const marker=path.join(temp,randomUUID()),dirty=path.join(repo,'dirty');
+ const check={name:'probe',argv:['sh','-c','echo x >> "$1"; if test -e "$1.dirty"; then touch dirty; fi','sh',marker]};
+ const state=fixture({...baseBrief,checks:[check,...baseBrief.checks]});
+ const run=async(s=state)=>{
+  s.active={id:randomUUID()};s.checks=[];
+  for(const item of s.brief.checks)await workflow.runCheck(s,item);
+  return s.checks.map(row=>!!row.reused);
+ };
+ const miss=[false,false],hit=[true,true];
+ try{
+  assert.deepEqual(await run(),miss);
+  const original=state.checks[0].passedAt;
+  Object.assign(process.env,{TMPDIR:temp,CX_SSH_SOCKET:'ephemeral'});
+  assert.deepEqual(await run(),hit);
+  assert.equal(state.checks[0].passedAt,original);
+  assert.equal(fs.readFileSync(marker,'utf8'),'x\n');
+  assert.deepEqual(await run(fixture(state.brief)),miss);
+  check.argv.push('changed');
+  assert.deepEqual(await run(),[false,true]);
+  for(const change of [
+   ()=>state.brief.limits={checkSeconds:60},
+   ()=>state.reviewBase='a'.repeat(40),
+   ()=>state.github={snapshot:{base:'b'.repeat(40)}},
+   ()=>process.env.CX_VERSION='fixture-update',
+   ()=>process.env.CX_ENV_NAME='private-selection',
+   ()=>process.env.LANG='private-locale'
+  ]){
+   change();
+   assert.throws(()=>workflow.accept(state,{head},head),/checks/);
+   assert.deepEqual(await run(),miss);
+   assert.deepEqual(await run(),hit);
+  }
+  assert.doesNotMatch(JSON.stringify(state),/private-selection|private-locale/);
+  fs.writeFileSync(dirty,'');
+  assert.deepEqual(await run(),miss);
+  fs.unlinkSync(dirty);
+  assert.deepEqual(await run(),miss);
+  fs.writeFileSync(marker+'.dirty','');
+  state.checkPasses=[];
+  assert.deepEqual(await run(),miss);
+  fs.unlinkSync(dirty);fs.unlinkSync(marker+'.dirty');
+  assert.deepEqual(await run(),miss);
+  const branch=git(['branch','--show-current']);
+  git(['switch','--detach']);
+  try{
+   git(['commit','--allow-empty','-qm','New head']);
+   assert.deepEqual(await run(),miss);
+  }finally{git(['switch',branch]);}
+ }finally{
+  keys.forEach((key,index)=>{if(saved[index]===undefined)delete process.env[key];else process.env[key]=saved[index];});
+  if(fs.existsSync(dirty))fs.unlinkSync(dirty);
+ }
+});
+await test('fresh resume reruns a matching check and retires its old pass before failure or timeout',async()=>{
+ reset('approve');
+ const marker=path.join(temp,randomUUID());
+ const check={name:'probe',argv:['sh','-c','echo x >> "$1"; test ! -e "$1.fail"','sh',marker]};
+ const state=fixture({...baseBrief,checks:[check]});
+ state.implemented=true;state.active={id:randomUUID()};state.checks=[];
+ await workflow.runCheck(state,check);
+ const file=path.join(storage,state.id,'state.json');
+ Object.assign(state,{active:null,status:'paused'});
+ fs.writeFileSync(file,JSON.stringify(state));
+ const output=console.log;console.log=()=>{};
+ try{await workflow.main(['resume',state.id,'--fresh-checks']);}finally{console.log=output;}
+ assert.equal(JSON.parse(fs.readFileSync(file)).status,'completed');
+ assert.equal(fs.readFileSync(marker,'utf8'),'x\nx\n');
+ for(const argv of [['false'],['sleep','5']]){
+  state.active={id:randomUUID()};state.checks=[];
+  state.brief.limits={checkSeconds:0.1};
+  const attempt=workflow.runCheck(state,{...check,argv});
+  if(argv[0]==='sleep')await assert.rejects(attempt,/runtime limit/);else await attempt;
+  assert.deepEqual(state.checkPasses,[]);
+  delete state.brief.limits;state.checks=[];
+  await workflow.runCheck(state,check);
+  assert(!state.checks[0].reused);
+ }
 });
 await test('checks keep private line-bounded diagnostics across failure, timeout, launch error and retry',async()=>{
  const state=fixture(),file=path.join(storage,state.id,'state.json');
@@ -1036,6 +1130,15 @@ await test('pending feedback remains for the coordinator across implementer disp
  reset(mode);const current=fixture();process.env.CX_FIXTURE_SPOOL=path.join(storage,current.id,'watch-events.jsonl');
  const completed=await workflow.run(current.id);assert.equal(completed.status,'completed');assert.equal(completed.pending.length,0);
  const prompts=fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8').trim().split('\n').map(JSON.parse);const reviews=prompts.filter(x=>x.role==='coordinator');
+ if(mode==='approval-feedback'){
+  const [row]=completed.checks;
+  assert(row.reused && Date.parse(row.passedAt));
+  assert.deepEqual(completed.issueReport.checks.reused,[{name:'node',passedAt:row.passedAt}]);
+  assert(!completed.report.includes(storage));
+  const events=fs.readFileSync(path.join(storage,current.id,'events.jsonl'),'utf8').trim().split('\n').map(JSON.parse);
+  assert.equal(events.find(e=>e.kind==='check-reused'&&e.name==='node').passedAt,row.passedAt);
+  assert.equal(fs.readdirSync(path.join(storage,current.id)).filter(name=>name.startsWith('check-')).length,1);
+ }
  assert.equal(reviews.length,mode==='review-feedback'?2:3);assert(reviews.at(-1).input.includes('PENDING_REVIEW_MARKER'));
  }
  delete process.env.CX_FIXTURE_SPOOL;

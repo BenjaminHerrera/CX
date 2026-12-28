@@ -6,6 +6,10 @@
 
 ## 🔄 Unreleased
 
+Issue workflows reuse passed local checks when the commit and check inputs
+stay the same. Status, events and reports show when each reused check passed.
+Use `cx workflows resume ID --fresh-checks` to run them again.
+
 New issue workflows allow 10 correction rounds by default, manual briefs allow
 3, and both accept up to 25. CX retries a failed local check once on an unchanged
 commit and excludes confirmed non-starts. After a worker makes no commit,

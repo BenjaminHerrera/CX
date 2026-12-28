@@ -92,6 +92,9 @@ function startService({root,id,instance,spawnChild=spawn,runtime='/usr/local/bin
   async function run(request){
     const afterRecovery=request==='after-recovery';
     const state=JSON.parse(fs.readFileSync(path.join(root,'state.json'),'utf8'));
+    const fresh=request==='resume-fresh-checks';
+    if(fresh && (child || !['paused','waiting-for-user'].includes(state.status)))
+      throw Error('Pause the workflow before requesting fresh checks');
     if(child){
       if(!afterRecovery&&metadata.consumerStarted&&state.consumer===child.pid&&child.exitCode===null&&child.signalCode===null)
         return {alreadyRunning:true,status:state.status};
@@ -103,7 +106,7 @@ function startService({root,id,instance,spawnChild=spawn,runtime='/usr/local/bin
     if((!closure && !['ready','waiting','paused','waiting-for-user'].includes(state.status))||fs.existsSync(path.join(root,'host-restart.json')))throw Error('Explicit recovery required before dispatch');
     const operation=closure || ['paused','waiting-for-user'].includes(state.status)?'resume':'run';
     const launch=randomUUID();
-    const current=spawnChild(process.execPath,[runtime,operation,id],{stdio:['ignore','pipe','pipe'],env:{...process.env,CX_WORKFLOW_SHUTDOWN_ID:launch}});
+    const current=spawnChild(process.execPath,[runtime,operation,id,...(fresh?['--fresh-checks']:[])],{stdio:['ignore','pipe','pipe'],env:{...process.env,CX_WORKFLOW_SHUTDOWN_ID:launch}});
     capture(root,current.stdout);capture(root,current.stderr);
     child=current;let exited=false,confirmed=false;
     async function stopped(code,signal){
@@ -157,7 +160,7 @@ function startService({root,id,instance,spawnChild=spawn,runtime='/usr/local/bin
   const server=net.createServer({allowHalfOpen:true},socket=>{
     let data='';socket.setTimeout(15000,()=>socket.destroy());
     socket.on('data',chunk=>{data+=chunk;if(data.length>4096)socket.destroy();});
-    socket.on('end',async()=>{let result;try{const req=JSON.parse(data);if(!['resume','after-recovery'].includes(req.op)||req.instance!==instance)throw Error('Invalid service request');result=await run(req.op);}catch(error){result={error:error.message};}socket.end(JSON.stringify(result)+'\n');});
+    socket.on('end',async()=>{let result;try{const req=JSON.parse(data);if(!['resume','resume-fresh-checks','after-recovery'].includes(req.op)||req.instance!==instance)throw Error('Invalid service request');result=await run(req.op);}catch(error){result={error:error.message};}socket.end(JSON.stringify(result)+'\n');});
   });
   // Cancellation can also be requested after a paused consumer has gone.
   // Keep checking while a separate parent receiver drains its durable queue.
@@ -207,7 +210,7 @@ function request(address,instance,op='resume') {
   });
 }
 async function main(){
-  const resume=['--resume','--after-recovery'].includes(process.argv[2]),id=process.argv[resume?3:2];
+  const resume=['--resume','--resume-fresh-checks','--after-recovery'].includes(process.argv[2]),id=process.argv[resume?3:2];
   if(!UUID.test(id||''))throw Error('Invalid workflow ID');
   const root=path.join(process.env.CX_WORKFLOW_HOME||'/cx-env/workflows',id),instance=process.env.CX_WORKFLOW_SERVICE_INSTANCE;
   if(resume){const response=await request(path.join(root,'host-control.sock'),instance,process.argv[2].slice(2));if(response.error)throw Error(response.error);console.log(JSON.stringify(response));return;}
