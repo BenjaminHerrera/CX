@@ -526,7 +526,7 @@ After a cancelled or failed run, everything stays for you to inspect:
 - To remove the worktree, run this inside a CX session of the project:
   `git -C /workspace/main worktree remove /cx-env/workflows/ID/worktree`.
 
-To delete a completed, cancelled or failed workflow permanently, run
+To delete any workflow permanently, run
 `cx workflows remove ID` with its full ID or press **d** on its Sessions row.
 This removes its conversations, saved artifacts, stopped container, worktree,
 local `cx-workflow/ID` branch and records. It leaves the starting conversation
@@ -537,21 +537,22 @@ checkout and each branch without evidence of a saved copy needs separate
 consent. A confirmed workflow push or merge, a remote-tracking branch or the
 current project branch can establish that a commit is saved.
 
-For an active service, use `cx workflows cancel ID` and verify that it ended.
-If a restart stopped the service while the workflow was paused or interrupted,
-inspect the worktree, events and any pending GitHub writes first. Only after
-reconciling their outcomes, run these commands from the project directory.
+Confirm once to end the selected open workflows and delete them. CX first
+requests cancellation. If necessary it stops the verified dedicated container
+or individual workers with exact workflow markers. Shared sessions and
+unselected batch members keep running. After a host restart you can delete
+directly, even with a missing container. CX never starts a container or worker
+to end a workflow. Recovering an already ended workflow with
+`cx workflows recover ID --reconciled` clears stale markers and reports the end.
 
-```bash
-cx workflows recover ID --reconciled
-cx workflows cancel ID                 # only if still active
-```
+CX checks for lost work after termination. A pending merge can still happen.
+Check GitHub before discarding any uncertain write record. CX never repeats
+the write. Keeping any item preserves the whole selection with workflows ended.
+For scripts use `--yes`, add `--end-running` for live workflows and supply
+`--discard ITEM` separately for each loss you accept.
 
 Restore Docker or fix unreadable records or Git metadata before retrying.
-An interrupted local step in an ended workflow is safe to remove once the
-container is stopped or gone and CX finds no active owner. Pending GitHub
-writes block removal. If the outcome is unknown, verify it on GitHub before
-confirming removal of the local write record. If the workflow folder is gone,
+If the workflow folder is gone,
 CX offers to remove the remaining display files and any stopped container
 it can verify from the service receipt. If container removal fails, the row
 and receipt remain available for retry.

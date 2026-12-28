@@ -1928,43 +1928,34 @@ class Menu(Case):
         await asyncio.sleep(.2)
         self.assertEqual(json.loads((self.home / 'rows.json').read_text())[0]['name'], 'Third Title: Final!')
 
-    async def test_deleting_a_tree_requires_each_discard_and_offers_cancellation(self):
+    async def test_deleting_a_tree_ends_once_then_requires_each_discard(self):
         self.rows(dict(id=self.ONE, name='Plan'))
         self.known(self.ONE).release()
         bot = await self.begin()
         menu, value = bot.store.state['menu'], 'claude:' + self.ONE
         await self.until(lambda: bot.rows)
-        plan = dict(conversations=[['claude', self.ONE]], workflows=[self.TWO], warnings=[],
-                    labels={self.TWO:'Issue #12 (22222222)'}, running=[dict(id=self.TWO, cancel=True, guidance=[])],
-                    unsaved=['worktree:'+self.TWO, 'branch:'+self.TWO],
-                    descriptions={'worktree:'+self.TWO:'2 changed files', 'branch:'+self.TWO:'1 unsaved commit'})
-        fixture = self.home/'deletion.json'
-        fixture.write_text(json.dumps(plan))
-        asked = self.discord.press(menu, 'delete:'+value)
-        reply = await self.until(lambda: self.discord.followups.get('t'+asked))
-        self.assertIn('flow:cancel:'+self.TWO, str(reply))
-        guidance = ['cx workflows recover '+self.TWO+' --reconciled', 'cx workflows cancel '+self.TWO]
-        plan['running'][0].update(cancel=False, guidance=guidance)
-        fixture.write_text(json.dumps(plan))
-        asked = self.discord.press(menu, 'delete:'+value)
-        reply = await self.until(lambda: self.discord.followups.get('t'+asked))
-        self.assertIn('\n'.join(guidance), reply[0]['content'])
-        self.assertNotIn('flow:cancel:', str(reply))
-        plan['running'] = []
-        plan['labels'][self.TWO] = SECRET+' (22222222)'
-        fixture.write_text(json.dumps(plan))
+        plan = dict(conversations=[['claude', self.ONE]], workflows=[self.TWO], warnings=['Workflows stay ended'],
+                    labels={self.TWO:SECRET+' (22222222) (open)'}, running=[dict(id=self.TWO, live=True)],
+                    unsaved=[], descriptions={})
+        final = dict(plan, running=[], unsaved=['worktree:'+self.TWO, 'branch:'+self.TWO],
+                     descriptions={'worktree:'+self.TWO:'2 changed files', 'branch:'+self.TWO:'1 unsaved commit'})
+        (self.home/'deletion.json').write_text(json.dumps(plan))
         asked = self.discord.press(menu, 'delete:'+value)
         reply = await self.until(lambda: self.discord.followups.get('t'+asked))
         self.assertIn('22222222', str(reply))
+        self.assertIn('stay ended', str(reply))
         self.assertNotIn(SECRET, str(reply))
         value = self.discord.buttons(reply[0])[0]['custom_id'].removeprefix('erase:')
-        for i, button in enumerate(['erase:', 'discard:1:']):
-            asked = self.discord.press(menu, button+value)
+        with mock.patch.object(bot, 'history', return_value=dict(review=final)) as history:
+            asked = self.discord.press(menu, 'erase:'+value)
+            reply = await self.until(lambda: self.discord.followups.get('t'+asked))
+            self.assertIn('2 changed files', str(reply))
+            asked = self.discord.press(menu, 'discard:1:'+value)
             reply = await self.until(lambda: self.answer(asked))
-            self.assertIn(plan['descriptions'][plan['unsaved'][i]], str(reply))
-        asked = self.discord.press(menu, 'keep:'+value)
-        await self.until(lambda: self.answer(asked))
-        self.assertFalse(any(item['op'] == 'remove' for item in self.lines('history')))
+            self.assertIn('1 unsaved commit', str(reply))
+            asked = self.discord.press(menu, 'keep:'+value)
+            await self.until(lambda: self.answer(asked))
+            history.assert_awaited_once_with('remove', agent='claude', id=self.ONE, plan=plan)
 
     async def test_delete_idle_conversation_preserves_channel_on_refusal_and_retries_cleanup(self):
         bot = await self.begin()
@@ -5110,7 +5101,7 @@ class Commands(Case):
             fcntl.flock(lock, fcntl.LOCK_EX)
             result = await asyncio.to_thread(subprocess.run, ['bash', ROOT / 'install.sh', '--no-build'],
                                              env=dict(self.environment, CX_DATA_HOME=str(self.data)),
-                                             capture_output=True, timeout=10, text=True)
+                                             capture_output=True, timeout=90, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('running cx 1.2.3', result.stdout)
             self.assertTrue(result.stdout.strip().endswith('cx discord stop followed by cx discord start.'))

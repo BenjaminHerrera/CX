@@ -233,6 +233,12 @@ class MenuTests(unittest.TestCase):
         self.assertEqual(self.menu.request.call_args.args[0], 'plan')
         self.menu.handle(b'y')
         self.menu.request.assert_called_with('remove', plan=plan, agent=target['agent'], id=target['id'])
+        self.poll_response(dict(review=plan), operation='remove')
+        self.assertEqual(self.menu.mode, 'delete')
+        self.assertEqual(self.menu.discard_index, 0)
+        self.menu.request.reset_mock()
+        self.menu.handle(b'n')
+        self.menu.request.assert_not_called()
         self.menu.replace([]); self.menu.draw()
         self.assertIsNone(self.menu.selected())
 
@@ -1200,27 +1206,24 @@ class WorkflowMenuTests(unittest.TestCase):
             menu.choose(ordinary, 'default')
             self.assertIn('owned by workflow', menu.message)
 
-    def test_deletion_on_a_workflow_header_preserves_context_and_offers_cancel(self):
+    def test_deletion_on_a_workflow_header_preserves_context_and_confirms_ending(self):
         menu = self.menu
         menu.workflows = [dict(id=OTHER, platform='codex', title='Issue', context='a'*64, status='running', sessions=[])]
         menu.replace([])
         menu.handle(b'd')
         menu.request.assert_called_with('plan', agent='codex', id=OTHER, context='a'*64, workflow=True)
         menu.request.reset_mock()
-        guidance = ['cx workflows recover '+OTHER+' --reconciled', 'cx workflows cancel '+OTHER]
-        menu.deletion = dict(workflows=[OTHER], labels={OTHER:'Issue #12 (abcdef01)'}, conversations=[],
-                             running=[dict(id=OTHER, context='a'*64, cancel=False, guidance=guidance)], warnings=[])
+        menu.deletion = dict(workflows=[OTHER], labels={OTHER:'Issue #12 (abcdef01) (open)'}, conversations=[],
+                             running=[dict(id=OTHER, live=True)], warnings=[], unsaved=[])
+        menu.discard_index = -1
         display = self.bridge.terminal.display
         display.resize(30, 120)
-        menu.handle(b'c')
+        menu.draw()
         shown = '\n'.join(display.pane(menu.owner).screen.display)
-        self.assertLess(shown.index(guidance[0]), shown.index(guidance[1]))
+        self.assertIn('stay ended', shown)
         menu.request.assert_not_called()
-        menu.deletion['running'][0].update(cancel=True, guidance=[])
         menu.handle(b'y')
-        self.assertEqual(menu.mode, 'delete')
-        menu.handle(b'c')
-        menu.request.assert_called_with('workflow-cancel', id=OTHER, context='a'*64)
+        menu.request.assert_called_with('remove', plan=menu.deletion, agent='codex', id=OTHER, context='a'*64, workflow=True)
 
     def test_workflow_dialog_labels_preserve_native_rename_and_ids(self):
         menu = self.menu

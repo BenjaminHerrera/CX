@@ -119,9 +119,10 @@ The planner checks the full selection and collects consent for each changed
 worktree and unsaved branch before releasing ownership. It rejects symbolic
 links below the launcher’s canonical data home on paths to managed directories.
 Within worktrees and saved artifacts
-it unlinks symbolic links as entries and never follows their targets. Live
-processes, locks, running services, pending writes or unreadable records block
-cleanup. CX skips protected process environments after retries. For ended
+it unlinks symbolic links as entries and never follows their targets. After confirmation CX queues cancellation, verifies service identity
+before stopping a dedicated container and signals only exactly marked workers
+through PID file descriptors. It checks final losses before deleting anything.
+Unverified ownership, live locks or unreadable records block cleanup. CX skips protected process environments after retries. For ended
 workflows each uncertain GitHub write record needs separate consent. A display
 alone never authorizes deletion of conversations. A service receipt can still
 identify a stopped container through its instance label and store mount.

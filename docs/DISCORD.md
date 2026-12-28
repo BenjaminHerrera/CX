@@ -408,10 +408,10 @@ deletion.
 
 The bot closes its own idle assistant after confirmation. Busy assistants,
 pending messages and open terminals prevent deletion. If CX refuses, the
-channel stays. When **Cancel** is available, wait for the workflow to stop
-and review its outcome before trying deletion again. For a stopped service,
-follow the [recovery commands](WORKFLOWS.md#clean-up) on the computer in the
-order shown. The bot removes associated channels and workflow cards even for
+channel stays. **Delete for good** ends the listed open workflows, even
+after a restart. You can delete directly without recovery commands. CX checks
+for unsaved work after stopping them. **Keep it** leaves the workflows ended.
+The bot removes associated channels and workflow cards even for
 deletions started in Sessions or with a command. The bot waits for replies,
 queued messages and open questions to finish, then checks again. It catches
 up after a restart or when Discord access returns. If the connection drops,

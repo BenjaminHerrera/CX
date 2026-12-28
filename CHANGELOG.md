@@ -10,6 +10,7 @@
   on the computer, answer requests on either device, or choose **Take over** for
   phone-only use. Turn sharing off with `cx discord join off`.
 - Discord now follows renames, archives, restores and deletions made in Sessions or with CX commands.
+- End open workflows when deleting a conversation, even after a restart. CX asks before discarding work or uncertain GitHub records.
 
 <a id="253"></a>
 
