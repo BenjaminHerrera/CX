@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from cx_screen import wcwidth
 from cx_handoff import ALIASES, CLAUDE, CODEX, SWITCHES, CLAUDE_LISTS
 from cx_workflows import participant_tail, duration, elapsed_seconds
-from cx_workflows import read_projections, grouped, displayed_claims, native_owned, mark_notice_read, registry_for, read_all_projections
+from cx_workflows import read_projections, grouped, displayed_claims, native_claim, mark_notice_read, registry_for, read_all_projections
 
 
 def clean(text):
@@ -211,7 +211,11 @@ class SessionMenu:
         elif row.get('view_only'):
             self.mode, self.target = 'tail', dict(row)
             return
-        if row.get('kind') == 'workflow' or row.get('workflow_owned') or native_owned(self.data_home, row['agent'], row['id']):
+        claim = row.get('kind') == 'workflow' or row.get('workflow_owned') or native_claim(self.data_home, row['agent'], row['id'])
+        if claim is None:
+            self.message = 'A workflow is starting. Try again in a few seconds.'
+            return
+        if claim:
             self.mode, self.target = 'workflow', dict(row)
             mark_notice_read(registry_for(self.data_home, row.get('workflow_context')), row)
             return
@@ -479,8 +483,10 @@ class SessionMenu:
         return sorted(p.name for p in root.glob('*') if not p.is_symlink() and p.is_dir() and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', p.name))
 
     def choose(self, row, account):
-        if native_owned(self.data_home, row['agent'], row['id']):
-            self.message = 'Native context owned by workflow; inspect workflow status or reconcile ownership.'
+        claim = native_claim(self.data_home, row['agent'], row['id'])
+        if claim is not False:
+            self.message = ('Native context owned by workflow. Inspect workflow status or reconcile ownership.'
+                            if claim else 'A workflow is starting. Try again in a few seconds.')
             self.mode = 'list'
             return
         bridge = self.bridge
@@ -708,12 +714,7 @@ class SessionMenu:
                 pass  # Persist the request for the next maintenance call.
 
     def shutdown(self):
-        registry, owner = os.environ.get('CX_WORKFLOW_PROJECTION_DIR'), os.environ.get('CX_WORKFLOW_HOST_OWNER')
-        if registry and owner:
-            try:
-                subprocess.run([sys.executable, str(Path(__file__).with_name('cx-workflow-host.py')), 'shutdown-owner', registry, owner], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=False)
-            except (OSError, subprocess.TimeoutExpired):
-                pass  # Durable ownership remains; interruption is never replayed.
+        # Independent workflow services survive the last foreground session.
         for saved in self.saved.values():
             if saved['lease']:
                 saved['lease'].unlink(missing_ok=True)

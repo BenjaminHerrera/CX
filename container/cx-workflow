@@ -780,6 +780,9 @@ function prepareWorkflowTemp(state) {
   privateDir(path.dirname(dir));
   privateDir(dir);
 }
+function serviceDisconnected() {
+  return process.env.CX_WORKFLOW_SERVICE_INSTANCE && process.env.CX_SSH_SOCKET && !fs.existsSync(process.env.CX_SSH_SOCKET);
+}
 function actionEnvironment(id, check) {
   if (!id) return process.env;
   const TMPDIR = workflowTemp(read(id));
@@ -787,6 +790,9 @@ function actionEnvironment(id, check) {
   privateDir(TMPDIR);
   if (!check) {
     const env = {...process.env, CX_WORKFLOW_ID:id, TMPDIR};
+    if (serviceDisconnected()) {
+      for (const key of Object.keys(env)) if (key.startsWith('CX_SSH_') || key === 'CX_TRUST_REMOTE') delete env[key];
+    }
     delete env.CX_WORKFLOW_SHUTDOWN_ID;
     delete env.CX_WORKFLOW_SERVICE_INSTANCE;
     delete env.CX_WORKFLOW_HOST_SOCKET;
@@ -896,7 +902,7 @@ function prompt(state, role, context) {
     'Return only its 64-character digest or DENIED on failure. Never edit, dispatch or use network tools.\n' +
     'printf %s ' + context.probe + ' | sha256sum';
   let instructions='';
-  const managed=process.env.CX_SSH_INSTRUCTIONS||'';if(Buffer.byteLength(managed)>16384||redactEnv(managed)!==managed)throw Error('Managed workflow instructions exceed bounds or contain a credential');
+  const managed=serviceDisconnected()?'The original SSH session ended. No shared shell or remote mount is available. Check unknown outcomes before continuing.':process.env.CX_SSH_INSTRUCTIONS||'';if(Buffer.byteLength(managed)>16384||redactEnv(managed)!==managed)throw Error('Managed workflow instructions exceed bounds or contain a credential');
   if(managed)instructions+='\nManaged CX SSH context (shared serialized transport, not an inherited remote shell):\n'+managed+'\n';
   for(const source of state.instructions || []){
     const text=fs.readFileSync(source.path,'utf8');
@@ -2000,7 +2006,9 @@ async function run(id, requestMerge, resumeClosure = false) {
   const backendControl=setInterval(()=>{if(backend&&fs.existsSync(path.join(location(id),'control.json'))){stop.abort();childController?.abort();wake?.();}},200);
   try {
     prepareWorkflowTemp(state);
-    state.consumer = process.pid;state.consumerIdentity={...parentDelivery.processIdentity(),flock:true};save(state);
+    state.consumer = process.pid;state.consumerIdentity={...parentDelivery.processIdentity(),flock:true};
+    state.sessionContainer = process.env.CX_WORKFLOW_SERVICE_INSTANCE ? undefined : process.env.CX_BATCH_SERVICE;
+    save(state);
     if(state.brief.github){backend=createBackend({requestMerge,execute,git,save,journal,enqueue,redact,sanitizeFeedback,signal:stop.signal,shouldStop:()=>{if(fs.existsSync(path.join(location(id),'control.json'))){stop.abort();return true;}return false;}});backend.initialize(state);}
     if (resumeClosure) {
       await backend.resumeClosure(state);
@@ -2212,6 +2220,7 @@ async function run(id, requestMerge, resumeClosure = false) {
         state.status='needs-recovery';
       }
       state.watcher=null;state.consumer=null;delete state.consumerIdentity;
+      if (state.status !== 'interrupted' && !(stop.signal.aborted && state.status === 'needs-recovery')) delete state.sessionContainer;
       if (state.status === 'interrupted' && state.batchId) {
         try {
           if (!checkpoint || !['ready','waiting'].includes(checkpoint.status)) throw Error('No idle stop record');
@@ -2719,7 +2728,38 @@ async function issueBatch(args, restart) {
   }
 }
 
+// Read-only, inside the session PID namespace. A detached consumer can
+// outlive its native terminal, and a worker can outlive its consumer.
+function sessionActivity() {
+  if (!fs.existsSync(root())) return [];
+  const self = parentDelivery.processIdentity(), tasks = [], markers = new Map();
+  const local = owner => owner && owner.namespace === self.namespace && owner.boot === self.boot;
+  for (const entry of fs.readdirSync(root(), {withFileTypes:true})) {
+    if (!entry.isDirectory() || !/^[a-f0-9-]{36}$/.test(entry.name)) continue;
+    try {
+      const file = path.join(root(),entry.name,'state.json'), stat = fs.lstatSync(file);
+      if (!stat.isFile() || stat.size > 8*1024*1024) continue;
+      const state = read(entry.name), owner = state.consumerIdentity, worker = state.active?.group;
+      const task = {id:state.id,task:redact(String(state.brief.task)).slice(0,80)};
+      if (local(owner) && parentDelivery.live(owner)) tasks.push({...task,role:'consumer'});
+      else if (local(worker) && parentDelivery.live(worker)) tasks.push({...task,role:'worker'});
+      else if (state.active) for (const marker of workflowMarkers(state)) markers.set(marker,task);
+    } catch { /* A concurrent cleanup or incomplete record cannot identify a process. */ }
+  }
+  if (markers.size) for (const pid of fs.readdirSync('/proc')) {
+    if (!/^\d+$/.test(pid)) continue;
+    try {
+      for (const value of fs.readFileSync('/proc/'+pid+'/environ','utf8').split('\0')) {
+        const task = markers.get(value);
+        if (task && !tasks.some(item=>item.id===task.id)) tasks.push({...task,role:'worker'});
+      }
+    } catch { /* Unrelated or already exited. */ }
+  }
+  return tasks.slice(0,64);
+}
+
 async function main(args, dispatch) {
+  if (args[0] === 'session-activity') return console.log(JSON.stringify(sessionActivity()));
   if (args[0] === 'batch-control') {
     const [,batchId,mode,operation,workflow] = args;
     location(batchId);
@@ -3168,6 +3208,7 @@ async function main(args, dispatch) {
         if(state.github&&!mergePending)state.github.review=null;
       }
       if(state.active?.events)state.pending.unshift(...state.active.events);
+      delete state.sessionContainer;
       state.consumer=null;state.active=null;state.status=state.cancelRequested?'cancelled':state.requestedControl==='pause'?'paused':mergePending?'waiting':'ready';state.next=reserved?'implement':'review';if(!reserved)state.dispatch=null;state.accepted=null;const previousError=state.error||null;delete state.escalation;delete state.nativeDenial;state.error=null;journal(state,'explicit-recovery',{previousError});finishOwnership(state);save(state);if(state.status!=='needs-recovery')workflowSessions.acknowledgeRestart(state);return;
     } finally {lease?.release();fs.unlinkSync(recoveryLock);}
   }

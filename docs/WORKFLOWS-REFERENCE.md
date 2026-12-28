@@ -895,7 +895,7 @@ its first session.
 | Started | Runs in | Stops when |
 |---|---|---|
 | `cx workflows issue` | Its own container, `cx-workflow-...` | It is finished |
-| `issue` or `start --background` in a managed session | Its own container | It is finished. Exiting CX pauses it |
+| `issue` or `start --background` in a managed session | Its own container | It is finished, even if you exit CX earlier |
 | The same without the host connection of CX | The session's container | The session ends |
 | `cx workflows issues` | One container for the batch | The batch ends |
 | `issues` in a session | The session's container | The session ends |
@@ -904,11 +904,14 @@ Nothing survives a shutdown of your computer or Docker. The output of
 `start --background` says which case applies. If CX cannot confirm the start of
 the container, it does not start the workflow a second time. Read
 `ID/handoff.json` and `ID.service.log` before you try again. A workflow that was
-started from an SSH session uses the connection of that session. If the session
-is gone, a restart of its container can fail.
+started from an SSH session uses its connection until the session ends or
+the service stops. Exiting CX leaves the independent service running.
+Recovery starts the same container without the shared SSH shell or remote
+mount. Check the outcome of interrupted remote commands before continuing.
 
 The container of a finished workflow exits by itself, when no notice is still
 being delivered. `cx workflows cleanup ID` removes a stopped container. It
+also removes the empty SSH mount directories for that service. Cleanup
 refuses if the workflow is not finished or a GitHub write has no known result.
 
 ### Files
@@ -940,6 +943,13 @@ CX records each conversation of a workflow with its ID and role. While a
 workflow is not finished, you cannot archive or delete them. Your own
 conversation never becomes part of a workflow. Sessions shows them with the
 label `[CX-WORKFLOW]`, which is not part of the saved name.
+
+While a workflow starts a conversation, CX protects possible new participants.
+You can still open, archive or delete unrelated conversations that CX can
+verify existed before the start. CX ignores a leftover start marker when the
+workflow has finished or it can verify that both the consumer and its
+container have stopped. An explicit ownership record still protects the
+conversation until the workflow releases it.
 
 ### Account Binding
 

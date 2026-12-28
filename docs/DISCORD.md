@@ -158,7 +158,10 @@ stay hidden.
 Look for 🤖 and the issue number or task name. If cleanup removed the name,
 the menu says **Workflow**. While a workflow is in progress, follow it in
 **🔒-workflows**. You can open, rename, archive or delete its conversations
-once it finishes and releases them.
+once it finishes and releases them. Older conversations stay available while a
+workflow starts another conversation. If the bot cannot yet tell who owns a
+new conversation, it waits briefly. If it asks you to try again, wait a few
+seconds and repeat the action.
 
 <a id="work-in-a-conversation"></a>
 
@@ -209,11 +212,19 @@ container, with the project that you chose.
 
 ## 👀 Follow Work from the Computer
 
-**Join an open Codex session.** After `cx discord setup`, open a new CX terminal
-and write in its conversation channel. A message or image starts a turn or joins
-the running one. You can keep typing on the computer. Your draft, background
-work, temporary files and SSH connection stay there. A **Joined** message offers
+**Join an open Codex or Claude Code session.** After `cx discord setup`, open a new CX terminal
+and write in its conversation channel. Codex takes messages and images even
+during a turn. Claude Code waits until the turn finishes. You can keep typing
+on the computer. Your draft, background work, temporary files and SSH connection
+stay there. A **Joined** message offers
 **Take over** if you want to switch to phone-only use.
+
+For Claude Code, CX puts your draft aside before pasting and submitting your
+message. Claude restores the draft automatically. A grey prompt suggestion
+in an empty input is replaced by the message. If you have already stashed
+a draft, leave the input empty. With both a stash and a second draft, Discord
+explains the delay and waits. Close any open dialog to continue. Send ordinary
+text or images. CX rejects commands such as `/clear` and `!pwd`.
 
 While joined, Discord shows prompts from the computer, replies and progress.
 Computer work is silent except for questions and approvals. Replies to your
@@ -224,10 +235,14 @@ in the terminal to change permissions. Codex keeps your choice when you
 start, resume or fork a conversation there.
 
 CX checks that exactly one terminal displays this conversation with the same
-project and account. Switching conversations in Codex ends the link. While
-a `/side` conversation is open, CX pauses joining. Close it before sending the
+project and account. Switching conversations ends the link, including Claude
+Code’s `/clear` and `/resume`. While a Codex `/side` conversation is open, CX
+pauses joining. Close it before sending the
 next message to the main conversation. Closing the terminal leaves the next
-message to the normal handoff checks below.
+message to the normal handoff checks below. If the link to Claude Code
+expires, Discord reports messages that never reached the terminal. Your
+next message tries to rejoin. Check the conversation before resending
+anything marked as unknown.
 Use `cx discord join` to see the setting, `cx discord join off` to disable it or
 `cx discord join on` to restore the default. The change applies to new terminals
 and the next message. Reopen the terminal after enabling it.
@@ -249,12 +264,13 @@ writing, with sharing off or when joining is unavailable.
 After `cx discord setup`, new Claude Code terminals load a session-only plugin,
 even if you start the bot later. It reports questions as Claude asks them,
 even if Claude saves them only with your answer.
-It leaves your settings and hooks in place and cannot answer or approve a call.
+It leaves your settings, hooks and other plugins in place. Only a joined channel
+can send your answer or one-time approval.
 CX removes the private question text after the answer or terminal exit. If your
 organization disables hooks, CX can alert only when the question reaches history
 while it is still open.
 
-Following a conversation never types into the terminal. After a restart of the bot or
+Following without joining never types into the terminal. After a restart of the bot or
 an outage of Discord, the messages that you missed follow in the same channel. If CX
 is not sure about a message, it waits until the terminal closes and then adds it from
 the saved history.
@@ -275,8 +291,17 @@ If the terminal closed before Discord first found a matching conversation,
 CX still checks whether you would lose SSH. If you closed a local terminal
 and nothing is missing, write in the channel to continue directly.
 
+Use `/status` to see local workflows and background tasks. After ten idle
+minutes the bot checks for active workflow consumers and workers, including
+detached consumers, and Codex background terminals. They keep the session
+open until they finish. An unrelated detached process might end at idle
+shutdown. If Docker cannot confirm which workflows are running, the bot
+keeps the session open and tries again later. The switch card warns you
+when it cannot check. A workflow in its own service continues after you exit CX.
+
 - **Computer to phone.** Write in the channel. Read the card before tapping
-  **Take over**. CX stops the local assistant container, including background
+  **Take over**. The card names local workflows that would stop. CX stops
+  the local assistant container, including background
   tasks and watches. Unsent terminal drafts disappear. The terminal shows
   **PHONE**. On a connected session the same SSH shell keeps its directory,
   environment, allocation, command IDs and mounted folder. A running remote
@@ -288,6 +313,8 @@ and nothing is missing, write in the channel to continue directly.
   and lists the ended tasks or their count in one silent channel message
   and in the assistant's switch notice. The original terminal keeps its SSH
   connection, shell and remote commands. A separate SSH terminal needs a new login.
+- **If a workflow is interrupted**, check Sessions or the workflow channel.
+  Inspect `cx workflows status ID` before [recovering](WORKFLOWS.md#stop-and-continue).
 - **If PHONE stays open**, check the reason. Wait for the reply or use **Stop**
   in Discord, let queued messages reach the assistant, or let the current
   switch finish. Requests waiting for your decision stay in the channel.

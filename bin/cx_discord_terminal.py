@@ -1,0 +1,239 @@
+"""Host side of Claude terminal delivery. Only the host can request keystrokes."""
+import json
+import os
+import re
+import stat
+import time
+import unicodedata
+
+import cx_discord_questions as plugin
+from cx_screen import wcwidth
+
+
+DELIVERY_TIMEOUT = 10
+QUIET = 1  # Typing may reach the screen late. Start only after a pause.
+RULE = re.compile('─{12,}|─── ([↑↓]) (\\d+) more ─{3,}')
+
+
+class Changed(Exception):
+    """A known change of session or turn makes further typing unsafe."""
+
+
+def shortcut(home, account):
+    path = home / 'profiles' / 'claude' / account / 'home/keybindings.json'
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > plugin.LIMIT:
+                raise ValueError('Invalid Claude keybindings')
+            bindings = json.loads(stream.read(plugin.LIMIT))['bindings']
+    except FileNotFoundError:
+        return b'\x13'
+    key = 'ctrl+s'
+    for entry in bindings:
+        for name, action in entry['bindings'].items():
+            if action == 'chat:submit' or name.lower() in ('enter', 'return'):
+                raise ValueError('Unsupported submit shortcut')
+            if action == 'chat:stash':
+                key = name.lower()
+            elif name.lower() == key:
+                key = None
+    # Avoid terminal signals, chords and ambiguous escape sequences.
+    if key and re.fullmatch(r'ctrl\+[abefghklnoprstuwxy]', key):
+        return bytes([ord(key[-1]) - 96])
+    raise ValueError('Unsupported draft shortcut')
+
+
+def command(text):
+    return bool(re.search(r'[\x00-\x09\x0b-\x1f\x7f-\x9f]', text)
+                or re.match(r'^[\s\ufeff\u200b-\u200f\u2060]*[/!#&?]', text))
+
+
+def composer(screen):
+    """Claude 2.1.358 draws the editor between two rules around its cursor.
+
+    A tall input scrolls. The upper rule then counts the hidden rows. Return the
+    visible text, whether a draft is stashed, and the total and hidden rows.
+    """
+    lines = screen.display
+    # The text is indented, so a line that someone typed is no rule.
+    bars = [(i, match) for i, line in enumerate(lines) if (match := RULE.fullmatch(line.rstrip()))]
+    if len(bars) < 2:
+        return
+    (top, above), (bottom, _) = bars[-2:]
+    hidden = int(above[2]) if above[1] == '↑' else 0
+    first = lines[top+1]
+    if not top < screen.cursor.y < bottom or not first.startswith('  ' if hidden else '❯'):
+        return
+    footer = ' '.join(lines[bottom+1:]).lower()
+    if any(word in footer for word in ('cancel', 'confirm', 'select', 'accept suggestion', 'navigate', 'interrupt')):
+        return
+    draft = '\n'.join([first[1:].strip(), *(line.rstrip() for line in lines[top+2:bottom])])
+    if (screen.cursor.y, screen.cursor.x) == (top+1, 2) and not hidden:
+        # Claude dims a suggestion. The cursor can cover its first cell.
+        rest = [screen.buffer[y][x] for y in range(top+1, bottom) for x in range(3 if y == top+1 else 0, screen.columns)]
+        rest = [cell for cell in rest if cell.data.strip()]
+        if rest and all(cell.dim for cell in rest):
+            draft = ''
+    if not draft and screen.cursor.x != 2:
+        return
+    return draft, 'draft stashed' in ' '.join(lines[max(0, top-2):top]).lower(), bottom-top-1+hidden, hidden
+
+
+def plain(text):
+    """Terminals drop or redraw parts of emoji and accents. Compare the rest."""
+    return re.sub(r'[^\w!-~]', '', unicodedata.normalize('NFC', text))
+
+
+class Delivery:
+    """Advance on the supervisor thread. Never share pending input between PTYs."""
+    def __init__(self):
+        self.owner = None
+        self.held = bytearray()
+        self.due = self.pasted = 0
+        self.submitted = False
+
+    def hold(self, data):
+        if self.owner:
+            self.held.extend(data)
+            return True
+        self.due = time.monotonic() + QUIET
+        return False
+
+    def poll(self, bridge):
+        now = time.monotonic()
+        if not self.owner and (now < self.due or not bridge.menu or not bridge.local or bridge.phone
+                               or bridge.terminal.pasting or bridge.terminal.input or bridge.escape):
+            return
+        try:
+            if not self.owner:
+                self.due = now + .15
+                self.start(bridge, now)
+            elif self.owner is bridge.local and now >= self.due:
+                self.advance(bridge, now)
+            elif self.owner is not bridge.local:
+                self.release(bridge)
+        except Exception:
+            # A closed child, unavailable plugin or unexpected frame must
+            # never bring down the supervisor or repeat an uncertain write.
+            self.release(bridge)
+
+    def release(self, bridge):
+        owner, self.owner = self.owner, None
+        data, self.held = bytes(self.held), bytearray()
+        if self.pasted and not self.submitted:
+            # Text from Discord may still stand in the input. An Enter that
+            # the user typed meanwhile must not submit it with their own.
+            data = re.sub(rb'(\x1b\[200~.*?\x1b\[201~)|\r', lambda match: match[1] or b'', data, flags=re.S)
+        if data and owner is bridge.local:
+            bridge.keyboard(data)
+
+    def checked(self, state):
+        if (state.get('session') != self.request['session'] or state.get('generation') != self.request['generation']
+                or state.get('owner') != self.request['owner'] or state.get('until', 0) <= time.time()):
+            raise Changed('Claude session changed')
+        if state['turn'] != self.request.get('stop') or (state['asks'] and not self.request.get('stop')):
+            raise Changed('Claude turn changed')
+
+    def start(self, bridge, now):
+        home, pid = bridge.menu.data_home, bridge.local[1].pid
+        path = home / 'conversations' / f'deliver-{pid}'
+        if path.with_suffix('.stop').is_file():
+            path = path.with_suffix('.stop')
+        if not path.is_file() or path.is_symlink():
+            return
+        with path.open('rb') as stream:
+            self.request = request = json.loads(stream.read(plugin.LIMIT))
+        self.root = path.parent / f'questions-{pid}-{int(request["started"])}'
+        state = plugin.read_state(self.root)
+        self.checked(state)
+        if request.get('stop'):
+            path.unlink()
+            bridge.deliver_terminal(bridge.local, b'\x1b')
+            return
+        if bridge.menu.opened or bridge.help.opened:
+            return
+        screen = bridge.terminal.display.pane(bridge.local).screen
+        frame = composer(screen)
+        if not frame or (frame[0] and frame[1]):
+            path.with_suffix('.waiting').touch(mode=0o600)
+            return
+        draft, stashed = frame[:2]
+        text = request['text']
+        if command(text):
+            raise ValueError('Command')
+        key = shortcut(home, request['account'])
+        self.parts = [f'/cx-questions/{name}' for name in request['images']]
+        if text:
+            self.parts.append(text)
+        self.stashed = bool(draft or stashed)
+        self.deadline = now + DELIVERY_TIMEOUT
+        self.submitted = False
+        self.pasted = 0
+        path.unlink()  # Claim once, before the first byte.
+        self.owner = bridge.local
+        self.due = now + .4
+        if draft:
+            bridge.deliver_terminal(self.owner, key)
+        else:
+            self.advance(bridge, now)
+
+    def ready(self, frame, columns):
+        """Never submit a partial paste, a failed image or another editor's text."""
+        if not frame or frame[1] != self.stashed:
+            return False
+        draft, _, rows, hidden = frame
+        text, images = self.request['text'], len(self.request['images'])
+        if self.pasted <= images:
+            # A failed image conversion leaves a slash-prefixed path.
+            return bool(re.fullmatch(r'(?:\[Image #\d+\]\s*){%d}' % self.pasted, draft))
+        if hidden:
+            # The images were checked before the text. Its visible end has to
+            # match, and the hidden rows have to fit the rest.
+            width = columns-2
+            fewest = sum(max(1, -(-sum(max(0, wcwidth(char)) for char in line)//width)) for line in text.split('\n'))
+            return bool(plain(draft)) and plain(text).endswith(plain(draft)) and fewest-1 <= rows <= fewest*3//2+2
+        match = re.match(r'(?:\[Image #\d+\]\s*){%d}' % images, draft)
+        rest = match and draft[match.end():].strip()
+        return bool(rest) and (plain(rest) == plain(text) or bool(re.fullmatch(r'\[Pasted text #\d+[^\]]*\]', rest)))
+
+    def advance(self, bridge, now):
+        if now >= self.deadline:
+            self.release(bridge)
+            return
+        # Keep draining the PTY and holding keyboard input. Only observations
+        # may be retried. No terminal write belongs inside this try block.
+        self.due = now + .05
+        screen = bridge.terminal.display.pane(self.owner).screen
+        frame = composer(screen)
+        if not self.submitted and not frame:
+            footer = ' '.join([line for line in screen.display if line.strip()][-3:]).lower()
+            if any(word in footer for word in ('esc to cancel', 'enter to confirm', 'esc to interrupt')):
+                self.release(bridge)
+                return
+        try:
+            with plugin.update(self.root, timeout=0) as state:
+                if self.submitted:
+                    if state.get('submission') == self.request['client']:
+                        self.checked(state)
+                        return
+                else:
+                    self.checked(state)
+                    if not self.ready(frame, screen.columns):
+                        return
+                    if not self.parts:
+                        state['submission'] = self.request['client']
+        except (OSError, ValueError):
+            # Includes a busy lock and a temporarily unreadable state file.
+            return
+        if self.submitted or time.monotonic() >= self.deadline:
+            self.release(bridge)
+            return
+        self.due = now + .4
+        if self.parts:
+            part = self.parts.pop(0)
+            self.pasted += 1
+            bridge.deliver_terminal(self.owner, b'\x1b[200~' + part.encode() + b'\x1b[201~')
+        else:
+            self.submitted = True
+            bridge.deliver_terminal(self.owner, b'\r')

@@ -98,11 +98,25 @@ def bind_in(directory, name, factory):
         os.close(previous)
 
 
+def docker_error(data, args):
+    """Keep Docker's reason without leaking mount sources or credentials."""
+    detail = data.decode('utf-8', 'replace')
+    for arg in args:
+        if arg.startswith('type=bind,src='):
+            detail = detail.replace(arg.split('src=', 1)[1].split(',dst=', 1)[0], '[path]')
+    for key, value in os.environ.items():
+        if key.endswith(('TOKEN', 'SECRET', 'PASSWORD', 'API_KEY')) and len(value) >= 8:
+            detail = detail.replace(value, '[redacted]')
+    detail = re.sub(r'(?i)\b(?:bearer\s+|[\w-]*(?:token|password|secret|api[_-]?key|authorization)\s*[:=]).*', '[redacted]', detail)
+    detail = re.sub(r'(?i)sk-[\w-]{8,}|gh[pousr]_\w+|github_pat_\w+|\S*://\S+|/[^\n]*', '[redacted]', detail)
+    return ' '.join(''.join(c if c.isprintable() else ' ' for c in detail).split())[:128]
+
+
 def main():
     args = sys.argv[1:]
-    restarting = len(args) == 4 and args[:3] == ['docker', 'start', '--attach']
+    restarting = len(args) == 3 and args[:2] == ['docker', 'start'] and os.environ.get('CX_WATCH_HOST_DIR')
     if args[:2] != ['docker', 'run'] and not restarting:
-        raise SystemExit('cx-watch-launch requires docker run or exact attached start arguments.')
+        raise SystemExit('cx-watch-launch requires docker run or exact service start arguments.')
     persistent = os.environ.get('CX_WATCH_HOST_DIR')
     if persistent:
         directory_path = Path(persistent)
@@ -127,17 +141,38 @@ def main():
             signal.signal(signal.SIGTERM, stop)
             signal.signal(signal.SIGINT, stop)
             try:
-                # A host-owned service launcher logs only its own outcome; the
-                # attached container output stays out of that log, as before.
-                quiet = dict(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) if persistent else {}
-                process = subprocess.Popen(args if restarting else args[:2] + mount + args[2:], **quiet)
+                if not persistent:
+                    process = subprocess.Popen(args[:2] + mount + args[2:])
+                    return process.wait()
+                # Detached startup separates Docker diagnostics from both
+                # assistant streams. Keep the watch socket alive until exit.
+                name = args[-1] if restarting else args[args.index('--name') + 1]
+                command = args if restarting else args[:2] + ['--detach'] + mount + args[2:]
+                process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                with process.stderr as stream:
+                    diagnostic = stream.read(4096)
+                    while stream.read(65536):
+                        pass
                 code = process.wait()
-                if persistent:
-                    print(f'cx-watch-launch: docker exited with code {code}', file=sys.stderr, flush=True)
-                    workflow = os.environ.get('CX_WORKFLOW_EXIT_ID')
-                    if workflow and code == 0:
-                        subprocess.run([sys.executable, str(Path(__file__).with_name('cx-workflow-host.py')),
-                                        'after-exit', str(Path(directory).parent), workflow], stdin=subprocess.DEVNULL)
+                if code:
+                    detail = docker_error(diagnostic, command)
+                    if detail:
+                        print(detail, file=sys.stderr, flush=True)
+                        try:
+                            os.write(1, detail.encode())
+                        except BrokenPipeError:
+                            pass  # The original handoff already timed out.
+                else:
+                    process = subprocess.Popen(['docker', 'wait', name], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                    with process.stdout as stream:
+                        result = stream.read(32).strip()
+                    code = int(result) if not process.wait() and re.fullmatch(rb'[0-9]{1,3}', result) else 1
+                print(f'cx-watch-launch: docker exited with code {code}', file=sys.stderr, flush=True)
+                workflow = os.environ.get('CX_WORKFLOW_EXIT_ID')
+                if workflow and code == 0:
+                    subprocess.run([sys.executable, str(Path(__file__).with_name('cx-workflow-host.py')),
+                                    'after-exit', str(Path(directory).parent), workflow], stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 return code
             finally:
                 server.shutdown()

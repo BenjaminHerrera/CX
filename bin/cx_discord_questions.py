@@ -1,5 +1,6 @@
-"""Session-only Claude plugin. No Discord access, settings changes or hook responses."""
+"""Session-only Claude plugin. Private terminal events and one-shot permission answers."""
 import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -9,11 +10,13 @@ import shutil
 import stat
 import sys
 import tempfile
+import time
+import uuid
 
 LIMIT = 65536
 
 
-def prepare(root):
+def prepare(root, join=False):
     root.mkdir(mode=0o700)
     try:
         (root / '.claude-plugin').mkdir()
@@ -23,6 +26,13 @@ def prepare(root):
                     timeout=2, **{'async': True})
         hooks = {event: [dict(matcher='AskUserQuestion', hooks=[hook])]
                  for event in ('PreToolUse', 'PostToolUse', 'PostToolUseFailure')}
+        if join:
+            # State transitions must finish before Claude changes the display.
+            command = '/usr/bin/python3 -IS "${CLAUDE_PLUGIN_ROOT}/report.py" session 2>/dev/null || true'
+            for name in ('SessionStart', 'SessionEnd', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse',
+                         'PostToolUseFailure', 'PermissionRequest', 'Interrupt', 'Stop', 'StopFailure'):
+                entry = dict(type='command', command=command, timeout=3600 if name == 'PermissionRequest' else 2)
+                hooks.setdefault(name, []).append(dict(matcher='*', hooks=[entry]))
         (root / 'hooks/hooks.json').write_text(json.dumps(dict(hooks=hooks)))
         shutil.copyfile(__file__, root / 'report.py')
     except Exception:
@@ -39,6 +49,8 @@ def report(root, event):
     pending = event['hook_event_name'] == 'PreToolUse'
     value = dict(call=call)
     if pending:
+        if secret(event['tool_input']):
+            return
         # No answers, transcript, cwd, or other hook fields cross the boundary.
         value['questions'] = [dict(question=item.get('question') or item.get('title'))
                               for item in event['tool_input']['questions'][:4]]
@@ -57,6 +69,152 @@ def report(root, event):
             os.replace(out.name, root / name)
     finally:
         Path(out.name).unlink(missing_ok=True)
+
+
+def secret(given):
+    return any(item.get('isSecret') or item.get('is_secret') or item.get('secret')
+               for item in [given, *(given.get('questions') or [])] if isinstance(item, dict))
+
+
+def read_state(root):
+    # The plugin can write this directory. Never follow a link or block on a pipe.
+    with os.fdopen(os.open(root / 'state', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid()
+                or info.st_mode & 0o077 or info.st_size > 8 * LIMIT):
+            raise ValueError('Invalid Claude state')
+        state = json.loads(stream.read(8 * LIMIT))
+        if not isinstance(state, dict):
+            raise ValueError('Invalid Claude state')
+        for key in list(state.get('asks', {})):
+            if re.fullmatch('[a-f0-9]{32}', key) and (root / f'revoked-{key}').exists():
+                del state['asks'][key]
+        return state
+
+
+class Busy(TimeoutError):
+    """The state lock was unavailable before any update began."""
+
+
+@contextlib.contextmanager
+def update(root, timeout=.04, *, create=False):
+    """Serialize brief state changes only. Never hold the lock while waiting for a user."""
+    directory = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise Busy('Busy Claude state')
+                time.sleep(.005)
+        try:
+            state = read_state(root)
+        except FileNotFoundError:
+            if not create:
+                raise
+            state = {}
+        old = json.dumps(state, ensure_ascii=False)
+        yield state
+        data = json.dumps(state, ensure_ascii=False)
+        if old == data:
+            return
+        raw = data.encode()
+        if len(raw) > 8 * LIMIT:
+            (root / 'state').unlink(missing_ok=True)
+            raise ValueError('Claude event buffer full')
+        with tempfile.NamedTemporaryFile(dir=root, delete=False) as out:
+            out.write(raw)
+        os.replace(out.name, root / 'state')
+    finally:
+        os.close(directory)
+
+
+def session(root, event):
+    identity, name = event['session_id'], event['hook_event_name']
+    if not re.fullmatch('[a-f0-9-]{36}', identity):
+        return
+    agent, tool = event.get('agent_id'), event.get('tool_name')
+    given = event.get('tool_input') or {}
+    key = uuid.uuid4().hex
+    # Allow parallel tools time to drain, inside the two-second hook limit.
+    with update(root, timeout=1, create=name == 'SessionStart') as state:
+        if name == 'SessionStart':
+            state.clear()
+            state.update(session=identity, generation=key, turn=None, asks={}, events=[])
+            return
+        if state.get('session') != identity:
+            return
+        if name == 'SessionEnd':
+            state.clear()
+            return
+        for ref, ask in list(state['asks'].items()):
+            if ask['agent'] == agent and (name.startswith('PostToolUse') or name in (
+                    'PreToolUse', 'PermissionRequest', 'Stop', 'StopFailure', 'Interrupt', 'UserPromptSubmit')):
+                del state['asks'][ref]
+        joined = state.get('until', 0) > time.time()
+        if not joined:
+            state['events'].clear()
+        if name == 'PermissionRequest':
+            if secret(given) or len(json.dumps(given).encode()) > LIMIT:
+                return
+            state['asks'][key] = dict(agent=agent, tool=tool, input=given, expires=time.time() + 3590)
+        elif not agent:
+            row = dict(event=name, turn=state['turn'])
+            if name == 'UserPromptSubmit':
+                row.update(prompt=event['prompt'], turn=key, client=state.pop('submission', None))
+                state['turn'] = key
+            elif name in ('Stop', 'StopFailure', 'Interrupt'):
+                row.update(text=event.get('last_assistant_message'))
+                state['turn'] = None
+            elif name == 'PreToolUse' and tool != 'AskUserQuestion' and not secret(given):
+                row.update(tool=tool, input={k: v[:200] for k, v in given.items() if isinstance(v, str)})
+            else:
+                return
+            if joined:
+                state['events'].append(row)
+    if name == 'PermissionRequest':
+        wait_answer(root, key)
+
+
+def failed_hook(root, event):
+    # Only display and turn transitions invalidate the whole session.
+    # A late tool event can lose progress or leave a permission open.
+    # Revoke only this assistant's requests outside the contended lock.
+    if isinstance(event, dict) and event.get('hook_event_name') in (
+            'PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'PermissionRequest'):
+        state = read_state(root)
+        if state.get('session') == event.get('session_id'):
+            for key, ask in state.get('asks', {}).items():
+                if ask['agent'] == event.get('agent_id') and re.fullmatch('[a-f0-9]{32}', key):
+                    (root / f'revoked-{key}').touch(mode=0o600, exist_ok=False)
+        return
+    (root / 'state').unlink(missing_ok=True)
+
+
+def wait_answer(root, key):
+    # Claude can leave the hook alive after a terminal answer. The next
+    # event from that assistant revokes the request, including a racing reply.
+    parent = os.getppid()
+    while os.getppid() == parent:
+        ask = read_state(root).get('asks', {}).get(key)
+        if not ask:
+            return
+        if 'decision' in ask or ask['expires'] <= time.time():
+            with update(root, timeout=1) as state:
+                ask = state.get('asks', {}).pop(key, {})
+                if ask.get('expires', 0) <= time.time():
+                    return
+                if 'decision' in ask:
+                    # Keep a bounded receipt, never the answer itself.
+                    state['accepted'] = (state.get('accepted', []) + [key])[-16:]
+            if 'decision' in ask:
+                print(json.dumps(dict(hookSpecificOutput=dict(hookEventName='PermissionRequest',
+                                                               decision=ask['decision']))), flush=True)
+            return
+        time.sleep(.1)
 
 
 def changes(home, process_start):
@@ -134,9 +292,17 @@ def reports(home, launches, record, resolved):
 
 if __name__ == '__main__':
     os.umask(0o077)
-    if len(sys.argv) == 3 and sys.argv[1] == 'prepare':
+    if sys.argv[1:2] == ['prepare']:
         folder = Path(sys.argv[2])
-        prepare(folder)
+        prepare(folder, sys.argv[3:] == ['true'])
     else:
-        with contextlib.suppress(Exception):
-            report(Path(__file__).parent, json.loads(sys.stdin.buffer.read(1024 * 1024)))
+        handler = session if sys.argv[1:] == ['session'] else report
+        root = Path(__file__).parent
+        event = None
+        try:
+            event = json.loads(sys.stdin.buffer.read(1024 * 1024))
+            handler(root, event)
+        except Exception:
+            if handler is session:
+                with contextlib.suppress(Exception):
+                    failed_hook(root, event)
