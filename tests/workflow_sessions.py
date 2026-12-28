@@ -719,6 +719,14 @@ os.read(0, 1)
                 self.assertEqual(run.call_args_list[3].args[0][-2:], ['--after-recovery', B])
                 self.assertEqual(run.call_args_list[2].args[0][-3:], ['recover', B, '--reconciled'])
 
+    def test_resume_refuses_an_unknown_option(self):
+        for flag in ('--fresh-check', '--fresh', '--reconciled'):
+            with self.subTest(flag=flag), patch.object(host, 'control') as control, \
+                    patch.object(sys, 'argv', ['host', 'control', '/registry', 'resume', B, flag]):
+                with self.assertRaisesRegex(ValueError, 'Unknown option for resume'):
+                    host.main()
+                control.assert_not_called()
+
     def test_recovery_that_finishes_a_cancellation_accepts_the_ended_service(self):
         with tempfile.TemporaryDirectory() as directory:
             self.registry(directory)

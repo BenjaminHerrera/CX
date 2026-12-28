@@ -287,16 +287,18 @@ for(const platform of ['codex','claude']){
   const marker=path.join(temp,randomUUID());
   const script="const fs=require('node:fs');fs.appendFileSync(process.argv[1],'x');if(fs.statSync(process.argv[1]).size<=2)process.exit(1)";
   const state=fixture({...baseBrief,platform,limits:{correctionRounds:1},
-   checks:[{name:'probe',argv:[process.execPath,'-e',script,marker]}]});
+   checks:[{name:'probe',argv:[process.execPath,'-e',script,marker]},
+    {name:'unit',argv:['sh','-c','echo u >> "$1"','sh',marker+'.unit']}]});
   const result=await workflow.run(state.id);
   assert.equal(result.status,'blocked',result.error);
   assert.match(result.error,/1 used, limit 1/);
+  // A worker without a commit can still have changed ignored files.
+  assert.equal(fs.readFileSync(marker+'.unit','utf8'),'u\nu\nu\n');
   assert.equal(result.corrections,1);
   // Initial worker, refunded no-op, then a real correction request on green checks.
   const inputs=fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8').trim().split('\n').map(JSON.parse);
   assert.equal(inputs.filter(row=>row.role==='implementer').length,3);
-  assert.equal(fs.readFileSync(marker,'utf8'),'xxx');
-  assert(result.checks[0].reused);
+  assert.equal(fs.readFileSync(marker,'utf8'),'xxxx');
   assert.equal(result.currentHead,head);
  });
  await test(platform+' retains 2.6.0 usage and bounds persistent failures at the stored limit',async()=>{
@@ -450,11 +452,7 @@ await test('stale head, dirty work, missing checks, approval before implementati
  const state=fixture();state.implemented=true;
  assert.throws(()=>workflow.accept(state,{head:'0'.repeat(40)},head),/head/);
  assert.throws(()=>workflow.accept(state,{head},head),/checks/);
- state.checks=[{name:'node',head,code:0}];
- assert.throws(()=>workflow.accept(state,{head},head),/checks/);
- state.active={id:randomUUID()};state.checks=[];
- await workflow.runCheck(state,state.brief.checks[0]);
- state.implemented=false;
+ state.checks=[{name:'node',head,code:0}];state.implemented=false;
  assert.throws(()=>workflow.accept(state,{head},head),/Implementation/);
  state.implemented=true;fs.writeFileSync(path.join(repo,'dirty'),'keep');
  assert.throws(()=>workflow.accept(state,{head},head),/clean/);fs.unlinkSync(path.join(repo,'dirty'));
@@ -653,7 +651,6 @@ await test('only matching passes are reusable and satisfy exact-head acceptance'
    ()=>process.env.LANG='private-locale'
   ]){
    change();
-   assert.throws(()=>workflow.accept(state,{head},head),/checks/);
    assert.deepEqual(await run(),miss);
    assert.deepEqual(await run(),hit);
   }
@@ -663,6 +660,10 @@ await test('only matching passes are reusable and satisfy exact-head acceptance'
   assert.equal(state.accepted.head,head);
   state.github.snapshot.base='c'.repeat(40);
   assert.deepEqual(await run(),hit);
+  // Another session of the project can select an environment in the same moment.
+  process.env.CX_ENV_NAME='another-selection';
+  workflow.accept(state,{head},head);
+  assert.deepEqual(await run(),miss);
   assert.doesNotMatch(JSON.stringify(state),/private-selection|private-locale/);
   fs.writeFileSync(dirty,'');
   assert.deepEqual(await run(),miss);
@@ -694,6 +695,8 @@ await test('fresh resume reruns a matching check and retires its old pass before
  const file=path.join(storage,state.id,'state.json');
  Object.assign(state,{active:null,status:'paused'});
  fs.writeFileSync(file,JSON.stringify(state));
+ await assert.rejects(workflow.main(['resume',state.id,'--fresh-check']),/Unknown option for resume/);
+ assert.equal(JSON.parse(fs.readFileSync(file)).status,'paused');
  const output=console.log;console.log=()=>{};
  try{await workflow.main(['resume',state.id,'--fresh-checks']);}finally{console.log=output;}
  assert.equal(JSON.parse(fs.readFileSync(file)).status,'completed');

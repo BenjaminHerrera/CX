@@ -169,7 +169,12 @@ To run all the tests again, pause the workflow and wait for `paused`. Run
 `cx workflows resume ID --fresh-checks` on your computer or
 `cx-workflow resume ID --fresh-checks` inside CX. This clears the saved passes
 for the next local check step. Use it after changing installed dependencies
-or other inputs outside Git.
+or other inputs outside Git. If the workflow was paused in the middle of a
+step, [recover it](#explicit-recovery-and-storage) first. An issue in a batch
+has no such option.
+
+After each implementation step, CX runs all tests again, even if the
+implementer made no commit.
 
 If a test fails, open **Workflow details** in Sessions or run
 `cx workflows status ID`. Look under `lastFailures` for the commit, the last

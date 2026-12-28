@@ -1167,6 +1167,8 @@ def main():
                                                        '--abandon-native', '--stop-leftovers')
                 for flag in sys.argv[5:]):
             raise ValueError('Unknown missing-container recovery option')
+        if sys.argv[3] == 'resume' and any(flag.startswith('-') and flag != '--fresh-checks' for flag in sys.argv[5:]):
+            raise ValueError('Unknown option for resume. Use --fresh-checks or no option')
         if '--fresh-checks' in sys.argv[5:]:
             if sys.argv[3] != 'resume':
                 raise ValueError('Use --fresh-checks with resume')
