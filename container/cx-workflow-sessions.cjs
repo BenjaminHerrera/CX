@@ -135,7 +135,7 @@ function checkStarts(root,dir,agent,ids) {
       pending.delete(id.toLowerCase());
     if(!pending.size)return;
   }
-  throw Error('A workflow native context is starting or requires reconciliation');
+  throw Error('A workflow is starting a conversation. Try again in a moment. If this stays, check the workflow');
 }
 function mutation(root,agent,ids,{deleting=false}={}) {
   const lock=gate(root,deleting&&agent);
