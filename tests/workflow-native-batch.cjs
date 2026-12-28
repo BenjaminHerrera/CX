@@ -386,7 +386,9 @@ function abandoned(f,window){
   for(const [platform,window] of [['codex','child-started'],['codex','parent-completed'],['claude','child-stopped']]){
    const f=await recoverable({platform});await children(f);
    if(window==='child-stopped')for(const row of batch.starts(f.config,f.file)){const {slot,...record}=row;batch.once(batch.target(f.file,slot,'stop'),record);}
-   f.interrupt(window==='parent-completed'?{parentCompleted:true}:{});await assert.rejects(f.recover(),/unresolved/);
+   f.interrupt({parentCompleted:window!=='child-started'});
+   if(platform==='claude')assert(require('../container/cx-workflow-sessions.cjs').unresolvedChild(f.state));
+   await assert.rejects(f.recover(),/unresolved/);
    await f.recover('--abandon-native');assert(abandoned(f,window).slots.every(slot=>slot.consumed&&slot.started));
   }
  });

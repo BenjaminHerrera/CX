@@ -438,6 +438,11 @@ For a batch, recover the interrupted child by its own ID before resuming the bat
 3. **Continue.** A single issue continues by itself, unless it was paused. For
    an issue in a batch, [resume the batch](#stop-and-continue).
 
+If a container stops while opening a conversation, CX protects conversations
+that could belong to that startup until recovery. You can still use conversations
+that CX can verify were created after the stop. If Docker has already removed
+the container, CX uses the first confirmed absence as the cutoff.
+
 If CX refuses, the message tells you why. The
 [recovery rules](WORKFLOWS-REFERENCE.md#recovery-rules) explain every case.
 

@@ -558,6 +558,19 @@ os.read(0, 1)
                     for display in (read_all_projections(data)[0], item):
                         self.assertEqual(display['nextCommand'], 'cx-workflow recover '+B+' --reconciled --abandon-native')
                         self.assertIn('giving up its turn', display['summary'])
+                    if platform == 'claude':
+                        state['active']['nativeSpawn'].update(parentCompleted=True, childCompleted=True)
+                        (root/'state.json').write_text(json.dumps(state))
+                        projection['unresolvedChild'] = True
+                        (registry/(B+'.json')).write_text(json.dumps(projection))
+                        proof = native/('proven.json' if batch else 'completion.json')
+                        for durable in (False, True):
+                            if durable:
+                                proof.touch(mode=0o600)
+                            (item,), _ = host.snapshots(store, False, '')
+                            for display in (read_all_projections(data)[0], item):
+                                self.assertEqual('--abandon-native' in display['nextCommand'], not durable)
+                        proof.unlink()
                     (native/name).unlink()
 
     def test_service_restart_uses_existing_container_without_attaching(self):
@@ -1711,7 +1724,7 @@ class RemovalTests(unittest.TestCase):
                 fcntl.flock(stream, fcntl.LOCK_EX)
                 self.assertIsNone(native_claim(self.home, 'codex', C, self.env))
                 docker.assert_not_called()
-            self.assertFalse(native_claim(self.home, 'codex', C, self.env))
+            self.assertIsNone(native_claim(self.home, 'codex', C, self.env))
             docker.return_value.stdout = 'a'*32+' true'
             self.assertIsNone(native_claim(self.home, 'codex', C, self.env))
             docker.side_effect = OSError()
@@ -1721,7 +1734,53 @@ class RemovalTests(unittest.TestCase):
             marker = self.home/'history/codex/cx-workflow-owned'/(C+'.starting')
             marker.write_text(json.dumps(dict(workflowId=B, sessionContainer='cx-1-2/'+'a'*32)))
             state.write_text(json.dumps(dict(id=B, brief=dict(platform='codex'), status='interrupted')))
-            self.assertFalse(native_claim(self.home, 'codex', C, self.env))
+            self.assertIsNone(native_claim(self.home, 'codex', C, self.env))
+
+    def test_killed_start_protects_only_possible_transcripts(self):
+        from cx_workflows import native_claim
+        root = self.workflow(starter=None, child=None)
+        for folder in (self.registry.parent, self.registry):
+            folder.chmod(0o700)
+        service = root/'host-service.json'
+        instance = 'a'*32
+        service.write_text(json.dumps(dict(instance=instance)))
+        for file in (root/'state.json', root/'consumer.flock', service):
+            file.chmod(0o600)
+        for agent in ('codex', 'claude'):
+            (root/'state.json').write_text(json.dumps(dict(id=B, brief=dict(platform=agent), status='running')))
+            history = self.home/'history'/agent
+            claims = history/'cx-workflow-owned'
+            claims.mkdir(mode=0o700, parents=True, exist_ok=True)
+            marker = claims/(C+'.starting')
+            directory = history/('sessions/example' if agent == 'codex' else 'projects/example')
+            directory.mkdir(parents=True)
+            prefix = 'rollout-' if agent == 'codex' else ''
+            for identity in (A, C):
+                (directory/(prefix+identity+'.jsonl')).touch()
+            for batch in (False, True):
+                name = 'cx-1-2' if batch else 'cx-workflow-'+instance
+                marker.write_text(json.dumps(dict(workflowId=B, sessionContainer=name+'/'+instance if batch else None)))
+                marker.chmod(0o600)
+                os.utime(marker, (10, 10))
+                stopped = SimpleNamespace(returncode=0, stdout=instance+' false 1970-01-01T00:00:20.123456789Z')
+                gone = SimpleNamespace(returncode=1, stderr='Error: No such object: '+name)
+                for result in (stopped, gone):
+                    with self.subTest(agent=agent, batch=batch, gone=result is gone), \
+                            patch('cx_workflows.subprocess.run', return_value=result) as docker, \
+                            patch('cx_workflows.subprocess.check_output', return_value=b'20') as born, \
+                            patch('cx_workflows.time.time', return_value=20) as now:
+                        self.assertIsNone(native_claim(self.home, agent, C, self.env))
+                        self.assertEqual(docker.call_args.args[0][-1], name)
+                        with patch.object(self.delete.time, 'monotonic', side_effect=[0, 16]):
+                            with self.assertRaisesRegex(ValueError, 'is starting'):
+                                self.delete.wait_for_starts(history, agent, set(), [(agent, C)], self.env)
+                        now.return_value = 99
+                        born.return_value = b'21'
+                        self.assertIs(native_claim(self.home, agent, C, self.env), False)
+                        self.delete.wait_for_starts(history, agent, set(), [(agent, C)], self.env)
+                        born.return_value = b'0'
+                        self.assertIsNone(native_claim(self.home, agent, C, self.env))
+                marker.unlink()
 
     def test_project_unavailable_and_service_absence(self):
         root = self.workflow()

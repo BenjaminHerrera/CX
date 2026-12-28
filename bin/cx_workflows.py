@@ -1,4 +1,5 @@
 """Bounded host-only workflow projection reader; no native RPC or model calls."""
+import datetime
 import fcntl
 import hashlib
 import json
@@ -8,6 +9,7 @@ from pathlib import Path
 import re
 import stat
 import subprocess
+import time
 
 UUID = re.compile(r'^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$')
 NATIVE_ID = re.compile(r'^[A-Za-z0-9_-]{1,128}$')
@@ -78,7 +80,7 @@ def recovery_summary(command):
     return f'The workflow was interrupted, and CX checks that the earlier worker has stopped before {end}.'
 
 
-def consumed_intent(root, active):
+def pending_intent(root, active):
     # Display only. Never follow the container path from nativeSpawn.file.
     action = active.get('id')
     if not root or not isinstance(action, str) or not UUID.fullmatch(action):
@@ -87,7 +89,11 @@ def consumed_intent(root, active):
     try:
         if directory.resolve() != directory.absolute() or not private(directory, True):
             return False
-        if not active['nativeSpawn'].get('batch'):
+        spawn = active['nativeSpawn']
+        if spawn.get('parentCompleted') and spawn.get('childCompleted'):
+            if (directory/'completion.json').exists() or spawn.get('batch') and (directory/'proven.json').exists():
+                return False
+        if not spawn.get('batch'):
             return private(directory/'spawn-intent.json')
         return any(re.fullmatch(r'worker-[A-Za-z0-9_-]{1,32}-intent\.json(?:\.lock)?', file.name)
                    and private(file) for file in directory.iterdir())
@@ -106,9 +112,13 @@ def next_command(row, status, managed=True, root=None):
     if status in ('interrupted', 'needs-recovery', 'stopped'):
         prefix = 'cx workflows' if managed or batch else 'cx-workflow'
         spawn = (row.get('active') or {}).get('nativeSpawn') or {}
-        unresolved = row.get('unresolvedChild') is True or (
-            spawn.get('phase') == 'implement' and not spawn.get('parentCompleted') and
-            (spawn.get('child') or spawn.get('children') or consumed_intent(root, row['active'])))
+        unresolved = row.get('unresolvedChild') is True
+        if spawn.get('phase') == 'implement':
+            if not spawn.get('parentCompleted'):
+                unresolved = spawn.get('child') or spawn.get('children') or pending_intent(root, row['active'])
+            elif (row.get('brief') or {}).get('platform') == 'claude':
+                # Parent success precedes the durable foreground proof.
+                unresolved = pending_intent(root, row['active'])
         abandon = ' --abandon-native' if unresolved and not (row.get('github') or {}).get('intent') else ''
         return f"{prefix} recover {row['id']} --reconciled{abandon}"
     return None
@@ -326,8 +336,8 @@ def native_owned(data_home, agent, identity):
     return native_claim(data_home, agent, identity) is not False
 
 
-def older_conversations(history, agent, ids, marker):
-    """Only exact, pre-existing transcripts can rule out a pending native start."""
+def unrelated_start(history, agent, ids, marker, environment):
+    """Require each transcript to predate startup or be born after a proven stop."""
     pending = set(ids)
     if not pending:
         return True
@@ -335,6 +345,7 @@ def older_conversations(history, agent, ids, marker):
     if not stat.S_ISREG(start.st_mode) or start.st_uid != os.getuid():
         return False
     cutoff = start.st_mtime_ns
+    stopped = None
     patterns = ('sessions/**/*.jsonl*', 'archived_sessions/**/*.jsonl*') if agent == 'codex' else ('projects/*/*.jsonl',)
     for pattern in patterns:
         for file in history.glob(pattern):
@@ -357,24 +368,30 @@ def older_conversations(history, agent, ids, marker):
                     born = int(subprocess.check_output(['stat', '-c', '%W', '--', file],
                                                        stderr=subprocess.DEVNULL, timeout=1))
                 except (OSError, ValueError, subprocess.SubprocessError):
-                    continue
+                    born = 0
                 if not 0 < born < cutoff // 1_000_000_000:
-                    continue
+                    if stopped is None:
+                        stopped = start_end(marker, environment)
+                    if not stopped:
+                        return stopped == 0
+                    if born <= stopped:
+                        continue
             pending.remove(identity.lower())
             if not pending:
                 return True
-    return False
+    # Only a terminal workflow can release a missing transcript.
+    return stopped is None and start_end(marker, environment) == 0
 
 
-def stale_start(marker, environment):
-    """History utilities cannot see the workflow store or the Docker daemon."""
+def start_end(marker, environment):
+    """Return zero for terminal workflows, a stop second, or None without proof."""
     try:
         if not private(marker) or marker.stat().st_size > 65536 or not UUID.fullmatch(marker.stem):
-            return False
+            return None
         start = json.loads(marker.read_text())
         wid = start['workflowId']
         if not UUID.fullmatch(wid):
-            return False
+            return None
         agent = marker.parent.parent.name
         data = marker.parents[3]
         for store in Path(environment).resolve().iterdir():
@@ -385,43 +402,61 @@ def stale_start(marker, environment):
             context = hashlib.sha256(os.fsencode(data)+b'\0'+os.fsencode(store)).hexdigest()
             if (not registry_for(data, context) or state_file.resolve() != state_file.absolute()
                     or not private(state_file) or state_file.stat().st_size > 8*1024*1024):
-                return False
+                return None
             state = json.loads(state_file.read_text())
             if (state['id'] != wid or state['brief']['platform'] != agent or
                     (state.get('identity') or {}).get('workflowContext', context) != context):
-                return False
+                return None
             if state['status'] in ('completed', 'cancelled', 'failed'):
-                return True
+                return 0
             # A free lifetime lock proves the consumer exited across PID namespaces.
             # Also verify its container stopped, including any surviving workers.
             if state.get('consumer') and not (state.get('consumerIdentity') or {}).get('flock'):
-                return False
+                return None
             if not private(root/'consumer.flock'):
-                return False
+                return None
             with (root/'consumer.flock').open('rb') as lifetime:
                 fcntl.flock(lifetime, fcntl.LOCK_EX | fcntl.LOCK_NB)
             session = start.get('sessionContainer') or state.get('sessionContainer') or ''
-            if re.fullmatch(r'cx-\d+-\d+/[a-f0-9]{32}', session):
+            if session:
+                if not re.fullmatch(r'cx-\d+-\d+/[a-f0-9]{32}', session):
+                    return None
                 name, instance = session.split('/')
                 kind = 'batch'
             else:
                 boot = root/'host-service.json'
                 if not private(boot) or boot.stat().st_size > 65536:
-                    return False
+                    return None
                 instance = json.loads(boot.read_text())['instance']
                 if not re.fullmatch('[a-f0-9]{32}', instance):
-                    return False
+                    return None
                 name, kind = 'cx-workflow-'+instance, 'workflow'
-            template = '{{index .Config.Labels "io.cx.'+kind+'.instance"}} {{.State.Running}}'
+            template = '{{index .Config.Labels "io.cx.'+kind+'.instance"}} {{.State.Running}} {{.State.FinishedAt}}'
             result = subprocess.run(['docker', 'inspect', '--format', template, name],
                                     capture_output=True, text=True, timeout=3)
-            return (result.returncode == 0 and result.stdout.strip() == instance+' false' or
-                    result.returncode == 1 and bool(re.fullmatch(
-                        r'(?:Error(?: response from daemon)?: )?No such (?:object|container): '+name,
-                        result.stderr.strip(), re.I)))
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError, subprocess.SubprocessError):
+            if result.returncode == 0:
+                label, running, finished = result.stdout.split()
+                if label == instance and running == 'false' and finished.endswith('Z'):
+                    stop = int(datetime.datetime.fromisoformat(finished).timestamp())
+                    if stop > 0 and stop >= marker.lstat().st_mtime_ns // 1_000_000_000:
+                        return stop
+            elif result.returncode == 1 and re.fullmatch(
+                    r'(?:Error(?: response from daemon)?: )?No such (?:object|container): '+name,
+                    result.stderr.strip(), re.I):
+                # Docker lost FinishedAt. Remember the first confirmed absence on
+                # this one-use marker, so later checks cannot move the cutoff.
+                key = 'user.cx.gone.'+instance
+                try:
+                    os.setxattr(marker, key, str(int(time.time())).encode(), os.XATTR_CREATE, follow_symlinks=False)
+                except OSError:
+                    pass
+                stop = int(os.getxattr(marker, key, follow_symlinks=False))
+                if stop > 0 and stop >= marker.lstat().st_mtime_ns // 1_000_000_000:
+                    return stop
+            return None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError, OverflowError, subprocess.SubprocessError):
         pass
-    return False
+    return None
 
 
 def native_claim(data_home, agent, identity, environment=None):
@@ -439,7 +474,7 @@ def native_claim(data_home, agent, identity, environment=None):
         for name in files:
             if name.endswith('.starting'):
                 marker = history/'cx-workflow-owned'/name
-                if not older_conversations(history, agent, [identity], marker) and not stale_start(marker, environment):
+                if not unrelated_start(history, agent, [identity], marker, environment):
                     return None
         # A claim can replace a marker while transcript or Docker checks run.
         if (history/'cx-workflow-owned'/'.mutation').exists():
@@ -523,11 +558,11 @@ def supplement_projection(row, store):
             state = json.loads(path.read_text())
             if state.get('id') != row['id']:
                 return
-            # A kill between hook consumption and child registration leaves
-            # the last published projection one intent behind.
+            # A kill can leave the projection behind either hook consumption
+            # or publication of the durable foreground proof.
             if row.get('nextCommand') and row.get('action') == (state.get('active') or {}).get('id'):
                 command = next_command(state, row['status'], row['nextCommand'].startswith('cx workflows'), root)
-                if command and command.endswith('--abandon-native'):
+                if command and command != row['nextCommand']:
                     row.update(nextCommand=command, summary=recovery_summary(command))
                     if row.get('notice'):
                         row['notice']['summary'] = row['summary']
@@ -686,4 +721,5 @@ if __name__ == '__main__':
     import sys
     # Only pass exact, one-use marker names to the history-only utility.
     directory, environment = sys.argv[1:]
-    print(','.join(file.name for file in Path(directory).glob('*.starting') if stale_start(file, environment)))
+    ends = [(file.name, start_end(file, environment)) for file in Path(directory).glob('*.starting')]
+    print(','.join(name if end == 0 else f'{name}={end}' for name, end in ends if end is not None))

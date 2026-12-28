@@ -125,14 +125,19 @@ function releaseStopped({root,workflowId,sessions}) {
 // The history-only helper sees neither Docker nor the workflow store. The
 // launcher supplies exact stale marker names. Every later start gets a new UUID.
 function checkStarts(root,dir,agent,ids) {
-  const stale=new Set((process.env['CX_SESSION_'+agent.toUpperCase()+'_STALE_STARTS']||'').split(','));
+  const stale=new Set(),stops=new Map();
+  for(const item of (process.env['CX_SESSION_'+agent.toUpperCase()+'_STALE_STARTS']||'').split(',')){
+    const [name,end]=item.split('=');
+    if(end===undefined)stale.add(name);
+    else if(/^[1-9]\d{0,11}$/.test(end))stops.set(name,BigInt(end));
+  }
   const starts=fs.readdirSync(dir).filter(name=>name.endsWith('.starting')&&!stale.has(name));
   if(!starts.length)return;
-  const cutoff=starts.map(name=>{
+  const intervals=starts.map(name=>{
     const st=fs.lstatSync(path.join(dir,name),{bigint:true});
     if(!st.isFile()||st.uid!==BigInt(process.getuid()))throw Error('Unsafe workflow start marker');
-    return st.mtimeNs;
-  }).reduce((a,b)=>a<b?a:b);
+    return {start:st.mtimeNs,stop:stops.get(name)};
+  });
   const pending=new Set(ids.map(id=>id.toLowerCase()));
   const patterns=agent==='codex'?['sessions/**/*.jsonl*','archived_sessions/**/*.jsonl*']:['projects/*/*.jsonl'];
   for(const entry of fs.globSync(patterns,{cwd:root})){
@@ -140,8 +145,9 @@ function checkStarts(root,dir,agent,ids) {
     const id=agent==='codex'?name.match(/^rollout-(?:\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-)?([0-9a-f-]{36})(?:_[0-9a-f-]{36})?\.jsonl(?:\.zst)?$/i)?.[1]:name.slice(0,-6);
     if(!id||!pending.has(id.toLowerCase()))continue;
     const file=path.join(root,entry),st=fs.lstatSync(file,{bigint:true});
-    const older=st.mtimeNs<cutoff||(st.birthtimeNs>0n&&st.birthtimeNs<cutoff);
-    if(older&&st.isFile()&&st.uid===BigInt(process.getuid())&&st.nlink===1n&&fs.realpathSync(file)===path.resolve(file))
+    const outside=intervals.every(({start,stop})=>st.mtimeNs<start||
+      (st.birthtimeNs>0n&&(st.birthtimeNs<start||stop&&st.birthtimeNs/1000000000n>stop)));
+    if(outside&&st.isFile()&&st.uid===BigInt(process.getuid())&&st.nlink===1n&&fs.realpathSync(file)===path.resolve(file))
       pending.delete(id.toLowerCase());
     if(!pending.size)return;
   }
@@ -197,7 +203,14 @@ function projectSessions(state) {
 // Guidance only. Recovery still validates the intent and proves the generation stopped.
 function unresolvedChild(state) {
   const spawn=state.active?.nativeSpawn;
-  if(spawn?.phase!=='implement' || spawn.parentCompleted || state.github?.intent)return false;
+  if(spawn?.phase!=='implement' || state.github?.intent)return false;
+  if(spawn.parentCompleted){
+    // Codex can reverify history. Claude needs a durable foreground result.
+    if(state.brief.platform!=='claude')return false;
+    const dir=path.join(path.resolve(process.env.CX_WORKFLOW_HOME||'/cx-env/workflows'),state.id,'native-'+state.active.id);
+    if(spawn.childCompleted&&(fs.existsSync(path.join(dir,'completion.json'))||
+      spawn.batch&&fs.existsSync(path.join(dir,'proven.json'))))return false;
+  }
   if(spawn.child || spawn.children?.length)return true;
   // The hook may have consumed the call before the consumer saw a child.
   try{require('./cx-workflow-native-spawn.cjs').abandonable(state);return true;}

@@ -46,6 +46,12 @@ try {
     assert.throws(()=>standalone.mutation(history,agent,[old,fresh],{deleting:true}),/starting/);
     const key='CX_SESSION_'+agent.toUpperCase()+'_STALE_STARTS';
     process.env[key]=fs.readdirSync(path.join(history,'cx-workflow-owned')).find(name=>name.endsWith('.starting'));
+    const marker=process.env[key],born=fs.statSync(transcript(fresh),{bigint:true}).birthtimeNs/1000000000n;
+    process.env[key]=marker+'='+born;
+    assert.throws(()=>standalone.mutation(history,agent,[fresh],{deleting:true}),/starting/);
+    process.env[key]=marker+'='+(born-1n);
+    standalone.mutation(history,agent,[old,fresh])();
+    process.env[key]=marker;
     standalone.mutation(history,agent,[fresh])();
     api.claim({root:history,agent,id:old,workflowId});
     assert.throws(()=>standalone.mutation(history,agent,[old]),/owned/);

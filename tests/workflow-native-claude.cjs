@@ -109,7 +109,9 @@ assert len(snapshot['children'][0]['text'])<=4096
     for(const window of ['before-native-start','child-started','child-stopped']){
       const f=fixture(),r=recoverable(f);await admitted(f);assert.equal(call(f,f.event).status,0);let child=null;
       if(window!=='before-native-start')child=started(f);if(window==='child-stopped')stopped(f,child);
-      r.interrupt(child?{child}:{});const before=fs.readFileSync(f.intent);
+      r.interrupt(child?{child,parentCompleted:window==='child-stopped'}:{});
+      assert(require('../container/cx-workflow-sessions.cjs').unresolvedChild(f.state));
+      const before=fs.readFileSync(f.intent);
       await assert.rejects(r.recover(),/unresolved/);await assert.rejects(r.recover('--abandon-native'),/still live/);assert.equal(r.events().length,0);
       f.config.launcher=await reaped();f.save();await r.recover('--abandon-native');
       const s=r.saved(),[event]=r.events();assert.equal(r.events().length,1);assert.equal(s.active,null);assert.equal(s.status,'ready');assert.equal(s.next,'review');assert.equal(s.corrections,2);assert.equal(s.nativeAbandonment.window,window);
@@ -134,7 +136,9 @@ assert len(snapshot['children'][0]['text'])<=4096
   await check('single Claude valid completion refuses abandonment and recovers to review',async()=>{
     const f=fixture(),r=recoverable(f);await admitted(f);assert.equal(call(f,f.event).status,0);const child=started(f);stopped(f,child);const p=foreground(f,child),proof=claude.foregroundProof(f.file,p.event,p.result);
     common.atomic(path.join(f.directory,'completion.json'),{schema:1,workflow,action:f.config.action,revision:1,coordinator,child,toolUseId:f.event.tool_use_id,proof,report:'bounded handoff'});
-    r.interrupt({child,childCompleted:true,parentCompleted:true,completionProof:proof});await assert.rejects(r.recover('--abandon-native'),/resolved/);
+    r.interrupt({child,childCompleted:true,parentCompleted:true,completionProof:proof});
+    assert(!require('../container/cx-workflow-sessions.cjs').unresolvedChild(f.state));
+    await assert.rejects(r.recover('--abandon-native'),/resolved/);
     await r.recover();const s=r.saved();assert.equal(s.active,null);assert.equal(s.implemented,true);assert.equal(s.next,'review');assert.equal(r.events().length,0);
   });
   console.log(count+' Claude native guard/protocol checks passed; offline only');
