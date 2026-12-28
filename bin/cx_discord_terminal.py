@@ -97,6 +97,122 @@ def cells(line):
                for char in line)
 
 
+def model_picker(lines):
+    """Read only a complete, numbered session-only picker, below its heading."""
+    rows, selected, current = {}, None, None
+    for line in lines[lines.index('Select model')+1:]:
+        match = re.match(r'^(❯\s*)?(\d+)\.\s+(.+?)\s{2,}(.+)$', line)
+        if not match:
+            continue
+        label, description = match[3].removesuffix(' ✔'), match[4]
+        if int(match[2]) != len(rows)+1 or label in rows:
+            raise Changed()
+        if match[1]:
+            if selected:
+                raise Changed()
+            selected = label
+        if match[3].endswith(' ✔'):
+            if current:
+                raise Changed()
+            current = label
+        default = re.search(r'\(currently ([^)]+)\)', description)
+        rows[label] = default[1] if default else description.split(' · ')[0]
+    if not current or not selected or '↑/↓ to navigate' not in lines[-1]:
+        raise Changed()
+    effort = re.search(r'([A-Za-z]+) effort .*←/→ to adjust', lines[-2])
+    return rows, current, selected, effort[1].lower() if effort else None
+
+
+def effort_picker(lines):
+    if 'Effort' not in lines or '←/→ to adjust' not in lines[-1]:
+        raise Changed()
+    bar, labels = lines[-3:-1]
+    if bar.count('▲') != 1 or '─' not in bar:
+        raise Changed()
+    options = list(re.finditer('[a-z]+', labels.partition('tab to toggle')[0]))
+    levels = [match[0] for match in options]
+    current = [match[0] for match in options if match.start() <= bar.index('▲') < match.end()]
+    if len(current) != 1 or len(set(levels)) != len(levels):
+        raise Changed()
+    return levels, current[0]
+
+
+class Picker:
+    """Claude Code 2.1.358. Enter only opens a bare command. Only s commits."""
+    def __init__(self, request, draft):
+        self.request, self.draft = request, draft
+        self.command, self.step = '/model', 'empty'
+        self.expected = None
+        self.committed = False
+        self.result = dict(models={}, levels=[])
+
+    def key(self, screen, frame, stash):
+        lines = [line.strip().replace('\xa0', ' ') for line in screen.display if line.strip()]
+        if self.step == 'empty':
+            if not frame or frame[0] or frame[1] != bool(self.draft):
+                raise Changed()
+            self.step = 'typed'
+            return self.command.encode()
+        if self.step == 'cancelled':
+            return
+        if self.step == 'typed':
+            if not frame or frame[0] != self.command or not any(
+                    line.startswith('❯ ' + self.command + ' ') for line in lines):
+                raise Changed()
+            self.step = 'picker'
+            return b'\r'
+        if self.step == 'picker':
+            if frame or not lines or 's to use this session only' not in lines[-1] or 'esc to cancel' not in lines[-1]:
+                raise Changed()
+            if self.command == '/model':
+                models, current, selected, level = model_picker(lines)
+                if self.expected is None:
+                    if selected != current:
+                        raise Changed()
+                    self.result.update(models=models, model=current, effort=level)
+                    if self.request and (self.request['current'] != current or self.request['models'] != models
+                                         or self.request['level'] != level):
+                        raise Changed()
+                elif models != self.result['models'] or current != self.result['model'] or selected != self.expected:
+                    raise Changed()
+                target = self.request.get('model')
+                items, before, after = list(models), b'\x1b[A', b'\x1b[B'
+                self.result['effort'] = level
+            else:
+                items, selected = effort_picker(lines)
+                if selected != (self.expected or self.result['effort']):
+                    raise Changed()
+                self.result['levels'] = items
+                target = self.request.get('effort')
+                before, after = b'\x1b[D', b'\x1b[C'
+            if target and target != selected:
+                direction = 1 if items.index(target) > items.index(selected) else -1
+                self.expected = items[items.index(selected)+direction]
+                return after if direction > 0 else before
+            self.step = 'returned'
+            if target:
+                self.result[self.command[1:]] = target
+                self.committed = True
+                return b's'
+            return b'\x1b'
+        if not frame or frame[0] != self.draft or frame[1]:
+            raise Changed()
+        target = self.request.get(self.command[1:])
+        if target:
+            # Only the fresh output immediately above the composer can confirm.
+            top = [i for i, line in enumerate(lines) if RULE.fullmatch(line)][-2]
+            last = ' '.join(lines[:top]).rsplit('❯ ' + self.command, 1)
+            expected = ('Set model to ' + self.result['models'][target] + ' for this session only'
+                        if self.command == '/model' else 'Set effort level to ' + target + ' (this session only)')
+            if len(last) != 2 or not last[1].lstrip(' ⎿').startswith(expected):
+                raise Changed()
+        if self.command == '/model' and self.result['effort']:
+            self.command, self.step, self.expected = '/effort', 'empty', None
+            if self.draft:
+                return stash
+            return self.key(screen, frame, stash)
+
+
 class Delivery:
     """Advance on the supervisor thread. Never share pending input between PTYs."""
     def __init__(self):
@@ -164,18 +280,28 @@ class Delivery:
             path.unlink()
             bridge.deliver_terminal(bridge.local, b'\x1b')
             return
-        if bridge.menu.opened or bridge.help.opened:
-            return
         screen = bridge.terminal.display.pane(bridge.local).screen
-        frame = composer(screen)
-        if not frame or (frame[0] and frame[1]):
-            path.with_suffix('.waiting').touch(mode=0o600)
+        frame = None if bridge.menu.opened or bridge.help.opened else composer(screen)
+        self.picker = None
+        if 'picker' in request:
+            if not frame or frame[1] or (frame[0] and screen.cursor.x == 2):
+                # A settings change must not wait behind a dialog and then
+                # silently take effect when the user closes it.
+                with plugin.update(self.root, timeout=0) as state:
+                    self.checked(state)
+                    path.unlink()
+                    state['picker'] = dict(client=request['client'])
+                return
+            self.picker = Picker(request['picker'], frame[0])
+        elif not frame or (frame[0] and frame[1]):
+            if not bridge.menu.opened and not bridge.help.opened:
+                path.with_suffix('.waiting').touch(mode=0o600)
             return
         draft, stashed = frame[:2]
         text = request['text']
         if command(text):
             raise ValueError('Command')
-        key = shortcut(home, request['account'])
+        self.stash_key = key = shortcut(home, request['account'])
         self.parts = [f'/cx-questions/{name}' for name in request['images']]
         if text:
             # A backslash before Enter would start a new line.
@@ -223,6 +349,28 @@ class Delivery:
         rest = match and draft[match.end():].strip()
         return bool(rest) and (plain(rest) == plain(text) or bool(re.fullmatch(r'\[Pasted text #\d+[^\]]*\]', rest)))
 
+    def pick(self, bridge, screen, frame, now):
+        # Keep the lease and turn checks on every frame, even after a key.
+        with plugin.update(self.root, timeout=0) as state:
+            self.checked(state)
+            try:
+                key = self.picker.key(screen, frame, self.stash_key)
+            except (Changed, ValueError, IndexError, KeyError):
+                key = b'\x1b' if self.picker.step in ('typed', 'picker') else None
+                self.picker.step = 'cancelled'
+            if not key:
+                reply = dict(client=self.request['client'])
+                if self.picker.step == 'cancelled':
+                    reply['uncertain'] = self.picker.committed
+                else:
+                    reply['result'] = self.picker.result
+                state['picker'] = reply
+        if key:
+            self.due = now + .4
+            bridge.deliver_terminal(self.owner, key)
+        if not key:
+            self.release(bridge)
+
     def advance(self, bridge, now):
         if now >= self.deadline:
             self.release(bridge)
@@ -232,6 +380,12 @@ class Delivery:
         self.due = now + .05
         screen = bridge.terminal.display.pane(self.owner).screen
         frame = composer(screen)
+        if self.picker:
+            try:
+                self.pick(bridge, screen, frame, now)
+            except plugin.Busy:
+                pass  # Lock unavailable before the next key.
+            return
         if not self.submitted and not frame:
             footer = ' '.join([line for line in screen.display if line.strip()][-3:]).lower()
             if any(word in footer for word in ('esc to cancel', 'enter to confirm', 'esc to interrupt')):

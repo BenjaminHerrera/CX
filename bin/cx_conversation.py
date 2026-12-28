@@ -256,6 +256,35 @@ def shorten(text, limit):
     return text if len(text) <= limit else text[:limit - 1] + '…'
 
 
+def model_choices(rows, agent):
+    """Use the connected assistant's catalog, including account-specific aliases."""
+    choices = {}
+    for item in rows:
+        if not isinstance(item, dict) or item.get('hidden'):
+            continue
+        key = item.get('value' if agent == 'claude' else 'id')
+        if not isinstance(key, str) or not key or key in choices:
+            continue
+        if agent == 'claude':
+            levels = item.get('supportedEffortLevels') if item.get('supportsEffort') else []
+        else:
+            levels = [entry.get('reasoningEffort') for entry in item.get('supportedReasoningEfforts') or []
+                      if isinstance(entry, dict)]
+        levels = list(dict.fromkeys(v for v in levels or [] if isinstance(v, str) and v))
+        choices[key] = dict(label=item.get('displayName') or key, levels=levels,
+                            resolved=item.get('resolvedModel') or key, default=item.get('defaultReasoningEffort'))
+    if not choices:
+        raise DriverError('The assistant did not provide a model list.')
+    return choices
+
+
+def check_choice(choices, model, effort):
+    if model not in choices:
+        raise DriverError('This model is unavailable for this account.')
+    if effort is not None and effort not in choices[model]['levels']:
+        raise DriverError('This model does not support that effort level.')
+
+
 class Driver:
     agent = None
     joined = False
@@ -495,8 +524,45 @@ class ClaudeDriver(Driver):
                 reply.set_exception(DriverError(self.failure() or 'The assistant ended'))
 
     async def handshake(self):
-        await self.control(dict(subtype='initialize', hooks=None), 85)
+        result = await self.control(dict(subtype='initialize', hooks=None), 85)
+        self.models = (result or {}).get('models') or []
         await self.emit('ready', dict(id=self.identity))
+
+    async def model_settings(self):
+        choices = model_choices(self.models, self.agent)
+        result = await self.control(dict(subtype='get_settings'))
+        applied = (result or {}).get('applied') or {}
+        model = applied.get('model')
+        if not model:
+            raise DriverError('Claude did not report its current model.')
+        key = next((name for name, item in choices.items() if item['resolved'] == model and name != 'default'), model)
+        if key not in choices:
+            key = next((name for name, item in choices.items() if item['resolved'] == model), model)
+        return choices, key, applied.get('effort') if choices.get(key, {}).get('levels', True) else None
+
+    async def change_model(self, choices, model, effort):
+        check_choice(choices, model, effort)
+        if effort is None:
+            # One control per interaction. Let Claude choose a compatible effort.
+            result = await self.control(dict(subtype='set_model', model=model))
+            resolved = (result or {}).get('model')
+            expected = choices[model]['resolved']
+            if not resolved or expected != model and resolved != expected:
+                raise DriverError('Claude did not confirm the model. Check /model.')
+            # Some catalogs give only short aliases until set_model resolves one.
+            choices[model]['resolved'] = resolved
+            for item in self.models:
+                if isinstance(item, dict) and item.get('value') == model:
+                    item['resolvedModel'] = resolved
+        else:
+            await self.control(dict(subtype='apply_flag_settings', settings=dict(effortLevel=effort)))
+        current = await self.model_settings()
+        _, key, level = current
+        if (choices.get(key, {}).get('resolved', key) != choices[model]['resolved']
+                or effort is not None and level != effort
+                or level and level not in choices[model]['levels']):
+            raise DriverError('Claude reported different settings. Check /model.')
+        return current
 
     async def deliver(self, text, images):
         content = [dict(type='text', text=text)] if text else []
@@ -630,6 +696,8 @@ class CodexDriver(Driver):
         self.children = set()
         self.terminals = {}
         self.completed_during_list = None
+        self.settings_changed = asyncio.Event()
+        self.model = self.effort = None
 
     @property
     def replying(self):
@@ -695,8 +763,52 @@ class CodexDriver(Driver):
         found = str(((result or {}).get('thread') or {}).get('id', '')).lower()
         if not UUID.fullmatch(found) or self.resuming and found != self.identity:
             raise DriverError('Codex opened a different conversation')
+        self.model, self.effort = result.get('model'), result.get('reasoningEffort')
         self.identity = found
         await self.emit('ready', dict(id=found))
+
+    async def model_settings(self):
+        rows, cursors, params = [], set(), {}
+        while True:
+            page = await self.rpc('model/list', params)
+            rows.extend(page.get('data') or [])
+            cursor = page.get('nextCursor')
+            if not cursor:
+                break
+            if cursor in cursors or len(cursors) >= 100:
+                raise DriverError('Codex returned an incomplete model list.')
+            cursors.add(cursor)
+            params = dict(cursor=cursor)
+        choices = model_choices(rows, self.agent)
+        return self.current_settings(choices)
+
+    def current_settings(self, choices):
+        item = choices.get(self.model, {})
+        level = self.effort or item.get('default')
+        return choices, self.model, level if item.get('levels', True) else None
+
+    async def change_model(self, choices, model, effort):
+        check_choice(choices, model, effort)
+        # A null override keeps the previous explicit effort, even across
+        # model changes. Always send a compatible value when one is offered.
+        levels = choices[model]['levels']
+        if effort is None and levels:
+            effort = self.effort if self.effort in levels else choices[model]['default']
+            if effort not in levels:
+                raise DriverError('Codex did not provide a supported default effort.')
+        current = self.current_settings(choices)
+        if current[1:] == (model, effort):
+            return current
+        self.settings_changed.clear()
+        await self.rpc('thread/settings/update', dict(threadId=self.identity, model=model, effort=effort))
+        try:
+            await asyncio.wait_for(self.settings_changed.wait(), 8)
+        except TimeoutError:
+            raise DriverError('Codex did not confirm the update. Check /model.') from None
+        current = self.current_settings(choices)
+        if current[1:] != (model, effort):
+            raise DriverError('Codex reported different settings. Check /model.')
+        return current
 
     @staticmethod
     def input_items(text, images):
@@ -741,7 +853,13 @@ class CodexDriver(Driver):
             return
         thread = params.get('threadId')
         child = thread if thread and thread != self.identity else None
-        if method == 'turn/started' and child:
+        if method == 'thread/settings/updated' and thread == self.identity:
+            settings = params.get('threadSettings') or {}
+            self.model, self.effort = settings.get('model'), settings.get('effort')
+            self.settings_changed.set()
+            if self.model:
+                await self.emit('settings', dict(model=self.model, effort=self.effort))
+        elif method == 'turn/started' and child:
             self.children.add(child)
         elif method == 'turn/started' and not child:
             self.turn = params['turn']['id']

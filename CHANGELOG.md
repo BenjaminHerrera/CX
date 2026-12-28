@@ -2,6 +2,14 @@
 
 # 📜 Changelog
 
+<a id="unreleased"></a>
+
+## 🔄 Unreleased
+
+Use `/model` in Discord to view or change a Codex or Claude Code conversation’s
+model and reasoning effort. Your choices follow that conversation between your
+phone and computer without changing account defaults.
+
 <a id="260"></a>
 
 ## 🔄 2.6.0 — 2026-12-28

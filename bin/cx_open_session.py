@@ -14,8 +14,8 @@ from pathlib import Path
 import cx_discord_questions as plugin
 import cx_discord_terminal as terminal
 import cx_discord_text as markup
-from cx_handoff import save
-from cx_conversation import ClaudeDriver, claude_step, CodexDriver, DriverError, RpcRefused, LINE_LIMIT, UUID, launches
+from cx_handoff import save, claude_model
+from cx_conversation import check_choice, ClaudeDriver, claude_step, CodexDriver, DriverError, RpcRefused, LINE_LIMIT, UUID, launches
 
 
 def command(container):
@@ -139,6 +139,7 @@ class OpenCodex(Joined, CodexDriver):
         await self.send(dict(method='initialized'))
         # Supplying any policy here would mutate the terminal's settings.
         result = await self.rpc('thread/resume', dict(threadId=self.identity, excludeTurns=True))
+        self.model, self.effort = result.get('model'), result.get('reasoningEffort')
         thread = result['thread']
         status = thread['status']['type']
         if thread['id'] != self.identity or status not in ('idle', 'active'):
@@ -411,6 +412,53 @@ class OpenClaude(Joined, ClaudeDriver):
         if terminal.command(text) or len(json.dumps(text)) > 60000:
             raise RpcRefused('Commands, control characters and oversized messages cannot go into an open Claude terminal.')
         self.queue.append((client or str(uuid.uuid4()), text, images))
+
+    async def picker(self, **target):
+        await self.verify()
+        refusal = 'CX cannot safely use the Claude picker here, so use /model on the computer.'
+        if self.turn or self.pending or self.queue or self.asks:
+            raise DriverError(refusal)
+        state = plugin.read_state(self.root)
+        self._check(state)
+        if state['turn'] or state['asks'] or self.path.exists():
+            raise DriverError(refusal)
+        client = str(uuid.uuid4())
+        self._write(self.path, client=client, picker=target, text='', images=[])
+        try:
+            deadline = time.monotonic() + terminal.DELIVERY_TIMEOUT + 3
+            while self.alive and time.monotonic() < deadline:
+                await asyncio.sleep(.1)
+                state = plugin.read_state(self.root)
+                self._check(state)
+                response = state.get('picker') or {}
+                if response.get('client') == client:
+                    if response.get('uncertain'):
+                        break
+                    if 'result' not in response:
+                        raise DriverError(refusal)
+                    result = response['result']
+                    model, effort = result['model'], result['effort']
+                    choices = {key: dict(label=key, resolved=claude_model(name),
+                                         levels=result['levels'] if key == model else [])
+                               for key, name in result['models'].items()}
+                    check_choice(choices, model, effort)
+                    if model != target.get('model', model) or effort != target.get('effort', effort):
+                        break
+                    self.displayed_models, self.selected, self.level = result['models'], model, effort
+                    return choices, model, effort
+            if self._withdraw(self.path) == client or not target:
+                raise DriverError(refusal)
+            raise DriverError('Claude did not confirm the change, so check /model on the computer.')
+        finally:
+            self._withdraw(self.path)
+
+    async def model_settings(self):
+        return await self.picker()
+
+    async def change_model(self, choices, model, effort):
+        check_choice(choices, model, effort)
+        target = dict(model=model) if effort is None else dict(effort=effort)
+        return await self.picker(current=self.selected, level=self.level, models=self.displayed_models, **target)
 
     def _write(self, path, **request):
         save(path, dict(request, session=self.identity, generation=self.generation,

@@ -2152,6 +2152,65 @@ class ClaudeTerminal:
         self.delivery.poll(self)
 
 
+class ClaudePicker(ClaudeTerminal):
+    """Use the selected and current markers, the slider and the session-only key."""
+    model, effort = 'Opus', 'high'
+    picker = output = ''
+    broken = False
+
+    def pane(self, owner):
+        if self.picker == '/model':
+            lines = ['Select model', 'Your pick is the default for new sessions.']
+            for i, name in enumerate(('Opus', 'Fable')):
+                lines.append(('❯ ' if name == self.selected else '  ') + str(i+1) + '. ' + name +
+                             (' ✔' if self.model == name else '') + '  ' + name + ' 5.2 · Description')
+            lines += ['◉ ' + self.effort + ' effort ←/→ to adjust',
+                      '↑/↓ to navigate · s to use this session only · enter to save · esc to cancel']
+        elif self.picker:
+            lines = ['Effort', '─▲───────' if self.selected == 'low' else '──────▲──',
+                     'low  high', '←/→ to adjust · s to use this session only · enter to save · esc to cancel']
+        else:
+            view = super().pane(owner)
+            if self.draft in ('/model', '/effort'):
+                view.feed(('\x1b7\x1b[1;1H❯ ' + self.draft + '   Select\x1b8').encode())
+            elif self.output:
+                view.feed(('\x1b7\x1b[1;1H' + self.output + '\x1b8').encode())
+            return view
+        if self.broken:
+            lines[-1] = 'enter to save · esc to cancel'
+        view = screen.Pane(90, 24, lambda data: None)
+        view.feed('\r\n'.join(lines).encode())
+        return view
+
+    def deliver_terminal(self, owner, data):
+        if data == self.key:
+            return super().deliver_terminal(owner, data)
+        self.writes.append(data)
+        if data in (b'/model', b'/effort'):
+            assert not self.draft
+            self.draft = data.decode()
+        elif data == b'\r':
+            assert self.draft in ('/model', '/effort') and not self.picker
+            self.picker = self.draft
+            self.selected = self.model if self.picker == '/model' else self.effort
+        elif data == b'\x1b[B':
+            self.selected = 'Fable'
+        elif data == b'\x1b[D':
+            self.selected = 'low'
+        else:
+            assert data in (b's', b'\x1b')
+            self.output = ''
+            if data == b's':
+                assert not self.broken
+                if self.picker == '/model':
+                    self.model = self.selected
+                    self.output = '❯ /model ⎿ Set model to Fable 5.2 for this session only'
+                else:
+                    self.effort = self.selected
+                    self.output = '❯ /effort ⎿ Set effort level to low (this session only)'
+            self.draft, self.stashed, self.picker = self.stashed, '', ''
+
+
 class Handover(Case):
     """Terminals, the computer and workflows."""
 
@@ -2673,7 +2732,12 @@ class Handover(Case):
                         continue
                     result = {}
                     if method == 'thread/resume':
-                        result = dict(thread=dict(id=self.ONE, status=dict(type='active' if active else 'idle')))
+                        result = dict(thread=dict(id=self.ONE, status=dict(type='active' if active else 'idle')), model='alpha')
+                    elif method == 'model/list':
+                        result = dict(data=[dict(id='alpha', defaultReasoningEffort='low',
+                                                 supportedReasoningEfforts=[dict(reasoningEffort=v) for v in ('low', 'ultra')])])
+                    elif method == 'thread/settings/update':
+                        self.event('thread/settings/updated', threadSettings=request['params'])
                     elif method == 'thread/turns/list':
                         result = dict(data=[dict(id='turn', status='inProgress')])
                     elif method in ('turn/start', 'turn/steer'):
@@ -2721,6 +2785,179 @@ class Handover(Case):
         self.packet(event)
         if hasattr(self, 'terminal'):
             self.packet(event, self.terminal)
+
+    async def model_card(self, channel, card=None, index=0, value=None):
+        if card:
+            control = card['components'][index]['components'][0]
+            identity = self.discord.press(channel, control['custom_id'], [str(value)] if value is not None else [])
+        else:
+            identity = self.discord.command(channel, 'model')
+        answer = await self.until(lambda: self.discord.followups.get('t'+identity))
+        self.assertEqual(self.answer(identity)['type'], 6 if card else 5)
+        return answer[0]
+
+    async def test_model_controls(self):
+        bot = await self.begin()
+        for agent, identity in [('codex', self.ONE), ('claude', self.TWO)]:
+            channel, _ = await bot.open_channel(agent, str(self.project), 'work', identity=identity)
+            talk = bot.talks[channel]
+            card = await self.model_card(channel)
+            self.assertIn('alpha', card['content'])
+            self.assertEqual(len(card['components'][0]['components'][0]['options']), 25)
+            page = await self.model_card(channel, card, 2)
+            self.assertEqual(len(page['components'][0]['components'][0]['options']), 1)
+            self.assertIn('Model unavailable', (await self.model_card(channel, card, 0, 2))['content'])
+            self.assertIn('alpha', (await self.model_card(channel))['content'])
+            simple = await self.model_card(channel, card, 0, 1)
+            self.assertIn('simple', simple['content'])
+            self.assertEqual(len(simple['components']), 2)  # Model and pagination only.
+            self.assertIn('changed', (await self.model_card(channel, card, 1, 1))['content'])
+            card = await self.model_card(channel, simple, 0, 0)
+            self.assertIn('Accepted', card['content'])
+            self.assertFalse(any(row['agent'] == agent for row in self.lines('prompts')))
+            self.discord.write(channel, 'slow')
+            await self.until(lambda: talk.driver.active)
+            effort = 'ultra' if agent == 'codex' else 'high'
+            card = await self.model_card(channel, card, 1, 2 if agent == 'codex' else 1)
+            self.assertIn(effort, card['content'])
+            self.assertTrue(talk.driver.active)
+            await talk.driver.interrupt()
+            await self.quiet(bot, channel)
+            await talk.close()
+            resumed = await self.model_card(channel)
+            self.assertIn(effort, resumed['content'])
+            self.discord.write(channel, 'after change')
+            await self.until(lambda: self.find(channel, 'Echo: after change'))
+            self.assertEqual(self.lines('settings')[-1]['effort'], effort)
+            await self.quiet(bot, channel)
+            self.assertFalse(handoff.Handoff(self.data, agent, identity, self.project, 'other').choice())
+            with self.assertRaises(conversation.DriverError):
+                await talk.driver.change_model({}, 'bogus', None)
+            with self.assertRaises(conversation.DriverError):
+                await talk.driver.change_model({'simple': dict(levels=[])}, 'simple', 'ultra')
+
+    async def test_model_requires_native_confirmation(self):
+        bot = await self.begin()
+        for agent, identity in [('codex', self.ONE), ('claude', self.TWO)]:
+            channel, _ = await bot.open_channel(agent, str(self.project), 'work', identity=identity)
+            talk = bot.talks[channel]
+            card = await self.model_card(channel)
+            control = card['components'][1]['components'][0]
+            other = self.discord.press(channel, control['custom_id'], ['1'], user=STRANGER)
+            self.assertIn('owner', (await self.until(lambda: self.answer(other)))['data']['content'])
+            driver = talk.driver
+            choices, model, _ = await driver.model_settings()
+            if agent == 'codex':
+                async def update(method, params):
+                    self.assertEqual(method, 'thread/settings/update')
+                    await driver.message(dict(method='thread/settings/updated', params=dict(
+                        threadId=self.TWO, threadSettings=dict(model=model, effort='high'))))
+                    self.assertFalse(driver.settings_changed.is_set())
+                    await driver.message(dict(method='thread/settings/updated', params=dict(
+                        threadId=self.ONE, threadSettings=dict(model=model, effort='low'))))
+                    return {}
+
+                with mock.patch.object(driver, 'rpc', side_effect=update) as rpc:
+                    with self.assertRaisesRegex(conversation.DriverError, 'different settings'):
+                        await driver.change_model(choices, model, 'high')
+                    rpc.assert_awaited_once()
+                    await driver.change_model(choices, model, 'low')
+                    rpc.assert_awaited_once()  # No notification for a no-op.
+            else:
+                responses = [None, dict(applied=dict(model='claude-alpha', effort='low'))]
+                with mock.patch.object(driver, 'control', side_effect=responses):
+                    with self.assertRaisesRegex(conversation.DriverError, 'different settings'):
+                        await driver.change_model(choices, model, 'high')
+            self.assertIsNone(talk.handoff().choice())
+
+    async def test_model_terminal_picker(self):
+        await self.shared_claude()
+        term = ClaudePicker(self.data, self.plugin, self.ONE)
+        term.draft = 'unfinished'
+
+        async def select(*args):
+            job = asyncio.create_task(self.model_card(self.channel, *args))
+            while not job.done():
+                term.tick()
+                await asyncio.sleep(.01)
+            self.assertEqual((term.draft, term.stashed), ('unfinished', ''))
+            return await job
+
+        card = await select()
+        self.assertIn('Opus', card['content'])
+        self.assertEqual(len(card['components'][0]['components'][0]['options']), 2)
+        card = await select(card, 0, 1)
+        self.assertIn('Fable', card['content'])
+        card = await select(card, 1, 0)
+        self.assertIn('low', card['content'])
+        self.assertEqual(self.talk.handoff().choice()['effort'], 'low')
+        self.assertTrue(self.talk.joined)
+        term.broken = True
+        self.assertIn('computer', (await select())['content'])
+        self.assertEqual(term.writes[-1], b'\x1b')
+        writes = len(term.writes)
+        term.dialog = True
+        self.assertIn('computer', (await select())['content'])
+        term.dialog = False
+        term.hook('UserPromptSubmit', prompt='active')
+        self.assertIn('computer', (await select())['content'])
+        self.assertEqual(len(term.writes), writes)
+        self.assertEqual(term.writes.count(b's'), 2)
+
+    async def test_model_restart_and_newer_native_settings(self):
+        bot = await self.begin()
+        channels = {}
+        for agent in ('codex', 'claude'):
+            channel = await self.talk(bot, agent, agent)
+            await self.quiet(bot, channel)
+            talk = bot.talks[channel]
+            identity = talk.record['id']
+            path = self.native_start(agent, identity, '/workspace')
+            channels[channel] = agent, path
+            card = await self.model_card(channel)
+            updated = await self.model_card(channel, card, 1, 3 if agent == 'codex' else 1)
+            self.assertIn('Accepted', updated['content'])
+            launcher = ['cx', str(self.project), '--', 'resume' if agent == 'codex' else '--resume', identity]
+            bridge = SimpleNamespace(launcher=launcher, host=None, phone=None, session_id='serial',
+                                     interactive_root=None, directory=None, menu=SimpleNamespace(
+                                         active=(agent, identity), data_home=self.data))
+            args = handoff.terminal_launch(bridge, launcher, dict(CX_ACCOUNT='work'))
+            self.assertIn('model_reasoning_effort="persistent"' if agent == 'codex' else 'high', args)
+            self.assertEqual(args[args.index('--model')+1], 'alpha' if agent == 'codex' else 'claude-alpha')
+        await self.end(bot)
+        bot = await self.begin()
+        for channel, (agent, path) in channels.items():
+            talk = bot.talks[channel]
+            identity = talk.record['id']
+            card = await self.model_card(channel)
+            self.assertIn('persistent' if agent == 'codex' else 'high', card['content'])
+            await talk.close()
+            with path.open('a') as stream:
+                if agent == 'codex':
+                    print(json.dumps(dict(type='turn_context', payload=dict(model='extra-0', effort='ultra'))), file=stream)
+                else:
+                    for output in ['Set model to `Fable 5.2` for this session only',
+                                   'Set effort level to low (this session only): Quick']:
+                        print(json.dumps(dict(sessionId=identity, type='user', rowSource='local',
+                                              message=dict(content=f'<local-command-stdout>{output}</local-command-stdout>'))), file=stream)
+            card = await self.model_card(channel)
+            self.assertIn('extra-0' if agent == 'codex' else 'claude-fable-5-2', card['content'])
+            self.assertIn('ultra' if agent == 'codex' else 'low', card['content'])
+
+    async def test_open_codex_model(self):
+        bot, channel, talk = await self.shared_codex(active=True)
+        card = await self.model_card(channel)
+        self.assertIn('low', card['content'])
+        updated = await self.model_card(channel, card, 1, 1)
+        self.assertIn('ultra', updated['content'])
+        self.assertTrue(talk.joined and talk.driver.active)
+        self.assertIsNone(talk.lock)
+        self.assertFalse(any(r.get('method', '').startswith('turn/') for r in self.rpc))
+        latest = self.discord.followups[talk.last_card[0].token]
+        self.event('thread/settings/updated', threadSettings=dict(model='alpha', effort=None))
+        await self.until(lambda: 'low' in latest[-1]['content'])
+        self.assertIsNone(talk.driver.effort)
+        self.assertIn('low', (await self.model_card(channel))['content'])
 
     async def test_live_terminal_receives_one_copy_and_can_switch(self):
         bot, channel, talk = await self.shared_codex()

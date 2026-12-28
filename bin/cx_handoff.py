@@ -161,13 +161,45 @@ def open_native(home, path):
         os.close(parent)
 
 
-def history(home, agent, identity, *, provider_only=False):
-    """Read only bounded native setting fields. No arbitrary arguments, paths or policy grants."""
+def transcript(home, agent, identity):
     root = Path(home) / 'history' / agent
     pattern = f'sessions/*/*/*/*-{identity}.jsonl' if agent == 'codex' else f'projects/*/{identity}.jsonl'
+    return next(root.glob(pattern), None)
+
+
+def claude_choice(data):
+    """Read native confirmations only. Never interpret a prompt as a setting."""
+    if data.get('rowSource') != 'local' or not isinstance(data.get('message'), dict):
+        return
+    content = data['message'].get('content')
+    if not isinstance(content, str) or len(content) > 500:
+        return
+    match = re.fullmatch(r'<local-command-stdout>Set model to `([^\n`]+)`(?: for this session only)?'
+                         r'(?: with `([a-z]+)` effort)?</local-command-stdout>', content)
+    if match:
+        data.update(model=claude_model(match[1]), effort=match[2])
+    match = re.fullmatch(r'<local-command-stdout>Set effort level to `?([a-z]+)`?(?: \(this session only\))?(?:: [^<]*)?</local-command-stdout>', content)
+    if match:
+        data['effort'] = match[1]
+
+
+def claude_model(label):
+    version = re.fullmatch(r'([A-Za-z]+) (\d+\.\d+)', label)
+    if version:
+        return 'claude-' + version[1].lower() + '-' + version[2].replace('.', '-')
+    return label
+
+
+def history(home, agent, identity, *, provider_only=False, choice=None):
+    """Read only bounded native setting fields. No arbitrary arguments, paths or policy grants."""
     result = {}
+    offset = 0
+    if choice:
+        result['--model'] = choice['model']
+        if choice.get('effort'):
+            result['--effort'] = choice['effort']
     with contextlib.suppress(OSError, RuntimeError):
-        path = next(root.glob(pattern), None)
+        path = transcript(home, agent, identity)
         if not path:
             return result
         fd = open_native(home, path)
@@ -177,6 +209,9 @@ def history(home, agent, identity, *, provider_only=False):
                 return result
             # A long tool run can leave the last permission change far behind
             # the tail. Bound memory per record and stop at the initial EOF.
+            if (choice and choice.get('inode') == info.st_ino
+                    and isinstance(choice.get('offset'), int) and choice['offset'] <= info.st_size):
+                offset = choice['offset']
             remaining = info.st_size
             while remaining:
                 line = stream.readline(min(remaining, LINE_LIMIT + 1))
@@ -211,12 +246,18 @@ def history(home, agent, identity, *, provider_only=False):
                         data['model'] = row['message'].get('model')
                     if data.get('permissionMode') in ('default', 'manual', 'plan', 'dontAsk', 'acceptEdits', 'auto', 'bypassPermissions'):
                         result['--permission-mode'] = 'manual' if data['permissionMode'] == 'default' else data['permissionMode']
+                if info.st_size - remaining <= offset:
+                    continue
+                if agent == 'claude':
+                    claude_choice(data)
                 model = data.get('model')
                 if isinstance(model, str) and re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9._-]{0,99}', model):
                     result['--model'] = model
                 effort = data.get('effort', data.get('effortLevel'))
-                if effort in ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'):
+                if effort in ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'):
                     result['--effort'] = effort
+                elif agent == 'codex' and 'effort' in data and effort is None:
+                    result.pop('--effort', None)
     return result
 
 
@@ -303,6 +344,7 @@ class Handoff:
         self.home = home
         self.key = dict(agent=agent, id=identity, project=str(project), account=account)
         scope = hashlib.sha256(json.dumps(self.key).encode()).hexdigest()[:24]
+        self.choice_path = lock.path.with_suffix('.' + scope + '.model')
         self.archive = lock.path.with_suffix('.' + scope + '.scratch')
         self.data = {}
         if self.path.is_file() and not self.path.is_symlink() and not self.path.parent.is_symlink():
@@ -509,9 +551,43 @@ class Handoff:
                         and v not in ('danger-full-access', 'bypassPermissions', 'never')}
         return settings(agent, launch, restrictions, profile), profile, missing
 
-    def resume_flags(self, launch, profile=()):
+    @staticmethod
+    def validate_choice(choice):
+        # Only two bounded string values may become launcher arguments.
+        model, effort = choice.get('model'), choice.get('effort')
+        if (not isinstance(model, str) or not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9._:/+\[\]-]{0,149}', model)
+                or effort is not None and (not isinstance(effort, str) or not re.fullmatch('[a-z]{1,32}', effort))):
+            raise ValueError('Invalid conversation model settings')
+        return choice
+
+    def remember_model(self, model, effort):
+        # Native settings may not be written until the next turn. A newer
+        # transcript record wins separately for each field on either device.
+        choice = self.validate_choice(dict(model=model, effort=effort))
+        path = transcript(self.home, self.key['agent'], self.key['id'])
+        if path:
+            with os.fdopen(open_native(self.home, path), 'rb') as stream:
+                info = os.fstat(stream.fileno())
+                choice.update(inode=info.st_ino, offset=info.st_size)
+        save(self.choice_path, choice)
+
+    def choice(self):
+        if self.choice_path.is_file() and not self.choice_path.is_symlink():
+            with os.fdopen(open_native(self.home, self.choice_path), 'rb') as stream:
+                choice = json.loads(stream.read(1024))
+                if not isinstance(choice, dict):
+                    raise ValueError('Invalid conversation model settings')
+                return self.validate_choice(choice)
+
+    def resume_flags(self, launch, profile=(), *, model_only=False):
         agent = self.key['agent']
-        recorded = history(self.home, agent, self.key['id'])
+        choice = self.choice()
+        recorded = history(self.home, agent, self.key['id'], choice=choice)
+        if model_only:
+            recorded = {key: value for key, value in recorded.items() if key in ('--model', '--effort')}
+        if choice and '--effort' not in recorded:
+            launch = [[k, v] for k, v in launch if k != '--effort' and not (
+                k == '--config' and v.partition('=')[0].strip() == 'model_reasoning_effort')]
         flags = settings(agent, launch, recorded, profile)
         # An explicit mode suppresses cx-agent's default bypass. Keep that
         # mode available after a recorded plan only for default launches.
@@ -625,19 +701,22 @@ def terminal_launch(bridge, args, env):
         warning = 'SSH is missing. Reopen with ' + state.command()
     last = ConversationFile(menu.data_home, agent, identity).read()
     launch_flags = flags
-    if not old and last.get('holder') == 'discord':
+    returning = old and (bridge.phone or old.get('phone'))
+    from_discord = not old and last.get('holder') == 'discord'
+    if from_discord or not returning and state.choice():
         profile = state.profile_flags(flags)
         if any(key == 'unsupported' and value.startswith('--profile') for key, value in profile):
             raise ValueError('Restore the original configuration on the computer.')
-        flags = state.resume_flags(flags, profile)
+        flags = state.resume_flags(flags, profile, model_only=not from_discord)
         check_terminal_policy(profile + flags)
         if not any(key == 'unsupported' for key, _ in flags):
-            guidance(agent, overrides, env, note('computer', bool(connect), []))
+            if from_discord:
+                guidance(agent, overrides, env, note('computer', bool(connect), []))
             native = native_args(flags)
             args = bridge.launcher[:2] + ['--agent', agent, '--account', account]
             args += [arg for pair in mounts for arg in pair] + ['--'] + overrides + native
             args += ['resume' if agent == 'codex' else '--resume', identity]
-    if old and (bridge.phone or old.get('phone')):
+    if returning:
         # Only a new host command can change resource paths. Enter reuses the original
         # launcher, whose relative paths may now point to different targets.
         if not bridge.phone:
