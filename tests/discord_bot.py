@@ -19,6 +19,7 @@ import unittest
 from unittest import mock
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT / 'container'), str(ROOT / 'bin'), str(ROOT / 'tests' / 'fixtures')]
@@ -1849,8 +1850,260 @@ class Menu(Case):
         self.assertEqual(json.loads((self.home / 'rows.json').read_text()), [])
 
 
+class ClaudeTerminal:
+    """2.1.358 has one stash slot. A second stash overwrites the first."""
+    def __init__(self, home, root, identity):
+        self.menu = SimpleNamespace(data_home=home, opened=False)
+        self.help = SimpleNamespace(opened=False)
+        self.local = (42, SimpleNamespace(pid=os.getpid()))
+        self.phone = self.escape = self.dialog = False
+        self.terminal = SimpleNamespace(input=b'', pasting=False, display=self)
+        self.root, self.identity = root, identity
+        self.draft = self.stashed = ''
+        self.key = b'\x13'
+        self.writes, self.prompts = [], []
+        self.delivery = module.sessions.terminal.Delivery()
+        self.hook('SessionStart')
+
+    def hook(self, name, **fields):
+        module.claude.session(self.root, dict(hook_event_name=name, session_id=self.identity, **fields))
+
+    def pane(self, owner):
+        rule = '─'*80
+        rows = ['', '● high · /effort' + (' · draft stashed' if self.stashed else ''),
+                rule, '❯\xa0' + self.draft, rule, '  ⏵⏵ auto mode on (shift+tab to cycle)']
+        if self.dialog:
+            rows = ['', rule, 'Confirm?', '  ❯ No', 'enter to confirm · esc to cancel']
+        return SimpleNamespace(screen=SimpleNamespace(display=rows, cursor=SimpleNamespace(y=3, x=2+len(self.draft))))
+
+    def keyboard(self, data):
+        self.draft += data.decode()
+
+    def deliver_terminal(self, owner, data):
+        assert owner is self.local and not self.dialog
+        self.writes.append(data)
+        if data == self.key:
+            self.stashed, self.draft = self.draft, ''
+        elif data == b'\r':
+            self.prompts.append(self.draft)
+            self.hook('UserPromptSubmit', prompt=self.draft)
+            self.draft, self.stashed = self.stashed, ''
+        elif data == b'\x1b':
+            self.hook('Interrupt')
+        else:
+            assert data.startswith(b'\x1b[200~') and data.endswith(b'\x1b[201~')
+            paste = data[6:-6].decode()
+            if paste.startswith('/cx-questions/'):
+                file = self.root / Path(paste).name
+                assert file.read_bytes() == b'image' and file.stat().st_mode & 0o077 == 0
+                paste = '[Image #1] '
+            self.draft += paste
+
+    def tick(self):
+        self.delivery.due = 0
+        self.delivery.poll(self)
+
+
 class Handover(Case):
     """Terminals, the computer and workflows."""
+
+    async def shared_claude(self):
+        self.bot = await self.begin()
+        self.channel, _ = await self.bot.open_channel('claude', str(self.project), 'work', identity=self.ONE)
+        self.talk = self.bot.talks[self.channel]
+        pid, start = self.launch(conversation=self.ONE)
+        self.note = self.data / 'conversations' / f'launch-{pid}-{start}.json'
+        self.note.write_text(json.dumps(dict(json.loads(self.note.read_text()), join=True)))
+        self.plugin = self.note.parent / f'questions-{pid}-{start}'
+        module.claude.prepare(self.plugin, True)
+        self.term = ClaudeTerminal(self.data, self.plugin, self.ONE)
+        self.path = self.note.parent / f'deliver-{pid}'
+        self.shortcuts = self.data / 'profiles/claude/work/home/keybindings.json'
+        self.shortcuts.parent.mkdir(parents=True)
+
+    async def send(self, words):
+        self.discord.write(self.channel, words)
+        await self.until(self.path.exists, 4)
+
+    async def test_open_claude_image_draft_and_replies(self):
+        await self.shared_claude()
+        term = self.term
+        term.key, term.draft = b'\x0b', 'keep me'
+        self.shortcuts.write_text(json.dumps(dict(bindings=[dict(context='Chat', bindings={'ctrl+k':'chat:stash'})])))
+        self.bot.download = mock.AsyncMock(return_value=b'image')
+        self.discord.write(self.channel, 'photo', attachments=[dict(filename='one image.png', content_type='image/png',
+                                                                    url='https://cdn.discordapp.com/one', size=5)])
+        await self.until(self.path.exists, 4)
+        term.tick()
+        self.assertEqual(term.stashed, 'keep me')
+        self.assertTrue(term.delivery.hold(b' too'))
+        for _ in range(4):
+            term.tick()
+        self.assertEqual(term.prompts, ['[Image #1] photo'])
+        self.assertEqual(term.draft, 'keep me too')
+        self.assertEqual(term.writes[0], term.key)
+        term.hook('PreToolUse', tool_name='Bash', tool_input=dict(command='do work'))
+        term.hook('Stop', last_assistant_message='Phone reply')
+        await self.quiet(self.bot, self.channel)
+        self.assertFalse(list(self.plugin.glob('*.png')))
+        self.assertTrue(self.talk.joined)
+        self.assertFalse(self.find(self.channel, 'Phone reply')['flags'] & module.SILENT)
+        self.assertEqual([s for _, s in self.talk.steps], ['do work'])
+        term.hook('UserPromptSubmit', prompt='computer')
+        term.hook('Stop', last_assistant_message='PC reply')
+        await self.until(lambda: self.find(self.channel, 'PC reply'))
+        self.assertTrue(self.find(self.channel, 'PC reply')['flags'] & module.SILENT)
+        self.assertEqual(str(self.discord.texts(self.channel)).count('PC reply'), 1)
+        self.assertIn('Take over', [b['label'] for b in self.discord.buttons(self.find(self.channel, 'Joined'))])
+        self.assertFalse(self.lines('prompts'))
+        await self.until(lambda: not self.bot.history_lock.locked())
+
+    async def test_open_claude_queue_dialog_stash_and_stop(self):
+        await self.shared_claude()
+        term = self.term
+        term.hook('UserPromptSubmit', prompt='typing')
+        self.discord.write(self.channel, 'queued')
+        await self.until(lambda: self.talk.joined and self.talk.driver.queue)
+        self.assertFalse(self.path.exists())
+        term.hook('Stop')
+        await self.until(self.path.exists)
+        term.dialog = True
+        term.tick()
+        self.assertFalse(term.writes)
+        term.dialog = False
+        term.stashed, term.draft = 'first', 'second'
+        term.tick()
+        await self.until(lambda: self.find(self.channel, 'second draft'))
+        self.assertFalse(term.writes)
+        term.draft = ''
+        for _ in range(3):
+            term.tick()
+        self.assertEqual(term.prompts, ['queued'])
+        self.assertEqual(term.draft, 'first')
+        self.assertNotIn(term.key, term.writes)
+        await self.until(lambda: self.talk.driver.turn)
+        stop = asyncio.create_task(self.talk.stop())
+        await self.until(self.path.with_suffix('.stop').exists)
+        term.tick()
+        await stop
+        await self.quiet(self.bot, self.channel)
+        self.assertEqual(term.writes.count(b'\x1b'), 1)
+        self.assertTrue(self.talk.joined)
+
+    async def test_open_claude_stale_display_and_uncertain_delivery(self):
+        await self.shared_claude()
+        for text in ('/clear', ' !ls', 'hello\x1b[201~'):
+            self.discord.write(self.channel, text)
+        await self.until(lambda: str(self.discord.texts(self.channel)).count('Commands,') == 3)
+        self.assertFalse(self.path.exists())
+        await self.send('once')
+        term = self.term
+        term.tick()
+        self.assertEqual(len(term.writes), 1)
+        term.hook('SessionEnd', reason='resume')
+        term.identity, term.draft = self.TWO, ''
+        term.hook('SessionStart')
+        term.tick()
+        self.assertFalse(term.prompts)
+        await self.until(lambda: self.find(self.channel, 'Delivery is unknown'))
+        self.assertFalse(self.talk.joined)
+        self.assertFalse(await module.sessions.locate(self.bot, self.channel, self.talk.record))
+        term.identity = self.ONE
+        term.hook('SessionStart')
+        await self.send('new')
+        term.tick()
+        term.tick()
+        self.note.unlink()
+        await self.until(lambda: not self.talk.joined)
+        term.tick()
+        self.assertEqual(term.prompts, ['new'])
+
+    async def test_open_claude_closure_between_each_write(self):
+        await self.shared_claude()
+        self.bot.download = mock.AsyncMock(return_value=b'image')
+        for stage in range(6):
+            with self.subTest(stage=stage):
+                term = ClaudeTerminal(self.data, self.plugin, self.ONE)
+                term.draft = 'draft'
+                self.discord.write(self.channel, f'photo {stage}', attachments=[dict(
+                    filename='photo.png', content_type='image/png', url='https://cdn.discordapp.com/test', size=5)])
+                await self.until(self.path.exists, 4)
+                for _ in range(stage):
+                    term.tick()
+                term.hook('SessionEnd')
+                term.local = None
+                term.tick()
+                await self.until(lambda: not self.talk.joined)
+                self.assertEqual(term.prompts, [f'[Image #1] photo {stage}'] if stage >= 4 else [])
+                self.assertFalse(self.path.exists())
+                self.assertFalse(list(self.plugin.glob('*.png')))
+                self.assertFalse(self.talk.pending)
+
+    async def test_open_claude_disabled_restricted_and_ambiguous(self):
+        await self.shared_claude()
+        async def locate():
+            return await module.sessions.locate(self.bot, self.channel, self.talk.record)
+        self.assertTrue(await locate())
+        self.bot.config['join'] = False
+        self.assertFalse(await locate())
+        self.bot.config['join'] = True
+        self.shortcuts.write_text('{"bindings":[{"bindings":{"ctrl+x ctrl+s":"chat:stash"}}]}')
+        self.assertFalse(await locate())
+        self.shortcuts.unlink()
+        self.talk.record['account'] = 'other'
+        self.assertFalse(await locate())
+        self.talk.record['account'] = 'work'
+        original = json.loads(self.note.read_text())
+        self.note.write_text(json.dumps(dict(original, project='/other')))
+        self.assertFalse(await locate())
+        self.note.write_text(json.dumps(original))
+        pid, start = self.launch(started=int(time.time()) - 20, conversation=self.ONE)
+        other = self.note.parent / f'launch-{pid}-{start}.json'
+        other.write_text(json.dumps(dict(original, started=start)))
+        root = self.note.parent / f'questions-{pid}-{start}'
+        module.claude.prepare(root, True)
+        ClaudeTerminal(self.data, root, self.ONE)
+        self.assertFalse(await locate())
+        other.unlink()
+        self.assertTrue(await locate())
+        (self.plugin / 'state').unlink()
+        self.assertFalse(await locate())
+        self.discord.write(self.channel, 'held')
+        await self.until(lambda: self.find(self.channel, 'message is waiting'))
+        self.assertFalse(self.talk.joined)
+
+    async def test_open_claude_permission_hook_and_terminal_race(self):
+        await self.shared_claude()
+        await self.talk.ensure()
+        self.term.hook('UserPromptSubmit', prompt='choose')
+        spec = json.loads((self.plugin / 'hooks/hooks.json').read_text())['hooks']['PermissionRequest'][0]['hooks'][0]
+        async def permission(name, **given):
+            process = await asyncio.create_subprocess_shell(spec['command'], env=dict(CLAUDE_PLUGIN_ROOT=str(self.plugin)),
+                                                            stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            data = dict(session_id=self.ONE, hook_event_name='PermissionRequest', tool_name=name, tool_input=given)
+            stdout, _ = await asyncio.wait_for(process.communicate(json.dumps(data).encode()), 6)
+            return stdout and json.loads(stdout)['hookSpecificOutput']['decision']
+
+        self.assertFalse(await permission('AskUserQuestion', questions=[dict(question=SECRET, isSecret=True)]))
+        question = asyncio.create_task(permission('AskUserQuestion', questions=[dict(question='Choose?')]))
+        await self.until(lambda: self.find(self.channel, 'Choose?'))
+        self.discord.write(self.channel, 'yes')
+        self.assertEqual((await question)['updatedInput']['answers'], {'Choose?':'yes'})
+        self.term.hook('PostToolUse', tool_name='AskUserQuestion')
+        approval = asyncio.create_task(permission('Bash', command='echo one'))
+        await self.until(lambda: self.find(self.channel, 'echo one'))
+        self.tap(self.channel, 'echo one', 'Allow once')
+        self.assertEqual(await approval, dict(behavior='allow'))
+        terminal = asyncio.create_task(permission('Bash', command='echo two'))
+        await self.until(lambda: self.find(self.channel, 'echo two'))
+        key = next(iter(self.talk.driver.asks))
+        self.term.hook('PostToolUse', tool_name='Bash')
+        with self.assertRaises(conversation.DriverError):
+            await self.talk.driver.decide(key, True)
+        self.assertFalse(await terminal)
+        await self.until(lambda: not self.bot.cards)
+        self.assertNotIn(SECRET, str(self.discord.texts(self.channel)))
+        self.assertFalse(self.term.writes)
 
     async def shared_codex(self, active=False):
         """A real private relay and pipe, with a stand-in for the Codex app server."""
@@ -2123,8 +2376,14 @@ class Handover(Case):
         self.assertEqual(sum('Delivery is unknown' in t for t in self.discord.texts(channel)), 1)
 
     async def test_join_optional_takeover_uses_normal_park(self):
-        bot, channel, talk = await self.shared_codex()
-        state, _ = self.binding('codex', self.ONE)
+        await self.check_joined_takeover(*await self.shared_codex())
+
+    async def test_open_claude_optional_takeover_uses_normal_park(self):
+        await self.shared_claude()
+        await self.check_joined_takeover(self.bot, self.channel, self.talk)
+
+    async def check_joined_takeover(self, bot, channel, talk):
+        state, _ = self.binding(talk.record['agent'], self.ONE)
         state.data.update(flags=[], connect=False, ssh=None)
         handoff.save(state.path, state.data)
 

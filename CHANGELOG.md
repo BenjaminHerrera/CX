@@ -6,6 +6,8 @@
 
 ## 🔄 Unreleased
 
+- Join an open Claude Code conversation from Discord to send messages and images, answer questions and approve requests while keeping your terminal draft.
+
 - Send messages and images from Discord into an open Codex terminal. Keep typing
   on the computer, answer requests on either device, or choose **Take over** for
   phone-only use. Turn sharing off with `cx discord join off`.

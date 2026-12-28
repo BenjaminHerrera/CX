@@ -27,7 +27,7 @@ CX = ROOT / 'bin' / 'cx'
 USAGE = '''Usage: cx discord COMMAND
 
   setup                     Connect your own bot. Asks for its token
-  join [on|off]             Share open Codex sessions (default on)
+  join [on|off]             Share open Codex and Claude Code sessions (default on)
   start | stop | status     Control the bot on this computer
   enable | disable          Start the bot when the computer starts (systemd)
   add PROJECT [--name NAME] [--agent codex|claude] [--account NAME]
@@ -106,7 +106,7 @@ def version():
 def installed():
     build = hashlib.sha256()
     for name in ('cx', 'cx-discord.py', 'cx_discord_bot.py', 'cx_discord_text.py', 'cx_discord_net.py',
-                 'cx_discord_questions.py', 'cx_conversation.py', 'cx_open_session.py', 'cx_handoff.py', 'cx_scratch.py', 'cx_workflows.py', 'cx_agent.py'):
+                 'cx_discord_questions.py', 'cx_discord_terminal.py', 'cx_conversation.py', 'cx_open_session.py', 'cx_handoff.py', 'cx_scratch.py', 'cx_workflows.py', 'cx_agent.py'):
         # A downgrade can remove a module that this process still has loaded.
         with contextlib.suppress(FileNotFoundError):
             build.update(hashlib.sha256((ROOT / 'bin' / name).read_bytes()).digest())
@@ -430,7 +430,7 @@ def join(where, arguments):
         config['join'] = arguments == ['on']
         save(where, config)
         call(where, 'reload')
-    print('Join open Codex sessions: ' + ('on' if config.get('join', True) else 'off'))
+    print('Join open Codex and Claude Code sessions: ' + ('on' if config.get('join', True) else 'off'))
 
 
 def add_project(config, data_home, given, name=None, agent=None, account=None):

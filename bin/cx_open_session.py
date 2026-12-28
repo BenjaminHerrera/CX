@@ -1,11 +1,20 @@
 """Attach to a terminal-owned assistant. No launcher, lock, scratch copy or container stop."""
 import asyncio
+import base64
+import collections
 import contextlib
 import json
+import re
 import subprocess
+import tempfile
+import time
 import uuid
+from pathlib import Path
 
-from cx_conversation import CodexDriver, DriverError, RpcRefused, LINE_LIMIT, UUID, launches
+import cx_discord_questions as plugin
+import cx_discord_terminal as terminal
+from cx_handoff import save
+from cx_conversation import ClaudeDriver, claude_step, CodexDriver, DriverError, RpcRefused, LINE_LIMIT, UUID, launches
 
 
 def command(container):
@@ -27,23 +36,36 @@ def container_name(item):
     return f"cx-{int(item['started'])}-{item['pid']}"
 
 
-async def displays(running):
+def claude_display(home, item):
+    try:
+        root = home / 'conversations' / f"questions-{item['pid']}-{item['started']}"
+        if root.parent.is_symlink() or root.is_symlink():
+            return
+        state = plugin.read_state(root)
+        if state.get('generation') and UUID.fullmatch(state.get('session', '')):
+            return state['session']
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, RecursionError):
+        return
+
+
+async def displays(running, home):
     marked = [item for item in running if item.get('join')]
-    current = await asyncio.gather(*(asyncio.to_thread(displayed, container_name(item)) for item in marked))
+    current = await asyncio.gather(*(asyncio.to_thread(displayed, container_name(item)) if item['agent'] == 'codex'
+                                     else asyncio.to_thread(claude_display, home, item) for item in marked))
     return list(zip(marked, current))
 
 
 async def locate(bot, channel, record):
     """Use live displays, including terminals that switched away from their launch ID."""
-    if (not record.get('id') or record['agent'] != 'codex' or bot.config.get('join', True) is not True
+    if (not record.get('id') or record['agent'] not in ('codex', 'claude') or bot.config.get('join', True) is not True
             or not bot.computer_access(channel, record)):
         return
     running = [item for item in launches(bot.data_home / 'conversations')
                if item['running'] and item['agent'] == record['agent']]
     matches = []
-    for item, identity in await displays(running):
+    for item, identity in await displays(running, bot.data_home):
         if not identity and (item['project'] == record['project'] or item['conversation'] == record['id']):
-            bot.log('Cannot verify the open Codex display. The terminal or its private server is unavailable.')
+            bot.log('Cannot verify the open display. The terminal or its private server is unavailable.')
             return
         if identity == record['id']:
             matches.append(item)
@@ -55,6 +77,11 @@ async def locate(bot, channel, record):
     if any(not item['join'] and (item['conversation'] == record['id'] or
            not item['conversation'] and item['project'] == record['project']) for item in running):
         return
+    if chosen['agent'] == 'claude':
+        try:
+            terminal.shortcut(bot.data_home, chosen['account'])
+        except (OSError, ValueError, TypeError, AttributeError, KeyError, RecursionError):
+            return
     return container_name(chosen)
 
 
@@ -201,3 +228,195 @@ class OpenCodex(Joined, CodexDriver):
                 method == 'item/tool/requestUserInput' and params.get('questions')
                 and not any(q.get('isSecret') or q.get('is_secret') for q in params['questions'])):
             await super()._asked(identity, method, params)
+
+
+class OpenClaude(Joined, ClaudeDriver):
+    """A single lease on a terminal plugin. The supervisor alone owns the PTY."""
+    def __init__(self, *args, home, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.home = home
+        self.owner = uuid.uuid4().hex
+        self.turn = self.client = self.pending = None
+        self.queue = collections.deque()
+        self.images = []
+        self.watcher = None
+
+    @property
+    def alive(self):
+        return self.watcher is not None and not self.watcher.done()
+
+    async def attach(self, container, current):
+        self.container, self.current = container, current
+        _, started, pid = container.split('-')
+        self.launch = int(started)
+        self.root = self.home / 'conversations' / f'questions-{pid}-{started}'
+        self.path = self.root.parent / f'deliver-{pid}'
+        self.stop_path = self.path.with_suffix('.stop')
+        with plugin.update(self.root) as state:
+            if state.get('session') != self.identity or state.get('until', 0) > time.time():
+                raise DriverError('Claude terminal unavailable')
+            self.generation = state['generation']
+            state.update(owner=self.owner, until=time.time() + 4, events=[])
+        self.turn = state['turn']
+        if self.turn:
+            await self.begin()
+        await self._requests(state['asks'])
+        self.watcher = asyncio.create_task(self._watch())
+
+    def _check(self, state):
+        if (state.get('session') != self.identity or state.get('generation') != self.generation
+                or state.get('owner') != self.owner or state.get('until', 0) <= time.time()):
+            raise DriverError('Claude changed conversations')
+
+    async def _watch(self):
+        verify_at = 0
+        try:
+            while not self.closing:
+                if time.monotonic() >= verify_at:
+                    await self.verify()
+                    verify_at = time.monotonic() + 1
+                with plugin.update(self.root) as state:
+                    self._check(state)
+                    rows, state['events'] = state['events'], []
+                    if state['until'] < time.time() + 2:
+                        state['until'] = time.time() + 4
+                for row in rows:
+                    await self._event(row)
+                await self._requests(state['asks'])
+                if self.pending:
+                    if not self.path.exists():
+                        if not self.deadline:
+                            self.deadline = time.monotonic() + 15
+                        elif time.monotonic() > self.deadline:
+                            raise DriverError('Unconfirmed submission')
+                    elif not self.warned and self.path.with_suffix('.waiting').exists():
+                        self.warned = True
+                        await self.emit('waiting', {})
+                elif self.queue and not self.turn and not state['asks']:
+                    await self._deliver()
+                await asyncio.sleep(.12)
+        except Exception as error:
+            self.log(f'Claude terminal disconnected ({type(error).__name__})')
+        finally:
+            self._cleanup()
+            self._withdraw(self.stop_path)
+            with contextlib.suppress(Exception), plugin.update(self.root) as state:
+                self._check(state)
+                state.update(until=0, events=[])
+                state.pop('submission', None)
+            await self._requests({})
+            await self.emit('exit', {})
+
+    async def close(self, force=False, wait=3):
+        self.closing = True
+        if self.watcher:
+            await self.watcher
+
+    def _withdraw(self, path):
+        # A different channel may already have joined the same launcher
+        # after /resume. Never cancel that generation's pending delivery.
+        with contextlib.suppress(OSError, ValueError):
+            with path.open('rb') as stream:
+                if json.loads(stream.read(plugin.LIMIT)).get('owner') == self.owner:
+                    path.unlink()
+
+    def _cleanup(self):
+        self._withdraw(self.path)
+        for path in [self.path.with_suffix('.waiting'), *self.images]:
+            with contextlib.suppress(OSError):
+                path.unlink(missing_ok=True)
+        self.images.clear()
+        self.pending = None
+
+    async def _event(self, row):
+        event = row['event']
+        if event == 'UserPromptSubmit':
+            self.turn = row['turn']
+            mine = bool(self.pending and row.get('client') == self.pending)
+            if mine:
+                # A lost Enter must not let a later computer prompt
+                # acknowledge an uncertain Discord submission.
+                prompt = row['prompt']
+                for _ in self.images:
+                    prompt = re.sub(r'^\[Image #\d+\]\s*', '', prompt, count=1)
+                mine = prompt.strip() == self.expected
+            if mine:
+                self.client = self.pending
+                self._cleanup()
+            await self.begin()
+            await self.emit('prompt', dict(id=None, text=row['prompt'], mine=mine))
+        elif event == 'PreToolUse':
+            await self.emit('step', dict(text=claude_step(row['tool'], row['input']), agent=None))
+        elif event in ('Stop', 'StopFailure', 'Interrupt') and self.active:
+            if row.get('text'):
+                await self.emit('text', dict(id=None, text=row['text'], agent=None))
+            status = dict(Stop='completed', StopFailure='failed', Interrupt='interrupted')[event]
+            self.active, self.turn = False, None
+            await self.emit('done', dict(status=status, joined=True, silent=not self.client,
+                                         clients={self.client} if self.client else set()))
+            self.client = None
+
+    async def _requests(self, asks):
+        for key in set(self.asks) - asks.keys():
+            self.asks.pop(key)
+            await self.emit('ask-ended', dict(key=key))
+        for key, ask in asks.items():
+            if key not in self.asks and 'decision' not in ask and not plugin.secret(ask['input']):
+                await self._asked(key, dict(subtype='can_use_tool', agent_id=ask['agent'],
+                                            tool_name=ask['tool'], input=ask['input']))
+
+    async def _reply(self, key, response):
+        try:
+            with plugin.update(self.root) as state:
+                self._check(state)
+                ask = state['asks'].get(key)
+                if not ask or 'decision' in ask or ask['expires'] <= time.time():
+                    raise DriverError('This request is no longer open')
+                if ask['tool'] != 'AskUserQuestion':
+                    response.pop('updatedInput', None)
+                ask['decision'] = response
+            # A terminal answer may revoke the request before the hook
+            # picks up our decision. Do not claim success in that case.
+            for _ in range(30):
+                await asyncio.sleep(.1)
+                state = plugin.read_state(self.root)
+                if key in state.get('accepted', []):
+                    return
+                if key not in state.get('asks', {}):
+                    raise DriverError('This request is no longer open')
+            raise DriverError('The hook did not confirm the answer')
+        finally:
+            await self.emit('ask-ended', dict(key=key))
+
+    async def prompt(self, text, images=(), *, client=None):
+        if terminal.command(text) or len(json.dumps(text)) > 60000:
+            raise RpcRefused('Commands, control characters and oversized messages cannot go into an open Claude terminal.')
+        self.queue.append((client or str(uuid.uuid4()), text, images))
+
+    def _write(self, path, **request):
+        save(path, dict(request, session=self.identity, generation=self.generation,
+                        owner=self.owner, started=self.launch, account=self.account))
+
+    async def _deliver(self):
+        await self.verify()
+        self.pending, text, images = self.queue.popleft()
+        self.expected = text.strip()
+        for kind, data in images:
+            with tempfile.NamedTemporaryFile(dir=self.root, suffix='.' + kind.split('/')[1], delete=False) as image:
+                self.images.append(Path(image.name))
+                image.write(base64.b64decode(data, validate=True))
+        self.warned, self.deadline = False, None
+        self.path.with_suffix('.waiting').unlink(missing_ok=True)
+        self._write(self.path, client=self.pending, text=text, images=[path.name for path in self.images])
+
+    async def interrupt(self):
+        if self.turn:
+            self._write(self.stop_path, stop=self.turn)
+            try:
+                for _ in range(20):
+                    await asyncio.sleep(.1)
+                    if not self.stop_path.exists():
+                        return
+                raise DriverError('Stop was not confirmed')
+            finally:
+                self._withdraw(self.stop_path)
