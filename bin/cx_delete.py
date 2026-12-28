@@ -164,7 +164,7 @@ class Checkout:
         self.tree = store/'workflows'/wid/'worktree'
         self.location = '/cx-env/workflows/' + wid + '/worktree'
         require(state['worktree'] == self.location, 'Workflow worktree identity changed')
-        self.head = self.registration = None
+        self.head = self.registration = self.branch_lock = None
         repository = Path(state['brief']['repository'])
         require('..' not in repository.parts, 'Invalid recorded repository')
         for mount, host in ((Path('/cx-env'), store), (Path('/workspace/main'), project)):
@@ -186,8 +186,15 @@ class Checkout:
         for refpath in (common/'refs', common/'refs/heads', common/'refs/heads/cx-workflow', common/self.ref):
             exists(refpath)  # Refuse linked or foreign ref storage, including an absent leaf.
 
-        for name in ('packed-refs.lock', 'config.lock', self.ref+'.lock'):
-            require(not exists(common/name), 'Git is locked')
+        for name in ('packed-refs.lock', 'config.lock'):
+            require(not exists(common/name),
+                    f'Found Git lock {name}. Wait for Git to finish. If the lock remains, inspect it before retrying.')
+        # Only this ended workflow's branch and worktree can lose stale locks.
+        # Keep them through preview and all loss confirmations.
+        branch_lock = common/(self.ref+'.lock')
+        if exists(branch_lock):
+            require(branch_lock.is_file(), 'Invalid workflow branch lock. Inspect Git before retrying.')
+            self.branch_lock = branch_lock
         entries = git(repo, 'worktree', 'list', '--porcelain', '-z').split('\0\0')
         for entry in entries:
             lines = entry.split('\0')
@@ -213,7 +220,6 @@ class Checkout:
             require(len(matches) == 1, 'Invalid workflow registration')
             admin = matches[0]
             validate_tree(admin)
-            require(not any(p.name.endswith('.lock') for p in admin.iterdir()), 'Workflow Git metadata locked')
             if present:
                 link = read(self.tree/'.git').strip()
                 require(link == 'gitdir: ' + str(mount/admin.relative_to(host)),
@@ -231,6 +237,8 @@ class Checkout:
     def remove(self):
         if self.registration:
             git(self.repo, 'worktree', 'remove', '--force', '--force', self.location)
+        if self.branch_lock:
+            self.branch_lock.unlink(missing_ok=True)
         if self.head:
             git(self.repo, 'update-ref', '--no-deref', '-d', self.ref, self.head)
 

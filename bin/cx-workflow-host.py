@@ -581,7 +581,7 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
         raise ValueError('Native abandonment requires recover --reconciled without --cleanup-only')
     if stop_leftovers and (operation != 'recover' or not reconciled or cleanup_only):
         raise ValueError('Stopping leftovers requires recover --reconciled without --cleanup-only')
-    terminal_check = operation == 'recover' and reconciled and not (abandon_native or stop_leftovers)
+    terminal_check = operation == 'recover' and reconciled
     file = Path(registry) / (workflow+'.service.json')
     batch = None
     try:

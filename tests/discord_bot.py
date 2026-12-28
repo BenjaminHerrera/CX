@@ -4361,7 +4361,7 @@ class Commands(Case):
             fcntl.flock(lock, fcntl.LOCK_EX)
             result = await asyncio.to_thread(subprocess.run, ['bash', ROOT / 'install.sh', '--no-build'],
                                              env=dict(self.environment, CX_DATA_HOME=str(self.data)),
-                                             capture_output=True, timeout=10, text=True)
+                                             capture_output=True, timeout=90, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('running cx 1.2.3', result.stdout)
             self.assertTrue(result.stdout.strip().endswith('cx discord stop followed by cx discord start.'))

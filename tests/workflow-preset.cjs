@@ -731,7 +731,14 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
         const stoppedBatch=JSON.parse(active.stdout);
         assert.equal(stoppedBatch.status,'cancelled',active.stdout);
         assert(!stoppedBatch.plan[1].workflowId);
-        const stoppedChild=JSON.parse(fs.readFileSync(store+'/'+stoppedBatch.plan[0].workflowId+'/state.json'));
+        const childState=path.join(store,stoppedBatch.plan[0].workflowId,'state.json');
+        const deadline=Date.now()+60000;
+        let stoppedChild;
+        do {
+          stoppedChild=JSON.parse(fs.readFileSync(childState));
+          if(!stoppedChild.consumer && !stoppedChild.watcher) break;
+          await new Promise(resolve=>setTimeout(resolve,100));
+        } while(Date.now()<deadline);
         assert(!stoppedChild.consumer && !stoppedChild.watcher);
         assert(stoppedChild.status==='cancelled'||stoppedChild.cancelRequested);
         if(stoppedChild.status==='needs-recovery'){

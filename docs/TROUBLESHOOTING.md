@@ -142,6 +142,9 @@ work, nothing is deleted and the workflows stay ended. Check GitHub for pending
 merges or uncertain writes. CX never repeats them.
 
 If Docker or Git stops responding, check Docker and inspect the repository.
+CX removes leftover Git locks for the ended workflow’s own worktree and branch
+when you delete it. If CX names a shared lock such as `packed-refs.lock` or
+`config.lock`, wait for Git to finish and inspect any remaining lock before retrying.
 Restore damaged records from backup. After an interruption, refresh and retry
 the same row. CX checks what remains before continuing.
 

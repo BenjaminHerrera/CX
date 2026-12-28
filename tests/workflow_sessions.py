@@ -558,7 +558,10 @@ os.read(0, 1)
             root = Path(directory)/'workflows'/B
             root.mkdir(parents=True)
             (root/'host-service.json').write_text(json.dumps(dict(instance='a'*32)))
-            for status in ('completed','cancelled','failed'):
+            for status, options in [('completed', {}), ('cancelled', {}), ('failed', {}),
+                                    ('completed', dict(abandon_native=True)),
+                                    ('completed', dict(stop_leftovers=True)),
+                                    ('completed', dict(stop_leftovers=True, abandon_native=True))]:
                 (root/'state.json').write_text(json.dumps(dict(id=B, status=status, consumer=98765432)))
                 for name in ('host-restart.json','control.json','consumer.lock','recovery.lock'):
                     (root/name).write_text('98765432' if name.endswith('.lock') else '{}')
@@ -567,7 +570,7 @@ os.read(0, 1)
                                failed=SimpleNamespace(returncode=1, stderr='No such container: cx-workflow-'+'a'*32))[status]
                 with patch.object(host.subprocess, 'run', return_value=inspect) as run, \
                         patch.object(host.subprocess, 'Popen') as launch, patch('sys.stdout', io.StringIO()) as out:
-                    self.assertEqual(host.control(directory, 'recover', B, reconciled=True), 0)
+                    self.assertEqual(host.control(directory, 'recover', B, reconciled=True, **options), 0)
                     self.assertIn('already ended', out.getvalue())
                     launch.assert_not_called()
                     self.assertEqual(run.call_count, 1)
@@ -1258,6 +1261,41 @@ class RemovalTests(unittest.TestCase):
         self.assertIn(str(other), self.git('worktree', 'list'))
         self.assertFalse(hook.with_suffix('.ran').exists())
         self.assertEqual(self.deleted, [C, A])
+
+    def test_interrupted_git_locks_go_only_with_the_selected_checkout(self):
+        root = self.workflow()
+        admin = self.checkout(root, dirty=True)
+        state = root/'state.json'
+        state.write_text(json.dumps(dict(json.loads(state.read_text()), status='interrupted')))
+        refs = self.repo/'.git/refs/heads/cx-workflow'
+        other = refs/(C+'.lock')
+        other.touch()
+        locks = [admin/'index.lock', admin/'HEAD.lock', refs/(B+'.lock')]
+        for file in locks:
+            file.touch()
+        review = self.remove()['review']
+        self.assertEqual(review['unsaved'], ['worktree:'+B])
+        self.assertTrue(all(file.exists() for file in locks))
+        self.assertEqual(json.loads(state.read_text())['status'], 'cancelled')
+        self.remove()
+        self.assertFalse(any(file.exists() for file in locks))
+        self.assertTrue(other.exists())
+        self.assertNotIn('cx-workflow/'+B, self.git('branch'))
+        self.assertEqual(self.deleted, [C, A])
+
+    def test_shared_git_locks_block_before_removal(self):
+        root = self.workflow()
+        admin = self.checkout(root)
+        for name in ('config.lock', 'packed-refs.lock'):
+            lock = self.repo/'.git'/name
+            lock.touch()
+            with self.assertRaisesRegex(ValueError, name+r'.*Wait for Git'):
+                self.remove()
+            self.assertTrue(lock.exists() and admin.exists())
+            self.assertFalse(self.deleted)
+            lock.unlink()
+        self.remove()
+        self.assertFalse(root.exists())
 
     def test_ignored_worktree_files_are_no_unsaved_work(self):
         root = self.workflow()
