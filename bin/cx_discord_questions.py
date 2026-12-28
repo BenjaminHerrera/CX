@@ -97,7 +97,7 @@ class Busy(TimeoutError):
 
 
 @contextlib.contextmanager
-def update(root, timeout=.04):
+def update(root, timeout=.04, *, create=False):
     """Serialize brief state changes only. Never hold the lock while waiting for a user."""
     directory = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -113,6 +113,8 @@ def update(root, timeout=.04):
         try:
             state = read_state(root)
         except FileNotFoundError:
+            if not create:
+                raise
             state = {}
         old = json.dumps(state, ensure_ascii=False)
         yield state
@@ -138,7 +140,7 @@ def session(root, event):
     given = event.get('tool_input') or {}
     key = uuid.uuid4().hex
     # Allow parallel tools time to drain, inside the two-second hook limit.
-    with update(root, timeout=1) as state:
+    with update(root, timeout=1, create=name == 'SessionStart') as state:
         if name == 'SessionStart':
             state.clear()
             state.update(session=identity, generation=key, turn=None, asks={}, events=[])

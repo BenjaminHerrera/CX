@@ -1233,7 +1233,10 @@ class Talk:
                 await self.say(f"⚠️ Messages not sent before disconnecting: {data['withdrawn']}. "
                                "Your next message will try to rejoin.")
             if data['unknown']:
-                await self.say('⚠️ Delivery is unknown. Check the conversation. CX will not repeat your message.')
+                warning = '⚠️ Delivery is unknown. Check the conversation. CX will not repeat your message.'
+                if self.record['agent'] == 'claude':
+                    warning += ' The Discord text may still be in the terminal input and your draft may still be stashed. Check both before pressing Enter.'
+                await self.say(warning)
                 self.record.pop('unknown', None)
                 self.bot.store.save()
             elif not data['closed']:

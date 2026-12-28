@@ -8,6 +8,13 @@ import time
 import cx_discord_questions as plugin
 
 
+DELIVERY_TIMEOUT = 10
+
+
+class Changed(Exception):
+    """A known change of session or turn makes further typing unsafe."""
+
+
 def shortcut(home, account):
     path = home / 'profiles' / 'claude' / account / 'home/keybindings.json'
     try:
@@ -97,9 +104,9 @@ class Delivery:
     def checked(self, state):
         if (state.get('session') != self.request['session'] or state.get('generation') != self.request['generation']
                 or state.get('owner') != self.request['owner'] or state.get('until', 0) <= time.time()):
-            raise ValueError('Claude session changed')
+            raise Changed('Claude session changed')
         if state['turn'] != self.request.get('stop') or (state['asks'] and not self.request.get('stop')):
-            raise ValueError('Claude turn changed')
+            raise Changed('Claude turn changed')
 
     def start(self, bridge, now):
         home, pid = bridge.menu.data_home, bridge.local[1].pid
@@ -136,7 +143,7 @@ class Delivery:
         # alike. Probe with stash only when the single slot is free.
         self.hint = draft if screen.cursor.x == 2 and not stashed else None
         self.stashed = bool(draft or stashed)
-        self.lock_deadline = None
+        self.deadline = now + DELIVERY_TIMEOUT
         self.submitted = False
         self.pasted = 0
         path.unlink()  # Claim once, before the first byte.
@@ -162,20 +169,49 @@ class Delivery:
         return (''.join(draft.split()) == ''.join(text.split()) or
                 bool(re.fullmatch(r'\[Pasted text #\d+[^\]]*\]', draft)))
 
+    def ready(self, frame, screen):
+        if not frame:
+            return False
+        if self.hint:
+            # Stash left a suggestion unchanged. A delayed stash can
+            # still appear while Claude processes the paste.
+            if not self.pasted and frame == (self.hint, False) and screen.cursor.x == 2:
+                self.stashed = False
+                return True
+            if frame[1]:
+                self.stashed = True
+        return frame[1] == self.stashed and self.matches(frame[0])
+
     def advance(self, bridge, now):
-        state = plugin.read_state(self.root)
-        if self.submitted:
-            if state.get('submission') != self.request['client'] or now >= self.submitted:
-                self.release(bridge)
+        if now >= self.deadline:
+            self.release(bridge)
             return
-        self.checked(state)
+        # Keep draining the PTY and holding keyboard input. Only observations
+        # may be retried. No terminal write belongs inside this try block.
+        self.due = now + .05
         screen = bridge.terminal.display.pane(self.owner).screen
         frame = composer(screen)
-        if frame and not self.pasted and self.hint and frame == (self.hint, False) and screen.cursor.x == 2:
-            # Ctrl+S left the suggestion unchanged. The paste must still
-            # replace it and match the requested message before Enter.
-            self.stashed = False
-        elif not frame or frame[1] != self.stashed or not self.matches(frame[0]):
+        if not self.submitted and not frame:
+            footer = ' '.join(screen.display[-3:]).lower()
+            if any(word in footer for word in ('esc to cancel', 'enter to confirm', 'esc to interrupt')):
+                self.release(bridge)
+                return
+        try:
+            with plugin.update(self.root, timeout=0) as state:
+                if self.submitted:
+                    if state.get('submission') == self.request['client']:
+                        self.checked(state)
+                        return
+                else:
+                    self.checked(state)
+                    if not self.ready(frame, screen):
+                        return
+                    if not self.parts:
+                        state['submission'] = self.request['client']
+        except (OSError, ValueError):
+            # Includes a busy lock and a temporarily unreadable state file.
+            return
+        if self.submitted or time.monotonic() >= self.deadline:
             self.release(bridge)
             return
         self.due = now + .4
@@ -184,18 +220,5 @@ class Delivery:
             self.pasted += 1
             bridge.deliver_terminal(self.owner, b'\x1b[200~' + part.encode() + b'\x1b[201~')
         else:
-            try:
-                with plugin.update(self.root, timeout=0) as state:
-                    self.checked(state)
-                    state['submission'] = self.request['client']
-            except plugin.Busy:
-                # Keep holding keystrokes while the supervisor drains the PTY.
-                # Recheck the display and session on each poll before Enter.
-                if self.lock_deadline is None:
-                    self.lock_deadline = now + 1
-                if now >= self.lock_deadline:
-                    raise
-                self.due = now + .05
-                return
-            self.submitted = now + 2
+            self.submitted = True
             bridge.deliver_terminal(self.owner, b'\r')

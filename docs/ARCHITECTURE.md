@@ -430,7 +430,9 @@ the computer. A Discord decision addresses a single open request.
 Only the host can write a delivery request. The PTY supervisor checks the
 display generation and composer, claims the request once and holds keyboard
 input through draft stashing, bracketed pastes and Enter. It rechecks the
-display between stages. Each image gets a private temporary file in the plugin
+display between stages. If a redraw, state read or lock is late, the supervisor
+repeats only the checks. All stages share a ten-second limit from the first
+keystroke. The bot allows five more seconds for confirmation. Each image gets a private temporary file in the plugin
 mount. UserPromptSubmit identifies the submission, and the bot removes the
 files on receipt or disconnect. A missing confirmation never triggers replay.
 Stop addresses the active turn by ID and sends Escape. The launcher removes

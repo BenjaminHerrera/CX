@@ -257,6 +257,7 @@ class OpenClaude(Joined, ClaudeDriver):
                 raise DriverError('Claude terminal unavailable')
             self.generation = state['generation']
             state.update(owner=self.owner, until=time.time() + 4, events=[])
+        self.lease_until = state['until']
         self.turn = state['turn']
         if self.turn:
             await self.begin()
@@ -272,27 +273,30 @@ class OpenClaude(Joined, ClaudeDriver):
         verify_at = 0
         try:
             while not self.closing:
-                if time.monotonic() >= verify_at:
-                    await self.verify()
-                    verify_at = time.monotonic() + 1
                 try:
                     with plugin.update(self.root) as state:
                         self._check(state)
                         rows, state['events'] = state['events'], []
                         if state['until'] < time.time() + 2:
                             state['until'] = time.time() + 4
-                except TimeoutError:
-                    # Leave the event loop responsive during a burst of hooks.
-                    self._check(plugin.read_state(self.root))
+                except (OSError, ValueError):
+                    # During a delivery the supervisor may be waiting for
+                    # this same lock or state file. Never outlive our lease.
+                    if time.time() >= self.lease_until:
+                        raise
                     await asyncio.sleep(.12)
                     continue
+                self.lease_until = state['until']
+                if time.monotonic() >= verify_at:
+                    await self.verify()
+                    verify_at = time.monotonic() + 1
                 for row in rows:
                     await self._event(row)
                 await self._requests(state['asks'])
                 if self.pending:
                     if not self.path.exists():
                         if not self.deadline:
-                            self.deadline = time.monotonic() + 15
+                            self.deadline = time.monotonic() + terminal.DELIVERY_TIMEOUT + 5
                         elif time.monotonic() > self.deadline:
                             raise DriverError('Unconfirmed submission')
                     elif not self.warned and self.path.with_suffix('.waiting').exists():

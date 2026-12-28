@@ -1975,6 +1975,85 @@ class Handover(Case):
         self.assertEqual(term.prompts, ['first', 'second'])
         self.assertEqual(term.writes.count(b'\r'), 2)
 
+    async def test_open_claude_late_checks_between_writes(self):
+        await self.shared_claude()
+        term = self.term
+        term.draft = 'keep me'
+        self.bot.download = mock.AsyncMock(return_value=b'image')
+        self.discord.write(self.channel, 'photo', attachments=[dict(
+            filename='photo.png', content_type='image/png', url='https://cdn.discordapp.com/test', size=5)])
+        await self.until(self.path.exists, 4)
+        for stage in range(1, 4):
+            with self.subTest(stage=stage):
+                previous = term.pane(term.local)
+                term.tick()  # Stash, paste image, paste text.
+                self.assertEqual(len(term.writes), stage)
+                self.assertTrue(term.delivery.hold(b'!'))
+                with mock.patch.object(term, 'pane', return_value=previous):
+                    term.tick()
+                    await asyncio.sleep(1)
+                    term.tick()
+                self.assertIs(term.delivery.owner, term.local)
+                directory = os.open(self.plugin, os.O_DIRECTORY)
+                try:
+                    fcntl.flock(directory, fcntl.LOCK_EX)
+                    term.tick()
+                    if stage == 3:
+                        await asyncio.sleep(1.65)
+                    term.tick()
+                finally:
+                    os.close(directory)
+                with mock.patch.object(module.claude, 'read_state', side_effect=OSError):
+                    term.tick()
+                    if stage == 3:
+                        await asyncio.sleep(.6)
+                    term.tick()
+                self.assertEqual(len(term.writes), stage)
+                self.assertIs(term.delivery.owner, term.local)
+        term.tick()
+        term.tick()
+        self.assertEqual(term.prompts, ['[Image #1] photo'])
+        self.assertEqual(term.draft, 'keep me!!!')
+        self.assertEqual(len(term.writes), 4)
+        term.hook('Stop')
+        await self.quiet(self.bot, self.channel)
+        self.assertTrue(self.talk.joined)
+
+    async def test_open_claude_dialog_after_paste(self):
+        await self.shared_claude()
+        await self.send('once')
+        term = self.term
+        term.tick()
+        self.assertEqual(term.draft, 'once')
+        term.dialog = True
+        term.tick()
+        self.assertIsNone(term.delivery.owner)
+        term.dialog = False
+        term.tick()
+        self.assertEqual(len(term.writes), 1)
+        self.assertFalse(term.prompts)
+
+    async def test_open_claude_timeout_after_paste(self):
+        await self.shared_claude()
+        term = self.term
+        term.draft = 'keep me'
+        await self.send('once')
+        term.tick()
+        deadline = term.delivery.deadline
+        term.tick()
+        self.assertEqual(term.delivery.deadline, deadline)
+        term.delivery.deadline = time.monotonic() - 1
+        term.tick()
+        self.assertIsNone(term.delivery.owner)
+        self.talk.driver.deadline = time.monotonic() - 1
+        await self.until(lambda: self.find(self.channel, 'Delivery is unknown'))
+        warning = str(self.discord.texts(self.channel))
+        self.assertIn('terminal input', warning)
+        self.assertIn('stashed', warning)
+        term.tick()
+        self.assertFalse(term.prompts)
+        self.assertEqual((term.draft, term.stashed), ('once', 'keep me'))
+
     async def test_open_claude_concurrent_hooks(self):
         await self.shared_claude()
         self.term.hook('UserPromptSubmit', prompt='parallel tools')
