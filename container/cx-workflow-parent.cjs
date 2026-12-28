@@ -36,6 +36,7 @@ function utf8(value,limit){while(Buffer.byteLength(value)>limit)value=value.slic
 function issueReport(state) {
   const github = state.github, checks = state.checks || [];
   const failed = checks.filter(row => row.code !== 0);
+  const reused = checks.filter(row => row.reused).map(({name,passedAt}) => ({name:clean(name),passedAt}));
   const ci = github?.snapshot?.checks;
   const cleanup = state.cleanup;
   const summary = state.error || state.decisions;
@@ -61,7 +62,7 @@ function issueReport(state) {
       unverified:cleanup.sessions.filter(row=>row.outcome==='unverified').length,
       ...(cleanup.reason ? {reason:clean(cleanup.reason)} : {})}} :
       state.brief?.cleanup ? {cleanup:{mode:state.brief.cleanup,finished:false}} : {}),
-    checks: {passed: checks.length - failed.length, failed: failed.length, ci: ci?.successful ?? null, ...(ci?.source ? {source: ci.source} : {}),
+    checks: {...(reused.length ? {reused} : {}), passed: checks.length - failed.length, failed: failed.length, ci: ci?.successful ?? null, ...(ci?.source ? {source: ci.source} : {}),
       ...(ci?.required ? {required:ci.required,missing:ci.missing || []} : {})},
     failures: [...failed.map(row => clean(row.name)), ...(state.error ? [clean(state.error)] : [])],
     decisionsNeeded: question ? [question] : []
@@ -71,6 +72,7 @@ function issueReport(state) {
 function reportBody(report, summary) {
   const compact = {...report,checks:{...report.checks}};
   // Keep the full context list and cleanup details in status.
+  delete compact.checks.reused;
   delete compact.checks.required;
   delete compact.checks.missing;
   delete compact.cleanup;

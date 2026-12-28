@@ -355,6 +355,23 @@ the workflow can read.
 `/cx-env/t/ID` without the hyphens of the ID, which leaves 65 bytes for socket
 paths. CX removes it at the end.
 
+CX can reuse a local pass only within the same workflow. The worktree must
+be clean before and after the test and at reuse. The commit, base revision,
+check name and arguments, time limit, CX version, selected development
+environment and settings passed to the test must match. Temporary directories,
+process IDs and sockets can change. CX stores a digest of the inputs.
+A revised brief can keep passes for unchanged tests. Older workflows without
+these records run every test.
+
+A new attempt replaces any earlier pass, even if it fails, times out or is
+interrupted. After [recovery](WORKFLOWS.md#explicit-recovery-and-storage),
+CX runs that test at the next check step. To discard all passes on a paused
+individual workflow, use `cx workflows resume ID [PROJECT] --fresh-checks`
+or `cx-workflow resume ID --fresh-checks` inside CX. Look for `reused` and
+`passedAt` in status, `check-reused` in events and `checks.reused` in the
+issue report. Final acceptance still requires every check to pass on the
+current commit. Local passes never count as GitHub checks.
+
 When a local check exits with a failure code on a clean, unchanged commit,
 CX retries that check once before review. A pass lets review continue without
 using a correction round. A second failure goes to review with diagnostics.

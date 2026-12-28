@@ -639,6 +639,7 @@ This section lists the commands.
 | `cx workflows watch [ID \| --batch ID] [PROJECT]` | Follow running workflows. Batch IDs accept the first eight characters. `q` exits |
 | `cx workflows status ID [PROJECT]` | Show the state and report. Also accepts a batch ID |
 | `cx workflows events ID [PROJECT]` | Show the journal |
+| `cx workflows resume ID [PROJECT] --fresh-checks` | Resume a paused workflow and [run local tests again](WORKFLOWS.md#check-environment) |
 | `cx workflows pause`, `resume` or `cancel ID [PROJECT]` | Control a workflow |
 | `cx workflows revise ID [PROJECT] --brief FILE --authorize [--resume]` | Replace the brief of a stopped workflow |
 | `cx workflows recover ID [PROJECT] --reconciled` | Recover after an interruption that you have [checked](WORKFLOWS.md#explicit-recovery-and-storage). The work continues, unless the workflow was paused or cancelled |
@@ -684,6 +685,7 @@ A run pauses after 12 hours by default. Change this with
 | Command | Effect |
 |---|---|
 | `cx-workflow list`, `status ID`, `events ID` | Inspect workflows |
+| `cx-workflow resume ID --fresh-checks` | Resume a paused workflow and [run local tests again](WORKFLOWS.md#check-environment) |
 | `cx-workflow pause`, `resume` or `cancel ID` | Control a workflow |
 | `cx-workflow recover ID --reconciled` | Recover after an interruption that you have checked. Then use `run`, or `resume` if it is paused |
 | `cx-workflow run ID` | Continue a workflow that is ready |

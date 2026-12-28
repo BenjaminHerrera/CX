@@ -27,7 +27,7 @@ const usage = `Usage: cx-workflow issue NN [--repo OWNER/REPO] [--project DIR] [
        cx-workflow parent run|status|stop ID | parent recover ID --reconciled
        cx-workflow checks  (worker, from the workflow worktree, no evidence recorded)
        cx-workflow list | status ID | events ID
-       cx-workflow run ID | pause ID | resume ID | cancel ID
+       cx-workflow run ID | pause ID | resume ID [--fresh-checks] | cancel ID
        cx-workflow recover ID --reconciled [--cleanup-only | [--stop-leftovers] [--abandon-native]]
        cx-workflow revise ID (--brief FILE | --brief-stdin) --authorize
        cx-workflow revision-ui ID preview|apply|template (bounded JSON stdin; managed Sessions)
@@ -415,6 +415,8 @@ function reviseState(state,brief) {
   if (state.preset?.roundStartHead && state.implemented && state.preset.roundStartHead === state.currentHead && !state.active)
     state.preset.retryImplementation = true;
   if (state.preset) state.preset.plan.approvedSensitivePaths = brief.approvedSensitivePaths || [];
+  if (state.checkPasses) state.checkPasses = state.checkPasses.filter(row =>
+    brief.checks?.some(check => check.name === row.name && row.digest === checkDigest({...state,brief},check,row.head)));
   state.brief=brief;state.revision++;state.accepted=null;state.checks=[];delete state.reviewOnlyHead;if(state.github)state.github.review=null;
   state.status=state.active||state.github?.intent?'needs-recovery':'paused';state.next='review';state.dispatch=null;journal(state,'brief-revised',{revision:state.revision,authorization:'owner --authorize'});save(state);
 }
@@ -806,7 +808,10 @@ function actionEnvironment(id, check) {
     delete env.CX_WORKFLOW_HOST_SOCKET;
     return env;
   }
-  const env = {TMPDIR};
+  return {...checkEnvironment(), TMPDIR};
+}
+function checkEnvironment() {
+  const env = {};
   for (const key of checkVariables) if (process.env[key] !== undefined) env[key] = process.env[key];
   return env;
 }
@@ -1469,13 +1474,62 @@ function lineTail(text, limit) {
 }
 
 function checkSummary(checks) {
-  return checks.map(({name,head,code,durationMs,timedOut})=>({name,head,code,durationMs,timedOut}));
+  return checks.map(({name,head,code,durationMs,timedOut,reused,passedAt})=>
+    ({name,head,code,durationMs,timedOut,reused,passedAt}));
+}
+
+function runtimeVersion() {
+  if (process.env.CX_VERSION) return process.env.CX_VERSION;
+  const file = path.join(__dirname,'../VERSION');
+  // Source checkouts include VERSION. Standalone runtime copies can only
+  // establish identity from the executable itself.
+  return fs.existsSync(file) ? fs.readFileSync(file,'utf8').trim() :
+    createHash('sha256').update(fs.readFileSync(__filename)).digest('hex');
+}
+
+// cx-env run also consults the persistent selection under the reduced check
+// environment. Keep only a digest, excluding per-action markers and TMPDIR.
+// The tip of the default branch does not count: it can move during a review and
+// changes nothing for this commit. Merging it makes a new commit.
+function checkDigest(state, check, head) {
+  const {CX_ENV_NAME,CX_ENV_PREFIX,CX_ENV_AVAILABLE} = process.env;
+  const active = fs.existsSync('/cx-env/active') ? fs.readFileSync('/cx-env/active','utf8').trim() : null;
+  return createHash('sha256').update(JSON.stringify([
+    state.id, head, state.base, state.reviewBase || state.base,
+    check.name, check.argv, checkTiming(state.brief,check).timeout, runtimeVersion(),
+    CX_ENV_NAME, CX_ENV_PREFIX, CX_ENV_AVAILABLE, active, checkEnvironment()
+  ])).digest('hex');
+}
+
+function validPass(row, check, head, digest) {
+  return row?.name === check.name && row.head === head && row.code === 0 && row.timedOut === false &&
+    Number.isFinite(Date.parse(row.passedAt)) && row.digest === digest;
+}
+
+// status.showUntrackedFiles=no in the user's Git settings must not hide a change.
+function changedFiles(state) {
+  return git(state.worktree,['status','--porcelain','--untracked-files=normal']);
 }
 
 async function runCheck(state, check, signal, retry = false) {
   const head = git(state.worktree,['rev-parse','HEAD']);
-  const start = performance.now();
+  const clean = !changedFiles(state);
+  const digest = checkDigest(state,check,head);
+  const passes = state.checkPasses || [];
+  const pass = passes.find(row => row.name === check.name);
+  if (!retry && clean && validPass(pass,check,head,digest)) {
+    state.checks.push({...pass,reused:true});
+    save(state);
+    journal(state,'check-reused',{name:redact(check.name),head,passedAt:pass.passedAt});
+    return;
+  }
+
+  // Retire earlier evidence durably before spawning, even if the consumer
+  // dies before the child process group can be recorded.
+  state.checkPasses = passes.filter(row => row.name !== check.name);
   state.active.checkRunning = true;
+  save(state);
+  const start = performance.now();
   let result, failure;
   try {
     result = await execute(check.argv,{...checkTiming(state.brief,check),check:true,cwd:state.worktree,
@@ -1494,6 +1548,14 @@ async function runCheck(state, check, signal, retry = false) {
   atomic(outputFile,log,true);
   const row = {name:check.name,head,code:result?.code ?? null,durationMs,timedOut:!!failure?.timedOut,
     tail:lineTail(log,2048),outputFile};
+  if (!failure && row.code === 0 && !signal?.aborted && clean &&
+      git(state.worktree,['rev-parse','HEAD']) === head && !changedFiles(state) &&
+      digest === checkDigest(state,check,head)) {
+    row.passedAt = new Date().toISOString();
+    row.digest = digest;
+    const {tail,outputFile,...pass} = row;
+    state.checkPasses.push(pass);
+  }
   if (retry) state.checks.pop();
   state.checks.push(row);
   if (row.code !== 0) state.lastFailures = state.checks.filter(check=>check.code !== 0);
@@ -1508,8 +1570,9 @@ function canReviewOnly(state,head) {
 }
 function accept(state, decision, head) {
   if (decision.head !== head || git(state.worktree,['rev-parse','HEAD'])!==head) throw Error('Review head does not match current implementation');
-  if (git(state.worktree,['status','--porcelain'])) throw Error('Acceptance requires a clean worktree');
+  if (changedFiles(state)) throw Error('Acceptance requires a clean worktree');
   const expectedChecks=state.brief.checks || [];
+  // Every review step starts with an empty list, and runCheck() has validated reused rows.
   if ((state.checks || []).length!==expectedChecks.length || expectedChecks.some((check,index)=>{const row=state.checks?.[index];return !row || row.name!==check.name || row.head!==head || row.code!==0;})) throw Error('Required checks are missing or unsuccessful');
   if (!state.implemented && !(canReviewOnly(state,head) && state.reviewOnlyHead===head)) throw Error('Implementation must receive a coordinator review');
   state.accepted = {head, revision:state.revision, coordinator:state.coordinator, at:new Date().toISOString()};
@@ -2153,6 +2216,8 @@ async function run(id, requestMerge, resumeClosure = false) {
         }
         if (state.preset) delete state.preset.retryImplementation;
         delete state.manualCheckRecovery;
+        // A worker can change ignored files or packages without a commit.
+        state.checkPasses = [];
         state.dispatch=null;
       }
       state.currentHead = head;
@@ -2189,7 +2254,7 @@ async function run(id, requestMerge, resumeClosure = false) {
             // Retry only a known failing exit, once, with the same clean tree.
             const failed = state.checks.at(-1);
             if (failed.code > 0 && failed.head === head && git(state.worktree,['rev-parse','HEAD']) === head &&
-                !git(state.worktree,['status','--porcelain'])) {
+                !changedFiles(state)) {
               await runCheck(state,check,childController.signal,true);
             }
           }
@@ -3320,11 +3385,17 @@ async function main(args, dispatch, stoppedBatch) {
     } finally {lease?.release();fs.unlinkSync(recoveryLock);}
   }
   if(command==='resume') {
+    const fresh = rest.includes('--fresh-checks');
+    if (rest.some(option => option.startsWith('-') && option !== '--fresh-checks'))
+      throw Error('Unknown option for resume. Use --fresh-checks or no option');
     assertIdentity(state);
+    if (fresh && !['paused','waiting-for-user'].includes(state.status))
+      throw Error('Pause the workflow before requesting fresh checks');
     if(state.batchId)throw Error('Resume through the batch scheduler');
     if(fs.existsSync(path.join(location(id),'host-restart.json')))throw Error('Workflow service restarted; explicit recover --reconciled is required');
     requireLocalConsumer(state);
     if(liveConsumer(lock,state)){
+      if (fresh) throw Error('Wait for the paused consumer to exit before requesting fresh checks');
       console.log(JSON.stringify({id,operation:'resume',ok:true,alreadyRunning:true,status:state.status}));
       return;
     }
@@ -3337,7 +3408,14 @@ async function main(args, dispatch, stoppedBatch) {
       if(state.active)throw Error('Interrupted action requires explicit recovery');
       if(!['paused','waiting-for-user'].includes(state.status))throw Error('Workflow cannot resume');
       if(state.next==='implement')assertImplementationDispatch(state);
-      state.status=state.runLimitPause || (state.wait ? 'waiting' : 'ready');
+      if (fresh) {
+        if (state.github?.intent || state.github?.merge)
+          throw Error('Cannot force fresh checks during a pending write or after merge');
+        state.checkPasses = [];
+        state.accepted = null;
+        if (state.github) state.github.review = null;
+      }
+      state.status=fresh ? 'ready' : state.runLimitPause || (state.wait ? 'waiting' : 'ready');
       if (state.runLimitPause) { delete state.runLimitPause; delete state.error; }
       delete state.requestedControl;save(state);
     } finally {lease.release();}

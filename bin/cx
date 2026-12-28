@@ -38,6 +38,7 @@ Usage:
   cx workflows issues --resume ID [--project DIR] [--cli CLI --account NAME] --authorize [--background]
   cx workflows list [PROJECT] [--all | --batch ID] [--json]
   cx workflows watch [ID | --batch ID] [PROJECT]
+  cx workflows resume ID [PROJECT] [--fresh-checks]
   cx workflows revise ID [PROJECT] --brief FILE --authorize [--resume]
   cx workflows status|events|cleanup|pause|cancel|resume|recover ID [PROJECT] [--reconciled] [--container-gone | --cleanup-only | [--stop-leftovers] [--abandon-native]]
 
@@ -541,6 +542,7 @@ prepare_environment_mount() {
     export CX_WORKFLOW_CONTEXT="$workflow_context" CX_WORKFLOW_PROJECTION_DIR="$workflow_registry" CX_WORKFLOW_HOST_STORE="$HOST_WORKSPACE_ENV"
     ENVIRONMENT_DOCKER_ARGS=(
         --mount "type=bind,src=${workflow_registry},dst=/cx-workflows"
+        --env "CX_VERSION=$VERSION"
         --env CX_WORKFLOW_PROJECTION_DIR=/cx-workflows
         --env "CX_WORKFLOW_CONTEXT=$workflow_context"
         --env "CX_WORKFLOW_CLEANUP=${CX_WORKFLOW_CLEANUP:-}"
@@ -1707,7 +1709,7 @@ main() {
         fi
         [[ "$operation" == status || "$operation" == events || "$operation" == cleanup || "$operation" == pause || "$operation" == cancel || "$operation" == resume || "$operation" == recover || "$operation" == revise ]] || die "Usage: cx workflows status|events|cleanup|pause|cancel|resume|recover ID [PROJECT] [--reconciled] [--container-gone | --cleanup-only | [--stop-leftovers] [--abandon-native]]"
         check_data_home
-        if [[ "$operation" == revise && "$workflow_project" == --* ]]; then workflow_project="$PWD"; fi
+        if [[ ( "$operation" == revise || "$operation" == resume ) && "$workflow_project" == --* ]]; then workflow_project="$PWD"; fi
         [[ "$workflow_project" != --reconciled && "$workflow_project" != --container-gone && "$workflow_project" != --cleanup-only && "$workflow_project" != --abandon-native && "$workflow_project" != --stop-leftovers ]] || workflow_project="$PWD"
         prepare_environment_mount "$(canonical_directory "$workflow_project")" workflow-control
         export CX_WORKFLOW_HOST_PROJECT="$(canonical_directory "$workflow_project")"

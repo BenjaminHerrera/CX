@@ -6,8 +6,9 @@
 
 ## 🔄 Unreleased
 
-After a reboot, recover an interrupted Codex or Claude Code issue in place,
-including an issue in a batch. CX keeps your work, reviews and pull request.
+Issue workflows reuse passed local checks when the commit and check inputs
+stay the same. Status, events and reports show when each reused check passed.
+Use `cx workflows resume ID --fresh-checks` to run them again.
 
 New issue workflows allow 10 correction rounds by default, manual briefs allow
 3, and both accept up to 25. CX retries a failed local check once on an unchanged
@@ -22,6 +23,9 @@ instead. See [Scheduled Tasks](docs/TROUBLESHOOTING.md#scheduled-tasks).
 Use `/model` in Discord to view or change a Codex or Claude Code conversation’s
 model and reasoning effort. Your choices follow that conversation between your
 phone and computer without changing account defaults.
+
+After a reboot, recover an interrupted Codex or Claude Code issue in place,
+including an issue in a batch. CX keeps your work, reviews and pull request.
 
 <a id="260"></a>
 

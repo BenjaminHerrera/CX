@@ -151,7 +151,7 @@ GitHub enforces restrictions. CX applies its checks to its own merges.
 
 ### Local Tests
 
-CX runs your tests before every review. It uses `scripts/offline-checks.sh all`
+CX checks your test results before each review. It uses `scripts/offline-checks.sh all`
 if that script exists, otherwise plain test commands from your required CI jobs,
 such as `run: npm test`. To add one, use `--check 'unit=npm test'`. If CX has no
 test, it does not start.
@@ -159,6 +159,22 @@ test, it does not start.
 The tests run in a new worktree. Files that Git ignores, such as `node_modules`,
 are missing at first. Tokens and other variables of your shell are not passed
 on. See [Check Environment](WORKFLOWS-REFERENCE.md#check-environment).
+
+When a comment arrives or CI finishes on the same commit, CX can reuse
+individual passing tests from this workflow. Status and the issue report
+show which results CX reused and when they first passed. The event journal
+records each reuse. Required GitHub checks and final review still apply.
+
+To run all the tests again, pause the workflow and wait for `paused`. Run
+`cx workflows resume ID --fresh-checks` on your computer or
+`cx-workflow resume ID --fresh-checks` inside CX. This clears the saved passes
+for the next local check step. Use it after changing installed dependencies
+or other inputs outside Git. If the workflow was paused in the middle of a
+step, [recover it](#explicit-recovery-and-storage) first. An issue in a batch
+has no such option.
+
+After each implementation step, CX runs all tests again, even if the
+implementer made no commit.
 
 If a test fails, open **Workflow details** in Sessions or run
 `cx workflows status ID`. Look under `lastFailures` for the commit, the last
