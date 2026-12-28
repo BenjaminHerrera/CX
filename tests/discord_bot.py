@@ -2170,6 +2170,7 @@ class ClaudePicker(ClaudeTerminal):
                      'This conversation is cached for the current model. Switching to Haiku 5.5 means the full history gets re-read.',
                      '❯ 1. Yes, switch to Haiku 5.5', '  2. No, go back', 'enter to confirm · esc to cancel']
     question = None
+    slider_note = []
     broken = False
 
     def pane(self, owner):
@@ -2186,7 +2187,7 @@ class ClaudePicker(ClaudeTerminal):
                       '↑/↓ to navigate · s to use this session only · enter to save · esc to cancel']
         elif self.picker:
             lines = ['Effort', '─▲───────' if self.selected == 'low' else '──────▲──',
-                     'low  high', '←/→ to adjust · s to use this session only · enter to save · esc to cancel']
+                     'low  high', *self.slider_note, '←/→ to adjust · s to use this session only · enter to save · esc to cancel']
         else:
             view = super().pane(owner)
             if self.draft in ('/model', '/effort'):
@@ -2968,6 +2969,7 @@ class Handover(Case):
     async def test_model_terminal_switch_question(self):
         await self.shared_claude()
         term = ClaudePicker(self.data, self.plugin, self.ONE)
+        term.slider_note = ['The default effort for this model']
         term.draft, term.model = 'unfinished', 'Opus 5.6'
         term.rows = term.team
         card = await self.picker_card(term)

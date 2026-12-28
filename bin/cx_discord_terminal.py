@@ -144,9 +144,12 @@ def model_picker(lines, order=None):
 def effort_picker(lines):
     if 'Effort' not in lines or '←/→ to adjust' not in lines[-1]:
         raise Changed()
-    bar, labels = lines[-3:-1]
-    if bar.count('▲') != 1 or '─' not in bar:
+    # A hint such as "The default effort for this model" can follow the slider.
+    slider = lines[len(lines) - lines[::-1].index('Effort'):-1]
+    bars = [index for index, line in enumerate(slider[:-1]) if line.count('▲') == 1 and '─' in line]
+    if len(bars) != 1:
         raise Changed()
+    bar, labels = slider[bars[0]:bars[0]+2]
     options = list(re.finditer('[a-z]+', labels.partition('tab to toggle')[0]))
     levels = [match[0] for match in options]
     current = [match[0] for match in options if match.start() <= bar.index('▲') < match.end()]
