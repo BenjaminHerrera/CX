@@ -2,6 +2,13 @@
 
 # 📜 Changelog
 
+<a id="unreleased"></a>
+
+## 🔄 Unreleased
+
+After a reboot, recover an interrupted Codex or Claude Code issue in place,
+including an issue in a batch. CX keeps your work, reviews and pull request.
+
 <a id="260"></a>
 
 ## 🔄 2.6.0 — 2026-12-28

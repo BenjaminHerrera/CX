@@ -52,7 +52,42 @@ def private(path, directory=False):
     return st.st_uid == os.getuid() and not st.st_mode & 0o077 and (stat.S_ISDIR(st.st_mode) if directory else stat.S_ISREG(st.st_mode))
 
 
-INTERRUPTION = 'Session interrupted. Check cx workflows status {} before recovery.'
+def stopped_service(marker, snapshot):
+    """Display only. Match a stopped service by its exact Docker label."""
+    try:
+        if not private(marker) or marker.stat().st_size > 4096:
+            return False
+        instance = json.loads(marker.read_text()).get('instance')
+        if not isinstance(instance, str) or not re.fullmatch('[a-f0-9]{32}', instance):
+            return False
+        if 'stopped' not in snapshot:
+            snapshot['stopped'] = set()
+            snapshot['stopped'] = set(subprocess.check_output(
+                ['docker', 'ps', '-a', '--filter', 'label=io.cx.workflow.instance',
+                 '--filter', 'status=exited', '--format', '{{.Label "io.cx.workflow.instance"}}'],
+                stderr=subprocess.DEVNULL, timeout=3).split())
+        return instance.encode() in snapshot['stopped']
+    except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
+        return False
+
+
+def next_command(row, status, managed=True):
+    """Derive guidance from observed state, never from an error or a suggested command."""
+    batch = row.get('batchId')
+    if isinstance(batch, str) and UUID.fullmatch(batch):
+        if status in ('stopped', 'interrupted', 'ready', 'waiting') and not (
+                row.get('active') or row.get('action') or row.get('consumer') or
+                row.get('busy') or (row.get('github') or {}).get('intent')):
+            return f'cx workflows issues --resume {batch} --authorize --background'
+    if status in ('interrupted', 'needs-recovery', 'stopped'):
+        prefix = 'cx workflows' if managed or batch else 'cx-workflow'
+        spawn = (row.get('active') or {}).get('nativeSpawn') or {}
+        unresolved = row.get('unresolvedChild') is True or (
+            spawn.get('phase') == 'implement' and not spawn.get('parentCompleted') and
+            (spawn.get('child') or spawn.get('children')))
+        abandon = ' --abandon-native' if unresolved and not (row.get('github') or {}).get('intent') else ''
+        return f"{prefix} recover {row['id']} --reconciled{abandon}"
+    return None
 
 
 def interrupted_session(row, snapshot):
@@ -129,11 +164,24 @@ def read_projections(directory, context, snapshot=None):
                 failures = row.get('checkFailures')
                 row['checkFailures'] = [display_text(line, 242) for line in failures[:12]
                                         if isinstance(line, str)] if isinstance(failures, list) else []
-                if interrupted_session(row, snapshot):
-                    signature = hashlib.sha256((row['id']+row['sessionContainer']).encode()).hexdigest()
-                    summary = INTERRUPTION.format(row['id'][:8])
+                service = root/(row['id']+'.service.json')
+                stopped = row['status'] in ('ready', 'running', 'waiting', 'initializing', 'paused') and stopped_service(service, snapshot)
+                # Projections expose only bounded flags, never raw actions or GitHub records.
+                row.pop('active', None)
+                row.pop('github', None)
+                if stopped or interrupted_session(row, snapshot):
+                    source = row.get('sessionContainer') or 'service'
+                    signature = hashlib.sha256(f"{row['id']}:{source}:{row['updated']}".encode()).hexdigest()
+                    summary = 'Interrupted. Check the worktree, workers and GitHub writes before recovery.'
                     row.update(status='interrupted', summary=summary,
                                notice=dict(id=signature, status='interrupted', summary=summary, delivery='ui-only'))
+                command = next_command(row, row['status'], service.exists())
+                if command:
+                    row['nextCommand'] = command
+                    if command.endswith('--abandon-native'):
+                        row['summary'] = 'Only if you verified the worker stopped and want to give up its turn.'
+                else:
+                    row.pop('nextCommand', None)
                 notice = row.get('notice')
                 if notice is not None and (not isinstance(notice, dict) or any(not isinstance(notice.get(field, ''), str) or len(notice.get(field, '')) > 240 for field in ('id', 'status', 'summary', 'delivery'))):
                     continue
@@ -171,7 +219,7 @@ def grouped(native, projections, expanded, predicate, sort_key, reverse=False, s
                       started=workflow.get('authorizedAt'),
                       ended=(workflow.get('reportedAt') or workflow.get('updated')) if status in (
                           'completed', 'cancelled', 'failed', 'paused', 'needs-recovery', 'stale') else None)
-        header = dict(kind='workflow', batchId=batch, archived=archived, agent=agent, id=wid,
+        header = dict(nextCommand=workflow.get('nextCommand'), kind='workflow', batchId=batch, archived=archived, agent=agent, id=wid,
                       name=title or 'Unknown workflow '+wid[:8], project='', updated=workflow.get('updated', 0),
                       status=status, summary=workflow.get('summary', ''), recovery=workflow.get('recovery', ''),
                       checkFailures=workflow.get('checkFailures', []),

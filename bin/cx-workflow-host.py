@@ -478,7 +478,15 @@ def stored_control(workflow, operation, container_id=None, *, registered=True):
         sys.stdout.write(read_regular(root/'events.jsonl', 16*1024*1024))
     else:
         service = 'stopped' if registered or state.get('batchId') else 'unregistered'
-        print(json.dumps(dict(child_display(store, state), service=service), indent=2))
+        from cx_workflows import interrupted_session, next_command
+        display = dict(child_display(store, state), service=service)
+        status = display['status']
+        if (registered and status in ('ready', 'running', 'waiting', 'initializing', 'paused')) or interrupted_session(display, {}):
+            status = 'interrupted'
+        command = next_command(display, status, registered)
+        if command:
+            display['nextCommand'] = command
+        print(json.dumps(display, indent=2))
     return 0
 
 
@@ -827,7 +835,7 @@ def execute_control(prefix, operation, workflow, reconciled, cleanup_only, aband
 
 
 def snapshots(store, all_projects, identity):
-    from cx_workflows import workflow_summary, output_lines
+    from cx_workflows import workflow_summary, output_lines, next_command, stopped_service
 
     def directories(parent, pattern):
         try:
@@ -855,9 +863,16 @@ def snapshots(store, all_projects, identity):
                 if state['id'] != root.name:
                     continue
                 display = child_display(project, state)
+                marker = root/'host-service.json'
+                if state['status'] in ('ready', 'running', 'waiting', 'initializing', 'paused') and stopped_service(marker, snapshot):
+                    display = dict(state, status='interrupted')
                 row = workflow_summary(display, project.name, snapshot)
-                if display is not state:
+                if display is not state and display.get('resume'):
                     row.update(resume=display['resume'])
+                if not row['running']:
+                    command = next_command(display, row['state'], marker.exists())
+                    if command:
+                        row['nextCommand'] = command
                 rows.append(row)
                 if len(rows) > 1024:
                     raise SystemExit('cx: too many workflows to display')
@@ -901,7 +916,11 @@ def child_display(store, state):
     identity = state.get('batchId')
     if (identity and state.get('status') in ('ready', 'running', 'waiting', 'initializing')
             and not scheduler_alive(store, identity)):
+        if state.get('active') or state.get('consumer') or (state.get('github') or {}).get('intent'):
+            return dict(state, status='needs-recovery')
         return dict(state, status='stopped', resume=resume_command(identity))
+    if identity and state.get('status') == 'interrupted' and not state.get('idleStop'):
+        return dict(state, status='needs-recovery')
     if identity and state.get('status') in ('ready', 'waiting', 'interrupted') and not state.get('consumer'):
         return dict(state, resume=resume_command(identity))
     return state
@@ -972,7 +991,7 @@ def batch_identity(store, value):
 
 
 def batch_snapshot(store, identity):
-    from cx_workflows import display_text, workflow_summary
+    from cx_workflows import display_text, workflow_summary, next_command
 
     def record(directory, key):
         if not UUID.fullmatch(key) or directory.resolve() != directory.absolute():
@@ -994,6 +1013,7 @@ def batch_snapshot(store, identity):
     if not 2 <= len(batch['plan']) <= 20:
         raise ValueError('Invalid batch plan')
     rows = []
+    recovery = None
     stopped = batch['status'] in ('running', 'posting', 'planned') and not batch.get('dryRun') and not scheduler_alive(store, identity)
     for item in batch['plan']:
         child = item.get('workflowId')
@@ -1014,6 +1034,10 @@ def batch_snapshot(store, identity):
                     sha = display_text(report['mergeSha'], 64)
                 if report.get('decisionsNeeded'):
                     question = display_text(report['decisionsNeeded'][0], 240)
+                display = child_display(store, state)
+                if display['status'] == 'needs-recovery':
+                    outcome = 'needs-recovery'
+                    recovery = recovery or next_command(display, outcome)
                 summary = workflow_summary(state, root.parent.name)
                 counts = totals(list(summary.get('measurements', {}).values()))
                 counts['rounds'] = (state.get('preset') or {}).get('rounds', 0)
@@ -1035,7 +1059,9 @@ def batch_snapshot(store, identity):
         rows.append(dict(mergeSha=sha, question=question, issue=number, workflowId=child, outcome=outcome,
                          reason=display_text(reason, 240), **counts))
     snapshot = dict(id=identity, status=display_text(batch['status'], 32), issues=rows, totals=totals(rows))
-    if stopped:
+    if recovery:
+        snapshot.update(status='needs-recovery', nextCommand=recovery)
+    elif stopped:
         snapshot.update(status='stopped', resume=resume_command(identity))
     total = snapshot['totals']
     total['tokens'] = total['input'] + total['output'] if None not in (total['input'], total['output']) else None
@@ -1050,7 +1076,9 @@ def batch_lines(snapshot):
                         for key in ('rounds', 'tokens', 'input', 'output', 'cached', 'wallMs'))
 
     lines = ['Batch ' + snapshot['id'] + ' ' + snapshot['status'], 'Total ' + metrics(snapshot['totals'])]
-    if 'resume' in snapshot:
+    if 'nextCommand' in snapshot:
+        lines.insert(1, snapshot['nextCommand'])
+    elif 'resume' in snapshot:
         lines.insert(1, snapshot['resume'])
     if 'budget' in snapshot:
         lines.append(f"Token budget {snapshot['budget']}" + (' reached' if snapshot['budgetReached'] else ''))

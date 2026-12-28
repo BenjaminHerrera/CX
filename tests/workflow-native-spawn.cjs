@@ -62,6 +62,43 @@ function recoverable(){const runtime=require('../container/cx-workflow');process
   await check('ordinary native tools are preserved and context injection follow-ups refuse',()=>{const f=fixture();assert.equal(call({...f.event,tool_name:'exec_command',tool_input:{cmd:'fixture'}}).status,0);assert(!fs.existsSync(f.intent));for(const tool_name of ['collaborationsend_input','collaborationfollowup_task','collaborationsend_message','collaborationinterrupt_agent'])assert.equal(call({...f.event,tool_name}).status,2);});
   await check('ambiguous or additional matching rewrite handlers refuse while unrelated hooks stay',()=>{fixture();const guard=listed();assert.equal(native.select([guard,{eventName:'preToolUse',matcher:'exec_command',enabled:true}],file),guard);for(const matcher of ['*','collaborationspawn_agent','spawn_agent|collaborationspawn_agent','.*spawn.*'])assert.throws(()=>native.select([guard,{eventName:'preToolUse',matcher,enabled:true}],file));assert.throws(()=>native.select([guard,guard],file));assert.throws(()=>native.select([{...guard,enabled:false}],file));});
   await check('invocation-only trust preserves unrelated native state without config writes',async()=>{fixture();const requests=[],clients=[],existing={'/selected/config.toml:stop:0:0':{trusted_hash:'sha256:existing',enabled:false}};let count=0;const createClient=request=>{clients.push(request);const trusted=count++===1,states=trusted?{...existing,[listed().key]:{trusted_hash:listed().currentHash}}:existing;return {rpc:async(method,params)=>{requests.push({method,params});if(method==='initialize')return {};if(method==='config/read')return {config:{agents:{max_depth:1,max_concurrent_threads_per_session:1},hooks:{state:states}}};assert.equal(method,'hooks/list');return {data:[{hooks:[{...listed(),trustStatus:trusted?'trusted':'untrusted'}]}]};},notify:method=>assert.equal(method,'initialized'),close:async()=>{}};};const {flags}=await native.codexFlags(file,{cwd:root,baseFlags:['--profile','selected'],createClient});assert(flags.includes('features.multi_agent_v2=true'));assert(flags.includes('agents.max_depth=1'));assert(flags.includes('agents.max_concurrent_threads_per_session=1'));assert(flags.some(flag=>flag.startsWith('hooks.state={')&&flag.includes('/selected/config.toml:stop:0:0')&&flag.includes('trusted_hash')));assert.deepEqual(clients[0].config.slice(0,2),['--profile','selected']);assert.equal(requests.filter(r=>r.method==='hooks/list').length,2);assert(!requests.some(r=>/Write|turn|thread/.test(r.method)));});
+  await check('only stable completed or interrupted coordinator headers fence a fresh dispatch',async()=>{
+    fixture();
+    const id=randomUUID(),interrupted={id,status:'interrupted'};
+    async function preflight(first,second=first){
+      let pass=0;
+      return native.codexFlags(file,{cwd:root,coordinator,createClient:()=>{
+        const trusted=pass++===1,guard=listed();
+        return {notify:()=>{},close:async()=>{},rpc:async(method,params)=>{
+          if(method==='initialize')return {};
+          if(method==='config/read')return {config:{agents:{max_depth:1,max_concurrent_threads_per_session:1},
+            hooks:{state:trusted?{[guard.key]:{trusted_hash:guard.currentHash}}:{}}}};
+          if(method==='hooks/list')return {data:[{hooks:[{...guard,trustStatus:trusted?'trusted':'untrusted'}]}]};
+          assert.equal(method,'thread/turns/list');assert.equal(params.threadId,coordinator);
+          return {data:[trusted?second:first]};
+        }};
+      }});
+    }
+    for(const status of ['interrupted','completed'])assert.equal((await preflight({id,status})).boundary,id);
+    for(const header of [null,{id:'bad',status:'interrupted'},{id,status:'failed'},{id,status:'inProgress'}])
+      await assert.rejects(preflight(header),/boundary unavailable/);
+    for(const header of [{...interrupted,id:randomUUID()},{id,status:'completed'}])
+      await assert.rejects(preflight(interrupted,header),/activation unverified/);
+    const saved={...process.env};
+    try{
+      for(const consumed of [false,true]){
+        const old=fixture(),r=recoverable();
+        if(consumed)assert.equal(call(old.event).status,0);
+        config.launcher=state.active.group=await reaped();r.interrupt();
+        await r.recover(...(consumed?['--abandon-native']:[]));
+        const recovered=r.saved(),fresh=fixture();
+        state={...recovered,active:state.active};config.identityDigest=native.digest(state.identity);
+        config.boundary=(await preflight(interrupted)).boundary;save();
+        assert.equal(call(fresh.event).status,0);assert.equal(call(fresh.event).status,2);
+        assert.equal(fs.existsSync(old.intent),consumed);
+      }
+    }finally{process.env=saved;}
+  });
   await check('unverified native hook trust activation refuses',async()=>{fixture();await assert.rejects(native.codexFlags(file,{cwd:root,createClient:()=>({rpc:async method=>method==='initialize'?{}:method==='config/read'?{config:{agents:{max_depth:1,max_concurrent_threads_per_session:1}}}:{data:[{hooks:[listed()]}]},notify:()=>{},close:async()=>{}})}),/activation unverified/);});
   async function nativeProof(mutate=()=>{},{token}={}){const f=fixture();assert.equal(call(token?{...f.event,tool_input:{...args,message:token}}:f.event).status,0);const child=randomUUID(),parentTurn=randomUUID(),childTurn=randomUUID(),reads=new Map(),records={worker:{id:child,parentThreadId:coordinator,forkedFromId:null,cwd:root,cliVersion:'0.180.0'},parent:{id:coordinator},parentItems:[{type:'userMessage',content:[{type:'text',text:'dispatch'}]},{type:'subAgentActivity',id:'native_started',kind:'started',agentThreadId:child},{type:'subAgentActivity',id:'native_completed',kind:'completed',agentThreadId:child}],childItems:[{type:'userMessage',content:[{type:'text',text:message}]},{type:'reasoning',content:['DO_NOT_RETAIN_NATIVE_REASONING']}],status:'completed',extraTurn:false,revisionChanges:false,sameParentTurn:false,workerText:message,dispatchText:'dispatch'};mutate(records);let closed=false;const createClient=()=>({notify:()=>{},close:async()=>{closed=true;},rpc:async(method,p)=>{if(method==='initialize')return {};if(method==='thread/read')return {thread:p.threadId===child?records.worker:records.parent};if(method==='thread/turns/list'){const count=(reads.get(p.threadId)||0)+1;reads.set(p.threadId,count);return {data:[{id:p.threadId===child?childTurn:records.sameParentTurn?config.boundary:parentTurn,status:records.status},...(records.extraTurn&&p.threadId===child?[{id:randomUUID(),status:'completed'}]:[])],itemsRevision:records.revisionChanges&&count>1?'changed':'initial',nextCursor:null};}assert.equal(method,'thread/items/list');const isChild=p.threadId===child;return {data:(isChild?records.childItems:records.parentItems).map(item=>({turnId:isChild?childTurn:parentTurn,item})),nextCursor:null};}});try{const proof=await native.verifyCompletion(file,{cwd:root,dispatchText:records.dispatchText,workerText:records.workerText,child,createClient});assert.equal(proof.child,child);assert.equal(proof.coordinator,coordinator);assert.equal(proof.childTurn,childTurn);assert(!JSON.stringify(proof).includes('DO_NOT_RETAIN_NATIVE_REASONING'));return proof;}finally{assert(closed);}}
   await check('completion joins exact native lineage, authorized input and a new completed parent turn',async()=>{assert.deepEqual((await nativeProof()).deliveredInput,{form:'plaintext'});const token=ciphertext(),proof=await nativeProof(()=>{},{token});assert.deepEqual(proof.deliveredInput,{form:'encrypted',ciphertextDigest:native.digest(token),ciphertextBytes:Buffer.byteLength(token)});assert.equal(proof.authorizedWorkerInputDigest,native.digest(message));assert(!JSON.stringify(proof).includes(token));});

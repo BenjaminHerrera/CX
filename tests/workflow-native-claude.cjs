@@ -118,6 +118,19 @@ assert len(snapshot['children'][0]['text'])<=4096
       await assert.rejects(r.recover('--abandon-native'),/No native worker action/);assert.equal(r.events().length,1);
     }
   });
+  await check('recovery retains the Claude coordinator and permits one newly audited dispatch',async()=>{
+    for(const consumed of [false,true]){
+      const old=fixture(),r=recoverable(old);await admitted(old);
+      if(consumed)assert.equal(call(old,old.event).status,0);
+      old.config.launcher=old.state.active.group=await reaped();r.interrupt();
+      await r.recover(...(consumed?['--abandon-native']:[]));
+      const recovered=r.saved(),fresh=fixture();
+      Object.assign(fresh.state,recovered,{active:fresh.state.active});
+      fresh.config.identityDigest=native.digest(fresh.state.identity);fresh.save();
+      await admitted(fresh);assert.equal(call(fresh,fresh.event).status,0);assert.equal(call(fresh,fresh.event).status,2);
+      assert.equal(fs.existsSync(old.intent),consumed);
+    }
+  });
   await check('single Claude valid completion refuses abandonment and recovers to review',async()=>{
     const f=fixture(),r=recoverable(f);await admitted(f);assert.equal(call(f,f.event).status,0);const child=started(f);stopped(f,child);const p=foreground(f,child),proof=claude.foregroundProof(f.file,p.event,p.result);
     common.atomic(path.join(f.directory,'completion.json'),{schema:1,workflow,action:f.config.action,revision:1,coordinator,child,toolUseId:f.event.tool_use_id,proof,report:'bounded handoff'});

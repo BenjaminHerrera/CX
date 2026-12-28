@@ -184,6 +184,12 @@ function projectSessions(state) {
     return result;
   });
 }
+// Guidance only. Recovery still validates the intent and proves the generation stopped.
+function unresolvedChild(state) {
+  const spawn=state.active?.nativeSpawn;
+  return !!(spawn?.phase==='implement' && !spawn.parentCompleted && !state.github?.intent &&
+    (spawn.child || spawn.children?.length));
+}
 function publish(state) {
   // History-only utilities mount this ownership helper without delivery/runtime.
   const parentDelivery=require('./cx-workflow-parent.cjs');
@@ -223,12 +229,14 @@ function publish(state) {
   atomic(path.join(dir,state.id+'.json'),{schema:1,id:state.id,context,revision:state.revision||1,
     startingSession:state.startingSession,sessionContainer:state.sessionContainer,batchId:state.batchId,authorizedAt:state.authorizedAt,reportedAt:state.updated,
     phase:clean(state.active?.phase||state.next),action:state.active?.id,
+    busy:!!(state.consumer || state.github?.intent || state.status==='interrupted' && !state.idleStop),
+    unresolvedChild:unresolvedChild(state),
     checkFailures:(state.lastFailures || []).slice(-4).flatMap(row=>[
       clean('Failed '+row.name+' @ '+row.head.slice(0,10)+' ('+(row.timedOut?'timeout':row.code ?? 'no exit code')+')'),
       ...row.tail.split('\n').slice(-2).filter(Boolean).map(line=>'  '+clean(line))]),
     updated:Date.now()/1000,title:clean(state.brief.task),platform:state.brief.platform,status:clean(state.status),sessions,archived:!!state.cleanup?.finished&&state.cleanup.sessions.every(row=>row.outcome!=='unverified'),summary,...(recovery?{recovery}:{}),notice:outbox.entries.at(-1)||null,...parent});
 }
-module.exports={claim,release,releaseStopped,beginNative,mutation,publish,record,persist:atomic,observeClaudeSubagent};
+module.exports={unresolvedChild,claim,release,releaseStopped,beginNative,mutation,publish,record,persist:atomic,observeClaudeSubagent};
 module.exports.recoverClaudeDeletion = function(root) {
   gate(root,'claude',true).close();
 };

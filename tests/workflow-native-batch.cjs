@@ -305,6 +305,55 @@ function abandoned(f,window){
    assert.equal(commit.paths,1);assert.equal(commit.slot,'first');assert.equal(s.lastRuntimeCommit.sha,f.git(['rev-parse','HEAD']));assert.equal(f.git(['status','--porcelain']),'');assert(fs.existsSync(path.join(directory,'completion.json')));
   }
  });
+ for(const platform of ['codex','claude'])for(const child of [false,true])
+ await check(platform+' '+(child?'batch child':'single issue')+' recovers planning, dispatch, implementation and review in place',async()=>{
+  for(const stage of ['planning','dispatch','implementation','review']){
+   const f=await recoverable({platform}),s=f.state,implement=['dispatch','implementation'].includes(stage);
+   const dir=f.config.workflowDirectory,instance='c'.repeat(32);
+   if(child){
+    s.batchId=randomUUID();
+    f.config.launcher.boot=randomUUID();
+   }else{
+    f.config.launcher.namespace='pid:[1]';
+    common.atomic(path.join(dir,'host-service.json'),{boot:'service-boot'});
+   }
+   s.consumer=f.config.launcher.pid;s.consumerIdentity={...f.config.launcher,flock:true};
+   s.watcher=process.pid; // This number is in use again in the new container.
+   s.preset={authored:stage!=='planning',rounds:2,ledger:[{id:'F1',status:'open'}]};
+   s.implemented=stage!=='planning';s.decisions='Keep existing decisions';
+   s.github={pr:17,writes:[]};s.brief.github={issue:88};f.config.briefDigest=native.digest(s.brief);
+   s.active.group=f.config.launcher;
+   if(!implement){s.active.phase='review';delete s.active.assignments;f.config.phase='review';}
+   f.save();
+   if(stage==='implementation')await children(f);
+   f.interrupt({phase:s.active.phase,batch:implement});
+   fs.writeFileSync(s.worktree+'/first.txt','completed work');f.commit();
+   const head=f.git(['rev-parse','HEAD']);
+   fs.writeFileSync(s.worktree+'/first.txt','unfinished work');
+   if(!child){
+    common.atomic(path.join(dir,'host-restart.json'),{instance,boot:'service-boot',restarted:true});
+    process.env.CX_WORKFLOW_SERVICE_INSTANCE=instance;
+   }
+   try{
+    if(stage==='implementation'){
+     await assert.rejects(f.recover(),/unresolved/);
+     await f.recover('--abandon-native');
+    }else await f.recover();
+   }finally{delete process.env.CX_WORKFLOW_SERVICE_INSTANCE;}
+   const result=f.saved();
+   assert(!fs.existsSync(path.join(dir,'host-restart.json')));
+   assert.equal(result.watcher,null);assert.equal(result.consumer,null);
+   assert.equal(result.id,s.id);assert.equal(result.batchId,s.batchId);assert.equal(result.coordinator,s.coordinator);
+   assert.equal(result.status,'ready');assert.equal(result.next,'review');assert.equal(result.active,null);
+   assert.equal(result.implemented,stage==='review');assert.equal(result.github.pr,17);
+   assert.deepEqual(result.preset,s.preset);assert.equal(result.corrections,2);assert.equal(result.decisions,s.decisions);
+   assert.equal(f.git(['rev-parse','HEAD']),head);assert.equal(fs.readFileSync(s.worktree+'/first.txt','utf8'),'unfinished work');
+  }
+ });
+ await check('ordinary recovery also refuses a native action whose generation is still live',async()=>{
+  const f=await recoverable();f.state.active.group=common.processIdentity();f.interrupt();
+  await assert.rejects(f.recover(),/still live/);assert.equal(f.saved().active.id,f.state.active.id);
+ });
  await check('started, stopped and parent-completed batches record their observed window',async()=>{
   for(const [platform,window] of [['codex','child-started'],['codex','parent-completed'],['claude','child-stopped']]){
    const f=await recoverable({platform});await children(f);

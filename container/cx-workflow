@@ -70,6 +70,10 @@ function commonDirectory(repository) {
 function taskOwnership(common, task) {
   return path.join(root(), 'task-' + createHash('sha256').update(common + '\0' + task).digest('hex'));
 }
+function recoveryCommand(state, abandon=false) {
+  const prefix=state.batchId || process.env.CX_WORKFLOW_SERVICE_INSTANCE ? 'cx workflows' : 'cx-workflow';
+  return prefix+' recover '+state.id+' --reconciled'+(abandon?' --abandon-native':'');
+}
 function read(id) {
   const state = JSON.parse(fs.readFileSync(path.join(location(id), 'state.json'), 'utf8'));
   if (state.id !== id) throw Error('Invalid workflow identity');
@@ -2125,6 +2129,8 @@ async function run(id, requestMerge, resumeClosure = false) {
           const decision = state.preset && state.implemented
             ? await reviewIssue(state,backend,head,childController.signal)
             : await native(state,'coordinator',{head,base:state.base,reviewOnly,report:state.report,checks:checkSummary(state.checks),
+              ...(state.preset && (state.preset.rounds || state.nativeAbandonment || head!==state.base)?{ledger:state.preset.ledger,previousFeedback:state.feedback,
+                instruction:'Preserve existing commits and unfinished edits. Request implementation to finish or verify the work before PR review.'}:{}),
               events:delivered.filter(row=>!backend || !['review','comment','review-comment','issue'].includes(row.event.event)),decisions:state.decisions,...(backend?{github:state.github.snapshot,githubWrites:state.github.writes}:{} )},childController.signal);
           if(decision.head!==head || decision.head!==git(state.worktree,['rev-parse','HEAD']))throw Error('Head changed during review');
           state.decisions = redact(decision.summary);state.feedback=redact(decision.feedback);
@@ -2165,7 +2171,7 @@ async function run(id, requestMerge, resumeClosure = false) {
               state.status='blocked';
               state.error='No new evidence in round 2. How should round 3 proceed?';
             }
-            else if(state.implemented && (++state.corrections > correctionLimit(state) || chargedRounds(state) >= correctionLimit(state))) {
+            else if((state.implemented || state.preset?.rounds) && (++state.corrections > correctionLimit(state) || chargedRounds(state) >= correctionLimit(state))) {
               state.status='blocked';state.error='Correction round limit reached ('+correctionLimit(state)+'). Authorize a higher limits.correctionRounds or clarify scope?';
             }
             else {state.next='implement';state.status='ready';state.dispatch={reviewAction:state.active.id,head,revision:state.revision,coordinator:state.coordinator,corrections:state.corrections,...(decision.assignments!==undefined?{assignments:nativeBatch.assignments(decision.assignments,state.brief)}:{})};}
@@ -3051,7 +3057,9 @@ async function main(args, dispatch) {
   let state=read(id);
   if(command==='pause' && state.batchId)throw Error('Cannot pause a single batch issue. Stop the batch service with docker stop CONTAINER or Ctrl-C in the foreground. Continue with cx-workflow issues --resume '+state.batchId+' --authorize');
   if(command==='status'){
-    if (state.batchId && !state.consumer && ['ready','waiting','interrupted'].includes(state.status))
+    if (state.status==='needs-recovery' || (state.status==='interrupted' && !state.idleStop)) {
+      state.nextCommand=recoveryCommand(state,workflowSessions.unresolvedChild(state));
+    } else if (state.batchId && !state.consumer && ['ready','waiting','interrupted'].includes(state.status))
       state.resume = 'cx-workflow issues --resume '+state.batchId+' --authorize';
     const log=path.join(location(id),'consumer.log');
     console.log(JSON.stringify({...state,consumerLog:fs.existsSync(log)?log:undefined,gitLocks:gitLocks(state.worktree)},null,2));return;}
@@ -3126,8 +3134,14 @@ async function main(args, dispatch) {
     try {
       lease=claimConsumer(id,'recover');
       const {restarted}=lease;
-      state=read(id);assertIdentity(state);clearForeignPids(state);delete state.consumerIdentity;
-      if(restarted){state.consumer=null;state.watcher=null;if(state.active)state.active.pid=null;}
+      state=read(id);assertIdentity(state);clearForeignPids(state);
+      // A batch control container can reuse old PIDs after a reboot. Only
+      // discard those numbers under the consumer lease, never the launch identity.
+      const owner=state.consumerIdentity;
+      const rebooted=owner?.flock && owner.pid===state.consumer && nativeSpawn.UUID.test(owner.boot) &&
+        owner.boot!==parentDelivery.processIdentity().boot;
+      delete state.consumerIdentity;
+      if(restarted || rebooted){state.consumer=null;state.watcher=null;if(state.active)state.active.pid=null;}
       const cleanupOnly=rest.includes('--cleanup-only'),abandonNative=rest.includes('--abandon-native');
       if(cleanupOnly&&(abandonNative||rest.includes('--stop-leftovers')))throw Error('--cleanup-only cannot be combined with --abandon-native or --stop-leftovers');
       // Explicit owner option: stop this workflow's own leftovers before the liveness checks below.
@@ -3155,6 +3169,10 @@ async function main(args, dispatch) {
         state.consumer=null;state.watcher=null;
         journal(state,'explicit-terminal-cleanup',{status:state.status});save(state);workflowSessions.acknowledgeRestart(state);return;
       }
+      // A dead consumer alone cannot establish that its native launcher and
+      // descendants stopped. Abandonment checks the consumed intent below.
+      if(!abandonNative && state.active?.group && !state.active.group.check && nativeSpawn.enabled(state.brief))
+        reapedGeneration(state,state.active.group,restarted);
       // --abandon-native is the owner's explicit exit for a consumed native worker
       // whose outcome cannot be established. It never replays or refunds a
       // correction and never touches GitHub intents, Git locks, commits or files.
@@ -3182,7 +3200,7 @@ async function main(args, dispatch) {
         // Only suggest abandonment when the retained evidence establishes consumption.
         let consumed=false;
         try{nativeSpawn.abandonable(state);consumed=true;}catch{}
-        if(consumed)error.message='Consumed native worker without validated completion. Only the owner may use --abandon-native after verifying the generation has stopped. '+error.message;
+        if(consumed && !state.github?.intent)error.message='Consumed native worker without validated completion. Only the owner may use '+recoveryCommand(state,true)+' after verifying the generation has stopped. '+error.message;
         if(reverifyError)error.message+='; read-only completion re-verification: '+String(reverifyError.message).slice(0,200);throw error;}
       const implementation = nativeCompletion || (!abandonment && implementerResult(state));
       if (implementation) {
@@ -3192,6 +3210,10 @@ async function main(args, dispatch) {
           recordRuntimeCommit(state,nativeBatch.runtimeCommit(state.worktree,{message:runtimeMessage(state)}),null);
         finishImplementation(state);
       }
+      // An interrupted correction may have moved HEAD or left partial edits.
+      // Return it to the coordinator before publishing or reusing a PR review.
+      if(state.preset && state.active?.phase==='implement' && !implementation)
+        state.implemented=false;
       const reserved=state.next==='implement'&&!state.active;
       if(reserved)assertImplementationDispatch(state);
       restoreOwnership(state);reconcileNativeStarts(state);for(const row of state.sessions||[])if(['running','starting'].includes(row.status))row.status='interrupted';state.watcher=null;

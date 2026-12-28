@@ -491,10 +491,44 @@ os.read(0, 1)
                 with patch('subprocess.check_output', return_value=b''):
                     projection, = read_projections(directory, 'a'*64)
                     self.assertTrue(projection['unread'])
-                    self.assertIn('cx workflows status', projection['summary'])
+                    self.assertEqual(projection['nextCommand'], 'cx-workflow recover '+B+' --reconciled')
                     self.assertEqual(workflow_summary(row, 'demo')['state'], 'interrupted')
                     self.assertTrue(workflow_summary(dict(row, sessionContainer=None), 'demo')['running'])
                     self.assertEqual(json.loads(file.read_text()), row)
+
+    def test_recovery_command_matches_projection_status_and_discord_input(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, CX_WORKFLOW_HOST_STORE=directory):
+            root = Path(directory)
+            store = root/'workflows'/B
+            store.mkdir(parents=True)
+            instance = 'a'*32
+            for batch in (False, True):
+                row = dict(schema=1, id=B, platform='codex', title='task', status='running', updated=1,
+                           brief=dict(task='task'), context='a'*64, action=C, active=dict(id=C))
+                if batch:
+                    row.update(batchId=A, sessionContainer='cx-1-2/'+instance)
+                for file in (root/(B+'.service.json'), store/'host-service.json'):
+                    if batch:
+                        file.unlink()
+                    else:
+                        file.write_text(json.dumps(dict(instance=instance)))
+                        file.chmod(0o600)
+                for pending in (False, True):
+                    row['active']['nativeSpawn'] = dict(phase='implement', child=A, parentCompleted=not pending)
+                    projection = dict(row, unresolvedChild=pending)
+                    del projection['active']
+                    for file, data in ((root/(B+'.json'), projection), (store/'state.json', row)):
+                        file.write_text(json.dumps(data))
+                        file.chmod(0o600)
+                    with patch('subprocess.check_output', return_value=instance.encode()):
+                        projection, = read_projections(directory, 'a'*64)
+                        (item,), _ = host.snapshots(root, False, '')
+                        with patch('sys.stdout', new_callable=io.StringIO) as output:
+                            host.stored_control(B, 'status', registered=not batch)
+                        expected = 'cx workflows recover '+B+' --reconciled'+(' --abandon-native' if pending else '')
+                        for display in (projection, item, json.loads(output.getvalue())):
+                            self.assertEqual(display['nextCommand'], expected)
+                            self.assertNotIn('resume', display)
 
     def test_service_restart_uses_existing_container_without_attaching(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1072,6 +1106,10 @@ class RevisionHostTests(unittest.TestCase):
             host.control(self.registry, 'events', C[:8])
             self.assertEqual(output.getvalue(), '{}\n')
         self.assertEqual(json.loads((root/A/'state.json').read_text()), child)
+        (root/A/'state.json').write_text(json.dumps(dict(child, active=dict(id=B))))
+        interrupted = host.batch_snapshot(self.root, C)
+        self.assertEqual(interrupted['nextCommand'], 'cx workflows recover '+A+' --reconciled')
+        self.assertNotIn('resume', interrupted)
 
     def test_restarted_batch_preserves_child_inspection(self):
         root = self.root/'workflows'

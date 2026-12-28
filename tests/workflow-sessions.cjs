@@ -58,6 +58,10 @@ try {
   assert.equal(outbox().entries.length,32);
   // Recovery facts are bounded display text; full abandonment evidence stays in events.
   const projected=()=>JSON.parse(fs.readFileSync(path.join(dir,workflowId+'.json'),'utf8'));assert.equal(projected().recovery,undefined);
+  state.active={id:randomUUID(),nativeSpawn:{phase:'implement',child:'SECRET'}};api.publish(state);
+  assert.equal(projected().unresolvedChild,true);assert(!JSON.stringify(projected()).includes('SECRET'));
+  state.github={intent:{kind:'push'}};api.publish(state);assert.equal(projected().unresolvedChild,false);
+  delete state.active;delete state.github;
   state.batchId=randomUUID();state.startingSession=randomUUID();api.publish(state);
   assert.equal(projected().batchId,state.batchId);
   assert.equal(projected().startingSession,state.startingSession);

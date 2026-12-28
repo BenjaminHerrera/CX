@@ -423,6 +423,13 @@ cx workflows issues --resume BATCH_ID --authorize --background
 CX stops, because repeating the step could change files or GitHub twice. Your
 files, commits and PR are kept.
 
+After a reboot, use the original workflow ID. A Codex or Claude Code coordinator
+can dispatch again after recovery, even if its last turn was interrupted.
+You keep the findings, decisions and rounds already used. No `--restart` or
+cherry-pick is needed. Sessions, Discord and the `nextCommand` field in
+`cx workflows status ID` show the next command for an interrupted issue.
+For a batch, recover the interrupted child by its own ID before resuming the batch.
+
 1. **Look.** Read `error` in `cx workflows status ID`. Check on GitHub whether
    the comment, push or merge it names happened.
 2. **Recover.** Run `cx workflows recover ID --reconciled`. The option confirms
@@ -441,7 +448,7 @@ If CX refuses, the message tells you why. The
 | `usage limit` | Wait for the reset, then recover |
 | `authentication failed` | Sign in with `cx --agent CLI --account NAME --login`, then recover |
 | `No Git author identity` | [Set name and email](#before-you-start), then recover |
-| `GitHub write outcome unresolved` | GitHub does not show the result. Do this push, merge or closing yourself, then recover |
+| `GitHub write outcome unresolved` | Check the outcome on GitHub before recovery. Never repeat an uncertain write |
 | `Applicable instructions changed` | `AGENTS.md` or `CLAUDE.md` in your checkout changed. Restore it, or start over |
 | `container missing` | The container was deleted. Check stopped workers and GitHub writes. For `waiting` or `needs-recovery`, run `cx workflows recover ID --reconciled --container-gone` to cancel. For other active states use `cx-workflow cancel ID` inside CX |
 
