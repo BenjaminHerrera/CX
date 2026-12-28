@@ -282,6 +282,22 @@ for(const platform of ['codex','claude']){
   assert.equal(result.lastFailures[0].head,result.accepted.head);
   assert.equal(new Set([...result.lastFailures,...result.checks].map(row=>row.outputFile)).size,3);
  });
+ await test(platform+' refunds a manual no-op correction once when checks recover at the limit',async()=>{
+  reset('corrections');
+  const marker=path.join(temp,randomUUID());
+  const script="const fs=require('node:fs');fs.appendFileSync(process.argv[1],'x');if(fs.statSync(process.argv[1]).size<=2)process.exit(1)";
+  const state=fixture({...baseBrief,platform,limits:{correctionRounds:1},
+   checks:[{name:'probe',argv:[process.execPath,'-e',script,marker]}]});
+  const result=await workflow.run(state.id);
+  assert.equal(result.status,'blocked',result.error);
+  assert.match(result.error,/1 used, limit 1/);
+  assert.equal(result.corrections,1);
+  // Initial worker, refunded no-op, then a real correction request on green checks.
+  const inputs=fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8').trim().split('\n').map(JSON.parse);
+  assert.equal(inputs.filter(row=>row.role==='implementer').length,3);
+  assert.equal(fs.readFileSync(marker,'utf8'),'xxxx');
+  assert.equal(result.currentHead,head);
+ });
  await test(platform+' retains 2.6.0 usage and bounds persistent failures at the stored limit',async()=>{
   for(const limit of [5,25]){
    reset('corrections');

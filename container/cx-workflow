@@ -1319,6 +1319,12 @@ function finishImplementation(state) {
   state.implemented = true;
   state.next = 'review';
   state.currentHead = git(state.worktree, ['rev-parse', 'HEAD']);
+  // Manual briefs have no preset review. Preserve only the failed checks
+  // that preceded this proven, no-commit correction, before clearing them.
+  if (!state.preset && state.active.correction && state.currentHead === state.active.head) {
+    const failed = state.checks?.filter(row => row.head === state.currentHead && row.code !== 0);
+    if (failed?.length) state.manualCheckRecovery = {head:state.currentHead,failedChecks:failed.map(row => row.name)};
+  }
   state.checks = [];
 }
 // A default (exec/print) implementer has no native child proof. Its completion
@@ -1608,6 +1614,11 @@ function changeRisk(state, head) {
   return {unapproved: sensitive.filter(file => !approved.has(file)), tiny: !sensitive.length && files.length === 1 && lines > 0 && lines <= 10};
 }
 
+function checksRecovered(state, head, failed) {
+  return failed?.length && state.checks.every(row => row.head === head && row.code === 0) &&
+    failed.every(name => state.checks.some(row => row.name === name));
+}
+
 async function reviewIssue(state, backend, head, signal, turn = native) {
   const p = state.preset;
   const decision = (action, summary, feedback = '', fallback) => ({head, action, summary, feedback, [cxReason]:{fallback}});
@@ -1616,8 +1627,7 @@ async function reviewIssue(state, backend, head, signal, turn = native) {
   // review that requested it, not a failed first try from the current action.
   if (head === p.roundStartHead && head !== base && p.review?.head === head) {
     const failed = p.review.failedChecks ?? state.lastFailures?.filter(row => row.head === head).map(row => row.name);
-    const recovered = failed?.length && state.checks.every(row => row.head === head && row.code === 0) &&
-      failed.every(name => state.checks.some(row => row.name === name));
+    const recovered = checksRecovered(state, head, failed);
     if (recovered || p.review.revision !== state.revision) {
       if (recovered && state.corrections > 0) state.corrections--;
       // Consume the exception once, including across CI waits and recovery.
@@ -2135,6 +2145,7 @@ async function run(id, requestMerge, resumeClosure = false) {
           state.corrections++;
         }
         if (state.preset) delete state.preset.retryImplementation;
+        delete state.manualCheckRecovery;
         state.dispatch=null;
       }
       state.currentHead = head;
@@ -2174,6 +2185,10 @@ async function run(id, requestMerge, resumeClosure = false) {
                 !git(state.worktree,['status','--porcelain'])) {
               await runCheck(state,check,childController.signal,true);
             }
+          }
+          if (state.manualCheckRecovery?.head === head && checksRecovered(state, head, state.manualCheckRecovery.failedChecks)) {
+            state.corrections--;
+            delete state.manualCheckRecovery;
           }
           const decision = state.preset && state.implemented
             ? await reviewIssue(state,backend,head,childController.signal)
