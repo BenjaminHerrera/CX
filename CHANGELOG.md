@@ -2,30 +2,46 @@
 
 # 📜 Changelog
 
-<a id="unreleased"></a>
+<a id="261"></a>
 
-## 🔄 Unreleased
+## 🔄 2.6.1 — 2026-12-28
 
-Issue workflows reuse passed local checks when the commit and check inputs
-stay the same. Status, events and reports show when each reused check passed.
-Use `cx workflows resume ID --fresh-checks` to run them again.
+Change the model and effort of a conversation from Discord. Issue workflows survive a
+restart of the computer, and they no longer stop because of a check that failed by chance.
 
-New issue workflows allow 10 correction rounds by default, manual briefs allow
-3, and both accept up to 25. CX retries a failed local check once on an unchanged
-commit and excludes confirmed non-starts. After a worker makes no commit,
-CX reviews the existing implementation again if the brief changes or failed
-checks pass. Passing checks also return that round to the budget.
+### ✨ New
 
-The assistant now knows that scheduled tasks and cloud agents run outside CX and cannot
-see your session. It offers `cx-watch`, a background workflow or a timer of your computer
-instead. See [Scheduled Tasks](docs/TROUBLESHOOTING.md#scheduled-tasks).
+- **`/model` in Discord** shows the model and effort of a conversation and changes them
+  from the next message on, for Codex and Claude Code. It also works while the
+  conversation is open on your computer, and your draft stays. The choice stays with this
+  conversation on both devices. The defaults of your account do not change. See
+  [Work in a Conversation](docs/DISCORD.md#work-in-a-conversation).
+- **Up to 25 correction rounds** for a workflow. New issue workflows allow 10 instead of 5.
 
-Use `/model` in Discord to view or change a Codex or Claude Code conversation’s
-model and reasoning effort. Your choices follow that conversation between your
-phone and computer without changing account defaults.
+### 🔧 Changed
 
-After a reboot, recover an interrupted Codex or Claude Code issue in place,
-including an issue in a batch. CX keeps your work, reviews and pull request.
+- **Only real rounds count.** A step that never started and a check that failed by chance
+  use up no round. A failed check runs a second time before CX sends the work back.
+- **A passed local check is reused** while the commit and the check stay the same, for
+  example after a comment or a finished CI run. To run all of them again, pause the
+  workflow and use `cx workflows resume ID --fresh-checks`.
+- After an interruption, Sessions, Discord and `cx workflows status` name the one command
+  that is needed.
+
+### 🐛 Fixed
+
+- **An interrupted workflow can go on after a restart of the computer,** also in a
+  correction round and in a batch. CX keeps commits, unfinished files, findings, rounds and
+  the pull request. A new run with `--restart` is no longer needed. See
+  [Recover an Interrupted Issue](docs/WORKFLOWS.md#recover-an-interrupted-issue).
+- A workflow no longer stops for good with *Implementation produced no new commit* when
+  nothing is left to correct.
+- Two workflows that start at the same moment wait for each other instead of failing.
+- An interrupted start of a workflow no longer blocks your new conversations in Discord.
+- The newest effort levels of Codex, `ultra` and `persistent`, stay when you switch
+  between phone and computer.
+- The assistant knows that scheduled tasks and cloud agents run outside CX, and offers
+  what works instead. See [Scheduled Tasks](docs/TROUBLESHOOTING.md#scheduled-tasks).
 
 <a id="260"></a>
 
