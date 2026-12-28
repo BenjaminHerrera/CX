@@ -491,10 +491,90 @@ os.read(0, 1)
                 with patch('subprocess.check_output', return_value=b''):
                     projection, = read_projections(directory, 'a'*64)
                     self.assertTrue(projection['unread'])
-                    self.assertIn('cx workflows status', projection['summary'])
+                    self.assertEqual(projection['nextCommand'], 'cx-workflow recover '+B+' --reconciled')
                     self.assertEqual(workflow_summary(row, 'demo')['state'], 'interrupted')
                     self.assertTrue(workflow_summary(dict(row, sessionContainer=None), 'demo')['running'])
                     self.assertEqual(json.loads(file.read_text()), row)
+
+    def test_recovery_command_matches_projection_status_and_discord_input(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, CX_WORKFLOW_HOST_STORE=directory):
+            root = Path(directory)
+            store = root/'workflows'/B
+            store.mkdir(parents=True)
+            instance = 'a'*32
+            for batch in (False, True):
+                row = dict(schema=1, id=B, platform='codex', title='task', status='running', updated=1,
+                           brief=dict(task='task'), context='a'*64, action=C, active=dict(id=C))
+                if batch:
+                    row.update(batchId=A, sessionContainer='cx-1-2/'+instance)
+                for file in (root/(B+'.service.json'), store/'host-service.json'):
+                    if batch:
+                        file.unlink()
+                    else:
+                        file.write_text(json.dumps(dict(instance=instance)))
+                        file.chmod(0o600)
+                row['brief']['platform'] = 'codex'
+                for completed, waited in ((False, False), (True, False), (True, True)):
+                    pending = not waited
+                    row['active']['nativeSpawn'] = dict(phase='implement', child=A, parentCompleted=completed,
+                                                       waitObserved=waited)
+                    projection = dict(row, unresolvedChild=pending)
+                    del projection['active']
+                    for file, data in ((root/(B+'.json'), projection), (store/'state.json', row)):
+                        file.write_text(json.dumps(data))
+                        file.chmod(0o600)
+                    with patch('subprocess.check_output', return_value=instance.encode()):
+                        projection, = read_projections(directory, 'a'*64)
+                        (item,), _ = host.snapshots(root, False, '')
+                        with patch('sys.stdout', new_callable=io.StringIO) as output:
+                            host.stored_control(B, 'status', registered=not batch)
+                        expected = 'cx workflows recover '+B+' --reconciled'+(' --abandon-native' if pending else '')
+                        for display in (projection, item, json.loads(output.getvalue())):
+                            self.assertEqual(display['nextCommand'], expected)
+                            self.assertIn('CX checks that the earlier worker has stopped', display['summary'])
+                            self.assertEqual('giving up its turn' in display['summary'], pending)
+                            self.assertNotIn('resume', display)
+
+    def test_intent_consumed_before_child_registration(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CX_ENV_HOME=tmp):
+            store, data = Path(tmp)/'named+one', Path(tmp)/'data'
+            context = hashlib.sha256(os.fsencode(data)+bytes(1)+os.fsencode(store)).hexdigest()
+            registry = data/'workflows'/context
+            root = store/'workflows'/B
+            for directory in (registry, root):
+                directory.mkdir(parents=True, mode=0o700)
+                directory.parent.chmod(0o700)
+            native = root/('native-'+C)
+            native.mkdir(mode=0o700)
+            for platform in ('codex', 'claude'):
+                for batch, name in ((False, 'spawn-intent.json'), (True, 'worker-first-intent.json.lock')):
+                    projection = dict(id=B, schema=1, context=context, authorizedAt='2026-01-01T00:00:00Z',
+                                      action=C, platform=platform, status='needs-recovery', updated=123, title='Task')
+                    state = dict(id=B, status='needs-recovery', brief=dict(platform=platform, task='Task'),
+                                 active=dict(id=C, nativeSpawn=dict(phase='implement', batch=batch)))
+                    for file, value in ((root/'state.json', state), (registry/(B+'.json'), projection)):
+                        file.write_text(json.dumps(value))
+                        file.chmod(0o600)
+                    self.assertNotIn('--abandon-native', read_all_projections(data)[0]['nextCommand'])
+                    (native/name).touch(mode=0o600)
+                    (item,), _ = host.snapshots(store, False, '')
+                    for display in (read_all_projections(data)[0], item):
+                        self.assertEqual(display['nextCommand'], 'cx-workflow recover '+B+' --reconciled --abandon-native')
+                        self.assertIn('giving up its turn', display['summary'])
+                    if platform == 'claude':
+                        state['active']['nativeSpawn'].update(parentCompleted=True, childCompleted=True)
+                        (root/'state.json').write_text(json.dumps(state))
+                        projection['unresolvedChild'] = True
+                        (registry/(B+'.json')).write_text(json.dumps(projection))
+                        proof = native/('proven.json' if batch else 'completion.json')
+                        for durable in (False, True):
+                            if durable:
+                                proof.touch(mode=0o600)
+                            (item,), _ = host.snapshots(store, False, '')
+                            for display in (read_all_projections(data)[0], item):
+                                self.assertEqual('--abandon-native' in display['nextCommand'], not durable)
+                        proof.unlink()
+                    (native/name).unlink()
 
     def test_service_restart_uses_existing_container_without_attaching(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1080,6 +1160,10 @@ class RevisionHostTests(unittest.TestCase):
             host.control(self.registry, 'events', C[:8])
             self.assertEqual(output.getvalue(), '{}\n')
         self.assertEqual(json.loads((root/A/'state.json').read_text()), child)
+        (root/A/'state.json').write_text(json.dumps(dict(child, active=dict(id=B))))
+        interrupted = host.batch_snapshot(self.root, C)
+        self.assertEqual(interrupted['nextCommand'], 'cx workflows recover '+A+' --reconciled')
+        self.assertNotIn('resume', interrupted)
 
     def test_restarted_batch_preserves_child_inspection(self):
         root = self.root/'workflows'
@@ -1151,6 +1235,21 @@ class RevisionHostTests(unittest.TestCase):
                         self.assertIn('e'*64, command)
                     else:
                         self.assertEqual(command[1:7], ['--cx-batch-control','/project','codex','work',C,'stopped'])
+            child.update(status='needs-recovery', active=dict(id=B), sessionContainer=batch['service'])
+            (root/A/'state.json').write_text(json.dumps(child))
+            def control(command):
+                proof = root/A/command[6]
+                self.assertEqual(json.loads(proof.read_text()), dict(service=batch['service'], workflow=A, batch=C, action=B))
+                commands.append(command)
+                return SimpleNamespace(stdout='')
+            with patch.object(host, 'run_control', side_effect=control), patch.object(host.subprocess, 'check_output', return_value=b'') as live:
+                for gone in (False, True):
+                    with patch.object(host, 'missing_container', return_value=gone):
+                        host.control(self.registry, 'recover', A, reconciled=True)
+                        self.assertFalse((root/A/commands[-1][6]).exists())
+                live.return_value = b'container'
+                with self.assertRaisesRegex(ValueError, 'still running'):
+                    host.control(self.registry, 'recover', A, reconciled=True)
             instance = 'b'*32
             with self.assertRaisesRegex(ValueError, 'service identity'):
                 host.control(self.registry, 'cancel', A)
@@ -1636,7 +1735,7 @@ class RemovalTests(unittest.TestCase):
                 fcntl.flock(stream, fcntl.LOCK_EX)
                 self.assertIsNone(native_claim(self.home, 'codex', C, self.env))
                 docker.assert_not_called()
-            self.assertFalse(native_claim(self.home, 'codex', C, self.env))
+            self.assertIsNone(native_claim(self.home, 'codex', C, self.env))
             docker.return_value.stdout = 'a'*32+' true'
             self.assertIsNone(native_claim(self.home, 'codex', C, self.env))
             docker.side_effect = OSError()
@@ -1646,7 +1745,53 @@ class RemovalTests(unittest.TestCase):
             marker = self.home/'history/codex/cx-workflow-owned'/(C+'.starting')
             marker.write_text(json.dumps(dict(workflowId=B, sessionContainer='cx-1-2/'+'a'*32)))
             state.write_text(json.dumps(dict(id=B, brief=dict(platform='codex'), status='interrupted')))
-            self.assertFalse(native_claim(self.home, 'codex', C, self.env))
+            self.assertIsNone(native_claim(self.home, 'codex', C, self.env))
+
+    def test_killed_start_protects_only_possible_transcripts(self):
+        from cx_workflows import native_claim
+        root = self.workflow(starter=None, child=None)
+        for folder in (self.registry.parent, self.registry):
+            folder.chmod(0o700)
+        service = root/'host-service.json'
+        instance = 'a'*32
+        service.write_text(json.dumps(dict(instance=instance)))
+        for file in (root/'state.json', root/'consumer.flock', service):
+            file.chmod(0o600)
+        for agent in ('codex', 'claude'):
+            (root/'state.json').write_text(json.dumps(dict(id=B, brief=dict(platform=agent), status='running')))
+            history = self.home/'history'/agent
+            claims = history/'cx-workflow-owned'
+            claims.mkdir(mode=0o700, parents=True, exist_ok=True)
+            marker = claims/(C+'.starting')
+            directory = history/('sessions/example' if agent == 'codex' else 'projects/example')
+            directory.mkdir(parents=True)
+            prefix = 'rollout-' if agent == 'codex' else ''
+            for identity in (A, C):
+                (directory/(prefix+identity+'.jsonl')).touch()
+            for batch in (False, True):
+                name = 'cx-1-2' if batch else 'cx-workflow-'+instance
+                marker.write_text(json.dumps(dict(workflowId=B, sessionContainer=name+'/'+instance if batch else None)))
+                marker.chmod(0o600)
+                os.utime(marker, (10, 10))
+                stopped = SimpleNamespace(returncode=0, stdout=instance+' false 1970-01-01T00:00:20.123456789Z')
+                gone = SimpleNamespace(returncode=1, stderr='Error: No such object: '+name)
+                for result in (stopped, gone):
+                    with self.subTest(agent=agent, batch=batch, gone=result is gone), \
+                            patch('cx_workflows.subprocess.run', return_value=result) as docker, \
+                            patch('cx_workflows.subprocess.check_output', return_value=b'20') as born, \
+                            patch('cx_workflows.time.time', return_value=20) as now:
+                        self.assertIsNone(native_claim(self.home, agent, C, self.env))
+                        self.assertEqual(docker.call_args.args[0][-1], name)
+                        with patch.object(self.delete.time, 'monotonic', side_effect=[0, 16]):
+                            with self.assertRaisesRegex(ValueError, 'is starting'):
+                                self.delete.wait_for_starts(history, agent, set(), [(agent, C)], self.env)
+                        now.return_value = 99
+                        born.return_value = b'21'
+                        self.assertIs(native_claim(self.home, agent, C, self.env), False)
+                        self.delete.wait_for_starts(history, agent, set(), [(agent, C)], self.env)
+                        born.return_value = b'0'
+                        self.assertIsNone(native_claim(self.home, agent, C, self.env))
+                marker.unlink()
 
     def test_project_unavailable_and_service_absence(self):
         root = self.workflow()

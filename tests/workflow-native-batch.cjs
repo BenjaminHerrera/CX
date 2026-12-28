@@ -182,6 +182,7 @@ function abandoned(f,window){
  for(const platform of ['codex','claude'])await check(platform+' unstarted batch refuses, then abandons only after a verified reap',async()=>{
   const f=await recoverable({platform});await batch.pretool(f.config,f.file,f.event(0));f.interrupt();
   const intent=fs.readFileSync(batch.target(f.file,f.config.batch.slots[0],'intent'));
+  assert(require('../container/cx-workflow-sessions.cjs').unresolvedChild(f.state));
   await assert.rejects(f.recover(),/unresolved/);
   const launcher=f.config.launcher;f.config.launcher=null;f.save();await assert.rejects(f.recover('--abandon-native'),/not recorded/);
   const live=await sleeper();f.config.launcher=live.identity;f.save();await assert.rejects(f.recover('--abandon-native'),/still live/);await live.stop();
@@ -224,6 +225,7 @@ function abandoned(f,window){
   const f=await recoverable(),context={head:f.state.active.head,feedback:undefined,decisions:'Accepted decision'};f.state.decisions='Accepted decision';
   f.config.boundary=randomUUID();f.config.dispatchDigest=native.digest(runtime.prompt(f.state,'dispatcher',context));f.save();
   const ids=await children(f);f.interrupt({parentCompleted:true,waitObserved:true});
+  assert(!require('../container/cx-workflow-sessions.cjs').unresolvedChild(f.state));
   const bin=path.join(root,'fake-app-server-'+randomUUID()),data=path.join(bin,'data.json'),turnIds=Object.fromEntries([f.config.coordinator,...ids].map(id=>[id,randomUUID()]));fs.mkdirSync(bin);
   fs.writeFileSync(path.join(bin,'codex'),'#!'+process.execPath+'\n'+FAKE_APP_SERVER,{mode:0o755});
   const thread=(id,parent)=>({id,parentThreadId:parent,forkedFromId:null,cwd:f.state.worktree,cliVersion:'0.180.0'});
@@ -305,11 +307,89 @@ function abandoned(f,window){
    assert.equal(commit.paths,1);assert.equal(commit.slot,'first');assert.equal(s.lastRuntimeCommit.sha,f.git(['rev-parse','HEAD']));assert.equal(f.git(['status','--porcelain']),'');assert(fs.existsSync(path.join(directory,'completion.json')));
   }
  });
+ for(const platform of ['codex','claude'])for(const child of [false,true])
+ await check(platform+' '+(child?'batch child':'single issue')+' recovers planning, dispatch, implementation and review in place',async()=>{
+  for(const stage of ['planning','dispatch','implementation','review']){
+   const f=await recoverable({platform}),s=f.state,implement=['dispatch','implementation'].includes(stage);
+   const dir=f.config.workflowDirectory,instance='c'.repeat(32);
+   if(child){
+    s.batchId=randomUUID();
+    f.config.launcher.boot=randomUUID();
+   }else{
+    f.config.launcher.namespace='pid:[1]';
+    common.atomic(path.join(dir,'host-service.json'),{boot:'service-boot'});
+   }
+   s.consumer=f.config.launcher.pid;s.consumerIdentity={...f.config.launcher,flock:true};
+   s.watcher=process.pid; // This number is in use again in the new container.
+   s.preset={authored:stage!=='planning',rounds:2,ledger:[{id:'F1',status:'open'}]};
+   s.implemented=stage!=='planning';s.decisions='Keep existing decisions';
+   s.github={pr:17,writes:[]};s.brief.github={issue:88};f.config.briefDigest=native.digest(s.brief);
+   s.active.group=f.config.launcher;
+   if(!implement){s.active.phase='review';delete s.active.assignments;f.config.phase='review';}
+   f.save();
+   if(stage==='implementation')await children(f);
+   f.interrupt({phase:s.active.phase,batch:implement});
+   fs.writeFileSync(s.worktree+'/first.txt','completed work');f.commit();
+   const head=f.git(['rev-parse','HEAD']);
+   fs.writeFileSync(s.worktree+'/first.txt','unfinished work');
+   if(!child){
+    common.atomic(path.join(dir,'host-restart.json'),{instance,boot:'service-boot',restarted:true});
+    process.env.CX_WORKFLOW_SERVICE_INSTANCE=instance;
+   }
+   try{
+    if(stage==='implementation'){
+     await assert.rejects(f.recover(),/unresolved/);
+     await f.recover('--abandon-native');
+    }else await f.recover();
+   }finally{delete process.env.CX_WORKFLOW_SERVICE_INSTANCE;}
+   const result=f.saved();
+   assert(!fs.existsSync(path.join(dir,'host-restart.json')));
+   assert.equal(result.watcher,null);assert.equal(result.consumer,null);
+   assert.equal(result.id,s.id);assert.equal(result.batchId,s.batchId);assert.equal(result.coordinator,s.coordinator);
+   assert.equal(result.status,'ready');assert.equal(result.next,'review');assert.equal(result.active,null);
+   assert.equal(result.implemented,stage==='review');assert.equal(result.github.pr,17);
+   assert.deepEqual(result.preset,s.preset);assert.equal(result.corrections,2);assert.equal(result.decisions,s.decisions);
+   assert.equal(f.git(['rev-parse','HEAD']),head);assert.equal(fs.readFileSync(s.worktree+'/first.txt','utf8'),'unfinished work');
+  }
+ });
+ for(const platform of ['codex','claude'])for(const consumed of [false,true])
+ await check(platform+' same-boot stopped batch requires live host evidence for '+(consumed?'a consumed worker':'review'),async()=>{
+  const f=await recoverable({platform}),s=f.state,service='cx-123-45/'+'b'.repeat(32);
+  s.batchId=randomUUID();s.sessionContainer=service;s.brief.github={issue:88};
+  f.config.briefDigest=native.digest(s.brief);
+  f.config.launcher.namespace='pid:[1]';s.active.group=f.config.launcher;
+  if(consumed){f.save();await batch.pretool(f.config,f.file,f.event(0));}
+  else{s.active.phase=f.config.phase='review';delete s.active.assignments;}
+  s.consumer=f.config.launcher.pid;s.consumerIdentity={...f.config.launcher,flock:true};
+  f.interrupt({phase:s.active.phase,batch:consumed});
+  const dir=path.join(root,'batches',s.batchId);fs.mkdirSync(dir,{recursive:true,mode:0o700});
+  common.atomic(path.join(dir,'state.json'),{id:s.batchId,identity:s.identity,service,brief:{platform},plan:[{workflowId:s.id,issue:88,outcome:'running'}]});
+  const run=mode=>runtime.main(['batch-control',s.batchId,mode,'recover',s.id,'--reconciled',...(consumed?['--abandon-native']:[])]);
+  await assert.rejects(run('stopped'),/verified service restart/);
+  const name='batch-stop-fixture',file=path.join(f.config.workflowDirectory,name);
+  const proof={workflow:s.id,batch:s.batchId,service,action:s.active.id};
+  common.atomic(file,{...proof,service:'cx-999-45/'+'b'.repeat(32)});
+  await assert.rejects(run(name),/does not match/);
+  common.atomic(file,proof);await assert.rejects(run(name),/expired/);
+  const fd=fs.openSync(file,'r');
+  try{
+   assert.equal(spawnSync('flock',['-n','3'],{stdio:['ignore','ignore','ignore',fd]}).status,0);
+   await run(name);
+  }finally{fs.closeSync(fd);}
+  assert.equal(f.saved().status,'ready');assert.equal(f.saved().next,'review');
+  if(consumed)assert(abandoned(f,'before-native-start').liveness.formerNamespace);
+ });
+ await check('ordinary recovery also refuses a native action whose generation is still live',async()=>{
+  const f=await recoverable();f.state.active.group=common.processIdentity();f.interrupt();
+  await assert.rejects(f.recover(),/still live/);assert.equal(f.saved().active.id,f.state.active.id);
+ });
  await check('started, stopped and parent-completed batches record their observed window',async()=>{
   for(const [platform,window] of [['codex','child-started'],['codex','parent-completed'],['claude','child-stopped']]){
    const f=await recoverable({platform});await children(f);
    if(window==='child-stopped')for(const row of batch.starts(f.config,f.file)){const {slot,...record}=row;batch.once(batch.target(f.file,slot,'stop'),record);}
-   f.interrupt(window==='parent-completed'?{parentCompleted:true}:{});await assert.rejects(f.recover(),/unresolved/);
+   f.interrupt({parentCompleted:window!=='child-started'});
+   assert(require('../container/cx-workflow-sessions.cjs').unresolvedChild(f.state));
+   await assert.rejects(f.recover(),/unresolved/);
    await f.recover('--abandon-native');assert(abandoned(f,window).slots.every(slot=>slot.consumed&&slot.started));
   }
  });

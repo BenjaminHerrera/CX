@@ -1,4 +1,5 @@
 """Bounded host-only workflow projection reader; no native RPC or model calls."""
+import datetime
 import fcntl
 import hashlib
 import json
@@ -8,6 +9,7 @@ from pathlib import Path
 import re
 import stat
 import subprocess
+import time
 
 UUID = re.compile(r'^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$')
 NATIVE_ID = re.compile(r'^[A-Za-z0-9_-]{1,128}$')
@@ -52,7 +54,77 @@ def private(path, directory=False):
     return st.st_uid == os.getuid() and not st.st_mode & 0o077 and (stat.S_ISDIR(st.st_mode) if directory else stat.S_ISREG(st.st_mode))
 
 
-INTERRUPTION = 'Session interrupted. Check cx workflows status {} before recovery.'
+def stopped_service(marker, snapshot):
+    """Display only. Match a stopped service by its exact Docker label."""
+    try:
+        if not private(marker) or marker.stat().st_size > 4096:
+            return False
+        instance = json.loads(marker.read_text()).get('instance')
+        if not isinstance(instance, str) or not re.fullmatch('[a-f0-9]{32}', instance):
+            return False
+        if 'stopped' not in snapshot:
+            snapshot['stopped'] = set()
+            snapshot['stopped'] = set(subprocess.check_output(
+                ['docker', 'ps', '-a', '--filter', 'label=io.cx.workflow.instance',
+                 '--filter', 'status=exited', '--format', '{{.Label "io.cx.workflow.instance"}}'],
+                stderr=subprocess.DEVNULL, timeout=3).split())
+        return instance.encode() in snapshot['stopped']
+    except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
+        return False
+
+
+def recovery_summary(command):
+    if ' issues --resume ' in command:
+        return 'The batch stopped between actions.'
+    end = 'giving up its turn' if command.endswith('--abandon-native') else 'continuing'
+    return f'The workflow was interrupted, and CX checks that the earlier worker has stopped before {end}.'
+
+
+def pending_intent(root, active):
+    # Display only. Never follow the container path from nativeSpawn.file.
+    action = active.get('id')
+    if not root or not isinstance(action, str) or not UUID.fullmatch(action):
+        return False
+    directory = root/('native-'+action)
+    try:
+        if directory.resolve() != directory.absolute() or not private(directory, True):
+            return False
+        spawn = active['nativeSpawn']
+        if spawn.get('parentCompleted') and spawn.get('childCompleted'):
+            if (directory/'completion.json').exists() or spawn.get('batch') and (directory/'proven.json').exists():
+                return False
+        if not spawn.get('batch'):
+            return private(directory/'spawn-intent.json')
+        return any(re.fullmatch(r'worker-[A-Za-z0-9_-]{1,32}-intent\.json(?:\.lock)?', file.name)
+                   and private(file) for file in directory.iterdir())
+    except (OSError, RuntimeError):
+        return False
+
+
+def next_command(row, status, managed=True, root=None):
+    """Derive guidance from observed state, never from an error or a suggested command."""
+    batch = row.get('batchId')
+    if isinstance(batch, str) and UUID.fullmatch(batch):
+        if status in ('stopped', 'interrupted', 'ready', 'waiting') and not (
+                row.get('active') or row.get('action') or row.get('consumer') or
+                row.get('busy') or (row.get('github') or {}).get('intent')):
+            return f'cx workflows issues --resume {batch} --authorize --background'
+    if status in ('interrupted', 'needs-recovery', 'stopped'):
+        prefix = 'cx workflows' if managed or batch else 'cx-workflow'
+        spawn = (row.get('active') or {}).get('nativeSpawn') or {}
+        unresolved = row.get('unresolvedChild') is True
+        if spawn.get('phase') == 'implement':
+            # Match reverifyCompletion. Parent success alone cannot recover a missing proof.
+            codex = (row.get('brief') or {}).get('platform') == 'codex'
+            if codex and spawn.get('parentCompleted') and spawn.get('waitObserved'):
+                unresolved = False
+            elif spawn.get('parentCompleted') and spawn.get('childCompleted'):
+                unresolved = pending_intent(root, row['active'])
+            else:
+                unresolved = spawn.get('child') or spawn.get('children') or pending_intent(root, row['active'])
+        abandon = ' --abandon-native' if unresolved and not (row.get('github') or {}).get('intent') else ''
+        return f"{prefix} recover {row['id']} --reconciled{abandon}"
+    return None
 
 
 def interrupted_session(row, snapshot):
@@ -129,11 +201,24 @@ def read_projections(directory, context, snapshot=None):
                 failures = row.get('checkFailures')
                 row['checkFailures'] = [display_text(line, 242) for line in failures[:12]
                                         if isinstance(line, str)] if isinstance(failures, list) else []
-                if interrupted_session(row, snapshot):
-                    signature = hashlib.sha256((row['id']+row['sessionContainer']).encode()).hexdigest()
-                    summary = INTERRUPTION.format(row['id'][:8])
+                service = root/(row['id']+'.service.json')
+                stopped = row['status'] in ('ready', 'running', 'waiting', 'initializing', 'paused') and stopped_service(service, snapshot)
+                # Projections expose only bounded flags, never raw actions or GitHub records.
+                row.pop('active', None)
+                row.pop('github', None)
+                if stopped or interrupted_session(row, snapshot):
+                    source = row.get('sessionContainer') or 'service'
+                    signature = hashlib.sha256(f"{row['id']}:{source}:{row['updated']}".encode()).hexdigest()
+                    summary = 'The workflow was interrupted.'
                     row.update(status='interrupted', summary=summary,
                                notice=dict(id=signature, status='interrupted', summary=summary, delivery='ui-only'))
+                command = next_command(row, row['status'], service.exists())
+                if command:
+                    row.update(nextCommand=command, summary=recovery_summary(command))
+                    if isinstance(row.get('notice'), dict) and row['notice'].get('status') == 'interrupted':
+                        row['notice']['summary'] = row['summary']
+                else:
+                    row.pop('nextCommand', None)
                 notice = row.get('notice')
                 if notice is not None and (not isinstance(notice, dict) or any(not isinstance(notice.get(field, ''), str) or len(notice.get(field, '')) > 240 for field in ('id', 'status', 'summary', 'delivery'))):
                     continue
@@ -171,7 +256,7 @@ def grouped(native, projections, expanded, predicate, sort_key, reverse=False, s
                       started=workflow.get('authorizedAt'),
                       ended=(workflow.get('reportedAt') or workflow.get('updated')) if status in (
                           'completed', 'cancelled', 'failed', 'paused', 'needs-recovery', 'stale') else None)
-        header = dict(kind='workflow', batchId=batch, archived=archived, agent=agent, id=wid,
+        header = dict(nextCommand=workflow.get('nextCommand'), kind='workflow', batchId=batch, archived=archived, agent=agent, id=wid,
                       name=title or 'Unknown workflow '+wid[:8], project='', updated=workflow.get('updated', 0),
                       status=status, summary=workflow.get('summary', ''), recovery=workflow.get('recovery', ''),
                       checkFailures=workflow.get('checkFailures', []),
@@ -254,8 +339,8 @@ def native_owned(data_home, agent, identity):
     return native_claim(data_home, agent, identity) is not False
 
 
-def older_conversations(history, agent, ids, marker):
-    """Only exact, pre-existing transcripts can rule out a pending native start."""
+def unrelated_start(history, agent, ids, marker, environment):
+    """Require each transcript to predate startup or be born after a proven stop."""
     pending = set(ids)
     if not pending:
         return True
@@ -263,6 +348,7 @@ def older_conversations(history, agent, ids, marker):
     if not stat.S_ISREG(start.st_mode) or start.st_uid != os.getuid():
         return False
     cutoff = start.st_mtime_ns
+    stopped = None
     patterns = ('sessions/**/*.jsonl*', 'archived_sessions/**/*.jsonl*') if agent == 'codex' else ('projects/*/*.jsonl',)
     for pattern in patterns:
         for file in history.glob(pattern):
@@ -285,24 +371,30 @@ def older_conversations(history, agent, ids, marker):
                     born = int(subprocess.check_output(['stat', '-c', '%W', '--', file],
                                                        stderr=subprocess.DEVNULL, timeout=1))
                 except (OSError, ValueError, subprocess.SubprocessError):
-                    continue
+                    born = 0
                 if not 0 < born < cutoff // 1_000_000_000:
-                    continue
+                    if stopped is None:
+                        stopped = start_end(marker, environment)
+                    if not stopped:
+                        return stopped == 0
+                    if born <= stopped:
+                        continue
             pending.remove(identity.lower())
             if not pending:
                 return True
-    return False
+    # Only a terminal workflow can release a missing transcript.
+    return stopped is None and start_end(marker, environment) == 0
 
 
-def stale_start(marker, environment):
-    """History utilities cannot see the workflow store or the Docker daemon."""
+def start_end(marker, environment):
+    """Return zero for terminal workflows, a stop second, or None without proof."""
     try:
         if not private(marker) or marker.stat().st_size > 65536 or not UUID.fullmatch(marker.stem):
-            return False
+            return None
         start = json.loads(marker.read_text())
         wid = start['workflowId']
         if not UUID.fullmatch(wid):
-            return False
+            return None
         agent = marker.parent.parent.name
         data = marker.parents[3]
         for store in Path(environment).resolve().iterdir():
@@ -313,43 +405,61 @@ def stale_start(marker, environment):
             context = hashlib.sha256(os.fsencode(data)+b'\0'+os.fsencode(store)).hexdigest()
             if (not registry_for(data, context) or state_file.resolve() != state_file.absolute()
                     or not private(state_file) or state_file.stat().st_size > 8*1024*1024):
-                return False
+                return None
             state = json.loads(state_file.read_text())
             if (state['id'] != wid or state['brief']['platform'] != agent or
                     (state.get('identity') or {}).get('workflowContext', context) != context):
-                return False
+                return None
             if state['status'] in ('completed', 'cancelled', 'failed'):
-                return True
+                return 0
             # A free lifetime lock proves the consumer exited across PID namespaces.
             # Also verify its container stopped, including any surviving workers.
             if state.get('consumer') and not (state.get('consumerIdentity') or {}).get('flock'):
-                return False
+                return None
             if not private(root/'consumer.flock'):
-                return False
+                return None
             with (root/'consumer.flock').open('rb') as lifetime:
                 fcntl.flock(lifetime, fcntl.LOCK_EX | fcntl.LOCK_NB)
             session = start.get('sessionContainer') or state.get('sessionContainer') or ''
-            if re.fullmatch(r'cx-\d+-\d+/[a-f0-9]{32}', session):
+            if session:
+                if not re.fullmatch(r'cx-\d+-\d+/[a-f0-9]{32}', session):
+                    return None
                 name, instance = session.split('/')
                 kind = 'batch'
             else:
                 boot = root/'host-service.json'
                 if not private(boot) or boot.stat().st_size > 65536:
-                    return False
+                    return None
                 instance = json.loads(boot.read_text())['instance']
                 if not re.fullmatch('[a-f0-9]{32}', instance):
-                    return False
+                    return None
                 name, kind = 'cx-workflow-'+instance, 'workflow'
-            template = '{{index .Config.Labels "io.cx.'+kind+'.instance"}} {{.State.Running}}'
+            template = '{{index .Config.Labels "io.cx.'+kind+'.instance"}} {{.State.Running}} {{.State.FinishedAt}}'
             result = subprocess.run(['docker', 'inspect', '--format', template, name],
                                     capture_output=True, text=True, timeout=3)
-            return (result.returncode == 0 and result.stdout.strip() == instance+' false' or
-                    result.returncode == 1 and bool(re.fullmatch(
-                        r'(?:Error(?: response from daemon)?: )?No such (?:object|container): '+name,
-                        result.stderr.strip(), re.I)))
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError, subprocess.SubprocessError):
+            if result.returncode == 0:
+                label, running, finished = result.stdout.split()
+                if label == instance and running == 'false' and finished.endswith('Z'):
+                    stop = int(datetime.datetime.fromisoformat(finished).timestamp())
+                    if stop > 0 and stop >= marker.lstat().st_mtime_ns // 1_000_000_000:
+                        return stop
+            elif result.returncode == 1 and re.fullmatch(
+                    r'(?:Error(?: response from daemon)?: )?No such (?:object|container): '+name,
+                    result.stderr.strip(), re.I):
+                # Docker lost FinishedAt. Remember the first confirmed absence on
+                # this one-use marker, so later checks cannot move the cutoff.
+                key = 'user.cx.gone.'+instance
+                try:
+                    os.setxattr(marker, key, str(int(time.time())).encode(), os.XATTR_CREATE, follow_symlinks=False)
+                except OSError:
+                    pass
+                stop = int(os.getxattr(marker, key, follow_symlinks=False))
+                if stop > 0 and stop >= marker.lstat().st_mtime_ns // 1_000_000_000:
+                    return stop
+            return None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError, OverflowError, subprocess.SubprocessError):
         pass
-    return False
+    return None
 
 
 def native_claim(data_home, agent, identity, environment=None):
@@ -367,7 +477,7 @@ def native_claim(data_home, agent, identity, environment=None):
         for name in files:
             if name.endswith('.starting'):
                 marker = history/'cx-workflow-owned'/name
-                if not older_conversations(history, agent, [identity], marker) and not stale_start(marker, environment):
+                if not unrelated_start(history, agent, [identity], marker, environment):
                     return None
         # A claim can replace a marker while transcript or Docker checks run.
         if (history/'cx-workflow-owned'/'.mutation').exists():
@@ -440,8 +550,8 @@ def registry_for(data_home, context):
         return None
 
 
-def legacy_timing(row, store):
-    """Backfill old projections only from the matching private host store."""
+def supplement_projection(row, store):
+    """Read timing and pending dispatch evidence only from the matching private store."""
     root = store/'workflows'/row['id']
     try:
         if not private(root.parent, True) or not private(root, True):
@@ -451,8 +561,17 @@ def legacy_timing(row, store):
             state = json.loads(path.read_text())
             if state.get('id') != row['id']:
                 return
-            row['authorizedAt'] = state.get('authorizedAt')
-            row['reportedAt'] = state.get('updated')
+            # A kill can leave the projection behind either hook consumption
+            # or publication of the durable foreground proof.
+            if row.get('nextCommand') and row.get('action') == (state.get('active') or {}).get('id'):
+                command = next_command(state, row['status'], row['nextCommand'].startswith('cx workflows'), root)
+                if command and command != row['nextCommand']:
+                    row.update(nextCommand=command, summary=recovery_summary(command))
+                    if row.get('notice'):
+                        row['notice']['summary'] = row['summary']
+            if not row.get('authorizedAt'):
+                row['authorizedAt'] = state.get('authorizedAt')
+                row['reportedAt'] = state.get('updated')
         if not row.get('authorizedAt') and private(root/'events.jsonl'):
             with (root/'events.jsonl').open('rb') as journal:
                 row['authorizedAt'] = json.loads(journal.readline(65536)).get('at')
@@ -460,10 +579,10 @@ def legacy_timing(row, store):
         pass
 
 
-def backfill_timing(data_home, rows):
+def supplement_projections(data_home, rows):
     pending = {}
     for row in rows:
-        if not row.get('authorizedAt'):
+        if not row.get('authorizedAt') or (row.get('nextCommand') and row.get('action')):
             pending.setdefault(row['context'], []).append(row)
     if not pending:
         return
@@ -477,7 +596,7 @@ def backfill_timing(data_home, rows):
                 context = hashlib.sha256(os.fsencode(data_home)+b'\0'+os.fsencode(entry.path)).hexdigest()
                 if context in pending and entry.is_dir(follow_symlinks=False):
                     for row in pending.pop(context):
-                        legacy_timing(row, Path(entry.path))
+                        supplement_projection(row, Path(entry.path))
     except (OSError, RuntimeError):
         pass
 
@@ -495,7 +614,7 @@ def read_all_projections(data_home):
                 rows.extend(read_projections(root, context, snapshot)[:256-len(rows)])
             if len(rows) >= 256:
                 break
-        backfill_timing(data_home, rows)
+        supplement_projections(data_home, rows)
         return rows
     except OSError:
         return []
@@ -605,4 +724,5 @@ if __name__ == '__main__':
     import sys
     # Only pass exact, one-use marker names to the history-only utility.
     directory, environment = sys.argv[1:]
-    print(','.join(file.name for file in Path(directory).glob('*.starting') if stale_start(file, environment)))
+    ends = [(file.name, start_end(file, environment)) for file in Path(directory).glob('*.starting')]
+    print(','.join(name if end == 0 else f'{name}={end}' for name, end in ends if end is not None))

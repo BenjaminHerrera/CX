@@ -38,7 +38,7 @@ let input='';process.stdin.on('data',x=>input+=x);process.stdin.on('end',()=>{
  }
  if(process.env.CX_FIXTURE_MODE==='sleep' && role==='implementer'){setInterval(()=>{},1000);return;}
  if(process.env.CX_FIXTURE_MODE==='fail' && role==='implementer')process.exit(1);
- if(process.env.CX_FIXTURE_MODE==='interrupted-correction' && role==='implementer'){
+ if(process.env.CX_FIXTURE_MODE==='interrupted-correction' && role==='implementer' && !fs.readFileSync('README','utf8').endsWith('correction')){
   fs.appendFileSync('README','correction');
   cp.execFileSync('git',['-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qam','Correct output']);
   process.exit(1);
@@ -366,12 +366,17 @@ for(const platform of ['codex','claude']){
     assert.notEqual(corrected,implementation);
     assert.equal(result.preset.review.head,implementation);
     await runtime.main(['recover',state.id,'--reconciled']);
+    // The interruption can also fall in a second round whose review found nothing new.
+    const second=JSON.parse(fs.readFileSync(file));
+    second.preset.rounds=2;second.preset.review.novel=false;
+    fs.writeFileSync(file,JSON.stringify(second));
     result=await runtime.run(state.id);
     const turns=fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8').trim().split('\n').map(JSON.parse);
-    assert.deepEqual(turns.map(row=>row.role),['reviewer','implementer','reviewer','acceptance'],result.error);
+    // Recovery asks the coordinator first. The next worker finds nothing left to do.
+    assert.deepEqual(turns.map(row=>row.role),['reviewer','implementer','coordinator','implementer','reviewer','acceptance'],result.error);
     assert.equal(result.preset.review.head,corrected);
     assert.equal(result.accepted.head,corrected);
-    assert.equal(result.corrections,1);
+    assert.equal(result.corrections,2);
     continue;
    }
    if(mode==='flaky'){

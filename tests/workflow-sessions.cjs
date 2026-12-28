@@ -18,6 +18,25 @@ try {
     const old=randomUUID(),fresh=randomUUID(),history=path.join(root,agent);
     const directory=path.join(history,agent==='codex'?'sessions/2026/01/01':'projects/example');
     fs.mkdirSync(directory,{recursive:true,mode:0o700});
+    const lock=path.join(history,'cx-workflow-owned','.mutation');
+    const {spawn}=require('node:child_process');
+    for(const mode of ['exit','wait','legacy']){
+      const holder=spawn(process.execPath,['-e',`
+        const fs=require('node:fs');
+        const [file,root,agent,id,mode,lock]=process.argv.slice(1);
+        if(mode==='legacy')fs.mkdirSync(lock);
+        else require(file).mutation(root,agent,[id]);
+        console.log('locked');
+        if(mode!=='exit')setTimeout(()=>{if(mode==='legacy')fs.rmdirSync(lock);},150);
+      `,require.resolve('../container/cx-workflow-sessions.cjs'),history,agent,old,mode,lock]);
+      const done=new Promise(resolve=>holder.once('exit',resolve));
+      await new Promise((resolve,reject)=>{holder.stdout.once('data',resolve);holder.once('exit',()=>reject(Error('Gate fixture failed')));});
+      if(mode==='exit')await done;
+      assert(fs.existsSync(lock));
+      api.claim({root:history,agent,id:old,workflowId});
+      assert.equal(await done,0);assert(!fs.existsSync(lock));
+      api.release({root:history,agent,id:old,workflowId});
+    }
     const transcript=value=>path.join(directory,(agent==='codex'?'rollout-2026-01-01T00-00-00-':'')+value+'.jsonl');
     fs.writeFileSync(transcript(old),'');fs.utimesSync(transcript(old),1,1);
     const end=api.beginNative({root:history,workflowId});
@@ -27,6 +46,12 @@ try {
     assert.throws(()=>standalone.mutation(history,agent,[old,fresh],{deleting:true}),/starting/);
     const key='CX_SESSION_'+agent.toUpperCase()+'_STALE_STARTS';
     process.env[key]=fs.readdirSync(path.join(history,'cx-workflow-owned')).find(name=>name.endsWith('.starting'));
+    const marker=process.env[key],born=fs.statSync(transcript(fresh),{bigint:true}).birthtimeNs/1000000000n;
+    process.env[key]=marker+'='+born;
+    assert.throws(()=>standalone.mutation(history,agent,[fresh],{deleting:true}),/starting/);
+    process.env[key]=marker+'='+(born-1n);
+    standalone.mutation(history,agent,[old,fresh])();
+    process.env[key]=marker;
     standalone.mutation(history,agent,[fresh])();
     api.claim({root:history,agent,id:old,workflowId});
     assert.throws(()=>standalone.mutation(history,agent,[old]),/owned/);
@@ -58,6 +83,10 @@ try {
   assert.equal(outbox().entries.length,32);
   // Recovery facts are bounded display text; full abandonment evidence stays in events.
   const projected=()=>JSON.parse(fs.readFileSync(path.join(dir,workflowId+'.json'),'utf8'));assert.equal(projected().recovery,undefined);
+  state.active={id:randomUUID(),nativeSpawn:{phase:'implement',child:'SECRET'}};api.publish(state);
+  assert.equal(projected().unresolvedChild,true);assert(!JSON.stringify(projected()).includes('SECRET'));
+  state.github={intent:{kind:'push'}};api.publish(state);assert.equal(projected().unresolvedChild,false);
+  delete state.active;delete state.github;
   state.batchId=randomUUID();state.startingSession=randomUUID();api.publish(state);
   assert.equal(projected().batchId,state.batchId);
   assert.equal(projected().startingSession,state.startingSession);

@@ -72,6 +72,10 @@ function commonDirectory(repository) {
 function taskOwnership(common, task) {
   return path.join(root(), 'task-' + createHash('sha256').update(common + '\0' + task).digest('hex'));
 }
+function recoveryCommand(state, abandon=false) {
+  const prefix=state.batchId || process.env.CX_WORKFLOW_SERVICE_INSTANCE ? 'cx workflows' : 'cx-workflow';
+  return prefix+' recover '+state.id+' --reconciled'+(abandon?' --abandon-native':'');
+}
 function read(id) {
   const state = JSON.parse(fs.readFileSync(path.join(location(id), 'state.json'), 'utf8'));
   if (state.id !== id) throw Error('Invalid workflow identity');
@@ -711,7 +715,7 @@ function reapedGeneration(state, launcher, restarted=false) {
   if(!launcher)throw Error('Native generation identity was not recorded; liveness cannot be determined');
   if(!Number.isSafeInteger(launcher.pid)||!launcher.start||!launcher.boot||!launcher.namespace)throw Error('Native generation identity is incomplete; liveness cannot be determined');
   const self=parentDelivery.processIdentity(),sameBoot=launcher.boot===self.boot,formerNamespace=sameBoot&&launcher.namespace!==self.namespace;
-  if(formerNamespace&&!restarted)throw Error('Native generation liveness cannot be determined in this process namespace; only a verified service restart invalidates it');
+  if(formerNamespace&&!restarted)throw Error('Native generation liveness cannot be determined in this process namespace; only a verified service restart or stopped batch container invalidates it');
   if(!formerNamespace&&parentDelivery.live(launcher))throw Error('Native generation is still live; stop and reap it before abandoning');
   for(const pid of new Set([sameBoot&&!formerNamespace?launcher.pid:null,state.active?.pid||null].filter(Boolean)))if(groupAlive(pid))throw Error('Native generation process group '+pid+' is still live');
   // /proc/PID/stat stays readable for non-dumpable processes.
@@ -1107,7 +1111,7 @@ async function nativeTurn(state, role, context, signal, usage) {
   const coordinating=['coordinator','dispatcher'].includes(role),cli=state.brief.platform,resume=coordinating&&state.coordinator;
   const expected=resume||(cli==='claude'?randomUUID():null);
   const {root,participant}=prepareParticipant(state,coordinating?'coordinator':role,expected);
-  let closeStart=root&&cli==='codex'?workflowSessions.beginNative({root,workflowId:state.id,actionId:state.active.id}):null;
+  let closeStart=null,launched=false;
   const batchMembers=new Map(),batchResults=new Map();let batchPending=Promise.resolve(),observeBatch;
   let stopWatch,cutoff=false;
   const showOutput=nativeOutput(state,participant,role==='dispatcher');
@@ -1177,8 +1181,11 @@ async function nativeTurn(state, role, context, signal, usage) {
         if(role==='dispatcher'&&!spawnConfig.batch)childTimer=setInterval(()=>{try{if(!spawnChild)observeChild();}catch(error){claudePollError ||= error;claudeFail?.(error);}},25);
       }
     }
+    // Preflight cannot create a conversation. Publish the gate only at launch.
+    if(root&&cli==='codex')closeStart=workflowSessions.beginNative({root,workflowId:state.id,actionId:state.active.id});
     const response=await execute(args,{...(context.probe ? {timeout:60000,timeoutMessage:'Issue execution preflight timed out'} : actionTiming(state.brief,role)),cwd:state.worktree,input:prompt(state,role,context),signal,workflowId:state.id,outputLimit:NATIVE_STREAM_LIMIT,...((claudeProtocol||spawnConfig?.batch)?{onInput:(stdin,fail)=>{claudeFail=fail;if(claudeProtocol)claudeProtocol.start(stdin,fail);else stdin.end(prompt(state,role,context));}}:{}),onSpawn:(pid,terminate)=>{
       if (role === 'implementer' && pid) state.active.workerLaunched = true;
+      launched=Number.isSafeInteger(pid)&&pid>0;
       if(role==='dispatcher'){
         const childrenDone=async()=>{
           for(const slot of spawnConfig.batch?.slots||[null]){
@@ -1278,7 +1285,7 @@ async function nativeTurn(state, role, context, signal, usage) {
     // Name the guard's refusal, when there was one, so a live failure is diagnosable
     // from status and events without the native transcript.
     const denied=spawnFile&&nativeSpawn.denials(spawnFile);if(denied&&!error.nativeDenial){const follow=denied.denials.find(row=>row.check==='follow-up'),last=follow||denied.denials.at(-1);if(follow)error.message='Native follow-up denied; completion unverified. Reconcile before owner recovery with --abandon-native. '+error.message;error.nativeDenial=denied;error.message+='; native guard denied '+(last.tool||'a tool')+' (check '+last.check+': '+last.reason+')';}
-    participant.status='interrupted';if(spawnChild&&spawnChild.status!=='completed')spawnChild.status='interrupted';for(const member of batchMembers.values())if(member.status!=='completed')member.status='interrupted';save(state);throw error;}finally{stopWatch?.();clearInterval(childTimer);claudeProtocol?.close();}
+    participant.status='interrupted';if(spawnChild&&spawnChild.status!=='completed')spawnChild.status='interrupted';for(const member of batchMembers.values())if(member.status!=='completed')member.status='interrupted';save(state);throw error;}finally{stopWatch?.();clearInterval(childTimer);claudeProtocol?.close();if(!launched)closeStart?.();}
 }
 // A Codex completion proof is read-only native metadata. When the dispatch saw
 // its parent turn complete but could not yet read the completed turns (for
@@ -2253,6 +2260,8 @@ async function run(id, requestMerge, resumeClosure = false) {
           const decision = state.preset && state.implemented
             ? await reviewIssue(state,backend,head,childController.signal)
             : await native(state,'coordinator',{head,base:state.base,reviewOnly,report:state.report,checks:checkSummary(state.checks),
+              ...(state.preset && (state.preset.rounds || state.nativeAbandonment || head!==state.base)?{ledger:state.preset.ledger,previousFeedback:state.feedback,
+                instruction:'Preserve existing commits and unfinished edits. Request implementation to finish or verify the work before PR review.'}:{}),
               events:delivered.filter(row=>!backend || !['review','comment','review-comment','issue'].includes(row.event.event)),decisions:state.decisions,...(backend?{github:state.github.snapshot,githubWrites:state.github.writes}:{} )},childController.signal);
           if(decision.head!==head || decision.head!==git(state.worktree,['rev-parse','HEAD']))throw Error('Head changed during review');
           state.decisions = redact(decision.summary);state.feedback=redact(decision.feedback);
@@ -2289,15 +2298,17 @@ async function run(id, requestMerge, resumeClosure = false) {
             }
           }
           else {
-            if (state.implemented && state.corrections >= correctionLimit(state)) {
+            if ((state.implemented || state.preset?.rounds) && state.corrections >= correctionLimit(state)) {
               state.status='blocked';state.error=limitMessage(state);
             }
-            else if (state.preset?.review && !state.preset.retryImplementation &&
+            // After an interruption the coordinator decides, not a reviewer. A new
+            // brief would not bring a review then, so this question cannot be asked.
+            else if (state.implemented && state.preset?.review && !state.preset.retryImplementation &&
                 state.preset.rounds - (state.preset.cleanUpdates || 0) === 2 && !state.preset.review.novel) {
               state.status='blocked';
               state.error='No new evidence in round 2. How should round 3 proceed?';
             }
-            else {state.next='implement';state.status='ready';state.dispatch={correction:!!state.implemented,reviewAction:state.active.id,head,revision:state.revision,coordinator:state.coordinator,corrections:state.corrections,...(decision.assignments!==undefined?{assignments:nativeBatch.assignments(decision.assignments,state.brief)}:{})};}
+            else {state.next='implement';state.status='ready';state.dispatch={correction:!!(state.implemented||state.preset?.rounds),reviewAction:state.active.id,head,revision:state.revision,coordinator:state.coordinator,corrections:state.corrections,...(decision.assignments!==undefined?{assignments:nativeBatch.assignments(decision.assignments,state.brief)}:{})};}
           }
           explainBlockedReview(state, decision);
         }
@@ -2349,7 +2360,7 @@ async function run(id, requestMerge, resumeClosure = false) {
         state.status='needs-recovery';
       }
       state.watcher=null;state.consumer=null;delete state.consumerIdentity;
-      if (state.status !== 'interrupted' && !(stop.signal.aborted && state.status === 'needs-recovery')) delete state.sessionContainer;
+      if (state.status !== 'interrupted' && !((stop.signal.aborted || state.batchId && state.active) && state.status === 'needs-recovery')) delete state.sessionContainer;
       if (state.status === 'interrupted' && state.batchId) {
         try {
           if (!checkpoint || !['ready','waiting'].includes(checkpoint.status)) throw Error('No idle stop record');
@@ -2887,14 +2898,15 @@ function sessionActivity() {
   return tasks.slice(0,64);
 }
 
-async function main(args, dispatch) {
+async function main(args, dispatch, stoppedBatch) {
   if (args[0] === 'session-activity') return console.log(JSON.stringify(sessionActivity()));
   if (args[0] === 'batch-control') {
     const [,batchId,mode,operation,workflow] = args;
     location(batchId);
     if (!['cancel','revise','recover','status','events'].includes(operation)) throw Error('Invalid batch operation');
     const dir = path.join(root(),'batches',batchId);
-    const lock = mode === 'stopped' ? fs.openSync(path.join(dir,'consumer.lock'),'a',0o600) : null;
+    const proof = operation === 'recover' && /^batch-stop-[a-z0-9_]+$/.test(mode) ? mode : null;
+    const lock = mode === 'stopped' || proof ? fs.openSync(path.join(dir,'consumer.lock'),'a',0o600) : null;
     try {
       if (lock !== null && spawnSync('flock',['-n','3'],{stdio:['ignore','ignore','ignore',lock]}).status !== 0)
         throw Error('Batch is active. Inspect the owning service before retrying');
@@ -2906,7 +2918,7 @@ async function main(args, dispatch) {
           (lock === null && (!batch.service || batch.service !== process.env.CX_BATCH_SERVICE)) ||
           !batch.plan.some(row => row.workflowId === child.id && row.issue === child.brief.github.issue))
         throw Error('Batch service or child changed');
-      try { return await main(args.slice(3)); }
+      try { return await main(args.slice(3), undefined, proof); }
       finally {
         if (!['status','events'].includes(operation)) {
           if (lock !== null) {
@@ -3180,7 +3192,11 @@ async function main(args, dispatch) {
   let state=read(id);
   if(command==='pause' && state.batchId)throw Error('Cannot pause a single batch issue. Stop the batch service with docker stop CONTAINER or Ctrl-C in the foreground. Continue with cx-workflow issues --resume '+state.batchId+' --authorize');
   if(command==='status'){
-    if (state.batchId && !state.consumer && ['ready','waiting','interrupted'].includes(state.status))
+    if (state.status==='needs-recovery' || (state.status==='interrupted' && !state.idleStop)) {
+      const abandon=workflowSessions.unresolvedChild(state);
+      state.nextCommand=recoveryCommand(state,abandon);
+      state.summary='The workflow was interrupted, and CX checks that the earlier worker has stopped before '+(abandon?'giving up its turn.':'continuing.');
+    } else if (state.batchId && !state.consumer && ['ready','waiting','interrupted'].includes(state.status))
       state.resume = 'cx-workflow issues --resume '+state.batchId+' --authorize';
     const log=path.join(location(id),'consumer.log');
     console.log(JSON.stringify({...state,consumerLog:fs.existsSync(log)?log:undefined,gitLocks:gitLocks(state.worktree)},null,2));return;}
@@ -3254,9 +3270,16 @@ async function main(args, dispatch) {
     let lease;
     try {
       lease=claimConsumer(id,'recover');
-      const {restarted}=lease;
-      state=read(id);assertIdentity(state);clearForeignPids(state);delete state.consumerIdentity;
-      if(restarted){state.consumer=null;state.watcher=null;if(state.active)state.active.pid=null;}
+      state=read(id);assertIdentity(state);
+      const restarted=lease.restarted || (stoppedBatch && workflowSessions.verifyBatchStop(state,stoppedBatch));
+      clearForeignPids(state);
+      // A batch control container can reuse old PIDs after a reboot. Only
+      // discard those numbers under the consumer lease, never the launch identity.
+      const owner=state.consumerIdentity;
+      const rebooted=owner?.flock && owner.pid===state.consumer && nativeSpawn.UUID.test(owner.boot) &&
+        owner.boot!==parentDelivery.processIdentity().boot;
+      delete state.consumerIdentity;
+      if(restarted || rebooted){state.consumer=null;state.watcher=null;if(state.active)state.active.pid=null;}
       const cleanupOnly=rest.includes('--cleanup-only'),abandonNative=rest.includes('--abandon-native');
       if(cleanupOnly&&(abandonNative||rest.includes('--stop-leftovers')))throw Error('--cleanup-only cannot be combined with --abandon-native or --stop-leftovers');
       // Explicit owner option: stop this workflow's own leftovers before the liveness checks below.
@@ -3284,6 +3307,10 @@ async function main(args, dispatch) {
         state.consumer=null;state.watcher=null;
         journal(state,'explicit-terminal-cleanup',{status:state.status});save(state);workflowSessions.acknowledgeRestart(state);return;
       }
+      // A dead consumer alone cannot establish that its native launcher and
+      // descendants stopped. Abandonment checks the consumed intent below.
+      if(!abandonNative && state.active?.group && !state.active.group.check && nativeSpawn.enabled(state.brief))
+        reapedGeneration(state,state.active.group,restarted);
       // --abandon-native is the owner's explicit exit for a consumed native worker
       // whose outcome cannot be established. It never replays or refunds a
       // correction and never touches GitHub intents, Git locks, commits or files.
@@ -3311,7 +3338,7 @@ async function main(args, dispatch) {
         // Only suggest abandonment when the retained evidence establishes consumption.
         let consumed=false;
         try{nativeSpawn.abandonable(state);consumed=true;}catch{}
-        if(consumed)error.message='Consumed native worker without validated completion. Only the owner may use --abandon-native after verifying the generation has stopped. '+error.message;
+        if(consumed && !state.github?.intent)error.message='Consumed native worker without validated completion. Only the owner may use '+recoveryCommand(state,true)+'. CX checks that the earlier worker has stopped before giving up its turn. '+error.message;
         if(reverifyError)error.message+='; read-only completion re-verification: '+String(reverifyError.message).slice(0,200);throw error;}
       const implementation = nativeCompletion || (!abandonment && implementerResult(state));
       if (implementation) {
@@ -3321,6 +3348,10 @@ async function main(args, dispatch) {
           recordRuntimeCommit(state,nativeBatch.runtimeCommit(state.worktree,{message:runtimeMessage(state)}),null);
         finishImplementation(state);
       }
+      // An interrupted correction may have moved HEAD or left partial edits.
+      // Return it to the coordinator before publishing or reusing a PR review.
+      if(state.preset && state.active?.phase==='implement' && !implementation)
+        state.implemented=false;
       const reserved=state.next==='implement'&&!state.active;
       if(reserved)assertImplementationDispatch(state);
       restoreOwnership(state);reconcileNativeStarts(state);for(const row of state.sessions||[])if(['running','starting'].includes(row.status))row.status='interrupted';state.watcher=null;
