@@ -17,7 +17,7 @@ import time
 from datetime import datetime, timezone
 
 from cx_conversation import ConversationFile, launches, redact
-from cx_workflows import UUID, older_conversations, projected_sessions, stale_start
+from cx_workflows import UUID, projected_sessions, unrelated_start
 
 CX = Path(__file__).with_name('cx')
 ENDED = ('completed', 'failed', 'cancelled')
@@ -934,7 +934,7 @@ def wait_for_starts(history, agent, selected, conversations, environment):
             try:
                 claim = record(file)
                 owner = identity(claim['workflowId'])
-                if owner not in selected and (older_conversations(history, agent, ids, file) or stale_start(file, environment)):
+                if owner not in selected and unrelated_start(history, agent, ids, file, environment):
                     unrelated.add(file)
                     continue
             except (FileNotFoundError, ValueError):

@@ -6,6 +6,9 @@
 
 ## 🔄 Unreleased
 
+After a reboot, recover an interrupted Codex or Claude Code issue in place,
+including an issue in a batch. CX keeps your work, reviews and pull request.
+
 New issue workflows allow 10 correction rounds by default, manual briefs allow
 3, and both accept up to 25. CX retries a failed local check once on an unchanged
 commit and excludes confirmed non-starts. After a worker makes no commit,

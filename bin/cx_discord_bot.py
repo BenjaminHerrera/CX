@@ -31,7 +31,7 @@ import cx_handoff as handoff
 import cx_open_session as sessions
 from cx_conversation import Busy, ConversationFile, DRIVERS, DriverError, RpcRefused, end_container, launches, local_workflows, match_launch, process_start, redact, shorten, terminals
 from cx_discord_net import DiscordError, Fatal, RateLimited, Uncertain
-from cx_workflows import UUID, displayed_claims, native_claim, private, projected_sessions, read_all_projections
+from cx_workflows import UUID, recovery_summary, displayed_claims, native_claim, private, projected_sessions, read_all_projections
 
 EPHEMERAL, SILENT, NO_PREVIEW = 1 << 6, 1 << 12, 1 << 2
 CATEGORY = '🤖 CX'
@@ -469,6 +469,8 @@ def workflow_words(item):
                  blocked='Stopped. It needs your decision', stale='No news from this workflow. Check it on your computer')
     fixed['waiting-for-user'] = 'It needs your decision'
     fixed['needs-recovery'] = 'Interrupted. Check it on your computer before you continue'
+    if item.get('nextCommand'):
+        return f"{recovery_summary(item['nextCommand'])} `{item['nextCommand']}`"
     if state == 'interrupted':
         return f"Interrupted. Inspect `cx workflows status {item['shortId']}` on your computer before recovery."
     if state in fixed:
@@ -4166,7 +4168,7 @@ class Bot:
         for item in items:
             card = cards.get(item['id'])
             if card is None:
-                if not item.get('running') and item.get('state') != 'interrupted':
+                if not item.get('running') and item.get('state') != 'interrupted' and not item.get('nextCommand'):
                     continue
                 card = cards[item['id']] = dict(channel=None, message=None)
             if card.get('ended') and not item.get('running'):
@@ -4179,7 +4181,7 @@ class Bot:
     async def draw_workflow(self, item, card):
         state = item['state']
         finished = state in ('completed', 'cancelled', 'failed')
-        stuck = state in ('interrupted', 'needs-recovery', 'blocked', 'waiting-for-user', 'paused', 'stale')
+        stuck = bool(item.get('nextCommand')) or state in ('interrupted', 'needs-recovery', 'blocked', 'waiting-for-user', 'paused', 'stale')
         color, mark = (GREEN, '✅') if state == 'completed' else (RED, '❌') if state == 'failed' else (GREY, '⏹️') if state == 'cancelled' else (AMBER, '⚠️') if stuck else (BLUE, '🤖')
         report = item.get('issueReport') or {}
         named = re.fullmatch(r'issue-([0-9]+)', item['task'])
@@ -4195,7 +4197,7 @@ class Bot:
         body = '\n'.join(lines)
         seconds = item.get('elapsedSeconds') or 0
         if item.get('running'):  # Keep one start time, so that it does not jump by a second.
-            if card.get('told') == 'interrupted':
+            if card.get('told') in ('interrupted', 'needs-recovery', 'stopped'):
                 card.pop('told')
             card.setdefault('since', int(time.time() - seconds))
         else:
@@ -4209,7 +4211,7 @@ class Bot:
             origin = await self.origin(item['path'])
             fields.append(dict(name='Pull request', value=f'[#{item["pr"]}]({origin}/pull/{item["pr"]})' if origin else f'#{item["pr"]}', inline=True))
         embed = dict(title=text.plain(f'{mark} {task}', 250), description=body[:3000], color=color, fields=fields, footer=dict(text='Workflow ' + item['shortId']))
-        controls = [] if finished or state == 'interrupted' else [row(*([button('Resume', 'flow:resume:' + item['id'], 1)] if state == 'paused' else [button('Pause', 'flow:pause:' + item['id'])]),
+        controls = [] if finished or item.get('nextCommand') or state == 'interrupted' else [row(*([button('Resume', 'flow:resume:' + item['id'], 1)] if state == 'paused' else [button('Pause', 'flow:pause:' + item['id'])]),
                                             button('Cancel', 'flow:cancel:' + item['id'], 4))]
         if card.get('message') and await self.edit(card['channel'], card['message'], '', controls, [embed]) is None:
             card['message'] = None

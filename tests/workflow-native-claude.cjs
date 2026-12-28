@@ -103,13 +103,15 @@ assert len(snapshot['children'][0]['text'])<=4096
   await check('lifecycle records require the exact consumed intent and native child',async()=>{const f=await admitted(fixture());assert.equal(call(f,{...f.base,hook_event_name:'SubagentStart',agent_type:'general-purpose',agent_id:'a_native'}).status,2);assert.equal(call(f,f.event).status,0);for(const fields of [{agent_type:'Explore'},{agent_id:['bad']},{parent_tool_use_id:'foreign'}])assert.equal(call(f,{...f.base,hook_event_name:'SubagentStart',agent_type:'general-purpose',agent_id:'a_native',...fields}).status,2);const child=started(f);assert.equal(call(f,{...f.base,hook_event_name:'SubagentStart',agent_type:'general-purpose',agent_id:'another'}).status,2);assert.equal(call(f,{...f.base,hook_event_name:'SubagentStop',agent_type:'general-purpose',agent_id:'another'}).status,2);stopped(f,child);assert.deepEqual(claude.observed(f.file),{nativeId:child,parentSession:coordinator,parentToolUseId:f.event.tool_use_id,actionId:f.config.action});assert(!fs.readFileSync(path.join(f.directory,'child-stop.json'),'utf8').includes('PRIVATE_NATIVE_PAYLOAD'));});
   await check('a partial lifecycle publication is retained and cannot be silently replaced',async()=>{const f=await admitted(fixture());assert.equal(call(f,f.event).status,0);fs.writeFileSync(path.join(f.directory,'child-start.json.lock'),'');assert.equal(call(f,{...f.base,hook_event_name:'SubagentStart',agent_type:'general-purpose',agent_id:'a_native'}).status,2);assert(!fs.existsSync(path.join(f.directory,'child-start.json')));assert(fs.existsSync(path.join(f.directory,'child-start.json.lock')));});
   await check('SubagentStop alone never proves foreground completion or retains native payload',async()=>{const f=await admitted(fixture());assert.equal(call(f,f.event).status,0);const child=started(f);stopped(f,child);assert.throws(()=>claude.foregroundProof(f.file));const proof=foreground(f,child),expected=claude.foregroundProof(f.file,proof.event,proof.result);assert.equal(expected.kind,'claude-foreground-agent');assert(!JSON.stringify(expected).includes('PRIVATE_NATIVE_PAYLOAD'));for(const change of [p=>p.event.parent_tool_use_id='nested',p=>p.event.session_id=randomUUID(),p=>p.event.tool_use_result.agentId='other',p=>p.event.message.content[0].tool_use_id='other',p=>p.event.message.content[0].is_error=true,p=>p.event.message.content[0].is_error='false',p=>p.event.tool_use_result.isAsync=true,p=>p.event.tool_use_result.status='async_launched',p=>p.result.is_error=true,p=>p.result.subtype='error',p=>p.result.session_id=randomUUID()]){const p=structuredClone(proof);change(p);assert.throws(()=>claude.foregroundProof(f.file,p.event,p.result));}});
-  await check('consumed unknown outcomes refuse explicit recovery without replay or budget changes',async()=>{const f=await admitted(fixture());assert.equal(call(f,f.event).status,0);f.state.active.nativeSpawn={file:f.file,phase:'implement'};process.env.CX_WORKFLOW_HOME=root;const before=fs.readFileSync(f.intent);assert.throws(()=>native.completion(f.state),/unresolved/);assert.equal(f.state.corrections,2);assert.deepEqual(fs.readFileSync(f.intent),before);});
+  await check('consumed unknown outcomes refuse explicit recovery without replay or budget changes',async()=>{const f=await admitted(fixture());assert.equal(call(f,f.event).status,0);f.state.active.nativeSpawn={file:f.file,phase:'implement'};process.env.CX_WORKFLOW_HOME=root;const before=fs.readFileSync(f.intent);assert.throws(()=>native.completion(f.state),/unresolved/);assert(require('../container/cx-workflow-sessions.cjs').unresolvedChild(f.state));assert.equal(f.state.corrections,2);assert.deepEqual(fs.readFileSync(f.intent),before);});
   await check('exact saved foreground completion recovers to review without inventing a child UUID',async()=>{const f=await admitted(fixture());assert.equal(call(f,f.event).status,0);const child=started(f);stopped(f,child);const p=foreground(f,child),proof=claude.foregroundProof(f.file,p.event,p.result);f.state.active.nativeSpawn={file:f.file,phase:'implement',child,childCompleted:true,parentCompleted:true,completionProof:proof};const value={schema:1,workflow,action:f.config.action,revision:1,coordinator,child,toolUseId:f.event.tool_use_id,proof,report:'bounded handoff'};common.atomic(path.join(f.directory,'completion.json'),value);process.env.CX_WORKFLOW_HOME=root;assert.deepEqual(native.completion(f.state),value);process.env.CX_WORKFLOW_HOME=path.relative(process.cwd(),root);assert.deepEqual(native.completion(f.state),value);f.state.active.nativeSpawn.parentCompleted=false;assert.throws(()=>native.completion(f.state),/reconciliation/);});
   await check('single Claude unknown outcomes refuse, then abandon only after a verified reap',async()=>{
     for(const window of ['before-native-start','child-started','child-stopped']){
       const f=fixture(),r=recoverable(f);await admitted(f);assert.equal(call(f,f.event).status,0);let child=null;
       if(window!=='before-native-start')child=started(f);if(window==='child-stopped')stopped(f,child);
-      r.interrupt(child?{child}:{});const before=fs.readFileSync(f.intent);
+      r.interrupt(child?{child,parentCompleted:window==='child-stopped'}:{});
+      assert(require('../container/cx-workflow-sessions.cjs').unresolvedChild(f.state));
+      const before=fs.readFileSync(f.intent);
       await assert.rejects(r.recover(),/unresolved/);await assert.rejects(r.recover('--abandon-native'),/still live/);assert.equal(r.events().length,0);
       f.config.launcher=await reaped();f.save();await r.recover('--abandon-native');
       const s=r.saved(),[event]=r.events();assert.equal(r.events().length,1);assert.equal(s.active,null);assert.equal(s.status,'ready');assert.equal(s.next,'review');assert.equal(s.corrections,2);assert.equal(s.nativeAbandonment.window,window);
@@ -118,10 +120,25 @@ assert len(snapshot['children'][0]['text'])<=4096
       await assert.rejects(r.recover('--abandon-native'),/No native worker action/);assert.equal(r.events().length,1);
     }
   });
+  await check('recovery retains the Claude coordinator and permits one newly audited dispatch',async()=>{
+    for(const consumed of [false,true]){
+      const old=fixture(),r=recoverable(old);await admitted(old);
+      if(consumed)assert.equal(call(old,old.event).status,0);
+      old.config.launcher=old.state.active.group=await reaped();r.interrupt();
+      await r.recover(...(consumed?['--abandon-native']:[]));
+      const recovered=r.saved(),fresh=fixture();
+      Object.assign(fresh.state,recovered,{active:fresh.state.active});
+      fresh.config.identityDigest=native.digest(fresh.state.identity);fresh.save();
+      await admitted(fresh);assert.equal(call(fresh,fresh.event).status,0);assert.equal(call(fresh,fresh.event).status,2);
+      assert.equal(fs.existsSync(old.intent),consumed);
+    }
+  });
   await check('single Claude valid completion refuses abandonment and recovers to review',async()=>{
     const f=fixture(),r=recoverable(f);await admitted(f);assert.equal(call(f,f.event).status,0);const child=started(f);stopped(f,child);const p=foreground(f,child),proof=claude.foregroundProof(f.file,p.event,p.result);
     common.atomic(path.join(f.directory,'completion.json'),{schema:1,workflow,action:f.config.action,revision:1,coordinator,child,toolUseId:f.event.tool_use_id,proof,report:'bounded handoff'});
-    r.interrupt({child,childCompleted:true,parentCompleted:true,completionProof:proof});await assert.rejects(r.recover('--abandon-native'),/resolved/);
+    r.interrupt({child,childCompleted:true,parentCompleted:true,completionProof:proof});
+    assert(!require('../container/cx-workflow-sessions.cjs').unresolvedChild(f.state));
+    await assert.rejects(r.recover('--abandon-native'),/resolved/);
     await r.recover();const s=r.saved();assert.equal(s.active,null);assert.equal(s.implemented,true);assert.equal(s.next,'review');assert.equal(r.events().length,0);
   });
   console.log(count+' Claude native guard/protocol checks passed; offline only');
