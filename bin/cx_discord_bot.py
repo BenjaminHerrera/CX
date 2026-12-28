@@ -31,7 +31,7 @@ import cx_handoff as handoff
 import cx_open_session as sessions
 from cx_conversation import Busy, ConversationFile, DRIVERS, DriverError, RpcRefused, end_container, launches, local_workflows, match_launch, process_start, redact, shorten, terminals
 from cx_discord_net import DiscordError, Fatal, RateLimited, Uncertain
-from cx_workflows import UUID, displayed_claims, native_claim, private, projected_sessions, read_all_projections
+from cx_workflows import UUID, recovery_summary, displayed_claims, native_claim, private, projected_sessions, read_all_projections
 
 EPHEMERAL, SILENT, NO_PREVIEW = 1 << 6, 1 << 12, 1 << 2
 CATEGORY = '🤖 CX'
@@ -470,9 +470,7 @@ def workflow_words(item):
     fixed['waiting-for-user'] = 'It needs your decision'
     fixed['needs-recovery'] = 'Interrupted. Check it on your computer before you continue'
     if item.get('nextCommand'):
-        if item['nextCommand'].endswith('--abandon-native'):
-            return f"Only if you verified the worker stopped and want to give up its turn, run `{item['nextCommand']}`."
-        return f"Check workers, files and GitHub writes first. Then run `{item['nextCommand']}`."
+        return f"{recovery_summary(item['nextCommand'])} `{item['nextCommand']}`"
     if state == 'interrupted':
         return f"Interrupted. Inspect `cx workflows status {item['shortId']}` on your computer before recovery."
     if state in fixed:

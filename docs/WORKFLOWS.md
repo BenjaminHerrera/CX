@@ -459,8 +459,10 @@ If CX refuses, the message tells you why. The
 Only you can decide this. Look at the files and commits first, then run
 `cx workflows recover ID --reconciled --abandon-native`. CX keeps the worker's
 commits and files, counts the round as used and lets the coordinator review what
-is there. For an issue in a stopped batch, CX can refuse because it cannot prove
-that the worker is gone. Restart your computer, then run the command again.
+is there. CX first checks that the earlier worker has stopped. For a stopped
+batch, CX checks the specific container that ran the issue. You can recover
+after a container stop or crash without rebooting. If Docker cannot confirm
+the container's identity or that it stopped, CX refuses recovery.
 
 ### Start Over or Take Over
 

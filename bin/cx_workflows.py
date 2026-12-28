@@ -71,7 +71,31 @@ def stopped_service(marker, snapshot):
         return False
 
 
-def next_command(row, status, managed=True):
+def recovery_summary(command):
+    if ' issues --resume ' in command:
+        return 'The batch stopped between actions.'
+    end = 'giving up its turn' if command.endswith('--abandon-native') else 'continuing'
+    return f'The workflow was interrupted, and CX checks that the earlier worker has stopped before {end}.'
+
+
+def consumed_intent(root, active):
+    # Display only. Never follow the container path from nativeSpawn.file.
+    action = active.get('id')
+    if not root or not isinstance(action, str) or not UUID.fullmatch(action):
+        return False
+    directory = root/('native-'+action)
+    try:
+        if directory.resolve() != directory.absolute() or not private(directory, True):
+            return False
+        if not active['nativeSpawn'].get('batch'):
+            return private(directory/'spawn-intent.json')
+        return any(re.fullmatch(r'worker-[A-Za-z0-9_-]{1,32}-intent\.json(?:\.lock)?', file.name)
+                   and private(file) for file in directory.iterdir())
+    except (OSError, RuntimeError):
+        return False
+
+
+def next_command(row, status, managed=True, root=None):
     """Derive guidance from observed state, never from an error or a suggested command."""
     batch = row.get('batchId')
     if isinstance(batch, str) and UUID.fullmatch(batch):
@@ -84,7 +108,7 @@ def next_command(row, status, managed=True):
         spawn = (row.get('active') or {}).get('nativeSpawn') or {}
         unresolved = row.get('unresolvedChild') is True or (
             spawn.get('phase') == 'implement' and not spawn.get('parentCompleted') and
-            (spawn.get('child') or spawn.get('children')))
+            (spawn.get('child') or spawn.get('children') or consumed_intent(root, row['active'])))
         abandon = ' --abandon-native' if unresolved and not (row.get('github') or {}).get('intent') else ''
         return f"{prefix} recover {row['id']} --reconciled{abandon}"
     return None
@@ -172,14 +196,14 @@ def read_projections(directory, context, snapshot=None):
                 if stopped or interrupted_session(row, snapshot):
                     source = row.get('sessionContainer') or 'service'
                     signature = hashlib.sha256(f"{row['id']}:{source}:{row['updated']}".encode()).hexdigest()
-                    summary = 'Interrupted. Check the worktree, workers and GitHub writes before recovery.'
+                    summary = 'The workflow was interrupted.'
                     row.update(status='interrupted', summary=summary,
                                notice=dict(id=signature, status='interrupted', summary=summary, delivery='ui-only'))
                 command = next_command(row, row['status'], service.exists())
                 if command:
-                    row['nextCommand'] = command
-                    if command.endswith('--abandon-native'):
-                        row['summary'] = 'Only if you verified the worker stopped and want to give up its turn.'
+                    row.update(nextCommand=command, summary=recovery_summary(command))
+                    if isinstance(row.get('notice'), dict) and row['notice'].get('status') == 'interrupted':
+                        row['notice']['summary'] = row['summary']
                 else:
                     row.pop('nextCommand', None)
                 notice = row.get('notice')
@@ -488,8 +512,8 @@ def registry_for(data_home, context):
         return None
 
 
-def legacy_timing(row, store):
-    """Backfill old projections only from the matching private host store."""
+def supplement_projection(row, store):
+    """Read timing and pending dispatch evidence only from the matching private store."""
     root = store/'workflows'/row['id']
     try:
         if not private(root.parent, True) or not private(root, True):
@@ -499,8 +523,17 @@ def legacy_timing(row, store):
             state = json.loads(path.read_text())
             if state.get('id') != row['id']:
                 return
-            row['authorizedAt'] = state.get('authorizedAt')
-            row['reportedAt'] = state.get('updated')
+            # A kill between hook consumption and child registration leaves
+            # the last published projection one intent behind.
+            if row.get('nextCommand') and row.get('action') == (state.get('active') or {}).get('id'):
+                command = next_command(state, row['status'], row['nextCommand'].startswith('cx workflows'), root)
+                if command and command.endswith('--abandon-native'):
+                    row.update(nextCommand=command, summary=recovery_summary(command))
+                    if row.get('notice'):
+                        row['notice']['summary'] = row['summary']
+            if not row.get('authorizedAt'):
+                row['authorizedAt'] = state.get('authorizedAt')
+                row['reportedAt'] = state.get('updated')
         if not row.get('authorizedAt') and private(root/'events.jsonl'):
             with (root/'events.jsonl').open('rb') as journal:
                 row['authorizedAt'] = json.loads(journal.readline(65536)).get('at')
@@ -508,10 +541,10 @@ def legacy_timing(row, store):
         pass
 
 
-def backfill_timing(data_home, rows):
+def supplement_projections(data_home, rows):
     pending = {}
     for row in rows:
-        if not row.get('authorizedAt'):
+        if not row.get('authorizedAt') or (row.get('nextCommand') and row.get('action')):
             pending.setdefault(row['context'], []).append(row)
     if not pending:
         return
@@ -525,7 +558,7 @@ def backfill_timing(data_home, rows):
                 context = hashlib.sha256(os.fsencode(data_home)+b'\0'+os.fsencode(entry.path)).hexdigest()
                 if context in pending and entry.is_dir(follow_symlinks=False):
                     for row in pending.pop(context):
-                        legacy_timing(row, Path(entry.path))
+                        supplement_projection(row, Path(entry.path))
     except (OSError, RuntimeError):
         pass
 
@@ -543,7 +576,7 @@ def read_all_projections(data_home):
                 rows.extend(read_projections(root, context, snapshot)[:256-len(rows)])
             if len(rows) >= 256:
                 break
-        backfill_timing(data_home, rows)
+        supplement_projections(data_home, rows)
         return rows
     except OSError:
         return []

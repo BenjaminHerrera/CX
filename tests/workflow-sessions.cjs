@@ -18,6 +18,25 @@ try {
     const old=randomUUID(),fresh=randomUUID(),history=path.join(root,agent);
     const directory=path.join(history,agent==='codex'?'sessions/2026/01/01':'projects/example');
     fs.mkdirSync(directory,{recursive:true,mode:0o700});
+    const lock=path.join(history,'cx-workflow-owned','.mutation');
+    const {spawn}=require('node:child_process');
+    for(const mode of ['exit','wait','legacy']){
+      const holder=spawn(process.execPath,['-e',`
+        const fs=require('node:fs');
+        const [file,root,agent,id,mode,lock]=process.argv.slice(1);
+        if(mode==='legacy')fs.mkdirSync(lock);
+        else require(file).mutation(root,agent,[id]);
+        console.log('locked');
+        if(mode!=='exit')setTimeout(()=>{if(mode==='legacy')fs.rmdirSync(lock);},150);
+      `,require.resolve('../container/cx-workflow-sessions.cjs'),history,agent,old,mode,lock]);
+      const done=new Promise(resolve=>holder.once('exit',resolve));
+      await new Promise((resolve,reject)=>{holder.stdout.once('data',resolve);holder.once('exit',()=>reject(Error('Gate fixture failed')));});
+      if(mode==='exit')await done;
+      assert(fs.existsSync(lock));
+      api.claim({root:history,agent,id:old,workflowId});
+      assert.equal(await done,0);assert(!fs.existsSync(lock));
+      api.release({root:history,agent,id:old,workflowId});
+    }
     const transcript=value=>path.join(directory,(agent==='codex'?'rollout-2026-01-01T00-00-00-':'')+value+'.jsonl');
     fs.writeFileSync(transcript(old),'');fs.utimesSync(transcript(old),1,1);
     const end=api.beginNative({root:history,workflowId});

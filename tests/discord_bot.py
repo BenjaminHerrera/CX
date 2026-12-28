@@ -5449,6 +5449,8 @@ else:
         await bot.poll_workflows()
         await bot.poll_workflows()
         self.assertEqual(sum(f'cx workflows recover {identity} --reconciled' in t for t in self.discord.texts(channel)), 1)
+        self.assertIn('CX checks that the earlier worker has stopped before continuing', card['embeds'][0]['description'])
+        self.assertIn('before giving up its turn', module.workflow_words(dict(item, nextCommand=f'cx workflows recover {identity} --reconciled --abandon-native')))
         self.assertEqual(card['components'], [])
         (self.home / 'workflows.json').write_text(json.dumps([dict(item, state='completed', running=False, issueReport=dict(mergeSha='abcdef1234', rounds=2))]))
         await bot.poll_workflows()

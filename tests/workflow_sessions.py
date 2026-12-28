@@ -528,7 +528,37 @@ os.read(0, 1)
                         expected = 'cx workflows recover '+B+' --reconciled'+(' --abandon-native' if pending else '')
                         for display in (projection, item, json.loads(output.getvalue())):
                             self.assertEqual(display['nextCommand'], expected)
+                            self.assertIn('CX checks that the earlier worker has stopped', display['summary'])
+                            self.assertEqual('giving up its turn' in display['summary'], pending)
                             self.assertNotIn('resume', display)
+
+    def test_intent_consumed_before_child_registration(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CX_ENV_HOME=tmp):
+            store, data = Path(tmp)/'named+one', Path(tmp)/'data'
+            context = hashlib.sha256(os.fsencode(data)+bytes(1)+os.fsencode(store)).hexdigest()
+            registry = data/'workflows'/context
+            root = store/'workflows'/B
+            for directory in (registry, root):
+                directory.mkdir(parents=True, mode=0o700)
+                directory.parent.chmod(0o700)
+            native = root/('native-'+C)
+            native.mkdir(mode=0o700)
+            for platform in ('codex', 'claude'):
+                for batch, name in ((False, 'spawn-intent.json'), (True, 'worker-first-intent.json.lock')):
+                    projection = dict(id=B, schema=1, context=context, authorizedAt='2026-01-01T00:00:00Z',
+                                      action=C, platform=platform, status='needs-recovery', updated=123, title='Task')
+                    state = dict(id=B, status='needs-recovery', brief=dict(platform=platform, task='Task'),
+                                 active=dict(id=C, nativeSpawn=dict(phase='implement', batch=batch)))
+                    for file, value in ((root/'state.json', state), (registry/(B+'.json'), projection)):
+                        file.write_text(json.dumps(value))
+                        file.chmod(0o600)
+                    self.assertNotIn('--abandon-native', read_all_projections(data)[0]['nextCommand'])
+                    (native/name).touch(mode=0o600)
+                    (item,), _ = host.snapshots(store, False, '')
+                    for display in (read_all_projections(data)[0], item):
+                        self.assertEqual(display['nextCommand'], 'cx-workflow recover '+B+' --reconciled --abandon-native')
+                        self.assertIn('giving up its turn', display['summary'])
+                    (native/name).unlink()
 
     def test_service_restart_uses_existing_container_without_attaching(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1181,6 +1211,21 @@ class RevisionHostTests(unittest.TestCase):
                         self.assertIn('e'*64, command)
                     else:
                         self.assertEqual(command[1:7], ['--cx-batch-control','/project','codex','work',C,'stopped'])
+            child.update(status='needs-recovery', active=dict(id=B), sessionContainer=batch['service'])
+            (root/A/'state.json').write_text(json.dumps(child))
+            def control(command):
+                proof = root/A/command[6]
+                self.assertEqual(json.loads(proof.read_text()), dict(service=batch['service'], workflow=A, batch=C, action=B))
+                commands.append(command)
+                return SimpleNamespace(stdout='')
+            with patch.object(host, 'run_control', side_effect=control), patch.object(host.subprocess, 'check_output', return_value=b'') as live:
+                for gone in (False, True):
+                    with patch.object(host, 'missing_container', return_value=gone):
+                        host.control(self.registry, 'recover', A, reconciled=True)
+                        self.assertFalse((root/A/commands[-1][6]).exists())
+                live.return_value = b'container'
+                with self.assertRaisesRegex(ValueError, 'still running'):
+                    host.control(self.registry, 'recover', A, reconciled=True)
             instance = 'b'*32
             with self.assertRaisesRegex(ValueError, 'service identity'):
                 host.control(self.registry, 'cancel', A)

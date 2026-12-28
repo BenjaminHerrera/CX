@@ -27,39 +27,49 @@ function identity(agent,id) {if(!['codex','claude'].includes(agent)||!UUID.test(
 function gate(root,deleting,recoverOnly=false) {
   const dir=path.join(root,'cx-workflow-owned');privateDir(dir);
   const lock=path.join(dir,'.mutation');
-  if(deleting){
-    // flock on inherited fd 3 stays held by this process until close or death.
-    // Publish both gates with the same recoverable identity as host claim release.
-    const marker=path.join(dir,'.release.lock'),links=[];
-    const fd=fs.openSync(marker,fs.constants.O_CREAT|fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK,0o600);
-    const close=()=>{try{for(const file of links.reverse())fs.unlinkSync(file);}finally{fs.closeSync(fd);}};
-    try{
-      const st=fs.fstatSync(fd);
-      if(!st.isFile()||st.uid!==process.getuid()||(st.mode&0o077))throw Error('Unsafe history release lock');
-      if(require('node:child_process').spawnSync('flock',['-n','3'],{stdio:['ignore','ignore','ignore',fd]}).status!==0)
-        throw Error('History ownership is busy or locking is unavailable');
-      if(recoverOnly){
-        // A queued cleanup may have lost its last transcript before the
-        // helper died. Only reclaim links to this exclusively locked inode.
-        const held=fs.fstatSync(fd,{bigint:true});
-        const stale=[];
-        for(const file of [lock,path.join(root,'cx-delete-lock')]){
-          const entry=fs.lstatSync(file,{bigint:true,throwIfNoEntry:false});
-          if(!entry)continue;
-          if(entry.dev!==held.dev||entry.ino!==held.ino)throw Error('History ownership is busy or requires reconciliation');
-          stale.push(file);
-        }
-        links.push(...stale);
-        return {dir,close};
+  // flock on inherited fd 3 stays held by this process until close or death.
+  // Publish both gates with the same recoverable identity as host claim release.
+  const marker=path.join(dir,'.release.lock'),links=[];
+  const fd=fs.openSync(marker,fs.constants.O_CREAT|fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK,0o600);
+  const close=()=>{try{for(const file of links.reverse())fs.unlinkSync(file);}finally{fs.closeSync(fd);}};
+  try{
+    const st=fs.fstatSync(fd);
+    if(!st.isFile()||st.uid!==process.getuid()||(st.mode&0o077))throw Error('Unsafe history release lock');
+    if(require('node:child_process').spawnSync('flock',[...(deleting?['-n']:['-w','3']),'3'],{stdio:['ignore','ignore','ignore',fd]}).status!==0)
+      throw Error('History ownership is busy or locking is unavailable');
+    if(recoverOnly){
+      // A queued cleanup may have lost its last transcript before the
+      // helper died. Only reclaim links to this exclusively locked inode.
+      const held=fs.fstatSync(fd,{bigint:true});
+      const stale=[];
+      for(const file of [lock,path.join(root,'cx-delete-lock')]){
+        const entry=fs.lstatSync(file,{bigint:true,throwIfNoEntry:false});
+        if(!entry)continue;
+        if(entry.dev!==held.dev||entry.ino!==held.ino)throw Error('History ownership is busy or requires reconciliation');
+        stale.push(file);
       }
-      const publish=file=>{fs.linkSync(marker,file);links.push(file);};
-      publish(lock);
-      if(deleting==='claude')publish(path.join(root,'cx-delete-lock'));
+      links.push(...stale);
       return {dir,close};
-    }catch(error){close();throw error;}
-  }
-  try {fs.mkdirSync(lock,{mode:0o700});}catch {throw Error('Workflow ownership is busy or requires reconciliation; retry after inspection');}
-  return {dir,close:()=>fs.rmdirSync(lock)};
+    }
+    const publish=file=>{fs.linkSync(marker,file);links.push(file);};
+    // All new writers share the inode lock. A hard link left by a dead
+    // writer is already our gate. Older CX versions still use mkdir, so
+    // wait briefly for a directory but never remove one on their behalf.
+    const deadline=performance.now()+3000;
+    for(;;){
+      try{publish(lock);break;}catch(error){
+        if(error.code!=='EEXIST')throw error;
+        const entry=fs.lstatSync(lock,{bigint:true,throwIfNoEntry:false});
+        const held=fs.fstatSync(fd,{bigint:true});
+        if(entry?.dev===held.dev && entry.ino===held.ino){links.push(lock);break;}
+        if(deleting || performance.now()>=deadline || (entry && !entry.isDirectory()))
+          throw Error('Workflow ownership is busy or requires reconciliation; retry after inspection');
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,25);
+      }
+    }
+    if(deleting==='claude')publish(path.join(root,'cx-delete-lock'));
+    return {dir,close};
+  }catch(error){close();throw error;}
 }
 function claim({root,agent,id,workflowId,actionId}) {
   id=identity(agent,id);if(!UUID.test(workflowId||''))throw Error('Invalid workflow identity');
@@ -187,8 +197,11 @@ function projectSessions(state) {
 // Guidance only. Recovery still validates the intent and proves the generation stopped.
 function unresolvedChild(state) {
   const spawn=state.active?.nativeSpawn;
-  return !!(spawn?.phase==='implement' && !spawn.parentCompleted && !state.github?.intent &&
-    (spawn.child || spawn.children?.length));
+  if(spawn?.phase!=='implement' || spawn.parentCompleted || state.github?.intent)return false;
+  if(spawn.child || spawn.children?.length)return true;
+  // The hook may have consumed the call before the consumer saw a child.
+  try{require('./cx-workflow-native-spawn.cjs').abandonable(state);return true;}
+  catch{return false;}
 }
 function publish(state) {
   // History-only utilities mount this ownership helper without delivery/runtime.
@@ -259,6 +272,22 @@ module.exports.reconcileStarts = function({root,workflowId}) {
   const lock=gate(root);
   try {for(const name of fs.readdirSync(lock.dir).filter(name=>name.endsWith('.starting'))){const file=path.join(lock.dir,name);if(record(file).workflowId===workflowId)fs.unlinkSync(file);}}
   finally {lock.close();}
+};
+// The host holds a fresh proof open while batch-control owns the scheduler
+// lock. Check the exact child and action under the consumer lifetime lock.
+module.exports.verifyBatchStop = function(state,name) {
+  const file=path.join(process.env.CX_WORKFLOW_HOME||'/cx-env/workflows',state.id,name);
+  const proof=record(file);
+  if(!UUID.test(state.batchId||'') || proof.batch!==state.batchId || proof.workflow!==state.id ||
+     !UUID.test(state.active?.id||'') || proof.action!==state.active.id ||
+     !/^cx-\d+-\d+\/[a-f0-9]{32}$/.test(proof.service) || proof.service!==state.sessionContainer)
+    throw Error('Batch stop proof does not match the interrupted action');
+  const fd=fs.openSync(file,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW);
+  try {
+    if(require('node:child_process').spawnSync('flock',['-n','-E','75','3'],{stdio:['ignore','ignore','ignore',fd]}).status!==75)
+      throw Error('Batch stop proof expired or locking unavailable');
+    return true;
+  } finally {fs.closeSync(fd);}
 };
 // A verified restart of the same Docker instance invalidates its former PID namespace.
 // The caller must already require explicit recover --reconciled and still reconcile external writes.
