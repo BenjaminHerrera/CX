@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import sys
 import time
+import unicodedata
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / 'vendor'))
 import pyte
@@ -30,6 +31,12 @@ class StyledScreen(pyte.HistoryScreen):
         self.cursor.attrs = self.default_char
         self.scroll_offset = 0
         self.history_added = 0
+
+    def draw(self, data):
+        # pyte drops the rest of a text after a character without width, such
+        # as the selector in ❤️, unless it is an accent. Skip only the character.
+        super().draw(data if data.isascii() else
+                     ''.join(char for char in data if wcwidth(char) > 0 or unicodedata.combining(char)))
 
     def index(self):
         if self.cursor.y == (self.margins.bottom if self.margins else self.lines - 1):

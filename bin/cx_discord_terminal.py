@@ -4,11 +4,15 @@ import os
 import re
 import stat
 import time
+import unicodedata
 
 import cx_discord_questions as plugin
+from cx_screen import wcwidth
 
 
 DELIVERY_TIMEOUT = 10
+QUIET = 1  # Typing may reach the screen late. Start only after a pause.
+RULE = re.compile('─{12,}|─── ([↑↓]) (\\d+) more ─{3,}')
 
 
 class Changed(Exception):
@@ -46,21 +50,39 @@ def command(text):
 
 
 def composer(screen):
-    """Claude 2.1.358 draws the editor between two rules around its cursor."""
+    """Claude 2.1.358 draws the editor between two rules around its cursor.
+
+    A tall input scrolls. The upper rule then counts the hidden rows. Return the
+    visible text, whether a draft is stashed, and the total and hidden rows.
+    """
     lines = screen.display
-    bars = [i for i, line in enumerate(lines) if re.fullmatch('─{12,}', line.strip())]
+    # The text is indented, so a line that someone typed is no rule.
+    bars = [(i, match) for i, line in enumerate(lines) if (match := RULE.fullmatch(line.rstrip()))]
     if len(bars) < 2:
         return
-    top, bottom = bars[-2:]
-    if not top < screen.cursor.y < bottom or not lines[top+1].startswith('❯'):
+    (top, above), (bottom, _) = bars[-2:]
+    hidden = int(above[2]) if above[1] == '↑' else 0
+    first = lines[top+1]
+    if not top < screen.cursor.y < bottom or not first.startswith('  ' if hidden else '❯'):
         return
     footer = ' '.join(lines[bottom+1:]).lower()
     if any(word in footer for word in ('cancel', 'confirm', 'select', 'accept suggestion', 'navigate', 'interrupt')):
         return
-    draft = '\n'.join([lines[top+1][1:].strip(), *(line.rstrip() for line in lines[top+2:bottom])])
+    draft = '\n'.join([first[1:].strip(), *(line.rstrip() for line in lines[top+2:bottom])])
+    if (screen.cursor.y, screen.cursor.x) == (top+1, 2) and not hidden:
+        # Claude dims a suggestion. The cursor can cover its first cell.
+        rest = [screen.buffer[y][x] for y in range(top+1, bottom) for x in range(3 if y == top+1 else 0, screen.columns)]
+        rest = [cell for cell in rest if cell.data.strip()]
+        if rest and all(cell.dim for cell in rest):
+            draft = ''
     if not draft and screen.cursor.x != 2:
         return
-    return draft, 'draft stashed' in ' '.join(lines[max(0, top-2):top]).lower()
+    return draft, 'draft stashed' in ' '.join(lines[max(0, top-2):top]).lower(), bottom-top-1+hidden, hidden
+
+
+def plain(text):
+    """Terminals drop or redraw parts of emoji and accents. Compare the rest."""
+    return re.sub(r'[^\w!-~]', '', unicodedata.normalize('NFC', text))
 
 
 class Delivery:
@@ -68,13 +90,14 @@ class Delivery:
     def __init__(self):
         self.owner = None
         self.held = bytearray()
-        self.due = 0
+        self.due = self.pasted = 0
+        self.submitted = False
 
     def hold(self, data):
         if self.owner:
             self.held.extend(data)
             return True
-        self.due = time.monotonic() + .35
+        self.due = time.monotonic() + QUIET
         return False
 
     def poll(self, bridge):
@@ -98,6 +121,10 @@ class Delivery:
     def release(self, bridge):
         owner, self.owner = self.owner, None
         data, self.held = bytes(self.held), bytearray()
+        if self.pasted and not self.submitted:
+            # Text from Discord may still stand in the input. An Enter that
+            # the user typed meanwhile must not submit it with their own.
+            data = re.sub(rb'(\x1b\[200~.*?\x1b\[201~)|\r', lambda match: match[1] or b'', data, flags=re.S)
         if data and owner is bridge.local:
             bridge.keyboard(data)
 
@@ -131,7 +158,7 @@ class Delivery:
         if not frame or (frame[0] and frame[1]):
             path.with_suffix('.waiting').touch(mode=0o600)
             return
-        draft, stashed = frame
+        draft, stashed = frame[:2]
         text = request['text']
         if command(text):
             raise ValueError('Command')
@@ -139,9 +166,6 @@ class Delivery:
         self.parts = [f'/cx-questions/{name}' for name in request['images']]
         if text:
             self.parts.append(text)
-        # At the start of the line a suggestion and a real draft look
-        # alike. Probe with stash only when the single slot is free.
-        self.hint = draft if screen.cursor.x == 2 and not stashed else None
         self.stashed = bool(draft or stashed)
         self.deadline = now + DELIVERY_TIMEOUT
         self.submitted = False
@@ -154,37 +178,24 @@ class Delivery:
         else:
             self.advance(bridge, now)
 
-    def matches(self, draft):
-        # A failed image conversion leaves a slash-prefixed path. Never
-        # submit it, a partial paste, or another editor's text.
-        images = min(self.pasted, len(self.request['images']))
-        for _ in range(images):
-            match = re.match(r'\[Image #\d+\]\s*', draft)
-            if not match:
-                return False
-            draft = draft[match.end():]
-        if self.pasted == images:
-            return not draft
-        text = self.request['text']
-        return (''.join(draft.split()) == ''.join(text.split()) or
-                bool(re.fullmatch(r'\[Pasted text #\d+[^\]]*\]', draft)))
-
-    def ready(self, frame, screen):
-        if not frame:
+    def ready(self, frame, columns):
+        """Never submit a partial paste, a failed image or another editor's text."""
+        if not frame or frame[1] != self.stashed:
             return False
-        if self.hint:
-            # Stash left a suggestion unchanged. A delayed stash can
-            # still appear while Claude processes the paste.
-            if not self.pasted and frame == (self.hint, False) and screen.cursor.x == 2:
-                self.stashed = False
-                return True
-            if frame[1]:
-                self.stashed = True
-        if frame[1] and self.stashed and not self.pasted and screen.cursor.x == 2:
-            # The stash took the draft and CX holds the keyboard. Any text
-            # at the start is a new suggestion, which the paste replaces.
-            return True
-        return frame[1] == self.stashed and self.matches(frame[0])
+        draft, _, rows, hidden = frame
+        text, images = self.request['text'], len(self.request['images'])
+        if self.pasted <= images:
+            # A failed image conversion leaves a slash-prefixed path.
+            return bool(re.fullmatch(r'(?:\[Image #\d+\]\s*){%d}' % self.pasted, draft))
+        if hidden:
+            # The images were checked before the text. Its visible end has to
+            # match, and the hidden rows have to fit the rest.
+            width = columns-2
+            fewest = sum(max(1, -(-sum(max(0, wcwidth(char)) for char in line)//width)) for line in text.split('\n'))
+            return bool(plain(draft)) and plain(text).endswith(plain(draft)) and fewest-1 <= rows <= fewest*3//2+2
+        match = re.match(r'(?:\[Image #\d+\]\s*){%d}' % images, draft)
+        rest = match and draft[match.end():].strip()
+        return bool(rest) and (plain(rest) == plain(text) or bool(re.fullmatch(r'\[Pasted text #\d+[^\]]*\]', rest)))
 
     def advance(self, bridge, now):
         if now >= self.deadline:
@@ -196,7 +207,7 @@ class Delivery:
         screen = bridge.terminal.display.pane(self.owner).screen
         frame = composer(screen)
         if not self.submitted and not frame:
-            footer = ' '.join(screen.display[-3:]).lower()
+            footer = ' '.join([line for line in screen.display if line.strip()][-3:]).lower()
             if any(word in footer for word in ('esc to cancel', 'enter to confirm', 'esc to interrupt')):
                 self.release(bridge)
                 return
@@ -208,7 +219,7 @@ class Delivery:
                         return
                 else:
                     self.checked(state)
-                    if not self.ready(frame, screen):
+                    if not self.ready(frame, screen.columns):
                         return
                     if not self.parts:
                         state['submission'] = self.request['client']

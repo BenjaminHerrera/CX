@@ -12,6 +12,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 import tomllib
@@ -27,6 +28,7 @@ import cx_codex_open as relay
 import cx_conversation as conversation
 import cx_handoff as handoff
 import cx_scratch as scratch
+import cx_screen as screen
 import cx_discord_bot as module
 import cx_discord_net as net
 import cx_discord_text as text
@@ -2077,12 +2079,22 @@ class ClaudeTerminal:
         module.claude.session(self.root, dict(hook_event_name=name, session_id=self.identity, **fields))
 
     def pane(self, owner):
-        rule = '─'*80
-        rows = ['', '● high · /effort' + (' · draft stashed' if self.stashed else ''),
-                rule, '❯\xa0' + (self.draft or self.hint), rule, '  ⏵⏵ auto mode on (shift+tab to cycle)']
+        """Draw like Claude: dim suggestions, and at most six rows of input."""
+        text = self.draft or self.hint
+        rows = [row for line in text.split('\n') for row in textwrap.wrap(line, 77, break_on_hyphens=False) or ['']]
+        above = max(0, len(rows)-6)
+        rows = ['❯\xa0' + rows[0], *('  ' + row for row in rows[1:])][above:]
+        x = 2 if self.at_start or not self.draft else 2 + sum(max(0, screen.wcwidth(c)) for c in rows[-1][2:])
+        lines = ['', '● high · /effort' + (' · draft stashed' if self.stashed else ''),
+                 (f'─── ↑ {above} more ' if above else '').ljust(80, '─'),
+                 *(row if self.draft else row[:2]+'\x1b[2m'+row[2:]+'\x1b[m' for row in rows),
+                 '─'*80, '  ⏵⏵ auto mode on (shift+tab to cycle)']
+        y = 4 if x == 2 else 3+len(rows)
         if self.dialog:
-            rows = ['', rule, 'Confirm?', '  ❯ No', 'enter to confirm · esc to cancel']
-        return SimpleNamespace(screen=SimpleNamespace(display=rows, cursor=SimpleNamespace(y=3, x=2 if self.at_start else 2+len(self.draft))))
+            lines, y = ['', '─'*80, 'Confirm?', '  ❯ No', 'enter to confirm · esc to cancel'], 4
+        view = screen.Pane(80, 24, lambda data: None)
+        view.feed(('\r\n'.join(lines) + f'\x1b[{y};{min(x, 78)+1}H').encode())
+        return view
 
     def keyboard(self, data):
         self.draft += data.decode()
@@ -2168,6 +2180,47 @@ class Handover(Case):
             term.hook('Stop')
             await self.quiet(self.bot, self.channel)
         self.assertEqual(term.writes.count(b'\r'), 2)
+
+    async def test_open_claude_message_shapes(self):
+        """Tall input scrolls, terminals redraw emoji, and a typed rule is text."""
+        await self.shared_claude()
+        term = self.term
+        long = ' '.join(f'word{i:03d}' for i in range(75))
+        for draft, stash, text in [('keep me', '', long), (long, '', 'short'), ('', 'mine', 'after your stash'),
+                                   ('', '', 'Thanks ❤️ 👍🏽 go on ⚠️ 🇩🇪 1️⃣'), ('', '', '❤️'),
+                                   ('', '', 'above\n' + '─'*20 + '\nbelow'), ('', '', 'Grüße, naïve 日本語 नमस्ते')]:
+            with self.subTest(text=text[:20], draft=draft[:20]):
+                term.draft, term.stashed, term.hint = draft, stash, 'Run the tests'
+                await self.send(text)
+                for _ in range(4):
+                    term.tick()
+                self.assertEqual(term.prompts[-1:], [text])
+                self.assertEqual((term.draft, term.stashed), (draft or stash, ''))
+                term.hook('Stop')
+                await self.quiet(self.bot, self.channel)
+        self.assertEqual(term.writes.count(b'\r'), 7)
+
+    async def test_open_claude_never_submits_mixed_text(self):
+        await self.shared_claude()
+        term = self.term
+        long = ' '.join(f'word{i:03d}' for i in range(75))
+        for foreign, text in [('fix ', 'message'), ('x'*400 + '\n', long)]:
+            with self.subTest(text=text[:20]), mock.patch.object(module.sessions.terminal, 'DELIVERY_TIMEOUT', .3):
+                term.draft = ''
+                await self.send(text)
+                term.tick()
+                term.draft = foreign + term.draft  # Typed before, drawn late.
+                self.assertTrue(term.delivery.hold(b' more\r\x1b[200~a\rb\x1b[201~'))
+                term.tick()
+                self.assertIsNotNone(term.delivery.owner)
+                await asyncio.sleep(.35)
+                term.tick()
+                self.assertIsNone(term.delivery.owner)
+                self.assertEqual(term.draft, foreign + text + ' more\x1b[200~a\rb\x1b[201~')
+                self.assertFalse(term.prompts)
+                self.talk.driver.deadline = time.monotonic() - 1
+                await self.until(lambda: self.find(self.channel, 'Delivery is unknown') and not self.talk.joined, 4)
+                term.draft = ''
 
     async def test_open_claude_busy_before_enter(self):
         await self.shared_claude()
