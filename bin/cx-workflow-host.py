@@ -237,6 +237,7 @@ def service_log(registry, workflow, append=False):
 class Handler(socketserver.StreamRequestHandler):
     def handle(self):
         launcher = None
+        registered = False
         try:
             self.connection.settimeout(30)
             request = json.loads(self.rfile.readline(16385))
@@ -257,7 +258,6 @@ class Handler(socketserver.StreamRequestHandler):
             registry = self.server.registry / (workflow+'.service.json')
             instance = uuid.uuid4().hex
             name = 'cx-workflow-'+instance
-            command = clone_command(self.server.arguments, name, instance, workflow, self.server.registry)
             fd = os.open(registry, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             try:
                 selected = revision_selection(self.server.registry)
@@ -267,6 +267,9 @@ class Handler(socketserver.StreamRequestHandler):
                 json.dump(dict(schema=1, id=workflow, instance=instance, container=name,
                                store=store_identity(self.server.store), rule=os.environ.get('CX_WORKFLOW_STORE_RULE'),
                                owner=os.environ.get('CX_WORKFLOW_HOST_OWNER'), selected=selected), output)
+            # Only the exclusive registration may create temporary SSH links.
+            registered = True
+            command = clone_command(self.server.arguments, name, instance, workflow, self.server.registry)
             # The watch wrapper remains alive independently, owning its own batch SSH watches.
             watch_directory = self.server.registry/('watch-'+instance)
             log = service_log(self.server.registry, workflow)
@@ -298,7 +301,6 @@ class Handler(socketserver.StreamRequestHandler):
                 time.sleep(0.05)
             else:
                 raise ValueError('Service startup unconfirmed; inspect registry/container before retry; no automatic replay')
-            detach_service_ssh(self.server.registry, instance)
             response = dict(accepted=True, started=True, id=workflow, container=name)
         except FileExistsError:
             response = dict(error='Workflow already registered. Inspect the original service before recovery.')
@@ -307,6 +309,11 @@ class Handler(socketserver.StreamRequestHandler):
         except (ValueError, KeyError) as error:
             response = dict(error=str(error)[:240])
         finally:
+            if registered:
+                try:
+                    detach_service_ssh(self.server.registry, instance)
+                except (OSError, ValueError):
+                    response = dict(error='Could not detach service SSH mounts. Inspect the registry and Docker before retry.')
             if getattr(launcher, 'stdout', None):
                 launcher.stdout.close()
                 if launcher.poll() is None:

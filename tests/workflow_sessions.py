@@ -849,13 +849,13 @@ os.read(0, 1)
         registry.mkdir(mode=0o700)
         return store, workflow, registry
 
-    def handoff(self, store, registry, docker, timeout=20):
+    def handoff(self, store, registry, mounts, timeout=20):
         # The host's own control socket lives in a short private directory.
         with tempfile.TemporaryDirectory(prefix='cxh-') as short:
             server = host.bind_in(short, 'control.sock', lambda name: socketserver.UnixStreamServer(name, host.Handler))
             with server:
                 server.store, server.registry = store, registry
-                server.arguments = ['docker', 'run', '--rm', 'image', '--cx-session']
+                server.arguments = ['docker', 'run', '--rm', *(mounts or []), 'image', '--cx-session']
                 worker = threading.Thread(target=server.handle_request)
                 worker.start()
                 client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -940,6 +940,20 @@ sys.exit(int(os.environ.get('FIXTURE_DOCKER_CODE', '0')))
                 threading.Event().wait(0.05)
             self.assertIn('docker exited with code 0', log.read_text())
             self.assertNotRegex(log.read_text(), 'assistant output|SECRET|/private')
+
+    def test_refused_ssh_handoff_leaves_only_registered_safe_mounts(self):
+        from cx_delete import service_directories
+        with tempfile.TemporaryDirectory() as directory:
+            store, workflow, registry = self.long_store(directory)
+            mounts = ['--mount', f'type=bind,src={directory},dst=/cx-ssh,readonly',
+                      '--mount', f'type=bind,src={directory},dst=/workspace/remote']
+            with patch.dict(os.environ, self.fake_docker(directory, None, code=125)):
+                self.assertIn('code 125', self.handoff(store, registry, mounts)['error'])
+                self.assertIn('already registered', self.handoff(store, registry, mounts)['error'])
+            row = json.loads((registry/(B+'.service.json')).read_text())
+            _, ssh = service_directories(registry, row['instance'])
+            self.assertEqual(list(registry.parent.glob('ssh-*')), [ssh])
+            self.assertEqual(set(ssh.iterdir()), {ssh/'bridge', ssh/'files'})
 
     def test_host_handoff_reports_an_early_launcher_exit_with_its_log(self):
         with tempfile.TemporaryDirectory() as directory:

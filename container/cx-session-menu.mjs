@@ -172,12 +172,15 @@ export async function renameSession({agent,id,value,root,client,rows}) {
   if(!validId(id)||!['codex','claude'].includes(agent))throw Error('Invalid session identity.');
   if(!rows.some(x=>x.agent===agent&&x.id===id))throw Error('Session no longer exists; refresh the menu.');
   if(typeof value!=='string'||!value.trim()||value.length>200||clean(value)!==value)throw Error('Use a name of 1–200 characters without terminal control characters.');
-  const {dir,file}=names(root,id);
-  if(agent==='codex')await client.rpc('thread/name/set',{threadId:id,name:value.trim()});
-  fs.mkdirSync(dir,{recursive:true,mode:0o700});
-  const temp=path.join(dir,`.${randomUUID()}.tmp`);
-  try {fs.writeFileSync(temp,JSON.stringify({name:value.trim()})+'\n',{flag:'wx',mode:0o600});fs.renameSync(temp,file);}
-  finally {fs.rmSync(temp,{force:true});}
+  const releaseWorkflowGate=workflowSessions.mutation(root,agent,[id]);
+  try {
+    const {dir,file}=names(root,id);
+    if(agent==='codex')await client.rpc('thread/name/set',{threadId:id,name:value.trim()});
+    fs.mkdirSync(dir,{recursive:true,mode:0o700});
+    const temp=path.join(dir,`.${randomUUID()}.tmp`);
+    try {fs.writeFileSync(temp,JSON.stringify({name:value.trim()})+'\n',{flag:'wx',mode:0o600});fs.renameSync(temp,file);}
+    finally {fs.rmSync(temp,{force:true});}
+  } finally {releaseWorkflowGate();}
 }
 export async function archiveSession({agent,id,archived,root,client,rows,protectedSessions=[]}) {
   if(!validId(id)||!['codex','claude'].includes(agent)||typeof archived!=='boolean')throw Error('Invalid archive request.');

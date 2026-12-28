@@ -151,6 +151,10 @@ restore it, or Enter to restore and resume it.
 messages and imports, and all accounts of that assistant see them. See
 [Session Names and Menu Safety](ACCOUNTS.md#session-names-and-menu-safety).
 
+While a workflow starts, you can still open and rename ordinary conversations
+that CX can verify are older than the start. If CX cannot yet tell who owns a
+conversation, try again in a few seconds.
+
 **Deleting is permanent and affects every account of that assistant.** Press **d**
 on a conversation, check what CX lists, and confirm. You cannot delete a running
 conversation. You can also delete by ID in your terminal:

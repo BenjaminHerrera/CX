@@ -1166,6 +1166,25 @@ class WorkflowMenuTests(unittest.TestCase):
         menu.change_option(1)
         self.assertEqual(menu.rows, [])
 
+    def test_pending_start_keeps_unknown_conversation_in_list_for_retry(self):
+        menu = self.menu
+        menu.select_account = Mock()
+        for index, row in enumerate(menu.rows):
+            root = Path(self.temp.name)/'history'/row['agent']/'cx-workflow-owned'
+            root.mkdir(parents=True, mode=0o700)
+            marker = root/(OTHER+'.starting')
+            marker.touch()
+            menu.cursor = index
+            menu.message = ''
+            menu.activate_selected()
+            self.assertEqual(menu.mode, 'list')
+            self.assertIn('A workflow is starting. Try again', menu.message)
+            menu.select_account.assert_not_called()
+            marker.unlink()
+            menu.activate_selected()
+            menu.select_account.assert_called_once_with(row)
+            menu.select_account.reset_mock()
+
     def test_uncertain_ownership_blocks_resume_without_labelling_ordinary_sessions(self):
         menu = self.menu
         root = Path(self.temp.name)/'history/claude/cx-workflow-owned'
@@ -1181,7 +1200,7 @@ class WorkflowMenuTests(unittest.TestCase):
                 # The action must see a claim that appeared after the last filter pass.
                 menu.message = ''
                 menu.choose(ordinary, 'default')
-                self.assertIn('owned by workflow', menu.message)
+                self.assertIn('Try again', menu.message)
                 self.assertIsNone(menu.queued)
                 menu.workflows_filter = 'Hide'
                 menu.apply_filters()
@@ -1198,7 +1217,7 @@ class WorkflowMenuTests(unittest.TestCase):
             self.assertEqual(menu.rows, [])
             menu.message = ''
             menu.choose(ordinary, 'default')
-            self.assertIn('owned by workflow', menu.message)
+            self.assertIn('Try again', menu.message)
 
     def test_deletion_on_a_workflow_header_preserves_context_and_offers_cancel(self):
         menu = self.menu

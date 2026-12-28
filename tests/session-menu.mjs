@@ -68,6 +68,26 @@ try {
     assert.equal(all.length,3);assert.equal(all.find(x=>x.id===guardian).internal,true);
     assert.ok(queries.every(x=>x.sourceKinds.includes('subAgentOther')));
   });
+  await test('a pending workflow start guards native and local renames for both CLIs',async()=>{
+    for(const agent of ['codex','claude']){
+      const root=path.join(path.dirname(codexRoot),'rename-'+agent);
+      const claims=path.join(root,'cx-workflow-owned'),marker=path.join(claims,other+'.starting');
+      const file=path.join(root,agent==='codex'?'sessions/rollout-'+id+'.jsonl':'projects/fixture/'+id+'.jsonl');
+      fs.mkdirSync(claims,{recursive:true,mode:0o700});
+      fs.mkdirSync(path.dirname(file),{recursive:true});
+      fs.writeFileSync(marker,'{}');
+      fs.writeFileSync(file,'');
+      const request={agent,id,value:'Rename',root,client,rows:[{agent,id}]};
+      const before=calls.length;
+      await assert.rejects(renameSession(request),/starting/);
+      assert.equal(calls.length,before);
+      assert.ok(!fs.existsSync(path.join(root,'cx-names',id+'.json')));
+      const later=new Date(Date.now()+10000);
+      fs.utimesSync(marker,later,later);
+      await renameSession(request);
+      assert.ok(!fs.existsSync(path.join(claims,'.mutation')));
+    }
+  });
   await test('explicit Unicode names persist over new messages/native titles and CLI restarts',async()=>{
     let rows=await listSessions({codexRoot,claudeRoot,client});
     const before=fs.readFileSync(transcript,'utf8');
