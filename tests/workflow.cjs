@@ -363,6 +363,10 @@ for(const platform of ['codex','claude']){
     assert.notEqual(corrected,implementation);
     assert.equal(result.preset.review.head,implementation);
     await runtime.main(['recover',state.id,'--reconciled']);
+    // The interruption can also fall in a second round whose review found nothing new.
+    const second=JSON.parse(fs.readFileSync(file));
+    second.preset.rounds=2;second.preset.review.novel=false;
+    fs.writeFileSync(file,JSON.stringify(second));
     result=await runtime.run(state.id);
     const turns=fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8').trim().split('\n').map(JSON.parse);
     // Recovery asks the coordinator first. The next worker finds nothing left to do.

@@ -2241,7 +2241,9 @@ async function run(id, requestMerge, resumeClosure = false) {
             if ((state.implemented || state.preset?.rounds) && state.corrections >= correctionLimit(state)) {
               state.status='blocked';state.error=limitMessage(state);
             }
-            else if (state.preset?.review && !state.preset.retryImplementation &&
+            // After an interruption the coordinator decides, not a reviewer. A new
+            // brief would not bring a review then, so this question cannot be asked.
+            else if (state.implemented && state.preset?.review && !state.preset.retryImplementation &&
                 state.preset.rounds - (state.preset.cleanUpdates || 0) === 2 && !state.preset.review.novel) {
               state.status='blocked';
               state.error='No new evidence in round 2. How should round 3 proceed?';
