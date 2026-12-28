@@ -7,6 +7,7 @@
 An upgrade replaces the program on your computer and rebuilds the Docker image.
 Your projects, accounts, conversations and environments stay where they are.
 
+<a id="upgrade-to-v260"></a>
 <a id="upgrade-to-v253"></a>
 <a id="upgrade-to-v252"></a>
 <a id="upgrade-to-v251"></a>
@@ -15,7 +16,7 @@ Your projects, accounts, conversations and environments stay where they are.
 <a id="upgrade-to-v230"></a>
 <a id="update-from-an-earlier-cx-checkout"></a>
 
-## 🚀 Upgrade to 2.6.0
+## 🚀 Upgrade to 2.6.1
 
 1. Exit every running CX session.
 2. [Back up your data](#keep-the-right-data) if you have not done so recently.
@@ -27,12 +28,12 @@ Your projects, accounts, conversations and environments stay where they are.
    ./install.sh
    ```
 
-   From a release, extract `cx-2.6.0-install.tar.gz` and run `./install.sh`
+   From a release, extract `cx-2.6.1-install.tar.gz` and run `./install.sh`
    inside it. If you installed with `--prefix`, use the same prefix again.
 4. Check the result and start a new session:
 
    ```bash
-   cx --version     # cx 2.6.0
+   cx --version     # cx 2.6.1
    cx --doctor
    ```
 
@@ -41,8 +42,20 @@ Your projects, accounts, conversations and environments stay where they are.
 - **The image has to be rebuilt.** `./install.sh` does this. If you use
   `./install.sh --no-build`, run `cx --build` afterwards.
 - **Restart the Discord bot and open terminals.** Run `cx discord stop`, then
-  `cx discord start`. Terminals that were started with an earlier version keep
-  working, but your messages from Discord cannot join them.
+  `cx discord start`. The new `/model` command appears after that.
+- **Issue workflows keep the version that they started with.** Let running ones
+  finish before you upgrade, or [start them again](WORKFLOWS.md#start-over-after-an-upgrade).
+  The fixes for interrupted workflows apply to those that you start with 2.6.1.
+- **New issue workflows allow 10 correction rounds instead of 5.** To keep 5, set
+  `maxRounds = 5` in [your defaults](WORKFLOWS.md#issue-overrides) or use `--max-rounds 5`.
+- **Codex and your own `config.toml`.** An upgrade keeps your
+  `~/.local/share/cx/config/config.toml`. To tell Codex that scheduled tasks run outside
+  CX, copy the paragraph that starts with *Scheduled tasks, automations and cloud agents*
+  from the new `config/config.toml` to your `developer_instructions`. SSH sessions and
+  Claude Code get it without this step.
+
+**If you come from a version before 2.6.0,** these changes are new for you too:
+
 - **Messages from Discord now go into the open session.** You no longer need
   **Take over** to write from your phone while a terminal is open. To keep the
   earlier way, run `cx discord join off`. See
@@ -54,8 +67,6 @@ Your projects, accounts, conversations and environments stay where they are.
 - **Closing CX no longer stops an issue workflow that runs in its own container.** It
   keeps working in the background. Use `cx workflows pause ID` or
   `cx workflows cancel ID` to stop it.
-- **Issue workflows keep the version that they started with.** Let running ones
-  finish before you upgrade, or [start them again](WORKFLOWS.md#start-over-after-an-upgrade).
 
 **If you come from a version before 2.5.3,** this change is new for you too:
 
