@@ -38,6 +38,11 @@ let input='';process.stdin.on('data',x=>input+=x);process.stdin.on('end',()=>{
  }
  if(process.env.CX_FIXTURE_MODE==='sleep' && role==='implementer'){setInterval(()=>{},1000);return;}
  if(process.env.CX_FIXTURE_MODE==='fail' && role==='implementer')process.exit(1);
+ if(process.env.CX_FIXTURE_MODE==='interrupted-correction' && role==='implementer'){
+  fs.appendFileSync('README','correction');
+  cp.execFileSync('git',['-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qam','Correct output']);
+  process.exit(1);
+ }
  // A worker that answers SIGTERM with a well-formed result and exit 0.
  if(process.env.CX_FIXTURE_MODE==='graceful' && role==='implementer'){fs.writeFileSync(path.join(process.cwd(),'graceful.txt'),'partial');console.log(JSON.stringify({type:'thread.started',thread_id:require('node:crypto').randomUUID()}));process.on('SIGTERM',()=>{console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'Stopped cleanly'}}));process.exit(0);});setInterval(()=>{},1000);return;}
  if(process.env.CX_FIXTURE_MODE==='write' && role==='implementer')fs.writeFileSync(path.join(process.cwd(),'default writer.txt'),'Default writer\\n');
@@ -46,7 +51,9 @@ let input='';process.stdin.on('data',x=>input+=x);process.stdin.on('end',()=>{
  const head=cp.execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim();
  let text='Implemented no-op fixture at '+head+(process.env.CX_FIXTURE_MODE==='leak'?' '+process.env.CX_FIXTURE_LEAK:'');
  if(role==='reviewer'){
-  const findings=['flaky','interrupted'].includes(process.env.CX_FIXTURE_MODE)?[]:input.includes('Treat as a note')?
+  const findings=process.env.CX_FIXTURE_MODE==='interrupted-correction' && fs.readFileSync('README','utf8').endsWith('correction')?
+   [{id:'F1',status:'fixed-with-evidence',kind:'passing-test',evidence:'Corrected output'}]:
+   ['flaky','interrupted'].includes(process.env.CX_FIXTURE_MODE)?[]:input.includes('Treat as a note')?
    [{id:'F1',status:'withdrawn',kind:'withdrawal',evidence:'Owner clarification'}]:
    [{id:'F1',status:'open',kind:'wrong-output',evidence:'Missing output'}];
   text=JSON.stringify({head,summary:'Fixture review',notes:[],findings});
@@ -292,7 +299,7 @@ for(const platform of ['codex','claude']){
    assert.equal(fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8').trim().split('\n').map(JSON.parse).filter(row=>row.role==='implementer').length,2);
   }
  });
- await test(platform+' reviews an interrupted implementation, recovered check or revised finding after a worker makes no commit',async()=>{
+ await test(platform+' reviews interrupted commits, recovered checks and revised findings',async()=>{
   // Keep real checks, worker turns and revision routing, with a local stand-in for GitHub.
   const github=require('../container/cx-workflow-github.cjs'),original=github.createBackend;
   const modulePath=require.resolve('../container/cx-workflow'),cached=require.cache[modulePath];
@@ -303,7 +310,7 @@ for(const platform of ['codex','claude']){
     advance:(state,decision,{localAccept})=>localAccept(state,decision,decision.head)});
    delete require.cache[modulePath];runtime=require(modulePath);
   }finally{github.createBackend=original;require.cache[modulePath]=cached;}
-  for(const mode of ['interrupted','flaky','settled','open']){
+  for(const mode of ['interrupted','interrupted-correction','flaky','settled','open']){
    reset(mode);
    const marker=path.join(temp,randomUUID());
    const script="const fs=require('node:fs');fs.appendFileSync(process.argv[1],'x');if(fs.statSync(process.argv[1]).size<=2)process.exit(1)";
@@ -332,6 +339,20 @@ for(const platform of ['codex','claude']){
     assert.deepEqual(turns.map(row=>row.role),['coordinator','implementer','reviewer','acceptance'],result.error || result.decisions);
     assert.equal(result.accepted.head,implementation);
     assert.equal(result.corrections,0);
+    continue;
+   }
+   if(mode==='interrupted-correction'){
+    assert.equal(result.status,'needs-recovery',result.error);
+    const corrected=git(['-C',state.worktree,'rev-parse','HEAD']);
+    assert.notEqual(corrected,implementation);
+    assert.equal(result.preset.review.head,implementation);
+    await runtime.main(['recover',state.id,'--reconciled']);
+    result=await runtime.run(state.id);
+    const turns=fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8').trim().split('\n').map(JSON.parse);
+    assert.deepEqual(turns.map(row=>row.role),['reviewer','implementer','reviewer','acceptance'],result.error);
+    assert.equal(result.preset.review.head,corrected);
+    assert.equal(result.accepted.head,corrected);
+    assert.equal(result.corrections,1);
     continue;
    }
    if(mode==='flaky'){

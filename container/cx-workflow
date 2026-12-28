@@ -1655,10 +1655,10 @@ async function reviewIssue(state, backend, head, signal, turn = native) {
     issue,
     brief: state.brief, ledger: p.ledger || [], diff: 'git diff ' + base + ' ' + head};
   // CI-only refreshes can reuse a review. New feedback requires a fresh reviewer.
-  const reuse = p.review && p.review.round === p.rounds && p.review.revision === state.revision &&
+  const reuse = p.review?.head === head && p.review.round === p.rounds && p.review.revision === state.revision &&
     (p.review.feedbackGeneration === snapshot.feedbackGeneration ||
       (!p.review.feedbackGeneration && !state.github?.maintainerFeedback?.length));
-  if (reuse && p.review.head === head && p.review.bashDenied && state.brief.platform === 'claude')
+  if (reuse && p.review.bashDenied && state.brief.platform === 'claude')
     state.active.bashDenied = true;
   const {failures, novel, stuck} = failedRequired(p,ci);
   if (stuck) return decision('blocked','Three consecutive failures of ' + stuck + '. How should CX proceed?', '',
