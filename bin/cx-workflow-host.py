@@ -6,7 +6,7 @@ import hashlib
 import json
 import os
 import stat
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 import re
@@ -478,7 +478,15 @@ def stored_control(workflow, operation, container_id=None, *, registered=True):
         sys.stdout.write(read_regular(root/'events.jsonl', 16*1024*1024))
     else:
         service = 'stopped' if registered or state.get('batchId') else 'unregistered'
-        print(json.dumps(dict(child_display(store, state), service=service), indent=2))
+        from cx_workflows import interrupted_session, next_command, recovery_summary
+        display = dict(child_display(store, state), service=service)
+        status = display['status']
+        if (registered and status in ('ready', 'running', 'waiting', 'initializing', 'paused')) or interrupted_session(display, {}):
+            status = 'interrupted'
+        command = next_command(display, status, registered, root)
+        if command:
+            display.update(nextCommand=command, summary=recovery_summary(command))
+        print(json.dumps(display, indent=2))
     return 0
 
 
@@ -512,7 +520,7 @@ def cleanup_after_exit(registry, workflow):
         print(json.dumps(dict(kind='cleanup-service', outcome=outcome, at=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()))), file=events)
 
 
-def batch_command(workflow, operation):
+def batch_command(workflow, operation, proofs):
     store = os.environ.get('CX_WORKFLOW_HOST_STORE')
     if not store:
         return None
@@ -563,7 +571,10 @@ def batch_command(workflow, operation):
         return []  # Shared --rm launcher has no per-child container.
     if operation == 'status' and child_display(store, child) is not child:
         return []
-    service = batch.get('service')
+    # A later scheduler may have replaced batch.service before this child
+    # was recovered. Inspect the container that ran the interrupted action.
+    session = child.get('sessionContainer') if operation == 'recover' and child.get('active') else None
+    service = session or batch.get('service')
     if service is not None:
         if not re.fullmatch(r'cx-[0-9]+-[0-9]+/[a-f0-9]{32}', service):
             raise ValueError('Invalid batch service')
@@ -576,14 +587,30 @@ def batch_command(workflow, operation):
             if result.returncode or not match:
                 raise ValueError('Batch service identity unknown')
             if match[1] == 'true':
+                if service != batch.get('service'):
+                    raise ValueError('Earlier batch container is still running')
                 row['container'] = match[2]
                 verify_store(row)
                 return ['docker','exec',*(['-i'] if operation == 'revise' else []),match[2],
                         '/usr/local/bin/cx-entrypoint','--cx-workflow-control','batch-control',identity,'live']
     if operation in ('status','events'):
         return []
+    mode = 'stopped'
+    if session:
+        # A missing name alone could be a renamed, still running container.
+        running = subprocess.check_output(['docker', 'ps', '--filter', 'label=io.cx.batch.instance='+instance,
+                                           '--format', '{{.ID}}'], stderr=subprocess.DEVNULL, timeout=10)
+        if running.strip():
+            raise ValueError('Batch container is still running')
+        # Bind the host observation to this action for this invocation only.
+        # A crash releases the lock even if the temporary file survives.
+        proof = proofs.enter_context(tempfile.NamedTemporaryFile(dir=root/workflow, prefix='batch-stop-', mode='w'))
+        fcntl.flock(proof, fcntl.LOCK_EX)
+        json.dump(dict(service=service, batch=identity, workflow=workflow, action=child['active']['id']), proof)
+        proof.flush()
+        mode = Path(proof.name).name
     return [str(Path(__file__).with_name('cx')), '--cx-batch-control', os.environ['CX_WORKFLOW_HOST_PROJECT'],
-            agent, account, identity, 'stopped']
+            agent, account, identity, mode]
 
 
 def control_identity(registry, operation, value):
@@ -660,17 +687,18 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
             else:
                 print(json.dumps(snapshot))
             return 0
-        batch = batch_command(workflow, operation)
-        if terminal_check and not container_gone and recover_terminal(registry, workflow, cleanup_only):
-            return 0
-        if batch is None:
-            raise ValueError('No workflow '+workflow+" in this project's registry; check the ID and run from, or pass, the project it was started in. If it was started inside a CX session, use cx-workflow in a session of that project") from None
-        if container_gone or (operation == 'revise' and resume):
-            raise ValueError('Use batch recovery or revision without --container-gone or --resume')
-        if not batch:
-            return stored_control(workflow, operation, registered=False)
-        return execute_control(batch, operation, workflow, reconciled, cleanup_only, abandon_native,
-                               stop_leftovers, candidate if operation == 'revise' else None)
+        with ExitStack() as proofs:
+            batch = batch_command(workflow, operation, proofs)
+            if terminal_check and not container_gone and recover_terminal(registry, workflow, cleanup_only):
+                return 0
+            if batch is None:
+                raise ValueError('No workflow '+workflow+" in this project's registry; check the ID and run from, or pass, the project it was started in. If it was started inside a CX session, use cx-workflow in a session of that project") from None
+            if container_gone or (operation == 'revise' and resume):
+                raise ValueError('Use batch recovery or revision without --container-gone or --resume')
+            if not batch:
+                return stored_control(workflow, operation, registered=False)
+            return execute_control(batch, operation, workflow, reconciled, cleanup_only, abandon_native,
+                                   stop_leftovers, candidate if operation == 'revise' else None)
     if not file.is_file() or file.is_symlink() or st.st_uid != os.getuid() or st.st_mode & 0o077 or st.st_size > 4096:
         raise ValueError('Unsafe workflow service registry')
     row = json.loads(file.read_text())
@@ -827,7 +855,7 @@ def execute_control(prefix, operation, workflow, reconciled, cleanup_only, aband
 
 
 def snapshots(store, all_projects, identity):
-    from cx_workflows import workflow_summary, output_lines
+    from cx_workflows import workflow_summary, output_lines, next_command, stopped_service, recovery_summary
 
     def directories(parent, pattern):
         try:
@@ -855,9 +883,16 @@ def snapshots(store, all_projects, identity):
                 if state['id'] != root.name:
                     continue
                 display = child_display(project, state)
+                marker = root/'host-service.json'
+                if state['status'] in ('ready', 'running', 'waiting', 'initializing', 'paused') and stopped_service(marker, snapshot):
+                    display = dict(state, status='interrupted')
                 row = workflow_summary(display, project.name, snapshot)
-                if display is not state:
+                if display is not state and display.get('resume'):
                     row.update(resume=display['resume'])
+                if not row['running']:
+                    command = next_command(display, row['state'], marker.exists(), root)
+                    if command:
+                        row.update(nextCommand=command, summary=recovery_summary(command))
                 rows.append(row)
                 if len(rows) > 1024:
                     raise SystemExit('cx: too many workflows to display')
@@ -901,7 +936,11 @@ def child_display(store, state):
     identity = state.get('batchId')
     if (identity and state.get('status') in ('ready', 'running', 'waiting', 'initializing')
             and not scheduler_alive(store, identity)):
+        if state.get('active') or state.get('consumer') or (state.get('github') or {}).get('intent'):
+            return dict(state, status='needs-recovery')
         return dict(state, status='stopped', resume=resume_command(identity))
+    if identity and state.get('status') == 'interrupted' and not state.get('idleStop'):
+        return dict(state, status='needs-recovery')
     if identity and state.get('status') in ('ready', 'waiting', 'interrupted') and not state.get('consumer'):
         return dict(state, resume=resume_command(identity))
     return state
@@ -972,7 +1011,7 @@ def batch_identity(store, value):
 
 
 def batch_snapshot(store, identity):
-    from cx_workflows import display_text, workflow_summary
+    from cx_workflows import display_text, workflow_summary, next_command, recovery_summary
 
     def record(directory, key):
         if not UUID.fullmatch(key) or directory.resolve() != directory.absolute():
@@ -994,6 +1033,7 @@ def batch_snapshot(store, identity):
     if not 2 <= len(batch['plan']) <= 20:
         raise ValueError('Invalid batch plan')
     rows = []
+    recovery = None
     stopped = batch['status'] in ('running', 'posting', 'planned') and not batch.get('dryRun') and not scheduler_alive(store, identity)
     for item in batch['plan']:
         child = item.get('workflowId')
@@ -1014,6 +1054,10 @@ def batch_snapshot(store, identity):
                     sha = display_text(report['mergeSha'], 64)
                 if report.get('decisionsNeeded'):
                     question = display_text(report['decisionsNeeded'][0], 240)
+                display = child_display(store, state)
+                if display['status'] == 'needs-recovery':
+                    outcome = 'needs-recovery'
+                    recovery = recovery or next_command(display, outcome, root=root/child)
                 summary = workflow_summary(state, root.parent.name)
                 counts = totals(list(summary.get('measurements', {}).values()))
                 counts['rounds'] = (state.get('preset') or {}).get('rounds', 0)
@@ -1035,7 +1079,9 @@ def batch_snapshot(store, identity):
         rows.append(dict(mergeSha=sha, question=question, issue=number, workflowId=child, outcome=outcome,
                          reason=display_text(reason, 240), **counts))
     snapshot = dict(id=identity, status=display_text(batch['status'], 32), issues=rows, totals=totals(rows))
-    if stopped:
+    if recovery:
+        snapshot.update(status='needs-recovery', nextCommand=recovery, summary=recovery_summary(recovery))
+    elif stopped:
         snapshot.update(status='stopped', resume=resume_command(identity))
     total = snapshot['totals']
     total['tokens'] = total['input'] + total['output'] if None not in (total['input'], total['output']) else None
@@ -1050,7 +1096,9 @@ def batch_lines(snapshot):
                         for key in ('rounds', 'tokens', 'input', 'output', 'cached', 'wallMs'))
 
     lines = ['Batch ' + snapshot['id'] + ' ' + snapshot['status'], 'Total ' + metrics(snapshot['totals'])]
-    if 'resume' in snapshot:
+    if 'nextCommand' in snapshot:
+        lines[1:1] = [snapshot['summary'], snapshot['nextCommand']]
+    elif 'resume' in snapshot:
         lines.insert(1, snapshot['resume'])
     if 'budget' in snapshot:
         lines.append(f"Token budget {snapshot['budget']}" + (' reached' if snapshot['budgetReached'] else ''))

@@ -31,7 +31,7 @@ import cx_handoff as handoff
 import cx_open_session as sessions
 from cx_conversation import Busy, ConversationFile, DRIVERS, DriverError, RpcRefused, end_container, launches, local_workflows, match_launch, process_start, redact, shorten, terminals
 from cx_discord_net import DiscordError, Fatal, RateLimited, Uncertain
-from cx_workflows import UUID, displayed_claims, native_claim, private, projected_sessions, read_all_projections
+from cx_workflows import UUID, recovery_summary, displayed_claims, native_claim, private, projected_sessions, read_all_projections
 
 EPHEMERAL, SILENT, NO_PREVIEW = 1 << 6, 1 << 12, 1 << 2
 CATEGORY = '🤖 CX'
@@ -469,6 +469,8 @@ def workflow_words(item):
                  blocked='Stopped. It needs your decision', stale='No news from this workflow. Check it on your computer')
     fixed['waiting-for-user'] = 'It needs your decision'
     fixed['needs-recovery'] = 'Interrupted. Check it on your computer before you continue'
+    if item.get('nextCommand'):
+        return f"{recovery_summary(item['nextCommand'])} `{item['nextCommand']}`"
     if state == 'interrupted':
         return f"Interrupted. Inspect `cx workflows status {item['shortId']}` on your computer before recovery."
     if state in fixed:
@@ -601,6 +603,7 @@ class Talk:
         self.delivering = self.finishing = 0
         self.returning = False
         self.shared = False
+        self.last_card = self.after_reply = None
         self.tasks = [asyncio.create_task(self._inputs()), asyncio.create_task(self._events())]
 
     @property
@@ -634,6 +637,56 @@ class Talk:
     @property
     def joined(self):
         return bool(getattr(self.driver, 'joined', False))
+
+    def model_stamp(self, settings):
+        return digest(self.channel, self.record['id'], self.record['account'], settings)
+
+    def save_model(self, settings):
+        choices, model, effort = settings
+        resolved = choices.get(model, {}).get('resolved', model)
+        self.handoff().remember_model(resolved, effort)
+        if self.record['agent'] == 'claude' and self.driver.active and not self.joined:
+            # A reply already in flight can still record the old model.
+            self.after_reply = resolved, effort
+
+    async def model_card(self, act, settings, page=0, confirmed=False):
+        choices, model, effort = settings
+        selected = choices.get(model, {})
+        stamp = self.model_stamp(settings)
+        name = selected.get('label') or model or 'Unknown'
+        if selected.get('resolved', name) != name:
+            name += ' (' + selected['resolved'] + ')'
+        title = '✅ Accepted for the next turn' if confirmed else 'Current settings'
+        levels = selected.get('levels', [])
+        level = effort or ('Default' if levels else '—')
+        content = f'**{title}**\nModel · {text.escape(name)}\nEffort · {text.escape(level)}'
+        if confirmed and getattr(self.driver, 'switch_warning', False):
+            content += '\nThe next reply will take longer and use more tokens.'
+        pages = (max(len(choices), len(levels)) + 24) // 25
+        if page >= pages:
+            raise DriverError('This page is no longer available. Reopen /model.')
+        rows = []
+        for key, title, items, current in [('choose', 'Model', list(choices), model), ('effort', 'Effort', levels, effort)]:
+            start = page * 25 if len(items) > 25 else 0
+            options = []
+            for index, item in enumerate(items[start:start+25], start):
+                label = choices[item]['label'] if key == 'choose' else item
+                options.append(dict(option(label, str(index), item if label != item else ''), default=item == current))
+            if options:
+                rows.append(select(f'model:{key}:{stamp}', title, options))
+        if pages > 1:
+            rows.append(row(*(button(title, f'model:{target}:{stamp}') for target, title in
+                              [(page-1, 'Previous'), (page+1, 'Next')] if 0 <= target < pages)))
+        self.last_card = act, choices, time.monotonic()
+        await act.reply(content, rows)
+
+    async def refresh_model_card(self, driver):
+        async with self.opening:
+            if self.driver is driver and self.last_card and self.bot.computer_access(self.channel, self.record):
+                act, choices, opened = self.last_card
+                if time.monotonic() - opened < 840:
+                    await self.model_card(act, driver.current_settings(choices))
+                    self.last_card = act, choices, opened
 
     async def join(self):
         record = self.record
@@ -754,6 +807,13 @@ class Talk:
                         await self.say('⚠️ Missing on the phone: ' + text.escape(redact(', '.join(missing), self.bot.secrets)))
                     if shared:
                         await self.say('SSH stays on your computer. For login or manual interaction use Ctrl-] r there, then Ctrl-] c.', silent=True)
+                elif state and state.choice():
+                    # A Discord-only restart has no terminal resources or policy to import.
+                    pairs = await asyncio.to_thread(state.resume_flags, [], model_only=True)
+                    if driver.agent == 'codex':
+                        driver.policy['model'] = dict(pairs)['--model']
+                        pairs = [pair for pair in pairs if pair[0] != '--model']
+                    driver.options = handoff.native_args(pairs)
                 # The launcher keeps the lock too, in case the bot is killed.
                 await driver.start(keep=[self.lock.fd])
                 if state and state.data:
@@ -1181,6 +1241,20 @@ class Talk:
     # Output from the assistant
 
     async def _emit(self, kind, data):
+        if kind == 'settings':
+            if self.driver and self.joined:
+                with contextlib.suppress(OSError, ValueError):
+                    level = data['effort']
+                    if level is None and self.last_card:
+                        level = self.last_card[1].get(data['model'], {}).get('default')
+                    self.handoff().remember_model(data['model'], level)
+                if self.last_card and not self.opening.locked():
+                    self.bot.spawn(self.refresh_model_card(self.driver))
+            return
+        if kind == 'done' and self.after_reply:
+            with contextlib.suppress(OSError, ValueError):
+                self.handoff().remember_model(*self.after_reply)
+            self.after_reply = None
         if kind == 'done':
             # Saved at once: posts can wait for Discord, but this turn is over.
             sent = [identity for identity, entry in self.pending.items() if entry['state'] == 'sent']
@@ -2035,6 +2109,7 @@ class Bot:
             dict(name='open', description='Open a conversation in its own channel',
                  options=[dict(words, name='conversation', description='Search by title or project', required=True, autocomplete=True)]),
             dict(name='rename', description='Rename this conversation', options=[dict(words, name='title', description='The new title', required=True, max_length=200)]),
+            dict(name='model', description='View or change this conversation’s model and reasoning effort'),
             dict(name='stop', description='Stop what the assistant is doing in this channel'),
             dict(name='close', description='Remove this channel. The conversation stays in the menu'),
             dict(name='archive', description='Archive this conversation and remove its channel'),
@@ -3175,6 +3250,8 @@ class Bot:
             await act.reply(self.summary())
         elif record is None:
             await act.reply('Use this command in the channel of a conversation.')
+        elif name == 'model':
+            await self.on_model(act, '')
         elif name == 'rename':
             await self.on_rename(act, act.channel, str(act.options()['title']))
         elif name == 'stop':
@@ -3193,6 +3270,62 @@ class Bot:
             await act.reply('✅ Done.' if found['rows'] else 'There are no messages yet.')
         elif name == 'workflow':
             await self.start_workflow(act, record, int(act.options()['issue']))
+
+    async def on_model(self, act, value):
+        talk = self.talks.get(act.channel)
+        if not talk or not talk.record.get('id'):
+            raise DriverError('Use /model in an existing conversation.')
+        if value:
+            await act.acknowledge()
+            act.deferred = True  # PATCH the original private card after the assistant answers.
+        else:
+            await act.defer()
+        async with talk.switching:
+            record = talk.record
+            if talk.returning or not self.computer_access(act.channel, record):
+                raise DriverError('Model settings are unavailable for this conversation.')
+            try:
+                await talk.ensure()
+            except Busy:
+                raise DriverError('CX cannot safely change settings in this terminal, so use /model on the computer.') from None
+            async with talk.opening:
+                driver = talk.driver
+                if not driver or driver.closing:
+                    raise DriverError('The conversation closed. Reopen /model.')
+                if talk.joined:
+                    await driver.verify()
+                try:
+                    settings = await driver.model_settings()
+                    page = 0
+                    confirmed = False
+                    if value:
+                        action, _, stamp = value.partition(':')
+                        if stamp != talk.model_stamp(settings):
+                            raise DriverError('Settings changed. Reopen /model for the latest choices.')
+                        choices, model, effort = settings
+                        if action.isdecimal():
+                            page = int(action)
+                        else:
+                            selected = act.values()
+                            if len(selected) != 1 or not selected[0].isdecimal():
+                                raise DriverError('Select one of the available options.')
+                            index = int(selected[0])
+                            if action == 'choose':
+                                model = list(choices)[index]
+                                effort = None
+                            elif action == 'effort':
+                                effort = choices[model]['levels'][index]
+                            else:
+                                raise DriverError('Unknown setting. Reopen /model.')
+                            settings = await driver.change_model(choices, model, effort)
+                            talk.save_model(settings)
+                            confirmed = True
+                    driver.last_used = time.monotonic()
+                    await talk.model_card(act, settings, page, confirmed)
+                except (IndexError, KeyError, TypeError, AttributeError):
+                    raise DriverError('The assistant did not provide a matching choice. Reopen /model.') from None
+                except TimeoutError:
+                    raise DriverError('No confirmation from the assistant. Check /model before trying again.') from None
 
     def summary(self):
         lines = [f'{MARK[talk.state()]} <#{channel}>' + (f' · started <t:{int(talk.started)}:R>' if talk.started else '')
@@ -4035,7 +4168,7 @@ class Bot:
         for item in items:
             card = cards.get(item['id'])
             if card is None:
-                if not item.get('running') and item.get('state') != 'interrupted':
+                if not item.get('running') and item.get('state') != 'interrupted' and not item.get('nextCommand'):
                     continue
                 card = cards[item['id']] = dict(channel=None, message=None)
             if card.get('ended') and not item.get('running'):
@@ -4048,7 +4181,7 @@ class Bot:
     async def draw_workflow(self, item, card):
         state = item['state']
         finished = state in ('completed', 'cancelled', 'failed')
-        stuck = state in ('interrupted', 'needs-recovery', 'blocked', 'waiting-for-user', 'paused', 'stale')
+        stuck = bool(item.get('nextCommand')) or state in ('interrupted', 'needs-recovery', 'blocked', 'waiting-for-user', 'paused', 'stale')
         color, mark = (GREEN, '✅') if state == 'completed' else (RED, '❌') if state == 'failed' else (GREY, '⏹️') if state == 'cancelled' else (AMBER, '⚠️') if stuck else (BLUE, '🤖')
         report = item.get('issueReport') or {}
         named = re.fullmatch(r'issue-([0-9]+)', item['task'])
@@ -4064,7 +4197,7 @@ class Bot:
         body = '\n'.join(lines)
         seconds = item.get('elapsedSeconds') or 0
         if item.get('running'):  # Keep one start time, so that it does not jump by a second.
-            if card.get('told') == 'interrupted':
+            if card.get('told') in ('interrupted', 'needs-recovery', 'stopped'):
                 card.pop('told')
             card.setdefault('since', int(time.time() - seconds))
         else:
@@ -4078,7 +4211,7 @@ class Bot:
             origin = await self.origin(item['path'])
             fields.append(dict(name='Pull request', value=f'[#{item["pr"]}]({origin}/pull/{item["pr"]})' if origin else f'#{item["pr"]}', inline=True))
         embed = dict(title=text.plain(f'{mark} {task}', 250), description=body[:3000], color=color, fields=fields, footer=dict(text='Workflow ' + item['shortId']))
-        controls = [] if finished or state == 'interrupted' else [row(*([button('Resume', 'flow:resume:' + item['id'], 1)] if state == 'paused' else [button('Pause', 'flow:pause:' + item['id'])]),
+        controls = [] if finished or item.get('nextCommand') or state == 'interrupted' else [row(*([button('Resume', 'flow:resume:' + item['id'], 1)] if state == 'paused' else [button('Pause', 'flow:pause:' + item['id'])]),
                                             button('Cancel', 'flow:cancel:' + item['id'], 4))]
         if card.get('message') and await self.edit(card['channel'], card['message'], '', controls, [embed]) is None:
             card['message'] = None

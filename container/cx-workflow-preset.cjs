@@ -23,7 +23,12 @@ function validateSetting(source, key, value) {
   let ok = false;
   if (Object.hasOwn(choices, key)) ok = choices[key].includes(value);
   if (switches.includes(key)) ok = typeof value === 'boolean';
-  if (key === 'maxRounds' || key === 'maxParallel' && ['host', 'project'].includes(source)) ok = Number.isSafeInteger(value) && value > 0 && value <= 20;
+  if (key === 'maxRounds') {
+    if (!Number.isInteger(value) || value < 1 || value > 25)
+      throw Error('maxRounds must be an integer from 1 through 25');
+    return;
+  }
+  if (key === 'maxParallel' && ['host', 'project'].includes(source)) ok = Number.isSafeInteger(value) && value > 0 && value <= 20;
   if (key === 'stallSeconds' && source !== 'issue') ok = Number.isSafeInteger(value) && value >= 60 && value <= 604800;
   if (key === 'branch') ok = validText(value);
   if (key === 'requiredChecks') ok = ['owner','project','host'].includes(source) &&
@@ -61,7 +66,7 @@ function resolvePreset({repository, issue, title, base, baseBranch, platform,
     validText(name) && !requiredChecks.some(rule=>(rule.context || rule) === name)))];
   if (!offline && inferChecks && requiredChecks.length)
     ciChecks = inferChecks(requiredChecks.map(check=>typeof check==='string'?{context:check}:check));
-  const defaults = {cli: platform, dispatch: 'native', cleanup: 'on-success', maxRounds: 5, stopAt: 'complete',
+  const defaults = {cli: platform, dispatch: 'native', cleanup: 'on-success', maxRounds: 10, stopAt: 'complete',
     dryRun: false, closeIssue: true, docs, report: 'full', branch: prefix + issue + '-' + slug,
     checks: offline ? [{name: 'offline', argv: ['cx-env', 'run', '--', 'bash', 'scripts/offline-checks.sh', 'all']}] : ciChecks};
   const settings = {}, sources = {}, checks = new Map(), restrictions = new Map(), paths = new Map();

@@ -298,6 +298,7 @@ and use `srun` or your site's method. See
 | Symptom | What to do |
 |---|---|
 | The status is `blocked` or `waiting-for-user` | The workflow needs your decision. Read the reason in the details in Sessions, or with `cx workflows status ID /path/to/project` |
+| A reboot interrupted planning, dispatch, work or review | Check `cx workflows status ID`, files, workers and GitHub writes. Follow [recovery](WORKFLOWS.md#recover-an-interrupted-issue) on the same ID. Use `--abandon-native` only for an unresolved worker after it stopped. If ownership is uncertain, stop and reconcile it first |
 | The status is `needs-recovery` | Do not start the work again. Check what was done, then follow [Issue Workflows](WORKFLOWS.md) |
 | `No workflow … in this project's registry` | Use the full ID, and run the command from the project where the workflow started. If a conversation started it, use `cx-workflow` in a session of that project |
 | Docker refused service startup | Check the short redacted error in the conversation, `ID.service.log` in the workflow registry or `handoff.json` in the workflow directory. Check Docker, `cx workflows status ID` and any remote writes before [recovery](WORKFLOWS.md#stop-and-continue). Never start a second consumer |

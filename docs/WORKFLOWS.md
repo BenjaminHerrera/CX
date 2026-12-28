@@ -347,7 +347,7 @@ Two questions need more than an answer:
 | Option | Effect |
 |---|---|
 | `--check 'NAME=COMMAND'` | Add a local test. Repeatable |
-| `--max-rounds N` | Allow 1 to 20 implementation rounds. The default is 5 |
+| `--max-rounds N` | Allow 1 to 25 correction rounds after initial implementation. New issues default to 10 |
 | `--keep-sessions` | Keep the conversations and the worktree after success |
 | `--owner JSON` | Set anything else, such as `'{"closeIssue":false}'` |
 
@@ -423,6 +423,13 @@ cx workflows issues --resume BATCH_ID --authorize --background
 CX stops, because repeating the step could change files or GitHub twice. Your
 files, commits and PR are kept.
 
+After a reboot, use the original workflow ID. A Codex or Claude Code coordinator
+can dispatch again after recovery, even if its last turn was interrupted.
+You keep the findings, decisions and rounds already used. No `--restart` or
+cherry-pick is needed. Sessions, Discord and the `nextCommand` field in
+`cx workflows status ID` show the next command for an interrupted issue.
+For a batch, recover the interrupted child by its own ID before resuming the batch.
+
 1. **Look.** Read `error` in `cx workflows status ID`. Check on GitHub whether
    the comment, push or merge it names happened.
 2. **Recover.** Run `cx workflows recover ID --reconciled`. The option confirms
@@ -430,6 +437,11 @@ files, commits and PR are kept.
    from GitHub and returns to the review. It never repeats the interrupted step.
 3. **Continue.** A single issue continues by itself, unless it was paused. For
    an issue in a batch, [resume the batch](#stop-and-continue).
+
+If a container stops while opening a conversation, CX protects conversations
+that could belong to that startup until recovery. You can still use conversations
+that CX can verify were created after the stop. If Docker has already removed
+the container, CX uses the first confirmed absence as the cutoff.
 
 If CX refuses, the message tells you why. The
 [recovery rules](WORKFLOWS-REFERENCE.md#recovery-rules) explain every case.
@@ -441,7 +453,7 @@ If CX refuses, the message tells you why. The
 | `usage limit` | Wait for the reset, then recover |
 | `authentication failed` | Sign in with `cx --agent CLI --account NAME --login`, then recover |
 | `No Git author identity` | [Set name and email](#before-you-start), then recover |
-| `GitHub write outcome unresolved` | GitHub does not show the result. Do this push, merge or closing yourself, then recover |
+| `GitHub write outcome unresolved` | Check the outcome on GitHub before recovery. Never repeat an uncertain write |
 | `Applicable instructions changed` | `AGENTS.md` or `CLAUDE.md` in your checkout changed. Restore it, or start over |
 | `container missing` | The container was deleted. Check stopped workers and GitHub writes. For `waiting` or `needs-recovery`, run `cx workflows recover ID --reconciled --container-gone` to cancel. For other active states use `cx-workflow cancel ID` inside CX |
 
@@ -452,8 +464,10 @@ If CX refuses, the message tells you why. The
 Only you can decide this. Look at the files and commits first, then run
 `cx workflows recover ID --reconciled --abandon-native`. CX keeps the worker's
 commits and files, counts the round as used and lets the coordinator review what
-is there. For an issue in a stopped batch, CX can refuse because it cannot prove
-that the worker is gone. Restart your computer, then run the command again.
+is there. CX first checks that the earlier worker has stopped. For a stopped
+batch, CX checks the specific container that ran the issue. You can recover
+after a container stop or crash without rebooting. If Docker cannot confirm
+the container's identity or that it stopped, CX refuses recovery.
 
 ### Start Over or Take Over
 
@@ -497,7 +511,7 @@ If a cancelled workflow still shows `needs-recovery`, recover it once.
 | One run, before it pauses | 12 hours |
 | One implementation turn / one review turn | 15 minutes / 10 minutes |
 | One local test | 30 minutes |
-| Implementation rounds | 5 |
+| Correction rounds | 10 for new issues, 3 for manual briefs |
 | Updates of a PR after the default branch moved | 10 |
 | Notice when nothing moves | After 15 minutes |
 

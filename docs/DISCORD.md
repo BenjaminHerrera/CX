@@ -189,6 +189,7 @@ its work.
 |---|---|
 | `/new`, `/open` | Start or find a conversation |
 | `/rename TITLE` | Rename it in Discord and CX |
+| `/model` | View or change the model and reasoning effort for this conversation |
 | `/stop` | Stop the current work |
 | `/history` | Show the last messages again |
 | `/pin` | Keep the channel, or let it expire again |
@@ -196,6 +197,24 @@ its work.
 | `/archive` | Archive the conversation and remove the channel |
 | `/workflow ISSUE` | Start an [issue workflow](WORKFLOWS.md) |
 | `/status`, `/refresh` | Show running work or refresh the menu |
+
+In an existing conversation, use `/model` to see the current settings. Choose
+a model from the active account, then pick an effort level if the model offers
+one. Each selection takes effect on the next turn. The same private message
+shows what the assistant accepted or why it refused. A reply already in
+progress continues. Reopen `/model` to refresh the choices after a change on
+your computer.
+
+CX remembers accepted choices for this conversation across idle shutdowns,
+bot restarts and switches between devices. Account defaults stay the same.
+An open Codex terminal can share changes during a reply. In an open Claude
+Code terminal, wait for the reply to finish and close any dialogs first.
+CX uses the terminal's session-only pickers, so you may see fewer models.
+It temporarily stashes a draft while using the pickers. If Claude asks to
+reread the conversation for the selected model, CX confirms the switch and
+warns you that the next reply will take longer and use more tokens. CX cancels
+unexpected questions. If CX cannot verify the terminal or its controls, make
+the change on the computer.
 
 The channel description shows the title, the project folder, the computer, the
 assistant with its account, the conversation ID and the command to continue the
@@ -402,8 +421,8 @@ settings from the selected account's `NAME.config.toml` and applies your
 launch options over them. The computer still uses the profile name. If CX
 cannot read the profile or preserve a restriction, continue on the computer.
 
-A setting changed only in the interface, an unrecorded Claude effort choice or
-a one-time approval cannot be recovered from those records. Recorded settings
+CX remembers effort selected with Discord’s `/model`. It cannot recover an
+unrecorded choice made only in the terminal or a one-time approval. Recorded settings
 cannot lift explicit launch restrictions. CX identifies missing added folders
 and files by name when possible. It lists options it cannot carry without
 showing their values. When an omitted option could restrict the assistant,

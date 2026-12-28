@@ -7,6 +7,7 @@ import time
 import unicodedata
 
 import cx_discord_questions as plugin
+from cx_handoff import CLAUDE_VERSION, Handoff, claude_model
 
 
 DELIVERY_TIMEOUT = 10
@@ -97,6 +98,173 @@ def cells(line):
                for char in line)
 
 
+def model_picker(lines, order=None):
+    """Read only a complete, numbered session-only picker, below its heading."""
+    rows, selected, current = {}, None, None
+    if order is None:
+        order = []
+    for line in lines[lines.index('Select model')+1:]:
+        match = re.match(r'^(❯\s*)?(\d+)\.\s+(.+?)\s{2,}(.+)$', line)
+        if not match:
+            continue
+        label, description = match[3].removesuffix(' ✔'), match[4]
+        if int(match[2]) != len(order)+1 or label in order:
+            raise Changed()
+        order.append(label)  # Unknown rows still take one arrow key.
+        if match[1]:
+            if selected:
+                raise Changed()
+            selected = label
+        if match[3].endswith(' ✔'):
+            if current:
+                raise Changed()
+            current = label
+        # Subscription rows include the version in the label. API-key
+        # rows put it in the description, sometimes inside the default hint.
+        name = description.partition(' · ')[0]
+        default = re.fullmatch(r'Use the default model \(currently (.+)\)', name)
+        if default:
+            name = default[1]
+        elif CLAUDE_VERSION.fullmatch(label):
+            name = label
+        model = claude_model(name)
+        if not model.startswith('claude-'):
+            continue
+        try:
+            Handoff.validate_choice(dict(model=model))
+        except ValueError:
+            continue
+        rows[label] = name
+    if current not in rows or not selected or '↑/↓ to navigate' not in lines[-1]:
+        raise Changed()
+    effort = re.search(r'([A-Za-z]+) effort .*←/→ to adjust', lines[-2])
+    return rows, current, selected, effort[1].lower() if effort else None
+
+
+def effort_picker(lines):
+    if 'Effort' not in lines or '←/→ to adjust' not in lines[-1]:
+        raise Changed()
+    # A hint such as "The default effort for this model" can follow the slider.
+    slider = lines[len(lines) - lines[::-1].index('Effort'):-1]
+    bars = [index for index, line in enumerate(slider[:-1]) if line.count('▲') == 1 and '─' in line]
+    if len(bars) != 1:
+        raise Changed()
+    bar, labels = slider[bars[0]:bars[0]+2]
+    options = list(re.finditer('[a-z]+', labels.partition('tab to toggle')[0]))
+    levels = [match[0] for match in options]
+    current = [match[0] for match in options if match.start() <= bar.index('▲') < match.end()]
+    if len(current) != 1 or len(set(levels)) != len(levels):
+        raise Changed()
+    return levels, current[0]
+
+
+class Picker:
+    """Claude Code 2.1.358. Never send Enter in a settings picker."""
+    def __init__(self, request, draft):
+        self.request, self.draft = request, draft
+        self.command, self.step = '/model', 'empty'
+        self.expected = None
+        self.committed = False
+        self.result = dict(models={}, levels=[])
+
+    def key(self, screen, frame, stash):
+        lines = [line.strip().replace('\xa0', ' ') for line in screen.display if line.strip()]
+        if self.step == 'empty':
+            if not frame or frame[0] or frame[1] != bool(self.draft):
+                raise Changed()
+            self.step = 'typed'
+            return self.command.encode()
+        if self.step == 'cancelled':
+            return
+        if self.step == 'typed':
+            if not frame or frame[0] != self.command or not any(
+                    line.startswith('❯ ' + self.command + ' ') for line in lines):
+                raise Changed()
+            self.step = 'picker'
+            return b'\r'
+        if self.step == 'picker':
+            if frame or not lines or 's to use this session only' not in lines[-1] or 'esc to cancel' not in lines[-1]:
+                raise Changed()
+            if self.command == '/model':
+                items = []
+                models, current, selected, level = model_picker(lines, items)
+                if self.expected is None:
+                    if selected != current:
+                        raise Changed()
+                    self.order = items
+                    self.result.update(models=models, model=current, effort=level)
+                    if self.request and (self.request['current'] != current or self.request['models'] != models
+                                         or self.request['level'] != level):
+                        raise Changed()
+                elif (models != self.result['models'] or items != self.order
+                      or current != self.result['model'] or selected != self.expected):
+                    raise Changed()
+                target = self.request.get('model')
+                before, after = b'\x1b[A', b'\x1b[B'
+                self.result['effort'] = level
+            else:
+                items, selected = effort_picker(lines)
+                if selected != (self.expected or self.result['effort']):
+                    raise Changed()
+                self.result['levels'] = items
+                target = self.request.get('effort')
+                before, after = b'\x1b[D', b'\x1b[C'
+            if target and target != selected:
+                direction = 1 if items.index(target) > items.index(selected) else -1
+                self.expected = items[items.index(selected)+direction]
+                return after if direction > 0 else before
+            self.step = 'returned'
+            if target:
+                self.result[self.command[1:]] = target
+                self.committed = True
+                return b's'
+            return b'\x1b'
+        target = self.request.get(self.command[1:])
+        if self.step == 'returned' and target and not frame:
+            # After s, a cached conversation can require a second decision.
+            # Match the whole dialog, including the selected row and model.
+            if self.command == '/model' and 'Switch model?' in lines:
+                name = self.result['models'][target]
+                heading = len(lines) - 1 - lines[::-1].index('Switch model?')
+                dialog = ' '.join(lines[heading:])
+                if dialog == ('Switch model? Your next response will be slower and use more tokens '
+                              'This conversation is cached for the current model. '
+                              f'Switching to {name} means the full history gets re-read. '
+                              f'❯ 1. Yes, switch to {name} 2. No, go back enter to confirm · esc to cancel'):
+                    self.result['switch_warning'] = True
+                    self.step = 'confirmed'
+                    return b'\r'
+            # A missing composer alone can also mean an incomplete redraw.
+            # Never claim a cancellation unless a dialog was visible.
+            if not lines or ('esc to cancel' not in lines[-1].lower()
+                             and not any(line.endswith('?') for line in lines[-8:])):
+                raise Changed()
+            self.step = 'dismissed'
+            return b'\x1b'
+        if not frame or frame[0] != self.draft or frame[1]:
+            raise Changed()
+        if self.step == 'dismissed':
+            return
+        if target:
+            # Only the fresh output immediately above the composer can confirm.
+            top = [i for i, line in enumerate(lines) if RULE.fullmatch(line)][-2]
+            last = ' '.join(lines[:top]).rsplit('❯ ' + self.command, 1)
+            if self.command == '/model':
+                name = self.result['models'][target]
+                if target == 'Default (recommended)':
+                    name += ' (default)'
+                expected = 'Set model to ' + name + ' for this session only'
+            else:
+                expected = 'Set effort level to ' + target + ' (this session only)'
+            if len(last) != 2 or not last[1].lstrip(' ⎿').startswith(expected):
+                raise Changed()
+        if self.command == '/model' and self.result['effort']:
+            self.command, self.step, self.expected = '/effort', 'empty', None
+            if self.draft:
+                return stash
+            return self.key(screen, frame, stash)
+
+
 class Delivery:
     """Advance on the supervisor thread. Never share pending input between PTYs."""
     def __init__(self):
@@ -164,18 +332,28 @@ class Delivery:
             path.unlink()
             bridge.deliver_terminal(bridge.local, b'\x1b')
             return
-        if bridge.menu.opened or bridge.help.opened:
-            return
         screen = bridge.terminal.display.pane(bridge.local).screen
-        frame = composer(screen)
-        if not frame or (frame[0] and frame[1]):
-            path.with_suffix('.waiting').touch(mode=0o600)
+        frame = None if bridge.menu.opened or bridge.help.opened else composer(screen)
+        self.picker = None
+        if 'picker' in request:
+            if not frame or frame[1] or (frame[0] and screen.cursor.x == 2):
+                # A settings change must not wait behind a dialog and then
+                # silently take effect when the user closes it.
+                with plugin.update(self.root, timeout=0) as state:
+                    self.checked(state)
+                    path.unlink()
+                    state['picker'] = dict(client=request['client'])
+                return
+            self.picker = Picker(request['picker'], frame[0])
+        elif not frame or (frame[0] and frame[1]):
+            if not bridge.menu.opened and not bridge.help.opened:
+                path.with_suffix('.waiting').touch(mode=0o600)
             return
         draft, stashed = frame[:2]
         text = request['text']
         if command(text):
             raise ValueError('Command')
-        key = shortcut(home, request['account'])
+        self.stash_key = key = shortcut(home, request['account'])
         self.parts = [f'/cx-questions/{name}' for name in request['images']]
         if text:
             # A backslash before Enter would start a new line.
@@ -223,6 +401,30 @@ class Delivery:
         rest = match and draft[match.end():].strip()
         return bool(rest) and (plain(rest) == plain(text) or bool(re.fullmatch(r'\[Pasted text #\d+[^\]]*\]', rest)))
 
+    def pick(self, bridge, screen, frame, now):
+        # Keep the lease and turn checks on every frame, even after a key.
+        with plugin.update(self.root, timeout=0) as state:
+            self.checked(state)
+            try:
+                key = self.picker.key(screen, frame, self.stash_key)
+            except (Changed, ValueError, IndexError, KeyError):
+                key = b'\x1b' if self.picker.step in ('typed', 'picker') else None
+                self.picker.step = 'cancelled'
+            if not key:
+                reply = dict(client=self.request['client'])
+                if self.picker.step == 'dismissed':
+                    reply['dismissed'] = True
+                elif self.picker.step == 'cancelled':
+                    reply['uncertain'] = self.picker.committed
+                else:
+                    reply['result'] = self.picker.result
+                state['picker'] = reply
+        if key:
+            self.due = now + .4
+            bridge.deliver_terminal(self.owner, key)
+        if not key:
+            self.release(bridge)
+
     def advance(self, bridge, now):
         if now >= self.deadline:
             self.release(bridge)
@@ -232,6 +434,12 @@ class Delivery:
         self.due = now + .05
         screen = bridge.terminal.display.pane(self.owner).screen
         frame = composer(screen)
+        if self.picker:
+            try:
+                self.pick(bridge, screen, frame, now)
+            except plugin.Busy:
+                pass  # Lock unavailable before the next key.
+            return
         if not self.submitted and not frame:
             footer = ' '.join([line for line in screen.display if line.strip()][-3:]).lower()
             if any(word in footer for word in ('esc to cancel', 'enter to confirm', 'esc to interrupt')):
