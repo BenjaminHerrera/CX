@@ -2886,7 +2886,8 @@ class Bot:
         for attempt in range(9):
             if workflow and workflow['active']:
                 break
-            claim = False if deletion and workflow else native_claim(self.data_home, agent, identity)
+            environment = self.environment.get('CX_ENV_HOME') or Path(self.environment.get('HOME') or Path.home())/'.local/share/cx/environments'
+            claim = False if deletion and workflow else await asyncio.to_thread(native_claim, self.data_home, agent, identity, environment)
             if claim is False:
                 return found
             if claim:

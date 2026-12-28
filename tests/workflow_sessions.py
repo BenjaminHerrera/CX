@@ -27,6 +27,14 @@ B = '22222222-2222-4222-8222-222222222222'
 C = '33333333-3333-4333-8333-333333333333'
 
 
+def ssh_mounts(registry):
+    ssh = Path(registry).parent/('ssh-'+'a'*32)
+    ssh.mkdir(mode=0o700)
+    for name in ('bridge', 'files'):
+        (ssh/name).mkdir(mode=0o500)
+    return ssh
+
+
 class WorkflowTests(unittest.TestCase):
     def test_workflow_views(self):
         import pty
@@ -564,8 +572,10 @@ os.read(0, 1)
 
     def test_stopped_service_reads_and_cleanup(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, CX_WORKFLOW_HOST_STORE=directory):
+            directory = str(Path(directory)/'registry')
+            Path(directory).mkdir()
             self.registry(directory)
-            root = Path(directory)/'workflows'/B
+            root = Path(directory).parent/'workflows'/B
             root.mkdir(parents=True)
             state, events = root/'state.json', root/'events.jsonl'
             state.write_text(json.dumps(dict(id=B, status='cancelled')))
@@ -583,9 +593,19 @@ os.read(0, 1)
                             host.control(directory, operation, B)
             cid = 'b'*64
             inspect = SimpleNamespace(returncode=0, stdout=stopped.stdout+' '+cid)
+            ssh = ssh_mounts(directory)
+            (ssh/'files').rmdir()
+            (ssh/'files').symlink_to(root)
+            with patch.object(host.subprocess, 'run', return_value=inspect) as run, self.assertRaisesRegex(ValueError, 'Unsafe'):
+                host.control(directory, 'cleanup', B)
+            self.assertEqual(run.call_count, 1)
+            (ssh/'files').unlink()
+            (ssh/'files').mkdir(mode=0o500)
             with patch.object(host.subprocess, 'run', side_effect=[inspect, SimpleNamespace(returncode=0)]) as run:
                 host.control(directory, 'cleanup', B)
                 self.assertEqual(run.call_args.args[0], ['docker', 'rm', cid])
+            self.assertFalse(ssh.exists())
+            ssh_mounts(directory)
             self.assertTrue(state.exists() and events.exists())
             with patch.object(host.subprocess, 'run', side_effect=[inspect, SimpleNamespace(returncode=0)]) as run:
                 host.cleanup_after_exit(directory, B)
@@ -598,6 +618,7 @@ os.read(0, 1)
                 self.assertEqual(run.call_count, 2)
                 self.assertEqual(run.call_args.args[0], ['docker', 'rm', cid])
                 self.assertEqual(json.loads(events.read_text().splitlines()[-1])['outcome'], 'removed')
+                self.assertFalse(ssh.exists())
             for github in [{'intent': {'kind': 'push'}}, {'writes': [{'outcome': 'unknown'}]}]:
                 state.write_text(json.dumps(dict(id=B, status='cancelled', github=github)))
                 with patch.object(host.subprocess, 'run', return_value=inspect) as run:
@@ -1459,6 +1480,67 @@ class RemovalTests(unittest.TestCase):
         self.assertEqual(self.deleted, [C])
         self.assertTrue(any('cleanup-claude' in args for args in self.calls))
 
+    def test_ssh_cleanup_through_starter_and_workflow(self):
+        for workflow in (False, True):
+            root = self.workflow()
+            (root/'host-service.json').write_text(json.dumps(dict(instance='a'*32)))
+            ssh = ssh_mounts(self.registry)
+            self.remove(B if workflow else A, workflow=workflow)
+            self.assertFalse(ssh.exists())
+
+    def test_start_markers_only_cover_possible_new_conversations(self):
+        import fcntl
+        from cx_workflows import native_claim
+        for agent in ('codex', 'claude'):
+            history = self.home/'history'/agent
+            directory = history/('sessions/2026/01/01' if agent == 'codex' else 'projects/example')
+            directory.mkdir(parents=True)
+            old = directory/(('rollout-2026-01-01T00-00-00-' if agent == 'codex' else '')+A+'.jsonl')
+            old.touch()
+            os.utime(old, (1, 1))
+            claims = history/'cx-workflow-owned'
+            claims.mkdir(mode=0o700)
+            marker = claims/(C+'.starting')
+            marker.write_text(json.dumps(dict(workflowId=B)))
+            marker.chmod(0o600)
+            self.history.add((agent, A))
+            self.assertFalse(native_owned(self.home, agent, A))
+            # A later append doesn't change the transcript's birth time.
+            old.touch()
+            with patch('cx_workflows.subprocess.check_output', return_value=b'1'):
+                self.assertFalse(native_owned(self.home, agent, A))
+            os.utime(old, (1, 1))
+            self.assertIsNone(native_claim(self.home, agent, C, self.env))
+            self.remove(A, agent=agent)
+            self.assertTrue(marker.exists())
+            (claims/(A+'.json')).touch()
+            self.assertTrue(native_owned(self.home, agent, A))
+        root = self.workflow(starter=None, child=None)
+        for folder in (self.registry.parent, self.registry):
+            folder.chmod(0o700)
+        state = root/'state.json'
+        state.chmod(0o600)
+        (root/'consumer.flock').chmod(0o600)
+        self.assertFalse(native_claim(self.home, 'codex', C, self.env))
+        state.write_text(json.dumps(dict(json.loads(state.read_text()), status='running',
+            sessionContainer='cx-1-2/'+'a'*32, consumerIdentity=dict(flock=True))))
+        with patch('cx_workflows.subprocess.run', return_value=SimpleNamespace(returncode=0, stdout='a'*32+' false')) as docker:
+            with (root/'consumer.flock').open() as stream:
+                fcntl.flock(stream, fcntl.LOCK_EX)
+                self.assertIsNone(native_claim(self.home, 'codex', C, self.env))
+                docker.assert_not_called()
+            self.assertFalse(native_claim(self.home, 'codex', C, self.env))
+            docker.return_value.stdout = 'a'*32+' true'
+            self.assertIsNone(native_claim(self.home, 'codex', C, self.env))
+            docker.side_effect = OSError()
+            self.assertIsNone(native_claim(self.home, 'codex', C, self.env))
+            docker.side_effect = None
+            docker.return_value = SimpleNamespace(returncode=1, stderr='Error: No such object: cx-1-2')
+            marker = self.home/'history/codex/cx-workflow-owned'/(C+'.starting')
+            marker.write_text(json.dumps(dict(workflowId=B, sessionContainer='cx-1-2/'+'a'*32)))
+            state.write_text(json.dumps(dict(id=B, brief=dict(platform='codex'), status='interrupted')))
+            self.assertFalse(native_claim(self.home, 'codex', C, self.env))
+
     def test_project_unavailable_and_service_absence(self):
         root = self.workflow()
         self.checkout(root)
@@ -1566,6 +1648,7 @@ class RemovalTests(unittest.TestCase):
         watch = self.registry/('watch-'+instance)
         watch.mkdir()
         (watch/'log').touch()
+        ssh = ssh_mounts(self.registry)
         self.container = self.running = True
         with self.assertRaisesRegex(ValueError, 'service is running'):
             self.remove(B, workflow=True)
@@ -1577,7 +1660,9 @@ class RemovalTests(unittest.TestCase):
         with patch.object(self.delete, 'command', refuse), self.assertRaisesRegex(ValueError, 'Container removal failed'):
             self.remove(B, workflow=True)
         self.assertTrue(receipt.exists() and (self.registry/(B+'.json')).exists())
+        self.assertTrue(ssh.exists())
         self.remove(B, workflow=True)
+        self.assertFalse(ssh.exists())
         self.assertIn(('docker', 'rm', 'b'*64), self.calls)
         self.assertFalse(self.container)
         self.assertFalse(list(self.registry.iterdir()))
@@ -1628,6 +1713,9 @@ if tool in args:
     with open(os.environ['HOME']+'/helpers','a') as log:
         print(args[args.index(tool)+1], file=log)
     os.environ['CX_SESSION_CLAUDE_HISTORY'] = os.path.realpath(os.environ['CX_DATA_HOME'])+'/history/claude'
+    for arg in args:
+        if arg.startswith('CX_SESSION_CLAUDE_STALE_STARTS='):
+            os.environ['CX_SESSION_CLAUDE_STALE_STARTS'] = arg.split('=', 1)[1]
     os.execvp('node', ['node', os.environ['FIXTURE_TOOL'], *args[args.index(tool)+1:]])
 """)
         docker.chmod(0o700)
@@ -1712,6 +1800,21 @@ fs.rmSync = (file, ...args) => {
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(any(gate.exists() for gate in gates))
         self.assertEqual([file.stem for file in projects.glob('*.jsonl')], [other])
+
+    def test_stale_start_reaches_history_only_deletion(self):
+        root, history, projects, other, _, env, _ = self.claude_launcher()
+        for folder in (self.registry.parent, self.registry):
+            folder.chmod(0o700)
+        (root/'state.json').chmod(0o600)
+        marker = history/'cx-workflow-owned'/(A+'.starting')
+        marker.write_text(json.dumps(dict(workflowId=B)))
+        marker.chmod(0o600)
+        os.utime(marker, (1, 1))
+        result = subprocess.run([ROOT/'bin/cx', 'sessions', 'remove', other, '--yes'], env=env,
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((history/'cx-pending-delete'/(other+'.json')).exists())
+        self.assertTrue(marker.exists())
 
     def test_claude_launcher_requires_confirmation_then_removes_only_selected_chats(self):
         import uuid

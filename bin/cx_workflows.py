@@ -1,4 +1,5 @@
 """Bounded host-only workflow projection reader; no native RPC or model calls."""
+import fcntl
 import hashlib
 import json
 import math
@@ -253,14 +254,129 @@ def native_owned(data_home, agent, identity):
     return native_claim(data_home, agent, identity) is not False
 
 
-def native_claim(data_home, agent, identity):
+def older_conversations(history, agent, ids, marker):
+    """Only exact, pre-existing transcripts can rule out a pending native start."""
+    pending = set(ids)
+    if not pending:
+        return True
+    start = marker.lstat()
+    if not stat.S_ISREG(start.st_mode) or start.st_uid != os.getuid():
+        return False
+    cutoff = start.st_mtime_ns
+    patterns = ('sessions/**/*.jsonl*', 'archived_sessions/**/*.jsonl*') if agent == 'codex' else ('projects/*/*.jsonl',)
+    for pattern in patterns:
+        for file in history.glob(pattern):
+            identity = file.stem
+            if agent == 'codex':
+                match = re.fullmatch(r'rollout-(?:\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-)?([0-9a-f-]{36})(?:_[0-9a-f-]{36})?\.jsonl(?:\.zst)?', file.name, re.I)
+                if not match:
+                    continue
+                identity = match[1]
+            if identity.lower() not in pending:
+                continue
+            st = file.lstat()
+            if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1
+                    or file.resolve() != file.absolute()):
+                continue
+            if st.st_mtime_ns >= cutoff:
+                # A later append need not make an old transcript uncertain. Linux
+                # Python lacks birth time, GNU stat returns whole seconds or zero.
+                try:
+                    born = int(subprocess.check_output(['stat', '-c', '%W', '--', file],
+                                                       stderr=subprocess.DEVNULL, timeout=1))
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    continue
+                if not 0 < born < cutoff // 1_000_000_000:
+                    continue
+            pending.remove(identity.lower())
+            if not pending:
+                return True
+    return False
+
+
+def stale_start(marker, environment):
+    """History utilities cannot see the workflow store or the Docker daemon."""
+    try:
+        if not private(marker) or marker.stat().st_size > 65536 or not UUID.fullmatch(marker.stem):
+            return False
+        start = json.loads(marker.read_text())
+        wid = start['workflowId']
+        if not UUID.fullmatch(wid):
+            return False
+        agent = marker.parent.parent.name
+        data = marker.parents[3]
+        for store in Path(environment).resolve().iterdir():
+            root = store/'workflows'/wid
+            state_file = root/'state.json'
+            if not state_file.exists():
+                continue
+            context = hashlib.sha256(os.fsencode(data)+b'\0'+os.fsencode(store)).hexdigest()
+            if (not registry_for(data, context) or state_file.resolve() != state_file.absolute()
+                    or not private(state_file) or state_file.stat().st_size > 8*1024*1024):
+                return False
+            state = json.loads(state_file.read_text())
+            if (state['id'] != wid or state['brief']['platform'] != agent or
+                    (state.get('identity') or {}).get('workflowContext', context) != context):
+                return False
+            if state['status'] in ('completed', 'cancelled', 'failed'):
+                return True
+            # A free lifetime lock proves the consumer exited across PID namespaces.
+            # Also verify its container stopped, including any surviving workers.
+            if state.get('consumer') and not (state.get('consumerIdentity') or {}).get('flock'):
+                return False
+            if not private(root/'consumer.flock'):
+                return False
+            with (root/'consumer.flock').open('rb') as lifetime:
+                fcntl.flock(lifetime, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            session = start.get('sessionContainer') or state.get('sessionContainer') or ''
+            if re.fullmatch(r'cx-\d+-\d+/[a-f0-9]{32}', session):
+                name, instance = session.split('/')
+                kind = 'batch'
+            else:
+                boot = root/'host-service.json'
+                if not private(boot) or boot.stat().st_size > 65536:
+                    return False
+                instance = json.loads(boot.read_text())['instance']
+                if not re.fullmatch('[a-f0-9]{32}', instance):
+                    return False
+                name, kind = 'cx-workflow-'+instance, 'workflow'
+            template = '{{index .Config.Labels "io.cx.'+kind+'.instance"}} {{.State.Running}}'
+            result = subprocess.run(['docker', 'inspect', '--format', template, name],
+                                    capture_output=True, text=True, timeout=3)
+            return (result.returncode == 0 and result.stdout.strip() == instance+' false' or
+                    result.returncode == 1 and bool(re.fullmatch(
+                        r'(?:Error(?: response from daemon)?: )?No such (?:object|container): '+name,
+                        result.stderr.strip(), re.I)))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError, subprocess.SubprocessError):
+        pass
+    return False
+
+
+def native_claim(data_home, agent, identity, environment=None):
     """Distinguish an explicit claim from an unsettled history listing."""
     if not UUID.fullmatch(identity or '') or agent not in ('codex', 'claude'):
         return False
     files, uncertain = _ownership_files(data_home, agent)
     if identity+'.json' in files:
         return True
-    return None if uncertain else False
+    if uncertain:
+        return None
+    history = Path(data_home)/'history'/agent
+    environment = environment or os.environ.get('CX_ENV_HOME') or Path.home()/'.local/share/cx/environments'
+    try:
+        for name in files:
+            if name.endswith('.starting'):
+                marker = history/'cx-workflow-owned'/name
+                if not older_conversations(history, agent, [identity], marker) and not stale_start(marker, environment):
+                    return None
+        # A claim can replace a marker while transcript or Docker checks run.
+        if (history/'cx-workflow-owned'/'.mutation').exists():
+            return None
+        if (history/'cx-workflow-owned'/(identity+'.json')).exists():
+            return True
+    except OSError:
+        return None
+    return False
 
 
 def displayed_claims(data_home, keys):
@@ -286,7 +402,7 @@ def _ownership_files(data_home, agent):
             return set(), True
         mutating = (root / '.mutation').exists()
         files = {file.name for file in root.iterdir()}
-        return files, mutating or '.mutation' in files or any(name.endswith('.starting') for name in files)
+        return files, mutating or '.mutation' in files
     except OSError:
         return set(), True
 
@@ -483,3 +599,10 @@ def workflow_summary(state, project, snapshot=None):
                 elapsedSeconds=elapsed_seconds(state.get('authorizedAt'), None if running else state.get('updated')),
                 lastCheck=last_check,
                 pr=pr if type(pr) is int else None)
+
+
+if __name__ == '__main__':
+    import sys
+    # Only pass exact, one-use marker names to the history-only utility.
+    directory, environment = sys.argv[1:]
+    print(','.join(file.name for file in Path(directory).glob('*.starting') if stale_start(file, environment)))

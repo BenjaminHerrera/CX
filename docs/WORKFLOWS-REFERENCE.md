@@ -908,6 +908,7 @@ mount. Check the outcome of interrupted remote commands before continuing.
 
 The container of a finished workflow exits by itself, when no notice is still
 being delivered. `cx workflows cleanup ID` removes a stopped container. It
+also removes the empty SSH mount directories for that service. Cleanup
 refuses if the workflow is not finished or a GitHub write has no known result.
 
 ### Files
@@ -939,6 +940,13 @@ CX records each conversation of a workflow with its ID and role. While a
 workflow is not finished, you cannot archive or delete them. Your own
 conversation never becomes part of a workflow. Sessions shows them with the
 label `[CX-WORKFLOW]`, which is not part of the saved name.
+
+While a workflow starts a conversation, CX protects possible new participants.
+You can still open, archive or delete unrelated conversations that CX can
+verify existed before the start. CX ignores a leftover start marker when the
+workflow has finished or it can verify that both the consumer and its
+container have stopped. An explicit ownership record still protects the
+conversation until the workflow releases it.
 
 ### Account Binding
 

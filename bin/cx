@@ -1474,6 +1474,11 @@ sessions_command() {
         [[ "$cli" != claude ]] || destination=/cx-claude-history
         history_mounts+=(--mount "type=bind,src=$directory,dst=$destination")
         history_env+=(--env "CX_SESSION_${cli^^}_HISTORY=$destination")
+        if compgen -G "$directory/cx-workflow-owned/*.starting" >/dev/null; then
+            local stale
+            stale="$(python3 -B "$CX_ROOT/bin/cx_workflows.py" "$directory/cx-workflow-owned" "$HOST_ENV_HOME")"
+            history_env+=(--env "CX_SESSION_${cli^^}_STALE_STARTS=$stale")
+        fi
         found=true
     done
     [[ "$found" == true ]] || die "No managed session history found."

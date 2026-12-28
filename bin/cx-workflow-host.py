@@ -679,7 +679,11 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
         stopped = re.fullmatch(row['instance']+r' false ([a-f0-9]{64})', inspected.stdout.strip())
         if not stopped:
             raise ValueError('Cleanup requires the matching stopped workflow container')
-        return stored_control(workflow, operation, stopped.group(1))
+        from cx_delete import service_directories, remove_tree
+        _, ssh = service_directories(Path(registry), row['instance'])
+        result = stored_control(workflow, operation, stopped.group(1))
+        remove_tree(ssh)
+        return result
     if inspected.stdout.strip() == row['instance']+' false' and operation == 'recover' and reconciled:
         store = os.environ.get('CX_WORKFLOW_HOST_STORE')
         if not store:

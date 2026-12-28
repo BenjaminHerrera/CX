@@ -153,9 +153,10 @@ stay hidden.
 Look for 🤖 and the issue number or task name. If cleanup removed the name,
 the menu says **Workflow**. While a workflow is in progress, follow it in
 **🔒-workflows**. You can open, rename, archive or delete its conversations
-once it finishes and releases them. When a workflow is starting a conversation,
-the bot waits briefly to check ownership. If it asks you to try again, wait
-a few seconds and repeat the action.
+once it finishes and releases them. Older conversations stay available while a
+workflow starts another conversation. If the bot cannot yet tell who owns a
+new conversation, it waits briefly. If it asks you to try again, wait a few
+seconds and repeat the action.
 
 <a id="work-in-a-conversation"></a>
 

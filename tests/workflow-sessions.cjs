@@ -14,6 +14,27 @@ try {
   await import(require('node:url').pathToFileURL(path.join(utility,'cx-session-menu.mjs')).href);
   const standalone=require(path.join(utility,'cx-workflow-sessions.cjs'));
   const utilityHistory=path.join(root,'utility-history');fs.mkdirSync(utilityHistory,{mode:0o700});standalone.claim({root:utilityHistory,agent:'codex',id,workflowId});assert.throws(()=>standalone.mutation(utilityHistory,'codex',[id]),/owned/);standalone.release({root:utilityHistory,agent:'codex',id,workflowId});standalone.mutation(utilityHistory,'codex',[id])();assert(!fs.existsSync(path.join(utility,'cx-workflow-parent.cjs')));
+  for(const agent of ['codex','claude']){
+    const old=randomUUID(),fresh=randomUUID(),history=path.join(root,agent);
+    const directory=path.join(history,agent==='codex'?'sessions/2026/01/01':'projects/example');
+    fs.mkdirSync(directory,{recursive:true,mode:0o700});
+    const transcript=value=>path.join(directory,(agent==='codex'?'rollout-2026-01-01T00-00-00-':'')+value+'.jsonl');
+    fs.writeFileSync(transcript(old),'');fs.utimesSync(transcript(old),1,1);
+    const end=api.beginNative({root:history,workflowId});
+    fs.writeFileSync(transcript(fresh),'');
+    standalone.mutation(history,agent,[old])();
+    standalone.mutation(history,agent,[old],{deleting:true})();
+    assert.throws(()=>standalone.mutation(history,agent,[old,fresh],{deleting:true}),/starting/);
+    const key='CX_SESSION_'+agent.toUpperCase()+'_STALE_STARTS';
+    process.env[key]=fs.readdirSync(path.join(history,'cx-workflow-owned')).find(name=>name.endsWith('.starting'));
+    standalone.mutation(history,agent,[fresh])();
+    api.claim({root:history,agent,id:old,workflowId});
+    assert.throws(()=>standalone.mutation(history,agent,[old]),/owned/);
+    end();
+    const next=api.beginNative({root:history,workflowId});
+    assert.throws(()=>standalone.mutation(history,agent,[randomUUID()]),/starting/);
+    next();delete process.env[key];
+  }
   const starting=api.beginNative({root,workflowId,actionId:randomUUID()});
   assert.throws(()=>api.mutation(root,'codex',[id]),/starting/);
   api.claim({root,agent:'codex',id,workflowId});starting();

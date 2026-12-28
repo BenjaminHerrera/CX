@@ -14,7 +14,7 @@ import sys
 import time
 
 from cx_conversation import ConversationFile, launches, redact
-from cx_workflows import UUID, projected_sessions
+from cx_workflows import UUID, older_conversations, projected_sessions, stale_start
 
 CX = Path(__file__).with_name('cx')
 ENDED = ('completed', 'failed', 'cancelled')
@@ -491,6 +491,16 @@ def project_for(home, item):
     return project
 
 
+def service_directories(registry, instance):
+    ssh = registry.parent/('ssh-'+instance)
+    if exists(ssh):
+        require(ssh.is_dir(), 'Unsafe workflow SSH directory')
+        for child in children(ssh):
+            require(child.name in ('bridge', 'files') and exists(child) and child.is_dir() and not children(child),
+                    'Unsafe workflow SSH mount')
+    return [registry/('watch-'+instance), ssh]
+
+
 def preflight_workflow(home, item, plan, stack, batches):
     wid, store, registry = item['id'], item['store'], item['registry']
     root = store/'workflows'/wid if store else None
@@ -507,9 +517,9 @@ def preflight_workflow(home, item, plan, stack, batches):
         instance, item['container'], _ = service(root, registry, wid, store)
         item['instance'] = instance
         if instance:
-            watch = registry/('watch-'+instance)
-            validate_tree(watch)
-            item['files'].append(watch)
+            for directory in service_directories(registry, instance):
+                validate_tree(directory)
+                item['files'].append(directory)
         action = ('Remove the verified stopped container and leftover display files.'
                   if item['container'] else 'Remove only the leftover display files.')
         plan['warnings'].append(wid[:8]+': workflow records are gone. '+action)
@@ -558,7 +568,7 @@ def preflight_workflow(home, item, plan, stack, batches):
     if item.get('empty_batch'):
         files.append(item['empty_batch'])
     if instance:
-        files.append(registry/('watch-'+instance))
+        files.extend(service_directories(registry, instance))
     short = wid.replace('-', '')
     if state.get('tmpdir') == '/cx-env/t/'+short:
         temporary = store/'t'/short
@@ -603,7 +613,7 @@ def check_gate(directory, *, recover=False):
                 gate.unlink()
 
 
-def claim_files(history, agent, selected, conversations):
+def claim_files(history, agent, selected, conversations, environment):
     directory = history/'cx-workflow-owned'
     if exists(directory):
         require(directory.is_dir() and not directory.stat().st_mode & 0o077, 'Unsafe workflow ownership directory')
@@ -615,7 +625,11 @@ def claim_files(history, agent, selected, conversations):
         owner = identity(claim['workflowId'])
         if file.suffix == '.starting':
             identity(file.stem)
-            require(owner in selected, 'A workflow is starting. Wait for it to finish or reconcile ownership.')
+            if owner not in selected:
+                ids = [sid for cli, sid in conversations if cli == agent]
+                require(older_conversations(history, agent, ids, file) or stale_start(file, environment),
+                        'A workflow is starting. Wait for it to finish or reconcile ownership.')
+                continue
         else:
             key = agent, identity(file.stem)
             if key not in conversations and owner not in selected:
@@ -844,7 +858,7 @@ def plan_deletion(home, environment, request, stack, helper):
     for cli in {k[0] for k in conversations} | {w['agent'] for w in selected.values()}:
         history = home/'history'/cli
         if exists(history):
-            claim_files(history, cli, owners, conversations)
+            claim_files(history, cli, owners, conversations, environment)
             histories.append(history)
 
     discord = home/'discord'

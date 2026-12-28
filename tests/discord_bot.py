@@ -1307,6 +1307,13 @@ class Menu(Case):
             marker.touch()
             asyncio.get_running_loop().call_later(.1, marker.unlink)
             self.assertEqual((await bot.find(value))['name'], 'Finished')
+            older = self.native_start(agent, self.ONE, '/workspace/main')
+            os.utime(older, (1, 1))
+            marker = claims / (str(uuid.uuid4()) + '.starting')
+            marker.write_text(json.dumps(dict(workflowId=str(uuid.uuid4()))))
+            marker.chmod(0o600)
+            self.assertEqual((await bot.find(value))['name'], 'Finished')
+            self.assertTrue(marker.exists())
             (claims / '.mutation').touch()
             with self.assertRaisesRegex(conversation.DriverError, 'starting.*Try again'):
                 await bot.find(value)
