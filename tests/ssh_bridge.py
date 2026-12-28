@@ -834,6 +834,7 @@ class MCPRegistrationTests(unittest.TestCase):
                 self.assertLessEqual(len(workflow_guidance), 16000)
                 instructions = json.loads(args[3].split('=', 1)[1])
                 self.assertIn('Use cx-watch ', instructions)
+                self.assertEqual(1, instructions.count('Scheduled tasks, automations and cloud agents'))
                 self.assertIn('local container shell', instructions)
                 self.assertIn('--state PATH', instructions)
                 self.assertIn('--once', instructions)
@@ -868,6 +869,7 @@ class MCPRegistrationTests(unittest.TestCase):
                 self.assertIn('Never replay', env['CX_SSH_INSTRUCTIONS'])
                 self.assertIn('ssh_interactive_start', env['CX_SSH_INSTRUCTIONS'])
                 self.assertIn('Use cx-watch ', env['CX_SSH_INSTRUCTIONS'])
+                self.assertEqual(1, env['CX_SSH_INSTRUCTIONS'].count('Scheduled tasks, automations and cloud agents'))
                 self.assertIn('--max-runtime 1700', env['CX_SSH_INSTRUCTIONS'])
                 bridge.terminal.switch.assert_called_with(bridge.local, 'CLAUDE / work')
                 bridge.local = None
