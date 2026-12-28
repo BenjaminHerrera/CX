@@ -7,6 +7,7 @@
 An upgrade replaces the program on your computer and rebuilds the Docker image.
 Your projects, accounts, conversations and environments stay where they are.
 
+<a id="upgrade-to-v253"></a>
 <a id="upgrade-to-v252"></a>
 <a id="upgrade-to-v251"></a>
 <a id="upgrade-to-v250"></a>
@@ -14,7 +15,7 @@ Your projects, accounts, conversations and environments stay where they are.
 <a id="upgrade-to-v230"></a>
 <a id="update-from-an-earlier-cx-checkout"></a>
 
-## 🚀 Upgrade to 2.5.3
+## 🚀 Upgrade to 2.6.0
 
 1. Exit every running CX session.
 2. [Back up your data](#keep-the-right-data) if you have not done so recently.
@@ -26,12 +27,12 @@ Your projects, accounts, conversations and environments stay where they are.
    ./install.sh
    ```
 
-   From a release, extract `cx-2.5.3-install.tar.gz` and run `./install.sh`
+   From a release, extract `cx-2.6.0-install.tar.gz` and run `./install.sh`
    inside it. If you installed with `--prefix`, use the same prefix again.
 4. Check the result and start a new session:
 
    ```bash
-   cx --version     # cx 2.5.3
+   cx --version     # cx 2.6.0
    cx --doctor
    ```
 
@@ -40,15 +41,24 @@ Your projects, accounts, conversations and environments stay where they are.
 - **The image has to be rebuilt.** `./install.sh` does this. If you use
   `./install.sh --no-build`, run `cx --build` afterwards.
 - **Restart the Discord bot and open terminals.** Run `cx discord stop`, then
-  `cx discord start`. A bot that keeps running uses the old version, and
-  conversations can lose their SSH connection when you
-  [switch to your phone](DISCORD.md#switch-between-phone-and-computer). From this
-  release on, the installer, `cx discord status` and the menu remind you.
+  `cx discord start`. Terminals that were started with an earlier version keep
+  working, but your messages from Discord cannot join them.
+- **Messages from Discord now go into the open session.** You no longer need
+  **Take over** to write from your phone while a terminal is open. To keep the
+  earlier way, run `cx discord join off`. See
+  [Follow Work from the Computer](DISCORD.md#follow-work-from-the-computer).
+- **Channels disappear when you archive or delete on the computer.** Discord now
+  follows changes in Sessions. A channel whose conversation no longer exists goes too.
+- **Deleting a conversation ends its open workflows.** You confirm once. CX still asks
+  separately before it discards work.
+- **Issue workflows keep the version that they started with.** Let running ones
+  finish before you upgrade, or [start them again](WORKFLOWS.md#start-over-after-an-upgrade).
+
+**If you come from a version before 2.5.3,** this change is new for you too:
+
 - **Deleting a conversation can delete more than before.** The issue workflows that
   you started from it go too. CX lists them and asks first. See
   [Delete a Conversation](SESSIONS.md#delete-a-conversation-with-everything-beneath-it).
-- **Issue workflows keep the version that they started with.** Let running ones
-  finish before you upgrade, or [start them again](WORKFLOWS.md#start-over-after-an-upgrade).
 
 **If you come from a version before 2.5.2,** this change is new for you too:
 
