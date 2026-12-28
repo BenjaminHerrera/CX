@@ -6,6 +6,7 @@
 !cx-env
 !cx-remote
 !cx-agent
+!cx_codex_open.py
 !cx-gh
 !cx-watch
 !cx-watch-github.cjs

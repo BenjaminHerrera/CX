@@ -21,13 +21,15 @@ import stat
 import subprocess
 import time
 import urllib.request
+import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import cx_discord_questions as claude
 import cx_discord_text as text
 import cx_handoff as handoff
-from cx_conversation import Busy, ConversationFile, DRIVERS, DriverError, end_container, launches, match_launch, process_start, redact, shorten, terminals
+import cx_open_session as sessions
+from cx_conversation import Busy, ConversationFile, DRIVERS, DriverError, RpcRefused, end_container, launches, match_launch, process_start, redact, shorten, terminals
 from cx_discord_net import DiscordError, Fatal, RateLimited, Uncertain
 from cx_workflows import UUID, displayed_claims, native_owned, private, projected_sessions, read_all_projections
 
@@ -627,6 +629,70 @@ class Talk:
         record = self.record
         return handoff.Handoff(self.bot.data_home, record['agent'], record['id'], record['project'], record['account'])
 
+    @property
+    def joined(self):
+        return bool(getattr(self.driver, 'joined', False))
+
+    async def join(self):
+        record = self.record
+        container = await sessions.locate(self.bot, self.channel, record)
+        if self.joined:
+            if container == self.driver.container and self.driver.alive and not self.driver.closing:
+                return True
+            await self.driver.close()
+            self.driver = None
+        if not container:
+            return False
+        async with self.bot.catching.setdefault(self.channel, asyncio.Lock()):
+            await self.bot.drain_computer(self.channel, record)
+            return await self._attach(container)
+
+    async def _attach(self, container):
+        record = self.record
+        # Do not publish events from an unverified handshake.
+        buffered = []
+
+        async def emit(kind, data):
+            if buffered is not None:
+                buffered.append((kind, data))
+            elif kind == 'exit':
+                await self._detached(driver)
+            else:
+                if kind in ('text', 'ask'):
+                    data = dict(data, source=driver)
+                await self._emit(kind, data)
+
+        driver = sessions.OpenCodex(self.bot.cx, record['project'], record['account'], emit,
+                                    identity=record['id'], environment=self.bot.environment, log=self.bot.log)
+        try:
+            await driver.attach(container, lambda: sessions.locate(self.bot, self.channel, record))
+        except (DriverError, OSError, TimeoutError, ValueError, TypeError, AttributeError, LookupError) as error:
+            self.bot.log(f'Could not join the Codex server ({type(error).__name__}). Using the normal handoff.')
+            return False
+        self.driver, self.shared = driver, False
+        record['participating'] = True
+        record.setdefault('behind', record.get('shown', record['used']))
+        record.setdefault('checkpoint', [])
+        driver.token = secrets.token_hex(8)
+        await self._emit('joined', dict(driver=driver))
+        events, buffered = buffered, None
+        for kind, data in events:
+            await emit(kind, data)
+        return True
+
+    async def _detached(self, driver):
+        if self.driver is not driver:
+            return
+        self.driver = None
+        if self.channel not in self.bot.store.state['channels']:
+            return
+        self.record.pop('participating', None)
+        sent = [key for key, entry in self.pending.items() if entry['state'] == 'sent']
+        if sent:
+            self.record['unknown'] = min(self.pending.pop(key)['at'] for key in sent)
+        self.bot.store.save()
+        await self._emit('detached', dict(unknown=bool(sent), closed=driver.closing))
+
     async def ensure(self):
         async with self.opening:
             if self.gone:
@@ -634,6 +700,8 @@ class Talk:
             record = self.record
             if not self.bot.allowed(record['project']):
                 raise DriverError('This project is no longer allowed in Discord. Add it again on your computer')
+            if (not self.driver or self.joined) and await self.join():
+                return
             if self.driver and self.driver.alive and not self.driver.closing:
                 if self.shared and not await asyncio.to_thread(self.handoff().live):
                     raise Busy(dict(holder='terminal', missing=True))
@@ -800,6 +868,11 @@ class Talk:
     async def close(self, force=False, returning=None, only_idle=False):
         async with self.opening:
             driver = self.driver
+            if self.joined:
+                if only_idle and (driver.busy or self.pending):
+                    raise DriverError('The assistant is still working. Stop it first')
+                await driver.close()
+                return True
             if driver:
                 state, copied = None, False
                 if driver.alive and self.channel in self.bot.store.state['channels'] and self.record.get('id'):
@@ -930,9 +1003,11 @@ class Talk:
     async def prompt(self, identity, content, images):
         record, entry = self.record, self.pending[identity]
         ask = self.bot.open_question(self.channel)
-        if ask and content and not images:
-            self.settle(identity)
+        if ask and content and not images and (not self.joined or self.bot.config.get('join', True)):
+            entry['state'] = 'sent'
+            self.bot.store.save()
             await self.bot.answer_with_text(ask, content)
+            self.settle(identity)
             return
         record['used'] = time.time()
         await self.type()
@@ -955,17 +1030,25 @@ class Talk:
             await self.say('⚠️ **The assistant could not start.** Your message was not sent.\n' + text.escape(redact(str(error), self.bot.secrets))[:900], controls)
             return
         # From here on the assistant may have it. It is never sent again.
+        options = {}
+        if self.joined:
+            options['client'] = entry['client'] = str(uuid.uuid4())
         entry['state'] = 'sent'
         self.bot.store.save()
         try:
             self.delivering += 1
             try:
-                await self.driver.prompt(content, images)
+                await self.driver.prompt(content, images, **options)
             finally:
                 self.delivering -= 1
         except (DriverError, OSError, asyncio.TimeoutError) as error:
+            if identity not in self.pending:
+                return
             self.settle(identity)
-            await self.say('⚠️ Delivery is unknown. CX will not send this message again.\n' + text.escape(redact(str(error), self.bot.secrets))[:900])
+            if isinstance(error, RpcRefused):
+                await self.say('⚠️ Codex refused the message. It was not sent.')
+            else:
+                await self.say('⚠️ Delivery is unknown. CX will not send this message again.\n' + text.escape(redact(str(error), self.bot.secrets))[:900])
 
     async def _explain_busy(self, holder, waiting):
         leave = button('Leave it', f'leave:{self.channel}:busy')
@@ -1009,7 +1092,8 @@ class Talk:
                                              terminals=[[i['pid'], i['started']] for i in surely or possibly])
                 self.bot.store.save()
             control = 'takeover:' + self.channel if linked else f"without:{self.channel}:{self.record['choice']['token']}"
-            await self.say(title + '\n' + what + ' History stays. Container work, watches and unsent drafts stop. Your message is waiting.',
+            waiting_notice = '' if self.joined else ' Your message is waiting.'
+            await self.say(title + '\n' + what + ' History stays. Container work, watches and unsent drafts stop.' + waiting_notice,
                            [row(button('Take over', control, 1),
                                 *([button('It is not open', 'anyway:' + self.channel)] if possibly else []), leave)])
 
@@ -1044,6 +1128,15 @@ class Talk:
         driver = self.driver
         if not driver or not driver.busy:
             return
+        if self.joined:
+            try:
+                turn = driver.turn
+                await driver.verify()
+                if turn and driver.turn == turn:
+                    await asyncio.wait_for(driver.interrupt(), STOP_WAIT)
+            except (DriverError, OSError, TimeoutError):
+                await self.say('⚠️ Could not confirm Stop. Check the running turn on the computer.')
+            return
         if driver.active or driver.asks:
             with contextlib.suppress(DriverError, OSError, asyncio.TimeoutError):
                 await asyncio.wait_for(driver.interrupt(), STOP_WAIT)
@@ -1063,11 +1156,15 @@ class Talk:
         if kind == 'done':
             # Saved at once: posts can wait for Discord, but this turn is over.
             sent = [identity for identity, entry in self.pending.items() if entry['state'] == 'sent']
+            if data.get('joined'):
+                sent = [key for key in sent if self.pending[key].get('client') in data['clients']]
             finished = sent[:len(sent) - min(len(sent), data.get('queued') or 0)]
             for identity in finished:
                 self.pending[identity]['state'] = 'answered'  # Until the reply is posted.
             record = self.record
-            record['used'] = record['own'] = record['shown'] = time.time()
+            record['used'] = time.time()
+            if not data.get('joined'):
+                record['own'] = record['shown'] = record['used']
             self.bot.store.save()
             data = dict(data, finished=finished)
             self.finishing += 1
@@ -1100,7 +1197,41 @@ class Talk:
         if kind == 'scratch-warning':
             await self.say('⚠️ Scratch restore failed. Some /tmp files may be missing.')
             return
-        if kind == 'tick':
+        if kind == 'joined':
+            driver = data['driver']
+            if self.driver is driver:
+                words = '💻 **Joined the open Codex session.** You can keep using both devices.'
+                buttons = [row(button('Take over', 'phone:' + driver.token))]
+                old = self.record.get('computer')
+                card = old and await self.bot.edit(self.channel, old['message'], words, buttons, forever=True)
+                if not card:
+                    card = await self.say(words, buttons, silent=True)
+                self.record.pop('computer', None)
+                self.record['joined'] = card['id']
+                self.bot.store.save()
+        elif kind == 'detached':
+            await self._flush(silent=True)
+            self.started = None
+            for key in ('status', 'joined'):
+                message = self.record.pop(key, None)
+                if message:
+                    await self.bot.edit(self.channel, message, '💻 Left the open Codex session.', [], forever=True)
+            self.bot.store.save()
+            if data['unknown']:
+                await self.say('⚠️ Delivery is unknown. Check the conversation. CX will not repeat your message.')
+                self.record.pop('unknown', None)
+                self.bot.store.save()
+            elif not data['closed']:
+                self.bot.log('Left the Codex session. The display changed or the connection ended.')
+        elif kind == 'prompt':
+            await self._flush(silent=True)
+            if not data['mine']:
+                words = redact(data['text'] or '📎 Image', self.bot.secrets)
+                for part in text.split(words, 3500):
+                    await self.bot.post(self.channel, '', embeds=[copy_box('💻 **You, on the computer**\n' + part)],
+                                        silent=True, forever=True)
+            self.receipt('user', data)
+        elif kind == 'tick':
             if self.held and time.monotonic() >= self.held[1]:
                 await self._flush(silent=True)
             await self._progress()
@@ -1122,7 +1253,7 @@ class Talk:
             else:
                 await self._flush(silent=True)
                 # Wait briefly: the last block of a turn may notify, others not.
-                self.held = (data['text'], time.monotonic() + 2)
+                self.held = (data['text'], time.monotonic() + 2, data if data.get('source') else None)
         elif kind == 'agent':
             await self.bot.agent_state(self, data)
         elif kind == 'background':
@@ -1130,6 +1261,8 @@ class Talk:
                 await self._background_ended()
         elif kind == 'ask':
             await self._flush(silent=True)
+            if 'source' in data and (self.driver is not data['source'] or data['key'] not in self.driver.asks):
+                return
             await self.bot.show_ask(self, data)
             await self._progress(force=True)
         elif kind == 'ask-ended':
@@ -1159,11 +1292,12 @@ class Talk:
         self.bot.workflows_due.set()  # The assistant may have started one.
         record = self.record
         self.started = None
-        await self._flush(silent=False)
+        silent = data.get('silent', False)
+        await self._flush(silent=silent)
         if data['status'] == 'failed':
             self.failed = time.monotonic()
-            await self.say('❌ **The assistant stopped with an error.**\n' + text.escape(redact(data.get('error') or 'No details were given.', self.bot.secrets))[:1200])
-        elif not self.spoke and elapsed > 5 and data['status'] == 'completed':
+            await self.say('❌ **The assistant stopped with an error.**\n' + text.escape(redact(data.get('error') or 'No details were given.', self.bot.secrets))[:1200], silent=silent)
+        elif not self.spoke and not silent and elapsed > 5 and data['status'] == 'completed':
             await self.say('✅ Finished.')
         for identity in data['finished']:
             self.pending.pop(identity, None)
@@ -1177,11 +1311,20 @@ class Talk:
         if not any(self.bot.channel_of(item) == self.channel for item in self.bot.rows):
             self.bot.spawn(self.bot.refresh())  # Now the new conversation has a place in the menu.
 
+    def receipt(self, role, item):
+        if item and item['text'].strip():
+            seen = self.record.setdefault('mirrored', [])
+            seen.append(self.bot.message_key(dict(role=role, id=item['id'], text=item['text'].strip())))
+            del seen[:-MIRROR_LIMIT]
+            self.bot.store.save()
+
     async def _flush(self, silent):
         if not self.held:
             return
-        content, self.held = self.held[0], None
-        await self.bot.reply(self.channel, content, silent)
+        held, self.held = self.held, None
+        await self.bot.reply(self.channel, held[0], silent)
+        if len(held) > 2:
+            self.receipt('assistant', held[2])
         if not silent:
             self.spoke = True
 
@@ -1316,7 +1459,9 @@ class Bot:
             if 'new' not in record and record.get('untitled') and time.time() - record.get('used', 0) < 300:
                 record['new'] = True
             left = record.setdefault('recover', {})
-            for name in ('status', 'process', 'background'):
+            if record.get('unknown'):
+                left.update(sent=record.pop('unknown'), participating=True)
+            for name in ('status', 'process', 'background', 'joined', 'participating'):
                 if name in record:
                     left[name] = record.pop(name)
             pending = record.setdefault('pending', {})
@@ -1715,6 +1860,17 @@ class Bot:
                       and item['project'] == record['project'] and item['account'] == record['account']
                       and (item['pid'], item['started']) == current['terminal']]
             possibly = [item for item in possibly if item not in surely]
+        # A terminal can resume a different conversation after launch. Keep
+        # conservative launch matches for fallback, but never end a terminal
+        # that is known to have switched away from this conversation.
+        if record['agent'] == 'codex':
+            running = [item for item in found if item['running'] and item['agent'] == 'codex']
+            for item, identity in await sessions.displays(running):
+                item['display'] = identity
+                if identity == record['id'] and item not in surely:
+                    surely.append(item)
+                    if item in possibly:
+                        possibly.remove(item)
         # What the owner said about a terminal holds until the conversation changes again.
         cleared = {(pid, started) for pid, started, then in record.get('cleared') or [] if updated <= then + 5}
         return surely, [item for item in possibly if (item['pid'], item['started']) not in cleared]
@@ -1926,8 +2082,11 @@ class Bot:
                 if process and await asyncio.to_thread(end_container, process['pid'], process['at'], 3):
                     self.log('ended an assistant that a previous run left behind')
                 left.pop('process', None)
+                if left.get('joined'):
+                    await self.edit(channel, left.pop('joined'), '💻 Left the open Codex session.', [])
                 if left.get('status'):
-                    await self.edit(channel, left['status'], '⚠️ Interrupted by a restart of the bot', [])
+                    notice = '💻 Check progress on the computer.' if left.get('participating') else '⚠️ Interrupted by a restart of the bot'
+                    await self.edit(channel, left['status'], notice, [])
                     left.pop('status')
                 if left.get('background'):
                     await self.edit(channel, left['background']['message'], left['background']['words'], [])
@@ -1936,9 +2095,9 @@ class Bot:
                     await self.post(channel, '⚠️ **CX restarted while it worked on your last message.** The outcome is unknown, so I did not send it again.')
                     since = min(left.pop('sent'), left.pop('answered', time.time()))
                     self.store.save()
-                    if record.get('id'):
+                    if record.get('id') and not left.get('participating'):
                         self.spawn(self.catch_up(channel, since=since, title='💾 **Saved before the restart:**'))
-                elif left.get('answered') and record.get('id'):  # Finished, but Discord did not get the reply.
+                elif left.get('answered') and record.get('id') and not left.get('participating'):  # Finished, but Discord did not get the reply.
                     self.spawn(self.catch_up(channel, since=left.pop('answered'), title='💾 **This reply could not be sent before:**'))
                 record.pop('recover', None)
                 self.store.save()
@@ -2238,6 +2397,8 @@ class Bot:
                         return self.question_words(question)
 
     def question_words(self, question):
+        if question.get('isSecret') or question.get('is_secret'):
+            return
         words = question.get('question') or question.get('title')
         if not isinstance(words, str) or not words.strip():
             return
@@ -3474,10 +3635,24 @@ class Bot:
         channel, _, token = value.partition(':')
         await self.on_takeover(act, channel, without=token)
 
+    async def on_phone(self, act, token):
+        talk = self.talks.get(act.channel)
+        if not talk or not talk.joined or talk.driver.token != token:
+            raise DriverError('This session is no longer open')
+        await act.reply('Take over for phone-only use? Container work, watches and unsent drafts stop.',
+                        [row(button('Take over', 'confirmphone:' + token, 4))])
+
+    async def on_confirmphone(self, act, token):
+        talk = self.talks[act.channel]
+        async with talk.switching:
+            if not talk.joined or talk.driver.token != token:
+                raise DriverError('This session is no longer open')
+            await self.takeover(act, act.channel, talk, False)
+
     async def on_takeover(self, act, channel, without=False):
         talk = self.talks[channel]
         async with talk.switching:
-            if not any(item.get('reason') == 'busy' for item in talk.pending.values()):
+            if not (without and talk.joined) and not any(item.get('reason') == 'busy' for item in talk.pending.values()):
                 await act.update('Nothing is waiting.')
                 return
             await self.takeover(act, channel, talk, without)
@@ -3486,6 +3661,14 @@ class Bot:
         record = talk.record
         surely, possibly = await self.terminals(record)
         chosen = surely or possibly
+        if any(item.get('display') and item['display'] != record['id'] for item in chosen):
+            raise DriverError('The terminal changed conversations. Check the computer before switching.')
+        joined = talk.joined
+        if joined:
+            driver = talk.driver
+            if (talk.delivering or await sessions.locate(self, channel, record) != driver.container
+                    or len(chosen) != 1 or driver.container != sessions.container_name(chosen[0])):
+                raise DriverError('Cannot verify this terminal. Check the computer before switching.')
         if not surely and len(possibly) > 1:
             await talk._explain_busy(dict(holder='terminal', possibly=possibly), False)
             return
@@ -3510,7 +3693,7 @@ class Bot:
             await act.update('Your message was not sent.')
             await talk._explain_busy(dict(holder='terminal', surely=surely, possibly=possibly), False)
             return
-        await act.update('💻 Switching to the phone. Your message has not been sent yet.')
+        await act.update('💻 Switching to the phone.' + ('' if joined else ' Your message has not been sent yet.'))
         if without:
             if talk.shared and talk.driver:
                 if talk.busy and not talk.driver.waiting:
@@ -3536,6 +3719,8 @@ class Bot:
                 copied = await asyncio.to_thread(handoff.scratch, state.archive, item['pid'], item['started'])
                 if not copied:
                     await self.post(channel, '⚠️ ' + handoff.SCRATCH_WARNING)
+                if joined:
+                    await driver.verify()
                 if item.get('pending'):
                     surely, possibly = await self.terminals(record)
                 if (not talk.matching_terminal(state, surely, possibly) or talk.handoff().data != state.data
@@ -3545,6 +3730,8 @@ class Bot:
                 state.marker.write_text(state.data['generation'])
                 state.data.update(phone=True, scratch_lost=not copied)
                 handoff.save(state.path, state.data)
+        if joined:
+            await talk.close()
         for item in chosen:
             await asyncio.to_thread(self.end_terminal, item['pid'], item['started'])
         lock = ConversationFile(self.data_home, record['agent'], record['id'])
@@ -3557,7 +3744,8 @@ class Bot:
                         return
                     await asyncio.sleep(.1)
                     continue
-                await self.post(channel, '✅ The computer side has released the conversation. Your message is queued.', silent=True)
+                notice = 'Write here to continue.' if joined else 'Your message is queued.'
+                await self.post(channel, '✅ The computer side has released the conversation. ' + notice, silent=True)
                 talk.release_held()
                 return
             await asyncio.sleep(.5)
@@ -3612,7 +3800,10 @@ class Bot:
         card = self.cards.get(token)
         if not card or card['closed'] or not self.talks.get(card['channel']) or self.talks[card['channel']].returning:
             raise DriverError('This request is no longer open')
-        return card, self.talks[card['channel']]
+        talk = self.talks[card['channel']]
+        if card.get('source', talk.driver) is not talk.driver:
+            raise DriverError('This request is no longer open')
+        return card, talk
 
     async def on_pick(self, act, value):
         token, index, *number = value.split(':')
@@ -3661,7 +3852,10 @@ class Bot:
         except asyncio.TimeoutError:
             content = content[:1500] + '\n⚠️ CX does not know whether the assistant got this answer.'
         except (DriverError, OSError) as error:
-            content = content[:1500] + '\n⚠️ The assistant did not get this answer. ' + text.escape(text.plain(redact(str(error), self.secrets), 200))
+            if 'source' in card:
+                content = '⚠️ Could not confirm this answer. Check the request on the computer.'
+            else:
+                content = content[:1500] + '\n⚠️ The assistant did not get this answer. ' + text.escape(text.plain(redact(str(error), self.secrets), 200))
         finally:
             talk.delivering -= 1
         if card['message']:
@@ -3852,7 +4046,7 @@ class Bot:
         now = time.time()
         for channel, record in list(self.store.state['channels'].items()):
             talk = self.talks.get(channel)
-            if talk and talk.driver and not talk.busy and time.monotonic() - talk.driver.last_used > IDLE_CLOSE:
+            if talk and talk.driver and not talk.joined and not talk.busy and time.monotonic() - talk.driver.last_used > IDLE_CLOSE:
                 await talk.close()
             if self.allowed(record['project']) and not record.get('pinned') and now - record.get('used', now) > EXPIRY and not self.occupied(channel):
                 self.log('removed a channel after a week without use')
@@ -3863,7 +4057,7 @@ class Bot:
         delay, again = self.postponed.get(channel, (0, 0))
         if not talk or talk.opening.locked() or not record.get('id') or time.monotonic() < again:
             return
-        if talk.driver and 'copies' not in record and 'computer' not in record:
+        if talk.joined or talk.driver and 'copies' not in record and 'computer' not in record:
             return
         lock = self.catching.setdefault(channel, asyncio.Lock())
         if lock.locked():
@@ -3965,6 +4159,8 @@ class Bot:
                 details['reason'] = 'switch'
                 return False
             async with talk.switching:
+                if talk.joined:
+                    return True
                 if talk.driver:
                     async with talk.driver.ownership:
                         reason = talk.refusal()

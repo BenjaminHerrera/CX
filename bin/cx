@@ -32,7 +32,7 @@ Usage:
   cx workflows remove ID [--yes] [--discard ITEM]...
   cx sessions select [PROJECT] [--agent codex|claude --account NAME]
   cx discord setup|start|stop|status|enable|disable|logs
-  cx discord add PROJECT | remove PROJECT | projects | appearance
+  cx discord add PROJECT | remove PROJECT | projects | appearance | join [on|off]
   cx workflows issue NN [--project DIR] [--cli CLI --account NAME] [preset flags] --authorize [--background]
   cx workflows issues NN NN... [--project DIR] [--cli CLI --account NAME] [preset flags] --authorize [--background]
   cx workflows issues --resume ID [--project DIR] [--cli CLI --account NAME] --authorize [--background]
@@ -989,9 +989,15 @@ note_launch() {
     if [[ "$AGENT" == codex && -z "$conversation" && "${CX_HANDOFF_PENDING:-}" =~ ^[a-f0-9-]{36}$ ]]; then
         pending="\"$CX_HANDOFF_PENDING\""
     fi
+    local join=false
+    if [[ "$AGENT" == codex && -f "$DATA_HOME/discord/config.json" ]] && interactive_session "${@:2}" &&
+        python3 -IS -c 'import json,sys; sys.exit(json.load(open(sys.argv[1])).get("join", True) is not True)' "$DATA_HOME/discord/config.json" 2>/dev/null; then
+        ssh_args+=(--env CX_OPEN_SESSION=1)
+        join=true
+    fi
     LAUNCH_STARTED="$(date +%s)"
-    LAUNCH_NOTE="$(printf '{"agent":"%s","project":"%s","account":"%s","pid":%s,"started":%s,"conversation":%s,"pending":%s,"ended":' \
-        "$AGENT" "$(json_text "$1")" "$ACCOUNT" "$$" "$LAUNCH_STARTED" "$quoted" "$pending")"
+    LAUNCH_NOTE="$(printf '{"agent":"%s","project":"%s","account":"%s","pid":%s,"started":%s,"conversation":%s,"pending":%s,"join":%s,"ended":' \
+        "$AGENT" "$(json_text "$1")" "$ACCOUNT" "$$" "$LAUNCH_STARTED" "$quoted" "$pending" "$join")"
     write_launch null
     # Bash also runs this after a signal, such as leaving CX with Ctrl-] q.
     trap 'write_launch "$(date +%s)"' EXIT
@@ -1125,7 +1131,7 @@ run_container() {
     if run_with_watch run --rm "${DOCKER_TERMINAL_ARGS[@]}" \
         "${ssh_args[@]}" \
         "${github_mount[@]}" \
-        --name "cx-$(date +%s)-$$" \
+        --name "cx-${LAUNCH_STARTED:-$(date +%s)}-$$" \
         --hostname codex-sandbox \
         --user "${uid}:${gid}" \
         --workdir /workspace \
