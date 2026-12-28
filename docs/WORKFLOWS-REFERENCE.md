@@ -360,7 +360,9 @@ CX retries that check once before review. A pass lets review continue without
 using a correction round. A second failure goes to review with diagnostics.
 If the worker then makes no commit and all local checks pass on that same
 commit, CX returns the correction round and requests a fresh review, even at
-the limit. If there is no implementation commit to review, a revised brief
+the limit. If a worker commits before an interruption and the replacement
+worker makes no changes, CX reviews the unreviewed commit after recovery.
+If there is no implementation commit to review, a revised brief
 goes directly to the implementer within the remaining budget.
 
 For every runtime check, CX strips terminal controls and redacts recognized

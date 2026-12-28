@@ -46,7 +46,7 @@ let input='';process.stdin.on('data',x=>input+=x);process.stdin.on('end',()=>{
  const head=cp.execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim();
  let text='Implemented no-op fixture at '+head+(process.env.CX_FIXTURE_MODE==='leak'?' '+process.env.CX_FIXTURE_LEAK:'');
  if(role==='reviewer'){
-  const findings=process.env.CX_FIXTURE_MODE==='flaky'?[]:input.includes('Treat as a note')?
+  const findings=['flaky','interrupted'].includes(process.env.CX_FIXTURE_MODE)?[]:input.includes('Treat as a note')?
    [{id:'F1',status:'withdrawn',kind:'withdrawal',evidence:'Owner clarification'}]:
    [{id:'F1',status:'open',kind:'wrong-output',evidence:'Missing output'}];
   text=JSON.stringify({head,summary:'Fixture review',notes:[],findings});
@@ -292,18 +292,18 @@ for(const platform of ['codex','claude']){
    assert.equal(fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8').trim().split('\n').map(JSON.parse).filter(row=>row.role==='implementer').length,2);
   }
  });
- await test(platform+' reviews a recovered check or revised finding after a worker makes no commit',async()=>{
+ await test(platform+' reviews an interrupted implementation, recovered check or revised finding after a worker makes no commit',async()=>{
   // Keep real checks, worker turns and revision routing, with a local stand-in for GitHub.
   const github=require('../container/cx-workflow-github.cjs'),original=github.createBackend;
   const modulePath=require.resolve('../container/cx-workflow'),cached=require.cache[modulePath];
   let runtime;
   try{
-   github.createBackend=()=>({initialize(){},reconcile(){},feedback(){},postReview(){},
+   github.createBackend=()=>({initialize(){},reconcile(){},reconcileIntent:()=>true,feedback(){},postReview(){},
     publishRound:()=>({checks:{required:[],successful:true}}),
     advance:(state,decision,{localAccept})=>localAccept(state,decision,decision.head)});
    delete require.cache[modulePath];runtime=require(modulePath);
   }finally{github.createBackend=original;require.cache[modulePath]=cached;}
-  for(const mode of ['flaky','settled','open']){
+  for(const mode of ['interrupted','flaky','settled','open']){
    reset(mode);
    const marker=path.join(temp,randomUUID());
    const script="const fs=require('node:fs');fs.appendFileSync(process.argv[1],'x');if(fs.statSync(process.argv[1]).size<=2)process.exit(1)";
@@ -318,9 +318,22 @@ for(const platform of ['codex','claude']){
    const implementation=git(['-C',state.worktree,'rev-parse','HEAD']);
    Object.assign(state,{implemented:true,currentHead:implementation,coordinator:randomUUID(),github:{pr:7,writes:[]},
     preset:{posted:true,plan:{sources:{}},rounds:1,roundStartHead:head}});
+   if(mode==='interrupted'){
+    // The worker committed before interruption, but never recorded a result.
+    Object.assign(state,{status:'needs-recovery',implemented:false,currentHead:head,next:'implement',
+     active:{id:randomUUID(),phase:'implement',head,workerLaunched:true},preset:{posted:true,plan:{sources:{}},rounds:0}});
+   }
    fs.writeFileSync(path.join(dir,'issue.json'),'{}');
    fs.writeFileSync(file,JSON.stringify(state));
+   if(mode==='interrupted')await runtime.main(['recover',state.id,'--reconciled']);
    let result=await runtime.run(state.id);
+   if(mode==='interrupted'){
+    const turns=fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8').trim().split('\n').map(JSON.parse);
+    assert.deepEqual(turns.map(row=>row.role),['coordinator','implementer','reviewer','acceptance'],result.error || result.decisions);
+    assert.equal(result.accepted.head,implementation);
+    assert.equal(result.corrections,0);
+    continue;
+   }
    if(mode==='flaky'){
     assert.equal(fs.readFileSync(marker,'utf8'),'xxx');
     assert.equal(result.corrections,0);

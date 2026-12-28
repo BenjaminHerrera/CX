@@ -1611,9 +1611,10 @@ function changeRisk(state, head) {
 async function reviewIssue(state, backend, head, signal, turn = native) {
   const p = state.preset;
   const decision = (action, summary, feedback = '', fallback) => ({head, action, summary, feedback, [cxReason]:{fallback}});
+  const base = state.reviewBase || state.base;
   // A completed worker may have had nothing to fix. Compare against the
   // review that requested it, not a failed first try from the current action.
-  if (head === p.roundStartHead && head !== (state.reviewBase || state.base) && p.review?.head === head) {
+  if (head === p.roundStartHead && head !== base && p.review?.head === head) {
     const failed = p.review.failedChecks ?? state.lastFailures?.filter(row => row.head === head).map(row => row.name);
     const recovered = failed?.length && state.checks.every(row => row.head === head && row.code === 0) &&
       failed.every(name => state.checks.some(row => row.name === name));
@@ -1623,7 +1624,14 @@ async function reviewIssue(state, backend, head, signal, turn = native) {
       delete p.roundStartHead;
     }
   }
-  if (head === (state.reviewBase || state.base) || head === p.roundStartHead) {
+  // A replacement worker can start on its predecessor's unreviewed commit.
+  // A publication rejection for no commits still requires a different head.
+  if (head === p.roundStartHead && head !== base && p.review?.head !== head) {
+    const rejected = !state.github?.pr && state.github?.writes?.some(write =>
+      write.kind === 'draft-pr' && write.payload?.head === head && write.outcome === 'rejected' && write.status === 422);
+    if (!rejected) delete p.roundStartHead;
+  }
+  if (head === base || head === p.roundStartHead) {
     if (state.corrections >= correctionLimit(state)) return decision('blocked',limitMessage(state),state.feedback);
     if (p.retryImplementation && head === p.roundStartHead)
       return decision('revise','Implement the revised brief',state.feedback || 'Complete the outstanding work in the revised brief.');
@@ -1643,9 +1651,9 @@ async function reviewIssue(state, backend, head, signal, turn = native) {
   const issue = JSON.parse(fs.readFileSync(path.join(location(state.id),'issue.json'),'utf8'));
   // Use the live, association-filtered inbox, never stale discovery comments.
   delete issue.comments;
-  const context = {head, base: (state.reviewBase || state.base), checks: checkSummary(state.checks), ci,
+  const context = {head, base, checks: checkSummary(state.checks), ci,
     issue,
-    brief: state.brief, ledger: p.ledger || [], diff: 'git diff ' + (state.reviewBase || state.base) + ' ' + head};
+    brief: state.brief, ledger: p.ledger || [], diff: 'git diff ' + base + ' ' + head};
   // CI-only refreshes can reuse a review. New feedback requires a fresh reviewer.
   const reuse = p.review && p.review.round === p.rounds && p.review.revision === state.revision &&
     (p.review.feedbackGeneration === snapshot.feedbackGeneration ||
