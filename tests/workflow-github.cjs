@@ -762,7 +762,7 @@ await test('review-only publication checks the unchanged base but refuses to pus
   assert.match(result.error,/already contains the reviewed HEAD/);
   const rows=f.lines(f.config.native);
   assert.match(rows[0].input,/first such approval triggers runtime checks/);
-  assert(rows[1].input.includes(JSON.stringify([{name:'probe',head:f.config.head,code:0,durationMs:result.checks[0].durationMs,timedOut:false}])));
+  assert(rows[1].input.includes(JSON.stringify([{name:'probe',head:f.config.head,code:0,durationMs:result.checks[0].durationMs,timedOut:false,passedAt:result.checks[0].passedAt}])));
   assert(!result.accepted);assert(!result.implemented);
   assert.equal(f.lines(f.config.calls).filter(row=>row.kind==='push').length,0);
  }finally{try{await stopRemoteRun(f,running);}finally{await f.cleanup();}}
