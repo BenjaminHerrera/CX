@@ -292,7 +292,8 @@ menu, a channel or a workflow card stays out of date, check history in
 Sessions and restore the bot’s Discord permissions. The bot retries after
 an outage or restart. You can also tap **Refresh**. Finish pending replies,
 questions and waiting messages before expecting a channel to disappear.
-Hidden or unreadable history and removed projects keep their channels.
+The bot keeps channels when history is hidden or unreadable.
+Running `cx discord remove PROJECT` removes that project’s channels.
 For an interrupted deletion, check the result in Sessions first. The bot
 can retry Discord cleanup without repeating the deletion on your computer.
 

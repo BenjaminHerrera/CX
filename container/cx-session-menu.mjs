@@ -271,6 +271,7 @@ export async function readMessages({agent,id,limit=20,skip=0,size=MESSAGE_LIMIT,
 // exact, read-only transcript/index/SQLite lookup for missing channels only.
 async function confirmedAbsent(check,rows,codexRoot,claudeRoot,client) {
   const absent=[],batch={client};
+  let pending;
   for(const [agent,id] of check) {
     if(!validId(id)||!['codex','claude'].includes(agent)||rows.some(row=>row.agent===agent&&row.id===id))continue;
     const root=agent==='codex'?codexRoot:claudeRoot;
@@ -278,7 +279,11 @@ async function confirmedAbsent(check,rows,codexRoot,claudeRoot,client) {
     if(agent==='codex'&&(!client||!safe(path.join(root,'sqlite'))?.isDirectory()||
         !safe(path.join(root,'archived_sessions'))?.isDirectory()))continue;
     try {
-      if(!await removeSession({agent,id,codexRoot,claudeRoot,codexHome:client?.cxHome,batch,checkOnly:true,deferClaude:true}))absent.push([agent,id]);
+      // A queued deletion already took effect in CX. Only disk cleanup
+      // waits for the other Claude writers to exit.
+      const found=await removeSession({agent,id,codexRoot,claudeRoot,codexHome:client?.cxHome,batch,checkOnly:true,deferClaude:true});
+      if(agent==='claude')pending??=new Set(pendingClaudeRemovals(claudeRoot));
+      if(!found||(agent==='claude'&&pending.has(id)))absent.push([agent,id]);
     } catch {
       // A damaged or inaccessible record is never confirmation.
     }

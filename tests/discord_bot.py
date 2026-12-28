@@ -1209,6 +1209,37 @@ class Menu(Case):
         self.assertFalse(bot.missing)
         self.assertTrue(all(c in self.discord.channels for c in channels))
 
+    async def test_deferred_claude_deletion_without_a_discord_receipt(self):
+        history = self.data / 'history/claude'
+        transcript = history / 'projects/demo' / (self.ONE + '.jsonl')
+        transcript.parent.mkdir(parents=True)
+        transcript.write_text('{}\n')
+        (history / 'cx-live').mkdir()
+        (history / 'cx-live/other.json').write_text('{}')
+        self.known(self.ONE).release()
+        bot = await self.begin()
+
+        async def backend(op, **values):
+            process = await asyncio.create_subprocess_exec(
+                'node', ROOT / 'container/cx-session-menu.mjs',
+                env=dict(PATH=os.environ['PATH'], CX_SESSION_CLAUDE_HISTORY=str(history)),
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            output, _ = await process.communicate(json.dumps(dict(values, op=op)).encode())
+            self.assertEqual(process.returncode, 0, output)
+            return json.loads(output)
+
+        with mock.patch.object(bot, '_history_locked', backend):
+            await bot.refresh()
+            channel, _ = await bot.open_channel('claude', str(self.project), 'work', identity=self.ONE)
+            self.assertEqual([row['id'] for row in bot.visible()], [self.ONE])
+            # The host stops before it can publish the Discord receipt.
+            result = await backend('remove', agent='claude', id=self.ONE)
+            self.assertTrue(result['deferred'])
+            bot.tasks.append(asyncio.create_task(bot.look_loop()))
+            await self.until(lambda: channel not in self.discord.channels, limit=10)
+            self.assertFalse(bot.visible())
+            self.assertTrue(transcript.exists())
+
     async def test_missing_conversations_need_two_complete_exact_checks(self):
         bot, rows, channels = await self.computer_channels()
         self.config['projects'] = []
@@ -1803,7 +1834,7 @@ class Menu(Case):
         self.assertEqual(len(self.lines('prompts')), 1)
         await self.end(bot)
         await self.begin()
-        self.assertIn(channel, self.discord.channels)
+        self.assertNotIn(channel, self.discord.channels)
         self.config['projects'] = projects
 
     async def test_expiry_keeps_the_conversation(self):
@@ -4638,18 +4669,18 @@ class Commands(Case):
         self.assertFalse(any(p['prompt'] == 'wait for a decision' for p in self.lines('prompts')))
         self.assertFalse(ConversationFile(self.data, 'claude', prompt['id']).locked())
         self.assertIn('Removed', (await self.cx('remove', 'second'))[1])
-        self.assertIn(channel, self.discord.channels)
+        await self.until(lambda: channel not in self.discord.channels)
 
-        # Removing works without Discord and without the bot. Channels stay in place.
+        # Removing works without Discord and without the bot. The channel follows later.
         self.discord.submit(menu, 'start:1', dict(prompt='one more', title=''))
         channel = await self.until(lambda: next((c for c in self.discord.messages if self.find(c, 'Echo: one more')), None))
         self.assertIn('Discord can no longer reach', (await self.cx('stop'))[1])
         self.assertIn('not running', (await self.cx('status'))[1])
-        self.assertIn('when the bot loads its settings again', (await self.cx('remove', 'demo'))[1])
+        self.assertIn('when the bot is connected again', (await self.cx('remove', 'demo'))[1])
         file = self.data / 'discord' / 'config.json'  # An edited file does not get around the check.
         file.write_text(json.dumps(dict(json.loads(file.read_text()), projects=[dict(name='sneaky', path=str(self.token.parent))])))
         self.assertEqual((await self.cx('start'))[0], 0)
-        self.assertIn(channel, self.discord.channels)
+        self.assertNotIn(channel, self.discord.channels)
         self.assertIn('Projects: none', (await self.cx('status'))[1])
         self.assertIn('the bot has stopped', (await self.cx('logs'))[1])
         self.assertNotIn(TOKEN, (await self.cx('logs'))[1])

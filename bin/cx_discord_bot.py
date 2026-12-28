@@ -1759,10 +1759,10 @@ class Bot:
             for channel, record in list(state['channels'].items()):
                 if channel not in channels:
                     await self.forget(channel)
+                elif not self.allowed(record['project']):  # Removed while the bot was not running.
+                    await self.remove_channel(channel)
                 elif channel not in self.talks:
                     self.talks[channel] = Talk(self, channel)
-                    if not self.allowed(record['project']):
-                        continue
                     if 'seen' in record:
                         self.renamed(channel, channels[channel]['name'])  # Perhaps while the bot was not running.
                     record['seen'] = channels[channel]['name']

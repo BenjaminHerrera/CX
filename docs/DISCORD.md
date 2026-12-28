@@ -101,8 +101,7 @@ cx discord remove backend
 ```
 
 Without `--agent` and `--account` you choose them for each new conversation.
-Removing a project stops access through the bot. Existing channels stay in
-Discord. Delete them there if you no longer want their messages.
+Removing a project also removes its channels. The conversations stay in CX.
 
 The menu and `cx discord status` count hidden conversations by reason, including
 internal threads. Only `cx discord status` lists unadded folders.

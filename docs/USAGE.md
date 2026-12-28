@@ -615,7 +615,7 @@ The assistant requests an allocation only if you ask for one.
 | `cx discord start`, `stop`, `status` | Control the bot on this computer |
 | `cx discord enable`, `disable` | Start the bot with your user session through systemd |
 | `cx discord add PROJECT [--name NAME] [--agent CLI] [--account NAME]` | Allow a project in Discord |
-| `cx discord remove PROJECT\|NAME` | Stop bot access to a project and keep its existing channels |
+| `cx discord remove PROJECT\|NAME` | Take a project and its channels out of Discord |
 | `cx discord projects`, `logs` | List the projects or show the last service messages |
 | `cx discord appearance [--name NAME] [--picture FILE] [--banner FILE] [--about TEXT]` | [Change how the bot looks](DISCORD.md#change-how-the-bot-looks) |
 

@@ -474,9 +474,9 @@ def remove(where, arguments):
         answer = call(where, 'reload', timeout=60)
     except OSError:
         answer = dict(ok=False)
-    print('Removed. Its existing channels and conversations stay in place.')
+    print('Removed. Discord can no longer use it. Its conversations stay in CX.')
     if not answer or not answer.get('ok'):
-        print('The change takes effect when the bot loads its settings again.')
+        print('Its channels disappear when the bot is connected again.')
 
 
 def projects(where, arguments):
@@ -541,6 +541,10 @@ async def serve(where, data_home, running):
                 answer = dict(ok=True)
             elif op == 'reload':
                 config.update(settings())
+                paths_now = {item['path'] for item in config['projects']}
+                for channel, record in list(store.state['channels'].items()):
+                    if record['project'] not in paths_now:
+                        await bot.remove_channel(channel)
                 bot.spawn(bot.refresh())
                 answer = dict(ok=True)
             elif op == 'idle':
