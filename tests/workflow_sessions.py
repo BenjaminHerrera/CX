@@ -409,6 +409,82 @@ os.read(0, 1)
             file.write_text(json.dumps(value))
             self.assertEqual(read_projections(directory, 'a'*64), [])
 
+    def test_service_launch_after_repeated_session_restores(self):
+        with tempfile.TemporaryDirectory() as directory:
+            scratch = Path(directory)/'session copy'
+            for agent in ('codex', 'claude'):
+                durable = ['--user', '123:456', '--memory', '8g', '--cpus', '4', '--pids-limit', '512',
+                           '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges=true',
+                           '--env', 'CX_ACCOUNT=owner', '--env', 'CX_AGENT='+agent, '--env', 'CX_ENV_NAME=tools',
+                           '--env', 'CX_SSH_SOCKET=/cx-ssh/bridge.sock']
+                for dst in ('/cx-env', '/cx-history', '/workspace/main', '/workspace/cx-external/files',
+                            '/cx-github-token,readonly', '/cx-ssh,readonly', '/workspace/remote,readonly'):
+                    durable += ['--mount', 'type=bind,src=/fixture source,dst='+dst]
+                expected = None
+                for copy in ('absent', 'present', 'deleted', 'present', 'deleted'):
+                    args = ['docker', 'run', '--rm', '-it', '--name', 'foreground']
+                    entry = []
+                    if copy != 'absent':
+                        scratch.touch()
+                        args += ['--mount', f'type=bind,src={scratch},dst=/cx-scratch,readonly',
+                                 '--mount', 'type=bind,src=/restore,dst=/cx-restore.py,readonly',
+                                 '--entrypoint', '/usr/bin/python3']
+                        entry = ['-IS', '/cx-restore.py']
+                        if copy == 'deleted':
+                            scratch.unlink()
+                    if agent == 'claude':
+                        args += ['--mount', 'type=bind,src=/plugin,dst=/cx-questions']
+                    args += durable + ['cx:image', *entry, '--cx-session', '--plugin-dir', '/cx-questions']
+                    service = host.clone_command(args, 'service', 'a'*32, B)
+                    self.assertEqual(service[:2+len(durable)], ['docker', 'run', *durable])
+                    self.assertEqual(service[-3:], ['cx:image', '--cx-workflow-service', B])
+                    self.assertEqual(service[service.index('--name')+1], 'service')
+                    self.assertNotRegex(' '.join(service), 'entrypoint|restore|scratch|questions|session copy')
+                    self.assertEqual(service, expected or service)
+                    expected = service
+
+    def test_session_interruption_is_visible_without_changing_ownership(self):
+        with tempfile.TemporaryDirectory() as directory:
+            session = 'cx-123-456/'+'a'*32
+            file = Path(directory)/(B+'.json')
+            for agent in ('codex', 'claude'):
+                row = dict(schema=1, id=B, platform=agent, title='task', status='waiting', updated=1,
+                           brief=dict(task='task'), context='a'*64, sessionContainer=session)
+                file.write_text(json.dumps(row)); file.chmod(0o600)
+                with patch('subprocess.check_output', return_value=session.encode()):
+                    self.assertTrue(workflow_summary(row, 'demo')['running'])
+                with patch('subprocess.check_output', return_value=b''):
+                    projection, = read_projections(directory, 'a'*64)
+                    self.assertTrue(projection['unread'])
+                    self.assertIn('cx workflows status', projection['summary'])
+                    self.assertEqual(workflow_summary(row, 'demo')['state'], 'interrupted')
+                    self.assertTrue(workflow_summary(dict(row, sessionContainer=None), 'demo')['running'])
+                    self.assertEqual(json.loads(file.read_text()), row)
+
+    def test_service_restart_uses_existing_container_without_attaching(self):
+        with tempfile.TemporaryDirectory() as directory:
+            name = 'cx-workflow-'+'a'*32
+            docker = Path(directory)/'docker'
+            docker.write_text('#!/bin/sh\ncase "$*" in\n'
+                              f'  "start {name}") echo "container name";;\n'
+                              f'  "wait {name}") echo 0;;\n'
+                              '  *) exit 91;;\nesac\n')
+            docker.chmod(0o700)
+            result = subprocess.run([sys.executable, ROOT/'bin/cx-watch-launch.py', 'docker', 'start', name],
+                                    env=dict(PATH=directory, CX_WATCH_HOST_DIR=directory),
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, '')
+            self.assertEqual(result.stderr.strip(), 'cx-watch-launch: docker exited with code 0')
+
+    def test_session_shutdown_does_not_pause_background_service(self):
+        from cx_sessions import SessionMenu
+        menu = SimpleNamespace(saved={}, worker=None, release=lambda: None)
+        with patch.dict(os.environ, CX_WORKFLOW_HOST_OWNER=A, CX_WORKFLOW_PROJECTION_DIR='/fixture'), \
+                patch('subprocess.run') as run:
+            SessionMenu.shutdown(menu)
+            run.assert_not_called()
+
     def test_service_reuses_mounts_and_drops_foreground_terminal(self):
         args = ['docker', 'run', '--rm', '-i', '-t', '--name', 'foreground', '--mount', 'type=bind,src=/shared,dst=/cx-env-shared,readonly', '--mount', 'type=bind,src=/cache,dst=/cx-cache', '--env', 'PIP_CACHE_DIR=/cx-cache/pip', '--mount', 'type=bind,src=/path with spaces,dst=/cx-env', '--env', 'CX_AGENT=claude', 'image', '--cx-session', '--model', 'selected']
         command = host.clone_command(args, 'service', 'a'*32, B)
@@ -566,7 +642,7 @@ os.read(0, 1)
                 boot_file.write_text(json.dumps(dict(boot='new', restarted=True, listenerReady=True)))
             with patch.object(host.subprocess, 'run', side_effect=[SimpleNamespace(returncode=0, stdout='a'*32+' false'), SimpleNamespace(returncode=0, stdout='true'), SimpleNamespace(returncode=0), SimpleNamespace(returncode=0)]) as run, patch.object(host.subprocess, 'Popen', side_effect=start) as launched, patch.object(host.time, 'sleep'), patch.dict(os.environ, CX_WORKFLOW_HOST_STORE=directory):
                 host.control(directory, 'recover', B, reconciled=True)
-                self.assertEqual(launched.call_args.args[0][-4:], ['docker', 'start', '--attach', 'cx-workflow-'+'a'*32])
+                self.assertEqual(launched.call_args.args[0][-3:], ['docker', 'start', 'cx-workflow-'+'a'*32])
                 self.assertEqual(run.call_args_list[3].args[0][-2:], ['--after-recovery', B])
                 self.assertEqual(run.call_args_list[2].args[0][-3:], ['recover', B, '--reconciled'])
 
@@ -753,6 +829,12 @@ os.read(0, 1)
         docker.write_text('#!'+sys.executable+'''
 import json, os, socket, sys
 args = sys.argv[1:]
+if args[0] == 'wait':
+    print(0)
+    sys.exit(0)
+assert '--detach' in args
+print('assistant output must stay private')
+print('docker: Error response from daemon: bind source path does not exist: /private/key token=SECRET'+'x'*90000, file=sys.stderr)
 mount = next(value for value in args if value.startswith('type=bind,src=') and 'dst=/cx-watch-host,' in value)
 source = mount.split('src=', 1)[1].split(',dst=', 1)[0]
 instance = next(value.split('=', 1)[1] for value in args if value.startswith('CX_WORKFLOW_SERVICE_INSTANCE='))
@@ -809,6 +891,7 @@ sys.exit(int(os.environ.get('FIXTURE_DOCKER_CODE', '0')))
                     break
                 threading.Event().wait(0.05)
             self.assertIn('docker exited with code 0', log.read_text())
+            self.assertNotRegex(log.read_text(), 'assistant output|SECRET|/private')
 
     def test_host_handoff_reports_an_early_launcher_exit_with_its_log(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -821,7 +904,13 @@ sys.exit(int(os.environ.get('FIXTURE_DOCKER_CODE', '0')))
             self.assertRegex(response['error'], r'^Service launcher exited with code 3 before startup; see '+B+r'\.service\.log')
             self.assertLessEqual(len(response['error']), 240)
             self.assertIn('docker exited with code 3', (registry/(B+'.service.log')).read_text())
+            for message in (response['error'], (registry/(B+'.service.log')).read_text()):
+                self.assertIn('bind source path does not exist', message)
+                self.assertNotRegex(message, 'SECRET|/private|assistant output')
+                self.assertLessEqual(len(message), 240)
             self.assertFalse((workflow/'host-service.json').exists())
+            with patch.dict(os.environ, environment):
+                self.assertIn('error', self.handoff(store, registry, None))  # Exclusive registration survives refusal.
 
     def test_service_log_is_private_bounded_and_refuses_links(self):
         with tempfile.TemporaryDirectory() as directory:

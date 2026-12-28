@@ -705,12 +705,7 @@ class SessionMenu:
                 pass  # Persist the request for the next maintenance call.
 
     def shutdown(self):
-        registry, owner = os.environ.get('CX_WORKFLOW_PROJECTION_DIR'), os.environ.get('CX_WORKFLOW_HOST_OWNER')
-        if registry and owner:
-            try:
-                subprocess.run([sys.executable, str(Path(__file__).with_name('cx-workflow-host.py')), 'shutdown-owner', registry, owner], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=False)
-            except (OSError, subprocess.TimeoutExpired):
-                pass  # Durable ownership remains; interruption is never replayed.
+        # Independent workflow services survive the last foreground session.
         for saved in self.saved.values():
             if saved['lease']:
                 saved['lease'].unlink(missing_ok=True)

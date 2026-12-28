@@ -124,9 +124,9 @@ window share one server shell.
 - **To exit CX,** press **Ctrl-] q**, or close Sessions when no assistant is
   running. In SSH mode, closing Sessions returns you to the SSH terminal.
 
-Exiting CX stops all its assistants, including those in the background. It also
-pauses the workflows that you started from a conversation in this window. See
-[Control a Workflow](#control-a-workflow) to resume them.
+Exiting CX stops the assistants and workflows running inside these sessions.
+Workflows in their own containers continue. If a local workflow was interrupted,
+open its notice and [check its status](#control-a-workflow) before recovery.
 
 <a id="archive-and-retrieve"></a>
 

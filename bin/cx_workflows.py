@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import subprocess
 
 UUID = re.compile(r'^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$')
 NATIVE_ID = re.compile(r'^[A-Za-z0-9_-]{1,128}$')
@@ -50,7 +51,33 @@ def private(path, directory=False):
     return st.st_uid == os.getuid() and not st.st_mode & 0o077 and (stat.S_ISDIR(st.st_mode) if directory else stat.S_ISREG(st.st_mode))
 
 
-def read_projections(directory, context):
+INTERRUPTION = 'Session interrupted. Check cx workflows status {} before recovery.'
+
+
+def interrupted_session(row, snapshot):
+    """Display only. Never use absence from Docker to authorize recovery."""
+    session = row.get('sessionContainer')
+    if not isinstance(session, str) or not re.fullmatch(r'cx-\d+-\d+/[a-f0-9]{32}', session):
+        return False
+    if row['status'] == 'interrupted':
+        return True
+    if row['status'] not in ('ready', 'running', 'waiting', 'initializing', 'stopped', 'needs-recovery'):
+        return False
+    # One lazy snapshot per list, even with many workflows in a session.
+    if 'running' not in snapshot:
+        try:
+            names = subprocess.check_output(['docker', 'ps', '--filter', 'label=io.cx.batch.instance',
+                                             '--format', '{{.Names}}/{{.Label "io.cx.batch.instance"}}'],
+                                            stderr=subprocess.DEVNULL, timeout=3)
+            snapshot['running'] = set(names.split())
+        except (OSError, subprocess.SubprocessError):
+            snapshot['running'] = None
+    return snapshot['running'] is not None and session.encode() not in snapshot['running']
+
+
+def read_projections(directory, context, snapshot=None):
+    if snapshot is None:
+        snapshot = {}
     if not directory or not re.fullmatch('[a-f0-9]{64}', context or ''):
         return []
     root = Path(directory)
@@ -101,6 +128,11 @@ def read_projections(directory, context):
                 failures = row.get('checkFailures')
                 row['checkFailures'] = [display_text(line, 242) for line in failures[:12]
                                         if isinstance(line, str)] if isinstance(failures, list) else []
+                if interrupted_session(row, snapshot):
+                    signature = hashlib.sha256((row['id']+row['sessionContainer']).encode()).hexdigest()
+                    summary = INTERRUPTION.format(row['id'][:8])
+                    row.update(status='interrupted', summary=summary,
+                               notice=dict(id=signature, status='interrupted', summary=summary, delivery='ui-only'))
                 notice = row.get('notice')
                 if notice is not None and (not isinstance(notice, dict) or any(not isinstance(notice.get(field, ''), str) or len(notice.get(field, '')) > 240 for field in ('id', 'status', 'summary', 'delivery'))):
                     continue
@@ -333,11 +365,11 @@ def read_all_projections(data_home):
         if not private(parent, True):
             return []
         contexts = sorted(path.name for path in parent.iterdir() if re.fullmatch('[a-f0-9]{64}', path.name))[:64]
-        rows = []
+        rows, snapshot = [], {}
         for context in contexts:
             root = registry_for(data_home, context)
             if root:
-                rows.extend(read_projections(root, context)[:256-len(rows)])
+                rows.extend(read_projections(root, context, snapshot)[:256-len(rows)])
             if len(rows) >= 256:
                 break
         backfill_timing(data_home, rows)
@@ -380,9 +412,9 @@ def display_text(value, limit=100):
     return value[:limit]
 
 
-def workflow_summary(state, project):
+def workflow_summary(state, project, snapshot=None):
     active = state.get('active') or {}
-    status = state['status']
+    status = 'interrupted' if interrupted_session(state, {} if snapshot is None else snapshot) else state['status']
     brief = state.get('brief') or {}
     task = display_text(brief.get('task') or '').strip()
     if not task and status not in ('completed', 'cancelled', 'failed'):

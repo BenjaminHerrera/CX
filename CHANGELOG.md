@@ -2,6 +2,12 @@
 
 # 📜 Changelog
 
+<a id="unreleased"></a>
+
+## 🔄 Unreleased
+
+- Background workflows keep running across phone and terminal switches. Discord keeps active sessions open and warns about interrupted work.
+
 <a id="253"></a>
 
 ## 🔄 2.5.3 — 2026-12-27

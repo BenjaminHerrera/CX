@@ -892,7 +892,7 @@ its first session.
 | Started | Runs in | Stops when |
 |---|---|---|
 | `cx workflows issue` | Its own container, `cx-workflow-...` | It is finished |
-| `issue` or `start --background` in a managed session | Its own container | It is finished. Exiting CX pauses it |
+| `issue` or `start --background` in a managed session | Its own container | It is finished, even if you exit CX earlier |
 | The same without the host connection of CX | The session's container | The session ends |
 | `cx workflows issues` | One container for the batch | The batch ends |
 | `issues` in a session | The session's container | The session ends |

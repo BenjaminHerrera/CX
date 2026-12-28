@@ -213,6 +213,21 @@ class DriverError(Exception):
     pass
 
 
+def local_workflows(pid, started):
+    """Query the exact session container, never the separate workflow service."""
+    try:
+        names = subprocess.check_output(['docker', 'ps', '--format', '{{.Names}}'], stderr=subprocess.DEVNULL, timeout=5)
+        name = next(name for name in names.decode().split() if re.fullmatch(rf'cx-\d+-{int(pid)}', name)
+                    and abs(int(name.split('-')[1]) - started) < 120)
+        output = subprocess.check_output(['docker', 'exec', name, 'node', '/usr/local/bin/cx-workflow', 'session-activity'],
+                                         stderr=subprocess.DEVNULL, timeout=5)
+        tasks = json.loads(output[:65536])
+        return [f"{shorten(item['task'], 80)} ({item['id'][:8]}, {item['role']})" for item in tasks[:64]
+                if UUID.fullmatch(item['id']) and item['role'] in ('consumer', 'worker')]
+    except (StopIteration, OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        return []
+
+
 def end_container(pid, started=None, grace=10):
     """Stop the one container that a launcher process started.
 
@@ -246,6 +261,8 @@ class Driver:
         self.active = False
         self.closing = False
         self.background = 0
+        self.workflows = []
+        self.probing = asyncio.Lock()
         self.background_names = []
         self.queued = 0
         self.ownership = asyncio.Lock()
@@ -264,6 +281,13 @@ class Driver:
     def waiting(self):
         """Nothing happens until the owner answers."""
         return bool(self.asks) and not self.background
+
+    async def activity(self):
+        async with self.probing:
+            if self.alive and not self.closing:
+                await self.prepare_return()
+                self.workflows = await asyncio.to_thread(local_workflows, self.process.pid, self.started)
+        return self.return_tasks() or self.workflows
 
     def return_tasks(self):
         return self.background_names if len(self.background_names) == self.background else [None] * self.background
@@ -606,7 +630,6 @@ class CodexDriver(Driver):
 
     async def prepare_return(self):
         # The app server can keep unified-exec sessions after turn/completed.
-        # They have no bearing on the existing idle-close policy.
         cursor, found = None, {}
         self.completed_during_list = set()
         try:

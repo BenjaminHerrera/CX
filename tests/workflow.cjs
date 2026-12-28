@@ -69,6 +69,33 @@ function fixture(brief={...baseBrief}){
 function reset(mode=''){fs.writeFileSync(process.env.CX_FIXTURE_COUNT,'0');fs.writeFileSync(process.env.CX_FIXTURE_INPUT,'');process.env.CX_FIXTURE_MODE=mode;}
 (async()=>{
 try{
+await test('session activity follows detached consumers and surviving workers only in their own namespace',async()=>{
+ const identity=require('../container/cx-workflow-parent.cjs').processIdentity;
+ for(const platform of ['codex','claude']){
+  const state=fixture({...baseBrief,platform}),file=path.join(storage,state.id,'state.json');
+  const consumer=spawn('sleep',['60'],{detached:true,stdio:'ignore'});
+  const worker=spawn('sleep',['60'],{detached:true,stdio:'ignore',env:{...process.env,CX_WORKFLOW_ID:state.id}});
+  const stop=async child=>{if(child.exitCode===null&&!child.signalCode)await new Promise(resolve=>{child.once('exit',resolve);child.kill();});};
+  const roles=()=>{
+   fs.writeFileSync(file,JSON.stringify(state));
+   const probe=spawnSync(process.execPath,[require.resolve('../container/cx-workflow'),'session-activity'],{encoding:'utf8'});
+   assert.equal(probe.status,0,probe.stderr);
+   return JSON.parse(probe.stdout).filter(item=>item.id===state.id).map(item=>item.role);
+  };
+  try{
+   state.consumerIdentity=identity(consumer.pid);
+   assert.deepEqual(roles(),['consumer']);
+   state.consumerIdentity.namespace='pid:[other]';
+   assert.deepEqual(roles(),[]);
+   state.consumerIdentity=identity(consumer.pid);
+   state.active={phase:'implement'};
+   await stop(consumer);
+   assert.deepEqual(roles(),['worker']);
+   await stop(worker);
+   assert.deepEqual(roles(),[]);
+  }finally{await stop(consumer);await stop(worker);}
+ }
+});
 await test('discussion requires authorization and validates scope/actions',async()=>{
  await assert.rejects(workflow.main(['start','--brief','unused']),/authorize/);
  assert.throws(()=>workflow.validateBrief({...baseBrief,actions:['merge']}),/Preview|implementation/);
@@ -732,7 +759,7 @@ await test('a background host handoff records the host\'s bounded error and rese
  const net=require('node:net'),socket=path.join(temp,'host.sock'),saved=process.env.CX_WORKFLOW_HOST_SOCKET;
  const handoffs=()=>fs.readdirSync(storage).filter(name=>fs.existsSync(path.join(storage,name,'handoff.json'))).map(name=>JSON.parse(fs.readFileSync(path.join(storage,name,'handoff.json'),'utf8')));
  for(const [task,reply,pattern,expected] of [
-  ['handoff-host-error',JSON.stringify({error:'Service launcher exited with code 1 before startup; see X.service.log in the workflow registry token=sk-HOSTSECRET1234567890'})+'\n',/Workflow host handoff failed: Service launcher exited with code 1 before startup/,'host-error'],
+  ['handoff-host-error',JSON.stringify({error:'Service launcher exited with code 1 before startup; see X.service.log: docker: bind source path does not exist token=sk-HOSTSECRET1234567890'})+'\n',/Workflow host handoff failed: Service launcher exited with code 1 before startup/,'host-error'],
   ['handoff-no-reply','',/outcome unknown/,'unknown']]){
   const before=handoffs().length,host=net.createServer(connection=>{connection.on('data',()=>{});connection.on('end',()=>connection.end(reply));});
   await new Promise(resolve=>host.listen(socket,resolve));process.env.CX_WORKFLOW_HOST_SOCKET=socket;
@@ -741,7 +768,7 @@ await test('a background host handoff records the host\'s bounded error and rese
   try{await assert.rejects(workflow.main(['start','--brief',briefFile,'--authorize','--background']),error=>{assert.match(error.message,pattern);assert(!error.message.includes('HOSTSECRET'));return true;});}
   finally{console.log=output;saved===undefined?delete process.env.CX_WORKFLOW_HOST_SOCKET:process.env.CX_WORKFLOW_HOST_SOCKET=saved;await new Promise(resolve=>host.close(resolve));}
   const rows=handoffs();assert.equal(rows.length,before+1);const row=rows.find(row=>row.outcome===expected);assert(row,JSON.stringify(rows));
-  if(expected==='host-error'){assert.match(row.hostError,/^Service launcher exited with code 1/);assert(!row.hostError.includes('HOSTSECRET'));assert(row.hostError.length<=240);}else assert.equal(row.hostError,undefined);
+  if(expected==='host-error'){assert.match(row.hostError,/^Service launcher exited with code 1.*bind source path does not exist/);assert(!row.hostError.includes('HOSTSECRET'));assert(row.hostError.length<=240);}else assert.equal(row.hostError,undefined);
  }
 });
 await test('watcher durable spool retains replay identity and repeated transitions',async()=>{

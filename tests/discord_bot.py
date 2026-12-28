@@ -2528,6 +2528,41 @@ else:
                 if phone:
                     self.assertEqual(native[native.index('--permission-prompt-tool') + 1], 'stdio')
 
+    async def test_idle_close_waits_for_codex_terminals_and_local_workflows(self):
+        bot = await self.begin()
+        with mock.patch.object(conversation, 'local_workflows', return_value=[]) as probe:
+            channel = await self.talk(bot, 'background codex', 'codex')
+            await self.quiet(bot, channel)
+            talk = bot.talks[channel]
+            driver = talk.driver
+            await bot.sweep()
+            probe.assert_not_called()
+            driver.last_used -= module.IDLE_CLOSE + 10
+            for _ in range(2):
+                await bot.sweep()
+                self.assertIs(talk.driver, driver)
+                self.assertIn('1 background task', bot.summary())
+            with mock.patch.object(driver, 'rpc', return_value=dict(data=[])):
+                for role in ('consumer', 'worker'):
+                    probe.return_value = [f'issue-81 (12345678, {role})']
+                    await bot.sweep()
+                    self.assertIs(talk.driver, driver)
+                    self.assertIn(role, bot.summary())
+                probe.return_value = []
+                await bot.sweep()
+                self.assertIsNone(talk.driver)
+                self.assertFalse(driver.alive)
+
+    async def test_switch_card_names_local_workflows_for_both_assistants(self):
+        bot = await self.begin()
+        for agent in ('claude', 'codex'):
+            channel = await self.talk(bot, 'work here', agent)
+            await self.quiet(bot, channel)
+            talk = bot.talks[channel]
+            with mock.patch.object(module, 'local_workflows', return_value=['issue-81 (12345678, consumer)']):
+                await talk._explain_busy(dict(holder='terminal', surely=[dict(pid=123, started=42)]), False)
+                self.assertIn('12345678', self.find(channel, 'Switching stops')['content'])
+
     async def test_release_background_once_for_both_assistants(self):
         bot = await self.begin()
         for agent in ('claude', 'codex'):
@@ -4133,6 +4168,11 @@ else:
         self.assertIn('[#7](https://github.com/owner/demo.app/pull/7)', json.dumps(card['embeds']))
         self.discord.press(board, 'flow:pause:' + identity)
         await self.until(lambda: any(c[1] == 'pause' for c in self.lines('workflow-commands')))
+        (self.home / 'workflows.json').write_text(json.dumps([dict(item, state='interrupted', running=False)]))
+        await bot.poll_workflows()
+        await bot.poll_workflows()
+        self.assertEqual(sum('cx workflows status' in t for t in self.discord.texts(channel)), 1)
+        self.assertEqual(card['components'], [])
         (self.home / 'workflows.json').write_text(json.dumps([dict(item, state='completed', running=False, issueReport=dict(mergeSha='abcdef1234', rounds=2))]))
         await bot.poll_workflows()
         await bot.poll_workflows()
