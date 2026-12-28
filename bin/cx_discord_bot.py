@@ -29,9 +29,9 @@ import cx_discord_questions as claude
 import cx_discord_text as text
 import cx_handoff as handoff
 import cx_open_session as sessions
-from cx_conversation import Busy, ConversationFile, DRIVERS, DriverError, RpcRefused, end_container, launches, match_launch, process_start, redact, shorten, terminals
+from cx_conversation import Busy, ConversationFile, DRIVERS, DriverError, RpcRefused, end_container, launches, local_workflows, match_launch, process_start, redact, shorten, terminals
 from cx_discord_net import DiscordError, Fatal, RateLimited, Uncertain
-from cx_workflows import UUID, displayed_claims, native_owned, private, projected_sessions, read_all_projections
+from cx_workflows import UUID, displayed_claims, native_claim, private, projected_sessions, read_all_projections
 
 EPHEMERAL, SILENT, NO_PREVIEW = 1 << 6, 1 << 12, 1 << 2
 CATEGORY = '🤖 CX'
@@ -469,6 +469,8 @@ def workflow_words(item):
                  blocked='Stopped. It needs your decision', stale='No news from this workflow. Check it on your computer')
     fixed['waiting-for-user'] = 'It needs your decision'
     fixed['needs-recovery'] = 'Interrupted. Check it on your computer before you continue'
+    if state == 'interrupted':
+        return f"Interrupted. Inspect `cx workflows status {item['shortId']}` on your computer before recovery."
     if state in fixed:
         return fixed[state]
     if state == 'waiting':
@@ -621,7 +623,7 @@ class Talk:
     def state(self):
         if self.driver and self.driver.asks:
             return 'asking'
-        return 'working' if self.busy else 'open'
+        return 'working' if self.busy or self.driver and (self.driver.workflows or self.driver.return_tasks()) else 'open'
 
     # Opening and closing
 
@@ -840,7 +842,7 @@ class Talk:
         return None
 
     def return_notice(self, driver):
-        tasks = driver.return_tasks()
+        tasks = [*driver.return_tasks(), *driver.workflows]
         ended = ''
         if tasks:
             count = len(tasks)
@@ -880,7 +882,7 @@ class Talk:
                     if state.data or returning is not None:
                         copied = await asyncio.to_thread(handoff.scratch, state.archive, driver.process.pid, driver.started)
                 if returning is not None:
-                    await driver.prepare_return()
+                    await driver.activity()
                     # Scratch and native queries can take time. Keep reading wake-ups
                     # until the final check, then seal the stream before yielding.
                     async with driver.ownership:
@@ -1050,6 +1052,17 @@ class Talk:
             else:
                 await self.say('⚠️ Delivery is unknown. CX will not send this message again.\n' + text.escape(redact(str(error), self.bot.secrets))[:900])
 
+    async def switch_workflows(self, chosen):
+        tasks = []
+        if self.shared and self.driver:
+            driver = self.driver
+            await driver.activity()
+            tasks.extend([None] if driver.workflows_unknown else driver.workflows)
+        for item in chosen:
+            found = await asyncio.to_thread(local_workflows, item['pid'], item['started'])
+            tasks.extend([None] if found is None else found)
+        return tasks
+
     async def _explain_busy(self, holder, waiting):
         leave = button('Leave it', f'leave:{self.channel}:busy')
         surely, possibly = holder.get('surely') or [], holder.get('possibly') or []
@@ -1091,6 +1104,13 @@ class Talk:
                 self.record['choice'] = dict(token=secrets.token_hex(6), generation=holder.get('unresolved') or state.data.get('generation'),
                                              terminals=[[i['pid'], i['started']] for i in surely or possibly])
                 self.bot.store.save()
+            self.switch_tasks = await self.switch_workflows(surely or possibly)
+            if None in self.switch_tasks:
+                what += '\n⚠️ CX could not check whether a local workflow is running. Switching may stop it.'
+            known = [task for task in self.switch_tasks if task]
+            if known:
+                names = text.escape(redact(', '.join(known), self.bot.secrets))
+                what += '\n⚠️ Switching stops these local workflows: ' + shorten(names, 700) + '.'
             control = 'takeover:' + self.channel if linked else f"without:{self.channel}:{self.record['choice']['token']}"
             waiting_notice = '' if self.joined else ' Your message is waiting.'
             await self.say(title + '\n' + what + ' History stays. Container work, watches and unsent drafts stop.' + waiting_notice,
@@ -2266,9 +2286,14 @@ class Bot:
         while len(channels) >= SLOTS:
             idle = sorted((record.get('used', 0), channel) for channel, record in channels.items()
                           if self.allowed(record['project']) and not record.get('pinned') and not self.occupied(channel))
-            if not idle:
+            for _, channel in idle:
+                talk = self.talks.get(channel)
+                if talk and talk.driver and not talk.joined and await talk.driver.activity() or self.occupied(channel):
+                    continue
+                await self.remove_channel(channel)
+                break
+            else:
                 raise DriverError('All channels are in use. Close or unpin one first')
-            await self.remove_channel(idle[0][1])
 
     async def remove_channel(self, channel):
         """Take a conversation out of Discord. It stays in CX."""
@@ -3084,16 +3109,27 @@ class Bot:
     async def unknown(self, act, _value):
         await act.reply('This button is from an older version. Use the menu.')
 
-    def find(self, value, *, deletion=False):
+    async def find(self, value, *, deletion=False):
         agent, _, identity = value.partition(':')
         found = next((item for item in self.rows if item['agent'] == agent and item['id'] == identity and self.shown(item)), None)
         if not found:
             raise DriverError('This conversation is no longer in the list. Refresh the menu')
         workflow = self.membership.get((agent, identity))
         # Deletion alone has a host preflight for stale claims on ended workflows.
-        if (workflow and workflow['active']) or (not (deletion and workflow) and native_owned(self.data_home, agent, identity)):
-            raise DriverError(f'This conversation belongs to a workflow. See {BOARD} for progress')
-        return found
+        for attempt in range(9):
+            if workflow and workflow['active']:
+                break
+            environment = self.environment.get('CX_ENV_HOME') or Path(self.environment.get('HOME') or Path.home())/'.local/share/cx/environments'
+            claim = False if deletion and workflow else await asyncio.to_thread(native_claim, self.data_home, agent, identity, environment)
+            if claim is False:
+                return found
+            if claim:
+                break
+            if attempt == 8:
+                raise DriverError('A workflow is starting. Try again in a few seconds.')
+            await asyncio.sleep(0.25)
+            workflow = self.membership.get((agent, identity))
+        raise DriverError(f'This conversation belongs to a workflow. See {BOARD} for progress')
 
     async def suggest(self, act):
         query = str(act.options().get('conversation') or '').lower().split()
@@ -3112,6 +3148,8 @@ class Bot:
             await self.refresh()
             await act.reply('✅ The menu is up to date.')
         elif name == 'status':
+            await act.defer()
+            await asyncio.gather(*(talk.driver.activity() for talk in self.talks.values() if talk.driver))
             await act.reply(self.summary())
         elif record is None:
             await act.reply('Use this command in the channel of a conversation.')
@@ -3137,6 +3175,16 @@ class Bot:
     def summary(self):
         lines = [f'{MARK[talk.state()]} <#{channel}>' + (f' · started <t:{int(talk.started)}:R>' if talk.started else '')
                  for channel, talk in self.talks.items() if talk.busy]
+        for channel, talk in self.talks.items():
+            driver = talk.driver
+            if driver:
+                count = len(driver.return_tasks())
+                if count:
+                    lines.append(f'🔄 <#{channel}> · {count} background task' + ('s' if count != 1 else ''))
+                if driver.workflows_unknown:
+                    lines.append(f'⚠️ <#{channel}> · Could not check local workflows. CX will retry.')
+                for task in driver.workflows:
+                    lines.append(f'🤖 <#{channel}> · local workflow ' + text.escape(redact(task, self.secrets)))
         lines += [f'🤖 {text.escape(text.plain(item["task"], 80))} · {workflow_words(item)}' for item in self.workflows if item.get('running')]
         return '\n'.join(lines)[:1900] or 'Nothing is running.'
 
@@ -3147,7 +3195,7 @@ class Bot:
         if action == 'open':
             await self.open_item(act, act.values()[0])
         elif action == 'manage':
-            item = self.find(act.values()[0], deletion=True)
+            item = await self.find(act.values()[0], deletion=True)
             value = f'{item["agent"]}:{item["id"]}'
             archived = item.get('archived')
             await act.reply(f'**{text.escape(self.menu_title(item))}**\n{text.escape(self.project_name(item.get("path") or "") or "unknown project")} · {AGENTS[item["agent"]]} · <t:{int(item["updated"])}:R>', [row(
@@ -3209,7 +3257,7 @@ class Bot:
         self.menu_changed()
 
     async def open_item(self, act, value):
-        item = self.find(value)
+        item = await self.find(value)
         existing = self.channel_of(item)
         if existing:
             await act.reply(f'➡️ <#{existing}>')
@@ -3223,7 +3271,7 @@ class Bot:
 
     async def on_place(self, act, value):
         await act.defer()
-        item = self.find(value)
+        item = await self.find(value)
         if item.get('path'):
             raise DriverError('The project is already known. Refresh the menu')
         await self.bring_back(act, item, self.projects()[int(act.values()[0])]['path'])
@@ -3244,11 +3292,11 @@ class Bot:
         return next((row for row in self.rows if row['agent'] == item['agent'] and row['id'] == item['id']), item)
 
     async def on_title(self, act, value):
-        item = self.find(value)
+        item = await self.find(value)
         await act.respond(9, modal('retitle:' + value, 'Rename', [('title', 'Title', False, True, 200, item['name'] if item['titled'] else '', '')])['data'])
 
     async def on_retitle(self, act, value):
-        item, title = self.find(value), act.field('title')
+        item, title = await self.find(value), act.field('title')
         channel = self.channel_of(item)
         if channel:
             await self.on_rename(act, channel, title)
@@ -3274,7 +3322,7 @@ class Bot:
         await act.reply('✅ Renamed.' if not record.get('untitled') else '✅ The title is saved after the first reply.')
 
     async def on_shelve(self, act, value):
-        item = self.find(value)
+        item = await self.find(value)
         channel = self.channel_of(item)
         if channel:
             await self.on_archive(act, channel)
@@ -3286,7 +3334,7 @@ class Bot:
         await act.reply('📦 Archived. You find it under **Archived** in the menu.')
 
     async def on_restore(self, act, value):
-        item = self.find(value)
+        item = await self.find(value)
         await act.defer()
         await self.history('restore', agent=item['agent'], id=item['id'])
         self.current(item)['archived'] = False
@@ -3437,7 +3485,7 @@ class Bot:
                 raise
 
     async def on_delete(self, act, value):
-        item = self.find(value, deletion=True)
+        item = await self.find(value, deletion=True)
         await act.defer()
         idle = [[t.record['agent'], t.record['id']] for t in self.talks.values()
                 if t.lock and not t.busy and not t.pending and t.record.get('id')]
@@ -3483,7 +3531,7 @@ class Bot:
         await self.on_erase(act, key, True)
 
     async def on_erase(self, act, value, discard=False):
-        item = self.find(value.rsplit(':', 1)[0] if value.count(':') == 2 else value, deletion=True)
+        item = await self.find(value.rsplit(':', 1)[0] if value.count(':') == 2 else value, deletion=True)
         if value not in self.deletions:
             raise DriverError('Review the deletion again')
         plan, index, pages = self.deletions[value]
@@ -3690,6 +3738,10 @@ class Bot:
         consented = state.data.get('generation') and record.get('without') == state.data['generation']
         if not without and not linked and (chosen or not consented and state.data.get('connect') and not await asyncio.to_thread(state.live)):
             await act.update('Your message was not sent.')
+            await talk._explain_busy(dict(holder='terminal', surely=surely, possibly=possibly), False)
+            return
+        if set(await talk.switch_workflows(chosen)) - set(getattr(talk, 'switch_tasks', [])):
+            await act.update('The work changed. Check the new switch card.')
             await talk._explain_busy(dict(holder='terminal', surely=surely, possibly=possibly), False)
             return
         await act.update('💻 Switching to the phone.' + ('' if joined else ' Your message has not been sent yet.'))
@@ -3961,7 +4013,7 @@ class Bot:
         for item in items:
             card = cards.get(item['id'])
             if card is None:
-                if not item.get('running'):
+                if not item.get('running') and item.get('state') != 'interrupted':
                     continue
                 card = cards[item['id']] = dict(channel=None, message=None)
             if card.get('ended') and not item.get('running'):
@@ -3974,7 +4026,7 @@ class Bot:
     async def draw_workflow(self, item, card):
         state = item['state']
         finished = state in ('completed', 'cancelled', 'failed')
-        stuck = state in ('needs-recovery', 'blocked', 'waiting-for-user', 'paused', 'stale')
+        stuck = state in ('interrupted', 'needs-recovery', 'blocked', 'waiting-for-user', 'paused', 'stale')
         color, mark = (GREEN, '✅') if state == 'completed' else (RED, '❌') if state == 'failed' else (GREY, '⏹️') if state == 'cancelled' else (AMBER, '⚠️') if stuck else (BLUE, '🤖')
         report = item.get('issueReport') or {}
         named = re.fullmatch(r'issue-([0-9]+)', item['task'])
@@ -3990,6 +4042,8 @@ class Bot:
         body = '\n'.join(lines)
         seconds = item.get('elapsedSeconds') or 0
         if item.get('running'):  # Keep one start time, so that it does not jump by a second.
+            if card.get('told') == 'interrupted':
+                card.pop('told')
             card.setdefault('since', int(time.time() - seconds))
         else:
             card.pop('since', None)
@@ -4002,7 +4056,7 @@ class Bot:
             origin = await self.origin(item['path'])
             fields.append(dict(name='Pull request', value=f'[#{item["pr"]}]({origin}/pull/{item["pr"]})' if origin else f'#{item["pr"]}', inline=True))
         embed = dict(title=text.plain(f'{mark} {task}', 250), description=body[:3000], color=color, fields=fields, footer=dict(text='Workflow ' + item['shortId']))
-        controls = [] if finished else [row(*([button('Resume', 'flow:resume:' + item['id'], 1)] if state == 'paused' else [button('Pause', 'flow:pause:' + item['id'])]),
+        controls = [] if finished or state == 'interrupted' else [row(*([button('Resume', 'flow:resume:' + item['id'], 1)] if state == 'paused' else [button('Pause', 'flow:pause:' + item['id'])]),
                                             button('Cancel', 'flow:cancel:' + item['id'], 4))]
         if card.get('message') and await self.edit(card['channel'], card['message'], '', controls, [embed]) is None:
             card['message'] = None
@@ -4045,9 +4099,22 @@ class Bot:
         now = time.time()
         for channel, record in list(self.store.state['channels'].items()):
             talk = self.talks.get(channel)
-            if talk and talk.driver and not talk.joined and not talk.busy and time.monotonic() - talk.driver.last_used > IDLE_CLOSE:
-                await talk.close()
-            if self.allowed(record['project']) and not record.get('pinned') and now - record.get('used', now) > EXPIRY and not self.occupied(channel):
+            expired = self.allowed(record['project']) and not record.get('pinned') and now - record.get('used', now) > EXPIRY and not self.occupied(channel)
+            if talk and talk.driver and not talk.joined and not talk.busy:
+                driver = talk.driver
+                if expired or time.monotonic() - driver.last_used > IDLE_CLOSE:
+                    if time.monotonic() < driver.next_idle_probe:
+                        continue
+                    if await driver.activity():
+                        driver.idle_delay = min(120, max(15, driver.idle_delay * 2))
+                        driver.next_idle_probe = time.monotonic() + driver.idle_delay
+                        continue
+                    driver.idle_delay = 0
+                    if talk.driver is not driver or talk.busy or talk.pending:
+                        continue
+                    if time.monotonic() - driver.last_used > IDLE_CLOSE:
+                        await talk.close(only_idle=True)
+            if expired and not self.occupied(channel):
                 self.log('removed a channel after a week without use')
                 await self.remove_channel(channel)
 
@@ -4179,7 +4246,7 @@ class Bot:
         return True
 
     def status(self):
-        return dict(channels=len(self.store.state['channels']), working=sum(talk.busy for talk in self.talks.values()),
+        return dict(channels=len(self.store.state['channels']), working=sum(talk.state() != 'open' for talk in self.talks.values()),
                     projects=[item['name'] for item in self.projects()], conversations=len(self.rows), hidden=self.hidden,
                     reasons=self.hidden_notes(), unadded=self.unadded, trouble=self.trouble)
 

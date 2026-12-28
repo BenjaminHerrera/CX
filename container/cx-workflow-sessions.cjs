@@ -85,7 +85,9 @@ function release({root,agent,id,workflowId}) {
 function beginNative({root,workflowId,actionId}) {
   if(!UUID.test(workflowId||''))throw Error('Invalid workflow identity');
   const lock=gate(root),file=path.join(lock.dir,randomUUID()+'.starting');
-  try {atomic(file,{schema:1,workflowId,actionId:clean(actionId)});}finally {lock.close();}
+  // The consumer can clear its active session on exit before host inspection.
+  const sessionContainer=process.env.CX_WORKFLOW_SERVICE_INSTANCE?undefined:process.env.CX_BATCH_SERVICE;
+  try {atomic(file,{schema:1,workflowId,actionId:clean(actionId),sessionContainer});}finally {lock.close();}
   return ()=>{const end=gate(root);try{fs.unlinkSync(file);}finally{end.close();}};
 }
 // Cleanup-only recovery: validate every claim before releasing any, under one history gate.
@@ -110,9 +112,40 @@ function releaseStopped({root,workflowId,sessions}) {
     if(!retained)fs.rmSync(path.join(root,'cx-live','workflow-'+workflowId+'.json'),{force:true});
   }finally {lock.close();}
 }
+// The history-only helper sees neither Docker nor the workflow store. The
+// launcher supplies exact stale marker names. Every later start gets a new UUID.
+function checkStarts(root,dir,agent,ids) {
+  const stale=new Set((process.env['CX_SESSION_'+agent.toUpperCase()+'_STALE_STARTS']||'').split(','));
+  const starts=fs.readdirSync(dir).filter(name=>name.endsWith('.starting')&&!stale.has(name));
+  if(!starts.length)return;
+  const cutoff=starts.map(name=>{
+    const st=fs.lstatSync(path.join(dir,name),{bigint:true});
+    if(!st.isFile()||st.uid!==BigInt(process.getuid()))throw Error('Unsafe workflow start marker');
+    return st.mtimeNs;
+  }).reduce((a,b)=>a<b?a:b);
+  const pending=new Set(ids.map(id=>id.toLowerCase()));
+  const patterns=agent==='codex'?['sessions/**/*.jsonl*','archived_sessions/**/*.jsonl*']:['projects/*/*.jsonl'];
+  for(const entry of fs.globSync(patterns,{cwd:root})){
+    const name=path.basename(entry);
+    const id=agent==='codex'?name.match(/^rollout-(?:\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-)?([0-9a-f-]{36})(?:_[0-9a-f-]{36})?\.jsonl(?:\.zst)?$/i)?.[1]:name.slice(0,-6);
+    if(!id||!pending.has(id.toLowerCase()))continue;
+    const file=path.join(root,entry),st=fs.lstatSync(file,{bigint:true});
+    const older=st.mtimeNs<cutoff||(st.birthtimeNs>0n&&st.birthtimeNs<cutoff);
+    if(older&&st.isFile()&&st.uid===BigInt(process.getuid())&&st.nlink===1n&&fs.realpathSync(file)===path.resolve(file))
+      pending.delete(id.toLowerCase());
+    if(!pending.size)return;
+  }
+  throw Error('A workflow is starting a conversation. Try again in a moment. If this stays, check the workflow');
+}
 function mutation(root,agent,ids,{deleting=false}={}) {
   const lock=gate(root,deleting&&agent);
-  try {if(fs.readdirSync(lock.dir).some(name=>name.endsWith('.starting')))throw Error('A workflow native context is starting or requires reconciliation');for(const id of ids){identity(agent,id);const file=path.join(lock.dir,id.toLowerCase()+'.json');if(fs.existsSync(file)){record(file);throw Error('Conversation is owned by a workflow; cancel or reconcile the workflow before history changes');}}}
+  try {
+    for(const id of ids){
+      const file=path.join(lock.dir,identity(agent,id)+'.json');
+      if(fs.existsSync(file)){record(file);throw Error('Conversation is owned by a workflow; cancel or reconcile the workflow before history changes');}
+    }
+    checkStarts(root,lock.dir,agent,ids);
+  }
   catch(error){lock.close();throw error;}
   return lock.close;
 }
@@ -188,7 +221,7 @@ function publish(state) {
   if(durableNotice){const entry=outbox.entries.find(row=>row.id===durableNotice.id);if(entry&&entry.delivery!==durableNotice.delivery){entry.delivery=durableNotice.delivery;atomic(outboxFile,outbox);}}
   const parent=durable?parentDelivery.projection(state.id):{delivery:'awaiting-user-interaction',parent:null};
   atomic(path.join(dir,state.id+'.json'),{schema:1,id:state.id,context,revision:state.revision||1,
-    startingSession:state.startingSession,batchId:state.batchId,authorizedAt:state.authorizedAt,reportedAt:state.updated,
+    startingSession:state.startingSession,sessionContainer:state.sessionContainer,batchId:state.batchId,authorizedAt:state.authorizedAt,reportedAt:state.updated,
     phase:clean(state.active?.phase||state.next),action:state.active?.id,
     checkFailures:(state.lastFailures || []).slice(-4).flatMap(row=>[
       clean('Failed '+row.name+' @ '+row.head.slice(0,10)+' ('+(row.timedOut?'timeout':row.code ?? 'no exit code')+')'),

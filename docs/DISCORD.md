@@ -158,7 +158,10 @@ stay hidden.
 Look for 🤖 and the issue number or task name. If cleanup removed the name,
 the menu says **Workflow**. While a workflow is in progress, follow it in
 **🔒-workflows**. You can open, rename, archive or delete its conversations
-once it finishes and releases them.
+once it finishes and releases them. Older conversations stay available while a
+workflow starts another conversation. If the bot cannot yet tell who owns a
+new conversation, it waits briefly. If it asks you to try again, wait a few
+seconds and repeat the action.
 
 <a id="work-in-a-conversation"></a>
 
@@ -275,8 +278,17 @@ If the terminal closed before Discord first found a matching conversation,
 CX still checks whether you would lose SSH. If you closed a local terminal
 and nothing is missing, write in the channel to continue directly.
 
+Use `/status` to see local workflows and background tasks. After ten idle
+minutes the bot checks for active workflow consumers and workers, including
+detached consumers, and Codex background terminals. They keep the session
+open until they finish. An unrelated detached process might end at idle
+shutdown. If Docker cannot confirm which workflows are running, the bot
+keeps the session open and tries again later. The switch card warns you
+when it cannot check. A workflow in its own service continues after you exit CX.
+
 - **Computer to phone.** Write in the channel. Read the card before tapping
-  **Take over**. CX stops the local assistant container, including background
+  **Take over**. The card names local workflows that would stop. CX stops
+  the local assistant container, including background
   tasks and watches. Unsent terminal drafts disappear. The terminal shows
   **PHONE**. On a connected session the same SSH shell keeps its directory,
   environment, allocation, command IDs and mounted folder. A running remote
@@ -288,6 +300,8 @@ and nothing is missing, write in the channel to continue directly.
   and lists the ended tasks or their count in one silent channel message
   and in the assistant's switch notice. The original terminal keeps its SSH
   connection, shell and remote commands. A separate SSH terminal needs a new login.
+- **If a workflow is interrupted**, check Sessions or the workflow channel.
+  Inspect `cx workflows status ID` before [recovering](WORKFLOWS.md#stop-and-continue).
 - **If PHONE stays open**, check the reason. Wait for the reply or use **Stop**
   in Discord, let queued messages reach the assistant, or let the current
   switch finish. Requests waiting for your decision stay in the channel.
