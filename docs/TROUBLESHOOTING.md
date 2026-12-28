@@ -303,7 +303,35 @@ and use `srun` or your site's method. See
 | Docker refused service startup | Check the short redacted error in the conversation, `ID.service.log` in the workflow registry or `handoff.json` in the workflow directory. Check Docker, `cx workflows status ID` and any remote writes before [recovery](WORKFLOWS.md#stop-and-continue). Never start a second consumer |
 | Sessions or Discord reports an interrupted local workflow | The session container ended. Inspect the worktree and events before [continuing from the same project and account](WORKFLOWS.md#stop-and-continue). Independent services survive session switches |
 | A phone session stays open | Use `/status` to check for local workflows or a long-running background command. When Docker does not answer, CX keeps the session open and checks again. Idle shutdown resumes when CX confirms the work has ended |
+| A scheduled task or automation finds no `/cx-env`, no project or no `cx-workflow` | It runs outside CX. See [Scheduled Tasks](#scheduled-tasks) |
 | SSH is unavailable to a background workflow | Exiting CX ends the shared shell and remote mount. A recovered service starts without them. Verify interrupted remote commands before continuing |
+
+<a id="scheduled-tasks"></a>
+
+### Scheduled Tasks Do Not See the CX Session
+
+Scheduled tasks of ChatGPT and Codex, and cloud agents of Claude, do not run in CX.
+A task that you create from a conversation in CX keeps the text of the conversation,
+but not its container. It finds no project, no `/cx-env`, no SSH connection and no CX
+commands, and can still count as completed. CX cannot attach them, because nothing
+outside can enter a session. Delete such a task and use one of these:
+
+| You want | Use |
+|---|---|
+| To hear about changes while the session is open | [`cx-watch`](WATCH.md) |
+| Reports about an issue workflow | [Discord](DISCORD.md#follow-issue-workflows), or [notices in the conversation](WORKFLOWS-REFERENCE.md#parent-delivery) |
+| To run a task at fixed times | A timer of your computer that starts CX, such as cron |
+
+For cron, run `crontab -e` on your computer and add one line. This example runs every
+hour. Use your own paths, account and task:
+
+```text
+0 * * * * cd /path/to/project && $HOME/.local/bin/cx --agent codex --account personal . exec "Read-only: run python3 /cx-env/check.py and report problems" >> $HOME/cx-check.log 2>&1
+```
+
+Each run is a new conversation with the same project and
+[environments](WORKSPACES.md#keep-development-tools-between-sessions). It uses the limits of your account. The computer has to
+be on, and Docker has to run.
 
 <a id="discord-bot"></a>
 

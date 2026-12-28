@@ -4,13 +4,17 @@
 
 <a id="unreleased"></a>
 
-## Unreleased
+## 🔄 Unreleased
 
 New issue workflows allow 10 correction rounds by default, manual briefs allow
 3, and both accept up to 25. CX retries a failed local check once on an unchanged
 commit and excludes confirmed non-starts. After a worker makes no commit,
 CX reviews the existing implementation again if the brief changes or failed
 checks pass. Passing checks also return that round to the budget.
+
+The assistant now knows that scheduled tasks and cloud agents run outside CX and cannot
+see your session. It offers `cx-watch`, a background workflow or a timer of your computer
+instead. See [Scheduled Tasks](docs/TROUBLESHOOTING.md#scheduled-tasks).
 
 <a id="260"></a>
 
