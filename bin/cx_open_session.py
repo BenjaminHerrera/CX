@@ -434,6 +434,8 @@ class OpenClaude(Joined, ClaudeDriver):
                 if response.get('client') == client:
                     if response.get('uncertain'):
                         break
+                    if response.get('dismissed'):
+                        raise DriverError('CX cancelled an unexpected Claude question, so nothing changed.')
                     if 'result' not in response:
                         raise DriverError(refusal)
                     result = response['result']
@@ -444,6 +446,7 @@ class OpenClaude(Joined, ClaudeDriver):
                     check_choice(choices, model, effort)
                     if model != target.get('model', model) or effort != target.get('effort', effort):
                         break
+                    self.switch_warning = result.get('switch_warning', False)
                     self.displayed_models, self.selected, self.level = result['models'], model, effort
                     return choices, model, effort
             if self._withdraw(self.path) == client or not target:

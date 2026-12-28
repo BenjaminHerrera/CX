@@ -2166,10 +2166,16 @@ class ClaudePicker(ClaudeTerminal):
             'Haiku 5.5': 'Fastest for quick answers',
             'Opus 5.6 (1M context)': 'For long conversations'}
     picker = output = ''
+    switch_prompt = ['Switch model?', 'Your next response will be slower and use more tokens',
+                     'This conversation is cached for the current model. Switching to Haiku 5.5 means the full history gets re-read.',
+                     '❯ 1. Yes, switch to Haiku 5.5', '  2. No, go back', 'enter to confirm · esc to cancel']
+    question = None
     broken = False
 
     def pane(self, owner):
-        if self.picker == '/model':
+        if self.picker == 'question':
+            lines = self.question
+        elif self.picker == '/model':
             lines = ['Select model', 'Your pick is the default for new sessions.']
             for i, (name, description) in enumerate(self.rows.items()):
                 lines.append(('❯ ' if name == self.selected else '  ') + str(i+1) + '. ' + name +
@@ -2198,6 +2204,14 @@ class ClaudePicker(ClaudeTerminal):
         if data == self.key:
             return super().deliver_terminal(owner, data)
         self.writes.append(data)
+        if self.picker == '/model' and data == b's' and self.question:
+            self.picker = 'question'
+            return
+        if self.picker == 'question':
+            assert data in (b'\r', b'\x1b')
+            self.picker = '/model'
+            if data == b'\r':
+                data = b's'
         if data in (b'/model', b'/effort'):
             assert not self.draft
             self.draft = data.decode()
@@ -2890,12 +2904,7 @@ class Handover(Case):
         term.draft = 'unfinished'
 
         async def select(*args):
-            job = asyncio.create_task(self.model_card(self.channel, *args))
-            while not job.done():
-                term.tick()
-                await asyncio.sleep(.01)
-            self.assertEqual((term.draft, term.stashed), ('unfinished', ''))
-            return await job
+            return await self.picker_card(term, *args)
 
         card = await select()
         self.assertIn('Opus', card['content'])
@@ -2917,8 +2926,8 @@ class Handover(Case):
         self.assertEqual(self.talk.handoff().choice()['effort'], 'low')
         self.assertTrue(self.talk.joined)
         term.rows = {**term.team, 'Other': 'An unrecognized model description'}
-        self.assertIn('computer', (await select())['content'])
-        self.assertEqual(term.writes[-1], b'\x1b')
+        card = await select()
+        self.assertEqual(len(card['components'][0]['components'][0]['options']), len(term.team))
         term.rows = term.team
         term.broken = True
         self.assertIn('computer', (await select())['content'])
@@ -2931,6 +2940,74 @@ class Handover(Case):
         self.assertIn('computer', (await select())['content'])
         self.assertEqual(len(term.writes), writes)
         self.assertEqual(term.writes.count(b's'), 5)
+
+    async def picker_card(self, term, *args):
+        job = asyncio.create_task(self.model_card(self.channel, *args))
+        while not job.done():
+            term.tick()
+            await asyncio.sleep(.01)
+        self.assertEqual((term.draft, term.stashed, term.picker), ('unfinished', '', ''))
+        return await job
+
+    async def test_model_terminal_unknown_rows(self):
+        await self.shared_claude()
+        term = ClaudePicker(self.data, self.plugin, self.ONE)
+        term.draft, term.model = 'unfinished', 'Opus 5.6'
+        term.rows = {'Opus 5.6': 'Complex work', 'Other': 'Experimental',
+                     'Sonnet 5': 'Efficient', 'Haiku 5.5': 'Quick'}
+        card = await self.picker_card(term)
+        options = card['components'][0]['components'][0]['options']
+        self.assertEqual([item['label'] for item in options], ['Opus 5.6', 'Sonnet 5', 'Haiku 5.5'])
+        card = await self.picker_card(term, card, 0, 1)
+        self.assertEqual(term.writes.count(b'\x1b[B'), 2)
+        self.assertEqual(self.talk.handoff().choice()['model'], 'claude-sonnet-5')
+        await self.picker_card(term, card, 0, 0)
+        self.assertEqual(term.writes.count(b'\x1b[A'), 2)
+        self.assertEqual(term.model, 'Opus 5.6')
+
+    async def test_model_terminal_switch_question(self):
+        await self.shared_claude()
+        term = ClaudePicker(self.data, self.plugin, self.ONE)
+        term.draft, term.model = 'unfinished', 'Opus 5.6'
+        term.rows = term.team
+        card = await self.picker_card(term)
+        prompt = term.switch_prompt
+        for question in [prompt[:3] + ['  1. Yes, switch to Haiku 5.5', '❯ 2. No, go back', prompt[-1]],
+                         [line.replace('Haiku 5.5', 'Sonnet 5') for line in prompt],
+                         ['Another question?', '❯ Yes', '  No']]:
+            term.question = question
+            refused = await self.picker_card(term, card, 0, 4)
+            self.assertIn('nothing changed', refused['content'].lower())
+            self.assertEqual(term.writes[-2:], [b's', b'\x1b'])
+            self.assertEqual(term.model, 'Opus 5.6')
+            self.assertIsNone(self.talk.handoff().choice())
+        term.question = prompt
+        card = await self.picker_card(term, card, 0, 4)
+        self.assertIn('Accepted', card['content'])
+        self.assertIn('more tokens', card['content'])
+        self.assertEqual(self.talk.handoff().choice()['model'], 'claude-haiku-5-5')
+        card = await self.picker_card(term, card, 1, 0)
+        self.assertIn('low', card['content'])
+        self.assertNotIn('more tokens', card['content'])
+
+    async def test_model_terminal_unverified_switch(self):
+        await self.shared_claude()
+        term = ClaudePicker(self.data, self.plugin, self.ONE)
+        term.draft, term.model = 'unfinished', 'Opus 5.6'
+        term.rows = term.team
+        card = await self.picker_card(term)
+        term.question = term.switch_prompt
+        deliver = term.deliver_terminal
+
+        def missing_confirmation(owner, data):
+            deliver(owner, data)
+            term.output = ''
+
+        term.deliver_terminal = missing_confirmation
+        failed = await self.picker_card(term, card, 0, 4)
+        self.assertIn('did not confirm', failed['content'])
+        self.assertIsNone(self.talk.handoff().choice())
+        self.assertEqual(term.writes[-2:], [b's', b'\r'])
 
     async def test_model_local_confirmations(self):
         (self.data / 'conversations').mkdir(exist_ok=True)

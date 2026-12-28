@@ -186,7 +186,7 @@ def claude_choice(data):
         data['effort'] = match[1]
 
 
-CLAUDE_VERSION = re.compile(r'([A-Za-z]+) (\d+\.\d+)( \(1M context\))?(?: \(default\))?')
+CLAUDE_VERSION = re.compile(r'([A-Za-z]+) (\d+(?:\.\d+)?)( \(1M context\))?(?: \(default\))?')
 
 
 def claude_model(label):

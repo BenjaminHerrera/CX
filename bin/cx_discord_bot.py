@@ -658,6 +658,8 @@ class Talk:
         levels = selected.get('levels', [])
         level = effort or ('Default' if levels else '—')
         content = f'**{title}**\nModel · {text.escape(name)}\nEffort · {text.escape(level)}'
+        if confirmed and getattr(self.driver, 'switch_warning', False):
+            content += '\nThe next reply will take longer and use more tokens.'
         pages = (max(len(choices), len(levels)) + 24) // 25
         if page >= pages:
             raise DriverError('This page is no longer available. Reopen /model.')

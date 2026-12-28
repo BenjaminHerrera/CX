@@ -98,16 +98,19 @@ def cells(line):
                for char in line)
 
 
-def model_picker(lines):
+def model_picker(lines, order=None):
     """Read only a complete, numbered session-only picker, below its heading."""
     rows, selected, current = {}, None, None
+    if order is None:
+        order = []
     for line in lines[lines.index('Select model')+1:]:
         match = re.match(r'^(❯\s*)?(\d+)\.\s+(.+?)\s{2,}(.+)$', line)
         if not match:
             continue
         label, description = match[3].removesuffix(' ✔'), match[4]
-        if int(match[2]) != len(rows)+1 or label in rows:
+        if int(match[2]) != len(order)+1 or label in order:
             raise Changed()
+        order.append(label)  # Unknown rows still take one arrow key.
         if match[1]:
             if selected:
                 raise Changed()
@@ -124,9 +127,15 @@ def model_picker(lines):
             name = default[1]
         elif CLAUDE_VERSION.fullmatch(label):
             name = label
-        Handoff.validate_choice(dict(model=claude_model(name)))
+        model = claude_model(name)
+        if not model.startswith('claude-'):
+            continue
+        try:
+            Handoff.validate_choice(dict(model=model))
+        except ValueError:
+            continue
         rows[label] = name
-    if not current or not selected or '↑/↓ to navigate' not in lines[-1]:
+    if current not in rows or not selected or '↑/↓ to navigate' not in lines[-1]:
         raise Changed()
     effort = re.search(r'([A-Za-z]+) effort .*←/→ to adjust', lines[-2])
     return rows, current, selected, effort[1].lower() if effort else None
@@ -147,7 +156,7 @@ def effort_picker(lines):
 
 
 class Picker:
-    """Claude Code 2.1.358. Enter only opens a bare command. Only s commits."""
+    """Claude Code 2.1.358. Never send Enter in a settings picker."""
     def __init__(self, request, draft):
         self.request, self.draft = request, draft
         self.command, self.step = '/model', 'empty'
@@ -174,18 +183,21 @@ class Picker:
             if frame or not lines or 's to use this session only' not in lines[-1] or 'esc to cancel' not in lines[-1]:
                 raise Changed()
             if self.command == '/model':
-                models, current, selected, level = model_picker(lines)
+                items = []
+                models, current, selected, level = model_picker(lines, items)
                 if self.expected is None:
                     if selected != current:
                         raise Changed()
+                    self.order = items
                     self.result.update(models=models, model=current, effort=level)
                     if self.request and (self.request['current'] != current or self.request['models'] != models
                                          or self.request['level'] != level):
                         raise Changed()
-                elif models != self.result['models'] or current != self.result['model'] or selected != self.expected:
+                elif (models != self.result['models'] or items != self.order
+                      or current != self.result['model'] or selected != self.expected):
                     raise Changed()
                 target = self.request.get('model')
-                items, before, after = list(models), b'\x1b[A', b'\x1b[B'
+                before, after = b'\x1b[A', b'\x1b[B'
                 self.result['effort'] = level
             else:
                 items, selected = effort_picker(lines)
@@ -204,9 +216,32 @@ class Picker:
                 self.committed = True
                 return b's'
             return b'\x1b'
+        target = self.request.get(self.command[1:])
+        if self.step == 'returned' and target and not frame:
+            # After s, a cached conversation can require a second decision.
+            # Match the whole dialog, including the selected row and model.
+            if self.command == '/model' and 'Switch model?' in lines:
+                name = self.result['models'][target]
+                heading = len(lines) - 1 - lines[::-1].index('Switch model?')
+                dialog = ' '.join(lines[heading:])
+                if dialog == ('Switch model? Your next response will be slower and use more tokens '
+                              'This conversation is cached for the current model. '
+                              f'Switching to {name} means the full history gets re-read. '
+                              f'❯ 1. Yes, switch to {name} 2. No, go back enter to confirm · esc to cancel'):
+                    self.result['switch_warning'] = True
+                    self.step = 'confirmed'
+                    return b'\r'
+            # A missing composer alone can also mean an incomplete redraw.
+            # Never claim a cancellation unless a dialog was visible.
+            if not lines or ('esc to cancel' not in lines[-1].lower()
+                             and not any(line.endswith('?') for line in lines[-8:])):
+                raise Changed()
+            self.step = 'dismissed'
+            return b'\x1b'
         if not frame or frame[0] != self.draft or frame[1]:
             raise Changed()
-        target = self.request.get(self.command[1:])
+        if self.step == 'dismissed':
+            return
         if target:
             # Only the fresh output immediately above the composer can confirm.
             top = [i for i, line in enumerate(lines) if RULE.fullmatch(line)][-2]
@@ -374,7 +409,9 @@ class Delivery:
                 self.picker.step = 'cancelled'
             if not key:
                 reply = dict(client=self.request['client'])
-                if self.picker.step == 'cancelled':
+                if self.picker.step == 'dismissed':
+                    reply['dismissed'] = True
+                elif self.picker.step == 'cancelled':
                     reply['uncertain'] = self.picker.committed
                 else:
                     reply['result'] = self.picker.result
