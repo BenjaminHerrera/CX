@@ -1859,7 +1859,8 @@ class ClaudeTerminal:
         self.phone = self.escape = self.dialog = False
         self.terminal = SimpleNamespace(input=b'', pasting=False, display=self)
         self.root, self.identity = root, identity
-        self.draft = self.stashed = ''
+        self.draft = self.stashed = self.hint = ''
+        self.at_start = False
         self.key = b'\x13'
         self.writes, self.prompts = [], []
         self.delivery = module.sessions.terminal.Delivery()
@@ -1871,10 +1872,10 @@ class ClaudeTerminal:
     def pane(self, owner):
         rule = '─'*80
         rows = ['', '● high · /effort' + (' · draft stashed' if self.stashed else ''),
-                rule, '❯\xa0' + self.draft, rule, '  ⏵⏵ auto mode on (shift+tab to cycle)']
+                rule, '❯\xa0' + (self.draft or self.hint), rule, '  ⏵⏵ auto mode on (shift+tab to cycle)']
         if self.dialog:
             rows = ['', rule, 'Confirm?', '  ❯ No', 'enter to confirm · esc to cancel']
-        return SimpleNamespace(screen=SimpleNamespace(display=rows, cursor=SimpleNamespace(y=3, x=2+len(self.draft))))
+        return SimpleNamespace(screen=SimpleNamespace(display=rows, cursor=SimpleNamespace(y=3, x=2 if self.at_start else 2+len(self.draft))))
 
     def keyboard(self, data):
         self.draft += data.decode()
@@ -1883,7 +1884,9 @@ class ClaudeTerminal:
         assert owner is self.local and not self.dialog
         self.writes.append(data)
         if data == self.key:
-            self.stashed, self.draft = self.draft, ''
+            if self.draft:
+                self.stashed, self.draft = self.draft, ''
+                self.at_start = False
         elif data == b'\r':
             self.prompts.append(self.draft)
             self.hook('UserPromptSubmit', prompt=self.draft)
@@ -1924,6 +1927,92 @@ class Handover(Case):
     async def send(self, words):
         self.discord.write(self.channel, words)
         await self.until(self.path.exists, 4)
+
+    async def test_open_claude_suggestion_and_cursor_at_start(self):
+        await self.shared_claude()
+        term = self.term
+        term.hint = 'Reply with exactly FOXTROT and the digit 3'
+        await self.send('first')
+        for _ in range(4):
+            term.tick()
+        self.assertEqual(term.prompts, ['first'])
+        term.hook('Stop')
+        await self.quiet(self.bot, self.channel)
+        term.draft, term.hint, term.at_start = term.hint, '', True
+        draft = term.draft
+        await self.send('second')
+        for _ in range(4):
+            term.tick()
+        self.assertEqual(term.prompts, ['first', 'second'])
+        self.assertEqual(term.draft, draft)
+
+    async def test_open_claude_concurrent_hooks(self):
+        await self.shared_claude()
+        self.term.hook('UserPromptSubmit', prompt='parallel tools')
+        before = module.claude.read_state(self.plugin)
+        event = dict(session_id=self.ONE, hook_event_name='PostToolUse', agent_id='worker')
+        directory = os.open(self.plugin, os.O_DIRECTORY)
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX)
+            process = await asyncio.create_subprocess_exec(
+                sys.executable, '-IS', str(self.plugin / 'report.py'), 'session', stdin=subprocess.PIPE)
+            task = asyncio.create_task(process.communicate(json.dumps(event).encode()))
+            await asyncio.sleep(.18)
+            self.assertIsNone(process.returncode)
+        finally:
+            os.close(directory)
+        await asyncio.wait_for(task, 3)
+        self.assertEqual(process.returncode, 0)
+        self.assertEqual(module.claude.read_state(self.plugin), before)
+        # Even a lost event must leave the turn and other assistants intact.
+        keys = [uuid.uuid4().hex for _ in range(2)]
+        with module.claude.update(self.plugin) as state:
+            state['asks'] = {keys[0]: dict(agent='worker'), keys[1]: dict(agent=None)}
+        module.claude.failed_hook(self.plugin, event)
+        after = module.claude.read_state(self.plugin)
+        self.assertEqual(list(after['asks']), keys[1:])
+        self.assertEqual(after['turn'], before['turn'])
+        self.assertEqual(after['generation'], before['generation'])
+
+    async def test_open_claude_expired_during_verification(self):
+        await self.shared_claude()
+        await self.talk.ensure()
+        driver = self.talk.driver
+        verify = driver.verify
+
+        async def expire():
+            await verify()
+            if driver.queue:
+                with module.claude.update(self.plugin) as state:
+                    state['until'] = time.time() - 1
+
+        driver.verify = expire
+        self.discord.write(self.channel, 'late')
+        await self.until(lambda: self.find(self.channel, 'Messages not sent'))
+        self.assertFalse(self.path.exists())
+        self.assertFalse(self.find(self.channel, 'Delivery is unknown'))
+        await self.send('rejoined')
+        for _ in range(3):
+            self.term.tick()
+        self.assertEqual(self.term.prompts, ['rejoined'])
+
+    async def test_open_claude_expired_before_claim(self):
+        await self.shared_claude()
+        await self.send('unclaimed')
+        self.discord.write(self.channel, 'queued')
+        await self.until(lambda: self.talk.driver.queue)
+        with module.claude.update(self.plugin) as state:
+            state['until'] = time.time() - 1
+        self.term.tick()
+        await self.until(lambda: self.find(self.channel, 'Messages not sent'))
+        self.assertFalse(self.term.writes)
+        self.assertFalse(self.path.exists())
+        self.assertFalse(self.talk.pending)
+        self.assertFalse(self.find(self.channel, 'Delivery is unknown'))
+        await self.send('next')
+        for _ in range(3):
+            self.term.tick()
+        self.assertEqual(self.term.prompts, ['next'])
 
     async def test_open_claude_image_draft_and_replies(self):
         await self.shared_claude()

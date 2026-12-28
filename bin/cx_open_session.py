@@ -275,11 +275,17 @@ class OpenClaude(Joined, ClaudeDriver):
                 if time.monotonic() >= verify_at:
                     await self.verify()
                     verify_at = time.monotonic() + 1
-                with plugin.update(self.root) as state:
-                    self._check(state)
-                    rows, state['events'] = state['events'], []
-                    if state['until'] < time.time() + 2:
-                        state['until'] = time.time() + 4
+                try:
+                    with plugin.update(self.root) as state:
+                        self._check(state)
+                        rows, state['events'] = state['events'], []
+                        if state['until'] < time.time() + 2:
+                            state['until'] = time.time() + 4
+                except TimeoutError:
+                    # Leave the event loop responsive during a burst of hooks.
+                    self._check(plugin.read_state(self.root))
+                    await asyncio.sleep(.12)
+                    continue
                 for row in rows:
                     await self._event(row)
                 await self._requests(state['asks'])
@@ -298,14 +304,17 @@ class OpenClaude(Joined, ClaudeDriver):
         except Exception as error:
             self.log(f'Claude terminal disconnected ({type(error).__name__})')
         finally:
-            self._cleanup()
+            unsent = {client for client, _, _ in self.queue}
+            withdrawn = self._cleanup()
+            if withdrawn:
+                unsent.add(withdrawn)
             self._withdraw(self.stop_path)
             with contextlib.suppress(Exception), plugin.update(self.root) as state:
                 self._check(state)
                 state.update(until=0, events=[])
                 state.pop('submission', None)
             await self._requests({})
-            await self.emit('exit', {})
+            await self.emit('exit', dict(unsent=unsent))
 
     async def close(self, force=False, wait=3):
         self.closing = True
@@ -317,16 +326,20 @@ class OpenClaude(Joined, ClaudeDriver):
         # after /resume. Never cancel that generation's pending delivery.
         with contextlib.suppress(OSError, ValueError):
             with path.open('rb') as stream:
-                if json.loads(stream.read(plugin.LIMIT)).get('owner') == self.owner:
+                request = json.loads(stream.read(plugin.LIMIT))
+                if request.get('owner') == self.owner:
+                    # The supervisor must win this same unlink before typing.
                     path.unlink()
+                    return request.get('client')
 
     def _cleanup(self):
-        self._withdraw(self.path)
+        withdrawn = self._withdraw(self.path)
         for path in [self.path.with_suffix('.waiting'), *self.images]:
             with contextlib.suppress(OSError):
                 path.unlink(missing_ok=True)
         self.images.clear()
         self.pending = None
+        return withdrawn
 
     async def _event(self, row):
         event = row['event']
@@ -399,6 +412,7 @@ class OpenClaude(Joined, ClaudeDriver):
 
     async def _deliver(self):
         await self.verify()
+        self._check(plugin.read_state(self.root))
         self.pending, text, images = self.queue.popleft()
         self.expected = text.strip()
         for kind, data in images:

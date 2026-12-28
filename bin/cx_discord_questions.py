@@ -86,22 +86,26 @@ def read_state(root):
         state = json.loads(stream.read(8 * LIMIT))
         if not isinstance(state, dict):
             raise ValueError('Invalid Claude state')
+        for key in list(state.get('asks', {})):
+            if re.fullmatch('[a-f0-9]{32}', key) and (root / f'revoked-{key}').exists():
+                del state['asks'][key]
         return state
 
 
 @contextlib.contextmanager
-def update(root):
+def update(root, timeout=.04):
     """Serialize brief state changes only. Never hold the lock while waiting for a user."""
     directory = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        for attempt in range(20):
+        deadline = time.monotonic() + timeout
+        while True:
             try:
                 fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except BlockingIOError:
-                time.sleep(.002)
-        else:
-            raise TimeoutError('Busy Claude state')
+                if time.monotonic() >= deadline:
+                    raise TimeoutError('Busy Claude state')
+                time.sleep(.005)
         try:
             state = read_state(root)
         except FileNotFoundError:
@@ -129,7 +133,8 @@ def session(root, event):
     agent, tool = event.get('agent_id'), event.get('tool_name')
     given = event.get('tool_input') or {}
     key = uuid.uuid4().hex
-    with update(root) as state:
+    # Allow parallel tools time to drain, inside the two-second hook limit.
+    with update(root, timeout=1) as state:
         if name == 'SessionStart':
             state.clear()
             state.update(session=identity, generation=key, turn=None, asks={}, events=[])
@@ -168,6 +173,21 @@ def session(root, event):
         wait_answer(root, key)
 
 
+def failed_hook(root, event):
+    # Only display and turn transitions invalidate the whole session.
+    # A late tool event can lose progress or leave a permission open.
+    # Revoke only this assistant's requests outside the contended lock.
+    if isinstance(event, dict) and event.get('hook_event_name') in (
+            'PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'PermissionRequest'):
+        state = read_state(root)
+        if state.get('session') == event.get('session_id'):
+            for key, ask in state.get('asks', {}).items():
+                if ask['agent'] == event.get('agent_id') and re.fullmatch('[a-f0-9]{32}', key):
+                    (root / f'revoked-{key}').touch(mode=0o600, exist_ok=False)
+        return
+    (root / 'state').unlink(missing_ok=True)
+
+
 def wait_answer(root, key):
     # Claude can leave the hook alive after a terminal answer. The next
     # event from that assistant revokes the request, including a racing reply.
@@ -177,7 +197,7 @@ def wait_answer(root, key):
         if not ask:
             return
         if 'decision' in ask or ask['expires'] <= time.time():
-            with update(root) as state:
+            with update(root, timeout=1) as state:
                 ask = state.get('asks', {}).pop(key, {})
                 if ask.get('expires', 0) <= time.time():
                     return
@@ -271,11 +291,12 @@ if __name__ == '__main__':
         prepare(folder, sys.argv[3:] == ['true'])
     else:
         handler = session if sys.argv[1:] == ['session'] else report
+        root = Path(__file__).parent
+        event = None
         try:
-            handler(Path(__file__).parent, json.loads(sys.stdin.buffer.read(1024 * 1024)))
+            event = json.loads(sys.stdin.buffer.read(1024 * 1024))
+            handler(root, event)
         except Exception:
-            # A missing transition invalidates the display. Let Claude
-            # continue immediately and require a fresh SessionStart.
             if handler is session:
-                with contextlib.suppress(OSError):
-                    Path(__file__).with_name('state').unlink(missing_ok=True)
+                with contextlib.suppress(Exception):
+                    failed_hook(root, event)

@@ -132,6 +132,9 @@ class Delivery:
         self.parts = [f'/cx-questions/{name}' for name in request['images']]
         if text:
             self.parts.append(text)
+        # At the start of the line a suggestion and a real draft look
+        # alike. Probe with stash only when the single slot is free.
+        self.hint = draft if screen.cursor.x == 2 and not stashed else None
         self.stashed = bool(draft or stashed)
         self.submitted = False
         self.pasted = 0
@@ -167,7 +170,11 @@ class Delivery:
         self.checked(state)
         screen = bridge.terminal.display.pane(self.owner).screen
         frame = composer(screen)
-        if not frame or frame[1] != self.stashed or not self.matches(frame[0]):
+        if frame and not self.pasted and self.hint and frame == (self.hint, False) and screen.cursor.x == 2:
+            # Ctrl+S left the suggestion unchanged. The paste must still
+            # replace it and match the requested message before Enter.
+            self.stashed = False
+        elif not frame or frame[1] != self.stashed or not self.matches(frame[0]):
             self.release(bridge)
             return
         self.due = now + .4

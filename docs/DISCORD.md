@@ -212,7 +212,8 @@ stay there. A **Joined** message offers
 **Take over** if you want to switch to phone-only use.
 
 For Claude Code, CX puts your draft aside before pasting and submitting your
-message. Claude restores the draft automatically. If you have already stashed
+message. Claude restores the draft automatically. A grey prompt suggestion
+in an empty input is replaced by the message. If you have already stashed
 a draft, leave the input empty. With both a stash and a second draft, Discord
 explains the delay and waits. Close any open dialog to continue. Send ordinary
 text or images. CX rejects commands such as `/clear` and `!pwd`.
@@ -230,7 +231,10 @@ project and account. Switching conversations ends the link, including Claude
 Code’s `/clear` and `/resume`. While a Codex `/side` conversation is open, CX
 pauses joining. Close it before sending the
 next message to the main conversation. Closing the terminal leaves the next
-message to the normal handoff checks below.
+message to the normal handoff checks below. If the link to Claude Code
+expires, Discord reports messages that never reached the terminal. Your
+next message tries to rejoin. Check the conversation before resending
+anything marked as unknown.
 Use `cx discord join` to see the setting, `cx discord join off` to disable it or
 `cx discord join on` to restore the default. The change applies to new terminals
 and the next message. Reopen the terminal after enabling it.

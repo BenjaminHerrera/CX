@@ -656,7 +656,7 @@ class Talk:
             if buffered is not None:
                 buffered.append((kind, data))
             elif kind == 'exit':
-                await self._detached(driver)
+                await self._detached(driver, data.get('unsent', ()))
             else:
                 if kind in ('text', 'ask'):
                     data = dict(data, source=driver)
@@ -681,18 +681,25 @@ class Talk:
             await emit(kind, data)
         return True
 
-    async def _detached(self, driver):
+    async def _detached(self, driver, unsent):
         if self.driver is not driver:
             return
         self.driver = None
         if self.channel not in self.bot.store.state['channels']:
             return
         self.record.pop('participating', None)
-        sent = [key for key, entry in self.pending.items() if entry['state'] == 'sent']
+        sent, withdrawn = [], 0
+        for key, entry in list(self.pending.items()):
+            if entry['state'] == 'sent':
+                self.pending.pop(key)
+                if entry.get('client') in unsent:
+                    withdrawn += 1
+                else:
+                    sent.append(entry['at'])
         if sent:
-            self.record['unknown'] = min(self.pending.pop(key)['at'] for key in sent)
+            self.record['unknown'] = min(sent)
         self.bot.store.save()
-        await self._emit('detached', dict(unknown=bool(sent), closed=driver.closing))
+        await self._emit('detached', dict(unknown=bool(sent), closed=driver.closing, withdrawn=withdrawn))
 
     async def ensure(self):
         async with self.opening:
@@ -1222,6 +1229,9 @@ class Talk:
                 if message:
                     await self.bot.edit(self.channel, message, f'💻 Left the open {assistant} session.', [], forever=True)
             self.bot.store.save()
+            if data.get('withdrawn'):
+                await self.say(f"⚠️ Messages not sent before disconnecting: {data['withdrawn']}. "
+                               "Your next message will try to rejoin.")
             if data['unknown']:
                 await self.say('⚠️ Delivery is unknown. Check the conversation. CX will not repeat your message.')
                 self.record.pop('unknown', None)
