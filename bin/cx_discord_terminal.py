@@ -7,7 +7,6 @@ import time
 import unicodedata
 
 import cx_discord_questions as plugin
-from cx_screen import wcwidth
 
 
 DELIVERY_TIMEOUT = 10
@@ -90,6 +89,12 @@ def composer(screen):
 def plain(text):
     """Terminals drop or redraw parts of emoji and accents. Compare the rest."""
     return re.sub(r'[^\w!-~]', '', unicodedata.normalize('NFC', text))
+
+
+def cells(line):
+    # The bot loads this file too, without the screen library.
+    return sum(0 if unicodedata.category(char) in ('Mn', 'Me', 'Cf') else 2 if unicodedata.east_asian_width(char) in 'WF' else 1
+               for char in line)
 
 
 class Delivery:
@@ -211,7 +216,7 @@ class Delivery:
             # The images were checked before the text. Its visible end has to
             # match, and the hidden rows have to fit the rest.
             width = columns-2
-            fewest = sum(max(1, -(-sum(max(0, wcwidth(char)) for char in line)//width)) for line in text.split('\n'))
+            fewest = sum(max(1, -(-cells(line)//width)) for line in text.split('\n'))
             return bool(plain(draft)) and plain(text).endswith(plain(draft)) and fewest-1 <= rows <= fewest*3//2+2
         draft = draft.strip()
         match = re.match(r'(?:\[Image #\d+\]\s*){%d}' % images, draft)
