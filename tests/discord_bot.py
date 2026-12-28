@@ -2511,7 +2511,7 @@ class Handover(Case):
         await self.shared_claude()
         for text in ('/clear', ' !ls', 'hello\x1b[201~', 'Exit', ' :q '):
             self.discord.write(self.channel, text)
-        await self.until(lambda: str(self.discord.texts(self.channel)).count('Commands,') == 3)
+        await self.until(lambda: str(self.discord.texts(self.channel)).count('Commands,') == 5)
         self.assertFalse(self.path.exists())
         await self.send('once')
         term = self.term
