@@ -119,9 +119,10 @@ The planner checks the full selection and collects consent for each changed
 worktree and unsaved branch before releasing ownership. It rejects symbolic
 links below the launcher’s canonical data home on paths to managed directories.
 Within worktrees and saved artifacts
-it unlinks symbolic links as entries and never follows their targets. Live
-processes, locks, running services, pending writes or unreadable records block
-cleanup. CX skips protected process environments after retries. For ended
+it unlinks symbolic links as entries and never follows their targets. After confirmation CX queues cancellation, verifies service identity
+before stopping a dedicated container and signals only exactly marked workers
+through PID file descriptors. It checks final losses before deleting anything.
+Unverified ownership, live locks or unreadable records block cleanup. CX skips protected process environments after retries. For ended
 workflows each uncertain GitHub write record needs separate consent. A display
 alone never authorizes deletion of conversations. A service receipt can still
 identify a stopped container through its instance label and store mount.
@@ -364,8 +365,16 @@ The optional bot is a host service written with the Python standard library.
 gateway and REST client, `cx_discord_bot.py` the channels and cards,
 `cx_discord_text.py` the formatting and `cx_conversation.py` the assistants. The
 service makes outgoing connections only. A private Unix socket in
-`data/discord/` accepts `status`, `stop`, `reload` and `release` from the same
+`data/discord/` accepts `status`, `stop`, `reload`, `idle` and `release` from the same
 user. The token stays in the memory of the service and is never passed on.
+
+**History changes.** The history helpers replace a private marker in the
+affected assistant’s shared history. The bot checks the markers and deletion
+receipts in its existing polling loop. A change triggers a full listing.
+Without a receipt, cleanup requires a verified archive or two successful
+listings with separate exact absence checks. The `idle` request lets the
+deletion planner check for work and, after consent, close an idle driver.
+The planner still acquires the conversation lock before deleting history.
 
 **Input.** The bot drops every event that does not come from the configured user in
 the configured server. It saves each message with its ID in `state.json` before it
@@ -381,7 +390,43 @@ looks into the channel before it posts again. Creating a channel or a thread has
 nonce, so the bot looks for the result after a lost reply. Known secret values and
 token-shaped text are replaced before each post.
 
-**Conversations.** An open conversation runs in one container that the normal
+**Sharing an open Codex terminal.** When Discord is configured and `join` is
+enabled (the default), `cx-agent` can run `cx_codex_open.py` for an interactive
+session. It starts Codex app-server inside the container. The server receives
+configuration and feature overrides including SSH settings. Added directories
+extend its configured writable roots. The terminal connects with `--remote`.
+Incompatible arguments such as `--profile` and server startup failures keep
+the ordinary launch path.
+
+All sockets are private Unix sockets under the container's temporary directory.
+A relay tracks terminal starts, resumes, forks and unsubscribes. It ignores
+background title generation and suspends joining during side conversations.
+Remote resume and fork cannot take CLI permission flags. The relay forwards
+explicit terminal choices unchanged, including named permission profiles.
+When a start, resume or fork specifies no permissions, the relay supplies the
+launch settings with any later choices accepted on the main display. Before
+forwarding a reply, it checks the approval policy and the active sandbox
+or named profile, even when the terminal changed only one. Unreadable requests
+and mismatched permissions close the connection. Other frames pass through unchanged.
+
+For `cx-workflow --parent-current`, the relay exposes a private socket named
+for the displayed conversation. Switching away closes that socket and its
+connections. The receiver checks the exact active origin and binds the socket
+identity as it does for an explicit local target.
+
+Switching conversations also disconnects Discord. The host uses the launcher
+PID and start time to address the container through Docker.
+`cx_open_session.py` verifies a unique display, project
+and account, then resumes by ID with turns excluded and no policy overrides.
+The relay rechecks the display before forwarding requests. The bot starts or
+steers a turn and recognizes its own prompts by client ID. It never answers
+unsupported or secret requests. Resolved requests close the matching cards.
+
+The terminal owns its lock, container and resources. The bot closes only its
+pipe, leaves delivery receipts for history comparison and never replays an
+uncertain send. With no verified match, the usual takeover checks apply.
+
+**Phone-only conversations.** An open conversation runs in one container that the normal
 launcher starts, with the same mounts, account, limits and permissions as in a
 terminal. Claude runs with stream-json, Codex with its app server. The container
 stays for 10 minutes after the last use. Background work and open questions keep

@@ -18,7 +18,7 @@ function parentPath(id) {
 function base(id){if(!UUID.test(id||''))throw Error('Invalid workflow UUID');return directory(parentPath(id));}
 function record(file){const st=fs.lstatSync(file);if(!st.isFile()||st.isSymbolicLink()||st.uid!==process.getuid()||(st.mode&0o077)||st.size>1024*1024)throw Error('Unsafe parent delivery record');return JSON.parse(fs.readFileSync(file,'utf8'));}
 function readTarget(file){if(fs.lstatSync(file).size>32768)throw Error('Parent target exceeds 32 KiB');return record(file);}
-function registration(file,id){const value=record(file);if(value.schema!==1||value.workflow!==id||!UUID.test(value.id||''))throw Error('Parent registration workflow identity mismatch');if(value.platform==='claude')return value;if(value.source&&!['explicit','current-default'].includes(value.source)||(value.source==='current-default')!==!!value.nativeDaemon)throw Error('Parent native registration binding unavailable');return value;}
+function registration(file,id){const value=record(file);if(value.schema!==1||value.workflow!==id||!UUID.test(value.id||''))throw Error('Parent registration workflow identity mismatch');if(value.platform==='claude')return value;if(value.source&&!['explicit','current-default','current-shared'].includes(value.source)||(value.source==='current-default')!==!!value.nativeDaemon)throw Error('Parent native registration binding unavailable');return value;}
 function startup(dir,id,reg){
   const file=path.join(dir,'parent-start.json');if(!fs.existsSync(file))return null;
   const start=record(file);if(start.schema!==1||start.workflow!==id||start.registration!==reg.id||!UUID.test(start.id||''))throw Error('Parent startup identity mismatch');
@@ -253,19 +253,30 @@ async function headers(rpc,threadId,{boundary,origin,latestOnly=false}={}){
 async function checkTarget(rpc,target){const value=await rpc.call('thread/read',{threadId:target.threadId,includeTurns:false});if(value.thread?.id!==target.threadId||!['idle','active'].includes(value.thread?.status?.type)||!/^[a-zA-Z0-9_.-]{1,80}$/.test(value.thread?.modelProvider||''))throw Error('Parent target is missing, archived or not loaded');if(target.modelProvider&&target.modelProvider!==value.thread.modelProvider)throw Error('Parent model provider changed');return value.thread;}
 function checkBinding(state,reg,captureIdentity,{revision=true,workflow=state.id,claimTarget=true}={}){if(reg.schema!==1||reg.workflow!==workflow||state.id!==workflow||!UUID.test(reg.id||''))throw Error('Parent registration workflow identity mismatch');if(revision&&state.revision!==reg.revision||JSON.stringify(fingerprint(state,captureIdentity))!==JSON.stringify(reg.binding)||JSON.stringify(endpoint(reg.target.url))!==JSON.stringify(reg.target.endpoint))throw Error('Parent registration identity, revision or endpoint changed');if(reg.nativeDaemon)currentParent.inspect(reg.binding.home,processIdentity,reg.nativeDaemon);if(claimTarget)claim(reg);}
 async function probe(state,target,captureIdentity,{current=false,prepared}={}){
-  const binding=fingerprint(state,captureIdentity);let nativeDaemon;
+  const binding=fingerprint(state,captureIdentity);let nativeDaemon,source='explicit';
   if(current){
     if(target||process.env.CX_WORKFLOW_ID||state.brief.profile||binding.identity.selectedPlatform!=='codex'||!UUID.test(process.env.CODEX_THREAD_ID||''))throw Error('Current parent requires an owner Codex thread UUID and default local profile');
-    if(prepared&&(prepared.source!=='current-default'||prepared.target.threadId!==process.env.CODEX_THREAD_ID||JSON.stringify(prepared.binding)!==JSON.stringify(binding)))throw Error('Current parent preflight context changed');
-    nativeDaemon=currentParent.inspect(binding.home,processIdentity,prepared?.nativeDaemon);currentParent.peer(nativeDaemon,processIdentity);
-    target={schema:1,mode:'codex-unix-idle',threadId:process.env.CODEX_THREAD_ID,endpoint:'unix://'+nativeDaemon.alias.path,idleParentOnly:true,...(prepared?{originTurnId:prepared.target.originTurnId}:{})};
+    const shared=process.env.CX_CODEX_PARENT_DIR,threadId=process.env.CODEX_THREAD_ID;
+    source=shared?'current-shared':'current-default';
+    if(prepared&&(prepared.source!==source||prepared.target.threadId!==threadId||JSON.stringify(prepared.binding)!==JSON.stringify(binding)))throw Error('Current parent preflight context changed');
+    let socket;
+    if(shared){
+      // The terminal relay owns this private socket only while displaying this thread.
+      socket=path.join(shared,threadId);
+    }else{
+      nativeDaemon=currentParent.inspect(binding.home,processIdentity,prepared?.nativeDaemon);
+      currentParent.peer(nativeDaemon,processIdentity);
+      socket=nativeDaemon.alias.path;
+    }
+    target={schema:1,mode:'codex-unix-idle',threadId,endpoint:'unix://'+socket,idleParentOnly:true,...(prepared?{originTurnId:prepared.target.originTurnId}:{})};
   }
   if(!target||Buffer.byteLength(JSON.stringify(target))>32768||Object.keys(target).some(key=>!['schema','mode','threadId','originTurnId','endpoint','idleParentOnly','deadline'].includes(key))||target.schema!==1||target.mode!=='codex-unix-idle'||target.idleParentOnly!==true||!UUID.test(target.threadId||'')||target.originTurnId&&!UUID.test(target.originTurnId))throw Error('Invalid explicit Codex parent target');
   const bound=endpoint(target.endpoint);
-  if(!current){const help=spawnSync('codex',['queue','--help'],{encoding:'utf8',timeout:5000,maxBuffer:256*1024});
+  if(prepared&&JSON.stringify(bound)!==JSON.stringify(prepared.target.endpoint))throw Error('Current parent endpoint changed');
+  if(!nativeDaemon){const help=spawnSync('codex',['queue','--help'],{encoding:'utf8',timeout:5000,maxBuffer:256*1024});
     if(help.status!==0||['--thread','--message','--remote'].some(flag=>!help.stdout.includes(flag)))throw Error('Supported native Codex queue interface unavailable; rebuild or use manual notices');}
   if(target.deadline!==undefined&&(!Number.isSafeInteger(target.deadline)||target.deadline<=Date.now()))throw Error('Parent deadline must be an explicit future epoch millisecond');
-  const rpc=await connect(bound.path);try{const thread=await checkTarget(rpc,{threadId:target.threadId});const turns=await headers(rpc,target.threadId,{origin:target.originTurnId,latestOnly:!target.originTurnId});const origin=target.originTurnId?turns.find(row=>row.id===target.originTurnId):turns[0];if(!origin)throw Error('Exact parent origin unavailable');if(!['completed','inProgress'].includes(origin.status))throw Error('Parent origin failed or interrupted; explicit current-turn registration required');if(current){if(thread.status.type!=='active'||origin.status!=='inProgress'||turns[0].id!==origin.id)throw Error('Current parent requires the exact loaded active caller origin');currentParent.inspect(binding.home,processIdentity,nativeDaemon);}return {source:current?'current-default':'explicit',...(nativeDaemon?{nativeDaemon}:{}),binding,target:{url:target.endpoint,endpoint:bound,threadId:target.threadId,originTurnId:origin.id,modelProvider:thread.modelProvider}};}finally{rpc.close();}
+  const rpc=await connect(bound.path);try{const thread=await checkTarget(rpc,{threadId:target.threadId});const turns=await headers(rpc,target.threadId,{origin:target.originTurnId,latestOnly:!target.originTurnId});const origin=target.originTurnId?turns.find(row=>row.id===target.originTurnId):turns[0];if(!origin)throw Error('Exact parent origin unavailable');if(!['completed','inProgress'].includes(origin.status))throw Error('Parent origin failed or interrupted; explicit current-turn registration required');if(current){if(thread.status.type!=='active'||origin.status!=='inProgress'||turns[0].id!==origin.id)throw Error('Current parent requires the exact loaded active caller origin');if(nativeDaemon)currentParent.inspect(binding.home,processIdentity,nativeDaemon);}return {source,...(nativeDaemon?{nativeDaemon}:{}),binding,target:{url:target.endpoint,endpoint:bound,threadId:target.threadId,originTurnId:origin.id,modelProvider:thread.modelProvider}};}finally{rpc.close();}
 }
 async function register(state,target,captureIdentity,{authorize=false,current=false,prepared}={}){
   if(!authorize||process.env.CX_WORKFLOW_ID)throw Error('Parent registration requires explicit owner --authorize');

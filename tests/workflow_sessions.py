@@ -676,6 +676,31 @@ os.read(0, 1)
                     self.assertEqual(command[-2:], ['--resume', B])
                     self.assertNotIn('/usr/local/bin/cx-workflow', command)
 
+    def test_terminal_recovery_clears_markers_without_starting(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, CX_WORKFLOW_HOST_STORE=directory):
+            self.registry(directory)
+            root = Path(directory)/'workflows'/B
+            root.mkdir(parents=True)
+            (root/'host-service.json').write_text(json.dumps(dict(instance='a'*32)))
+            for status, options in [('completed', {}), ('cancelled', {}), ('failed', {}),
+                                    ('completed', dict(abandon_native=True)),
+                                    ('completed', dict(stop_leftovers=True)),
+                                    ('completed', dict(stop_leftovers=True, abandon_native=True))]:
+                (root/'state.json').write_text(json.dumps(dict(id=B, status=status, consumer=98765432)))
+                for name in ('host-restart.json','control.json','consumer.lock','recovery.lock'):
+                    (root/name).write_text('98765432' if name.endswith('.lock') else '{}')
+                inspect = dict(completed=SimpleNamespace(returncode=0, stdout='a'*32+' false'),
+                               cancelled=SimpleNamespace(returncode=0, stdout='a'*32+' true'),
+                               failed=SimpleNamespace(returncode=1, stderr='No such container: cx-workflow-'+'a'*32))[status]
+                with patch.object(host.subprocess, 'run', return_value=inspect) as run, \
+                        patch.object(host.subprocess, 'Popen') as launch, patch('sys.stdout', io.StringIO()) as out:
+                    self.assertEqual(host.control(directory, 'recover', B, reconciled=True, **options), 0)
+                    self.assertIn('already ended', out.getvalue())
+                    launch.assert_not_called()
+                    self.assertEqual(run.call_count, 1)
+                self.assertEqual(json.loads((root/'state.json').read_text())['status'], status)
+                self.assertFalse(any((root/n).exists() for n in ('host-restart.json','control.json','consumer.lock','recovery.lock')))
+
     def test_recovery_restarts_only_same_registered_instance_and_requires_reconciled(self):
         with tempfile.TemporaryDirectory() as directory:
             self.registry(directory)
@@ -1108,7 +1133,7 @@ class RevisionHostTests(unittest.TestCase):
                 commands.clear()
                 for op in ('status','events','cancel','revise','recover','cleanup'):
                     host.control(self.registry, op, A, reconciled=True, revision_options=['--brief',str(self.file),'--authorize'])
-                self.assertEqual(len(commands), 5 if running == 'true' else 3)
+                self.assertEqual(len(commands), 4 if running == 'true' else 2)
                 for command in commands:
                     self.assertIn(A, command)
                     self.assertIn(C, command)
@@ -1279,7 +1304,11 @@ class RemovalTests(unittest.TestCase):
                 self.assertEqual(args[2], 'cleanup-claude')
                 return SimpleNamespace(returncode=0)
             self.assertEqual(args[0], 'docker')
+            if args[1] == 'stop':
+                self.running = False
             if args[1] == 'inspect':
+                if args[3] == '{{json .Config.Cmd}}':
+                    return SimpleNamespace(returncode=0, stdout=json.dumps(['--cx-workflow-service', getattr(self,'service_owner',B)]))
                 if not self.container:
                     return SimpleNamespace(returncode=1, stderr='Error: No such object: '+args[-1])
                 return SimpleNamespace(returncode=0, stdout='b'*64+' '+'a'*32+' '+str(self.running).lower()+' '+json.dumps(str(self.store)))
@@ -1384,6 +1413,41 @@ class RemovalTests(unittest.TestCase):
         self.assertFalse(hook.with_suffix('.ran').exists())
         self.assertEqual(self.deleted, [C, A])
 
+    def test_interrupted_git_locks_go_only_with_the_selected_checkout(self):
+        root = self.workflow()
+        admin = self.checkout(root, dirty=True)
+        state = root/'state.json'
+        state.write_text(json.dumps(dict(json.loads(state.read_text()), status='interrupted')))
+        refs = self.repo/'.git/refs/heads/cx-workflow'
+        other = refs/(C+'.lock')
+        other.touch()
+        locks = [admin/'index.lock', admin/'HEAD.lock', refs/(B+'.lock')]
+        for file in locks:
+            file.touch()
+        review = self.remove()['review']
+        self.assertEqual(review['unsaved'], ['worktree:'+B])
+        self.assertTrue(all(file.exists() for file in locks))
+        self.assertEqual(json.loads(state.read_text())['status'], 'cancelled')
+        self.remove()
+        self.assertFalse(any(file.exists() for file in locks))
+        self.assertTrue(other.exists())
+        self.assertNotIn('cx-workflow/'+B, self.git('branch'))
+        self.assertEqual(self.deleted, [C, A])
+
+    def test_shared_git_locks_block_before_removal(self):
+        root = self.workflow()
+        admin = self.checkout(root)
+        for name in ('config.lock', 'packed-refs.lock'):
+            lock = self.repo/'.git'/name
+            lock.touch()
+            with self.assertRaisesRegex(ValueError, name+r'.*Wait for Git'):
+                self.remove()
+            self.assertTrue(lock.exists() and admin.exists())
+            self.assertFalse(self.deleted)
+            lock.unlink()
+        self.remove()
+        self.assertFalse(root.exists())
+
     def test_ignored_worktree_files_are_no_unsaved_work(self):
         root = self.workflow()
         self.checkout(root)
@@ -1433,6 +1497,27 @@ class RemovalTests(unittest.TestCase):
         self.assertIn('Issue #12 ('+B[:8]+')', prompts.call_args_list[2].args[0])
         self.assertFalse(self.deleted)
         self.assertTrue((root/'worktree/new-file').exists())
+
+    def test_discord_receipts_cover_the_full_selection_from_menu_and_command(self):
+        discord = self.home/'discord'
+        discord.mkdir(mode=0o700)
+        (discord/'state.json').write_text('{}')
+        for agent in ('claude', 'codex'):
+            self.workflow(agent=agent)
+            if agent == 'claude':
+                self.remove(A, agent)
+            else:
+                self.db[A] = [B]
+                self.history.add((agent, B))
+                self.delete.handle(self.home, self.env, dict(id=A, agent=agent, yes=True, discard=[]), False)
+            expected = {'deleted-workflow-'+B, 'deleted-'+agent+'-'+A, 'deleted-'+agent+'-'+C}
+            if agent == 'codex':
+                expected.add('deleted-codex-'+B)
+            receipts = list(discord.glob('deleted-*'))
+            self.assertEqual({file.name for file in receipts}, expected)
+            for file in receipts:
+                self.assertFalse(file.stat().st_mode & 0o077)
+                file.unlink()
 
     def test_discord_preview_never_bypasses_locks_during_removal(self):
         self.workflow()
@@ -1562,25 +1647,156 @@ class RemovalTests(unittest.TestCase):
         (root/'host-service.json').write_text(json.dumps(dict(instance='a'*32)))
         self.assertTrue(self.request()['warnings'])
         self.container = self.running = True
-        with self.assertRaisesRegex(ValueError, 'running'):
-            self.remove()
+        self.assertTrue(self.request()['running'][0]['live'])
         self.container = False
         self.remove()
         self.assertFalse(root.exists())
         self.assertTrue((self.base/'moved/nested/.git').exists())
 
-    def test_stopped_workflows_require_recovery_before_cancellation(self):
+    def test_end_open_workflows_and_keep_all_final_work(self):
         root = self.workflow()
-        (root/'host-service.json').write_text(json.dumps(dict(instance='a'*32)))
-        self.container = True
+        self.checkout(root, dirty=True, commit=True)
         state = root/'state.json'
-        for status in ('paused', 'interrupted', 'needs-recovery'):
-            state.write_text(json.dumps(dict(json.loads(state.read_text()), status=status)))
-            reason, = self.request()['running']
-            self.assertFalse(reason['cancel'])
-            self.assertEqual([line for line in reason['guidance'] if line.startswith('cx ')],
-                             ['cx workflows recover '+B+' --reconciled', 'cx workflows cancel '+B])
+        data = json.loads(state.read_text())
+        (root/'host-service.json').write_text(json.dumps(dict(instance='a'*32)))
+        for status in ('running','waiting','paused','blocked','interrupted','needs-recovery','waiting-for-user'):
+            self.container = not self.container
+            state.write_text(json.dumps(dict(data, status=status, consumer=98765432, watcher=98765432,
+                active=dict(id=A, nativeSpawn=dict(consumed=True)),
+                github=dict(intent=dict(kind='merge', request=dict(status='enqueued'))))))
+            for name in self.delete.MARKERS:
+                (root/name).write_text('98765432' if name.endswith('.lock') else '{}')
+            original = state.read_bytes()
+            plan = self.request()
+            self.assertIn('(open)', plan['labels'][B])
+            self.assertIn('stay ended', plan['warnings'][-1])
+            with patch('sys.stdin.isatty', return_value=True), patch('sys.stdout.isatty', return_value=True), \
+                    patch('builtins.print'), patch('builtins.input', return_value='no'), self.assertRaises(ValueError):
+                self.delete.handle(self.home, self.env, dict(id=A, agent='codex', yes=False), False)
+            self.assertEqual(state.read_bytes(), original)
+            review = self.remove()['review']
+            self.assertCountEqual([i.split(':')[0] for i in review['unsaved']], ['github','worktree','branch'])
+            self.assertEqual(json.loads(state.read_text())['status'], 'cancelled')
+            self.assertIn('cancelled-for-deletion', (root/'events.jsonl').read_text())
+            self.assertFalse(any((root/n).exists() for n in self.delete.MARKERS))
+            self.assertFalse(self.deleted)
+        self.assertFalse(any('start' in args or 'exec' in args for args in self.calls))
+        self.remove()
+        self.assertEqual(self.deleted, [C,A])
+
+    def test_live_service_requires_explicit_permission_and_exact_owner(self):
+        root = self.workflow()
+        state = root/'state.json'
+        state.write_text(json.dumps(dict(json.loads(state.read_text()), status='running')))
+        (root/'host-service.json').write_text(json.dumps(dict(instance='a'*32)))
+        self.container = self.running = True
+        request = dict(id=B, workflow=True, yes=True, discard=[])
+        with patch('builtins.print'), self.assertRaisesRegex(ValueError, '--end-running'):
+            self.delete.handle(self.home, self.env, request, False)
+        self.assertFalse((root/'control.json').exists())
+        self.service_owner = C
+        with self.assertRaisesRegex(ValueError, 'verify'):
+            self.remove()
+        self.service_owner = B
+        with patch('builtins.print'):
+            self.delete.handle(self.home, self.env, dict(request, end_running=True), False)
+        self.assertIn(('docker', 'stop', '--time', '3', 'b'*64), self.calls)
+        self.assertEqual(self.deleted, [C])
+
+    def test_shared_session_only_signals_exact_worker(self):
+        root = self.workflow()
+        state = root/'state.json'
+        state.write_text(json.dumps(dict(json.loads(state.read_text()), status='waiting')))
+        with subprocess.Popen(['sleep','30'], env=dict(os.environ, CX_WORKFLOW_ID=B+'x')) as other, \
+                subprocess.Popen(['sleep','30'], env=dict(os.environ, CX_WORKFLOW_ID=B)) as worker:
+            try:
+                self.assertTrue(self.request()['running'][0]['live'])
+                self.remove()
+                self.assertIsNone(other.poll())
+                self.assertLess(worker.wait(timeout=1), 0)
+                self.assertFalse(any('stop' in args for args in self.calls))
+            finally:
+                other.kill()
+                worker.kill()
+
+    def test_stale_receiver_and_reused_consumer_pid(self):
+        pid = os.getpid()
+        owner = dict(pid=pid, boot=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
+                     namespace=os.readlink('/proc/self/ns/pid'), start='0', flock=True)
+        root = self.workflow(consumer=pid, consumerIdentity=owner)
+        (root/'consumer.lock').write_text(str(pid))
+        (root/'parent.json').write_text(json.dumps(dict(workflow=B, status='armed', receiver=owner)))
+        for name in self.delete.PARENT_LOCKS:
+            (root/name).write_text(json.dumps(owner))
+        with patch.object(self.delete.signal, 'pidfd_send_signal') as sent:
+            self.remove()
+            sent.assert_not_called()
+        self.assertFalse(root.exists())
+
+    def test_retry_after_death_while_ending(self):
+        import signal
+        root = self.workflow()
+        self.checkout(root, dirty=True)
+        state = root/'state.json'
+        state.write_text(json.dumps(dict(json.loads(state.read_text()), status='interrupted')))
+        original = self.delete.save
+        for phase in ('control.json', 'state.json', B+'.json'):
+            def interrupt(file, data):
+                original(file, data)
+                if file.name == phase:
+                    os.kill(os.getpid(), signal.SIGKILL)
+            pid = os.fork()
+            if not pid:
+                try:
+                    with patch.object(self.delete, 'save', interrupt):
+                        self.remove()
+                finally:
+                    os._exit(1)
+            self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), -signal.SIGKILL)
+            self.assertTrue((self.registry/(B+'.json')).exists())
+            self.assertTrue((root/'worktree/new-file').exists())
+        self.assertEqual(self.request()['unsaved'], ['worktree:'+B])
+        self.remove()
+        self.assertEqual(self.deleted, [C,A])
+
+    def test_script_yes_can_end_stopped_workflow_but_cannot_discard(self):
+        root = self.workflow()
+        self.checkout(root, dirty=True)
+        state = root/'state.json'
+        state.write_text(json.dumps(dict(json.loads(state.read_text()), status='waiting')))
+        request = dict(id=A, agent='codex', yes=True, discard=[])
+        with patch('sys.stdin.isatty', return_value=False), patch('builtins.print'):
+            with self.assertRaisesRegex(ValueError, '--discard worktree:'):
+                self.delete.handle(self.home, self.env, request, False)
+            self.assertEqual(json.loads(state.read_text())['status'], 'cancelled')
+            self.assertFalse(self.deleted)
+            self.delete.handle(self.home, self.env, dict(request, discard=['worktree:'+B]), False)
+        self.assertEqual(self.deleted, [C,A])
+
+    def test_partial_open_batch_and_retry_interrupted_end(self):
+        import uuid
+        other, batch = str(uuid.uuid4()), str(uuid.uuid4())
+        first = self.workflow(batchId=batch)
+        second = self.workflow(other, A, None, batchId=batch)
+        for root in (first,second):
+            state = root/'state.json'
+            state.write_text(json.dumps(dict(json.loads(state.read_text()), status='paused')))
+        directory = first.parent/'batches'/batch
+        directory.mkdir(parents=True)
+        (directory/'state.json').write_text(json.dumps(dict(id=batch, status='running', startingSession=A,
+                                                           plan=[dict(workflowId=i) for i in (B,other)])))
+        self.assertEqual(len(self.request()['running']), 2)
+        with patch.object(self.delete, 'settle', side_effect=InterruptedError), self.assertRaises(InterruptedError):
+            self.remove(B, workflow=True)
         self.assertFalse(self.deleted)
+        self.remove(B, workflow=True)
+        self.assertTrue(directory.exists())
+        self.assertFalse((directory/'cancel.json').exists())
+        self.assertEqual(json.loads((directory/('removed-'+B+'.json')).read_text())['id'], B)
+        self.assertEqual(json.loads((second/'state.json').read_text())['status'], 'paused')
+        self.remove()
+        self.assertFalse(directory.exists())
+        self.assertEqual(self.deleted, [C,A])
 
     def test_permanently_unreadable_process_does_not_hide_a_running_worker(self):
         self.workflow()
@@ -1611,8 +1827,7 @@ class RemovalTests(unittest.TestCase):
             self.assertFalse(plan['running'])
             self.assertFalse(plan['unsaved'])
         self.running = self.container = True
-        with self.assertRaisesRegex(ValueError, 'running'):
-            self.remove()
+        self.assertTrue(self.request()['running'][0]['live'])
         self.container = False
         for github in [dict(intent=dict(kind='push')), dict(writes=[dict(kind='push', outcome='unknown')])]:
             state.write_text(json.dumps(dict(data, github=github)))
@@ -1686,12 +1901,10 @@ class RemovalTests(unittest.TestCase):
         root = self.workflow()
         state = root/'state.json'
         data = json.loads(state.read_text())
-        for edits in [dict(status='running'), dict(status='interrupted', active=dict(id=A)),
-                      dict(github=dict(intent=dict(kind='merge', request=dict(status='pending')))),
-                      dict(github=dict(writes=[dict(outcome='pending')]))]:
-            state.write_text(json.dumps(dict(data, **edits)))
-            with self.assertRaises(ValueError):
-                self.remove()
+        for github in [dict(intent=dict(kind='merge', request=dict(status='pending'))),
+                       dict(writes=[dict(outcome='pending')])]:
+            state.write_text(json.dumps(dict(data, github=github)))
+            self.assertTrue(self.request()['unsaved'][0].startswith('github:'))
         state.write_text('{')
         with self.assertRaises(ValueError):
             self.remove()
@@ -1920,8 +2133,7 @@ fs.rmSync = (file, ...args) => {
         guard.touch()
         parent = root/'parent.json'
         parent.write_text(json.dumps(dict(workflow=B, status='needs-recovery', intent=dict(id=A))))
-        with self.assertRaisesRegex(ValueError, 'parent status'):
-            self.remove()
+        self.assertTrue(self.request()['running'])
         self.assertFalse(self.deleted)
         self.assertTrue(owner.exists())
         parent.write_text(json.dumps(dict(workflow=B, status='finished', intent=None)))
@@ -1939,6 +2151,55 @@ fs.rmSync = (file, ...args) => {
         (self.repo/'.git'/'HEAD').write_text('unreadable')
         with self.assertRaisesRegex(ValueError, 'Git'):
             self.remove()
+        self.assertFalse(self.deleted)
+
+    def test_unrelated_startup_waits_in_preview_and_confirmed_removal(self):
+        self.workflow()
+        directory = self.home/'history/codex/cx-workflow-owned'
+        marker = directory/(A+'.starting')
+        other = '44444444-4444-4444-8444-444444444444'
+        def finish(delay):
+            self.assertFalse(self.deleted)
+            marker.unlink()
+        with patch.object(self.delete, 'marked', return_value=False), patch.object(self.delete, 'time') as clock:
+            clock.monotonic.return_value = 0
+            clock.sleep.side_effect = finish
+            marker.write_text(json.dumps(dict(workflowId=other)))
+            plan = self.request()
+            self.assertEqual(clock.sleep.call_count, 1)
+            marker.write_text(json.dumps(dict(workflowId=other)))
+            self.delete.handle(self.home, self.env, dict(id=A, agent='codex', op='remove', plan=plan), True)
+            self.assertEqual(clock.sleep.call_count, 2)
+        self.assertEqual(self.deleted, [C, A])
+
+    def test_unrelated_startup_rechecks_new_claims_before_removal(self):
+        self.workflow()
+        plan = self.request()
+        directory = self.home/'history/codex/cx-workflow-owned'
+        marker = directory/(A+'.starting')
+        other = '44444444-4444-4444-8444-444444444444'
+        marker.write_text(json.dumps(dict(workflowId=other)))
+        def finish(delay):
+            (directory/(A+'.json')).write_text(json.dumps(dict(agent='codex', id=A, workflowId=other)))
+            marker.unlink()
+        with patch.object(self.delete, 'marked', return_value=False), patch.object(self.delete, 'time') as clock:
+            clock.monotonic.return_value = 0
+            clock.sleep.side_effect = finish
+            with self.assertRaisesRegex(ValueError, 'ownership mismatch'):
+                self.delete.handle(self.home, self.env, dict(id=A, agent='codex', op='remove', plan=plan), True)
+        self.assertFalse(self.deleted)
+
+    def test_unrelated_startup_timeout_names_workflow_and_preserves_selection(self):
+        root = self.workflow()
+        marker = self.home/'history/codex/cx-workflow-owned'/(A+'.starting')
+        other = '44444444-4444-4444-8444-444444444444'
+        marker.write_text(json.dumps(dict(workflowId=other)))
+        with patch.object(self.delete, 'marked', return_value=False), patch.object(self.delete, 'time') as clock:
+            clock.monotonic.side_effect = [0, 14, 15]
+            with self.assertRaisesRegex(ValueError, other+' is starting.*Try again'):
+                self.request()
+            clock.sleep.assert_called_once()
+        self.assertTrue(root.exists() and marker.exists())
         self.assertFalse(self.deleted)
 
     def test_retry_after_process_death_during_claim_release(self):

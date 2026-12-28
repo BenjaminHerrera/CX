@@ -27,6 +27,7 @@ CX = ROOT / 'bin' / 'cx'
 USAGE = '''Usage: cx discord COMMAND
 
   setup                     Connect your own bot. Asks for its token
+  join [on|off]             Share open Codex sessions (default on)
   start | stop | status     Control the bot on this computer
   enable | disable          Start the bot when the computer starts (systemd)
   add PROJECT [--name NAME] [--agent codex|claude] [--account NAME]
@@ -105,7 +106,7 @@ def version():
 def installed():
     build = hashlib.sha256()
     for name in ('cx', 'cx-discord.py', 'cx_discord_bot.py', 'cx_discord_text.py', 'cx_discord_net.py',
-                 'cx_discord_questions.py', 'cx_conversation.py', 'cx_handoff.py', 'cx_scratch.py', 'cx_workflows.py', 'cx_agent.py'):
+                 'cx_discord_questions.py', 'cx_conversation.py', 'cx_open_session.py', 'cx_handoff.py', 'cx_scratch.py', 'cx_workflows.py', 'cx_agent.py'):
         # A downgrade can remove a module that this process still has loaded.
         with contextlib.suppress(FileNotFoundError):
             build.update(hashlib.sha256((ROOT / 'bin' / name).read_bytes()).digest())
@@ -421,6 +422,17 @@ def holds_secrets(path, data_home):
         private.is_relative_to(path) or path.is_relative_to(private) for private in (token_file().resolve(), Path(data_home).resolve()))
 
 
+def join(where, arguments):
+    config = load(where)
+    if arguments:
+        if arguments not in (['on'], ['off']):
+            raise Problem('Usage: cx discord join [on|off]')
+        config['join'] = arguments == ['on']
+        save(where, config)
+        call(where, 'reload')
+    print('Join open Codex sessions: ' + ('on' if config.get('join', True) else 'off'))
+
+
 def add_project(config, data_home, given, name=None, agent=None, account=None):
     path = Path(given).expanduser()
     if not path.is_dir():
@@ -522,7 +534,7 @@ async def serve(where, data_home, running):
     store, client = Store(where['root']), rest(token)
     bot = Bot(CX, data_home, client, config, store, known_secrets=known_secrets(data_home, token), log=log, cdn=os.environ.get('CX_DISCORD_CDN'))
     bot.outdated = lambda: installed() != running
-    gateway = Gateway(token, client, bot.event, log)
+    gateway = bot.gateway = Gateway(token, client, bot.event, log)
     bot.show_presence = gateway.show_presence
     ending = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -547,6 +559,13 @@ async def serve(where, data_home, running):
                         await bot.remove_channel(channel)
                 bot.spawn(bot.refresh())
                 answer = dict(ok=True)
+            elif op == 'idle':
+                channel = bot.channel_of(request)
+                if bot.caught_up and channel and not bot.occupied(channel):
+                    talk = bot.talks.get(channel)
+                    if talk and request.get('close'):
+                        await talk.close(only_idle=True)
+                    answer = dict(ok=not bot.occupied(channel))
             elif op == 'release':
                 details = {}
                 ok = await bot.release(str(request.get('agent')), str(request.get('id')), details)
@@ -752,6 +771,13 @@ def logs(where, arguments, data_home):
     return 0
 
 
+def idle(where, arguments, data_home):
+    # Deletion may close an idle driver. Terminal release can also stop background jobs.
+    agent, identity, action = arguments
+    state = call(where, 'idle', agent=agent, id=identity, close=action == 'close')
+    return 0 if state and state.get('ok') else 1
+
+
 def release(where, arguments, data_home):
     """Used by the launcher before a terminal opens a conversation."""
     # Check in this helper so scanning history cannot block the SSH event loop.
@@ -784,8 +810,8 @@ def main(arguments):
     if not data_home.startswith('/'):
         raise Problem('Run this through: cx discord')
     where = paths(data_home)
-    simple = dict(setup=setup, add=add, remove=remove, projects=projects, appearance=appearance)
-    service = dict(install_check=install_check, run=run, start=start, stop=stop, status=status, enable=enable, disable=disable, logs=logs, release=release)
+    simple = dict(join=join, setup=setup, add=add, remove=remove, projects=projects, appearance=appearance)
+    service = dict(install_check=install_check, run=run, start=start, stop=stop, status=status, enable=enable, disable=disable, logs=logs, release=release, idle=idle)
     if command in simple:
         simple[command](where, rest_arguments)
         return 0

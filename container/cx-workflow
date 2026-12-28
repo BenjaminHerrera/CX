@@ -2315,11 +2315,31 @@ function batchPause(state) {
     (state.batchRevisionPending || ['ready','waiting'].includes(state.runLimitPause));
 }
 
+// A host deletion can finish while other batch members are still running.
+// Only the scheduler writes the plan, including its original token budget.
+function removedChild(batch, row) {
+  const file = path.join(root(), 'batches', batch.id, 'removed-'+row.workflowId+'.json');
+  if (!fs.existsSync(file)) return null;
+  const receipt = JSON.parse(fs.readFileSync(file, 'utf8'));
+  if (receipt.id !== row.workflowId || receipt.batchId !== batch.id ||
+      !Number.isSafeInteger(receipt.tokens) || receipt.tokens < 0) throw Error('Invalid batch removal receipt');
+  return receipt;
+}
+
 // Only the holder of the batch lock writes the plan and notification history.
 // A host operation can settle a child while another issue is still running.
 function refreshBatch(batch, resume = false) {
   let changed = false, admitted = false;
   for (const row of batch.plan) {
+    if (row.workflowId && removedChild(batch, row)) {
+      if (row.outcome !== 'merged' && row.outcome !== 'cancelled') {
+        row.outcome = row.status = 'cancelled';
+        delete row.recovery;
+        delete row.resume;
+        changed = true;
+      }
+      continue;
+    }
     if (!row.workflowId || row.reservation || ['running','pending'].includes(row.outcome) || (row.outcome==='merged' && !resume)) continue;
     let child;
     try { child = read(row.workflowId); }
@@ -2436,10 +2456,15 @@ async function dispatchChild(batch, row, saveBatch, stopping, requestMerge) {
   saveBatch(batch);
 }
 
-function measuredTokens(plan) {
+function measuredTokens(batch) {
   let total = 0;
-  for (const row of plan) {
+  for (const row of batch.plan) {
     if (!row.workflowId) continue;
+    const removed = removedChild(batch, row);
+    if (removed) {
+      total += removed.tokens;
+      continue;
+    }
     if (row.reservation && !fs.existsSync(path.join(location(row.workflowId), 'state.json'))) continue;
     const state = read(row.workflowId);
     total += state.measuredTokens ?? Object.values(state.measurements || {})
@@ -2672,7 +2697,7 @@ async function issueBatch(args, restart) {
           const requestMerge = mergeScheduler(batch, cancelled);
           await preset.schedule(batch, {
             limit: batch.max,
-            save: saveBatch, stopping: cancelled, tokens: measuredTokens,
+            save: saveBatch, stopping: cancelled, tokens: () => measuredTokens(batch),
             launch: row => dispatchChild(batch, row, saveBatch, cancelled, requestMerge),
             overloaded: () => os.loadavg()[0] >= os.cpus().length,
             wait: () => new Promise(resolve => setTimeout(resolve, 2000))

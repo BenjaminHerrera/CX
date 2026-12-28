@@ -133,6 +133,26 @@ checks the login and sends one short request. This can count toward your usage.
 | A deleted Claude conversation still appears in Claude | CX deletes the files when all Claude assistants have exited |
 | `History operation timed out` or `outcome unknown` | Press **f** to refresh and look at the list before you repeat the action |
 
+### Deleting a Conversation with Open Workflows
+
+Close the conversation in your terminal or Discord and resolve pending messages.
+Choose **d** in Sessions, **Delete** in Discord or `cx sessions remove ID`.
+To keep the conversation, use `cx workflows remove ID` instead. Confirm the
+listed workflows to end them directly, even after a restart. If you keep any
+work, nothing is deleted and the workflows stay ended. Check GitHub for pending
+merges or uncertain writes. CX never repeats them.
+
+If another workflow is starting a conversation, CX waits up to 15 seconds
+when previewing or confirming deletion. If startup takes longer, CX names
+the workflow. Try again after it finishes starting the conversation.
+
+If Docker or Git stops responding, check Docker and inspect the repository.
+CX removes leftover Git locks for the ended workflow’s own worktree and branch
+when you delete it. If CX names a shared lock such as `packed-refs.lock` or
+`config.lock`, wait for Git to finish and inspect any remaining lock before retrying.
+Restore damaged records from backup. After an interruption, refresh and retry
+the same row. CX checks what remains before continuing.
+
 ### Claude Reports "History Deletion Is in Progress"
 
 A deletion is running, or an earlier one was interrupted. CX already waited ten
@@ -291,11 +311,23 @@ and use `srun` or your site's method. See
 
 Run `cx discord status` and `cx discord logs` first.
 
+Allow about ten seconds for changes from Sessions or CX commands. If the
+menu, a channel or a workflow card stays out of date, check history in
+Sessions and restore the bot’s Discord permissions. The bot retries after
+an outage or restart. You can also tap **Refresh**. Finish pending replies,
+questions and waiting messages before expecting a channel to disappear.
+The bot keeps channels when history is hidden or unreadable.
+Running `cx discord remove PROJECT` removes that project’s channels.
+For an interrupted deletion, check the result in Sessions first. The bot
+can retry Discord cleanup without repeating the deletion on your computer.
+
 | Symptom | What to do |
 |---|---|
 | The bot stops with *Discord rejected the bot token* | Reset the token in the developer portal and run `cx discord setup` |
 | The menu warns that the bot is outdated | Check both builds with `cx discord status`. Run `cx discord stop`, then `cx discord start`, even if the version matches but the build differs or is unknown |
 | The menu hides conversations | Check the counts by reason. Run `cx discord status` for folders and `cx discord add PROJECT` to add one. For unknown projects open the conversation once from Sessions. Use **F2** there for internal threads, or **Show workflows** in Discord for verified workflow projects |
+| Codex offers Take over instead of joining | Check `cx discord join`, rebuild an older image with `cx --rebuild` and reopen the terminal. Close any `/side` conversation and check that just one terminal shows this conversation with the same project and account. Options such as `--profile` and an unavailable experimental Codex server use the ordinary handoff. Check `cx discord logs` |
+| The Joined message closes or delivery is unknown | Check the conversation on the computer before sending anything again. Switching threads, closing the terminal or losing the connection ends participation. CX never retries an uncertain send. The next message checks the open terminal again |
 | Claude questions arrive late or never | Open the terminal after `cx discord setup`, start the bot and keep the Discord channel open. If organization policy disables hooks, CX uses history alone and cannot alert when Claude records a question together with its answer |
 | The terminal says *This conversation is working in Discord* | Wait until it finishes or tap **Stop** there |
 | A new channel name does not appear | Discord limits renames. The bot applies the last one as soon as Discord allows it |

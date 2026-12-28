@@ -117,7 +117,7 @@ def missing_container(result, row):
         result.stderr.strip(), re.I)
 
 
-def verify_store(row, container_gone=False):
+def verify_store(row, container_gone=False, *, allow_missing=False):
     if 'store' not in row:  # Existing path-only services predate explicit bindings.
         return
     store = os.environ.get('CX_WORKFLOW_HOST_STORE')
@@ -130,6 +130,8 @@ def verify_store(row, container_gone=False):
                              capture_output=True, text=True, timeout=10)
     if mounted.returncode:
         if missing_container(mounted, row):
+            if allow_missing:
+                return False
             raise ValueError(MISSING)
         raise ValueError('Cannot inspect workflow mount. Check Docker before recovery')
     if json.loads(mounted.stdout or 'null') != store:
@@ -610,6 +612,26 @@ def control_identity(registry, operation, value):
     return matches[0]
 
 
+def recover_terminal(registry, workflow, cleanup_only, instance=None):
+    from cx_delete import ENDED, exists, record, recover_ended
+    store = os.environ.get('CX_WORKFLOW_HOST_STORE')
+    if not store:
+        return False
+    root = Path(store)/'workflows'/workflow
+    if not exists(root/'state.json'):
+        return False
+    state = record(root/'state.json')
+    if state.get('status') not in ENDED:
+        return False
+    if exists(root/'host-service.json') and record(root/'host-service.json')['instance'] != instance:
+        raise ValueError('Workflow service instance changed')
+    if (state.get('identity') or {}).get('workflowContext', Path(registry).name) != Path(registry).name:
+        raise ValueError('Workflow context changed. Check the project and retry.')
+    state = recover_ended(root, Path(registry), cleanup_only)
+    print(json.dumps(dict(id=workflow, status=state['status'], message='Workflow already ended.')))
+    return True
+
+
 def control(registry, operation, workflow, reconciled=False, cleanup_only=False, abandon_native=False, stop_leftovers=False, revision_options=(), container_gone=False):
     if operation not in ('status', 'events', 'cleanup', 'pause', 'cancel', 'resume', 'recover', 'revise'):
         raise ValueError('Invalid workflow control')
@@ -624,6 +646,7 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
         raise ValueError('Native abandonment requires recover --reconciled without --cleanup-only')
     if stop_leftovers and (operation != 'recover' or not reconciled or cleanup_only):
         raise ValueError('Stopping leftovers requires recover --reconciled without --cleanup-only')
+    terminal_check = operation == 'recover' and reconciled
     file = Path(registry) / (workflow+'.service.json')
     batch = None
     try:
@@ -638,6 +661,8 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
                 print(json.dumps(snapshot))
             return 0
         batch = batch_command(workflow, operation)
+        if terminal_check and not container_gone and recover_terminal(registry, workflow, cleanup_only):
+            return 0
         if batch is None:
             raise ValueError('No workflow '+workflow+" in this project's registry; check the ID and run from, or pass, the project it was started in. If it was started inside a CX session, use cx-workflow in a session of that project") from None
         if container_gone or (operation == 'revise' and resume):
@@ -651,14 +676,21 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
     row = json.loads(file.read_text())
     if row.get('id') != workflow or not re.fullmatch('[a-f0-9]{32}', row.get('instance', '')) or row.get('container') != 'cx-workflow-'+row['instance']:
         raise ValueError('Invalid workflow service identity')
+    missing = False
     if operation in ('recover', 'resume', 'revise'):
-        verify_store(row, container_gone)
+        missing = verify_store(row, container_gone, allow_missing=operation == 'recover' and reconciled) is False
     if container_gone and 'store' not in row:
         raise ValueError('Missing workflow environment store binding')
     template = '{{index .Config.Labels "io.cx.workflow.instance"}} {{.State.Running}}'
     if operation in ('cleanup', 'revise'):
         template += ' {{.Id}}'
     inspected = subprocess.run(['docker', 'inspect', '--format', template, row['container']], capture_output=True, text=True, timeout=10)
+    if missing and not missing_container(inspected, row):
+        raise ValueError('Workflow container changed. Check Docker and retry.')
+    if terminal_check and (missing_container(inspected, row) or
+                           not inspected.returncode and re.fullmatch(row['instance']+r' (true|false)', inspected.stdout.strip())):
+        if recover_terminal(registry, workflow, cleanup_only, row['instance']):
+            return 0
     if container_gone:
         if not missing_container(inspected, row):
             raise ValueError('Docker did not confirm the service container is missing')

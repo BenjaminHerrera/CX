@@ -350,6 +350,9 @@ class SessionMenu:
                     self.deletion, self.discard_index = response, -1
                     if any(tuple(key) in self.saved or tuple(key) == self.active for key in response['conversations']):
                         self.mode, self.message = 'list', 'Close the running assistant before deleting.'
+            elif self.operation == 'remove' and response.get('review'):
+                self.mode, self.deletion, self.discard_index = 'delete', response['review'], 0
+                self.deletion_offset = 0
             elif self.operation.startswith('revision-'):
                 if self.operation == 'revision-preview' and self.mode == 'revision-wait' and self.revision:
                     preview = response['preview']
@@ -882,12 +885,7 @@ class SessionMenu:
             if plan and packet in (b'\x1b[A', b'\x1b[B'):
                 count = self.deletion_lines
                 self.deletion_offset = max(0, min(count-1, self.deletion_offset + (1 if packet.endswith(b'B') else -1)))
-            elif plan and plan['running'] and packet == b'c':
-                run = next((r for r in plan['running'] if r['cancel']), None)
-                if run:
-                    self.request('workflow-cancel', id=run['id'], context=run['context'])
-                    self.mode = 'list'
-            elif plan and not plan['running'] and packet == b'y':
+            elif plan and packet == b'y':
                 self.deletion_offset = 0
                 self.discard_index += 1
                 if self.discard_index == len(plan['unsaved']):
@@ -1109,10 +1107,8 @@ class SessionMenu:
                          fit(' '+self.target['agent']+' · '+self.target['id'], width)]
                 details = list(plan['labels'].values()) + plan['warnings']
                 if plan['running']:
-                    lines = [' Deletion blocked']
-                    details = [line for run in plan['running'] for line in [plan['labels'][run['id']], *run['guidance']]]
-                    cancel = next((r for r in plan['running'] if r['cancel']), None)
-                    status = ' Cancel '+plan['labels'][cancel['id']] if cancel else ' Resolve these workflows first.'
+                    status = ' End workflows and delete? They stay ended if you keep work.'
+                    lines[0] = fit(status, width)
                 elif self.discard_index >= 0:
                     item = plan['unsaved'][self.discard_index]
                     prompt = ' Discard the local write record?' if item.startswith('github:') else ' Discard unsaved work?'
@@ -1147,8 +1143,6 @@ class SessionMenu:
             hints = ' y confirm · n/Esc cancel' if self.mode == 'delete' else status
             if self.mode == 'delete' and plan and len(details) > height-8:
                 hints += ' · ↑↓ workflows'
-            if self.mode == 'delete' and plan and plan['running']:
-                hints = ' ↑↓ scroll · Esc go back' + (' · c cancel workflow' if cancel else '')
             secondary = ''
         else:
             hints = ' Enter resume/restore · n new · a archive · u restore · r rename · d delete · Esc/q close'

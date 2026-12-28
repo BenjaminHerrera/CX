@@ -6,6 +6,11 @@
 
 ## 🔄 Unreleased
 
+- Send messages and images from Discord into an open Codex terminal. Keep typing
+  on the computer, answer requests on either device, or choose **Take over** for
+  phone-only use. Turn sharing off with `cx discord join off`.
+- Discord now follows renames, archives, restores and deletions made in Sessions or with CX commands.
+- End open workflows when deleting a conversation, even after a restart. CX asks before discarding work or uncertain GitHub records.
 - Background workflows in their own containers keep running when you switch devices or exit CX. Discord keeps active sessions open and warns about interrupted work.
 
 <a id="253"></a>

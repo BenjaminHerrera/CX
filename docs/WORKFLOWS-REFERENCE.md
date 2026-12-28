@@ -843,7 +843,10 @@ batch has one receiver, which sends combined reports. Use the batch ID with
 ### Codex Delivery
 
 `--parent-current` works in a Codex 0.180.0 session on Linux that uses Codex's
-own background server with the default profile. CX checks the running server and
+own background server with the default profile. It also works in a terminal
+shared with Discord. In that case CX uses the private socket for the displayed
+conversation. Switching conversations closes that socket. Check the receiver
+status before resuming delivery. CX checks the running server and
 the exact conversation, and refuses if anything does not match. It never starts,
 replaces or updates a server. Named profiles, embedded sessions and other
 containers are not supported.
