@@ -1506,9 +1506,14 @@ function validPass(row, check, head, digest) {
     Number.isFinite(Date.parse(row.passedAt)) && row.digest === digest;
 }
 
+// status.showUntrackedFiles=no in the user's Git settings must not hide a change.
+function changedFiles(state) {
+  return git(state.worktree,['status','--porcelain','--untracked-files=normal']);
+}
+
 async function runCheck(state, check, signal, retry = false) {
   const head = git(state.worktree,['rev-parse','HEAD']);
-  const clean = !git(state.worktree,['status','--porcelain']);
+  const clean = !changedFiles(state);
   const digest = checkDigest(state,check,head);
   const passes = state.checkPasses || [];
   const pass = passes.find(row => row.name === check.name);
@@ -1544,7 +1549,7 @@ async function runCheck(state, check, signal, retry = false) {
   const row = {name:check.name,head,code:result?.code ?? null,durationMs,timedOut:!!failure?.timedOut,
     tail:lineTail(log,2048),outputFile};
   if (!failure && row.code === 0 && !signal?.aborted && clean &&
-      git(state.worktree,['rev-parse','HEAD']) === head && !git(state.worktree,['status','--porcelain']) &&
+      git(state.worktree,['rev-parse','HEAD']) === head && !changedFiles(state) &&
       digest === checkDigest(state,check,head)) {
     row.passedAt = new Date().toISOString();
     row.digest = digest;
@@ -1565,7 +1570,7 @@ function canReviewOnly(state,head) {
 }
 function accept(state, decision, head) {
   if (decision.head !== head || git(state.worktree,['rev-parse','HEAD'])!==head) throw Error('Review head does not match current implementation');
-  if (git(state.worktree,['status','--porcelain'])) throw Error('Acceptance requires a clean worktree');
+  if (changedFiles(state)) throw Error('Acceptance requires a clean worktree');
   const expectedChecks=state.brief.checks || [];
   // Every review step starts with an empty list, and runCheck() has validated reused rows.
   if ((state.checks || []).length!==expectedChecks.length || expectedChecks.some((check,index)=>{const row=state.checks?.[index];return !row || row.name!==check.name || row.head!==head || row.code!==0;})) throw Error('Required checks are missing or unsuccessful');
@@ -2249,7 +2254,7 @@ async function run(id, requestMerge, resumeClosure = false) {
             // Retry only a known failing exit, once, with the same clean tree.
             const failed = state.checks.at(-1);
             if (failed.code > 0 && failed.head === head && git(state.worktree,['rev-parse','HEAD']) === head &&
-                !git(state.worktree,['status','--porcelain'])) {
+                !changedFiles(state)) {
               await runCheck(state,check,childController.signal,true);
             }
           }

@@ -671,6 +671,12 @@ await test('only matching passes are reusable and satisfy exact-head acceptance'
   assert.deepEqual(await run(),miss);
   assert.doesNotMatch(JSON.stringify(state),/private-selection|private-locale/);
   fs.writeFileSync(dirty,'');
+  git(['config','status.showUntrackedFiles','no']);
+  try{
+   state.checks=state.brief.checks.map(({name})=>({name,head,code:0}));
+   assert.throws(()=>workflow.accept(state,{head},head),/clean/);
+   assert.deepEqual(await run(),miss);
+  }finally{git(['config','--unset','status.showUntrackedFiles']);}
   assert.deepEqual(await run(),miss);
   fs.unlinkSync(dirty);
   assert.deepEqual(await run(),miss);
