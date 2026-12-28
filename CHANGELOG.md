@@ -2,17 +2,42 @@
 
 # 📜 Changelog
 
-<a id="unreleased"></a>
+<a id="260"></a>
 
-## 🔄 Unreleased
+## 🔄 2.6.0 — 2026-12-28
 
-- Join an open Claude Code conversation from Discord to send messages and images, answer questions and approve requests while keeping your terminal draft.
-- Send messages and images from Discord into an open Codex terminal. Keep typing
-  on the computer, answer requests on either device, or choose **Take over** for
-  phone-only use. Turn sharing off with `cx discord join off`.
-- Discord now follows renames, archives, restores and deletions made in Sessions or with CX commands.
-- End open workflows when deleting a conversation, even after a restart. CX asks before discarding work or uncertain GitHub records.
-- Background workflows in their own containers keep running when you switch devices or exit CX. Discord keeps active sessions open and warns about interrupted work.
+Write from Discord into the session that is open on your computer. Delete a conversation
+in one step, and keep workflows running when you use your phone.
+
+### ✨ New
+
+- **Your messages from Discord go into the open session** of Codex and Claude Code, with
+  images. Nothing is taken over. Drafts, SSH, background work and files in `/tmp` stay,
+  and the reply appears on both sides. Answer questions and approvals on either device.
+  **Take over** stays for phone-only use. Turn it off with `cx discord join off`. See
+  [Follow Work from the Computer](docs/DISCORD.md#follow-work-from-the-computer).
+- **Discord follows your computer.** Renames, archives, restores and deletions from
+  Sessions or a command appear in the menu and the channels within seconds. The bot
+  catches up after it was off.
+
+### 🔧 Changed
+
+- **Deleting a conversation ends its open workflows itself,** also after a restart of the
+  computer. You confirm once and need no `recover` or `cancel` first. CX still asks
+  separately before it discards work. See
+  [Delete a Conversation](docs/SESSIONS.md#delete-a-conversation-with-everything-beneath-it).
+- The bot keeps a Codex session open while a workflow or a background command runs in it.
+- **Closing CX no longer stops an issue workflow** that runs in its own container. Use
+  `cx workflows pause ID` or `cx workflows cancel ID` to stop it.
+
+### 🐛 Fixed
+
+- A workflow gets its own container again when you start it from a session that was
+  switched between computer and phone. In 2.5.3 it failed with *exit code 125*. If a
+  service cannot start, the session now shows the reason.
+- `cx workflows recover` no longer starts a workflow that has already ended.
+- CX waits a moment while a workflow starts an assistant, and no longer refuses to open
+  or delete other conversations with a wrong reason.
 - Text after some emoji, such as ❤️, no longer disappears in the CX terminal.
 
 <a id="253"></a>
