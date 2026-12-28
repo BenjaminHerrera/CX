@@ -355,10 +355,10 @@ class OpenClaude(Joined, ClaudeDriver):
             if mine:
                 # A lost Enter must not let a later computer prompt
                 # acknowledge an uncertain Discord submission.
-                prompt = words
+                prompt = words.strip()
                 for _ in self.images:
                     prompt = re.sub(r'^\[Image #\d+\]\s*', '', prompt, count=1)
-                mine = prompt.split() == self.expected.split()
+                mine = prompt.split() == markup.unpaste(self.expected).split()
             if mine:
                 self.client = self.pending
                 self._cleanup()

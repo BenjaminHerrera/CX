@@ -2229,6 +2229,19 @@ class Handover(Case):
         self.assertEqual(term.writes.count(b'\r'), 10)
         self.assertNotIn('pasted_content', str(self.discord.texts(self.channel)))
 
+    async def test_open_claude_image_after_a_blank_line(self):
+        await self.shared_claude()
+        term = self.term
+        term.draft = '\n'
+        self.bot.download = mock.AsyncMock(return_value=b'image')
+        self.discord.write(self.channel, 'photo', attachments=[dict(
+            filename='photo.png', content_type='image/png', url='https://cdn.discordapp.com/test', size=5)])
+        await self.until(self.path.exists, 4)
+        for _ in range(4):
+            term.tick()
+        self.assertEqual(term.prompts, ['\n[Image #1] photo'])
+        await self.until(lambda: self.talk.driver.client, 4)
+
     async def test_open_claude_other_themes_and_names(self):
         await self.shared_claude()
         term = self.term

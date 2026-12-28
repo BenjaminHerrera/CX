@@ -206,13 +206,14 @@ class Delivery:
         text, images = self.request['text'], len(self.request['images'])
         if self.pasted <= images:
             # A failed image conversion leaves a slash-prefixed path.
-            return bool(re.fullmatch(r'(?:\[Image #\d+\]\s*){%d}' % self.pasted, draft))
+            return bool(re.fullmatch(r'(?:\[Image #\d+\]\s*){%d}' % self.pasted, draft.strip()))
         if hidden:
             # The images were checked before the text. Its visible end has to
             # match, and the hidden rows have to fit the rest.
             width = columns-2
             fewest = sum(max(1, -(-sum(max(0, wcwidth(char)) for char in line)//width)) for line in text.split('\n'))
             return bool(plain(draft)) and plain(text).endswith(plain(draft)) and fewest-1 <= rows <= fewest*3//2+2
+        draft = draft.strip()
         match = re.match(r'(?:\[Image #\d+\]\s*){%d}' % images, draft)
         rest = match and draft[match.end():].strip()
         return bool(rest) and (plain(rest) == plain(text) or bool(re.fullmatch(r'\[Pasted text #\d+[^\]]*\]', rest)))
