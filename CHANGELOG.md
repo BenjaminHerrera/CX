@@ -2,6 +2,12 @@
 
 # 📜 Changelog
 
+<a id="unreleased"></a>
+
+## 🔄 Unreleased
+
+- Discord now follows renames, archives, restores and deletions made in Sessions or with CX commands.
+
 <a id="253"></a>
 
 ## 🔄 2.5.3 — 2026-12-27

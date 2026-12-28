@@ -1089,6 +1089,154 @@ class Endings(Case):
 
 
 class Menu(Case):
+    async def computer_channels(self):
+        rows = [dict(agent=agent, id=identity, name='Before') for agent, identity in
+                (('codex', self.ONE), ('claude', self.TWO))]
+        for row in rows:
+            ConversationFile(self.data, row['agent'], row['id']).note(str(self.project), 'work')
+        self.rows(*rows)
+        bot = await self.begin()
+        await self.until(lambda: len(bot.rows) == 2)
+        channels = [(await bot.open_channel(row['agent'], str(self.project), 'work', identity=row['id'], title='Before'))[0]
+                    for row in rows]
+        return bot, rows, channels
+
+    async def test_computer_changes_are_batched_and_idle_does_not_list(self):
+        bot, rows, channels = await self.computer_channels()
+        before = self.lines('history')
+        for _ in range(10):
+            bot.sync_changes()
+        self.assertIsNone(bot.sync_job)
+        for row in rows:
+            await bot.history('rename', agent=row['agent'], id=row['id'], value='After')
+        self.discord.failures[f'PATCH /channels/{channels[0]}'] = [403]
+        bot.tasks.append(asyncio.create_task(bot.look_loop()))
+        await self.until(lambda: all(self.discord.channels[c]['name'] == 'after' for c in channels), limit=10)
+        self.assertEqual(len([r for r in self.lines('history')[len(before):] if r['op'] == 'list']), 1)
+        for row in rows:
+            await bot.history('archive', agent=row['agent'], id=row['id'])
+        await self.until(lambda: not bot.store.state['channels'], limit=10)
+        self.assertFalse(bot.visible())
+        bot.view['archived'] = True
+        self.assertEqual(len(bot.visible()), 2)
+        await self.end(bot)
+        for row in rows:
+            await bot.history('restore', agent=row['agent'], id=row['id'])
+        bot = await self.begin()
+        await self.until(lambda: len(bot.visible()) == 2)
+        self.assertEqual(bot.store.state['channels'], {})
+        self.assertTrue(all(c not in self.discord.channels for c in channels))
+
+    async def test_computer_archive_waits_and_rechecks_after_answers(self):
+        bot = await self.begin()
+        for agent in ('codex', 'claude'):
+            channel = await self.talk(bot, 'a question', agent)
+            words, choice = ('Run a command', 'Allow once') if agent == 'codex' else ('Tea or coffee?', 'Tea')
+            await self.until(lambda: self.find(channel, words))
+            talk = bot.talks[channel]
+            key = dict(agent=agent, id=talk.record['id'])
+            await bot.history('archive', **key)
+            await bot.refresh()
+            self.assertIn(channel, bot.deferred)
+            await bot.history('restore', **key)
+            self.tap(channel, words, choice)
+            await self.until(lambda: self.find(channel, 'You chose'))
+            await self.quiet(bot, channel)
+            bot.sync_changes()
+            await self.until(lambda: channel not in bot.deferred)
+            self.assertIn(channel, self.discord.channels)
+            self.assertIsNotNone(talk.driver)
+            await bot.history('archive', **key)
+            talk.pending['held'] = dict(state='held')
+            await bot.refresh()
+            self.assertIn(channel, bot.deferred)
+            talk.settle('held')
+            await self.until(lambda: bot.sync_job.done())
+            bot.sync_changes()
+            await self.until(lambda: channel not in self.discord.channels)
+            self.assertIsNone(talk.driver)
+
+    async def test_computer_deletion_retries_children_and_cards_after_restart(self):
+        bot, rows, channels = await self.computer_channels()
+        board, workflow = await bot.board(), str(uuid.uuid4())
+        card = await bot.post(board, 'Child workflow')
+        bot.store.state['workflows'][workflow] = dict(channel=board, message=card['id'], ended=True)
+        bot.store.save()
+        self.rows()
+        for key in ['workflow-'+workflow, *(r['agent']+'-'+r['id'] for r in rows)]:
+            (bot.store.root/('deleted-'+key)).touch(mode=0o600)
+        self.discord.failures['DELETE /channels/.*'] = [403, 503, 403]
+        bot.sync_changes()
+        await bot.sync_job
+        self.assertEqual(len(list(bot.store.root.glob('deleted-*'))), 3)
+        self.assertNotIn('· new', str(bot.menu()))
+        self.assertFalse(bot.visible())
+        await bot.poll_workflows()
+        await self.end(bot)
+        bot = await self.begin()
+        await self.until(lambda: not list(bot.store.root.glob('deleted-*')))
+        self.assertFalse(bot.store.state['workflows'])
+        self.assertTrue(all(c not in self.discord.channels for c in channels))
+        self.assertNotIn('Child workflow', self.discord.texts(board))
+
+    async def test_archive_during_downtime_and_retry_after_refusal(self):
+        bot, rows, channels = await self.computer_channels()
+        await self.end(bot)
+        self.rows(*(dict(row, archived=True) for row in rows))
+        self.discord.failures['DELETE /channels/.*'] = [403, 403]
+        bot = await self.begin()
+        await self.until(lambda: bot.retry_at)
+        self.assertTrue(all(c in self.discord.channels for c in channels))
+        # An old failed archive must not win over a subsequent restore.
+        await bot.history('restore', agent='claude', id=self.TWO)
+        bot.tasks.append(asyncio.create_task(bot.look_loop()))
+        await self.until(lambda: channels[0] not in self.discord.channels, limit=10)
+        self.assertIn(channels[1], self.discord.channels)
+        self.assertEqual([row['id'] for row in bot.visible()], [self.TWO])
+
+    async def test_missing_from_one_account_or_an_incomplete_read_is_not_deletion(self):
+        bot, rows, channels = await self.computer_channels()
+        with mock.patch.object(bot, '_history_locked', return_value=dict(rows=[dict(rows[0], archived=True), {}])):
+            with self.assertRaises(conversation.DriverError):
+                await bot.refresh()
+        self.assertEqual(len(bot.visible()), 2)
+        self.rows()
+        await bot.refresh()
+        self.assertEqual(len(bot.visible()), 2)
+        bot.accounts = [('codex', 'other'), ('claude', 'other')]
+        (self.home/'confirm-absent').touch()
+        await bot.refresh()
+        self.assertFalse(bot.missing)
+        self.assertTrue(all(c in self.discord.channels for c in channels))
+
+    async def test_missing_conversations_need_two_complete_exact_checks(self):
+        bot, rows, channels = await self.computer_channels()
+        self.config['projects'] = []
+        self.rows()
+        await bot.refresh()
+        self.assertFalse(bot.missing)
+        self.config['projects'] = [dict(name='demo', path=str(self.project))]
+        self.rows(*(dict(row, internal=True, archived=True) for row in rows))
+        await bot.refresh()
+        self.assertFalse(bot.missing)
+        self.rows()
+        await bot.refresh()  # Incomplete list, no exact check.
+        self.assertFalse(bot.missing)
+        with mock.patch.object(bot, '_history_locked', side_effect=conversation.DriverError('unreadable')):
+            with self.assertRaises(conversation.DriverError):
+                await bot.refresh()
+        fresh, _ = await bot.open_channel('claude', str(self.project), 'work')
+        bot.talks[fresh].record['id'] = str(uuid.uuid4())
+        (self.home/'confirm-absent').touch()
+        await bot.refresh()
+        await bot.refresh()
+        self.assertEqual(len(bot.missing), 2)
+        self.assertTrue(all(c in self.discord.channels for c in channels))
+        self.assertNotIn(channels[0], str(bot.menu()))
+        bot.tasks.append(asyncio.create_task(bot.look_loop()))
+        await self.until(lambda: all(c not in self.discord.channels for c in channels), limit=10)
+        self.assertIn(fresh, self.discord.channels)
+
     async def test_workflow_visibility_and_ownership(self):
         self.config['unknown'] = True
         records = []
@@ -1655,7 +1803,7 @@ class Menu(Case):
         self.assertEqual(len(self.lines('prompts')), 1)
         await self.end(bot)
         await self.begin()
-        self.assertNotIn(channel, self.discord.channels)
+        self.assertIn(channel, self.discord.channels)
         self.config['projects'] = projects
 
     async def test_expiry_keeps_the_conversation(self):
@@ -4442,8 +4590,22 @@ class Commands(Case):
         prompt = (await self.until(lambda: self.lines('prompts')))[0]
         self.assertEqual((prompt['project'], prompt['agent']), (str(other), 'claude'))
         channel = await self.until(lambda: next((c for c, texts in self.discord.messages.items() if self.find(c, 'Echo: from the service')), None))
+        import cx_delete
+        key = ('claude', prompt['id'])
+        conversation = ConversationFile(self.data, *key)
+        def preflight(action):
+            with contextlib.ExitStack() as stack:
+                cx_delete.metadata(self.data, [key], stack, set(), action)
+        await self.until(lambda: not json.loads((self.data/'discord/state.json').read_text())['channels'][channel]['pending'])
+        await asyncio.to_thread(preflight, 'check')
+        self.assertTrue(conversation.locked())
+        await asyncio.to_thread(preflight, 'close')
+        self.assertFalse(conversation.locked())
         self.discord.write(channel, 'background')
         await self.until(lambda: self.find(channel, 'still runs in the background'))
+        with self.assertRaisesRegex(ValueError, 'busy'):
+            await asyncio.to_thread(preflight, 'close')
+        self.assertTrue(conversation.locked())
         # A continuation command prepares launch arguments before release.
         # Check the final instructions actually handed to the new container.
         environment = dict(self.environment, CX_DATA_HOME=str(self.data))
@@ -4476,18 +4638,18 @@ class Commands(Case):
         self.assertFalse(any(p['prompt'] == 'wait for a decision' for p in self.lines('prompts')))
         self.assertFalse(ConversationFile(self.data, 'claude', prompt['id']).locked())
         self.assertIn('Removed', (await self.cx('remove', 'second'))[1])
-        await self.until(lambda: channel not in self.discord.channels)
+        self.assertIn(channel, self.discord.channels)
 
-        # Removing works without Discord and without the bot. The channel follows later.
+        # Removing works without Discord and without the bot. Channels stay in place.
         self.discord.submit(menu, 'start:1', dict(prompt='one more', title=''))
         channel = await self.until(lambda: next((c for c in self.discord.messages if self.find(c, 'Echo: one more')), None))
         self.assertIn('Discord can no longer reach', (await self.cx('stop'))[1])
         self.assertIn('not running', (await self.cx('status'))[1])
-        self.assertIn('when the bot is connected again', (await self.cx('remove', 'demo'))[1])
+        self.assertIn('when the bot loads its settings again', (await self.cx('remove', 'demo'))[1])
         file = self.data / 'discord' / 'config.json'  # An edited file does not get around the check.
         file.write_text(json.dumps(dict(json.loads(file.read_text()), projects=[dict(name='sneaky', path=str(self.token.parent))])))
         self.assertEqual((await self.cx('start'))[0], 0)
-        self.assertNotIn(channel, self.discord.channels)
+        self.assertIn(channel, self.discord.channels)
         self.assertIn('Projects: none', (await self.cx('status'))[1])
         self.assertIn('the bot has stopped', (await self.cx('logs'))[1])
         self.assertNotIn(TOKEN, (await self.cx('logs'))[1])

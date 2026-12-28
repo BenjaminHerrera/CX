@@ -9,7 +9,7 @@ import {createInterface} from 'node:readline';
 import {DatabaseSync} from 'node:sqlite';
 import {createZstdDecompress} from 'node:zlib';
 import {historyClient, listParams} from './cx-codex-resume.mjs';
-import {removeSession,pendingClaudeRemovals,cleanupClaudeRemovals} from './cx-sessions.mjs';
+import {removeSession,signalChange,pendingClaudeRemovals,cleanupClaudeRemovals} from './cx-sessions.mjs';
 
 export const validId = id => /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id);
 export const clean = value => String(value ?? '').replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, ' ').slice(0, 240);
@@ -126,8 +126,9 @@ export async function listSessions({codexRoot,claudeRoot,client,includeInternal=
     do {
       const page=await client.rpc('thread/list',{...listParams({noninteractive:true},cursor),limit:100,archived,
         ...(!includeInternal?{sourceKinds:['cli','vscode','exec','appServer','unknown']}:{})});
-      if(!Array.isArray(page?.data))throw Error('Invalid native history page.');
-      for(const row of page.data)if(validId(row.id)&&(includeInternal||!internalSource(row.source)))
+      if(!Array.isArray(page?.data)||page.data.some(row=>!validId(row?.id))||
+          (page.nextCursor!=null&&typeof page.nextCursor!=='string'))throw Error('Invalid native history page.');
+      for(const row of page.data)if(includeInternal||!internalSource(row.source))
         add({agent:'codex',id:row.id.toLowerCase(),name:name(codexRoot,row),project:clean(row.cwd),updated:row.updatedAt??0,created:row.createdAt??null,archived,internal:internalSource(row.source)});
       cursor=page.nextCursor;
       if(cursor && seen.has(cursor))throw Error('Native history pagination repeated a cursor.');
@@ -266,6 +267,25 @@ export async function readMessages({agent,id,limit=20,skip=0,size=MESSAGE_LIMIT,
   return {more,rows:found.slice(0,end).map(row=>row.text.length>size?{...row,text:row.text.slice(0,size),cut:true}:row)};
 }
 
+// A filtered native listing alone cannot prove absence. Reuse deletion's
+// exact, read-only transcript/index/SQLite lookup for missing channels only.
+async function confirmedAbsent(check,rows,codexRoot,claudeRoot,client) {
+  const absent=[],batch={client};
+  for(const [agent,id] of check) {
+    if(!validId(id)||!['codex','claude'].includes(agent)||rows.some(row=>row.agent===agent&&row.id===id))continue;
+    const root=agent==='codex'?codexRoot:claudeRoot;
+    if(!root||!safe(path.join(root,agent==='codex'?'sessions':'projects'))?.isDirectory())continue;
+    if(agent==='codex'&&(!client||!safe(path.join(root,'sqlite'))?.isDirectory()||
+        !safe(path.join(root,'archived_sessions'))?.isDirectory()))continue;
+    try {
+      if(!await removeSession({agent,id,codexRoot,claudeRoot,codexHome:client?.cxHome,batch,checkOnly:true,deferClaude:true}))absent.push([agent,id]);
+    } catch {
+      // A damaged or inaccessible record is never confirmation.
+    }
+  }
+  return absent;
+}
+
 async function main() {
   let input='';for await(const line of createInterface({input:process.stdin})) {input+=line;if(input.length>16384)throw Error('Menu request too large.');}
   const req=JSON.parse(input),codexRoot=process.env.CX_SESSION_CODEX_HISTORY,claudeRoot=process.env.CX_SESSION_CLAUDE_HISTORY;
@@ -292,12 +312,17 @@ async function main() {
       }
       if(codexRoot)client=await codexClient(codexRoot,process.env.CX_SESSION_CODEX_HOME || path.join(codexRoot,'cx-menu-home'));
       const rows=await listSessions({codexRoot,claudeRoot,client,includeInternal:req.op!=='list'||req.includeInternal===true});
-      if(req.op==='list') {console.log(JSON.stringify({rows}));return;}
+      if(req.op==='list') {
+        const absent=req.includeInternal===true&&req.checkAbsent
+          ?await confirmedAbsent(req.checkAbsent,rows,codexRoot,claudeRoot,client):undefined;
+        console.log(JSON.stringify({rows,absent}));return;
+      }
       const root=req.agent==='codex'?codexRoot:claudeRoot;
       if(req.op==='rename')await renameSession({...req,root,client,rows});
       else if(req.op==='archive'||req.op==='restore')await archiveSession({...req,archived:req.op==='archive',root,client,rows});
       else throw Error('Unknown menu operation.');
     }
+    signalChange(req.agent==='codex'?codexRoot:claudeRoot);
     const deferred=req.agent==='claude'&&pendingClaudeRemovals(claudeRoot).includes(req.id);
     console.log(JSON.stringify({ok:true,...(deferred?{deferred:true}:{})}));
   } finally {if(client)await client.close();fs.rmSync(work,{recursive:true,force:true});}

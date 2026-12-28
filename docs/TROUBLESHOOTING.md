@@ -287,6 +287,15 @@ and use `srun` or your site's method. See
 
 Run `cx discord status` and `cx discord logs` first.
 
+Allow about ten seconds for changes from Sessions or CX commands. If the
+menu, a channel or a workflow card stays out of date, check history in
+Sessions and restore the bot’s Discord permissions. The bot retries after
+an outage or restart. You can also tap **Refresh**. Finish pending replies,
+questions and waiting messages before expecting a channel to disappear.
+Hidden or unreadable history and removed projects keep their channels.
+For an interrupted deletion, check the result in Sessions first. The bot
+can retry Discord cleanup without repeating the deletion on your computer.
+
 | Symptom | What to do |
 |---|---|
 | The bot stops with *Discord rejected the bot token* | Reset the token in the developer portal and run `cx discord setup` |
