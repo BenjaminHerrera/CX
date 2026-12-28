@@ -69,6 +69,24 @@ function fixture(brief={...baseBrief}){
 function reset(mode=''){fs.writeFileSync(process.env.CX_FIXTURE_COUNT,'0');fs.writeFileSync(process.env.CX_FIXTURE_INPUT,'');process.env.CX_FIXTURE_MODE=mode;}
 (async()=>{
 try{
+await test('service actions stop requiring SSH when their session socket disappears',async()=>{
+ const keys=['CX_WORKFLOW_SERVICE_INSTANCE','CX_SSH_SOCKET','CX_SSH_REMOTE_ROOT','CX_TRUST_REMOTE'];
+ const saved=keys.map(key=>process.env[key]);
+ const socket=path.join(temp,'bridge.sock');
+ try{
+  Object.assign(process.env,{CX_WORKFLOW_SERVICE_INSTANCE:'a'.repeat(32),CX_SSH_SOCKET:socket,CX_SSH_REMOTE_ROOT:'/workspace/remote',CX_TRUST_REMOTE:'1'});
+  const state=fixture();
+  const probe=async()=>JSON.parse((await workflow.execute([process.execPath,'-e',
+   'console.log(JSON.stringify(process.argv.slice(1).map(key=>process.env[key])))',...keys],{workflowId:state.id})).out);
+  fs.writeFileSync(socket,'');
+  assert.deepEqual(await probe(),[null,socket,'/workspace/remote','1']);
+  fs.unlinkSync(socket);
+  assert.deepEqual(await probe(),[null,null,null,null]);
+  assert.match(workflow.prompt(state,'implementer',{}),/original SSH session ended/);
+ }finally{
+  keys.forEach((key,index)=>{if(saved[index]===undefined)delete process.env[key];else process.env[key]=saved[index];});
+ }
+});
 await test('session activity follows detached consumers and surviving workers only in their own namespace',async()=>{
  const identity=require('../container/cx-workflow-parent.cjs').processIdentity;
  for(const platform of ['codex','claude']){

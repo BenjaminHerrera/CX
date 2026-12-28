@@ -415,10 +415,9 @@ os.read(0, 1)
             for agent in ('codex', 'claude'):
                 durable = ['--user', '123:456', '--memory', '8g', '--cpus', '4', '--pids-limit', '512',
                            '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges=true',
-                           '--env', 'CX_ACCOUNT=owner', '--env', 'CX_AGENT='+agent, '--env', 'CX_ENV_NAME=tools',
-                           '--env', 'CX_SSH_SOCKET=/cx-ssh/bridge.sock']
+                           '--env', 'CX_ACCOUNT=owner', '--env', 'CX_AGENT='+agent, '--env', 'CX_ENV_NAME=tools']
                 for dst in ('/cx-env', '/cx-history', '/workspace/main', '/workspace/cx-external/files',
-                            '/cx-github-token,readonly', '/cx-ssh,readonly', '/workspace/remote,readonly'):
+                            '/cx-github-token,readonly'):
                     durable += ['--mount', 'type=bind,src=/fixture source,dst='+dst]
                 expected = None
                 for copy in ('absent', 'present', 'deleted', 'present', 'deleted'):
@@ -442,6 +441,34 @@ os.read(0, 1)
                     self.assertNotRegex(' '.join(service), 'entrypoint|restore|scratch|questions|session copy')
                     self.assertEqual(service, expected or service)
                     expected = service
+
+    def test_service_ssh_binds_survive_session_cleanup(self):
+        for agent in ('codex', 'claude'):
+            for mode in ('ro', 'rw'):
+                with tempfile.TemporaryDirectory() as directory:
+                    registry = Path(directory)/'registry'
+                    instance = 'a'*32
+                    with tempfile.TemporaryDirectory() as session:
+                        args = ['docker', 'run', '--env', 'CX_AGENT='+agent, '--env', 'CX_SSH_SOCKET=/cx-ssh/bridge.sock']
+                        targets = ('/cx-ssh,readonly', '/workspace/remote'+(',readonly' if mode == 'ro' else ''))
+                        for folder, target in zip(('bridge', 'files'), targets):
+                            source = Path(session)/folder
+                            source.mkdir()
+                            args += ['--mount', f'type=bind,src={source},dst={target}']
+                        command = host.clone_command(args+['image', '--cx-session'], 'service', instance, B, registry)
+                        self.assertNotIn(session, ' '.join(command))
+                        binds = [arg.split('src=')[1].split(',dst=') for arg in command if arg.startswith('type=bind')]
+                        self.assertEqual([target for _, target in binds], list(targets))
+                        for (source, _), folder in zip(binds, ('bridge', 'files')):
+                            self.assertTrue(Path(source).samefile(Path(session)/folder))
+                        if mode == 'ro':
+                            host.detach_service_ssh(registry, instance)
+                    # Recovery also handles a host crash before the launch receipt.
+                    host.detach_service_ssh(registry, instance)
+                    for source, _ in binds:
+                        self.assertTrue(Path(source).is_dir())
+                        self.assertFalse(Path(source).is_symlink())
+                        self.assertFalse(Path(source).stat().st_mode & 0o222)
 
     def test_session_interruption_is_visible_without_changing_ownership(self):
         with tempfile.TemporaryDirectory() as directory:

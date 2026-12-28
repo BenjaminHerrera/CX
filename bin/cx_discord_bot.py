@@ -29,7 +29,7 @@ import cx_discord_text as text
 import cx_handoff as handoff
 from cx_conversation import Busy, ConversationFile, DRIVERS, DriverError, end_container, launches, local_workflows, match_launch, process_start, redact, shorten, terminals
 from cx_discord_net import DiscordError, Fatal, RateLimited, Uncertain
-from cx_workflows import UUID, displayed_claims, native_owned, private, projected_sessions, read_all_projections
+from cx_workflows import UUID, displayed_claims, native_claim, private, projected_sessions, read_all_projections
 
 EPHEMERAL, SILENT, NO_PREVIEW = 1 << 6, 1 << 12, 1 << 2
 CATEGORY = '🤖 CX'
@@ -974,10 +974,11 @@ class Talk:
         if self.shared and self.driver:
             driver = self.driver
             await driver.activity()
-            tasks.extend(driver.workflows)
+            tasks.extend([None] if driver.workflows_unknown else driver.workflows)
         for item in chosen:
-            tasks.extend(await asyncio.to_thread(local_workflows, item['pid'], item['started']))
-        return sorted(tasks)
+            found = await asyncio.to_thread(local_workflows, item['pid'], item['started'])
+            tasks.extend([None] if found is None else found)
+        return tasks
 
     async def _explain_busy(self, holder, waiting):
         leave = button('Leave it', f'leave:{self.channel}:busy')
@@ -1021,8 +1022,11 @@ class Talk:
                                              terminals=[[i['pid'], i['started']] for i in surely or possibly])
                 self.bot.store.save()
             self.switch_tasks = await self.switch_workflows(surely or possibly)
-            if self.switch_tasks:
-                names = text.escape(redact(', '.join(self.switch_tasks), self.bot.secrets))
+            if None in self.switch_tasks:
+                what += '\n⚠️ CX could not check whether a local workflow is running. Switching may stop it.'
+            known = [task for task in self.switch_tasks if task]
+            if known:
+                names = text.escape(redact(', '.join(known), self.bot.secrets))
                 what += '\n⚠️ Switching stops these local workflows: ' + shorten(names, 700) + '.'
             control = 'takeover:' + self.channel if linked else f"without:{self.channel}:{self.record['choice']['token']}"
             await self.say(title + '\n' + what + ' History stays. Container work, watches and unsent drafts stop. Your message is waiting.',
@@ -2872,16 +2876,26 @@ class Bot:
     async def unknown(self, act, _value):
         await act.reply('This button is from an older version. Use the menu.')
 
-    def find(self, value, *, deletion=False):
+    async def find(self, value, *, deletion=False):
         agent, _, identity = value.partition(':')
         found = next((item for item in self.rows if item['agent'] == agent and item['id'] == identity and self.shown(item)), None)
         if not found:
             raise DriverError('This conversation is no longer in the list. Refresh the menu')
         workflow = self.membership.get((agent, identity))
         # Deletion alone has a host preflight for stale claims on ended workflows.
-        if (workflow and workflow['active']) or (not (deletion and workflow) and native_owned(self.data_home, agent, identity)):
-            raise DriverError(f'This conversation belongs to a workflow. See {BOARD} for progress')
-        return found
+        for attempt in range(9):
+            if workflow and workflow['active']:
+                break
+            claim = False if deletion and workflow else native_claim(self.data_home, agent, identity)
+            if claim is False:
+                return found
+            if claim:
+                break
+            if attempt == 8:
+                raise DriverError('A workflow is starting. Try again in a few seconds.')
+            await asyncio.sleep(0.25)
+            workflow = self.membership.get((agent, identity))
+        raise DriverError(f'This conversation belongs to a workflow. See {BOARD} for progress')
 
     async def suggest(self, act):
         query = str(act.options().get('conversation') or '').lower().split()
@@ -2933,6 +2947,8 @@ class Bot:
                 count = len(driver.return_tasks())
                 if count:
                     lines.append(f'🔄 <#{channel}> · {count} background task' + ('s' if count != 1 else ''))
+                if driver.workflows_unknown:
+                    lines.append(f'⚠️ <#{channel}> · Could not check local workflows. CX will retry.')
                 for task in driver.workflows:
                     lines.append(f'🤖 <#{channel}> · local workflow ' + text.escape(redact(task, self.secrets)))
         lines += [f'🤖 {text.escape(text.plain(item["task"], 80))} · {workflow_words(item)}' for item in self.workflows if item.get('running')]
@@ -2945,7 +2961,7 @@ class Bot:
         if action == 'open':
             await self.open_item(act, act.values()[0])
         elif action == 'manage':
-            item = self.find(act.values()[0], deletion=True)
+            item = await self.find(act.values()[0], deletion=True)
             value = f'{item["agent"]}:{item["id"]}'
             archived = item.get('archived')
             await act.reply(f'**{text.escape(self.menu_title(item))}**\n{text.escape(self.project_name(item.get("path") or "") or "unknown project")} · {AGENTS[item["agent"]]} · <t:{int(item["updated"])}:R>', [row(
@@ -3007,7 +3023,7 @@ class Bot:
         self.menu_changed()
 
     async def open_item(self, act, value):
-        item = self.find(value)
+        item = await self.find(value)
         existing = self.channel_of(item)
         if existing:
             await act.reply(f'➡️ <#{existing}>')
@@ -3021,7 +3037,7 @@ class Bot:
 
     async def on_place(self, act, value):
         await act.defer()
-        item = self.find(value)
+        item = await self.find(value)
         if item.get('path'):
             raise DriverError('The project is already known. Refresh the menu')
         await self.bring_back(act, item, self.projects()[int(act.values()[0])]['path'])
@@ -3042,11 +3058,11 @@ class Bot:
         return next((row for row in self.rows if row['agent'] == item['agent'] and row['id'] == item['id']), item)
 
     async def on_title(self, act, value):
-        item = self.find(value)
+        item = await self.find(value)
         await act.respond(9, modal('retitle:' + value, 'Rename', [('title', 'Title', False, True, 200, item['name'] if item['titled'] else '', '')])['data'])
 
     async def on_retitle(self, act, value):
-        item, title = self.find(value), act.field('title')
+        item, title = await self.find(value), act.field('title')
         channel = self.channel_of(item)
         if channel:
             await self.on_rename(act, channel, title)
@@ -3072,7 +3088,7 @@ class Bot:
         await act.reply('✅ Renamed.' if not record.get('untitled') else '✅ The title is saved after the first reply.')
 
     async def on_shelve(self, act, value):
-        item = self.find(value)
+        item = await self.find(value)
         channel = self.channel_of(item)
         if channel:
             await self.on_archive(act, channel)
@@ -3084,7 +3100,7 @@ class Bot:
         await act.reply('📦 Archived. You find it under **Archived** in the menu.')
 
     async def on_restore(self, act, value):
-        item = self.find(value)
+        item = await self.find(value)
         await act.defer()
         await self.history('restore', agent=item['agent'], id=item['id'])
         self.current(item)['archived'] = False
@@ -3139,7 +3155,7 @@ class Bot:
                 raise
 
     async def on_delete(self, act, value):
-        item = self.find(value, deletion=True)
+        item = await self.find(value, deletion=True)
         await act.defer()
         idle = [[t.record['agent'], t.record['id']] for t in self.talks.values()
                 if t.lock and not t.busy and not t.pending and t.record.get('id')]
@@ -3193,7 +3209,7 @@ class Bot:
         await self.on_erase(act, key, True)
 
     async def on_erase(self, act, value, discard=False):
-        item = self.find(value.rsplit(':', 1)[0] if value.count(':') == 2 else value, deletion=True)
+        item = await self.find(value.rsplit(':', 1)[0] if value.count(':') == 2 else value, deletion=True)
         if value not in self.deletions:
             raise DriverError('Review the deletion again')
         plan, index, pages = self.deletions[value]
@@ -3726,7 +3742,14 @@ class Bot:
             if talk and talk.driver and not talk.busy:
                 driver = talk.driver
                 if expired or time.monotonic() - driver.last_used > IDLE_CLOSE:
-                    if await driver.activity() or talk.driver is not driver or talk.busy or talk.pending:
+                    if time.monotonic() < driver.next_idle_probe:
+                        continue
+                    if await driver.activity():
+                        driver.idle_delay = min(120, max(15, driver.idle_delay * 2))
+                        driver.next_idle_probe = time.monotonic() + driver.idle_delay
+                        continue
+                    driver.idle_delay = 0
+                    if talk.driver is not driver or talk.busy or talk.pending:
                         continue
                     if time.monotonic() - driver.last_used > IDLE_CLOSE:
                         await talk.close(only_idle=True)

@@ -153,7 +153,9 @@ stay hidden.
 Look for 🤖 and the issue number or task name. If cleanup removed the name,
 the menu says **Workflow**. While a workflow is in progress, follow it in
 **🔒-workflows**. You can open, rename, archive or delete its conversations
-once it finishes and releases them.
+once it finishes and releases them. When a workflow is starting a conversation,
+the bot waits briefly to check ownership. If it asks you to try again, wait
+a few seconds and repeat the action.
 
 <a id="work-in-a-conversation"></a>
 
@@ -251,7 +253,9 @@ Use `/status` to see local workflows and background tasks. After ten idle
 minutes the bot checks for active workflow consumers and workers, including
 detached consumers, and Codex background terminals. They keep the session
 open until they finish. An unrelated detached process might end at idle
-shutdown. A workflow in its own service continues independently.
+shutdown. If Docker cannot confirm which workflows are running, the bot
+keeps the session open and tries again later. The switch card warns you
+when it cannot check. A workflow in its own service continues after you exit CX.
 
 - **Computer to phone.** Write in the channel. Read the card before tapping
   **Take over**. The card names local workflows that would stop. CX stops

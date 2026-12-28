@@ -6,7 +6,7 @@
 
 ## 🔄 Unreleased
 
-- Background workflows keep running across phone and terminal switches. Discord keeps active sessions open and warns about interrupted work.
+- Background workflows in their own containers keep running when you switch devices or exit CX. Discord keeps active sessions open and warns about interrupted work.
 
 <a id="253"></a>
 

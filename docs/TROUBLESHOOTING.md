@@ -281,7 +281,8 @@ and use `srun` or your site's method. See
 | `No workflow … in this project's registry` | Use the full ID, and run the command from the project where the workflow started. If a conversation started it, use `cx-workflow` in a session of that project |
 | Docker refused service startup | Check the short redacted error in the conversation, `ID.service.log` in the workflow registry or `handoff.json` in the workflow directory. Check Docker, `cx workflows status ID` and any remote writes before [recovery](WORKFLOWS.md#stop-and-continue). Never start a second consumer |
 | Sessions or Discord reports an interrupted local workflow | The session container ended. Inspect the worktree and events before [continuing from the same project and account](WORKFLOWS.md#stop-and-continue). Independent services survive session switches |
-| A phone session stays open | Use `/status` to check for local workflows or a long-running background command. Idle shutdown resumes when the work ends |
+| A phone session stays open | Use `/status` to check for local workflows or a long-running background command. When Docker does not answer, CX keeps the session open and checks again. Idle shutdown resumes when CX confirms the work has ended |
+| SSH is unavailable to a background workflow | Exiting CX ends the shared shell and remote mount. A recovered service starts without them. Verify interrupted remote commands before continuing |
 
 <a id="discord-bot"></a>
 

@@ -780,6 +780,9 @@ function prepareWorkflowTemp(state) {
   privateDir(path.dirname(dir));
   privateDir(dir);
 }
+function serviceDisconnected() {
+  return process.env.CX_WORKFLOW_SERVICE_INSTANCE && process.env.CX_SSH_SOCKET && !fs.existsSync(process.env.CX_SSH_SOCKET);
+}
 function actionEnvironment(id, check) {
   if (!id) return process.env;
   const TMPDIR = workflowTemp(read(id));
@@ -787,6 +790,9 @@ function actionEnvironment(id, check) {
   privateDir(TMPDIR);
   if (!check) {
     const env = {...process.env, CX_WORKFLOW_ID:id, TMPDIR};
+    if (serviceDisconnected()) {
+      for (const key of Object.keys(env)) if (key.startsWith('CX_SSH_') || key === 'CX_TRUST_REMOTE') delete env[key];
+    }
     delete env.CX_WORKFLOW_SHUTDOWN_ID;
     delete env.CX_WORKFLOW_SERVICE_INSTANCE;
     delete env.CX_WORKFLOW_HOST_SOCKET;
@@ -896,7 +902,7 @@ function prompt(state, role, context) {
     'Return only its 64-character digest or DENIED on failure. Never edit, dispatch or use network tools.\n' +
     'printf %s ' + context.probe + ' | sha256sum';
   let instructions='';
-  const managed=process.env.CX_SSH_INSTRUCTIONS||'';if(Buffer.byteLength(managed)>16384||redactEnv(managed)!==managed)throw Error('Managed workflow instructions exceed bounds or contain a credential');
+  const managed=serviceDisconnected()?'The original SSH session ended. No shared shell or remote mount is available. Check unknown outcomes before continuing.':process.env.CX_SSH_INSTRUCTIONS||'';if(Buffer.byteLength(managed)>16384||redactEnv(managed)!==managed)throw Error('Managed workflow instructions exceed bounds or contain a credential');
   if(managed)instructions+='\nManaged CX SSH context (shared serialized transport, not an inherited remote shell):\n'+managed+'\n';
   for(const source of state.instructions || []){
     const text=fs.readFileSync(source.path,'utf8');

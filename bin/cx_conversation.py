@@ -214,7 +214,7 @@ class DriverError(Exception):
 
 
 def local_workflows(pid, started):
-    """Query the exact session container, never the separate workflow service."""
+    """Return local tasks, or None when the session could not be checked."""
     try:
         names = subprocess.check_output(['docker', 'ps', '--format', '{{.Names}}'], stderr=subprocess.DEVNULL, timeout=5)
         name = next(name for name in names.decode().split() if re.fullmatch(rf'cx-\d+-{int(pid)}', name)
@@ -222,10 +222,12 @@ def local_workflows(pid, started):
         output = subprocess.check_output(['docker', 'exec', name, 'node', '/usr/local/bin/cx-workflow', 'session-activity'],
                                          stderr=subprocess.DEVNULL, timeout=5)
         tasks = json.loads(output[:65536])
-        return [f"{shorten(item['task'], 80)} ({item['id'][:8]}, {item['role']})" for item in tasks[:64]
-                if UUID.fullmatch(item['id']) and item['role'] in ('consumer', 'worker')]
-    except (StopIteration, OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
-        return []
+        if not isinstance(tasks, list) or len(tasks) > 64 or any(
+                not UUID.fullmatch(item['id']) or item['role'] not in ('consumer', 'worker') for item in tasks):
+            return None
+        return [f"{shorten(item['task'], 80)} ({item['id'][:8]}, {item['role']})" for item in tasks]
+    except (StopIteration, OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, RecursionError):
+        return None
 
 
 def end_container(pid, started=None, grace=10):
@@ -262,6 +264,8 @@ class Driver:
         self.closing = False
         self.background = 0
         self.workflows = []
+        self.workflows_unknown = False
+        self.next_idle_probe = self.idle_delay = 0
         self.probing = asyncio.Lock()
         self.background_names = []
         self.queued = 0
@@ -286,8 +290,10 @@ class Driver:
         async with self.probing:
             if self.alive and not self.closing:
                 await self.prepare_return()
-                self.workflows = await asyncio.to_thread(local_workflows, self.process.pid, self.started)
-        return self.return_tasks() or self.workflows
+                tasks = await asyncio.to_thread(local_workflows, self.process.pid, self.started)
+                self.workflows_unknown = tasks is None
+                self.workflows = tasks or []
+        return self.return_tasks() or self.workflows or self.workflows_unknown
 
     def return_tasks(self):
         return self.background_names if len(self.background_names) == self.background else [None] * self.background

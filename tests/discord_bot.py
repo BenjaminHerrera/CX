@@ -32,6 +32,7 @@ from cx_conversation import Busy, ConversationFile, DRIVERS, redact
 from discord_server import APPLICATION, GUILD, OWNER, STRANGER, TOKEN, Discord
 
 SECRET = 'a-known-secret-value'
+probe_workflows = conversation.local_workflows
 
 
 class Case(unittest.IsolatedAsyncioTestCase):
@@ -52,6 +53,9 @@ class Case(unittest.IsolatedAsyncioTestCase):
         self.data.mkdir(mode=0o700)
         self.discord = await Discord().start()
         self.bots, self.logs = [], []
+        # The fixture launcher has no Docker container.
+        self.enterContext(mock.patch.object(conversation, 'local_workflows', return_value=[]))
+        self.enterContext(mock.patch.object(module, 'local_workflows', return_value=[]))
         original = conversation.process_start  # Terminals in these tests are older than the test.
         conversation.process_start = lambda pid: 0 if pid == os.getpid() else original(pid)
         self.addCleanup(setattr, conversation, 'process_start', original)
@@ -1296,12 +1300,19 @@ class Menu(Case):
         self.assertEqual([r.get('workflow') for r in bot.visible()], ['🤖 local audit', '🤖 local audit', '🤖 Workflow', None] * 2)
         for agent in ('claude', 'codex'):
             value = agent + ':' + self.ONE
-            self.assertEqual(bot.find(value)['name'], 'Finished')
+            self.assertEqual((await bot.find(value))['name'], 'Finished')
             claims = self.data / 'history' / agent / 'cx-workflow-owned'
             claims.mkdir(mode=0o700)
+            marker = claims / 'test.starting'
+            marker.touch()
+            asyncio.get_running_loop().call_later(.1, marker.unlink)
+            self.assertEqual((await bot.find(value))['name'], 'Finished')
+            (claims / '.mutation').touch()
+            with self.assertRaisesRegex(conversation.DriverError, 'starting.*Try again'):
+                await bot.find(value)
             (claims / (self.ONE + '.json')).write_text('{}')
             with self.assertRaisesRegex(conversation.DriverError, module.BOARD):
-                bot.find(value)
+                await bot.find(value)
         self.config['projects'] = []
         self.assertFalse(bot.visible())
 
@@ -1370,7 +1381,7 @@ class Menu(Case):
         bot.store.state['show_workflows'] = True
         channels = {}
         for agent in agents:
-            item = bot.find(agent + ':' + self.TWO)
+            item = await bot.find(agent + ':' + self.TWO)
             channels[agent] = await bot.revive(item, item['path'], 'work')
 
         # Hiding workflows in the menu should not stop updates to open channels.
@@ -2544,14 +2555,38 @@ else:
                 self.assertIn('1 background task', bot.summary())
             with mock.patch.object(driver, 'rpc', return_value=dict(data=[])):
                 for role in ('consumer', 'worker'):
+                    driver.next_idle_probe = 0
                     probe.return_value = [f'issue-81 (12345678, {role})']
                     await bot.sweep()
                     self.assertIs(talk.driver, driver)
                     self.assertIn(role, bot.summary())
+                self.assertGreater(driver.next_idle_probe, time.monotonic())
+                driver.next_idle_probe = 0
                 probe.return_value = []
                 await bot.sweep()
                 self.assertIsNone(talk.driver)
                 self.assertFalse(driver.alive)
+
+    async def test_failed_workflow_probe_keeps_driver_and_warns_before_switch(self):
+        bot = await self.begin()
+        channel = await self.talk(bot, 'work here', 'codex')
+        await self.quiet(bot, channel)
+        talk = bot.talks[channel]
+        driver = talk.driver
+        driver.last_used -= module.IDLE_CLOSE + 10
+        name = f'cx-{int(driver.started)}-{driver.process.pid}'.encode()
+        timeout = subprocess.TimeoutExpired('docker', 5)
+        with mock.patch.object(conversation, 'local_workflows', probe_workflows), \
+                mock.patch.object(module, 'local_workflows', probe_workflows), \
+                mock.patch.object(subprocess, 'check_output', side_effect=[timeout, name, timeout, name, b'[]']):
+            await bot.sweep()
+            self.assertIs(talk.driver, driver)
+            self.assertIn('Could not check', bot.summary())
+            await talk._explain_busy(dict(holder='terminal', surely=[dict(pid=driver.process.pid, started=driver.started)]), False)
+            self.assertTrue(self.find(channel, 'could not check whether a local workflow'))
+            driver.next_idle_probe = 0
+            await bot.sweep()
+            self.assertIsNone(talk.driver)
 
     async def test_switch_card_names_local_workflows_for_both_assistants(self):
         bot = await self.begin()

@@ -250,10 +250,17 @@ def participant_tail(data_home, row, workflows):
 
 def native_owned(data_home, agent, identity):
     """Read ownership afresh for actions, refusing even when ownership is uncertain."""
+    return native_claim(data_home, agent, identity) is not False
+
+
+def native_claim(data_home, agent, identity):
+    """Distinguish an explicit claim from an unsettled history listing."""
     if not UUID.fullmatch(identity or '') or agent not in ('codex', 'claude'):
         return False
     files, uncertain = _ownership_files(data_home, agent)
-    return uncertain or identity+'.json' in files
+    if identity+'.json' in files:
+        return True
+    return None if uncertain else False
 
 
 def displayed_claims(data_home, keys):
@@ -279,7 +286,7 @@ def _ownership_files(data_home, agent):
             return set(), True
         mutating = (root / '.mutation').exists()
         files = {file.name for file in root.iterdir()}
-        return files, mutating or any(name.endswith('.starting') for name in files)
+        return files, mutating or '.mutation' in files or any(name.endswith('.starting') for name in files)
     except OSError:
         return set(), True
 

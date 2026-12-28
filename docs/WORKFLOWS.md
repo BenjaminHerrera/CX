@@ -206,8 +206,9 @@ conversation.
 - **Background work continues in its own container.** You can switch between
   the phone and computer or close CX after startup. The service keeps the
   project, account, environment, mounts and limits. It skips temporary session
-  copies and question plugins. A live SSH shell and remote mount still depend
-  on the original bridge. A reboot requires [recovery](#stop-and-continue).
+  copies and question plugins. The shared SSH shell and remote mount last
+  only while the original bridge and service stay up. After a reboot, use
+  [recovery](#stop-and-continue). The service restarts without SSH.
 - **Some sessions get the result as a message.** Claude needs a launch option
   for this. See
   [Delivery to a Conversation](WORKFLOWS-REFERENCE.md#parent-delivery).

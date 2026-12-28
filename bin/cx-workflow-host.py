@@ -136,10 +136,32 @@ def verify_store(row, container_gone=False):
         raise ValueError('Workflow environment mount changed')
 
 
-def clone_command(arguments, name, instance, workflow):
+def service_ssh_root(registry, instance):
+    # Keep Docker bind sources outside the container-writable projection.
+    return Path(registry).parent / ('ssh-'+instance)
+
+
+def detach_service_ssh(registry, instance):
+    # Docker pins the live directories at launch. Future starts of the same
+    # container must never follow a reused temporary session path.
+    root = service_ssh_root(registry, instance)
+    if not root.exists():
+        return
+    st = root.lstat()
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+        raise ValueError('Unsafe workflow SSH directory')
+    for child in ('bridge', 'files'):
+        source = root / child
+        if source.is_symlink():
+            source.unlink()
+        source.mkdir(mode=0o500, exist_ok=True)
+
+
+def clone_command(arguments, name, instance, workflow, registry=None):
     # Walk only the launcher's Docker options. The restore entrypoint can
     # have arguments between the image and the native session command.
     result = arguments[:2]
+    ssh = None
     index = 2
     while index < len(arguments) and arguments[index].startswith('-'):
         option = arguments[index]
@@ -159,6 +181,15 @@ def clone_command(arguments, name, instance, workflow):
             continue
         if option == '--mount' and re.search(r',dst=/cx-(?:scratch|restore\.py|questions)(?:,|$)', value):
             continue
+        if option == '--mount':
+            remote = re.fullmatch(r'type=bind,src=([^,]+),dst=(/cx-ssh|/workspace/remote)(,readonly)?', value)
+            if remote:
+                if ssh is None:
+                    ssh = service_ssh_root(registry, instance)
+                    ssh.mkdir(mode=0o700)
+                source = ssh / ('bridge' if remote[2] == '/cx-ssh' else 'files')
+                source.symlink_to(remote[1])
+                value = f'type=bind,src={source},dst={remote[2]}{remote[3] or ""}'
         if option == '--env' and value.partition('=')[0] in ('CX_CLAUDE_PARENT_RUNTIME_SECONDS', 'CODEX_THREAD_ID', 'CLAUDE_CODE_SESSION_ID'):
             continue
         result.extend([option, value])
@@ -226,7 +257,7 @@ class Handler(socketserver.StreamRequestHandler):
             registry = self.server.registry / (workflow+'.service.json')
             instance = uuid.uuid4().hex
             name = 'cx-workflow-'+instance
-            command = clone_command(self.server.arguments, name, instance, workflow)
+            command = clone_command(self.server.arguments, name, instance, workflow, self.server.registry)
             fd = os.open(registry, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             try:
                 selected = revision_selection(self.server.registry)
@@ -267,6 +298,7 @@ class Handler(socketserver.StreamRequestHandler):
                 time.sleep(0.05)
             else:
                 raise ValueError('Service startup unconfirmed; inspect registry/container before retry; no automatic replay')
+            detach_service_ssh(self.server.registry, instance)
             response = dict(accepted=True, started=True, id=workflow, container=name)
         except FileExistsError:
             response = dict(error='Workflow already registered. Inspect the original service before recovery.')
@@ -654,6 +686,8 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
             raise ValueError('Workflow host mapping unavailable; use the CX launcher to recover')
         boot_file = Path(store)/'workflows'/workflow/'host-service.json'
         previous_boot = json.loads(boot_file.read_text()).get('boot')
+        # Also cover a host shutdown during the initial handoff.
+        detach_service_ssh(registry, row['instance'])
         # Restore the persistent watch socket before starting its existing bind mount.
         log = service_log(registry, workflow, append=True)
         try:

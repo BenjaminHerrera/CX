@@ -901,8 +901,10 @@ Nothing survives a shutdown of your computer or Docker. The output of
 `start --background` says which case applies. If CX cannot confirm the start of
 the container, it does not start the workflow a second time. Read
 `ID/handoff.json` and `ID.service.log` before you try again. A workflow that was
-started from an SSH session uses the connection of that session. If the session
-is gone, a restart of its container can fail.
+started from an SSH session uses its connection until the session ends or
+the service stops. Exiting CX leaves the independent service running.
+Recovery starts the same container without the shared SSH shell or remote
+mount. Check the outcome of interrupted remote commands before continuing.
 
 The container of a finished workflow exits by itself, when no notice is still
 being delivered. `cx workflows cleanup ID` removes a stopped container. It
