@@ -2088,6 +2088,8 @@ class ClaudeTerminal:
         self.root, self.identity = root, identity
         self.draft = self.stashed = self.hint = ''
         self.at_start = False
+        self.label = self.chip = ''
+        self.grey = '2'
         self.key = b'\x13'
         self.writes, self.prompts = [], []
         self.delivery = module.sessions.terminal.Delivery()
@@ -2104,8 +2106,8 @@ class ClaudeTerminal:
         rows = ['❯\xa0' + rows[0], *('  ' + row for row in rows[1:])][above:]
         x = 2 if self.at_start or not self.draft else 2 + sum(max(0, screen.wcwidth(c)) for c in rows[-1][2:])
         lines = ['', '● high · /effort' + (' · draft stashed' if self.stashed else ''),
-                 (f'─── ↑ {above} more ' if above else '').ljust(80, '─'),
-                 *(row if self.draft else row[:2]+'\x1b[2m'+row[2:]+'\x1b[m' for row in rows),
+                 (f'─── ↑ {above} more ' if above else '').ljust(80-len(self.label), '─') + self.label,
+                 *(row if self.draft else row[:2]+f'\x1b[{self.grey}m'+row[2:]+'\x1b[m' for row in rows),
                  '─'*80, '  ⏵⏵ auto mode on (shift+tab to cycle)']
         y = 4 if x == 2 else 3+len(rows)
         if self.dialog:
@@ -2125,8 +2127,12 @@ class ClaudeTerminal:
                 self.stashed, self.draft = self.draft, ''
                 self.at_start = False
         elif data == b'\r':
-            self.prompts.append(self.draft)
-            self.hook('UserPromptSubmit', prompt=self.draft)
+            prompt = self.draft.replace('[Pasted text #1]', self.chip)
+            self.prompts.append(prompt)
+            if self.chip:
+                prompt = self.draft.replace('[Pasted text #1]', f'\n\n<pasted_content id="07d2">\n{self.chip}\n</pasted_content id="07d2">\n')
+            self.chip = ''
+            self.hook('UserPromptSubmit', prompt=prompt)
             self.draft, self.stashed = self.stashed, ''
         elif data == b'\x1b':
             self.hook('Interrupt')
@@ -2137,6 +2143,8 @@ class ClaudeTerminal:
                 file = self.root / Path(paste).name
                 assert file.read_bytes() == b'image' and file.stat().st_mode & 0o077 == 0
                 paste = '[Image #1] '
+            elif len(paste) > 800 or paste.count('\n') > 2:
+                self.chip, paste = paste, '[Pasted text #1]'
             self.draft += paste
 
     def tick(self):
@@ -2206,17 +2214,35 @@ class Handover(Case):
         long = ' '.join(f'word{i:03d}' for i in range(75))
         for draft, stash, text in [('keep me', '', long), (long, '', 'short'), ('', 'mine', 'after your stash'),
                                    ('', '', 'Thanks ❤️ 👍🏽 go on ⚠️ 🇩🇪 1️⃣'), ('', '', '❤️'),
-                                   ('', '', 'above\n' + '─'*20 + '\nbelow'), ('', '', 'Grüße, naïve 日本語 नमस्ते')]:
+                                   ('', '', 'above\n' + '─'*20 + '\nbelow'), ('', '', 'Grüße, naïve 日本語 नमस्ते'), ('\n', '', 'after a blank line'),
+                                   ('', '', 'one\ntwo\n\n```\ncode\n```'), ('keep me', '', long*2)]:
             with self.subTest(text=text[:20], draft=draft[:20]):
                 term.draft, term.stashed, term.hint = draft, stash, 'Run the tests'
                 await self.send(text)
                 for _ in range(4):
                     term.tick()
-                self.assertEqual(term.prompts[-1:], [text])
-                self.assertEqual((term.draft, term.stashed), (draft or stash, ''))
+                self.assertEqual([prompt.strip() for prompt in term.prompts[-1:]], [text])
+                self.assertEqual((term.draft.strip(), term.stashed), ((draft or stash).strip(), ''))
+                await self.until(lambda: self.talk.driver.client, 4)  # Recognized as the message from Discord
                 term.hook('Stop')
                 await self.quiet(self.bot, self.channel)
-        self.assertEqual(term.writes.count(b'\r'), 7)
+        self.assertEqual(term.writes.count(b'\r'), 10)
+        self.assertNotIn('pasted_content', str(self.discord.texts(self.channel)))
+
+    async def test_open_claude_other_themes_and_names(self):
+        await self.shared_claude()
+        term = self.term
+        for number, (grey, label) in enumerate([('38;5;240', ''), ('90', ' my session ──'), ('35', ''), ('2', ' agent ─')]):
+            for draft in ('', 'keep me'):
+                with self.subTest(grey=grey, draft=draft):
+                    term.draft, term.hint, term.grey, term.label = draft, 'Run the tests', grey, label
+                    await self.send(f'message {number}{draft}')
+                    for _ in range(5):
+                        term.tick()
+                    self.assertEqual(term.prompts[-1:], [f'message {number}{draft}'])
+                    self.assertEqual((term.draft, term.stashed), (draft, ''))
+                    term.hook('Stop')
+                    await self.quiet(self.bot, self.channel)
 
     async def test_open_claude_never_submits_mixed_text(self):
         await self.shared_claude()
@@ -2483,7 +2509,7 @@ class Handover(Case):
 
     async def test_open_claude_stale_display_and_uncertain_delivery(self):
         await self.shared_claude()
-        for text in ('/clear', ' !ls', 'hello\x1b[201~'):
+        for text in ('/clear', ' !ls', 'hello\x1b[201~', 'Exit', ' :q '):
             self.discord.write(self.channel, text)
         await self.until(lambda: str(self.discord.texts(self.channel)).count('Commands,') == 3)
         self.assertFalse(self.path.exists())

@@ -399,7 +399,7 @@ def read_terminal_rows(stream, agent, identity, start, end, stamp, append, floor
                     questions[str(block['id'])] = dict(position=position, items=block['input'].get('questions'))
             words = content if isinstance(content, str) else '\n\n'.join(
                 part['text'] for part in blocks if part.get('type') == 'text' and isinstance(part.get('text'), str))
-            words = re.sub(r'<system-reminder>[\s\S]*?</system-reminder>', '', words).strip()
+            words = text.unpaste(re.sub(r'<system-reminder>[\s\S]*?</system-reminder>', '', words)).strip()
             if re.match(r'<(?:command-|local-command|task-notification|bash-)', words) or words == '[Request interrupted by user]':
                 continue
         else:

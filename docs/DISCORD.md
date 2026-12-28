@@ -224,7 +224,7 @@ message. Claude restores the draft automatically. A grey prompt suggestion
 in an empty input is replaced by the message. If you have already stashed
 a draft, leave the input empty. With both a stash and a second draft, Discord
 explains the delay and waits. Close any open dialog to continue. Send ordinary
-text or images. CX rejects commands such as `/clear` and `!pwd`.
+text or images. CX rejects commands such as `/clear`, `!pwd` and `exit`.
 
 While joined, Discord shows prompts from the computer, replies and progress.
 Computer work is silent except for questions and approvals. Replies to your
