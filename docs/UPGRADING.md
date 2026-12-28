@@ -51,6 +51,9 @@ Your projects, accounts, conversations and environments stay where they are.
   follows changes in Sessions. A channel whose conversation no longer exists goes too.
 - **Deleting a conversation ends its open workflows.** You confirm once. CX still asks
   separately before it discards work.
+- **Closing CX no longer stops an issue workflow that runs in its own container.** It
+  keeps working in the background. Use `cx workflows pause ID` or
+  `cx workflows cancel ID` to stop it.
 - **Issue workflows keep the version that they started with.** Let running ones
   finish before you upgrade, or [start them again](WORKFLOWS.md#start-over-after-an-upgrade).
 
