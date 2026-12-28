@@ -129,6 +129,7 @@ checks the login and sends one short request. This can count toward your usage.
 | **Ctrl-] s** does nothing | You use `CX_CODEX_HOME`, which has no menu. Unset it and [add an account](GETTING-STARTED.md#choose-your-first-account) |
 | `Exit the running assistant before…` | The conversation runs in the background. Open it, exit the assistant and try again |
 | `Conversation owned by workflow` | The workflow is not finished. Open its details to see the status |
+| `A workflow is starting` | Try again in a few seconds. CX protects new conversations until it can check ownership. If the message persists, inspect the workflow and Docker before attempting recovery |
 | A deleted Claude conversation still appears in Claude | CX deletes the files when all Claude assistants have exited |
 | `History operation timed out` or `outcome unknown` | Press **f** to refresh and look at the list before you repeat the action |
 
@@ -299,7 +300,10 @@ and use `srun` or your site's method. See
 | The status is `blocked` or `waiting-for-user` | The workflow needs your decision. Read the reason in the details in Sessions, or with `cx workflows status ID /path/to/project` |
 | The status is `needs-recovery` | Do not start the work again. Check what was done, then follow [Issue Workflows](WORKFLOWS.md) |
 | `No workflow … in this project's registry` | Use the full ID, and run the command from the project where the workflow started. If a conversation started it, use `cx-workflow` in a session of that project |
-| The workflow stopped when you exited CX | CX pauses workflows that you started from a conversation. Resume them with `cx workflows resume ID /path/to/project` |
+| Docker refused service startup | Check the short redacted error in the conversation, `ID.service.log` in the workflow registry or `handoff.json` in the workflow directory. Check Docker, `cx workflows status ID` and any remote writes before [recovery](WORKFLOWS.md#stop-and-continue). Never start a second consumer |
+| Sessions or Discord reports an interrupted local workflow | The session container ended. Inspect the worktree and events before [continuing from the same project and account](WORKFLOWS.md#stop-and-continue). Independent services survive session switches |
+| A phone session stays open | Use `/status` to check for local workflows or a long-running background command. When Docker does not answer, CX keeps the session open and checks again. Idle shutdown resumes when CX confirms the work has ended |
+| SSH is unavailable to a background workflow | Exiting CX ends the shared shell and remote mount. A recovered service starts without them. Verify interrupted remote commands before continuing |
 
 <a id="discord-bot"></a>
 

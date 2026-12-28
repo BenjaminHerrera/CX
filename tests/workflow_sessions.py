@@ -27,6 +27,14 @@ B = '22222222-2222-4222-8222-222222222222'
 C = '33333333-3333-4333-8333-333333333333'
 
 
+def ssh_mounts(registry):
+    ssh = Path(registry).parent/('ssh-'+'a'*32)
+    ssh.mkdir(mode=0o700)
+    for name in ('bridge', 'files'):
+        (ssh/name).mkdir(mode=0o500)
+    return ssh
+
+
 class WorkflowTests(unittest.TestCase):
     def test_workflow_views(self):
         import pty
@@ -409,6 +417,109 @@ os.read(0, 1)
             file.write_text(json.dumps(value))
             self.assertEqual(read_projections(directory, 'a'*64), [])
 
+    def test_service_launch_after_repeated_session_restores(self):
+        with tempfile.TemporaryDirectory() as directory:
+            scratch = Path(directory)/'session copy'
+            for agent in ('codex', 'claude'):
+                durable = ['--user', '123:456', '--memory', '8g', '--cpus', '4', '--pids-limit', '512',
+                           '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges=true',
+                           '--env', 'CX_ACCOUNT=owner', '--env', 'CX_AGENT='+agent, '--env', 'CX_ENV_NAME=tools']
+                for dst in ('/cx-env', '/cx-history', '/workspace/main', '/workspace/cx-external/files',
+                            '/cx-github-token,readonly'):
+                    durable += ['--mount', 'type=bind,src=/fixture source,dst='+dst]
+                expected = None
+                for copy in ('absent', 'present', 'deleted', 'present', 'deleted'):
+                    args = ['docker', 'run', '--rm', '-it', '--name', 'foreground']
+                    entry = []
+                    if copy != 'absent':
+                        scratch.touch()
+                        args += ['--mount', f'type=bind,src={scratch},dst=/cx-scratch,readonly',
+                                 '--mount', 'type=bind,src=/restore,dst=/cx-restore.py,readonly',
+                                 '--entrypoint', '/usr/bin/python3']
+                        entry = ['-IS', '/cx-restore.py']
+                        if copy == 'deleted':
+                            scratch.unlink()
+                    if agent == 'claude':
+                        args += ['--mount', 'type=bind,src=/plugin,dst=/cx-questions']
+                    args += durable + ['cx:image', *entry, '--cx-session', '--plugin-dir', '/cx-questions']
+                    service = host.clone_command(args, 'service', 'a'*32, B)
+                    self.assertEqual(service[:2+len(durable)], ['docker', 'run', *durable])
+                    self.assertEqual(service[-3:], ['cx:image', '--cx-workflow-service', B])
+                    self.assertEqual(service[service.index('--name')+1], 'service')
+                    self.assertNotRegex(' '.join(service), 'entrypoint|restore|scratch|questions|session copy')
+                    self.assertEqual(service, expected or service)
+                    expected = service
+
+    def test_service_ssh_binds_survive_session_cleanup(self):
+        for agent in ('codex', 'claude'):
+            for mode in ('ro', 'rw'):
+                with tempfile.TemporaryDirectory() as directory:
+                    registry = Path(directory)/'registry'
+                    instance = 'a'*32
+                    with tempfile.TemporaryDirectory() as session:
+                        args = ['docker', 'run', '--env', 'CX_AGENT='+agent, '--env', 'CX_SSH_SOCKET=/cx-ssh/bridge.sock']
+                        targets = ('/cx-ssh,readonly', '/workspace/remote'+(',readonly' if mode == 'ro' else ''))
+                        for folder, target in zip(('bridge', 'files'), targets):
+                            source = Path(session)/folder
+                            source.mkdir()
+                            args += ['--mount', f'type=bind,src={source},dst={target}']
+                        command = host.clone_command(args+['image', '--cx-session'], 'service', instance, B, registry)
+                        self.assertNotIn(session, ' '.join(command))
+                        binds = [arg.split('src=')[1].split(',dst=') for arg in command if arg.startswith('type=bind')]
+                        self.assertEqual([target for _, target in binds], list(targets))
+                        for (source, _), folder in zip(binds, ('bridge', 'files')):
+                            self.assertTrue(Path(source).samefile(Path(session)/folder))
+                        if mode == 'ro':
+                            host.detach_service_ssh(registry, instance)
+                    # Recovery also handles a host crash before the launch receipt.
+                    host.detach_service_ssh(registry, instance)
+                    for source, _ in binds:
+                        self.assertTrue(Path(source).is_dir())
+                        self.assertFalse(Path(source).is_symlink())
+                        self.assertFalse(Path(source).stat().st_mode & 0o222)
+
+    def test_session_interruption_is_visible_without_changing_ownership(self):
+        with tempfile.TemporaryDirectory() as directory:
+            session = 'cx-123-456/'+'a'*32
+            file = Path(directory)/(B+'.json')
+            for agent in ('codex', 'claude'):
+                row = dict(schema=1, id=B, platform=agent, title='task', status='waiting', updated=1,
+                           brief=dict(task='task'), context='a'*64, sessionContainer=session)
+                file.write_text(json.dumps(row)); file.chmod(0o600)
+                with patch('subprocess.check_output', return_value=session.encode()):
+                    self.assertTrue(workflow_summary(row, 'demo')['running'])
+                with patch('subprocess.check_output', return_value=b''):
+                    projection, = read_projections(directory, 'a'*64)
+                    self.assertTrue(projection['unread'])
+                    self.assertIn('cx workflows status', projection['summary'])
+                    self.assertEqual(workflow_summary(row, 'demo')['state'], 'interrupted')
+                    self.assertTrue(workflow_summary(dict(row, sessionContainer=None), 'demo')['running'])
+                    self.assertEqual(json.loads(file.read_text()), row)
+
+    def test_service_restart_uses_existing_container_without_attaching(self):
+        with tempfile.TemporaryDirectory() as directory:
+            name = 'cx-workflow-'+'a'*32
+            docker = Path(directory)/'docker'
+            docker.write_text('#!/bin/sh\ncase "$*" in\n'
+                              f'  "start {name}") echo "container name";;\n'
+                              f'  "wait {name}") echo 0;;\n'
+                              '  *) exit 91;;\nesac\n')
+            docker.chmod(0o700)
+            result = subprocess.run([sys.executable, ROOT/'bin/cx-watch-launch.py', 'docker', 'start', name],
+                                    env=dict(PATH=directory, CX_WATCH_HOST_DIR=directory),
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, '')
+            self.assertEqual(result.stderr.strip(), 'cx-watch-launch: docker exited with code 0')
+
+    def test_session_shutdown_does_not_pause_background_service(self):
+        from cx_sessions import SessionMenu
+        menu = SimpleNamespace(saved={}, worker=None, release=lambda: None)
+        with patch.dict(os.environ, CX_WORKFLOW_HOST_OWNER=A, CX_WORKFLOW_PROJECTION_DIR='/fixture'), \
+                patch('subprocess.run') as run:
+            SessionMenu.shutdown(menu)
+            run.assert_not_called()
+
     def test_service_reuses_mounts_and_drops_foreground_terminal(self):
         args = ['docker', 'run', '--rm', '-i', '-t', '--name', 'foreground', '--mount', 'type=bind,src=/shared,dst=/cx-env-shared,readonly', '--mount', 'type=bind,src=/cache,dst=/cx-cache', '--env', 'PIP_CACHE_DIR=/cx-cache/pip', '--mount', 'type=bind,src=/path with spaces,dst=/cx-env', '--env', 'CX_AGENT=claude', 'image', '--cx-session', '--model', 'selected']
         command = host.clone_command(args, 'service', 'a'*32, B)
@@ -461,8 +572,10 @@ os.read(0, 1)
 
     def test_stopped_service_reads_and_cleanup(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, CX_WORKFLOW_HOST_STORE=directory):
+            directory = str(Path(directory)/'registry')
+            Path(directory).mkdir()
             self.registry(directory)
-            root = Path(directory)/'workflows'/B
+            root = Path(directory).parent/'workflows'/B
             root.mkdir(parents=True)
             state, events = root/'state.json', root/'events.jsonl'
             state.write_text(json.dumps(dict(id=B, status='cancelled')))
@@ -480,9 +593,19 @@ os.read(0, 1)
                             host.control(directory, operation, B)
             cid = 'b'*64
             inspect = SimpleNamespace(returncode=0, stdout=stopped.stdout+' '+cid)
+            ssh = ssh_mounts(directory)
+            (ssh/'files').rmdir()
+            (ssh/'files').symlink_to(root)
+            with patch.object(host.subprocess, 'run', return_value=inspect) as run, self.assertRaisesRegex(ValueError, 'Unsafe'):
+                host.control(directory, 'cleanup', B)
+            self.assertEqual(run.call_count, 1)
+            (ssh/'files').unlink()
+            (ssh/'files').mkdir(mode=0o500)
             with patch.object(host.subprocess, 'run', side_effect=[inspect, SimpleNamespace(returncode=0)]) as run:
                 host.control(directory, 'cleanup', B)
                 self.assertEqual(run.call_args.args[0], ['docker', 'rm', cid])
+            self.assertFalse(ssh.exists())
+            ssh_mounts(directory)
             self.assertTrue(state.exists() and events.exists())
             with patch.object(host.subprocess, 'run', side_effect=[inspect, SimpleNamespace(returncode=0)]) as run:
                 host.cleanup_after_exit(directory, B)
@@ -495,6 +618,7 @@ os.read(0, 1)
                 self.assertEqual(run.call_count, 2)
                 self.assertEqual(run.call_args.args[0], ['docker', 'rm', cid])
                 self.assertEqual(json.loads(events.read_text().splitlines()[-1])['outcome'], 'removed')
+                self.assertFalse(ssh.exists())
             for github in [{'intent': {'kind': 'push'}}, {'writes': [{'outcome': 'unknown'}]}]:
                 state.write_text(json.dumps(dict(id=B, status='cancelled', github=github)))
                 with patch.object(host.subprocess, 'run', return_value=inspect) as run:
@@ -591,7 +715,7 @@ os.read(0, 1)
                 boot_file.write_text(json.dumps(dict(boot='new', restarted=True, listenerReady=True)))
             with patch.object(host.subprocess, 'run', side_effect=[SimpleNamespace(returncode=0, stdout='a'*32+' false'), SimpleNamespace(returncode=0, stdout='true'), SimpleNamespace(returncode=0), SimpleNamespace(returncode=0)]) as run, patch.object(host.subprocess, 'Popen', side_effect=start) as launched, patch.object(host.time, 'sleep'), patch.dict(os.environ, CX_WORKFLOW_HOST_STORE=directory):
                 host.control(directory, 'recover', B, reconciled=True)
-                self.assertEqual(launched.call_args.args[0][-4:], ['docker', 'start', '--attach', 'cx-workflow-'+'a'*32])
+                self.assertEqual(launched.call_args.args[0][-3:], ['docker', 'start', 'cx-workflow-'+'a'*32])
                 self.assertEqual(run.call_args_list[3].args[0][-2:], ['--after-recovery', B])
                 self.assertEqual(run.call_args_list[2].args[0][-3:], ['recover', B, '--reconciled'])
 
@@ -750,13 +874,13 @@ os.read(0, 1)
         registry.mkdir(mode=0o700)
         return store, workflow, registry
 
-    def handoff(self, store, registry, docker, timeout=20):
+    def handoff(self, store, registry, mounts, timeout=20):
         # The host's own control socket lives in a short private directory.
         with tempfile.TemporaryDirectory(prefix='cxh-') as short:
             server = host.bind_in(short, 'control.sock', lambda name: socketserver.UnixStreamServer(name, host.Handler))
             with server:
                 server.store, server.registry = store, registry
-                server.arguments = ['docker', 'run', '--rm', 'image', '--cx-session']
+                server.arguments = ['docker', 'run', '--rm', *(mounts or []), 'image', '--cx-session']
                 worker = threading.Thread(target=server.handle_request)
                 worker.start()
                 client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -778,6 +902,12 @@ os.read(0, 1)
         docker.write_text('#!'+sys.executable+'''
 import json, os, socket, sys
 args = sys.argv[1:]
+if args[0] == 'wait':
+    print(0)
+    sys.exit(0)
+assert '--detach' in args
+print('assistant output must stay private')
+print('docker: Error response from daemon: bind source path does not exist: /private/key token=SECRET'+'x'*90000, file=sys.stderr)
 mount = next(value for value in args if value.startswith('type=bind,src=') and 'dst=/cx-watch-host,' in value)
 source = mount.split('src=', 1)[1].split(',dst=', 1)[0]
 instance = next(value.split('=', 1)[1] for value in args if value.startswith('CX_WORKFLOW_SERVICE_INSTANCE='))
@@ -834,6 +964,21 @@ sys.exit(int(os.environ.get('FIXTURE_DOCKER_CODE', '0')))
                     break
                 threading.Event().wait(0.05)
             self.assertIn('docker exited with code 0', log.read_text())
+            self.assertNotRegex(log.read_text(), 'assistant output|SECRET|/private')
+
+    def test_refused_ssh_handoff_leaves_only_registered_safe_mounts(self):
+        from cx_delete import service_directories
+        with tempfile.TemporaryDirectory() as directory:
+            store, workflow, registry = self.long_store(directory)
+            mounts = ['--mount', f'type=bind,src={directory},dst=/cx-ssh,readonly',
+                      '--mount', f'type=bind,src={directory},dst=/workspace/remote']
+            with patch.dict(os.environ, self.fake_docker(directory, None, code=125)):
+                self.assertIn('code 125', self.handoff(store, registry, mounts)['error'])
+                self.assertIn('already registered', self.handoff(store, registry, mounts)['error'])
+            row = json.loads((registry/(B+'.service.json')).read_text())
+            _, ssh = service_directories(registry, row['instance'])
+            self.assertEqual(list(registry.parent.glob('ssh-*')), [ssh])
+            self.assertEqual(set(ssh.iterdir()), {ssh/'bridge', ssh/'files'})
 
     def test_host_handoff_reports_an_early_launcher_exit_with_its_log(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -846,7 +991,13 @@ sys.exit(int(os.environ.get('FIXTURE_DOCKER_CODE', '0')))
             self.assertRegex(response['error'], r'^Service launcher exited with code 3 before startup; see '+B+r'\.service\.log')
             self.assertLessEqual(len(response['error']), 240)
             self.assertIn('docker exited with code 3', (registry/(B+'.service.log')).read_text())
+            for message in (response['error'], (registry/(B+'.service.log')).read_text()):
+                self.assertIn('bind source path does not exist', message)
+                self.assertNotRegex(message, 'SECRET|/private|assistant output')
+                self.assertLessEqual(len(message), 240)
             self.assertFalse((workflow/'host-service.json').exists())
+            with patch.dict(os.environ, environment):
+                self.assertIn('error', self.handoff(store, registry, None))  # Exclusive registration survives refusal.
 
     def test_service_log_is_private_bounded_and_refuses_links(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1428,6 +1579,67 @@ class RemovalTests(unittest.TestCase):
         self.assertEqual(self.deleted, [C])
         self.assertTrue(any('cleanup-claude' in args for args in self.calls))
 
+    def test_ssh_cleanup_through_starter_and_workflow(self):
+        for workflow in (False, True):
+            root = self.workflow()
+            (root/'host-service.json').write_text(json.dumps(dict(instance='a'*32)))
+            ssh = ssh_mounts(self.registry)
+            self.remove(B if workflow else A, workflow=workflow)
+            self.assertFalse(ssh.exists())
+
+    def test_start_markers_only_cover_possible_new_conversations(self):
+        import fcntl
+        from cx_workflows import native_claim
+        for agent in ('codex', 'claude'):
+            history = self.home/'history'/agent
+            directory = history/('sessions/2026/01/01' if agent == 'codex' else 'projects/example')
+            directory.mkdir(parents=True)
+            old = directory/(('rollout-2026-01-01T00-00-00-' if agent == 'codex' else '')+A+'.jsonl')
+            old.touch()
+            os.utime(old, (1, 1))
+            claims = history/'cx-workflow-owned'
+            claims.mkdir(mode=0o700)
+            marker = claims/(C+'.starting')
+            marker.write_text(json.dumps(dict(workflowId=B)))
+            marker.chmod(0o600)
+            self.history.add((agent, A))
+            self.assertFalse(native_owned(self.home, agent, A))
+            # A later append doesn't change the transcript's birth time.
+            old.touch()
+            with patch('cx_workflows.subprocess.check_output', return_value=b'1'):
+                self.assertFalse(native_owned(self.home, agent, A))
+            os.utime(old, (1, 1))
+            self.assertIsNone(native_claim(self.home, agent, C, self.env))
+            self.remove(A, agent=agent)
+            self.assertTrue(marker.exists())
+            (claims/(A+'.json')).touch()
+            self.assertTrue(native_owned(self.home, agent, A))
+        root = self.workflow(starter=None, child=None)
+        for folder in (self.registry.parent, self.registry):
+            folder.chmod(0o700)
+        state = root/'state.json'
+        state.chmod(0o600)
+        (root/'consumer.flock').chmod(0o600)
+        self.assertFalse(native_claim(self.home, 'codex', C, self.env))
+        state.write_text(json.dumps(dict(json.loads(state.read_text()), status='running',
+            sessionContainer='cx-1-2/'+'a'*32, consumerIdentity=dict(flock=True))))
+        with patch('cx_workflows.subprocess.run', return_value=SimpleNamespace(returncode=0, stdout='a'*32+' false')) as docker:
+            with (root/'consumer.flock').open() as stream:
+                fcntl.flock(stream, fcntl.LOCK_EX)
+                self.assertIsNone(native_claim(self.home, 'codex', C, self.env))
+                docker.assert_not_called()
+            self.assertFalse(native_claim(self.home, 'codex', C, self.env))
+            docker.return_value.stdout = 'a'*32+' true'
+            self.assertIsNone(native_claim(self.home, 'codex', C, self.env))
+            docker.side_effect = OSError()
+            self.assertIsNone(native_claim(self.home, 'codex', C, self.env))
+            docker.side_effect = None
+            docker.return_value = SimpleNamespace(returncode=1, stderr='Error: No such object: cx-1-2')
+            marker = self.home/'history/codex/cx-workflow-owned'/(C+'.starting')
+            marker.write_text(json.dumps(dict(workflowId=B, sessionContainer='cx-1-2/'+'a'*32)))
+            state.write_text(json.dumps(dict(id=B, brief=dict(platform='codex'), status='interrupted')))
+            self.assertFalse(native_claim(self.home, 'codex', C, self.env))
+
     def test_project_unavailable_and_service_absence(self):
         root = self.workflow()
         self.checkout(root)
@@ -1665,6 +1877,7 @@ class RemovalTests(unittest.TestCase):
         watch = self.registry/('watch-'+instance)
         watch.mkdir()
         (watch/'log').touch()
+        ssh = ssh_mounts(self.registry)
         self.container = self.running = True
         with self.assertRaisesRegex(ValueError, 'service is running'):
             self.remove(B, workflow=True)
@@ -1676,7 +1889,9 @@ class RemovalTests(unittest.TestCase):
         with patch.object(self.delete, 'command', refuse), self.assertRaisesRegex(ValueError, 'Container removal failed'):
             self.remove(B, workflow=True)
         self.assertTrue(receipt.exists() and (self.registry/(B+'.json')).exists())
+        self.assertTrue(ssh.exists())
         self.remove(B, workflow=True)
+        self.assertFalse(ssh.exists())
         self.assertIn(('docker', 'rm', 'b'*64), self.calls)
         self.assertFalse(self.container)
         self.assertFalse(list(self.registry.iterdir()))
@@ -1725,6 +1940,9 @@ if tool in args:
     with open(os.environ['HOME']+'/helpers','a') as log:
         print(args[args.index(tool)+1], file=log)
     os.environ['CX_SESSION_CLAUDE_HISTORY'] = os.path.realpath(os.environ['CX_DATA_HOME'])+'/history/claude'
+    for arg in args:
+        if arg.startswith('CX_SESSION_CLAUDE_STALE_STARTS='):
+            os.environ['CX_SESSION_CLAUDE_STALE_STARTS'] = arg.split('=', 1)[1]
     os.execvp('node', ['node', os.environ['FIXTURE_TOOL'], *args[args.index(tool)+1:]])
 """)
         docker.chmod(0o700)
@@ -1809,6 +2027,21 @@ fs.rmSync = (file, ...args) => {
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(any(gate.exists() for gate in gates))
         self.assertEqual([file.stem for file in projects.glob('*.jsonl')], [other])
+
+    def test_stale_start_reaches_history_only_deletion(self):
+        root, history, projects, other, _, env, _ = self.claude_launcher()
+        for folder in (self.registry.parent, self.registry):
+            folder.chmod(0o700)
+        (root/'state.json').chmod(0o600)
+        marker = history/'cx-workflow-owned'/(A+'.starting')
+        marker.write_text(json.dumps(dict(workflowId=B)))
+        marker.chmod(0o600)
+        os.utime(marker, (1, 1))
+        result = subprocess.run([ROOT/'bin/cx', 'sessions', 'remove', other, '--yes'], env=env,
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((history/'cx-pending-delete'/(other+'.json')).exists())
+        self.assertTrue(marker.exists())
 
     def test_claude_launcher_requires_confirmation_then_removes_only_selected_chats(self):
         import uuid

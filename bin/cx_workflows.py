@@ -1,4 +1,5 @@
 """Bounded host-only workflow projection reader; no native RPC or model calls."""
+import fcntl
 import hashlib
 import json
 import math
@@ -6,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import subprocess
 
 UUID = re.compile(r'^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$')
 NATIVE_ID = re.compile(r'^[A-Za-z0-9_-]{1,128}$')
@@ -50,7 +52,33 @@ def private(path, directory=False):
     return st.st_uid == os.getuid() and not st.st_mode & 0o077 and (stat.S_ISDIR(st.st_mode) if directory else stat.S_ISREG(st.st_mode))
 
 
-def read_projections(directory, context):
+INTERRUPTION = 'Session interrupted. Check cx workflows status {} before recovery.'
+
+
+def interrupted_session(row, snapshot):
+    """Display only. Never use absence from Docker to authorize recovery."""
+    session = row.get('sessionContainer')
+    if not isinstance(session, str) or not re.fullmatch(r'cx-\d+-\d+/[a-f0-9]{32}', session):
+        return False
+    if row['status'] == 'interrupted':
+        return True
+    if row['status'] not in ('ready', 'running', 'waiting', 'initializing', 'stopped', 'needs-recovery'):
+        return False
+    # One lazy snapshot per list, even with many workflows in a session.
+    if 'running' not in snapshot:
+        try:
+            names = subprocess.check_output(['docker', 'ps', '--filter', 'label=io.cx.batch.instance',
+                                             '--format', '{{.Names}}/{{.Label "io.cx.batch.instance"}}'],
+                                            stderr=subprocess.DEVNULL, timeout=3)
+            snapshot['running'] = set(names.split())
+        except (OSError, subprocess.SubprocessError):
+            snapshot['running'] = None
+    return snapshot['running'] is not None and session.encode() not in snapshot['running']
+
+
+def read_projections(directory, context, snapshot=None):
+    if snapshot is None:
+        snapshot = {}
     if not directory or not re.fullmatch('[a-f0-9]{64}', context or ''):
         return []
     root = Path(directory)
@@ -101,6 +129,11 @@ def read_projections(directory, context):
                 failures = row.get('checkFailures')
                 row['checkFailures'] = [display_text(line, 242) for line in failures[:12]
                                         if isinstance(line, str)] if isinstance(failures, list) else []
+                if interrupted_session(row, snapshot):
+                    signature = hashlib.sha256((row['id']+row['sessionContainer']).encode()).hexdigest()
+                    summary = INTERRUPTION.format(row['id'][:8])
+                    row.update(status='interrupted', summary=summary,
+                               notice=dict(id=signature, status='interrupted', summary=summary, delivery='ui-only'))
                 notice = row.get('notice')
                 if notice is not None and (not isinstance(notice, dict) or any(not isinstance(notice.get(field, ''), str) or len(notice.get(field, '')) > 240 for field in ('id', 'status', 'summary', 'delivery'))):
                     continue
@@ -218,10 +251,132 @@ def participant_tail(data_home, row, workflows):
 
 def native_owned(data_home, agent, identity):
     """Read ownership afresh for actions, refusing even when ownership is uncertain."""
+    return native_claim(data_home, agent, identity) is not False
+
+
+def older_conversations(history, agent, ids, marker):
+    """Only exact, pre-existing transcripts can rule out a pending native start."""
+    pending = set(ids)
+    if not pending:
+        return True
+    start = marker.lstat()
+    if not stat.S_ISREG(start.st_mode) or start.st_uid != os.getuid():
+        return False
+    cutoff = start.st_mtime_ns
+    patterns = ('sessions/**/*.jsonl*', 'archived_sessions/**/*.jsonl*') if agent == 'codex' else ('projects/*/*.jsonl',)
+    for pattern in patterns:
+        for file in history.glob(pattern):
+            identity = file.stem
+            if agent == 'codex':
+                match = re.fullmatch(r'rollout-(?:\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-)?([0-9a-f-]{36})(?:_[0-9a-f-]{36})?\.jsonl(?:\.zst)?', file.name, re.I)
+                if not match:
+                    continue
+                identity = match[1]
+            if identity.lower() not in pending:
+                continue
+            st = file.lstat()
+            if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1
+                    or file.resolve() != file.absolute()):
+                continue
+            if st.st_mtime_ns >= cutoff:
+                # A later append need not make an old transcript uncertain. Linux
+                # Python lacks birth time, GNU stat returns whole seconds or zero.
+                try:
+                    born = int(subprocess.check_output(['stat', '-c', '%W', '--', file],
+                                                       stderr=subprocess.DEVNULL, timeout=1))
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    continue
+                if not 0 < born < cutoff // 1_000_000_000:
+                    continue
+            pending.remove(identity.lower())
+            if not pending:
+                return True
+    return False
+
+
+def stale_start(marker, environment):
+    """History utilities cannot see the workflow store or the Docker daemon."""
+    try:
+        if not private(marker) or marker.stat().st_size > 65536 or not UUID.fullmatch(marker.stem):
+            return False
+        start = json.loads(marker.read_text())
+        wid = start['workflowId']
+        if not UUID.fullmatch(wid):
+            return False
+        agent = marker.parent.parent.name
+        data = marker.parents[3]
+        for store in Path(environment).resolve().iterdir():
+            root = store/'workflows'/wid
+            state_file = root/'state.json'
+            if not state_file.exists():
+                continue
+            context = hashlib.sha256(os.fsencode(data)+b'\0'+os.fsencode(store)).hexdigest()
+            if (not registry_for(data, context) or state_file.resolve() != state_file.absolute()
+                    or not private(state_file) or state_file.stat().st_size > 8*1024*1024):
+                return False
+            state = json.loads(state_file.read_text())
+            if (state['id'] != wid or state['brief']['platform'] != agent or
+                    (state.get('identity') or {}).get('workflowContext', context) != context):
+                return False
+            if state['status'] in ('completed', 'cancelled', 'failed'):
+                return True
+            # A free lifetime lock proves the consumer exited across PID namespaces.
+            # Also verify its container stopped, including any surviving workers.
+            if state.get('consumer') and not (state.get('consumerIdentity') or {}).get('flock'):
+                return False
+            if not private(root/'consumer.flock'):
+                return False
+            with (root/'consumer.flock').open('rb') as lifetime:
+                fcntl.flock(lifetime, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            session = start.get('sessionContainer') or state.get('sessionContainer') or ''
+            if re.fullmatch(r'cx-\d+-\d+/[a-f0-9]{32}', session):
+                name, instance = session.split('/')
+                kind = 'batch'
+            else:
+                boot = root/'host-service.json'
+                if not private(boot) or boot.stat().st_size > 65536:
+                    return False
+                instance = json.loads(boot.read_text())['instance']
+                if not re.fullmatch('[a-f0-9]{32}', instance):
+                    return False
+                name, kind = 'cx-workflow-'+instance, 'workflow'
+            template = '{{index .Config.Labels "io.cx.'+kind+'.instance"}} {{.State.Running}}'
+            result = subprocess.run(['docker', 'inspect', '--format', template, name],
+                                    capture_output=True, text=True, timeout=3)
+            return (result.returncode == 0 and result.stdout.strip() == instance+' false' or
+                    result.returncode == 1 and bool(re.fullmatch(
+                        r'(?:Error(?: response from daemon)?: )?No such (?:object|container): '+name,
+                        result.stderr.strip(), re.I)))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError, subprocess.SubprocessError):
+        pass
+    return False
+
+
+def native_claim(data_home, agent, identity, environment=None):
+    """Distinguish an explicit claim from an unsettled history listing."""
     if not UUID.fullmatch(identity or '') or agent not in ('codex', 'claude'):
         return False
     files, uncertain = _ownership_files(data_home, agent)
-    return uncertain or identity+'.json' in files
+    if identity+'.json' in files:
+        return True
+    if uncertain:
+        return None
+    history = Path(data_home)/'history'/agent
+    environment = environment or os.environ.get('CX_ENV_HOME') or Path.home()/'.local/share/cx/environments'
+    try:
+        for name in files:
+            if name.endswith('.starting'):
+                marker = history/'cx-workflow-owned'/name
+                if not older_conversations(history, agent, [identity], marker) and not stale_start(marker, environment):
+                    return None
+        # A claim can replace a marker while transcript or Docker checks run.
+        if (history/'cx-workflow-owned'/'.mutation').exists():
+            return None
+        if (history/'cx-workflow-owned'/(identity+'.json')).exists():
+            return True
+    except OSError:
+        return None
+    return False
 
 
 def displayed_claims(data_home, keys):
@@ -247,7 +402,7 @@ def _ownership_files(data_home, agent):
             return set(), True
         mutating = (root / '.mutation').exists()
         files = {file.name for file in root.iterdir()}
-        return files, mutating or any(name.endswith('.starting') for name in files)
+        return files, mutating or '.mutation' in files
     except OSError:
         return set(), True
 
@@ -333,11 +488,11 @@ def read_all_projections(data_home):
         if not private(parent, True):
             return []
         contexts = sorted(path.name for path in parent.iterdir() if re.fullmatch('[a-f0-9]{64}', path.name))[:64]
-        rows = []
+        rows, snapshot = [], {}
         for context in contexts:
             root = registry_for(data_home, context)
             if root:
-                rows.extend(read_projections(root, context)[:256-len(rows)])
+                rows.extend(read_projections(root, context, snapshot)[:256-len(rows)])
             if len(rows) >= 256:
                 break
         backfill_timing(data_home, rows)
@@ -380,9 +535,9 @@ def display_text(value, limit=100):
     return value[:limit]
 
 
-def workflow_summary(state, project):
+def workflow_summary(state, project, snapshot=None):
     active = state.get('active') or {}
-    status = state['status']
+    status = 'interrupted' if interrupted_session(state, {} if snapshot is None else snapshot) else state['status']
     brief = state.get('brief') or {}
     task = display_text(brief.get('task') or '').strip()
     if not task and status not in ('completed', 'cancelled', 'failed'):
@@ -444,3 +599,10 @@ def workflow_summary(state, project):
                 elapsedSeconds=elapsed_seconds(state.get('authorizedAt'), None if running else state.get('updated')),
                 lastCheck=last_check,
                 pr=pr if type(pr) is int else None)
+
+
+if __name__ == '__main__':
+    import sys
+    # Only pass exact, one-use marker names to the history-only utility.
+    directory, environment = sys.argv[1:]
+    print(','.join(file.name for file in Path(directory).glob('*.starting') if stale_start(file, environment)))

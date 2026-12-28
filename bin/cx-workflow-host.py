@@ -138,22 +138,67 @@ def verify_store(row, container_gone=False, *, allow_missing=False):
         raise ValueError('Workflow environment mount changed')
 
 
-def clone_command(arguments, name, instance, workflow):
-    boundary = next(i for i, arg in enumerate(arguments) if arg in ('--cx-session', '--cx-workflow-control'))
-    # Docker options precede the image, native arguments follow --cx-session.
-    head = arguments[:boundary-1]
-    result = []
-    skip = False
-    for arg in head:
-        if skip:
-            skip = False
+def service_ssh_root(registry, instance):
+    # Keep Docker bind sources outside the container-writable projection.
+    return Path(registry).parent / ('ssh-'+instance)
+
+
+def detach_service_ssh(registry, instance):
+    # Docker pins the live directories at launch. Future starts of the same
+    # container must never follow a reused temporary session path.
+    root = service_ssh_root(registry, instance)
+    if not root.exists():
+        return
+    st = root.lstat()
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+        raise ValueError('Unsafe workflow SSH directory')
+    for child in ('bridge', 'files'):
+        source = root / child
+        if source.is_symlink():
+            source.unlink()
+        source.mkdir(mode=0o500, exist_ok=True)
+
+
+def clone_command(arguments, name, instance, workflow, registry=None):
+    # Walk only the launcher's Docker options. The restore entrypoint can
+    # have arguments between the image and the native session command.
+    result = arguments[:2]
+    ssh = None
+    index = 2
+    while index < len(arguments) and arguments[index].startswith('-'):
+        option = arguments[index]
+        index += 1
+        if option in ('--rm', '-i', '-t', '-it'):
             continue
-        if arg == '--name':
-            skip = True
-        elif arg not in ('--rm', '-i', '-t', '-it'):
-            result.append(arg)
+        if option == '--read-only':
+            result.append(option)
+            continue
+        if index == len(arguments) or option not in (
+                '--name', '--entrypoint', '--mount', '--env', '--hostname', '--user', '--workdir',
+                '--tmpfs', '--cap-drop', '--security-opt', '--pids-limit', '--memory', '--cpus', '--ulimit'):
+            raise ValueError('Unsupported Docker service option')
+        value = arguments[index]
+        index += 1
+        if option in ('--name', '--entrypoint'):
+            continue
+        if option == '--mount' and re.search(r',dst=/cx-(?:scratch|restore\.py|questions)(?:,|$)', value):
+            continue
+        if option == '--mount':
+            remote = re.fullmatch(r'type=bind,src=([^,]+),dst=(/cx-ssh|/workspace/remote)(,readonly)?', value)
+            if remote:
+                if ssh is None:
+                    ssh = service_ssh_root(registry, instance)
+                    ssh.mkdir(mode=0o700)
+                source = ssh / ('bridge' if remote[2] == '/cx-ssh' else 'files')
+                source.symlink_to(remote[1])
+                value = f'type=bind,src={source},dst={remote[2]}{remote[3] or ""}'
+        if option == '--env' and value.partition('=')[0] in ('CX_CLAUDE_PARENT_RUNTIME_SECONDS', 'CODEX_THREAD_ID', 'CLAUDE_CODE_SESSION_ID'):
+            continue
+        result.extend([option, value])
+    if index >= len(arguments) or not any(arg in ('--cx-session', '--cx-workflow-control') for arg in arguments[index+1:]):
+        raise ValueError('Missing workflow launcher image or mode')
     return result + ['--name', name, '--label', 'io.cx.workflow.instance='+instance,
-                     '--env', 'CX_WORKFLOW_SERVICE_INSTANCE='+instance, arguments[boundary-1],
+                     '--env', 'CX_WORKFLOW_SERVICE_INSTANCE='+instance, arguments[index],
                      '--cx-workflow-service', workflow]
 
 
@@ -186,13 +231,15 @@ def service_log(registry, workflow, append=False):
     if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
         os.close(fd)
         raise ValueError('Unsafe workflow service log')
-    if st.st_size > SERVICE_LOG_LIMIT:
+    if st.st_size > SERVICE_LOG_LIMIT - 1024:  # Leave room for the next bounded diagnostic.
         os.ftruncate(fd, 0)
     return fd
 
 
 class Handler(socketserver.StreamRequestHandler):
     def handle(self):
+        launcher = None
+        registered = False
         try:
             self.connection.settimeout(30)
             request = json.loads(self.rfile.readline(16385))
@@ -222,14 +269,16 @@ class Handler(socketserver.StreamRequestHandler):
                 json.dump(dict(schema=1, id=workflow, instance=instance, container=name,
                                store=store_identity(self.server.store), rule=os.environ.get('CX_WORKFLOW_STORE_RULE'),
                                owner=os.environ.get('CX_WORKFLOW_HOST_OWNER'), selected=selected), output)
-            command = clone_command(self.server.arguments, name, instance, workflow)
+            # Only the exclusive registration may create temporary SSH links.
+            registered = True
+            command = clone_command(self.server.arguments, name, instance, workflow, self.server.registry)
             # The watch wrapper remains alive independently, owning its own batch SSH watches.
             watch_directory = self.server.registry/('watch-'+instance)
             log = service_log(self.server.registry, workflow)
             try:
                 launcher = subprocess.Popen([sys.executable, str(Path(__file__).with_name('cx-watch-launch.py'))]+command,
                                             env=dict(os.environ, CX_WORKFLOW_EXIT_ID=workflow, CX_WATCH_HOST_DIR=str(watch_directory)),
-                                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log,
+                                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=log,
                                             start_new_session=True, close_fds=True)
             finally:
                 os.close(log)
@@ -238,7 +287,9 @@ class Handler(socketserver.StreamRequestHandler):
             while time.monotonic() < deadline:
                 code = launcher.poll()
                 if code is not None and not (root / 'host-service.json').exists():
-                    raise ValueError('Service launcher exited with code %s before startup; see %s.service.log in the workflow registry; inspect before retry, no automatic replay' % (code, workflow))
+                    detail = launcher.stdout.read(512).decode('utf-8', 'replace').strip()
+                    raise ValueError('Service launcher exited with code %s before startup; see %s.service.log' % (code, workflow)
+                                     + (': '+detail if detail else '; inspect before retry, no automatic replay'))
                 try:
                     receipt = json.loads((root / 'host-service.json').read_text())
                     if not isinstance(receipt, dict) or receipt.get('instance') != instance:
@@ -253,8 +304,22 @@ class Handler(socketserver.StreamRequestHandler):
             else:
                 raise ValueError('Service startup unconfirmed; inspect registry/container before retry; no automatic replay')
             response = dict(accepted=True, started=True, id=workflow, container=name)
-        except (OSError, ValueError, KeyError) as error:
+        except FileExistsError:
+            response = dict(error='Workflow already registered. Inspect the original service before recovery.')
+        except OSError as error:
+            response = dict(error='Service startup unconfirmed. Inspect the registry and Docker before retry (OS error %s).' % error.errno)
+        except (ValueError, KeyError) as error:
             response = dict(error=str(error)[:240])
+        finally:
+            if registered:
+                try:
+                    detach_service_ssh(self.server.registry, instance)
+                except (OSError, ValueError):
+                    response = dict(error='Could not detach service SSH mounts. Inspect the registry and Docker before retry.')
+            if getattr(launcher, 'stdout', None):
+                launcher.stdout.close()
+                if launcher.poll() is None:
+                    threading.Thread(target=launcher.wait, daemon=True).start()
         self.wfile.write((json.dumps(response)+'\n').encode())
 
 
@@ -653,17 +718,23 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
         stopped = re.fullmatch(row['instance']+r' false ([a-f0-9]{64})', inspected.stdout.strip())
         if not stopped:
             raise ValueError('Cleanup requires the matching stopped workflow container')
-        return stored_control(workflow, operation, stopped.group(1))
+        from cx_delete import service_directories, remove_tree
+        _, ssh = service_directories(Path(registry), row['instance'])
+        result = stored_control(workflow, operation, stopped.group(1))
+        remove_tree(ssh)
+        return result
     if inspected.stdout.strip() == row['instance']+' false' and operation == 'recover' and reconciled:
         store = os.environ.get('CX_WORKFLOW_HOST_STORE')
         if not store:
             raise ValueError('Workflow host mapping unavailable; use the CX launcher to recover')
         boot_file = Path(store)/'workflows'/workflow/'host-service.json'
         previous_boot = json.loads(boot_file.read_text()).get('boot')
+        # Also cover a host shutdown during the initial handoff.
+        detach_service_ssh(registry, row['instance'])
         # Restore the persistent watch socket before starting its existing bind mount.
         log = service_log(registry, workflow, append=True)
         try:
-            subprocess.Popen([sys.executable, str(Path(__file__).with_name('cx-watch-launch.py')), 'docker', 'start', '--attach', row['container']], env=dict(os.environ, CX_WORKFLOW_EXIT_ID=workflow, CX_WATCH_HOST_DIR=str(Path(registry)/('watch-'+row['instance']))), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log, start_new_session=True)
+            subprocess.Popen([sys.executable, str(Path(__file__).with_name('cx-watch-launch.py')), 'docker', 'start', row['container']], env=dict(os.environ, CX_WORKFLOW_EXIT_ID=workflow, CX_WATCH_HOST_DIR=str(Path(registry)/('watch-'+row['instance']))), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log, start_new_session=True)
         finally:
             os.close(log)
         deadline = time.monotonic()+10
@@ -772,7 +843,7 @@ def snapshots(store, all_projects, identity):
             return
 
     stores = directories(store, re.compile(r'named\+.+|repo\+[a-f0-9]{64}|.+-[a-f0-9]{16}')) if all_projects else [store]
-    rows, tail = [], []
+    rows, tail, snapshot = [], [], {}
     for index, project in enumerate(stores):
         if index >= 256:
             raise ValueError('Too many workflow stores, select a project')
@@ -784,7 +855,7 @@ def snapshots(store, all_projects, identity):
                 if state['id'] != root.name:
                     continue
                 display = child_display(project, state)
-                row = workflow_summary(display, project.name)
+                row = workflow_summary(display, project.name, snapshot)
                 if display is not state:
                     row.update(resume=display['resume'])
                 rows.append(row)
@@ -1079,23 +1150,6 @@ def main():
         if not isinstance(request, dict):
             raise ValueError('Invalid revision request')
         print(json.dumps(revision_ui(sys.argv[2], sys.argv[3], request), ensure_ascii=False))
-        return 0
-    if sys.argv[1:2] == ['shutdown-owner']:
-        directory, owner = Path(sys.argv[2]), sys.argv[3]
-        deadline = time.monotonic()+4
-        for file in sorted(directory.glob('*.service.json'))[:256]:
-            if time.monotonic() >= deadline:
-                break
-            try:
-                st = file.lstat()
-                if file.is_symlink() or st.st_uid != os.getuid() or st.st_mode & 0o077 or st.st_size > 4096:
-                    continue
-                row = json.loads(file.read_text())
-                if row.get('owner') != owner or not UUID.fullmatch(row.get('id', '')):
-                    continue
-                subprocess.Popen([sys.executable, __file__, 'control', str(directory), 'pause', row['id']], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-            except (OSError, ValueError):
-                continue
         return 0
     if sys.argv[1:2] == ['after-exit']:
         cleanup_after_exit(sys.argv[2], sys.argv[3])
