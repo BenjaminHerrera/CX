@@ -10,6 +10,10 @@ Use `/model` in Discord to view or change a Codex or Claude Code conversation’
 model and reasoning effort. Your choices follow that conversation between your
 phone and computer without changing account defaults.
 
+The assistant now knows that scheduled tasks and cloud agents run outside CX and cannot
+see your session. It offers `cx-watch`, a background workflow or a timer of your computer
+instead. See [Scheduled Tasks](docs/TROUBLESHOOTING.md#scheduled-tasks).
+
 <a id="260"></a>
 
 ## 🔄 2.6.0 — 2026-12-28
