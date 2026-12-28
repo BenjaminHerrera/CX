@@ -2004,7 +2004,9 @@ class Handover(Case):
         self.event('turn/started', turn=dict(id='two'))
         self.event('item/completed', item=dict(id='two', type='agentMessage', text='Computer reply'))
         self.event('turn/completed', turn=dict(id='two', status='completed'))
-        await self.until(lambda: self.find(channel, 'Computer reply'))
+        # Discord can show the post before the event handler records its receipt.
+        await self.until(lambda: any(key[0] == 'two' for key in talk.record.get('mirrored', [])))
+        await self.quiet(bot, channel)
         self.assertTrue(self.find(channel, 'Computer reply')['flags'] & module.SILENT)
         talk.driver.last_used = 0
         await bot.sweep()
@@ -2233,6 +2235,52 @@ class Handover(Case):
         self.assertIsNone(view.thread)
         view.observe(True, dict(method='thread/unsubscribe', params=dict(threadId=self.TWO)))
         self.assertEqual(view.thread, self.ONE)
+
+    async def test_terminal_permission_choices_survive_thread_switches(self):
+        methods = ('thread/start', 'thread/resume', 'thread/fork')
+        launch = dict(sandbox='workspace-write', approvalPolicy='on-request')
+        for method in methods:
+            for choice in (dict(permissions=':read-only'), dict(sandbox='read-only'), dict(approvalPolicy='untrusted')):
+                with self.subTest(method=method, choice=choice):
+                    view = relay.Display(launch)
+                    params = dict(threadId=self.ONE, **choice)
+                    request = dict(id=1, method=method, params=params.copy())
+                    self.assertIsNone(view.observe(True, request))  # Original frame passes through.
+                    self.assertEqual(request['params'], params)
+                    expected = dict(launch, **choice)
+                    if 'permissions' in choice:
+                        del expected['sandbox']
+                    mode = 'workspaceWrite' if 'approvalPolicy' in choice else 'readOnly'
+                    result = dict(thread=dict(id=self.TWO), sandbox=dict(type=mode),
+                                  approvalPolicy=expected['approvalPolicy'])
+                    if 'permissions' in choice:
+                        result['activePermissionProfile'] = dict(id=choice['permissions'])
+                    view.observe(False, dict(id=1, result=result))
+                    self.assertEqual(view.thread, self.TWO)
+                    for followup in methods:
+                        wire = view.observe(True, dict(id=2, method=followup, params=dict(threadId=self.TWO)))
+                        _, body = next(relay.Frames(False).feed(wire))
+                        self.assertEqual(json.loads(body)['params'], dict(threadId=self.TWO, **expected))
+                        view.observe(False, dict(id=2, result=result))
+                        self.assertEqual(view.thread, self.TWO)
+
+    async def test_profile_replies_and_failed_changes(self):
+        view = relay.Display(dict(sandbox='danger-full-access', approvalPolicy='never'))
+        view.observe(True, dict(id=1, method='thread/start', params=dict(permissions='custom', approvalPolicy='untrusted')))
+        result = dict(thread=dict(id=self.ONE), sandbox=dict(type='readOnly'), approvalPolicy='untrusted')
+        view.observe(False, dict(id=1, result=result))
+        view.observe(True, dict(id=2, method='thread/fork', params=dict(sandbox='workspace-write')))
+        view.observe(False, dict(id=2, error=dict(message='refused')))
+        for override in (dict(activePermissionProfile=dict(id='other')), dict(sandbox=dict(type='dangerFullAccess'))):
+            wire = view.observe(True, dict(id=3, method='thread/resume', params=dict(threadId=self.TWO)))
+            _, body = next(relay.Frames(False).feed(wire))
+            self.assertEqual(json.loads(body)['params'], dict(threadId=self.TWO, permissions='custom', approvalPolicy='untrusted'))
+            with self.assertRaises(ValueError):
+                view.observe(False, dict(id=3, result=dict(result, **override)))
+        view.observe(True, dict(id=4, method='thread/start', params=dict(sandbox='workspace-write')))
+        view.observe(False, dict(id=4, result=dict(result, sandbox=dict(type='workspaceWrite', writableRoots=['/extra']))))
+        self.assertEqual(view.policy, dict(sandbox='workspace-write', approvalPolicy='untrusted'))
+        view.verify_policy(dict(result, sandbox=dict(type='workspaceWrite', writableRoots=['/extra'])))
 
     async def test_saved_permissions_cannot_replace_launch_permissions(self):
         policy = dict(sandbox='read-only', approvalPolicy='on-request')

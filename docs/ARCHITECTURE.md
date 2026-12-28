@@ -392,10 +392,12 @@ the ordinary launch path.
 All sockets are private Unix sockets under the container's temporary directory.
 A relay tracks terminal starts, resumes, forks and unsubscribes. It ignores
 background title generation and suspends joining during side conversations.
-Remote resume and fork cannot take CLI permission flags. The relay fills missing
-launch permissions in terminal requests and checks the sandbox and approval
-policy in replies before forwarding them. Unreadable requests and mismatched
-permissions close the connection. Other frames pass through unchanged.
+Remote resume and fork cannot take CLI permission flags. The relay forwards
+explicit terminal choices unchanged, including named permission profiles.
+When a start, resume or fork specifies no permissions, the relay supplies the
+launch settings with any later choices accepted on the main display. It checks
+the requested settings in replies before forwarding them. Unreadable requests
+and mismatched permissions close the connection. Other frames pass through unchanged.
 
 For `cx-workflow --parent-current`, the relay exposes a private socket named
 for the displayed conversation. Switching away closes that socket and its

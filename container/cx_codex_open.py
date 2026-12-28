@@ -224,7 +224,8 @@ async def duplex(left, right):
 class Display:
     def __init__(self, policy=None):
         self.policy = dict(policy or {})
-        self.workspace = self.policy.pop('workspace', {})
+        self.workspace = self.policy.pop('workspace', None)
+        self.profile_sandbox = None
         self.thread = self.pending = self.main = self.parent = None
         self.sides = set()
         self.peers = set()
@@ -260,14 +261,28 @@ class Display:
                 target.close()
             writer.close()
 
-    def verify_policy(self, result):
+    def verify_policy(self, result, expected=None):
+        expected = self.policy if expected is None else expected
+        if 'approvalPolicy' in expected and result['approvalPolicy'] != expected['approvalPolicy']:
+            raise ValueError
+        if 'permissions' in expected:
+            # Named profiles can express more than the legacy sandbox modes.
+            profile = result.get('activePermissionProfile')
+            if profile is not None:
+                if profile['id'] != expected['permissions']:
+                    raise ValueError
+            elif (expected.get('permissions') == self.policy.get('permissions')
+                  and result['sandbox'] != self.profile_sandbox):
+                raise ValueError
+            return
+        if 'sandbox' not in expected:
+            return
         sandbox = result['sandbox']
-        if (sandbox['type'] != SANDBOX[self.policy['sandbox']]
-                or result['approvalPolicy'] != self.policy['approvalPolicy']):
+        if sandbox['type'] != SANDBOX[expected['sandbox']]:
             raise ValueError
         if sandbox['type'] == 'readOnly' and sandbox.get('networkAccess', False) is not False:
             raise ValueError
-        if sandbox['type'] == 'workspaceWrite':
+        if sandbox['type'] == 'workspaceWrite' and self.workspace is not None:
             for key in ('networkAccess', 'excludeTmpdirEnvVar', 'excludeSlashTmp'):
                 if sandbox.get(key, False) is not self.workspace.get(key, False):
                     raise ValueError
@@ -291,18 +306,14 @@ class Display:
             self.select()
             if self.pending is not None:
                 raise ValueError
-            self.pending = packet['id'], side
-            if self.policy:
-                changed = False
-                for key, expected in self.policy.items():
-                    if params.get(key) is None:
-                        params[key] = expected
-                        changed = True
-                    elif params[key] != expected:
-                        raise ValueError
-                if changed:
-                    packet['params'] = params
-                    return frame(json.dumps(packet, ensure_ascii=False).encode())
+            # /permissions can select a named profile instead of a sandbox.
+            # Never mix launch defaults into an explicit terminal request.
+            choice = {key: params[key] for key in ('permissions', 'sandbox', 'approvalPolicy')
+                      if params.get(key) is not None}
+            self.pending = packet['id'], side, choice
+            if self.policy and not choice:
+                packet['params'] = dict(params, **self.policy)
+                return frame(json.dumps(packet, ensure_ascii=False).encode())
         elif outgoing and method == 'thread/unsubscribe':
             thread = packet['params']['threadId']
             if thread in self.sides:
@@ -315,13 +326,23 @@ class Display:
             elif thread == self.thread:
                 self.select()
         elif not outgoing and method is None and self.pending and packet.get('id') == self.pending[0]:
-            _, side = self.pending
+            _, side, choice = self.pending
             self.pending = None
             if 'result' in packet:
                 result = packet['result']
                 thread = result['thread']['id']
                 if self.policy:
-                    self.verify_policy(result)
+                    self.verify_policy(result, choice or self.policy)
+                    # Commit only successful choices on the main display.
+                    if choice and not side:
+                        if 'permissions' in choice:
+                            self.policy.pop('sandbox', None)
+                            self.profile_sandbox = result['sandbox']
+                        elif 'sandbox' in choice:
+                            self.policy.pop('permissions', None)
+                            if choice['sandbox'] == 'workspace-write' and self.workspace is None:
+                                self.workspace = result['sandbox']
+                        self.policy.update(choice)
                 if side:
                     self.sides.add(thread)
                 else:

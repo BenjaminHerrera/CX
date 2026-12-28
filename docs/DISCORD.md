@@ -214,7 +214,9 @@ While joined, Discord shows prompts from the computer, replies and progress.
 Computer work is silent except for questions and approvals. Replies to your
 Discord messages keep their usual notifications. Answer on either device.
 The first answer counts and closes the request. Answer secret questions only
-on the computer. **Stop** interrupts just the running turn.
+on the computer. **Stop** interrupts just the running turn. Use `/permissions`
+in the terminal to change permissions. Codex keeps your choice when you
+start, resume or fork a conversation there.
 
 CX checks that exactly one terminal displays this conversation with the same
 project and account. Switching conversations in Codex ends the link. While
