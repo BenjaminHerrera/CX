@@ -1179,6 +1179,43 @@ class Menu(Case):
         self.assertTrue(all(c not in self.discord.channels for c in channels))
         self.assertNotIn('Child workflow', self.discord.texts(board))
 
+    async def test_archive_before_gateway_resume(self):
+        await self.archive_during_reconnect(resume=True)
+
+    async def test_archive_before_new_session_reads_messages(self):
+        await self.archive_during_reconnect(resume=False)
+
+    async def archive_during_reconnect(self, resume):
+        bot, rows, channels = await self.computer_channels()
+        proceed = asyncio.Event()
+        original = bot.gateway.connect if resume else bot.missed
+
+        async def delayed(*args):
+            await proceed.wait()
+            return await original(*args)
+
+        if resume:
+            bot.gateway.connect = delayed
+        else:
+            bot.gateway.session = None
+            bot.missed = delayed
+        self.discord.drop()
+        if resume:
+            await self.until(lambda: not bot.gateway.connected)
+        else:
+            await self.until(lambda: bot.gateway.connected and not bot.caught_up)
+        for channel in channels:
+            self.discord.write(channel, 'during the outage')
+        for row in rows:
+            await bot.history('archive', agent=row['agent'], id=row['id'])
+        await bot.refresh()  # REST still works.
+        self.assertTrue(all(c in self.discord.channels for c in channels))
+        proceed.set()
+        await self.until(lambda: all('Echo: during the outage' in self.discord.texts(c) for c in channels))
+        bot.tasks.append(asyncio.create_task(bot.look_loop()))
+        await self.until(lambda: not bot.store.state['channels'])
+        self.assertCountEqual([p['id'] for p in self.lines('prompts')], [self.ONE, self.TWO])
+
     async def test_archive_during_downtime_and_retry_after_refusal(self):
         bot, rows, channels = await self.computer_channels()
         await self.end(bot)

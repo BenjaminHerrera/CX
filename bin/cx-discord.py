@@ -522,7 +522,7 @@ async def serve(where, data_home, running):
     store, client = Store(where['root']), rest(token)
     bot = Bot(CX, data_home, client, config, store, known_secrets=known_secrets(data_home, token), log=log, cdn=os.environ.get('CX_DISCORD_CDN'))
     bot.outdated = lambda: installed() != running
-    gateway = Gateway(token, client, bot.event, log)
+    gateway = bot.gateway = Gateway(token, client, bot.event, log)
     bot.show_presence = gateway.show_presence
     ending = asyncio.Event()
     loop = asyncio.get_running_loop()

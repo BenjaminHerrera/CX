@@ -391,7 +391,8 @@ follow the [recovery commands](WORKFLOWS.md#clean-up) on the computer in the
 order shown. The bot removes associated channels and workflow cards even for
 deletions started in Sessions or with a command. The bot waits for replies,
 queued messages and open questions to finish, then checks again. It catches
-up after a restart or when Discord access returns. Hiding a conversation,
+up after a restart or when Discord access returns. If the connection drops,
+the bot waits for missed messages before removing a channel. Hiding a conversation,
 changing filters or losing access to history never requests deletion.
 For older deletions without a receipt, the bot checks the full history
 and the exact ID more than once before removing a channel.

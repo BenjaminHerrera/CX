@@ -1281,6 +1281,7 @@ class Bot:
         self.history_lock, self.setup_lock = asyncio.Lock(), asyncio.Lock()
         self.jobs = set()
         self.ready, self.recovered = asyncio.Event(), asyncio.Event()
+        self.gateway = None
         self.trouble = ''
         self.closing, self.starting = False, None
         self.open_lock, self.board_lock = asyncio.Lock(), asyncio.Lock()
@@ -3157,6 +3158,10 @@ class Bot:
         return tuple(markers), frozenset(self.store.root.glob('deleted-*'))
 
     def occupied(self, channel):
+        # REST may still work while owner messages await gateway replay or a
+        # new session's history read. Keep the channel until both are safe.
+        if not self.gateway or not self.gateway.connected or not self.caught_up:
+            return True
         record = self.store.state['channels'].get(channel)
         if not record or record.get('pending') or record.get('copies') or record.get('recover'):
             return True
