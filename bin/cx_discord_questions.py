@@ -92,6 +92,10 @@ def read_state(root):
         return state
 
 
+class Busy(TimeoutError):
+    """The state lock was unavailable before any update began."""
+
+
 @contextlib.contextmanager
 def update(root, timeout=.04):
     """Serialize brief state changes only. Never hold the lock while waiting for a user."""
@@ -104,7 +108,7 @@ def update(root, timeout=.04):
                 break
             except BlockingIOError:
                 if time.monotonic() >= deadline:
-                    raise TimeoutError('Busy Claude state')
+                    raise Busy('Busy Claude state')
                 time.sleep(.005)
         try:
             state = read_state(root)

@@ -1946,6 +1946,35 @@ class Handover(Case):
         self.assertEqual(term.prompts, ['first', 'second'])
         self.assertEqual(term.draft, draft)
 
+    async def test_open_claude_busy_before_enter(self):
+        await self.shared_claude()
+        term = self.term
+        for draft, text in [('', 'first'), ('keep me', 'second')]:
+            term.draft = draft
+            await self.send(text)
+            term.tick()
+            if draft:
+                term.tick()
+            self.assertEqual(term.draft, text)
+            directory = os.open(self.plugin, os.O_DIRECTORY)
+            try:
+                fcntl.flock(directory, fcntl.LOCK_EX)
+                term.tick()
+                self.assertTrue(term.delivery.hold(b' too'))
+                await asyncio.sleep(.18)
+                term.tick()
+                self.assertEqual((term.draft, term.stashed), (text, draft))
+            finally:
+                os.close(directory)
+            term.tick()
+            term.tick()
+            self.assertEqual(term.draft, draft + ' too')
+            self.assertFalse(term.stashed)
+            term.hook('Stop')
+            await self.quiet(self.bot, self.channel)
+        self.assertEqual(term.prompts, ['first', 'second'])
+        self.assertEqual(term.writes.count(b'\r'), 2)
+
     async def test_open_claude_concurrent_hooks(self):
         await self.shared_claude()
         self.term.hook('UserPromptSubmit', prompt='parallel tools')

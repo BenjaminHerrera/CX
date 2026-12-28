@@ -136,6 +136,7 @@ class Delivery:
         # alike. Probe with stash only when the single slot is free.
         self.hint = draft if screen.cursor.x == 2 and not stashed else None
         self.stashed = bool(draft or stashed)
+        self.lock_deadline = None
         self.submitted = False
         self.pasted = 0
         path.unlink()  # Claim once, before the first byte.
@@ -183,8 +184,18 @@ class Delivery:
             self.pasted += 1
             bridge.deliver_terminal(self.owner, b'\x1b[200~' + part.encode() + b'\x1b[201~')
         else:
-            with plugin.update(self.root) as state:
-                self.checked(state)
-                state['submission'] = self.request['client']
+            try:
+                with plugin.update(self.root, timeout=0) as state:
+                    self.checked(state)
+                    state['submission'] = self.request['client']
+            except plugin.Busy:
+                # Keep holding keystrokes while the supervisor drains the PTY.
+                # Recheck the display and session on each poll before Enter.
+                if self.lock_deadline is None:
+                    self.lock_deadline = now + 1
+                if now >= self.lock_deadline:
+                    raise
+                self.due = now + .05
+                return
             self.submitted = now + 2
             bridge.deliver_terminal(self.owner, b'\r')
