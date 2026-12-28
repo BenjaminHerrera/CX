@@ -399,7 +399,7 @@ def read_terminal_rows(stream, agent, identity, start, end, stamp, append, floor
                     questions[str(block['id'])] = dict(position=position, items=block['input'].get('questions'))
             words = content if isinstance(content, str) else '\n\n'.join(
                 part['text'] for part in blocks if part.get('type') == 'text' and isinstance(part.get('text'), str))
-            words = re.sub(r'<system-reminder>[\s\S]*?</system-reminder>', '', words).strip()
+            words = text.unpaste(re.sub(r'<system-reminder>[\s\S]*?</system-reminder>', '', words)).strip()
             if re.match(r'<(?:command-|local-command|task-notification|bash-)', words) or words == '[Request interrupted by user]':
                 continue
         else:
@@ -658,18 +658,19 @@ class Talk:
             if buffered is not None:
                 buffered.append((kind, data))
             elif kind == 'exit':
-                await self._detached(driver)
+                await self._detached(driver, data.get('unsent', ()))
             else:
                 if kind in ('text', 'ask'):
                     data = dict(data, source=driver)
                 await self._emit(kind, data)
 
-        driver = sessions.OpenCodex(self.bot.cx, record['project'], record['account'], emit,
-                                    identity=record['id'], environment=self.bot.environment, log=self.bot.log)
+        factory, options = (sessions.OpenClaude, dict(home=self.bot.data_home)) if record['agent'] == 'claude' else (sessions.OpenCodex, {})
+        driver = factory(self.bot.cx, record['project'], record['account'], emit, identity=record['id'],
+                         environment=self.bot.environment, log=self.bot.log, **options)
         try:
             await driver.attach(container, lambda: sessions.locate(self.bot, self.channel, record))
         except (DriverError, OSError, TimeoutError, ValueError, TypeError, AttributeError, LookupError) as error:
-            self.bot.log(f'Could not join the Codex server ({type(error).__name__}). Using the normal handoff.')
+            self.bot.log(f'Could not join the terminal ({type(error).__name__}). Using the normal handoff.')
             return False
         self.driver, self.shared = driver, False
         record['participating'] = True
@@ -682,18 +683,25 @@ class Talk:
             await emit(kind, data)
         return True
 
-    async def _detached(self, driver):
+    async def _detached(self, driver, unsent):
         if self.driver is not driver:
             return
         self.driver = None
         if self.channel not in self.bot.store.state['channels']:
             return
         self.record.pop('participating', None)
-        sent = [key for key, entry in self.pending.items() if entry['state'] == 'sent']
+        sent, withdrawn = [], 0
+        for key, entry in list(self.pending.items()):
+            if entry['state'] == 'sent':
+                self.pending.pop(key)
+                if entry.get('client') in unsent:
+                    withdrawn += 1
+                else:
+                    sent.append(entry['at'])
         if sent:
-            self.record['unknown'] = min(self.pending.pop(key)['at'] for key in sent)
+            self.record['unknown'] = min(sent)
         self.bot.store.save()
-        await self._emit('detached', dict(unknown=bool(sent), closed=driver.closing))
+        await self._emit('detached', dict(unknown=bool(sent), closed=driver.closing, withdrawn=withdrawn))
 
     async def ensure(self):
         async with self.opening:
@@ -1048,7 +1056,7 @@ class Talk:
                 return
             self.settle(identity)
             if isinstance(error, RpcRefused):
-                await self.say('⚠️ Codex refused the message. It was not sent.')
+                await self.say('⚠️ ' + str(error) if record['agent'] == 'claude' else '⚠️ Codex refused the message. It was not sent.')
             else:
                 await self.say('⚠️ Delivery is unknown. CX will not send this message again.\n' + text.escape(redact(str(error), self.bot.secrets))[:900])
 
@@ -1217,10 +1225,14 @@ class Talk:
         if kind == 'scratch-warning':
             await self.say('⚠️ Scratch restore failed. Some /tmp files may be missing.')
             return
+        if kind == 'waiting':
+            await self.say('💻 Your message is waiting. Close any dialog or finish the second draft on the computer. CX will keep your stashed draft.', silent=True)
+            return
+        assistant = 'Claude Code' if self.record['agent'] == 'claude' else 'Codex'
         if kind == 'joined':
             driver = data['driver']
             if self.driver is driver:
-                words = '💻 **Joined the open Codex session.** You can keep using both devices.'
+                words = f'💻 **Joined the open {assistant} session.** You can keep using both devices.'
                 buttons = [row(button('Take over', 'phone:' + driver.token))]
                 old = self.record.get('computer')
                 card = old and await self.bot.edit(self.channel, old['message'], words, buttons, forever=True)
@@ -1235,14 +1247,20 @@ class Talk:
             for key in ('status', 'joined'):
                 message = self.record.pop(key, None)
                 if message:
-                    await self.bot.edit(self.channel, message, '💻 Left the open Codex session.', [], forever=True)
+                    await self.bot.edit(self.channel, message, f'💻 Left the open {assistant} session.', [], forever=True)
             self.bot.store.save()
+            if data.get('withdrawn'):
+                await self.say(f"⚠️ Messages not sent before disconnecting: {data['withdrawn']}. "
+                               "Your next message will try to rejoin.")
             if data['unknown']:
-                await self.say('⚠️ Delivery is unknown. Check the conversation. CX will not repeat your message.')
+                warning = '⚠️ Delivery is unknown. Check the conversation. CX will not repeat your message.'
+                if self.record['agent'] == 'claude':
+                    warning += ' The Discord text may still be in the terminal input and your draft may still be stashed. Check both before pressing Enter.'
+                await self.say(warning)
                 self.record.pop('unknown', None)
                 self.bot.store.save()
             elif not data['closed']:
-                self.bot.log('Left the Codex session. The display changed or the connection ended.')
+                self.bot.log(f'Left the {assistant} session. The display changed or the connection ended.')
         elif kind == 'prompt':
             await self._flush(silent=True)
             if not data['mine']:
@@ -1883,9 +1901,9 @@ class Bot:
         # A terminal can resume a different conversation after launch. Keep
         # conservative launch matches for fallback, but never end a terminal
         # that is known to have switched away from this conversation.
-        if record['agent'] == 'codex':
-            running = [item for item in found if item['running'] and item['agent'] == 'codex']
-            for item, identity in await sessions.displays(running):
+        if record['agent'] in ('codex', 'claude'):
+            running = [item for item in found if item['running'] and item['agent'] == record['agent']]
+            for item, identity in await sessions.displays(running, self.data_home):
                 item['display'] = identity
                 if identity == record['id'] and item not in surely:
                     surely.append(item)
@@ -2103,7 +2121,8 @@ class Bot:
                     self.log('ended an assistant that a previous run left behind')
                 left.pop('process', None)
                 if left.get('joined'):
-                    await self.edit(channel, left.pop('joined'), '💻 Left the open Codex session.', [])
+                    assistant = 'Claude Code' if record['agent'] == 'claude' else 'Codex'
+                    await self.edit(channel, left.pop('joined'), f'💻 Left the open {assistant} session.', [])
                 if left.get('status'):
                     notice = '💻 Check progress on the computer.' if left.get('participating') else '⚠️ Interrupted by a restart of the bot'
                     await self.edit(channel, left['status'], notice, [])
@@ -2667,8 +2686,11 @@ class Bot:
         for item in rows:
             key = cls.saved_key(record, item)
             match = next((i for i, old in remaining.items() if old[0] and old[0] == key[0]), None)
-            if match is None and record['agent'] == 'codex':
+            if match is None:
                 for i, old in remaining.items():
+                    # Claude hooks carry text but no transcript UUID.
+                    if record['agent'] == 'claude' and old[0] is not None:
+                        continue
                     if old[1] != key[1]:
                         continue
                     if len(old) == 2 and i < live_start:

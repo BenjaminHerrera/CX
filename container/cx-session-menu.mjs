@@ -230,7 +230,9 @@ function spoken(content) {
 export function claudeMessage(entry,id) {
   if(!['user','assistant'].includes(entry?.type)||entry.isMeta||entry.isSidechain||entry.isCompactSummary)return null;
   if(entry.sessionId&&entry.sessionId.toLowerCase()!==id)return null;
-  const text=spoken(entry.message?.content).replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g,'').trim();
+  const text=spoken(entry.message?.content).replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g,'')
+    // Claude Code marks a collapsed paste with a tag.
+    .replace(/\n*<pasted_content id="([^"<>]{1,64})">\n([\s\S]*?)\n<\/pasted_content id="\1">\n*/g,'\n$2\n').trim();
   if(!text||/^<(?:command-|local-command|task-notification|bash-)/.test(text)||text==='[Request interrupted by user]')return null;
   return {id:String(entry.uuid??''),role:entry.type,text,at:Date.parse(entry.timestamp)/1000||0};
 }

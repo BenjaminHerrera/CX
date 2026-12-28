@@ -426,6 +426,27 @@ The terminal owns its lock, container and resources. The bot closes only its
 pipe, leaves delivery receipts for history comparison and never replays an
 uncertain send. With no verified match, the usual takeover checks apply.
 
+**Sharing an open Claude Code terminal.** The same launch note, unique
+display check and Discord controls apply. The launcher mounts one private
+`/cx-questions` plugin for this terminal. With joining enabled, SessionStart
+establishes a new display generation and SessionEnd invalidates it. No
+successful startup hook means no join. The plugin keeps bounded events and
+outstanding permissions in a private file. A short lease limits event collection
+to the attached bot. A PermissionRequest hook waits outside the file lock.
+The next tool or turn event from that assistant closes a request answered on
+the computer. A Discord decision addresses a single open request.
+
+Only the host can write a delivery request. The PTY supervisor checks the
+display generation and composer, claims the request once and holds keyboard
+input through draft stashing, bracketed pastes and Enter. It rechecks the
+display between stages. If a redraw, state read or lock is late, the supervisor
+repeats only the checks. All stages share a ten-second limit from the first
+keystroke. The bot allows five more seconds for confirmation. Each image gets a private temporary file in the plugin
+mount. UserPromptSubmit identifies the submission, and the bot removes the
+files on receipt or disconnect. A missing confirmation never triggers replay.
+Stop addresses the active turn by ID and sends Escape. The launcher removes
+the plugin directory on exit.
+
 **Phone-only conversations.** An open conversation runs in one container that the normal
 launcher starts, with the same mounts, account, limits and permissions as in a
 terminal. Claude runs with stream-json, Codex with its app server. The container
@@ -513,7 +534,7 @@ those pages, to skip copies when checking saved history.
 A full page of mirrored messages can still have deferred records before it,
 so saved history remains accessible through **Load earlier**. On exit or
 takeover, saved history fills gaps using message IDs and, for generated Codex
-IDs, one matching text fingerprint per delivered message. When a saved page
+IDs or Claude hooks without IDs, one matching text fingerprint per delivered message. When a saved page
 has earlier history, the bot matches live receipts in file order. It keeps
 skipped receipts for **Load earlier** so an older copy cannot hide a repeated
 prompt at the end of the page. When comparing

@@ -212,11 +212,19 @@ container, with the project that you chose.
 
 ## 👀 Follow Work from the Computer
 
-**Join an open Codex session.** After `cx discord setup`, open a new CX terminal
-and write in its conversation channel. A message or image starts a turn or joins
-the running one. You can keep typing on the computer. Your draft, background
-work, temporary files and SSH connection stay there. A **Joined** message offers
+**Join an open Codex or Claude Code session.** After `cx discord setup`, open a new CX terminal
+and write in its conversation channel. Codex takes messages and images even
+during a turn. Claude Code waits until the turn finishes. You can keep typing
+on the computer. Your draft, background work, temporary files and SSH connection
+stay there. A **Joined** message offers
 **Take over** if you want to switch to phone-only use.
+
+For Claude Code, CX puts your draft aside before pasting and submitting your
+message. Claude restores the draft automatically. A grey prompt suggestion
+in an empty input is replaced by the message. If you have already stashed
+a draft, leave the input empty. With both a stash and a second draft, Discord
+explains the delay and waits. Close any open dialog to continue. Send ordinary
+text or images. CX rejects commands such as `/clear`, `!pwd` and `exit`.
 
 While joined, Discord shows prompts from the computer, replies and progress.
 Computer work is silent except for questions and approvals. Replies to your
@@ -227,10 +235,14 @@ in the terminal to change permissions. Codex keeps your choice when you
 start, resume or fork a conversation there.
 
 CX checks that exactly one terminal displays this conversation with the same
-project and account. Switching conversations in Codex ends the link. While
-a `/side` conversation is open, CX pauses joining. Close it before sending the
+project and account. Switching conversations ends the link, including Claude
+Code’s `/clear` and `/resume`. While a Codex `/side` conversation is open, CX
+pauses joining. Close it before sending the
 next message to the main conversation. Closing the terminal leaves the next
-message to the normal handoff checks below.
+message to the normal handoff checks below. If the link to Claude Code
+expires, Discord reports messages that never reached the terminal. Your
+next message tries to rejoin. Check the conversation before resending
+anything marked as unknown.
 Use `cx discord join` to see the setting, `cx discord join off` to disable it or
 `cx discord join on` to restore the default. The change applies to new terminals
 and the next message. Reopen the terminal after enabling it.
@@ -252,12 +264,13 @@ writing, with sharing off or when joining is unavailable.
 After `cx discord setup`, new Claude Code terminals load a session-only plugin,
 even if you start the bot later. It reports questions as Claude asks them,
 even if Claude saves them only with your answer.
-It leaves your settings and hooks in place and cannot answer or approve a call.
+It leaves your settings, hooks and other plugins in place. Only a joined channel
+can send your answer or one-time approval.
 CX removes the private question text after the answer or terminal exit. If your
 organization disables hooks, CX can alert only when the question reaches history
 while it is still open.
 
-Following a conversation never types into the terminal. After a restart of the bot or
+Following without joining never types into the terminal. After a restart of the bot or
 an outage of Discord, the messages that you missed follow in the same channel. If CX
 is not sure about a message, it waits until the terminal closes and then adds it from
 the saved history.

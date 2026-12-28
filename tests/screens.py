@@ -140,6 +140,12 @@ class ScreenTests(unittest.TestCase):
         self.assertEqual(screen.buffer[1][0].fg, '0c2238')
         self.assert_bar(screen, 'CODEX', 'blue')
 
+    def test_text_after_a_character_without_width_stays(self):
+        pane = Pane(60, 5, lambda *args: None)
+        pane.feed('done ❤️ and more\r\n👨‍👩‍👧 family\r\n1️⃣ first e\u0301nd'.encode())
+        lines = [line.rstrip() for line in pane.screen.display]
+        self.assertEqual(lines[:3], ['done ❤ and more', '👨👩👧 family', '1 first \xe9nd'])
+
     def test_unsupported_controls_do_not_print_literal_suffixes(self):
         self.display.select(self.local, 'CODEX')
         for packet in (b'before', b'\x1b[4:', b'3munderlined', b'\x1b[24m',

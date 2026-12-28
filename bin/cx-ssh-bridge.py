@@ -24,6 +24,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from cx_screen import SessionDisplay
+from cx_discord_terminal import Delivery
 from cx_agent import ssh_overrides
 from cx_handoff import APPROVAL_WARNING, UnsupportedApproval, terminal_launch, ConversationFile, save
 from cx_sessions import SessionMenu
@@ -359,6 +360,7 @@ class Bridge:
         self.assistant_label = os.environ.get('CX_AGENT', 'codex').upper()
         if os.environ.get('CX_ACCOUNT'):
             self.assistant_label += ' / ' + os.environ['CX_ACCOUNT']
+        self.delivery = Delivery()
         self.terminal = TerminalIO(self.deliver_terminal)
         self.menu = SessionMenu(self) if os.environ.get('CX_SESSION_MENU') == '1' else None
         self.offer_sessions = bool(self.menu and host and os.environ.get('CX_SSH_START_SESSIONS') == '1')
@@ -1330,6 +1332,7 @@ class Bridge:
 
     def loop(self):
         while self.running:
+            self.delivery.poll(self)
             self.poll_return()
             if self.handoff_warning:
                 self.notice(self.handoff_warning)
@@ -1345,7 +1348,9 @@ class Bridge:
             if self.resize_pending:
                 self.resize()
             self.terminal.display.paint()
-            readers = [0, self.server] + list(self.clients)
+            readers = [self.server] + list(self.clients)
+            if len(self.delivery.held) < 65536:
+                readers.insert(0, 0)
             assistants = [self.local]+(self.menu.background_items() if self.menu else [])
             readers += [item[0] for item in [self.remote]+assistants if item]
             readable, _, _ = select.select(readers, [], [], .05)
@@ -1362,7 +1367,8 @@ class Bridge:
                     data = os.read(0, 4096)
                     if not data:
                         return
-                    self.keyboard(data)
+                    if not self.delivery.hold(data):
+                        self.keyboard(data)
                 elif source is self.server:
                     client, _ = self.server.accept()
                     client.settimeout(.5)
