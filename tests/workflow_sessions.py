@@ -1899,6 +1899,55 @@ fs.rmSync = (file, ...args) => {
             self.remove()
         self.assertFalse(self.deleted)
 
+    def test_unrelated_startup_waits_in_preview_and_confirmed_removal(self):
+        self.workflow()
+        directory = self.home/'history/codex/cx-workflow-owned'
+        marker = directory/(A+'.starting')
+        other = '44444444-4444-4444-8444-444444444444'
+        def finish(delay):
+            self.assertFalse(self.deleted)
+            marker.unlink()
+        with patch.object(self.delete, 'marked', return_value=False), patch.object(self.delete, 'time') as clock:
+            clock.monotonic.return_value = 0
+            clock.sleep.side_effect = finish
+            marker.write_text(json.dumps(dict(workflowId=other)))
+            plan = self.request()
+            self.assertEqual(clock.sleep.call_count, 1)
+            marker.write_text(json.dumps(dict(workflowId=other)))
+            self.delete.handle(self.home, self.env, dict(id=A, agent='codex', op='remove', plan=plan), True)
+            self.assertEqual(clock.sleep.call_count, 2)
+        self.assertEqual(self.deleted, [C, A])
+
+    def test_unrelated_startup_rechecks_new_claims_before_removal(self):
+        self.workflow()
+        plan = self.request()
+        directory = self.home/'history/codex/cx-workflow-owned'
+        marker = directory/(A+'.starting')
+        other = '44444444-4444-4444-8444-444444444444'
+        marker.write_text(json.dumps(dict(workflowId=other)))
+        def finish(delay):
+            (directory/(A+'.json')).write_text(json.dumps(dict(agent='codex', id=A, workflowId=other)))
+            marker.unlink()
+        with patch.object(self.delete, 'marked', return_value=False), patch.object(self.delete, 'time') as clock:
+            clock.monotonic.return_value = 0
+            clock.sleep.side_effect = finish
+            with self.assertRaisesRegex(ValueError, 'ownership mismatch'):
+                self.delete.handle(self.home, self.env, dict(id=A, agent='codex', op='remove', plan=plan), True)
+        self.assertFalse(self.deleted)
+
+    def test_unrelated_startup_timeout_names_workflow_and_preserves_selection(self):
+        root = self.workflow()
+        marker = self.home/'history/codex/cx-workflow-owned'/(A+'.starting')
+        other = '44444444-4444-4444-8444-444444444444'
+        marker.write_text(json.dumps(dict(workflowId=other)))
+        with patch.object(self.delete, 'marked', return_value=False), patch.object(self.delete, 'time') as clock:
+            clock.monotonic.side_effect = [0, 14, 15]
+            with self.assertRaisesRegex(ValueError, other+' is starting.*Try again'):
+                self.request()
+            clock.sleep.assert_called_once()
+        self.assertTrue(root.exists() and marker.exists())
+        self.assertFalse(self.deleted)
+
     def test_retry_after_process_death_during_claim_release(self):
         import signal
         self.workflow()

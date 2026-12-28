@@ -141,6 +141,10 @@ listed workflows to end them directly, even after a restart. If you keep any
 work, nothing is deleted and the workflows stay ended. Check GitHub for pending
 merges or uncertain writes. CX never repeats them.
 
+If another workflow is starting a conversation, CX waits up to 15 seconds
+when previewing or confirming deletion. If startup takes longer, CX names
+the workflow. Try again after it finishes starting the conversation.
+
 If Docker or Git stops responding, check Docker and inspect the repository.
 CX removes leftover Git locks for the ended workflow’s own worktree and branch
 when you delete it. If CX names a shared lock such as `packed-refs.lock` or

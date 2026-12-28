@@ -907,20 +907,48 @@ def check_gate(directory, *, recover=False):
                 gate.unlink()
 
 
+def wait_for_starts(directory, selected):
+    # A startup may publish new claims. Rescan the directory after each wait
+    # before collecting any claims for release.
+    deadline = time.monotonic()+15
+    while True:
+        files = children(directory)
+        starts = {}
+        for file in files:
+            if file.suffix != '.starting':
+                continue
+            identity(file.stem)
+            try:
+                claim = record(file)
+            except (FileNotFoundError, ValueError):
+                if exists(file):
+                    raise
+                # The marker disappeared during the read. Refresh the claims.
+                require(time.monotonic() < deadline, 'Workflow ownership changed. Try again.')
+                break
+            owner = identity(claim['workflowId'])
+            if owner not in selected:
+                require(time.monotonic() < deadline,
+                        f'Workflow {owner} is starting a conversation. Try again in a moment.')
+                time.sleep(.1)
+                break
+            starts[file] = claim
+        else:
+            check_gate(directory)
+            return files, starts
+
+
 def claim_files(history, agent, selected, conversations):
     directory = history/'cx-workflow-owned'
     if exists(directory):
         require(directory.is_dir() and not directory.stat().st_mode & 0o077, 'Unsafe workflow ownership directory')
-    check_gate(directory)
-    for file in children(directory):
+    files, starts = wait_for_starts(directory, selected)
+    for file in files:
         if file.suffix not in ('.starting', '.json'):
             continue
-        claim = record(file)
+        claim = starts[file] if file in starts else record(file)
         owner = identity(claim['workflowId'])
-        if file.suffix == '.starting':
-            identity(file.stem)
-            require(owner in selected, 'A workflow is starting. Wait for it to finish or reconcile ownership.')
-        else:
+        if file.suffix == '.json':
             key = agent, identity(file.stem)
             if key not in conversations and owner not in selected:
                 continue
