@@ -438,6 +438,7 @@ class Gateway:
                 elif op == 7:
                     raise Closed(4000)
                 elif op == 9:
+                    self.connected = False
                     if not packet.get('d'):
                         self.session = None
                     await asyncio.sleep(random.uniform(1, 5))
@@ -457,11 +458,12 @@ class Gateway:
         if name == 'READY':
             self.session, self.resume_url = data['session_id'], data['resume_gateway_url']
         if name in ('READY', 'RESUMED'):
-            self.connected, self.backoff = True, 1.0
             self.log('connected' if name == 'READY' else 'connection resumed')
             with contextlib.suppress(OSError):  # It may have changed in the meantime.
                 await self.socket.send(dict(op=3, d=self.presence))
         await self.on_event(name, data)
+        if name in ('READY', 'RESUMED'):
+            self.connected, self.backoff = True, 1.0
         # Advance only after the handler accepted the event, so that a resume
         # replays an event that was interrupted.
         if packet.get('s') is not None:

@@ -1283,6 +1283,27 @@ class RemovalTests(unittest.TestCase):
         self.assertFalse(self.deleted)
         self.assertTrue((root/'worktree/new-file').exists())
 
+    def test_discord_receipts_cover_the_full_selection_from_menu_and_command(self):
+        discord = self.home/'discord'
+        discord.mkdir(mode=0o700)
+        (discord/'state.json').write_text('{}')
+        for agent in ('claude', 'codex'):
+            self.workflow(agent=agent)
+            if agent == 'claude':
+                self.remove(A, agent)
+            else:
+                self.db[A] = [B]
+                self.history.add((agent, B))
+                self.delete.handle(self.home, self.env, dict(id=A, agent=agent, yes=True, discard=[]), False)
+            expected = {'deleted-workflow-'+B, 'deleted-'+agent+'-'+A, 'deleted-'+agent+'-'+C}
+            if agent == 'codex':
+                expected.add('deleted-codex-'+B)
+            receipts = list(discord.glob('deleted-*'))
+            self.assertEqual({file.name for file in receipts}, expected)
+            for file in receipts:
+                self.assertFalse(file.stat().st_mode & 0o077)
+                file.unlink()
+
     def test_discord_preview_never_bypasses_locks_during_removal(self):
         self.workflow()
         active = self.delete.ConversationFile(self.home, 'codex', A)

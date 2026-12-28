@@ -534,7 +534,7 @@ async def serve(where, data_home, running):
     store, client = Store(where['root']), rest(token)
     bot = Bot(CX, data_home, client, config, store, known_secrets=known_secrets(data_home, token), log=log, cdn=os.environ.get('CX_DISCORD_CDN'))
     bot.outdated = lambda: installed() != running
-    gateway = Gateway(token, client, bot.event, log)
+    gateway = bot.gateway = Gateway(token, client, bot.event, log)
     bot.show_presence = gateway.show_presence
     ending = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -559,6 +559,13 @@ async def serve(where, data_home, running):
                         await bot.remove_channel(channel)
                 bot.spawn(bot.refresh())
                 answer = dict(ok=True)
+            elif op == 'idle':
+                channel = bot.channel_of(request)
+                if bot.caught_up and channel and not bot.occupied(channel):
+                    talk = bot.talks.get(channel)
+                    if talk and request.get('close'):
+                        await talk.close(only_idle=True)
+                    answer = dict(ok=not bot.occupied(channel))
             elif op == 'release':
                 details = {}
                 ok = await bot.release(str(request.get('agent')), str(request.get('id')), details)
@@ -764,6 +771,13 @@ def logs(where, arguments, data_home):
     return 0
 
 
+def idle(where, arguments, data_home):
+    # Deletion may close an idle driver. Terminal release can also stop background jobs.
+    agent, identity, action = arguments
+    state = call(where, 'idle', agent=agent, id=identity, close=action == 'close')
+    return 0 if state and state.get('ok') else 1
+
+
 def release(where, arguments, data_home):
     """Used by the launcher before a terminal opens a conversation."""
     # Check in this helper so scanning history cannot block the SSH event loop.
@@ -797,7 +811,7 @@ def main(arguments):
         raise Problem('Run this through: cx discord')
     where = paths(data_home)
     simple = dict(join=join, setup=setup, add=add, remove=remove, projects=projects, appearance=appearance)
-    service = dict(install_check=install_check, run=run, start=start, stop=stop, status=status, enable=enable, disable=disable, logs=logs, release=release)
+    service = dict(install_check=install_check, run=run, start=start, stop=stop, status=status, enable=enable, disable=disable, logs=logs, release=release, idle=idle)
     if command in simple:
         simple[command](where, rest_arguments)
         return 0
