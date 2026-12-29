@@ -66,7 +66,7 @@ async function main(){
    assert.equal(reg(f).target.url,'unix://'+socket);
    assert.equal(reg(f).target.originTurnId,f.origin);
    fs.unlinkSync(socket);
-   await assert.rejects(parent.run(f.state.id,f.api),/ENOENT/);
+   await assert.rejects(parent.run(f.state.id,f.api),/server is not available\. Register again/);
    assert.equal(f.queue().length,0);
   }finally{await f.close();}
  });
