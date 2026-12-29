@@ -425,7 +425,8 @@ These limits are fixed:
 | Brief | 32 KiB |
 | Instruction files | 32 KiB each |
 | Local check output / GitHub response | 256 KiB each |
-| Output stream of a CLI turn | 2 MiB |
+| One event of a CLI turn, such as the output of one command | 16 MiB |
+| Messages that CX keeps from a CLI turn | 2 MiB |
 | One GitHub request | 30 seconds |
 | GitHub refresh while waiting | 2 minutes, or at once after an event |
 | Events | 4,096 in total, 256 pending, 8 MiB file |

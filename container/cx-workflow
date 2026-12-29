@@ -16,6 +16,8 @@ const nativeBatch=require('./cx-workflow-native-batch.cjs');
 const LIMIT = 256 * 1024;
 // Native JSON includes tool events as well as the final answer; keep a separate hard wire bound.
 const NATIVE_STREAM_LIMIT = 2 * 1024 * 1024;
+// One event can carry the full output of a command or an image.
+const NATIVE_EVENT_LIMIT = 16 * 1024 * 1024;
 const preset = require('./cx-workflow-issue.cjs');
 const terminal = new Set(['completed', 'cancelled', 'failed', 'blocked', 'needs-recovery']);
 const usage = `Usage: cx-workflow issue NN [--repo OWNER/REPO] [--project DIR] [--dry-run] [--restart] [--approve-sensitive-path PATH] --authorize [--background]
@@ -827,13 +829,14 @@ function recordGroup(state,pid,check=false) {
   const identity=pid&&parentDelivery.processIdentity(pid);
   state.active.group=identity&&check?{...identity,check}:identity;
 }
-async function execute(argv, {cwd, githubRead = false, input = '', signal, timeout = 300000, timeoutMessage = 'Action runtime limit reached', onSpawn, onStdout, onInput, workflowId, check = false, binary = false, outputLimit = LIMIT} = {}) {
+async function execute(argv, {cwd, githubRead = false, input = '', signal, timeout = 300000, timeoutMessage = 'Action runtime limit reached', onSpawn, onEvent, onInput, workflowId, check = false, binary = false, outputLimit = LIMIT} = {}) {
   if(!Number.isSafeInteger(outputLimit)||outputLimit<1||outputLimit>NATIVE_STREAM_LIMIT)throw Error('Output limit must be bounded at 2 MiB or less');
   const interrupted = () => Object.assign(Error('Action interrupted; reconcile before recovery'), {githubRead});
   if(signal?.aborted)throw interrupted();
   return new Promise((resolve,reject)=>{
     const child = spawn(argv[0], argv.slice(1), {cwd, env:actionEnvironment(workflowId, check), detached:true, stdio:['pipe','pipe','pipe']});
     let out = binary ? [] : '', size = 0, failure, killTimer, terminatingAt;
+    let line = [], lineSize = 0;
     const terminate = () => {
       if(terminatingAt)return;
       terminatingAt=Date.now();
@@ -843,12 +846,34 @@ async function execute(argv, {cwd, githubRead = false, input = '', signal, timeo
     const timer=setTimeout(()=>{failure=Object.assign(Error(timeoutMessage),{timedOut:true});terminate();},timeout);
     const abort=()=>{failure ||= interrupted();terminate();};
     signal?.addEventListener('abort',abort,{once:true});if(signal?.aborted)abort();
-    if(onInput || check)child.stdout.setEncoding('utf8');
+    // Read a native event stream line by line and keep only the lines that
+    // onEvent asks for. The length of a turn then needs no limit of its own.
+    const keep=text=>{
+      size+=Buffer.byteLength(text)+1;
+      if(size>outputLimit)throw Object.assign(Error('Action output limit reached ('+outputLimit+' bytes)'),{code:'ENOBUFS'});
+      out+=text+'\n';
+    };
+    const events=chunk=>{
+      for(let start=0;start<chunk.length;){
+        const end=chunk.indexOf(10,start),part=chunk.subarray(start,end<0?chunk.length:end);
+        lineSize+=part.length;
+        if(lineSize>NATIVE_EVENT_LIMIT)throw Object.assign(Error('One event of the assistant is larger than '+NATIVE_EVENT_LIMIT/1024/1024+' MiB, for example the output of a single command. Ask in the brief to write long output to a file'),{code:'ENOBUFS'});
+        line.push(part);
+        if(end<0)return;
+        const text=Buffer.concat(line,lineSize).toString();line=[];lineSize=0;start=end+1;
+        if(text&&onEvent(text))keep(text);
+      }
+    };
+    if((onInput || check)&&!onEvent)child.stdout.setEncoding('utf8');
     if(check)child.stderr.setEncoding('utf8');
     for(const stream of [child.stdout,child.stderr])stream.on('data',chunk=>{
+      if(onEvent){
+        if(stream===child.stdout&&!failure)try{events(chunk);}catch(error){failure=error;terminate();}
+        return;
+      }
       size+=typeof chunk==='string'?Buffer.byteLength(chunk):chunk.length;
       if(size>outputLimit){failure=Error('Action output limit reached ('+outputLimit+' bytes)');failure.code='ENOBUFS';terminate();}
-      else if(stream===child.stdout||check){try{if(!failure)onStdout?.(chunk.toString());if(binary)out.push(chunk);else out+=chunk;}catch(error){failure=error;terminate();}}
+      else if(stream===child.stdout||check){if(binary)out.push(chunk);else out+=chunk;}
       // Never persist raw stderr/tool transcripts or credential-bearing errors.
     });
     try{onSpawn?.(child.pid,terminate);}catch{failure=Error('Cannot persist action identity');terminate();}
@@ -869,6 +894,8 @@ async function execute(argv, {cwd, githubRead = false, input = '', signal, timeo
       }catch(error){failure=Object.assign(error,{unreconciledGroup:true});}
       clearTimeout(killTimer);signal?.removeEventListener('abort',abort);
       if(check && failure)failure.checkOutput=out;
+      // A last line without its line break is kept for the final evaluation.
+      if(lineSize&&!failure)try{keep(Buffer.concat(line,lineSize).toString());}catch(error){failure=error;}
       failure?reject(failure):resolve({code,out:binary?Buffer.concat(out):out});
     });
   });
@@ -1115,7 +1142,7 @@ async function nativeTurn(state, role, context, signal, usage) {
   const batchMembers=new Map(),batchResults=new Map();let batchPending=Promise.resolve(),observeBatch;
   let stopWatch,cutoff=false;
   const showOutput=nativeOutput(state,participant,role==='dispatcher');
-  let stream='',observed=null,spawnFile,spawnConfig,spawnChild,claudeProtocol,childTimer,claudeToolResult,claudeResult,claudePollError,claudeFail;
+  let observed=null,spawnFile,spawnConfig,spawnChild,claudeProtocol,childTimer,claudeToolResult,claudeResult,claudePollError,claudeFail;
   const observe=id=>{
     if(!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(id||''))throw Error('Native session identity unavailable');
     if(expected&&id!==expected)throw Error('Native session identity changed');
@@ -1198,11 +1225,9 @@ async function nativeTurn(state, role, context, signal, usage) {
         };
         stopWatch=followupWatch(spawnFile,()=>state.active.nativeSpawn.parentCompleted,childrenDone,()=>{cutoff=true;terminate();});
       }
-      recordGroup(state,pid);if(spawnConfig){spawnConfig.launcher=state.active.group;if(!spawnConfig.launcher)throw Error('Native launch identity unavailable');atomic(spawnFile,spawnConfig);}save(state);},onStdout:chunk=>{
-      if(claudePollError)throw claudePollError;
-      if(claudeProtocol){claudeProtocol.feed(chunk);return;}
-      if(cli!=='codex')return;stream+=chunk;
-      while(stream.includes('\n')){const end=stream.indexOf('\n'),line=stream.slice(0,end);stream=stream.slice(end+1);if(!line)continue;
+      recordGroup(state,pid);if(spawnConfig){spawnConfig.launcher=state.active.group;if(!spawnConfig.launcher)throw Error('Native launch identity unavailable');atomic(spawnFile,spawnConfig);}save(state);},...(cli==='codex'||claudeProtocol)&&{onEvent:line=>{
+        if(claudePollError)throw claudePollError;
+        if(claudeProtocol){claudeProtocol.feed(line+'\n');return false;}
         let event;try{event=JSON.parse(line);}catch{throw Error('Invalid native session event');}
         showOutput(event);
         if(event.type==='turn.completed') Object.assign(usage,event.usage);
@@ -1210,7 +1235,7 @@ async function nativeTurn(state, role, context, signal, usage) {
         if(role==='dispatcher'&&event.type==='item.completed'&&event.item?.type==='collab_tool_call'){
           const item=event.item;if(item.sender_thread_id!==state.coordinator)throw Error('Native dispatch sender changed');
           if(item.tool==='spawn_agent'){
-            if(spawnConfig.batch){if(item.status!=='completed'||item.receiver_thread_ids?.length!==1||!nativeSpawn.UUID.test(item.receiver_thread_ids[0]))throw Error('Concurrent native creation unverified');const child=item.receiver_thread_ids[0];batchPending=batchPending.then(()=>nativeBatch.start(spawnConfig,spawnFile,child)).then(()=>observeBatch()).catch(error=>{claudePollError ||= error;claudeFail?.(error);});continue;}
+            if(spawnConfig.batch){if(item.status!=='completed'||item.receiver_thread_ids?.length!==1||!nativeSpawn.UUID.test(item.receiver_thread_ids[0]))throw Error('Concurrent native creation unverified');const child=item.receiver_thread_ids[0];batchPending=batchPending.then(()=>nativeBatch.start(spawnConfig,spawnFile,child)).then(()=>observeBatch()).catch(error=>{claudePollError ||= error;claudeFail?.(error);});return false;}
             const intent=nativeSpawn.recordIntent(spawnFile);if(spawnChild||item.status!=='completed'||item.receiver_thread_ids?.length!==1||!nativeSpawn.UUID.test(item.receiver_thread_ids[0])||item.receiver_thread_ids[0]===state.coordinator)throw Error('Native child creation unverified');
             spawnChild={agent:cli,id:item.receiver_thread_ids[0],role:'implementer',status:'running',actionId:state.active.id};
             if(state.sessions.some(row=>row.id===spawnChild.id))throw Error('Native child reused a workflow context');if(state.sessions.length>=1024)throw Error('Workflow participant limit reached');
@@ -1221,8 +1246,10 @@ async function nativeTurn(state, role, context, signal, usage) {
           }else if(!['list_agents','close_agent'].includes(item.tool))throw Error('Unapproved native child follow-up');
         }
         if(role==='dispatcher'&&event.type==='turn.completed'){state.active.nativeSpawn.parentCompleted=true;save(state);}
-      }
-    }});
+        // Command output only passes through. The evaluation below needs these.
+        return ['thread.started','turn.failed','error'].includes(event.type)||
+          event.type==='item.completed'&&event.item?.type==='agent_message';
+    }}});
     stopWatch?.();
     await batchPending;if(claudePollError)throw claudePollError;
     const limit=nativeFailure(cli,response.out,claudeResult);if(limit)throw limit;
