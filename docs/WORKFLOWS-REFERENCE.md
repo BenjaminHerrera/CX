@@ -870,7 +870,9 @@ batch has one receiver, which sends combined reports. Use the batch ID with
 - `parent status ID` shows the state. `parent stop ID` ends only the delivery.
   After an interruption, use `parent recover ID --reconciled`, then
   `parent run ID`.
-- A revised brief ends the registration.
+- After a revised brief, the notices go on by themselves, including those that
+  were still waiting. A changed account, conversation or server ends the
+  delivery. CX then names what changed and the next command.
 
 ### Codex Delivery
 

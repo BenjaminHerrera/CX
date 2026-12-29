@@ -774,8 +774,10 @@ exact parent UUID, separate from native participant ownership. A bounded read-on
 observer uses paginated turn/item metadata; only native `codex queue` sends a
 1000-byte notice. Durable send intent precedes dispatch, and exact full-body first
 user input in a distinct completed turn establishes receipt. Unknown sends never
-replay. Selected context and alias/canonical socket metadata bind the target;
-neither a replacement history server nor newest-session discovery is allowed.
+replay. Selected context and alias/canonical socket metadata bind the target.
+A registration follows owner-authorized brief revisions, because a notice never
+grants authority. Neither a replacement history server nor newest-session
+discovery is allowed.
 The authoritative parent notice ledger is separate from bounded UI history/read
 state and the active workflow JSON. The program receiver waits without model
 polling/default expiry, but remains tied to its own CX process/container lifetime.
