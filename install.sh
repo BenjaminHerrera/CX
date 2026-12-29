@@ -85,9 +85,27 @@ done
 install -m 0644 "$package_root/scripts/cx-interactive-hook.sh" "$staging/bin/cx-interactive-hook.sh"
 install -m 0644 "$package_root/scripts/import-sessions.mjs" "$staging/bin/cx-import-sessions.mjs"
 # Keep the user's configuration separate from replaceable program files.
-if [[ ! -e "$install_root/config/config.toml" ]]; then
-    install -m 0644 "$package_root/config/config.toml" "$install_root/config/config.toml"
+# One that CX shipped and nobody changed follows the update. The sums are those of 2.3.0 to 2.6.3.
+config="$install_root/config/config.toml"
+config_sum() { sha256sum -- "$1" 2>/dev/null | cut -c1-64; }
+shipped="$(cat "$install_root/config/.shipped" 2>/dev/null || true)
+ac620e841070caaeea540068e01bb5fdb957d1104c9812cf5d7a3cd64a7a8dd9
+4e07fb3fed696cd44393dd44e71b6069aadfff36b91c0e01af0b700a8509507a
+4e9b01123118be50065f9bf467bfad4889828047718464bfcc1a47eb7c095426
+069a3f32cd18be162aa6efac40d7cf3d28e4dd570d99d29e85fdfbef8d5db12c"
+new_config="$(config_sum "$package_root/config/config.toml")"
+if [[ ! -e "$config" ]]; then
+    install -m 0644 "$package_root/config/config.toml" "$config"
+elif [[ -f "$config" && ! -L "$config" && "$(config_sum "$config")" != "$new_config" ]]; then
+    if [[ -n "$new_config" ]] && grep -Fxq -- "$(config_sum "$config")" <<<"$shipped"; then
+        cp -p -- "$config" "$config.previous"
+        install -m 0644 "$package_root/config/config.toml" "$config"
+        printf 'Updated the unchanged Codex configuration. The previous one is in %s\n' "$config.previous"
+    else
+        printf 'Kept your own %s. This version has new instructions for Codex: compare it with %s\n' "$config" "$package_root/config/config.toml"
+    fi
 fi
+[[ -z "$new_config" ]] || printf '%s\n' "$new_config" >"$install_root/config/.shipped"
 ln -s ../config "$staging/config"
 printf '%s\n' "$(cat "$package_root/VERSION")" > "$staging/.cx-managed"
 if [[ -d "$program" ]]; then

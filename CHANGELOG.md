@@ -34,6 +34,8 @@
 
 ### 🔄 Changed
 
+- **An unchanged Codex configuration follows an update.** The installer replaces
+  `config.toml` if it is still the one that CX shipped, and keeps yours if you changed it.
 - **Limits show what is left,** not what is used. The ⚠️ appears with 25% or less left.
 - **Notices from before a revised brief say that they are outdated,** so that an assistant
   does not act on them.

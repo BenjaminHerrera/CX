@@ -791,7 +791,7 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
     except FileNotFoundError:
         store = os.environ.get('CX_WORKFLOW_HOST_STORE')
         if operation in ('status', 'events') and store and (Path(store)/'workflows'/'batches'/workflow).is_dir():
-            snapshot = batch_snapshot(store, workflow)
+            snapshot = batch_report(store, workflow)
             if operation == 'events':
                 sys.stdout.write(read_regular(Path(store)/'workflows'/'batches'/workflow/'events.jsonl', 16*1024*1024))
             else:
@@ -1255,6 +1255,12 @@ def batch_snapshot(store, identity, isolated=None):
     return snapshot
 
 
+def batch_report(store, identity):
+    """The snapshot for scripts. It names the issues that cannot be read and still shows the others."""
+    isolated = {}
+    return dict(batch_snapshot(store, identity, isolated), unreadable=isolated)
+
+
 def batch_lines(snapshot):
     def metrics(row):
         return ' '.join(key+'='+('?' if row[key] is None else str(row[key]))
@@ -1285,12 +1291,10 @@ def view(operation, store, all_projects, as_json, identity, batch=''):
 
     def render():
         if batch:
-            isolated = {} if as_json == 'true' else None
-            snapshot = batch_snapshot(store, batch_identity(store, batch), isolated)
             if as_json == 'true':
-                snapshot['unreadable'] = isolated
-                print(json.dumps(snapshot))
+                print(json.dumps(batch_report(store, batch_identity(store, batch))))
                 return
+            snapshot = batch_snapshot(store, batch_identity(store, batch))
             lines = batch_lines(snapshot)
             if live:
                 width, height = os.get_terminal_size()
