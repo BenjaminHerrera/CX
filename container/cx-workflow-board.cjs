@@ -6,6 +6,8 @@ const {createHash} = require('node:crypto');
 // Names are compared as plain words: "📋 Backlog" is "backlog", and "Won't do" is "wont do".
 const plain = name => String(name || '').normalize('NFKC').replace(/['’]/g,'').replace(/[^\p{L}\p{N}]+/gu,' ').trim().toLowerCase();
 const SKIP = /\b(?:backlog|ice ?box|later|someday|on hold|parked|ideas?|wont|not planned|not now|duplicates?|triage|blocked|blocking|waiting|needs (?:input|info|information|decision|discussion))\b/;
+// Somebody already works on these. "Not started" and "Ready for development" are free.
+const TAKEN = /\b(?:in progress|doing|in development|wip|reviews?|reviewing|testing|in test|qa)\b/;
 const DONE = /^(?:done|completed?|closed|released|shipped|cancell?ed|archived?)\b/;
 const COLUMNS = {
   working: ['in progress', 'doing', 'in development', 'working', 'active', 'started'],
@@ -59,7 +61,7 @@ async function readBoard(execute, {owner, number}, repository) {
     after = project.items.pageInfo.endCursor;
   }
   if (project.closed) throw Error('The project board ' + owner + '/' + number + ' is closed');
-  return {id:project.id, title:String(project.title || '').slice(0,200), field:project.field?.id || null, options:project.field?.options || [], cards};
+  return {key:(owner + '/' + number).toLowerCase(), id:project.id, title:String(project.title || '').slice(0,200), field:project.field?.id || null, options:project.field?.options || [], cards};
 }
 
 // Whether CX may take a card from this column. Ideas, parked, blocked and finished work are left
@@ -67,7 +69,7 @@ async function readBoard(execute, {owner, number}, repository) {
 function allowed(column, columns) {
   const name = plain(column);
   if (columns) return columns.some(other => plain(other) === name);
-  return !name || !SKIP.test(name) && !DONE.test(name) && ![...COLUMNS.working, ...COLUMNS.review].includes(name);
+  return !name || ![SKIP, TAKEN, DONE].some(pattern => pattern.test(name)) && !COLUMNS.working.includes(name);
 }
 const eligible = (card, columns) => card.open && !card.archived && allowed(card.column, columns);
 

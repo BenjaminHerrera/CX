@@ -1348,7 +1348,7 @@ def batch_snapshot(store, identity, isolated=None):
     snapshot = dict(id=identity, status=display_text(batch['status'], 32), saved=display_text(batch['status'], 32), alive=scheduler_alive(store, identity),
                     issues=rows, totals=totals(rows), cli=(batch.get('identity') or {}).get('platform'), account=(batch.get('identity') or {}).get('account'))
     if isinstance(batch.get('board'), dict):
-        snapshot['board'] = dict(ref=display_text(batch['board'].get('ref') or '', 200), title=display_text(batch['board'].get('title') or '', 200),
+        snapshot['board'] = dict(ref=display_text(batch['board'].get('ref') or '', 200), key=display_text(batch['board'].get('key') or '', 200) or None, title=display_text(batch['board'].get('title') or '', 200),
                                  error=display_text(batch['board'].get('error') or '', 240) or None,
                                  taken=[display_text(name, 60) for name in batch['board'].get('taken') or []][:20],
                                  left={display_text(name, 60): numbers[:50] for name, numbers in list((batch['board'].get('left') or {}).items())[:20]})

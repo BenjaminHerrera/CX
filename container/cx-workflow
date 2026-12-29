@@ -2852,7 +2852,7 @@ async function dispatchSequential(batch, saveBatch, stopping, more) {
   saveBatch(batch);
   // Each issue gets one turn. An earlier one gets another after its answer.
   const tried = new Set();
-  const open = row => row.outcome === 'pending' && !row.parked ||
+  const open = row => row.outcome === 'pending' && !row.parked && !row.dependencies.some(n => batch.plan.find(other => other.issue === n).outcome === 'announcing') ||
     (!tried.has(row) && ['running', 'needs-recovery', 'interrupted'].includes(row.outcome));
   for (let row; (row = batch.plan.find(open)) || await more?.();) {
     if (stopping()) return;
@@ -2913,8 +2913,12 @@ function batchSource(batch, dir, {backend, saveBatch, note, wake, stopping = () 
           row.error = 'GitHub has not confirmed a comment yet: ' + reason;
           row.tries = (row.tries || 0) + 1;
           comment = now() + Math.min(5000 * 2 ** row.tries, 300000);
-          saveBatch(batch);
-          break;
+          if (row.tries < 6 || !error.unconfirmed) { saveBatch(batch); break; }
+          // GitHub answers and still does not have it, after minutes. It is not written again, and the issue starts without it.
+          batch.github.writes.push({...batch.github.intent, outcome:'unknown'});
+          batch.github.intent = null;
+          delete row.error;
+          comment = 0;
         }
         // Refused for good. If something is wrong with the issue, its start says so.
       }
@@ -2966,8 +2970,9 @@ function batchSource(batch, dir, {backend, saveBatch, note, wake, stopping = () 
     for (const row of batch.plan) {
       let status = null;
       if (row.outcome === 'running') try { status = JSON.parse(fs.readFileSync(path.join(location(row.workflowId),'state.json'),'utf8')).status; } catch { continue; }
+      // Without a merge, the pull request is still open for the owner.
       const stage = row.outcome === 'running' ? (status === 'waiting' ? 'review' : 'working') :
-        ['merged','completed'].includes(row.outcome) ? 'done' : ['blocked','needs-recovery','failed'].includes(row.outcome) ? 'blocked' : null;
+        row.outcome === 'completed' && row.stopAt && row.stopAt !== 'merge' ? 'review' : ['merged','completed'].includes(row.outcome) ? 'done' : ['blocked','needs-recovery','failed'].includes(row.outcome) ? 'blocked' : null;
       if (stage) found.set(row.issue, stage);
     }
     return found;
@@ -3000,14 +3005,15 @@ function batchSource(batch, dir, {backend, saveBatch, note, wake, stopping = () 
     try {
       const board = await boards.readBoard(gh, boards.parseBoard(batch.board.ref, repository), repository);
       added += follow(board);
-      added += await add(boards.wanted(board, batch.board.columns));
+      added += await add(boards.wanted(board, batch.board.columns).filter(number => !batch.board.without?.includes(number)));
+      batch.board.key = board.key;
       moving = true;
       // Each stage moves a card once. Afterwards it stays where the owner puts it.
       const moved = batch.board.moved ||= {};
       const changed = new Map([...stage].filter(([number, value]) => board.cards.has(number) && moved[number] !== value));
       if (changed.size && !stop()) {
         const cards = await boards.moveCards(gh, board, changed);
-        for (const [number, value] of changed) moved[number] = value;
+        for (const [number, value] of changed) if (boards.columnFor(board, value)) moved[number] = value;
         if (cards.length) note('cards-moved', {cards});
         saveBatch(batch);
       }
@@ -3105,8 +3111,8 @@ async function issueBatch(args, restart) {
       const {repository} = githubTransport(args => git(project,args),undefined,true);
       const board = await boards.readBoard((argv, given) => execute(['env','GH_PROMPT_DISABLED=1','GH_HOST=github.com',...argv],
         {...given, workflowId:undefined, cwd:project}), boards.parseBoard(options.board.ref,repository), repository);
-      Object.assign(options.board, {title:board.title}, boards.overview(board,options.board.columns));
-      options.issues = [...options.issues, ...boards.wanted(board,options.board.columns).filter(n => !listed.has(n))].slice(0,100);
+      Object.assign(options.board, {title:board.title, key:board.key}, boards.overview(board,options.board.columns));
+      options.issues = [...options.issues, ...boards.wanted(board,options.board.columns).filter(n => !listed.has(n) && !options.board.without?.includes(n))].slice(0,100);
       if (!options.issues.length) throw Error('The board '+JSON.stringify(board.title)+' has no open issue of '+repository+' to work on. '+
         (Object.keys(options.board.left).length ? 'Open cards are in '+Object.entries(options.board.left).map(([name,numbers]) => name+' ('+numbers.length+')').join(', ')+'. Use --board-status to take them' : 'Its columns have no open cards'));
     }
@@ -3269,14 +3275,15 @@ async function issueBatch(args, restart) {
       batch.status = 'running';
       saveBatch(batch);
     }
+    if (batch.status === 'posting' && batch.supervised && !batch.dryRun) {
+      // In a queue that nobody watches, one comment must not stop the others. The source writes them one by one.
+      for (const row of batch.plan) if (row.outcome === 'pending' && !row.workflowId) row.outcome = 'announcing';
+      batch.status = 'planned';
+      saveBatch(batch);
+    }
     if (batch.status === 'posting') {
       for (const row of batch.plan) {
-        try { await backend.postDispatchPlan(batch, row.issue, preset.batchComment(batch, row)); }
-        catch (error) {
-          // In a long queue, one issue that GitHub refuses must not stop the others. Its start gives the reason.
-          if (!batch.supervised || batch.github.intent) throw error;
-          console.error('Issue #'+row.issue+': '+redact(error.message));
-        }
+        await backend.postDispatchPlan(batch, row.issue, preset.batchComment(batch, row));
       }
       batch.status = 'planned';
       saveBatch(batch);

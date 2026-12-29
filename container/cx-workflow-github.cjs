@@ -576,7 +576,7 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
         Buffer.byteLength(body) > 4096 || redact(body) !== body)
       throw Error('Invalid public dispatch plan');
     if (g.intent && !await reconcileIntent(state))
-      throw Error('Unconfirmed dispatch plan comment, reconcile before continuing');
+      throw Object.assign(Error('Unconfirmed dispatch plan comment, reconcile before continuing'), {unconfirmed:true});
     const previous = g.writes.find(w => w.payload.issue === issue);
     if (previous) {
       if (previous.outcome === 'confirmed' && previous.payload.hash === hash) return;

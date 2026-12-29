@@ -23,7 +23,7 @@ function parseIssue(args, batch = false) {
     options[name] = {type: 'boolean'};
   options['approve-sensitive-path'] = {type:'string', multiple:true};
   options.check = {type: 'string', multiple: true};
-  if (batch) { options['ignore-overlap'] = {type:'boolean'}; options.parallel = {type: 'boolean'}; options.max = {type: 'string'}; options.budget = {type: 'string'}; options.exclusive = {type: 'string'}; options.board = {type: 'string'}; options['board-status'] = {type: 'string'}; options.supervised = {type: 'boolean'}; }
+  if (batch) { options['ignore-overlap'] = {type:'boolean'}; options.parallel = {type: 'boolean'}; options.max = {type: 'string'}; options.budget = {type: 'string'}; options.exclusive = {type: 'string'}; options.board = {type: 'string'}; options.without = {type: 'string'}; options['board-status'] = {type: 'string'}; options.supervised = {type: 'boolean'}; }
   const {values: v, positionals, tokens} = parseArgs({args, options, allowPositionals: true, tokens: true});
   if (!v.authorize) throw Error('Issue preset requires --authorize');
   const approvedSensitivePaths = v['approve-sensitive-path'];
@@ -42,6 +42,7 @@ function parseIssue(args, batch = false) {
         positionals.some(n => !/^[1-9]\d*$/.test(n) || !Number.isSafeInteger(+n)))
       throw Error('Provide 1–100 distinct issue numbers');
     if (v['board-status'] !== undefined && (!v.board || !v['board-status'].trim())) throw Error('Use --board-status with --board');
+    if (v.without !== undefined && (!v.board || !/^[1-9]\d*(?:,[1-9]\d*){0,499}$/.test(v.without))) throw Error('Use --without N,N with --board');
     const exclusive = v.exclusive === undefined ? [] : v.exclusive.split(',').map(Number);
     if (exclusive.some(n => !Number.isSafeInteger(n) || n < 1 || !v.board && !positionals.includes(String(n))) || v.exclusive !== undefined && (!v.parallel || exclusive.length < 2))
       throw Error('Use --exclusive N,N with at least two issues of a --parallel batch');
@@ -54,10 +55,10 @@ function parseIssue(args, batch = false) {
     if (v['parent-target'] !== undefined && (!v['parent-target'] || v['parent-current']) ||
         (v['parent-target'] || v['parent-current']) && !v.background)
       throw Error('Choose one batch parent target with --background');
-    const shared = tokens.filter(t => t.kind === 'option' && !['parallel','ignore-overlap','max','budget','exclusive','board','board-status','supervised','background','parent-target','parent-current'].includes(t.name))
+    const shared = tokens.filter(t => t.kind === 'option' && !['parallel','ignore-overlap','max','budget','exclusive','board','board-status','without','supervised','background','parent-target','parent-current'].includes(t.name))
       .map(t => t.rawName + (t.value === undefined ? '' : '=' + t.value));
     return {ignoreOverlap:!!v['ignore-overlap'], ...(exclusive.length && {exclusive}), ...(v.supervised && {supervised:true}),
-      ...(v.board && {board:{ref:v.board, ...(v['board-status'] && {columns:v['board-status'].split(',').map(name => name.trim()).filter(Boolean)})}}), parentTarget:v['parent-target'], parentCurrent:v['parent-current'], issues: positionals.map(Number), shared, parallel: !!v.parallel, max: v.max && Number(v.max), budget: v.budget && Number(v.budget),
+      ...(v.board && {board:{ref:v.board, ...(v.without && {without:v.without.split(',').map(Number)}), ...(v['board-status'] && {columns:v['board-status'].split(',').map(name => name.trim()).filter(Boolean)})}}), parentTarget:v['parent-target'], parentCurrent:v['parent-current'], issues: positionals.map(Number), shared, parallel: !!v.parallel, max: v.max && Number(v.max), budget: v.budget && Number(v.budget),
       background: !!v.background, dryRun: !!v['dry-run']};
   }
   const match = /^(?:(?:https:\/\/github\.com\/)?([\w.-]+\/[\w.-]+)(?:\/issues\/|#)|#?)([1-9]\d*)$/.exec(positionals[0]);
@@ -691,7 +692,7 @@ async function schedule(batch, {limit = batch.max, save, launch, stopping, overl
     ['pending', 'running', 'needs-recovery', 'interrupted'].includes(row.outcome)));
   const active = new Map();
   const waiting = n => pending.has(rows.get(n)) || active.has(rows.get(n)) ||
-    rows.get(n).outcome === 'needs-recovery';
+    ['needs-recovery', 'announcing'].includes(rows.get(n).outcome);
   batch.status = 'running';
   save(batch);
   try {

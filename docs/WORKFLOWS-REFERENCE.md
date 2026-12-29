@@ -779,7 +779,9 @@ new batch. Put other options of `cx workflows issues` after `--`, for example
 
 **From a session,** use `cx-workflow supervise` with the same options. The project and the
 account are those of the session, and it sees only queues of its project. The workers of a
-batch cannot use these commands. You get a notice about each queue that a session starts. The queue keeps the
+batch cannot use these commands. You get a notice about each queue that a session starts.
+A project can have several queues. A second one for the same board is refused, and a board
+leaves out issues that another queue has. The queue keeps the
 settings of the start, such as `CX_GH_TOKEN_FILE` and `CX_IMAGE`.
 
 One process per computer looks after all queues. It starts when needed and ends without

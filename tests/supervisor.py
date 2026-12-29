@@ -813,6 +813,46 @@ class Boards(Case):
             self.look()
         self.assertEqual(len(world.told), 1)
 
+    def test_the_board_is_read_while_an_issue_waits_for_the_owner(self):
+        for name, stop in (('question', lambda world: world.ask(1, 'May I change secrets.yaml?')), ('login', lambda world: world.interrupt(1, 'Login expired', escalation=dict(kind='auth'))),
+                           ('parked', lambda world: (world.pending(1, dependencies=[2]), world.pending(2, parked=True)))):
+            with self.subTest(name):
+                world = self.begin(1, 2)
+                world.batch['board'] = dict(ref='me/4', title='Plan')
+                world.done(2)
+                stop(world)
+                world.live(False, 'needs-recovery' if name == 'login' else 'finished')
+                self.look(30, 4)
+                self.assertGreaterEqual(self.did().count('issues'), 3)
+        # At the usage limit, a new start would only fail.
+        world = self.begin(1)
+        world.batch['board'] = dict(ref='me/4', title='Plan')
+        world.interrupt(1, 'limit', escalation=dict(kind='usage-limit'))
+        world.live(False, 'needs-recovery')
+        self.look(5, 6)
+        self.assertEqual(world.log, [])
+
+    def test_a_batch_that_ended_with_a_new_card(self):
+        for outcome in ('announcing', 'pending'):
+            world = self.begin(1, 2)
+            world.done(1)
+            world.pending(2, outcome)
+            world.live(False, 'finished')
+            self.look(1, 3)
+            self.assertEqual(self.did(), ['issues'], outcome)
+
+    def test_a_card_that_failed_between_two_looks(self):
+        world = self.begin(1, 2)
+        world.batch['board'] = dict(ref='me/4', title='Plan')
+        world.done(1)
+        world.set(2, 'cancelled', 'cancelled')
+        world.live(False, 'finished')
+        self.look(1, 2)
+        world.pending(2, 'failed', error='The issue was closed')
+        self.look(1, 5)
+        text, = self.texts('1 failed')
+        self.assertIn('#2: The issue was closed', text)
+
     def test_a_cancelled_board_ends(self):
         world = self.begin(1)
         world.batch['board'] = dict(ref='me/4', title='Plan')
@@ -893,6 +933,16 @@ class Alone(Case):
         self.assertEqual(supervisor.read_policy(None, 'assistant')['abandon'], True)
         file.write_text('questions = "owner"\n')  # The file has the last word.
         self.assertEqual(supervisor.read_policy(str(file), 'assistant')['questions'], 'owner')
+
+    def test_a_leftover_process_after_the_usage_limit(self):
+        world = self.begin(1)
+        world.interrupt(1, 'limit', escalation=dict(kind='usage-limit'))
+        world.live(True, 'waiting-limit')
+        real = world.cx
+        self.queue.cx = lambda *a, **o: (1, '', 'cx: Recorded worker group 7 is still alive; reconcile and use --stop-leftovers') if a[1] == 'recover' and '--stop-leftovers' not in a else real(*a, **o)
+        world.on['recover'] = world.work
+        self.look(5, 8)
+        self.assertEqual((world.log, len(world.told)), ([('recover', 1, '--stop-leftovers', '--continue')], 1))
 
     def test_an_account_that_never_recovers(self):
         world = self.begin(1)
@@ -989,7 +1039,7 @@ class Alone(Case):
         world.work(2)
         self.look(1, 5)
         self.assertEqual((len(self.texts('cannot use the project board')), len(self.texts('#66: Issue exceeds 100 comments'))), (1, 1))
-        self.assertEqual(self.report()['board'], dict(ref='me/4', title='Plan', error='The GitHub token cannot use project boards', taken=[], left={}))
+        self.assertEqual(self.report()['board'], dict(ref='me/4', title='Plan', key=None, error='The GitHub token cannot use project boards', taken=[], left={}))
         del world.batch['board']['error']
         world.live(True)
         self.look()
@@ -1151,13 +1201,18 @@ class Records(Case):
         self.store.write(f'{BATCH}.json', dict(record, active=False))
         cx('supervise', '--board', 'me/4', '--project', str(self.data), '--decide', '--from-session', '--authorize', '--', '--approve-sensitive-path', 'deploy/app.yaml')
         told, = self.store.read(f'{BATCH}.json')['incidents']
-        self.assertEqual(told['notice']['text'], f'A session of {os.path.basename(project)} has started a queue for the board me/4. An assistant decides ordinary questions. Approved in advance: deploy/app.yaml. '
+        self.assertEqual(told['notice']['text'], f'A session of {os.path.basename(project)} has started a queue for the board me/4. An assistant decides ordinary questions. Its options: --approve-sensitive-path deploy/app.yaml. '
                                                  f'To end it: cx workflows supervise {BATCH[:8]} --stop')
         # The same work is not started twice.
-        self.store.write(f'{BATCH}.json', dict(record, items={'40': dict(issue=40, state='working'), '41': dict(issue=41, state='done')}, board=dict(ref='me/4')))
-        for given, reason in ((('--board', 'me/4'), 'works on this board already'), (('40', '41'), 'has #40 already$')):
+        self.store.write(f'{BATCH}.json', dict(record, items={'40': dict(issue=40, state='working'), '41': dict(issue=41, state='done')}, board=dict(ref='me/4', key='me/4')))
+        for given, reason in ((('--board', 'https://github.com/users/Me/projects/4/views/2'), 'works on this board already'), (('40', '41'), 'has #40 already$')):
             with self.assertRaisesRegex(supervisor.Problem, reason):
                 cx('supervise', *given, '--project', str(self.data), '--authorize')
+        # Another board leaves out what this queue has.
+        calls.clear()
+        with self.assertRaisesRegex(supervisor.Problem, 'supervised already'):  # The stand-in always starts the same batch.
+            cx('supervise', '--board', 'me/5', '--project', str(self.data), '--authorize')
+        self.assertEqual(calls[0][calls[0].index('--without') + 1], '40')
         # Another project cannot see or change it.
         for arguments in (('supervision-status', BATCH, '--of-project', '/elsewhere'), ('supervision-events', BATCH, '--of-project', '/elsewhere'), ('supervise', BATCH, '--stop', '--project', '/elsewhere')):
             with self.assertRaisesRegex(supervisor.Problem, 'another project'):
@@ -1168,6 +1223,25 @@ class Records(Case):
             with self.subTest(arguments=arguments), self.assertRaisesRegex(supervisor.Problem, reason):
                 cx('supervise', *arguments)
         self.assertEqual((self.store.root.stat().st_mode & 0o777, {file.stat().st_mode & 0o777 for file in self.store.root.iterdir()}), (0o700, {0o600}))
+
+    def test_two_starts_at_the_same_time(self):
+        """The second one waits for the first, and then sees its queue."""
+        import threading
+        results, inside = [], []
+
+        def start(store, *_):
+            inside.append(1)
+            self.assertEqual(len(inside), 1)
+            time.sleep(.2)
+            inside.pop()
+            results.append(1)
+        with mock.patch.object(supervisor, 'supervise', start), contextlib.redirect_stderr(io.StringIO()):
+            threads = [threading.Thread(target=supervisor.main, args=(['supervise', str(self.data), 'cx', '--board', '4', '--project', project, '--authorize'],)) for project in ('/p', '/p/', '/x/../p')]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(10)
+        self.assertEqual(len(results), 3)
 
     def test_issues_are_added_to_a_queue(self):
         folder = self.data / 'environments' / 'demo' / 'workflows' / 'batches' / BATCH
@@ -1218,17 +1292,17 @@ class Records(Case):
 
     def test_a_thinker_reads_and_never_blocks(self):
         fake = self.data / 'cx'
-        fake.write_text(f'#!/bin/sh\necho "$CX_LOOK_ONLY $@" > "{self.data}/how"\nsleep .3\ncat\n')
+        fake.write_text(f'#!/bin/sh\necho "$CX_LOOK_ONLY$CX_ENV_SHARED_WRITE $@" > "{self.data}/how"\nsleep .3\ncat\n')
         fake.chmod(0o755)
         for cli, option in (('codex', '-'), ('claude', '--restricted --strict-mcp-config --permission-mode dontAsk --tools=Read,Grep,Glob --settings=\S+/cx-env/workflows\S+ -')):
             think = supervisor.Thinker(str(fake))
-            record = dict(cli=cli, account='work', project='/project')
+            record = dict(cli=cli, account='work', project='/project', settings=dict(CX_ENV_SHARED_WRITE='1'))
             self.assertEqual(think(record, 'k', 'Tabs?')['state'], 'asking')
             end = time.time() + 10
             while think(record, 'k', 'Tabs?')['state'] == 'asking' and time.time() < end:
                 time.sleep(.05)
             self.assertEqual(think(record, 'k', 'Tabs?'), dict(state='answered', text='Tabs?'))
-            self.assertRegex((self.data / 'how').read_text(), f'^1 --agent {cli} --account work /project exec {option}$')
+            self.assertRegex((self.data / 'how').read_text(), f'^10 --agent {cli} --account work /project exec {option}$')
 
     def test_a_hanging_command_is_ended_with_its_children(self):
         fake = self.data / 'cx'

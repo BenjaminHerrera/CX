@@ -37,7 +37,7 @@ PROBE = 300                  # How often Docker is asked about a single workflow
 HANGING = 1800               # One look that takes longer than this is reported in the status
 MOST_RECOVERIES = 5          # For one workflow, each after finished work
 IDLE = 900                   # How long issues may only wait for a place before the owner hears about it
-HELD = ('question', 'recovery', 'owner', 'run-limit', 'paused', 'unreadable', 'usage-limit')  # States in which others wait for an issue
+HELD = ('question', 'recovery', 'owner', 'run-limit', 'paused', 'parked', 'unreadable', 'usage-limit')  # States in which others wait for an issue
 MOST_ASKED = 5               # Decisions of an assistant for one workflow
 LIMIT_WAITS = (1800, 3600, 7200)  # When work that stopped at the usage limit of the account is tried again
 BOARD_LOOK = 1800            # How often the board of a finished queue is read
@@ -363,6 +363,7 @@ class Queue:
             if doing:
                 self.act(incident, doing['what'], doing['authority'], 'CX was stopped during this. The outcome is unknown', ok=None)
         self.handle_source()
+        self.look_at_board(items)
         if self.finished(items):
             return
         self.follow_up(items, now)
@@ -552,6 +553,26 @@ class Queue:
         if refused:
             self.incident('refused', 'queue', trigger, 'CX cannot take these issues: ' + '. '.join(f'#{number}: {reason}' for number, reason in list(refused.items())[:20]) + '. It looks at them again every hour.', owner=True)
 
+    def look_at_board(self, items):
+        """New cards can come at any time. A batch that has ended looks at the board when it is started, also while an issue waits for the owner."""
+        record = self.record
+        if not record.get('board') or record.get('alive') or record.get('batch') == 'cancelled':
+            record.pop('boardLook', None)
+            return
+        looked = record.setdefault('boardLook', self.now())
+        if self.now() - looked < BOARD_LOOK or any(item['state'] == 'usage-limit' and self.retries(item) for item in items):
+            return
+        record['boardLook'] = self.now()
+        try:
+            self.command('workflows', 'issues', '--resume', record['id'], '--project', record['project'], '--authorize', '--background', '--supervised')
+            record['lookFailed'] = 0
+            self.close('source', 'CX can look for new cards again')
+        except Problem as error:
+            self.store.event(record, 'error', error=words(error))
+            record['lookFailed'] = record.get('lookFailed', 0) + 1
+            if record['lookFailed'] > 1:
+                self.incident('source', 'queue', 'source', f'CX cannot look for new cards on the board: {words(error, 400)} It keeps trying every half hour.', owner=True)
+
     def go_on(self, item):
         if item['state'] == 'owner':
             return f'cx workflows status {item["id"]}'
@@ -691,22 +712,26 @@ class Queue:
         else:
             done.append(row['work'])
             incident['mark'] = row['progress']
-            # CX checks the processes, the worktree and GitHub itself, and refuses if anything is uncertain.
-            given_up = ['--abandon-native'] if '--abandon-native' in command else []
-            for options in (given_up, [*given_up, '--stop-leftovers']):
-                what = ' '.join(['recover', *options])
-                try:
-                    output = self.perform(incident, what, 'policy, recover', 'workflows', 'recover', item['id'], self.record['project'], '--reconciled',
-                                          *options, *(['--continue'] if self.record['kind'] == 'batch' else []))
-                except Problem as error:
-                    if '--stop-leftovers' not in options and policy['clean'] and '--stop-leftovers' in str(error):
-                        continue
-                    self.act(incident, what, 'policy, recover', error, ok=False)
-                    self.notify(incident, f'{incident["summary"]} CX could not recover it by itself: {words(error, 400)} Inspect it and run: {command}')
-                    return
-                if output is not None:
-                    self.act(incident, what, 'policy, recover', 'accepted')
-                return
+            error = self.recover(item, incident, 'recover', command)
+            if error:
+                self.notify(incident, f'{incident["summary"]} CX could not recover it by itself: {words(error, 400)} Inspect it and run: {command}')
+
+    def recover(self, item, incident, what, command):
+        """CX checks the processes, the worktree and GitHub itself, and refuses if anything is uncertain. Return the reason."""
+        given_up = ['--abandon-native'] if '--abandon-native' in command else []
+        for options in (given_up, [*given_up, '--stop-leftovers']):
+            label = ' '.join([what, *options])
+            try:
+                output = self.perform(incident, label, 'policy, recover', 'workflows', 'recover', item['id'], self.record['project'], '--reconciled',
+                                      *options, *(['--continue'] if self.record['kind'] == 'batch' else []))
+            except Problem as error:
+                if '--stop-leftovers' not in options and self.record['policy']['clean'] and '--stop-leftovers' in str(error):
+                    continue
+                self.act(incident, label, 'policy, recover', error, ok=False)
+                return error
+            if output is not None:
+                self.act(incident, label, 'policy, recover', 'accepted')
+            return None
 
     def handle_limit(self, item, now):
         """The account is at its usage limit. The work is kept, and tried again later without asking."""
@@ -730,16 +755,10 @@ class Queue:
         if now < limit['at'] or not incident['retries']:
             return
         limit.update(at=None, count=limit['count'] + 1)
-        try:
-            output = self.perform(incident, 'try again after the usage limit', 'policy, recover', 'workflows', 'recover', item['id'], self.record['project'], '--reconciled',
-                                  *(['--abandon-native'] if '--abandon-native' in command else []), *(['--continue'] if self.record['kind'] == 'batch' else []))
-        except Problem as error:
+        error = self.recover(item, incident, 'try again after the usage limit', command)
+        if error:
             incident['retries'] = False
-            self.act(incident, 'try again after the usage limit', 'policy, recover', error, ok=False)
             self.notify(incident, f'{incident["summary"]} CX could not continue it by itself: {words(error, 400)} Inspect it and run: {command}')
-            return
-        if output is not None:
-            self.act(incident, 'try again after the usage limit', 'policy, recover', 'accepted')
 
     def retries(self, item):
         """Whether CX itself continues an issue that stopped at the usage limit."""
@@ -763,7 +782,7 @@ class Queue:
         while size != len(held):
             size = len(held)
             held |= {item['issue'] for item in items if item['state'] == 'pending' and held & self.needs(item)}
-        ready = [item for item in items if item['state'] in ('stopped', 'queued', 'revised') or item['state'] == 'pending' and record['batch'] != 'finished' and item['issue'] not in held]
+        ready = [item for item in items if item['state'] in ('stopped', 'queued', 'revised') or item['state'] == 'pending' and item['issue'] not in held]
         if not ready:
             self.close('batch', 'No issue waits for the batch')
             return
@@ -853,23 +872,15 @@ class Queue:
         left = [self.left_out(item, items) if item['state'] == 'skipped' else f'{self.name(item)}: {item["reason"] or item["entry"]["reason"] or item["state"]}' for item in items if item['state'] not in ('done', 'parked')]
         # Without a board, nobody looks at them again.
         left += [] if board else [f'#{number} was not taken: {reason}' for number, reason in (self.record.get('refused') or {}).items()]
-        made = self.incident('finished', 'queue', 'finished', ('Everything on the board is done: ' if board else 'The queue has ended: ') + ', '.join(parts) + '.' + (' ' + '. '.join(left[:20]) + '.' if left else '')
+        # Something else than the last time is news, also if nobody saw the queue run in between.
+        trigger = digest(sorted((item['key'], item['state']) for item in items))
+        for incident in self.open('finished'):
+            if incident['trigger'] != trigger:
+                self.close('finished', 'The issues changed', incident)
+        made = self.incident('finished', 'queue', trigger, ('Everything on the board is done: ' if board else 'The queue has ended: ') + ', '.join(parts) + '.' + (' ' + '. '.join(left[:20]) + '.' if left else '')
                              + (' CX keeps looking for new cards.' if board else ''), owner=True)
         told = made['notice']['delivered']
         if board:
-            # New cards can come at any time. A finished batch looks at the board when it is started.
-            looked = self.record.setdefault('boardLook', self.now())
-            if self.now() - looked >= BOARD_LOOK:
-                self.record['boardLook'] = self.now()
-                try:
-                    self.command('workflows', 'issues', '--resume', self.record['id'], '--project', self.record['project'], '--authorize', '--background', '--supervised')
-                    self.record['lookFailed'] = 0
-                    self.close('source', 'CX can look for new cards again')
-                except Problem as error:
-                    self.store.event(self.record, 'error', error=words(error))
-                    self.record['lookFailed'] = self.record.get('lookFailed', 0) + 1
-                    if self.record['lookFailed'] > 1:
-                        self.incident('source', 'queue', 'source', f'CX cannot look for new cards on the board: {words(error, 400)} It keeps trying every half hour.', owner=True)
             return True
         if told or self.now() - made['opened'] > 7 * 86400:
             made.update(closed=self.now(), result='Told' if told else 'Not told. The Discord bot did not run for a week')
@@ -956,7 +967,7 @@ class Thinker:
 
     def run(self, cli, account, project, settings, key, text):
         try:
-            code, output, errors = runner(self.cx, settings, CX_LOOK_ONLY='1')('--agent', cli, '--account', account, project, 'exec', *self.OPTIONS[cli], '-', given=text, timeout=900)
+            code, output, errors = runner(self.cx, settings, CX_LOOK_ONLY='1', CX_ENV_SHARED_WRITE='0')('--agent', cli, '--account', account, project, 'exec', *self.OPTIONS[cli], '-', given=text, timeout=900)
             self.found[key] = dict(state='answered', text=output[-20000:]) if code == 0 and output.strip() else dict(state='failed', error=words((errors.strip() or 'no answer').split('\n')[-1]))
         except (OSError, subprocess.SubprocessError, ValueError) as error:
             self.found[key] = dict(state='failed', error=type(error).__name__)
@@ -1163,19 +1174,23 @@ def supervise(store, data_home, cx, arguments):
     if args.board or args.items and numbers:
         if not numbers:
             raise Problem('Give a board, issue numbers or both')
-        wanted = {int(item.lstrip('#')) for item in args.items}
+        wanted, busy, key = {int(item.lstrip('#')) for item in args.items}, set(), args.board and board_key(project, args.board)
         for other in store.queues().values():
             if other and other.get('active') and other['project'] == project:
                 name = other['id'][:8]
-                if args.board and other.get('board') and args.board.rstrip('/') in (other['board']['ref'].rstrip('/'), other.get('boardRef')):
+                if key and key == ((other.get('board') or {}).get('key') or other.get('boardKey')):
                     raise Problem(f'The queue {name} works on this board already. Add issues with: cx workflows supervise {name} --add NN')
-                twice = sorted(wanted & {entry.get('issue') for entry in (other.get('items') or {}).values() if entry.get('state') not in ('done', 'failed', 'cancelled')})
+                has = {entry.get('issue') for entry in other['items'].values() if entry.get('state') not in ('done', 'failed', 'cancelled')} if other.get('items') else set(other.get('wanted') or [])
+                twice = sorted(wanted & has)
                 if twice:
                     raise Problem(f'The queue {name} has ' + ', '.join(f'#{number}' for number in twice) + ' already')
+                busy |= has - {None}
         options = [item.lstrip('#') for item in args.items] + ['--parallel', '--max', str(args.max_active), '--supervised']
         for name in ('board', 'board_status', 'exclusive', 'cli', 'account'):
             if getattr(args, name):
                 options += ['--' + name.replace('_', '-'), getattr(args, name)]
+        if args.board and busy:
+            options += ['--without', ','.join(map(str, sorted(busy)))]
         found = json.loads(command('workflows', 'issues', *options, '--project', project, *extra, '--authorize', '--background', timeout=1100).strip().split('\n')[-1])
         kind, identity, members = 'batch', found['id'], None
     elif extra or args.exclusive or args.board_status:
@@ -1207,21 +1222,36 @@ def supervise(store, data_home, cx, arguments):
         if kind == 'batch':
             with contextlib.suppress(Problem, ValueError):
                 known = json.loads(command('workflows', 'list', project, '--batch', identity, '--json'))
-                record.update(cli=args.cli or known.get('cli'), account=args.account or known.get('account'), board=known.get('board'), boardRef=args.board)
+                record.update(cli=args.cli or known.get('cli'), account=args.account or known.get('account'), board=known.get('board'))
+        # Until the first look, these say what the queue has.
+        record.update(wanted=sorted(int(item.lstrip('#')) for item in args.items) if numbers else [], boardKey=args.board and board_key(project, args.board))
         store.event(record, 'supervised', authority='session, for the owner' if args.from_session else 'owner --authorize', policy=policy, options=[*args.items, *extra])
         if args.from_session:
             # The owner sees at once what was started in their name, and what it may do.
-            board, approved = known.get('board') or {}, [after for before, after in zip(extra, extra[1:]) if before == '--approve-sensitive-path']
+            board = known.get('board') or {}
             what = f'the board {board.get("title") or args.board}' if args.board else ', '.join('#' + item.lstrip('#') for item in args.items[:30]) if numbers else f'the {kind} {identity[:8]}'
             Queue(store, record, None, None).incident('started', 'queue', 'started', f'A session of {os.path.basename(project)} has started a queue for {what}. '
                                                       + ('An assistant decides ordinary questions. ' if policy['questions'] == 'assistant' else 'Questions come to you. ')
-                                                      + (f'Approved in advance: {", ".join(approved)}. ' if approved else '') + f'To end it: cx workflows supervise {identity[:8]} --stop', owner=True)
+                                                      + (f'Its options: {" ".join(extra)}. ' if extra else '') + f'To end it: cx workflows supervise {identity[:8]} --stop', owner=True)
         store.write(f'{identity}.json', record)
     ensure(data_home, cx)
     note, board = advice(data_home, project, record['cli'], record['account']), record.get('board') or {}
     print(json.dumps(dict(id=identity, kind=kind, supervised=True, questions=policy['questions'], **(dict(note=note) if note else {}),
                           **(dict(board=dict(title=board.get('title'), taken=board.get('taken'), left=board.get('left'))) if board else {}))))
     return 0
+
+
+def board_key(project, value):
+    """OWNER/NUMBER for every way to name the same board."""
+    url = re.match(r'https://github\.com/(?:users|orgs)/([\w-]+)/projects/([1-9]\d*)(?:[/?#].*)?$', value)
+    short = re.fullmatch(r'(?:([\w-]+)/)?([1-9]\d*)', value)
+    owner, number = (url or short).groups() if url or short else (None, value)
+    if not owner:
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            remote = subprocess.run(['git', '-C', project, 'remote', 'get-url', 'origin'], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10).stdout
+            found = re.search(r'github\.com[:/]([\w-]+)/', remote)
+            owner = found and found[1]
+    return f'{owner or "?"}/{number}'.lower()
 
 
 def advice(data_home, project, cli, account):
@@ -1287,7 +1317,13 @@ def main(arguments):
         ensure(data_home, cx)
         return 0
     if command == 'supervise':
-        return supervise(store, data_home, cx, rest)
+        own = rest[:rest.index('--')] if '--' in rest else rest
+        if '--stop' in own or '--add' in own:
+            return supervise(store, data_home, cx, rest)
+        # Reading a long board takes minutes. A second start of the same project waits, and then sees the first queue.
+        project = own[own.index('--project') + 1] if '--project' in own[:-1] else '.'
+        with store.editing('start-' + digest(os.path.realpath(project)), 'cx: another queue of this project is just starting. Waiting for it ...'):
+            return supervise(store, data_home, cx, rest)
     as_json, rest = '--json' in rest, [item for item in rest if item != '--json']
     project = None
     if '--of-project' in rest:  # A session sees only the queues of its own project.

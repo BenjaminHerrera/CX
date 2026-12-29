@@ -58,6 +58,8 @@ async function main() {
     const hub = github(Object.fromEntries(names.map((name, index) => [index + 1, [name]])), {columns:names});
     const board = await boards.readBoard(hub.execute, {owner:'o', number:1}, 'o/r');
     assert.deepEqual(boards.wanted(board).map(number => names[number - 1]), ['🔖 Ready','Todo','Next up']);
+    for (const [column, free] of Object.entries({'Not started':1, 'Ready for development':1, 'Ready for review':0, 'Code Review':0, 'In QA':0, WIP:0, 'In Progress (max 3)':0, Doing:0, Active:0}))
+      assert.equal(boards.eligible({open:true, column}), !!free, column);
     assert.deepEqual(boards.wanted(board, ['ready','In Progress']).map(number => names[number - 1]), ['🏗 In progress','🔖 Ready']);
     assert.deepEqual(['working','review','blocked','done'].map(stage => boards.columnFor(board, stage)?.name), ['🏗 In progress','👀 In review','Blocked','✅ Done']);
   });
@@ -137,6 +139,34 @@ async function main() {
     later(6);
     await source();
     assert.equal(batch.refused[3], undefined);
+  });
+  await test('a pull request that waits for the owner is not done', async () => {
+    const {batch, hub, source, later} = setup({1:['Todo'], 2:['Todo']});
+    batch.plan = [{issue:1, outcome:'completed', stopAt:'review', dependencies:[], overlaps:[]}, {issue:2, outcome:'completed', stopAt:'merge', dependencies:[], overlaps:[]}];
+    await source();
+    assert.deepEqual([hub.cards[1][0], hub.cards[2][0]], ['In review','Done']);
+    // Without a column for it, the card stays, and nobody hears that it was put back.
+    const plain = setup({1:['Todo']}, {columns:['Todo','Ready']});
+    plain.batch.plan = [{issue:1, outcome:'merged', dependencies:[], overlaps:[]}];
+    await plain.source();
+    plain.later(6);
+    await plain.source();
+    assert.deepEqual([plain.hub.cards[1][0], plain.batch.refused], ['Todo', undefined]);
+  });
+  await test('issues of another queue are left to it', async () => {
+    const {batch, source} = setup({1:['Todo'], 2:['Todo'], 3:['Todo']});
+    batch.board.without = [2];
+    await source(true);
+    assert.deepEqual([batch.plan.map(row => row.issue), batch.board.key], [[1,3], 'o/1']);
+    assert.deepEqual(preset.parseIssue(['7','--board','1','--without','40,41','--authorize'], true).board, {ref:'1', without:[40,41]});
+  });
+  await test('an issue waits for one whose comment is not confirmed yet', async () => {
+    const row = (issue, dependencies, outcome = 'pending') => ({issue, dependencies, overlaps:[], outcome}), started = [];
+    const batch = {max:2, plan:[row(1,[2]), row(2,[],'announcing')]};
+    await preset.schedule(batch, {stopping:() => false, save() {}, overloaded:() => false, wait:async () => assert.fail('waits'),
+      more:async () => { if (batch.plan[1].outcome !== 'announcing') return false; batch.plan[1].outcome = 'pending'; return true; },
+      async launch(child) { started.push(child.issue); child.outcome = 'merged'; }});
+    assert.deepEqual(started, [2,1]);
   });
   await test('the owner parks a waiting issue on the board', async () => {
     const {dir, batch, hub, source, later} = setup({1:['Backlog']});
@@ -223,6 +253,13 @@ async function main() {
     later(1);
     assert.equal(await source(), true);
     assert.deepEqual(batch.plan.slice(-2).map(row => [row.outcome, row.error]), [['pending',undefined],['pending',undefined]]);
+    // GitHub answers, and the comment never arrived. It is not written twice, and the issue starts without it.
+    batch.github.writes = [];
+    tries = 0;
+    post.fail = issue => { if (issue === 12) { tries++; batch.github.intent = {kind:'dispatch-plan', payload:{issue}}; throw Object.assign(Error('Unconfirmed'), {unconfirmed:true}); } };
+    ask({issues:[12,13]});
+    for (let look = 0; look < 12; look++) { await source(true); later(5); }
+    assert.deepEqual([tries, batch.github.intent, batch.github.writes.map(write => write.outcome), batch.plan.slice(-2).map(row => row.outcome)], [6, null, ['unknown'], ['pending','pending']]);
     assert(notes.some(([kind]) => kind === 'announcement-failed'));
   });
   await test('an added issue is tried again, and nothing gets lost', async () => {

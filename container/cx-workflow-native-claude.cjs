@@ -100,7 +100,7 @@ function audit(file,settings,listing,initialized){
   if(!effective||typeof effective!=='object'||Array.isArray(effective))throw Error('Claude effective hooks unavailable');
   for(const [event,groups]of Object.entries(expected)){
     const command=groups[0].hooks[0].command,own=listing.hooks.filter(row=>row.event===event&&row.source==='flagSettings'&&row.commandText===command);
-    if(own.length!==1||own[0].type!=='command'||own[0].timeout!==8||(event==='PreToolUse'&&own[0].matcher!=='*'))throw Error('Claude native workflow hook identity unavailable');
+    if(own.length!==1||own[0].type!=='command'||own[0].timeout!==TIMEOUT||(event==='PreToolUse'&&own[0].matcher!=='*'))throw Error('Claude native workflow hook identity unavailable');
     const declarations=(effective[event]||[]).flatMap(group=>(group.hooks||[]).filter(handler=>handler.command===command).map(handler=>({group,handler})));
     if(declarations.length!==1||!same(declarations[0].handler,groups[0].hooks[0])||(event==='PreToolUse'&&declarations[0].group.matcher!=='*'))throw Error('Claude native guard failure policy unverified');
     if(event==='PreToolUse')for(const row of listing.hooks)if(row!==own[0]&&row.event===event&&native.matches(row.matcher,'Agent'))throw Error('Another matching Claude hook can rewrite Agent arguments');
