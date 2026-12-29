@@ -7260,6 +7260,22 @@ class Frames(unittest.IsolatedAsyncioTestCase):
             await discord.stop()
 
 
+def part(value):
+    """Every Nth test, so that slow neighbours end up in different parts."""
+    index, count = map(int, value.split('/'))
+    assert 1 <= index <= count
+    names = []
+
+    def walk(suite):
+        for item in suite:
+            walk(item) if isinstance(item, unittest.TestSuite) else names.append(item.id().removeprefix('__main__.'))
+    walk(unittest.defaultTestLoader.loadTestsFromModule(sys.modules['__main__']))
+    print(f'Part {index} of {count}: {len(names[index-1::count])} of {len(names)} tests', flush=True)
+    return names[index-1::count]
+
+
 if __name__ == '__main__':
     faulthandler.dump_traceback_later(100, exit=True)
+    if sys.argv[1:2] == ['--part']:
+        sys.argv[1:] = part(sys.argv[2])
     unittest.main()

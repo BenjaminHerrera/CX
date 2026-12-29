@@ -120,10 +120,11 @@ if group workflow-menu; then
 fi
 
 if group discord; then
-  # Independent groups. Each one uses its own local Discord.
+  # Independent parts of equal size, so that no class is forgotten. Each test
+  # uses its own local Discord, and most of its time is waiting.
   pids=()
-  for suite in Conversations Reliability Outages Restarts Endings Menu Handover Commands Parts Frames; do
-    python3 -B tests/discord_bot.py "$suite" &
+  for part in 1 2 3 4 5 6 7 8; do
+    python3 -B tests/discord_bot.py --part "$part/8" &
     pids+=($!)
   done
   for pid in "${pids[@]}"; do wait "$pid"; done
