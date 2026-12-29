@@ -93,6 +93,7 @@ def save(identity):
         if not any(r['id'] == identity for r in saved):
             saved.append(dict(agent=agent, id=identity, name=f'Untitled Session [{identity[:8]}]', project='/workspace', updated=time.time(), archived=False)); keep(saved)
 stopped = threading.Event()
+ended = threading.Event()
 waiting = {}
 
 models = ['alpha', 'simple', 'restricted'] + [f'extra-{i}' for i in range(23)]
@@ -121,6 +122,19 @@ def turn(prompt, identity, say, step, ask, done, agents):
         time.sleep(1); say('First answer.'); send(dict(type='result', subtype='success', is_error=False, result='', queued_turn_count=1)); time.sleep(.5); os._exit(3)
     elif 'background' in prompt:
         say('Started a server.'); done('completed'); send(dict(type='system', subtype='background_tasks_changed', tasks=[dict(task_id='1')])); return
+    elif 'measured' in prompt:  # As in Claude Code 2.1.358 and Codex, with names, times and usage
+        now = time.time()
+        if agent == 'claude':
+            send(dict(type='rate_limit_event', rate_limit_info=dict(unifiedWindows=dict(five_hour=dict(utilization=.82, resetsAt=now + 3600), seven_day=dict(utilization=.14, resetsAt=now + 400000)))))
+            send(dict(type='assistant', parent_tool_use_id=None, message=dict(model='claude-alpha', content=[dict(type='text', text='It runs now.')], usage=dict(input_tokens=2, cache_read_input_tokens=28000, cache_creation_input_tokens=1000, output_tokens=255))))
+            tasks = [dict(task_id='1', description='Watch the CI ' + os.environ.get('CX_TEST_SECRET', ''), start_time=(now - 60) * 1000), dict(task_id='2', description='Review the code', start_time=now * 1000)]
+            changed = lambda tasks: send(dict(type='system', subtype='background_tasks_changed', tasks=tasks))
+            changed(tasks); send(dict(type='result', subtype='success', is_error=False, result='', modelUsage={'claude-alpha': dict(contextWindow=1000000), 'claude-small': dict(contextWindow=200000)}))
+            ended.wait(20); changed(tasks[1:]); ended.clear(); ended.wait(20); changed([]); return
+        state['terminals'] = [dict(itemId='job', command="/usr/bin/bash -lc 'npm run watch'")]
+        send(dict(method='account/rateLimits/updated', params=dict(rateLimits=dict(primary=dict(usedPercent=12, windowDurationMins=10080, resetsAt=now + 400000), secondary=None))))
+        send(dict(method='thread/tokenUsage/updated', params=dict(threadId=state['id'], tokenUsage=dict(last=dict(totalTokens=13561), total=dict(totalTokens=99999), modelContextWindow=258400))))
+        say('It runs now.')
     elif 'files' in prompt:
         say('\n\n'.join('```txt\n' + str(i) * 1600 + '\n```' for i in range(13)))
     elif 'crash' in prompt:
@@ -163,6 +177,7 @@ if agent == 'claude':
             kind = request['subtype']
             result = {}
             if kind == 'interrupt': stopped.set()
+            if kind == 'end-a-task': ended.set()  # Only in this fixture
             if kind == 'initialize':
                 result = dict(models=[dict(value=name, resolvedModel='claude-'+name, displayName=name,
                                            supportsEffort=name != 'simple', supportedEffortLevels=levels[:2]) for name in models])

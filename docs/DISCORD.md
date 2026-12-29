@@ -171,7 +171,8 @@ Write a message, as in the terminal. You can add images up to 5 MB and text file
 up to 512 KB. A message that you send while the assistant works reaches it during
 its work.
 
-- **Progress.** One message shows the current step. **Details** lists the steps.
+- **Progress.** One message shows the current step. **Details** lists the steps. The
+  message moves down when the assistant writes something.
 - **Stop.** The assistant stops and keeps the conversation. If it does not react
   within 10 seconds, CX ends a phone-only assistant. Your next message starts it again.
 - **Notifications.** Discord notifies you about the final reply, a question or an
@@ -182,8 +183,9 @@ its work.
 - **Questions.** Tap an answer or type your own. Each button works once.
 - **Long output.** Long code blocks and very long replies arrive as files.
 - **Agents.** Each agent of the assistant works in its own thread.
-- **Background work.** If the assistant leaves something running, the message says
-  so and has a button to stop it. The assistant reports back when it ends.
+- **Background work and usage.** After a reply, a silent note at the end of the channel
+  shows what still runs and how much is used. See
+  [Background Work and Usage](#background-work-and-usage).
 
 | Command | Does |
 |---|---|
@@ -196,7 +198,7 @@ its work.
 | `/close` | Remove the channel and keep the conversation |
 | `/archive` | Archive the conversation and remove the channel |
 | `/workflow ISSUE` | Start an [issue workflow](WORKFLOWS.md) |
-| `/status`, `/refresh` | Show running work or refresh the menu |
+| `/status`, `/refresh` | Show running work and the usage of your accounts, or refresh the menu |
 
 In an existing conversation, use `/model` to see the current settings. Choose
 a model from the active account, then pick an effort level if the model offers
@@ -215,6 +217,35 @@ reread the conversation for the selected model, CX confirms the switch and
 warns you that the next reply will take longer and use more tokens. CX cancels
 unexpected questions. If CX cannot verify the terminal or its controls, make
 the change on the computer.
+
+<a id="background-work-and-usage"></a>
+
+### 🔄 Background Work and Usage
+
+A finished reply does not mean that nothing happens any more. The note at the end of
+the channel lists what still runs:
+
+> 🔄 **Still running in the background**<br>
+> • Wait for the build · started 3 minutes ago<br>
+> • Review the code · started 1 minute ago<br>
+> 📊 Context 122k of 1M (12%) · 5-hour limit 6%, resets 4:10 AM · weekly limit 15%, resets January 3
+
+- **Background work.** Shell commands and agents that the assistant left running, and local
+  issue workflows. For an open Claude Code session also the number of prompts that it
+  scheduled. A task disappears when it ends. Claude Code then continues by itself. In a
+  phone-only conversation with Claude Code, **Stop it** ends the background work. In all
+  other cases, ask the assistant to stop a task.
+- **Context.** How much of this conversation the model reads again with each message.
+  The assistant can shorten a conversation before the context is full.
+- **Limits.** How much of your account's limits is used, and when they reset. From 75% on,
+  a limit gets a ⚠️. Accounts with an API key have no such limits.
+
+There is one note at most. It moves instead of repeating, and the *Working* message shows
+the same during a reply. The note appears after the first reply in a phone-only
+conversation or when a session is joined. It goes away when CX leaves the session, because
+nobody reports the tasks then. If you stop a task of an open Claude Code session on the
+computer, the note changes with the next reply.
+Terminals that you opened before the update to 2.6.3 show no background work.
 
 The channel description shows the title, the project folder, the computer, the
 assistant with its account, the conversation ID and the command to continue the

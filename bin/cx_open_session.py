@@ -15,7 +15,8 @@ import cx_discord_questions as plugin
 import cx_discord_terminal as terminal
 import cx_discord_text as markup
 from cx_handoff import save, claude_model
-from cx_conversation import check_choice, ClaudeDriver, claude_step, CodexDriver, DriverError, RpcRefused, LINE_LIMIT, UUID, launches
+from cx_conversation import (check_choice, ClaudeDriver, claude_limits, claude_step, CodexDriver, DriverError, RpcRefused, LINE_LIMIT,
+                             UUID, launches, local_workflows)
 
 
 def command(container):
@@ -102,6 +103,17 @@ class Joined:
         except BaseException:
             await self.close()
             raise
+
+    async def activity(self):
+        """For the note in the channel. The terminal alone decides how long it runs."""
+        async with self.probing:
+            with contextlib.suppress(DriverError, OSError, asyncio.TimeoutError):
+                await self.prepare_return()
+            _, started, pid = self.container.split('-')
+            tasks = await asyncio.to_thread(local_workflows, int(pid), int(started))
+            self.workflows_unknown = tasks is None
+            if tasks is not None:
+                self.workflows = tasks
 
     async def verify(self):
         if not self.alive or self.closing or await self.current() != self.container:
@@ -244,6 +256,7 @@ class OpenClaude(Joined, ClaudeDriver):
         self.patience = 0
         self.asked_at = {}
         self.words = []
+        self.window, self.trailing = None, False
         self.mine, self.told = mine, False
         self.owner = uuid.uuid4().hex
         self.turn = self.client = self.pending = None
@@ -270,6 +283,7 @@ class OpenClaude(Joined, ClaudeDriver):
             state.update(owner=self.owner, until=time.time() + 4, events=[])
         self.lease_until = state['until']
         self.turn = state['turn']
+        self._work(state.get('work'))
         if self.turn:
             await self.begin()
         await self._updates(page)
@@ -289,6 +303,7 @@ class OpenClaude(Joined, ClaudeDriver):
                     with plugin.update(self.root) as state:
                         self._check(state)
                         rows, state['events'] = state['events'], []
+                        work = state.get('work')
                         if state['until'] < time.time() + 2:
                             state['until'] = time.time() + 4
                 except (OSError, ValueError):
@@ -303,10 +318,15 @@ class OpenClaude(Joined, ClaudeDriver):
                 if time.monotonic() >= verify_at:
                     await self.verify()
                     verify_at = time.monotonic() + 1
+                if rows:
+                    self._work(work)
                 for row in rows:
                     await self._event(row)
-                if (self.turn or self.reading) and time.monotonic() >= self.look_at:
+                if (self.turn or self.reading or self.trailing) and time.monotonic() >= self.look_at:
                     await self._updates(await self._read())
+                    if self.trailing and not self.reading:
+                        self.trailing = False
+                        await self.emit('notes', {})
                 await self._requests(await self._ripe(state['asks']))
                 if self.pending:
                     if not self.path.exists():
@@ -360,6 +380,53 @@ class OpenClaude(Joined, ClaudeDriver):
         self.pending = None
         return withdrawn
 
+    def _work(self, value):
+        """What the hooks last reported. A terminal of an older version reports nothing."""
+        if not isinstance(value, dict):
+            return
+        tasks = [task for task in value.get('background') or [] if isinstance(task, list) and len(task) == 3
+                 and isinstance(task[0], str) and isinstance(task[1], str) and isinstance(task[2], (int, float))]
+        self.running, self.began = [(key, name) for key, name, _ in tasks], {key: since for key, _, since in tasks}
+        self.scheduled = value['scheduled'] if isinstance(value.get('scheduled'), int) else 0
+        self.window = value['window'] if isinstance(value.get('window'), int) else self.window
+        if self.context:
+            self.context = self.context[0], self.window
+
+    def return_tasks(self):
+        return [name for _, name in self.running]
+
+    def work(self):
+        return self.timed(self.running)
+
+    async def limits(self):
+        """Ask a second Claude process in the same container. It has no conversation and calls no model."""
+        process = await asyncio.create_subprocess_exec(
+            'docker', 'exec', '-i', self.container, 'claude', '-p', '--input-format', 'stream-json', '--output-format', 'stream-json',
+            '--verbose', '--no-session-persistence', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--setting-sources', '',
+            '--settings', '{"disableAllHooks":true}', stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            start_new_session=True, limit=LINE_LIMIT)
+        try:
+            async with asyncio.timeout(20):
+                for key, request in (('start', dict(subtype='initialize', hooks=None)), ('usage', dict(subtype='get_usage', skip_behaviors=True))):
+                    process.stdin.write((json.dumps(dict(type='control_request', request_id=key, request=request)) + '\n').encode())
+                await process.stdin.drain()
+                async for line in process.stdout:
+                    value = json.loads(line)
+                    response = value.get('response') if isinstance(value, dict) and value.get('type') == 'control_response' else None
+                    if response and response.get('request_id') == 'usage':
+                        return claude_limits((response.get('response') or {}).get('rate_limits'))
+        except (ValueError, OSError, TimeoutError) as error:
+            self.log(f'Cannot read the usage of the account ({type(error).__name__})')
+        finally:
+            # The end of the input ends the process inside the container, too.
+            with contextlib.suppress(OSError, RuntimeError):
+                process.stdin.close()
+            try:
+                await asyncio.wait_for(process.wait(), 5)
+            except TimeoutError:
+                with contextlib.suppress(ProcessLookupError):
+                    process.kill()
+
     async def _ripe(self, asks):
         """The words that explain a request reach the file just after it. Give them a moment."""
         now = time.monotonic()
@@ -397,6 +464,7 @@ class OpenClaude(Joined, ClaudeDriver):
         """Post what Claude wrote between two steps. It is saved shortly after the next step began."""
         if page:
             self.page = dict(stamp=page['stamp'], offset=page['offset'])
+            self.context = (page['tokens'] or (self.context or (0,))[0], self.window)
             rows = page['rows']
             if not page['appended']:
                 # The first look, or a new file. Only the running turn can still miss something here.
@@ -441,6 +509,7 @@ class OpenClaude(Joined, ClaudeDriver):
                 await self.emit('text', dict(id=None, text=row['text'], agent=None))
             status = dict(Stop='completed', StopFailure='failed', Interrupt='interrupted')[event]
             self.active, self.turn, self.told = False, None, False
+            self.trailing = True  # The reply itself and its size are saved after this event.
             await self.emit('done', dict(status=status, joined=True, silent=not self.mine,
                                          clients={self.client} if self.client else set()))
             self.client = None

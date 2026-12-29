@@ -1,5 +1,6 @@
 """Turn assistant output into messages that read well on a phone."""
 import re
+import time
 import unicodedata
 
 LIMIT = 1950  # Discord accepts 2,000 characters. Keep room for a reopened fence.
@@ -150,6 +151,27 @@ def duration(seconds):
     if seconds < 3600:
         return f'{seconds // 60}m {seconds % 60:02}s'
     return f'{seconds // 3600}h {seconds % 3600 // 60:02}m'
+
+
+def amount(count):
+    """A number of tokens, short enough for a phone."""
+    if count < 1000:
+        return str(count)
+    return f'{count / 1000:.0f}k' if count < 999500 else f'{count / 1000000:.1f}M'.replace('.0M', 'M')
+
+
+def usage(context, limits):
+    """One small gray line. Unknown parts are left out."""
+    parts = []
+    if context and context[0]:
+        used, size = context
+        parts.append(f'Context {amount(used)}' + (f' of {amount(size)} ({min(used / size, 1):.0%})' if size else ' tokens'))
+    for name, percent, resets in limits or ():
+        if resets and resets < time.time():
+            continue  # It started again, and nobody has reported it since.
+        parts.append(('⚠️ ' if percent >= 75 else '') + f'{name} {percent:.0f}%' + (
+            f', resets <t:{int(resets)}:{"t" if resets - time.time() < 86400 else "f"}>' if resets else ''))
+    return '-# 📊 ' + ' · '.join(parts) if parts else ''
 
 
 def plain(text, limit):
