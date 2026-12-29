@@ -7,6 +7,7 @@
 An upgrade replaces the program on your computer and rebuilds the Docker image.
 Your projects, accounts, conversations and environments stay where they are.
 
+<a id="upgrade-to-v262"></a>
 <a id="upgrade-to-v261"></a>
 <a id="upgrade-to-v260"></a>
 <a id="upgrade-to-v253"></a>
@@ -17,7 +18,7 @@ Your projects, accounts, conversations and environments stay where they are.
 <a id="upgrade-to-v230"></a>
 <a id="update-from-an-earlier-cx-checkout"></a>
 
-## 🚀 Upgrade to 2.6.2
+## 🚀 Upgrade to 2.6.3
 
 1. Exit every running CX session.
 2. [Back up your data](#keep-the-right-data) if you have not done so recently.
@@ -29,12 +30,12 @@ Your projects, accounts, conversations and environments stay where they are.
    ./install.sh
    ```
 
-   From a release, extract `cx-2.6.2-install.tar.gz` and run `./install.sh`
+   From a release, extract `cx-2.6.3-install.tar.gz` and run `./install.sh`
    inside it. If you installed with `--prefix`, use the same prefix again.
 4. Check the result and start a new session:
 
    ```bash
-   cx --version     # cx 2.6.2
+   cx --version     # cx 2.6.3
    cx --doctor
    ```
 
@@ -43,10 +44,15 @@ Your projects, accounts, conversations and environments stay where they are.
 - **The image has to be rebuilt.** `./install.sh` does this. If you use
   `./install.sh --no-build`, run `cx --build` afterwards.
 - **Restart the Discord bot and open terminals.** Run `cx discord stop`, then
-  `cx discord start`.
+  `cx discord start`. Terminals that you opened before the upgrade keep working with the
+  new bot, but they do not report background work.
 - **Issue workflows keep the version that they started with.** Let running ones
   finish before you upgrade, or [start them again](WORKFLOWS.md#start-over-after-an-upgrade).
-  The fixes for notices and long output apply to those that you start with 2.6.2.
+- **New in Discord:** a [note about background work and usage](DISCORD.md#background-work-and-usage)
+  at the end of each channel, and [`/timer`](DISCORD.md#timers).
+
+**If you come from a version before 2.6.2,** these changes are new for you too:
+
 - **Most conversations that an old workflow blocked are free after the upgrade.** Those
   from the first minutes after the interrupted start stay protected. CX then names the
   workflow and the command to look at it.
