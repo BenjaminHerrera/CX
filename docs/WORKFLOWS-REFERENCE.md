@@ -728,8 +728,8 @@ authorization for the organization.
   in the title and text, compared with the files of the repository. Test
   commands and files described as read-only or unchanged do not count. The later
   issue waits until the earlier one has ended, merged or not.
-- **Load.** With `--parallel`, CX delays new starts while the load average of
-  the last minute is at least the number of CPUs.
+- **Load.** With `--parallel`, CX starts no second issue while the load average of
+  the last minute is at least the number of CPUs. One issue always works.
 - **Budget.** `--budget` counts input and output tokens of all issues. Unknown
   numbers count as zero. Issues that were skipped for the budget stay skipped.
   Start them in a new batch.
@@ -774,8 +774,8 @@ Use the replacement workflow ID for controls.
 `cx workflows supervise` starts a batch and looks after it, or adopts a batch or single
 workflows by their full IDs. `--max-active` is 1 to 20, `--interval` 15 to 300 seconds
 (default 60). `--board`, `--board-status`, `--exclusive`, `--cli` and `--account` apply to a
-new batch. Put other
-options of `cx workflows issues` after `--`, for example `-- --no-merge`.
+new batch. Put other options of `cx workflows issues` after `--`, for example
+`-- --no-merge`.
 
 **From a session,** use `cx-workflow supervise` with the same options. The project and the
 account are those of the session, and it sees only queues of its project. The queue keeps the
@@ -814,11 +814,10 @@ one issue, you are asked. Questions about sensitive files and limits always go t
 | `incidents` | What happened, `actions` with their `authority` and result, the time of the next check in `followUp`, and the `notice` with the ID of its message once it arrived |
 
 An issue is `working`, `checking`, `waiting`, `queued`, `revised`, `pending`, `question`,
-`recovery`, `usage-limit`, `stopped`, `paused`, `run-limit`, `owner`, `unreadable`, `done`, `failed`, `cancelled` or
-`skipped`. CX writes each action down before it runs. If it is stopped in between, the
+`recovery`, `usage-limit`, `stopped`, `paused`, `run-limit`, `owner`, `unreadable`, `done`,
+`failed`, `cancelled` or `skipped`. CX writes each action down before it runs. If it is stopped in between, the
 outcome counts as unknown, and CX does not repeat it. An accepted command does not end an
-incident. If nothing moves within 10
-minutes after it, CX tells you instead of repeating it.
+incident. If nothing moves within 10 minutes after it, CX tells you instead of repeating it.
 
 `supervision-events QUEUE --since ID` prints the journal, one JSON object per line. The
 records are in `supervisor/` in the CX data directory and readable only by you.

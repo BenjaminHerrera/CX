@@ -701,7 +701,8 @@ async function schedule(batch, {limit = batch.max, save, launch, stopping, overl
           continue;
         }
         // At the usage limit of the account, each new issue would only fail as well.
-        const hold = ready.workflowId ? null : limited?.() ? 'waiting-limit' : overloaded() ? 'waiting-load' : null;
+        // A busy computer holds back further issues only. Otherwise other programs could stop the whole batch for hours.
+        const hold = ready.workflowId ? null : limited?.() ? 'waiting-limit' : active.size && overloaded() ? 'waiting-load' : null;
         if (hold) {
           if (batch.status !== hold) {
             batch.status = hold;

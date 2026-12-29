@@ -1145,7 +1145,8 @@ def background_batch(home, store, command, args):
     # Keep the host brokers, writer lease and foreground container alive together.
     instance = uuid.uuid4().hex
     with tempfile.NamedTemporaryFile(dir=home, prefix='batch-', suffix='.log', delete=False) as log:
-        process = subprocess.Popen([str(Path(__file__).with_name('cx')), 'workflows', command, *args],
+        from cx_workflows import own_scope
+        process = subprocess.Popen([*own_scope(), str(Path(__file__).with_name('cx')), 'workflows', command, *args],
                                    env=dict(os.environ, CX_HOST_BATCH_INSTANCE=instance),
                                    stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
         deadline = time.monotonic() + 60

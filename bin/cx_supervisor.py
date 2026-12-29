@@ -14,7 +14,6 @@ import json
 import os
 import re
 import secrets
-import shutil
 import signal
 import socket
 import subprocess
@@ -26,7 +25,7 @@ import tomllib
 import uuid
 from pathlib import Path
 
-from cx_workflows import UUID, display_text
+from cx_workflows import UUID, display_text, own_scope
 
 SCHEMA = 1
 INTERVAL = 60                # Seconds between two looks. A standstill has to be noticed within five minutes
@@ -37,6 +36,8 @@ REMINDERS = (3600, 4 * 3600, 12 * 3600, 24 * 3600)
 PROBE = 300                  # How often Docker is asked about a single workflow that shows nothing new
 HANGING = 1800               # One look that takes longer than this is reported in the status
 MOST_RECOVERIES = 5          # For one workflow, each after finished work
+IDLE = 900                   # How long issues may only wait for a place before the owner hears about it
+HELD = ('question', 'recovery', 'owner', 'run-limit', 'paused', 'unreadable', 'usage-limit')  # States in which others wait for an issue
 MOST_ASKED = 5               # Decisions of an assistant for one workflow
 LIMIT_WAITS = (1800, 3600, 7200)  # When work that stopped at the usage limit of the account is tried again
 BOARD_LOOK = 1800            # How often the board of a finished queue is read
@@ -186,7 +187,8 @@ class Store:
         with contextlib.suppress(FileNotFoundError):
             if file.stat().st_size > MOST_EVENTS:
                 os.replace(file, file.with_suffix('.1.jsonl'))
-        with open(os.open(file, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), 'a') as target:
+        # A full disk must not keep a notice from the owner.
+        with contextlib.suppress(OSError), open(os.open(file, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), 'a') as target:
             target.write(json.dumps(dict(id=queue['sequence'], at=stamp(time.time()), kind=kind, **details), ensure_ascii=False) + '\n')
 
     def running(self):
@@ -266,11 +268,12 @@ class Queue:
     def rows(self):
         """Every issue of the queue with its saved state. A part that cannot be read is named, and the rest stays visible."""
         record = self.record
+        # The batch comes first. An issue that starts in between is then only missing here, and not unreadable.
+        batch = json.loads(self.command('workflows', 'list', record['project'], '--batch', record['id'], '--json')) if record['kind'] == 'batch' else None
         listed = json.loads(self.command('workflows', 'list', record['project'], '--json'))
         found = {row['id']: row for row in listed if isinstance(row, dict) and UUID.fullmatch(str(row.get('id')))}
         items = []
-        if record['kind'] == 'batch':
-            batch = json.loads(self.command('workflows', 'list', record['project'], '--batch', record['id'], '--json'))
+        if batch:
             record.update(batch=batch['saved'], alive=batch['alive'], board=batch.get('board'), refused=batch.get('refused') or {})
             for name in ('cli', 'account'):
                 record[name] = record.get(name) or batch.get(name)
@@ -286,9 +289,12 @@ class Queue:
         else:
             for identity in record['workflows']:
                 row = found.get(identity)
-                task = re.fullmatch(r'issue-(\d+)', (row or {}).get('task') or '')
-                items.append(dict(key=identity, id=identity, issue=int(task[1]) if task else None, task=(row or {}).get('task'), row=row, state=classify(row),
-                                  reason='' if row else 'Its saved state cannot be read'))
+                known = record.get('items', {}).get(identity, {})
+                name = (row or known).get('task')
+                task = re.fullmatch(r'issue-(\d+)', name or '')
+                ended = not row and known.get('state') in ('done', 'failed', 'cancelled')  # It was removed after its end.
+                items.append(dict(key=identity, id=identity, issue=int(task[1]) if task else None, task=name, row=row, state=known['state'] if ended else classify(row),
+                                  reason=known.get('reason') or '' if ended else '' if row else 'Its saved state cannot be read'))
         return items
 
     def probe(self, items, now):
@@ -297,17 +303,23 @@ class Queue:
             return
         for item in items:
             entry = self.record.setdefault('items', {}).get(item['key'], {})
-            if item['state'] not in ('working', 'checking', 'waiting') or now - max(entry.get('progress', now), entry.get('probed', 0)) < PROBE:
+            if item['state'] not in ('working', 'checking', 'waiting') or entry.get('gone', {}).get('at') != item['row']['progress']:
+                entry.pop('gone', None)
+            if item['state'] not in ('working', 'checking', 'waiting'):
                 continue
-            entry['probed'] = now
-            try:
-                value = json.loads(self.command('workflows', 'status', item['id'], self.record['project'], timeout=60))
-            except (Problem, ValueError) as error:
-                item.update(state='unreadable', reason=words(error, 200))
-                continue
-            if value.get('service') == 'stopped':
+            if now - max(entry.get('progress', now), entry.get('probed', 0)) >= PROBE:
+                try:
+                    value = json.loads(self.command('workflows', 'status', item['id'], self.record['project'], timeout=60))
+                except (Problem, ValueError) as error:  # Asked again at the next look. It counts after several failures.
+                    item.update(state='unreadable', reason=words(error, 200))
+                    continue
+                entry['probed'] = now
+                entry.pop('gone', None)
+                if value.get('service') == 'stopped':
+                    entry['gone'] = dict(at=item['row']['progress'], command=value.get('nextCommand') or f'cx workflows recover {item["id"]} --reconciled')
+            if entry.get('gone'):  # The saved state will not say so by itself. This holds until something moves or Docker says otherwise.
                 item['state'] = 'recovery'
-                item['row'] = dict(item['row'], nextCommand=value.get('nextCommand') or f'cx workflows recover {item["id"]} --reconciled', stopReason=item['row'].get('stopReason') or 'Its container does not run any more')
+                item['row'] = dict(item['row'], nextCommand=entry['gone']['command'], stopReason=item['row'].get('stopReason') or 'Its container does not run any more')
 
     def look(self):
         """Observe, then act. Return the time of the next look."""
@@ -361,7 +373,7 @@ class Queue:
             entry = saved.setdefault(item['key'], dict(progress=now, since=now, failures=0))
             row = item['row'] or {}
             if entry.get('workflow') != item['id']:  # Started over. Its questions count from one again.
-                for name in ('rules', 'recovered', 'asked', 'probed', 'limit'):
+                for name in ('rules', 'recovered', 'asked', 'probed', 'gone', 'limit'):
                     entry.pop(name, None)
             mark = digest(item['id'], item['state'], row.get('progress'))
             if item['state'] == 'unreadable':
@@ -376,7 +388,7 @@ class Queue:
                     record['clocks']['progress'] = now
             if entry.get('state') != item['state']:
                 entry['since'] = now
-            entry.update(state=item['state'], reason=item['reason'] or words(row.get('waitReason') or row.get('stopReason'), 300), workflow=item['id'], issue=item['issue'],
+            entry.update(state=item['state'], reason=item['reason'] or words(row.get('waitReason') or row.get('stopReason'), 300), workflow=item['id'], issue=item['issue'], task=item.get('task'),
                          phase=row.get('phase'), worker=row.get('worker'), workerId=row.get('workerId'), revision=row.get('revision'), baseHead=row.get('baseHead'),
                          candidateHead=row.get('candidateHead'), question=row.get('question'), nextCommand=row.get('nextCommand'), pr=row.get('pr'))
             item.update(entry=entry, subject=item['id'] or f'issue-{item["issue"]}')
@@ -453,7 +465,7 @@ class Queue:
                 notice['error'] = 'The Discord bot is not running' if answer is None else words((answer or {}).get('error') or 'The bot could not post it')
         if self.record['policy']['remind']:
             # A standstill names everything that is open. One reminder is enough for all of it.
-            told = [incident for incident in self.open() if incident.get('notice') and incident['kind'] not in ('quiet', 'finished', 'limit', 'board', 'refused')]
+            told = [incident for incident in self.open() if incident.get('notice') and incident['kind'] not in ('quiet', 'finished', 'limit', 'board', 'refused', 'failed')]
             for incident in [item for item in told if item['kind'] == 'standstill'] or told:
                 notice = incident['notice']
                 if notice['delivered'] and self.now() - notice['delivered'] >= REMINDERS[min(notice['reminded'], len(REMINDERS) - 1)]:
@@ -467,12 +479,12 @@ class Queue:
         others = any(item['state'] in MOVING for item in items)
         for incident in self.open():
             item, kind = subjects.get(incident['subject']), incident['kind']
-            if kind in ('question', 'recovery', 'owner', 'unreadable', 'quiet', 'limit'):
+            if kind in ('question', 'recovery', 'owner', 'unreadable', 'quiet', 'limit', 'failed'):
                 if not item:  # Started over, or removed
                     self.close(kind, 'This workflow does not belong to the queue any more', incident)
                     continue
                 now_is = item['state']
-                over = dict(question=now_is != 'question' or (item['entry'].get('question') or {}).get('id') != incident['trigger'], recovery=now_is != 'recovery', limit=now_is != 'usage-limit',
+                over = dict(question=now_is != 'question' or (item['entry'].get('question') or {}).get('id') != incident['trigger'], recovery=now_is != 'recovery', limit=now_is != 'usage-limit', failed=now_is != 'failed',
                             owner=now_is != incident['trigger'], unreadable=now_is != 'unreadable', quiet=item['entry']['mark'] != incident['trigger'])[kind]
                 # After an action, a state in between is not enough.
                 if over and (not incident['actions'] or now_is not in ('stopped', 'revised', 'recovery', 'usage-limit', 'unreadable', 'pending')):
@@ -498,8 +510,16 @@ class Queue:
         elif state == 'usage-limit':
             self.handle_limit(item, now)
         elif state in ('owner', 'run-limit'):
-            why = 'waits for you' if state == 'owner' else 'reached its time limit for one run'
-            self.incident('owner', item['subject'], state, f'{self.name(item)} {why}. To continue, run {self.go_on(item)}', item, owner=True)
+            # A batch that still runs cannot be resumed. The command only works after its end.
+            later = state == 'run-limit' and self.record['kind'] == 'batch' and bool(self.record.get('alive'))
+            text = f'{self.name(item)} ' + (f'waits for you. To see why, run {self.go_on(item)}' if state == 'owner' else
+                                            'reached its time limit for one run. ' + ('It can go on when the other issues have ended. CX tells you then.' if later else f'To continue, run {self.go_on(item)}'))
+            incident = self.incident('owner', item['subject'], state, text, item, owner=True)
+            if incident.get('later') and not later:
+                self.notify(incident, text)
+            incident['later'] = later
+        elif state == 'failed' and not item['row']:  # Without a workflow, nothing else in Discord shows it.
+            self.incident('failed', item['subject'], 'failed', f'{self.name(item)} could not start: {item["reason"] or "unknown reason"}. The other issues go on.', item, owner=True)
         elif state == 'unreadable' and entry['failures'] >= 5:
             self.incident('unreadable', item['subject'], 'unreadable', f'{self.name(item)}: its state cannot be read. {item["reason"]}. The other issues go on.', item, owner=True)
         elif state in ('working', 'checking', 'waiting') and now - entry['progress'] > QUIET and not entry.get('quiet'):
@@ -524,6 +544,8 @@ class Queue:
             self.incident('refused', 'queue', trigger, 'CX cannot take these issues: ' + '. '.join(f'#{number}: {reason}' for number, reason in list(refused.items())[:20]) + '. It looks at them again every hour.', owner=True)
 
     def go_on(self, item):
+        if item['state'] == 'owner':
+            return f'cx workflows status {item["id"]}'
         if self.record['kind'] == 'batch':
             return f'cx workflows issues --resume {self.record["id"]} --authorize --background'
         return item['row'].get('nextCommand') or f'cx workflows resume {item["id"]}'
@@ -538,7 +560,7 @@ class Queue:
             return
         if question['answerable'] and not asking:
             for number, rule in enumerate(policy['answers'], 1):
-                if rule.get('issues') and item['issue'] not in rule['issues'] or rule.get('match') and not re.search(rule['match'], question['text'], re.I):
+                if rule.get('issues') and item['issue'] not in rule['issues'] or rule.get('match') and not self.fits(rule['match'], question['text']):
                     continue
                 used = entry.setdefault('rules', {})
                 # A rule that did not settle it is not repeated. Without a pattern it can only fit once.
@@ -551,6 +573,24 @@ class Queue:
             if self.ask_assistant(item, incident, question, now):
                 return
         self.notify(incident, incident['summary'], question=question['id'])
+
+    def fits(self, pattern, text):
+        """Some patterns need years for some texts. The search ends after two seconds, and the rule does not fit."""
+        def late(*_):
+            raise TimeoutError
+        try:
+            before = signal.signal(signal.SIGALRM, late)
+            signal.setitimer(signal.ITIMER_REAL, 2)
+        except ValueError:  # Not the main thread
+            return bool(re.search(pattern, text, re.I))
+        try:
+            return bool(re.search(pattern, text, re.I))
+        except TimeoutError:
+            self.store.event(self.record, 'error', error='This pattern of the policy takes too long: ' + words(pattern, 200))
+            return False
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, before)
 
     def answer(self, item, incident, question, text, authority):
         what = 'answer: ' + words(text, 300)
@@ -694,7 +734,12 @@ class Queue:
             return  # First the issue, then its batch.
         if record['policy']['recover'] and any(item['state'] == 'usage-limit' for item in items):
             return  # Every other issue would meet the same limit.
-        ready = [item for item in items if item['state'] in ('stopped', 'queued', 'revised') or item['state'] == 'pending' and record['batch'] != 'finished']
+        # An issue that waits for one that needs the owner cannot go on either.
+        held, size = {item['issue'] for item in items if item['state'] in HELD}, -1
+        while size != len(held):
+            size = len(held)
+            held |= {item['issue'] for item in items if item['state'] == 'pending' and held & self.needs(item)}
+        ready = [item for item in items if item['state'] in ('stopped', 'queued', 'revised') or item['state'] == 'pending' and record['batch'] != 'finished' and item['issue'] not in held]
         if not ready:
             self.close('batch', 'No issue waits for the batch')
             return
@@ -720,12 +765,28 @@ class Queue:
             if output is not None:
                 self.act(incident, 'start the batch again', 'policy, resume', 'accepted')
 
+    def needs(self, item):
+        """The issues that this one waits for, from the reason that the batch gives."""
+        return {int(number) for number in re.findall(r'#(\d+)', item['reason'])} if re.match(r'waits for #|unmerged #', item['reason'] or '') else set()
+
+    def left_out(self, item, items):
+        ended = {other['issue']: other['state'] for other in items}
+        needs = sorted(self.needs(item))
+        lost = [f'#{number} ' + ('failed' if ended.get(number) == 'failed' else 'was cancelled') for number in needs if ended.get(number) in ('failed', 'cancelled')]
+        return f'{self.name(item)} ' + (f'cannot start, because {", ".join(lost)}' if lost else f'waits for {", ".join(f"#{number}" for number in needs)}' if needs else f'was left out: {item["reason"] or "unknown reason"}')
+
     def standstill(self, items, now):
         """Name everything that holds up the queue as soon as nothing moves any more."""
         record = self.record
         unfinished = [item for item in items if item['state'] not in ('done', 'cancelled', 'failed', 'skipped')]
         acting = [incident for incident in self.open() if incident.get('due') or incident.get('asking') and not incident['asking']['over']]
-        moving = [item for item in unfinished if item['state'] in ('working', 'checking', 'waiting') or item['state'] == 'usage-limit' and record['policy']['recover'] or item['state'] in ('pending', 'queued') and record.get('alive')]
+        moving = [item for item in unfinished if item['state'] in ('working', 'checking', 'waiting') or item['state'] == 'usage-limit' and record['policy']['recover'] or
+                  item['state'] == 'unreadable' and item['entry']['failures'] < 5]  # One failed look says nothing.
+        if not moving and not acting and record.get('alive') and any(item['state'] in ('pending', 'queued') for item in unfinished):
+            # The batch will take the next issue, but not after any length of time.
+            moving = now - record.setdefault('idle', now) < IDLE
+        else:
+            record.pop('idle', None)
         if not unfinished or acting or moving:
             self.close('standstill', 'Work goes on')
             return
@@ -734,14 +795,12 @@ class Queue:
             incident = next((known for known in self.open() if known['subject'] == item['subject'] and known['kind'] in ('question', 'recovery', 'owner', 'unreadable', 'limit')), None)
             reason = dict(question='has a question', recovery='was interrupted', pending=item['reason'] or 'waits', stopped='waits for its batch', queued='waits for its batch',
                           revised='has a new brief and waits for its batch', paused=f'is paused. To continue it, run {self.go_on(item) if item["row"] else "cx workflows status"}', owner='waits for you',
-                          unreadable='cannot be read', **{'run-limit': 'reached its time limit', 'usage-limit': 'is at the usage limit of the account'})[item['state']]
+                          unreadable='cannot be read', **{'run-limit': f'reached its time limit. To continue it, run {self.go_on(item)}', 'usage-limit': 'is at the usage limit of the account'})[item['state']]
             known_already += bool(incident and incident.get('notice'))
             if incident and incident['actions'] and incident['actions'][-1]['ok'] is False:
                 reason += ' (' + words(incident['actions'][-1]['result'], 160) + ')'
             reasons.append(f'{self.name(item)} {reason}')
-        later = [self.name(item) for item in items if item['state'] == 'skipped']
-        if later:
-            reasons.append(', '.join(later[:20]) + (' waits' if len(later) == 1 else ' wait') + ' for one of them')
+        reasons += [self.left_out(item, items) for item in items if item['state'] == 'skipped']
         batch = next((incident for incident in self.open('batch') if incident.get('notice')), None)
         told = batch and all(item['state'] in ('stopped', 'queued', 'revised', 'pending') for item in unfinished)
         if batch and not told:
@@ -764,7 +823,7 @@ class Queue:
                 self.close(incident['kind'], 'The queue ended', incident)
         count = lambda state: sum(item['state'] == state for item in items)
         parts = [f'{count(state)} {label}' for state, label in (('done', 'done'), ('failed', 'failed'), ('cancelled', 'cancelled'), ('skipped', 'left out')) if count(state)]
-        left = [f'{self.name(item)}: {item["reason"] or item["entry"]["reason"] or item["state"]}' for item in items if item['state'] != 'done']
+        left = [self.left_out(item, items) if item['state'] == 'skipped' else f'{self.name(item)}: {item["reason"] or item["entry"]["reason"] or item["state"]}' for item in items if item['state'] != 'done']
         made = self.incident('finished', 'queue', 'finished', ('Everything on the board is done: ' if self.record.get('board') else 'The queue has ended: ') + ', '.join(parts) + '.' + (' ' + '. '.join(left[:20]) + '.' if left else '')
                              + (' CX keeps looking for new cards.' if self.record.get('board') else ''), owner=True)
         told = made['notice']['delivered']
@@ -797,6 +856,8 @@ def socket_call(root, request, timeout=60):
             client.connect(f'/proc/self/fd/{fd}/control.sock')
         except (FileNotFoundError, ConnectionRefusedError, NotADirectoryError):
             return None
+        except OSError as error:  # It runs and does not answer. The rest of this look must not get lost.
+            return dict(ok=False, error=type(error).__name__)
         finally:
             if fd is not None:
                 os.close(fd)
@@ -873,10 +934,14 @@ def service(data_home, cx, log=print, wait=time.sleep):
     started, version, idle, think = time.time(), build(), None, Thinker(cx)
     tell = lambda op, **values: socket_call(Path(data_home) / 'discord', dict(values, op=op))
     log(f'{stamp(started)} supervisor starts')
-    broken = set()
+    broken, full = set(), {}
+
+    def alive(looking=None):
+        with contextlib.suppress(OSError):
+            store.write('service.info', dict(pid=os.getpid(), started=started, alive=time.time(), looking=looking))
     while True:
         now = time.time()
-        store.write('service.info', dict(pid=os.getpid(), started=started, alive=now, looking=None))
+        alive()
         queues = store.queues()
         active = 0
         for identity, record in queues.items():
@@ -888,13 +953,23 @@ def service(data_home, cx, log=print, wait=time.sleep):
             if not record.get('active'):
                 continue
             active += 1
-            if (record.get('clocks') or {}).get('next', 0) > now:
+            if (record.get('clocks') or {}).get('next', 0) > now or full.get(identity, (0, False))[0] > now:
                 continue
-            store.write('service.info', dict(pid=os.getpid(), started=started, alive=time.time(), looking=identity))
+            alive(identity)
             with store.editing(identity):
                 try:
                     record = store.read(f'{identity}.json')  # The owner can have stopped it in the meantime.
                     if record.get('active'):
+                        try:
+                            store.write(f'{identity}.json', record)
+                        except OSError as error:
+                            # Without a memory, CX would repeat what it did. It only says so, once.
+                            told = full.get(identity, (0, False))[1] or (tell('notice', key=f'{int(record["created"])}:disk:{int(started)}', project=record['project'], queue=identity, workflow=None, question=None, more=False, reminder=False,
+                                                                              text=f'CX cannot save its work on this queue: {error.strerror}. It does not look after the queue until this is solved. Issues that run already go on.') or {}).get('ok')
+                            full[identity] = (now + RETRY, bool(told))
+                            log(f'{stamp(now)} queue {identity} cannot be saved: {error}')
+                            continue
+                        full.pop(identity, None)
                         Queue(store, record, runner(cx, record.get('settings')), tell, log=log, think=think).look()
                         store.write(f'{identity}.json', record)
                 except Exception as error:  # One queue must not end the others. The next look tries again.
@@ -923,15 +998,7 @@ def ensure(data_home, cx):
         return False
     command = [sys.executable, '-B', str(Path(__file__).resolve()), 'run', str(data_home), str(cx)]
     with open(os.open(store.root / 'service.log', os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), 'a') as log:
-        options = dict(stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
-        if os.environ.get('INVOCATION_ID') and shutil.which('systemd-run'):
-            # systemd ends everything that belongs to the bot when the bot restarts. A queue and its batch must stay.
-            process = subprocess.Popen(['systemd-run', '--user', '--scope', '--quiet', '--collect', *command], **options)
-            try:
-                process.wait(3)
-            except subprocess.TimeoutExpired:
-                return True
-        subprocess.Popen(command, **options)
+        subprocess.Popen([*own_scope(), *command], stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
     return True
 
 

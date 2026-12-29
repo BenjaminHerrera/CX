@@ -4791,7 +4791,7 @@ class Bot:
         finished = state in ('completed', 'cancelled', 'failed')
         # Between an answer and the next step, the saved state is "paused" for a moment, or until the batch has a place.
         answered = item.get('queued') or item.get('revised') or state == 'paused' and time.time() - card.get('answered', 0) < 120
-        stuck = bool(item.get('nextCommand')) or not answered and state in ('interrupted', 'needs-recovery', 'blocked', 'waiting-for-user', 'paused', 'stale')
+        stuck = not item.get('queued') and bool(item.get('nextCommand')) or not answered and state in ('interrupted', 'needs-recovery', 'blocked', 'waiting-for-user', 'paused', 'stale')
         color, mark = (GREEN, '✅') if state == 'completed' else (RED, '❌') if state == 'failed' else (GREY, '⏹️') if state == 'cancelled' else (AMBER, '⚠️') if stuck else (BLUE, '🤖')
         report = item.get('issueReport') or {}
         named = re.fullmatch(r'issue-([0-9]+)', item['task'])
@@ -5157,10 +5157,13 @@ class Bot:
         while True:
             try:
                 await self.poll_workflows()
-                # A restart of the computer also ended the supervisor.
-                await asyncio.to_thread(supervisor.ensure, self.data_home, self.cx)
-            except (supervisor.Problem, DriverError, DiscordError, RateLimited, Uncertain, ConnectionError, OSError) as error:
+            except (DriverError, DiscordError, RateLimited, Uncertain, ConnectionError, OSError) as error:
                 self.log(f'workflows not updated: {redact(str(error), self.secrets)}')
+            try:
+                # A restart of the computer also ended the supervisor. A card that fails must not keep it away.
+                await asyncio.to_thread(supervisor.ensure, self.data_home, self.cx)
+            except (supervisor.Problem, OSError) as error:
+                self.log(f'supervisor not started: {redact(str(error), self.secrets)}')
             self.workflows_due.clear()
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(self.workflows_due.wait(), 10 if any(item.get('running') for item in self.workflows) else 45)

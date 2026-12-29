@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -102,7 +103,8 @@ class World:
         self.set(number, 'ready', 'running', **self.active(**values))
 
     def finish_step(self, number):
-        self.states[number]['corrections'] = self.states[number].get('corrections', 0) + 1
+        self.step_number += 1
+        self.states[number]['currentHead'] = f'{self.step_number:040x}'
         self.work(number)
 
     def ask(self, number, text, outcome='blocked'):
@@ -610,6 +612,171 @@ class Silence(Case):
         self.assertTrue(self.texts('#1 is paused'))
 
 
+class NoSilenceAndNoNoise(Case):
+    """Each case once left the owner without a word, or with the same words again and again."""
+
+    def test_the_container_of_a_single_workflow_is_gone(self):
+        world = self.begin(1, kind='workflows')
+        world.service, world.refuse = 'stopped', dict(recover='Workflow container is missing. Inspect it, then use --container-gone')
+        self.look(1, 8 * 60)
+        self.assertEqual((len(self.texts()), self.did()), (1, ['recover']))
+        self.assertEqual(len(world.told), 3)  # With the reminders after one and after five hours
+        self.assertEqual(self.states(), {1: 'recovery'})
+        self.assertLess(self.report()['lastProgress'], self.report()['lastSuccess'][:11] + '09')
+        # The owner recovered it.
+        world.service = 'running'
+        world.work(1)
+        self.look()
+        self.assertEqual((self.states(), self.queue.open()), ({1: 'working'}, []))
+
+    def test_docker_does_not_answer(self):
+        world = self.begin(1, kind='workflows')
+        real, broken = world.cx, [True]
+        self.queue.cx = lambda *a, **options: (1, '', 'cx: Docker does not answer') if a[1] == 'status' and broken[0] else real(*a, **options)
+        self.look(1, 7)  # A few failures say nothing.
+        self.assertEqual(world.told, [])
+        self.look(1, 40)
+        text, = self.texts()
+        self.assertIn('Docker does not answer', text)
+        broken[0] = False
+        self.look(1, 2)
+        self.assertEqual((self.states(), self.queue.open()), ({1: 'working'}, []))
+
+    def test_everything_waits_for_a_place_for_ever(self):
+        world = self.begin(1, 2)
+        world.pending(1)
+        world.pending(2)
+        world.live(True, 'waiting-load')
+        self.look(1, 10)
+        self.assertEqual(world.told, [])
+        self.look(1, 60)
+        text, = self.texts('Nothing moves')
+        self.assertIn('#1 waits until the computer is less busy', text)
+        world.live(True)
+        world.work(1)
+        self.look()
+        self.assertEqual(self.queue.open(), [])
+
+    def test_one_failed_look_at_an_issue_is_no_standstill(self):
+        world = self.begin(1)
+        file = world.store / 'workflows' / world.id(1) / 'state.json'
+        saved = file.read_text()
+        file.write_text('{')
+        self.look(1, 3)
+        self.assertEqual((self.states(), world.told), ({1: 'unreadable'}, []))
+        file.write_text(saved)
+        self.look()
+        self.assertEqual((self.states(), world.told), ({1: 'working'}, []))
+
+    def test_a_round_that_only_began_is_no_finished_work(self):
+        world = self.begin(1, 2)
+
+        def recover(number):  # Each new worker starts a round and dies.
+            world.states[number]['corrections'] = world.states[number].get('corrections', 0) + 1
+            world.interrupt(number, 'The worker ended')
+        world.on['recover'] = recover
+        world.interrupt(1, 'The worker ended')
+        self.look(1, 60)
+        self.assertEqual((self.did(), len(self.texts('stopped again'))), (['recover'], 1))
+
+    def test_an_issue_that_could_not_start(self):
+        world = self.begin(1, 2, 3, depends={2: [1]})
+        world.pending(1, 'failed', error='gh: HTTP 502')
+        world.pending(2, 'skipped', unmerged=[1])
+        self.look(1, 3)
+        text, = self.texts()
+        self.assertEqual(text, '#1 could not start: gh: HTTP 502. The other issues go on.')
+        world.ask(3, 'Which file?')
+        world.live(False, 'finished')
+        self.look()
+        text, = self.texts('Nothing moves')
+        self.assertIn('#3 has a question. #2 cannot start, because #1 failed.', text)
+
+    def test_the_time_limit_while_other_issues_run(self):
+        world = self.begin(1, 2)
+        world.set(1, 'paused', 'paused', runLimitPause=True)
+        self.look(1, 3)
+        text, = self.texts()
+        self.assertNotIn('--resume', text)  # It would be refused now.
+        world.done(2)
+        world.live(False, 'finished')
+        self.look(1, 3)
+        self.assertEqual(len(self.texts(f'To continue, run cx workflows issues --resume {BATCH}')), 1)
+
+    def test_a_finished_workflow_is_removed(self):
+        world = self.begin(1, 2, kind='workflows')
+        world.done(1)
+        self.look()
+        world.remove(1)
+        self.look(1, 10)
+        self.assertEqual((self.states(), world.told), ({1: 'done', 2: 'working'}, []))
+        world.done(2)
+        self.look()
+        self.assertEqual(self.texts(), ['The queue has ended: 2 done.'])
+
+    def test_a_batch_is_not_started_for_issues_that_have_to_wait(self):
+        world = self.begin(1, 2, 3, depends={2: [1], 3: [2]})
+        world.pending(2)
+        world.pending(3)
+        world.interrupt(1, 'Login expired', escalation=dict(kind='login'))
+        world.live(False, 'needs-recovery')
+        self.look(1, 5)
+        self.assertEqual(world.log, [])
+        self.assertEqual(len(self.texts('#1 has stopped')), 1)
+
+    def test_a_pattern_that_never_ends(self):
+        world = self.begin(1, policy=dict(answers=[dict(match=r'^(\w+[ ,]*)+ closing keyword', answer='x'), dict(match='tabs', answer='Tabs.')]))
+        world.ask(1, 'Should the new module of the importer use tabs or spaces, and where do its many settings belong?')
+        started = time.monotonic()
+        self.look()
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(world.log, [('answer', 1, 'Tabs.')])
+
+    def test_a_bot_that_hangs(self):
+        folder = self.data / 'discord'
+        folder.mkdir()
+        with socket.socket(socket.AF_UNIX) as server:
+            server.bind(str(folder / 'control.sock'))
+            server.listen(0)
+            waiting = [socket.socket(socket.AF_UNIX) for _ in range(3)]
+            for client in waiting:
+                client.setblocking(False)
+                with contextlib.suppress(BlockingIOError):
+                    client.connect(str(folder / 'control.sock'))
+            self.assertFalse(supervisor.socket_call(folder, dict(op='notice'), timeout=.2)['ok'])
+            for client in waiting:
+                client.close()
+
+    def test_a_full_disk(self):
+        """Without a memory, CX would tell and do the same again at every look. It says so once and waits."""
+        world = self.begin(1)
+        world.interrupt(1, 'x')
+        self.record['clocks']['next'] = 0
+        self.store.write(f'{BATCH}.json', self.record)
+        write, broken, told, rounds = supervisor.Store.write, [True], [], []
+
+        def full(store, name, value):
+            if broken[0]:
+                raise OSError(28, 'No space left on device')
+            write(store, name, value)
+
+        def wait(_):
+            rounds.append(1)
+            for file in (self.data / 'supervisor').glob('*.json'):
+                pass
+            clock[0] += 5
+            if len(rounds) == 100:
+                broken[0] = False
+            if len(rounds) == 120:
+                raise KeyboardInterrupt
+        clock = [world.now]
+        with mock.patch.object(supervisor.Store, 'write', full), mock.patch.object(supervisor, 'runner', lambda *_: world.cx), mock.patch.object(supervisor.time, 'time', lambda: clock[0]), \
+                mock.patch.object(supervisor, 'socket_call', lambda root, request: told.append(request) or dict(ok=True, message='1')), self.assertRaises(KeyboardInterrupt):
+            supervisor.service(self.data, 'cx', log=lambda _: None, wait=wait)
+        self.assertEqual([item['text'].split('.')[0] for item in told], ['CX cannot save its work on this queue: No space left on device'])
+        self.assertEqual(self.did(), ['recover'])  # After there was space again
+
+
 class Alone(Case):
     """The owner said: work on this without my input."""
 
@@ -936,12 +1103,13 @@ class Records(Case):
     def test_a_restart_of_the_bot_does_not_end_the_queue(self):
         """systemd ends everything in the group of a service. The supervisor gets its own."""
         self.store.write(f'{BATCH}.json', dict(id=BATCH, active=True))
-        for environment, waits, commands in [({}, None, 1), (dict(INVOCATION_ID='x'), subprocess.TimeoutExpired('x', 3), 1), (dict(INVOCATION_ID='x'), None, 2)]:
-            with mock.patch.dict(os.environ, environment), mock.patch.object(supervisor.shutil, 'which', return_value='/usr/bin/systemd-run'), \
-                    mock.patch.object(supervisor.subprocess, 'Popen') as started:
-                started.return_value.wait.side_effect = waits  # It ends at once if there is no systemd for this user.
+        import cx_workflows
+        # It fails at once if there is no systemd for this user.
+        for environment, code, first in [({}, 0, sys.executable), (dict(INVOCATION_ID='x'), 0, 'systemd-run'), (dict(INVOCATION_ID='x'), 1, sys.executable)]:
+            with mock.patch.dict(os.environ, environment), mock.patch.object(cx_workflows.shutil, 'which', return_value='/usr/bin/systemd-run'), \
+                    mock.patch.object(cx_workflows.subprocess, 'run', return_value=mock.Mock(returncode=code)), mock.patch.object(supervisor.subprocess, 'Popen') as started:
                 self.assertTrue(supervisor.ensure(self.data, 'cx'))
-            self.assertEqual((started.call_count, started.call_args_list[0].args[0][0]), (commands, 'systemd-run' if environment else sys.executable))
+            self.assertEqual((started.call_count, started.call_args.args[0][0]), (1, first))
 
     def test_the_real_service(self):
         """One process per computer looks after the queues, survives a damaged record, and ends without work."""

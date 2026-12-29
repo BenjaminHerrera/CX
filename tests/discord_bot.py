@@ -6734,6 +6734,16 @@ else:
         self.assertNotIn(card, self.discord.messages[board])
         self.assertIn(channel, self.discord.channels)
 
+    async def test_the_supervisor_starts_although_a_card_fails(self):
+        bot, calls = await self.begin(), []
+
+        async def fail():
+            raise module.DiscordError(403, 50001, 'Missing Access')
+        with mock.patch.object(module.supervisor, 'ensure', lambda *_: calls.append(1)), mock.patch.object(bot, 'poll_workflows', fail):
+            loop = asyncio.ensure_future(bot.workflow_loop())
+            await self.until(lambda: calls)
+            loop.cancel()
+
     async def test_every_question_of_a_workflow_can_be_answered(self):
         bot = await self.begin()
         channel = await self.talk(bot)
@@ -6812,6 +6822,11 @@ else:
             self.assertIn(words, card['embeds'][0]['description'])
             self.assertEqual([b['label'] for b in self.discord.buttons(card)], ['Cancel'])
         self.assertFalse(any('Paused' in t for t in self.discord.texts(channel)))
+        # The same after a recovery, which leaves it "ready" with a command for the batch.
+        count = len(self.discord.messages[channel])
+        await poll(dict(base, state='ready', running=False, queued=True, batch=identity, nextCommand='cx workflows issues --resume B --authorize'))
+        self.assertIn('It continues with its batch', card['embeds'][0]['description'])
+        self.assertEqual(len(self.discord.messages[channel]), count)
         # A question that does not fit says so.
         await poll(blocked(8, 'Long? ' * 600 + 'The point.'))
         for message in (notices()[-1]['content'], card['embeds'][0]['description']):

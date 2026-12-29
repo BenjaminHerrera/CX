@@ -236,7 +236,7 @@ async function scheduling() {
   const starts = [];
   const runtime = {
     stopping: () => false, save() {}, overloaded: () => loaded,
-    async wait() { assert.equal(starts.length, 0); loaded = false; },
+    async wait() { assert.deepEqual(starts, [1]); assert.equal(batch.status, 'waiting-load'); loaded = false; },  // One always works.
     async launch(child) {
       starts.push(child.issue);
       peak = Math.max(peak, ++active);

@@ -338,14 +338,16 @@ read your project, with the account of the queue.
 | The usage limit of your account | Starts nothing new, and tries again after 30 minutes, an hour and then every two hours |
 | An interrupted issue | Recovers it, if CX can prove that this is safe, and only once until the issue has finished new work. An expired login or anything uncertain goes to you with the reason and the command |
 | A batch that ended although issues can go on, for example with the computer | Starts it again. Issues at their time limit stay paused |
-| Nothing moves any more | Names every reason in one message, and reminds you after 1, 4, 12 and 24 hours |
+| Nothing moves any more | Names every reason in one message. The first reminder comes after an hour, later ones less and less often, down to one per day |
+| All issues only wait for a place, for example because one cannot start | Tells you after 15 minutes |
+| An issue that could not start | Tells you at once, and goes on with the others |
 | Long checks, CI, an issue that waits for another one | Nothing. It mentions a step once that shows nothing new for 90 minutes, and never ends healthy work |
 
 **What still comes to you:** sensitive files, a larger scope, higher limits, expired logins and
 writes with an unknown result. The other issues go on meanwhile. To avoid such a stop, approve
 known files at the start, for example with `-- --approve-sensitive-path deploy/app.yaml`.
 
- Notices need the [Discord bot](DISCORD.md). Without it, they stay in
+Notices need the [Discord bot](DISCORD.md). Without it, they stay in
 `supervision-status`. To stop a supervised batch, stop its supervision first. The
 supervisor would otherwise start it again.
 

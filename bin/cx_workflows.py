@@ -7,6 +7,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
 import time
@@ -722,6 +723,18 @@ def workflow_heads(state):
     return dict(baseHead=state.get('base'), candidateHead=head if head and head != state.get('base') else None)
 
 
+def own_scope():
+    """systemd ends everything that belongs to the bot when the bot restarts. Long work gets a group of its own."""
+    command = ['systemd-run', '--user', '--scope', '--quiet', '--collect']
+    if not os.environ.get('INVOCATION_ID') or not shutil.which('systemd-run'):
+        return []
+    try:
+        tried = subprocess.run([*command, 'true'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [] if tried.returncode else command
+
+
 def progress_mark(state):
     """Changes with each new step, commit, result, write or question. Reading the same state again changes nothing."""
     active, github = state.get('active') or {}, state.get('github') or {}
@@ -738,9 +751,9 @@ def progress_mark(state):
 
 
 def work_mark(state):
-    """Changes only with finished work. A step that starts and fails again changes nothing here."""
+    """Changes only with finished work. A step that starts and fails again changes nothing here, also not the round that it began."""
     github, preset = state.get('github') or {}, state.get('preset') or {}
-    parts = [state.get('revision'), state.get('corrections'), state.get('currentHead'), (state.get('accepted') or {}).get('head'),
+    parts = [state.get('revision'), state.get('currentHead'), (state.get('accepted') or {}).get('head'),
              [[row.get('name'), row.get('head'), row.get('code')] for row in state.get('checks') or []],
              [[row.get('kind'), row.get('outcome')] for row in github.get('writes') or []], github.get('pr'), bool(github.get('merge')),
              preset.get('rounds'), preset.get('authored'), preset.get('posted'), state.get('questions')]
