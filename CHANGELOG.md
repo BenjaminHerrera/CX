@@ -2,6 +2,52 @@
 
 # 📜 Changelog
 
+<a id="263"></a>
+
+## 🔄 2.6.3 — 2026-12-29
+
+Discord now shows what happens between two replies: the words of the assistant during its
+work, what still runs in the background, and how much of your limits is used. Timers repeat
+a request for you.
+
+### ✨ New
+
+- **Background work and usage in the channel.** After a reply, one silent note at the end of
+  the channel lists what still runs, such as a build or an agent. It also shows how full the
+  conversation is, how much of your 5-hour and weekly limits is used, and when they reset.
+  `/status` lists the running work and the limits of all accounts. See
+  [Background Work and Usage](docs/DISCORD.md#background-work-and-usage).
+- **`/timer` in Discord** sends a text to a conversation at regular times, such as
+  *check every hour whether the job is done*. It works with your project, environments and
+  SSH connection, unlike the scheduled tasks of Claude and ChatGPT. A timer never interrupts
+  the assistant and never piles up. See [Timers](docs/DISCORD.md#timers).
+
+### 🔄 Changed
+
+- **The *Working* message moves down** when the assistant writes something, so it stays at
+  the end of the channel.
+- **A message to a busy Claude Code session** is confirmed with one line that says it waits.
+- **Replies to background tasks notify you** if your last message came from Discord.
+
+### 🐛 Fixed
+
+- **Messages of Claude Code during its work arrive.** In an open session, Discord showed
+  only the final reply since 2.6.0. In phone-only use, some of these messages were missing.
+- Messages of an open session no longer appear a second time after CX leaves it.
+- An open Claude Code session no longer disconnects from Discord by chance.
+- The report of a finished background task no longer looks as if you had typed it.
+- After a terminal was killed, CX no longer asks about its connection for up to a week.
+- A question that you answer by typing no longer keeps its buttons.
+- Hindi, Tamil and similar scripts keep their vowel signs in the terminal.
+- **Deleting a workflow** no longer stops because of a leftover symbolic link, and no longer
+  asks about unsaved work if there is none. What CX still refuses is named with the next step.
+- **The warning about files in `/tmp`** says whether they were too large, too many or could
+  not be copied, and names the largest folders.
+- **An issue workflow keeps the error of its watcher,** and repeats a slow read of the Codex
+  history once instead of stopping.
+- **`cx workflows issues --resume ID`** no longer needs `--cli` and `--account`, and
+  `--fresh-checks` works for an issue in a stopped batch.
+
 <a id="262"></a>
 
 ## 🔄 2.6.2 — 2026-12-28
