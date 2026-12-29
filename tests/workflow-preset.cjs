@@ -965,7 +965,7 @@ const metadata={
   get_settings:{effective:{hooks}},
   get_hooks_listing:{events:Object.keys(hooks).map(name=>({name,hookCount:1})),
     hooks:Object.entries(hooks).map(([event,[group]])=>({event,matcher:group.matcher,source:'flagSettings',
-      type:'command',commandText:group.hooks[0].command,timeout:8})),
+      type:'command',commandText:group.hooks[0].command,timeout:30})),
     policy:{disabledByPolicy:false,managedOnly:false,pluginOnly:false,allDisabled:false}}
 };
 require('node:readline').createInterface({input:process.stdin}).on('line',line=>{
