@@ -280,6 +280,9 @@ def supervision_request(arguments, request):
     with tempfile.NamedTemporaryFile('w', prefix='cx-policy-', suffix='.toml') as file:
         if request['op'] == 'supervise':
             command += ['--project', project, '--from-session']
+            # Discord reports in the channel of this conversation.
+            if '--stop' not in given and '--add' not in given and isinstance(request.get('session'), str) and UUID.fullmatch(request['session']):
+                command += ['--session', session_setting(arguments, 'CX_AGENT') + ':' + request['session']]
             if '--stop' not in given and '--add' not in given:
                 command += ['--cli', session_setting(arguments, 'CX_AGENT'), '--account', session_setting(arguments, 'CX_ACCOUNT')]
             if policy is not None:

@@ -466,7 +466,7 @@ class Queue:
             if not notice or notice['delivered']:
                 continue
             notice['attempts'] += 1
-            answer = self.tell('notice', key=f'{int(self.record["created"])}:{incident["key"]}:{int(notice["created"])}:{notice["reminded"]}', project=self.record['project'], queue=self.record['id'],
+            answer = self.tell('notice', key=f'{int(self.record["created"])}:{incident["key"]}:{int(notice["created"])}:{notice["reminded"]}', project=self.record['project'], queue=self.record['id'], session=self.record.get('session'),
                                text=notice['text'], workflow=incident['workflow'], question=notice['question'], more=notice['more'], reminder=bool(notice['reminded']))
             if answer and answer.get('ok') and answer.get('message'):
                 notice.update(delivered=self.now(), message=str(answer['message']), error=None)
@@ -1150,6 +1150,7 @@ def supervise(store, data_home, cx, arguments):
     parser.add_argument('--stop', action='store_true')
     parser.add_argument('--add')
     parser.add_argument('--from-session', action='store_true', help=argparse.SUPPRESS)
+    parser.add_argument('--session', help=argparse.SUPPRESS)
     args = parser.parse_args(arguments[:len(arguments) - len(extra) - (1 if '--' in arguments else 0)])
     project = os.path.realpath(args.project)
     if args.stop or args.add:
@@ -1235,7 +1236,7 @@ def supervise(store, data_home, cx, arguments):
             if before.get('active'):
                 raise Problem(f'The queue {identity[:8]} is supervised already')
         record = dict(id=identity, project=project, kind=kind, workflows=members, created=now, authorizedAt=stamp(now), policy=policy, interval=args.interval, active=True,
-                      cli=args.cli, account=args.account, settings=settings,
+                      cli=args.cli, account=args.account, settings=settings, session=args.session,
                       clocks=dict(next=0), items={}, incidents=[], sequence=before.get('sequence', 0), count=before.get('count', 0))
         known = {}
         if kind == 'batch':

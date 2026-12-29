@@ -1470,7 +1470,9 @@ class RevisionHostTests(unittest.TestCase):
                 host.supervision_request(arguments[:6], dict(op='supervise', arguments=['7', '--authorize']))
             ask('supervision-status', A, '--json')
             self.assertEqual(calls.pop()[0], ['workflows', 'supervision-status', A, '--json', '--of-project', '/projects/my app'])
-            ask('supervise', A, '--stop')
+            ask('supervise', '7', '--authorize', session=A)
+            self.assertEqual(calls.pop()[0][-6:], ['--session', 'claude:' + A, '--cli', 'claude', '--account', 'smoke'])
+            ask('supervise', A, '--stop', session=B)
             self.assertEqual(calls.pop()[0], ['workflows', 'supervise', A, '--stop', '--project', '/projects/my app', '--from-session'])
             # Workers read what strangers write in issues. They cannot start or stop a queue on the computer.
             for changed, environment in ((arguments + ['image', '--cx-workflow-control'], {}), (arguments, dict(CX_HOST_BATCH_INSTANCE='a'*32))):

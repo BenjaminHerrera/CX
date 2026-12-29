@@ -6896,6 +6896,87 @@ else:
         await ask('d4')
         await self.until(lambda: bot.store.state['decisions']['d4']['state'] == 'answered')
 
+    async def test_a_supervised_queue_only_speaks_up_when_it_needs_the_owner(self):
+        bot = await self.begin()
+        project, queue, identity = str(self.project), str(uuid.uuid4()), str(uuid.uuid4())
+        store = module.supervisor.Store(self.data)
+        store.write(f'{queue}.json', dict(id=queue, active=True, project=project))
+        base = dict(id=identity, shortId=identity[:8], task='issue-34', batch=queue, worker='-', elapsedSeconds=65, pr=None, nextCommand=None, updated=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()))
+        working = dict(base, state='running', running=True)
+        question = lambda number: dict(base, state='blocked', running=False, question=dict(id=str(number), revision=1, text='Which file?', answerable=True))
+
+        async def poll(item):
+            (self.home / 'workflows.json').write_text(json.dumps([item]))
+            await bot.poll_workflows()
+        loud = lambda: [m for m in self.discord.messages[bot.store.state['board']] if not m['flags'] & module.SILENT]
+        card = lambda: next(m for m in self.discord.messages[bot.store.state['board']] if m.get('embeds'))
+        await poll(working)
+        # An assistant decides this within a minute, and an interrupted issue is recovered. The card says so, and nothing notifies.
+        for item, words in ((question(1), 'It has a question. The queue looks after it'), (dict(base, state='needs-recovery', running=False, nextCommand='cx workflows recover X'), 'Interrupted. The queue looks after it')):
+            await poll(item)
+            self.assertIn(words, card()['embeds'][0]['description'])
+            await poll(working)
+        self.assertEqual(loud(), [])
+        # The supervisor asks if the owner has to decide. The button goes away afterwards.
+        await poll(question(2))
+        self.assertTrue((await bot.notice(dict(queue=queue, key='q', project=project, text='#34 asks: Which file?', workflow=identity, question='2')))['ok'])
+        notice, = loud()
+        self.assertEqual([b['custom_id'] for b in self.discord.buttons(notice)], [f'flow:answer:{identity}:2'])
+        await poll(question(2))
+        await poll(working)
+        self.assertEqual((len(loud()), self.discord.buttons(loud()[0])), (1, []))
+        # The end of an issue is what the owner wants to hear.
+        await poll(dict(base, state='completed', running=False))
+        self.assertEqual([m['content'] for m in loud()[1:]], ['✅ **Issue \\#34:** Finished'])
+
+    async def test_a_queue_reports_where_it_was_asked_for(self):
+        bot = await self.begin()
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        session = 'claude:' + bot.store.state['channels'][channel]['id']
+        queue, identity = str(uuid.uuid4()), str(uuid.uuid4())
+        module.supervisor.Store(self.data).write(f'{queue}.json', dict(id=queue, active=True, project=str(self.project), session=session))
+        item = dict(id=identity, shortId=identity[:8], task='issue-34', batch=queue, worker='-', elapsedSeconds=65, pr=None, nextCommand=None, state='running', running=True)
+        for state in ('running', 'completed'):
+            (self.home / 'workflows.json').write_text(json.dumps([dict(item, state=state, running=state == 'running')]))
+            await bot.poll_workflows()
+        board = bot.store.state['board']
+        # In both channels, and only one of them rings.
+        told = lambda words: [[bool(m['flags'] & module.SILENT) for m in self.discord.messages[place] if words in m['content']] for place in (channel, board)]
+        self.assertEqual(told('Finished'), [[False], [True]])
+        give = lambda key, session: bot.notice(dict(queue=queue, key=key, project=str(self.project), text='The queue has ended.', session=session))
+        await give('a', session)
+        await give('b', 'claude:' + str(uuid.uuid4()))  # Its channel does not exist any more.
+        await give('c', None)
+        self.assertEqual(told('The queue has ended'), [[False], [True, False, False]])
+        # A question has its button in both, until it is over.
+        asked = dict(item, state='blocked', running=False, question=dict(id='1', revision=1, text='Which file?', answerable=True))
+        bot.store.state['workflows'][identity].pop('ended')
+        (self.home / 'workflows.json').write_text(json.dumps([asked]))
+        await bot.poll_workflows()
+        await bot.notice(dict(queue=queue, key='q', project=str(self.project), text='#34 asks: Which file?', session=session, workflow=identity, question='1'))
+        buttons = lambda: [[b['label'] for b in self.discord.buttons(m)] for place in (channel, board) for m in self.discord.messages[place] if 'asks: Which file?' in m['content']]
+        self.assertEqual(buttons(), [['Answer'], ['Answer']])
+        (self.home / 'workflows.json').write_text(json.dumps([item]))
+        await bot.poll_workflows()
+        self.assertEqual(buttons(), [[], []])
+        self.assertEqual(sum(p['prompt'] != '' and 'queue has ended' in p['prompt'] for p in self.lines('prompts')), 0)  # Nothing goes to the assistant.
+
+    async def test_a_stopped_queue_leaves_its_questions_to_the_card(self):
+        bot = await self.begin()
+        queue, identity = str(uuid.uuid4()), str(uuid.uuid4())
+        store = module.supervisor.Store(self.data)
+        store.write(f'{queue}.json', dict(id=queue, active=True, project=str(self.project)))
+        item = dict(id=identity, shortId=identity[:8], task='issue-34', batch=queue, state='blocked', running=False, worker='-', elapsedSeconds=65, pr=None, nextCommand=None,
+                    updated=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), question=dict(id='1', revision=1, text='Which file?', answerable=True))
+        (self.home / 'workflows.json').write_text(json.dumps([item]))
+        await bot.poll_workflows()
+        told = lambda: sum('It needs your decision' in t for t in self.discord.texts(bot.store.state['board']))
+        self.assertEqual(told(), 0)
+        store.write(f'{queue}.json', dict(id=queue, active=False, project=str(self.project)))  # Nobody looks after it now.
+        await bot.poll_workflows()
+        self.assertEqual(told(), 1)
+
     async def test_many_workflows_leave_the_menu_alone(self):
         self.rows(dict(id=self.ONE, name='Plan'))
         self.known(self.ONE).release()
@@ -7292,8 +7373,10 @@ class Files(Case):
             message = next(m for m in self.discord.messages[channel] if m.get('files'))
             self.assertEqual([bool(m['flags'] & module.SILENT) for m in (reply, message)], [False, True])
             self.assertNotIn('Not sent', str(self.discord.texts(channel)))
-        lines = [json.loads(line) for line in (self.data / 'discord' / 'audit.jsonl').read_text().splitlines()]
-        self.assertEqual([line['names'] for line in lines if line['action'] == 'files'], [['plot.png', 'my report.txt', 'data.csv']] * 2)
+        # The record follows the message.
+        names = lambda: [line['names'] for line in map(json.loads, (self.data / 'discord' / 'audit.jsonl').read_text().splitlines()) if line['action'] == 'files']
+        await self.until(lambda: len(names()) == 2)
+        self.assertEqual(names(), [['plot.png', 'my report.txt', 'data.csv']] * 2)
 
     async def test_only_harmless_files_leave(self):
         outside = self.home / 'outside.txt'
