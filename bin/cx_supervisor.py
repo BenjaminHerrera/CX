@@ -238,7 +238,10 @@ class Queue:
                 if identity and not row and item['outcome'] not in ('cancelled', 'merged'):
                     items.append(dict(key=str(item['issue']), id=identity, issue=item['issue'], state='unreadable', row=None, reason='Its saved state cannot be read'))
                     continue
-                items.append(dict(key=str(item['issue']), id=identity, issue=item['issue'], row=row, state=classify(row, item['outcome']), reason=words(item.get('reason'))))
+                state, reason = classify(row, item['outcome']), words(item.get('reason'))
+                if state == 'pending' and not reason:
+                    reason = 'waits until the computer is less busy' if batch['saved'] == 'waiting-load' else 'waits for a free place'
+                items.append(dict(key=str(item['issue']), id=identity, issue=item['issue'], row=row, state=state, reason=reason))
         else:
             for identity in record['workflows']:
                 row = found.get(identity)
