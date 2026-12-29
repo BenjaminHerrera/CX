@@ -38,8 +38,18 @@ watchdog or a timer for this, and do not implement the issues here yourself.
    Two programs must not start the same issue.
 3. Write a policy file outside the repository, for example in `/tmp`. Put into `guidance`
    what a decision needs: documents to follow, decisions that the owner made in this
-   conversation, and preferences. Add `[[answers]]` with `issues` and `answer` for open
-   decisions that you know. Never invent a decision of the owner.
+   conversation, and preferences. Add `[[answers]]` for open decisions that you know.
+   Never invent a decision of the owner. Do not write that ordinary open questions go to
+   the owner: they asked not to be needed, so an assistant decides them. Reserve only what
+   the owner or the issue reserves for the owner by name.
+
+   ```toml
+   guidance = "Follow docs/PLAN.md. Prefer small changes and no new dependencies."
+
+   [[answers]]
+   issues = [41]
+   answer = "Use the existing table. No migration."
+   ```
 4. Start it. That request of the owner is the authorization:
 
    ```bash
@@ -58,7 +68,8 @@ watchdog or a timer for this, and do not implement the issues here yourself.
 
 `cx-workflow supervision-status [ID]` shows what moves and what waits. Add issues with
 `supervise ID --add 45,46` and end the supervision with `supervise ID --stop`. If the
-session cannot reach the computer, give the owner the same command with `cx workflows`.
+start fails, read the message and try once more. If it still fails, do not start the issues
+in another way. Give the owner the same command with `cx workflows` and the message.
 Use `candidateHead` and `baseHead` from `status`, not internal fields. `candidateHead`
 is null before the first commit.
 

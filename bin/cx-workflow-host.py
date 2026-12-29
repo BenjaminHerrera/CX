@@ -243,6 +243,15 @@ QUEUE_FLAGS = ('--authorize', '--stop', '--decide', '--json')
 FIXED_BY_SESSION = ('--project', '--repo', '--cli', '--account', '--parent', '--background', '--supervised', '--resume', '--dry-run')
 
 
+def session_setting(arguments, name):
+    """A setting of the container of this session. The environment of this process does not have it in every kind of session."""
+    values = [value.partition('=')[2] for flag, value in zip(arguments, arguments[1:]) if flag == '--env' and value.startswith(name + '=')]
+    value = values[-1] if values else os.environ.get(name)
+    if not value:
+        raise ValueError('The assistant and the account of this session are unknown. Start the queue on the computer with cx workflows supervise')
+    return value
+
+
 def supervision_request(arguments, request):
     """A session starts or reads a queue of its own project. The project and the account are those of the session."""
     given, policy = request.get('arguments'), request.get('policy')
@@ -264,21 +273,19 @@ def supervision_request(arguments, request):
     if len(mounts) != 1:
         raise ValueError('The project of this session is unknown')
     project = mounts[0].removeprefix('type=bind,src=').removesuffix(',dst=/workspace/main')
-    data = os.environ['CX_DATA_HOME']
     command = [str(Path(__file__).with_name('cx')), 'workflows', request['op'], *given[:end]]
     with tempfile.NamedTemporaryFile('w', prefix='cx-policy-', suffix='.toml') as file:
         if request['op'] == 'supervise':
             command += ['--project', project]
             if '--stop' not in given and '--add' not in given:
-                command += ['--cli', os.environ['CX_AGENT'], '--account', os.environ['CX_ACCOUNT']]
+                command += ['--cli', session_setting(arguments, 'CX_AGENT'), '--account', session_setting(arguments, 'CX_ACCOUNT')]
             if policy is not None:
                 file.write(policy)
                 file.flush()
                 command += ['--policy', file.name]
         else:
             command += ['--of-project', project]
-        result = subprocess.run(command + given[end:], stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace', timeout=900,
-                                env=dict(os.environ, CX_DATA_HOME=data))
+        result = subprocess.run(command + given[end:], stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace', timeout=900)
     if result.returncode:
         raise ValueError((result.stderr.strip() or result.stdout.strip() or 'The queue did not start').split('\n')[-1].removeprefix('cx: '))
     return dict(output=result.stdout[-1000000:])

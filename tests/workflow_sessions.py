@@ -1449,20 +1449,24 @@ class RevisionHostTests(unittest.TestCase):
         self.assertNotIn('queued', workflow_summary(dict(state, status='paused'), 'demo'))
 
     def test_a_session_starts_a_queue_of_its_own_project(self):
-        arguments = ['docker', 'run', '--mount', 'type=bind,src=/somewhere,dst=/workspace/main/x', '--mount', 'type=bind,src=/projects/my app,dst=/workspace/main']
+        arguments = ['docker', 'run', '--mount', 'type=bind,src=/somewhere,dst=/workspace/main/x', '--mount', 'type=bind,src=/projects/my app,dst=/workspace/main', '--env', 'CX_AGENT=claude', '--env', 'CX_ACCOUNT=smoke']
+        for name in ('CX_AGENT', 'CX_ACCOUNT', 'CX_DATA_HOME'):  # A conversation that the bot starts has none of them here.
+            os.environ.pop(name, None)
         calls = []
 
         def run(command, **options):
             policy = command[command.index('--policy') + 1] if '--policy' in command else None
-            calls.append((command[1:], policy and (Path(policy).read_text(), Path(policy).stat().st_mode & 0o777), options['env']['CX_DATA_HOME']))
+            calls.append((command[1:], policy and (Path(policy).read_text(), Path(policy).stat().st_mode & 0o777)))
             return SimpleNamespace(returncode=code, stdout='{"id":"x"}\n', stderr='cx: The board has no open issue\n')
         ask = lambda op, *given, **values: host.supervision_request(arguments, dict(op=op, arguments=list(given), **values))
         code = 0
         with patch.object(host.subprocess, 'run', side_effect=run):
             self.assertEqual(ask('supervise', '--decide', '--board', 'https://github.com/users/me/projects/4', '#7', '--max-active', '2', '--authorize', '--', '--max-rounds', '20', policy='guidance = "x"'), dict(output='{"id":"x"}\n'))
-            command, policy, data = calls.pop()
+            command, policy = calls.pop()
             self.assertEqual(command[:12], ['workflows', 'supervise', '--decide', '--board', 'https://github.com/users/me/projects/4', '#7', '--max-active', '2', '--authorize', '--project', '/projects/my app', '--cli'])
-            self.assertEqual((command[12:15], command[-3:], policy, data), (['codex', '--account', 'work'], ['--', '--max-rounds', '20'], ('guidance = "x"', 0o600), str(self.root)))
+            self.assertEqual((command[12:15], command[-3:], policy), (['claude', '--account', 'smoke'], ['--', '--max-rounds', '20'], ('guidance = "x"', 0o600)))
+            with self.assertRaisesRegex(ValueError, 'account of this session are unknown'):
+                host.supervision_request(arguments[:6], dict(op='supervise', arguments=['7', '--authorize']))
             ask('supervision-status', A, '--json')
             self.assertEqual(calls.pop()[0], ['workflows', 'supervision-status', A, '--json', '--of-project', '/projects/my app'])
             ask('supervise', A, '--stop')
