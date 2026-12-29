@@ -15,7 +15,7 @@ a request for you.
 - **Background work and usage in the channel.** After a reply, one silent note at the end of
   the channel lists what still runs, such as a build or an agent. It also shows how full the
   conversation is, how much of your 5-hour and weekly limits is used, and when they reset.
-  `/status` shows the same for all conversations. See
+  `/status` lists the running work and the limits of all accounts. See
   [Background Work and Usage](docs/DISCORD.md#background-work-and-usage).
 - **`/timer` in Discord** sends a text to a conversation at regular times, such as
   *check every hour whether the job is done*. It works with your project, environments and
@@ -39,6 +39,14 @@ a request for you.
 - After a terminal was killed, CX no longer asks about its connection for up to a week.
 - A question that you answer by typing no longer keeps its buttons.
 - Hindi, Tamil and similar scripts keep their vowel signs in the terminal.
+- **Deleting a workflow** no longer stops because of a leftover symbolic link, and no longer
+  asks about unsaved work if there is none. What CX still refuses is named with the next step.
+- **The warning about files in `/tmp`** says whether they were too large, too many or could
+  not be copied, and names the largest folders.
+- **An issue workflow keeps the error of its watcher,** and repeats a slow read of the Codex
+  history once instead of stopping.
+- **`cx workflows issues --resume ID`** no longer needs `--cli` and `--account`, and
+  `--fresh-checks` works for an issue in a stopped batch.
 
 <a id="262"></a>
 
