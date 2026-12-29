@@ -4770,8 +4770,10 @@ class Bot:
                     found = value.get('workflows', []) if isinstance(value, dict) else value
                     items += [dict(item, path=project['path']) for item in found if isinstance(item, dict) and item.get('id')]
         self.workflows = items
+        looked_after = await asyncio.to_thread(self.supervised)
         cards = self.store.state['workflows']
         for item in items:
+            item['supervised'] = item['id'] in looked_after or item.get('batch') in looked_after
             card = cards.get(item['id'])
             if card is None:
                 # An old question that nobody answered is no news after an update.
@@ -4786,6 +4788,12 @@ class Bot:
         # A failed poll or a removed project can omit even a finished workflow.
         self.store.save()
 
+    def supervised(self):
+        """The batches and workflows of active queues. Their supervisor answers, recovers, and asks the owner only if it has to."""
+        with contextlib.suppress(supervisor.Problem, OSError):
+            return {identity for record in supervisor.Store(self.data_home).queues().values() if record and record.get('active') for identity in (record['id'], *(record.get('workflows') or []))}
+        return set()
+
     async def draw_workflow(self, item, card):
         state = item['state']
         finished = state in ('completed', 'cancelled', 'failed')
@@ -4797,7 +4805,8 @@ class Bot:
         named = re.fullmatch(r'issue-([0-9]+)', item['task'])
         task = f'Issue #{named[1]}' if named else redact(item['task'], self.secrets)
         words = ('Its new brief is saved. It continues when its batch is started again' if item.get('revised') else 'It continues with its batch' if item.get('queued') else
-                 'Your answer has arrived' if answered else workflow_words(item))
+                 'Your answer has arrived' if answered else
+                 ('It has a question' if item.get('question') else 'Interrupted') + '. The queue looks after it and tells you if it needs you' if stuck and item.get('supervised') else workflow_words(item))
         lines = [f'**{words}**']
         if item.get('waitReason'):
             lines.append(text.escape(redact(item['waitReason'], self.secrets)))
@@ -4845,7 +4854,8 @@ class Bot:
         if card.get('asked') and card.get('told') != news:
             old = card.pop('asked')  # Its button would answer a question that is over.
             await self.edit(old['channel'], old['message'], old['words'], [])
-        if (finished or stuck) and card.get('told') != news:
+        # In a queue, most of this is over within minutes. Only its supervisor knows when the owner is needed.
+        if (finished or stuck and not item.get('supervised')) and card.get('told') != news:
             # Tell it where the work was asked for. The card itself never notifies.
             origin = card.get('origin') if card.get('origin') in self.store.state['channels'] else card['channel']
             said = f'{mark} **{text.escape(text.plain(task, 150))}:** {words}' + ('\n> ' + cut_question(asked, 1500, item['shortId']) if question else '')
@@ -4943,6 +4953,10 @@ class Bot:
         if not posted:
             return dict(ok=False, error='Discord did not confirm the message')
         told[key] = posted['id']
+        if reply and card:  # Its button goes away when the question is over.
+            if card.get('asked'):
+                await self.edit(card['asked']['channel'], card['asked']['message'], card['asked']['words'], [])
+            card.update(asked=dict(channel=posted.get('channel_id') or await self.board(), message=posted['id'], words=content), told=f'question {question}')
         while len(told) > 500:
             told.pop(next(iter(told)))
         self.store.save()

@@ -57,7 +57,8 @@ watchdog or a timer for this, and do not implement the issues here yourself.
    cx-workflow supervise 40 41 42 --max-active 2 --policy /tmp/queue.toml --authorize
    ```
 
-   Use `--exclusive 41,42` for issues with load tests or other heavy work, and
+   Without `--max-active`, two issues run at the same time. For “one at a time”, use
+   `--max-active 1`. Use `--exclusive 41,42` for issues with load tests or other heavy work, and
    `--board-status "Todo,Ready"` if only some columns count. Put options of
    `cx-workflow issues` after `--`, for example `-- --no-merge`. Pass
    `--approve-sensitive-path` only for a path that the owner approved by name in this
