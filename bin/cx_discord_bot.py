@@ -30,7 +30,7 @@ import cx_discord_questions as claude
 import cx_discord_text as text
 import cx_handoff as handoff
 import cx_open_session as sessions
-from cx_conversation import Busy, ConversationFile, DRIVERS, DriverError, RpcRefused, claude_words, end_container, launches, local_workflows, match_launch, process_start, redact, shorten, terminals
+from cx_conversation import Busy, ConversationFile, DRIVERS, DriverError, RpcRefused, claude_tokens, claude_words, end_container, launches, local_workflows, match_launch, process_start, redact, shorten, terminals
 from cx_discord_net import DiscordError, Fatal, RateLimited, Uncertain
 from cx_workflows import UUID, recovery_summary, displayed_claims, native_claim, private, projected_sessions, read_all_projections, start_message
 
@@ -41,6 +41,9 @@ PLAIN = {'CX': CATEGORY, 'menu': MENU, 'workflows': BOARD}  # Names from an earl
 EXPIRY = 7 * 86400
 SLOTS = 48                 # 50 channels per category, minus the menu and the workflows
 IDLE_CLOSE = 600
+CHECK_WORK = 20            # How often the bot asks what still runs in the background
+CHECK_LIMITS = 300         # How long the limits of an account count as current
+MOVE_STATUS = 6            # How soon the status returns to the end of the channel
 STOP_WAIT = 10             # Then the assistant is ended
 LOOK = 5                   # How soon work on the computer appears
 PATIENCE = 45              # For posts that somebody waits for
@@ -328,6 +331,7 @@ def terminal_page(home, agent, identity, previous=None, before=None, floor=0):
                 return None
             if tail:
                 page['offset'] = tail['offset']
+                page['tokens'] = tail['tokens'] or page['tokens']
                 rows = page['rows'] + tail['rows']
                 page['more'] |= tail['more'] or len(rows) > 20
                 page['rows'] = rows[-20:]
@@ -357,7 +361,7 @@ def terminal_page(home, agent, identity, previous=None, before=None, floor=0):
 
 
 def read_terminal_rows(stream, agent, identity, start, end, stamp, append, floor):
-    rows, questions, resolved = collections.deque(maxlen=21), {}, set()
+    rows, questions, resolved, tokens = collections.deque(maxlen=21), {}, set(), 0
     offset, reset = start, False
     while offset < end:
         # Follow every append in order, without buffering unbounded records.
@@ -389,6 +393,8 @@ def read_terminal_rows(stream, agent, identity, start, end, stamp, append, floor
             role, key = kind, entry['uuid']
             if role == 'assistant' and message.get('stop_reason') not in ('end_turn', 'tool_use', 'stop_sequence'):
                 continue
+            if role == 'assistant':
+                tokens = claude_tokens(message) or tokens
             content = message.get('content')
             blocks = [part for part in content if isinstance(part, dict)] if isinstance(content, list) else []
             for block in blocks:
@@ -462,7 +468,7 @@ def read_terminal_rows(stream, agent, identity, start, end, stamp, append, floor
                 # An open question can fall outside the last 20 spoken rows.
                 questions[str(key)]['message'] = rows[-1]
     return dict(rows=list(rows)[-20:], more=len(rows) > 20, floor=floor, appended=append,
-                stamp=stamp, offset=offset, questions=questions, resolved=resolved, reset=reset)
+                stamp=stamp, offset=offset, questions=questions, resolved=resolved, reset=reset, tokens=tokens)
 
 
 def workflow_words(item):
@@ -607,6 +613,11 @@ class Talk:
         self.returning = False
         self.shared = False
         self.last_card = self.after_reply = None
+        self.newest = None     # The last message in the channel, as far as the bot knows
+        self.moved_at = 0.0
+        self.note_shown = None
+        self.context = None
+        self.checked_at = 0.0
         self.tasks = [asyncio.create_task(self._inputs()), asyncio.create_task(self._events())]
 
     @property
@@ -1287,6 +1298,8 @@ class Talk:
                     timeout = max(0.05, self.held[1] - time.monotonic())
                 elif self.started:
                     timeout = 2
+                elif self.driver and (self.driver.work() or self.driver.workflows):
+                    timeout = CHECK_WORK
                 kind, data = await asyncio.wait_for(self.events.get(), timeout)
             except asyncio.TimeoutError:
                 kind, data = 'tick', {}
@@ -1305,6 +1318,11 @@ class Talk:
     async def _event(self, kind, data):
         if kind == 'scratch-warning':
             await self.say('⚠️ Scratch restore failed. Some /tmp files may be missing.')
+            return
+        if kind == 'limits':
+            self.bot.limits[self.record['agent'], self.record['account']] = data['limits'], time.time()
+        if kind in ('limits', 'notes'):
+            await self._note()
             return
         if kind == 'later':
             await self._flush(silent=True)
@@ -1329,6 +1347,7 @@ class Talk:
         elif kind == 'detached':
             await self._flush(silent=True)
             self.started = None
+            await self._note()
             for key in ('status', 'joined'):
                 message = self.record.pop(key, None)
                 if message:
@@ -1358,11 +1377,14 @@ class Talk:
             if self.held and time.monotonic() >= self.held[1]:
                 await self._flush(silent=True)
             await self._progress()
+            if not self.started and time.monotonic() - self.checked_at >= CHECK_WORK:
+                self.look()
         elif kind == 'working':
             self.started, self.steps, self.turn = time.time(), [], secrets.token_hex(4)
             self.spoke, self.failed = False, -60.0
             await self.type()
             await self._new_status()
+            await self._drop_note()
         elif kind == 'step':
             if data.get('agent'):
                 await self.bot.agent_step(self, data['agent'], data['text'])
@@ -1380,8 +1402,7 @@ class Talk:
         elif kind == 'agent':
             await self.bot.agent_state(self, data)
         elif kind == 'background':
-            if not data['count']:
-                await self._background_ended()
+            await self._note()
         elif kind == 'ask':
             await self._flush(silent=True)
             if 'source' in data and (self.driver is not data['source'] or data['key'] not in self.driver.asks):
@@ -1406,7 +1427,7 @@ class Talk:
             self.bot.log('assistant ended: ' + redact(data['error'], self.bot.secrets))
             if time.monotonic() - self.failed > 5 and not self.gone:
                 await self.say('⚠️ The assistant ended. If you just sent a message, it may not have been read. Your next message starts it again.')
-        await self._background_ended()
+        await self._note()
         for thread in list(self.threads):
             await self.bot.agent_state(self, dict(agent=thread, name='', state='ended'))
 
@@ -1425,6 +1446,8 @@ class Talk:
         for identity in data['finished']:
             self.pending.pop(identity, None)
         await self._final_status(data['status'], elapsed)  # Also saves.
+        await self._note()
+        self.look()
         # Closing the driver can itself finish a turn. Don't launch history
         # subprocesses just as shutdown cancels this event task.
         if self.gone:
@@ -1469,17 +1492,19 @@ class Talk:
         content = ('🟡 Waiting for your answer' if waiting else '⏳ Working') + f' · started <t:{int(self.started)}:R>'
         if step and not waiting:
             content += '\n> ' + text.escape(redact(step, self.bot.secrets))
+        notes = self._notes()
         self.bot.remember_steps(self.turn, self.steps)
-        self.status_shown, self.status_at = (step, waiting), time.monotonic()
+        self.status_shown, self.status_at = (step, waiting, notes), time.monotonic()
+        content = '\n'.join(filter(None, (content, notes)))
         return content, [row(button('Stop', 'stop:' + self.channel, 4), *([button('Details', 'details:' + self.turn)] if self.steps else []))]
 
-    async def _new_status(self):
-        old = self.record.pop('status', None)
-        if old:
+    async def _new_status(self, move=False):
+        old = self.record.get('status') if move else self.record.pop('status', None)
+        if old and not move:
             await self.bot.edit(self.channel, old, '✅ Done', [], forever=True)
         content, controls = self._status()
         posted = await self.bot.post(self.channel, content, components=controls, silent=True, forever=True)
-        self.record['status'] = posted['id']
+        self.record['status'], self.moved_at = posted['id'], time.monotonic()
         self.bot.store.save()
 
     async def _progress(self, force=False):
@@ -1491,7 +1516,11 @@ class Talk:
             await self.type()
         # Quick for the first steps, slower for long work, to stay below the limits.
         pause = 3 if time.time() - self.started < 60 else 10
-        shown = (self.steps[-1][1] if self.steps else '', bool(self.driver and self.driver.asks))
+        shown = (self.steps[-1][1] if self.steps else '', bool(self.driver and self.driver.asks), self._notes())
+        if message != self.newest and not self.held and not shown[1] and time.monotonic() - self.moved_at >= MOVE_STATUS:
+            # Words of the assistant pushed it up. Show it at the end of the channel again.
+            await self._new_status(move=True)
+            return
         if shown == self.status_shown or not force and time.monotonic() - self.status_at < pause:
             return
         content, controls = self._status()
@@ -1503,29 +1532,92 @@ class Talk:
         self.bot.store.save()
         if not message:
             return
-        background = self.driver.background if self.driver else 0
-        if elapsed < 20 and not self.steps and final == 'completed' and not background:
-            with contextlib.suppress(DiscordError, Uncertain, RateLimited, ConnectionError):
-                await self.bot.rest.request('DELETE', f'/channels/{self.channel}/messages/{message}')
-                return
+        if elapsed < 20 and not self.steps and final == 'completed' and await self._delete(message):
+            return
         words = dict(completed='✅ Done', interrupted='⏹️ Stopped', failed='❌ Failed')[final] + f' after {text.duration(elapsed)}'
         if self.steps:
             words += f' · {len(self.steps)} step' + ('s' if len(self.steps) != 1 else '')
         self.bot.remember_steps(self.turn, self.steps)
         details = [button('Details', 'details:' + self.turn)] if self.steps else []
-        if background:
-            self.record['background'] = dict(message=message, words=words, turn=self.turn if self.steps else None)
-            self.bot.store.save()
-            words += '\n🔄 Something still runs in the background.'
-            details = [button('Stop it', 'stop:' + self.channel, 4), *details]
         await self.bot.edit(self.channel, message, words, [row(*details)] if details else [], forever=True)
 
-    async def _background_ended(self):
-        note = self.record.pop('background', None) if self.channel in self.bot.store.state['channels'] else None
-        if note:
+    async def _delete(self, message):
+        with contextlib.suppress(DiscordError, Uncertain, RateLimited, ConnectionError):
+            await self.bot.rest.request('DELETE', f'/channels/{self.channel}/messages/{message}')
+            return True
+
+    # One note at the end of the channel shows what still runs, and the usage.
+
+    def _notes(self):
+        driver, lines = self.driver, []
+        if driver:
+            self.context = driver.context or self.context
+            work = driver.work()
+            for name, since in work[:5]:
+                name = text.escape(text.plain(redact(name or 'Background task', self.bot.secrets), 90))
+                lines.append(f'• {name}' + (f' · started <t:{int(since)}:R>' if since else ''))
+            if len(work) > 5:
+                lines.append(f'• and {len(work) - 5} more')
+            if not self.started:
+                lines += ['• 🤖 ' + text.escape(text.plain(redact(task, self.bot.secrets), 90)) for task in driver.workflows[:5]]
+                if driver.scheduled:
+                    lines.append(f'• ⏰ {driver.scheduled} scheduled prompt' + ('s' if driver.scheduled != 1 else ''))
+            if lines:
+                lines.insert(0, '🔄 **Running in the background**' if self.started else '🔄 **Still running in the background**')
+        record = self.record
+        lines.append(text.usage(self.context, self.bot.limits.get((record['agent'], record['account']), ((), 0))[0]))
+        return '\n'.join(filter(None, lines))
+
+    async def _note(self):
+        """Move or update the note. It stays away while the status shows the same."""
+        if self.gone or self.started or self.channel not in self.bot.store.state['channels']:
+            return
+        words = self._notes()
+        if not words:
+            await self._drop_note()
+            return
+        old = self.record.get('note')
+        controls = [row(button('Stop it', 'stop:' + self.channel, 4))] if self.driver and self.driver.background and not self.joined else []
+        if old and old == self.newest:
+            if (words, bool(controls)) == self.note_shown:
+                return
+            if await self.bot.edit(self.channel, old, words, controls):
+                self.note_shown = words, bool(controls)
+                return
+        posted = await self.bot.post(self.channel, words, components=controls, silent=True)
+        self.record['note'], self.note_shown = posted['id'], (words, bool(controls))
+        self.bot.store.save()
+        if old:
+            await self._delete(old)
+
+    async def _drop_note(self):
+        old = self.record.pop('note', None)
+        if old:
             self.bot.store.save()
-            await self.bot.edit(self.channel, note['message'], note['words'],
-                                [row(button('Details', 'details:' + note['turn']))] if note['turn'] else [], forever=True)
+            await self._delete(old)
+
+    def look(self):
+        """Ask what runs now, and for the limits of the account. This can take some seconds."""
+        self.checked_at = time.monotonic()
+        driver, key = self.driver, (self.record['agent'], self.record['account'])
+        if not driver or self.gone:
+            return
+
+        async def check():
+            with contextlib.suppress(DriverError, OSError, asyncio.TimeoutError):
+                await driver.activity()
+            if self.driver is not driver:
+                return
+            self.events.put_nowait(('notes', {}))
+            if time.time() - self.bot.limits.get(key, ((), 0))[1] < CHECK_LIMITS:
+                return
+            self.bot.limits[key] = self.bot.limits.get(key, ((), 0))[0], time.time()  # One question at a time
+            with contextlib.suppress(DriverError, OSError, asyncio.TimeoutError):
+                limits = await driver.limits()
+                if limits:
+                    await driver.emit('limits', dict(limits=limits))
+
+        self.bot.spawn(check())
 
 
 class Bot:
@@ -1553,6 +1645,7 @@ class Bot:
         self.open_lock, self.board_lock = asyncio.Lock(), asyncio.Lock()
         self.menu_buried = False
         self.caught_up, self.buffer, self.catching = False, [], {}
+        self.limits = {}     # (CLI, account): (pairs, when) of the usage that was last reported
         self.postponed = {}  # channel: (seconds, when) of the next attempt to show work from the computer
         self.set_aside()
         self.failure = None
@@ -1584,7 +1677,7 @@ class Bot:
             left = record.setdefault('recover', {})
             if record.get('unknown'):
                 left.update(sent=record.pop('unknown'), participating=True)
-            for name in ('status', 'process', 'background', 'joined', 'participating'):
+            for name in ('status', 'process', 'background', 'note', 'joined', 'participating'):
                 if name in record:
                     left[name] = record.pop(name)
             pending = record.setdefault('pending', {})
@@ -1689,7 +1782,11 @@ class Bot:
                 if record and await self.pending_claude_alert(channel, record, receipt):
                     return await self.rest.request('POST', f'/channels/{channel}/messages', body, attempts=1, max_wait=0)
             return await self.patiently(send_alert, forever, delivered)
-        return await self.patiently(lambda: self.rest.request('POST', f'/channels/{channel}/messages', body, files=files), forever, delivered)
+        posted = await self.patiently(lambda: self.rest.request('POST', f'/channels/{channel}/messages', body, files=files), forever, delivered)
+        talk = self.talks.get(channel)
+        if talk and posted:
+            talk.newest = posted['id']
+        return posted
 
     async def reply(self, channel, content, silent=False):
         """Post an assistant's text in as many parts and files as it needs."""
@@ -2216,6 +2313,8 @@ class Bot:
                 if left.get('background'):
                     await self.edit(channel, left['background']['message'], left['background']['words'], [])
                     left.pop('background')
+                if left.get('note'):  # Nobody knows any more whether it is still true.
+                    await self.talks[channel]._delete(left.pop('note'))
                 if left.get('sent'):
                     await self.post(channel, '⚠️ **CX restarted while it worked on your last message.** The outcome is unknown, so I did not send it again.')
                     since = min(left.pop('sent'), left.pop('answered', time.time()))
@@ -4439,7 +4538,7 @@ class Bot:
             record = self.store.state['channels'].get(channel)
             if not record:
                 return
-            status, background = record.pop('status', None), record.pop('background', None)
+            status, note = record.pop('status', None), record.pop('note', None)
             pending = record.get('pending') or {}
             sent = [identity for identity, entry in pending.items() if entry['state'] == 'sent']
             for identity in sent:
@@ -4449,8 +4548,8 @@ class Bot:
             with contextlib.suppress(Exception):
                 if status:
                     await self.edit(channel, status, '⏹️ Stopped because the bot was stopped', [])
-                if background:
-                    await self.edit(channel, background['message'], background['words'], [])
+                if note:
+                    await talk._delete(note)
                 if sent or waiting:
                     await self.post(channel, ' '.join(['⏹️ The bot was stopped' + (' while it worked on your last message.' if sent else '.'),
                                                        *(['Messages that it did not start yet run after the next start.'] if waiting else [])]))

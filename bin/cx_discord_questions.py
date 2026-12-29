@@ -169,7 +169,11 @@ def session(root, event):
                 row.update(prompt=event['prompt'], turn=key, client=state.pop('submission', None))
                 state['turn'] = key
             elif name in ('Stop', 'StopFailure', 'Interrupt'):
-                row.update(text=event.get('last_assistant_message'))
+                row.update(text=event.get('last_assistant_message'), window=(event.get('context_window') or {}).get('context_window_size'))
+                if isinstance(event.get('background_tasks'), list):
+                    row.update(scheduled=len(event.get('session_crons') or []), background=[
+                        [str(task.get('id'))[:80], str(task.get('description') or task.get('command') or '')[:200]]
+                        for task in event['background_tasks'][:20] if isinstance(task, dict) and task.get('status', 'running') == 'running'])
                 state['turn'] = None
             elif name == 'PreToolUse' and tool != 'AskUserQuestion' and not secret(given):
                 row.update(tool=tool, input={k: v[:200] for k, v in given.items() if isinstance(v, str)})

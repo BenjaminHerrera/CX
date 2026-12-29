@@ -12,12 +12,14 @@ the same events for Codex (app-server) and Claude (stream-json):
   ask         dict(key, kind, ...)      a question or an approval
   ask-ended   dict(key)                 the request is no longer open
   background  dict(count)               work continues after the reply
+  limits      dict(limits)              how much of the account's limits is used
   done        dict(status, error)       completed, interrupted or failed
   exit        dict(error)               the process ended
 """
 import asyncio
 import collections
 import contextlib
+import datetime
 import errno
 import fcntl
 import json
@@ -296,6 +298,7 @@ class Driver:
         self.environment = dict(os.environ if environment is None else environment)
         self.process = None
         self.active = False
+        self.active_since = 0
         self.closing = False
         self.background = 0
         self.workflows = []
@@ -303,6 +306,9 @@ class Driver:
         self.next_idle_probe = self.idle_delay = 0
         self.probing = asyncio.Lock()
         self.background_names = []
+        self.began = {}       # When each background task started, or was first seen
+        self.scheduled = 0    # Prompts that the assistant scheduled in this session
+        self.context = None   # Tokens in the context, and how many fit
         self.queued = 0
         self.ownership = asyncio.Lock()
         self.released = False
@@ -335,6 +341,18 @@ class Driver:
 
     async def prepare_return(self):
         """Refresh background state without blocking the native event reader."""
+
+    def work(self):
+        """What still runs in the background, as pairs of a name and a start time."""
+        return [(name, None) for name in self.return_tasks()]
+
+    def since(self, tasks):
+        """Pairs for (key, name). Keep the first time of a task, and forget finished ones."""
+        self.began = {key: self.began.get(key) or time.time() for key, _ in tasks}
+        return [(name, self.began[key]) for key, name in tasks]
+
+    async def limits(self):
+        """The limits of the account, if the assistant can tell them without a turn."""
 
     @property
     def alive(self):
@@ -445,7 +463,7 @@ class Driver:
             raise DriverError('The conversation has been released')
         if not self.active:
             self.queued = 0
-            self.active = True
+            self.active, self.active_since = True, time.time()
             await self.emit('working', {})
 
     async def finish(self, status, error=None, queued=0):
@@ -498,6 +516,8 @@ class ClaudeDriver(Driver):
         self.replies = {}
         self.interrupted = False
         self.agents = {}
+        self.running = []
+        self.model_used = None
 
     @property
     def replying(self):
@@ -574,6 +594,9 @@ class ClaudeDriver(Driver):
         self.interrupted = True
         await self.control(dict(subtype='interrupt'), 20)
 
+    def work(self):
+        return self.since(self.running) if len(self.running) == self.background else super().work()
+
     async def _message(self, value):
         kind, subtype = value.get('type'), value.get('subtype')
         if kind == 'control_response':
@@ -596,18 +619,35 @@ class ClaudeDriver(Driver):
             self.background = len(tasks)
             self.background_names = [task.get('description') or task.get('name') or task.get('title')
                                      for task in tasks if isinstance(task, dict)]
+            known = [task for task in tasks if isinstance(task, dict)]
+            self.running = [(str(task.get('task_id')), name) for task, name in zip(known, self.background_names)]
+            for task in known:
+                if isinstance(task.get('start_time'), (int, float)):
+                    self.began.setdefault(str(task.get('task_id')), task['start_time'] / 1000)
             self.last_used = time.monotonic()
             await self.emit('background', dict(count=self.background))
         elif kind == 'assistant':
-            if not value.get('parent_tool_use_id') and not self.active:
-                await self.begin()
+            if not value.get('parent_tool_use_id'):
+                if not self.active:
+                    await self.begin()
+                used = claude_tokens(value.get('message'))
+                if used:
+                    self.model_used, self.context = value['message'].get('model'), (used, (self.context or (0, None))[1])
             await self._assistant(value)
         elif kind == 'user':
             for block in self._blocks(value):
                 name = self.agents.pop(block.get('tool_use_id'), None) if block.get('type') == 'tool_result' else None
                 if name:
                     await self.emit('agent', dict(agent=block['tool_use_id'], name=name, state='ended'))
+        elif kind == 'rate_limit_event':
+            limits = claude_limits((value.get('rate_limit_info') or {}).get('unifiedWindows'), 100)
+            if limits:
+                await self.emit('limits', dict(limits=limits))
         elif kind == 'result':
+            sizes = {name: item.get('contextWindow') for name, item in (value.get('modelUsage') or {}).items() if isinstance(item, dict)}
+            size = sizes.get(self.model_used) or next((size for name, size in sizes.items() if name.split('[')[0] == self.model_used), None)
+            if self.context and size:
+                self.context = self.context[0], size
             queued = value.get('queued_turn_count') or 0
             if self.interrupted:
                 await self.finish('interrupted', queued=queued)
@@ -672,6 +712,43 @@ class ClaudeDriver(Driver):
     async def _reply(self, key, response):
         self.last_used = time.monotonic()
         await self.send(dict(type='control_response', response=dict(subtype='success', request_id=key, response=response)))
+
+
+def claude_tokens(message):
+    """Everything that the next request will send again."""
+    usage = (message or {}).get('usage')
+    if not isinstance(usage, dict):
+        return 0
+    return sum(value for key in ('input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens', 'output_tokens')
+               if isinstance(value := usage.get(key), int))
+
+
+def claude_limits(windows, scale=1):
+    """Pairs of windows as in the terminal's /usage. Accounts with an API key have none."""
+    found = []
+    for key, name in (('five_hour', '5-hour limit'), ('seven_day', 'weekly limit')):
+        item = (windows or {}).get(key)
+        if isinstance(item, dict) and isinstance(item.get('utilization'), (int, float)):
+            resets = item.get('resets_at', item.get('resetsAt'))
+            if isinstance(resets, str):
+                try:
+                    resets = datetime.datetime.fromisoformat(resets).timestamp()
+                except ValueError:
+                    resets = None
+            found.append((name, item['utilization'] * scale, resets))
+    return found
+
+
+def codex_limits(value):
+    found = []
+    for key in ('primary', 'secondary'):
+        item = (value or {}).get(key)
+        if isinstance(item, dict) and isinstance(item.get('usedPercent'), (int, float)):
+            minutes = item.get('windowDurationMins') or 0
+            name = {300: '5-hour limit', 10080: 'weekly limit'}.get(minutes) or (
+                f'{minutes // 1440}-day limit' if minutes >= 1440 else f'{minutes // 60}-hour limit' if minutes >= 60 else 'limit')
+            found.append((name, item['usedPercent'], item.get('resetsAt')))
+    return found
 
 
 def claude_words(block, display):
@@ -743,6 +820,16 @@ class CodexDriver(Driver):
 
     def return_tasks(self):
         return [*self.terminals.values(), *(self.names.get(key) for key in sorted(self.children))]
+
+    def work(self):
+        found = self.since([*((key, codex_step(dict(type='commandExecution', command=command))) for key, command in self.terminals.items()),
+                            *((key, self.names.get(key, 'Agent')) for key in sorted(self.children))])
+        # During a turn, the commands of this turn are its steps.
+        return [(name, since) for name, since in found if not self.active or since < self.active_since]
+
+    async def limits(self):
+        result = await self.rpc('account/rateLimits/read', {}, 10)
+        return codex_limits((result or {}).get('rateLimits'))
 
     def arguments(self):
         return ['app-server']
@@ -868,6 +955,15 @@ class CodexDriver(Driver):
             self.settings_changed.set()
             if self.model:
                 await self.emit('settings', dict(model=self.model, effort=self.effort))
+        elif method == 'thread/tokenUsage/updated' and thread == self.identity:
+            usage = params.get('tokenUsage') or {}
+            used = (usage.get('last') or {}).get('totalTokens')
+            if isinstance(used, int):
+                self.context = used, usage.get('modelContextWindow')
+        elif method == 'account/rateLimits/updated':
+            limits = codex_limits(params.get('rateLimits'))
+            if limits:
+                await self.emit('limits', dict(limits=limits))
         elif method == 'turn/started' and child:
             self.children.add(child)
         elif method == 'turn/started' and not child:

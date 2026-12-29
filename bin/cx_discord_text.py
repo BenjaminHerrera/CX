@@ -152,6 +152,25 @@ def duration(seconds):
     return f'{seconds // 3600}h {seconds % 3600 // 60:02}m'
 
 
+def amount(count):
+    """A number of tokens, short enough for a phone."""
+    if count < 1000:
+        return str(count)
+    return f'{count / 1000:.0f}k' if count < 999500 else f'{count / 1000000:.1f}M'.replace('.0M', 'M')
+
+
+def usage(context, limits):
+    """One small gray line. Unknown parts are left out."""
+    parts = []
+    if context and context[0]:
+        used, size = context
+        parts.append(f'Context {amount(used)}' + (f' of {amount(size)} ({min(used / size, 1):.0%})' if size else ' tokens'))
+    for name, percent, resets in limits or ():
+        parts.append(('⚠️ ' if percent >= 75 else '') + f'{name} {percent:.0f}%' + (
+            f', resets <t:{int(resets)}:{"t" if resets - time.time() < 86400 else "f"}>' if resets else ''))
+    return '-# 📊 ' + ' · '.join(parts) if parts else ''
+
+
 def plain(text, limit):
     """One line without Markdown control characters, for titles and labels."""
     text = ' '.join(''.join(c for c in str(text) if c.isprintable() or c.isspace()).split())
