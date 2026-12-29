@@ -351,7 +351,7 @@ await test('event reader keeps selected lines, whole characters and its bounds',
  const run=(code,options)=>runtime.execute([process.execPath,'-e',code],{timeout:20000,...options}),seen=[];
  const kept=await run("const fs=require('fs'),b=Buffer.from('keep äöü🧪\\n\\ndrop one\\nkeep last');for(const c of b){fs.writeSync(1,Buffer.from([c]));}fs.writeSync(2,'e'.repeat(300*1024));",{onEvent:line=>{seen.push(line);return line.startsWith('keep');}});
  assert.deepEqual(seen,['keep äöü🧪','drop one']);assert.equal(kept.out,'keep äöü🧪\nkeep last\n');
- await assert.rejects(run("for(let n=0;n<300;n++)console.log('k'.repeat(1023))",{onEvent:()=>true}),/output limit reached \(262144 bytes\)/);
+ await assert.rejects(run("for(let n=0;n<300;n++)console.log('k'.repeat(1023))",{onEvent:()=>true}),/more than 0.25 MiB of messages in one turn/);
  await assert.rejects(run("for(let n=0;n<17;n++)process.stdout.write('k'.repeat(1024*1024))",{onEvent:()=>true}),/One event of the assistant is larger than 16 MiB/);
  await assert.rejects(run("console.log('x');setInterval(()=>{},1000)",{onEvent:()=>{throw Error('Invalid fixture event');}}),/Invalid fixture event/);
 });
