@@ -257,8 +257,27 @@ async function main(){
   f.state.revision++;f.state.status='paused';delete f.state.error;f.save();await until(()=>parent.record(file).revision===2,'followed revision');
   const reg=parent.record(file);assert.deepEqual(reg.receiver,receiver);assert.equal(parent.projection(f.state.id).delivery,'armed');assert.deepEqual(reg.audit.filter(row=>row.kind==='brief-revised').map(row=>[row.from,row.to]),[[1,2]]);
   f.world.busy=null;f.state.status='completed';f.save();await running;running=null;
-  const bodies=f.queue().map(row=>row.body);assert.deepEqual(bodies.map(body=>body.match(/^Revision: (\d)\nStatus: ([a-z-]+)$/m).slice(1).join(' ')),['1 blocked','1 needs-recovery','2 completed']);assert.equal(new Set(bodies).size,3);assert.equal(parent.projection(f.state.id).delivery,'received');
+  const bodies=f.queue().map(row=>row.body);assert.deepEqual(bodies.map(body=>body.match(/^Revision: (\d)\nStatus: ([a-z-]+)$/m).slice(1).join(' ')),['1 blocked','1 needs-recovery','2 completed']);assert.equal(new Set(bodies).size,3);
+  assert.deepEqual(bodies.map(body=>/^Outdated: revision 2 is current\. Take no action/m.test(body)),[false,true,false]);
+assert.equal(parent.projection(f.state.id).delivery,'received');
  }finally{if(running){parent.stop(f.state.id);await running.catch(()=>{});}await f.close();}});
+ await test('a notice from before a revision says so within its bound and only once',async()=>{const f=await fixture();try{
+  const dir=path.dirname(f.file),file=path.join(dir,'parent-notices.json');
+  f.state.status='blocked';f.state.decisions='x'.repeat(400);f.save();parent.observe(f.state);
+  const value=parent.ledger(f.state.id),row=value.pending.at(-1),before=row.body;
+  assert.equal(parent.nextNotice(f.state.id,1).body,before);
+  // A long report gives way to the mark.
+  row.body=before.replace(/^Summary: .*$/m,'Report: '+'x'.repeat(980-Buffer.byteLength(before)+Buffer.byteLength(before.match(/^Summary: .*$/m)[0])));
+  fs.writeFileSync(file,JSON.stringify({...value,pending:[row]}));
+  parent.atomic(path.join(dir,'parent-notices.lock'),parent.processIdentity());
+  assert.equal(parent.nextNotice(f.state.id,2),null);
+  fs.unlinkSync(path.join(dir,'parent-notices.lock'));
+  const marked=parent.nextNotice(f.state.id,2);
+  assert.match(marked.body,/^Status: blocked\nOutdated: revision 2 is current/m);assert.match(marked.body,/^Report: see the details$/m);
+  assert(Buffer.byteLength(marked.body)<=1000);
+  assert.deepEqual(parent.ledger(f.state.id).pending,[marked]);
+  assert.deepEqual(parent.nextNotice(f.state.id,3),marked);
+ }finally{await f.close();}});
  await test('a revised brief settles an uncertain notice once and never sends it again',async()=>{const f=await fixture();let running;const file=path.join(path.dirname(f.file),'parent.json');try{await parent.register(f.state,f.target,runtime.captureIdentity,{authorize:true});f.world.turns[0].status='completed';f.world.corrupt=true;f.state.status='completed';f.save();running=parent.run(f.state.id,f.api);await until(()=>f.queue().length===1,'original send');parent.stop(f.state.id);await running;running=null;const original=parent.record(file);f.state.revision++;f.save();await assert.rejects(parent.recover(f.state.id,f.api),/unknown/);await assert.rejects(parent.run(f.state.id,f.api),/explicit recovery/);assert.equal(f.queue().length,1);f.world.corrupt=false;await parent.recover(f.state.id,f.api);const recovered=parent.record(file);assert.equal(recovered.revision,2);assert.equal(recovered.lastReceipt.attempt,original.intent.id);assert.equal(recovered.status,'stopped');assert.equal(f.queue().length,1);running=parent.run(f.state.id,f.api);await running;running=null;const ids=f.queue().map(row=>row.body.split('\n')[0]);assert.equal(new Set(ids).size,ids.length);assert.equal(parent.projection(f.state.id).delivery,'received');}finally{if(running){parent.stop(f.state.id);await running.catch(()=>{});}await f.close();}});
  await test('a delivery that an older version ended after a revision goes on after recover and run',async()=>{const f=await fixture();const file=path.join(path.dirname(f.file),'parent.json');try{const reg=await parent.register(f.state,f.target,runtime.captureIdentity,{authorize:true});parent.atomic(file,{...reg,status:'needs-recovery',error:'Parent registration identity, revision or endpoint changed'});f.world.turns[0].status='completed';f.state.revision++;f.state.status='completed';f.save();await parent.recover(f.state.id,f.api);assert.equal(parent.projection(f.state.id).delivery,'registered');await parent.run(f.state.id,f.api);assert.equal(parent.projection(f.state.id).delivery,'received');assert.equal(f.queue().length,1);f.state.revision=1;f.save();await assert.rejects(parent.run(f.state.id,f.api),/newer than the workflow/);}finally{await f.close();}});
  await test('unavailable PID namespace cannot clear a receiver lease or dispatch a replacement',async()=>{const f=await fixture();try{await parent.register(f.state,f.target,runtime.captureIdentity,{authorize:true});const dir=path.dirname(f.file),file=path.join(dir,'parent.json'),reg=parent.record(file),identity={...parent.processIdentity(),namespace:'unavailable-namespace'};reg.receiver=identity;parent.atomic(file,reg);const lease=path.join(dir,'parent-run.lock');parent.atomic(lease,identity);const bytes=fs.readFileSync(lease,'utf8');await assert.rejects(parent.recover(f.state.id,f.api),/namespace/);assert.equal(fs.readFileSync(lease,'utf8'),bytes);assert.equal(f.queue().length,0);}finally{await f.close();}});

@@ -31,6 +31,7 @@ const usage = `Usage: cx-workflow issue NN [--repo OWNER/REPO] [--project DIR] [
        cx-workflow list | status ID | events ID
        cx-workflow run ID | pause ID | resume ID [--fresh-checks] | cancel ID
        cx-workflow recover ID --reconciled [--cleanup-only | [--stop-leftovers] [--abandon-native]]
+       cx-workflow leftovers ID [--stop --authorize]  (processes that a finished step left running)
        cx-workflow revise ID (--brief FILE | --brief-stdin) --authorize
        cx-workflow revision-ui ID preview|apply|template (bounded JSON stdin; managed Sessions)
 For a paused batch issue, resume ID --fresh-checks clears passes only.
@@ -714,6 +715,58 @@ function stopLeftovers(state) {
   for(const row of [...targets,...scan()]){if(!targets.includes(row))targets.push(row);row.outcome=live(row)?'remaining':'stopped';}
   const result={stopped:targets.filter(row=>row.outcome==='stopped').length,remaining:targets.filter(row=>row.outcome==='remaining').length,processes:targets.slice(0,32),skipped};
   if(targets.length||skipped.length)journal(state,'leftovers-stopped',result);
+  return result;
+}
+// Processes that a finished step left running, such as a test database. Only marked
+// ones and their descendants count: a server can overwrite the marker of its children.
+// Each is known by its start time, so a reused process ID is never touched.
+function leftovers(state, stop = false) {
+  if(!fs.existsSync('/proc'))throw Error('Workflow processes cannot be identified without /proc');
+  const uid=process.getuid(),markers=workflowMarkers(state),own=new Set();
+  for(let pid=process.pid,depth=0;pid>1&&depth<128;depth++){own.add(pid);pid=procStat(pid)?.ppid||0;}
+  const live=row=>{const info=procStat(row.pid);return !!info&&info.start===row.start&&info.state!=='Z';};
+  const scan=()=>{
+    const found=new Map(),others=[];
+    for(const entry of fs.readdirSync('/proc').filter(name=>/^\d+$/.test(name))){
+      const pid=Number(entry);
+      try{
+        if(own.has(pid)||fs.statSync('/proc/'+entry).uid!==uid)continue;
+        const info=procStat(pid);
+        if(!info||info.state==='Z')continue;
+        const row={pid,start:info.start,name:redact(fs.readFileSync('/proc/'+entry+'/comm','utf8').trim()).slice(0,64)};
+        if(environState(pid,...markers)==='marked')found.set(pid,{...row,reason:'marked'});
+        else others.push({...row,ppid:info.ppid});
+      }catch(error){if(!['ENOENT','ESRCH','EACCES','EPERM'].includes(error.code))throw error;}
+    }
+    for(let grown=true;grown;){
+      grown=false;
+      for(const row of others)if(!found.has(row.pid)&&found.has(row.ppid)){
+        const {ppid,...rest}=row;
+        found.set(row.pid,{...rest,reason:'child of '+ppid});
+        grown=true;
+      }
+    }
+    return [...found.values()];
+  };
+  const rows=scan();
+  if(!stop)return {processes:rows.slice(0,64),found:rows.length};
+  const known=new Map(rows.map(row=>[row.pid+':'+row.start,row]));
+  const signal=(list,name,ms)=>{
+    for(const row of list)if(live(row))try{process.kill(row.pid,name);}catch(error){if(error.code!=='ESRCH')throw error;}
+    const end=Date.now()+ms;
+    while(Date.now()<end&&list.some(live))Atomics.wait(environPause,0,0,25);
+  };
+  // Ask the parents first. A server then ends its children in good order.
+  signal(rows.filter(row=>row.reason==='marked'),'SIGTERM',10000);
+  // One of them can start another in between, so look again until nothing is left.
+  for(const name of ['SIGTERM','SIGKILL','SIGKILL','SIGKILL']){
+    for(const row of scan())if(!known.has(row.pid+':'+row.start))known.set(row.pid+':'+row.start,row);
+    signal([...known.values()],name,2000);
+  }
+  const all=[...known.values()].map(row=>({...row,outcome:live(row)?'remaining':'stopped'}));
+  const result={processes:all.slice(0,64),found:all.length,stopped:all.filter(row=>row.outcome==='stopped').length,
+    remaining:all.filter(row=>row.outcome==='remaining').length+scan().filter(row=>!known.has(row.pid+':'+row.start)).length};
+  if(all.length)journal(state,'leftovers-stopped',{...result,processes:all.slice(0,32)});
   return result;
 }
 // Abandonment needs positive proof that the whole native generation is gone:
@@ -1822,6 +1875,12 @@ async function reviewIssue(state, backend, head, signal, turn = native) {
       completeIssue:state.brief.github.completeIssue};
   }
   return turn(state,'acceptance',{...context, ledger:p.ledger},signal);
+}
+
+// Documented fields for scripts. There is no newest commit before the first one.
+function workflowHeads(state) {
+  const head = state.currentHead || state.accepted?.head;
+  return {baseHead:state.base || null, candidateHead:head && head !== state.base ? head : null};
 }
 
 function limitMessage(state) {
@@ -3084,7 +3143,7 @@ async function main(args, dispatch, stoppedBatch) {
     const fresh=operation==='resume' && args.length===6 && args[5]==='--fresh-checks';
     if (fresh && (mode!=='stopped'||process.env.CX_WORKFLOW_ID))
       throw Error('Fresh checks require a stopped batch. Inspect cx workflows status '+batchId);
-    if (!fresh && !['cancel','revise','recover','status','events'].includes(operation)) throw Error('Invalid batch operation');
+    if (!fresh && !['cancel','revise','recover','status','events','leftovers'].includes(operation)) throw Error('Invalid batch operation');
     const dir = path.join(root(),'batches',batchId);
     const proof = operation === 'recover' && /^batch-stop-[a-z0-9_]+$/.test(mode) ? mode : null;
     const lock = mode === 'stopped' || proof ? fs.openSync(path.join(dir,'consumer.lock'),'a',0o600) : null;
@@ -3123,7 +3182,7 @@ async function main(args, dispatch, stoppedBatch) {
   if (args[0] === 'issues') return issueBatch(args.slice(1));
   const originalArgs = args;
   const [command,id,...rest] = args;
-  if(process.env.CX_WORKFLOW_ID&&['run','revise','revision-ui','resume','recover','parent'].includes(command))throw Error('Workflow workers cannot authorize owner controls');
+  if(process.env.CX_WORKFLOW_ID&&['run','revise','revision-ui','resume','recover','leftovers','parent'].includes(command))throw Error('Workflow workers cannot authorize owner controls');
   if(!command || ['--help','-h'].includes(command)){console.log(usage);return;}
   if(command==='checks'){
     const worker=process.env.CX_WORKFLOW_ID;
@@ -3381,7 +3440,7 @@ async function main(args, dispatch, stoppedBatch) {
     } else if (state.batchId && !state.consumer && ['ready','waiting','interrupted'].includes(state.status))
       state.resume = 'cx-workflow issues --resume '+state.batchId+' --authorize';
     const log=path.join(location(id),'consumer.log');
-    console.log(JSON.stringify({...state,consumerLog:fs.existsSync(log)?log:undefined,gitLocks:gitLocks(state.worktree)},null,2));return;}
+    console.log(JSON.stringify({...state,...workflowHeads(state),consumerLog:fs.existsSync(log)?log:undefined,gitLocks:gitLocks(state.worktree)},null,2));return;}
   if(command==='events'){process.stdout.write(fs.readFileSync(path.join(location(id),'events.jsonl'),'utf8'));return;}
   if(command==='run'){console.log(JSON.stringify(await run(id),null,2));return;}
   const lock=path.join(location(id),'consumer.lock');
@@ -3450,6 +3509,21 @@ async function main(args, dispatch, stoppedBatch) {
       if(rest.includes('--continue')&&state.batchId&&state.status==='paused'){state.batchContinue=true;save(state);}
       console.log(stdin?JSON.stringify({id,revision:state.revision,status:state.status,...(state.batchContinue&&{continues:true})}):JSON.stringify(state,null,2));return;
     }finally{lease.release();}
+  }
+  if(command==='leftovers') {
+    const stop=rest.includes('--stop');
+    if(rest.some(flag=>!['--stop','--authorize'].includes(flag))||stop!==rest.includes('--authorize'))throw Error('Use leftovers ID or leftovers ID --stop --authorize');
+    assertIdentity(state);
+    const report=current=>{
+      if(current.active||current.status==='needs-recovery'||current.status==='interrupted')
+        throw Error('A step was interrupted. Inspect it and use recover ID --reconciled --stop-leftovers');
+      console.log(JSON.stringify({id,status:current.status,...leftovers(current,stop)}));
+    };
+    if(!stop&&liveConsumer(lock,state)){console.log(JSON.stringify({id,status:state.status,working:true,processes:[],found:0}));return;}
+    // Nothing can start while this holds the workflow.
+    const lease=claimConsumer(id);
+    try{report(read(id));}finally{lease.release();}
+    return;
   }
   if(command==='recover') {
     if(rest.includes('--container-gone'))throw Error('--container-gone requires host cx workflows recover');
@@ -3609,5 +3683,5 @@ async function main(args, dispatch, stoppedBatch) {
   }
   throw Error('Unknown workflow command');
 }
-module.exports={save,prepareIssue,refreshBatch,dispatchSequential,sanitizeFeedback,runCheck,recordBashDenial,explainBlockedReview,answerJson,trackWait,batchContext,catchUp,withMergeLease,mergeScheduler,failedRequired,reviewRecord,reviewIssue,nativeOutput,cleanupSuccess,withShutdownGuard,redact,shortTemp,actionTiming,checkTiming,nativeFailure,environState,stopLeftovers,batchArguments,captureIdentity,validateBrief,prompt,accept,enqueue,native,capabilities,execute,groupAlive,run,main,revisionUI,briefDigest};
+module.exports={save,prepareIssue,leftovers,workflowHeads,refreshBatch,dispatchSequential,sanitizeFeedback,runCheck,recordBashDenial,explainBlockedReview,answerJson,trackWait,batchContext,catchUp,withMergeLease,mergeScheduler,failedRequired,reviewRecord,reviewIssue,nativeOutput,cleanupSuccess,withShutdownGuard,redact,shortTemp,actionTiming,checkTiming,nativeFailure,environState,stopLeftovers,batchArguments,captureIdentity,validateBrief,prompt,accept,enqueue,native,capabilities,execute,groupAlive,run,main,revisionUI,briefDigest};
 if(require.main===module)main(process.argv.slice(2)).catch(error=>{console.error('cx-workflow: '+(process.argv[2]==='revision-ui'?'Sessions revision unavailable; inspect/reconcile before a fresh preview':redact(error.message)));process.exitCode=1;});

@@ -643,7 +643,7 @@ os.read(0, 1)
             for value in (A[:8], A):
                 with patch('sys.stdout', new_callable=io.StringIO) as output:
                     host.control(directory, 'status', value)
-                    self.assertEqual(json.loads(output.getvalue()), dict(id=A, status='completed', service='unregistered'))
+                    self.assertEqual(json.loads(output.getvalue()), dict(id=A, status='completed', service='unregistered', baseHead=None, candidateHead=None))
                 with patch('sys.stdout', new_callable=io.StringIO) as output:
                     host.control(directory, 'events', value)
                     self.assertEqual(output.getvalue(), '{"kind":"done"}\n')
@@ -1447,6 +1447,54 @@ class RevisionHostTests(unittest.TestCase):
         queued = workflow_summary(dict(state, status='paused', batchId=C, batchContinue=True), 'demo')
         self.assertEqual((queued['state'], queued['queued'], queued['batch']), ('paused', True, C))
         self.assertNotIn('queued', workflow_summary(dict(state, status='paused'), 'demo'))
+
+    def test_leftovers_are_looked_up_in_the_container_of_the_workflow(self):
+        root = self.root/'workflows'/B
+        root.mkdir()
+        (root/'state.json').write_text(json.dumps(dict(id=B, status='blocked')))
+        commands, running, failure = [], 'true', None
+
+        def fake(command, **kwargs):
+            commands.append(command)
+            if command[1] == 'inspect':
+                return SimpleNamespace(returncode=0, stdout='b'*32+' '+running, stderr='')
+            if failure:
+                return SimpleNamespace(returncode=1, stdout='', stderr='cx-workflow: '+failure)
+            return SimpleNamespace(returncode=0, stdout='{"id":"x","found":1}\n', stderr='')
+
+        def ask(*options):
+            commands.clear()
+            with patch.object(host.sys, 'argv', ['host', 'control', str(self.registry), 'leftovers', B, *options]), \
+                    patch.object(host.subprocess, 'run', side_effect=fake), patch('sys.stdout', new_callable=io.StringIO) as output:
+                host.main()
+            return json.loads(output.getvalue())
+        with patch.dict(os.environ, CX_WORKFLOW_HOST_STORE=str(self.root)):
+            self.assertEqual(ask('/project')['found'], 1)
+            self.assertEqual(commands[-1][-2:], ['leftovers', B])
+            self.assertEqual(ask('--stop', '--authorize')['found'], 1)
+            self.assertEqual(commands[-1][-4:], ['leftovers', B, '--stop', '--authorize'])
+            for options in (['--stop'], ['--authorize']):
+                with self.assertRaisesRegex(ValueError, '--stop --authorize'):
+                    ask(*options)
+                self.assertEqual(commands, [])
+            failure = 'Unknown workflow command'  # The container still runs an older version.
+            with self.assertRaisesRegex(ValueError, 'older CX version'):
+                ask()
+            failure = 'A step was interrupted. Inspect it'
+            with self.assertRaisesRegex(ValueError, 'step was interrupted'):
+                ask('--stop', '--authorize')
+            running = 'false'  # Its processes ended with it.
+            self.assertEqual(ask(), dict(id=B, status='blocked', service='stopped', processes=[], found=0))
+            self.assertEqual(len(commands), 1)
+
+    def test_the_list_names_base_and_newest_commit(self):
+        from cx_workflows import workflow_summary
+        state = dict(id=A, status='blocked', revision=2, base='a'*40, brief=dict(task='issue-1'))
+        row = workflow_summary(state, 'demo')
+        self.assertEqual((row['revision'], row['baseHead'], row['candidateHead']), (2, 'a'*40, None))
+        self.assertIsNone(workflow_summary(dict(state, currentHead='a'*40), 'demo')['candidateHead'])
+        self.assertEqual(workflow_summary(dict(state, currentHead='b'*40), 'demo')['candidateHead'], 'b'*40)
+        self.assertEqual(workflow_summary(dict(id=A, status='paused', brief=dict(task='x')), 'demo')['baseHead'], None)
 
     def test_answer_goes_through_the_checked_revision(self):
         row = json.loads((self.registry/(B+'.service.json')).read_text())

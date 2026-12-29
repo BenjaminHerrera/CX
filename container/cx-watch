@@ -17,8 +17,8 @@ const time = () => new Date().toISOString().replace(/\.\d+Z$/, 'Z');
 const enabled = name => [name, {type: 'boolean'}];
 const value = name => [name, {type: 'string'}];
 const repeated = name => [name, {type: 'string', multiple: true, default: []}];
-const COMMON = ['state', 'interval', 'debounce', 'heartbeat', 'max-runtime'].map(value)
-    .concat(['once', 'json', 'verbose'].map(enabled), [['help', {type: 'boolean', short: 'h'}]]);
+const COMMON = ['state', 'interval', 'debounce', 'heartbeat', 'alert-after', 'max-runtime'].map(value)
+    .concat(['once', 'exit-code', 'json', 'verbose'].map(enabled), [['help', {type: 'boolean', short: 'h'}]]);
 const SOURCE = {
     github: ['repo', 'since', 'token-file', 'until', 'until-ci'].map(value).concat(['pr', 'branch', 'closes', 'issue'].map(repeated)),
     local: ['cmd', 'cmd-timeout', 'until-match'].map(value),
@@ -39,9 +39,11 @@ Common options:
   --state PATH             Override the default state file
   --interval SECONDS       Poll every 60s for GitHub or 30s otherwise (minimum 10s)
   --debounce SECONDS       Merge changes per target/kind over 20s by default
-  --heartbeat SECONDS      Emit a periodic heartbeat (off by default)
+  --heartbeat SECONDS      Emit a periodic heartbeat with the last success (off by default)
+  --alert-after SECONDS    Report checks that keep failing for this long (off by default)
   --max-runtime SECONDS    End when this time elapses
   --once                   Poll once and flush immediately
+  --exit-code              With --once, exit with the code of the command, or 1 if the check failed
   --verbose                Write diagnostics to stderr
   -h, --help               Show this reference
 
@@ -87,6 +89,8 @@ function parse(args) {
     options.debounce = number(options, 'debounce', 20, 0) * 1000;
     options.heartbeat = number(options, 'heartbeat', 0, 1) * 1000;
     options.runtime = number(options, 'max-runtime', 0, .001) * 1000;
+    options.alert = number(options, 'alert-after', 0, 1) * 1000;
+    if (options['exit-code'] && !options.once) throw new WatchError('--exit-code requires --once.');
     let identity, target;
     if (source === 'github') {
         if (!/^[\w.-]+\/[\w.-]+$/.test(options.repo || '') ||
@@ -406,6 +410,21 @@ async function monitor(config, apiBase) {
     process.on('SIGINT', interrupt);
     process.on('SIGTERM', interrupt);
     let state, github, auth, failures = 0;
+    // A command that keeps failing in the same way is no change. Without this
+    // record, it looks like a watch where nothing happens. It survives a restart.
+    let code = 1;
+    const failing = () => ({failingSince: state.failing.since, failedChecks: state.failing.checks,
+        reason: state.failing.reason, lastSuccess: state.lastSuccess || null});
+    const noteFailure = reason => {
+        state.failing = {since: time(), checks: 0, alerts: 0, ...state.failing, reason};
+        state.failing.checks++;
+        // Report again after twice the time, so that a long outage stays quiet.
+        if (options.alert && Date.now() - Date.parse(state.failing.since) >= options.alert * 2 ** state.failing.alerts) {
+            state.failing.alerts++;
+            emit(target, 'failing', failing());
+        }
+        save(statePath, state);
+    };
     let nextPoll = Date.now(), nextBeat = nextPoll + (options.heartbeat || Infinity);
     const flush = (all = false) => {
         let index;
@@ -437,11 +456,19 @@ async function monitor(config, apiBase) {
                     if (!error.retry) throw error;
                     failures++;
                     if (failures === 1) emit(target, 'warn', {message: error.message});
+                    noteFailure(error.message);
                     nextPoll = Date.now() + Math.max(error.delay || 0, Math.min(300000, options.interval * 2 ** (failures - 1)));
                 }
                 if (result) {
-                    if (failures) emit(target, 'recovered', {});
+                    code = ['local', 'remote'].includes(source) ? result.summary.exit : 0;
+                    // The check itself works again, or a command that was reported as failing.
+                    if (state.failing?.alerts ? !code : failures) emit(target, 'recovered', {});
                     failures = 0;
+                    if (code) noteFailure('exit ' + code);
+                    else {
+                        delete state.failing;
+                        state.lastSuccess = time();
+                    }
                     const first = !snapshot.initialized;
                     snapshot.initialized = true;
                     for (const [eventTarget, event, data] of events) {
@@ -457,11 +484,11 @@ async function monitor(config, apiBase) {
                     }
                     nextPoll = Date.now() + options.interval;
                 }
-                if (options.once) return 0;
+                if (options.once) return options['exit-code'] ? code : 0;
             }
             flush();
             if (Date.now() >= nextBeat) {
-                emit(target, 'heartbeat', {});
+                emit(target, 'heartbeat', state.failing ? failing() : {lastSuccess: state.lastSuccess || null});
                 nextBeat = Date.now() + options.heartbeat;
             }
             const next = Math.min(nextPoll, nextBeat, ...state.queue.map(item => item.due));

@@ -124,6 +124,7 @@ silent until something changes:
 | `ci` | CI started or finished for a commit. A rerun counts as a new start |
 | `appeared`, `changed`, `disappeared`, `line` | A file or an output changed |
 | `warn`, `recovered` | A check failed and will be repeated / checks work again |
+| `failing` | Checks have been failing for the time in `--alert-after`. Again after twice the time |
 | `end`, `error` | The watch ended as planned / stopped with an error |
 
 `--json` prints one JSON object per line, with `time`, `source`, `target`,
@@ -140,7 +141,9 @@ with `[redacted]`.
 | `--debounce SECONDS` | Combine changes of the same kind for this long | 20 |
 | `--max-runtime SECONDS` | End after this time | No limit |
 | `--once` | Check once and exit | Off |
-| `--heartbeat SECONDS` | Print a regular sign of life | Off |
+| `--exit-code` | With `--once`, exit with the code of the watched command, or 1 if the check failed | Off |
+| `--heartbeat SECONDS` | Print a regular sign of life with the time of the last success | Off |
+| `--alert-after SECONDS` | Report checks that keep failing for this long | Off |
 | `--since TIME` | Also report GitHub activity after this ISO time | Off |
 | `--cmd-timeout SECONDS` | Limit for one command or remote file check, 1 to 3600 | 30 |
 | `--state PATH` | Where to remember what was already reported | See below |
@@ -148,6 +151,14 @@ with `[redacted]`.
 
 `cx-watch` exits with 0 when the watch ended as planned or reached
 `--max-runtime`, 1 after an error, 2 for wrong options and 130 when interrupted.
+`--once` exits with 0 also when the watched command failed. Add `--exit-code` to
+get its result.
+
+> **A lasting failure is not a change.** If a command keeps failing with the same
+> output, `cx-watch` reports it once and is then silent, as if nothing had happened.
+> For a watch that you rely on, add `--alert-after 600`. The `failing` event and each
+> heartbeat then say since when the command fails, how many checks failed and when the
+> last one succeeded.
 
 ### Restart a Watch
 

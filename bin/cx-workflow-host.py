@@ -554,6 +554,11 @@ def cancel_removed(root, row):
     return 0
 
 
+def heads(state):
+    from cx_workflows import workflow_heads
+    return workflow_heads(state)
+
+
 def stored_control(workflow, operation, container_id=None, *, registered=True):
     store = os.environ.get('CX_WORKFLOW_HOST_STORE')
     if not store:
@@ -579,10 +584,12 @@ def stored_control(workflow, operation, container_id=None, *, registered=True):
             run_control(['docker', 'rm', container_id])
     elif operation == 'events':
         sys.stdout.write(read_regular(root/'events.jsonl', 16*1024*1024))
+    elif operation == 'leftovers':  # Processes end with their container.
+        print(json.dumps(dict(id=workflow, status=state.get('status'), service='stopped', processes=[], found=0)))
     else:
         service = 'stopped' if registered or state.get('batchId') else 'unregistered'
         from cx_workflows import interrupted_session, next_command, recovery_summary
-        display = dict(child_display(store, state), service=service)
+        display = dict(child_display(store, state), **heads(state), service=service)
         status = display['status']
         if (registered and status in ('ready', 'running', 'waiting', 'initializing', 'paused')) or interrupted_session(display, {}):
             status = 'interrupted'
@@ -696,7 +703,7 @@ def batch_command(workflow, operation, proofs, fresh_checks=False):
                 verify_store(row)
                 return ['docker','exec',*(['-i'] if operation == 'revise' else []),match[2],
                         '/usr/local/bin/cx-entrypoint','--cx-workflow-control','batch-control',identity,'live']
-    if operation in ('status','events'):
+    if operation in ('status', 'events', 'leftovers'):
         return []
     mode = 'stopped'
     if session:
@@ -763,7 +770,7 @@ def recover_terminal(registry, workflow, cleanup_only, instance=None):
 
 
 def control(registry, operation, workflow, reconciled=False, cleanup_only=False, abandon_native=False, stop_leftovers=False, revision_options=(), container_gone=False, fresh_checks=False, answered=None):
-    if operation not in ('status', 'events', 'cleanup', 'pause', 'cancel', 'resume', 'recover', 'revise'):
+    if operation not in ('status', 'events', 'cleanup', 'pause', 'cancel', 'resume', 'recover', 'revise', 'leftovers'):
         raise ValueError('Invalid workflow control')
     workflow = control_identity(registry, operation, workflow)
     if operation == 'revise':
@@ -774,7 +781,7 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
         raise ValueError('Cleanup-only recovery requires recover --reconciled')
     if abandon_native and (operation != 'recover' or not reconciled or cleanup_only):
         raise ValueError('Native abandonment requires recover --reconciled without --cleanup-only')
-    if stop_leftovers and (operation != 'recover' or not reconciled or cleanup_only):
+    if stop_leftovers and operation != 'leftovers' and (operation != 'recover' or not reconciled or cleanup_only):
         raise ValueError('Stopping leftovers requires recover --reconciled without --cleanup-only')
     terminal_check = operation == 'recover' and reconciled
     file = Path(registry) / (workflow+'.service.json')
@@ -833,9 +840,9 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
         if root.resolve() != root.absolute():
             raise ValueError('Unsafe workflow store path')
         return cancel_removed(root, row)
-    if missing_container(inspected, row) and operation not in ('status', 'events'):
+    if missing_container(inspected, row) and operation not in ('status', 'events', 'leftovers'):
         raise ValueError(MISSING)
-    if operation in ('status', 'events', 'pause', 'cancel', 'resume'):
+    if operation in ('status', 'events', 'pause', 'cancel', 'resume', 'leftovers'):
         absent = inspected.returncode and re.search(r'No such (object|container):', inspected.stderr, re.I)
         if absent or (not inspected.returncode and inspected.stdout.strip() == row['instance']+' false'):
             return stored_control(workflow, operation)
@@ -934,6 +941,14 @@ def execute_control(prefix, operation, workflow, reconciled, cleanup_only, aband
             command += ['--stop-leftovers']
         if abandon_native:
             command += ['--abandon-native']
+    if operation == 'leftovers':
+        try:
+            print(run_control(command + (['--stop', '--authorize'] if stop_leftovers else [])).stdout.strip())
+        except ValueError as error:
+            if 'Invalid batch operation' in str(error) or 'Usage:' in str(error) or 'Unknown' in str(error):
+                raise ValueError('This workflow runs with an older CX version. Pause it, then stop its container to end its processes') from None
+            raise
+        return 0
     if operation == 'status' or operation == 'events':
         return subprocess.call(command)
     result = run_control(command)
@@ -1364,6 +1379,15 @@ def main():
             if sys.argv[3] != 'resume':
                 raise ValueError('Use --fresh-checks with resume')
             return control(sys.argv[2], 'resume', sys.argv[4], fresh_checks=True)
+        if sys.argv[3] == 'leftovers':
+            parser = argparse.ArgumentParser(prog='cx workflows leftovers ID', allow_abbrev=False)
+            parser.add_argument('project', nargs='?')
+            parser.add_argument('--stop', action='store_true')
+            parser.add_argument('--authorize', action='store_true')
+            args = parser.parse_args(sys.argv[5:])
+            if args.stop != args.authorize:
+                raise ValueError('To stop them, use leftovers ID --stop --authorize')
+            return control(sys.argv[2], 'leftovers', sys.argv[4], stop_leftovers=args.stop)
         if sys.argv[3] == 'revise':
             return control(sys.argv[2], 'revise', sys.argv[4], revision_options=sys.argv[5:])
         result = control(sys.argv[2], sys.argv[3], sys.argv[4], '--reconciled' in sys.argv[5:], '--cleanup-only' in sys.argv[5:], '--abandon-native' in sys.argv[5:], '--stop-leftovers' in sys.argv[5:], container_gone='--container-gone' in sys.argv[5:])
