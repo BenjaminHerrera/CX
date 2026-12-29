@@ -241,6 +241,7 @@ class OpenClaude(Joined, ClaudeDriver):
         # in between is only in the conversation file.
         self.read, self.known, self.since = read, set(known), since
         self.page, self.look_at, self.unread, self.reading = None, 0, False, None
+        self.patience = 0
         self.asked_at = {}
         self.words = []
         self.mine, self.told = mine, False
@@ -298,12 +299,13 @@ class OpenClaude(Joined, ClaudeDriver):
                     await asyncio.sleep(.12)
                     continue
                 self.lease_until = state['until']
+                self.patience = time.monotonic() + 1  # For all looks at the file in this round
                 if time.monotonic() >= verify_at:
                     await self.verify()
                     verify_at = time.monotonic() + 1
                 for row in rows:
                     await self._event(row)
-                if self.turn and time.monotonic() >= self.look_at:
+                if (self.turn or self.reading) and time.monotonic() >= self.look_at:
                     await self._updates(await self._read())
                 await self._requests(await self._ripe(state['asks']))
                 if self.pending:
@@ -367,13 +369,13 @@ class OpenClaude(Joined, ClaudeDriver):
             await self._updates(await self._read())
         return ripe
 
-    async def _read(self, wait=1):
+    async def _read(self, wait=None):
         """What is new in the file. A slow disk delays these words. It never uses up the lease."""
         self.look_at = time.monotonic() + .5
         while True:
             earlier = self.reading
             self.reading = earlier or asyncio.ensure_future(asyncio.to_thread(self.read, self.page))
-            done, _ = await asyncio.wait({self.reading}, timeout=wait)
+            done, _ = await asyncio.wait({self.reading}, timeout=max(0, self.patience - time.monotonic()) if wait is None else wait)
             if not done:
                 return
             task, self.reading = self.reading, None
