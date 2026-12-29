@@ -118,7 +118,9 @@ repositories. A fine-grained token for one repository needs:
 
 A fine-grained token works for private repositories on GitHub Free with
 Actions jobs and commit statuses. To read third-party check runs, use a
-classic token with the `repo` scope. The [full list](WORKFLOWS-REFERENCE.md#token-permissions)
+classic token with the `repo` scope. For a [project board](#keep-a-queue-moving), a classic
+token also needs the scope `project`. A fine-grained token works only for boards of an
+organization, with *Projects: Read and write*. The [full list](WORKFLOWS-REFERENCE.md#token-permissions)
 shows what each step uses.
 
 ### Private Repositories on GitHub Free
@@ -299,28 +301,51 @@ issues of a batch share one container with 4 CPUs and 8 GB of memory. Set
 
 ### Keep a Queue Moving
 
-A batch stands still when its last active issue asks a question or is interrupted. A
-supervisor on your computer notices that within a minute or two and acts for you, also
-while no conversation is open:
+Tell the assistant in any CX session what should be done:
+
+> Work on the board https://github.com/users/me/projects/4 automatically, without my input.
+
+> Do #40, #41 and #42 without my input.
+
+The assistant hands the queue to a supervisor on your computer and ends its turn. The queue
+goes on while no conversation is open, and you do not have to answer ordinary questions. You
+can also start it yourself:
 
 ```bash
+cx workflows supervise --board https://github.com/users/me/projects/4 --decide --authorize
 cx workflows supervise 40 41 42 43 --max-active 2 --policy ~/queue.toml --authorize
 cx workflows supervise BATCH_ID --authorize          # look after a batch that runs already
 cx workflows supervision-status                      # what moves, what waits, and who was told
-cx workflows supervise BATCH_ID --stop               # only stop the supervision
+cx workflows supervise QUEUE --add 45,46             # more issues
+cx workflows supervise QUEUE --stop                  # only stop the supervision
 ```
+
+**A board.** CX takes the open issues of this repository in the order of the board, except
+from columns such as *Backlog* or *On hold*. New cards join within five minutes, or within
+half an hour if everything was done. CX moves its cards to the columns that your board has:
+*In Progress*, *In Review*, *Blocked* and *Done*, or similar names. `--board-status
+"Todo,Ready"` limits the columns. The GitHub token needs
+[access to projects](#github-token-permissions).
+
+**Who decides.** With `--decide`, and always when a session starts the queue without
+`--ask-owner`, an assistant answers the questions. It is a new conversation that can only
+read your project, with the account of the queue.
 
 | It sees | It does |
 |---|---|
 | A question that one of your rules covers | Gives your answer once, then checks that the work goes on |
-| Any other question | Tells you in Discord, with the **Answer** button. The other issues go on |
-| An interrupted issue | Recovers it, if CX can prove that this is safe, and only once until the issue has finished new work. A usage limit, an expired login or anything uncertain goes to you with the reason and the command |
+| Another question | An assistant decides, or you do in Discord with the **Answer** button. The other issues go on |
+| The usage limit of your account | Starts nothing new, and tries again after 30 minutes, an hour and then every two hours |
+| An interrupted issue | Recovers it, if CX can prove that this is safe, and only once until the issue has finished new work. An expired login or anything uncertain goes to you with the reason and the command |
 | A batch that ended although issues can go on, for example with the computer | Starts it again. Issues at their time limit stay paused |
 | Nothing moves any more | Names every reason in one message, and reminds you after 1, 4, 12 and 24 hours |
 | Long checks, CI, an issue that waits for another one | Nothing. It mentions a step once that shows nothing new for 90 minutes, and never ends healthy work |
 
-It never approves sensitive files, a larger scope, higher limits or a write with an
-unknown result. Notices need the [Discord bot](DISCORD.md). Without it, they stay in
+**What still comes to you:** sensitive files, a larger scope, higher limits, expired logins and
+writes with an unknown result. The other issues go on meanwhile. To avoid such a stop, approve
+known files at the start, for example with `-- --approve-sensitive-path deploy/app.yaml`.
+
+ Notices need the [Discord bot](DISCORD.md). Without it, they stay in
 `supervision-status`. To stop a supervised batch, stop its supervision first. The
 supervisor would otherwise start it again.
 
@@ -328,6 +353,8 @@ supervisor would otherwise start it again.
 has no effect:
 
 ```toml
+guidance = "Follow docs/PLAN.md. Prefer small changes and no new dependencies."
+
 [[answers]]                       # your answer to questions that match
 match = "closing keyword"
 answer = "Use Refs #N. CX closes the issue after the merge."

@@ -1,6 +1,6 @@
 ---
 name: cx-workflow
-description: Run a scoped, explicitly authorized local issue through the CX persistent coordinator and implementer workflow. Use when the owner says start or implement a clear task, or asks to inspect, pause, cancel or recover existing CX workflows.
+description: Run a scoped, explicitly authorized local issue through the CX persistent coordinator and implementer workflow, or hand a project board or a list of issues to CX to work on automatically. Use when the owner says start or implement a clear task, wants a board or issues done without further input, or asks to inspect, pause, cancel or recover existing CX workflows.
 ---
 
 For the owner's “Implement #NN, use cx-workflow”, run the issue preset from
@@ -26,11 +26,41 @@ to the initial background dispatch. One receiver sends combined updates.
 Use the batch ID for parent controls and `cx workflows status ID PROJECT`.
 Reconcile uncertain sends before restarting the receiver.
 
-A conversation cannot wake itself, and a script inside the session ends with it. For a
-queue that has to keep moving unattended, do not write a dispatcher or a watchdog. Give
-the owner the host command `cx workflows supervise NN... --policy FILE --authorize` and
-propose a policy with answers for questions that you expect. Use `candidateHead` and
-`baseHead` from `status`, not internal fields. `candidateHead` is null before the first commit.
+## A Board or a List of Issues Without Further Input
+
+For “work on the board automatically”, “do these issues without my input” or similar,
+hand the queue to the computer. It outlives this session. Never write a dispatcher, a
+watchdog or a timer for this, and do not implement the issues here yourself.
+
+1. Find the source. For a board, use the address that the owner gave or the project
+   names. Otherwise look with `gh project list --owner OWNER`. If several fit, ask once.
+2. If this session or project runs its own script that starts issues, stop it first.
+   Two programs must not start the same issue.
+3. Write a policy file outside the repository, for example in `/tmp`. Put into `guidance`
+   what a decision needs: documents to follow, decisions that the owner made in this
+   conversation, and preferences. Add `[[answers]]` with `issues` and `answer` for open
+   decisions that you know. Never invent a decision of the owner.
+4. Start it. That request of the owner is the authorization:
+
+   ```bash
+   cx-workflow supervise --board https://github.com/users/OWNER/projects/N --policy /tmp/queue.toml --authorize
+   cx-workflow supervise 40 41 42 --max-active 2 --policy /tmp/queue.toml --authorize
+   ```
+
+   Use `--exclusive 41,42` for issues with load tests or other heavy work, and
+   `--board-status "Todo,Ready"` if only some columns count. Put options of
+   `cx-workflow issues` after `--`, for example `-- --no-merge`. Pass
+   `--approve-sensitive-path` only for a path that the owner approved by name, and
+   `--ask-owner` only if the owner wants to decide questions.
+5. Tell the owner the queue ID, how many issues it has, and what still comes to them:
+   sensitive files, higher limits, expired logins and writes with an unknown result. Then
+   end your turn. Do not watch the queue. CX reports in Discord.
+
+`cx-workflow supervision-status [ID]` shows what moves and what waits. Add issues with
+`supervise ID --add 45,46` and end the supervision with `supervise ID --stop`. If the
+session cannot reach the computer, give the owner the same command with `cx workflows`.
+Use `candidateHead` and `baseHead` from `status`, not internal fields. `candidateHead`
+is null before the first commit.
 
 Translate explicit modifiers into the highest priority `--owner` JSON object.
 “Stop at a draft PR” gives `{"stopAt":"draft-pr"}`, “don't merge” gives

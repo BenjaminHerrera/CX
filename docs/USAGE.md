@@ -634,7 +634,7 @@ This section lists the commands.
 |---|---|
 | `cx workflows issue NN --authorize` | Implement one issue in the background. `NN` can also be the issue's URL |
 | `cx workflows issues NN NN... --authorize` | Implement up to 100 issues, one after another |
-| `cx workflows supervise NN... --authorize` | [Implement issues and keep them moving](WORKFLOWS.md#keep-a-queue-moving) |
+| `cx workflows supervise NN... --authorize`, `supervise --board REF --authorize` | [Implement issues or a project board and keep them moving](WORKFLOWS.md#keep-a-queue-moving) |
 | `cx workflows supervision-status [QUEUE] [--json]`, `supervision-events QUEUE [--since ID]` | Show supervised queues, or the journal of one |
 | `cx workflows issues --resume ID [--cli CLI] [--account NAME] --authorize` | Continue a batch with its saved CLI and account |
 | `cx workflows list [PROJECT] [--all \| --batch ID] [--json]` | List workflows. Batch IDs accept the first eight characters |

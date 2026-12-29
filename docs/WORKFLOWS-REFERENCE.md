@@ -773,8 +773,13 @@ Use the replacement workflow ID for controls.
 
 `cx workflows supervise` starts a batch and looks after it, or adopts a batch or single
 workflows by their full IDs. `--max-active` is 1 to 20, `--interval` 15 to 300 seconds
-(default 60). `--exclusive`, `--cli` and `--account` apply to a new batch. Put other
+(default 60). `--board`, `--board-status`, `--exclusive`, `--cli` and `--account` apply to a
+new batch. Put other
 options of `cx workflows issues` after `--`, for example `-- --no-merge`.
+
+**From a session,** use `cx-workflow supervise` with the same options. The project and the
+account are those of the session, and it sees only queues of its project. The queue keeps the
+settings of the start, such as `CX_GH_TOKEN_FILE` and `CX_IMAGE`.
 
 One process per computer looks after all queues. It starts when needed and ends without
 work. A running bot starts it again after a restart of the computer. It uses the same `cx`
@@ -783,14 +788,16 @@ commands as you do and holds no credentials.
 | Policy setting | Meaning | Default |
 |---|---|---|
 | `[[answers]]` with `answer`, and `match`, `issues` or both | Rules for questions, at most 50 | None |
-| `questions` | Who decides other questions: `"owner"`, or `"assistant"` in the conversation below | `"owner"` |
-| `conversation` | `"codex:ID"` or `"claude:ID"` of a conversation in the same project | None |
+| `questions` | Who decides other questions: `"owner"` or `"assistant"`. `--decide` sets the second | `"owner"` |
+| `guidance` | What an assistant should know for its decisions, at most 8,000 characters | Empty |
+| `conversation` | `"codex:ID"` or `"claude:ID"` of a conversation in the same project that decides, through the Discord bot | A new one that can only read |
 | `recover` | Recover an interrupted issue, once until it has finished new work and at most five times | `true` |
 | `resume` | Start a batch again that ended without finishing | `true` |
 | `clean` | Stop [leftover processes](#leftover-processes) before the work goes on | `true` |
 | `remind` | Repeat notices that are still open | `true` |
 
-With `questions = "assistant"`, the bot puts the question to that conversation as a
+With `questions = "assistant"`, a new conversation gets the question. It can read the
+project and change nothing. With `conversation`, the bot puts the question there as a
 message. The assistant ends its reply with a decision or hands the question to you, and CX
 applies the decision. If it does not decide within 30 minutes, or after five questions of
 one issue, you are asked. Questions about sensitive files and limits always go to you.
@@ -802,11 +809,12 @@ one issue, you are asked. Questions about sensitive files and limits always go t
 | `supervisor` | Whether the process runs or hangs, and its last sign of life |
 | `lastAttempt`, `lastSuccess`, `failedLooks`, `error`, `nextLook` | The last looks at the state. A growing gap between the first two means that CX cannot see the queue |
 | `lastProgress` | The last new step, commit, check, CI result, write or question. Reading the same state again does not count |
+| `board`, `refused` | The board with its last error, and issues that CX cannot take with the reason |
 | `issues` | For each issue `state`, `reason`, `lastSeen`, `lastProgress`, `phase`, `worker`, `revision`, `baseHead`, `candidateHead`, `question` and `nextCommand` |
 | `incidents` | What happened, `actions` with their `authority` and result, the time of the next check in `followUp`, and the `notice` with the ID of its message once it arrived |
 
 An issue is `working`, `checking`, `waiting`, `queued`, `revised`, `pending`, `question`,
-`recovery`, `stopped`, `paused`, `run-limit`, `owner`, `unreadable`, `done`, `failed`, `cancelled` or
+`recovery`, `usage-limit`, `stopped`, `paused`, `run-limit`, `owner`, `unreadable`, `done`, `failed`, `cancelled` or
 `skipped`. CX writes each action down before it runs. If it is stopped in between, the
 outcome counts as unknown, and CX does not repeat it. An accepted command does not end an
 incident. If nothing moves within 10
