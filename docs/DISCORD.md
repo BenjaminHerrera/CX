@@ -275,7 +275,8 @@ A timer never interrupts and never piles up:
   cannot join it, the run is left out. CX never ends a terminal for a timer.
 - After your computer or the bot was off, or Discord was not reachable, at most one missed
   run follows.
-- After three failed runs in a row, the timer pauses and says why.
+- After three failed runs in a row, the timer pauses and says why. It also pauses when
+  the terminal of an SSH session was closed. Write a message first and choose how to go on.
 - Timers need the channel. If you remove it or archive the conversation, they wait until
   you open it again. A channel with a running timer does not expire. Deleting the
   conversation deletes its timers.
