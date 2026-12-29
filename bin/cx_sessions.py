@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from cx_screen import wcwidth
 from cx_handoff import ALIASES, CLAUDE, CODEX, SWITCHES, CLAUDE_LISTS
 from cx_workflows import participant_tail, duration, elapsed_seconds
-from cx_workflows import read_projections, grouped, displayed_claims, native_claim, mark_notice_read, registry_for, read_all_projections
+from cx_workflows import read_projections, grouped, displayed_claims, native_claim, mark_notice_read, registry_for, read_all_projections, start_message
 
 
 def clean(text):
@@ -213,7 +213,7 @@ class SessionMenu:
             return
         claim = row.get('kind') == 'workflow' or row.get('workflow_owned') or native_claim(self.data_home, row['agent'], row['id'])
         if claim is None:
-            self.message = 'A workflow is starting. Try again in a few seconds.'
+            self.message = start_message(self.data_home, row['agent'], row['id'])
             return
         if claim:
             self.mode, self.target = 'workflow', dict(row)
@@ -486,7 +486,7 @@ class SessionMenu:
         claim = native_claim(self.data_home, row['agent'], row['id'])
         if claim is not False:
             self.message = ('Native context owned by workflow. Inspect workflow status or reconcile ownership.'
-                            if claim else 'A workflow is starting. Try again in a few seconds.')
+                            if claim else start_message(self.data_home, row['agent'], row['id']))
             self.mode = 'list'
             return
         bridge = self.bridge

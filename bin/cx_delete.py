@@ -945,7 +945,8 @@ def wait_for_starts(history, agent, selected, conversations, environment):
                 break
             if owner not in selected:
                 require(time.monotonic() < deadline,
-                        f'Workflow {owner} is starting a conversation. Try again in a moment.')
+                        f'Workflow {owner} is starting a conversation. Try again in a moment. '
+                        f'If this stays, run: cx workflows status {owner}')
                 time.sleep(.1)
                 break
             starts[file] = claim
