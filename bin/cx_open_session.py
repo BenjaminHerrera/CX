@@ -234,9 +234,15 @@ class OpenCodex(Joined, CodexDriver):
 
 class OpenClaude(Joined, ClaudeDriver):
     """A single lease on a terminal plugin. The supervisor alone owns the PTY."""
-    def __init__(self, *args, home, **kwargs):
+    def __init__(self, *args, home, read, known=(), **kwargs):
         super().__init__(*args, **kwargs)
         self.home = home
+        # Hooks report prompts, steps and the final reply. What Claude writes
+        # in between is only in the conversation file.
+        self.read, self.known = read, set(known)
+        self.page, self.look_at, self.unread = None, 0, False
+        self.words = []
+        self.mine = self.told = False
         self.owner = uuid.uuid4().hex
         self.turn = self.client = self.pending = None
         self.queue = collections.deque()
@@ -254,6 +260,7 @@ class OpenClaude(Joined, ClaudeDriver):
         self.root = self.home / 'conversations' / f'questions-{pid}-{started}'
         self.path = self.root.parent / f'deliver-{pid}'
         self.stop_path = self.path.with_suffix('.stop')
+        page = await self._read()  # A long file must not use up the lease.
         with plugin.update(self.root) as state:
             if state.get('session') != self.identity or state.get('until', 0) > time.time():
                 raise DriverError('Claude terminal unavailable')
@@ -263,6 +270,7 @@ class OpenClaude(Joined, ClaudeDriver):
         self.turn = state['turn']
         if self.turn:
             await self.begin()
+        await self._updates(page)
         await self._requests(state['asks'])
         self.watcher = asyncio.create_task(self._watch())
 
@@ -294,6 +302,8 @@ class OpenClaude(Joined, ClaudeDriver):
                     verify_at = time.monotonic() + 1
                 for row in rows:
                     await self._event(row)
+                if self.turn and time.monotonic() >= self.look_at:
+                    await self._updates(await self._read())
                 await self._requests(state['asks'])
                 if self.pending:
                     if not self.path.exists():
@@ -347,8 +357,37 @@ class OpenClaude(Joined, ClaudeDriver):
         self.pending = None
         return withdrawn
 
+    async def _read(self):
+        self.look_at = time.monotonic() + .5
+        try:
+            return await asyncio.to_thread(self.read, self.page)
+        except Exception as error:
+            # Without these updates, the joined session still works.
+            if not self.unread:
+                self.log(f'Cannot read the open Claude conversation ({type(error).__name__})')
+            self.unread = True
+
+    async def _updates(self, page, until=float('inf')):
+        """Post what Claude wrote between two steps. It is saved shortly after the next step began."""
+        if page:
+            self.page = dict(stamp=page['stamp'], offset=page['offset'])
+            rows = page['rows']
+            if not page['appended']:
+                # The first look, or a new file. Only the running turn can still miss something here.
+                start = max((index for index, row in enumerate(rows) if row['role'] == 'user'), default=-1)
+                rows = rows[start+1:] if self.turn else []
+            self.words.extend(row for row in rows if row.get('between') and row['id'] not in self.known)
+            self.known.update(row['id'] for row in rows)
+        # After a delay, the file can already have words of the next turn.
+        while self.words and self.words[0]['at'] <= until:
+            row = self.words.pop(0)
+            await self.emit('text', dict(id=row['id'], text=row['text'], agent=None))
+
     async def _event(self, row):
         event = row['event']
+        if event != 'PreToolUse':
+            # They belong before the end of this turn. An older open terminal reports no time.
+            await self._updates(await self._read(), row.get('at', float('inf')))
         if event == 'UserPromptSubmit':
             self.turn = row['turn']
             words = markup.unpaste(row['prompt'])
@@ -363,16 +402,20 @@ class OpenClaude(Joined, ClaudeDriver):
             if mine:
                 self.client = self.pending
                 self._cleanup()
+            automatic = markup.automatic(words)
+            if not automatic:
+                # The report of a background task belongs to the prompt that started it.
+                self.mine = mine
             await self.begin()
-            await self.emit('prompt', dict(id=None, text=words, mine=mine))
+            await self.emit('prompt', dict(id=None, text='' if automatic else words, mine=mine, automatic=automatic))
         elif event == 'PreToolUse':
             await self.emit('step', dict(text=claude_step(row['tool'], row['input']), agent=None))
         elif event in ('Stop', 'StopFailure', 'Interrupt') and self.active:
             if row.get('text'):
                 await self.emit('text', dict(id=None, text=row['text'], agent=None))
             status = dict(Stop='completed', StopFailure='failed', Interrupt='interrupted')[event]
-            self.active, self.turn = False, None
-            await self.emit('done', dict(status=status, joined=True, silent=not self.client,
+            self.active, self.turn, self.told = False, None, False
+            await self.emit('done', dict(status=status, joined=True, silent=not self.mine,
                                          clients={self.client} if self.client else set()))
             self.client = None
 
@@ -412,6 +455,9 @@ class OpenClaude(Joined, ClaudeDriver):
         if terminal.command(text) or len(json.dumps(text)) > 60000:
             raise RpcRefused('Commands, control characters and oversized messages cannot go into an open Claude terminal.')
         self.queue.append((client or str(uuid.uuid4()), text, images))
+        if self.turn and not self.told:
+            self.told = True
+            await self.emit('later', {})
 
     async def picker(self, **target):
         await self.verify()

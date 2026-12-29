@@ -76,10 +76,12 @@ def secret(given):
                for item in [given, *(given.get('questions') or [])] if isinstance(item, dict))
 
 
-def read_state(root):
+def read_state(root, again=100):
     # The plugin can write this directory. Never follow a link or block on a pipe.
     with os.fdopen(os.open(root / 'state', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
         info = os.fstat(stream.fileno())
+        if not info.st_nlink and again:
+            return read_state(root, again - 1)  # A hook replaced the file just now.
         if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid()
                 or info.st_mode & 0o077 or info.st_size > 8 * LIMIT):
             raise ValueError('Invalid Claude state')
@@ -162,7 +164,7 @@ def session(root, event):
                 return
             state['asks'][key] = dict(agent=agent, tool=tool, input=given, expires=time.time() + 3590)
         elif not agent:
-            row = dict(event=name, turn=state['turn'])
+            row = dict(event=name, turn=state['turn'], at=time.time())
             if name == 'UserPromptSubmit':
                 row.update(prompt=event['prompt'], turn=key, client=state.pop('submission', None))
                 state['turn'] = key

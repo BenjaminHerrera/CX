@@ -127,6 +127,10 @@ def turn(prompt, identity, say, step, ask, done, agents):
         os._exit(3)
     elif 'agents' in prompt:
         agents()
+    elif 'two forms' in prompt:  # Claude Code sends some updates as a marked thinking block.
+        for words, display in (('Private thought.', None), ('Private summary.', 'summarized'), ('', 'updates'), ('I read the tests.', 'updates')):
+            send(dict(type='assistant', parent_tool_use_id=None, message=dict(content=[dict(type='thinking', thinking=words)]), **(dict(thinking_display=display) if display else {})))
+        step('npm test'); say('All good.')
     elif 'secret' in prompt:
         say('The token is ghp_' + 'a' * 36 + ' and ' + os.environ.get('CX_TEST_SECRET', ''))
     elif 'long' in prompt:

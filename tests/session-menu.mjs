@@ -326,13 +326,16 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
       line('user','First'),line('assistant',[{type:'thinking',thinking:'hidden'},{type:'text',text:'One'},{type:'tool_use',name:'Bash',input:{command:'hidden'}}]),
       line('user',[{type:'tool_result',content:'hidden'}]),line('user','<command-name>/hidden</command-name>'),line('user','hidden',{isMeta:true}),
       line('assistant',[{type:'text',text:'hidden'}],{isSidechain:true}),'not json "user"',
+      // Claude Code marks an update between two steps that it saves as thinking.
+      line('assistant',[{type:'thinking',thinking:'hidden'}],{thinkingDisplay:'summarized'}),line('assistant',[{type:'thinking',thinking:''}],{thinkingDisplay:'updates'}),
+      line('assistant',[{type:'thinking',thinking:'Update'}],{thinkingDisplay:'updates'}),
       line('user',[{type:'text',text:'Second <system-reminder>hidden</system-reminder>\n\n<pasted_content id="07d2">\na\nb\n</pasted_content id="07d2">\n'}]),line('assistant',[{type:'text',text:'x'.repeat(7000)}]),
     ].join('\n')+'\n');
     const all=await readMessages({agent:'claude',id,claudeRoot:root});
-    assert.deepEqual(all.rows.map(row=>[row.role,row.text.slice(0,6)]),[['user','First'],['assistant','One'],['user','Second'],['assistant','xxxxxx']]);
-    assert.equal(all.more,false);assert.equal(all.rows[3].cut,true);assert.equal(all.rows[0].at,Date.parse('2026-12-25T10:00:00Z')/1000);
+    assert.deepEqual(all.rows.map(row=>[row.role,row.text.slice(0,6)]),[['user','First'],['assistant','One'],['assistant','Update'],['user','Second'],['assistant','xxxxxx']]);
+    assert.equal(all.more,false);assert.equal(all.rows[4].cut,true);assert.equal(all.rows[0].at,Date.parse('2026-12-25T10:00:00Z')/1000);
     const part=await readMessages({agent:'claude',id,claudeRoot:root,limit:2,skip:1});
-    assert.deepEqual([part.more,part.rows.map(row=>row.text)],[true,['One','Second \na\nb']]);
+    assert.deepEqual([part.more,part.rows.map(row=>row.text)],[true,['Update','Second \na\nb']]);
     const turns=[5,4,3,2,1].map(n=>({startedAt:n,items:[{type:'userMessage',id:'q'+n,content:[{type:'text',text:'q'+n}]},{type:'commandExecution',id:'c'},{type:'agentMessage',id:'a'+n,text:'a'+n}]}));
     const pages={async rpc(method,params){assert.equal(method,'thread/turns/list');const at=Number(params.cursor??0);return {data:turns.slice(at,at+2),nextCursor:at+2<turns.length?String(at+2):null};}};
     const codex=await readMessages({agent:'codex',id,client:pages,limit:3});

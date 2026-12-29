@@ -221,16 +221,19 @@ export async function archiveSession({agent,id,archived,root,client,rows,protect
 }
 
 const MESSAGE_LIMIT = 6000;
-function spoken(content) {
+function spoken(content,updates=false) {
   if(typeof content==='string')return content;
-  return Array.isArray(content)?content.filter(part=>part?.type==='text'&&typeof part.text==='string').map(part=>part.text).join('\n\n'):'';
+  // Claude Code can save an update between two steps as a thinking block with
+  // this mark. The terminal shows it. Hidden thinking stays empty there.
+  const words=part=>part?.type==='text'?part.text:updates&&part?.type==='thinking'?part.thinking:null;
+  return Array.isArray(content)?content.map(words).filter(text=>typeof text==='string'&&text).join('\n\n'):'';
 }
 // Text that a person or the assistant wrote. Commands, reminders and tool
 // output stay out of the rebuilt history.
 export function claudeMessage(entry,id) {
   if(!['user','assistant'].includes(entry?.type)||entry.isMeta||entry.isSidechain||entry.isCompactSummary)return null;
   if(entry.sessionId&&entry.sessionId.toLowerCase()!==id)return null;
-  const text=spoken(entry.message?.content).replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g,'')
+  const text=spoken(entry.message?.content,entry.type==='assistant'&&entry.thinkingDisplay==='updates').replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g,'')
     // Claude Code marks a collapsed paste with a tag.
     .replace(/\n*<pasted_content id="([^"<>]{1,64})">\n([\s\S]*?)\n<\/pasted_content id="\1">\n*/g,'\n$2\n').trim();
   if(!text||/^<(?:command-|local-command|task-notification|bash-)/.test(text)||text==='[Request interrupted by user]')return null;

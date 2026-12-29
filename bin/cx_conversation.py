@@ -625,8 +625,9 @@ class ClaudeDriver(Driver):
     async def _assistant(self, value):
         parent = value.get('parent_tool_use_id')
         for block in self._blocks(value):
-            if block.get('type') == 'text' and block.get('text', '').strip():
-                await self.emit('text', dict(text=block['text'], agent=parent))
+            words = claude_words(block, value.get('thinking_display'))
+            if words.strip():
+                await self.emit('text', dict(text=words, agent=parent))
             elif block.get('type') == 'tool_use':
                 name, given = block.get('name', 'tool'), block.get('input') or {}
                 if name in ('Task', 'Agent') and not parent:
@@ -671,6 +672,14 @@ class ClaudeDriver(Driver):
     async def _reply(self, key, response):
         self.last_used = time.monotonic()
         await self.send(dict(type='control_response', response=dict(subtype='success', request_id=key, response=response)))
+
+
+def claude_words(block, display):
+    """What the terminal shows of a block. An update between two steps can also be saved as a
+    thinking block with this mark. Hidden thinking stays empty there, any other display is private."""
+    kind = block.get('type')
+    words = block.get('text') if kind == 'text' else block.get('thinking') if kind == 'thinking' and display == 'updates' else ''
+    return words if isinstance(words, str) else ''
 
 
 def claude_step(name, given):

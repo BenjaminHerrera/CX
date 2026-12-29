@@ -233,8 +233,8 @@ container, with the project that you chose.
 
 **Join an open Codex or Claude Code session.** After `cx discord setup`, open a new CX terminal
 and write in its conversation channel. Codex takes messages and images even
-during a turn. Claude Code waits until the turn finishes. You can keep typing
-on the computer. Your draft, background work, temporary files and SSH connection
+during a turn. Claude Code waits until the turn finishes, and the channel says so.
+You can keep typing on the computer. Your draft, background work, temporary files and SSH connection
 stay there. A **Joined** message offers
 **Take over** if you want to switch to phone-only use.
 
@@ -245,9 +245,12 @@ a draft, leave the input empty. With both a stash and a second draft, Discord
 explains the delay and waits. Close any open dialog to continue. Send ordinary
 text or images. CX rejects commands such as `/clear`, `!pwd` and `exit`.
 
-While joined, Discord shows prompts from the computer, replies and progress.
+While joined, Discord shows prompts from the computer, what the assistant writes
+between its steps, replies and progress. With Claude Code, words between two steps
+can appear a moment after the next step has started. Hidden thinking stays out.
 Computer work is silent except for questions and approvals. Replies to your
-Discord messages keep their usual notifications. Answer on either device.
+Discord messages keep their usual notifications. That includes the reply after a
+background task that Claude Code started for your last Discord message. Answer on either device.
 The first answer counts and closes the request. Answer secret questions only
 on the computer. **Stop** interrupts just the running turn. Use `/permissions`
 in the terminal to change permissions. Codex keeps your choice when you
@@ -269,8 +272,9 @@ and the next message. Reopen the terminal after enabling it.
 **Follow without joining.** Keep a channel open to follow the computer before
 writing, with sharing off or when joining is unavailable.
 
-- **Messages.** Your prompts and each finished reply appear in gray boxes, normally
-  within 30 seconds and without a sound. Tool output and unfinished text stay out.
+- **Messages.** Your prompts, each finished reply and what the assistant writes between
+  its steps appear in gray boxes, normally within 30 seconds and without a sound.
+  Tool output, hidden thinking and unfinished text stay out.
   If more than 20 messages are new, **Load earlier** offers the rest.
 - **Status.** One message says that the conversation is open on your computer and
   when it was last active. CX updates it at most once a minute and closes it when
