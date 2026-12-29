@@ -31,7 +31,7 @@ import cx_discord_text as text
 import cx_discord_timer as clock
 import cx_handoff as handoff
 import cx_open_session as sessions
-from cx_conversation import Busy, ConversationFile, DRIVERS, DriverError, RpcRefused, claude_tokens, claude_words, end_container, launches, local_workflows, match_launch, process_start, redact, shorten, terminals
+from cx_conversation import Busy, ConversationFile, DRIVERS, DriverError, RpcRefused, claude_tokens, claude_words, close_notes, end_container, launches, local_workflows, match_launch, process_start, redact, shorten, terminals
 from cx_discord_net import DiscordError, Fatal, RateLimited, Uncertain
 from cx_workflows import UUID, recovery_summary, displayed_claims, native_claim, private, projected_sessions, read_all_projections, start_message
 
@@ -1727,6 +1727,7 @@ class Bot:
         self.caught_up, self.buffer, self.catching = False, [], {}
         self.limits = {}     # (CLI, account): (pairs, when) of the usage that was last reported
         self.asked = {}      # (CLI, account): when the bot last asked for it
+        self.killed = {}     # Notes of terminals that ended without a word: since when
         self.postponed = {}  # channel: (seconds, when) of the next attempt to show work from the computer
         self.set_aside()
         self.failure = None
@@ -4381,6 +4382,8 @@ class Bot:
         content, components = self.draw_ask(token, card)
         posted = await self.post(talk.channel, content, components=components, forever=True)
         card['message'] = posted['id'] if posted else None
+        if posted and 'result' in card:  # Answered by typing before the card arrived
+            await self.edit(talk.channel, posted['id'], card['result'], [], forever=True)
 
     def draw_ask(self, token, card):
         clean = lambda value, limit: text.escape(text.plain(redact(value, self.secrets), limit))
@@ -4472,6 +4475,7 @@ class Bot:
                 content = content[:1500] + '\n⚠️ The assistant did not get this answer. ' + text.escape(text.plain(redact(str(error), self.secrets), 200))
         finally:
             talk.delivering -= 1
+        card['result'] = content
         if card['message']:
             await self.edit(card['channel'], card['message'], content, [], forever=True)
 
@@ -4499,8 +4503,9 @@ class Bot:
             if card['channel'] == channel and card['key'] == key:
                 card['closed'] = True
                 self.cards.pop(token)
+                card['result'] = self.draw_ask(token, card)[0][:1900] + '\n-# No longer open'
                 if card['message']:
-                    await self.edit(channel, card['message'], self.draw_ask(token, card)[0][:1900] + '\n-# No longer open', [], forever=True)
+                    await self.edit(channel, card['message'], card['result'], [], forever=True)
 
     # Agents in threads
 
@@ -4733,6 +4738,7 @@ class Bot:
                 self.sync_changes()
                 changed = await asyncio.to_thread(claude.changes, self.data_home, process_start)
                 if time.monotonic() >= due:
+                    self.killed = await asyncio.to_thread(close_notes, self.data_home / 'conversations', self.killed, time.time())
                     await self.look_for_work(background=True)
                     due = time.monotonic() + LOOK
                 elif changed != previous:

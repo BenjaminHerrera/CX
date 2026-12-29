@@ -6689,7 +6689,64 @@ class Timers(Case):
         self.assertEqual(clock.following(clock.parse('8:00'), night) - night, 22 * 3600)
 
 
+class SmallPoints(Case):
+    async def test_answer_before_the_card(self):
+        """The owner reads the question on the computer and types faster than Discord shows it."""
+        bot = await self.begin()
+        channel = await self.talk(bot, 'question')
+        await self.until(lambda: self.find(channel, 'Tea or coffee?'))
+        await self.quiet_after(bot, channel, 'Tea')
+        post, held = bot.post, asyncio.Event()
+
+        async def slow(where, content, **options):
+            if 'Tea or coffee?' in content:
+                await held.wait()
+            return await post(where, content, **options)
+        bot.post = slow
+        self.discord.write(channel, 'another question')
+        await self.until(lambda: any(not card['closed'] for card in bot.cards.values()))
+        self.discord.write(channel, 'Coffee')
+        await self.until(lambda: not bot.cards)
+        held.set()
+        await self.until(lambda: 'You chose Coffee.' in self.discord.texts(channel))
+        card = await self.until(lambda: next((m for m in self.discord.messages[channel] if '✅ Coffee' in m['content']), None))
+        self.assertFalse(self.discord.buttons(card))
+
+    async def quiet_after(self, bot, channel, words):
+        self.discord.write(channel, words)
+        await self.until(lambda: f'You chose {words}.' in self.discord.texts(channel))
+        await self.quiet(bot, channel)
+
+    async def test_killed_terminal(self):
+        root, now = self.data / 'conversations', time.time()
+        self.launch(started=int(now) - 50)
+        killed, start = self.launch(pid=4194000, started=int(now) - 4000, agent='codex')
+        note = root / f'launch-{killed}-{start}.json'
+        found = lambda: next(item for item in conversation.launches(root) if item['pid'] == killed)
+        self.assertGreater(found()['until'], now + 86400)
+        seen = conversation.close_notes(root, {}, now)
+        self.assertEqual(list(seen), [note.name])  # Never one that runs
+        seen = conversation.close_notes(root, seen, now + 200)
+        self.assertIsNone(json.loads(note.read_text())['ended'])  # Its container can still be ending.
+        conversation.close_notes(root, seen, now + 300)
+        self.assertEqual((found()['until'], found()['known'], found()['running']), (now + 300, True, False))
+        self.assertEqual(note.stat().st_mode & 0o777, 0o600)
+        self.assertFalse(conversation.close_notes(root, {}, now + 400))
+        self.assertFalse(list(root.glob('.launch*')))
+        self.assertIsNone(conversation.match_launch(conversation.launches(root), 'codex', now + 900))
+
+
 class Parts(unittest.TestCase):
+    def test_screen_keeps_vowel_signs(self):
+        view = screen.Pane(20, 4, lambda data: None)
+        for words in ('नमस्ते हिंदी', 'தமிழ் சொல்', '日本 नि', 'e\u0301 ❤️ ok'):
+            view.feed(('\x1b[2J\x1b[H' + words).encode())
+            self.assertEqual(view.screen.display[0].rstrip().replace('\ufe0f', ''), module.text.re.sub('\ufe0f', '', words.replace('e\u0301', 'é')))
+        view.feed(('\x1b[2J\x1b[H' + 'x' * 19 + 'नि|').encode())  # At the edge of the screen
+        self.assertEqual([line.rstrip() for line in view.screen.display[:2]], ['x' * 19 + 'नि', '|'])
+        view.feed(('\x1b[2J\x1b[H' + 'ि' * 5 + 'न' + 'ि' * 50).encode())
+        self.assertLessEqual(len(view.screen.display[0].rstrip()), 40)
+
     def test_open_codex_option_routing_and_startup_failure(self):
         common = ['-s', 'read-only', '--model=m', '-aon-request', '-C', '/workspace', '-i', 'image name',
                   '--no-alt-screen', 'resume', 'id', '--', '-c', 'literal']

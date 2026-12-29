@@ -192,6 +192,25 @@ def launches(root):
     return found
 
 
+def close_notes(root, seen, now):
+    """Note the end of terminals that were killed. seen keeps since when each one is gone."""
+    gone = {}
+    for file in Path(root).glob('launch-*.json'):
+        with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+            item = json.loads(file.read_text()[:65536])
+            began = None if item['ended'] else process_start(int(item['pid']))
+            if item['ended'] or began is not None and began <= item['started'] + 2:
+                continue
+            gone[file.name] = seen.get(file.name, now)
+            # The container can outlive its launcher for a moment.
+            if now - gone[file.name] >= 300:
+                temporary = file.with_name(f'.{file.name}.{os.getpid()}')
+                temporary.write_text(json.dumps(dict(item, ended=now)))
+                temporary.chmod(0o600)
+                os.replace(temporary, file)
+    return gone
+
+
 def match_launch(found, agent, created):
     """Where a conversation began, if every terminal that may have run then agrees."""
     ran = [item for item in found if item['agent'] == agent and item['started'] - 1 <= created <= item['until'] + 1]
