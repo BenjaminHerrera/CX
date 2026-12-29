@@ -24,6 +24,8 @@ const terminal = new Set(['completed', 'cancelled', 'failed', 'blocked', 'needs-
 const usage = `Usage: cx-workflow issue NN [--repo OWNER/REPO] [--project DIR] [--dry-run] [--restart] [--approve-sensitive-path PATH] --authorize [--background]
        cx-workflow issues NN NN... [--parallel [--ignore-overlap] [--max N] [--budget TOKENS]] [--dry-run] --authorize [--background [--parent-current | --parent-target FILE]]
        cx-workflow issues --resume ID --authorize [--background]
+       cx-workflow supervise NN...|--board REF [--board-status A,B] [--max-active N] [--exclusive N,N] [--policy FILE|-] [--ask-owner] --authorize [-- BATCH OPTIONS]
+       cx-workflow supervise QUEUE --add NN[,NN...]|--stop | supervision-status [QUEUE] [--json] | supervision-events QUEUE [--since N]
        cx-workflow validate --brief FILE
        cx-workflow start --brief FILE --authorize [--background] [--parent-target FILE | --parent-current]
        cx-workflow parent register ID (--target FILE | --current) --authorize
@@ -3312,6 +3314,23 @@ async function main(args, dispatch, stoppedBatch) {
     } finally { if (lock !== null) fs.closeSync(lock); }
   }
   if (args[0] === 'issues') return issueBatch(args.slice(1));
+  if (['supervise','supervision-status','supervision-events'].includes(args[0])) {
+    if (process.env.CX_WORKFLOW_ID) throw Error('Workflow workers cannot authorize owner controls');
+    const [op,...given] = args;
+    if (given.includes('--help')) return console.log(usage);
+    let policy;
+    const at = given.indexOf('--policy'), owner = given.indexOf('--ask-owner');
+    if (at >= 0) {
+      if (!given[at+1]) throw Error('Provide --policy FILE');
+      policy = fs.readFileSync(given[at+1] === '-' ? 0 : given[at+1],'utf8');
+      given.splice(at,2);
+    }
+    // In a session, the owner asked for work without further input. An assistant decides ordinary questions.
+    if (owner >= 0) given.splice(given.indexOf('--ask-owner'),1);
+    else if (op === 'supervise' && !given.some(arg => ['--stop','--add'].includes(arg))) given.unshift('--decide');
+    process.stdout.write(await workflowSessions.supervision(op,given,policy));
+    return;
+  }
   const originalArgs = args;
   const [command,id,...rest] = args;
   if(process.env.CX_WORKFLOW_ID&&['run','revise','revision-ui','resume','recover','leftovers','parent'].includes(command))throw Error('Workflow workers cannot authorize owner controls');

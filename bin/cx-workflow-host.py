@@ -6,7 +6,7 @@ import hashlib
 import json
 import os
 import stat
-from contextlib import contextmanager, ExitStack
+from contextlib import contextmanager, ExitStack, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 import re
@@ -237,13 +237,67 @@ def service_log(registry, workflow, append=False):
     return fd
 
 
+SUPERVISION = ('supervise', 'supervision-status', 'supervision-events')
+QUEUE_VALUES = ('--board', '--board-status', '--max-active', '--exclusive', '--interval', '--add', '--since')
+QUEUE_FLAGS = ('--authorize', '--stop', '--decide', '--json')
+FIXED_BY_SESSION = ('--project', '--repo', '--cli', '--account', '--parent', '--background', '--supervised', '--resume', '--dry-run')
+
+
+def supervision_request(arguments, request):
+    """A session starts or reads a queue of its own project. The project and the account are those of the session."""
+    given, policy = request.get('arguments'), request.get('policy')
+    if (request['op'] not in SUPERVISION or not isinstance(given, list) or len(given) > 200 or not all(isinstance(item, str) and len(item) <= 1000 and '\0' not in item for item in given)
+            or policy is not None and (not isinstance(policy, str) or len(policy.encode()) > 65536)):
+        raise ValueError('Invalid supervision request')
+    end = given.index('--') if '--' in given else len(given)
+    position = 0
+    while position < end:
+        item = given[position]
+        if item in QUEUE_VALUES and position + 1 < end:
+            position += 1
+        elif item not in QUEUE_FLAGS and not re.fullmatch(r'#?[1-9][0-9]*|[a-f0-9]{8}[a-f0-9-]*', item):
+            raise ValueError('Unknown option for a queue: ' + item[:60])
+        position += 1
+    if any(item.startswith(FIXED_BY_SESSION) for item in given[end+1:]):
+        raise ValueError('The project, the account and the background are fixed by the session')
+    mounts = [value for flag, value in zip(arguments, arguments[1:]) if flag == '--mount' and value.endswith(',dst=/workspace/main') and value.startswith('type=bind,src=')]
+    if len(mounts) != 1:
+        raise ValueError('The project of this session is unknown')
+    project = mounts[0].removeprefix('type=bind,src=').removesuffix(',dst=/workspace/main')
+    data = os.environ['CX_DATA_HOME']
+    command = [str(Path(__file__).with_name('cx')), 'workflows', request['op'], *given[:end]]
+    with tempfile.NamedTemporaryFile('w', prefix='cx-policy-', suffix='.toml') as file:
+        if request['op'] == 'supervise':
+            command += ['--project', project]
+            if '--stop' not in given and '--add' not in given:
+                command += ['--cli', os.environ['CX_AGENT'], '--account', os.environ['CX_ACCOUNT']]
+            if policy is not None:
+                file.write(policy)
+                file.flush()
+                command += ['--policy', file.name]
+        else:
+            command += ['--of-project', project]
+        result = subprocess.run(command + given[end:], stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace', timeout=900,
+                                env=dict(os.environ, CX_DATA_HOME=data))
+    if result.returncode:
+        raise ValueError((result.stderr.strip() or result.stdout.strip() or 'The queue did not start').split('\n')[-1].removeprefix('cx: '))
+    return dict(output=result.stdout[-1000000:])
+
+
 class Handler(socketserver.StreamRequestHandler):
     def handle(self):
         launcher = None
         registered = False
         try:
             self.connection.settimeout(30)
-            request = json.loads(self.rfile.readline(16385))
+            request = json.loads(self.rfile.readline(400001))
+            if isinstance(request, dict) and request.get('op') in SUPERVISION:
+                try:
+                    response = supervision_request(self.server.arguments, request)
+                except subprocess.TimeoutExpired:
+                    response = dict(error='No answer in time. The outcome is unknown. Look at cx-workflow supervision-status before you try again')
+                self.answer(response)
+                return
             if not isinstance(request, dict) or request.get('op') != 'start' or not UUID.fullmatch(request.get('id', '')):
                 raise ValueError('Only exact workflow start is supported')
             workflow = request['id']
@@ -321,7 +375,11 @@ class Handler(socketserver.StreamRequestHandler):
                 launcher.stdout.close()
                 if launcher.poll() is None:
                     threading.Thread(target=launcher.wait, daemon=True).start()
-        self.wfile.write((json.dumps(response)+'\n').encode())
+        self.answer(response)
+
+    def answer(self, response):
+        with suppress(BrokenPipeError):
+            self.wfile.write((json.dumps(response)+'\n').encode())
 
 
 def run_control(command, candidate=None):
