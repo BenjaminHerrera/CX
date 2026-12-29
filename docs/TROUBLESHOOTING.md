@@ -129,7 +129,7 @@ checks the login and sends one short request. This can count toward your usage.
 | **Ctrl-] s** does nothing | You use `CX_CODEX_HOME`, which has no menu. Unset it and [add an account](GETTING-STARTED.md#choose-your-first-account) |
 | `Exit the running assistant before…` | The conversation runs in the background. Open it, exit the assistant and try again |
 | `Conversation owned by workflow` | The workflow is not finished. Open its details to see the status |
-| `A workflow is starting` | Try again in a few seconds. CX protects new conversations until it can check ownership. If the message persists, inspect the workflow and Docker before attempting recovery |
+| `Workflow … is starting` or `A workflow is starting` | Try again in a few seconds. CX protects new conversations until it knows whether they belong to the workflow. If the message stays, the workflow was interrupted. Run `cx workflows status ID` and use the command that it shows, or delete the workflow with `cx workflows remove ID` |
 | A deleted Claude conversation still appears in Claude | CX deletes the files when all Claude assistants have exited |
 | `History operation timed out` or `outcome unknown` | Press **f** to refresh and look at the list before you repeat the action |
 

@@ -136,7 +136,7 @@ function checkStarts(root,dir,agent,ids) {
   const intervals=starts.map(name=>{
     const st=fs.lstatSync(path.join(dir,name),{bigint:true});
     if(!st.isFile()||st.uid!==BigInt(process.getuid()))throw Error('Unsafe workflow start marker');
-    return {start:st.mtimeNs,stop:stops.get(name)};
+    return {name,start:st.mtimeNs,stop:stops.get(name)};
   });
   const pending=new Set(ids.map(id=>id.toLowerCase()));
   const patterns=agent==='codex'?['sessions/**/*.jsonl*','archived_sessions/**/*.jsonl*']:['projects/*/*.jsonl'];
@@ -151,7 +151,11 @@ function checkStarts(root,dir,agent,ids) {
       pending.delete(id.toLowerCase());
     if(!pending.size)return;
   }
-  throw Error('A workflow is starting a conversation. Try again in a moment. If this stays, check the workflow');
+  let owner='';
+  try{owner=record(path.join(dir,intervals[0].name)).workflowId;}catch{}
+  throw Error(UUID.test(owner)
+    ? 'Workflow '+owner.slice(0,8)+' is starting a conversation. Try again in a moment. If this stays, run: cx workflows status '+owner.slice(0,8)
+    : 'A workflow is starting a conversation. Try again in a moment. If this stays, check the workflow');
 }
 function mutation(root,agent,ids,{deleting=false}={}) {
   const lock=gate(root,deleting&&agent);

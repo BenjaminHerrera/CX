@@ -31,7 +31,7 @@ import cx_handoff as handoff
 import cx_open_session as sessions
 from cx_conversation import Busy, ConversationFile, DRIVERS, DriverError, RpcRefused, end_container, launches, local_workflows, match_launch, process_start, redact, shorten, terminals
 from cx_discord_net import DiscordError, Fatal, RateLimited, Uncertain
-from cx_workflows import UUID, recovery_summary, displayed_claims, native_claim, private, projected_sessions, read_all_projections
+from cx_workflows import UUID, recovery_summary, displayed_claims, native_claim, private, projected_sessions, read_all_projections, start_message
 
 EPHEMERAL, SILENT, NO_PREVIEW = 1 << 6, 1 << 12, 1 << 2
 CATEGORY = '🤖 CX'
@@ -3223,7 +3223,7 @@ class Bot:
             if claim:
                 break
             if attempt == 8:
-                raise DriverError('A workflow is starting. Try again in a few seconds.')
+                raise DriverError(await asyncio.to_thread(start_message, self.data_home, agent, identity, environment))
             await asyncio.sleep(0.25)
             workflow = self.membership.get((agent, identity))
         raise DriverError(f'This conversation belongs to a workflow. See {BOARD} for progress')
