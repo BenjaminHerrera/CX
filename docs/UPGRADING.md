@@ -7,6 +7,7 @@
 An upgrade replaces the program on your computer and rebuilds the Docker image.
 Your projects, accounts, conversations and environments stay where they are.
 
+<a id="upgrade-to-v261"></a>
 <a id="upgrade-to-v260"></a>
 <a id="upgrade-to-v253"></a>
 <a id="upgrade-to-v252"></a>
@@ -16,7 +17,7 @@ Your projects, accounts, conversations and environments stay where they are.
 <a id="upgrade-to-v230"></a>
 <a id="update-from-an-earlier-cx-checkout"></a>
 
-## 🚀 Upgrade to 2.6.1
+## 🚀 Upgrade to 2.6.2
 
 1. Exit every running CX session.
 2. [Back up your data](#keep-the-right-data) if you have not done so recently.
@@ -28,12 +29,12 @@ Your projects, accounts, conversations and environments stay where they are.
    ./install.sh
    ```
 
-   From a release, extract `cx-2.6.1-install.tar.gz` and run `./install.sh`
+   From a release, extract `cx-2.6.2-install.tar.gz` and run `./install.sh`
    inside it. If you installed with `--prefix`, use the same prefix again.
 4. Check the result and start a new session:
 
    ```bash
-   cx --version     # cx 2.6.1
+   cx --version     # cx 2.6.2
    cx --doctor
    ```
 
@@ -42,10 +43,16 @@ Your projects, accounts, conversations and environments stay where they are.
 - **The image has to be rebuilt.** `./install.sh` does this. If you use
   `./install.sh --no-build`, run `cx --build` afterwards.
 - **Restart the Discord bot and open terminals.** Run `cx discord stop`, then
-  `cx discord start`. The new `/model` command appears after that.
+  `cx discord start`.
 - **Issue workflows keep the version that they started with.** Let running ones
   finish before you upgrade, or [start them again](WORKFLOWS.md#start-over-after-an-upgrade).
-  The fixes for interrupted workflows apply to those that you start with 2.6.1.
+  The fixes for notices and long output apply to those that you start with 2.6.2.
+- **Conversations that an old workflow blocked are free after the upgrade.** You do not
+  have to delete or recover that workflow first.
+
+**If you come from a version before 2.6.1,** these changes are new for you too:
+
+- **`/model` in Discord** changes the model and effort of a conversation.
 - **New issue workflows allow 10 correction rounds instead of 5.** To keep 5, set
   `maxRounds = 5` in [your defaults](WORKFLOWS.md#issue-overrides) or use `--max-rounds 5`.
 - **Codex and your own `config.toml`.** An upgrade keeps your

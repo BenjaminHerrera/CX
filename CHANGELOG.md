@@ -2,6 +2,28 @@
 
 # 📜 Changelog
 
+<a id="262"></a>
+
+## 🔄 2.6.2 — 2026-12-28
+
+Fixes for conversations that an old workflow blocked, for notices that stopped after a
+revised brief, and for long tasks with a lot of output.
+
+### 🐛 Fixed
+
+- **An old interrupted workflow no longer blocks other conversations.** In 2.6.1, one that
+  was cut off while starting could keep conversations of the same CLI from being opened in
+  Discord, renamed, archived or deleted. The message was *A workflow is starting*. If a
+  start really is in progress, CX now names the workflow and the command to look at it.
+- **Notices go on after a revised brief.** `cx-workflow revise` used to end the notices to
+  the conversation that started the workflow, without saying so. The conversation now stays
+  registered, and waiting notices still arrive once. If you change the account or the
+  Codex server, the message says what changed.
+- **Long tasks with a lot of output finish.** CX used to stop a workflow with *Action output
+  limit reached* after 2 MiB of output in one turn. It now reads the output as it arrives.
+  Only a single event of more than 16 MiB, or more than 2 MiB of messages, still stops it.
+- Special characters at the border of two parts of the output are no longer damaged.
+
 <a id="261"></a>
 
 ## 🔄 2.6.1 — 2026-12-28
