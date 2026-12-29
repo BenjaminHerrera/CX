@@ -1444,9 +1444,10 @@ class RemovalTests(unittest.TestCase):
             hook.start()
             self.addCleanup(hook.stop)
 
-    def git(self, *args, cwd=None):
+    def git(self, *args, cwd=None, input=None):
         return subprocess.check_output(['git', '-c', 'core.hooksPath=/dev/null', '-c', 'user.name=Fixture',
-                                        '-c', 'user.email=test@example.com', *args], cwd=cwd or self.repo, text=True).strip()
+                                        '-c', 'user.email=test@example.com', *args], cwd=cwd or self.repo, text=True,
+                                       input=input).strip()
 
     def workflow(self, wid=B, starter=A, child=C, agent='codex', **extra):
         root = self.store/'workflows'/wid
@@ -1590,6 +1591,185 @@ class RemovalTests(unittest.TestCase):
         self.assertEqual(outside.read_text(), 'untouched')
         self.assertEqual(outside.stat().st_mode & 0o777, 0o400)
         self.assertFalse(root.exists())
+
+    def test_links_anywhere_in_the_workflow_folder_are_removed_as_links(self):
+        root = self.workflow()
+        file, folder = self.base/'keep', self.base/'keep-folder'
+        file.write_text('untouched')
+        file.chmod(0o400)
+        folder.mkdir()
+        (folder/'inside').write_text('untouched')
+        folder.chmod(0o500)
+        self.addCleanup(folder.chmod, 0o700)
+        nested = root/'tmp/a/b'
+        nested.mkdir(parents=True)
+        for place in (root, nested):
+            (place/'to-file').symlink_to(file)
+            (place/'to-folder').symlink_to(folder)
+            (place/'dangling').symlink_to('missing')
+        (nested/'state.json').symlink_to(file)
+        (root/'events.jsonl').symlink_to(file)
+        self.assertFalse(self.request()['unsaved'])
+        self.assertTrue((root/'to-file').is_symlink())
+        self.remove()
+        self.assertFalse(os.path.lexists(root))
+        self.assertEqual(file.read_text(), 'untouched')
+        self.assertEqual(file.stat().st_mode & 0o777, 0o400)
+        self.assertEqual((folder/'inside').read_text(), 'untouched')
+        self.assertEqual(folder.stat().st_mode & 0o777, 0o500)
+        self.assertEqual(self.deleted, [C, A])
+
+    def test_refused_entries_are_named_before_anything_is_deleted(self):
+        root = self.workflow()
+        nested = root/'logs/deep'
+        nested.mkdir(parents=True)
+        original = os.stat
+
+        def refused(pattern, sid=A, workflow=False):
+            before = sorted(self.base.rglob('*'))
+            with self.assertRaisesRegex(ValueError, pattern) as caught:
+                self.remove(sid, workflow=workflow)
+            self.assertLess(len(str(caught.exception)), 500)
+            self.assertTrue(str(caught.exception).isprintable())
+            self.assertNotIn(str(self.base), str(caught.exception))
+            self.assertEqual(sorted(self.base.rglob('*')), before)
+            self.assertFalse(self.deleted)
+
+        pipe = nested/'pipe'
+        os.mkfifo(pipe)
+        refused(r'"logs/deep/pipe" in the folder of workflow '+B[:8]+r'\. .*pipe.* remove it\. Then retry')
+        pipe.unlink()
+        for name, shown in (('odd\n\x1b[31m', r'"logs/deep/odd\?\?\[31m"'), ('x'*250, r'"logs/deep/x+…x+"')):
+            os.mkfifo(nested/name)
+            refused(shown)
+            (nested/name).unlink()
+        # Creating real devices or files of another user needs root.
+        (nested/'entry').write_text('kept')
+        for change, words in ((dict(st_uid=os.getuid()+1), 'another user'), (dict(st_mode=0o20600), 'device')):
+            def fake(path, *args, **options):
+                info = original(path, *args, **options)
+                if path != 'entry':
+                    return info
+                return SimpleNamespace(**dict(dict(st_uid=info.st_uid, st_mode=info.st_mode), **change))
+            with patch.object(self.delete.os, 'stat', fake):
+                refused('"logs/deep/entry".*'+words+'.*Then retry')
+        if os.getuid():
+            nested.chmod(0)
+            with self.assertRaisesRegex(ValueError, '"logs/deep".*cannot read this folder'):
+                self.remove()
+            nested.chmod(0o600)  # Names can be listed, but nothing in it can be checked.
+            with self.assertRaisesRegex(ValueError, '"logs/deep/entry".*cannot look into its folder'):
+                self.remove()
+            nested.chmod(0o700)
+        # Checks leave most of their files in the temporary folder of the workflow.
+        saved, short = json.loads((root/'state.json').read_text()), B.replace('-', '')
+        temporary = self.store/'t'/short
+        temporary.mkdir(parents=True)
+        (root/'state.json').write_text(json.dumps(dict(saved, tmpdir='/cx-env/t/'+short)))
+        os.mkfifo(temporary/'pipe')
+        with self.assertRaisesRegex(ValueError, 'Unsafe entry ".*'+short+'/pipe".*Then retry'):
+            self.remove()
+        self.assertTrue(root.exists() and (temporary/'pipe').exists())
+        (temporary/'pipe').unlink()
+        temporary.rmdir()
+        (root/'state.json').write_text(json.dumps(saved))
+        # Records that CX must read stay strict, and so do records elsewhere.
+        for name in ('worktree', 'artifacts', 'control.json', 'parent.json'):
+            (root/name).symlink_to(self.project)
+            refused('Unsafe entry "'+name+'".*not .*target.*Then retry')
+            (root/name).unlink()
+        state = root/'state.json'
+        state.rename(root/'moved.json')
+        state.symlink_to('moved.json')
+        refused('Unsafe entry "state.json".*Then retry')
+        state.unlink()
+        (root/'moved.json').rename(state)
+        sidecar = self.registry/(B+'.output')
+        sidecar.symlink_to(self.project)
+        refused('Unsafe path')
+        sidecar.unlink()
+        admin = self.checkout(root)
+        (admin/'link').symlink_to(self.project)
+        refused('Unsafe workflow file')
+        (admin/'link').unlink()
+        moved = self.base/'moved'
+        root.rename(moved)
+        root.symlink_to(moved)
+        refused('Unsafe path')
+        refused('Unsafe path', B, True)
+        root.unlink()
+        moved.rename(root)
+        self.remove()
+        self.assertFalse(root.exists())
+
+    def test_the_recorded_start_commit_is_no_unsaved_work(self):
+        root = self.workflow()
+        state = root/'state.json'
+        self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
+        branch = self.git('symbolic-ref', '--short', 'HEAD')
+        # The start commit is newer than the local origin/main and is on no other branch.
+        self.git('checkout', '-q', '--detach')
+        self.git('commit', '--allow-empty', '-qm', 'start')
+        start = self.git('rev-parse', 'HEAD')
+        self.git('commit', '--allow-empty', '-qm', 'elsewhere')
+        elsewhere = self.git('rev-parse', 'HEAD')
+        tag = self.git('hash-object', '-t', 'tag', '-w', '--stdin', input=f'object {start}\ntype commit\ntag t\ntagger F <f@e> 0 +0000\n\nt\n')
+        self.git('checkout', '-q', '--detach', start)
+        self.checkout(root)
+        self.git('checkout', '-q', branch)
+        tree = root/'worktree'
+        original = json.loads(state.read_text())
+        self.assertEqual(original['status'], 'completed')
+
+        # An issue workflow gets its start from GitHub.
+        issue = dict(preset=dict(plan=dict(github=dict(repository='owner/repo', issue=7))))
+
+        def unsaved(base=None, preset=issue):
+            state.write_text(json.dumps(dict(original, status='cancelled', **preset, **({} if base is None else dict(base=base)))))
+            return self.request()['unsaved']
+
+        ask = ['branch:'+B+':'+start]
+        blob = self.git('hash-object', '-w', '--stdin', input='text')
+        for base in (None, '', 7, [start], 'HEAD', start[:12], start.upper(), start+'\n', '0'*40, 'f'*40, blob, tag, elsewhere):
+            with self.subTest(base):
+                self.assertEqual(unsaved(base), ask)
+        command = self.delete.command
+
+        def broken(*args):
+            if 'merge-base' in args:
+                raise subprocess.TimeoutExpired('git', 120)
+            return command(*args)
+        with patch.object(self.delete, 'command', broken):
+            self.assertEqual(unsaved(start), ask)
+        # Any other workflow can start from commits that exist only here.
+        for preset in ({}, dict(preset=None), dict(preset=dict(plan=None)), dict(preset=dict(plan=dict(github=None)))):
+            self.assertEqual(unsaved(start, preset), ask)
+        self.git('update-ref', 'refs/heads/cx-workflow/'+C, start)  # This one can be deleted, too.
+        self.assertEqual(unsaved(start, {}), ask)
+        for ref in ('refs/heads/feature', 'refs/tags/kept'):
+            self.git('update-ref', ref, start)
+            self.assertEqual(unsaved(start, {}), [])
+            self.git('update-ref', '-d', ref)
+        self.assertEqual(unsaved(start, {}), ask)
+        self.assertEqual(unsaved(start), [])
+        (tree/'new-file').write_text('unfinished')
+        self.assertEqual(self.request()['unsaved'], ['worktree:'+B])
+        (tree/'new-file').unlink()
+        self.assertEqual(self.request()['unsaved'], [])
+        ref = 'refs/heads/cx-workflow/'+B
+        own = self.git('commit-tree', '-p', start, '-m', 'own', start+'^{tree}')
+        self.git('update-ref', ref, own)
+        plan = self.request()
+        self.assertEqual(plan['unsaved'], ['branch:'+B+':'+own])
+        self.assertIn('1 unsaved commit ', plan['descriptions'][plan['unsaved'][0]])
+        with patch('sys.stdin.isatty', return_value=False), patch('sys.stdout', io.StringIO()):
+            with self.assertRaisesRegex(ValueError, 'requires --discard branch:'):
+                self.delete.handle(self.home, self.env, dict(id=B, agent='codex', workflow=True, yes=True, discard=[]), False)
+            self.assertTrue(root.exists())
+            self.git('update-ref', ref, start)
+            self.delete.handle(self.home, self.env, dict(id=B, agent='codex', workflow=True, yes=True, discard=[]), False)
+        self.assertFalse(root.exists())
+        self.assertNotIn('cx-workflow/'+B, self.git('branch'))
 
     def test_interactive_keep_cancels_the_whole_selection(self):
         root = self.workflow()
@@ -2116,7 +2296,7 @@ class RemovalTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Docker'):
             self.remove()
         self.docker = True
-        (root/'link').symlink_to(self.project)
+        os.mkfifo(root/'pipe')
         with self.assertRaisesRegex(ValueError, 'Unsafe'):
             self.remove()
         self.assertEqual(self.deleted, [])
@@ -2557,7 +2737,7 @@ fs.rmSync = (file, ...args) => {
         interrupt(self.delete, 'git', lambda *args, **kw: 'remove' in args)
         interrupt(self.delete, 'git', lambda *args, **kw: 'update-ref' in args)
         interrupt(self.delete, 'command', lambda *args: 'rm' in args)
-        interrupt(self.delete, 'remove_tree', lambda file: file == artifacts)
+        interrupt(self.delete, 'walk_owned', lambda parent, name, **kw: kw['remove'] and kw.get('entry') == 'artifacts')
         interrupt(Path, 'unlink', lambda path, **kw: path == root/'state.json')
         self.assertTrue(display.exists())
         self.assertTrue(tail.exists())

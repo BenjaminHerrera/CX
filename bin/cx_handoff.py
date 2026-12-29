@@ -16,10 +16,10 @@ import time
 import tomllib
 import uuid
 
-from cx_scratch import ARCHIVE_LIMIT
+from cx_scratch import ARCHIVE_LIMIT, OVER_LIMIT
 from cx_conversation import ConversationFile, LINE_LIMIT, process_start, redact
 
-SCRATCH_WARNING = 'Scratch copy failed or exceeded 256 MiB or 50,000 files. Files in /tmp may be missing.'
+REPORT_LIMIT = 8192  # Three JSON-escaped names of 255 bytes fit.
 SSH_KEYS = ('CX_SSH_BRIDGE_DIR', 'CX_SSH_HOST', 'CX_SSH_MOUNT_PATH', 'CX_SSH_MOUNT_MODE',
             'CX_SSH_REMOTE_DIRECTORY', 'CX_SSH_MCP', 'CX_SSH_INSTRUCTIONS')
 ALIASES = {'-s': '--sandbox', '-a': '--ask-for-approval', '-m': '--model', '-p': '--profile', '-c': '--config', '-C': '--cd'}
@@ -303,8 +303,45 @@ def save(path, data):
     os.replace(output.name, path)
 
 
+class ScratchFailure:
+    """Why /tmp was not copied. Always false, so that a reason never counts as a copy."""
+
+    def __init__(self, reason='failed', folders=(), direct=None):
+        self.reason, self.folders, self.direct = reason, folders, direct
+
+    def __bool__(self):
+        return False
+
+
+def scratch_failure(report):
+    """The container is untrusted. An unexpected report only means that the copy failed."""
+    def amount(value, least):
+        return type(value) is int and least <= value < 1 << 50
+    try:
+        data = json.loads(report)
+        reason, folders, direct = data['reason'], data['folders'], data['direct']
+        if (len(data) != 3 or reason not in ('size', 'files') or type(folders) is not list or len(folders) > 3
+                or not (direct is None and not folders or amount(direct, 0))):
+            raise ValueError
+        for name, value in folders:
+            if (not isinstance(name, str) or not 1 <= len(name) <= 255 or '/' in name or name in ('.', '..')
+                    or not amount(value, 1)):
+                raise ValueError
+        values = [value for _, value in folders]
+        if values != sorted(values, reverse=True):
+            raise ValueError
+    except (ValueError, TypeError, KeyError, RecursionError):
+        return ScratchFailure()
+    # Replace control characters now. Dropping them after redaction could join a secret.
+    return ScratchFailure(reason, [(''.join(c if c.isprintable() else '?' for c in name), value)
+                                   for name, value in folders], direct)
+
+
 def scratch(path, pid, started):
-    """Keep the opaque snapshot off the host filesystem tree being copied."""
+    """Keep the opaque snapshot off the host filesystem tree being copied.
+
+    Return True after a complete copy, otherwise a ScratchFailure.
+    """
     temporary = None
     try:
         path.unlink(missing_ok=True)
@@ -315,29 +352,40 @@ def scratch(path, pid, started):
         with tempfile.NamedTemporaryFile(dir=path.parent, suffix='.scratch', delete=False) as output:
             temporary = Path(output.name)
             process = subprocess.Popen(['docker', 'exec', name, '/usr/bin/python3', '-IS', '-c', script, 'snapshot'],
-                                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             try:
                 deadline = time.monotonic() + 90
-                while time.monotonic() < deadline and select.select(
-                        [process.stdout], [], [], max(0, deadline - time.monotonic()))[0]:
-                    data = os.read(process.stdout.fileno(), 65536)
-                    if not data:
-                        break
-                    if output.tell() + len(data) > ARCHIVE_LIMIT:
-                        return False
-                    output.write(data)
-                else:
-                    return False
-                if process.wait(timeout=2) or not output.tell():
-                    return False
+                # Read both pipes, so that neither can block the container.
+                report, pipes = b'', [process.stdout, process.stderr]
+                while pipes:
+                    ready = select.select(pipes, [], [], max(0, deadline - time.monotonic()))[0]
+                    if not ready or time.monotonic() >= deadline:
+                        return ScratchFailure()
+                    for pipe in ready:
+                        data = os.read(pipe.fileno(), 65536)
+                        if not data:
+                            pipes.remove(pipe)
+                        elif pipe is process.stderr:
+                            # One extra byte marks an oversized report. Discard the rest.
+                            report = (report + data)[:REPORT_LIMIT + 1]
+                        elif output.tell() + len(data) > ARCHIVE_LIMIT:
+                            return ScratchFailure()
+                        else:
+                            output.write(data)
+                status = process.wait(timeout=2)
+                if status == OVER_LIMIT and len(report) <= REPORT_LIMIT:
+                    return scratch_failure(report.strip().rpartition(b'\n')[2])  # Docker can write its own lines first.
+                if status or not output.tell():
+                    return ScratchFailure()
             finally:
                 process.kill()
                 process.wait()
                 process.stdout.close()
+                process.stderr.close()
         temporary.replace(path)
         return True
     except (OSError, StopIteration, ValueError, subprocess.SubprocessError):
-        return False
+        return ScratchFailure()
     finally:
         if temporary:
             with contextlib.suppress(OSError):

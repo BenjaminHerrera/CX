@@ -570,7 +570,11 @@ alone and works even if that conversation is gone. GitHub stays unchanged.
 Review the [confirmation options](SESSIONS.md#rename-or-delete). Each changed
 checkout and each branch without evidence of a saved copy needs separate
 consent. A confirmed workflow push or merge, a remote-tracking branch or the
-current project branch can establish that a commit is saved.
+current project branch can establish that a commit is saved. The commit that an
+issue workflow started from came from GitHub and needs no consent, even if your
+local `origin/main` is older. A workflow with its own brief can start from a commit
+that exists only here. That start needs no consent only while another branch or tag
+keeps it. If CX cannot verify it in the local repository, it asks.
 
 Confirm once to end the selected open workflows and delete them. CX first
 requests cancellation. If necessary it stops the verified dedicated container
@@ -585,6 +589,12 @@ Check GitHub before discarding any uncertain write record. CX never repeats
 the write. Keeping any item preserves the whole selection with workflows ended.
 For scripts use `--yes`, add `--end-running` for live workflows and supply
 `--discard ITEM` separately for each loss you accept.
+
+CX removes symbolic links in the workflow folder as links. Their targets stay
+unchanged. It refuses files of other users, pipes and devices, and a link in
+place of the workflow folder, its `worktree` or `artifacts` folder or a record
+that CX must read. For an entry inside the folder, the message names its path
+there and the next step. Nothing is deleted until you resolve it.
 
 Restore Docker or fix unreadable records or Git metadata before retrying.
 If the workflow folder is gone,

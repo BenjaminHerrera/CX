@@ -65,23 +65,44 @@ def record(path):
     return data
 
 
-def walk_owned(parent, name, *, remove, links):
+def refusal(root, entry, reason):
+    # File names are untrusted. Keep them on one bounded line.
+    entry = ''.join(c if c.isprintable() else '?' for c in redact(entry))
+    if len(entry) > 200:
+        entry = entry[:80]+'…'+entry[-119:]
+    return f'Unsafe entry "{entry}" in the folder of workflow {root.name[:8]}. {reason} Then retry.'
+
+
+def walk_owned(parent, name, *, remove, links, root=None, entry=None):
     # Keep directory handles while descending. Never resolve, chmod or open a
-    # symlink found among checked-out files or saved artifacts.
-    info = os.stat(name, dir_fd=parent, follow_symlinks=False)
-    require(info.st_uid == os.getuid(), 'Foreign workflow file owner')
+    # symlink found inside the workflow folder. With root, refusals name the
+    # entry relative to that folder.
+    try:
+        info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    except PermissionError:
+        if root is None:
+            raise
+        raise ValueError(refusal(root, entry, 'CX cannot look into its folder. Restore your access to it.')) from None
+    require(info.st_uid == os.getuid(), 'Foreign workflow file owner' if root is None else refusal(
+        root, entry, 'It belongs to another user. Ask that user or an administrator to remove it.'))
     if not stat.S_ISDIR(info.st_mode):
         require(stat.S_ISREG(info.st_mode) or stat.S_ISSOCK(info.st_mode)
-                or (links and stat.S_ISLNK(info.st_mode)), 'Unsafe workflow file')
+                or (links and stat.S_ISLNK(info.st_mode)), 'Unsafe workflow file' if root is None else refusal(
+                    root, entry, 'It is a pipe, a device or another special file. Check that nothing uses it and remove it.'))
         if remove:
             os.unlink(name, dir_fd=parent)
         return
-    fd = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        fd = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    except PermissionError:
+        if root is None:
+            raise
+        raise ValueError(refusal(root, entry, 'CX cannot read this folder. Restore your access to it.')) from None
     try:
         if remove:
             os.fchmod(fd, info.st_mode | 0o700)
         for child in sorted(os.listdir(fd), key=lambda entry: entry == 'state.json'):
-            walk_owned(fd, child, remove=remove, links=links)
+            walk_owned(fd, child, remove=remove, links=links, root=root, entry=entry and entry+'/'+child)
     finally:
         os.close(fd)
     if remove:
@@ -95,7 +116,32 @@ def validate_tree(path):
 
 def remove_tree(path):
     if exists(path):
-        walk_owned(None, path, remove=True, links=path.name in ('worktree', 'artifacts'))
+        walk_owned(None, path, remove=True, links=False)
+
+
+def walk_workflow(root, *, remove):
+    """Check or empty a workflow folder. Links are accepted as entries at any depth."""
+    if not exists(root):
+        return
+    fd = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for name in os.listdir(fd):
+            if remove and name == 'state.json':
+                continue  # The caller removes it last, so that a retry stays possible.
+            if not remove and name in ('worktree', 'artifacts'):
+                require(stat.S_ISDIR(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode), refusal(
+                    root, name, 'CX expects a folder here. Check this entry and remove it, but not the target of a link.'))
+            walk_owned(fd, name, remove=remove, links=True, root=root, entry=name)
+    finally:
+        os.close(fd)
+
+
+def refuse_linked(root, *names):
+    # CX must read or replace these records. A link cannot stand in for one.
+    for name in names:
+        require(not (root/name).is_symlink(), refusal(
+            root, name, 'CX cannot use a link as a workflow record. Remove the link itself, not its target, '
+                        'and restore the record if you have a copy.'))
 
 
 def lock(file, stack):
@@ -133,6 +179,26 @@ def label(item):
     return f"{name} ({item['id'][:8]})"
 
 
+def started_from(repo, state, head):
+    """Whether the branch provably began at a commit that stays without it. Any doubt means that CX asks."""
+    start = state.get('base')
+    if not isinstance(start, str) or not SHA.fullmatch(start):
+        return False
+    try:
+        if (git(repo, 'rev-parse', '--verify', '--quiet', start+'^{commit}', absence=True) != start
+                or git(repo, 'merge-base', '--is-ancestor', start, head, absence=True) is None):
+            return False
+        # An issue workflow took its start from GitHub. Any other start can be a
+        # commit that exists only here. Then another branch or tag has to keep it.
+        plan = (state.get('preset') or {}).get('plan')
+        if isinstance(plan, dict) and (plan.get('github') or {}).get('issue'):
+            return True
+        kept = git(repo, 'for-each-ref', '--contains', start, '--format=%(refname)', 'refs/heads', 'refs/tags').split()
+        return any(not ref.startswith('refs/heads/cx-workflow/') for ref in kept)
+    except (ValueError, OSError, AttributeError, subprocess.SubprocessError):
+        return False
+
+
 def unsaved_commits(repo, head, state):
     github = state.get('github') or {}
     confirmed = [w.get('payload', {}).get('head') for w in github.get('writes', [])
@@ -149,6 +215,8 @@ def unsaved_commits(repo, head, state):
     branch = git(repo, 'symbolic-ref', '-q', 'HEAD', absence=True)
     if branch:
         saved.append(branch)
+    if started_from(repo, state, head):
+        saved.append(state['base'])
     return int(git(repo, 'rev-list', '--count', head, '--not', '--remotes', *saved))
 
 
@@ -289,6 +357,7 @@ def unresolved_writes(state):
 
 MARKERS = ('consumer.lock', 'recovery.lock', 'control.json', 'host-restart.json')
 PARENT_LOCKS = ('parent-run.lock', 'parent-control.lock', 'parent-notices.lock')
+RECORDS = (*MARKERS, *PARENT_LOCKS, 'consumer.flock', 'host-service.json', 'parent.json', 'parent-start.json')
 
 
 def save(path, data):
@@ -669,6 +738,8 @@ def discover(home, environment, target=None):
             if display is not None:
                 require(display['context'] == context and display['id'] == wid, 'Invalid workflow display identity')
             root = roots.get(wid)
+            if root:
+                refuse_linked(root, 'state.json')
             state = record(root/'state.json') if root and exists(root/'state.json') else None
             if state is None and display is None:
                 raise ValueError(wid+' has no readable workflow state')
@@ -829,12 +900,7 @@ def preflight_workflow(home, item, plan, stack, batches, whole):
     status = state['status']
     require(status in ENDED, wid+' changed. Review deletion again.')
     idle(state, root, plan)
-    for entry in children(root):
-        if entry.name in ('worktree', 'artifacts'):
-            require(exists(entry) and entry.is_dir(), 'Unsafe workflow directory')
-            walk_owned(None, entry, remove=False, links=True)
-        else:
-            validate_tree(entry)
+    walk_workflow(root, remove=False)
     if exists(root/'consumer.flock'):
         lock(root/'consumer.flock', stack)
     if state.get('batchId'):
@@ -878,7 +944,7 @@ def preflight_workflow(home, item, plan, stack, batches, whole):
         temporary = store/'t'/short
         if exists(temporary):
             require(temporary.is_dir(), 'Unsafe workflow temporary directory')
-            walk_owned(None, temporary, remove=False, links=True)
+            walk_owned(None, temporary, remove=False, links=True, root=temporary, entry=str(temporary))
             item['temporary'] = temporary
     for file in children(root.parent):
         if re.fullmatch('task-[a-f0-9]{64}', file.name) and read(file, 4096) == wid:
@@ -1043,9 +1109,7 @@ def cleanup_records(item):
             require(read(file, 4096) == wid, 'Task ownership changed. Review the workflow again.')
         remove_tree(file)
     if item['state']:
-        for file in children(root):
-            if file.name != 'state.json':
-                remove_tree(file)
+        walk_workflow(root, remove=True)
         (root/'state.json').unlink()
     if root and exists(root):
         root.rmdir()
@@ -1161,6 +1225,7 @@ def plan_deletion(home, environment, request, stack, helper):
         if not state:
             continue
         root = item['store']/'workflows'/wid_selected
+        refuse_linked(root, *RECORDS)
         batch_end = False
         if state.get('batchId'):
             batch = root.parent/'batches'/identity(state['batchId'])
@@ -1185,6 +1250,7 @@ def plan_deletion(home, environment, request, stack, helper):
         if not required and (exists(root/'host-service.json') or exists(item['registry']/(wid_selected+'.service.json'))):
             required = service(root, item['registry'], wid_selected, item['store'], allow_running=True)[2]
         if required:
+            refuse_linked(root, 'events.jsonl', 'parent-stop.json')
             live = inspect_end(item)
             if batch_end:
                 stopping.add(batch)
