@@ -2859,7 +2859,7 @@ class Handover(Case):
     async def test_note_after_a_restart(self):
         bot = await self.begin()
         channel = await self.talk(bot, 'measured')
-        await self.until(lambda: 'Watch the CI' in self.footer(channel))
+        await self.until(lambda: 'Watch the CI' in self.footer(channel) and not bot.talks[channel].unhandled)
         await self.end(bot, crash=True)
         self.assertTrue(self.footer(channel))
         bot = await self.begin()
@@ -2913,7 +2913,7 @@ class Handover(Case):
         await self.until(lambda: self.find(self.channel, 'Timed reply.'))
         self.assertFalse(self.find(self.channel, 'Timed reply.')['flags'] & module.SILENT)
         await self.leave_joined()
-        await self.until(lambda: self.talk.events.empty() and not self.talk.handling)
+        await self.until(lambda: not self.talk.unhandled)
         self.assertFalse(sum('📊' in text for text in self.discord.texts(self.channel)))  # Nobody keeps it current now.
 
     async def test_note_after_a_rejoin(self):
@@ -2946,7 +2946,7 @@ class Handover(Case):
         channel = await self.talk(bot, 'measured')
         await self.until(lambda: 'Watch the CI' in self.footer(channel))
         talk = bot.talks[channel]
-        await self.until(lambda: not talk.looking and not talk.finishing and talk.events.empty() and not talk.handling)
+        await self.until(lambda: not talk.looking and not talk.finishing and not talk.unhandled)
         return bot, channel, bot.store.state['channels'][channel]['note']
 
     async def test_note_recovers_when_discord_fails(self):
@@ -2969,13 +2969,57 @@ class Handover(Case):
             self.discord.write(channel, 'hello')
             await self.until(lambda: 'Echo: hello' in self.discord.texts(channel))
             await self.until(lambda: sum('Still running' in text for text in self.discord.texts(channel)) == 1 and self.footer(channel), 20)
-            self.assertNotIn('old_notes', bot.store.state['channels'][channel])
+            await self.until(lambda: 'old_notes' not in bot.store.state['channels'][channel])
             # The same after a crash. Somebody can also have deleted it by hand.
             note = bot.store.state['channels'][channel]['note']
             await self.end(bot, crash=True)
             self.discord.failures[f'DELETE /channels/{channel}/messages/{note}'] = [503] * 3 + [404]
             bot = await self.begin()
             await self.until(lambda: bot.recovered.is_set() and 'old_notes' not in bot.store.state['channels'][channel], 20)
+
+    async def test_note_goes_with_the_conversation_to_the_computer(self):
+        bot, channel, _ = await self.measured()
+        driver = bot.talks[channel].driver
+        for _ in range(2):
+            await driver.control(dict(subtype='end-a-task'))
+            await asyncio.sleep(.3)
+        await self.until(lambda: self.footer(channel).startswith('-# 📊') and not bot.talks[channel].busy)
+        self.assertTrue(await bot.release('claude', driver.identity))
+        await self.until(lambda: not any('📊' in text for text in self.discord.texts(channel)))
+
+    async def test_moved_status_is_never_left_behind(self):
+        bot = await self.begin()
+        with mock.patch.object(module, 'MOVE_STATUS', .2), mock.patch.object(module, 'CHECK_WORK', .3):
+            channel = await self.talk(bot, 'slow work')
+            status = (await self.until(lambda: self.find(channel, 'Working')))['id']
+            self.discord.failures[f'DELETE /channels/{channel}/messages/{status}'] = [503] * 3
+            await bot.talks[channel].say('Something in between')
+            await self.until(lambda: 'Working' in self.discord.texts(channel)[-1], 8)
+            self.assertIn(status, bot.store.state['channels'][channel].get('old_notes', []))  # Also known after a crash
+            await self.until(lambda: sum('Working' in text for text in self.discord.texts(channel)) == 1, 15)
+            self.discord.press(channel, 'stop:' + channel)
+            await self.quiet(bot, channel)
+
+    async def test_note_forgets_a_finished_codex_agent(self):
+        bot, channel, talk = await self.shared_codex()
+        await talk.ensure()
+        driver, child, state = talk.driver, '33333333-0000-4000-8000-000000000003', ['active']
+        rpc = driver.rpc
+
+        async def answer(method, params, timeout=60):
+            if method == 'thread/read':
+                return dict(thread=dict(id=child, agentNickname='Reviewer', status=dict(type=state[0])))
+            return await rpc(method, params, timeout)
+        with mock.patch.object(driver, 'rpc', answer), mock.patch.object(module, 'CHECK_WORK', .2):
+            for end in ('event', 'question'):
+                driver.children.add(child)
+                talk.look()
+                await self.until(lambda: any('Reviewer' in text for text in self.discord.texts(channel)))
+                if end == 'event':
+                    await driver._message(dict(method='turn/completed', params=dict(threadId=child, turn=dict(id='x', status='completed'))))
+                else:
+                    state[0] = 'idle'
+                await self.until(lambda: not any('Reviewer' in text for text in self.discord.texts(channel)))
 
     async def test_note_keeps_a_workflow_after_a_failed_check(self):
         bot = await self.begin()
@@ -3065,8 +3109,37 @@ class Handover(Case):
 
     async def follow(self, rounds=3):
         for _ in range(rounds):
-            await self.until(lambda: not self.talk.handling and not self.talk.held and self.talk.events.empty(), 8)
+            await self.until(lambda: not self.talk.unhandled and not self.talk.held, 8)
             await self.bot.look_for_work()
+
+    async def test_nothing_twice_after_a_second_visit_and_a_crash(self):
+        await self.join_open_claude()
+        self.claude_ends('r1', 'Reply one.')
+        await self.quiet(self.bot, self.channel)
+        await self.leave_joined()
+        await self.until(lambda: self.find(self.channel, 'Left the open'))
+        self.bot.config['join'] = True
+        await asyncio.sleep(.05)
+        await self.talk.ensure()
+        self.term.hook('UserPromptSubmit', prompt='typed later')
+        self.claude_writes(self.claude_record('p2', 'typed later'))
+        self.claude_ends('r2', 'Reply two.')
+        await self.until(lambda: self.find(self.channel, 'Reply two.'))
+        await self.quiet(self.bot, self.channel)
+        talk = self.talk
+        talk.driver.closing = True  # The bot is gone without a word.
+        talk.driver.watcher.cancel()
+        with mock.patch.object(talk.driver, 'process', mock.Mock()):
+            await self.end(self.bot, crash=True)
+        self.talk = None
+        state = json.loads((self.data / 'discord/state.json').read_text())['channels'][self.channel]
+        self.assertTrue(state.get('participating'))
+        self.config['join'] = False
+        self.bot = await self.begin()
+        self.talk = self.bot.talks[self.channel]
+        await self.until(lambda: self.bot.recovered.is_set() and not self.talk.record.get('recover'))
+        await self.follow()
+        self.assertEqual(self.shown('Reply one.', 'typed later', 'Reply two.'), [1, 1, 1])
 
     async def test_following_shows_repeated_words_again(self):
         """A receipt of a long joined session never hides a later message with the same text."""
@@ -6642,6 +6715,20 @@ class Timers(Case):
                 await self.until(lambda: timer['failures'] == number + 1)
         self.assertTrue(timer['paused'])
 
+    async def test_a_closed_ssh_terminal_pauses(self):
+        """Only the owner can decide to go on without the connection."""
+        bot, channel = await self.start()
+        for case, effect in (('before', [module.Busy(dict(holder='terminal', missing=True))]), ('after', [None, module.Busy(dict(holder='terminal', closed=True))])):
+            with self.subTest(case), mock.patch.object(bot.talks[channel], 'ensure', side_effect=effect):
+                timer, _ = await self.add(bot, channel)
+                await self.due(bot, timer)
+                await self.until(lambda: timer.get('paused'))
+                await self.until(lambda: self.find(channel, 'choose how to go on'))
+                self.assertFalse(self.find(channel, 'choose how to go on')['flags'] & module.SILENT)
+                self.assertFalse(bot.talks[channel].pending)
+                self.assertGreater(timer['next'], time.time() + 3000)
+                bot.store.state['timers'].clear()
+
     async def test_never_answers_a_question(self):
         """A question can appear while Discord still posts the text of the timer."""
         bot, channel = await self.start()
@@ -6819,6 +6906,7 @@ class SmallPoints(Case):
 
     async def test_killed_terminal(self):
         root, now = self.data / 'conversations', time.time()
+        self.enterContext(mock.patch.object(conversation, 'boot_time', return_value=now - 90000))
         self.launch(started=int(now) - 50)
         killed, start = self.launch(pid=4194000, started=int(now) - 4000, agent='codex')
         note = root / f'launch-{killed}-{start}.json'
@@ -6834,6 +6922,13 @@ class SmallPoints(Case):
         self.assertFalse(conversation.close_notes(root, {}, now + 400))
         self.assertFalse(list(root.glob('.launch*')))
         self.assertIsNone(conversation.match_launch(conversation.launches(root), 'codex', now + 900))
+        # A restart of the computer ended this one long before the bot saw it.
+        lost, start = self.launch(pid=4194001, started=int(now) - 9000, agent='codex')
+        with mock.patch.object(conversation, 'boot_time', return_value=now - 5000):
+            before = next(item['until'] for item in conversation.launches(root) if item['pid'] == lost)
+            conversation.close_notes(root, conversation.close_notes(root, {}, now), now + 300)
+            after = next(item['until'] for item in conversation.launches(root) if item['pid'] == lost)
+        self.assertEqual((before, after), (now - 5000, now - 5000))
 
 
 class Parts(unittest.TestCase):
@@ -6842,6 +6937,13 @@ class Parts(unittest.TestCase):
         for words in ('नमस्ते हिंदी', 'தமிழ் சொல்', '日本 नि', 'e\u0301 ❤️ ok'):
             view.feed(('\x1b[2J\x1b[H' + words).encode())
             self.assertEqual(view.screen.display[0].rstrip().replace('\ufe0f', ''), module.text.re.sub('\ufe0f', '', words.replace('e\u0301', 'é')))
+        words = 'काम पूरा हो गया'  # The painted row keeps its right end, too.
+        view = screen.Pane(10, 3, lambda data: None)
+        view.feed(words.encode())
+        painter = SimpleNamespace(columns=10, style=lambda char: '')
+        rows = ''.join(re.sub('\x1b\\[[0-9;]*m', '', screen.SessionDisplay.row(painter, view.screen, y)).rstrip(' ') for y in range(2))
+        self.assertEqual(rows.replace(' ', ''), words.replace(' ', ''))
+        view = screen.Pane(20, 4, lambda data: None)
         view.feed(('\x1b[2J\x1b[H' + 'x' * 19 + 'नि|').encode())  # At the edge of the screen
         self.assertEqual([line.rstrip() for line in view.screen.display[:2]], ['x' * 19 + 'नि', '|'])
         view.feed(('\x1b[2J\x1b[H' + 'ि' * 5 + 'न' + 'ि' * 50).encode())

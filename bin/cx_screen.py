@@ -427,7 +427,8 @@ class SessionDisplay:
             char = line[x]
             if not char.data:
                 continue  # Second cell of a wide character.
-            cells = max(0, wcswidth(char.data))
+            # wcswidth counts a spacing vowel sign as a cell of its own.
+            cells = sum(max(0, wcwidth(part)) for part in char.data)
             if width + cells > self.columns:
                 break
             style = self.style(char)

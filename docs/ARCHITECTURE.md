@@ -469,7 +469,7 @@ the plugin directory on exit.
 **Background work and usage.** Each driver reports the running tasks, the size of the
 context and the limits of the account. The bot shows them in one note, which it posts,
 edits or deletes, never repeats. Its message ID is in the channel state, and so are the IDs
-of old notes until Discord has deleted them. After a restart the bot deletes the note,
+of old notes and moved status messages until Discord has deleted them. After a restart the bot deletes the note,
 because nobody knows whether it is still true. A note that Discord refuses never holds up
 the conversation. The bot tries again later.
 
