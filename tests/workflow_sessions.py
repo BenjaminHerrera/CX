@@ -1793,6 +1793,56 @@ class RemovalTests(unittest.TestCase):
                         self.assertIsNone(native_claim(self.home, agent, C, self.env))
                 marker.unlink()
 
+    def test_old_start_without_a_container_frees_later_conversations(self):
+        from cx_workflows import native_claim, start_message
+        root = self.workflow(starter=None, child=None)
+        for folder in (self.registry.parent, self.registry):
+            folder.chmod(0o700)
+        service, instance = root/'host-service.json', 'a'*32
+        service.write_text(json.dumps(dict(instance=instance)))
+        for file in (root/'state.json', root/'consumer.flock', service):
+            file.chmod(0o600)
+        gone = SimpleNamespace(returncode=1, stderr='Error: No such object: cx-workflow-'+instance)
+        alive = SimpleNamespace(returncode=0, stdout=instance+' true 0001-01-01T00:00:00Z')
+        stopped = SimpleNamespace(returncode=0, stdout=instance+' false 1970-01-02T00:00:00.5Z')
+        for agent in ('codex', 'claude'):
+            history = self.home/'history'/agent
+            claims = history/'cx-workflow-owned'
+            claims.mkdir(mode=0o700, parents=True, exist_ok=True)
+            directory = history/('sessions/example' if agent == 'codex' else 'projects/example')
+            directory.mkdir(parents=True)
+            (directory/(('rollout-' if agent == 'codex' else '')+C+'.jsonl')).touch()
+            for seconds, last in ((None, 1210), (60, 1210), (3600, 3910), ('x', 1210)):
+                (root/'state.json').write_text(json.dumps(dict(id=B, status='running',
+                    brief=dict(platform=agent, **(dict(limits=dict(actionSeconds=seconds)) if seconds else {})))))
+                marker = claims/(C+'.starting')
+                marker.write_text(json.dumps(dict(workflowId=B)))
+                marker.chmod(0o600)
+                os.utime(marker, (10, 10))
+                # The first look comes three days after the start.
+                with self.subTest(agent=agent, seconds=seconds), \
+                        patch('cx_workflows.subprocess.run', return_value=gone) as docker, \
+                        patch('cx_workflows.subprocess.check_output') as born, \
+                        patch('cx_workflows.time.time', return_value=3*86400):
+                    for second in (10, last):
+                        born.return_value = str(second).encode()
+                        self.assertIsNone(native_claim(self.home, agent, C, self.env))
+                    self.assertIn(f'Workflow {B[:8]} is starting', start_message(self.home, agent, C, self.env))
+                    self.assertIn(f'cx workflows status {B[:8]}', start_message(self.home, agent, C, self.env))
+                    for second in (last+1, 86400):
+                        born.return_value = str(second).encode()
+                        self.assertIs(native_claim(self.home, agent, C, self.env), False)
+                        self.delete.wait_for_starts(history, agent, set(), [(agent, C)], self.env)
+                    # A running container still protects them. A stopped one can
+                    # have a late end, because a refused recovery starts it again.
+                    docker.return_value = alive
+                    self.assertIsNone(native_claim(self.home, agent, C, self.env))
+                    docker.return_value = stopped
+                    self.assertIs(native_claim(self.home, agent, C, self.env), False)
+                    born.return_value = str(last).encode()
+                    self.assertIsNone(native_claim(self.home, agent, C, self.env))
+                marker.unlink()
+
     def test_project_unavailable_and_service_absence(self):
         root = self.workflow()
         self.checkout(root)

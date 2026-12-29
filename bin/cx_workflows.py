@@ -386,6 +386,13 @@ def unrelated_start(history, agent, ids, marker, environment):
     return stopped is None and start_end(marker, environment) == 0
 
 
+def start_seconds(state):
+    """Longest time in which an interrupted start could create a conversation."""
+    limit = (state['brief'].get('limits') or {}).get('actionSeconds')
+    # 900 seconds is the longest default. The rest covers launch and termination.
+    return max(limit if type(limit) is int and limit <= 3600 else 0, 900)+300
+
+
 def start_end(marker, environment):
     """Return zero for terminal workflows, a stop second, or None without proof."""
     try:
@@ -437,12 +444,11 @@ def start_end(marker, environment):
             template = '{{index .Config.Labels "io.cx.'+kind+'.instance"}} {{.State.Running}} {{.State.FinishedAt}}'
             result = subprocess.run(['docker', 'inspect', '--format', template, name],
                                     capture_output=True, text=True, timeout=3)
+            stop = 0
             if result.returncode == 0:
                 label, running, finished = result.stdout.split()
                 if label == instance and running == 'false' and finished.endswith('Z'):
                     stop = int(datetime.datetime.fromisoformat(finished).timestamp())
-                    if stop > 0 and stop >= marker.lstat().st_mtime_ns // 1_000_000_000:
-                        return stop
             elif result.returncode == 1 and re.fullmatch(
                     r'(?:Error(?: response from daemon)?: )?No such (?:object|container): '+name,
                     result.stderr.strip(), re.I):
@@ -454,8 +460,12 @@ def start_end(marker, environment):
                 except OSError:
                     pass
                 stop = int(os.getxattr(marker, key, follow_symlinks=False))
-                if stop > 0 and stop >= marker.lstat().st_mtime_ns // 1_000_000_000:
-                    return stop
+            began = marker.lstat().st_mtime_ns // 1_000_000_000
+            if stop > 0 and stop >= began:
+                # The first look can be days late, and a refused recovery starts
+                # an old container again. A start cannot outlive its action, so
+                # later conversations never belong to it.
+                return min(stop, began+start_seconds(state))
             return None
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError, OverflowError, subprocess.SubprocessError):
         pass
@@ -487,6 +497,23 @@ def native_claim(data_home, agent, identity, environment=None):
     except OSError:
         return None
     return False
+
+
+def start_message(data_home, agent, identity, environment=None):
+    """Name the workflow whose start keeps a conversation closed, if known."""
+    history = Path(data_home)/'history'/agent
+    environment = environment or os.environ.get('CX_ENV_HOME') or Path.home()/'.local/share/cx/environments'
+    try:
+        for marker in sorted((history/'cx-workflow-owned').glob('*.starting')):
+            if not private(marker) or marker.stat().st_size > 65536:
+                continue
+            owner = json.loads(marker.read_text())['workflowId']
+            if UUID.fullmatch(owner) and not unrelated_start(history, agent, [identity], marker, environment):
+                return (f'Workflow {owner[:8]} is starting. Try again in a few seconds. '
+                        f'If this stays, run: cx workflows status {owner[:8]}')
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return 'A workflow is starting. Try again in a few seconds.'
 
 
 def displayed_claims(data_home, keys):

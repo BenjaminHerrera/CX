@@ -58,7 +58,16 @@ try {
     end();
     const next=api.beginNative({root:history,workflowId});
     assert.throws(()=>standalone.mutation(history,agent,[randomUUID()]),/starting/);
-    next();delete process.env[key];
+    next();
+    // The message names the start that blocks, not one that ended long ago.
+    const other=randomUUID(),names=()=>new Set(fs.readdirSync(path.join(history,'cx-workflow-owned')).filter(name=>name.endsWith('.starting')));
+    for(let n=0;n<4;n++){
+      const ended=api.beginNative({root:history,workflowId}),past=[...names()][0];fs.utimesSync(path.join(history,'cx-workflow-owned',past),10,10);process.env[key]=past+'=20';
+      const running=api.beginNative({root:history,workflowId:other}),recent=[...names()].find(name=>name!==past);fs.utimesSync(path.join(history,'cx-workflow-owned',recent),30,30);
+      for(const ids of [[fresh],[randomUUID()]])assert.throws(()=>standalone.mutation(history,agent,ids),new RegExp('Workflow '+other.slice(0,8)+' is starting.*cx workflows status '+other.slice(0,8)));
+      running();standalone.mutation(history,agent,[fresh])();ended();
+    }
+    delete process.env[key];
   }
   const starting=api.beginNative({root,workflowId,actionId:randomUUID()});
   assert.throws(()=>api.mutation(root,'codex',[id]),/starting/);
