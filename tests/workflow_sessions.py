@@ -1235,6 +1235,13 @@ class RevisionHostTests(unittest.TestCase):
                         self.assertIn('e'*64, command)
                     else:
                         self.assertEqual(command[1:7], ['--cx-batch-control','/project','codex','work',C,'stopped'])
+            child.update(status='paused', runLimitPause='ready')
+            (root/A/'state.json').write_text(json.dumps(child))
+            with self.assertRaisesRegex(ValueError, 'issues --resume '+C):
+                host.control(self.registry, 'resume', A)
+            host.control(self.registry, 'resume', A, fresh_checks=True)
+            self.assertEqual(commands[-1][1:], ['--cx-batch-control','/project','codex','work',C,'stopped',
+                                              'resume',A,'--fresh-checks'])
             child.update(status='needs-recovery', active=dict(id=B), sessionContainer=batch['service'])
             (root/A/'state.json').write_text(json.dumps(child))
             def control(command):

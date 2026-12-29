@@ -520,7 +520,7 @@ def cleanup_after_exit(registry, workflow):
         print(json.dumps(dict(kind='cleanup-service', outcome=outcome, at=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()))), file=events)
 
 
-def batch_command(workflow, operation, proofs):
+def batch_command(workflow, operation, proofs, fresh_checks=False):
     store = os.environ.get('CX_WORKFLOW_HOST_STORE')
     if not store:
         return None
@@ -565,8 +565,8 @@ def batch_command(workflow, operation, proofs):
     if operation == 'pause':
         raise ValueError('Cannot pause a single batch issue. Stop the batch service with docker stop CONTAINER '
                          'or Ctrl-C in the foreground. Continue with ' + resume_command(identity))
-    if operation not in ('status', 'events', 'cleanup', 'cancel', 'revise', 'recover'):
-        raise ValueError('Resume through the batch scheduler')
+    if operation == 'resume' and not fresh_checks:
+        raise ValueError('Resume through the batch scheduler with ' + resume_command(identity))
     if operation == 'cleanup':
         return []  # Shared --rm launcher has no per-child container.
     if operation == 'status' and child_display(store, child) is not child:
@@ -688,13 +688,17 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
                 print(json.dumps(snapshot))
             return 0
         with ExitStack() as proofs:
-            batch = batch_command(workflow, operation, proofs)
+            batch = batch_command(workflow, operation, proofs, fresh_checks)
             if terminal_check and not container_gone and recover_terminal(registry, workflow, cleanup_only):
                 return 0
             if batch is None:
                 raise ValueError('No workflow '+workflow+" in this project's registry; check the ID and run from, or pass, the project it was started in. If it was started inside a CX session, use cx-workflow in a session of that project") from None
             if container_gone or (operation == 'revise' and resume):
                 raise ValueError('Use batch recovery or revision without --container-gone or --resume')
+            if operation == 'resume':
+                result = run_control(batch + ['resume', workflow, '--fresh-checks'])
+                print(result.stdout.strip())
+                return 0
             if not batch:
                 return stored_control(workflow, operation, registered=False)
             return execute_control(batch, operation, workflow, reconciled, cleanup_only, abandon_native,
@@ -996,6 +1000,32 @@ def background_batch(home, store, command, args):
         raise ValueError('Scheduler startup unconfirmed. Inspect before retrying ' + log.name + hint)
 
 
+def batch_selection(store, identity, cli, account):
+    if not UUID.fullmatch(identity):
+        raise ValueError('Expected a full batch ID for resume')
+    directory = Path(store)/'workflows'/'batches'/identity
+    if directory.resolve() != directory.absolute():
+        raise ValueError('Unsafe batch store path')
+    try:
+        batch = json.loads(read_regular(directory/'state.json', 8*1024*1024))
+    except FileNotFoundError:
+        raise ValueError('No batch '+identity+' in this project. Check the ID and run from, or pass, the project it was started in') from None
+    if not isinstance(batch, dict) or batch.get('id') != identity or not isinstance(batch.get('identity', {}), dict):
+        raise ValueError('Invalid saved batch identity')
+    selected = batch.get('identity', {})
+    agent, name = selected.get('platform'), selected.get('account')
+    if ((agent is not None and agent not in ('codex', 'claude')) or
+            (name is not None and (not isinstance(name, str) or not re.fullmatch('[A-Za-z0-9][A-Za-z0-9._-]{0,63}', name)))):
+        raise ValueError('Invalid saved batch CLI or account')
+    conflicts = [f'{flag} supplied {supplied!r}, saved {saved!r}'
+                 for flag, supplied, saved in [('--cli', cli, agent), ('--account', account, name)]
+                 if supplied and saved and supplied != saved]
+    if conflicts:
+        raise ValueError('Batch identity mismatch: ' + ', '.join(conflicts))
+    # Older records may lack one or both values. Keep ordinary selection then.
+    print((agent or '') + '|' + (name or ''))
+
+
 def batch_identity(store, value):
     """Resolve the short batch ID shown in Sessions and listings. Views only."""
     if UUID.fullmatch(value):
@@ -1187,6 +1217,8 @@ def view(operation, store, all_projects, as_json, identity, batch=''):
 
 
 def main():
+    if sys.argv[1:2] == ['batch-selection']:
+        return batch_selection(*sys.argv[2:])
     if sys.argv[1:2] == ['background-batch']:
         return background_batch(*sys.argv[2:5], sys.argv[5:])
     if sys.argv[1:2] == ['view']:

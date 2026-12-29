@@ -735,7 +735,12 @@ authorization for the organization.
 A sequential batch stops at an issue that needs recovery. A parallel batch holds
 back only the issues that depend on it or overlap with it.
 
-**Resume.** `issues --resume ID` continues issues that were idle when the batch
+**Resume.** On the host, `issues --resume ID` fills each omitted `--cli` or
+`--account` from the saved batch before selecting an account. Explicit values
+must match. For older records missing either value, use the original options
+or a matching default. Inside CX, use the original CLI and account.
+
+`issues --resume ID` continues issues that were idle when the batch
 stopped. CX checks the recorded stop, the worktree, the conversations and GitHub
 first. It also continues issues that you recovered or revised, and those that
 reached the run limit. A blocked issue without a new brief stays stopped. A
@@ -749,8 +754,11 @@ read that log before you try again. Inside a session, the batch runs in the
 session's container, and its log is `batches/ID/consumer.log`.
 
 **Single issues of a batch.** `status`, `events`, `cancel`, `revise`, `recover`
-and `cleanup` work with the workflow ID. `pause`, `resume`, `revise --resume`
-and `recover --container-gone` do not. After a restart, use the previous
+and `cleanup` work with the workflow ID. To discard saved local passes after
+a brief revision or run limit, stop the batch and use
+`resume WORKFLOW_ID --fresh-checks`, then `issues --resume BATCH_ID --authorize`.
+The issue stays paused until the scheduler resumes it. Plain `resume`, `pause`,
+`revise --resume` and `recover --container-gone` do not apply to batch members. After a restart, use the previous
 workflow ID with `status` or `events` to inspect the cancelled or failed run.
 Use the replacement workflow ID for controls.
 

@@ -723,6 +723,42 @@ await test('fresh resume reruns a matching check and retires its old pass before
   assert(!state.checks[0].reused);
  }
 });
+await test('a stopped batch clears only the paused child passes and reruns every local check',async()=>{
+ const marker=path.join(temp,randomUUID()),batchId=randomUUID();
+ const checks=['unit','docs'].map(name=>({name,argv:['sh','-c','echo "$1" >> "$2"','sh',name,marker]}));
+ const state=fixture({...baseBrief,checks,github:{issue:45}});
+ const file=path.join(storage,state.id,'state.json'),dir=path.join(storage,'batches',batchId);
+ fs.mkdirSync(dir,{recursive:true,mode:0o700});
+ fs.writeFileSync(path.join(dir,'state.json'),JSON.stringify({id:batchId,identity:state.identity,brief:state.brief,
+   status:'finished',plan:[{issue:45,workflowId:state.id}]}));
+ Object.assign(state,{batchId,active:{id:randomUUID()},checks:[]});
+ for(const check of checks)await workflow.runCheck(state,check);
+ assert.equal(state.checkPasses.length,2);
+ Object.assign(state,{active:null,accepted:{head},github:{review:{head}}});
+ const fresh=()=>workflow.main(['resume',state.id,'--fresh-checks']);
+ for(const [status,command,extra] of [['blocked','revise '+state.id],['ready','issues --resume '+batchId],
+     ['waiting-for-user','revise '+state.id],['paused','issues --resume '+batchId,{runLimitPause:'waiting',github:{...state.github,intent:{kind:'merge'}}}],
+     ['needs-recovery','recover '+state.id+' --reconciled'],['completed','status '+state.id]]){
+  fs.writeFileSync(file,JSON.stringify({...state,status,...extra}));
+  await assert.rejects(fresh(),new RegExp(command));
+  assert.equal(JSON.parse(fs.readFileSync(file)).checkPasses.length,2);
+ }
+ Object.assign(state,{status:'paused',runLimitPause:'waiting'});
+ fs.writeFileSync(file,JSON.stringify(state));
+ const output=console.log;
+ let receipt;
+ console.log=text=>receipt=JSON.parse(text);
+ try{await fresh();}finally{console.log=output;}
+ assert(receipt.nextCommand.includes('issues --resume '+batchId));
+ const paused=JSON.parse(fs.readFileSync(file));
+ assert.equal(paused.status,'paused');
+ assert.equal(paused.runLimitPause,'ready');
+ assert.deepEqual(paused.checkPasses,[]);
+ assert(!paused.accepted&&!paused.github.review);
+ paused.active={id:randomUUID()};paused.checks=[];
+ for(const check of checks)await workflow.runCheck(paused,check);
+ assert.equal(fs.readFileSync(marker,'utf8'),'unit\ndocs\nunit\ndocs\n');
+});
 await test('checks keep private line-bounded diagnostics across failure, timeout, launch error and retry',async()=>{
  const state=fixture(),file=path.join(storage,state.id,'state.json');
  const run=async argv=>{
@@ -1090,6 +1126,55 @@ await test('a background host handoff records the host\'s bounded error and rese
   finally{console.log=output;saved===undefined?delete process.env.CX_WORKFLOW_HOST_SOCKET:process.env.CX_WORKFLOW_HOST_SOCKET=saved;await new Promise(resolve=>host.close(resolve));}
   const rows=handoffs();assert.equal(rows.length,before+1);const row=rows.find(row=>row.outcome===expected);assert(row,JSON.stringify(rows));
   if(expected==='host-error'){assert.match(row.hostError,/^Service launcher exited with code 1.*bind source path does not exist/);assert(!row.hostError.includes('HOSTSECRET'));assert(row.hostError.length<=240);}else assert.equal(row.hostError,undefined);
+ }
+});
+await test('watcher exit and signal retain a bounded scrubbed stderr tail in status',async()=>{
+ const preload=path.join(temp,'watch.cjs'),saved=process.env.NODE_OPTIONS;
+ try{
+  for(const [stop,expected] of [['process.exit(17)','exit code 17'],["process.kill(process.pid,'SIGTERM')",'signal SIGTERM']]){
+   fs.writeFileSync(preload,`if(process.argv[1].endsWith('/cx-watch')){
+    const write=text=>require('node:fs').writeSync(2,text);
+    write('dropped-prefix'+'界'.repeat(3000)+'\\n--pass');
+    write('word fixture-hidden\\nlast diagnostic');
+    ${stop};
+   }`);
+   process.env.NODE_OPTIONS='--require='+JSON.stringify(preload);
+   const state=fixture({...baseBrief,watch:['local','--cmd','true']});
+   state.status='waiting';
+   const file=path.join(storage,state.id,'state.json');
+   fs.writeFileSync(file,JSON.stringify(state));
+   const result=await workflow.run(state.id);
+   assert.equal(result.status,'needs-recovery');
+   const reason=JSON.parse(fs.readFileSync(file)).error;
+   assert(reason.includes(expected),reason.slice(0,120));
+   assert.match(reason,/--password \[REDACTED\]\nlast diagnostic$/);
+   assert.doesNotMatch(reason,/fixture-hidden|dropped-prefix|�/);
+   assert(Buffer.byteLength(reason.split(expected+'\n')[1])<=2048);
+   const status=spawnSync(process.execPath,[require.resolve('../container/cx-workflow'),'status',state.id],{encoding:'utf8'});
+   assert.equal(JSON.parse(status.stdout).error,reason);
+  }
+ }finally{if(saved===undefined)delete process.env.NODE_OPTIONS;else process.env.NODE_OPTIONS=saved;}
+});
+await test('a watcher whose command keeps the pipes open is reported after its exit',async()=>{
+ const preload=path.join(temp,'watch-held.cjs'),held=path.join(temp,'held.pid'),saved=process.env.NODE_OPTIONS;
+ fs.writeFileSync(preload,`if(process.argv[1].endsWith('/cx-watch')){
+   const child=require('node:child_process').spawn('sleep',['60'],{stdio:['ignore','inherit','inherit'],detached:true});
+   require('node:fs').writeFileSync(${JSON.stringify(held)},String(child.pid));child.unref();
+   require('node:fs').writeSync(2,'the last words');
+   process.exit(17);
+ }`);
+ try{
+  process.env.NODE_OPTIONS='--require='+JSON.stringify(preload);
+  const state=fixture({...baseBrief,watch:['local','--cmd','true']});state.status='waiting';
+  const file=path.join(storage,state.id,'state.json');fs.writeFileSync(file,JSON.stringify(state));
+  const began=Date.now(),result=await workflow.run(state.id);
+  assert.equal(result.status,'needs-recovery');
+  assert(Date.now()-began<20000,'the workflow waited for the leftover command');
+  assert.doesNotThrow(()=>process.kill(Number(fs.readFileSync(held,'utf8')),0),'the leftover command still ran');
+  assert.match(JSON.parse(fs.readFileSync(file)).error,/exit code 17\nthe last words$/);
+ }finally{
+  if(saved===undefined)delete process.env.NODE_OPTIONS;else process.env.NODE_OPTIONS=saved;
+  try{process.kill(Number(fs.readFileSync(held,'utf8')));}catch{}
  }
 });
 await test('watcher durable spool retains replay identity and repeated transitions',async()=>{
