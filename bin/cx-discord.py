@@ -582,7 +582,7 @@ async def serve(where, data_home, running):
     server = await asyncio.start_unix_server(control, f'/proc/self/fd/{here}/control.sock')
     log(f'cx {running["version"]} bot starts with {len(config["projects"])} project(s)')
     tasks = [asyncio.create_task(work, name=name) for name, work in dict(
-        gateway=gateway.run(), menu=bot.menu_loop(), sweep=bot.sweep_loop(), look=bot.look_loop(), presence=bot.presence_loop(), workflows=bot.workflow_loop(),
+        gateway=gateway.run(), menu=bot.menu_loop(), sweep=bot.sweep_loop(), look=bot.look_loop(), presence=bot.presence_loop(), workflows=bot.workflow_loop(), timers=bot.timer_loop(),
         failed=bot.failed.wait(), ending=ending.wait()).items()]
     code = 0
     try:

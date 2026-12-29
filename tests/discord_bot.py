@@ -33,6 +33,7 @@ import cx_screen as screen
 import cx_discord_bot as module
 import cx_discord_net as net
 import cx_discord_text as text
+import cx_discord_timer as clock
 from cx_conversation import Busy, ConversationFile, DRIVERS, redact
 from discord_server import APPLICATION, GUILD, OWNER, STRANGER, TOKEN, Discord
 
@@ -2901,6 +2902,16 @@ class Handover(Case):
         await self.until(lambda: self.find(self.channel, 'Fine.'))
         await self.quiet(self.bot, self.channel)
         self.assertTrue(self.footer(self.channel).startswith('-# 📊 Context'))
+        # A timer types into the open session, like any other message.
+        self.bot.store.state['timers']['claude:' + self.ONE] = [dict(id='t1', text='timed text', every=3600, next=time.time() - 1)]
+        await self.bot.run_timer('claude:' + self.ONE, self.bot.store.state['timers']['claude:' + self.ONE][0])
+        await self.until(self.path.exists, 5)
+        for _ in range(4):
+            self.term.tick()
+        self.assertEqual(self.term.prompts[-1], 'timed text')
+        self.term.hook('Stop', last_assistant_message='Timed reply.')
+        await self.until(lambda: self.find(self.channel, 'Timed reply.'))
+        self.assertFalse(self.find(self.channel, 'Timed reply.')['flags'] & module.SILENT)
         await self.leave_joined()
         await self.until(lambda: self.talk.events.empty() and not self.talk.handling)
         self.assertFalse(sum('📊' in text for text in self.discord.texts(self.channel)))  # Nobody keeps it current now.
@@ -6472,6 +6483,210 @@ else:
         self.assertEqual([m['content'] for m in self.discord.messages[state['menu']]].count('old notice'), 0)
         self.assertTrue(self.find(state['menu'], 'hello menu'))
         self.assertEqual(len([m for m in self.discord.messages[bot.store.state['board']] if m.get('embeds')]), 8)
+
+
+class Timers(Case):
+    """A timer sends a text to its conversation, as the owner would."""
+
+    async def add(self, bot, channel, when='every hour', words='check it', **options):
+        known = [timer['id'] for timers in bot.store.state['timers'].values() for timer in timers]
+        call = self.discord.interact(2, dict(name='timer', options=[dict(name=name, value=value, type=3) for name, value in dict(when=when, text=words, **options).items()]), channel)
+        await self.until(lambda: self.answer(call))
+        return next((timer for timers in bot.store.state['timers'].values() for timer in timers if timer['id'] not in known), None), json.dumps(self.answer(call), ensure_ascii=False)
+
+    async def due(self, bot, timer):
+        """One look of the bot when the timer is due."""
+        timer['next'] = time.time() - 1
+        await self.look(bot)
+
+    async def look(self, bot):
+        key = next(key for key, timers in bot.store.state['timers'].items() if timers)
+        for timer in list(bot.store.state['timers'][key]):
+            if not timer.get('paused') and timer['next'] <= time.time():
+                await bot.run_timer(key, timer)
+
+    async def start(self, agent='claude'):
+        bot = await self.begin()
+        channel = await self.talk(bot, 'hello', agent)
+        await self.quiet(bot, channel)
+        return bot, channel
+
+    def sent(self, words='check it'):
+        return sum(p['prompt'].startswith(words) for p in self.lines('prompts'))
+
+    async def test_run_like_a_message(self):
+        bot = await self.begin()
+        for agent in ('claude', 'codex'):
+            with self.subTest(agent=agent):
+                channel = await self.talk(bot, 'hello', agent)
+                await self.quiet(bot, channel)
+                before = self.sent()
+                timer, reply = await self.add(bot, channel)
+                self.assertIn('Every hour', reply)
+                self.assertIn('uses the limits of your account', reply)
+                self.assertAlmostEqual(timer['next'], time.time() + 3600, delta=5)
+                await self.due(bot, timer)
+                await self.until(lambda: 'Echo: check it' in self.discord.texts(channel))
+                await self.quiet(bot, channel)
+                self.assertEqual(self.sent(), before + 1)
+                box = next(m for m in self.discord.messages[channel] if 'Timer' in str(m.get('embeds')))
+                self.assertIn('check it', str(box['embeds']))
+                self.assertTrue(box['flags'] & module.SILENT)
+                self.assertFalse(self.find(channel, 'Echo: check it')['flags'] & module.SILENT)  # The result notifies.
+                self.assertAlmostEqual(timer['next'], time.time() + 3600, delta=5)
+                self.assertIn('next timer', bot.summary())
+                bot.store.state['timers'].clear()
+
+    async def test_only_news(self):
+        bot, channel = await self.start()
+        timer, reply = await self.add(bot, channel, words='nothing here', notify='news')
+        self.assertIn('only if there is something new', reply)
+        await self.due(bot, timer)
+        await self.until(lambda: 'NOTHING NEW' in self.discord.texts(channel))
+        await self.quiet(bot, channel)
+        self.assertTrue(self.find(channel, 'NOTHING NEW')['flags'] & module.SILENT)
+        self.assertIn('reply with exactly NOTHING NEW', self.lines('prompts')[-1]['prompt'])
+        self.assertNotIn('reply with exactly', str([m.get('embeds') for m in self.discord.messages[channel]]))
+        timer['text'] = 'check it'
+        await self.due(bot, timer)
+        await self.until(lambda: self.find(channel, 'Echo: check it'))
+        await self.quiet(bot, channel)
+        self.assertFalse(self.find(channel, 'Echo: check it')['flags'] & module.SILENT)
+
+    async def test_no_pile_up(self):
+        bot, channel = await self.start()
+        hourly, _ = await self.add(bot, channel)
+        daily, _ = await self.add(bot, channel, 'every day at 8:00', 'the daily one')
+        self.discord.write(channel, 'slow work')
+        await self.until(lambda: bot.talks[channel].driver.active)
+        hourly['next'] = daily['next'] = time.time() - 1
+        for _ in range(3):
+            await self.look(bot)
+        self.assertEqual(hourly['skipped'][0], 'the assistant was busy')
+        self.assertGreater(hourly['next'], time.time() + 3000)
+        self.assertLess(daily['next'], time.time())  # A run at a fixed time waits up to an hour.
+        self.discord.press(channel, 'stop:' + channel)
+        await self.quiet(bot, channel)
+        await self.look(bot)
+        await self.until(lambda: 'Echo: the daily one' in self.discord.texts(channel))
+        await self.quiet(bot, channel)
+        self.assertEqual((self.sent(), self.sent('the daily one')), (0, 1))
+        daily['next'] = time.time() - 2 * clock.WAIT  # Too late, for example after a long task
+        bot.talks[channel].driver.active = True
+        await self.look(bot)
+        self.assertGreater(daily['next'], time.time())
+        bot.talks[channel].driver.active = False
+        # After a day without the computer, one missed run follows.
+        hourly['next'] = time.time() - 86400
+        for _ in range(3):
+            await self.look(bot)
+            await self.quiet(bot, channel)
+        self.assertEqual(self.sent(), 1)
+
+    async def test_restart_close_and_delete(self):
+        bot, channel = await self.start()
+        timer, _ = await self.add(bot, channel)
+        identity = bot.store.state['channels'][channel]['id']
+        await self.end(bot)
+        bot = await self.begin()
+        timer, = bot.store.state['timers']['claude:' + identity]
+        await self.due(bot, timer)
+        await self.until(lambda: self.sent() == 1)
+        await self.quiet(bot, channel)
+        # A run that waited in the queue of a stopped bot is dropped.
+        bot.talks[channel].pending['1'] = dict(content='check it', attachments=[], at=time.time(), state='queued', timer=timer['id'])
+        bot.set_aside()
+        self.assertFalse(bot.talks[channel].pending)
+        # The channel does not expire while a timer runs, and the timer waits while there is none.
+        record = bot.store.state['channels'][channel]
+        record['used'] = time.time() - 30 * 86400
+        await bot.sweep()
+        self.assertIn(channel, bot.store.state['channels'])
+        await bot.remove_channel(channel)
+        await self.due(bot, timer)
+        self.assertEqual(timer['skipped'][0], 'the channel is closed')
+        channel, _ = await bot.open_channel('claude', str(self.project), 'work', identity=identity)
+        await self.due(bot, timer)
+        await self.until(lambda: self.sent() == 2)
+        await self.quiet(bot, channel)
+        (self.data / 'discord' / f'deleted-claude-{identity}').touch(mode=0o600)
+        await bot.removed_items()
+        self.assertFalse(bot.store.state['timers'])
+
+    async def test_failures_pause(self):
+        bot, channel = await self.start()
+        timer, _ = await self.add(bot, channel)
+        await bot.talks[channel].close()
+        with mock.patch.object(bot.talks[channel], 'ensure', side_effect=[None, module.DriverError('no')] * 3):
+            for number in range(3):
+                self.assertFalse(timer.get('paused'))
+                await self.due(bot, timer)
+                await self.until(lambda: timer['failures'] == number + 1)
+        await self.until(lambda: self.find(channel, 'Timer paused'))
+        self.assertTrue(timer['paused'])
+        self.assertFalse(self.find(channel, 'Timer paused')['flags'] & module.SILENT)
+        self.assertEqual(sum('Timer paused' in text for text in self.discord.texts(channel)), 1)
+
+    async def test_controls(self):
+        bot, channel = await self.start()
+        for when, words, error in (('5m', 'x', '10 minutes'), ('soon', 'x', 'Write an interval'), ('1h', '', 'Add the text'), ('1h', '/compact', 'plain text')):
+            timer, reply = await self.add(bot, channel, when, words)
+            self.assertIsNone(timer)
+            self.assertIn(error, reply)
+        for words in ('first', 'second'):
+            await self.add(bot, channel, words=words)
+        timers = next(iter(bot.store.state['timers'].values()))
+        call = self.discord.interact(2, dict(name='timer'), channel)
+        await self.until(lambda: self.answer(call))
+        self.assertIn('first', str(self.answer(call)))
+        call = self.discord.press(channel, 'timer:show', [timers[0]['id']])
+        await self.until(lambda: self.answer(call))
+        self.assertIn('Pause', str(self.answer(call)))
+        for action, paused in (('pause', True), ('resume', None)):
+            call = self.discord.press(channel, f'timer:{action}:' + timers[0]['id'])
+            await self.until(lambda: self.answer(call))
+            self.assertEqual(timers[0].get('paused'), paused)
+        self.discord.press(channel, 'timer:delete:' + timers[0]['id'])
+        await self.until(lambda: len(timers) == 1)
+        self.assertEqual(timers[0]['text'], 'second')
+        self.discord.submit(channel, 'timerform', dict(when='weekdays 8:30', text='third', news='yes'))
+        await self.until(lambda: len(timers) == 2)
+        self.assertEqual((timers[1]['days'], timers[1]['at'], timers[1]['quiet']), ([0, 1, 2, 3, 4], [8, 30], True))
+        for _ in range(clock.MOST):
+            _, reply = await self.add(bot, channel)
+        self.assertIn('Delete one first', reply)
+        self.assertEqual(len(timers), clock.MOST)
+
+    async def test_never_takes_a_terminal(self):
+        bot, channel = await self.start()
+        timer, _ = await self.add(bot, channel)
+        identity = bot.store.state['channels'][channel]['id']
+        await bot.talks[channel].close()
+        self.launch(conversation=identity)
+        await self.due(bot, timer)
+        self.assertEqual(timer['skipped'][0], 'open on the computer')
+        self.assertFalse(self.find(channel, 'Take over'))
+        self.assertFalse(bot.talks[channel].pending)
+        self.assertEqual(self.sent(), 0)
+
+    async def test_times(self):
+        now = module.datetime.datetime(2026, 12, 29, 7, 0).timestamp()  # A Tuesday
+        for words, meaning, due in (
+                ('30m', 'every 30 minutes', '29 07:30'), ('every hour', 'every hour', '29 08:00'), ('2 days', 'every 2 days', '31 07:00'),
+                ('8:00', 'every day at 8:00', '29 08:00'), ('7:00', 'every day at 7:00', '30 07:00'), ('Weekdays 8:30', 'on weekdays at 8:30', '29 08:30'),
+                ('mon, thu 6 pm', 'Monday, Thursday at 18:00', '31 18:00'), ('every monday and friday at 9.15', 'Monday, Friday at 9:15', '01 09:15'),
+                ('12 am', 'every day at 0:00', '30 00:00')):
+            timer = clock.parse(words)
+            self.assertEqual(clock.describe(timer), meaning)
+            self.assertEqual(module.datetime.datetime.fromtimestamp(clock.following(timer, now)).strftime('%d %H:%M'), due, words)
+        for words in ('', 'hour', '8', '25:00', '13 pm', 't 8:00', 'tomorrow 8:00', '9m', '99 days', '0h', 'mon-fri 8:00'):
+            with self.assertRaises(ValueError, msg=words):
+                clock.parse(words)
+        self.addCleanup(time.tzset)
+        self.enterContext(mock.patch.dict(os.environ, TZ='America/Denver'))
+        time.tzset()
+        night = module.datetime.datetime(2027, 3, 13, 9, 0).timestamp()  # The clocks change in the following night.
+        self.assertEqual(clock.following(clock.parse('8:00'), night) - night, 22 * 3600)
 
 
 class Parts(unittest.TestCase):
