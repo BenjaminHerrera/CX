@@ -4773,7 +4773,9 @@ class Bot:
         looked_after = await asyncio.to_thread(self.supervised)
         cards = self.store.state['workflows']
         for item in items:
-            item['supervised'] = item['id'] in looked_after or item.get('batch') in looked_after
+            queue = item['id'] if item['id'] in looked_after else item.get('batch')
+            item['supervised'] = queue in looked_after
+            item['asker'] = looked_after.get(queue)
             card = cards.get(item['id'])
             if card is None:
                 # An old question that nobody answered is no news after an update.
@@ -4791,8 +4793,35 @@ class Bot:
     def supervised(self):
         """The batches and workflows of active queues. Their supervisor answers, recovers, and asks the owner only if it has to."""
         with contextlib.suppress(supervisor.Problem, OSError):
-            return {identity for record in supervisor.Store(self.data_home).queues().values() if record and record.get('active') for identity in (record['id'], *(record.get('workflows') or []))}
-        return set()
+            return {identity: record.get('session') for record in supervisor.Store(self.data_home).queues().values() if record and record.get('active') for identity in (record['id'], *(record.get('workflows') or []))}
+        return {}
+
+    async def tell(self, places, reply=()):
+        """Notify in the first of these (channel, words). The others get a silent copy, so that nothing rings twice."""
+        found = []
+        for channel, words in places:
+            try:
+                posted = await self.post(channel, words, components=reply, silent=bool(found))
+            except (DiscordError, RateLimited, Uncertain, ConnectionError, OSError) as error:
+                if not found:
+                    raise
+                self.log(f'copy not posted: {redact(str(error), self.secrets)}')
+                continue
+            if posted:
+                found.append(dict(channel=channel, message=posted['id'], words=words))
+            elif not found:
+                break
+        return found
+
+    async def close_question(self, card):
+        """Take the buttons away from the messages of a question that is over."""
+        for old in card.pop('asked', []):
+            await self.edit(old['channel'], old['message'], old['words'], [])
+
+    def asked_in(self, session):
+        """The channel of the conversation that started a queue, as long as it exists."""
+        agent, _, identity = str(session or '').partition(':')
+        return self.channel_of(dict(agent=agent, id=identity)) if identity else None
 
     async def draw_workflow(self, item, card):
         state = item['state']
@@ -4852,19 +4881,21 @@ class Bot:
         # Each question has its own number, so the next one is news again.
         news = f"question {question['id']}" if question else state
         if card.get('asked') and card.get('told') != news:
-            old = card.pop('asked')  # Its button would answer a question that is over.
-            await self.edit(old['channel'], old['message'], old['words'], [])
+            await self.close_question(card)
         # In a queue, most of this is over within minutes. Only its supervisor knows when the owner is needed.
         if (finished or stuck and not item.get('supervised')) and card.get('told') != news:
             # Tell it where the work was asked for. The card itself never notifies.
-            origin = card.get('origin') if card.get('origin') in self.store.state['channels'] else card['channel']
+            asker = self.asked_in(item.get('asker'))  # A queue reports there and here.
+            origin = card.get('origin') if card.get('origin') in self.store.state['channels'] else asker or card['channel']
             said = f'{mark} **{text.escape(text.plain(task, 150))}:** {words}' + ('\n> ' + cut_question(asked, 1500, item['shortId']) if question else '')
-            said += (f'\n<#{card["channel"]}>' if origin != card['channel'] else '')
-            posted = await self.post(origin, said, components=[row(*reply)] if reply else ())
+            places = [(origin, said + (f'\n<#{card["channel"]}>' if origin != card['channel'] else ''))]
+            if origin == asker:
+                places.append((card['channel'], said))
+            posted = await self.tell(places, [row(*reply)] if reply else ())
             if reply and posted:
-                card['asked'] = dict(channel=origin, message=posted['id'], words=said)
+                card['asked'] = posted
             card['told'] = news
-            card['notice'] = posted['id'] if posted else None
+            card['notice'] = posted[0]['message'] if posted else None
         card.update(shown=key, ended=finished)
 
     async def origin(self, path):
@@ -4949,18 +4980,18 @@ class Bot:
         reply = ([row(button('Answer', f'flow:answer:{identity}:{question}', 1, '✏️'))]
                  if question and asked.get('id') == question and asked.get('answerable') else ())
         content = ('🔔 **Still open:** ' if request.get('reminder') else '🧭 **Queue** ') + f'{text.escape(self.project_name(project))}\n> ' + cut_question(redact(words, self.secrets), 1600, str(request.get('queue'))[:8])
-        posted = await asyncio.wait_for(self.post(await self.board(), content, components=reply), 45)
+        places = [(channel, content) for channel in (self.asked_in(request.get('session')), await self.board()) if channel]
+        posted = await asyncio.wait_for(self.tell(places, reply), 45)
         if not posted:
             return dict(ok=False, error='Discord did not confirm the message')
-        told[key] = posted['id']
-        if reply and card:  # Its button goes away when the question is over.
-            if card.get('asked'):
-                await self.edit(card['asked']['channel'], card['asked']['message'], card['asked']['words'], [])
-            card.update(asked=dict(channel=posted.get('channel_id') or await self.board(), message=posted['id'], words=content), told=f'question {question}')
+        told[key] = posted[0]['message']
+        if reply and card:  # Its buttons go away when the question is over.
+            await self.close_question(card)
+            card.update(asked=posted, told=f'question {question}')
         while len(told) > 500:
             told.pop(next(iter(told)))
         self.store.save()
-        return dict(ok=True, message=posted['id'])
+        return dict(ok=True, message=posted[0]['message'])
 
     async def queue_decision(self, request):
         """Put a question of a queue to the conversation that the owner named. It never ends a terminal and never waits here."""

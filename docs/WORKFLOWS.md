@@ -356,7 +356,8 @@ known files at the start, for example with `-- --approve-sensitive-path deploy/a
 
 **What you hear in Discord:** a message for each finished issue, one when the whole queue has
 ended, and one when something needs you. Questions and interruptions that CX handles itself
-only show on the card of the issue. Say “one at a time” if you want a single issue at once.
+only show on the card of the issue. If a session started the queue, the messages arrive in its
+channel, with a silent copy in **🔒-workflows**. Otherwise they only arrive there. Say “one at a time” if you want a single issue at once.
 Otherwise two run at the same time.
 
 Notices need the [Discord bot](DISCORD.md). Without it, they stay in

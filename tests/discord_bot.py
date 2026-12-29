@@ -6929,6 +6929,39 @@ else:
         await poll(dict(base, state='completed', running=False))
         self.assertEqual([m['content'] for m in loud()[1:]], ['✅ **Issue \\#34:** Finished'])
 
+    async def test_a_queue_reports_where_it_was_asked_for(self):
+        bot = await self.begin()
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        session = 'claude:' + bot.store.state['channels'][channel]['id']
+        queue, identity = str(uuid.uuid4()), str(uuid.uuid4())
+        module.supervisor.Store(self.data).write(f'{queue}.json', dict(id=queue, active=True, project=str(self.project), session=session))
+        item = dict(id=identity, shortId=identity[:8], task='issue-34', batch=queue, worker='-', elapsedSeconds=65, pr=None, nextCommand=None, state='running', running=True)
+        for state in ('running', 'completed'):
+            (self.home / 'workflows.json').write_text(json.dumps([dict(item, state=state, running=state == 'running')]))
+            await bot.poll_workflows()
+        board = bot.store.state['board']
+        # In both channels, and only one of them rings.
+        told = lambda words: [[bool(m['flags'] & module.SILENT) for m in self.discord.messages[place] if words in m['content']] for place in (channel, board)]
+        self.assertEqual(told('Finished'), [[False], [True]])
+        give = lambda key, session: bot.notice(dict(queue=queue, key=key, project=str(self.project), text='The queue has ended.', session=session))
+        await give('a', session)
+        await give('b', 'claude:' + str(uuid.uuid4()))  # Its channel does not exist any more.
+        await give('c', None)
+        self.assertEqual(told('The queue has ended'), [[False], [True, False, False]])
+        # A question has its button in both, until it is over.
+        asked = dict(item, state='blocked', running=False, question=dict(id='1', revision=1, text='Which file?', answerable=True))
+        bot.store.state['workflows'][identity].pop('ended')
+        (self.home / 'workflows.json').write_text(json.dumps([asked]))
+        await bot.poll_workflows()
+        await bot.notice(dict(queue=queue, key='q', project=str(self.project), text='#34 asks: Which file?', session=session, workflow=identity, question='1'))
+        buttons = lambda: [[b['label'] for b in self.discord.buttons(m)] for place in (channel, board) for m in self.discord.messages[place] if 'asks: Which file?' in m['content']]
+        self.assertEqual(buttons(), [['Answer'], ['Answer']])
+        (self.home / 'workflows.json').write_text(json.dumps([item]))
+        await bot.poll_workflows()
+        self.assertEqual(buttons(), [[], []])
+        self.assertEqual(sum(p['prompt'] != '' and 'queue has ended' in p['prompt'] for p in self.lines('prompts')), 0)  # Nothing goes to the assistant.
+
     async def test_a_stopped_queue_leaves_its_questions_to_the_card(self):
         bot = await self.begin()
         queue, identity = str(uuid.uuid4()), str(uuid.uuid4())

@@ -3441,7 +3441,7 @@ async function main(args, dispatch, stoppedBatch) {
     // unless the policy says something else.
     if (owner >= 0) given.splice(given.indexOf('--ask-owner'),1);
     else if (op === 'supervise' && !given.some(arg => ['--stop','--add'].includes(arg))) given.unshift('--decide');
-    process.stdout.write(await workflowSessions.supervision(op,given,policy));
+    process.stdout.write(await workflowSessions.supervision(op,given,policy,op === 'supervise' ? startingSession(process.env.CX_AGENT) : undefined));
     return;
   }
   const originalArgs = args;

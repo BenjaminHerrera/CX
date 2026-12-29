@@ -16,8 +16,9 @@ workflow there.
 - **Work on a board or a list of issues without your input.** Say so in any session. A
   supervisor on your computer then works through the queue, also while no conversation is
   open. An assistant decides ordinary questions, interrupted issues and usage limits are
-  handled where this is safe. You hear about each finished issue and what only you can decide. New cards join, and
-  CX moves the cards. See [Keep a Queue Moving](docs/WORKFLOWS.md#keep-a-queue-moving).
+  handled where this is safe. You hear about each finished issue and what only you can decide,
+  in the channel of that session and in the workflow channel. New cards join, and CX moves
+  the cards. See [Keep a Queue Moving](docs/WORKFLOWS.md#keep-a-queue-moving).
 - **Batches take up to 100 issues,** and `--exclusive` keeps heavy ones apart.
 - **Assistants send you files in Discord,** such as plots, PDFs and logs. Ask for one. CX holds
   back a file in which it finds a password, key or token. See [Files](docs/DISCORD.md#files).
