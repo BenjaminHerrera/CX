@@ -4,6 +4,8 @@ const fs=require('node:fs'),path=require('node:path'),{spawnSync}=require('node:
 const native=require('./cx-workflow-native-spawn.cjs'),common=require('./cx-workflow-parent.cjs');
 const id=value=>typeof value==='string'&&value.length>0&&value.length<=128&&!/[^A-Za-z0-9_-]/.test(value);
 const uuid=value=>typeof value==='string'&&value.length===36&&native.UUID.test(value);
+// Matches the limit for one event in cx-workflow, plus its line break.
+const EVENT_LIMIT=16*1024*1024+1;
 const quote=value=>"'"+value.replaceAll("'","'\\''")+"'";
 function argumentsFor(prompt,action,worker){native.argumentsFor(prompt,action,worker);return {description:action?'CX '+action.replaceAll('-','').slice(0,20)+(worker?' '+worker:''):'Focused CX implementer',prompt,subagent_type:'general-purpose',run_in_background:false};}
 function hooks(file){
@@ -121,7 +123,7 @@ function protocol({file,input,onEvent=()=>{}}){
   function failed(error){if(!closed)fail(error);}
   return {
     start(stdin,reject){stream=stdin;fail=reject;(async()=>{customAgents(file);initialized=await request('initialize');await inspect();admitted=true;send({type:'user',session_id:configuration(file).coordinator,parent_tool_use_id:null,message:{role:'user',content:input}});})().catch(failed);},
-    feed(chunk){buffer+=chunk;if(Buffer.byteLength(buffer)>1048576)throw Error('Claude native event exceeds bound');while(buffer.includes('\n')){const i=buffer.indexOf('\n'),line=buffer.slice(0,i);buffer=buffer.slice(i+1);if(!line)continue;const event=JSON.parse(line);
+    feed(chunk){buffer+=chunk;if(Buffer.byteLength(buffer)>EVENT_LIMIT)throw Error('Claude native event exceeds bound');while(buffer.includes('\n')){const i=buffer.indexOf('\n'),line=buffer.slice(0,i);buffer=buffer.slice(i+1);if(!line)continue;const event=JSON.parse(line);
       if(event.type==='control_response'){
         const response=event.response,item=pending.get(response?.request_id);if(!item)throw Error('Unexpected Claude metadata response');pending.delete(response.request_id);clearTimeout(item.timer);if(response.subtype!=='success')item.reject(Error('Claude native metadata request failed'));else item.resolve(response.response);continue;
       }
