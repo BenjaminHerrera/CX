@@ -1,4 +1,6 @@
 """Turn assistant output into messages that read well on a phone."""
+import json
+import math
 import re
 import time
 import unicodedata
@@ -96,6 +98,14 @@ def convert(text):
     return re.sub(r'\n{3,}', '\n\n', '\n'.join(output)).strip(), files
 
 
+def with_files(content, texts):
+    """A message with its text files, as one text for the assistant."""
+    for name, body in texts:
+        fence = '`' * max(3, *(len(run) + 1 for run in re.findall('`+', body)), 3)
+        content += f'\n\nAttached file {json.dumps(name)}:\n{fence}\n{body}\n{fence}'
+    return content.strip()
+
+
 def split(text, limit=LIMIT):
     """Split at paragraphs, then lines, then words. Reopen a code block that was cut."""
     parts, fence = [], None
@@ -169,7 +179,8 @@ def usage(context, limits):
     for name, percent, resets in limits or ():
         if resets and resets < time.time():
             continue  # It started again, and nobody has reported it since.
-        parts.append(('⚠️ ' if percent >= 75 else '') + f'{name} {percent:.0f}%' + (
+        left = math.floor(min(max(100 - percent, 0), 100))  # Never show more than there is.
+        parts.append(('⚠️ ' if left <= 25 else '') + f'{name} {left}% left' + (
             f', resets <t:{int(resets)}:{"t" if resets - time.time() < 86400 else "f"}>' if resets else ''))
     return '-# 📊 ' + ' · '.join(parts) if parts else ''
 

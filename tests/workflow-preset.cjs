@@ -183,6 +183,23 @@ assert.throws(()=>parseIssue([...batchArgs,'--parent-current'],true),/background
 for (const value of ['0','-1','2.5','1e6','9007199254740992'])
   assert.throws(() => parseIssue([...batchArgs,'--parallel','--budget',value], true), /budget/);
 assert.throws(() => parseIssue([...batchArgs,'--budget','10'], true), /parallel/);
+// A queue can be long, and heavy issues of it never run at the same time.
+assert.equal(parseIssue([...Array.from({length:100}, (_, n) => String(n + 1)),'--authorize'], true).issues.length, 100);
+assert.throws(() => parseIssue([...Array.from({length:101}, (_, n) => String(n + 1)),'--authorize'], true), /1–100/);
+assert.deepEqual(parseIssue(['7','--authorize'], true).issues, [7]);
+{
+  const heavy = parseIssue([...batchArgs,'--parallel','--exclusive',batchArgs.filter(n => /^\d+$/.test(n)).slice(0,2).join(',')], true);
+  assert.deepEqual(heavy.exclusive, heavy.issues.slice(0,2));
+  assert(!heavy.shared.some(option => option.includes('exclusive')));
+  for (const value of ['1', '1,999', 'x,y', '']) assert.throws(() => parseIssue([...batchArgs,'--parallel','--exclusive='+value], true), /exclusive/);
+  const {dispatchPlan} = require('../container/cx-workflow-issue.cjs');
+  const item = issue => ({base:'HEAD', invocation:{issue, project:path.resolve(__dirname,'..')}, context:{title:'Issue '+issue, body:'', blockers:[]}, plan:{github:{repository:'o/r'}, stopAt:'merge'}});
+  if (fs.existsSync(path.resolve(__dirname,'../.git'))) {
+    const rows = dispatchPlan([item(1),item(2),item(3)], true, [1,3]);
+    assert.deepEqual(rows.map(row => row.overlaps), [[],[],[]]);
+    assert.deepEqual(rows[2].exclusive, [1]);
+  }
+}
 assert.equal(plan({host:{maxParallel:4}}).maxParallel, 4);
 assert.equal(plan({host:{maxParallel:4}, project:{maxParallel:3}}).maxParallel, 3);
 assert.throws(() => plan({processNotes:{maxParallel:8}}), /maxParallel/);
@@ -219,7 +236,7 @@ async function scheduling() {
   const starts = [];
   const runtime = {
     stopping: () => false, save() {}, overloaded: () => loaded,
-    async wait() { assert.equal(starts.length, 0); loaded = false; },
+    async wait() { assert.deepEqual(starts, [1]); assert.equal(batch.status, 'waiting-load'); loaded = false; },  // One always works.
     async launch(child) {
       starts.push(child.issue);
       peak = Math.max(peak, ++active);
@@ -267,6 +284,23 @@ async function scheduling() {
   assert.deepEqual(order, [1,3,1,2]);
   assert.deepEqual(answered.plan.map(r => r.outcome), ['merged','merged','merged']);
   assert.equal(answered.status, 'finished');
+
+  // Two heavy issues never work at the same time, also when the first one comes back after its question.
+  const turns = [], busy = new Set(), heavy = {max:3, exclusive:[1,2], plan:[row(1),row(2),row(3)]};
+  await schedule(heavy, {...runtime,
+    admitted: () => new Promise(resolve => { wake = () => resolve({}); }),
+    async launch(child) {
+      turns.push(child.issue);
+      if (child.issue !== 3) assert(!busy.size, 'two heavy issues at once');
+      if (child.issue !== 3) busy.add(child.issue);
+      const first = child.issue === 1 && turns.filter(n => n === 1).length === 1;
+      if (child.issue === 2) setTimeout(() => { heavy.plan[0].outcome = 'pending'; wake(); }, 10);
+      await new Promise(resolve => setTimeout(resolve, child.issue === 2 ? 60 : 5));
+      busy.delete(child.issue);
+      child.outcome = first ? 'blocked' : 'merged';
+    }});
+  assert.deepEqual(turns, [1,3,2,1]);
+  assert.deepEqual(heavy.plan.map(r => r.outcome), ['merged','merged','merged']);
 }
 
 {
@@ -931,7 +965,7 @@ const metadata={
   get_settings:{effective:{hooks}},
   get_hooks_listing:{events:Object.keys(hooks).map(name=>({name,hookCount:1})),
     hooks:Object.entries(hooks).map(([event,[group]])=>({event,matcher:group.matcher,source:'flagSettings',
-      type:'command',commandText:group.hooks[0].command,timeout:8})),
+      type:'command',commandText:group.hooks[0].command,timeout:30})),
     policy:{disabledByPolicy:false,managedOnly:false,pluginOnly:false,allDisabled:false}}
 };
 require('node:readline').createInterface({input:process.stdin}).on('line',line=>{

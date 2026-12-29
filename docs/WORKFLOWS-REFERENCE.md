@@ -111,8 +111,7 @@ milliseconds. A missing number is `?`, or `null` in JSON.
 
 Scripts should use the fields in this table. Others belong to CX, can be missing and
 can change. `cx workflows list --json` adds `question` to a blocked workflow: its
-`text`, the `revision` that it belongs to, and whether words are enough to answer it
-(`answerable`).
+`id`, the `text`, and whether words are enough to answer it (`answerable`).
 
 `events` prints the journal, one JSON object per line. After an unexpected stop,
 look for `runner-stop`. It has the time, the process ID and the cause: a signal,
@@ -724,13 +723,13 @@ authorization for the organization.
   the CLI or `stopAt` changed since the plan, the issue fails.
 - **Dependencies** come from lines with `depends on` or `blocked by`, unchecked
   task list items and GitHub's blocked-by relation. Only issues of the batch
-  count. A dependent issue starts after the merge of the other one.
+  count, also those that join later. A dependent issue starts after the merge of the other one.
 - **Overlap** matters only with `--parallel`. It is an estimate from file names
   in the title and text, compared with the files of the repository. Test
   commands and files described as read-only or unchanged do not count. The later
   issue waits until the earlier one has ended, merged or not.
-- **Load.** With `--parallel`, CX delays new starts while the load average of
-  the last minute is at least the number of CPUs.
+- **Load.** With `--parallel`, CX starts no second issue while the load average of
+  the last minute is at least the number of CPUs. One issue always works.
 - **Budget.** `--budget` counts input and output tokens of all issues. Unknown
   numbers count as zero. Issues that were skipped for the budget stay skipped.
   Start them in a new batch.
@@ -767,6 +766,66 @@ The issue stays paused until the scheduler resumes it. Plain `resume`, `pause`,
 `revise --resume` and `recover --container-gone` do not apply to batch members. After a restart, use the previous
 workflow ID with `status` or `events` to inspect the cancelled or failed run.
 Use the replacement workflow ID for controls.
+
+<a id="supervision"></a>
+
+### Supervision
+
+`cx workflows supervise` starts a batch and looks after it, or adopts a batch or single
+workflows by their full IDs. `--max-active` is 1 to 20, `--interval` 15 to 300 seconds
+(default 60). `--board`, `--board-status`, `--exclusive`, `--cli` and `--account` apply to a
+new batch. Put other options of `cx workflows issues` after `--`, for example
+`-- --no-merge`.
+
+**From a session,** use `cx-workflow supervise` with the same options. The project and the
+account are those of the session, and it sees only queues of its project. The workers of a
+batch cannot use these commands. You get a notice about each queue that a session starts.
+A project can have several queues. A second one for the same board is refused, and a board
+leaves out issues that another queue has, until that one ends or gives them up. The queue keeps the
+settings of the start, such as `CX_GH_TOKEN_FILE` and `CX_IMAGE`.
+
+One process per computer looks after all queues. It starts when needed and ends without
+work. A running bot starts it again after a restart of the computer. It uses the same `cx`
+commands as you do and holds no credentials.
+
+| Policy setting | Meaning | Default |
+|---|---|---|
+| `[[answers]]` with `answer`, and `match`, `issues` or both | Rules for questions, at most 50 | None |
+| `questions` | Who decides other questions: `"owner"` or `"assistant"`. `--decide` chooses the second if the policy says nothing | `"owner"` |
+| `guidance` | What an assistant should know for its decisions, at most 8,000 characters | Empty |
+| `conversation` | `"codex:ID"` or `"claude:ID"` of a conversation in the same project that decides, through the Discord bot | A new one that can only read |
+| `recover` | Recover an interrupted issue, once until it has finished new work and at most five times | `true` |
+| `abandon` | Give up a [worker without a proven result](#interrupted-native-workers) when CX recovers an issue | `true` if an assistant decides, otherwise `false` |
+| `resume` | Start a batch again that ended without finishing | `true` |
+| `clean` | Stop [leftover processes](#leftover-processes) before the work goes on | `true` |
+| `remind` | Repeat notices that are still open | `true` |
+
+With `questions = "assistant"`, a new conversation gets the question. Its
+container has the project and the work read-only, no GitHub token and no connection to your
+computer. With `conversation`, the bot puts the question there as a
+message. The assistant ends its reply with a decision or hands the question to you, and CX
+applies the decision. If it does not decide within 30 minutes, or after five questions of
+one issue, you are asked. Questions about sensitive files and limits always go to you.
+
+`supervision-status QUEUE --json` has `"schema": 1` and these fields. Times are UTC or `null`:
+
+| Field | Content |
+|---|---|
+| `supervisor` | Whether the process runs or hangs, and its last sign of life |
+| `lastAttempt`, `lastSuccess`, `failedLooks`, `error`, `nextLook` | The last looks at the state. A growing gap between the first two means that CX cannot see the queue |
+| `lastProgress` | The last new step, commit, check, CI result, write or question. Reading the same state again does not count |
+| `board`, `refused` | The board with its last error, the columns that CX takes and the cards that it left at the start. Issues that CX cannot take, with the reason. It looks at them again every hour |
+| `issues` | For each issue `state`, `reason`, `lastSeen`, `lastProgress`, `phase`, `worker`, `revision`, `baseHead`, `candidateHead`, `question` and `nextCommand` |
+| `incidents` | What happened, `actions` with their `authority` and result, the time of the next check in `followUp`, and the `notice` with the ID of its message once it arrived |
+
+An issue is `working`, `checking`, `waiting`, `queued`, `revised`, `pending`, `question`,
+`recovery`, `usage-limit`, `stopped`, `paused`, `run-limit`, `owner`, `unreadable`, `done`,
+`failed`, `cancelled`, `parked` or `skipped`. CX writes each action down before it runs. If it is stopped in between, the
+outcome counts as unknown, and CX does not repeat it. An accepted command does not end an
+incident. If nothing moves within 10 minutes after it, CX tells you instead of repeating it.
+
+`supervision-events QUEUE --since ID` prints the journal, one JSON object per line. The
+records are in `supervisor/` in the CX data directory and readable only by you.
 
 <a id="native-workers"></a>
 
@@ -885,8 +944,8 @@ batch has one receiver, which sends combined reports. Use the batch ID with
 - `parent status ID` shows the state. `parent stop ID` ends only the delivery.
   After an interruption, use `parent recover ID --reconciled`, then
   `parent run ID`.
-- After a revised brief, the notices go on by themselves. Those that were still
-  waiting say *Outdated* and name the current revision. A changed account, conversation or server ends the
+- After a revised brief, the notices go on by themselves. For a single workflow,
+  those that were still waiting say *Outdated* and name the current revision. A changed account, conversation or server ends the
   delivery. CX then names what changed. For Codex, you can register the
   conversation again.
 

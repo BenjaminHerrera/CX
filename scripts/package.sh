@@ -32,7 +32,7 @@ files=(
     container/mcp/package.json container/mcp/package-lock.json container/mcp/server.mjs
     container/cx-sessions.mjs container/cx-session-menu.mjs tests/sessions.mjs tests/session-menu.mjs tests/session_menu.py tests/session-archive.mjs tests/session-routing.py
     container/cx-workflow container/cx-workflow-github.cjs tests/workflow-github.cjs container/skills/cx-workflow/SKILL.md tests/workflow.cjs tests/workflow-native.cjs
-    container/cx-workflow-preset.cjs container/cx-workflow-issue.cjs tests/workflow-preset.cjs
+    container/cx-workflow-preset.cjs container/cx-workflow-issue.cjs container/cx-workflow-board.cjs tests/workflow-preset.cjs tests/workflow-board.cjs
     container/cx-workflow-native-spawn.cjs tests/workflow-native-spawn.cjs
     container/cx-workflow-native-batch.cjs tests/workflow-native-batch.cjs
     container/cx-workflow-native-claude.cjs tests/workflow-native-claude.cjs tests/workflow-native-claude-native.cjs
@@ -46,7 +46,7 @@ files=(
     container/cx-workflow-claude-owner.cjs container/cx-workflow-claude-peer.py container/cx-workflow-parent-claude.cjs tests/workflow-parent-claude.cjs tests/workflow-parent-claude-managed-native.cjs
     tests/fixtures/workflow-claude-managed-hook.cjs tests/fixtures/workflow_claude_managed_tui.py
     tests/workflow-parent-claude-native.cjs tests/fixtures/workflow-claude-hook.cjs tests/fixtures/workflow_claude_tui.py tests/fixtures/workflow_claude_startup.py
-    bin/cx-discord.py bin/cx_discord_questions.py bin/cx_discord_terminal.py bin/cx_discord_bot.py bin/cx_discord_net.py bin/cx_discord_text.py bin/cx_discord_timer.py bin/cx_conversation.py bin/cx_open_session.py bin/cx_handoff.py bin/cx_scratch.py tests/discord_bot.py tests/fixtures/discord_server.py tests/fixtures/discord-cx.py
+    bin/cx-discord.py bin/cx_discord_questions.py bin/cx_discord_terminal.py bin/cx_discord_bot.py bin/cx_discord_net.py bin/cx_discord_text.py bin/cx_discord_timer.py bin/cx_discord_files.py bin/cx_supervisor.py tests/supervisor.py bin/cx_conversation.py bin/cx_open_session.py bin/cx_handoff.py bin/cx_scratch.py tests/discord_bot.py tests/fixtures/discord_server.py tests/fixtures/discord-cx.py
     bin/cx-ssh-watch.py bin/cx-watch-launch.py container/cx-watch container/cx-watch-github.cjs tests/watch.cjs
     scripts/import-sessions.mjs tests/import-sessions.mjs
     tests/accounts.mjs tests/codex-config.mjs tests/codex-resume.mjs tests/native-history.mjs tests/codex-account-history.mjs tests/mcp.mjs tests/mcp-preflight.mjs tests/slurm_setup.py

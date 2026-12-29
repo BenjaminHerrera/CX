@@ -566,6 +566,8 @@ async def serve(where, data_home, running):
                     if talk and request.get('close'):
                         await talk.close(only_idle=True)
                     answer = dict(ok=not bot.occupied(channel))
+            elif op in ('notice', 'decide'):  # From the supervisor of a queue
+                answer = await (bot.notice if op == 'notice' else bot.queue_decision)(request)
             elif op == 'release':
                 details = {}
                 ok = await bot.release(str(request.get('agent')), str(request.get('id')), details)

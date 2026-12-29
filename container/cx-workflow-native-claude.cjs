@@ -6,11 +6,14 @@ const id=value=>typeof value==='string'&&value.length>0&&value.length<=128&&!/[^
 const uuid=value=>typeof value==='string'&&value.length===36&&native.UUID.test(value);
 // Matches the limit for one event in cx-workflow, plus its line break.
 const EVENT_LIMIT=16*1024*1024+1;
+// A hook usually needs less than a second. On a busy computer, 8 seconds were not always enough, and the
+// worker then failed at its start.
+const TIMEOUT=30;
 const quote=value=>"'"+value.replaceAll("'","'\\''")+"'";
 function argumentsFor(prompt,action,worker){native.argumentsFor(prompt,action,worker);return {description:action?'CX '+action.replaceAll('-','').slice(0,20)+(worker?' '+worker:''):'Focused CX implementer',prompt,subagent_type:'general-purpose',run_in_background:false};}
 function hooks(file){
   const command=[fs.realpathSync(process.execPath),fs.realpathSync(__filename),'hook',file].map(quote).join(' ');
-  return Object.fromEntries(['SessionStart','PreToolUse','SubagentStart','SubagentStop'].map(event=>[event,[{...(event==='PreToolUse'?{matcher:'*'}:{}),hooks:[{type:'command',command,timeout:8,onFailure:'block'}]}]]));
+  return Object.fromEntries(['SessionStart','PreToolUse','SubagentStart','SubagentStop'].map(event=>[event,[{...(event==='PreToolUse'?{matcher:'*'}:{}),hooks:[{type:'command',command,timeout:TIMEOUT,onFailure:'block'}]}]]));
 }
 function configuration(file){
   const config=common.record(file);
@@ -42,7 +45,7 @@ function child(config,file,name='child-start.json'){
 }
 function auditFile(file,toolUseId){if(!id(toolUseId))throw Error('Invalid Claude tool identity');return path.join(path.dirname(file),'audit-'+native.digest(toolUseId)+'.json');}
 async function waitAudit(config,file,toolUseId){
-  const target=auditFile(file,toolUseId),expected={...identity(config),parentToolUseId:toolUseId,compositionVerified:true},deadline=Date.now()+6000;
+  const target=auditFile(file,toolUseId),expected={...identity(config),parentToolUseId:toolUseId,compositionVerified:true},deadline=Date.now()+(TIMEOUT-10)*1000;
   for(;;){if(fs.existsSync(target)){if(!same(common.record(target),expected))throw Error('Claude hook audit changed');return;}if(Date.now()>=deadline)throw Error('Claude native hook audit unavailable');await new Promise(resolve=>setTimeout(resolve,20));}
 }
 async function consume(file,event,{verifyCaller=native.caller}={}){
@@ -97,7 +100,7 @@ function audit(file,settings,listing,initialized){
   if(!effective||typeof effective!=='object'||Array.isArray(effective))throw Error('Claude effective hooks unavailable');
   for(const [event,groups]of Object.entries(expected)){
     const command=groups[0].hooks[0].command,own=listing.hooks.filter(row=>row.event===event&&row.source==='flagSettings'&&row.commandText===command);
-    if(own.length!==1||own[0].type!=='command'||own[0].timeout!==8||(event==='PreToolUse'&&own[0].matcher!=='*'))throw Error('Claude native workflow hook identity unavailable');
+    if(own.length!==1||own[0].type!=='command'||own[0].timeout!==TIMEOUT||(event==='PreToolUse'&&own[0].matcher!=='*'))throw Error('Claude native workflow hook identity unavailable');
     const declarations=(effective[event]||[]).flatMap(group=>(group.hooks||[]).filter(handler=>handler.command===command).map(handler=>({group,handler})));
     if(declarations.length!==1||!same(declarations[0].handler,groups[0].hooks[0])||(event==='PreToolUse'&&declarations[0].group.matcher!=='*'))throw Error('Claude native guard failure policy unverified');
     if(event==='PreToolUse')for(const row of listing.hooks)if(row!==own[0]&&row.event===event&&native.matches(row.matcher,'Agent'))throw Error('Another matching Claude hook can rewrite Agent arguments');

@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -448,6 +449,31 @@ for (const [edition, launcher] of [['portable',path.join(fixture,'cx')],['instal
     assert.match(which(third),/named\+tools\nRule: adopt/);
   });
 }
+check('an unchanged Codex configuration follows the update, and a changed one stays',()=>{
+  const folder=path.join(prefix,'share/cx/config'),config=path.join(folder,'config.toml'),current=fs.readFileSync(config,'utf8');
+  const install=()=>bash('install.sh',['--no-build','--prefix',prefix]).stdout;
+  const sum=text=>createHash('sha256').update(text).digest('hex');
+  assert.equal(fs.readFileSync(path.join(folder,'.shipped'),'utf8').trim(),sum(current));
+  assert.doesNotMatch(install(),/configuration|Kept your own/);
+  // The last version shipped another text, and nobody changed it.
+  fs.writeFileSync(config,'model = "from an earlier version"\n');
+  fs.writeFileSync(path.join(folder,'.shipped'),sum('model = "from an earlier version"\n')+'\n');
+  assert.match(install(),/Updated the unchanged Codex configuration/);
+  assert.equal(fs.readFileSync(config,'utf8'),current);
+  assert.match(fs.readFileSync(config+'.previous','utf8'),/earlier version/);
+  // The owner changed it, or it is a link to a file of the owner.
+  fs.writeFileSync(config,current+'# mine\n');
+  assert.match(install(),/Kept your own/);
+  assert.match(fs.readFileSync(config,'utf8'),/# mine/);
+  const own=path.join(folder,'own.toml');
+  fs.renameSync(config,own);
+  fs.symlinkSync(own,config);
+  install();
+  assert.ok(fs.lstatSync(config).isSymbolicLink());
+  fs.unlinkSync(config);
+  for(const file of [own,config+'.previous'])fs.rmSync(file);
+  fs.writeFileSync(config,current);
+});
 check('managed upgrades preserve configuration and create a program backup',()=>{
   const config=path.join(prefix,'share/cx/config/config.toml'); fs.appendFileSync(config,'\n# local customization\n');
   bash('install.sh',['--no-build','--prefix',prefix]);

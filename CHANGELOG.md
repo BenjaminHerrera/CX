@@ -8,6 +8,16 @@
 
 ### ✨ New
 
+- **Work on a board or a list of issues without your input.** Say so in any session. A
+  supervisor on your computer then works through the queue, also while no conversation is
+  open. An assistant decides ordinary questions, interrupted issues and usage limits are
+  handled where this is safe, and you are told what only you can decide. New cards join, and
+  CX moves the cards. See [Keep a Queue Moving](docs/WORKFLOWS.md#keep-a-queue-moving).
+- **Batches take up to 100 issues,** and `--exclusive` keeps heavy ones apart.
+- **Assistants send you files in Discord,** such as plots, PDFs and logs. Ask for one. Files
+  with passwords, keys or tokens stay on your computer. See [Files](docs/DISCORD.md#files).
+- **Restarted sessions join Discord again by themselves,** also after a restart of the bot.
+  Until now, this took a message in the channel.
 - **Answer the questions of a workflow in Discord.** The notification contains the whole
   question and an **Answer** button. The same workflow continues with your answer, also in
   a running batch. On your computer, use `cx workflows answer ID --text ANSWER --authorize`.
@@ -25,11 +35,16 @@
 
 ### 🔄 Changed
 
+- **An unchanged Codex configuration follows an update.** The installer replaces
+  `config.toml` if it is still the one that CX shipped, and keeps yours if you changed it.
+- **Limits show what is left,** not what is used. The ⚠️ appears with 25% or less left.
 - **Notices from before a revised brief say that they are outdated,** so that an assistant
   does not act on them.
 
 ### 🐛 Fixed
 
+- **An open Claude Code session takes text files up to 512 KB,** also with tabs and Windows
+  line endings. Until now, it refused files above about 58 KB.
 - **Every question of a workflow notifies you.** Discord stayed silent when a workflow asked
   again after an answer.
 - **Fewer needless questions while planning.** The planner knows that CX writes `Refs #N` and

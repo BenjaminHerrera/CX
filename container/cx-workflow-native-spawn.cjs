@@ -32,7 +32,7 @@ function delivered(input,form){const text=typeof input.message==='string'?input.
 function argumentsFor(message,action,worker){if(typeof message!=='string'||Buffer.byteLength(message)>65536||action!==undefined&&!UUID.test(action)||worker!==undefined&&!/^[A-Za-z0-9_-]{1,32}$/.test(worker))throw Error('Focused native handoff exceeds bound or action is invalid');return {task_name:action?'cx_'+action.replaceAll('-','').slice(0,20)+(worker?'_'+worker:''):'cx_implementer',message,fork_turns:'none'};}
 function isSpawn(name){return typeof name==='string'&&(/spawn_agent/i.test(name)||['Agent','Task'].includes(name));}
 function matches(pattern,name=TOOL){if(pattern==null||pattern===''||pattern==='*')return true;if(typeof pattern!=='string'||pattern.length>256)throw Error('Unsupported native hook matcher');if(/^[A-Za-z0-9_|]+$/.test(pattern))return pattern.split('|').includes(name);if(/^\^?[A-Za-z0-9_]+\$?$/.test(pattern))return new RegExp(pattern).test(name);throw Error('Ambiguous native spawn hook matcher; explicit composition required');}
-function declaration(command){return [{matcher:'*',hooks:[{type:'command',command,timeout:5,onFailure:'block'}]}];}
+function declaration(command){return [{matcher:'*',hooks:[{type:'command',command,timeout:30,onFailure:'block'}]}];}  // Seconds. A busy computer needs more than usual.
 function toml(value){if(Array.isArray(value))return '['+value.map(toml).join(',')+']';if(value&&typeof value==='object')return '{'+Object.entries(value).map(([key,v])=>JSON.stringify(key)+'='+toml(v)).join(',')+'}';return JSON.stringify(value);}
 const quote=value=>"'"+value.replaceAll("'","'\\''")+"'";
 function command(file){return [fs.realpathSync(process.execPath),fs.realpathSync(__filename),'hook',file].map(quote).join(' ');}

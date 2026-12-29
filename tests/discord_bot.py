@@ -2824,11 +2824,11 @@ class Handover(Case):
         await self.until(lambda: 'Watch the CI' in self.footer(channel) and 'Context 29k of 1M' in self.footer(channel))
         note, message = self.footer(channel), self.discord.messages[channel][-1]
         self.assertRegex(note, r'(?s)Still running in the background.*\n• Watch the CI \\\[redacted\\\] · started <t:\d+:R>\n• Review the code · started <t:\d+:R>\n'
-                               r'-# 📊 Context 29k of 1M \(3%\) · ⚠️ 5-hour limit 82%, resets <t:\d+:t> · weekly limit 14%, resets <t:\d+:f>$')
+                               r'-# 📊 Context 29k of 1M \(3%\) · ⚠️ 5-hour limit 18% left, resets <t:\d+:t> · weekly limit 86% left, resets <t:\d+:f>$')
         self.assertTrue(message['flags'] & module.SILENT)
         self.assertEqual([b['label'] for b in self.discord.buttons(message)], ['Stop it'])
         self.assertIn('2 background tasks: Watch the CI', bot.summary())
-        self.assertIn('Claude, account work: ⚠️ 5-hour limit 82%', bot.summary())
+        self.assertIn('Claude, account work: ⚠️ 5-hour limit 18% left', bot.summary())
         driver = bot.talks[channel].driver
         await driver.control(dict(subtype='end-a-task'))
         await self.until(lambda: 'Watch the CI' not in self.footer(channel) and 'Review the code' in self.footer(channel))
@@ -2838,7 +2838,7 @@ class Handover(Case):
         status = await self.until(lambda: self.find(channel, 'Working'))
         await self.until(lambda: not any('Still running' in (m.get('content') or '') for m in self.discord.messages[channel]))
         self.assertIn('Review the code', status['content'])
-        self.assertIn('5-hour limit 82%', status['content'])
+        self.assertIn('5-hour limit 18% left', status['content'])
         self.discord.press(channel, 'stop:' + channel)
         await self.until(lambda: 'Review the code' in self.footer(channel))
         await driver.control(dict(subtype='end-a-task'))
@@ -2849,7 +2849,7 @@ class Handover(Case):
         bot = await self.begin()
         channel = await self.talk(bot, 'measured', 'codex')
         await self.until(lambda: 'npm run watch' in self.footer(channel) and '📊' in self.footer(channel))
-        self.assertRegex(self.footer(channel), r'• npm run watch · started <t:\d+:R>\n-# 📊 Context 14k of 258k \(5%\) · weekly limit 12%, resets <t:\d+:f>$')
+        self.assertRegex(self.footer(channel), r'• npm run watch · started <t:\d+:R>\n-# 📊 Context 14k of 258k \(5%\) · weekly limit 88% left, resets <t:\d+:f>$')
         # The app server says nothing when a background terminal ends. The bot asks now and then.
         talk = bot.talks[channel]
         with mock.patch.object(talk.driver, 'rpc', return_value=dict(data=[])), mock.patch.object(module, 'CHECK_WORK', .1):
@@ -2883,9 +2883,9 @@ class Handover(Case):
         reply = json.loads(self.claude_record('r1', [dict(type='text', text='I wait for both.')], 'assistant'))
         reply['message']['usage'] = dict(input_tokens=5, cache_read_input_tokens=120000, cache_creation_input_tokens=2000, output_tokens=95)
         self.claude_writes(json.dumps(reply) + '\n')
-        await self.until(lambda: '5-hour limit 6%' in self.footer(self.channel) and '122k' in self.footer(self.channel))
+        await self.until(lambda: '5-hour limit 94% left' in self.footer(self.channel) and '122k' in self.footer(self.channel))
         self.assertRegex(self.footer(self.channel), r'(?s)Still running in the background.*\n• Wait for the CI · started <t:\d+:R>\n• Review the code · started <t:\d+:R>\n'
-                                                  r'• ⏰ 1 scheduled prompt\n-# 📊 Context 122k of 1M \(12%\) · 5-hour limit 6%, resets <t:\d+:t>$')
+                                                  r'• ⏰ 1 scheduled prompt\n-# 📊 Context 122k of 1M \(12%\) · 5-hour limit 94% left, resets <t:\d+:t>$')
         self.assertFalse(self.discord.buttons(self.discord.messages[self.channel][-1]))  # The terminal alone can stop them.
         self.assertEqual(self.talk.state(), 'working')
         # The report of the first task starts a turn. The task is not running any more.
@@ -2915,6 +2915,69 @@ class Handover(Case):
         await self.leave_joined()
         await self.until(lambda: not self.talk.unhandled)
         self.assertFalse(sum('📊' in text for text in self.discord.texts(self.channel)))  # Nobody keeps it current now.
+
+    async def test_an_open_session_is_linked_again_without_a_message(self):
+        self.enterContext(mock.patch.object(module.sessions.OpenClaude, 'limits', mock.AsyncMock(return_value=[])))
+        self.enterContext(mock.patch.multiple(module, RELINK=.2, LOOK=.2))
+        looking = lambda: self.bot.tasks.append(asyncio.create_task(self.bot.look_loop()))
+        await self.shared_claude()
+        looking()
+        # Nobody wrote in this channel. It only follows the computer.
+        for _ in range(3):
+            await self.bot.look_for_work()
+            await asyncio.sleep(.1)
+        self.assertFalse(self.talk.joined)
+        await self.talk.ensure()
+        await self.until(lambda: self.find(self.channel, 'Joined the open'))
+        joined = lambda: sum('Joined the open' in t for t in self.discord.texts(self.channel))
+        # The terminal is opened again.
+        old = json.loads(self.note.read_text())
+        self.note.write_text(json.dumps(dict(old, ended=time.time())))
+        await self.until(lambda: not self.talk.joined and self.find(self.channel, 'Left the open'), 8)
+        self.note.unlink()
+        pid, start = self.launch(conversation=self.ONE)
+        self.note = self.data / 'conversations' / f'launch-{pid}-{start}.json'
+        self.note.write_text(json.dumps(dict(json.loads(self.note.read_text()), join=True)))
+        self.plugin = self.note.parent / f'questions-{pid}-{start}'
+        module.claude.prepare(self.plugin, True)
+        self.term = ClaudeTerminal(self.data, self.plugin, self.ONE)
+        self.path = self.note.parent / f'deliver-{pid}'
+        await self.until(lambda: self.talk.joined, 8)
+        await self.until(lambda: joined() == 1)
+        self.assertEqual(self.term.prompts, [])
+        # What runs on the computer appears without a message from the phone.
+        self.term.hook('UserPromptSubmit', prompt='typed')
+        self.term.hook('Stop', last_assistant_message='Fine.', background_tasks=[dict(id='b1', status='running', description='Wait for the CI')], session_crons=[])
+        await self.until(lambda: any('Wait for the CI' in t for t in self.discord.texts(self.channel)))
+        # So does a restart of the bot, but not with the setting off.
+        await self.end(self.bot)
+        self.bot = await self.begin()
+        looking()
+        self.talk = self.bot.talks[self.channel]
+        await self.until(lambda: self.talk.joined, 8)
+        await self.leave_joined()
+        for _ in range(3):
+            await self.bot.look_for_work()
+            await asyncio.sleep(.1)
+        self.assertFalse(self.talk.joined)
+        # A takeover is ending this terminal. The bot does not go back into it.
+        self.bot.config['join'] = True
+        async with self.talk.switching:
+            await asyncio.sleep(2)
+            self.assertFalse(self.talk.joined)
+        self.bot.config['join'] = False
+        await asyncio.sleep(.3)
+        await self.leave_joined()
+        self.bot.config['join'] = True
+        # A link that breaks at once is tried less and less often.
+        attempts = []
+        async def refuse():
+            attempts.append(time.monotonic())
+            return False
+        with mock.patch.object(self.talk, 'join', refuse):
+            await asyncio.sleep(2)
+        self.assertTrue(2 <= len(attempts) <= 5, attempts)
+        await self.until(lambda: self.talk.joined, 12)
 
     async def test_note_after_a_rejoin(self):
         """The hooks remember what runs, also while no bot is connected."""
@@ -3065,7 +3128,7 @@ class Handover(Case):
     async def test_usage_numbers(self):
         now = time.time()
         self.assertEqual(text.usage((29257, 1000000), [('5-hour limit', 82.4, now + 60), ('weekly limit', 14, None)]),
-                         f'-# 📊 Context 29k of 1M (3%) · ⚠️ 5-hour limit 82%, resets <t:{int(now+60)}:t> · weekly limit 14%')
+                         f'-# 📊 Context 29k of 1M (3%) · ⚠️ 5-hour limit 17% left, resets <t:{int(now+60)}:t> · weekly limit 86% left')
         self.assertEqual(text.usage((950, None), [('5-hour limit', 82, now - 60)]), '-# 📊 Context 950 tokens')  # It was reset.
         self.assertEqual([text.usage(None, []), text.usage((0, 5), None)], ['', ''])
         self.assertEqual([text.amount(n) for n in (999, 1000, 258400, 999600, 1250000)], ['999', '1k', '258k', '1M', '1.2M'])
@@ -3307,7 +3370,7 @@ class Handover(Case):
         await self.shared_claude()
         for text in ('/clear', ' !ls', 'hello\x1b[201~', 'Exit', ' :q '):
             self.discord.write(self.channel, text)
-        await self.until(lambda: str(self.discord.texts(self.channel)).count('Commands,') == 5)
+        await self.until(lambda: str(self.discord.texts(self.channel)).count('Commands and control characters') == 5)
         self.assertFalse(self.path.exists())
         await self.send('once')
         term = self.term
@@ -6671,6 +6734,16 @@ else:
         self.assertNotIn(card, self.discord.messages[board])
         self.assertIn(channel, self.discord.channels)
 
+    async def test_the_supervisor_starts_although_a_card_fails(self):
+        bot, calls = await self.begin(), []
+
+        async def fail():
+            raise module.DiscordError(403, 50001, 'Missing Access')
+        with mock.patch.object(module.supervisor, 'ensure', lambda *_: calls.append(1)), mock.patch.object(bot, 'poll_workflows', fail):
+            loop = asyncio.ensure_future(bot.workflow_loop())
+            await self.until(lambda: calls)
+            loop.cancel()
+
     async def test_every_question_of_a_workflow_can_be_answered(self):
         bot = await self.begin()
         channel = await self.talk(bot)
@@ -6743,12 +6816,17 @@ else:
         await poll(dict(blocked(3, 'And now?'), question=dict(id='7', revision=3, text='And now?', answerable=True)))
         self.assertEqual(len(notices()), 4)
         # An answered issue that waits for its batch is not reported as paused.
-        for changes in (dict(queued=True, batch=identity), {}):
+        for changes, words in ((dict(queued=True, batch=identity), 'It continues with its batch'), (dict(revised=True, batch=identity), 'Its new brief is saved'), ({}, 'Your answer has arrived')):
             bot.store.state['workflows'][identity]['answered'] = 0 if changes else time.time()
             await poll(dict(base, state='paused', running=False, **changes))
-            self.assertIn('Your answer has arrived', card['embeds'][0]['description'])
+            self.assertIn(words, card['embeds'][0]['description'])
             self.assertEqual([b['label'] for b in self.discord.buttons(card)], ['Cancel'])
         self.assertFalse(any('Paused' in t for t in self.discord.texts(channel)))
+        # The same after a recovery, which leaves it "ready" with a command for the batch.
+        count = len(self.discord.messages[channel])
+        await poll(dict(base, state='ready', running=False, queued=True, batch=identity, nextCommand='cx workflows issues --resume B --authorize'))
+        self.assertIn('It continues with its batch', card['embeds'][0]['description'])
+        self.assertEqual(len(self.discord.messages[channel]), count)
         # A question that does not fit says so.
         await poll(blocked(8, 'Long? ' * 600 + 'The point.'))
         for message in (notices()[-1]['content'], card['embeds'][0]['description']):
@@ -6767,6 +6845,56 @@ else:
         (self.home / 'workflows.json').write_text(json.dumps([other(3600), other(9 * 86400)]))
         await bot.poll_workflows()
         self.assertEqual(sum('Asked in the night' in t for t in self.discord.texts(board)), 1)
+
+    async def test_notices_and_decisions_of_a_queue(self):
+        bot = await self.begin()
+        await bot.recovered.wait()
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        project, queue, identity = str(self.project), str(uuid.uuid4()), str(uuid.uuid4())
+        give = lambda key, words, **values: bot.notice(dict(dict(queue=queue, key=key, project=project, text=words), **values))
+        first = await give('standstill:1', 'Nothing moves. #34 has a *question*.')
+        board = bot.store.state['board']
+        message = next(m for m in self.discord.messages[board] if m['id'] == first['message'])
+        self.assertIn('Queue** demo\n> Nothing moves. \\#34 has a \\*question\\*', message['content'])
+        self.assertFalse(message['flags'] & module.SILENT)
+        # A lost answer does not post it twice, also not after a restart of the bot.
+        self.assertEqual(await give('standstill:1', 'Nothing moves.'), first)
+        self.assertEqual((await give('x', 'y', project='/elsewhere'))['error'], 'The project is not added to Discord')
+        # The card of a workflow asks its question itself. The queue only learns that it arrived.
+        self.assertFalse((await give('q', 'asks', workflow=identity, question='3'))['ok'])
+        item = dict(id=identity, shortId=identity[:8], task='issue-34', state='blocked', running=False, worker='-', elapsedSeconds=65, pr=None, updated=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+                    question=dict(id='3', revision=1, text='Which file?', answerable=True), nextCommand=None)
+        (self.home / 'workflows.json').write_text(json.dumps([item]))
+        await bot.poll_workflows()
+        asked = next(m for m in self.discord.messages[board] if 'Which file?' in m['content'])
+        self.assertEqual((await give('q', 'asks', workflow=identity, question='3'))['message'], asked['id'])
+        reminder = await give('q:1', 'asks: Which file?', workflow=identity, question='3', reminder=True)
+        message = next(m for m in self.discord.messages[board] if m['id'] == reminder['message'])
+        self.assertIn('Still open', message['content'])
+        self.assertEqual([b['custom_id'] for b in self.discord.buttons(message)], [f'flow:answer:{identity}:3'])
+        # A decision goes to the conversation that the owner named, like a message of the owner.
+        record = bot.store.state['channels'][channel]
+        ask = lambda key, conversation=None, **values: bot.queue_decision(dict(dict(key=key, project=project, conversation=conversation or f'claude:{record["id"]}', text='Tabs or spaces?'), **values))
+        self.assertEqual((await ask('d1'))['state'], 'waiting')
+        await self.until(lambda: bot.store.state['decisions']['d1']['state'] == 'answered')
+        self.assertEqual((await ask('d1'))['text'], 'Echo: Tabs or spaces?')
+        self.assertEqual(sum(p['prompt'] == 'Tabs or spaces?' for p in self.lines('prompts')), 1)
+        self.assertTrue(any('🧭 **Queue**' in t for t in self.discord.texts(channel)))
+        for conversation in (f'claude:{uuid.uuid4()}', f'codex:{record["id"]}'):
+            self.assertEqual((await ask('d2', conversation))['state'], 'failed')
+        self.assertEqual((await ask('d3', project='/elsewhere'))['state'], 'failed')
+        # A busy assistant is not interrupted. The next look asks again.
+        self.discord.write(channel, 'slow work')
+        await self.until(lambda: any('sleep 60' in t for t in self.discord.texts(channel)))
+        self.assertEqual((await ask('d4'))['state'], 'waiting')
+        await self.until(lambda: not bot.deciding)
+        self.assertEqual((await ask('d4'))['error'], 'the assistant was busy')
+        self.discord.press(channel, 'stop:' + channel)
+        await self.quiet(bot, channel)
+        await self.until(lambda: not bot.deciding)
+        await ask('d4')
+        await self.until(lambda: bot.store.state['decisions']['d4']['state'] == 'answered')
 
     async def test_many_workflows_leave_the_menu_alone(self):
         self.rows(dict(id=self.ONE, name='Plan'))
@@ -7119,6 +7247,191 @@ class Timers(Case):
         self.assertEqual(clock.following(clock.parse('8:00'), night) - night, 22 * 3600)
 
 
+class Files(Case):
+    """Files in both directions. A stand-in for docker runs the real programs with other folders."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.scratch, self.added, self.inbox = self.home / 'scratch', self.home / 'added', self.home / 'inbox'
+        for folder in (self.scratch, self.added, self.home / 'program'):
+            folder.mkdir()
+        (self.home / 'token').write_text('github-token-value\n')
+        folders = {'/workspace/main': self.project, '/workspace/cx-external': self.added, '/tmp/': f'{self.scratch}/',
+                   '/cx-github-token': self.home / 'token', '/workspace/.claude/discord-files': self.inbox}
+        docker = self.home / 'program' / 'docker'
+        docker.write_text(f'#!{sys.executable} -IS\n' + textwrap.dedent(f"""\
+            import json, os, re, sys
+            assert sys.argv[1:3] == ['exec', '-i'] and sys.argv[3].startswith('cx-') and sys.argv[5:7] == ['-I', '-c']
+            folders = {json.dumps({key: str(value) for key, value in folders.items()})}
+            values = [re.sub('|'.join(map(re.escape, folders)), lambda found: folders[found[0]], value) if not value.startswith({str(self.home)!r}) else value for value in sys.argv[7:]]
+            os.environ['EXAMPLE_API_KEY'] = 'value-from-the-container'
+            os.execv(sys.executable, [sys.executable, '-I', '-c', *values])
+            """))
+        docker.chmod(0o755)
+        self.enterContext(mock.patch.dict(os.environ, PATH=f'{docker.parent}:{os.environ["PATH"]}'))
+        self.enterContext(mock.patch.object(module, 'session_container', return_value='cx-1-1'))
+        self.enterContext(mock.patch.object(module.files, 'INBOX', str(self.inbox)))
+
+    def sent(self, channel):
+        return {name: data for message in self.discord.messages[channel] for name, data in message.get('files', {}).items()}
+
+    async def test_an_assistant_sends_files(self):
+        picture = bytes(range(256)) * 40
+        (self.project / 'out').mkdir()
+        (self.project / 'out' / 'plot.png').write_bytes(picture)
+        (self.scratch / 'my report.txt').write_text('ünï')
+        (self.added / 'data.csv').write_text('a,b\n')
+        bot = await self.begin()
+        for agent in ('claude', 'codex'):
+            channel = await self.talk(bot, f'Files, {agent}:\n[[file: out/plot.png]]\n- `[[file: /tmp/my report.txt]]`\n[[file: /workspace/cx-external/data.csv]]\n[[file: out/plot.png]]', agent=agent)
+            await self.until(lambda: len(self.sent(channel)) == 3)
+            self.assertEqual(self.sent(channel), {'plot.png': picture, 'my_report.txt': 'ünï'.encode(), 'data.csv': b'a,b\n'})
+            reply = self.find(channel, f'Echo: Files, {agent}:')
+            self.assertNotIn('[[file', reply['content'])
+            # The words notify, and the files follow in one silent message.
+            message = next(m for m in self.discord.messages[channel] if m.get('files'))
+            self.assertEqual([bool(m['flags'] & module.SILENT) for m in (reply, message)], [False, True])
+            self.assertNotIn('Not sent', str(self.discord.texts(channel)))
+        lines = [json.loads(line) for line in (self.data / 'discord' / 'audit.jsonl').read_text().splitlines()]
+        self.assertEqual([line['names'] for line in lines if line['action'] == 'files'], [['plot.png', 'my report.txt', 'data.csv']] * 2)
+
+    async def test_only_harmless_files_leave(self):
+        outside = self.home / 'outside.txt'
+        outside.write_text('private')
+        write = lambda name, content: (self.project / name).write_bytes(content)
+        (self.project / 'link.txt').symlink_to(outside)
+        (self.project / 'folder').symlink_to(self.home)
+        (self.project / 'sub').mkdir()
+        os.mkfifo(self.project / 'pipe')
+        os.link(self.home / 'token', self.project / 'linked')
+        write('.env', b'A=1')
+        write('.env.example', b'A=')
+        write('server.key', b'x')
+        write('known.txt', b'xx' + SECRET.encode())
+        write('github.txt', b'\0github-token-value')
+        write('container.bin', b'\0value-from-the-container')
+        write('shaped.md', b'use ghp_' + b'a' * 36)
+        write('latin.log', b'caf\xe9 ghp_' + b'a' * 36)  # One byte that is not UTF-8
+        write('wide.txt', ('use ghp_' + 'a' * 36).encode('utf-16'))
+        write('prod.env', b'A=1')
+        write('empty.txt', b'')
+        write('big.bin', b'x' * 2000)
+        write('ok.txt', b'fine')
+        reasons = {'link.txt': 'outside', 'folder/outside.txt': 'outside', '../outside.txt': 'outside', str(outside): 'outside', 'sub': 'folder', 'pipe': 'cannot be read',
+                   'linked': 'passwords', '.env': 'passwords', 'server.key': 'passwords', 'github.txt': 'password or token',
+                   'container.bin': 'password or token', 'shaped.md': 'password or token', 'latin.log': 'password or token', 'wide.txt': 'password or token', 'prod.env': 'passwords', 'empty.txt': 'empty', 'big.bin': 'at most', 'none.txt': 'not exist'}
+        bot = await self.begin()
+        bot.file_limit = 1000
+        for path, reason in reasons.items():
+            with self.subTest(path=path):
+                with self.assertRaisesRegex(module.files.Refused, reason):
+                    name, data = await module.files.fetch('cx-1-1', path, bot.file_limit)
+                    if not data:
+                        raise module.files.Refused('It is empty.')
+        self.assertEqual(await module.files.fetch('cx-1-1', '.env.example', 1000), ('.env.example', b'A='))
+        # One good file still arrives, and the owner reads why the others do not.
+        channel = await self.talk(bot, 'Mixed\n[[file: ok.txt]]\n[[file: known.txt]]\n[[file: empty.txt]]\n[[file: big.bin]]\n[[file: link.txt]]')
+        note = await self.until(lambda: self.find(channel, 'Not sent'))
+        self.assertEqual(self.sent(channel), {'ok.txt': b'fine'})
+        for words in ('known.txt: It contains a password', 'empty.txt: It is empty', 'big.bin: It has 0.0 MB', 'link.txt: It is outside'):
+            self.assertIn(words, note['content'].replace('\\', ''))
+        self.assertNotIn('private', str(self.discord.texts(channel)))
+        # Too many, too large together, and a refusal of Discord.
+        for number in range(12):
+            write(f'n{number}.txt', b'y' * 400)
+        channel = await self.talk(bot, 'Many\n' + '\n'.join(f'[[file: n{number}.txt]]' for number in range(12)))
+        await self.until(lambda: self.find(channel, '2 more'))
+        self.assertEqual(len(self.sent(channel)), 10)
+        self.assertEqual([len(m['files']) for m in self.discord.messages[channel] if m.get('files')], [2] * 5)
+        channel = await self.talk(bot, 'plain')
+        await self.quiet(bot, channel)
+        talk = bot.talks[channel]
+        self.discord.failures[f'POST /channels/{channel}/messages'] = [413]
+        await talk._send_files(talk.driver, ['ok.txt'], True)
+        self.assertIn('ok.txt: Discord refused it', self.find(channel, 'Not sent')['content'].replace('\\', ''))
+        # A name that is no UTF-8 neither stops the bot nor the reply.
+        os.symlink(os.fsencode(self.project) + b'/bericht-\xfc.txt', self.project / 'bericht.txt')
+        (Path(os.fsdecode(os.fsencode(self.project) + b'/bericht-\xfc.txt'))).write_bytes(b'fine')
+        self.discord.write(channel, 'odd\n[[file: bericht.txt]]')
+        await self.until(lambda: any(name.startswith('bericht-') for name in self.sent(channel)))
+        await self.quiet(bot, channel)
+        # Discord cannot be reached: the files are given up, and the conversation goes on.
+        with mock.patch.object(module, 'PATIENCE', 0):
+            self.discord.failures[f'POST /channels/{channel}/messages'] = [503] * 5
+            await talk._send_files(talk.driver, ['ok.txt'], True)
+        self.assertIn('could not be reached', str(self.discord.texts(channel)))
+        # The session has ended in the meantime.
+        with mock.patch.object(module, 'session_container', return_value=None):
+            await talk._send_files(talk.driver, ['ok.txt'], True)
+        await self.until(lambda: self.find(channel, 'not open any more'))
+        # A larger server takes larger files.
+        for tier, limit in ((1, module.files.SMALL), (3, module.files.LARGE)):
+            await bot.event('GUILD_CREATE', dict(id=GUILD, premium_tier=tier))
+            self.assertEqual(bot.file_limit, limit)
+
+    async def test_long_text_files_reach_an_open_claude_session(self):
+        await Handover.shared_claude(self)
+        self.enterContext(mock.patch.object(module.sessions.OpenClaude, 'limits', mock.AsyncMock(return_value=[])))
+
+        async def give(words, *given):
+            bodies = iter([body for _, body in given])
+            self.bot.download = mock.AsyncMock(side_effect=lambda *_: next(bodies))
+            self.discord.write(self.channel, words, attachments=[dict(filename=name, content_type='text/plain', url='https://cdn.discordapp.com/x', size=len(body)) for name, body in given])
+            await self.until(lambda: self.path.exists() or self.find(self.channel, 'cannot go into') or self.find(self.channel, 'could not save'), 6)
+            for _ in range(6):
+                self.term.tick()
+            prompt = self.term.prompts[-1]
+            self.term.hook('Stop')
+            await self.quiet(self.bot, self.channel)
+            return prompt
+        saved = lambda prompt: [Path(path).read_bytes() for path in re.findall(rf'{re.escape(str(self.inbox))}/\S+', prompt)]
+        # A short one stands in the message, also with Windows line ends.
+        self.assertIn('```\none\ntwo\n```', await give('look', ('a.txt', b'one\r\ntwo')))
+        self.assertFalse(self.inbox.exists())
+        table = b'a\tb\r\n' * 3
+        large = ('zeile ü ' * 60000).encode()
+        self.assertTrue(400000 < len(large) < 512 * 1024 + 80000)
+        prompt = await give('compare', ('table.tsv', table), ('large log.txt', large[:500000]))
+        self.assertTrue(prompt.startswith('compare'))
+        self.assertIn('Attached file "table.tsv": CX saved it as', prompt)
+        self.assertEqual(saved(prompt), [table, large[:500000]])
+        self.assertLess(len(prompt), 800)
+        # Discord turns a long message into a file. It stays the owner's message.
+        long = '/not a command ' + 'word ' * 20000
+        prompt = await give('', ('message.txt', long.encode()))
+        self.assertIn('It is my message to you', prompt)
+        self.assertEqual(saved(prompt), [long.strip().encode()])
+        self.assertEqual(sorted({oct(path.stat().st_mode & 0o777) for path in self.inbox.iterdir()}), ['0o600'])
+        # The terminal closes while the file is being saved. The message is not lost in a dead queue.
+        async def closing(*_, **__):
+            driver.closing = True
+            return 0, f'{self.inbox}/x.txt'.encode()
+        driver = self.talk.driver
+        with mock.patch.object(module.files, 'run', closing), self.assertRaisesRegex(conversation.RpcRefused, 'was closed'):
+            await driver.prompt('look', files=[('t.tsv', 'a\tb')])
+        driver.closing = False
+        self.assertFalse(driver.queue)
+        # Without the copy, nothing is sent.
+        before = len(self.term.prompts)
+        with mock.patch.object(module.files, 'run', mock.AsyncMock(return_value=(1, b''))):
+            self.bot.download = mock.AsyncMock(return_value=table)
+            self.discord.write(self.channel, 'again', attachments=[dict(filename='t.tsv', content_type='text/plain', url='https://cdn.discordapp.com/x', size=9)])
+            await self.until(lambda: self.find(self.channel, 'could not save'))
+        self.assertEqual(len(self.term.prompts), before)
+
+    async def test_file_lines_in_text(self):
+        split, mention = module.files.split, module.files.mention
+        self.assertEqual(split('a\n\n[[file: x y.txt]]\n\nb'), ('a\n\nb', ['x y.txt']))
+        started = time.monotonic()
+        module.redact('eyJabcdefghij-' * 6000)  # Text that looks like the start of a token again and again
+        self.assertLess(time.monotonic() - started, 3)
+        for words in ('see [[file: x]] there', '```\n[[file: x]]\n```', '~~~~\n```\n[[file: x]]\n~~~~', '[[file: ]]', '[[files: x]]'):
+            self.assertEqual(split(words), (words, []))
+        self.assertEqual(split('```\ncode\n```\n**[[file: x]]**'), ('```\ncode\n```', ['x']))
+        self.assertEqual(mention('Here:\n[[file: /workspace/main/a/b.pdf]]'), 'Here:\n📎 b.pdf')
+        self.assertEqual(mention('[[file: a]]'), '📎 a')
+
+
 class SmallPoints(Case):
     async def test_answer_before_the_card(self):
         """The owner reads the question on the computer and types faster than Discord shows it."""
@@ -7343,7 +7656,7 @@ class Commands(Case):
         (program / 'bin').mkdir(parents=True)
         for file in (ROOT / 'bin').glob('cx*discord*.py'):
             (program / 'bin' / file.name).write_bytes(file.read_bytes())
-        for name in ('cx_conversation.py', 'cx_open_session.py', 'cx_workflows.py', 'cx_handoff.py', 'cx_scratch.py', 'cx_agent.py'):
+        for name in ('cx_conversation.py', 'cx_open_session.py', 'cx_workflows.py', 'cx_handoff.py', 'cx_scratch.py', 'cx_supervisor.py', 'cx_agent.py'):
             (program / 'bin' / name).write_bytes((ROOT / 'bin' / name).read_bytes())
         (program / 'bin' / 'cx').write_text(f'#!/bin/sh\nexec {sys.executable} {ROOT}/tests/fixtures/discord-cx.py "$@"\n')
         (program / 'bin' / 'cx').chmod(0o755)

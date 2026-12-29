@@ -633,7 +633,9 @@ This section lists the commands.
 | Command | Effect |
 |---|---|
 | `cx workflows issue NN --authorize` | Implement one issue in the background. `NN` can also be the issue's URL |
-| `cx workflows issues NN NN... --authorize` | Implement 2 to 20 issues, one after another |
+| `cx workflows issues NN NN... --authorize` | Implement up to 100 issues, one after another |
+| `cx workflows supervise NN... --authorize`, `supervise --board REF --authorize` | [Implement issues or a project board and keep them moving](WORKFLOWS.md#keep-a-queue-moving) |
+| `cx workflows supervision-status [QUEUE] [--json]`, `supervision-events QUEUE [--since ID]` | Show supervised queues, or the journal of one |
 | `cx workflows issues --resume ID [--cli CLI] [--account NAME] --authorize` | Continue a batch with its saved CLI and account |
 | `cx workflows list [PROJECT] [--all \| --batch ID] [--json]` | List workflows. Batch IDs accept the first eight characters |
 | `cx workflows watch [ID \| --batch ID] [PROJECT]` | Follow running workflows. Batch IDs accept the first eight characters. `q` exits |
@@ -813,7 +815,7 @@ container. Provider keys, proxy settings and your SSH agent are examples.
 | `CX_DATA_HOME/profiles/codex/NAME/home/config.toml` | Codex settings of one account, such as `model = "YOUR_MODEL"` |
 | `CX_DATA_HOME/profiles/claude/NAME/home/settings.json` | Claude settings of one account |
 | `CX_DATA_HOME/trusted-projects` | [Folders that you trust](WORKSPACES.md#trust-a-project) for Claude, one per line |
-| `PREFIX/share/cx/config/config.toml` | Defaults for every Codex session, with the instructions about the container. Upgrades keep your version |
+| `PREFIX/share/cx/config/config.toml` | Defaults for every Codex session, with the instructions about the container. An upgrade replaces it only if you never changed it |
 | `PROJECT/.codexignore` | [Hidden paths](#hide-specific-project-paths) |
 | `PROJECT/.cx/env` | [Environment store](#environment-stores) of the project |
 | `PROJECT/.cx/workflow.toml` | [Workflow defaults](WORKFLOWS.md#issue-overrides) of the repository |

@@ -19,10 +19,13 @@ const NATIVE_STREAM_LIMIT = 2 * 1024 * 1024;
 // One event can carry the full output of a command or an image.
 const NATIVE_EVENT_LIMIT = 16 * 1024 * 1024;
 const preset = require('./cx-workflow-issue.cjs');
+const boards = require('./cx-workflow-board.cjs');
 const terminal = new Set(['completed', 'cancelled', 'failed', 'blocked', 'needs-recovery']);
 const usage = `Usage: cx-workflow issue NN [--repo OWNER/REPO] [--project DIR] [--dry-run] [--restart] [--approve-sensitive-path PATH] --authorize [--background]
        cx-workflow issues NN NN... [--parallel [--ignore-overlap] [--max N] [--budget TOKENS]] [--dry-run] --authorize [--background [--parent-current | --parent-target FILE]]
        cx-workflow issues --resume ID --authorize [--background]
+       cx-workflow supervise NN...|--board REF [--board-status A,B] [--max-active N] [--exclusive N,N] [--policy FILE|-] [--ask-owner] --authorize [-- BATCH OPTIONS]
+       cx-workflow supervise QUEUE --add NN[,NN...]|--stop | supervision-status [QUEUE] [--json] | supervision-events QUEUE [--since N]
        cx-workflow validate --brief FILE
        cx-workflow start --brief FILE --authorize [--background] [--parent-target FILE | --parent-current]
        cx-workflow parent register ID (--target FILE | --current) --authorize
@@ -2718,11 +2721,13 @@ function refreshBatch(batch, resume = false, scheduling = false) {
     const closure = closureReview(child);
     if (row.outcome==='merged' && !closure) continue;
     const runnable = closure || child.status === 'interrupted' || batchPause(child) || ['ready','waiting'].includes(child.status);
-    // The answer still holds the issue while its lock exists. Each answer counts once.
-    const answered = scheduling && child.batchContinue && batchPause(child) && row.answered !== child.revision &&
+    // An answer or a recovery still holds the issue while its lock exists. Each one counts once.
+    const answered = scheduling && child.batchContinue && row.answered !== child.batchContinue &&
       !fs.existsSync(path.join(location(child.id),'consumer.lock'));
-    if (runnable && (resume || answered)) {
-      if (answered) row.answered = child.revision;
+    // The supervisor does not lift the time limit of a run. Only the owner does.
+    const limited = resume === 'supervised' && child.runLimitPause && !child.batchRevisionPending;
+    if (runnable && !limited && (resume || answered)) {
+      if (answered) row.answered = child.batchContinue;
       row.outcome = 'pending';
       delete row.finished;
       delete row.reportKey;
@@ -2755,6 +2760,11 @@ function refreshBatch(batch, resume = false, scheduling = false) {
     batch.status = 'running';
   }
   return changed;
+}
+
+function atUsageLimit(id) {
+  // The limits of both CLIs are windows of at most five hours, or a week. After six hours, a new issue tests it.
+  try { const {kind, at} = read(id).escalation || {}; return kind === 'usage-limit' && Date.now() - Date.parse(at) < 6*3600000; } catch { return false; }
 }
 
 function persistBatch(batch) {
@@ -2837,15 +2847,16 @@ function measuredTokens(batch) {
   return total;
 }
 
-async function dispatchSequential(batch, saveBatch, stopping) {
+async function dispatchSequential(batch, saveBatch, stopping, more) {
   batch.status = 'running';
   saveBatch(batch);
   // Each issue gets one turn. An earlier one gets another after its answer.
   const tried = new Set();
-  const open = row => row.outcome === 'pending' ||
+  const open = row => row.outcome === 'pending' && !row.parked && !row.dependencies.some(n => batch.plan.find(other => other.issue === n).outcome === 'announcing') ||
     (!tried.has(row) && ['running', 'needs-recovery', 'interrupted'].includes(row.outcome));
-  for (let row; (row = batch.plan.find(open));) {
+  for (let row; (row = batch.plan.find(open)) || await more?.();) {
     if (stopping()) return;
+    if (!row) continue;  // The board had new cards.
     tried.add(row);
     delete row.finished;
     const unmet = row.dependencies.filter(n => batch.plan.find(other => other.issue === n).outcome !== 'merged');
@@ -2867,6 +2878,188 @@ async function dispatchSequential(batch, saveBatch, stopping) {
   batch.status = 'finished';
   batch.finished = new Date().toISOString();
   saveBatch(batch);
+}
+
+// Where new issues of a running batch come from: a project board, or a request of the
+// owner. Only the holder of the batch lock runs this, one step at a time.
+function batchSource(batch, dir, {backend, saveBatch, note, wake, stopping = () => false, execute:command = execute, now = Date.now}) {
+  const {repository} = batch.github;
+  const gh = (argv, options) => command(['env','GH_PROMPT_DISABLED=1','GH_HOST=github.com',...argv],
+    {...options, workflowId:undefined, cwd:batch.brief.repository});
+  let running = null, closed = false, next = 0, last = null, comment = 0;
+  const stop = () => closed || stopping();
+  const known = number => batch.plan.some(row => row.issue === number);
+  // One unsuitable issue must not keep the others out. It is looked at again after an hour.
+  const refuse = (number, reason) => {
+    const known = batch.refused?.[number]?.reason;
+    (batch.refused ||= {})[number] = {reason, at:now()};
+    saveBatch(batch);
+    if (known !== reason) note('issue-refused', {issue:number, reason});
+  };
+  const due = number => !known(number) && !(batch.refused?.[number] && now() - batch.refused[number].at < 3600000);
+  // The comment only informs. A failure with one issue must not stop the board or the others.
+  const announce = async () => {
+    let ready = 0;
+    for (const row of batch.plan.filter(row => row.outcome === 'announcing')) {
+      if (stop() || now() < comment) break;
+      try {
+        await backend.postDispatchPlan(batch, row.issue, preset.batchComment(batch, row));
+        delete row.error;
+      } catch (error) {
+        const reason = redact(error.message).slice(0,240);
+        note('announcement-failed', {issue:row.issue, reason});
+        if (batch.github.intent) {
+          // GitHub may have it. Nothing else can be written before that is known, so ask again later.
+          row.error = 'GitHub has not confirmed a comment yet: ' + reason;
+          row.tries = (row.tries || 0) + 1;
+          comment = now() + Math.min(5000 * 2 ** row.tries, 300000);
+          if (row.tries < 6 || !error.unconfirmed) { saveBatch(batch); break; }
+          // GitHub answers and still does not have it, after minutes. It is not written again, and the issue starts without it.
+          batch.github.writes.push({...batch.github.intent, outcome:'unknown'});
+          batch.github.intent = null;
+          delete row.error;
+          comment = 0;
+        }
+        // Refused for good. If something is wrong with the issue, its start says so.
+      }
+      delete row.tries;
+      row.outcome = 'pending';
+      saveBatch(batch);
+      ready++;
+    }
+    return ready;
+  };
+  const add = async numbers => {
+    const items = [], cache = new Map();
+    for (const number of numbers.filter(due)) {
+      if (stop()) return 0;
+      if (batch.plan.length + items.length >= 500) { refuse(number, 'The queue is full. It takes 500 issues'); continue; }
+      try { items.push(await preset.discoverIssue([String(number), ...batch.shared], true, undefined, undefined, cache)); }
+      catch (error) { refuse(number, redact(error.message).slice(0,240)); }
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    if (!items.length || stop()) return 0;
+    const rows = preset.dispatchPlan(items, batch.ignoreOverlap, batch.exclusive, batch.plan, refuse);
+    if (!rows.length) return 0;
+    for (const row of rows) {
+      row.outcome = 'announcing';
+      if (batch.asked?.includes(row.issue)) row.asked = true;
+      delete batch.refused?.[row.issue];
+    }
+    batch.plan.push(...rows);
+    saveBatch(batch);
+    note('issues-added', {issues:rows.map(row => row.issue)});
+    return announce();
+  };
+  // Requests of the owner. The numbers stay in the batch until each issue has joined.
+  const requests = () => {
+    for (const name of fs.readdirSync(dir).filter(name => /^add-[a-f0-9-]{36}\.json$/.test(name))) {
+      const file = path.join(dir,name);
+      let request = {};
+      try { request = JSON.parse(fs.readFileSync(file,'utf8')); } catch { note('request-unreadable', {name}); }
+      const numbers = (Array.isArray(request?.issues) ? request.issues : []).filter(number => Number.isSafeInteger(number) && number > 0).slice(0,100);
+      if (request?.supervised === false) delete batch.supervised;
+      if (batch.board && Array.isArray(request?.without)) {
+        batch.board.without = request.without.filter(Number.isSafeInteger).slice(0,500);
+        next = 0;  // Cards that another queue has given up can join now.
+      }
+      for (const number of numbers) if (!known(number)) delete batch.refused?.[number];  // Asked again, so look at once.
+      batch.asked = [...new Set([...(batch.asked || []), ...numbers])].filter(number => !known(number)).slice(-500);
+      saveBatch(batch);
+      fs.unlinkSync(file);
+    }
+  };
+  const stages = () => {
+    const found = new Map();
+    for (const row of batch.plan) {
+      let status = null;
+      if (row.outcome === 'running') try { status = JSON.parse(fs.readFileSync(path.join(location(row.workflowId),'state.json'),'utf8')).status; } catch { continue; }
+      // Without a merge, the pull request is still open for the owner.
+      const stage = row.outcome === 'running' ? (status === 'waiting' ? 'review' : 'working') :
+        row.outcome === 'completed' && row.stopAt && row.stopAt !== 'merge' ? 'review' : ['merged','completed'].includes(row.outcome) ? 'done' : ['blocked','needs-recovery','failed'].includes(row.outcome) ? 'blocked' : null;
+      if (stage) found.set(row.issue, stage);
+    }
+    return found;
+  };
+  // The owner can move cards too. A waiting issue can be parked, and finished work is not done twice.
+  const follow = board => {
+    let freed = 0;
+    for (const row of batch.plan) {
+      const card = board.cards.get(row.issue);
+      if (row.outcome === 'pending' && !row.workflowId) {
+        // What the owner asked for by number is only parked if they move its card afterwards.
+        if (card && row.asked && row.column === undefined) { row.column = card.column; saveBatch(batch); }
+        const parked = !!card && !boards.eligible(card, batch.board.columns) && !(row.asked && card.open && card.column === row.column);
+        if (parked === !!row.parked) continue;
+        if (parked) row.parked = true; else { delete row.parked; freed++; }
+        note(parked ? 'issue-parked' : 'issue-freed', {issue:row.issue, column:card?.column});
+        saveBatch(batch);
+      } else if (['merged','completed'].includes(row.outcome)) {
+        const again = card && batch.board.moved?.[row.issue] === 'done' && boards.eligible(card, batch.board.columns);
+        if (again) refuse(row.issue, 'It was finished already. Open a new issue for more work');
+        else if (batch.refused?.[row.issue]) { delete batch.refused[row.issue]; saveBatch(batch); }
+      }
+    }
+    return freed;
+  };
+  const look = async full => {
+    const stage = stages(), mark = boards.stageDigest(stage);
+    if (now() < next && (batch.board.failed || !full && mark === last)) return 0;
+    let added = 0, moving = false;
+    try {
+      const board = await boards.readBoard(gh, boards.parseBoard(batch.board.ref, repository), repository);
+      added += follow(board);
+      added += await add(boards.wanted(board, batch.board.columns).filter(number => !batch.board.without?.includes(number)));
+      batch.board.key = board.key;
+      moving = true;
+      // Each stage moves a card once. Afterwards it stays where the owner puts it.
+      const moved = batch.board.moved ||= {};
+      const changed = new Map([...stage].filter(([number, value]) => board.cards.has(number) && moved[number] !== value));
+      if (changed.size && !stop()) {
+        const cards = await boards.moveCards(gh, board, changed);
+        for (const [number, value] of changed) if (boards.columnFor(board, value)) moved[number] = value;
+        if (cards.length) note('cards-moved', {cards});
+        saveBatch(batch);
+      }
+      last = mark;
+      next = now() + 300000;
+      if (batch.board.failed || batch.board.title !== board.title) {
+        batch.board.title = board.title;
+        delete batch.board.error;
+        delete batch.board.failed;
+        saveBatch(batch);
+      }
+    } catch (error) {
+      // The work goes on without the board. One failure can pass, and the owner hears about the second.
+      const reason = (moving ? 'CX cannot move cards. ' : '') + redact(error.message).slice(0,240);
+      batch.board.failed = (batch.board.failed || 0) + 1;
+      next = now() + (batch.board.failed > 1 ? 300000 : 60000);
+      if ((batch.board.failed > 1 || error.scope) && batch.board.error !== reason) { batch.board.error = reason; note('board-error', {reason}); }
+      saveBatch(batch);
+    }
+    return added;
+  };
+  const step = async full => {
+    let added = await announce();
+    requests();
+    if (batch.asked?.some(due)) added += await add(batch.asked);
+    if (batch.board && !stop()) added += await look(full);
+    if (added) wake();
+    return added > 0;
+  };
+  // Calls that overlap share the running step. The last look before the end is a new one.
+  const source = async (full = false) => {
+    if (running) {
+      if (!full) return false;
+      await running.catch(() => {});
+    }
+    if (stop()) return false;
+    running = step(full);
+    try { return await running; } finally { running = null; }
+  };
+  // Before the lock is released. A later step would write over the next owner of the batch.
+  source.close = async () => { closed = true; await running?.catch(() => {}); };
+  return source;
 }
 
 // Display ancestry only. Delivery registration is independent of this ID.
@@ -2896,13 +3089,15 @@ function batchHandoff(dir, action) {
 
 async function issueBatch(args, restart) {
   if (process.env.CX_WORKFLOW_ID) throw Error('Nested workflows are not supported');
-  let batch, background, parentTarget, parentCurrent, answeredOnly = false;
+  let batch, background, parentTarget, parentCurrent, answeredOnly = false, supervised = false;
   if (args[0] === '--resume') {
     background = args.includes('--background');
     if (background) args.splice(args.indexOf('--background'), 1);
     // After an answer, only the answered issues go on. The others keep their state.
     answeredOnly = args.includes('--answered');
     if (answeredOnly) args.splice(args.indexOf('--answered'), 1);
+    supervised = args.includes('--supervised');
+    if (supervised) args.splice(args.indexOf('--supervised'), 1);
     if (args.length !== 3 || args[2] !== '--authorize') throw Error('Use --resume ID --authorize');
     location(args[1]); // Validate before constructing any storage paths.
   } else {
@@ -2914,16 +3109,39 @@ async function issueBatch(args, restart) {
     delete options.parentTarget;
     if (redact(JSON.stringify(options)) !== JSON.stringify(options)) throw Error('Sensitive batch options');
     const items = [];
-    for (const n of options.issues) items.push(await preset.discoverIssue([String(n), ...options.shared], true));
+    const listed = new Set(options.issues);
+    if (options.board) {
+      const project = path.resolve((options.shared.find(arg => arg.startsWith('--project=')) || '--project=.').slice(10));
+      const {repository} = githubTransport(args => git(project,args),undefined,true);
+      const board = await boards.readBoard((argv, given) => execute(['env','GH_PROMPT_DISABLED=1','GH_HOST=github.com',...argv],
+        {...given, workflowId:undefined, cwd:project}), boards.parseBoard(options.board.ref,repository), repository);
+      Object.assign(options.board, {title:board.title, key:board.key}, boards.overview(board,options.board.columns));
+      options.issues = [...options.issues, ...boards.wanted(board,options.board.columns).filter(n => !listed.has(n) && !options.board.without?.includes(n))].slice(0,100);
+      if (!options.issues.length) throw Error('The board '+JSON.stringify(board.title)+' has no open issue of '+repository+' to work on. '+
+        (Object.keys(options.board.left).length ? 'Open cards are in '+Object.entries(options.board.left).map(([name,numbers]) => name+' ('+numbers.length+')').join(', ')+'. Use --board-status to take them' : 'Its columns have no open cards'));
+    }
+    const cache = new Map();
+    for (const [index, n] of options.issues.entries()) {
+      console.error('Reading issue '+(index+1)+' of '+options.issues.length);
+      try { items.push(await preset.discoverIssue([String(n), ...options.shared], true, undefined, undefined, cache)); }
+      catch (error) {
+        if (listed.has(n)) throw error;
+        (options.refused ||= {})[n] = {reason:redact(error.message).slice(0,240), at:Date.now()};
+      }
+    }
+    if (!items.length) throw Error('CX cannot work on any issue of the board: '+Object.values(options.refused)[0].reason);
     const {plan, invocation, base} = items[0];
     if (items.some(item => item.plan.platform !== plan.platform)) throw Error('Mixed batch platforms');
     if (invocation.owner.dryRun === true) options.dryRun = true;
     options.shared = options.shared.filter(arg => !arg.startsWith('--project='));
     options.shared.push('--project=' + fs.realpathSync(invocation.project));
     options.max = options.parallel ? options.max ?? plan.maxParallel ?? 2 : 1;
+    const rows = preset.dispatchPlan(items, options.ignoreOverlap, options.exclusive, [], options.board && ((number, reason) => { (options.refused ||= {})[number] = {reason, at:Date.now()}; }));
+    if (!rows.length) throw Error('The issues of the board wait for each other');
+    if (options.board) for (const row of rows) if (listed.has(row.issue)) row.asked = true;
     batch = {...options, id: randomUUID(), revision: 1, authorizedAt: new Date().toISOString(),
       identity: captureIdentity(plan.platform), brief: {platform: plan.platform, repository: fs.realpathSync(invocation.project)},
-      startingSession: startingSession(plan.platform), base, plan: preset.dispatchPlan(items, options.ignoreOverlap), status: 'posting',
+      startingSession: startingSession(plan.platform), base, plan: rows, status: 'posting',
       github: {repository: plan.github.repository, intent: null, writes: []}};
   }
   const id = batch?.id || args[1];
@@ -2949,11 +3167,13 @@ async function issueBatch(args, restart) {
       }
     }
     batch.service = process.env.CX_BATCH_SERVICE;
+    if (supervised) batch.supervised = true;
+    else if (args[0] === '--resume' && !answeredOnly && !restart) delete batch.supervised;
     const relative = path.relative(batch.brief.repository, fs.realpathSync(root()));
     if (!relative || !relative.startsWith('../')) throw Error('Workflow storage must be outside the project');
     const saveBatch = persistBatch;
     if (args[0] === '--resume' && !restart && !batch.dryRun &&
-        !['posting','cancelled'].includes(batch.status)) refreshBatch(batch, !answeredOnly, answeredOnly);
+        !['posting','cancelled'].includes(batch.status)) refreshBatch(batch, !answeredOnly && (supervised ? 'supervised' : true), answeredOnly);
     saveBatch(batch);
     owned = true;
     if (parentCurrent || parentTarget) {
@@ -3031,7 +3251,7 @@ async function issueBatch(args, restart) {
       lock = null;
       const log = fs.openSync(path.join(dir, 'consumer.log'), 'a', 0o600);
       try {
-        const child = spawn(process.execPath, [__filename, 'issues', '--resume', id, '--authorize', ...(answeredOnly ? ['--answered'] : [])],
+        const child = spawn(process.execPath, [__filename, 'issues', '--resume', id, '--authorize', ...(answeredOnly ? ['--answered'] : []), ...(supervised ? ['--supervised'] : [])],
           {detached:true, stdio:['ignore', log, log]});
         child.unref();
       } finally { fs.closeSync(log); }
@@ -3049,25 +3269,49 @@ async function issueBatch(args, restart) {
       batch.status = 'cancelled';
       saveBatch(batch);
     }
+    let wake = () => {};
+    let stopping = false;
+    const cancelled = () => stopping || fs.existsSync(cancellation);
+    const source = batchSource(batch, dir, {backend, saveBatch, stopping:cancelled, wake:() => wake(), note:(kind, data) => fs.appendFileSync(path.join(dir,'events.jsonl'),
+      JSON.stringify({at:new Date().toISOString(), kind, ...data})+'\n', {mode:0o600})});
+    if (batch.status === 'finished' && !batch.dryRun && (await source(true) || batch.plan.some(row => row.outcome === 'announcing' || row.outcome === 'pending' && !row.parked))) {
+      delete batch.finished;
+      batch.status = 'running';
+      saveBatch(batch);
+    }
+    if (batch.status === 'posting' && batch.supervised && !batch.dryRun) {
+      // In a queue that nobody watches, one comment must not stop the others. The source writes them one by one.
+      for (const row of batch.plan) if (row.outcome === 'pending' && !row.workflowId) row.outcome = 'announcing';
+      batch.status = 'planned';
+      saveBatch(batch);
+    }
     if (batch.status === 'posting') {
-      for (const row of batch.plan) await backend.postDispatchPlan(batch, row.issue, preset.batchComment(batch, row));
+      for (const row of batch.plan) {
+        await backend.postDispatchPlan(batch, row.issue, preset.batchComment(batch, row));
+      }
       batch.status = 'planned';
       saveBatch(batch);
     }
     if (!batch.dryRun && !['finished','cancelled'].includes(batch.status)) {
       // The child runner handles shutdown itself. Stop the outer loop too.
-      let stopping = false;
       const interrupt = () => { stopping = true; };
-      const cancelled = () => stopping || fs.existsSync(cancellation);
       process.on('SIGTERM', interrupt);
       process.on('SIGINT', interrupt);
-      let wake = () => {};
       const refresh = () => {
         if (!refreshBatch(batch, false, true)) return;
         saveBatch(batch);
         wake();
       };
       const controls = setInterval(refresh, 1000);
+      const looks = setInterval(() => source().catch(error => console.error('Batch source: '+redact(error.message))), 5000);
+      const limited = () => batch.plan.some(row => row.outcome === 'needs-recovery' && row.workflowId && atUsageLimit(row.workflowId));
+      const more = async () => {
+        if (await source(true)) return true;
+        // A comment that GitHub has not confirmed yet holds back its issue. Wait for it instead of ending.
+        if (cancelled() || !batch.plan.some(row => row.outcome === 'announcing')) return false;
+        await new Promise(resolve => setTimeout(resolve, 5000));
+        return true;
+      };
       try {
         if (batch.parallel) {
           const requestMerge = mergeScheduler(batch, cancelled);
@@ -3076,18 +3320,20 @@ async function issueBatch(args, restart) {
             save: saveBatch, stopping: cancelled, tokens: () => measuredTokens(batch),
             launch: row => dispatchChild(batch, row, saveBatch, cancelled, requestMerge),
             overloaded: () => os.loadavg()[0] >= os.cpus().length,
-            admitted: () => new Promise(resolve => { wake = () => resolve({}); }),
+            admitted: () => new Promise(resolve => { wake = () => resolve({}); }), limited, more,
             wait: () => new Promise(resolve => setTimeout(resolve, 2000))
           });
-        } else await dispatchSequential(batch, saveBatch, cancelled);
+        } else await dispatchSequential(batch, saveBatch, cancelled, more);
         if (fs.existsSync(cancellation)) {
           batch.status = 'cancelled';
-          for (const row of batch.plan) if (!row.workflowId && row.outcome === 'pending') row.outcome = 'cancelled';
+          for (const row of batch.plan) if (!row.workflowId && ['pending','announcing'].includes(row.outcome)) row.outcome = 'cancelled';
           saveBatch(batch);
         }
       }
       finally {
         clearInterval(controls);
+        clearInterval(looks);
+        await source.close();
         process.removeListener('SIGTERM', interrupt);
         process.removeListener('SIGINT', interrupt);
       }
@@ -3180,6 +3426,24 @@ async function main(args, dispatch, stoppedBatch) {
     } finally { if (lock !== null) fs.closeSync(lock); }
   }
   if (args[0] === 'issues') return issueBatch(args.slice(1));
+  if (['supervise','supervision-status','supervision-events'].includes(args[0])) {
+    if (process.env.CX_WORKFLOW_ID) throw Error('Workflow workers cannot authorize owner controls');
+    const [op,...given] = args;
+    if (given.includes('--help')) return console.log(usage);
+    let policy;
+    const at = given.indexOf('--policy'), owner = given.indexOf('--ask-owner');
+    if (at >= 0) {
+      if (!given[at+1]) throw Error('Provide --policy FILE');
+      policy = fs.readFileSync(given[at+1] === '-' ? 0 : given[at+1],'utf8');
+      given.splice(at,2);
+    }
+    // In a session, the owner asked for work without further input. An assistant decides ordinary questions,
+    // unless the policy says something else.
+    if (owner >= 0) given.splice(given.indexOf('--ask-owner'),1);
+    else if (op === 'supervise' && !given.some(arg => ['--stop','--add'].includes(arg))) given.unshift('--decide');
+    process.stdout.write(await workflowSessions.supervision(op,given,policy));
+    return;
+  }
   const originalArgs = args;
   const [command,id,...rest] = args;
   if(process.env.CX_WORKFLOW_ID&&['run','revise','revision-ui','resume','recover','leftovers','parent'].includes(command))throw Error('Workflow workers cannot authorize owner controls');
@@ -3506,7 +3770,7 @@ async function main(args, dispatch, stoppedBatch) {
         if(state.status!=='blocked'||state.revision!==expected||state.question?.number!==number)throw Error('This question is no longer open');
       }
       const brief=revisionBrief(state,candidate);reviseState(state,brief);
-      if(rest.includes('--continue')&&state.batchId&&state.status==='paused'){state.batchContinue=true;save(state);}
+      if(rest.includes('--continue')&&state.batchId&&state.status==='paused'){state.batchContinue=randomUUID();save(state);}
       console.log(stdin?JSON.stringify({id,revision:state.revision,status:state.status,...(state.batchContinue&&{continues:true})}):JSON.stringify(state,null,2));return;
     }finally{lease.release();}
   }
@@ -3640,7 +3904,7 @@ async function main(args, dispatch, stoppedBatch) {
         state.corrections--;
       if(state.active?.events)state.pending.unshift(...state.active.events);
       delete state.sessionContainer;
-      state.consumer=null;state.active=null;state.status=state.cancelRequested?'cancelled':state.requestedControl==='pause'?'paused':mergePending?'waiting':'ready';state.next=reserved?'implement':'review';if(!reserved)state.dispatch=null;state.accepted=null;const previousError=state.error||null;delete state.escalation;delete state.nativeDenial;state.error=null;journal(state,'explicit-recovery',{previousError});finishOwnership(state);save(state);if(state.status!=='needs-recovery')workflowSessions.acknowledgeRestart(state);return;
+      state.consumer=null;state.active=null;state.status=state.cancelRequested?'cancelled':state.requestedControl==='pause'?'paused':mergePending?'waiting':'ready';state.next=reserved?'implement':'review';if(!reserved)state.dispatch=null;state.accepted=null;const previousError=state.error||null;delete state.escalation;delete state.nativeDenial;state.error=null;journal(state,'explicit-recovery',{previousError});finishOwnership(state);if(rest.includes('--continue')&&state.batchId&&['ready','waiting'].includes(state.status))state.batchContinue=randomUUID();save(state);if(state.status!=='needs-recovery')workflowSessions.acknowledgeRestart(state);return;
     } finally {lease?.release();fs.unlinkSync(recoveryLock);}
   }
   if(command==='resume') {
@@ -3683,5 +3947,5 @@ async function main(args, dispatch, stoppedBatch) {
   }
   throw Error('Unknown workflow command');
 }
-module.exports={save,prepareIssue,leftovers,workflowHeads,refreshBatch,dispatchSequential,sanitizeFeedback,runCheck,recordBashDenial,explainBlockedReview,answerJson,trackWait,batchContext,catchUp,withMergeLease,mergeScheduler,failedRequired,reviewRecord,reviewIssue,nativeOutput,cleanupSuccess,withShutdownGuard,redact,shortTemp,actionTiming,checkTiming,nativeFailure,environState,stopLeftovers,batchArguments,captureIdentity,validateBrief,prompt,accept,enqueue,native,capabilities,execute,groupAlive,run,main,revisionUI,briefDigest};
+module.exports={batchSource,save,prepareIssue,leftovers,workflowHeads,refreshBatch,dispatchSequential,sanitizeFeedback,runCheck,recordBashDenial,explainBlockedReview,answerJson,trackWait,batchContext,catchUp,withMergeLease,mergeScheduler,failedRequired,reviewRecord,reviewIssue,nativeOutput,cleanupSuccess,withShutdownGuard,redact,shortTemp,actionTiming,checkTiming,nativeFailure,environState,stopLeftovers,batchArguments,captureIdentity,validateBrief,prompt,accept,enqueue,native,capabilities,execute,groupAlive,run,main,revisionUI,briefDigest};
 if(require.main===module)main(process.argv.slice(2)).catch(error=>{console.error('cx-workflow: '+(process.argv[2]==='revision-ui'?'Sessions revision unavailable; inspect/reconcile before a fresh preview':redact(error.message)));process.exitCode=1;});

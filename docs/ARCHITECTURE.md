@@ -369,11 +369,16 @@ bundle wholesale; its private `data/` can contain tokens and project data.
 The optional bot is a host service written with the Python standard library.
 `bin/cx-discord.py` holds the commands and the service, `cx_discord_net.py` the
 gateway and REST client, `cx_discord_bot.py` the channels and cards,
-`cx_discord_text.py` the formatting, `cx_discord_timer.py` the times of timers and
+`cx_discord_text.py` the formatting, `cx_discord_files.py` the files, `cx_discord_timer.py` the times of timers and
 `cx_conversation.py` the assistants. The
 service makes outgoing connections only. A private Unix socket in
 `data/discord/` accepts `status`, `stop`, `reload`, `idle` and `release` from the same
 user. The token stays in the memory of the service and is never passed on.
+
+**Supervisor.** `bin/cx_supervisor.py` is a separate host process, so that it works without
+the bot. It reads the saved states through `cx workflows list` and acts only through `cx`
+commands, with the policy that the owner saved. The bot takes `notice` and `decide` on its
+socket, posts each notice once and returns the ID of the message as the receipt.
 
 **Timers.** `/timer` stores a text and a time under the conversation ID in the bot's
 private state. A due timer enters the same queue as a message of the owner, so it has no

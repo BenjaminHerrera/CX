@@ -240,6 +240,16 @@ class RpcRefused(DriverError):
     """A definite error response, distinct from a lost connection or timeout."""
 
 
+def session_container(pid, started):
+    """The running container of a launcher process, or None."""
+    try:
+        names = subprocess.check_output(['docker', 'ps', '--format', '{{.Names}}'], stderr=subprocess.DEVNULL, timeout=5)
+        return next((name for name in names.decode().split() if re.fullmatch(rf'cx-\d+-{int(pid)}', name)
+                     and abs(int(name.split('-')[1]) - started) < 120), None)
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError):
+        return None
+
+
 def local_workflows(pid, started):
     """Return local tasks, or None when the session could not be checked."""
     try:
@@ -1137,7 +1147,7 @@ SECRET = re.compile('|'.join((
     r'\bsk-[A-Za-z0-9_-]{20,}', r'\bxox[abeoprs]-[A-Za-z0-9-]{10,}', r'\b(?:AKIA|ASIA)[A-Z0-9]{16}\b', r'\bAIza[A-Za-z0-9_-]{30,}',
     r'\bhf_[A-Za-z0-9]{20,}\b', r'\bnpm_[A-Za-z0-9]{30,}\b',
     r'\b[MNO][A-Za-z0-9_-]{22,27}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}',
-    r'\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}')))
+    r'\beyJ[A-Za-z0-9_-]{10,2000}\.eyJ[A-Za-z0-9_-]{10,8000}\.[A-Za-z0-9_-]{10,}')))
 
 
 def redact(text, known=()):

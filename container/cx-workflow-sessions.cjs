@@ -286,6 +286,20 @@ module.exports.handoff = function handoff(id) {
     socket.on('error',reject);socket.on('end',()=>{try{const response=JSON.parse(data);if(response.error)reject(Object.assign(Error(String(response.error).slice(0,240)),{hostReplied:true}));else resolve(response);}catch(error){reject(error);}});
   });
 };
+// A queue belongs to the host, so that it outlives this session. The host fixes its project and account.
+module.exports.supervision = function supervision(op, args, policy) {
+  const address=process.env.CX_WORKFLOW_HOST_SOCKET;
+  if(!address)throw Error('A session can only start a queue if CX started it on your computer. Use cx workflows '+op+' there');
+  return new Promise((resolve,reject)=>{
+    const socket=require('node:net').createConnection(address);let data='';
+    socket.setTimeout(1220000,()=>socket.destroy(Error('No answer from the computer. Look at cx-workflow supervision-status before you try again')));
+    socket.on('connect',()=>socket.end(JSON.stringify({op,arguments:args,policy})+'\n'));
+    socket.on('data',chunk=>{data+=chunk;if(data.length>4*1024*1024)socket.destroy(Error('The answer is too long'));});
+    socket.on('error',reject);
+    socket.on('end',()=>{try{const response=JSON.parse(data);if(response.error)reject(Error(String(response.error).slice(0,1000)));else resolve(String(response.output));}
+      catch{reject(Error('This session was started by an older CX version. Open it again, or use cx workflows '+op+' on your computer'));}});
+  });
+};
 // Call only after cancellation/recovery proved this workflow's native groups stopped.
 module.exports.reconcileStarts = function({root,workflowId}) {
   const lock=gate(root);

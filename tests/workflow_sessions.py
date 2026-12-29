@@ -17,6 +17,7 @@ from unittest.mock import patch
 from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
+os.environ.pop('INVOCATION_ID', None)  # Set under systemd, also on GitHub. Long work then gets a group of its own.
 sys.path.insert(0, str(ROOT/'bin'))
 from cx_workflows import grouped, read_projections, native_owned, read_all_projections, elapsed_seconds, workflow_summary
 spec = importlib.util.spec_from_file_location('host', ROOT/'bin/cx-workflow-host.py')
@@ -1447,6 +1448,80 @@ class RevisionHostTests(unittest.TestCase):
         queued = workflow_summary(dict(state, status='paused', batchId=C, batchContinue=True), 'demo')
         self.assertEqual((queued['state'], queued['queued'], queued['batch']), ('paused', True, C))
         self.assertNotIn('queued', workflow_summary(dict(state, status='paused'), 'demo'))
+
+    def test_a_session_starts_a_queue_of_its_own_project(self):
+        arguments = ['docker', 'run', '--mount', 'type=bind,src=/somewhere,dst=/workspace/main/x', '--mount', 'type=bind,src=/projects/my app,dst=/workspace/main', '--env', 'CX_AGENT=claude', '--env', 'CX_ACCOUNT=smoke']
+        for name in ('CX_AGENT', 'CX_ACCOUNT', 'CX_DATA_HOME'):  # A conversation that the bot starts has none of them here.
+            os.environ.pop(name, None)
+        calls = []
+
+        def run(command, **options):
+            policy = command[command.index('--policy') + 1] if '--policy' in command else None
+            calls.append((command[1:], policy and (Path(policy).read_text(), Path(policy).stat().st_mode & 0o777)))
+            return SimpleNamespace(returncode=code, stdout='{"id":"x"}\n', stderr='cx: The board has no open issue\n')
+        ask = lambda op, *given, **values: host.supervision_request(arguments, dict(op=op, arguments=list(given), **values))
+        code = 0
+        with patch.object(host.subprocess, 'run', side_effect=run):
+            self.assertEqual(ask('supervise', '--decide', '--board', 'https://github.com/users/me/projects/4', '#7', '--max-active', '2', '--authorize', '--', '--max-rounds', '20', policy='guidance = "x"'), dict(output='{"id":"x"}\n'))
+            command, policy = calls.pop()
+            self.assertEqual(command[:12], ['workflows', 'supervise', '--decide', '--board', 'https://github.com/users/me/projects/4', '#7', '--max-active', '2', '--authorize', '--project', '/projects/my app', '--from-session'])
+            self.assertEqual((command[13:16], command[-3:], policy), (['claude', '--account', 'smoke'], ['--', '--max-rounds', '20'], ('guidance = "x"', 0o600)))
+            with self.assertRaisesRegex(ValueError, 'account of this session are unknown'):
+                host.supervision_request(arguments[:6], dict(op='supervise', arguments=['7', '--authorize']))
+            ask('supervision-status', A, '--json')
+            self.assertEqual(calls.pop()[0], ['workflows', 'supervision-status', A, '--json', '--of-project', '/projects/my app'])
+            ask('supervise', A, '--stop')
+            self.assertEqual(calls.pop()[0], ['workflows', 'supervise', A, '--stop', '--project', '/projects/my app', '--from-session'])
+            # Workers read what strangers write in issues. They cannot start or stop a queue on the computer.
+            for changed, environment in ((arguments + ['image', '--cx-workflow-control'], {}), (arguments, dict(CX_HOST_BATCH_INSTANCE='a'*32))):
+                with patch.dict(os.environ, environment), self.assertRaisesRegex(ValueError, 'cannot authorize owner controls'):
+                    host.supervision_request(changed, dict(op='supervise', arguments=[A, '--stop']))
+            # The session fixes the project and the account. Nothing else than a queue can be asked for.
+            for given in (['7', '--project', '/other'], ['7', '--authorize', '--', '--project=/other'], ['7', '--', '--cli', 'claude'], ['7', '--', '--account=x'], ['7', '--policy', '/etc/passwd'], ['../x'], ['7', '--of-project', '/other'], ['--board']):
+                with self.subTest(given=given), self.assertRaises(ValueError):
+                    ask('supervise', *given)
+            for request in (dict(arguments='7'), dict(arguments=[7]), dict(arguments=['7'], policy='x' * 70000)):
+                with self.assertRaisesRegex(ValueError, 'Invalid supervision'):
+                    host.supervision_request(arguments, dict(dict(op='supervise'), **request))
+            with self.assertRaisesRegex(ValueError, 'project of this session'):
+                host.supervision_request(arguments[:4], dict(op='supervise', arguments=['7']))
+            self.assertEqual(calls, [])
+            code = 1
+            with self.assertRaisesRegex(ValueError, 'The board has no open issue'):
+                ask('supervise', '--board', '4', '--authorize')
+
+    def test_the_socket_answers_a_session(self):
+        with tempfile.TemporaryDirectory() as folder:
+            server = host.Server(folder + '/s', host.Handler)
+            server.arguments = []
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                script = "const s=require(process.argv[1]);s.supervision('supervise',['7','--authorize'],'a = 1').then(x=>console.log('OK '+x),e=>console.log('NO '+e.message));"
+                def session():
+                    return subprocess.run(['node', '-e', script, str(ROOT/'container/cx-workflow-sessions.cjs')], capture_output=True, text=True, timeout=20, env=dict(os.environ, CX_WORKFLOW_HOST_SOCKET=folder + '/s')).stdout.strip()
+                with patch.object(host, 'supervision_request', side_effect=lambda _, request: dict(output=json.dumps([request['arguments'], request['policy']]))):
+                    self.assertEqual(session(), 'OK [["7", "--authorize"], "a = 1"]')
+                with patch.object(host, 'supervision_request', side_effect=ValueError('Give issue numbers')):
+                    self.assertEqual(session(), 'NO Give issue numbers')
+                # While a long queue starts, others are answered, and the session can end.
+                slow, started = threading.Event(), threading.Event()
+                def answer(_, request):
+                    if request['policy'] is None:
+                        started.set()
+                        slow.wait(20)
+                    return dict(output='x')
+                with patch.object(host, 'supervision_request', side_effect=answer):
+                    first = socket.socket(socket.AF_UNIX)
+                    first.connect(folder + '/s')
+                    first.sendall(json.dumps(dict(op='supervise', arguments=['7'], policy=None)).encode() + b'\n')
+                    self.assertTrue(started.wait(10))
+                    self.assertEqual(session(), 'OK x')
+                    slow.set()
+                    self.assertEqual(json.loads(first.recv(100)), dict(output='x'))
+                    first.close()
+            finally:
+                server.shutdown()
+                server.server_close()
 
     def test_leftovers_are_looked_up_in_the_container_of_the_workflow(self):
         root = self.root/'workflows'/B

@@ -11,12 +11,16 @@ import time
 import uuid
 from pathlib import Path
 
+import cx_discord_files as attachments
 import cx_discord_questions as plugin
 import cx_discord_terminal as terminal
 import cx_discord_text as markup
 from cx_handoff import save, claude_model
 from cx_conversation import (check_choice, ClaudeDriver, claude_limits, claude_step, CodexDriver, DriverError, RpcRefused, LINE_LIMIT,
                              UUID, launches, local_workflows)
+
+LONGEST = 60000  # What the terminal takes as one paste, as JSON
+SHORT = 24000    # A file up to this size stands in the message itself
 
 
 def command(container):
@@ -57,7 +61,7 @@ async def displays(running, home):
     return list(zip(marked, current))
 
 
-async def locate(bot, channel, record):
+async def locate(bot, channel, record, quiet=False):
     """Use live displays, including terminals that switched away from their launch ID."""
     if (not record.get('id') or record['agent'] not in ('codex', 'claude') or bot.config.get('join', True) is not True
             or not bot.computer_access(channel, record)):
@@ -67,7 +71,8 @@ async def locate(bot, channel, record):
     matches = []
     for item, identity in await displays(running, bot.data_home):
         if not identity and (item['project'] == record['project'] or item['conversation'] == record['id']):
-            bot.log('Cannot verify the open display. The terminal or its private server is unavailable.')
+            if not quiet:
+                bot.log('Cannot verify the open display. The terminal or its private server is unavailable.')
             return
         if identity == record['id']:
             matches.append(item)
@@ -549,9 +554,31 @@ class OpenClaude(Joined, ClaudeDriver):
         finally:
             await self.emit('ask-ended', dict(key=key))
 
-    async def prompt(self, text, images=(), *, client=None):
-        if terminal.command(text) or len(json.dumps(text)) > 60000:
-            raise RpcRefused('Commands, control characters and oversized messages cannot go into an open Claude terminal.')
+    keeps_files = True
+
+    async def prompt(self, text, images=(), *, client=None, files=()):
+        text = re.sub('\r\n?', '\n', text)
+        kept = []
+        if '\t' in text or len(json.dumps(text)) > LONGEST:  # Discord turns a long message into a file, so do the same.
+            kept, text = [('message.txt', text)], ''
+        elif terminal.command(text):
+            raise RpcRefused('Commands and control characters cannot go into an open Claude terminal.')
+        small = markup.with_files(text, [(name, re.sub('\r\n?', '\n', body)) for name, body in files])
+        if files and not kept and len(json.dumps(small)) <= SHORT and not terminal.command(small):
+            text = small
+        else:
+            # A terminal takes no long text and would change tabs. Claude reads the file instead.
+            for name, body in [*kept, *files]:
+                try:
+                    path = await attachments.keep(self.container, name, body)
+                except (OSError, asyncio.TimeoutError):
+                    raise RpcRefused('CX could not save your file in the open session. Nothing was sent.') from None
+                if not self.alive or self.closing:
+                    raise RpcRefused('The session on the computer was closed. Your message was not sent.')
+                size = f'{len(body)} characters, {body.count(chr(10)) + 1} lines'
+                text += ('' if not text else '\n\n') + (
+                    f'My message is long, so CX saved it as {path} ({size}). Read the whole file. It is my message to you.' if (name, body) in kept else
+                    f'Attached file {json.dumps(name)}: CX saved it as {path} ({size}). Read it.')
         self.queue.append((client or str(uuid.uuid4()), text, images))
         if self.turn and not self.told:
             self.told = True

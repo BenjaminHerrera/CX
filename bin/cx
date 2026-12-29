@@ -41,6 +41,9 @@ Usage:
   cx workflows resume ID [PROJECT] [--fresh-checks]
   cx workflows answer ID [PROJECT] --text ANSWER --authorize
   cx workflows leftovers ID [PROJECT] [--stop --authorize]
+  cx workflows supervise NN...|--board REF [--project DIR] [--max-active N] [--policy FILE] [--decide] --authorize
+  cx workflows supervise BATCH_ID|WORKFLOW_ID... [--project DIR] [--policy FILE] --authorize | QUEUE --stop | QUEUE --add NN,NN
+  cx workflows supervision-status [QUEUE] [--json] | supervision-events QUEUE [--since ID]
   cx workflows revise ID [PROJECT] --brief FILE --authorize [--resume]
   cx workflows status|events|cleanup|pause|cancel|resume|recover ID [PROJECT] [--reconciled] [--container-gone | --cleanup-only | [--stop-leftovers] [--abandon-native]]
 
@@ -193,7 +196,9 @@ die() {
 source "$CX_ROOT/bin/cx-accounts.sh"
 
 run_with_watch() {
-    if command -v python3 >/dev/null && [[ -n "${CX_WORKFLOW_HOST_STORE:-}" && "${LEGACY_ACCOUNT:-true}" == false ]]; then
+    if [[ "${CX_LOOK_ONLY:-}" == 1 ]]; then
+        docker "$@"  # It gets no way to start or stop anything.
+    elif command -v python3 >/dev/null && [[ -n "${CX_WORKFLOW_HOST_STORE:-}" && "${LEGACY_ACCOUNT:-true}" == false ]]; then
         python3 -B "$CX_ROOT/bin/cx-workflow-host.py" docker "$@"
     elif command -v python3 >/dev/null && command -v ssh >/dev/null; then
         python3 -B "$CX_ROOT/bin/cx-watch-launch.py" docker "$@"
@@ -1027,7 +1032,7 @@ run_container() {
         die "The cx path contains a comma, which Docker cannot mount safely: $config_directory"
 
     local -a github_mount=()
-    if [[ -n "${CX_GH_TOKEN_FILE:-}" ]]; then
+    if [[ -n "${CX_GH_TOKEN_FILE:-}" && "${CX_LOOK_ONLY:-}" != 1 ]]; then
         local token_file
         token_file="$(realpath -e -- "$CX_GH_TOKEN_FILE" 2>/dev/null)" ||
             die "CX_GH_TOKEN_FILE must point to an existing readable file."
@@ -1039,6 +1044,14 @@ run_container() {
     fi
 
     prepare_environment_mount "$workspace"
+    # An assistant that decides a question of a queue sees the project and the work, and cannot change them.
+    local workspace_mode="" index
+    if [[ "${CX_LOOK_ONLY:-}" == 1 ]]; then
+        workspace_mode=,readonly
+        for index in "${!ENVIRONMENT_DOCKER_ARGS[@]}"; do
+            [[ "${ENVIRONMENT_DOCKER_ARGS[index]}" != type=bind,* || "${ENVIRONMENT_DOCKER_ARGS[index]}" == *,readonly ]] || ENVIRONMENT_DOCKER_ARGS[index]+=,readonly
+        done
+    fi
     prepare_workspace_mounts "$workspace" "$@"
     if [[ "$launch_mode" == --cx-workflow-control ]]; then
         CODEX_ARGS=("$issue_command" "${issue_args[@]}")
@@ -1144,7 +1157,7 @@ run_container() {
         --hostname codex-sandbox \
         --user "${uid}:${gid}" \
         --workdir /workspace \
-        --mount "type=bind,src=${workspace},dst=/workspace/main" \
+        --mount "type=bind,src=${workspace},dst=/workspace/main${workspace_mode}" \
         "${ADDITIONAL_MOUNT_ARGS[@]}" \
         "${IGNORE_MOUNT_ARGS[@]}" \
         "${ENVIRONMENT_DOCKER_ARGS[@]}" \
@@ -1690,6 +1703,11 @@ main() {
             check_data_home
             shift
             exec python3 -B "$CX_ROOT/bin/cx_delete.py" "$DATA_HOME" "$HOST_ENV_HOME" workflow "$@"
+        fi
+        if [[ "$operation" == supervise || "$operation" == supervision-status || "$operation" == supervision-events ]]; then
+            command -v python3 >/dev/null || die "Supervision requires Python 3.11 or newer on the host."
+            check_data_home
+            exec python3 -B "$CX_ROOT/bin/cx_supervisor.py" "$operation" "$DATA_HOME" "$CX_ROOT/bin/cx" "${@:2}"
         fi
         if [[ "$operation" == list || "$operation" == watch ]]; then
             shift

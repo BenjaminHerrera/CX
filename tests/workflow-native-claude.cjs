@@ -24,7 +24,7 @@ function fixture(){
 }
 function call(f,event,env={}){return spawnSync(process.execPath,[path.resolve(__dirname,'../container/cx-workflow-native-claude.cjs'),'hook',f.file],{env:{...process.env,CX_WORKFLOW_ID:workflow,...env},input:typeof event==='string'?event:JSON.stringify(event),encoding:'utf8',timeout:10000,maxBuffer:8192});}
 function startup(f){const r=call(f,{...f.base,hook_event_name:'SessionStart'});assert.equal(r.status,0,r.stderr);assert.equal(r.stdout,'');}
-function metadata(f){const declaration=claude.hooks(f.file);return {initialized:{claude_code_version:'2.1.358',hook_on_failure_supported:true},settings:{effective:{hooks:declaration}},listing:{events:Object.keys(declaration).map(name=>({name,hookCount:1})),hooks:Object.entries(declaration).map(([event,[group]])=>({event,matcher:group.matcher,source:'flagSettings',type:'command',commandText:group.hooks[0].command,timeout:8})),policy:{disabledByPolicy:false,managedOnly:false,pluginOnly:false,allDisabled:false}}};}
+function metadata(f){const declaration=claude.hooks(f.file);return {initialized:{claude_code_version:'2.1.358',hook_on_failure_supported:true},settings:{effective:{hooks:declaration}},listing:{events:Object.keys(declaration).map(name=>({name,hookCount:1})),hooks:Object.entries(declaration).map(([event,[group]])=>({event,matcher:group.matcher,source:'flagSettings',type:'command',commandText:group.hooks[0].command,timeout:30})),policy:{disabledByPolicy:false,managedOnly:false,pluginOnly:false,allDisabled:false}}};}
 async function protocol(f,{mutate=()=>{},hold=false}={}){
   const data=metadata(f);mutate(data);const messages=[],failures=[],events=[];let held;
   const p=claude.protocol({file:f.file,input:'DISPATCH_PROMPT_B',onEvent:event=>events.push(event.type)});

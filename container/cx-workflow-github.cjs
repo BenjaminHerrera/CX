@@ -576,7 +576,7 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
         Buffer.byteLength(body) > 4096 || redact(body) !== body)
       throw Error('Invalid public dispatch plan');
     if (g.intent && !await reconcileIntent(state))
-      throw Error('Unconfirmed dispatch plan comment, reconcile before continuing');
+      throw Object.assign(Error('Unconfirmed dispatch plan comment, reconcile before continuing'), {unconfirmed:true});
     const previous = g.writes.find(w => w.payload.issue === issue);
     if (previous) {
       if (previous.outcome === 'confirmed' && previous.payload.hash === hash) return;
@@ -683,7 +683,9 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     else if(intent.kind==='close-issue'){const issue=await api('GET',base(state)+'/issues/'+g.issue);confirmed=issue.state==='closed';}
     if(!confirmed)return false;
     if(intent.kind==='push')g.expectedRemote=intent.payload.head;
-    g.writes.push({...intent,outcome:'confirmed',confirmedAt:new Date().toISOString()});if(g.writes.length>64)throw Error('Write audit capacity exhausted');g.intent=null;save(state);journal(state,'github-write-confirmed',{id:intent.id,kind:intent.kind});return true;
+    g.writes.push({...intent,outcome:'confirmed',confirmedAt:new Date().toISOString()});
+    // A batch writes one comment for each of its up to 500 issues.
+    if(g.writes.length>(intent.kind==='dispatch-plan'?600:64))throw Error('Write audit capacity exhausted');g.intent=null;save(state);journal(state,'github-write-confirmed',{id:intent.id,kind:intent.kind});return true;
   }
   async function requireUnpublishedCommit(state,head) {
     if (state.preset) throw new NoCommitsError('Publication requires a commit beyond the accepted base. What should CX implement?');

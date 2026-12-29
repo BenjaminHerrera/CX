@@ -118,7 +118,9 @@ repositories. A fine-grained token for one repository needs:
 
 A fine-grained token works for private repositories on GitHub Free with
 Actions jobs and commit statuses. To read third-party check runs, use a
-classic token with the `repo` scope. The [full list](WORKFLOWS-REFERENCE.md#token-permissions)
+classic token with the `repo` scope. For a [project board](#keep-a-queue-moving), a classic
+token also needs the scope `project`. A fine-grained token works only for boards of an
+organization, with *Projects: Read and write*. The [full list](WORKFLOWS-REFERENCE.md#token-permissions)
 shows what each step uses.
 
 ### Private Repositories on GitHub Free
@@ -252,7 +254,7 @@ cx workflows issues 40 41 42 --authorize --background                      # one
 cx workflows issues 40 41 42 --parallel --max 2 --authorize --background   # in parallel
 ```
 
-This is a batch: 2 to 20 issues of one repository, by default one after another.
+This is a batch: up to 100 issues of one repository, by default one after another.
 Each issue starts from the latest default branch and gets its own PR. CX first
 posts the order on every issue.
 
@@ -277,6 +279,7 @@ With `--parallel`, CX works on independent issues at the same time:
 | `--max N` | At most `N` at once, 1 to 20. The default is 2 |
 | `--budget TOKENS` | Start no further issue after this many tokens. Running issues continue |
 | `--ignore-overlap` | Do not wait for issues that likely change the same files |
+| `--exclusive N,N` | Never run these issues at the same time, for example two with load tests |
 
 If one issue needs recovery, CX holds back only those that wait for it. All
 issues of a batch share one container with 4 CPUs and 8 GB of memory. Set
@@ -293,6 +296,88 @@ issues of a batch share one container with 4 CPUs and 8 GB of memory. Set
   your issues. The comment on each issue shows the result.
 - **Merging.** CX merges one PR at a time. When the default branch moves, CX
   merges it into the open PRs, then tests and reviews them again.
+
+<a id="keep-a-queue-moving"></a>
+
+### Keep a Queue Moving
+
+Tell the assistant in any CX session what should be done:
+
+> Work on the board https://github.com/users/me/projects/4 automatically, without my input.
+
+> Do #40, #41 and #42 without my input.
+
+The assistant hands the queue to a supervisor on your computer and ends its turn. The queue
+goes on while no conversation is open, and you do not have to answer ordinary questions. You
+can also start it yourself:
+
+```bash
+cx workflows supervise --board https://github.com/users/me/projects/4 --decide --authorize
+cx workflows supervise 40 41 42 43 --max-active 2 --policy ~/queue.toml --authorize
+cx workflows supervise BATCH_ID --authorize          # look after a batch that runs already
+cx workflows supervision-status                      # what moves, what waits, and who was told
+cx workflows supervise QUEUE --add 45,46             # more issues
+cx workflows supervise QUEUE --stop                  # only stop the supervision
+```
+
+**A board.** CX takes the open issues of this repository in the order of the board. It leaves
+alone what looks parked or taken: columns such as *Backlog*, *On hold*, *Blocked*, *In
+Progress* and *Done*. The start names the columns that it takes and the cards that it leaves.
+`--board-status "Todo,In Progress"` chooses the columns yourself, for example to go on with
+cards of an earlier script.
+
+New cards join within five minutes, or within half an hour if everything was done. CX moves
+its cards to the columns that your board has, such as *In Progress*, *In Review*, *Blocked*
+and *Done*. With `-- --no-merge`, a card stays in review until you merge. You can move cards too: put a waiting card into *Backlog*, and CX leaves it until
+you take it out again. The GitHub token needs [access to projects](#github-token-permissions).
+
+**Who decides.** With `--decide`, and always when a session starts the queue without
+`--ask-owner`, an assistant answers the questions. It is a new conversation that can only
+read your project, with the account of the queue. A session that starts a queue also tells you
+so in Discord, with everything that it approved in advance. With Claude, also
+[let it run commands](#before-you-start) once. Otherwise tests that only an issue asks for become
+questions for you.
+
+| It sees | It does |
+|---|---|
+| A question that one of your rules covers | Gives your answer once, then checks that the work goes on |
+| Another question | An assistant decides, or you do in Discord with the **Answer** button. The other issues go on |
+| The usage limit of your account | Starts nothing new, and tries again after 30 minutes, an hour and then every two hours |
+| An interrupted issue | Recovers it, if CX can prove that this is safe, and only once until the issue has finished new work. If an assistant decides, this includes a worker that has ended without a proven result: its commits and files stay, and the review looks at them. An expired login or anything uncertain goes to you with the reason and the command |
+| A batch that ended although issues can go on, for example with the computer | Starts it again. Issues at their time limit stay paused |
+| Nothing moves any more | Names every reason in one message. The first reminder comes after an hour, later ones less and less often, down to one per day |
+| All issues only wait for a place, for example because one cannot start | Tells you after 15 minutes |
+| An issue that could not start | Tells you at once, and goes on with the others |
+| Long checks, CI, an issue that waits for another one | Nothing. It mentions a step once that shows nothing new for 90 minutes, and never ends healthy work |
+
+**What still comes to you:** sensitive files, a larger scope, higher limits, expired logins and
+writes with an unknown result. The other issues go on meanwhile. To avoid such a stop, approve
+known files at the start, for example with `-- --approve-sensitive-path deploy/app.yaml`.
+
+Notices need the [Discord bot](DISCORD.md). Without it, they stay in
+`supervision-status`. To stop a supervised batch, stop its supervision first. The
+supervisor would otherwise start it again.
+
+**The policy** is optional. CX saves a copy when you start, so a later change of the file
+has no effect:
+
+```toml
+guidance = "Follow docs/PLAN.md. Prefer small changes and no new dependencies."
+
+[[answers]]                       # your answer to questions that match
+match = "closing keyword"
+answer = "Use Refs #N. CX closes the issue after the merge."
+
+[[answers]]
+issues = [41, 42]                 # your decision for these issues, whatever the words are
+answer = "The greeting is in upper case."
+```
+
+`match` is a regular expression without regard to case. An assistant writes the questions,
+so the words can differ from what you expect. If you know what an issue will ask, use
+`issues`, or write the decision into the issue. A rule with `match` answers at most two
+questions of an issue, and one with only `issues` answers one. All settings are in the
+[reference](WORKFLOWS-REFERENCE.md#supervision).
 
 <a id="list-and-watch-workflows"></a>
 <a id="issue-reports"></a>
