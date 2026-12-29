@@ -169,7 +169,8 @@ class Case(unittest.IsolatedAsyncioTestCase):
         return channel
 
     async def quiet(self, bot, channel):
-        await self.until(lambda: not bot.talks[channel].busy and not bot.talks[channel].pending and not bot.talks[channel].held and not bot.talks[channel].finishing)
+        await self.until(lambda: not bot.talks[channel].busy and not bot.talks[channel].pending and not bot.talks[channel].held and not bot.talks[channel].finishing
+                         and not bot.talks[channel].looking)
 
     def launch(self, pid=None, started=None, ended=None, project=None, agent='claude', conversation=None):
         """The note that cx writes for a terminal session. The default is one that runs now."""
@@ -712,10 +713,10 @@ class Outages(Case):
             module.STOP_WAIT = wait
         await self.until(lambda: self.find(channel, '⏹️ Stopped after'))
         self.discord.write(channel, 'run something in the background')
-        await self.until(lambda: self.find(channel, 'still runs in the background'))
+        await self.until(lambda: self.find(channel, 'Still running in the background'))
         self.assertTrue(bot.talks[channel].busy)
-        self.tap(channel, 'still runs in the background', 'Stop it')
-        await self.until(lambda: self.find(channel, 'background work was ended') and not self.find(channel, 'still runs in the background'))
+        self.tap(channel, 'Still running in the background', 'Stop it')
+        await self.until(lambda: self.find(channel, 'background work was ended') and not self.find(channel, 'Still running in the background'))
         self.discord.write(channel, 'and on')
         await self.until(lambda: 'Echo: and on' in self.discord.texts(channel))
 
@@ -2810,6 +2811,120 @@ class Handover(Case):
         self.assertEqual(self.shown('The file is new.', 'Written meanwhile.', 'In the new file.', 'Done here.'), [1] * 4)
         self.assertFalse(self.find(self.channel, 'Long ago.'))
 
+    def footer(self, channel):
+        """The note at the end of the channel. There is at most one."""
+        notes = [m for m in self.discord.messages[channel] if '📊' in (m.get('content') or '') and 'Working' not in m['content']]
+        self.assertLessEqual(len(notes), 1, [m['content'] for m in notes])
+        return notes[0]['content'] if notes and notes[0] is self.discord.messages[channel][-1] else ''
+
+    async def test_note_shows_background_work_and_usage(self):
+        bot = await self.begin()
+        channel = await self.talk(bot, 'measured')
+        await self.until(lambda: 'Watch the CI' in self.footer(channel) and 'Context 29k of 1M' in self.footer(channel))
+        note, message = self.footer(channel), self.discord.messages[channel][-1]
+        self.assertRegex(note, r'(?s)Still running in the background.*\n• Watch the CI \\\[redacted\\\] · started <t:\d+:R>\n• Review the code · started <t:\d+:R>\n'
+                               r'-# 📊 Context 29k of 1M \(3%\) · ⚠️ 5-hour limit 82%, resets <t:\d+:t> · weekly limit 14%, resets <t:\d+:f>$')
+        self.assertTrue(message['flags'] & module.SILENT)
+        self.assertEqual([b['label'] for b in self.discord.buttons(message)], ['Stop it'])
+        self.assertIn('2 background tasks: Watch the CI', bot.summary())
+        self.assertIn('Claude, account work: ⚠️ 5-hour limit 82%', bot.summary())
+        driver = bot.talks[channel].driver
+        await driver.control(dict(subtype='end-a-task'))
+        await self.until(lambda: 'Watch the CI' not in self.footer(channel) and 'Review the code' in self.footer(channel))
+        self.assertIs(self.discord.messages[channel][-1], message)  # Updated in place
+        # While the assistant works, its status shows the same, and the note is away.
+        self.discord.write(channel, 'slow work')
+        status = await self.until(lambda: self.find(channel, 'Working'))
+        await self.until(lambda: not any('Still running' in (m.get('content') or '') for m in self.discord.messages[channel]))
+        self.assertIn('Review the code', status['content'])
+        self.assertIn('5-hour limit 82%', status['content'])
+        self.discord.press(channel, 'stop:' + channel)
+        await self.until(lambda: 'Review the code' in self.footer(channel))
+        await driver.control(dict(subtype='end-a-task'))
+        await self.until(lambda: 'Still running' not in self.footer(channel) and self.footer(channel).startswith('-# 📊 Context'))
+        self.assertFalse(self.discord.buttons(self.discord.messages[channel][-1]))
+
+    async def test_note_for_codex(self):
+        bot = await self.begin()
+        channel = await self.talk(bot, 'measured', 'codex')
+        await self.until(lambda: 'npm run watch' in self.footer(channel) and '📊' in self.footer(channel))
+        self.assertRegex(self.footer(channel), r'• npm run watch · started <t:\d+:R>\n-# 📊 Context 14k of 258k \(5%\) · weekly limit 12%, resets <t:\d+:f>$')
+        # The app server says nothing when a background terminal ends. The bot asks now and then.
+        talk = bot.talks[channel]
+        with mock.patch.object(talk.driver, 'rpc', return_value=dict(data=[])), mock.patch.object(module, 'CHECK_WORK', .1):
+            talk.look()
+            await self.until(lambda: 'npm run watch' not in self.footer(channel) and self.footer(channel))
+
+    async def test_note_after_a_restart(self):
+        bot = await self.begin()
+        channel = await self.talk(bot, 'measured')
+        await self.until(lambda: 'Watch the CI' in self.footer(channel))
+        await self.end(bot, crash=True)
+        self.assertTrue(self.footer(channel))
+        bot = await self.begin()
+        await self.until(lambda: not self.footer(channel) and bot.recovered.is_set())
+        self.assertNotIn('note', bot.store.state['channels'][channel])
+        self.discord.write(channel, 'measured')
+        await self.until(lambda: 'Watch the CI' in self.footer(channel))
+        await self.end(bot)
+        self.assertFalse(self.footer(channel))
+
+    async def test_note_of_an_open_claude_session(self):
+        await self.join_open_claude()
+        limits = mock.AsyncMock(return_value=[('5-hour limit', 6, time.time() + 3600)])
+        self.enterContext(mock.patch.object(self.talk.driver, 'limits', limits))
+        self.term.hook('PreToolUse', tool_name='Bash', tool_input=dict(command='sleep 900', description='Wait for the CI', run_in_background=True))
+        tasks = [dict(id='b1', type='shell', status='running', description='Wait for the CI', command='sleep 900'),
+                 dict(id='a1', type='subagent', status='running', description='Review the code'),
+                 dict(id='b0', type='shell', status='completed', description='An old one')]
+        size = dict(context_window=dict(context_window_size=1000000))
+        self.term.hook('Stop', last_assistant_message='I wait for both.', background_tasks=tasks, session_crons=[{}], **size)
+        reply = json.loads(self.claude_record('r1', [dict(type='text', text='I wait for both.')], 'assistant'))
+        reply['message']['usage'] = dict(input_tokens=5, cache_read_input_tokens=120000, cache_creation_input_tokens=2000, output_tokens=95)
+        self.claude_writes(json.dumps(reply) + '\n')
+        await self.until(lambda: '5-hour limit 6%' in self.footer(self.channel) and '122k' in self.footer(self.channel))
+        self.assertRegex(self.footer(self.channel), r'(?s)Still running in the background.*\n• Wait for the CI · started <t:\d+:R>\n• Review the code · started <t:\d+:R>\n'
+                                                  r'• ⏰ 1 scheduled prompt\n-# 📊 Context 122k of 1M \(12%\) · 5-hour limit 6%, resets <t:\d+:t>$')
+        self.assertFalse(self.discord.buttons(self.discord.messages[self.channel][-1]))  # The terminal alone can stop them.
+        self.assertEqual(self.talk.state(), 'working')
+        # The report of the first task starts a turn. The task is not running any more.
+        self.term.hook('UserPromptSubmit', prompt='<task-notification>\n<task-id>b1</task-id>\n</task-notification>')
+        status = await self.until(lambda: self.find(self.channel, 'Working'))
+        self.assertIn('Review the code', status['content'])
+        self.assertNotIn('Wait for the CI', status['content'])
+        self.term.hook('Stop', last_assistant_message='CI is green.', background_tasks=[], session_crons=[], **size)
+        await self.until(lambda: self.footer(self.channel).startswith('-# 📊 Context'))
+        self.assertEqual(limits.call_count, 1)  # Not after every reply
+        # A terminal that an older version opened does not report tasks.
+        self.term.hook('UserPromptSubmit', prompt='next')
+        self.term.hook('Stop', last_assistant_message='Fine.')
+        await self.until(lambda: self.find(self.channel, 'Fine.'))
+        await self.quiet(self.bot, self.channel)
+        self.assertTrue(self.footer(self.channel).startswith('-# 📊 Context'))
+        await self.leave_joined()
+        await self.until(lambda: self.talk.events.empty() and not self.talk.handling)
+        self.assertLessEqual(sum('📊' in text for text in self.discord.texts(self.channel)), 1)
+
+    async def test_status_returns_to_the_end(self):
+        """Words between the steps push the status up."""
+        with mock.patch.object(module, 'MOVE_STATUS', .3):
+            await self.join_open_claude()
+            self.claude_step('a', 'I look at the tests.', command='cat a.test')
+            await self.until(lambda: self.find(self.channel, 'I look at the tests.'), 5)
+            await self.until(lambda: 'Working' in self.discord.texts(self.channel)[-1], 6)
+            self.assertIn('cat a.test', self.discord.texts(self.channel)[-1])
+            await self.until(lambda: self.shown('Working') == [1], 5)
+            event = dict(hook_event_name='PermissionRequest', session_id=self.ONE, tool_name='Bash', tool_input=dict(command='rm x'))
+            threading.Thread(target=module.claude.session, args=(self.plugin, event), daemon=True).start()
+            await self.until(lambda: self.find(self.channel, 'rm x'), 5)
+            await asyncio.sleep(1)
+            self.assertIn('rm x', self.discord.texts(self.channel)[-1])  # A question stays at the end.
+            self.term.hook('PostToolUse', tool_name='Bash')
+            self.claude_ends('r1', 'All good.')
+            await self.quiet(self.bot, self.channel)
+            self.assertEqual(self.shown('Working'), [0])
+            self.assertEqual(self.shown('Done after'), [1])
+
     async def leave_joined(self):
         """The link ends, but the terminal stays open."""
         self.bot.config['join'] = False
@@ -4522,6 +4637,8 @@ else:
             await self.quiet(bot, channel)
             talk = bot.talks[channel]
             driver = talk.driver
+            await self.until(lambda: probe.called)  # For the note in the channel
+            probe.reset_mock()
             await bot.sweep()
             probe.assert_not_called()
             driver.last_used -= module.IDLE_CLOSE + 10
@@ -6563,7 +6680,7 @@ class Commands(Case):
         await asyncio.to_thread(preflight, 'close')
         self.assertFalse(conversation.locked())
         self.discord.write(channel, 'background')
-        await self.until(lambda: self.find(channel, 'still runs in the background'))
+        await self.until(lambda: self.find(channel, 'Still running in the background'))
         with self.assertRaisesRegex(ValueError, 'busy'):
             await asyncio.to_thread(preflight, 'close')
         self.assertTrue(conversation.locked())

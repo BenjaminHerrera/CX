@@ -379,7 +379,7 @@ class OpenClaude(Joined, ClaudeDriver):
         return [name for _, name in self.running]
 
     def work(self):
-        return self.since(self.running)
+        return self.timed(self.running)
 
     async def limits(self):
         """Ask a second Claude process in the same container. It has no conversation and calls no model."""

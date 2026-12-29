@@ -346,7 +346,7 @@ class Driver:
         """What still runs in the background, as pairs of a name and a start time."""
         return [(name, None) for name in self.return_tasks()]
 
-    def since(self, tasks):
+    def timed(self, tasks):
         """Pairs for (key, name). Keep the first time of a task, and forget finished ones."""
         self.began = {key: self.began.get(key) or time.time() for key, _ in tasks}
         return [(name, self.began[key]) for key, name in tasks]
@@ -595,7 +595,7 @@ class ClaudeDriver(Driver):
         await self.control(dict(subtype='interrupt'), 20)
 
     def work(self):
-        return self.since(self.running) if len(self.running) == self.background else super().work()
+        return self.timed(self.running) if len(self.running) == self.background else super().work()
 
     async def _message(self, value):
         kind, subtype = value.get('type'), value.get('subtype')
@@ -822,7 +822,7 @@ class CodexDriver(Driver):
         return [*self.terminals.values(), *(self.names.get(key) for key in sorted(self.children))]
 
     def work(self):
-        found = self.since([*((key, codex_step(dict(type='commandExecution', command=command))) for key, command in self.terminals.items()),
+        found = self.timed([*((key, codex_step(dict(type='commandExecution', command=command))) for key, command in self.terminals.items()),
                             *((key, self.names.get(key, 'Agent')) for key in sorted(self.children))])
         # During a turn, the commands of this turn are its steps.
         return [(name, since) for name, since in found if not self.active or since < self.active_since]

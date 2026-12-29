@@ -618,7 +618,7 @@ class Talk:
         self.moved_at = 0.0
         self.note_shown = None
         self.context = None
-        self.checked_at = 0.0
+        self.checked_at, self.looking = 0.0, False
         self.tasks = [asyncio.create_task(self._inputs()), asyncio.create_task(self._events())]
 
     @property
@@ -1516,6 +1516,8 @@ class Talk:
         posted = await self.bot.post(self.channel, content, components=controls, silent=True, forever=True)
         self.record['status'], self.moved_at = posted['id'], time.monotonic()
         self.bot.store.save()
+        if old and move and not await self._delete(old):
+            await self.bot.edit(self.channel, old, '⬇️ See below', [], forever=True)
 
     async def _progress(self, force=False):
         """Update the status now and then. A missed update does not matter."""
@@ -1610,8 +1612,9 @@ class Talk:
         """Ask what runs now, and for the limits of the account. This can take some seconds."""
         self.checked_at = time.monotonic()
         driver, key = self.driver, (self.record['agent'], self.record['account'])
-        if not driver or self.gone:
+        if not driver or self.gone or self.looking:
             return
+        self.looking = True
 
         async def check():
             with contextlib.suppress(DriverError, OSError, asyncio.TimeoutError):
@@ -1627,7 +1630,13 @@ class Talk:
                 if limits:
                     await driver.emit('limits', dict(limits=limits))
 
-        self.bot.spawn(check())
+        async def once():
+            try:
+                await check()
+            finally:
+                self.looking = False
+
+        self.bot.spawn(once())
 
 
 class Bot:
@@ -3471,15 +3480,20 @@ class Bot:
         for channel, talk in self.talks.items():
             driver = talk.driver
             if driver:
-                count = len(driver.return_tasks())
-                if count:
-                    lines.append(f'🔄 <#{channel}> · {count} background task' + ('s' if count != 1 else ''))
+                work = driver.work()
+                if work:
+                    names = ', '.join(text.escape(text.plain(redact(name or 'unnamed', self.secrets), 60)) for name, _ in work[:3])
+                    lines.append(f'🔄 <#{channel}> · {len(work)} background task' + ('s' if len(work) != 1 else '') + ': ' + names + (' …' if len(work) > 3 else ''))
                 if driver.workflows_unknown:
                     lines.append(f'⚠️ <#{channel}> · Could not check local workflows. CX will retry.')
                 for task in driver.workflows:
                     lines.append(f'🤖 <#{channel}> · local workflow ' + text.escape(redact(task, self.secrets)))
         lines += [f'🤖 {text.escape(text.plain(item["task"], 80))} · {workflow_words(item)}' for item in self.workflows if item.get('running')]
-        return '\n'.join(lines)[:1900] or 'Nothing is running.'
+        lines = lines or ['Nothing is running.']
+        for (agent, account), (limits, when) in sorted(self.limits.items()):
+            if limits and time.time() - when < 86400:
+                lines.append(text.usage(None, limits).replace('📊 ', f'📊 {AGENTS[agent]}, account {text.escape(account)}: ') + f' · <t:{int(when)}:R>')
+        return '\n'.join(lines)[:1900]
 
     workflows = ()
     show_presence = None

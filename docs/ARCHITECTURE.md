@@ -459,6 +459,23 @@ files on receipt or disconnect. A missing confirmation never triggers replay.
 Stop addresses the active turn by ID and sends Escape. The launcher removes
 the plugin directory on exit.
 
+**Background work and usage.** Each driver reports the running tasks, the size of the
+context and the limits of the account. The bot shows them in one note, which it posts,
+edits or deletes, never repeats. Its message ID is in the channel state. After a restart
+the bot deletes the note, because nobody knows whether it is still true.
+
+| Source | Background work | Context | Limits |
+|---|---|---|---|
+| Claude, phone-only | `background_tasks_changed` | `usage` of the last message, `modelUsage` | `rate_limit_event` |
+| Claude, joined | `background_tasks` and `session_crons` of the Stop hook | `usage` in the conversation file, `context_window` of the hook | `get_usage` |
+| Codex, both | `thread/backgroundTerminals/list`, child threads | `thread/tokenUsage/updated` | `account/rateLimits/updated` |
+
+For a joined Claude session, the bot sends the control request `get_usage` to a second
+Claude process in the same container. That process has no conversation, settings, hooks
+or MCP servers, calls no model and ends right away. The bot asks at most every five
+minutes per account. Local workflows come from the same check as before a switch between
+devices. While something runs, the bot asks again every 20 seconds.
+
 **Phone-only conversations.** An open conversation runs in one container that the normal
 launcher starts, with the same mounts, account, limits and permissions as in a
 terminal. Claude runs with stream-json, Codex with its app server. The container
