@@ -591,6 +591,56 @@ await test('each stop has its own numbered question with its full and current wo
  stop({status:'ready'});
  assert.match(stop({status:'blocked',error:'Claude could not run commands. Read the saved question under decisions in workflow status. How should CX proceed?'}).text,/^Also refactor the parser\? Claude could not/);
 });
+await test('leftover processes of a blocked workflow are listed and stopped on request',async()=>{
+ reset();
+ const state=fixture(),file=path.join(storage,state.id,'state.json');
+ const save=changes=>fs.writeFileSync(file,JSON.stringify(Object.assign(state,changes)));
+ save({status:'blocked',error:'Which output?'});
+ const cli=(...options)=>spawnSync(process.execPath,[require.resolve('../container/cx-workflow'),'leftovers',state.id,...options],{encoding:'utf8',timeout:30000});
+ const list=()=>{const result=cli();assert.equal(result.status,0,result.stderr);return JSON.parse(result.stdout);};
+ assert.deepEqual(list(),{id:state.id,status:'blocked',processes:[],found:0});
+ // A server that ignores the first request, with a child that lost the marker.
+ const server=spawn('/bin/sh',['-c','trap "" TERM; env -i sleep 60 & while :; do sleep 0.2; done'],{detached:true,stdio:'ignore',env:{PATH:process.env.PATH,CX_WORKFLOW_ID:state.id}});
+ const other=spawn('sleep',['60'],{detached:true,stdio:'ignore',env:{PATH:process.env.PATH,CX_WORKFLOW_ID:randomUUID()}});
+ const gone=new Promise(resolve=>server.once('exit',resolve));
+ try{
+  let found;
+  for(let n=0;n<100&&!(found=list()).processes.some(row=>row.name==='sleep'&&row.reason==='child of '+server.pid);n++)await new Promise(resolve=>setTimeout(resolve,20));
+  assert.equal(found.processes.find(row=>row.pid===server.pid).reason,'marked');
+  assert(!found.processes.some(row=>row.pid===other.pid));
+  assert.match(cli('--stop').stderr,/leftovers ID --stop --authorize/);
+  assert.match(cli('--force').stderr,/leftovers ID/);
+  // An interrupted step belongs to the recovery.
+  save({active:{id:randomUUID(),phase:'review',head}});
+  assert.match(cli('--stop','--authorize').stderr,/recover ID --reconciled --stop-leftovers/);
+  save({active:null});
+  const refused=spawnSync(process.execPath,[require.resolve('../container/cx-workflow'),'leftovers',state.id],{encoding:'utf8',env:{...process.env,CX_WORKFLOW_ID:state.id}});
+  assert.match(refused.stderr,/workers cannot authorize/);
+  process.kill(server.pid,0);
+  const stopping=spawn(process.execPath,[require.resolve('../container/cx-workflow'),'leftovers',state.id,'--stop','--authorize'],{stdio:['ignore','pipe','inherit']});
+  let output='';stopping.stdout.on('data',chunk=>{output+=chunk;});
+  await new Promise(resolve=>stopping.once('close',resolve));
+  await gone;
+  const stopped=JSON.parse(output);
+  assert.equal(stopped.remaining,0);
+  assert(stopped.found>=2&&stopped.stopped===stopped.found);
+  assert.deepEqual(list().processes,[]);
+  process.kill(other.pid,0);
+  assert.equal(JSON.parse(fs.readFileSync(file)).status,'blocked');
+  assert.match(fs.readFileSync(path.join(storage,state.id,'events.jsonl'),'utf8'),/leftovers-stopped/);
+ }finally{for(const child of [server,other])try{process.kill(-child.pid,'SIGKILL');}catch{}}
+});
+await test('status names the base and the newest commit in documented fields',async()=>{
+ reset();
+ const state=fixture(),file=path.join(storage,state.id,'state.json');
+ const heads=changes=>{fs.writeFileSync(file,JSON.stringify({...state,...changes}));
+  const {baseHead,candidateHead}=JSON.parse(spawnSync(process.execPath,[require.resolve('../container/cx-workflow'),'status',state.id],{encoding:'utf8'}).stdout);return [baseHead,candidateHead];};
+ const base=state.base,next='b'.repeat(40);
+ assert(base);
+ assert.deepEqual(heads({}),[base,null]);
+ assert.deepEqual(heads({currentHead:base}),[base,null]);
+ assert.deepEqual(heads({currentHead:next}),[base,next]);
+});
 await test('a planning question is answered before any plan exists',async()=>{
  reset();
  const state=fixture(),file=path.join(storage,state.id,'state.json');

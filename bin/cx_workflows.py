@@ -716,6 +716,12 @@ def plain_words(value):
     return words if len(words) <= 4000 else words[:3999] + '…'
 
 
+def workflow_heads(state):
+    """The base and the newest commit of the work. The second is missing before the first commit."""
+    head = state.get('currentHead') or (state.get('accepted') or {}).get('head')
+    return dict(baseHead=state.get('base'), candidateHead=head if head and head != state.get('base') else None)
+
+
 def workflow_summary(state, project, snapshot=None):
     active = state.get('active') or {}
     status = 'interrupted' if interrupted_session(state, {} if snapshot is None else snapshot) else state['status']
@@ -785,7 +791,8 @@ def workflow_summary(state, project, snapshot=None):
                 running=running, worker=display_text(role or '-') if running else '-',
                 workerId=display_text(identity, 128) if running and identity else None,
                 elapsedSeconds=elapsed_seconds(state.get('authorizedAt'), None if running else state.get('updated')),
-                lastCheck=last_check,
+                lastCheck=last_check, revision=state.get('revision') if type(state.get('revision')) is int else None,
+                **{key: display_text(value, 64) if value else None for key, value in workflow_heads(state).items()},
                 pr=pr if type(pr) is int else None)
 
 

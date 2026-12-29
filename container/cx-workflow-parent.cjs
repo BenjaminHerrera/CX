@@ -222,6 +222,28 @@ function observe(state){
   }
   finally{if(close)try{close();}catch{}}
 }
+// The next notice to send. One from before a revision says so. It is marked here, right
+// before its send intent, because a notice in transit is recognized by its exact text.
+function nextNotice(id, revision) {
+  const next = ledger(id).pending[0];
+  if (!next || !Number.isSafeInteger(next.revision) || next.revision >= (revision||1) || next.outdated) return next;
+  const dir = base(id);
+  let close;
+  try { close = lock(path.join(dir,'parent-notices.lock')); }
+  catch (error) { if (error.code === 'EEXIST') return null; throw error; }
+  try {
+    const value = ledger(id), notice = value.pending[0];
+    if (notice?.id !== next.id) return null;
+    const line = 'Outdated: revision '+revision+' is current. Take no action because of this notice.';
+    let text = notice.body.replace(/^Status: .*$/m, status => status+'\n'+line);
+    if (Buffer.byteLength(text) > 1000) text = text.replace(/^(Report|Summary): .*$/m, '$1: see the details');
+    if (Buffer.byteLength(text) > 1000) throw Error('Parent notice exceeds payload bound');
+    Object.assign(notice, {outdated:revision, body:text, bodyDigest:hash(text)});
+    if (value.latest?.id === notice.id) value.latest = notice;
+    atomic(path.join(dir,'parent-notices.json'),value);
+    return notice;
+  } finally { close(); }
+}
 function endpoint(value){
   if(typeof value!=='string'||!value.startsWith('unix:///')||value.includes('\0'))throw Error('Parent requires an explicit local Unix endpoint');
   const socket=path.resolve(value.slice(7));if('unix://'+socket!==value)throw Error('Parent endpoint must be canonical');
@@ -394,7 +416,8 @@ async function run(id,{read,captureIdentity,execute,publish,signal}={}){
           const current=(await headers(rpc,reg.target.threadId,{latestOnly:true}))[0];control();await retryTarget(()=>checkBinding(read(id),reg,captureIdentity,{workflow:id}),control);
           if(current?.id===latest.id&&current.status==='completed'){
             if(reg.nativeDaemon)currentParent.peer(reg.nativeDaemon,processIdentity);control();
-            const notice=value.pending[0];reg.intent={id:randomUUID(),noticeId:notice.id,body:notice.body,bodyDigest:notice.bodyDigest,boundary:current.id,phase:'sending',process:null};reg.status='sending';audit(reg,'send-intent',{attempt:reg.intent.id,noticeId:notice.id,boundary:current.id});save();control();
+            const notice=nextNotice(id,read(id).revision);if(!notice){await new Promise(resolve=>setTimeout(resolve,200));continue;}
+            reg.intent={id:randomUUID(),noticeId:notice.id,body:notice.body,bodyDigest:notice.bodyDigest,boundary:current.id,phase:'sending',process:null};reg.status='sending';audit(reg,'send-intent',{attempt:reg.intent.id,noticeId:notice.id,boundary:current.id});save();control();
             const argv=[reg.nativeDaemon?.package.binary.metadata.path||'codex',...(state.brief.profile?['--profile',state.brief.profile]:[]),'queue','--remote',reg.target.url,'--thread',reg.target.threadId,'--message',notice.body];
             // Notification transport is not an implementation participant. Its exact
             // process/group remains guarded independently by the durable send intent.
@@ -436,4 +459,4 @@ function launch(id,runtime){
 }
 function claudeRegistration(id){const file=path.join(base(id),'parent.json');return fs.existsSync(file)&&record(file).platform==='claude';}
 const claude=()=>require('./cx-workflow-parent-claude.cjs');
-module.exports={recordBatchReport,issueReport,probe:(state,...args)=>state.brief.platform==='claude'?claude().probe(state,...args):probe(state,...args),register:(state,...args)=>state.brief.platform==='claude'?claude().register(state,...args):register(state,...args),run:(id,...args)=>claudeRegistration(id)?claude().run(id,...args):run(id,...args),recover:(id,...args)=>claudeRegistration(id)?claude().recover(id,...args):recover(id,...args),stop:(id,...args)=>claudeRegistration(id)?claude().stop(id,...args):stop(id,...args),projection:id=>{try{return claudeRegistration(id)?claude().projection(id):projection(id);}catch{return {delivery:'needs-recovery',parent:null};}},launch,observe,followRevision,attention,clean,body,hash,headers,receipt,commitReceipt,record,readTarget,atomic,processIdentity,live,base,ledger,lock,clearStale,directory};
+module.exports={nextNotice,recordBatchReport,issueReport,probe:(state,...args)=>state.brief.platform==='claude'?claude().probe(state,...args):probe(state,...args),register:(state,...args)=>state.brief.platform==='claude'?claude().register(state,...args):register(state,...args),run:(id,...args)=>claudeRegistration(id)?claude().run(id,...args):run(id,...args),recover:(id,...args)=>claudeRegistration(id)?claude().recover(id,...args):recover(id,...args),stop:(id,...args)=>claudeRegistration(id)?claude().stop(id,...args):stop(id,...args),projection:id=>{try{return claudeRegistration(id)?claude().projection(id):projection(id);}catch{return {delivery:'needs-recovery',parent:null};}},launch,observe,followRevision,attention,clean,body,hash,headers,receipt,commitReceipt,record,readTarget,atomic,processIdentity,live,base,ledger,lock,clearStale,directory};

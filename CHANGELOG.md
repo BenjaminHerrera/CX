@@ -14,6 +14,20 @@
   An answer never approves sensitive files or raises a limit. See
   [Answer a Question](docs/WORKFLOWS.md#answer-a-question).
 
+- **`cx-watch --alert-after SECONDS`** reports a check that keeps failing. Heartbeats name
+  the last success, and `--once --exit-code` returns the result of the command. See
+  [Read the Output](docs/WATCH.md#read-the-output).
+- **`cx workflows leftovers ID`** lists and stops processes that a finished step left
+  running, such as a test database. See
+  [Leftover Processes](docs/WORKFLOWS-REFERENCE.md#leftover-processes).
+- **`baseHead` and `candidateHead`** in `cx workflows status` and `list --json` name the
+  first and the newest commit of the work.
+
+### 🔄 Changed
+
+- **Notices from before a revised brief say that they are outdated,** so that an assistant
+  does not act on them.
+
 ### 🐛 Fixed
 
 - **Every question of a workflow notifies you.** Discord stayed silent when a workflow asked

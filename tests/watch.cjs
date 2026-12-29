@@ -184,6 +184,48 @@ test('local change detection, termination, and timeout clean up the command', as
     assert.equal(bounded.events[1].data.reason, 'max-runtime');
 });
 
+test('a command that keeps failing is visible in heartbeats, alerts and the exit code', async t => {
+    const folder = temporary(t);
+    const state = path.join(folder, 'state');
+    const good = path.join(folder, 'good');
+    const args = ['local','--cmd','test -e ' + good + ' || { echo KeyError >&2; exit 3; }','--state',state,'--json'];
+    // A watch that asks for nothing more stays as quiet as before.
+    const quiet = await run([...args,'--once']);
+    assert.deepEqual([quiet.status, quiet.events.map(item => item.event)], [0, ['baseline']]);
+    assert.deepEqual((await run([...args,'--once'])).events, []);
+    assert.equal((await run([...args,'--once','--exit-code'])).status, 3);
+    assert.match((await run([...args,'--exit-code'])).events[0].data.message, /requires --once/);
+    const beats = (await run([...args,'--heartbeat','1','--max-runtime','1.5'])).events;
+    assert.deepEqual(beats.map(item => item.event), ['heartbeat','end']);
+    assert.deepEqual({...beats[0].data, failingSince: null}, {failingSince: null, failedChecks: 4, reason: 'exit 3', lastSuccess: null});
+    // The failure began long ago, before this run of the watch.
+    const age = seconds => {
+        const saved = JSON.parse(fs.readFileSync(state));
+        saved.failing.since = new Date(Date.now() - seconds * 1000).toISOString();
+        fs.writeFileSync(state, JSON.stringify(saved));
+    };
+    const alert = async () => (await run([...args,'--once','--alert-after','600'])).events;
+    age(500);
+    assert.deepEqual(await alert(), []);
+    age(700);
+    const [failing] = await alert();
+    assert.deepEqual([failing.event, failing.data.failedChecks, failing.data.reason], ['failing', 6, 'exit 3']);
+    assert.deepEqual(await alert(), []);
+    age(1300);
+    assert.deepEqual((await alert()).map(item => item.event), ['failing']);
+    fs.writeFileSync(good, '');
+    const recovered = await alert();
+    assert.deepEqual(recovered.map(item => item.event), ['recovered','changed']);
+    assert.equal((await run([...args,'--once','--exit-code'])).status, 0);
+    const healthy = (await run([...args,'--heartbeat','1','--max-runtime','1.5'])).events[0];
+    assert.deepEqual(Object.keys(healthy.data), ['lastSuccess']);
+    assert.match(healthy.data.lastSuccess, /^20/);
+    // A check that never finishes is a failure as well.
+    const hung = await run(['local','--cmd','sleep 15','--cmd-timeout','1','--once','--exit-code','--json','--state',path.join(folder,'hung')]);
+    assert.equal(hung.status, 1);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(folder,'hung'))).failing.checks, 1);
+});
+
 test('file state tracks appearance, new matching lines and disappearance', async t => {
     const folder = temporary(t);
     const file = path.join(folder, 'output');

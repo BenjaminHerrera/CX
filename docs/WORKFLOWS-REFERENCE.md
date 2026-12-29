@@ -99,6 +99,7 @@ milliseconds. A missing number is `?`, or `null` in JSON.
 |---|---|
 | `status`, `error` | The state and the reason |
 | `brief`, `revision` | The current brief and its number |
+| `baseHead`, `candidateHead` | The commit where the work started, and the newest commit of the work. The second is `null` before the first commit. `cx workflows list --json` has both too |
 | `active` | The step that is running or was interrupted |
 | `checks` | Current results with `head`, exit `code`, `durationMs`, `timedOut`, `tail` and private `outputFile` |
 | `lastFailures` | Failed checks from the latest run with failures, retained after a successful retry |
@@ -107,6 +108,11 @@ milliseconds. A missing number is `?`, or `null` in JSON.
 | `implementationReport` | The implementer's last handoff |
 | `lastRuntimeCommit` | The last commit that CX made for a worker |
 | `gitLocks`, `nativeDenial`, `consumerLog` | Present locks, the last refused tool call, and the log path |
+
+Scripts should use the fields in this table. Others belong to CX, can be missing and
+can change. `cx workflows list --json` adds `question` to a blocked workflow: its
+`text`, the `revision` that it belongs to, and whether words are enough to answer it
+(`answerable`).
 
 `events` prints the journal, one JSON object per line. After an unexpected stop,
 look for `runner-stop`. It has the time, the process ID and the cause: a signal,
@@ -879,8 +885,8 @@ batch has one receiver, which sends combined reports. Use the batch ID with
 - `parent status ID` shows the state. `parent stop ID` ends only the delivery.
   After an interruption, use `parent recover ID --reconciled`, then
   `parent run ID`.
-- After a revised brief, the notices go on by themselves, including those that
-  were still waiting. A changed account, conversation or server ends the
+- After a revised brief, the notices go on by themselves. Those that were still
+  waiting say *Outdated* and name the current revision. A changed account, conversation or server ends the
   delivery. CX then names what changed. For Codex, you can register the
   conversation again.
 
@@ -1035,6 +1041,22 @@ batch, resume the batch.
 
 `--stop-leftovers` and `--abandon-native` can be combined. The other two stand
 alone.
+
+### Leftover Processes
+
+A finished step can leave a process behind, such as a test database. While the workflow
+is blocked or paused, the process stays in the container of the workflow. Other
+containers cannot see it, so a missing process ID there proves nothing.
+
+```bash
+cx workflows leftovers ID                        # list them
+cx workflows leftovers ID --stop --authorize     # stop them
+```
+
+CX looks in the container of this workflow, for processes with its marker and their
+children. It asks them to end, waits 10 seconds and then ends them. The result names each
+process and whether it is gone, and the journal keeps it. A step that is running or was
+interrupted is left alone. For the second case, use `recover` with `--stop-leftovers`.
 
 ### Interrupted Native Workers
 
