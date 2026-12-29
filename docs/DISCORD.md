@@ -198,6 +198,7 @@ its work.
 | `/close` | Remove the channel and keep the conversation |
 | `/archive` | Archive the conversation and remove the channel |
 | `/workflow ISSUE` | Start an [issue workflow](WORKFLOWS.md) |
+| `/timer` | Send a text to this conversation at regular times. See [Timers](#timers) |
 | `/status`, `/refresh` | Show running work and the usage of your accounts, or refresh the menu |
 
 In an existing conversation, use `/model` to see the current settings. Choose
@@ -246,6 +247,39 @@ conversation or when a session is joined. It goes away when CX leaves the sessio
 nobody reports the tasks then. If you stop a task of an open Claude Code session on the
 computer, the note changes with the next reply.
 Terminals that you opened before the update to 2.6.3 show no background work.
+
+<a id="timers"></a>
+
+### ⏰ Timers
+
+A timer sends your text to the conversation at regular times, as if you wrote it there.
+For example, *check every hour whether the job is done*. Unlike the scheduled tasks of
+Claude and ChatGPT, it works with your project, your environments and your SSH connection.
+
+- **Create one.** `/timer when: every hour text: Check whether the job is done`. Use an
+  interval such as `30m`, `every 2 hours` or `3 days`, or a time such as `8:00`,
+  `weekdays 8:30` or `mon, thu 6 pm`. Times are those of your computer. The shortest
+  interval is 10 minutes.
+- **Change one.** `/timer` without anything lists the timers of the conversation. There
+  you can pause, resume and delete them.
+- **Notifications.** Discord notifies you after every run. With **Only if there is
+  something new**, the assistant answers *NOTHING NEW* when nothing changed, and that
+  reply is silent. The assistant decides what is new.
+- **Costs.** Each run is a message and uses the limits of your account.
+
+A timer never interrupts and never piles up:
+
+- If the assistant is busy or waits for an answer, an interval run is left out. A run at a
+  fixed time waits for up to an hour.
+- If the conversation is open on the computer, the text goes into that session. If CX
+  cannot join it, the run is left out. CX never ends a terminal for a timer.
+- After your computer or the bot was off, or Discord was not reachable, at most one missed
+  run follows.
+- After three failed runs in a row, the timer pauses and says why. It also pauses when
+  the terminal of an SSH session was closed. Write a message first and choose how to go on.
+- Timers need the channel. If you remove it or archive the conversation, they wait until
+  you open it again. A channel with a running timer does not expire. Deleting the
+  conversation deletes its timers.
 
 The channel description shows the title, the project folder, the computer, the
 assistant with its account, the conversation ID and the command to continue the

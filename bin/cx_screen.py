@@ -35,8 +35,30 @@ class StyledScreen(pyte.HistoryScreen):
     def draw(self, data):
         # pyte drops the rest of a text after a character without width, such
         # as the selector in ❤️, unless it is an accent. Skip only the character.
-        super().draw(data if data.isascii() else
-                     ''.join(char for char in data if wcwidth(char) > 0 or unicodedata.combining(char)))
+        # Vowel signs of Hindi or Tamil have no width either. They belong to the
+        # letter before them, but pyte does not know them as accents.
+        text = ''
+        for char in data if not data.isascii() else ():
+            if wcwidth(char) > 0 or unicodedata.combining(char):
+                text += char
+            elif unicodedata.category(char) in ('Mn', 'Mc') and not '\ufe00' <= char <= '\ufe0f':
+                super().draw(text)
+                text = ''
+                self.join(char)
+        super().draw(data if data.isascii() else text)
+
+    def join(self, char):
+        x, y = self.cursor.x - 1, self.cursor.y
+        if x < 0:
+            x, y = self.columns - 1, y - 1
+        if y < 0:
+            return
+        line = self.buffer[y]
+        if not line[x].data and x:
+            x -= 1  # The second half of a wide character
+        if len(line[x].data) < 16:
+            line[x] = line[x]._replace(data=line[x].data + char)
+            self.dirty.add(y)
 
     def index(self):
         if self.cursor.y == (self.margins.bottom if self.margins else self.lines - 1):
@@ -405,7 +427,8 @@ class SessionDisplay:
             char = line[x]
             if not char.data:
                 continue  # Second cell of a wide character.
-            cells = max(0, wcswidth(char.data))
+            # wcswidth counts a spacing vowel sign as a cell of its own.
+            cells = sum(max(0, wcwidth(part)) for part in char.data)
             if width + cells > self.columns:
                 break
             style = self.style(char)

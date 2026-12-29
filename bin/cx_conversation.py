@@ -192,6 +192,26 @@ def launches(root):
     return found
 
 
+def close_notes(root, seen, now):
+    """Note the end of terminals that were killed. seen keeps since when each one is gone."""
+    gone, boot = {}, boot_time()
+    for file in Path(root).glob('launch-*.json'):
+        with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+            item = json.loads(file.read_text()[:65536])
+            began = None if item['ended'] else process_start(int(item['pid']))
+            if item['ended'] or began is not None and began <= item['started'] + 2:
+                continue
+            gone[file.name] = seen.get(file.name, now)
+            # The container can outlive its launcher for a moment.
+            if now - gone[file.name] >= 300:
+                temporary = file.with_name(f'.{file.name}.{os.getpid()}')
+                # A restart of the computer ended it, not the moment when the bot saw it.
+                temporary.write_text(json.dumps(dict(item, ended=boot if item['started'] < boot else now)))
+                temporary.chmod(0o600)
+                os.replace(temporary, file)
+    return gone
+
+
 def match_launch(found, agent, created):
     """Where a conversation began, if every terminal that may have run then agrees."""
     ran = [item for item in found if item['agent'] == agent and item['started'] - 1 <= created <= item['until'] + 1]
@@ -802,6 +822,13 @@ class CodexDriver(Driver):
                        for request in self.asks.values())
 
     async def prepare_return(self):
+        # An agent can outlive its parent's turn. A joined session does not hear of its end.
+        for key in sorted(self.children)[:10]:
+            with contextlib.suppress(DriverError, OSError, asyncio.TimeoutError):
+                thread = (await self.rpc('thread/read', dict(threadId=key), 5) or {}).get('thread') or {}
+                self.names.setdefault(key, shorten(thread.get('agentNickname') or thread.get('name') or 'Agent', 90))
+                if (thread.get('status') or {}).get('type') in ('idle', 'notLoaded'):
+                    self.children.discard(key)
         # The app server can keep unified-exec sessions after turn/completed.
         cursor, found = None, {}
         self.completed_during_list = set()

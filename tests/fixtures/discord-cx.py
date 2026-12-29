@@ -139,6 +139,10 @@ def turn(prompt, identity, say, step, ask, done, agents):
         say('\n\n'.join('```txt\n' + str(i) * 1600 + '\n```' for i in range(13)))
     elif 'crash' in prompt:
         os._exit(3)
+    elif 'nothing here' in prompt:
+        say('NOTHING NEW')
+    elif 'later nothing' in prompt:
+        time.sleep(3); say('NOTHING NEW'); time.sleep(2.8)
     elif 'agents' in prompt:
         agents()
     elif 'two forms' in prompt:  # Claude Code sends some updates as a marked thinking block.

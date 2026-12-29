@@ -304,7 +304,7 @@ and use `srun` or your site's method. See
 | Docker refused service startup | Check the short redacted error in the conversation, `ID.service.log` in the workflow registry or `handoff.json` in the workflow directory. Check Docker, `cx workflows status ID` and any remote writes before [recovery](WORKFLOWS.md#stop-and-continue). Never start a second consumer |
 | Sessions or Discord reports an interrupted local workflow | The session container ended. Inspect the worktree and events before [continuing from the same project and account](WORKFLOWS.md#stop-and-continue). Independent services survive session switches |
 | A phone session stays open | Use `/status` to check for local workflows or a long-running background command. When Docker does not answer, CX keeps the session open and checks again. Idle shutdown resumes when CX confirms the work has ended |
-| A scheduled task or automation finds no `/cx-env`, no project or no `cx-workflow` | It runs outside CX. See [Scheduled Tasks](#scheduled-tasks) |
+| A scheduled task or automation finds no `/cx-env`, no project or no `cx-workflow` | It runs outside CX. Use `/timer` in Discord, or see [Scheduled Tasks](#scheduled-tasks) |
 | SSH is unavailable to a background workflow | Exiting CX ends the shared shell and remote mount. A recovered service starts without them. Verify interrupted remote commands before continuing |
 
 <a id="scheduled-tasks"></a>
@@ -319,9 +319,10 @@ outside can enter a session. Delete such a task and use one of these:
 
 | You want | Use |
 |---|---|
+| To repeat a request in a conversation and get the result on your phone | [`/timer`](DISCORD.md#timers) in Discord |
 | To hear about changes while the session is open | [`cx-watch`](WATCH.md) |
 | Reports about an issue workflow | [Discord](DISCORD.md#follow-issue-workflows), or [notices in the conversation](WORKFLOWS-REFERENCE.md#parent-delivery) |
-| To run a task at fixed times | A timer of your computer that starts CX, such as cron |
+| To run a task without Discord, or in a new conversation each time | A timer of your computer that starts CX, such as cron |
 
 For cron, run `crontab -e` on your computer and add one line. This example runs every
 hour. Use your own paths, account and task:

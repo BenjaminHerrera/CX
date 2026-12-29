@@ -363,10 +363,17 @@ bundle wholesale; its private `data/` can contain tokens and project data.
 The optional bot is a host service written with the Python standard library.
 `bin/cx-discord.py` holds the commands and the service, `cx_discord_net.py` the
 gateway and REST client, `cx_discord_bot.py` the channels and cards,
-`cx_discord_text.py` the formatting and `cx_conversation.py` the assistants. The
+`cx_discord_text.py` the formatting, `cx_discord_timer.py` the times of timers and
+`cx_conversation.py` the assistants. The
 service makes outgoing connections only. A private Unix socket in
 `data/discord/` accepts `status`, `stop`, `reload`, `idle` and `release` from the same
 user. The token stays in the memory of the service and is never passed on.
+
+**Timers.** `/timer` stores a text and a time under the conversation ID in the bot's
+private state. A due timer enters the same queue as a message of the owner, so it has no
+rights of its own. Only the owner can create one, and an assistant cannot. The bot checks
+first whether the conversation is free. It never queues a second run, asks for a takeover
+or ends a terminal. A run that still waits when the bot stops is dropped.
 
 **History changes.** The history helpers replace a private marker in the
 affected assistant’s shared history. The bot checks the markers and deletion
@@ -462,7 +469,7 @@ the plugin directory on exit.
 **Background work and usage.** Each driver reports the running tasks, the size of the
 context and the limits of the account. The bot shows them in one note, which it posts,
 edits or deletes, never repeats. Its message ID is in the channel state, and so are the IDs
-of old notes until Discord has deleted them. After a restart the bot deletes the note,
+of old notes and moved status messages until Discord has deleted them. After a restart the bot deletes the note,
 because nobody knows whether it is still true. A note that Discord refuses never holds up
 the conversation. The bot tries again later.
 

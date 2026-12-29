@@ -207,6 +207,9 @@ class OpenCodex(Joined, CodexDriver):
     async def _message(self, value):
         method, params = value.get('method'), value.get('params') or {}
         if method and params.get('threadId') not in (None, self.identity):
+            if method == 'turn/completed' and params['threadId'] in self.children:
+                self.children.discard(params['threadId'])  # The terminal shows its work. Here it only counts as running.
+                await self.emit('notes', {})
             return
         if method == 'thread/started':
             return
