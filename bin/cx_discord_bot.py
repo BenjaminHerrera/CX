@@ -4790,13 +4790,14 @@ class Bot:
         state = item['state']
         finished = state in ('completed', 'cancelled', 'failed')
         # Between an answer and the next step, the saved state is "paused" for a moment, or until the batch has a place.
-        answered = state == 'paused' and (item.get('queued') or time.time() - card.get('answered', 0) < 120)
+        answered = item.get('queued') or item.get('revised') or state == 'paused' and time.time() - card.get('answered', 0) < 120
         stuck = bool(item.get('nextCommand')) or not answered and state in ('interrupted', 'needs-recovery', 'blocked', 'waiting-for-user', 'paused', 'stale')
         color, mark = (GREEN, '✅') if state == 'completed' else (RED, '❌') if state == 'failed' else (GREY, '⏹️') if state == 'cancelled' else (AMBER, '⚠️') if stuck else (BLUE, '🤖')
         report = item.get('issueReport') or {}
         named = re.fullmatch(r'issue-([0-9]+)', item['task'])
         task = f'Issue #{named[1]}' if named else redact(item['task'], self.secrets)
-        words = 'Your answer has arrived. It continues with its batch' if answered and item.get('batch') else 'Your answer has arrived' if answered else workflow_words(item)
+        words = ('Its new brief is saved. It continues when its batch is started again' if item.get('revised') else 'It continues with its batch' if item.get('queued') else
+                 'Your answer has arrived' if answered else workflow_words(item))
         lines = [f'**{words}**']
         if item.get('waitReason'):
             lines.append(text.escape(redact(item['waitReason'], self.secrets)))
@@ -4831,7 +4832,8 @@ class Bot:
             fields.append(dict(name='Pull request', value=f'[#{item["pr"]}]({origin}/pull/{item["pr"]})' if origin else f'#{item["pr"]}', inline=True))
         embed = dict(title=text.plain(f'{mark} {task}', 250), description=body[:3000], color=color, fields=fields, footer=dict(text='Workflow ' + item['shortId']))
         reply = [button('Answer', f"flow:answer:{item['id']}:{question['id']}", 1, '✏️')] if question and question['answerable'] else []
-        first = reply if question or answered else [button('Resume', 'flow:resume:' + item['id'], 1)] if state == 'paused' else [button('Pause', 'flow:pause:' + item['id'])]
+        # An issue of a batch cannot be paused or resumed alone.
+        first = reply if question or answered or item.get('batch') else [button('Resume', 'flow:resume:' + item['id'], 1)] if state == 'paused' else [button('Pause', 'flow:pause:' + item['id'])]
         controls = [] if finished or item.get('nextCommand') or state == 'interrupted' else [row(*first, button('Cancel', 'flow:cancel:' + item['id'], 4))]
         if card.get('message') and await self.edit(card['channel'], card['message'], '', controls, [embed]) is None:
             card['message'] = None
@@ -4852,6 +4854,7 @@ class Bot:
             if reply and posted:
                 card['asked'] = dict(channel=origin, message=posted['id'], words=said)
             card['told'] = news
+            card['notice'] = posted['id'] if posted else None
         card.update(shown=key, ended=finished)
 
     async def origin(self, path):
@@ -4928,8 +4931,8 @@ class Bot:
         card = self.store.state['workflows'].get(identity) or {}
         if question and not request.get('reminder'):
             # The card of the workflow asks this itself, with the button for the answer.
-            if card.get('told') == f'question {question}' and card.get('asked'):
-                return dict(ok=True, message=card['asked']['message'])
+            if not request.get('more') and card.get('told') == f'question {question}' and card.get('notice'):
+                return dict(ok=True, message=card['notice'])
             if asked.get('id') != question:
                 self.workflows_due.set()
                 return dict(ok=False, error='The bot has not seen this question yet')

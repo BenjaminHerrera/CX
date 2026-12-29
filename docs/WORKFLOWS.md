@@ -314,10 +314,10 @@ cx workflows supervise BATCH_ID --stop               # only stop the supervision
 |---|---|
 | A question that one of your rules covers | Gives your answer once, then checks that the work goes on |
 | Any other question | Tells you in Discord, with the **Answer** button. The other issues go on |
-| An interrupted issue | Recovers it once, if CX can prove that this is safe. Otherwise it tells you the reason and the command |
-| A batch that ended with the computer | Starts it again |
+| An interrupted issue | Recovers it, if CX can prove that this is safe, and only once until the issue has finished new work. A usage limit, an expired login or anything uncertain goes to you with the reason and the command |
+| A batch that ended although issues can go on, for example with the computer | Starts it again. Issues at their time limit stay paused |
 | Nothing moves any more | Names every reason in one message, and reminds you after 1, 4, 12 and 24 hours |
-| Long checks, CI, an issue that waits for another one | Nothing. It never ends healthy work |
+| Long checks, CI, an issue that waits for another one | Nothing. It mentions a step once that shows nothing new for 90 minutes, and never ends healthy work |
 
 It never approves sensitive files, a larger scope, higher limits or a write with an
 unknown result. Notices need the [Discord bot](DISCORD.md). Without it, they stay in
@@ -333,12 +333,14 @@ match = "closing keyword"
 answer = "Use Refs #N. CX closes the issue after the merge."
 
 [[answers]]
-match = "test database|port .* in use"
-answer = "Start your own database on a free port and stop it afterwards."
+issues = [41, 42]                 # your decision for these issues, whatever the words are
+answer = "The greeting is in upper case."
 ```
 
-`match` is a regular expression without regard to case. Each rule answers at most two
-questions of an issue. All settings are in the
+`match` is a regular expression without regard to case. An assistant writes the questions,
+so the words can differ from what you expect. If you know what an issue will ask, use
+`issues`, or write the decision into the issue. A rule with `match` answers at most two
+questions of an issue, and one with only `issues` answers one. All settings are in the
 [reference](WORKFLOWS-REFERENCE.md#supervision).
 
 <a id="list-and-watch-workflows"></a>

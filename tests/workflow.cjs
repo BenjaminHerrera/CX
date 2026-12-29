@@ -668,7 +668,7 @@ await test('an answered issue returns to its running batch with those that waite
  put(asked,{status:'paused',batchRevisionPending:true});
  assert.equal(workflow.refreshBatch(batch,false,true),true);
  assert.equal(batch.plan[0].outcome,'paused');  // Only revised. The owner resumes the batch.
- put(asked,{batchContinue:true,revision:2});
+ put(asked,{batchContinue:randomUUID(),revision:2});
  assert.equal(workflow.refreshBatch(batch),false);  // Nobody would run it.
  const lock=path.join(storage,asked.id,'consumer.lock');
  fs.writeFileSync(lock,'1');
@@ -688,9 +688,21 @@ await test('an answered issue returns to its running batch with those that waite
   {issue:3,workflowId:null,outcome:'skipped',unmerged:[1,2],dependencies:[1,2]}]};
  put(later,{status:'blocked'});
  assert.equal(workflow.refreshBatch(both,false,true),false);
- put(later,{status:'paused',batchRevisionPending:true,batchContinue:true,revision:2});
+ put(later,{status:'paused',batchRevisionPending:true,batchContinue:randomUUID(),revision:2});
  assert.equal(workflow.refreshBatch(both,false,true),true);
  assert.deepEqual(both.plan.map(row=>row.outcome),['running','pending','pending']);
+ // A recovered issue returns as well. One at its time limit stays paused unless the owner starts the batch.
+ Object.assign(both.plan[1],{outcome:'needs-recovery'});
+ put(later,{status:'ready',batchRevisionPending:undefined,batchContinue:randomUUID()});
+ assert.equal(workflow.refreshBatch(both,false,true),true);
+ assert.equal(both.plan[1].outcome,'pending');
+ const limited={id:batch.id,status:'finished',plan:[{issue:2,workflowId:later.id,outcome:'paused',dependencies:[]}]};
+ put(later,{status:'paused',batchContinue:undefined,runLimitPause:'ready'});
+ workflow.refreshBatch(limited,'supervised');
+ assert.deepEqual([limited.plan[0].outcome,limited.status],['paused','finished']);
+ workflow.refreshBatch(limited,true);
+ assert.deepEqual([limited.plan[0].outcome,limited.status],['pending','running']);
+ put(later,{runLimitPause:undefined});
  // In a sequential batch, each issue gets one turn and another one after an answer.
  batch.plan.forEach((row,index)=>{row.outcome=['pending','pending','failed'][index];});
  put(asked,{status:'completed'});

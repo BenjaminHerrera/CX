@@ -6806,10 +6806,10 @@ else:
         await poll(dict(blocked(3, 'And now?'), question=dict(id='7', revision=3, text='And now?', answerable=True)))
         self.assertEqual(len(notices()), 4)
         # An answered issue that waits for its batch is not reported as paused.
-        for changes in (dict(queued=True, batch=identity), {}):
+        for changes, words in ((dict(queued=True, batch=identity), 'It continues with its batch'), (dict(revised=True, batch=identity), 'Its new brief is saved'), ({}, 'Your answer has arrived')):
             bot.store.state['workflows'][identity]['answered'] = 0 if changes else time.time()
             await poll(dict(base, state='paused', running=False, **changes))
-            self.assertIn('Your answer has arrived', card['embeds'][0]['description'])
+            self.assertIn(words, card['embeds'][0]['description'])
             self.assertEqual([b['label'] for b in self.discord.buttons(card)], ['Cancel'])
         self.assertFalse(any('Paused' in t for t in self.discord.texts(channel)))
         # A question that does not fit says so.

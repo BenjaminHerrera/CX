@@ -647,9 +647,8 @@ function dispatchPlan(items, ignoreOverlap = false, exclusive = []) {
         b.has(path.basename(file)) && names.get(path.basename(file))?.has(file));
       const common = [...matches(paths, prior), ...matches(prior, paths)];
       // Heavy work of two issues, such as load tests, must not run at the same time.
-      const heavy = exclusive.includes(row.issue) && exclusive.includes(other.issue);
-      if (common.length && !ignoreOverlap || heavy) row.overlaps.push(other.issue);
-      if (heavy) (row.exclusive ||= []).push(other.issue);
+      if (exclusive.includes(row.issue) && exclusive.includes(other.issue)) (row.exclusive ||= []).push(other.issue);
+      if (common.length && !ignoreOverlap) row.overlaps.push(other.issue);
       for (const file of common) shared.add(file);
     }
     row.overlapFiles = [...shared];
@@ -681,7 +680,10 @@ async function schedule(batch, {limit = batch.max, save, launch, stopping, overl
           save(batch);
         }
       }
-      const eligible = row => !row.dependencies.some(waiting) && !row.overlaps.some(waiting);
+      // Whoever comes first runs. An answered issue can come back while the other one works.
+      const heavy = row => batch.exclusive?.includes(row.issue) &&
+        [...active.keys()].some(other => batch.exclusive.includes(other.issue));
+      const eligible = row => !row.dependencies.some(waiting) && !row.overlaps.some(waiting) && !heavy(row);
       const ready = [...pending].find(row => row.workflowId && eligible(row)) || [...pending].find(eligible);
       if (ready && active.size < limit) {
         const unmet = ready.dependencies.filter(n => rows.get(n).outcome !== 'merged');

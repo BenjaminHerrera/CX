@@ -737,6 +737,16 @@ def progress_mark(state):
     return hashlib.sha256(json.dumps(parts, default=str).encode()).hexdigest()[:16]
 
 
+def work_mark(state):
+    """Changes only with finished work. A step that starts and fails again changes nothing here."""
+    github, preset = state.get('github') or {}, state.get('preset') or {}
+    parts = [state.get('revision'), state.get('corrections'), state.get('currentHead'), (state.get('accepted') or {}).get('head'),
+             [[row.get('name'), row.get('head'), row.get('code')] for row in state.get('checks') or []],
+             [[row.get('kind'), row.get('outcome')] for row in github.get('writes') or []], github.get('pr'), bool(github.get('merge')),
+             preset.get('rounds'), preset.get('authored'), preset.get('posted'), state.get('questions')]
+    return hashlib.sha256(json.dumps(parts, default=str).encode()).hexdigest()[:16]
+
+
 def workflow_summary(state, project, snapshot=None):
     active = state.get('active') or {}
     status = 'interrupted' if interrupted_session(state, {} if snapshot is None else snapshot) else state['status']
@@ -795,14 +805,22 @@ def workflow_summary(state, project, snapshot=None):
     question = open_question(state)
     if question:
         extra['question'] = question
-    if status == 'paused' and state.get('runLimitPause'):
+    if state.get('runLimitPause') and (status == 'paused' or state.get('savedStatus') == 'paused'):
         extra['runLimit'] = True
+    if state.get('savedStatus'):
+        extra['savedStatus'] = display_text(state['savedStatus'], 32)
+    if state.get('error') and status in ('needs-recovery', 'interrupted', 'failed', 'paused'):
+        extra['stopReason'] = display_text(' '.join(str(state['error']).split()), 400)
+    if isinstance(state.get('escalation'), dict):
+        extra['escalation'] = display_text(state['escalation'].get('kind') or 'limit', 32)
     if active.get('checkRunning') and running:
         extra['checking'] = True
     if UUID.fullmatch(str(state.get('batchId') or '')):
         extra['batch'] = state['batchId']
-        if status == 'paused' and (state.get('batchContinue') or state.get('batchRevisionPending')):
-            extra['queued'] = True  # Its new brief waits for a place in the batch.
+        if status in ('paused', 'ready', 'waiting', 'interrupted') and state.get('batchContinue'):
+            extra['queued'] = True  # The running batch takes it back as soon as it has a place.
+        elif status == 'paused' and state.get('batchRevisionPending'):
+            extra['revised'] = True  # The owner revised it, and resumes the batch.
     return dict(**extra, project=display_text(project), id=state['id'], shortId=state['id'][:8],
                 task=task or 'Unknown workflow '+state['id'][:8], state=display_text(status, 32),
                 phase=display_text(active.get('phase') or state.get('next') or '-', 32),
@@ -810,7 +828,7 @@ def workflow_summary(state, project, snapshot=None):
                 running=running, worker=display_text(role or '-') if running else '-',
                 workerId=display_text(identity, 128) if running and identity else None,
                 elapsedSeconds=elapsed_seconds(state.get('authorizedAt'), None if running else state.get('updated')),
-                lastCheck=last_check, progress=progress_mark(state), revision=state.get('revision') if type(state.get('revision')) is int else None,
+                lastCheck=last_check, progress=progress_mark(state), work=work_mark(state), revision=state.get('revision') if type(state.get('revision')) is int else None,
                 **{key: display_text(value, 64) if value else None for key, value in workflow_heads(state).items()},
                 pr=pr if type(pr) is int else None)
 

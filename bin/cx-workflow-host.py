@@ -769,7 +769,7 @@ def recover_terminal(registry, workflow, cleanup_only, instance=None):
     return True
 
 
-def control(registry, operation, workflow, reconciled=False, cleanup_only=False, abandon_native=False, stop_leftovers=False, revision_options=(), container_gone=False, fresh_checks=False, answered=None):
+def control(registry, operation, workflow, reconciled=False, cleanup_only=False, abandon_native=False, stop_leftovers=False, revision_options=(), container_gone=False, fresh_checks=False, answered=None, proceed=False):
     if operation not in ('status', 'events', 'cleanup', 'pause', 'cancel', 'resume', 'recover', 'revise', 'leftovers'):
         raise ValueError('Invalid workflow control')
     workflow = control_identity(registry, operation, workflow)
@@ -812,7 +812,7 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
             if not batch:
                 return stored_control(workflow, operation, registered=False)
             return execute_control(batch, operation, workflow, reconciled, cleanup_only, abandon_native,
-                                   stop_leftovers, candidate if operation == 'revise' else None, expected=answered and answered[1])
+                                   stop_leftovers, candidate if operation == 'revise' else None, expected=answered and answered[1], proceed=proceed)
     if not file.is_file() or file.is_symlink() or st.st_uid != os.getuid() or st.st_mode & 0o077 or st.st_size > 4096:
         raise ValueError('Unsafe workflow service registry')
     row = json.loads(file.read_text())
@@ -893,7 +893,7 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
         raise ValueError('Workflow service stopped; inspect worktree/events then recover --reconciled')
     prefix = ['docker', 'exec', row['container'], '/usr/local/bin/cx-entrypoint', '--cx-workflow-control']
     return execute_control(prefix, operation, workflow, reconciled, cleanup_only, abandon_native,
-                           stop_leftovers, container=row['container'], fresh_checks=fresh_checks)
+                           stop_leftovers, container=row['container'], fresh_checks=fresh_checks, proceed=proceed)
 
 
 def ended(workflow):
@@ -906,7 +906,7 @@ def ended(workflow):
 
 
 def execute_control(prefix, operation, workflow, reconciled, cleanup_only, abandon_native,
-                    stop_leftovers, candidate=None, container=None, resume=False, fresh_checks=False, expected=None):
+                    stop_leftovers, candidate=None, container=None, resume=False, fresh_checks=False, expected=None, proceed=False):
     command = prefix + [operation, workflow]
     if operation == 'revise':
         only = ['--expect-revision', str(expected['revision']), *(['--expect-question', expected['id']] if expected['id'].isdecimal() else []),
@@ -941,6 +941,8 @@ def execute_control(prefix, operation, workflow, reconciled, cleanup_only, aband
             command += ['--stop-leftovers']
         if abandon_native:
             command += ['--abandon-native']
+        if proceed:  # A running batch takes the issue back by itself.
+            command += ['--continue']
     if operation == 'leftovers':
         try:
             print(run_control(command + (['--stop', '--authorize'] if stop_leftovers else [])).stdout.strip())
@@ -1013,7 +1015,7 @@ def snapshots(store, all_projects, identity):
                 display = child_display(project, state)
                 marker = root/'host-service.json'
                 if state['status'] in ('ready', 'running', 'waiting', 'initializing', 'paused') and stopped_service(marker, snapshot):
-                    display = dict(state, status='interrupted')
+                    display = dict(state, status='interrupted', savedStatus=state['status'])
                 row = workflow_summary(display, project.name, snapshot)
                 if display is not state and display.get('resume'):
                     row.update(resume=display['resume'])
@@ -1222,7 +1224,9 @@ def batch_snapshot(store, identity, isolated=None):
                     wait_reason = summary.get('waitReason')
             except FileNotFoundError:
                 counts = totals([{}])
-                outcome = 'unavailable'
+                # Removed after its end, or while the batch was running. The scheduler learns that later.
+                removed = (root/'batches'/identity/f'removed-{child}.json').is_file()
+                outcome = outcome if outcome in ('merged', 'completed', 'cancelled', 'failed') else 'cancelled' if removed else 'unavailable'
             except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError) as error:
                 if isolated is None:
                     raise
@@ -1238,6 +1242,8 @@ def batch_snapshot(store, identity, isolated=None):
         if outcome == 'pending':
             open_rows = {row['issue'] for row in batch['plan'] if row['outcome'] in ('pending', 'running', 'needs-recovery', 'interrupted')}
             waits = [n for n in [*(item.get('dependencies') or []), *(item.get('overlaps') or [])] if n in open_rows]
+            heavy = batch.get('exclusive') or []
+            waits += [row['issue'] for row in batch['plan'] if number in heavy and row['issue'] in heavy and row['issue'] != number and row['outcome'] == 'running']
             if waits:
                 reason = 'waits for ' + ', '.join('#'+str(n) for n in dict.fromkeys(waits))
         rows.append(dict(mergeSha=sha, question=question, issue=number, workflowId=child, outcome=outcome, summary=summary,
@@ -1407,7 +1413,7 @@ def main():
             return control(sys.argv[2], 'leftovers', sys.argv[4], stop_leftovers=args.stop)
         if sys.argv[3] == 'revise':
             return control(sys.argv[2], 'revise', sys.argv[4], revision_options=sys.argv[5:])
-        result = control(sys.argv[2], sys.argv[3], sys.argv[4], '--reconciled' in sys.argv[5:], '--cleanup-only' in sys.argv[5:], '--abandon-native' in sys.argv[5:], '--stop-leftovers' in sys.argv[5:], container_gone='--container-gone' in sys.argv[5:])
+        result = control(sys.argv[2], sys.argv[3], sys.argv[4], '--reconciled' in sys.argv[5:], '--cleanup-only' in sys.argv[5:], '--abandon-native' in sys.argv[5:], '--stop-leftovers' in sys.argv[5:], proceed='--continue' in sys.argv[5:], container_gone='--container-gone' in sys.argv[5:])
         if isinstance(result, dict):
             print(json.dumps(result))
             return 0

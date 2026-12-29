@@ -782,32 +782,34 @@ commands as you do and holds no credentials.
 
 | Policy setting | Meaning | Default |
 |---|---|---|
-| `[[answers]]` with `match` and `answer` | Rules for questions, at most 50 | None |
+| `[[answers]]` with `answer`, and `match`, `issues` or both | Rules for questions, at most 50 | None |
 | `questions` | Who decides other questions: `"owner"`, or `"assistant"` in the conversation below | `"owner"` |
 | `conversation` | `"codex:ID"` or `"claude:ID"` of a conversation in the same project | None |
-| `recover` | Recover an interrupted issue once for each state | `true` |
+| `recover` | Recover an interrupted issue, once until it has finished new work and at most five times | `true` |
 | `resume` | Start a batch again that ended without finishing | `true` |
 | `clean` | Stop [leftover processes](#leftover-processes) before the work goes on | `true` |
 | `remind` | Repeat notices that are still open | `true` |
 
 With `questions = "assistant"`, the bot puts the question to that conversation as a
-message. The assistant replies with `ANSWER:` or `OWNER:`, and CX applies the answer. If
-it does not decide within 30 minutes, you are asked. Questions about sensitive files and
-limits always go to you.
+message. The assistant ends its reply with a decision or hands the question to you, and CX
+applies the decision. If it does not decide within 30 minutes, or after five questions of
+one issue, you are asked. Questions about sensitive files and limits always go to you.
 
 `supervision-status QUEUE --json` has `"schema": 1` and these fields. Times are UTC or `null`:
 
 | Field | Content |
 |---|---|
-| `supervisor` | Whether the process runs, and its last sign of life |
+| `supervisor` | Whether the process runs or hangs, and its last sign of life |
 | `lastAttempt`, `lastSuccess`, `failedLooks`, `error`, `nextLook` | The last looks at the state. A growing gap between the first two means that CX cannot see the queue |
 | `lastProgress` | The last new step, commit, check, CI result, write or question. Reading the same state again does not count |
 | `issues` | For each issue `state`, `reason`, `lastSeen`, `lastProgress`, `phase`, `worker`, `revision`, `baseHead`, `candidateHead`, `question` and `nextCommand` |
 | `incidents` | What happened, `actions` with their `authority` and result, the time of the next check in `followUp`, and the `notice` with the ID of its message once it arrived |
 
-An issue is `working`, `checking`, `waiting`, `queued`, `pending`, `question`, `recovery`,
-`stopped`, `paused`, `run-limit`, `owner`, `unreadable`, `done`, `failed`, `cancelled` or
-`skipped`. An accepted command does not end an incident. If nothing moves within 10
+An issue is `working`, `checking`, `waiting`, `queued`, `revised`, `pending`, `question`,
+`recovery`, `stopped`, `paused`, `run-limit`, `owner`, `unreadable`, `done`, `failed`, `cancelled` or
+`skipped`. CX writes each action down before it runs. If it is stopped in between, the
+outcome counts as unknown, and CX does not repeat it. An accepted command does not end an
+incident. If nothing moves within 10
 minutes after it, CX tells you instead of repeating it.
 
 `supervision-events QUEUE --since ID` prints the journal, one JSON object per line. The

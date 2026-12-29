@@ -196,7 +196,7 @@ assert.deepEqual(parseIssue(['7','--authorize'], true).issues, [7]);
   const item = issue => ({base:'HEAD', invocation:{issue, project:path.resolve(__dirname,'..')}, context:{title:'Issue '+issue, body:'', blockers:[]}, plan:{github:{repository:'o/r'}, stopAt:'merge'}});
   if (fs.existsSync(path.resolve(__dirname,'../.git'))) {
     const rows = dispatchPlan([item(1),item(2),item(3)], true, [1,3]);
-    assert.deepEqual(rows.map(row => row.overlaps), [[],[],[1]]);
+    assert.deepEqual(rows.map(row => row.overlaps), [[],[],[]]);
     assert.deepEqual(rows[2].exclusive, [1]);
   }
 }
@@ -284,6 +284,23 @@ async function scheduling() {
   assert.deepEqual(order, [1,3,1,2]);
   assert.deepEqual(answered.plan.map(r => r.outcome), ['merged','merged','merged']);
   assert.equal(answered.status, 'finished');
+
+  // Two heavy issues never work at the same time, also when the first one comes back after its question.
+  const turns = [], busy = new Set(), heavy = {max:3, exclusive:[1,2], plan:[row(1),row(2),row(3)]};
+  await schedule(heavy, {...runtime,
+    admitted: () => new Promise(resolve => { wake = () => resolve({}); }),
+    async launch(child) {
+      turns.push(child.issue);
+      if (child.issue !== 3) assert(!busy.size, 'two heavy issues at once');
+      if (child.issue !== 3) busy.add(child.issue);
+      const first = child.issue === 1 && turns.filter(n => n === 1).length === 1;
+      if (child.issue === 2) setTimeout(() => { heavy.plan[0].outcome = 'pending'; wake(); }, 10);
+      await new Promise(resolve => setTimeout(resolve, child.issue === 2 ? 60 : 5));
+      busy.delete(child.issue);
+      child.outcome = first ? 'blocked' : 'merged';
+    }});
+  assert.deepEqual(turns, [1,3,2,1]);
+  assert.deepEqual(heavy.plan.map(r => r.outcome), ['merged','merged','merged']);
 }
 
 {

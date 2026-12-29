@@ -2718,11 +2718,13 @@ function refreshBatch(batch, resume = false, scheduling = false) {
     const closure = closureReview(child);
     if (row.outcome==='merged' && !closure) continue;
     const runnable = closure || child.status === 'interrupted' || batchPause(child) || ['ready','waiting'].includes(child.status);
-    // The answer still holds the issue while its lock exists. Each answer counts once.
-    const answered = scheduling && child.batchContinue && batchPause(child) && row.answered !== child.revision &&
+    // An answer or a recovery still holds the issue while its lock exists. Each one counts once.
+    const answered = scheduling && child.batchContinue && row.answered !== child.batchContinue &&
       !fs.existsSync(path.join(location(child.id),'consumer.lock'));
-    if (runnable && (resume || answered)) {
-      if (answered) row.answered = child.revision;
+    // The supervisor does not lift the time limit of a run. Only the owner does.
+    const limited = resume === 'supervised' && child.runLimitPause && !child.batchRevisionPending;
+    if (runnable && !limited && (resume || answered)) {
+      if (answered) row.answered = child.batchContinue;
       row.outcome = 'pending';
       delete row.finished;
       delete row.reportKey;
@@ -2896,13 +2898,15 @@ function batchHandoff(dir, action) {
 
 async function issueBatch(args, restart) {
   if (process.env.CX_WORKFLOW_ID) throw Error('Nested workflows are not supported');
-  let batch, background, parentTarget, parentCurrent, answeredOnly = false;
+  let batch, background, parentTarget, parentCurrent, answeredOnly = false, supervised = false;
   if (args[0] === '--resume') {
     background = args.includes('--background');
     if (background) args.splice(args.indexOf('--background'), 1);
     // After an answer, only the answered issues go on. The others keep their state.
     answeredOnly = args.includes('--answered');
     if (answeredOnly) args.splice(args.indexOf('--answered'), 1);
+    supervised = args.includes('--supervised');
+    if (supervised) args.splice(args.indexOf('--supervised'), 1);
     if (args.length !== 3 || args[2] !== '--authorize') throw Error('Use --resume ID --authorize');
     location(args[1]); // Validate before constructing any storage paths.
   } else {
@@ -2953,7 +2957,7 @@ async function issueBatch(args, restart) {
     if (!relative || !relative.startsWith('../')) throw Error('Workflow storage must be outside the project');
     const saveBatch = persistBatch;
     if (args[0] === '--resume' && !restart && !batch.dryRun &&
-        !['posting','cancelled'].includes(batch.status)) refreshBatch(batch, !answeredOnly, answeredOnly);
+        !['posting','cancelled'].includes(batch.status)) refreshBatch(batch, !answeredOnly && (supervised ? 'supervised' : true), answeredOnly);
     saveBatch(batch);
     owned = true;
     if (parentCurrent || parentTarget) {
@@ -3031,7 +3035,7 @@ async function issueBatch(args, restart) {
       lock = null;
       const log = fs.openSync(path.join(dir, 'consumer.log'), 'a', 0o600);
       try {
-        const child = spawn(process.execPath, [__filename, 'issues', '--resume', id, '--authorize', ...(answeredOnly ? ['--answered'] : [])],
+        const child = spawn(process.execPath, [__filename, 'issues', '--resume', id, '--authorize', ...(answeredOnly ? ['--answered'] : []), ...(supervised ? ['--supervised'] : [])],
           {detached:true, stdio:['ignore', log, log]});
         child.unref();
       } finally { fs.closeSync(log); }
@@ -3506,7 +3510,7 @@ async function main(args, dispatch, stoppedBatch) {
         if(state.status!=='blocked'||state.revision!==expected||state.question?.number!==number)throw Error('This question is no longer open');
       }
       const brief=revisionBrief(state,candidate);reviseState(state,brief);
-      if(rest.includes('--continue')&&state.batchId&&state.status==='paused'){state.batchContinue=true;save(state);}
+      if(rest.includes('--continue')&&state.batchId&&state.status==='paused'){state.batchContinue=randomUUID();save(state);}
       console.log(stdin?JSON.stringify({id,revision:state.revision,status:state.status,...(state.batchContinue&&{continues:true})}):JSON.stringify(state,null,2));return;
     }finally{lease.release();}
   }
@@ -3640,7 +3644,7 @@ async function main(args, dispatch, stoppedBatch) {
         state.corrections--;
       if(state.active?.events)state.pending.unshift(...state.active.events);
       delete state.sessionContainer;
-      state.consumer=null;state.active=null;state.status=state.cancelRequested?'cancelled':state.requestedControl==='pause'?'paused':mergePending?'waiting':'ready';state.next=reserved?'implement':'review';if(!reserved)state.dispatch=null;state.accepted=null;const previousError=state.error||null;delete state.escalation;delete state.nativeDenial;state.error=null;journal(state,'explicit-recovery',{previousError});finishOwnership(state);save(state);if(state.status!=='needs-recovery')workflowSessions.acknowledgeRestart(state);return;
+      state.consumer=null;state.active=null;state.status=state.cancelRequested?'cancelled':state.requestedControl==='pause'?'paused':mergePending?'waiting':'ready';state.next=reserved?'implement':'review';if(!reserved)state.dispatch=null;state.accepted=null;const previousError=state.error||null;delete state.escalation;delete state.nativeDenial;state.error=null;journal(state,'explicit-recovery',{previousError});finishOwnership(state);if(rest.includes('--continue')&&state.batchId&&['ready','waiting'].includes(state.status))state.batchContinue=randomUUID();save(state);if(state.status!=='needs-recovery')workflowSessions.acknowledgeRestart(state);return;
     } finally {lease?.release();fs.unlinkSync(recoveryLock);}
   }
   if(command==='resume') {
