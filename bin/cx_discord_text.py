@@ -1,4 +1,5 @@
 """Turn assistant output into messages that read well on a phone."""
+import json
 import math
 import re
 import time
@@ -95,6 +96,14 @@ def convert(text):
         output.append(LINK.sub(honest_link, line))
         index += 1
     return re.sub(r'\n{3,}', '\n\n', '\n'.join(output)).strip(), files
+
+
+def with_files(content, texts):
+    """A message with its text files, as one text for the assistant."""
+    for name, body in texts:
+        fence = '`' * max(3, *(len(run) + 1 for run in re.findall('`+', body)), 3)
+        content += f'\n\nAttached file {json.dumps(name)}:\n{fence}\n{body}\n{fence}'
+    return content.strip()
 
 
 def split(text, limit=LIMIT):

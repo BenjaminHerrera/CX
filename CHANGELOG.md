@@ -8,6 +8,10 @@
 
 ### ✨ New
 
+- **Assistants send you files in Discord,** such as plots, PDFs and logs. Ask for one. Files
+  with passwords, keys or tokens stay on your computer. See [Files](docs/DISCORD.md#files).
+- **Restarted sessions join Discord again by themselves,** also after a restart of the bot.
+  Until now, this took a message in the channel.
 - **Answer the questions of a workflow in Discord.** The notification contains the whole
   question and an **Answer** button. The same workflow continues with your answer, also in
   a running batch. On your computer, use `cx workflows answer ID --text ANSWER --authorize`.
@@ -25,11 +29,14 @@
 
 ### 🔄 Changed
 
+- **Limits show what is left,** not what is used. The ⚠️ appears with 25% or less left.
 - **Notices from before a revised brief say that they are outdated,** so that an assistant
   does not act on them.
 
 ### 🐛 Fixed
 
+- **An open Claude Code session takes text files up to 512 KB,** also with tabs and Windows
+  line endings. Until now, it refused files above about 58 KB.
 - **Every question of a workflow notifies you.** Discord stayed silent when a workflow asked
   again after an answer.
 - **Fewer needless questions while planning.** The planner knows that CX writes `Refs #N` and

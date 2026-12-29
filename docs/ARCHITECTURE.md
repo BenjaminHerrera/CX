@@ -369,7 +369,7 @@ bundle wholesale; its private `data/` can contain tokens and project data.
 The optional bot is a host service written with the Python standard library.
 `bin/cx-discord.py` holds the commands and the service, `cx_discord_net.py` the
 gateway and REST client, `cx_discord_bot.py` the channels and cards,
-`cx_discord_text.py` the formatting, `cx_discord_timer.py` the times of timers and
+`cx_discord_text.py` the formatting, `cx_discord_files.py` the files, `cx_discord_timer.py` the times of timers and
 `cx_conversation.py` the assistants. The
 service makes outgoing connections only. A private Unix socket in
 `data/discord/` accepts `status`, `stop`, `reload`, `idle` and `release` from the same

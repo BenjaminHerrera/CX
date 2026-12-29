@@ -26,12 +26,13 @@ import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import cx_discord_files as files
 import cx_discord_questions as claude
 import cx_discord_text as text
 import cx_discord_timer as clock
 import cx_handoff as handoff
 import cx_open_session as sessions
-from cx_conversation import Busy, ConversationFile, DRIVERS, DriverError, RpcRefused, claude_tokens, claude_words, close_notes, end_container, launches, local_workflows, match_launch, process_start, redact, shorten, terminals
+from cx_conversation import Busy, ConversationFile, DRIVERS, DriverError, RpcRefused, claude_tokens, claude_words, close_notes, end_container, launches, local_workflows, match_launch, process_start, redact, session_container, shorten, terminals
 from cx_discord_net import DiscordError, Fatal, RateLimited, Uncertain
 from cx_workflows import UUID, recovery_summary, displayed_claims, native_claim, private, projected_sessions, read_all_projections, start_message
 
@@ -1129,19 +1130,19 @@ class Talk:
         entry = self.pending.get(identity)
         if not entry or entry['state'] != 'queued':
             return
-        content, images, problems = await self.bot.attachments(entry)
+        content, images, problems, texts = await self.bot.attachments(entry)
         if problems:
             await self.say('⚠️ ' + '\n'.join(problems))
-        if not content and not images:
+        if not content and not images and not texts:
             self.settle(identity)
             return
         if not entry.get('confirmed') and time.time() - sent_at(identity) > OFFLINE_LIMIT:
             entry['state'] = 'held'
             self.bot.store.save()
-            await self.say('🕒 You sent this while CX was offline:\n> ' + text.escape(text.plain(content or 'an image', 300)) + '\nShould I run it now?',
+            await self.say('🕒 You sent this while CX was offline:\n> ' + text.escape(text.plain(content or ('an image' if images else 'a file'), 300)) + '\nShould I run it now?',
                            [row(button('Run it', f'run:{self.channel}:{identity}', 1), button('Ignore', f'leave:{self.channel}:{identity}'))])
             return
-        self.bot.store.audit('prompt', self.bot.owner, channel=self.channel, message=identity, characters=len(content), images=len(images))
+        self.bot.store.audit('prompt', self.bot.owner, channel=self.channel, message=identity, characters=len(content), images=len(images), files=len(texts))
         echo = entry.pop('echo', False)  # Discord does not show what was typed in a form.
         if echo:
             self.bot.store.save()
@@ -1149,18 +1150,18 @@ class Talk:
             await self.bot.post(self.channel, '', embeds=[copy_box(title + '\n' + text.split(content, 3500)[0])], silent=True, forever=True)
         if entry.get('quiet'):
             content += clock.ONLY_NEWS
-        await self.prompt(identity, content, images)
+        await self.prompt(identity, content, images, texts)
 
-    async def prompt(self, identity, content, images):
+    async def prompt(self, identity, content, images, texts=()):
         record, entry = self.record, self.pending[identity]
         if entry.get('timer') and self._occupied(identity):
             await self._leave_out(identity, entry)
             return
         ask = self.bot.open_question(self.channel)
-        if ask and content and not images and (not self.joined or self.bot.config.get('join', True)):
+        if ask and (content or texts) and not images and (not self.joined or self.bot.config.get('join', True)):
             entry['state'] = 'sent'
             self.bot.store.save()
-            await self.bot.answer_with_text(ask, content)
+            await self.bot.answer_with_text(ask, text.with_files(content, texts))
             self.settle(identity)
             return
         record['used'] = time.time()
@@ -1198,6 +1199,10 @@ class Talk:
         options = {}
         if self.joined:
             options['client'] = entry['client'] = str(uuid.uuid4())
+        if texts and getattr(self.driver, 'keeps_files', False):
+            options['files'] = texts  # Its terminal takes no long text and no tabs.
+        else:
+            content = text.with_files(content, texts)
         entry['state'] = 'sent'
         self.bot.store.save()
         try:
@@ -1582,11 +1587,54 @@ class Talk:
             return
         held, self.held = self.held, None
         self.words = held[0]
-        await self.bot.reply(self.channel, held[0], silent)
+        words, paths = files.split(held[0])
+        if words or not paths:
+            await self.bot.reply(self.channel, words, silent)
+        if paths:
+            await self._send_files(paths, silent or bool(words))
         if len(held) > 2:
             self.receipt('assistant', held[2])
         if not silent:
             self.spoke = True
+
+    async def _send_files(self, paths, silent):
+        """Attach the files that a reply names. Each one that stays behind is listed with the reason."""
+        paths = list(dict.fromkeys(paths))
+        sent, notes, size = [[]], [], 0
+        driver = self.driver
+        container = getattr(driver, 'container', None)
+        if driver and not container and driver.process:
+            container = await asyncio.to_thread(session_container, driver.process.pid, driver.started)
+        for path in paths[:files.MOST]:
+            try:
+                if not container:
+                    raise files.Refused('The session is not open any more.')
+                name, data = await files.fetch(container, path, self.bot.file_limit)
+                if not data:
+                    raise files.Refused('It is empty.')
+                if await asyncio.to_thread(self.bot.leaks, data):
+                    raise files.Refused(files.REASONS['secret'])
+            except files.Refused as refusal:
+                notes.append((path, str(refusal)))
+                continue
+            if sent[-1] and size + len(data) > self.bot.file_limit:
+                sent.append([])
+                size = 0
+            sent[-1].append((name, data))
+            size += len(data)
+        for group in filter(None, sent):
+            try:
+                await self.bot.post(self.channel, '', files=group, silent=silent, forever=True)
+                self.bot.store.audit('files', self.bot.owner, channel=self.channel, names=[name for name, _ in group], bytes=sum(len(data) for _, data in group))
+            except DiscordError as error:
+                if error.status in (403, 404):
+                    raise
+                self.bot.log(f'Discord refused a file: {error}')
+                notes += [(name, 'Discord refused it.') for name, _ in group]
+        if len(paths) > files.MOST:
+            notes.append((f'{len(paths) - files.MOST} more', f'One reply can send {files.MOST} files.'))
+        if notes:
+            await self.say('⚠️ **Not sent:**\n' + '\n'.join(f'• {text.escape(redact(files.short(path), self.bot.secrets))}: {why}' for path, why in notes)[:1800], silent=silent)
 
     async def say(self, content, components=(), silent=False):
         return await self.bot.post(self.channel, content, components=components, silent=silent, forever=True)
@@ -1804,6 +1852,7 @@ class Bot:
         self.history_lock, self.setup_lock = asyncio.Lock(), asyncio.Lock()
         self.jobs = set()
         self.ready, self.recovered = asyncio.Event(), asyncio.Event()
+        self.file_limit = files.SMALL
         self.gateway = None
         self.trouble = ''
         self.closing, self.starting = False, None
@@ -1965,6 +2014,16 @@ class Bot:
         if talk and posted:
             talk.newest = posted['id']
         return posted
+
+    def leaks(self, data):
+        """Whether a file holds a known secret or text that looks like a token."""
+        if any(len(value) >= 8 and value.encode() in data for value in self.secrets):
+            return True
+        try:
+            words = data.decode('utf-8')
+        except ValueError:
+            return False
+        return redact(words, self.secrets) != words
 
     async def reply(self, channel, content, silent=False):
         """Post an assistant's text in as many parts and files as it needs."""
@@ -2423,6 +2482,8 @@ class Bot:
             if self.starting:
                 self.starting.cancel()
             self.starting = self.spawn(self.started())
+        elif name == 'GUILD_CREATE' and str(data.get('id')) == self.guild:
+            self.file_limit = files.LARGE if (data.get('premium_tier') or 0) >= 2 else files.SMALL
         elif name == 'MESSAGE_CREATE':
             if str(data.get('channel_id')) == self.store.state.get('menu') and str((data.get('author') or {}).get('id')) != self.user:
                 self.menu_buried = True  # Someone wrote there. The menu moves below it.
@@ -2581,7 +2642,7 @@ class Bot:
             {key: item.get(key) for key in ('filename', 'size', 'content_type', 'url')} for item in (data.get('attachments') or [])[:10]])
 
     async def attachments(self, data):
-        content, images, problems = (data.get('content') or '').strip(), [], []
+        content, images, problems, texts = (data.get('content') or '').strip(), [], [], []
         for item in (data.get('attachments') or [])[:10]:
             name, size, kind = str(item.get('filename') or 'file'), int(item.get('size') or 0), str(item.get('content_type') or '').split(';')[0]
             shown = text.escape(text.plain(name, 80))
@@ -2602,9 +2663,8 @@ class Bot:
             if name == 'message.txt' and not content:  # Discord turns a long message into this file.
                 content = body.strip()
             else:
-                fence = '`' * max(3, *(len(run) + 1 for run in re.findall('`+', body)), 3)
-                content += f'\n\nAttached file {json.dumps(name)}:\n{fence}\n{body}\n{fence}'
-        return content.strip(), images, problems
+                texts.append((name, body))
+        return content.strip(), images, problems, texts
 
     async def download(self, address, limit):
         parts = urlsplit(address)
@@ -3196,7 +3256,7 @@ class Bot:
         batch, speaker = '', None
         for item in rows:
             when = f' · <t:{int(item["at"])}:f>' if item.get('at') else ''
-            body = text.convert(redact(item['text'], self.secrets))[0]
+            body = text.convert(redact(files.mention(item['text']), self.secrets))[0]
             if len(body) > 1200 or item.get('cut'):
                 body = text.split(body, 1200)[0] + ' …'
             entry = ('🧑 **You**' if item['role'] == 'user' else '🤖 **Assistant**') + when + '\n' + body

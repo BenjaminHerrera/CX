@@ -240,6 +240,16 @@ class RpcRefused(DriverError):
     """A definite error response, distinct from a lost connection or timeout."""
 
 
+def session_container(pid, started):
+    """The running container of a launcher process, or None."""
+    try:
+        names = subprocess.check_output(['docker', 'ps', '--format', '{{.Names}}'], stderr=subprocess.DEVNULL, timeout=5)
+        return next((name for name in names.decode().split() if re.fullmatch(rf'cx-\d+-{int(pid)}', name)
+                     and abs(int(name.split('-')[1]) - started) < 120), None)
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError):
+        return None
+
+
 def local_workflows(pid, started):
     """Return local tasks, or None when the session could not be checked."""
     try:

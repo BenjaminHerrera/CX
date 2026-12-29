@@ -7174,6 +7174,167 @@ class Timers(Case):
         self.assertEqual(clock.following(clock.parse('8:00'), night) - night, 22 * 3600)
 
 
+class Files(Case):
+    """Files in both directions. A stand-in for docker runs the real programs with other folders."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.scratch, self.added, self.inbox = self.home / 'scratch', self.home / 'added', self.home / 'inbox'
+        for folder in (self.scratch, self.added, self.home / 'program'):
+            folder.mkdir()
+        (self.home / 'token').write_text('github-token-value\n')
+        folders = {'/workspace/main': self.project, '/workspace/cx-external': self.added, '/tmp/': f'{self.scratch}/',
+                   '/cx-github-token': self.home / 'token', '/workspace/.claude/discord-files': self.inbox}
+        docker = self.home / 'program' / 'docker'
+        docker.write_text(f'#!{sys.executable} -IS\n' + textwrap.dedent(f"""\
+            import json, os, re, sys
+            assert sys.argv[1:3] == ['exec', '-i'] and sys.argv[3].startswith('cx-') and sys.argv[5:7] == ['-I', '-c']
+            folders = {json.dumps({key: str(value) for key, value in folders.items()})}
+            values = [re.sub('|'.join(map(re.escape, folders)), lambda found: folders[found[0]], value) if not value.startswith({str(self.home)!r}) else value for value in sys.argv[7:]]
+            os.environ['EXAMPLE_API_KEY'] = 'value-from-the-container'
+            os.execv(sys.executable, [sys.executable, '-I', '-c', *values])
+            """))
+        docker.chmod(0o755)
+        self.enterContext(mock.patch.dict(os.environ, PATH=f'{docker.parent}:{os.environ["PATH"]}'))
+        self.enterContext(mock.patch.object(module, 'session_container', return_value='cx-1-1'))
+        self.enterContext(mock.patch.object(module.files, 'INBOX', str(self.inbox)))
+
+    def sent(self, channel):
+        return {name: data for message in self.discord.messages[channel] for name, data in message.get('files', {}).items()}
+
+    async def test_an_assistant_sends_files(self):
+        picture = bytes(range(256)) * 40
+        (self.project / 'out').mkdir()
+        (self.project / 'out' / 'plot.png').write_bytes(picture)
+        (self.scratch / 'my report.txt').write_text('ünï')
+        (self.added / 'data.csv').write_text('a,b\n')
+        bot = await self.begin()
+        for agent in ('claude', 'codex'):
+            channel = await self.talk(bot, f'Files, {agent}:\n[[file: out/plot.png]]\n- `[[file: /tmp/my report.txt]]`\n[[file: /workspace/cx-external/data.csv]]\n[[file: out/plot.png]]', agent=agent)
+            await self.until(lambda: len(self.sent(channel)) == 3)
+            self.assertEqual(self.sent(channel), {'plot.png': picture, 'my_report.txt': 'ünï'.encode(), 'data.csv': b'a,b\n'})
+            reply = self.find(channel, f'Echo: Files, {agent}:')
+            self.assertNotIn('[[file', reply['content'])
+            # The words notify, and the files follow in one silent message.
+            message = next(m for m in self.discord.messages[channel] if m.get('files'))
+            self.assertEqual([bool(m['flags'] & module.SILENT) for m in (reply, message)], [False, True])
+            self.assertNotIn('Not sent', str(self.discord.texts(channel)))
+        lines = [json.loads(line) for line in (self.data / 'discord' / 'audit.jsonl').read_text().splitlines()]
+        self.assertEqual([line['names'] for line in lines if line['action'] == 'files'], [['plot.png', 'my report.txt', 'data.csv']] * 2)
+
+    async def test_only_harmless_files_leave(self):
+        outside = self.home / 'outside.txt'
+        outside.write_text('private')
+        write = lambda name, content: (self.project / name).write_bytes(content)
+        (self.project / 'link.txt').symlink_to(outside)
+        (self.project / 'folder').symlink_to(self.home)
+        (self.project / 'sub').mkdir()
+        os.mkfifo(self.project / 'pipe')
+        os.link(self.home / 'token', self.project / 'linked')
+        write('.env', b'A=1')
+        write('.env.example', b'A=')
+        write('server.key', b'x')
+        write('known.txt', b'xx' + SECRET.encode())
+        write('github.txt', b'\0github-token-value')
+        write('container.bin', b'\0value-from-the-container')
+        write('shaped.md', b'use ghp_' + b'a' * 36)
+        write('empty.txt', b'')
+        write('big.bin', b'x' * 2000)
+        write('ok.txt', b'fine')
+        reasons = {'link.txt': 'outside', 'folder/outside.txt': 'outside', '../outside.txt': 'outside', str(outside): 'outside', 'sub': 'folder', 'pipe': 'cannot be read',
+                   'linked': 'passwords', '.env': 'passwords', 'server.key': 'passwords', 'known.txt': 'password or token', 'github.txt': 'password or token',
+                   'container.bin': 'password or token', 'shaped.md': 'password or token', 'empty.txt': 'empty', 'big.bin': 'at most', 'none.txt': 'not exist'}
+        bot = await self.begin()
+        bot.file_limit = 1000
+        for path, reason in reasons.items():
+            with self.subTest(path=path):
+                with self.assertRaisesRegex(module.files.Refused, reason):
+                    name, data = await module.files.fetch('cx-1-1', path, bot.file_limit)
+                    if not data:
+                        raise module.files.Refused('It is empty.')
+                    if bot.leaks(data):
+                        raise module.files.Refused(module.files.REASONS['secret'])
+        self.assertEqual(await module.files.fetch('cx-1-1', '.env.example', 1000), ('.env.example', b'A='))
+        # One good file still arrives, and the owner reads why the others do not.
+        channel = await self.talk(bot, 'Mixed\n[[file: ok.txt]]\n[[file: known.txt]]\n[[file: empty.txt]]\n[[file: big.bin]]\n[[file: link.txt]]')
+        note = await self.until(lambda: self.find(channel, 'Not sent'))
+        self.assertEqual(self.sent(channel), {'ok.txt': b'fine'})
+        for words in ('known.txt: It contains a password', 'empty.txt: It is empty', 'big.bin: It has 0.0 MB', 'link.txt: It is outside'):
+            self.assertIn(words, note['content'].replace('\\', ''))
+        self.assertNotIn('private', str(self.discord.texts(channel)))
+        # Too many, too large together, and a refusal of Discord.
+        for number in range(12):
+            write(f'n{number}.txt', b'y' * 400)
+        channel = await self.talk(bot, 'Many\n' + '\n'.join(f'[[file: n{number}.txt]]' for number in range(12)))
+        await self.until(lambda: self.find(channel, '2 more'))
+        self.assertEqual(len(self.sent(channel)), 10)
+        self.assertEqual([len(m['files']) for m in self.discord.messages[channel] if m.get('files')], [2] * 5)
+        channel = await self.talk(bot, 'plain')
+        await self.quiet(bot, channel)
+        talk = bot.talks[channel]
+        self.discord.failures[f'POST /channels/{channel}/messages'] = [413]
+        await talk._send_files(['ok.txt'], True)
+        self.assertIn('ok.txt: Discord refused it', self.find(channel, 'Not sent')['content'].replace('\\', ''))
+        # The session has ended in the meantime.
+        with mock.patch.object(module, 'session_container', return_value=None):
+            await talk._send_files(['ok.txt'], True)
+        await self.until(lambda: self.find(channel, 'not open any more'))
+        # A larger server takes larger files.
+        for tier, limit in ((1, module.files.SMALL), (3, module.files.LARGE)):
+            await bot.event('GUILD_CREATE', dict(id=GUILD, premium_tier=tier))
+            self.assertEqual(bot.file_limit, limit)
+
+    async def test_long_text_files_reach_an_open_claude_session(self):
+        await Handover.shared_claude(self)
+        self.enterContext(mock.patch.object(module.sessions.OpenClaude, 'limits', mock.AsyncMock(return_value=[])))
+
+        async def give(words, *given):
+            bodies = iter([body for _, body in given])
+            self.bot.download = mock.AsyncMock(side_effect=lambda *_: next(bodies))
+            self.discord.write(self.channel, words, attachments=[dict(filename=name, content_type='text/plain', url='https://cdn.discordapp.com/x', size=len(body)) for name, body in given])
+            await self.until(lambda: self.path.exists() or self.find(self.channel, 'cannot go into') or self.find(self.channel, 'could not save'), 6)
+            for _ in range(6):
+                self.term.tick()
+            prompt = self.term.prompts[-1]
+            self.term.hook('Stop')
+            await self.quiet(self.bot, self.channel)
+            return prompt
+        saved = lambda prompt: [Path(path).read_bytes() for path in re.findall(rf'{re.escape(str(self.inbox))}/\S+', prompt)]
+        # A short one stands in the message, also with Windows line ends.
+        self.assertIn('```\none\ntwo\n```', await give('look', ('a.txt', b'one\r\ntwo')))
+        self.assertFalse(self.inbox.exists())
+        table = b'a\tb\r\n' * 3
+        large = ('zeile ü ' * 60000).encode()
+        self.assertTrue(400000 < len(large) < 512 * 1024 + 80000)
+        prompt = await give('compare', ('table.tsv', table), ('large log.txt', large[:500000]))
+        self.assertTrue(prompt.startswith('compare'))
+        self.assertIn('Attached file "table.tsv": CX saved it as', prompt)
+        self.assertEqual(saved(prompt), [table, large[:500000]])
+        self.assertLess(len(prompt), 800)
+        # Discord turns a long message into a file. It stays the owner's message.
+        long = '/not a command ' + 'word ' * 20000
+        prompt = await give('', ('message.txt', long.encode()))
+        self.assertIn('It is my message to you', prompt)
+        self.assertEqual(saved(prompt), [long.strip().encode()])
+        self.assertEqual(sorted({oct(path.stat().st_mode & 0o777) for path in self.inbox.iterdir()}), ['0o600'])
+        # Without the copy, nothing is sent.
+        before = len(self.term.prompts)
+        with mock.patch.object(module.files, 'run', mock.AsyncMock(return_value=(1, b''))):
+            self.bot.download = mock.AsyncMock(return_value=table)
+            self.discord.write(self.channel, 'again', attachments=[dict(filename='t.tsv', content_type='text/plain', url='https://cdn.discordapp.com/x', size=9)])
+            await self.until(lambda: self.find(self.channel, 'could not save'))
+        self.assertEqual(len(self.term.prompts), before)
+
+    async def test_file_lines_in_text(self):
+        split, mention = module.files.split, module.files.mention
+        self.assertEqual(split('a\n\n[[file: x y.txt]]\n\nb'), ('a\n\nb', ['x y.txt']))
+        for words in ('see [[file: x]] there', '```\n[[file: x]]\n```', '~~~~\n```\n[[file: x]]\n~~~~', '[[file: ]]', '[[files: x]]'):
+            self.assertEqual(split(words), (words, []))
+        self.assertEqual(split('```\ncode\n```\n**[[file: x]]**'), ('```\ncode\n```', ['x']))
+        self.assertEqual(mention('Here:\n[[file: /workspace/main/a/b.pdf]]'), 'Here:\n📎 b.pdf')
+        self.assertEqual(mention('[[file: a]]'), '📎 a')
+
+
 class SmallPoints(Case):
     async def test_answer_before_the_card(self):
         """The owner reads the question on the computer and types faster than Discord shows it."""

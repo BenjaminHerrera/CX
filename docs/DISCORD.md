@@ -168,7 +168,7 @@ seconds and repeat the action.
 ## 📱 Work in a Conversation
 
 Write a message, as in the terminal. You can add images up to 5 MB and text files
-up to 512 KB. A message that you send while the assistant works reaches it during
+up to 512 KB. The assistant can also [send you files](#files). A message that you send while the assistant works reaches it during
 its work.
 
 - **Progress.** One message shows the current step. **Details** lists the steps. The
@@ -218,6 +218,29 @@ reread the conversation for the selected model, CX confirms the switch and
 warns you that the next reply will take longer and use more tokens. CX cancels
 unexpected questions. If CX cannot verify the terminal or its controls, make
 the change on the computer.
+
+<a id="files"></a>
+
+### 📎 Files
+
+**From the assistant.** Ask for a file, for example *send me the plot as PNG*. The
+assistant puts a line such as `[[file: out/plot.png]]` in its reply, and the bot attaches
+the file instead of the line. This works with Codex and Claude Code, in an open session
+and phone-only. In a session that you opened before the update to 2.7.0, tell the
+assistant about this line yourself.
+
+| Rule | Detail |
+|---|---|
+| Where from | The project, folders that you added to the session, and `/tmp`. A link that leads elsewhere is refused |
+| Never | Files that CX uses for tokens and accounts, files named like keys or passwords (`.env`, `*.pem`), and files that contain a known secret or text that looks like a token |
+| How much | 10 files in one reply, and 10 MB for each. A server with at least two boosts takes 50 MB |
+
+If a file is not sent, the channel says why. Like every message, a file is stored by
+Discord. The check for secrets cannot catch everything.
+
+**From you.** Text files are part of your message. For an open Claude Code session, CX
+saves a long text, or one with tabs, inside the container and tells Claude where it is.
+The copy is gone when the session ends. Claude still knows what it has read.
 
 <a id="background-work-and-usage"></a>
 
@@ -297,7 +320,8 @@ container, with the project that you chose.
 ## 👀 Follow Work from the Computer
 
 **Join an open Codex or Claude Code session.** After `cx discord setup`, open a new CX terminal
-and write in its conversation channel. Codex takes messages and images even
+and write in its conversation channel. If you open the terminal again later, or restart
+the bot, CX joins the session again by itself within a minute. Codex takes messages and images even
 during a turn. Claude Code waits until the turn finishes, and the channel says so.
 You can keep typing on the computer. Your draft, background work, temporary files and SSH connection
 stay there. A **Joined** message offers
