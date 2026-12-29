@@ -111,7 +111,9 @@ class Joined:
                 await self.prepare_return()
             _, started, pid = self.container.split('-')
             tasks = await asyncio.to_thread(local_workflows, int(pid), int(started))
-            self.workflows_unknown, self.workflows = tasks is None, tasks or []
+            self.workflows_unknown = tasks is None
+            if tasks is not None:
+                self.workflows = tasks
 
     async def verify(self):
         if not self.alive or self.closing or await self.current() != self.container:
@@ -255,7 +257,6 @@ class OpenClaude(Joined, ClaudeDriver):
         self.asked_at = {}
         self.words = []
         self.window, self.trailing = None, False
-        self.steps_at = {}
         self.mine, self.told = mine, False
         self.owner = uuid.uuid4().hex
         self.turn = self.client = self.pending = None
@@ -282,6 +283,7 @@ class OpenClaude(Joined, ClaudeDriver):
             state.update(owner=self.owner, until=time.time() + 4, events=[])
         self.lease_until = state['until']
         self.turn = state['turn']
+        self._work(state.get('work'))
         if self.turn:
             await self.begin()
         await self._updates(page)
@@ -301,6 +303,7 @@ class OpenClaude(Joined, ClaudeDriver):
                     with plugin.update(self.root) as state:
                         self._check(state)
                         rows, state['events'] = state['events'], []
+                        work = state.get('work')
                         if state['until'] < time.time() + 2:
                             state['until'] = time.time() + 4
                 except (OSError, ValueError):
@@ -315,6 +318,8 @@ class OpenClaude(Joined, ClaudeDriver):
                 if time.monotonic() >= verify_at:
                     await self.verify()
                     verify_at = time.monotonic() + 1
+                if rows:
+                    self._work(work)
                 for row in rows:
                     await self._event(row)
                 if (self.turn or self.reading or self.trailing) and time.monotonic() >= self.look_at:
@@ -374,6 +379,18 @@ class OpenClaude(Joined, ClaudeDriver):
         self.images.clear()
         self.pending = None
         return withdrawn
+
+    def _work(self, value):
+        """What the hooks last reported. A terminal of an older version reports nothing."""
+        if not isinstance(value, dict):
+            return
+        tasks = [task for task in value.get('background') or [] if isinstance(task, list) and len(task) == 3
+                 and isinstance(task[0], str) and isinstance(task[1], str) and isinstance(task[2], (int, float))]
+        self.running, self.began = [(key, name) for key, name, _ in tasks], {key: since for key, _, since in tasks}
+        self.scheduled = value['scheduled'] if isinstance(value.get('scheduled'), int) else 0
+        self.window = value['window'] if isinstance(value.get('window'), int) else self.window
+        if self.context:
+            self.context = self.context[0], self.window
 
     def return_tasks(self):
         return [name for _, name in self.running]
@@ -480,19 +497,12 @@ class OpenClaude(Joined, ClaudeDriver):
                 self.client = self.pending
                 self._cleanup()
             automatic = not mine and markup.automatic(words)
-            finished = automatic and re.search(r'<task-id>([^<]*)</task-id>', words)
-            if finished:
-                self.running = [task for task in self.running if task[0] != finished[1]]
             if not automatic:
                 # The report of a background task belongs to the prompt that started it.
                 self.mine = mine
             await self.begin()
             await self.emit('prompt', dict(id=None, text='' if automatic else words, mine=mine, automatic=automatic))
         elif event == 'PreToolUse':
-            # A background task has the description of the step that started it.
-            for key in ('description', 'command'):
-                if row['input'].get(key):
-                    self.steps_at[row['input'][key]] = row.get('at') or time.time()
             await self.emit('step', dict(text=claude_step(row['tool'], row['input']), agent=None))
         elif event in ('Stop', 'StopFailure', 'Interrupt') and self.active:
             if row.get('text'):
@@ -500,15 +510,6 @@ class OpenClaude(Joined, ClaudeDriver):
             status = dict(Stop='completed', StopFailure='failed', Interrupt='interrupted')[event]
             self.active, self.turn, self.told = False, None, False
             self.trailing = True  # The reply itself and its size are saved after this event.
-            self.window = row.get('window') or self.window
-            if self.context:
-                self.context = self.context[0], self.window
-            if row.get('background') is not None:
-                self.running, self.scheduled = [tuple(task) for task in row['background']], row.get('scheduled', 0)
-                for key, name in self.running:
-                    if name in self.steps_at:
-                        self.began.setdefault(key, self.steps_at[name])
-                self.steps_at.clear()
             await self.emit('done', dict(status=status, joined=True, silent=not self.mine,
                                          clients={self.client} if self.client else set()))
             self.client = None

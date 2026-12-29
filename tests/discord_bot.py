@@ -2870,9 +2870,9 @@ class Handover(Case):
         self.assertFalse(self.footer(channel))
 
     async def test_note_of_an_open_claude_session(self):
-        await self.join_open_claude()
         limits = mock.AsyncMock(return_value=[('5-hour limit', 6, time.time() + 3600)])
-        self.enterContext(mock.patch.object(self.talk.driver, 'limits', limits))
+        self.enterContext(mock.patch.object(module.sessions.OpenClaude, 'limits', limits))
+        await self.join_open_claude()
         self.term.hook('PreToolUse', tool_name='Bash', tool_input=dict(command='sleep 900', description='Wait for the CI', run_in_background=True))
         tasks = [dict(id='b1', type='shell', status='running', description='Wait for the CI', command='sleep 900'),
                  dict(id='a1', type='subagent', status='running', description='Review the code'),
@@ -2903,7 +2903,129 @@ class Handover(Case):
         self.assertTrue(self.footer(self.channel).startswith('-# 📊 Context'))
         await self.leave_joined()
         await self.until(lambda: self.talk.events.empty() and not self.talk.handling)
-        self.assertLessEqual(sum('📊' in text for text in self.discord.texts(self.channel)), 1)
+        self.assertFalse(sum('📊' in text for text in self.discord.texts(self.channel)))  # Nobody keeps it current now.
+
+    async def test_note_after_a_rejoin(self):
+        """The hooks remember what runs, also while no bot is connected."""
+        self.enterContext(mock.patch.object(module.sessions.OpenClaude, 'limits', mock.AsyncMock(return_value=[])))
+        await self.shared_claude()
+        self.term.hook('UserPromptSubmit', prompt='typed')
+        self.term.hook('PreToolUse', tool_name='Bash', tool_input=dict(command='sleep 900', description='Wait for the CI', run_in_background=True))
+        tasks = [dict(id='b1', status='running', description='Wait for the CI'), dict(id='a1', status='running', description='Review the code')]
+        self.term.hook('Stop', background_tasks=tasks, session_crons=[])
+        await self.talk.ensure()
+        await self.until(lambda: any('Wait for the CI' in text for text in self.discord.texts(self.channel)))
+        await self.leave_joined()
+        await self.until(lambda: not any('Still running' in text for text in self.discord.texts(self.channel)))
+        self.term.hook('UserPromptSubmit', prompt='<task-notification>\n<task-id>b1</task-id>\n</task-notification>')
+        self.term.hook('Stop', background_tasks=tasks[1:], session_crons=[])
+        self.bot.config['join'] = True
+        await self.talk.ensure()
+        await self.until(lambda: any('Review the code' in text for text in self.discord.texts(self.channel)))
+        self.assertFalse(any('Wait for the CI' in text for text in self.discord.texts(self.channel)))
+        # Nothing in the file of the hooks can end the channel.
+        with module.claude.update(self.plugin, timeout=1) as state:
+            state['work'] = dict(background=[1, ['x'], [2, 3, 4], None], scheduled='many', window=[])
+        self.term.hook('UserPromptSubmit', prompt='next')
+        self.term.hook('Stop', last_assistant_message='Fine.')
+        await self.until(lambda: self.find(self.channel, 'Fine.'))
+
+    async def measured(self):
+        bot = await self.begin()
+        channel = await self.talk(bot, 'measured')
+        await self.until(lambda: 'Watch the CI' in self.footer(channel))
+        talk = bot.talks[channel]
+        await self.until(lambda: not talk.looking and not talk.finishing and talk.events.empty() and not talk.handling)
+        return bot, channel, bot.store.state['channels'][channel]['note']
+
+    async def test_note_recovers_when_discord_fails(self):
+        with mock.patch.object(module, 'CHECK_WORK', .2):
+            bot, channel, note = await self.measured()
+            driver = bot.talks[channel].driver
+            await driver.control(dict(subtype='end-a-task'))
+            await self.until(lambda: 'Watch the CI' not in self.footer(channel))
+            path = f'/channels/{channel}/messages'
+            self.discord.failures[f'PATCH {path}/{note}'] = [503] * 5
+            self.discord.failures[f'POST {path}'] = [500] * 2
+            await driver.control(dict(subtype='end-a-task'))
+            await self.until(lambda: self.footer(channel).startswith('-# 📊'), 25)
+
+    async def test_note_is_never_left_behind(self):
+        with mock.patch.object(module, 'CHECK_WORK', .2):
+            bot, channel, note = await self.measured()
+            path = f'DELETE /channels/{channel}/messages/{note}'
+            self.discord.failures[path] = [503] * 3
+            self.discord.write(channel, 'hello')
+            await self.until(lambda: 'Echo: hello' in self.discord.texts(channel))
+            await self.until(lambda: sum('Still running' in text for text in self.discord.texts(channel)) == 1 and self.footer(channel), 20)
+            self.assertNotIn('old_notes', bot.store.state['channels'][channel])
+            # The same after a crash. Somebody can also have deleted it by hand.
+            note = bot.store.state['channels'][channel]['note']
+            await self.end(bot, crash=True)
+            self.discord.failures[f'DELETE /channels/{channel}/messages/{note}'] = [503] * 3 + [404]
+            bot = await self.begin()
+            await self.until(lambda: bot.recovered.is_set() and 'old_notes' not in bot.store.state['channels'][channel], 20)
+
+    async def test_note_keeps_a_workflow_after_a_failed_check(self):
+        bot = await self.begin()
+        with mock.patch.object(conversation, 'local_workflows', return_value=['Fix the bug (12345678, consumer)']) as probe, \
+                mock.patch.object(module, 'CHECK_WORK', .2):
+            channel = await self.talk(bot, 'hello')
+            await self.until(lambda: any('Fix the bug' in text for text in self.discord.texts(channel)))
+            probe.return_value = None
+            calls = probe.call_count
+            await self.until(lambda: probe.call_count > calls + 2)
+            self.assertTrue(any('Fix the bug' in text for text in self.discord.texts(channel)))
+            self.discord.interact(2, dict(name='stop'), channel)
+            await self.until(lambda: any('Only background work' in str(a) for a in self.discord.callbacks.values()))
+            probe.return_value = []
+            await self.until(lambda: not any('Fix the bug' in text for text in self.discord.texts(channel)))
+
+    async def test_note_looks_again_for_what_started_meanwhile(self):
+        bot = await self.begin()
+        found, slow = [[], ['Second (12345678, worker)']], threading.Event()
+
+        def probe(pid, started):
+            slow.wait(3)
+            return found.pop(0) if len(found) > 1 else found[0]
+        with mock.patch.object(conversation, 'local_workflows', side_effect=probe):
+            channel = await self.talk(bot, 'one')
+            await self.until(lambda: 'Echo: one' in self.discord.texts(channel) and bot.talks[channel].looking)
+            self.discord.write(channel, 'two')
+            await self.until(lambda: bot.talks[channel].look_again)
+            slow.set()
+            await self.until(lambda: any('Second' in text for text in self.discord.texts(channel)))
+
+    async def test_leaving_goes_on_when_the_note_fails(self):
+        self.enterContext(mock.patch.object(module.sessions.OpenClaude, 'limits', mock.AsyncMock(return_value=[('5-hour limit', 6, time.time() + 3600)])))
+        await self.join_open_claude()
+        with mock.patch.object(self.talk, '_place_note', side_effect=ConnectionError('gone')):
+            self.claude_ends('r1', 'The reply.')
+            await self.quiet(self.bot, self.channel)
+            await self.leave_joined()
+            await self.until(lambda: self.find(self.channel, 'Left the open'), 5)
+        self.assertTrue(any('note was not updated' in line for line in self.logs))
+        self.assertNotIn('joined', self.talk.record)
+
+    async def test_usage_numbers(self):
+        now = time.time()
+        self.assertEqual(text.usage((29257, 1000000), [('5-hour limit', 82.4, now + 60), ('weekly limit', 14, None)]),
+                         f'-# 📊 Context 29k of 1M (3%) · ⚠️ 5-hour limit 82%, resets <t:{int(now+60)}:t> · weekly limit 14%')
+        self.assertEqual(text.usage((950, None), [('5-hour limit', 82, now - 60)]), '-# 📊 Context 950 tokens')  # It was reset.
+        self.assertEqual([text.usage(None, []), text.usage((0, 5), None)], ['', ''])
+        self.assertEqual([text.amount(n) for n in (999, 1000, 258400, 999600, 1250000)], ['999', '1k', '258k', '1M', '1.2M'])
+        codex = conversation.CodexDriver('cx', '/', 'work', None)
+        primary = dict(usedPercent=12, windowDurationMins=300, resetsAt=now + 60)
+        weekly = dict(usedPercent=80, windowDurationMins=10080, resetsAt=now + 9000)
+        self.assertEqual([row[:2] for row in codex.merged(dict(limitId='codex', primary=primary, secondary=weekly))], [('5-hour limit', 12), ('weekly limit', 80)])
+        # Updates leave out what did not change, and some are for another limit.
+        self.assertEqual([row[:2] for row in codex.merged(dict(primary=dict(usedPercent=13), secondary=None))], [('5-hour limit', 13), ('weekly limit', 80)])
+        self.assertFalse(codex.merged(dict(limitId='codex-other', primary=dict(primary, usedPercent=99))))
+        self.assertEqual(conversation.codex_limits(codex.rate)[0][1], 13)
+        claude = conversation.ClaudeDriver('cx', '/', 'work', mock.AsyncMock())
+        await claude._message(dict(type='assistant', message=dict(model='claude-a', content=[], usage=dict(input_tokens=500000))))
+        await claude._message(dict(type='result', modelUsage={'claude-a': dict(contextWindow=200000), 'claude-a[1m]': dict(contextWindow=1000000), 'b': dict(contextWindow=5000000)}))
+        self.assertEqual(claude.context, (500000, 1000000))
 
     async def test_status_returns_to_the_end(self):
         """Words between the steps push the status up."""
@@ -3603,7 +3725,8 @@ class Handover(Case):
             self.assertEqual((await receive())['method'], 'turn/started')
             prompt = (await receive())['params']['item']
             self.assertEqual(prompt['content'][0]['text'], 'from the phone')
-            self.assertEqual(prompt['clientId'], self.rpc[-1]['params']['clientUserMessageId'])
+            sent = [p['params'] for p in self.rpc if p.get('method') == 'turn/start'][-1]
+            self.assertEqual(prompt['clientId'], sent['clientUserMessageId'])
             self.event('turn/completed', turn=dict(id='turn', status='completed'))
             self.assertEqual((await receive())['method'], 'turn/completed')
             await self.quiet(bot, channel)

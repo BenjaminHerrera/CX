@@ -230,10 +230,11 @@ the channel lists what still runs:
 > • Review the code · started 1 minute ago<br>
 > 📊 Context 122k of 1M (12%) · 5-hour limit 6%, resets 4:10 AM · weekly limit 15%, resets January 3
 
-- **Background work.** Shell commands and agents that the assistant left running, local
-  issue workflows, and the number of prompts that it scheduled in this session. A task
-  disappears when it ends. Claude Code then continues by itself. In a phone-only
-  conversation with Claude Code, **Stop it** ends the background work.
+- **Background work.** Shell commands and agents that the assistant left running, and local
+  issue workflows. For an open Claude Code session also the number of prompts that it
+  scheduled. A task disappears when it ends. Claude Code then continues by itself. In a
+  phone-only conversation with Claude Code, **Stop it** ends the background work. In all
+  other cases, ask the assistant to stop a task.
 - **Context.** How much of this conversation the model reads again with each message.
   The assistant can shorten a conversation before the context is full.
 - **Limits.** How much of your account's limits is used, and when they reset. From 75% on,
@@ -241,8 +242,9 @@ the channel lists what still runs:
 
 There is one note at most. It moves instead of repeating, and the *Working* message shows
 the same during a reply. The note appears after the first reply in a phone-only
-conversation or a joined session, not while you only follow the computer. If you stop a
-task of an open Claude Code session on the computer, the note changes with the next reply.
+conversation or when a session is joined. It goes away when CX leaves the session, because
+nobody reports the tasks then. If you stop a task of an open Claude Code session on the
+computer, the note changes with the next reply.
 Terminals that you opened before the update to 2.6.3 show no background work.
 
 The channel description shows the title, the project folder, the computer, the

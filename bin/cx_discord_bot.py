@@ -618,7 +618,8 @@ class Talk:
         self.moved_at = 0.0
         self.note_shown = None
         self.context = None
-        self.checked_at, self.looking = 0.0, False
+        self.checked_at, self.looking, self.look_again = 0.0, False, False
+        self.note_failed = self.left = False
         self.tasks = [asyncio.create_task(self._inputs()), asyncio.create_task(self._events())]
 
     @property
@@ -1297,14 +1298,14 @@ class Talk:
 
     async def _events(self):
         while True:
+            timeout = None
+            if self.held:
+                timeout = max(0.05, self.held[1] - time.monotonic())
+            elif self.started:
+                timeout = 2
+            elif self._watching():
+                timeout = CHECK_WORK
             try:
-                timeout = None
-                if self.held:
-                    timeout = max(0.05, self.held[1] - time.monotonic())
-                elif self.started:
-                    timeout = 2
-                elif self.driver and (self.driver.work() or self.driver.workflows):
-                    timeout = CHECK_WORK
                 kind, data = await asyncio.wait_for(self.events.get(), timeout)
             except asyncio.TimeoutError:
                 kind, data = 'tick', {}
@@ -1342,6 +1343,7 @@ class Talk:
         assistant = 'Claude Code' if self.record['agent'] == 'claude' else 'Codex'
         if kind == 'joined':
             driver = data['driver']
+            self.left = False
             if self.driver is driver:
                 words = f'💻 **Joined the open {assistant} session.** You can keep using both devices.'
                 buttons = [row(button('Take over', 'phone:' + driver.token))]
@@ -1352,10 +1354,12 @@ class Talk:
                 self.record.pop('computer', None)
                 self.record['joined'] = card['id']
                 self.bot.store.save()
+                if not driver.active:
+                    await self._note()
+                    self.look()
         elif kind == 'detached':
             await self._flush(silent=True)
             self.started = None
-            await self._note()
             for key in ('status', 'joined'):
                 message = self.record.pop(key, None)
                 if message:
@@ -1373,6 +1377,8 @@ class Talk:
                 self.bot.store.save()
             elif not data['closed']:
                 self.bot.log(f'Left the {assistant} session. The display changed or the connection ended.')
+            self.left, self.note_failed = True, False  # Nobody reports what still runs there now.
+            await self._drop_note()
         elif kind == 'prompt':
             if not data.get('automatic'):
                 self.record['mine'] = data['mine']
@@ -1388,10 +1394,11 @@ class Talk:
                 await self._flush(silent=True)
             await self._progress()
             if not self.started and time.monotonic() - self.checked_at >= CHECK_WORK:
+                await self._note()  # Also repeats what Discord did not accept
                 self.look()
         elif kind == 'working':
             self.started, self.steps, self.turn = time.time(), [], secrets.token_hex(4)
-            self.spoke, self.failed = False, -60.0
+            self.spoke, self.failed, self.left = False, -60.0, False
             await self.type()
             await self._new_status()
             await self._drop_note()
@@ -1437,9 +1444,9 @@ class Talk:
             self.bot.log('assistant ended: ' + redact(data['error'], self.bot.secrets))
             if time.monotonic() - self.failed > 5 and not self.gone:
                 await self.say('⚠️ The assistant ended. If you just sent a message, it may not have been read. Your next message starts it again.')
-        await self._note()
         for thread in list(self.threads):
             await self.bot.agent_state(self, dict(agent=thread, name='', state='ended'))
+        await self._note()
 
     async def _done(self, data):
         elapsed = time.time() - (self.started or time.time())
@@ -1553,10 +1560,12 @@ class Talk:
         details = [button('Details', 'details:' + self.turn)] if self.steps else []
         await self.bot.edit(self.channel, message, words, [row(*details)] if details else [], forever=True)
 
-    async def _delete(self, message):
-        with contextlib.suppress(DiscordError, Uncertain, RateLimited, ConnectionError):
-            await self.bot.rest.request('DELETE', f'/channels/{self.channel}/messages/{message}')
-            return True
+    async def _delete(self, message, **options):
+        try:
+            await self.bot.rest.request('DELETE', f'/channels/{self.channel}/messages/{message}', **options)
+        except (DiscordError, Uncertain, RateLimited, ConnectionError) as error:
+            return getattr(error, 'status', None) == 404  # Somebody else deleted it.
+        return True
 
     # One note at the end of the channel shows what still runs, and the usage.
 
@@ -1580,10 +1589,27 @@ class Talk:
         lines.append(text.usage(self.context, self.bot.limits.get((record['agent'], record['account']), ((), 0))[0]))
         return '\n'.join(filter(None, lines))
 
+    def _watching(self):
+        """Whether something can change here without an event."""
+        driver, record = self.driver, self.bot.store.state['channels'].get(self.channel, {})
+        return bool(self.note_failed or record.get('old_notes')
+                    or driver and (driver.work() or driver.workflows or driver.workflows_unknown))
+
     async def _note(self):
-        """Move or update the note. It stays away while the status shows the same."""
+        """Show what still runs. The conversation goes on, whatever Discord answers."""
         if self.gone or self.started or self.channel not in self.bot.store.state['channels']:
             return
+        try:
+            if not self.left:
+                await self._place_note()
+            self.note_failed = False
+        except (DiscordError, Uncertain, RateLimited, ConnectionError) as error:
+            self.note_failed = True
+            self.bot.log(f'the note was not updated: {type(error).__name__}')
+        await self._discard()
+
+    async def _place_note(self):
+        """Move or update the note. It stays away while the status shows the same."""
         words = self._notes()
         if not words:
             await self._drop_note()
@@ -1598,45 +1624,65 @@ class Talk:
                 return
         posted = await self.bot.post(self.channel, words, components=controls, silent=True)
         self.record['note'], self.note_shown = posted['id'], (words, bool(controls))
-        self.bot.store.save()
         if old:
-            await self._delete(old)
+            self.record.setdefault('old_notes', []).append(old)
+        self.bot.store.save()
 
     async def _drop_note(self):
         old = self.record.pop('note', None)
         if old:
+            self.record.setdefault('old_notes', []).append(old)
             self.bot.store.save()
-            await self._delete(old)
+        await self._discard()
+
+    async def _discard(self):
+        """Delete notes that moved. What fails is repeated later, also after a restart."""
+        old = self.record.get('old_notes', [])
+        while old and await self._delete(old[0], attempts=2, max_wait=3):
+            old.pop(0)
+            if not old:
+                self.record.pop('old_notes', None)
+            self.bot.store.save()
 
     def look(self):
         """Ask what runs now, and for the limits of the account. This can take some seconds."""
         self.checked_at = time.monotonic()
-        driver, key = self.driver, (self.record['agent'], self.record['account'])
-        if not driver or self.gone or self.looking:
+        if not self.driver or self.gone:
+            return
+        self.look_again = self.looking  # Something can have started since the running look.
+        if self.looking:
             return
         self.looking = True
 
         async def check():
-            with contextlib.suppress(DriverError, OSError, asyncio.TimeoutError):
-                await driver.activity()
-            if self.driver is not driver:
-                return
-            self.events.put_nowait(('notes', {}))
-            if time.time() - self.bot.limits.get(key, ((), 0))[1] < CHECK_LIMITS:
-                return
-            self.bot.limits[key] = self.bot.limits.get(key, ((), 0))[0], time.time()  # One question at a time
-            with contextlib.suppress(DriverError, OSError, asyncio.TimeoutError):
-                limits = await driver.limits()
-                if limits:
-                    await driver.emit('limits', dict(limits=limits))
-
-        async def once():
             try:
-                await check()
+                while (driver := self.driver) and not self.gone:
+                    with contextlib.suppress(DriverError, OSError, asyncio.TimeoutError):
+                        await driver.activity()
+                    if self.driver is driver:
+                        self.events.put_nowait(('notes', {}))
+                        self.bot.spawn(self._ask_limits(driver))
+                    if not self.look_again:
+                        return
+                    self.look_again = False
             finally:
                 self.looking = False
 
-        self.bot.spawn(once())
+        self.bot.spawn(check())
+
+    async def _ask_limits(self, driver):
+        """At most every five minutes for an account, whichever conversation asks."""
+        key, now = (self.record['agent'], self.record['account']), time.time()
+        if now - max(self.bot.limits.get(key, ((), 0))[1], self.bot.asked.get(key, 0)) < CHECK_LIMITS:
+            return
+        self.bot.asked[key] = now
+        limits = None
+        with contextlib.suppress(DriverError, OSError, asyncio.TimeoutError):
+            limits = await driver.limits()
+        if limits:
+            self.events.put_nowait(('limits', dict(limits=limits)))
+        elif limits is None:
+            self.bot.asked[key] = now - CHECK_LIMITS + 60  # Try again sooner.
 
 
 class Bot:
@@ -1665,6 +1711,7 @@ class Bot:
         self.menu_buried = False
         self.caught_up, self.buffer, self.catching = False, [], {}
         self.limits = {}     # (CLI, account): (pairs, when) of the usage that was last reported
+        self.asked = {}      # (CLI, account): when the bot last asked for it
         self.postponed = {}  # channel: (seconds, when) of the next attempt to show work from the computer
         self.set_aside()
         self.failure = None
@@ -2335,7 +2382,10 @@ class Bot:
                     await self.edit(channel, left['background']['message'], left['background']['words'], [])
                     left.pop('background')
                 if left.get('note'):  # Nobody knows any more whether it is still true.
-                    await self.talks[channel]._delete(left.pop('note'))
+                    record.setdefault('old_notes', []).append(left.pop('note'))
+                    self.store.save()
+                if record.get('old_notes'):
+                    self.talks[channel].events.put_nowait(('notes', {}))
                 if left.get('sent'):
                     await self.post(channel, '⚠️ **CX restarted while it worked on your last message.** The outcome is unknown, so I did not send it again.')
                     since = min(left.pop('sent'), left.pop('answered', time.time()))
@@ -3888,7 +3938,12 @@ class Bot:
 
     async def on_stop(self, act, channel):
         talk = self.talks.get(channel)
-        await act.reply('⏹️ Stopping.' if talk and talk.busy else 'Nothing is running here.')
+        words = 'Nothing is running here.'
+        if talk and talk.busy:
+            words = '⏹️ Stopping.'
+        elif talk and talk.driver and (talk.driver.work() or talk.driver.workflows):
+            words = '🔄 Only background work is running. ' + ('Stop it on the computer, or ask' if talk.joined else 'Ask') + ' the assistant to stop it.'
+        await act.reply(words)
         if talk:
             await talk.stop()
 
@@ -4580,8 +4635,8 @@ class Bot:
             with contextlib.suppress(Exception):
                 if status:
                     await self.edit(channel, status, '⏹️ Stopped because the bot was stopped', [])
-                if note:
-                    await talk._delete(note)
+                if note and not await talk._delete(note):
+                    record.setdefault('old_notes', []).append(note)
                 if sent or waiting:
                     await self.post(channel, ' '.join(['⏹️ The bot was stopped' + (' while it worked on your last message.' if sent else '.'),
                                                        *(['Messages that it did not start yet run after the next start.'] if waiting else [])]))

@@ -333,7 +333,8 @@ class Driver:
                 await self.prepare_return()
                 tasks = await asyncio.to_thread(local_workflows, self.process.pid, self.started)
                 self.workflows_unknown = tasks is None
-                self.workflows = tasks or []
+                if tasks is not None:  # A failed check does not end a workflow.
+                    self.workflows = tasks
         return self.return_tasks() or self.workflows or self.workflows_unknown
 
     def return_tasks(self):
@@ -597,6 +598,10 @@ class ClaudeDriver(Driver):
     def work(self):
         return self.timed(self.running) if len(self.running) == self.background else super().work()
 
+    async def limits(self):
+        result = await self.control(dict(subtype='get_usage', skip_behaviors=True), 20)
+        return claude_limits((result or {}).get('rate_limits'))
+
     async def _message(self, value):
         kind, subtype = value.get('type'), value.get('subtype')
         if kind == 'control_response':
@@ -644,10 +649,11 @@ class ClaudeDriver(Driver):
             if limits:
                 await self.emit('limits', dict(limits=limits))
         elif kind == 'result':
-            sizes = {name: item.get('contextWindow') for name, item in (value.get('modelUsage') or {}).items() if isinstance(item, dict)}
-            size = sizes.get(self.model_used) or next((size for name, size in sizes.items() if name.split('[')[0] == self.model_used), None)
-            if self.context and size:
-                self.context = self.context[0], size
+            # The same model can appear twice, with and without a larger context.
+            sizes = [item.get('contextWindow') or 0 for name, item in (value.get('modelUsage') or {}).items()
+                     if isinstance(item, dict) and name.split('[')[0] == str(self.model_used).split('[')[0]]
+            if self.context and any(sizes):
+                self.context = self.context[0], max(sizes)
             queued = value.get('queued_turn_count') or 0
             if self.interrupted:
                 await self.finish('interrupted', queued=queued)
@@ -781,6 +787,7 @@ class CodexDriver(Driver):
         self.names = {}
         self.children = set()
         self.terminals = {}
+        self.rate = {}
         self.completed_during_list = None
         self.settings_changed = asyncio.Event()
         self.model = self.effort = None
@@ -829,7 +836,19 @@ class CodexDriver(Driver):
 
     async def limits(self):
         result = await self.rpc('account/rateLimits/read', {}, 10)
-        return codex_limits((result or {}).get('rateLimits'))
+        self.rate = {}
+        return self.merged((result or {}).get('rateLimits'))
+
+    def merged(self, update):
+        """Updates leave out what did not change, and some are for another limit of the account."""
+        if not isinstance(update, dict) or update.get('limitId') not in (None, self.rate.get('limitId') or 'codex'):
+            return []
+        for key, value in update.items():
+            if isinstance(value, dict):
+                self.rate[key] = dict(self.rate.get(key) or {}, **{name: part for name, part in value.items() if part is not None})
+            elif value is not None:
+                self.rate[key] = value
+        return codex_limits(self.rate)
 
     def arguments(self):
         return ['app-server']
@@ -961,7 +980,7 @@ class CodexDriver(Driver):
             if isinstance(used, int):
                 self.context = used, usage.get('modelContextWindow')
         elif method == 'account/rateLimits/updated':
-            limits = codex_limits(params.get('rateLimits'))
+            limits = self.merged(params.get('rateLimits'))
             if limits:
                 await self.emit('limits', dict(limits=limits))
         elif method == 'turn/started' and child:

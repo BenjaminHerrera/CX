@@ -167,6 +167,8 @@ def usage(context, limits):
         used, size = context
         parts.append(f'Context {amount(used)}' + (f' of {amount(size)} ({min(used / size, 1):.0%})' if size else ' tokens'))
     for name, percent, resets in limits or ():
+        if resets and resets < time.time():
+            continue  # It started again, and nobody has reported it since.
         parts.append(('⚠️ ' if percent >= 75 else '') + f'{name} {percent:.0f}%' + (
             f', resets <t:{int(resets)}:{"t" if resets - time.time() < 86400 else "f"}>' if resets else ''))
     return '-# 📊 ' + ' · '.join(parts) if parts else ''

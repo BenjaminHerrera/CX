@@ -165,17 +165,30 @@ def session(root, event):
             state['asks'][key] = dict(agent=agent, tool=tool, input=given, expires=time.time() + 3590)
         elif not agent:
             row = dict(event=name, turn=state['turn'], at=time.time())
+            work = state.get('work') or {}
             if name == 'UserPromptSubmit':
                 row.update(prompt=event['prompt'], turn=key, client=state.pop('submission', None))
                 state['turn'] = key
+                finished = re.match(r'\s*<task-notification>.*?<task-id>([^<]*)</task-id>', event['prompt'], re.S)
+                if finished and work.get('background'):
+                    work['background'] = [task for task in work['background'] if task[0] != finished[1]]
             elif name in ('Stop', 'StopFailure', 'Interrupt'):
-                row.update(text=event.get('last_assistant_message'), window=(event.get('context_window') or {}).get('context_window_size'))
+                row.update(text=event.get('last_assistant_message'))
                 if isinstance(event.get('background_tasks'), list):
-                    row.update(scheduled=len(event.get('session_crons') or []), background=[
-                        [str(task.get('id'))[:80], str(task.get('description') or task.get('command') or '')[:200]]
-                        for task in event['background_tasks'][:20] if isinstance(task, dict) and task.get('status', 'running') == 'running'])
+                    # Also for a bot that joins later. A task has the description of the step that started it.
+                    known = {task[0]: task[2] for task in work.get('background', [])}
+                    began = state.pop('began', {})
+                    state['work'] = dict(window=(event.get('context_window') or {}).get('context_window_size'),
+                                         scheduled=len(event.get('session_crons') or []), background=[])
+                    for task in event['background_tasks'][:20]:
+                        if isinstance(task, dict) and task.get('status', 'running') == 'running':
+                            ref, title = str(task.get('id'))[:80], str(task.get('description') or task.get('command') or '')[:200]
+                            state['work']['background'].append([ref, title, known.get(ref) or began.get(title) or row['at']])
                 state['turn'] = None
             elif name == 'PreToolUse' and tool != 'AskUserQuestion' and not secret(given):
+                title = str(given.get('description') or given.get('command') or '')[:200]
+                if title and (given.get('run_in_background') or tool in ('Agent', 'Task', 'Monitor')) and len(state.setdefault('began', {})) < 40:
+                    state['began'][title] = row['at']
                 row.update(tool=tool, input={k: v[:200] for k, v in given.items() if isinstance(v, str)})
             else:
                 return
