@@ -602,6 +602,7 @@ class Talk:
         self.status_shown = None
         self.status_at = 0.0
         self.held = None
+        self.queued, self.handling = set(), False
         self.spoke = False
         self.opening = asyncio.Lock()
         self.threads = {}
@@ -729,13 +730,16 @@ class Talk:
             else:
                 if kind in ('text', 'ask'):
                     data = dict(data, source=driver)
+                if kind == 'text' and data.get('id'):
+                    self.queued.add(data['id'])  # A slow post must not let the next look repeat it.
                 await self._emit(kind, data)
 
         factory, options = sessions.OpenCodex, {}
         if record['agent'] == 'claude':
             factory = sessions.OpenClaude
             options = dict(home=self.bot.data_home, read=functools.partial(terminal_page, self.bot.data_home, 'claude', record['id']),
-                           known={key[0] for key in record.get('mirrored', []) + record.get('checkpoint', [])})
+                           known={key[0] for key in record.get('mirrored', []) + record.get('checkpoint', [])} | self.queued,
+                           since=record.get('shown', 0), mine=record.get('mine', False))
         driver = factory(self.bot.cx, record['project'], record['account'], emit, identity=record['id'],
                          environment=self.bot.environment, log=self.bot.log, **options)
         try:
@@ -761,6 +765,7 @@ class Talk:
         if self.channel not in self.bot.store.state['channels']:
             return
         self.record.pop('participating', None)
+        self.record['left'] = time.time()
         sent, withdrawn = [], 0
         for key, entry in list(self.pending.items()):
             if entry['state'] == 'sent':
@@ -1305,6 +1310,7 @@ class Talk:
                 kind, data = 'tick', {}
             if kind is None:
                 return
+            self.handling = True
             try:
                 await self._event(kind, data)
             except asyncio.CancelledError:
@@ -1313,6 +1319,8 @@ class Talk:
                 self.bot.fail(error)
             except Exception as error:
                 self.bot.log(f'could not post to Discord: {type(error).__name__}: {error}')
+            finally:
+                self.handling = False
             self.bot.menu_changed()
 
     async def _event(self, kind, data):
@@ -1366,6 +1374,8 @@ class Talk:
             elif not data['closed']:
                 self.bot.log(f'Left the {assistant} session. The display changed or the connection ended.')
         elif kind == 'prompt':
+            if not data.get('automatic'):
+                self.record['mine'] = data['mine']
             await self._flush(silent=True)
             if not data['mine'] and not data.get('automatic'):
                 words = redact(data['text'] or '📎 Image', self.bot.secrets)
@@ -1680,6 +1690,8 @@ class Bot:
             for name in ('status', 'process', 'background', 'note', 'joined', 'participating'):
                 if name in record:
                     left[name] = record.pop(name)
+            if left.get('participating'):
+                record.setdefault('left', time.time())
             pending = record.setdefault('pending', {})
             for state in ('sent', 'answered'):
                 found = [entry['at'] for identity, entry in list(pending.items()) if entry['state'] == state and pending.pop(identity)]
@@ -2807,6 +2819,8 @@ class Bot:
         # the same file order as the surrounding spoken messages.
         delivered.extend(rows)
         seen.extend(self.message_key(item) for item in sorted(delivered, key=lambda item: item['position']))
+        if any(item['role'] == 'user' for item in rows):
+            record['mine'] = False
         del seen[:-MIRROR_LIMIT]
         # Flush each run of gray boxes before the next recorded question.
         start = 0
@@ -2835,9 +2849,11 @@ class Bot:
     @classmethod
     def claim(cls, record, item):
         """Whether an open session already showed this row. Claude's hooks carry text but no transcript UUID."""
+        if record['agent'] != 'claude' or item['at'] > record.get('left', 0):
+            return False  # Written after the session was left
         identity, words = cls.message_key(item)
         receipt = next((key for key in record.get('mirrored', []) if key[0] is None and key[1] == words), None)
-        if receipt and record['agent'] == 'claude':
+        if receipt:
             receipt[0] = identity  # A later repetition of the same text is new.
             return True
         return False
@@ -3081,7 +3097,7 @@ class Bot:
                 record['copies'].extend(dict(embeds=[box]) for box in self.boxes(missing))
                 record.setdefault('mirrored', []).extend(self.saved_key(record, item) for item in missing)
                 await self.drain_computer(channel, record)
-            for name in ('behind', 'mirrored', 'tail'):
+            for name in ('behind', 'mirrored', 'tail', 'left'):
                 record.pop(name, None)
             baseline = found['rows'] if record['agent'] == 'codex' and 'checkpoint' not in record else rows
             record['checkpoint'] = [self.saved_key(record, item) for item in baseline]
@@ -4402,6 +4418,8 @@ class Bot:
             return
         if talk.joined or talk.driver and 'copies' not in record and 'computer' not in record:
             return
+        if talk.handling or talk.held or not talk.events.empty():
+            return  # Words of a session that was just left are still on their way.
         lock = self.catching.setdefault(channel, asyncio.Lock())
         if lock.locked():
             return

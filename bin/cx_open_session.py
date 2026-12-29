@@ -244,17 +244,19 @@ class OpenCodex(Joined, CodexDriver):
 
 class OpenClaude(Joined, ClaudeDriver):
     """A single lease on a terminal plugin. The supervisor alone owns the PTY."""
-    def __init__(self, *args, home, read, known=(), **kwargs):
+    def __init__(self, *args, home, read, known=(), since=0, mine=False, **kwargs):
         super().__init__(*args, **kwargs)
         self.home = home
         # Hooks report prompts, steps and the final reply. What Claude writes
         # in between is only in the conversation file.
-        self.read, self.known = read, set(known)
-        self.page, self.look_at, self.unread = None, 0, False
+        self.read, self.known, self.since = read, set(known), since
+        self.page, self.look_at, self.unread, self.reading = None, 0, False, None
+        self.patience = 0
+        self.asked_at = {}
         self.words = []
         self.window, self.trailing = None, False
         self.steps_at = {}
-        self.mine = self.told = False
+        self.mine, self.told = mine, False
         self.owner = uuid.uuid4().hex
         self.turn = self.client = self.pending = None
         self.queue = collections.deque()
@@ -272,7 +274,7 @@ class OpenClaude(Joined, ClaudeDriver):
         self.root = self.home / 'conversations' / f'questions-{pid}-{started}'
         self.path = self.root.parent / f'deliver-{pid}'
         self.stop_path = self.path.with_suffix('.stop')
-        page = await self._read()  # A long file must not use up the lease.
+        page = await self._read(10)  # Before the lease starts
         with plugin.update(self.root) as state:
             if state.get('session') != self.identity or state.get('until', 0) > time.time():
                 raise DriverError('Claude terminal unavailable')
@@ -309,17 +311,18 @@ class OpenClaude(Joined, ClaudeDriver):
                     await asyncio.sleep(.12)
                     continue
                 self.lease_until = state['until']
+                self.patience = time.monotonic() + 1  # For all looks at the file in this round
                 if time.monotonic() >= verify_at:
                     await self.verify()
                     verify_at = time.monotonic() + 1
                 for row in rows:
                     await self._event(row)
-                if (self.turn or self.trailing) and time.monotonic() >= self.look_at:
-                    last, self.trailing = self.trailing, False
+                if (self.turn or self.reading or self.trailing) and time.monotonic() >= self.look_at:
                     await self._updates(await self._read())
-                    if last:
+                    if self.trailing and not self.reading:
+                        self.trailing = False
                         await self.emit('notes', {})
-                await self._requests(state['asks'])
+                await self._requests(await self._ripe(state['asks']))
                 if self.pending:
                     if not self.path.exists():
                         if not self.deadline:
@@ -407,10 +410,33 @@ class OpenClaude(Joined, ClaudeDriver):
                 with contextlib.suppress(ProcessLookupError):
                     process.kill()
 
-    async def _read(self):
+    async def _ripe(self, asks):
+        """The words that explain a request reach the file just after it. Give them a moment."""
+        now = time.monotonic()
+        self.asked_at = {key: self.asked_at.get(key, now) for key in asks}
+        ripe = {key: ask for key, ask in asks.items() if key in self.asks or now - self.asked_at[key] >= .4}
+        if ripe.keys() - self.asks.keys():
+            await self._updates(await self._read())
+        return ripe
+
+    async def _read(self, wait=None):
+        """What is new in the file. A slow disk delays these words. It never uses up the lease."""
         self.look_at = time.monotonic() + .5
+        while True:
+            earlier = self.reading
+            self.reading = earlier or asyncio.ensure_future(asyncio.to_thread(self.read, self.page))
+            done, _ = await asyncio.wait({self.reading}, timeout=max(0, self.patience - time.monotonic()) if wait is None else wait)
+            if not done:
+                return
+            task, self.reading = self.reading, None
+            page = self._result(task)
+            if not earlier:
+                return page
+            await self._updates(page, 0)  # Only collect. A later look can have more.
+
+    def _result(self, task):
         try:
-            return await asyncio.to_thread(self.read, self.page)
+            return task.result()
         except Exception as error:
             # Without these updates, the joined session still works.
             if not self.unread:
@@ -426,7 +452,7 @@ class OpenClaude(Joined, ClaudeDriver):
             if not page['appended']:
                 # The first look, or a new file. Only the running turn can still miss something here.
                 start = max((index for index, row in enumerate(rows) if row['role'] == 'user'), default=-1)
-                rows = rows[start+1:] if self.turn else []
+                rows = [row for row in rows[start+1:] if row['at'] >= self.since] if self.turn else []
             self.words.extend(row for row in rows if row.get('between') and row['id'] not in self.known)
             self.known.update(row['id'] for row in rows)
         # After a delay, the file can already have words of the next turn.
@@ -453,7 +479,7 @@ class OpenClaude(Joined, ClaudeDriver):
             if mine:
                 self.client = self.pending
                 self._cleanup()
-            automatic = markup.automatic(words)
+            automatic = not mine and markup.automatic(words)
             finished = automatic and re.search(r'<task-id>([^<]*)</task-id>', words)
             if finished:
                 self.running = [task for task in self.running if task[0] != finished[1]]

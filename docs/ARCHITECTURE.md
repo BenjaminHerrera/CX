@@ -442,9 +442,11 @@ begun. While a turn runs, the joined bot reads new lines of that file twice a
 second with the reader described under [computer activity](#computer-activity).
 It posts entries with the stop reason `tool_use` and keeps their IDs as receipts.
 The final reply still comes from the Stop hook. Each hook event has a time, so
-words of a later turn never appear before the end of an earlier one. A file
-that cannot be read costs only these words, not the connection. When the bot
-joins in the middle of a turn, it adds what the channel misses of this turn.
+words of a later turn never appear before the end of an earlier one. A slow disk
+delays these words, and a file that cannot be read costs them. Neither ends the
+connection. A new question waits 0.4 seconds, so that the words that explain it
+come first. When the bot joins in the middle of a turn, it adds what the channel
+misses of this turn.
 
 Only the host can write a delivery request. The PTY supervisor checks the
 display generation and composer, claims the request once and holds keyboard
@@ -551,7 +553,9 @@ so saved history remains accessible through **Load earlier**. On exit or
 takeover, saved history fills gaps using message IDs and, for generated Codex
 IDs or Claude hooks without IDs, one matching text fingerprint per delivered message.
 A receipt from a hook takes the ID of the first saved row with the same text, so
-following after a joined session does not repeat it. When a saved page
+following after a joined session does not repeat it. This applies only to rows
+from before the session was left. Following pauses while posts of that session
+are still on their way. When a saved page
 has earlier history, the bot matches live receipts in file order. It keeps
 skipped receipts for **Load earlier** so an older copy cannot hide a repeated
 prompt at the end of the page. When comparing

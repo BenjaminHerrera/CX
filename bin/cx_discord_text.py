@@ -1,5 +1,6 @@
 """Turn assistant output into messages that read well on a phone."""
 import re
+import time
 import unicodedata
 
 LIMIT = 1950  # Discord accepts 2,000 characters. Keep room for a reopened fence.
@@ -16,7 +17,7 @@ def unpaste(text):
 
 def automatic(text):
     """Claude Code saves commands, shell output and task reports like prompts. Nobody wrote them."""
-    return bool(re.match(r'\s*<(?:command-|local-command|task-notification|bash-)', text))
+    return bool(re.match(r'\s*<(?:command-(?:name|message|args)|local-command-[a-z]+|task-notification|bash-(?:input|stdout|stderr))>', text))
 
 
 def width(text):
