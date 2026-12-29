@@ -688,14 +688,32 @@ NEEDS_BRIEF = re.compile('Approve sensitive paths |Correction round limit reache
 
 
 def open_question(state):
-    """The question that stops a workflow, in full. Its revision tells it from the next one."""
+    """The question that stops a workflow, in full, with an identity of its own."""
     if state.get('status') != 'blocked' or type(state.get('revision')) is not int:
         return
-    words = display_text(' '.join(str(state.get('error') or state.get('decisions') or '').split()), 1200)
+    known = state.get('question')
+    if isinstance(known, dict) and type(known.get('number')) is int:
+        words, number = known.get('text'), known['number']
+    else:
+        # Before CX 2.7.0, an old reason could stay in front of the next question.
+        number = None
+        words, decided = str(state.get('error') or ''), str(state.get('decisions') or '')
+        given = (state.get('brief') or {}).get('decisions') or []
+        if not words or any(plain_words(words)[:200] in str(item) for item in given):
+            words = decided
+        elif state['revision'] > 1 and '?' in decided and decided not in words:
+            words += ' Last decision: ' + decided
+    words = plain_words(words) or 'How should CX proceed?'
     github = state.get('github') or {}
-    return dict(revision=state['revision'], text=words or 'How should CX proceed?',
+    return dict(id=str(number) if number else 'x' + hashlib.sha256(json.dumps([state['revision'], words]).encode()).hexdigest()[:12],
+                revision=state['revision'], text=words,
                 # Without an unfinished step, an answer is a decision in the brief.
-                answerable=not (NEEDS_BRIEF.match(words) or state.get('active') or github.get('intent') or github.get('merge')))
+                answerable=not (NEEDS_BRIEF.search(words) or state.get('active') or github.get('intent') or github.get('merge')))
+
+
+def plain_words(value):
+    words = display_text(' '.join(str(value or '').split()), 4001)
+    return words if len(words) <= 4000 else words[:3999] + '…'
 
 
 def workflow_summary(state, project, snapshot=None):
@@ -758,6 +776,8 @@ def workflow_summary(state, project, snapshot=None):
         extra['question'] = question
     if UUID.fullmatch(str(state.get('batchId') or '')):
         extra['batch'] = state['batchId']
+        if status == 'paused' and (state.get('batchContinue') or state.get('batchRevisionPending')):
+            extra['queued'] = True  # Its new brief waits for a place in the batch.
     return dict(**extra, project=display_text(project), id=state['id'], shortId=state['id'][:8],
                 task=task or 'Unknown workflow '+state['id'][:8], state=display_text(status, 32),
                 phase=display_text(active.get('phase') or state.get('next') or '-', 32),

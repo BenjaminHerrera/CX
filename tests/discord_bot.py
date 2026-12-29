@@ -6681,7 +6681,7 @@ else:
         long = 'Should it keep *old* files? ' + 'There are many of them. ' * 30 + 'And the end?'
 
         def blocked(revision, words, answerable=True):
-            return dict(base, state='blocked', running=False, question=dict(revision=revision, text=words, answerable=answerable),
+            return dict(base, state='blocked', running=False, question=dict(id=str(revision), revision=revision, text=words, answerable=answerable),
                         issueReport=dict(decisionsNeeded=[words[:240]], failures=['unit', words[:239] + '…']))
 
         async def poll(item):
@@ -6711,7 +6711,7 @@ else:
         call = self.discord.submit(channel, form['data']['custom_id'], dict(answer='Keep them.\nAll of them'))
         await told('has your answer and continues')
         options, words = self.lines('workflow-answers')[0]
-        self.assertEqual(options, [identity, str(self.project), '--revision', '1', '--text-stdin', '--authorize'])
+        self.assertEqual(options, [identity, str(self.project), '--question', '1', '--text-stdin', '--authorize'])
         self.assertEqual(words, 'Keep them.\nAll of them')
         self.assertNotIn('Keep them', (bot.store.root / 'audit.jsonl').read_text())
         # It goes on, and the answered question has no button any more.
@@ -6738,12 +6738,35 @@ else:
         bot = await self.begin()
         await bot.poll_workflows()
         self.assertEqual(len(notices()), 3)
+        # The same words again after a recovery are a new question, although the revision did not change.
+        await poll(base)
+        await poll(dict(blocked(3, 'And now?'), question=dict(id='7', revision=3, text='And now?', answerable=True)))
+        self.assertEqual(len(notices()), 4)
+        # An answered issue that waits for its batch is not reported as paused.
+        for changes in (dict(queued=True, batch=identity), {}):
+            bot.store.state['workflows'][identity]['answered'] = 0 if changes else time.time()
+            await poll(dict(base, state='paused', running=False, **changes))
+            self.assertIn('Your answer has arrived', card['embeds'][0]['description'])
+            self.assertEqual([b['label'] for b in self.discord.buttons(card)], ['Cancel'])
+        self.assertFalse(any('Paused' in t for t in self.discord.texts(channel)))
+        # A question that does not fit says so.
+        await poll(blocked(8, 'Long? ' * 600 + 'The point.'))
+        for message in (notices()[-1]['content'], card['embeds'][0]['description']):
+            self.assertIn('The question is longer', message)
+        self.assertLess(len(notices()[-1]['content']), 2000)
+        await poll(base)
         # Some questions need more than words.
         await poll(blocked(4, 'Approve sensitive paths ["a.key"]?', answerable=False))
-        self.assertEqual(len(notices()), 4)
+        self.assertEqual(len(notices()), 6)
         self.assertEqual(self.discord.buttons(notices()[-1]), [])
         self.assertIn('needs more than an answer', card['embeds'][0]['description'])
         self.assertEqual([b['label'] for b in self.discord.buttons(card)], ['Cancel'])
+        # A question that came up while the bot was off is told. An old one is not.
+        now = lambda ago: time.strftime('%Y-%m-%dT%H:%M:%S.000Z', time.gmtime(time.time() - ago))
+        other = lambda ago: dict(blocked(1, 'Asked in the night?'), id=str(uuid.uuid4()), task='issue-50', updated=now(ago))
+        (self.home / 'workflows.json').write_text(json.dumps([other(3600), other(9 * 86400)]))
+        await bot.poll_workflows()
+        self.assertEqual(sum('Asked in the night' in t for t in self.discord.texts(board)), 1)
 
     async def test_many_workflows_leave_the_menu_alone(self):
         self.rows(dict(id=self.ONE, name='Plan'))

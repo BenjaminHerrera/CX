@@ -497,6 +497,20 @@ def read_terminal_rows(stream, agent, identity, start, end, stamp, append, floor
                 stamp=stamp, offset=offset, questions=questions, resolved=resolved, reset=reset, tokens=tokens)
 
 
+def recent(value, days=3):
+    with contextlib.suppress(TypeError, ValueError):
+        return time.time() - datetime.datetime.fromisoformat(value.replace('Z', '+00:00')).timestamp() < days * 86400
+    return False
+
+
+def cut_question(words, limit, identity):
+    """Markdown for a question. A part that does not fit is announced, because it can hold the point."""
+    shown = text.escape(words)
+    if len(shown) <= limit:
+        return shown
+    return shown[:limit].rstrip('\\') + f'…\n-# The question is longer. Read all of it with `cx workflows status {identity}` on your computer.'
+
+
 def workflow_words(item):
     """What a workflow does now, in words that need no knowledge of its states."""
     state, worker = item['state'], item.get('worker')
@@ -4688,7 +4702,9 @@ class Bot:
         for item in items:
             card = cards.get(item['id'])
             if card is None:
-                if not item.get('running') and item.get('state') != 'interrupted' and not item.get('nextCommand'):
+                # An old question that nobody answered is no news after an update.
+                if (not item.get('running') and item.get('state') != 'interrupted' and not item.get('nextCommand')
+                        and not (item.get('question') and recent(item.get('updated')))):
                     continue
                 card = cards[item['id']] = dict(channel=None, message=None)
             if card.get('ended') and not item.get('running'):
@@ -4701,12 +4717,14 @@ class Bot:
     async def draw_workflow(self, item, card):
         state = item['state']
         finished = state in ('completed', 'cancelled', 'failed')
-        stuck = bool(item.get('nextCommand')) or state in ('interrupted', 'needs-recovery', 'blocked', 'waiting-for-user', 'paused', 'stale')
+        # Between an answer and the next step, the saved state is "paused" for a moment, or until the batch has a place.
+        answered = state == 'paused' and (item.get('queued') or time.time() - card.get('answered', 0) < 120)
+        stuck = bool(item.get('nextCommand')) or not answered and state in ('interrupted', 'needs-recovery', 'blocked', 'waiting-for-user', 'paused', 'stale')
         color, mark = (GREEN, '✅') if state == 'completed' else (RED, '❌') if state == 'failed' else (GREY, '⏹️') if state == 'cancelled' else (AMBER, '⚠️') if stuck else (BLUE, '🤖')
         report = item.get('issueReport') or {}
         named = re.fullmatch(r'issue-([0-9]+)', item['task'])
         task = f'Issue #{named[1]}' if named else redact(item['task'], self.secrets)
-        words = workflow_words(item)
+        words = 'Your answer has arrived. It continues with its batch' if answered and item.get('batch') else 'Your answer has arrived' if answered else workflow_words(item)
         lines = [f'**{words}**']
         if item.get('waitReason'):
             lines.append(text.escape(redact(item['waitReason'], self.secrets)))
@@ -4716,7 +4734,7 @@ class Bot:
         notes = [entry for entry in (report.get('decisionsNeeded') or [])[:3] + (report.get('failures') or [])[:3]
                  if not question or entry.rstrip('…')[:200] not in question['text'] and question['text'][:200] not in entry]
         if question:
-            lines.append('> ' + text.escape(asked))
+            lines.append('> ' + cut_question(asked, 2500, item['shortId']))
             if not question['answerable']:
                 lines.append(f"This needs more than an answer. See `cx workflows status {item['shortId']}` on your computer.")
         lines += ['• ' + text.escape(redact(entry, self.secrets)) for entry in notes]
@@ -4726,12 +4744,12 @@ class Bot:
         body = '\n'.join(lines)
         seconds = item.get('elapsedSeconds') or 0
         if item.get('running'):  # Keep one start time, so that it does not jump by a second.
-            if card.get('told') in ('interrupted', 'needs-recovery', 'stopped', 'blocked', 'waiting-for-user'):
+            if card.get('told') in ('interrupted', 'needs-recovery', 'stopped', 'blocked', 'waiting-for-user') or str(card.get('told')).startswith('question '):
                 card.pop('told')
             card.setdefault('since', int(time.time() - seconds))
         else:
             card.pop('since', None)
-        key = json.dumps([state, body, question and question['revision'], item.get('pr'), item.get('lastCheck'), card.get('since')])
+        key = json.dumps([state, body, question and question['id'], item.get('pr'), item.get('lastCheck'), card.get('since')])
         if card.get('shown') == key:
             return
         fields = [dict(name='Project', value=text.escape(self.project_name(item['path'])), inline=True),
@@ -4740,24 +4758,24 @@ class Bot:
             origin = await self.origin(item['path'])
             fields.append(dict(name='Pull request', value=f'[#{item["pr"]}]({origin}/pull/{item["pr"]})' if origin else f'#{item["pr"]}', inline=True))
         embed = dict(title=text.plain(f'{mark} {task}', 250), description=body[:3000], color=color, fields=fields, footer=dict(text='Workflow ' + item['shortId']))
-        reply = [button('Answer', f"flow:answer:{item['id']}:{question['revision']}", 1, '✏️')] if question and question['answerable'] else []
-        first = reply if question else [button('Resume', 'flow:resume:' + item['id'], 1)] if state == 'paused' else [button('Pause', 'flow:pause:' + item['id'])]
+        reply = [button('Answer', f"flow:answer:{item['id']}:{question['id']}", 1, '✏️')] if question and question['answerable'] else []
+        first = reply if question or answered else [button('Resume', 'flow:resume:' + item['id'], 1)] if state == 'paused' else [button('Pause', 'flow:pause:' + item['id'])]
         controls = [] if finished or item.get('nextCommand') or state == 'interrupted' else [row(*first, button('Cancel', 'flow:cancel:' + item['id'], 4))]
         if card.get('message') and await self.edit(card['channel'], card['message'], '', controls, [embed]) is None:
             card['message'] = None
         if not card.get('message'):
             channel = await self.board()
             card.update(channel=channel, message=(await self.post(channel, '', embeds=[embed], components=controls, silent=True))['id'])
-        # Each question has its own revision, so the next one is news again.
-        news = f"question {question['revision']}" if question else state
+        # Each question has its own number, so the next one is news again.
+        news = f"question {question['id']}" if question else state
         if card.get('asked') and card.get('told') != news:
             old = card.pop('asked')  # Its button would answer a question that is over.
             await self.edit(old['channel'], old['message'], old['words'], [])
         if (finished or stuck) and card.get('told') != news:
             # Tell it where the work was asked for. The card itself never notifies.
             origin = card.get('origin') if card.get('origin') in self.store.state['channels'] else card['channel']
-            said = f'{mark} **{text.escape(text.plain(task, 150))}:** {words}' + ('\n> ' + text.escape(asked) if question else '')
-            said = said[:1900] + (f'\n<#{card["channel"]}>' if origin != card['channel'] else '')
+            said = f'{mark} **{text.escape(text.plain(task, 150))}:** {words}' + ('\n> ' + cut_question(asked, 1500, item['shortId']) if question else '')
+            said += (f'\n<#{card["channel"]}>' if origin != card['channel'] else '')
             posted = await self.post(origin, said, components=[row(*reply)] if reply else ())
             if reply and posted:
                 card['asked'] = dict(channel=origin, message=posted['id'], words=said)
@@ -4777,14 +4795,14 @@ class Bot:
 
     async def on_flow(self, act, value):
         operation, _, identity = value.partition(':')
-        identity, _, revision = identity.partition(':')
+        identity, _, number = identity.partition(':')
         item = next((item for item in self.workflows if item['id'] == identity), None)
         if not item or operation not in ('pause', 'resume', 'cancel', 'answer'):
             raise DriverError('This workflow is no longer in the list')
         if operation == 'answer':
-            if str((item.get('question') or {}).get('revision')) != revision:
+            if (item.get('question') or {}).get('id') != number:
                 raise DriverError('This question is no longer open')
-            await act.respond(9, modal(f'flowtext:{identity}:{revision}', text.plain(item['task'].replace('issue-', 'Issue #'), 45), [
+            await act.respond(9, modal(f'flowtext:{identity}:{number}', text.plain(item['task'].replace('issue-', 'Issue #'), 45), [
                 ('answer', 'Your answer', True, True, 4000, '', 'The workflow continues with it. CX can post it on GitHub with the plan')])['data'])
             return
         await act.defer()
@@ -4795,13 +4813,13 @@ class Bot:
 
     async def on_flowtext(self, act, value):
         """The answer becomes a decision in the brief. It approves no files and raises no limits."""
-        identity, _, revision = value.partition(':')
+        identity, _, number = value.partition(':')
         item = next((item for item in self.workflows if item['id'] == identity), None)
-        if not item or not revision.isdecimal():
+        if not item or not re.fullmatch('[0-9a-fx]{1,16}', number):
             raise DriverError('This workflow is no longer in the list')
         await act.defer()
-        self.store.audit('workflow-answer', act.user, workflow=identity, revision=int(revision))
-        code, output, errors = await self.run('workflows', 'answer', identity, item['path'], '--revision', revision, '--text-stdin', '--authorize',
+        self.store.audit('workflow-answer', act.user, workflow=identity, question=number)
+        code, output, errors = await self.run('workflows', 'answer', identity, item['path'], '--question', number, '--text-stdin', '--authorize',
                                               stdin=act.field('answer').encode(), timeout=240)
         self.workflows_due.set()
         if code:
@@ -4809,8 +4827,13 @@ class Bot:
         result = {}
         with contextlib.suppress(ValueError):
             result = json.loads(output.strip().split('\n')[-1])
+        card = self.store.state['workflows'].get(identity)
+        if card is not None:
+            card['answered'] = time.time()
         if result.get('next'):
-            await act.reply(f"✅ The workflow has your answer. It continues with its batch. When the batch has ended, run this on your computer:\n```\n{result['next']}\n```")
+            await act.reply(f"✅ The workflow has your answer. Its batch is not running now or is from an older version. To continue, run this on your computer when it has ended:\n```\n{result['next']}\n```")
+        elif result.get('queued'):
+            await act.reply('✅ The workflow has your answer. It continues as soon as its batch has a free place.')
         else:
             await act.reply('✅ The workflow has your answer and continues.')
 

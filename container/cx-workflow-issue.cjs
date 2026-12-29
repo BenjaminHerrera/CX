@@ -528,9 +528,10 @@ function authoredBrief(initial, response) {
   requireIssueScope(response);
   const {scope, acceptance, objective, constraints = [], decisions = [], exclusions = []} = response;
   if (!Array.isArray(exclusions)) throw Error('Invalid issue exclusions');
+  const decided = Array.isArray(decisions) ? decisions : [];
   // An answer of the owner stays, also if the planner does not repeat it.
   return {...initial, scope, acceptance, objective, constraints,
-    decisions: [...initial.decisions, ...decisions.filter(item => !initial.decisions.includes(item))],
+    decisions: [...initial.decisions, ...decided.filter(item => !initial.decisions.includes(item))],
     github: {...initial.github, title: response.prTitle ?? initial.github.title},
     exclusions: [...initial.exclusions, ...exclusions]};
 }

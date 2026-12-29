@@ -114,7 +114,17 @@ function checkWait(state) {
     save(state);
 }
 const batchUpdates = new WeakMap();
+// Each stop with a question has its own number. The same words can come back
+// after a recovery, and a revision alone does not tell one question from the next.
+function trackQuestion(state) {
+  if (state.status !== 'blocked') { delete state.question; return; }
+  let text = String(state.error || state.decisions || 'How should CX proceed?');
+  if (text.includes('Read the saved question under decisions') && state.decisions) text = state.decisions + ' ' + text;
+  if (!state.question) state.question = {number:state.questions = (state.questions || 0) + 1};
+  state.question.text = redact(text).slice(0,4000);
+}
 function save(state) {
+  trackQuestion(state);
   const previous = state.wait?.id, stalled = state.wait?.stalled;
   trackWait(state);
   if (state.status === 'completed' && Object.hasOwn(state, 'error')) state.error = null;
@@ -417,6 +427,8 @@ function reviseState(state,brief) {
   const revisions=path.join(location(state.id),'revisions');privateDir(revisions);atomic(path.join(revisions,String(state.revision)+'.json'),{revision:state.revision,brief:state.brief,acceptance:state.accepted||null,at:state.updated});
   if (state.runLimitPause) { delete state.runLimitPause; delete state.error; }
   if (state.batchId) { state.batchRevisionPending = true; delete state.error; }
+  // An old reason must not stand for the next question.
+  if (!state.active && !state.github?.intent) delete state.error;
   if (state.preset?.roundStartHead && state.implemented && state.preset.roundStartHead === state.currentHead && !state.active)
     state.preset.retryImplementation = true;
   if (state.preset) state.preset.plan.approvedSensitivePaths = brief.approvedSensitivePaths || [];
@@ -1879,7 +1891,16 @@ async function prepareIssue(state, backend, signal) {
     save(state);
     journal(state, 'issue-authored', {digest: briefDigest(state.brief)});
   }
-  await backend.postBrief(state, preset.publicBrief(state));
+  const body = preset.publicBrief(state);
+  if (Buffer.byteLength(body) > 49152 || redact(body) !== body) {
+    // Nothing was sent. Plan again with the next answer instead of asking for a recovery.
+    Object.assign(state, {status:'blocked', active:null, error:'CX did not post the plan. It is too long, or a part of it looks like a token or password, such as "password: value". How should CX word it?'});
+    delete progress.authored;
+    journal(state, 'issue-question', {question: state.error});
+    save(state);
+    return;
+  }
+  await backend.postBrief(state, body);
   progress.posted = true;
   if (progress.plan.dryRun) state.status = 'paused';
   journal(state, 'action-complete', {id: state.active.id, status: state.status});
@@ -2382,7 +2403,7 @@ async function run(id, requestMerge, resumeClosure = false) {
             }
             else accept(state,decision,head);
           }
-          else if(decision.action==='blocked')state.status='blocked';
+          else if(decision.action==='blocked'){state.status='blocked';delete state.error;}
           else if(decision.action==='wait'){
             const github=state.github,actions=state.brief.actions;
             const pushed=backend && !actions.includes('draft-pr') && (github.expectedRemote===head ||
@@ -2638,7 +2659,11 @@ function refreshBatch(batch, resume = false, scheduling = false) {
     const closure = closureReview(child);
     if (row.outcome==='merged' && !closure) continue;
     const runnable = closure || child.status === 'interrupted' || batchPause(child) || ['ready','waiting'].includes(child.status);
-    if (runnable && (resume || (scheduling && child.batchContinue && batchPause(child)))) {
+    // The answer still holds the issue while its lock exists. Each answer counts once.
+    const answered = scheduling && child.batchContinue && batchPause(child) && row.answered !== child.revision &&
+      !fs.existsSync(path.join(location(child.id),'consumer.lock'));
+    if (runnable && (resume || answered)) {
+      if (answered) row.answered = child.revision;
       row.outcome = 'pending';
       delete row.finished;
       delete row.reportKey;
@@ -2655,15 +2680,18 @@ function refreshBatch(batch, resume = false, scheduling = false) {
       changed = true;
     }
   }
-  if (admitted) {
-    for (const row of batch.plan) {
-      if (row.outcome === 'skipped' && row.unmerged?.every(n =>
-          ['pending','merged'].includes(batch.plan.find(other => other.issue === n).outcome))) {
-        row.outcome = 'pending';
-        delete row.unmerged;
-        delete row.finished;
-      }
+  // Those that waited can go on as soon as nothing holds them back, also when
+  // the answers to several questions arrive one after another.
+  if (resume || scheduling) for (const row of batch.plan) {
+    if (row.outcome === 'skipped' && row.unmerged?.every(n =>
+        ['pending','running','merged'].includes(batch.plan.find(other => other.issue === n).outcome))) {
+      row.outcome = 'pending';
+      delete row.unmerged;
+      delete row.finished;
+      admitted = changed = true;
     }
+  }
+  if (admitted) {
     delete batch.finished;
     batch.status = 'running';
   }
@@ -2809,10 +2837,13 @@ function batchHandoff(dir, action) {
 
 async function issueBatch(args, restart) {
   if (process.env.CX_WORKFLOW_ID) throw Error('Nested workflows are not supported');
-  let batch, background, parentTarget, parentCurrent;
+  let batch, background, parentTarget, parentCurrent, answeredOnly = false;
   if (args[0] === '--resume') {
     background = args.includes('--background');
     if (background) args.splice(args.indexOf('--background'), 1);
+    // After an answer, only the answered issues go on. The others keep their state.
+    answeredOnly = args.includes('--answered');
+    if (answeredOnly) args.splice(args.indexOf('--answered'), 1);
     if (args.length !== 3 || args[2] !== '--authorize') throw Error('Use --resume ID --authorize');
     location(args[1]); // Validate before constructing any storage paths.
   } else {
@@ -2863,7 +2894,7 @@ async function issueBatch(args, restart) {
     if (!relative || !relative.startsWith('../')) throw Error('Workflow storage must be outside the project');
     const saveBatch = persistBatch;
     if (args[0] === '--resume' && !restart && !batch.dryRun &&
-        !['posting','cancelled'].includes(batch.status)) refreshBatch(batch, true);
+        !['posting','cancelled'].includes(batch.status)) refreshBatch(batch, !answeredOnly, answeredOnly);
     saveBatch(batch);
     owned = true;
     if (parentCurrent || parentTarget) {
@@ -2941,7 +2972,7 @@ async function issueBatch(args, restart) {
       lock = null;
       const log = fs.openSync(path.join(dir, 'consumer.log'), 'a', 0o600);
       try {
-        const child = spawn(process.execPath, [__filename, 'issues', '--resume', id, '--authorize'],
+        const child = spawn(process.execPath, [__filename, 'issues', '--resume', id, '--authorize', ...(answeredOnly ? ['--answered'] : [])],
           {detached:true, stdio:['ignore', log, log]});
         child.unref();
       } finally { fs.closeSync(log); }
@@ -3412,7 +3443,8 @@ async function main(args, dispatch, stoppedBatch) {
         // An answer belongs to one question. A late one must not reach the next.
         const expected=Number(rest[rest.indexOf('--expect-revision')+1]);
         if(!Number.isSafeInteger(expected)||expected<1)throw Error('Invalid expected revision');
-        if(state.status!=='blocked'||state.revision!==expected)throw Error('This question is no longer open');
+        const number=rest.includes('--expect-question')?Number(rest[rest.indexOf('--expect-question')+1]):state.question?.number;
+        if(state.status!=='blocked'||state.revision!==expected||state.question?.number!==number)throw Error('This question is no longer open');
       }
       const brief=revisionBrief(state,candidate);reviseState(state,brief);
       if(rest.includes('--continue')&&state.batchId&&state.status==='paused'){state.batchContinue=true;save(state);}
@@ -3577,5 +3609,5 @@ async function main(args, dispatch, stoppedBatch) {
   }
   throw Error('Unknown workflow command');
 }
-module.exports={refreshBatch,dispatchSequential,sanitizeFeedback,runCheck,recordBashDenial,explainBlockedReview,answerJson,trackWait,batchContext,catchUp,withMergeLease,mergeScheduler,failedRequired,reviewRecord,reviewIssue,nativeOutput,cleanupSuccess,withShutdownGuard,redact,shortTemp,actionTiming,checkTiming,nativeFailure,environState,stopLeftovers,batchArguments,captureIdentity,validateBrief,prompt,accept,enqueue,native,capabilities,execute,groupAlive,run,main,revisionUI,briefDigest};
+module.exports={save,prepareIssue,refreshBatch,dispatchSequential,sanitizeFeedback,runCheck,recordBashDenial,explainBlockedReview,answerJson,trackWait,batchContext,catchUp,withMergeLease,mergeScheduler,failedRequired,reviewRecord,reviewIssue,nativeOutput,cleanupSuccess,withShutdownGuard,redact,shortTemp,actionTiming,checkTiming,nativeFailure,environState,stopLeftovers,batchArguments,captureIdentity,validateBrief,prompt,accept,enqueue,native,capabilities,execute,groupAlive,run,main,revisionUI,briefDigest};
 if(require.main===module)main(process.argv.slice(2)).catch(error=>{console.error('cx-workflow: '+(process.argv[2]==='revision-ui'?'Sessions revision unavailable; inspect/reconcile before a fresh preview':redact(error.message)));process.exitCode=1;});

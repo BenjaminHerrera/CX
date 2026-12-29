@@ -568,6 +568,29 @@ await test('an answer reaches only the question that it was given for',async()=>
  assert.match(answer(1).stderr,/no longer open/);
  assert.equal(read().revision,2);
 });
+await test('each stop has its own numbered question with its full and current words',async()=>{
+ reset();
+ const state=fixture(),read=()=>JSON.parse(fs.readFileSync(path.join(storage,state.id,'state.json')));
+ const stop=changes=>{Object.assign(state,changes);workflow.save(state);return read().question;};
+ assert.deepEqual(stop({status:'blocked',error:'No new evidence?'}),{number:1,text:'No new evidence?'});
+ assert.equal(stop({}).number,1);
+ // An answer removes the old reason, so that the next question of the coordinator is the one that shows.
+ const brief=JSON.stringify({...state.brief,decisions:['yes']});
+ const given=spawnSync(process.execPath,[require.resolve('../container/cx-workflow'),'revise',state.id,'--brief-stdin','--authorize','--expect-revision','1','--expect-question','1'],{input:brief,encoding:'utf8',timeout:10000});
+ assert.equal(given.status,0,given.stderr);
+ const saved=read();
+ for(const key of Object.keys(state))delete state[key];
+ Object.assign(state,saved);
+ assert(!('error' in state)&&!('question' in state));
+ assert.deepEqual(stop({status:'blocked',decisions:'Also refactor the parser?'}),{number:2,text:'Also refactor the parser?'});
+ // The same revision can ask again after a recovery. An answer to the earlier question is too late.
+ stop({status:'ready'});
+ assert.equal(stop({status:'blocked'}).number,3);
+ const late=spawnSync(process.execPath,[require.resolve('../container/cx-workflow'),'revise',state.id,'--brief-stdin','--authorize','--expect-revision','2','--expect-question','2'],{input:brief,encoding:'utf8',timeout:10000});
+ assert.match(late.stderr,/no longer open/);
+ stop({status:'ready'});
+ assert.match(stop({status:'blocked',error:'Claude could not run commands. Read the saved question under decisions in workflow status. How should CX proceed?'}).text,/^Also refactor the parser\? Claude could not/);
+});
 await test('a planning question is answered before any plan exists',async()=>{
  reset();
  const state=fixture(),file=path.join(storage,state.id,'state.json');
@@ -595,12 +618,31 @@ await test('an answered issue returns to its running batch with those that waite
  put(asked,{status:'paused',batchRevisionPending:true});
  assert.equal(workflow.refreshBatch(batch,false,true),true);
  assert.equal(batch.plan[0].outcome,'paused');  // Only revised. The owner resumes the batch.
- put(asked,{batchContinue:true});
+ put(asked,{batchContinue:true,revision:2});
  assert.equal(workflow.refreshBatch(batch),false);  // Nobody would run it.
+ const lock=path.join(storage,asked.id,'consumer.lock');
+ fs.writeFileSync(lock,'1');
+ assert.equal(workflow.refreshBatch(batch,false,true),false);  // The answer is still being written.
+ fs.unlinkSync(lock);
  assert.equal(workflow.refreshBatch(batch,false,true),true);
  assert.deepEqual(batch.plan.map(row=>row.outcome),['pending','pending','failed']);
  assert(!batch.plan[1].unmerged&&!batch.plan[1].finished);
+ // An answered issue that cannot start is not started again every second.
+ batch.plan[0].outcome='needs-recovery';
+ put(asked,{status:'paused'});
+ workflow.refreshBatch(batch,false,true);
+ assert.notEqual(batch.plan[0].outcome,'pending');
+ // Two questions are answered one after another. The third issue waited for both.
+ const both={id:batch.id,status:'running',plan:[{issue:1,workflowId:null,outcome:'running',dependencies:[]},
+  {issue:2,workflowId:later.id,outcome:'blocked',status:'blocked',dependencies:[]},
+  {issue:3,workflowId:null,outcome:'skipped',unmerged:[1,2],dependencies:[1,2]}]};
+ put(later,{status:'blocked'});
+ assert.equal(workflow.refreshBatch(both,false,true),false);
+ put(later,{status:'paused',batchRevisionPending:true,batchContinue:true,revision:2});
+ assert.equal(workflow.refreshBatch(both,false,true),true);
+ assert.deepEqual(both.plan.map(row=>row.outcome),['running','pending','pending']);
  // In a sequential batch, each issue gets one turn and another one after an answer.
+ batch.plan.forEach((row,index)=>{row.outcome=['pending','pending','failed'][index];});
  put(asked,{status:'completed'});
  put(later,{status:'cancelled'});
  Object.assign(batch.plan[1],{workflowId:later.id,dependencies:[]});

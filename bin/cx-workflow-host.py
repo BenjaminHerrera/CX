@@ -107,6 +107,7 @@ def store_identity(store):
     return hashlib.sha256(os.fsencode(store)).hexdigest()
 
 
+STOPPED_REVISION = 'Revision requires the matching running workflow service'
 MISSING = ('Workflow service container missing. After verifying all remote writes and stopped workers, '
            'for waiting or needs-recovery use cx workflows recover ID --reconciled --container-gone to cancel. For other active states use cx-workflow cancel ID inside CX')
 
@@ -356,19 +357,22 @@ def revision_candidate(options):
     return candidate, args.resume
 
 
+OLDER_PLAN = 'Scope, acceptance and implementation authorization required'
+
+
 def answer(registry, workflow, options):
     """Give the owner's answer to the open question of a workflow, and let it go on.
 
     The answer becomes a decision in the brief. It cannot approve files, raise
     limits or settle a step with an unknown outcome.
     """
-    from cx_workflows import open_question
+    from cx_workflows import display_text, open_question
     parser = argparse.ArgumentParser(prog='cx workflows answer ID', allow_abbrev=False)
     parser.add_argument('project', nargs='?')
     given = parser.add_mutually_exclusive_group(required=True)
     given.add_argument('--text')
     given.add_argument('--text-stdin', action='store_true')
-    parser.add_argument('--revision', type=int)
+    parser.add_argument('--question')
     parser.add_argument('--authorize', action='store_true', required=True)
     args = parser.parse_args(options)
     if not UUID.fullmatch(workflow):
@@ -377,54 +381,82 @@ def answer(registry, workflow, options):
     words = ' '.join(''.join(c if c.isprintable() else ' ' for c in words).split())
     if not words or len(words) > 4000:
         raise ValueError('Give an answer with 1 to 4000 characters')
+    if display_text(words, 4001) != words:
+        # CX would refuse to publish it with the plan, when nobody can change it any more.
+        raise ValueError('A part of this answer looks like a token or password, such as "password: value" or "bearer ...". Word it differently')
     store = os.environ.get('CX_WORKFLOW_HOST_STORE')
     if not store:
         raise ValueError('Workflow host mapping unavailable; use the CX launcher')
 
-    def saved():
-        root = Path(store)/'workflows'/workflow
+    def saved(*parts):
+        root = Path(store).joinpath('workflows', *parts)
         if root.resolve() != root.absolute():
             raise ValueError('Unsafe workflow store path')
         try:
             state = json.loads(read_regular(root/'state.json', 8*1024*1024))
         except FileNotFoundError:
-            raise ValueError('No workflow '+workflow+' in this project') from None
-        if state.get('id') != workflow:
+            raise ValueError('No workflow '+parts[-1]+' in this project') from None
+        if state.get('id') != parts[-1]:
             raise ValueError('Unexpected workflow ID')
         return state
 
-    state = saved()
+    state = saved(workflow)
     question = open_question(state)
-    if not question or args.revision not in (None, question['revision']):
+    if not question or args.question not in (None, question['id']):
         raise ValueError('This question is no longer open')
     if not question['answerable']:
         raise ValueError('Words are not enough here. Inspect cx workflows status '+workflow[:8]+' and revise the brief')
-    brief = dict(state['brief'])
-    brief['decisions'] = [*(brief.get('decisions') or []), 'Question: '+question['text']+' Answer of the owner: '+words]
-    candidate = json.dumps(brief, ensure_ascii=False)
-    if len(candidate.encode('utf-8')) > 32768:
-        raise ValueError('The brief has no room for this answer. Revise it on your computer')
-    result = control(registry, 'revise', workflow, answered=(candidate, question['revision']))
+
+    def revise(**changes):
+        brief = dict(state['brief'], **changes)
+        brief['decisions'] = [*(brief.get('decisions') or []), 'Question: '+question['text'][:1500]+' Answer of the owner: '+words]
+        candidate = json.dumps(brief, ensure_ascii=False)
+        if len(candidate.encode('utf-8')) > 32768:
+            raise ValueError('The brief has no room for this answer. Revise it on your computer')
+        return control(registry, 'revise', workflow, answered=(candidate, question))
+    try:
+        result = revise()
+    except ValueError as error:
+        if str(error) == STOPPED_REVISION or str(error) == MISSING:
+            raise ValueError('The container of this workflow is stopped, for example after a restart of the computer. Run '
+                             f'cx workflows recover {workflow} --reconciled on your computer. CX then asks again') from None
+        # Before CX 2.7.0, a brief without a plan was refused. Nothing has changed, and the planner replaces these words.
+        if OLDER_PLAN not in str(error) or state['brief'].get('scope') or state['brief'].get('acceptance'):
+            raise
+        result = revise(scope=['As described in the issue'], acceptance=['As described in the issue'])
+    if result['revision'] != question['revision']+1:
+        raise ValueError('Another answer or brief arrived at the same time. Inspect cx workflows status '+workflow[:8])
+    done = dict(id=workflow, revision=result['revision'])
     batch = state.get('batchId')
     if not batch:
-        return dict(id=workflow, revision=result['revision'], continues=True)
-    # A running scheduler takes the issue back within a second. An older one, or
-    # one that is just ending, does not.
-    deadline = time.monotonic()+15
-    while time.monotonic() < deadline and scheduler_alive(store, batch):
-        if result.get('continues') and not saved().get('batchContinue'):
-            return dict(id=workflow, revision=result['revision'], continues=True)
-        if not result.get('continues'):
-            return dict(id=workflow, revision=result['revision'], continues=False, batch=batch, next=resume_command(batch))
-        time.sleep(0.25)
-    if scheduler_alive(store, batch):
-        return dict(id=workflow, revision=result['revision'], continues=True)  # All places are taken. It is next.
-    started = subprocess.run([str(Path(__file__).with_name('cx')), 'workflows', 'issues', '--resume', batch, '--project',
-                              os.environ['CX_WORKFLOW_HOST_PROJECT'], '--authorize', '--background'],
-                             stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace', timeout=120)
-    if started.returncode:
-        return dict(id=workflow, revision=result['revision'], continues=False, batch=batch, next=resume_command(batch))
-    return dict(id=workflow, revision=result['revision'], continues=True)
+        return dict(done, continues=True)
+
+    def taken(seconds):
+        """Whether the scheduler takes the issue back. It looks every second."""
+        deadline = time.monotonic()+seconds
+        while scheduler_alive(store, batch):
+            if not saved(workflow).get('batchContinue'):
+                return dict(done, continues=True)
+            if time.monotonic() >= deadline:
+                return dict(done, continues=True, queued=True)  # All places are taken.
+            time.sleep(0.25)
+    if not result.get('continues'):  # A container of an older version does not know this.
+        return dict(done, continues=False, batch=batch, next=resume_command(batch))
+    found = taken(15)
+    if found:
+        return found
+    # The owner stopped any other batch. Its other issues must not start again.
+    if saved('batches', batch).get('status') == 'finished':
+        subprocess.run([str(Path(__file__).with_name('cx')), 'workflows', 'issues', '--resume', batch, '--project',
+                        os.environ['CX_WORKFLOW_HOST_PROJECT'], '--authorize', '--background', '--answered'],
+                       stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace', timeout=120)
+        # Another answer can have started it a moment earlier.
+        if not saved(workflow).get('batchContinue'):
+            return dict(done, continues=True)
+        found = taken(15)
+        if found:
+            return found
+    return dict(done, continues=False, batch=batch, next=resume_command(batch))
 
 
 @contextmanager
@@ -812,7 +844,7 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
     if operation == 'revise':
         running = re.fullmatch(row['instance']+r' true ([a-f0-9]{64})', inspected.stdout.strip())
         if not running:
-            raise ValueError('Revision requires the matching running workflow service')
+            raise ValueError(STOPPED_REVISION)
         container = running.group(1)
         prefix = ['docker', 'exec', '-i', container, '/usr/local/bin/cx-entrypoint', '--cx-workflow-control']
         return execute_control(prefix, operation, workflow, reconciled, cleanup_only, abandon_native,
@@ -870,7 +902,8 @@ def execute_control(prefix, operation, workflow, reconciled, cleanup_only, aband
                     stop_leftovers, candidate=None, container=None, resume=False, fresh_checks=False, expected=None):
     command = prefix + [operation, workflow]
     if operation == 'revise':
-        only = ['--expect-revision', str(expected), '--continue'] if expected else []
+        only = ['--expect-revision', str(expected['revision']), *(['--expect-question', expected['id']] if expected['id'].isdecimal() else []),
+                '--continue'] if expected else []
         result = run_control(command + ['--brief-stdin', '--authorize'] + only, candidate)
         try:
             response = json.loads(result.stdout[:512])

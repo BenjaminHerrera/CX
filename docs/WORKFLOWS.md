@@ -351,11 +351,14 @@ answer from the standard input.
 
 Your answer becomes a decision in the brief, the task description for all workers, and
 the workflow continues. This works before and after CX has posted its plan. CX posts an
-answer from before the plan on GitHub together with the plan. If the issue itself is wrong, improve it on GitHub and [start over](#start-over-or-take-over).
+answer from before the plan on GitHub together with the plan. It refuses text that looks
+like a token or password. If the issue itself is wrong, improve it on GitHub and
+[start over](#start-over-or-take-over).
 
-An issue of a batch continues in its running batch. If the batch has ended, CX resumes
-it. A batch that was started before CX 2.7.0 takes the issue back only when you
-[resume it](#stop-and-continue).
+An issue of a batch continues as soon as its running batch has a free place. If the
+batch has finished, CX starts it again for the answered issue only. A batch that you
+stopped stays stopped, and one from before CX 2.7.0 does not notice the answer. In both
+cases, CX prints the command that [resumes it](#stop-and-continue).
 
 An answer never approves files, raises a limit or settles a step with an unknown
 result. For that, and to change more than one decision, revise the brief:
