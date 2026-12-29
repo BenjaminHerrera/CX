@@ -7,6 +7,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import socket
 import struct
 import subprocess
@@ -178,6 +179,11 @@ class Case(unittest.IsolatedAsyncioTestCase):
         (folder / f'launch-{pid}-{started}.json').write_text(json.dumps(dict(
             agent=agent, project=str(project or self.project), account='work', pid=pid, started=started, conversation=conversation, ended=ended)))
         return pid, started
+
+    def claude_record(self, key, content, role='user', stop='end_turn', **extra):
+        return json.dumps(dict(type=role, uuid=str(key), sessionId=self.ONE,
+                               timestamp=module.datetime.datetime.now(module.datetime.timezone.utc).isoformat(),
+                               message=dict(role=role, content=content, stop_reason=stop), **extra)) + '\n'
 
     def find(self, channel, words):
         return next((m for m in self.discord.messages.get(channel, []) if words in (m.get('content') or '')), None)
@@ -2503,6 +2509,28 @@ class Handover(Case):
         self.assertEqual(after['turn'], before['turn'])
         self.assertEqual(after['generation'], before['generation'])
 
+    async def test_open_claude_state_replaced_while_reading(self):
+        """A hook can replace the state between the opening and the check of the file."""
+        await self.shared_claude()
+        opened, replaced = os.open, []
+
+        def slow(path, *args, **kwargs):
+            handle = opened(path, *args, **kwargs)
+            if str(path).endswith('/state') and len(replaced) < 3:
+                replaced.append(path)
+                copy = self.plugin / 'copy'
+                copy.write_bytes(Path(path).read_bytes())
+                copy.chmod(0o600)
+                os.replace(copy, path)
+            return handle
+
+        with mock.patch.object(module.claude.os, 'open', slow):
+            self.assertEqual(module.claude.read_state(self.plugin)['session'], self.ONE)
+        self.assertEqual(len(replaced), 3)
+        os.link(self.plugin / 'state', self.plugin / 'second')
+        with self.assertRaises(ValueError):
+            module.claude.read_state(self.plugin)
+
     async def test_open_claude_expired_during_verification(self):
         await self.shared_claude()
         await self.talk.ensure()
@@ -2575,6 +2603,352 @@ class Handover(Case):
         self.assertIn('Take over', [b['label'] for b in self.discord.buttons(self.find(self.channel, 'Joined'))])
         self.assertFalse(self.lines('prompts'))
         await self.until(lambda: not self.bot.history_lock.locked())
+
+    def claude_file(self):
+        path = self.data / 'history/claude/projects/-workspace' / f'{self.ONE}.jsonl'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def claude_writes(self, *entries):
+        with self.claude_file().open('a') as stream:
+            stream.writelines(entries)
+
+    def claude_step(self, key, words, form='text', command='npm test'):
+        """As in Claude Code 2.1.358: the step is reported first, its message is saved a little later."""
+        self.term.hook('PreToolUse', tool_name='Bash', tool_input=dict(command=command))
+        part = dict(type='text', text=words) if form == 'text' else dict(type='thinking', thinking=words, signature='x')
+        mark = {} if form == 'text' else dict(thinkingDisplay=form)
+        self.claude_writes(
+            self.claude_record(f'{key}-hidden', [dict(type='thinking', thinking='', signature='x')], 'assistant', 'tool_use', thinkingDisplay='updates'),
+            self.claude_record(key, [part], 'assistant', 'tool_use', **mark),
+            self.claude_record(f'{key}-call', [dict(type='tool_use', id=f'{key}-call', name='Bash', input=dict(command=command))], 'assistant', 'tool_use'),
+            self.claude_record(f'{key}-result', [dict(type='tool_result', tool_use_id=f'{key}-call', content='tool output')]))
+
+    def claude_ends(self, key, words):
+        # The hook comes first, too.
+        self.term.hook('Stop', last_assistant_message=words)
+        self.claude_writes(self.claude_record(key, [dict(type='text', text=words)], 'assistant'))
+
+    def shown(self, *words):
+        """How often each text is in the channel, and in which order they first appear."""
+        texts = self.discord.texts(self.channel)
+        first = [next((i for i, text in enumerate(texts) if word in text), None) for word in words]
+        self.assertEqual(first, sorted(first, key=lambda at: (at is None, at)), texts)
+        return [sum(word in text for text in texts) for word in words]
+
+    async def join_open_claude(self):
+        """Join with a first message from Discord."""
+        await self.shared_claude()
+        await self.send('first')
+        for _ in range(4):
+            self.term.tick()
+        self.assertEqual(self.term.prompts, ['first'])
+        self.claude_writes(self.claude_record('p1', 'first'))
+        await self.until(lambda: self.talk.driver.client)
+
+    async def test_open_claude_words_between_steps(self):
+        await self.join_open_claude()
+        self.claude_step('a', 'I look at **the tests** first.')
+        await self.until(lambda: self.find(self.channel, 'the tests'), 5)
+        self.claude_step('b', 'One fails, so I read it.', 'updates', 'cat a.test')
+        await self.until(lambda: self.find(self.channel, 'One fails'), 5)
+        self.claude_step('private', 'A private thought', 'summarized')
+        self.claude_step('other', 'A private thought', 'omitted')
+        self.claude_writes(self.claude_record('agent', [dict(type='text', text='Agent words')], 'assistant', 'tool_use', isSidechain=True),
+                           self.claude_record('meta', [dict(type='text', text='Meta words')], 'assistant', 'tool_use', isMeta=True))
+        self.claude_step('c', f'The key is {SECRET}. ' + 'long ' * 900 + 'end')
+        self.claude_ends('r1', 'All tests pass.')
+        await self.quiet(self.bot, self.channel)
+        self.assertEqual(self.shown('the tests', 'One fails', 'The key is', 'All tests pass.'), [1, 1, 1, 1])
+        text = '\n'.join(self.discord.texts(self.channel))
+        for word in ('private', 'Agent words', 'Meta words', SECRET, 'tool output'):
+            self.assertNotIn(word, text)
+        self.assertEqual(len(re.findall(r'\blong\b', text)), 900)  # In several messages
+        for word in ('the tests', 'One fails', 'The key is'):
+            self.assertTrue(self.find(self.channel, word)['flags'] & module.SILENT, word)
+        self.assertFalse(self.find(self.channel, 'All tests pass.')['flags'] & module.SILENT)
+        # The same for work that starts on the computer, without a notification.
+        self.term.hook('UserPromptSubmit', prompt='typed here')
+        self.claude_writes(self.claude_record('p2', 'typed here'))
+        self.claude_step('d', 'I check it once more.')
+        self.claude_ends('r2', 'Still fine.')
+        await self.until(lambda: self.find(self.channel, 'Still fine.'))
+        await self.quiet(self.bot, self.channel)
+        self.assertEqual(self.shown('typed here', 'once more', 'Still fine.'), [1, 1, 1])
+        self.assertTrue(self.find(self.channel, 'Still fine.')['flags'] & module.SILENT)
+
+    async def test_open_claude_words_after_leaving(self):
+        """Leaving, a restart of the bot and rejoining in the middle of a turn repeat nothing and lose nothing."""
+        await self.join_open_claude()
+        self.claude_step('a', 'Before the restart.')
+        await self.until(lambda: self.find(self.channel, 'Before the restart.'), 5)
+        await self.quiet_words()
+        await self.end(self.bot)
+        self.claude_step('b', 'Nobody watched this.', 'updates')
+        self.bot = await self.begin()
+        self.talk = self.bot.talks[self.channel]
+        await self.until(lambda: self.bot.recovered.is_set() and not self.talk.record.get('recover'))
+        for _ in range(3):
+            await self.bot.look_for_work()
+        await self.until(lambda: self.find_box('Nobody watched this.'), 5)
+        self.claude_step('c', 'Just before the rejoin.')
+        self.discord.write(self.channel, 'second')
+        await self.until(lambda: self.talk.joined, 5)
+        self.claude_step('d', 'After the rejoin.', 'updates')
+        self.claude_ends('r1', 'First reply.')
+        await self.until(lambda: self.find(self.channel, 'First reply.'), 8)
+        await self.until(self.path.exists, 5)
+        for _ in range(4):
+            self.term.tick()
+        self.claude_writes(self.claude_record('p2', 'second'))
+        self.claude_step('e', 'On to the second.')
+        self.claude_ends('r2', 'Second reply.')
+        await self.until(lambda: self.find(self.channel, 'Second reply.'), 8)
+        await self.quiet(self.bot, self.channel)
+        words = ('Before the restart.', 'Nobody watched this.', 'Just before the rejoin.', 'After the rejoin.', 'First reply.',
+                 'On to the second.', 'Second reply.')
+        self.assertEqual(self.shown(*words), [1] * 7)
+        # The link ends, but the terminal stays open: following starts again.
+        self.bot.config['join'] = False
+        await self.until(lambda: not self.talk.joined, 5)
+        for _ in range(3):
+            await self.bot.look_for_work()
+        self.assertEqual(self.shown(*words), [1] * 7)
+        self.term.hook('UserPromptSubmit', prompt='third')
+        self.claude_writes(self.claude_record('p3', 'third'))
+        self.claude_step('f', 'Followed in a gray box.', 'updates')
+        self.claude_ends('r3', 'Third reply.')
+        await self.bot.look_for_work()
+        await self.until(lambda: self.find_box('Third reply.'), 5)
+        self.assertEqual(self.shown('third', 'Followed in a gray box.', 'Third reply.'), [1, 1, 1])
+        # The terminal closes. The saved history has every message.
+        page = module.terminal_page(self.data, 'claude', self.ONE)
+        (self.home / 'messages.json').write_text(json.dumps([{key: row[key] for key in ('id', 'role', 'text', 'at')} for row in page['rows']]))
+        self.note.unlink()
+        await self.bot.look_for_work()
+        await self.until(lambda: 'behind' not in self.talk.record, 5)
+        self.assertEqual(self.shown(*words, 'third', 'Followed in a gray box.', 'Third reply.'), [1] * 10)
+
+    async def quiet_words(self):
+        await self.until(lambda: not self.talk.held and self.talk.events.empty(), 5)
+
+    def find_box(self, words):
+        return next((text for text in self.discord.texts(self.channel) if words in text), None)
+
+    async def test_phone_shows_both_forms_of_an_update(self):
+        bot = await self.begin()
+        channel = await self.talk(bot, 'two forms')
+        await self.until(lambda: self.find(channel, 'All good.'))
+        await self.quiet(bot, channel)
+        text = self.discord.texts(channel)
+        self.assertEqual([sum(word in line for line in text) for word in ('I read the tests.', 'All good.', 'Private')], [1, 1, 0])
+        self.assertTrue(self.find(channel, 'I read the tests.')['flags'] & module.SILENT)
+        self.assertFalse(self.find(channel, 'All good.')['flags'] & module.SILENT)
+
+    async def test_open_claude_background_report(self):
+        """A finished background task starts a turn that nobody typed."""
+        await self.join_open_claude()
+        self.claude_ends('r1', 'Started it.')
+        await self.quiet(self.bot, self.channel)
+        report = '<task-notification>\n<task-id>b1</task-id>\n<summary>Command finished</summary>\n</task-notification>'
+        for number, silent in ((2, False), (3, True)):
+            if silent:  # Now the last prompt comes from the computer.
+                self.term.hook('UserPromptSubmit', prompt='typed here')
+                self.claude_writes(self.claude_record('typed', 'typed here'))
+                self.claude_ends('typed-reply', 'Started another.')
+            self.term.hook('UserPromptSubmit', prompt=report)
+            self.claude_writes(self.claude_record(f'report{number}', report))
+            self.claude_step(f'step{number}', f'It is done, check {number}.')
+            self.claude_ends(f'r{number}', f'Report {number}.')
+            await self.until(lambda: self.find(self.channel, f'Report {number}.'))
+            await self.quiet(self.bot, self.channel)
+            self.assertEqual(self.shown(f'check {number}.', f'Report {number}.'), [1, 1])
+            self.assertEqual(bool(self.find(self.channel, f'Report {number}.')['flags'] & module.SILENT), silent)
+        self.assertNotIn('task-', '\n'.join(self.discord.texts(self.channel)))
+
+    async def test_open_claude_says_that_a_message_waits(self):
+        await self.join_open_claude()
+        for words in ('more', 'and more'):
+            self.discord.write(self.channel, words)
+        await self.until(lambda: len(self.talk.driver.queue) == 2)
+        await self.until(lambda: self.find(self.channel, 'after this reply'))
+        self.claude_ends('r1', 'First reply.')
+        for words in ('more', 'and more'):
+            await self.until(self.path.exists, 5)
+            for _ in range(4):
+                self.term.tick()
+            self.assertEqual(self.term.prompts[-1], words)
+            await self.until(lambda: self.talk.driver.client)
+            self.term.hook('Stop', last_assistant_message='Reply to ' + words)
+        await self.quiet(self.bot, self.channel)
+        self.assertEqual(self.shown('after this reply'), [1])
+        self.assertTrue(self.find(self.channel, 'after this reply')['flags'] & module.SILENT)
+
+    async def test_open_claude_words_need_no_file(self):
+        """A new conversation has no file yet. An unreadable one keeps the session joined."""
+        await self.shared_claude()
+        self.term.hook('UserPromptSubmit', prompt='typed here')
+        self.discord.write(self.channel, 'later')
+        await self.until(lambda: self.talk.joined)
+        self.claude_writes(self.claude_record('p1', 'typed here'))
+        self.claude_step('a', 'The file is new.')
+        await self.until(lambda: self.find(self.channel, 'The file is new.'), 5)
+        with mock.patch.object(self.talk.driver, 'read', side_effect=OSError('disk')):
+            self.claude_step('b', 'Written meanwhile.')
+            await asyncio.sleep(1.2)
+            self.assertTrue(self.talk.joined)
+        self.assertEqual(sum('Cannot read the open Claude' in line for line in self.logs), 1)
+        await self.until(lambda: self.find(self.channel, 'Written meanwhile.'), 5)
+        # Claude can replace the file. Older words are not new.
+        path = self.claude_file()
+        copy = path.with_suffix('.new')
+        copy.write_text(self.claude_record('old', [dict(type='text', text='Long ago.')], 'assistant', 'tool_use') + path.read_text())
+        os.replace(copy, path)
+        self.claude_step('c', 'In the new file.')
+        self.claude_ends('r1', 'Done here.')
+        await self.until(lambda: self.find(self.channel, 'Done here.'))
+        self.assertEqual(self.shown('The file is new.', 'Written meanwhile.', 'In the new file.', 'Done here.'), [1] * 4)
+        self.assertFalse(self.find(self.channel, 'Long ago.'))
+
+    async def leave_joined(self):
+        """The link ends, but the terminal stays open."""
+        self.bot.config['join'] = False
+        await self.until(lambda: not self.talk.joined, 5)
+
+    async def follow(self, rounds=3):
+        for _ in range(rounds):
+            await self.until(lambda: not self.talk.handling and not self.talk.held and self.talk.events.empty(), 8)
+            await self.bot.look_for_work()
+
+    async def test_following_shows_repeated_words_again(self):
+        """A receipt of a long joined session never hides a later message with the same text."""
+        await self.join_open_claude()
+        self.claude_ends('r1', 'Reply one.')
+        await self.until(lambda: self.find(self.channel, 'Reply one.'))
+        for number, (prompt, reply) in enumerate([('continue', 'Done.')] + [(f'question {n}', f'answer {n}.') for n in range(11)]):
+            self.term.hook('UserPromptSubmit', prompt=prompt)
+            self.claude_writes(self.claude_record(f'p{number}', prompt))
+            self.claude_ends(f'a{number}', reply)
+        await self.until(lambda: self.find(self.channel, 'answer 10.'))
+        await self.quiet(self.bot, self.channel)
+        await self.leave_joined()
+        await self.follow()
+        self.assertEqual(self.shown('continue', 'Done.', 'question 10', 'answer 10.'), [1] * 4)
+        self.claude_writes(self.claude_record('again', 'continue'), self.claude_record('done', [dict(type='text', text='Done.')], 'assistant'))
+        await self.follow()
+        self.assertEqual(self.shown('continue', 'Done.'), [2, 2])
+
+    async def test_open_claude_joined_during_a_command(self):
+        """The words of an earlier phone-only turn are not new when a command runs on the computer."""
+        await self.shared_claude()
+        self.claude_writes(self.claude_record('p0', 'phone prompt'),
+                           self.claude_record('u0', [dict(type='text', text='Old update.')], 'assistant', 'tool_use'),
+                           self.claude_record('e0', [dict(type='text', text='Old reply.')], 'assistant'))
+        await asyncio.sleep(.05)
+        self.talk.record['shown'] = self.talk.record['own'] = time.time()
+        self.term.hook('UserPromptSubmit', prompt='/review')
+        self.claude_writes(self.claude_record('s0', '<command-message>review</command-message>\n<command-name>/review</command-name>'))
+        self.claude_step('n', 'New update.')
+        self.discord.write(self.channel, 'hi')
+        await self.until(lambda: self.find(self.channel, 'New update.'))
+        self.assertFalse(self.find_box('Old update.'))
+
+    async def test_open_claude_words_before_their_question(self):
+        """Claude saves the reason for a request just after the request."""
+        await self.join_open_claude()
+        for number in range(4):
+            await asyncio.sleep(.13 * number)
+            self.term.hook('PreToolUse', tool_name='Bash', tool_input=dict(command='rm x'))
+            event = dict(hook_event_name='PermissionRequest', session_id=self.ONE, tool_name='Bash', tool_input=dict(command=f'rm file{number}'))
+            threading.Thread(target=module.claude.session, args=(self.plugin, event), daemon=True).start()
+            await asyncio.sleep(.2)
+            self.claude_writes(self.claude_record(f'w{number}', [dict(type='text', text=f'Reason {number}.')], 'assistant', 'tool_use'))
+            await self.until(lambda: self.find(self.channel, f'rm file{number}'), 6)
+            self.assertEqual(self.shown(f'Reason {number}.', f'rm file{number}'), [1, 1])
+            self.term.hook('PostToolUse', tool_name='Bash')
+            await self.until(lambda: not self.talk.driver.asks)
+        self.claude_ends('r1', 'Deleted.')
+        await self.quiet(self.bot, self.channel)
+
+    async def test_open_claude_slow_posts_are_not_repeated(self):
+        """Discord can be slower than a rejoin, or than following after the session was left."""
+        for rejoin in (True, False):
+            with self.subTest(rejoin=rejoin):
+                if rejoin:
+                    await self.join_open_claude()
+                    reply = self.bot.reply
+
+                    async def slow(channel, words, silent=False):
+                        await asyncio.sleep(.6)
+                        return await reply(channel, words, silent)
+                    self.bot.reply = slow
+                self.claude_step(f'a{rejoin}', f'First words {rejoin}.')
+                self.claude_step(f'b{rejoin}', f'Second words {rejoin}.')
+                await self.until(lambda: self.talk.held or not self.talk.events.empty(), 5)
+                if rejoin:
+                    with module.claude.update(self.plugin, timeout=1) as state:
+                        state['until'] = 0  # The lease ran out.
+                    await self.until(lambda: not self.talk.joined, 5)
+                    self.discord.write(self.channel, 'again')
+                    await self.until(lambda: self.talk.joined, 5)
+                else:
+                    self.claude_ends('r1', 'The reply.')
+                    await self.until(lambda: not self.talk.driver.turn, 5)
+                    await self.leave_joined()
+                for _ in range(8):
+                    await self.bot.look_for_work()
+                    await asyncio.sleep(.25)
+                await self.follow()
+                self.assertEqual(self.shown(f'First words {rejoin}.', f'Second words {rejoin}.'), [1, 1])
+        self.assertEqual(self.shown('The reply.'), [1])
+
+    async def test_open_claude_slow_disk_keeps_the_session(self):
+        await self.join_open_claude()
+        read, slow = self.talk.driver.read, [4.6]  # Longer than the lease
+
+        def delayed(page):
+            time.sleep(slow.pop() if slow else 0)
+            return read(page)
+        self.talk.driver.read = delayed
+        self.claude_step('a', 'Slow words.')
+        await self.until(lambda: not slow, 6)
+        self.claude_ends('r1', 'The reply.')
+        await self.until(lambda: self.find(self.channel, 'Slow words.') and self.find(self.channel, 'The reply.'), 9)
+        self.assertTrue(self.talk.joined)
+        self.assertEqual(self.shown('Slow words.'), [1])
+        self.assertEqual(self.shown('The reply.'), [1])
+
+    async def test_open_claude_prompt_like_a_tag(self):
+        await self.shared_claude()
+        self.term.hook('UserPromptSubmit', prompt='typed')
+        self.term.hook('Stop')
+        for number, words in enumerate(('<command-line>: fatal error: x.h', '<task-notification> what is this?')):
+            await self.send(words)
+            for _ in range(4):
+                self.term.tick()
+            await self.until(lambda: self.talk.driver.client)
+            self.term.hook('Stop', last_assistant_message=f'Because {number}.')
+            await self.until(lambda: self.find(self.channel, f'Because {number}.'))
+            self.assertFalse(self.find(self.channel, f'Because {number}.')['flags'] & module.SILENT)
+            await self.quiet(self.bot, self.channel)
+        self.term.hook('UserPromptSubmit', prompt='<command-line>: another error')
+        self.term.hook('Stop')
+        await self.until(lambda: self.find_box('another error'))
+
+    async def test_open_claude_report_after_a_restart_notifies(self):
+        await self.join_open_claude()
+        self.claude_ends('r1', 'Started it.')
+        await self.quiet(self.bot, self.channel)
+        await self.end(self.bot)
+        self.bot = await self.begin()
+        self.talk = self.bot.talks[self.channel]
+        await self.until(lambda: self.bot.recovered.is_set())
+        await self.talk.ensure()
+        self.assertTrue(self.talk.joined)
+        self.term.hook('UserPromptSubmit', prompt='<task-notification>\n<task-id>b1</task-id>\n</task-notification>')
+        self.claude_ends('r2', 'It is done.')
+        await self.until(lambda: self.find(self.channel, 'It is done.'))
+        self.assertFalse(self.find(self.channel, 'It is done.')['flags'] & module.SILENT)
 
     async def test_open_claude_queue_dialog_stash_and_stop(self):
         await self.shared_claude()
@@ -4609,10 +4983,6 @@ else:
         self.launch(conversation=identity if exact else None, agent=agent)
         return channel, path, terminal
 
-    def claude_record(self, key, content, role='user', stop='end_turn'):
-        return json.dumps(dict(type=role, uuid=str(key), sessionId=self.ONE,
-                               timestamp=module.datetime.datetime.now(module.datetime.timezone.utc).isoformat(),
-                               message=dict(role=role, content=content, stop_reason=stop))) + '\n'
 
     async def test_earlier_stops_at_previous_delivery(self):
         bot = await self.begin()

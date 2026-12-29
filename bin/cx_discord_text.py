@@ -14,6 +14,11 @@ def unpaste(text):
     return re.sub(r'\n*<pasted_content id="([^"<>]{1,64})">\n(.*?)\n</pasted_content id="\1">\n*', r'\n\2\n', text, flags=re.S)
 
 
+def automatic(text):
+    """Claude Code saves commands, shell output and task reports like prompts. Nobody wrote them."""
+    return bool(re.match(r'\s*<(?:command-(?:name|message|args)|local-command-[a-z]+|task-notification|bash-(?:input|stdout|stderr))>', text))
+
+
 def width(text):
     return sum(2 if unicodedata.east_asian_width(c) in 'WF' else 0 if unicodedata.combining(c) else 1 for c in text)
 

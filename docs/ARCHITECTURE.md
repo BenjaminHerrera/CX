@@ -436,6 +436,18 @@ to the attached bot. A PermissionRequest hook waits outside the file lock.
 The next tool or turn event from that assistant closes a request answered on
 the computer. A Discord decision addresses a single open request.
 
+Hooks carry prompts, steps and the final reply. What Claude writes between two
+steps is only in the native conversation file, and only after the next step has
+begun. While a turn runs, the joined bot reads new lines of that file twice a
+second with the reader described under [computer activity](#computer-activity).
+It posts entries with the stop reason `tool_use` and keeps their IDs as receipts.
+The final reply still comes from the Stop hook. Each hook event has a time, so
+words of a later turn never appear before the end of an earlier one. A slow disk
+delays these words, and a file that cannot be read costs them. Neither ends the
+connection. A new question waits 0.4 seconds, so that the words that explain it
+come first. When the bot joins in the middle of a turn, it adds what the channel
+misses of this turn.
+
 Only the host can write a delivery request. The PTY supervisor checks the
 display generation and composer, claims the request once and holds keyboard
 input through draft stashing, bracketed pastes and Enter. It rechecks the
@@ -500,6 +512,8 @@ setting in the bot’s state affects only display. Workflow conversations never 
 toward a provisional Codex handoff. The bot checks ownership again on menu
 actions, and the native history helper retains its mutation checks.
 
+<a id="computer-activity"></a>
+
 **Computer activity.** Every five seconds the host checks open conversation
 channels in allowed projects. It checks the project against the conversation
 record and excludes workflow-owned IDs. Per-channel locks serialize delivery
@@ -515,7 +529,10 @@ the last complete line and process appends in order, skipping records over
 
 The reader accepts finished Claude messages and Codex `item_completed` events
 for `UserMessage` and `AgentMessage`. It ignores raw model messages, partial
-lines, deltas and tool output. Codex acknowledges `request_user_input_async`
+lines, deltas and tool output. Claude Code saves some words between two steps as
+a thinking block with the display `updates` and shows them in the terminal. The
+reader, the saved history and phone-only use treat these as text. They ignore
+thinking with any other display. Codex acknowledges `request_user_input_async`
 before the answer. The reader matches the question to its agent message by
 call ID and waits for a user message or turn boundary to mark it resolved.
 The bot updates the activity time at most once a minute per channel.
@@ -534,7 +551,11 @@ those pages, to skip copies when checking saved history.
 A full page of mirrored messages can still have deferred records before it,
 so saved history remains accessible through **Load earlier**. On exit or
 takeover, saved history fills gaps using message IDs and, for generated Codex
-IDs or Claude hooks without IDs, one matching text fingerprint per delivered message. When a saved page
+IDs or Claude hooks without IDs, one matching text fingerprint per delivered message.
+A receipt from a hook takes the ID of the first saved row with the same text, so
+following after a joined session does not repeat it. This applies only to rows
+from before the session was left. Following pauses while posts of that session
+are still on their way. When a saved page
 has earlier history, the bot matches live receipts in file order. It keeps
 skipped receipts for **Load earlier** so an older copy cannot hide a repeated
 prompt at the end of the page. When comparing

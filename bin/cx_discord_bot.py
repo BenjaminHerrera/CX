@@ -9,6 +9,7 @@ import base64
 import collections
 import contextlib
 import datetime
+import functools
 import hashlib
 import json
 import os
@@ -29,7 +30,7 @@ import cx_discord_questions as claude
 import cx_discord_text as text
 import cx_handoff as handoff
 import cx_open_session as sessions
-from cx_conversation import Busy, ConversationFile, DRIVERS, DriverError, RpcRefused, end_container, launches, local_workflows, match_launch, process_start, redact, shorten, terminals
+from cx_conversation import Busy, ConversationFile, DRIVERS, DriverError, RpcRefused, claude_words, end_container, launches, local_workflows, match_launch, process_start, redact, shorten, terminals
 from cx_discord_net import DiscordError, Fatal, RateLimited, Uncertain
 from cx_workflows import UUID, recovery_summary, displayed_claims, native_claim, private, projected_sessions, read_all_projections, start_message
 
@@ -398,9 +399,9 @@ def read_terminal_rows(stream, agent, identity, start, end, stamp, append, floor
                         and block.get('id') and isinstance(block.get('input'), dict)):
                     questions[str(block['id'])] = dict(position=position, items=block['input'].get('questions'))
             words = content if isinstance(content, str) else '\n\n'.join(
-                part['text'] for part in blocks if part.get('type') == 'text' and isinstance(part.get('text'), str))
+                filter(str.strip, (claude_words(part, entry.get('thinkingDisplay')) for part in blocks)))
             words = text.unpaste(re.sub(r'<system-reminder>[\s\S]*?</system-reminder>', '', words)).strip()
-            if re.match(r'<(?:command-|local-command|task-notification|bash-)', words) or words == '[Request interrupted by user]':
+            if text.automatic(words) or words == '[Request interrupted by user]':
                 continue
         else:
             payload = entry.get('payload')
@@ -455,6 +456,8 @@ def read_terminal_rows(stream, agent, identity, start, end, stamp, append, floor
                 reset = True
         if isinstance(words, str) and words.strip():
             rows.append(dict(id=str(key), role=role, text=words.strip(), at=at, position=position))
+            if agent == 'claude' and role == 'assistant' and message['stop_reason'] == 'tool_use':
+                rows[-1]['between'] = True  # Written between two steps of a turn, not the reply that ends it.
             if agent == 'codex' and role == 'assistant' and str(key) in questions:
                 # An open question can fall outside the last 20 spoken rows.
                 questions[str(key)]['message'] = rows[-1]
@@ -593,6 +596,7 @@ class Talk:
         self.status_shown = None
         self.status_at = 0.0
         self.held = None
+        self.queued, self.handling = set(), False
         self.spoke = False
         self.opening = asyncio.Lock()
         self.threads = {}
@@ -715,9 +719,16 @@ class Talk:
             else:
                 if kind in ('text', 'ask'):
                     data = dict(data, source=driver)
+                if kind == 'text' and data.get('id'):
+                    self.queued.add(data['id'])  # A slow post must not let the next look repeat it.
                 await self._emit(kind, data)
 
-        factory, options = (sessions.OpenClaude, dict(home=self.bot.data_home)) if record['agent'] == 'claude' else (sessions.OpenCodex, {})
+        factory, options = sessions.OpenCodex, {}
+        if record['agent'] == 'claude':
+            factory = sessions.OpenClaude
+            options = dict(home=self.bot.data_home, read=functools.partial(terminal_page, self.bot.data_home, 'claude', record['id']),
+                           known={key[0] for key in record.get('mirrored', []) + record.get('checkpoint', [])} | self.queued,
+                           since=record.get('shown', 0), mine=record.get('mine', False))
         driver = factory(self.bot.cx, record['project'], record['account'], emit, identity=record['id'],
                          environment=self.bot.environment, log=self.bot.log, **options)
         try:
@@ -743,6 +754,7 @@ class Talk:
         if self.channel not in self.bot.store.state['channels']:
             return
         self.record.pop('participating', None)
+        self.record['left'] = time.time()
         sent, withdrawn = [], 0
         for key, entry in list(self.pending.items()):
             if entry['state'] == 'sent':
@@ -1285,6 +1297,7 @@ class Talk:
                 kind, data = 'tick', {}
             if kind is None:
                 return
+            self.handling = True
             try:
                 await self._event(kind, data)
             except asyncio.CancelledError:
@@ -1293,11 +1306,17 @@ class Talk:
                 self.bot.fail(error)
             except Exception as error:
                 self.bot.log(f'could not post to Discord: {type(error).__name__}: {error}')
+            finally:
+                self.handling = False
             self.bot.menu_changed()
 
     async def _event(self, kind, data):
         if kind == 'scratch-warning':
             await self.say('⚠️ Scratch restore failed. Some /tmp files may be missing.')
+            return
+        if kind == 'later':
+            await self._flush(silent=True)
+            await self.say('💻 Claude Code is still working. It gets your message after this reply. **Stop** ends the reply early.', silent=True)
             return
         if kind == 'waiting':
             await self.say('💻 Your message is waiting. Close any dialog or finish the second draft on the computer. CX will keep your stashed draft.', silent=True)
@@ -1336,8 +1355,10 @@ class Talk:
             elif not data['closed']:
                 self.bot.log(f'Left the {assistant} session. The display changed or the connection ended.')
         elif kind == 'prompt':
+            if not data.get('automatic'):
+                self.record['mine'] = data['mine']
             await self._flush(silent=True)
-            if not data['mine']:
+            if not data['mine'] and not data.get('automatic'):
                 words = redact(data['text'] or '📎 Image', self.bot.secrets)
                 for part in text.split(words, 3500):
                     await self.bot.post(self.channel, '', embeds=[copy_box('💻 **You, on the computer**\n' + part)],
@@ -1576,6 +1597,8 @@ class Bot:
             for name in ('status', 'process', 'background', 'joined', 'participating'):
                 if name in record:
                     left[name] = record.pop(name)
+            if left.get('participating'):
+                record.setdefault('left', time.time())
             pending = record.setdefault('pending', {})
             for state in ('sent', 'answered'):
                 found = [entry['at'] for identity, entry in list(pending.items()) if entry['state'] == state and pending.pop(identity)]
@@ -2680,6 +2703,9 @@ class Bot:
         rows = []
         for item in page['rows']:
             if (opening or page['appended'] or item['at'] >= since) and item['id'] not in known:
+                known.add(item['id'])
+                if self.claim(record, item):
+                    continue
                 # Codex also records the question as an AgentMessage with
                 # the call ID, sometimes in a later poll. Keep its saved
                 # history fingerprint but display only the alert.
@@ -2687,7 +2713,6 @@ class Bot:
                     delivered.append(item)
                 else:
                     rows.append(item)
-                known.add(item['id'])
         if rows and page['more'] and not opening:
             copies.append(dict(content=f'💻 **Continued on your computer:** (the last {len(rows)} messages)',
                                components=self.earlier(page)))
@@ -2695,6 +2720,8 @@ class Bot:
         # the same file order as the surrounding spoken messages.
         delivered.extend(rows)
         seen.extend(self.message_key(item) for item in sorted(delivered, key=lambda item: item['position']))
+        if any(item['role'] == 'user' for item in rows):
+            record['mine'] = False
         del seen[:-MIRROR_LIMIT]
         # Flush each run of gray boxes before the next recorded question.
         start = 0
@@ -2719,6 +2746,18 @@ class Bot:
         # Native Codex list items can have generated IDs and share a turn
         # timestamp. Keep ordered fingerprints too, one per delivered instance.
         return [item.get('id'), digest(item['role'], item['text'][:3000])]
+
+    @classmethod
+    def claim(cls, record, item):
+        """Whether an open session already showed this row. Claude's hooks carry text but no transcript UUID."""
+        if record['agent'] != 'claude' or item['at'] > record.get('left', 0):
+            return False  # Written after the session was left
+        identity, words = cls.message_key(item)
+        receipt = next((key for key in record.get('mirrored', []) if key[0] is None and key[1] == words), None)
+        if receipt:
+            receipt[0] = identity  # A later repetition of the same text is new.
+            return True
+        return False
 
     @classmethod
     def saved_key(cls, record, item):
@@ -2959,7 +2998,7 @@ class Bot:
                 record['copies'].extend(dict(embeds=[box]) for box in self.boxes(missing))
                 record.setdefault('mirrored', []).extend(self.saved_key(record, item) for item in missing)
                 await self.drain_computer(channel, record)
-            for name in ('behind', 'mirrored', 'tail'):
+            for name in ('behind', 'mirrored', 'tail', 'left'):
                 record.pop(name, None)
             baseline = found['rows'] if record['agent'] == 'codex' and 'checkpoint' not in record else rows
             record['checkpoint'] = [self.saved_key(record, item) for item in baseline]
@@ -4280,6 +4319,8 @@ class Bot:
             return
         if talk.joined or talk.driver and 'copies' not in record and 'computer' not in record:
             return
+        if talk.handling or talk.held or not talk.events.empty():
+            return  # Words of a session that was just left are still on their way.
         lock = self.catching.setdefault(channel, asyncio.Lock())
         if lock.locked():
             return
