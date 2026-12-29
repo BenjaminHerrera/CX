@@ -273,11 +273,12 @@ A timer never interrupts and never piles up:
   fixed time waits for up to an hour.
 - If the conversation is open on the computer, the text goes into that session. If CX
   cannot join it, the run is left out. CX never ends a terminal for a timer.
-- After your computer or the bot was off, at most one missed run follows.
-- After three failed runs in a row, the timer pauses and says so.
-- Timers need the channel. If you remove it, they wait until you open the conversation
-  again. A channel with a running timer does not expire. Deleting the conversation
-  deletes its timers.
+- After your computer or the bot was off, or Discord was not reachable, at most one missed
+  run follows.
+- After three failed runs in a row, the timer pauses and says why.
+- Timers need the channel. If you remove it or archive the conversation, they wait until
+  you open it again. A channel with a running timer does not expire. Deleting the
+  conversation deletes its timers.
 
 The channel description shows the title, the project folder, the computer, the
 assistant with its account, the conversation ID and the command to continue the

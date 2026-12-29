@@ -70,6 +70,28 @@ def following(timer, now):
     raise ValueError(HELP)
 
 
+def valid(timer):
+    """A damaged record must not end the bot."""
+    number = lambda value: isinstance(value, (int, float)) and not isinstance(value, bool)
+    at, days = timer.get('at'), timer.get('days')
+    return (isinstance(timer.get('id'), str) and isinstance(timer.get('text'), str) and number(timer.get('next'))
+            and (number(timer.get('every')) and timer['every'] >= SHORTEST or
+                 isinstance(at, list) and len(at) == 2 and all(map(number, at)) and 0 <= at[0] < 24 and 0 <= at[1] < 60
+                 and isinstance(days, list) and bool(days) and all(day in range(7) for day in days)))
+
+
+def due(timer, now):
+    """Whether to run it. After the clock was set back, the next time can be too far away."""
+    latest = following(dict(timer, next=now), now)
+    timer['next'] = min(timer['next'], latest)
+    return timer['next'] <= now
+
+
+def title(timer):
+    words = describe(timer)
+    return words[0].upper() + words[1:]
+
+
 def describe(timer):
     if 'every' in timer:
         for name, size in (('week', 604800), ('day', 86400), ('hour', 3600), ('minute', 60)):
