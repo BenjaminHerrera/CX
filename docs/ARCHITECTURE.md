@@ -124,7 +124,8 @@ their targets. A link in place of the folder itself, its `worktree` or `artifact
 folder or a record that CX must read is refused, as are links in Git metadata,
 batch, service and ownership records. The unsaved-commit check uses local objects only.
 It excludes the start commit in the workflow's `base` field if that is a full
-ID of a local commit and an ancestor of the branch. After confirmation CX queues cancellation, verifies service identity
+ID of a local commit and an ancestor of the branch, and if it came from GitHub with
+an issue preset or another branch or tag outside `cx-workflow/` contains it. After confirmation CX queues cancellation, verifies service identity
 before stopping a dedicated container and signals only exactly marked workers
 through PID file descriptors. It checks final losses before deleting anything.
 Unverified ownership, live locks or unreadable records block cleanup. CX skips protected process environments after retries. For ended

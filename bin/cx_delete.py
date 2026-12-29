@@ -77,7 +77,12 @@ def walk_owned(parent, name, *, remove, links, root=None, entry=None):
     # Keep directory handles while descending. Never resolve, chmod or open a
     # symlink found inside the workflow folder. With root, refusals name the
     # entry relative to that folder.
-    info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    try:
+        info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    except PermissionError:
+        if root is None:
+            raise
+        raise ValueError(refusal(root, entry, 'CX cannot look into its folder. Restore your access to it.')) from None
     require(info.st_uid == os.getuid(), 'Foreign workflow file owner' if root is None else refusal(
         root, entry, 'It belongs to another user. Ask that user or an administrator to remove it.'))
     if not stat.S_ISDIR(info.st_mode):
@@ -174,14 +179,23 @@ def label(item):
     return f"{name} ({item['id'][:8]})"
 
 
-def started_from(repo, start, head):
-    """Whether the branch provably began at the recorded commit. Any doubt means that CX asks."""
+def started_from(repo, state, head):
+    """Whether the branch provably began at a commit that stays without it. Any doubt means that CX asks."""
+    start = state.get('base')
     if not isinstance(start, str) or not SHA.fullmatch(start):
         return False
     try:
-        return (git(repo, 'rev-parse', '--verify', '--quiet', start+'^{commit}', absence=True) == start
-                and git(repo, 'merge-base', '--is-ancestor', start, head, absence=True) is not None)
-    except (ValueError, OSError, subprocess.SubprocessError):
+        if (git(repo, 'rev-parse', '--verify', '--quiet', start+'^{commit}', absence=True) != start
+                or git(repo, 'merge-base', '--is-ancestor', start, head, absence=True) is None):
+            return False
+        # An issue workflow took its start from GitHub. Any other start can be a
+        # commit that exists only here. Then another branch or tag has to keep it.
+        plan = (state.get('preset') or {}).get('plan')
+        if isinstance(plan, dict) and (plan.get('github') or {}).get('issue'):
+            return True
+        kept = git(repo, 'for-each-ref', '--contains', start, '--format=%(refname)', 'refs/heads', 'refs/tags').split()
+        return any(not ref.startswith('refs/heads/cx-workflow/') for ref in kept)
+    except (ValueError, OSError, AttributeError, subprocess.SubprocessError):
         return False
 
 
@@ -201,7 +215,7 @@ def unsaved_commits(repo, head, state):
     branch = git(repo, 'symbolic-ref', '-q', 'HEAD', absence=True)
     if branch:
         saved.append(branch)
-    if started_from(repo, state.get('base'), head):
+    if started_from(repo, state, head):
         saved.append(state['base'])
     return int(git(repo, 'rev-list', '--count', head, '--not', '--remotes', *saved))
 
@@ -930,7 +944,7 @@ def preflight_workflow(home, item, plan, stack, batches, whole):
         temporary = store/'t'/short
         if exists(temporary):
             require(temporary.is_dir(), 'Unsafe workflow temporary directory')
-            walk_owned(None, temporary, remove=False, links=True)
+            walk_owned(None, temporary, remove=False, links=True, root=temporary, entry=str(temporary))
             item['temporary'] = temporary
     for file in children(root.parent):
         if re.fullmatch('task-[a-f0-9]{64}', file.name) and read(file, 4096) == wid:
