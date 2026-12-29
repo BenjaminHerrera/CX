@@ -850,7 +850,7 @@ async function execute(argv, {cwd, githubRead = false, input = '', signal, timeo
     // onEvent asks for. The length of a turn then needs no limit of its own.
     const keep=text=>{
       size+=Buffer.byteLength(text)+1;
-      if(size>outputLimit)throw Object.assign(Error('Action output limit reached ('+outputLimit+' bytes)'),{code:'ENOBUFS'});
+      if(size>outputLimit)throw Object.assign(Error('The assistant wrote more than '+outputLimit/1024/1024+' MiB of messages in one turn. Ask in the brief for shorter answers'),{code:'ENOBUFS'});
       out+=text+'\n';
     };
     const events=chunk=>{
@@ -1256,7 +1256,10 @@ async function nativeTurn(state, role, context, signal, usage) {
     if(response.code!==0&&!(cutoff&&[null,143,130].includes(response.code)))throw Error('Native worker failed; authentication, permissions or quota may require owner action');
     let text='',session;
     if(cli==='codex'){
-      for(const line of response.out.split('\n').filter(Boolean)){const item=JSON.parse(line);if(item.type==='thread.started')session=item.thread_id;if(item.type==='item.completed'&&item.item?.type==='agent_message')text=item.item.text;if(item.type==='turn.failed'||item.type==='error')throw Error('Native turn failed');}
+      for(const line of response.out.split('\n').filter(Boolean)){
+        // CX can end a finished dispatcher in the middle of its last line.
+        let item;try{item=JSON.parse(line);}catch(error){if(cutoff)continue;throw error;}
+        if(item.type==='thread.started')session=item.thread_id;if(item.type==='item.completed'&&item.item?.type==='agent_message')text=item.item.text;if(item.type==='turn.failed'||item.type==='error')throw Error('Native turn failed');}
       if(!observed)observe(session);
     } else {
       const result = claudeProtocol ? claudeResult : JSON.parse(response.out);
