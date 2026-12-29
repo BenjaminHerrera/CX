@@ -96,8 +96,9 @@ def run(file):
                     if os.path.exists(os.path.dirname(registration['file'])+'/parent-stop.json') or reg.get('status') in ('stopped','expired','needs-recovery'): raise ValueError('Receiver stopped')
                     if operation=='offer':
                         notice=request['notice']; body=notice['body']
-                        # A notice from before a brief revision stays valid information.
-                        if notice.get('workflow')!=reg['workflow'] or type(notice.get('revision')) is not int or notice['revision']>reg['revision'] or len(body.encode())>1000 or hashlib.sha256(body.encode()).hexdigest()!=notice['bodyDigest']: raise ValueError('Invalid notice body')
+                        # Any revision is fine: a notice can be older than the
+                        # registration, or newer until the receiver follows.
+                        if notice.get('workflow')!=reg['workflow'] or type(notice.get('revision')) is not int or len(body.encode())>1000 or hashlib.sha256(body.encode()).hexdigest()!=notice['bodyDigest']: raise ValueError('Invalid notice body')
                         offer=dict(attempt=request['attempt'],noticeId=notice['id'],body=body,bodyDigest=notice['bodyDigest'],registration=registration['id'],phase='offered')
                         if state.get('offer') and state['offer']['attempt']!=offer['attempt']: raise ValueError('Prior notice outcome unresolved')
                         if not state.get('offer'): state['offer']=offer

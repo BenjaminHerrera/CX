@@ -872,7 +872,8 @@ batch has one receiver, which sends combined reports. Use the batch ID with
   `parent run ID`.
 - After a revised brief, the notices go on by themselves, including those that
   were still waiting. A changed account, conversation or server ends the
-  delivery. CX then names what changed and the next command.
+  delivery. CX then names what changed. For Codex, you can register the
+  conversation again.
 
 ### Codex Delivery
 
