@@ -17,6 +17,7 @@ from unittest.mock import patch
 from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
+os.environ.pop('INVOCATION_ID', None)  # Set under systemd, also on GitHub. Long work then gets a group of its own.
 sys.path.insert(0, str(ROOT/'bin'))
 from cx_workflows import grouped, read_projections, native_owned, read_all_projections, elapsed_seconds, workflow_summary
 spec = importlib.util.spec_from_file_location('host', ROOT/'bin/cx-workflow-host.py')

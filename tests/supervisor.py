@@ -22,6 +22,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.dont_write_bytecode = True
 sys.path[:0] = [str(ROOT / 'bin')]
 import cx_supervisor as supervisor  # noqa: E402
+os.environ.pop('INVOCATION_ID', None)  # Set under systemd, also on GitHub.
 
 spec = importlib.util.spec_from_file_location('cx_workflow_host', ROOT / 'bin' / 'cx-workflow-host.py')
 host = importlib.util.module_from_spec(spec)

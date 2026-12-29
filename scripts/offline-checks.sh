@@ -3,6 +3,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 # Keep fixture workflows out of the Sessions list of a surrounding CX session.
 unset CX_WORKFLOW_PROJECTION_DIR CX_WORKFLOW_CONTEXT
+# Set under systemd, also on GitHub. CX would start long work in a group of its own.
+unset INVOCATION_ID
 
 # Keep the CI steps in this order. Stop at the first failed command.
 if (( $# != 1 )); then
