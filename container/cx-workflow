@@ -19,6 +19,7 @@ const NATIVE_STREAM_LIMIT = 2 * 1024 * 1024;
 // One event can carry the full output of a command or an image.
 const NATIVE_EVENT_LIMIT = 16 * 1024 * 1024;
 const preset = require('./cx-workflow-issue.cjs');
+const boards = require('./cx-workflow-board.cjs');
 const terminal = new Set(['completed', 'cancelled', 'failed', 'blocked', 'needs-recovery']);
 const usage = `Usage: cx-workflow issue NN [--repo OWNER/REPO] [--project DIR] [--dry-run] [--restart] [--approve-sensitive-path PATH] --authorize [--background]
        cx-workflow issues NN NN... [--parallel [--ignore-overlap] [--max N] [--budget TOKENS]] [--dry-run] --authorize [--background [--parent-current | --parent-target FILE]]
@@ -2759,6 +2760,10 @@ function refreshBatch(batch, resume = false, scheduling = false) {
   return changed;
 }
 
+function atUsageLimit(id) {
+  try { return read(id).escalation?.kind === 'usage-limit'; } catch { return false; }
+}
+
 function persistBatch(batch) {
   parentDelivery.recordBatchReport(batch, read);
   batch.updated = new Date().toISOString();
@@ -2839,15 +2844,16 @@ function measuredTokens(batch) {
   return total;
 }
 
-async function dispatchSequential(batch, saveBatch, stopping) {
+async function dispatchSequential(batch, saveBatch, stopping, more) {
   batch.status = 'running';
   saveBatch(batch);
   // Each issue gets one turn. An earlier one gets another after its answer.
   const tried = new Set();
   const open = row => row.outcome === 'pending' ||
     (!tried.has(row) && ['running', 'needs-recovery', 'interrupted'].includes(row.outcome));
-  for (let row; (row = batch.plan.find(open));) {
+  for (let row; (row = batch.plan.find(open)) || await more?.();) {
     if (stopping()) return;
+    if (!row) continue;  // The board had new cards.
     tried.add(row);
     delete row.finished;
     const unmet = row.dependencies.filter(n => batch.plan.find(other => other.issue === n).outcome !== 'merged');
@@ -2869,6 +2875,99 @@ async function dispatchSequential(batch, saveBatch, stopping) {
   batch.status = 'finished';
   batch.finished = new Date().toISOString();
   saveBatch(batch);
+}
+
+// Where new issues of a running batch come from: a project board, or a request of the
+// owner. Only the holder of the batch lock runs this, one step at a time.
+function batchSource(batch, dir, {backend, saveBatch, note, wake, execute:command = execute}) {
+  const {repository} = batch.github;
+  const gh = (argv, options) => command(['env','GH_PROMPT_DISABLED=1','GH_HOST=github.com',...argv],
+    {...options, workflowId:undefined, cwd:batch.brief.repository});
+  let running = null, looked = 0, last = null;
+  const known = number => batch.plan.some(row => row.issue === number);
+  const announce = async () => {
+    for (const row of batch.plan.filter(row => row.outcome === 'announcing')) {
+      await backend.postDispatchPlan(batch, row.issue, preset.batchComment(batch, row));
+      row.outcome = 'pending';
+      saveBatch(batch);
+    }
+  };
+  const add = async numbers => {
+    const items = [];
+    for (const number of numbers) {
+      if (known(number)) continue;
+      if (batch.plan.length + items.length >= 500) { note('queue-full', {issue:number}); break; }
+      try { items.push(await preset.discoverIssue([String(number), ...batch.shared], true)); }
+      catch (error) {
+        // One unsuitable issue must not keep the others out. A changed issue is looked at again.
+        const reason = redact(error.message).slice(0,240);
+        if (batch.refused?.[number]?.reason !== reason) note('issue-refused', {issue:number, reason});
+        (batch.refused ||= {})[number] = {reason, at:Date.now()};
+      }
+    }
+    if (!items.length) return 0;
+    const rows = preset.dispatchPlan(items, batch.ignoreOverlap, batch.exclusive, batch.plan);
+    for (const row of rows) { row.outcome = 'announcing'; delete batch.refused?.[row.issue]; }
+    batch.plan.push(...rows);
+    saveBatch(batch);
+    note('issues-added', {issues:rows.map(row => row.issue)});
+    await announce();
+    return rows.length;
+  };
+  const requests = () => fs.readdirSync(dir).filter(name => /^add-[a-f0-9-]{36}\.json$/.test(name));
+  const stages = () => {
+    const found = new Map();
+    for (const row of batch.plan) {
+      let status = null;
+      if (row.outcome === 'running') try { status = JSON.parse(fs.readFileSync(path.join(location(row.workflowId),'state.json'),'utf8')).status; } catch { continue; }
+      const stage = row.outcome === 'running' ? (status === 'waiting' ? 'review' : 'working') :
+        ['merged','completed'].includes(row.outcome) ? 'done' : ['blocked','needs-recovery','failed'].includes(row.outcome) ? 'blocked' : null;
+      if (stage) found.set(row.issue, stage);
+    }
+    return found;
+  };
+  const step = async full => {
+    let added = 0;
+    await announce();
+    for (const name of requests()) {
+      const file = path.join(dir,name), request = JSON.parse(fs.readFileSync(file,'utf8'));
+      added += await add((request.issues || []).filter(number => Number.isSafeInteger(number) && number > 0).slice(0,100));
+      fs.unlinkSync(file);
+    }
+    if (batch.board) {
+      const stage = stages(), mark = boards.stageDigest(stage);
+      if (full || mark !== last || Date.now() - looked > 300000) try {
+        const board = await boards.readBoard(gh, boards.parseBoard(batch.board.ref, repository), repository);
+        looked = Date.now();
+        const moved = await boards.moveCards(gh, board, stage);
+        if (moved.length) note('cards-moved', {cards:moved});
+        last = mark;
+        added += await add(boards.wanted(board, batch.board.columns).filter(number => !known(number) &&
+          !(batch.refused?.[number] && Date.now() - batch.refused[number].at < 3600000)));
+        if (batch.board.error || batch.board.title !== board.title) {
+          batch.board.title = board.title;
+          delete batch.board.error;
+          saveBatch(batch);
+        }
+      } catch (error) {
+        // The work goes on without the board. The supervisor tells the owner.
+        looked = Date.now();
+        const reason = redact(error.message).slice(0,240);
+        if (batch.board.error !== reason) { batch.board.error = reason; saveBatch(batch); note('board-error', {reason}); }
+      }
+    }
+    if (added) wake();
+    return added > 0;
+  };
+  // Calls that overlap share the running step. The last look before the end is a new one.
+  return async (full = false) => {
+    if (running) {
+      if (!full) return false;
+      await running.catch(() => {});
+    }
+    running = step(full);
+    try { return await running; } finally { running = null; }
+  };
 }
 
 // Display ancestry only. Delivery registration is independent of this ID.
@@ -2918,7 +3017,24 @@ async function issueBatch(args, restart) {
     delete options.parentTarget;
     if (redact(JSON.stringify(options)) !== JSON.stringify(options)) throw Error('Sensitive batch options');
     const items = [];
-    for (const n of options.issues) items.push(await preset.discoverIssue([String(n), ...options.shared], true));
+    const listed = new Set(options.issues);
+    if (options.board) {
+      const project = path.resolve((options.shared.find(arg => arg.startsWith('--project=')) || '--project=.').slice(10));
+      const {repository} = githubTransport(args => git(project,args),undefined,true);
+      const board = await boards.readBoard((argv, given) => execute(['env','GH_PROMPT_DISABLED=1','GH_HOST=github.com',...argv],
+        {...given, workflowId:undefined, cwd:project}), boards.parseBoard(options.board.ref,repository), repository);
+      options.board.title = board.title;
+      options.issues = [...options.issues, ...boards.wanted(board,options.board.columns).filter(n => !listed.has(n))].slice(0,100);
+      if (!options.issues.length) throw Error('The board '+JSON.stringify(board.title)+' has no open issue of '+repository+' to work on');
+    }
+    for (const n of options.issues) {
+      try { items.push(await preset.discoverIssue([String(n), ...options.shared], true)); }
+      catch (error) {
+        if (listed.has(n)) throw error;
+        (options.refused ||= {})[n] = {reason:redact(error.message).slice(0,240), at:Date.now()};
+      }
+    }
+    if (!items.length) throw Error('CX cannot work on any issue of the board: '+Object.values(options.refused)[0].reason);
     const {plan, invocation, base} = items[0];
     if (items.some(item => item.plan.platform !== plan.platform)) throw Error('Mixed batch platforms');
     if (invocation.owner.dryRun === true) options.dryRun = true;
@@ -2953,6 +3069,7 @@ async function issueBatch(args, restart) {
       }
     }
     batch.service = process.env.CX_BATCH_SERVICE;
+    if (supervised) batch.supervised = true;
     const relative = path.relative(batch.brief.repository, fs.realpathSync(root()));
     if (!relative || !relative.startsWith('../')) throw Error('Workflow storage must be outside the project');
     const saveBatch = persistBatch;
@@ -3053,6 +3170,14 @@ async function issueBatch(args, restart) {
       batch.status = 'cancelled';
       saveBatch(batch);
     }
+    let wake = () => {};
+    const source = batchSource(batch, dir, {backend, saveBatch, wake:() => wake(), note:(kind, data) => fs.appendFileSync(path.join(dir,'events.jsonl'),
+      JSON.stringify({at:new Date().toISOString(), kind, ...data})+'\n', {mode:0o600})});
+    if (batch.status === 'finished' && !batch.dryRun && await source(true)) {
+      delete batch.finished;
+      batch.status = 'running';
+      saveBatch(batch);
+    }
     if (batch.status === 'posting') {
       for (const row of batch.plan) await backend.postDispatchPlan(batch, row.issue, preset.batchComment(batch, row));
       batch.status = 'planned';
@@ -3065,13 +3190,15 @@ async function issueBatch(args, restart) {
       const cancelled = () => stopping || fs.existsSync(cancellation);
       process.on('SIGTERM', interrupt);
       process.on('SIGINT', interrupt);
-      let wake = () => {};
       const refresh = () => {
         if (!refreshBatch(batch, false, true)) return;
         saveBatch(batch);
         wake();
       };
       const controls = setInterval(refresh, 1000);
+      const looks = setInterval(() => source().catch(error => console.error('Batch source: '+redact(error.message))), 5000);
+      const limited = () => batch.plan.some(row => row.outcome === 'needs-recovery' && row.workflowId && atUsageLimit(row.workflowId));
+      const more = () => source(true);
       try {
         if (batch.parallel) {
           const requestMerge = mergeScheduler(batch, cancelled);
@@ -3080,10 +3207,10 @@ async function issueBatch(args, restart) {
             save: saveBatch, stopping: cancelled, tokens: () => measuredTokens(batch),
             launch: row => dispatchChild(batch, row, saveBatch, cancelled, requestMerge),
             overloaded: () => os.loadavg()[0] >= os.cpus().length,
-            admitted: () => new Promise(resolve => { wake = () => resolve({}); }),
+            admitted: () => new Promise(resolve => { wake = () => resolve({}); }), limited, more,
             wait: () => new Promise(resolve => setTimeout(resolve, 2000))
           });
-        } else await dispatchSequential(batch, saveBatch, cancelled);
+        } else await dispatchSequential(batch, saveBatch, cancelled, more);
         if (fs.existsSync(cancellation)) {
           batch.status = 'cancelled';
           for (const row of batch.plan) if (!row.workflowId && row.outcome === 'pending') row.outcome = 'cancelled';
@@ -3092,6 +3219,7 @@ async function issueBatch(args, restart) {
       }
       finally {
         clearInterval(controls);
+        clearInterval(looks);
         process.removeListener('SIGTERM', interrupt);
         process.removeListener('SIGINT', interrupt);
       }
@@ -3687,5 +3815,5 @@ async function main(args, dispatch, stoppedBatch) {
   }
   throw Error('Unknown workflow command');
 }
-module.exports={save,prepareIssue,leftovers,workflowHeads,refreshBatch,dispatchSequential,sanitizeFeedback,runCheck,recordBashDenial,explainBlockedReview,answerJson,trackWait,batchContext,catchUp,withMergeLease,mergeScheduler,failedRequired,reviewRecord,reviewIssue,nativeOutput,cleanupSuccess,withShutdownGuard,redact,shortTemp,actionTiming,checkTiming,nativeFailure,environState,stopLeftovers,batchArguments,captureIdentity,validateBrief,prompt,accept,enqueue,native,capabilities,execute,groupAlive,run,main,revisionUI,briefDigest};
+module.exports={batchSource,save,prepareIssue,leftovers,workflowHeads,refreshBatch,dispatchSequential,sanitizeFeedback,runCheck,recordBashDenial,explainBlockedReview,answerJson,trackWait,batchContext,catchUp,withMergeLease,mergeScheduler,failedRequired,reviewRecord,reviewIssue,nativeOutput,cleanupSuccess,withShutdownGuard,redact,shortTemp,actionTiming,checkTiming,nativeFailure,environState,stopLeftovers,batchArguments,captureIdentity,validateBrief,prompt,accept,enqueue,native,capabilities,execute,groupAlive,run,main,revisionUI,briefDigest};
 if(require.main===module)main(process.argv.slice(2)).catch(error=>{console.error('cx-workflow: '+(process.argv[2]==='revision-ui'?'Sessions revision unavailable; inspect/reconcile before a fresh preview':redact(error.message)));process.exitCode=1;});

@@ -1186,7 +1186,7 @@ def batch_snapshot(store, identity, isolated=None):
 
     root = Path(store)/'workflows'
     batch = record(root/'batches'/identity, identity)
-    if not 1 <= len(batch['plan']) <= 100:
+    if not 1 <= len(batch['plan']) <= 500:
         raise ValueError('Invalid batch plan')
     rows = []
     recovery = None
@@ -1249,7 +1249,12 @@ def batch_snapshot(store, identity, isolated=None):
         rows.append(dict(mergeSha=sha, question=question, issue=number, workflowId=child, outcome=outcome, summary=summary,
                          reason=display_text(reason, 240), **counts))
     snapshot = dict(id=identity, status=display_text(batch['status'], 32), saved=display_text(batch['status'], 32), alive=scheduler_alive(store, identity),
-                    issues=rows, totals=totals(rows))
+                    issues=rows, totals=totals(rows), cli=(batch.get('identity') or {}).get('platform'), account=(batch.get('identity') or {}).get('account'))
+    if isinstance(batch.get('board'), dict):
+        snapshot['board'] = dict(ref=display_text(batch['board'].get('ref') or '', 200), title=display_text(batch['board'].get('title') or '', 200),
+                                 error=display_text(batch['board'].get('error') or '', 240) or None)
+    if isinstance(batch.get('refused'), dict):
+        snapshot['refused'] = {str(number): display_text((value or {}).get('reason') or '', 240) for number, value in list(batch['refused'].items())[:100]}
     if recovery:
         snapshot.update(status='needs-recovery', nextCommand=recovery, summary=recovery_summary(recovery))
     elif stopped:

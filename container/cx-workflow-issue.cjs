@@ -23,7 +23,7 @@ function parseIssue(args, batch = false) {
     options[name] = {type: 'boolean'};
   options['approve-sensitive-path'] = {type:'string', multiple:true};
   options.check = {type: 'string', multiple: true};
-  if (batch) { options['ignore-overlap'] = {type:'boolean'}; options.parallel = {type: 'boolean'}; options.max = {type: 'string'}; options.budget = {type: 'string'}; options.exclusive = {type: 'string'}; }
+  if (batch) { options['ignore-overlap'] = {type:'boolean'}; options.parallel = {type: 'boolean'}; options.max = {type: 'string'}; options.budget = {type: 'string'}; options.exclusive = {type: 'string'}; options.board = {type: 'string'}; options['board-status'] = {type: 'string'}; options.supervised = {type: 'boolean'}; }
   const {values: v, positionals, tokens} = parseArgs({args, options, allowPositionals: true, tokens: true});
   if (!v.authorize) throw Error('Issue preset requires --authorize');
   const approvedSensitivePaths = v['approve-sensitive-path'];
@@ -38,11 +38,12 @@ function parseIssue(args, batch = false) {
   if (rounds !== undefined && (!/^\d+$/.test(rounds) || +rounds < 1 || +rounds > 25))
     throw Error('--max-rounds must be an integer from 1 through 25');
   if (batch) {
-    if (positionals.length > 100 || !positionals.length || new Set(positionals).size !== positionals.length ||
+    if (positionals.length > 100 || !positionals.length && !v.board || new Set(positionals).size !== positionals.length ||
         positionals.some(n => !/^[1-9]\d*$/.test(n) || !Number.isSafeInteger(+n)))
       throw Error('Provide 1–100 distinct issue numbers');
+    if (v['board-status'] !== undefined && (!v.board || !v['board-status'].trim())) throw Error('Use --board-status with --board');
     const exclusive = v.exclusive === undefined ? [] : v.exclusive.split(',').map(Number);
-    if (exclusive.some(n => !positionals.includes(String(n))) || v.exclusive !== undefined && (!v.parallel || exclusive.length < 2))
+    if (exclusive.some(n => !Number.isSafeInteger(n) || n < 1 || !v.board && !positionals.includes(String(n))) || v.exclusive !== undefined && (!v.parallel || exclusive.length < 2))
       throw Error('Use --exclusive N,N with at least two issues of a --parallel batch');
     if (v['ignore-overlap'] && !v.parallel) throw Error('Use --ignore-overlap with --parallel');
     if (v.max && (!v.parallel || !/^(?:[1-9]|1\d|20)$/.test(v.max)))
@@ -53,9 +54,10 @@ function parseIssue(args, batch = false) {
     if (v['parent-target'] !== undefined && (!v['parent-target'] || v['parent-current']) ||
         (v['parent-target'] || v['parent-current']) && !v.background)
       throw Error('Choose one batch parent target with --background');
-    const shared = tokens.filter(t => t.kind === 'option' && !['parallel','ignore-overlap','max','budget','exclusive','background','parent-target','parent-current'].includes(t.name))
+    const shared = tokens.filter(t => t.kind === 'option' && !['parallel','ignore-overlap','max','budget','exclusive','board','board-status','supervised','background','parent-target','parent-current'].includes(t.name))
       .map(t => t.rawName + (t.value === undefined ? '' : '=' + t.value));
-    return {ignoreOverlap:!!v['ignore-overlap'], ...(exclusive.length && {exclusive}), parentTarget:v['parent-target'], parentCurrent:v['parent-current'], issues: positionals.map(Number), shared, parallel: !!v.parallel, max: v.max && Number(v.max), budget: v.budget && Number(v.budget),
+    return {ignoreOverlap:!!v['ignore-overlap'], ...(exclusive.length && {exclusive}), ...(v.supervised && {supervised:true}),
+      ...(v.board && {board:{ref:v.board, ...(v['board-status'] && {columns:v['board-status'].split(',').map(name => name.trim()).filter(Boolean)})}}), parentTarget:v['parent-target'], parentCurrent:v['parent-current'], issues: positionals.map(Number), shared, parallel: !!v.parallel, max: v.max && Number(v.max), budget: v.budget && Number(v.budget),
       background: !!v.background, dryRun: !!v['dry-run']};
   }
   const match = /^(?:(?:https:\/\/github\.com\/)?([\w.-]+\/[\w.-]+)(?:\/issues\/|#)|#?)([1-9]\d*)$/.exec(positionals[0]);
@@ -601,7 +603,8 @@ function changeText(text) {
     .replace(/`?[\w./-]+`?\s+(?:is|remains?|stays?)\s+unchanged\b/g, '');
 }
 
-function dispatchPlan(items, ignoreOverlap = false, exclusive = []) {
+// `existing` are the rows of a running batch. Only the new rows are returned.
+function dispatchPlan(items, ignoreOverlap = false, exclusive = [], existing = []) {
   const {base, invocation: {project}, plan: {github: {repository}}} = items[0];
   const scan = run(project, ['git', 'ls-tree', '-r', '--name-only', base]);
   if (scan.code) throw Error('Cannot scan repository paths');
@@ -611,8 +614,8 @@ function dispatchPlan(items, ignoreOverlap = false, exclusive = []) {
     if (!names.has(key)) names.set(key, new Set());
     names.get(key).add(file.toLowerCase());
   }
-  const issues = new Set(items.map(item => item.invocation.issue));
-  const files = new Map();
+  const issues = new Set([...existing.map(row => row.issue), ...items.map(item => item.invocation.issue)]);
+  const files = new Map(existing.map(row => [row.issue, new Set(row.paths || [])]));
   const pending = items.map(({context, invocation: {issue}, plan}) => {
     if (plan.github.repository !== repository) throw Error('Batch repository changed');
     const text = (context.title + '\n' + context.body).toLowerCase();
@@ -633,7 +636,8 @@ function dispatchPlan(items, ignoreOverlap = false, exclusive = []) {
     return {issue, dependencies: [...deps].filter(n => issues.has(n)), stopAt: plan.stopAt,
       workflowId: null, outcome: 'pending'};
   });
-  const order = [];
+  const ended = row => !['pending','running','needs-recovery','interrupted','announcing'].includes(row.outcome);
+  const order = [...existing];
   while (pending.length) {
     const index = pending.findIndex(row => row.dependencies.every(n => order.some(r => r.issue === n)));
     if (index < 0) throw Error('Circular issue dependencies');
@@ -642,6 +646,7 @@ function dispatchPlan(items, ignoreOverlap = false, exclusive = []) {
     row.overlaps = [];
     const shared = new Set();
     for (const other of order) {
+      if (existing.includes(other) && ended(other)) continue;
       const prior = files.get(other.issue);
       const matches = (a, b) => [...a].filter(file => b.has(file) ||
         b.has(path.basename(file)) && names.get(path.basename(file))?.has(file));
@@ -652,15 +657,16 @@ function dispatchPlan(items, ignoreOverlap = false, exclusive = []) {
       for (const file of common) shared.add(file);
     }
     row.overlapFiles = [...shared];
+    row.paths = [...paths].slice(0,200);
     order.push(row);
   }
-  return order;
+  return order.slice(existing.length);
 }
 
 // The dispatcher owns plan mutations. Child state is authoritative after a
 // restart, so revisit unfinished reservations before admitting new work.
-async function schedule(batch, {limit = batch.max, save, launch, stopping, overloaded, tokens, wait, admitted}) {
-  const rows = new Map(batch.plan.map(row => [row.issue, row]));
+async function schedule(batch, {limit = batch.max, save, launch, stopping, overloaded, tokens, wait, admitted, limited, more}) {
+  const rows = {get: issue => batch.plan.find(row => row.issue === issue)};  // It can grow.
   const pending = new Set(batch.plan.filter(row =>
     ['pending', 'running', 'needs-recovery', 'interrupted'].includes(row.outcome)));
   const active = new Map();
@@ -694,11 +700,14 @@ async function schedule(batch, {limit = batch.max, save, launch, stopping, overl
           save(batch);
           continue;
         }
-        if (!ready.workflowId && overloaded()) {
-          if (batch.status !== 'waiting-load') {
-            batch.status = 'waiting-load';
+        // At the usage limit of the account, each new issue would only fail as well.
+        const hold = ready.workflowId ? null : limited?.() ? 'waiting-limit' : overloaded() ? 'waiting-load' : null;
+        if (hold) {
+          if (batch.status !== hold) {
+            batch.status = hold;
             save(batch);
           }
+          if (hold === 'waiting-limit' && !batch.supervised && !active.size) break;  // Nobody would lift it.
           await wait();
           continue;
         }
@@ -709,7 +718,12 @@ async function schedule(batch, {limit = batch.max, save, launch, stopping, overl
         active.set(ready, launch(ready).then(() => ({ready}), error => ({ready, error})));
         continue;
       }
-      if (!active.size) break;
+      if (!active.size) {
+        // An issue at the usage limit comes back later. A board can have new cards.
+        if (batch.supervised && limited?.()) { await wait(); continue; }
+        if (await more?.()) continue;
+        break;
+      }
       const {ready: row, error} = await Promise.race([...active.values(), ...(admitted ? [admitted()] : [])]);
       if (!row) continue;
       active.delete(row);
