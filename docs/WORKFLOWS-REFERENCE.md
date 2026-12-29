@@ -978,10 +978,11 @@ label `[CX-WORKFLOW]`, which is not part of the saved name.
 
 While a workflow starts a conversation, CX protects possible new participants.
 You can still open, archive or delete unrelated conversations that CX can
-verify existed before the start. CX ignores a leftover start marker when the
-workflow has finished or it can verify that both the consumer and its
-container have stopped. An explicit ownership record still protects the
-conversation until the workflow releases it.
+verify existed before the start. An interrupted start can leave its marker
+behind. When its container has stopped or is gone, the marker covers only the
+time in which the start could run: `actionSeconds`, at least 15 minutes, plus
+5 minutes. CX ignores the marker when the workflow has finished. An explicit
+ownership record still protects the conversation until the workflow releases it.
 
 ### Account Binding
 

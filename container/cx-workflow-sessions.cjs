@@ -139,20 +139,22 @@ function checkStarts(root,dir,agent,ids) {
     return {name,start:st.mtimeNs,stop:stops.get(name)};
   });
   const pending=new Set(ids.map(id=>id.toLowerCase()));
+  let blocker=intervals.find(row=>!row.stop)||intervals[0];
   const patterns=agent==='codex'?['sessions/**/*.jsonl*','archived_sessions/**/*.jsonl*']:['projects/*/*.jsonl'];
   for(const entry of fs.globSync(patterns,{cwd:root})){
     const name=path.basename(entry);
     const id=agent==='codex'?name.match(/^rollout-(?:\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-)?([0-9a-f-]{36})(?:_[0-9a-f-]{36})?\.jsonl(?:\.zst)?$/i)?.[1]:name.slice(0,-6);
     if(!id||!pending.has(id.toLowerCase()))continue;
     const file=path.join(root,entry),st=fs.lstatSync(file,{bigint:true});
-    const outside=intervals.every(({start,stop})=>st.mtimeNs<start||
-      (st.birthtimeNs>0n&&(st.birthtimeNs<start||stop&&st.birthtimeNs/1000000000n>stop)));
-    if(outside&&st.isFile()&&st.uid===BigInt(process.getuid())&&st.nlink===1n&&fs.realpathSync(file)===path.resolve(file))
+    const inside=intervals.find(({start,stop})=>!(st.mtimeNs<start||
+      (st.birthtimeNs>0n&&(st.birthtimeNs<start||stop&&st.birthtimeNs/1000000000n>stop))));
+    if(inside)blocker=inside;
+    if(!inside&&st.isFile()&&st.uid===BigInt(process.getuid())&&st.nlink===1n&&fs.realpathSync(file)===path.resolve(file))
       pending.delete(id.toLowerCase());
     if(!pending.size)return;
   }
   let owner='';
-  try{owner=record(path.join(dir,intervals[0].name)).workflowId;}catch{}
+  try{owner=record(path.join(dir,blocker.name)).workflowId;}catch{}
   throw Error(UUID.test(owner)
     ? 'Workflow '+owner.slice(0,8)+' is starting a conversation. Try again in a moment. If this stays, run: cx workflows status '+owner.slice(0,8)
     : 'A workflow is starting a conversation. Try again in a moment. If this stays, check the workflow');

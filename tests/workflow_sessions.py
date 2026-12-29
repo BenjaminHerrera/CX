@@ -1833,13 +1833,14 @@ class RemovalTests(unittest.TestCase):
                         born.return_value = str(second).encode()
                         self.assertIs(native_claim(self.home, agent, C, self.env), False)
                         self.delete.wait_for_starts(history, agent, set(), [(agent, C)], self.env)
-                    # A running container still protects them. A stopped one has its own end.
+                    # A running container still protects them. A stopped one can
+                    # have a late end, because a refused recovery starts it again.
                     docker.return_value = alive
                     self.assertIsNone(native_claim(self.home, agent, C, self.env))
                     docker.return_value = stopped
-                    self.assertIsNone(native_claim(self.home, agent, C, self.env))
-                    born.return_value = b'86401'
                     self.assertIs(native_claim(self.home, agent, C, self.env), False)
+                    born.return_value = str(last).encode()
+                    self.assertIsNone(native_claim(self.home, agent, C, self.env))
                 marker.unlink()
 
     def test_project_unavailable_and_service_absence(self):

@@ -444,12 +444,11 @@ def start_end(marker, environment):
             template = '{{index .Config.Labels "io.cx.'+kind+'.instance"}} {{.State.Running}} {{.State.FinishedAt}}'
             result = subprocess.run(['docker', 'inspect', '--format', template, name],
                                     capture_output=True, text=True, timeout=3)
+            stop = 0
             if result.returncode == 0:
                 label, running, finished = result.stdout.split()
                 if label == instance and running == 'false' and finished.endswith('Z'):
                     stop = int(datetime.datetime.fromisoformat(finished).timestamp())
-                    if stop > 0 and stop >= marker.lstat().st_mtime_ns // 1_000_000_000:
-                        return stop
             elif result.returncode == 1 and re.fullmatch(
                     r'(?:Error(?: response from daemon)?: )?No such (?:object|container): '+name,
                     result.stderr.strip(), re.I):
@@ -461,11 +460,12 @@ def start_end(marker, environment):
                 except OSError:
                     pass
                 stop = int(os.getxattr(marker, key, follow_symlinks=False))
-                began = marker.lstat().st_mtime_ns // 1_000_000_000
-                if stop > 0 and stop >= began:
-                    # The first look can be days late. A start cannot outlive its
-                    # action, so later conversations never belong to it.
-                    return min(stop, began+start_seconds(state))
+            began = marker.lstat().st_mtime_ns // 1_000_000_000
+            if stop > 0 and stop >= began:
+                # The first look can be days late, and a refused recovery starts
+                # an old container again. A start cannot outlive its action, so
+                # later conversations never belong to it.
+                return min(stop, began+start_seconds(state))
             return None
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError, OverflowError, subprocess.SubprocessError):
         pass
