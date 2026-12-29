@@ -57,7 +57,7 @@ async def displays(running, home):
     return list(zip(marked, current))
 
 
-async def locate(bot, channel, record):
+async def locate(bot, channel, record, quiet=False):
     """Use live displays, including terminals that switched away from their launch ID."""
     if (not record.get('id') or record['agent'] not in ('codex', 'claude') or bot.config.get('join', True) is not True
             or not bot.computer_access(channel, record)):
@@ -67,7 +67,8 @@ async def locate(bot, channel, record):
     matches = []
     for item, identity in await displays(running, bot.data_home):
         if not identity and (item['project'] == record['project'] or item['conversation'] == record['id']):
-            bot.log('Cannot verify the open display. The terminal or its private server is unavailable.')
+            if not quiet:
+                bot.log('Cannot verify the open display. The terminal or its private server is unavailable.')
             return
         if identity == record['id']:
             matches.append(item)

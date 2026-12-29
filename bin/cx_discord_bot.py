@@ -48,6 +48,8 @@ TIMER_LOOK = 10            # How often the bot looks for due timers
 MOVE_STATUS = 6            # How soon the status returns to the end of the channel
 STOP_WAIT = 10             # Then the assistant is ended
 LOOK = 5                   # How soon work on the computer appears
+RELINK = 10                # How soon a session that was opened again is joined
+RELINK_STABLE = 60         # A link that breaks sooner is tried less often
 PATIENCE = 45              # For posts that somebody waits for
 STUCK = 300                # Then a post that only gets server errors is given up
 NONCE_VALID = 60           # Discord recognizes a repeated post for a few minutes
@@ -655,6 +657,7 @@ class Talk:
         self.delivering = self.finishing = 0
         self.returning = False
         self.shared = False
+        self.linked, self.relink = None, (0, 0, None)  # When the bot linked an open session by itself
         self.last_card = self.after_reply = None
         self.newest = None     # The last message in the channel, as far as the bot knows
         self.moved_at = 0.0
@@ -793,7 +796,7 @@ class Talk:
             self.bot.log(f'Could not join the terminal ({type(error).__name__}). Using the normal handoff.')
             return False
         self.driver, self.shared = driver, False
-        record['participating'] = True
+        record['participating'] = record['rejoin'] = True
         record.pop('left', None)
         record.setdefault('behind', record.get('shown', record['used']))
         record.setdefault('checkpoint', [])
@@ -4875,6 +4878,8 @@ class Bot:
         lock = self.catching.setdefault(channel, asyncio.Lock())
         if lock.locked():
             return
+        if await self.relink(channel, record, talk, found):
+            return
         try:
             async with lock:
                 if not self.computer_access(channel, record):
@@ -4897,6 +4902,36 @@ class Bot:
             self.log(f'work on the computer not shown yet: {type(error).__name__}')
             return
         self.postponed.pop(channel, None)
+
+    async def relink(self, channel, record, talk, found):
+        """Join a session that was opened again, if its owner has already used it from Discord.
+
+        A channel where nobody wrote only follows the computer. The checks for a
+        safe link are those of a message.
+        """
+        open_now = {(item['pid'], item['started']) for item in found
+                    if item['running'] and item['join'] and item['agent'] == record['agent']}
+        delay, again, seen = talk.relink
+        if seen != open_now:  # A terminal was opened or closed.
+            delay = again = 0
+        if (not open_now or talk.driver or talk.pending or not (record.get('rejoin') or record.get('own'))
+                or not self.recovered.is_set() or self.config.get('join', True) is not True or time.monotonic() < again):
+            return False
+        longest = 60  # Another conversation is on the screen, or the terminal is still starting.
+        try:
+            if await sessions.locate(self, channel, record, quiet=True):
+                longest = 3600  # A link that fails or breaks at once must not fill the channel.
+                async with talk.opening:
+                    if not talk.driver and not talk.pending and not talk.gone and await talk.join():
+                        stable = not talk.linked or time.monotonic() - talk.linked > RELINK_STABLE
+                        delay, talk.linked = 0 if stable else delay, time.monotonic()
+                        return True
+        except (DriverError, DiscordError, RateLimited, Uncertain, ConnectionError, OSError) as error:
+            self.log(f'an open session was not linked again: {type(error).__name__}')
+        finally:
+            delay = min(max(delay * 2, RELINK), longest)
+            talk.relink = delay, time.monotonic() + delay, open_now
+        return False
 
     async def look_for_work(self, background=False, claude_only=False):
         """No slow channel holds up the next poll of the others."""

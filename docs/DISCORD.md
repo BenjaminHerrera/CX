@@ -229,7 +229,7 @@ the channel lists what still runs:
 > 🔄 **Still running in the background**<br>
 > • Wait for the build · started 3 minutes ago<br>
 > • Review the code · started 1 minute ago<br>
-> 📊 Context 122k of 1M (12%) · 5-hour limit 6%, resets 4:10 AM · weekly limit 15%, resets January 3
+> 📊 Context 122k of 1M (12%) · 5-hour limit 94% left, resets 4:10 AM · weekly limit 85% left, resets January 3
 
 - **Background work.** Shell commands and agents that the assistant left running, and local
   issue workflows. For an open Claude Code session also the number of prompts that it
@@ -238,8 +238,8 @@ the channel lists what still runs:
   other cases, ask the assistant to stop a task.
 - **Context.** How much of this conversation the model reads again with each message.
   The assistant can shorten a conversation before the context is full.
-- **Limits.** How much of your account's limits is used, and when they reset. From 75% on,
-  a limit gets a ⚠️. Accounts with an API key have no such limits.
+- **Limits.** How much of your account's limits is left, and when they reset. With 25% or
+  less left, a limit gets a ⚠️. Accounts with an API key have no such limits.
 
 There is one note at most. It moves instead of repeating, and the *Working* message shows
 the same during a reply. The note appears after the first reply in a phone-only

@@ -2824,11 +2824,11 @@ class Handover(Case):
         await self.until(lambda: 'Watch the CI' in self.footer(channel) and 'Context 29k of 1M' in self.footer(channel))
         note, message = self.footer(channel), self.discord.messages[channel][-1]
         self.assertRegex(note, r'(?s)Still running in the background.*\n• Watch the CI \\\[redacted\\\] · started <t:\d+:R>\n• Review the code · started <t:\d+:R>\n'
-                               r'-# 📊 Context 29k of 1M \(3%\) · ⚠️ 5-hour limit 82%, resets <t:\d+:t> · weekly limit 14%, resets <t:\d+:f>$')
+                               r'-# 📊 Context 29k of 1M \(3%\) · ⚠️ 5-hour limit 18% left, resets <t:\d+:t> · weekly limit 86% left, resets <t:\d+:f>$')
         self.assertTrue(message['flags'] & module.SILENT)
         self.assertEqual([b['label'] for b in self.discord.buttons(message)], ['Stop it'])
         self.assertIn('2 background tasks: Watch the CI', bot.summary())
-        self.assertIn('Claude, account work: ⚠️ 5-hour limit 82%', bot.summary())
+        self.assertIn('Claude, account work: ⚠️ 5-hour limit 18% left', bot.summary())
         driver = bot.talks[channel].driver
         await driver.control(dict(subtype='end-a-task'))
         await self.until(lambda: 'Watch the CI' not in self.footer(channel) and 'Review the code' in self.footer(channel))
@@ -2838,7 +2838,7 @@ class Handover(Case):
         status = await self.until(lambda: self.find(channel, 'Working'))
         await self.until(lambda: not any('Still running' in (m.get('content') or '') for m in self.discord.messages[channel]))
         self.assertIn('Review the code', status['content'])
-        self.assertIn('5-hour limit 82%', status['content'])
+        self.assertIn('5-hour limit 18% left', status['content'])
         self.discord.press(channel, 'stop:' + channel)
         await self.until(lambda: 'Review the code' in self.footer(channel))
         await driver.control(dict(subtype='end-a-task'))
@@ -2849,7 +2849,7 @@ class Handover(Case):
         bot = await self.begin()
         channel = await self.talk(bot, 'measured', 'codex')
         await self.until(lambda: 'npm run watch' in self.footer(channel) and '📊' in self.footer(channel))
-        self.assertRegex(self.footer(channel), r'• npm run watch · started <t:\d+:R>\n-# 📊 Context 14k of 258k \(5%\) · weekly limit 12%, resets <t:\d+:f>$')
+        self.assertRegex(self.footer(channel), r'• npm run watch · started <t:\d+:R>\n-# 📊 Context 14k of 258k \(5%\) · weekly limit 88% left, resets <t:\d+:f>$')
         # The app server says nothing when a background terminal ends. The bot asks now and then.
         talk = bot.talks[channel]
         with mock.patch.object(talk.driver, 'rpc', return_value=dict(data=[])), mock.patch.object(module, 'CHECK_WORK', .1):
@@ -2883,9 +2883,9 @@ class Handover(Case):
         reply = json.loads(self.claude_record('r1', [dict(type='text', text='I wait for both.')], 'assistant'))
         reply['message']['usage'] = dict(input_tokens=5, cache_read_input_tokens=120000, cache_creation_input_tokens=2000, output_tokens=95)
         self.claude_writes(json.dumps(reply) + '\n')
-        await self.until(lambda: '5-hour limit 6%' in self.footer(self.channel) and '122k' in self.footer(self.channel))
+        await self.until(lambda: '5-hour limit 94% left' in self.footer(self.channel) and '122k' in self.footer(self.channel))
         self.assertRegex(self.footer(self.channel), r'(?s)Still running in the background.*\n• Wait for the CI · started <t:\d+:R>\n• Review the code · started <t:\d+:R>\n'
-                                                  r'• ⏰ 1 scheduled prompt\n-# 📊 Context 122k of 1M \(12%\) · 5-hour limit 6%, resets <t:\d+:t>$')
+                                                  r'• ⏰ 1 scheduled prompt\n-# 📊 Context 122k of 1M \(12%\) · 5-hour limit 94% left, resets <t:\d+:t>$')
         self.assertFalse(self.discord.buttons(self.discord.messages[self.channel][-1]))  # The terminal alone can stop them.
         self.assertEqual(self.talk.state(), 'working')
         # The report of the first task starts a turn. The task is not running any more.
@@ -2915,6 +2915,61 @@ class Handover(Case):
         await self.leave_joined()
         await self.until(lambda: not self.talk.unhandled)
         self.assertFalse(sum('📊' in text for text in self.discord.texts(self.channel)))  # Nobody keeps it current now.
+
+    async def test_an_open_session_is_linked_again_without_a_message(self):
+        self.enterContext(mock.patch.object(module.sessions.OpenClaude, 'limits', mock.AsyncMock(return_value=[])))
+        self.enterContext(mock.patch.multiple(module, RELINK=.2, LOOK=.2))
+        looking = lambda: self.bot.tasks.append(asyncio.create_task(self.bot.look_loop()))
+        await self.shared_claude()
+        looking()
+        # Nobody wrote in this channel. It only follows the computer.
+        for _ in range(3):
+            await self.bot.look_for_work()
+            await asyncio.sleep(.1)
+        self.assertFalse(self.talk.joined)
+        await self.talk.ensure()
+        await self.until(lambda: self.find(self.channel, 'Joined the open'))
+        joined = lambda: sum('Joined the open' in t for t in self.discord.texts(self.channel))
+        # The terminal is opened again.
+        old = json.loads(self.note.read_text())
+        self.note.write_text(json.dumps(dict(old, ended=time.time())))
+        await self.until(lambda: not self.talk.joined and self.find(self.channel, 'Left the open'), 8)
+        self.note.unlink()
+        pid, start = self.launch(conversation=self.ONE)
+        self.note = self.data / 'conversations' / f'launch-{pid}-{start}.json'
+        self.note.write_text(json.dumps(dict(json.loads(self.note.read_text()), join=True)))
+        self.plugin = self.note.parent / f'questions-{pid}-{start}'
+        module.claude.prepare(self.plugin, True)
+        self.term = ClaudeTerminal(self.data, self.plugin, self.ONE)
+        self.path = self.note.parent / f'deliver-{pid}'
+        await self.until(lambda: self.talk.joined, 8)
+        await self.until(lambda: joined() == 1)
+        self.assertEqual(self.term.prompts, [])
+        # What runs on the computer appears without a message from the phone.
+        self.term.hook('UserPromptSubmit', prompt='typed')
+        self.term.hook('Stop', last_assistant_message='Fine.', background_tasks=[dict(id='b1', status='running', description='Wait for the CI')], session_crons=[])
+        await self.until(lambda: any('Wait for the CI' in t for t in self.discord.texts(self.channel)))
+        # So does a restart of the bot, but not with the setting off.
+        await self.end(self.bot)
+        self.bot = await self.begin()
+        looking()
+        self.talk = self.bot.talks[self.channel]
+        await self.until(lambda: self.talk.joined, 8)
+        await self.leave_joined()
+        for _ in range(3):
+            await self.bot.look_for_work()
+            await asyncio.sleep(.1)
+        self.assertFalse(self.talk.joined)
+        # A link that breaks at once is tried less and less often.
+        self.bot.config['join'] = True
+        attempts = []
+        async def refuse():
+            attempts.append(time.monotonic())
+            return False
+        with mock.patch.object(self.talk, 'join', refuse):
+            await asyncio.sleep(2)
+        self.assertTrue(2 <= len(attempts) <= 5, attempts)
+        await self.until(lambda: self.talk.joined, 12)
 
     async def test_note_after_a_rejoin(self):
         """The hooks remember what runs, also while no bot is connected."""
@@ -3065,7 +3120,7 @@ class Handover(Case):
     async def test_usage_numbers(self):
         now = time.time()
         self.assertEqual(text.usage((29257, 1000000), [('5-hour limit', 82.4, now + 60), ('weekly limit', 14, None)]),
-                         f'-# 📊 Context 29k of 1M (3%) · ⚠️ 5-hour limit 82%, resets <t:{int(now+60)}:t> · weekly limit 14%')
+                         f'-# 📊 Context 29k of 1M (3%) · ⚠️ 5-hour limit 17% left, resets <t:{int(now+60)}:t> · weekly limit 86% left')
         self.assertEqual(text.usage((950, None), [('5-hour limit', 82, now - 60)]), '-# 📊 Context 950 tokens')  # It was reset.
         self.assertEqual([text.usage(None, []), text.usage((0, 5), None)], ['', ''])
         self.assertEqual([text.amount(n) for n in (999, 1000, 258400, 999600, 1250000)], ['999', '1k', '258k', '1M', '1.2M'])

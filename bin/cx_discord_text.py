@@ -1,4 +1,5 @@
 """Turn assistant output into messages that read well on a phone."""
+import math
 import re
 import time
 import unicodedata
@@ -169,7 +170,8 @@ def usage(context, limits):
     for name, percent, resets in limits or ():
         if resets and resets < time.time():
             continue  # It started again, and nobody has reported it since.
-        parts.append(('⚠️ ' if percent >= 75 else '') + f'{name} {percent:.0f}%' + (
+        left = math.floor(min(max(100 - percent, 0), 100))  # Never show more than there is.
+        parts.append(('⚠️ ' if left <= 25 else '') + f'{name} {left}% left' + (
             f', resets <t:{int(resets)}:{"t" if resets - time.time() < 86400 else "f"}>' if resets else ''))
     return '-# 📊 ' + ' · '.join(parts) if parts else ''
 
