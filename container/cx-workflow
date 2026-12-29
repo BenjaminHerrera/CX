@@ -2065,7 +2065,7 @@ function continueIdle(state) {
 }
 
 function watchDiagnostics(child, onClose) {
-  let stderr='', truncated=false, startError;
+  let stderr='', truncated=false, startError, reported=false;
   child.stderr.setEncoding('utf8');
   child.stderr.on('data', chunk => {
     stderr += chunk;
@@ -2075,7 +2075,9 @@ function watchDiagnostics(child, onClose) {
     }
   });
   child.on('error', error => { startError=error.code; });
-  child.on('close', (code,signal) => {
+  const report = (code,signal) => {
+    if (reported) return;
+    reported=true;
     // Keep enough context to scrub across writes and the final 2 KiB cut.
     // Drop a partial first line if the raw capture itself overflowed.
     if (truncated) {
@@ -2087,6 +2089,13 @@ function watchDiagnostics(child, onClose) {
     while ((bytes[start]&0xc0)===0x80) start++;
     const reason=startError ? 'start error '+startError : signal ? 'signal '+signal : 'exit code '+code;
     onClose(reason,bytes.toString('utf8',start));
+  };
+  child.on('close', report);
+  // A command of the watcher can outlive it and keep the pipes open. Then
+  // close never comes, and the workflow would wait for a watcher that is gone.
+  child.on('exit', (code,signal) => {
+    const timer=setTimeout(()=>{report(code,signal);child.stdout?.destroy();child.stderr.destroy();},2000);
+    child.on('close',()=>clearTimeout(timer));
   });
 }
 

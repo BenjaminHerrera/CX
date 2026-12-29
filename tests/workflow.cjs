@@ -1154,6 +1154,28 @@ await test('watcher exit and signal retain a bounded scrubbed stderr tail in sta
   }
  }finally{if(saved===undefined)delete process.env.NODE_OPTIONS;else process.env.NODE_OPTIONS=saved;}
 });
+await test('a watcher whose command keeps the pipes open is reported after its exit',async()=>{
+ const preload=path.join(temp,'watch-held.cjs'),held=path.join(temp,'held.pid'),saved=process.env.NODE_OPTIONS;
+ fs.writeFileSync(preload,`if(process.argv[1].endsWith('/cx-watch')){
+   const child=require('node:child_process').spawn('sleep',['60'],{stdio:['ignore','inherit','inherit'],detached:true});
+   require('node:fs').writeFileSync(${JSON.stringify(held)},String(child.pid));child.unref();
+   require('node:fs').writeSync(2,'the last words');
+   process.exit(17);
+ }`);
+ try{
+  process.env.NODE_OPTIONS='--require='+JSON.stringify(preload);
+  const state=fixture({...baseBrief,watch:['local','--cmd','true']});state.status='waiting';
+  const file=path.join(storage,state.id,'state.json');fs.writeFileSync(file,JSON.stringify(state));
+  const began=Date.now(),result=await workflow.run(state.id);
+  assert.equal(result.status,'needs-recovery');
+  assert(Date.now()-began<20000,'the workflow waited for the leftover command');
+  assert.doesNotThrow(()=>process.kill(Number(fs.readFileSync(held,'utf8')),0),'the leftover command still ran');
+  assert.match(JSON.parse(fs.readFileSync(file)).error,/exit code 17\nthe last words$/);
+ }finally{
+  if(saved===undefined)delete process.env.NODE_OPTIONS;else process.env.NODE_OPTIONS=saved;
+  try{process.kill(Number(fs.readFileSync(held,'utf8')));}catch{}
+ }
+});
 await test('watcher durable spool retains replay identity and repeated transitions',async()=>{
  const watched=path.join(temp,'watched');const watchState=path.join(temp,'watch.json');const spool=path.join(temp,'spool.jsonl');fs.writeFileSync(watched,'A');
  const command=[path.resolve(__dirname,'../container/cx-watch'),'file','--path',watched,'--state',watchState,'--json','--once'];
