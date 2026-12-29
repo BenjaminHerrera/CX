@@ -546,6 +546,111 @@ await test('run expiry finishes the implementation and resumes without replay',a
   assert.deepEqual(inputs().map(row=>row.role),['coordinator','implementer','coordinator']);
  }finally{global.performance=clock;}
 });
+await test('an answer reaches only the question that it was given for',async()=>{
+ reset();
+ const state=fixture(),file=path.join(storage,state.id,'state.json');
+ const save=changes=>fs.writeFileSync(file,JSON.stringify(Object.assign(state,changes)));
+ const read=()=>JSON.parse(fs.readFileSync(file));
+ const answer=(revision,...options)=>spawnSync(process.execPath,[require.resolve('../container/cx-workflow'),'revise',state.id,'--brief-stdin','--authorize',
+  '--expect-revision',String(revision),...options],{input:JSON.stringify({...state.brief,decisions:['Answer: yes']}),encoding:'utf8',timeout:10000});
+ save({status:'paused'});
+ assert.match(answer(1).stderr,/no longer open/);
+ save({status:'blocked',error:'Which output?'});
+ for(const revision of [0,'x'])assert.match(answer(revision).stderr,/Invalid expected revision/);
+ assert.match(answer(2).stderr,/no longer open/);
+ assert.equal(read().revision,1);
+ const given=answer(1,'--continue');
+ assert.equal(given.status,0,given.stderr);
+ assert.deepEqual(JSON.parse(given.stdout),{id:state.id,revision:2,status:'paused'});
+ assert.deepEqual(read().brief.decisions,['Answer: yes']);
+ assert(!('batchContinue' in read()));
+ // The same answer again, or a late one, changes nothing.
+ assert.match(answer(1).stderr,/no longer open/);
+ assert.equal(read().revision,2);
+});
+await test('each stop has its own numbered question with its full and current words',async()=>{
+ reset();
+ const state=fixture(),read=()=>JSON.parse(fs.readFileSync(path.join(storage,state.id,'state.json')));
+ const stop=changes=>{Object.assign(state,changes);workflow.save(state);return read().question;};
+ assert.deepEqual(stop({status:'blocked',error:'No new evidence?'}),{number:1,text:'No new evidence?'});
+ assert.equal(stop({}).number,1);
+ // An answer removes the old reason, so that the next question of the coordinator is the one that shows.
+ const brief=JSON.stringify({...state.brief,decisions:['yes']});
+ const given=spawnSync(process.execPath,[require.resolve('../container/cx-workflow'),'revise',state.id,'--brief-stdin','--authorize','--expect-revision','1','--expect-question','1'],{input:brief,encoding:'utf8',timeout:10000});
+ assert.equal(given.status,0,given.stderr);
+ const saved=read();
+ for(const key of Object.keys(state))delete state[key];
+ Object.assign(state,saved);
+ assert(!('error' in state)&&!('question' in state));
+ assert.deepEqual(stop({status:'blocked',decisions:'Also refactor the parser?'}),{number:2,text:'Also refactor the parser?'});
+ // The same revision can ask again after a recovery. An answer to the earlier question is too late.
+ stop({status:'ready'});
+ assert.equal(stop({status:'blocked'}).number,3);
+ const late=spawnSync(process.execPath,[require.resolve('../container/cx-workflow'),'revise',state.id,'--brief-stdin','--authorize','--expect-revision','2','--expect-question','2'],{input:brief,encoding:'utf8',timeout:10000});
+ assert.match(late.stderr,/no longer open/);
+ stop({status:'ready'});
+ assert.match(stop({status:'blocked',error:'Claude could not run commands. Read the saved question under decisions in workflow status. How should CX proceed?'}).text,/^Also refactor the parser\? Claude could not/);
+});
+await test('a planning question is answered before any plan exists',async()=>{
+ reset();
+ const state=fixture(),file=path.join(storage,state.id,'state.json');
+ Object.assign(state,{status:'blocked',error:'Which output?',brief:{...state.brief,scope:[],acceptance:[]},
+  preset:{plan:{maxRounds:5,exclusions:['Release']},rounds:0}});
+ state.brief.exclusions=['Release'];
+ fs.writeFileSync(file,JSON.stringify(state));
+ const answer=changes=>spawnSync(process.execPath,[require.resolve('../container/cx-workflow'),'revise',state.id,'--brief-stdin','--authorize','--expect-revision','1'],
+  {input:JSON.stringify({...state.brief,...changes}),encoding:'utf8',timeout:10000});
+ assert.match(answer({limits:{correctionRounds:20}}).stderr,/narrative fields only/);
+ const given=answer({decisions:['Question: Which output? Answer of the owner: stdout']});
+ assert.equal(given.status,0,given.stderr);
+ const saved=JSON.parse(fs.readFileSync(file));
+ assert.deepEqual([saved.status,saved.revision,saved.brief.decisions.length],['paused',2,1]);
+});
+await test('an answered issue returns to its running batch with those that waited for it',async()=>{
+ reset();
+ const children=[fixture(),fixture()],batch={id:randomUUID(),status:'running',plan:[]};
+ const put=(state,changes)=>fs.writeFileSync(path.join(storage,state.id,'state.json'),JSON.stringify(Object.assign(state,{batchId:batch.id},changes)));
+ children.forEach((state,index)=>{state.brief.github={issue:index+1};put(state,{});});
+ const [asked,later]=children;
+ batch.plan=[{issue:1,workflowId:asked.id,outcome:'blocked',status:'blocked',dependencies:[]},
+  {issue:2,workflowId:null,outcome:'skipped',unmerged:[1],finished:'x',dependencies:[1]},
+  {issue:3,workflowId:null,outcome:'failed',dependencies:[]}];
+ put(asked,{status:'paused',batchRevisionPending:true});
+ assert.equal(workflow.refreshBatch(batch,false,true),true);
+ assert.equal(batch.plan[0].outcome,'paused');  // Only revised. The owner resumes the batch.
+ put(asked,{batchContinue:true,revision:2});
+ assert.equal(workflow.refreshBatch(batch),false);  // Nobody would run it.
+ const lock=path.join(storage,asked.id,'consumer.lock');
+ fs.writeFileSync(lock,'1');
+ assert.equal(workflow.refreshBatch(batch,false,true),false);  // The answer is still being written.
+ fs.unlinkSync(lock);
+ assert.equal(workflow.refreshBatch(batch,false,true),true);
+ assert.deepEqual(batch.plan.map(row=>row.outcome),['pending','pending','failed']);
+ assert(!batch.plan[1].unmerged&&!batch.plan[1].finished);
+ // An answered issue that cannot start is not started again every second.
+ batch.plan[0].outcome='needs-recovery';
+ put(asked,{status:'paused'});
+ workflow.refreshBatch(batch,false,true);
+ assert.notEqual(batch.plan[0].outcome,'pending');
+ // Two questions are answered one after another. The third issue waited for both.
+ const both={id:batch.id,status:'running',plan:[{issue:1,workflowId:null,outcome:'running',dependencies:[]},
+  {issue:2,workflowId:later.id,outcome:'blocked',status:'blocked',dependencies:[]},
+  {issue:3,workflowId:null,outcome:'skipped',unmerged:[1,2],dependencies:[1,2]}]};
+ put(later,{status:'blocked'});
+ assert.equal(workflow.refreshBatch(both,false,true),false);
+ put(later,{status:'paused',batchRevisionPending:true,batchContinue:true,revision:2});
+ assert.equal(workflow.refreshBatch(both,false,true),true);
+ assert.deepEqual(both.plan.map(row=>row.outcome),['running','pending','pending']);
+ // In a sequential batch, each issue gets one turn and another one after an answer.
+ batch.plan.forEach((row,index)=>{row.outcome=['pending','pending','failed'][index];});
+ put(asked,{status:'completed'});
+ put(later,{status:'cancelled'});
+ Object.assign(batch.plan[1],{workflowId:later.id,dependencies:[]});
+ const saved=[];
+ await workflow.dispatchSequential(batch,()=>saved.push(batch.plan.map(row=>row.outcome).join()),()=>false);
+ assert.equal(batch.status,'finished');
+ assert.deepEqual(batch.plan.map(row=>row.outcome),['completed','cancelled','failed']);
+});
 await test('batch scheduling outlives the default run limit with independent child clocks',async()=>{
  const {schedule}=require('../container/cx-workflow-issue.cjs');
  const batch={id:randomUUID(),max:1,plan:[1,2,3].map(issue=>({issue,dependencies:[],overlaps:[],outcome:'pending'}))};

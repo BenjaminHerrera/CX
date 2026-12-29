@@ -42,6 +42,12 @@ if arguments[:2] == ['workflows', 'list']:
     except FileNotFoundError:
         print('[]')
     sys.exit()
+if arguments[:2] == ['workflows', 'answer']:
+    record('workflow-answers', [arguments[2:], sys.stdin.read()])
+    result = json.load(open(os.path.join(home, 'answer.json')))
+    if isinstance(result, str):
+        print('cx: ' + result, file=sys.stderr); sys.exit(1)
+    print(json.dumps(result)); sys.exit()
 if arguments[:1] == ['workflows']:
     record('workflow-commands', arguments); print(json.dumps(dict(id='aaaaaaaa-0000-4000-8000-000000000001', started=True))); sys.exit()
 if arguments[:2] in (['sessions', 'menu-backend'], ['sessions', 'deletion-backend']):

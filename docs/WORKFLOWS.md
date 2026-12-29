@@ -334,13 +334,34 @@ shows workflows too, below the conversation that started them.
 ## 💬 Answer a Question
 
 CX asks when an issue is unclear, a change is risky or the work does not get
-better. The question is in `cx workflows status ID`, under `decisionsNeeded`.
+better. The workflow stands still until you answer.
 
-**If CX has not posted a plan yet,** improve the issue on GitHub and
+**In Discord,** tap **Answer** below the question. See
+[Follow Issue Workflows](DISCORD.md#follow-issue-workflows).
+
+**On your computer,** run:
+
+```bash
+cx workflows answer ID --text "Empty input returns null" --authorize
+```
+
+`ID` is the full ID from `cx workflows list --json`, which also shows the question.
+Add the project path after it outside the project directory. `--text-stdin` reads the
+answer from the standard input.
+
+Your answer becomes a decision in the brief, the task description for all workers, and
+the workflow continues. This works before and after CX has posted its plan. CX posts an
+answer from before the plan on GitHub together with the plan. It refuses text that looks
+like a token or password. If the issue itself is wrong, improve it on GitHub and
 [start over](#start-over-or-take-over).
 
-**Otherwise,** put your answer in the brief, the task description for all
-workers:
+An issue of a batch continues as soon as its running batch has a free place. If the
+batch has finished, CX starts it again for the answered issue only. A batch that you
+stopped stays stopped, and one from before CX 2.7.0 does not notice the answer. In both
+cases, CX prints the command that [resumes it](#stop-and-continue).
+
+An answer never approves files, raises a limit or settles a step with an unknown
+result. For that, and to change more than one decision, revise the brief:
 
 1. Save the current brief:
 
@@ -357,7 +378,7 @@ workers:
    cx workflows revise ID --brief ~/brief.json --authorize --resume
    ```
 
-Two questions need more than an answer:
+These questions need more than an answer:
 
 - **Sensitive files.** Review the changes. To approve specific files, add
   `"approvedSensitivePaths": ["src/auth/login.js", "secrets.yaml"]` to the
@@ -366,6 +387,8 @@ Two questions need more than an answer:
   each file.
 - **`Three consecutive failures of ...`** Run the check on GitHub again until it
   passes. Then send the brief back.
+- **`Correction round limit reached`** Raise `limits.correctionRounds` in the brief, or
+  finish the work yourself.
 
 <a id="issue-overrides"></a>
 <a id="change-the-defaults"></a>

@@ -2,6 +2,27 @@
 
 # 📜 Changelog
 
+<a id="unreleased"></a>
+
+## 🚧 Unreleased
+
+### ✨ New
+
+- **Answer the questions of a workflow in Discord.** The notification contains the whole
+  question and an **Answer** button. The same workflow continues with your answer, also in
+  a running batch. On your computer, use `cx workflows answer ID --text ANSWER --authorize`.
+  An answer never approves sensitive files or raises a limit. See
+  [Answer a Question](docs/WORKFLOWS.md#answer-a-question).
+
+### 🐛 Fixed
+
+- **Every question of a workflow notifies you.** Discord stayed silent when a workflow asked
+  again after an answer.
+- **Fewer needless questions while planning.** The planner knows that CX writes `Refs #N` and
+  closes the issue itself after the merge. Tests that an issue asks for become acceptance
+  criteria.
+- **A question before the plan can be answered** without changing the issue and starting over.
+
 <a id="263"></a>
 
 ## 🔄 2.6.3 — 2026-12-29

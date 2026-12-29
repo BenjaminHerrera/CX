@@ -641,6 +641,7 @@ This section lists the commands.
 | `cx workflows events ID [PROJECT]` | Show the journal |
 | `cx workflows resume ID [PROJECT] --fresh-checks` | [Run local tests again](WORKFLOWS.md#check-environment) on a paused workflow. For a batch member, resume the batch separately |
 | `cx workflows pause`, `resume` or `cancel ID [PROJECT]` | Control a workflow |
+| `cx workflows answer ID [PROJECT] --text ANSWER --authorize` | [Answer the question](WORKFLOWS.md#answer-a-question) of a blocked workflow and let it continue |
 | `cx workflows revise ID [PROJECT] --brief FILE --authorize [--resume]` | Replace the brief of a stopped workflow |
 | `cx workflows recover ID [PROJECT] --reconciled` | Recover after an interruption that you have [checked](WORKFLOWS.md#explicit-recovery-and-storage). The work continues, unless the workflow was paused or cancelled |
 | `cx workflows remove ID [--yes] [--end-running] [--discard ITEM]...` | [Delete a workflow](WORKFLOWS.md#clean-up) |

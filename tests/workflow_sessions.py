@@ -1321,6 +1321,151 @@ class RevisionHostTests(unittest.TestCase):
         with patch.object(host.subprocess, 'run', side_effect=self.fake):
             self.assertEqual(host.revision_ui(self.registry, B, self.apply(snapshot))['revision'], 2)
 
+    def test_answer_continues_the_same_workflow_or_its_batch(self):
+        root, batch = self.root/'workflows'/A, self.root/'workflows'/'batches'/C
+        root.mkdir()
+        batch.mkdir(parents=True)
+        words = 'Is "Refs #34" enough, ' + 'or do you need more? '*30
+        state = dict(id=A, status='blocked', revision=3, error=words, question=dict(number=5, text=words), brief=dict(task='issue-34', decisions=['Keep it small'], actions=['implement']))
+        save = lambda **changes: (root/'state.json').write_text(json.dumps(dict(state, **changes)))
+        given = []
+
+        def control(registry, operation, workflow, answered=None):
+            given.append((operation, workflow, json.loads(answered[0]), answered[1]))
+            if isinstance(outcome, Exception):
+                raise outcome
+            return dict(outcome)
+        def give(*options, words='Yes,\nit is.\x1b[0m'):
+            with patch.object(host.sys, 'stdin', SimpleNamespace(buffer=io.BytesIO(words.encode()))):
+                return host.answer(self.registry, A, ['--text-stdin', '--authorize', *options])
+        with patch.dict(os.environ, CX_WORKFLOW_HOST_STORE=str(self.root), CX_WORKFLOW_HOST_PROJECT='/project'), \
+                patch.object(host, 'control', side_effect=control), patch.object(host.time, 'sleep'):
+            save()
+            outcome = dict(revision=4, status='paused')
+            self.assertEqual(give('/project', '--question', '5'), dict(id=A, revision=4, continues=True))
+            operation, workflow, brief, question = given.pop()
+            self.assertEqual((operation, workflow, question['id'], question['revision']), ('revise', A, '5', 3))
+            self.assertEqual(brief['actions'], ['implement'])
+            self.assertEqual(brief['decisions'][0], 'Keep it small')
+            self.assertEqual(brief['decisions'][1], 'Question: '+words.strip()+' Answer of the owner: Yes, it is. [0m')
+            # Too late, no question, or one that needs more than words. Nothing is sent.
+            other = lambda text: dict(question=dict(number=5, text=text))
+            for options, changes, reason in [
+                    (['--question', '4'], {}, 'no longer open'), ([], dict(status='paused'), 'no longer open'),
+                    ([], other('Approve sensitive paths ["a.key"]? Add to'), 'Words are not enough'),
+                    ([], other('Correction round limit reached (3 used, limit 3)'), 'Words are not enough'),
+                    ([], dict(github=dict(intent=dict(kind='push'))), 'Words are not enough'),
+                    ([], dict(brief=dict(state['brief'], scope=['x'*32700])), 'no room')]:
+                save(**changes)
+                with self.subTest(reason=reason, changes=str(changes)[:60]), self.assertRaisesRegex(ValueError, reason):
+                    give(*options)
+            save()
+            for text, reason in (('', '1 to 4000'), (' \n ', '1 to 4000'), ('x'*4001, '1 to 4000'),
+                                 ('Keep the password: field', 'looks like a token'), ('Send a bearer token.', 'looks like a token')):
+                with self.assertRaisesRegex(ValueError, reason):
+                    give(words=text)
+            with self.assertRaises(SystemExit), patch('sys.stderr', new_callable=io.StringIO):
+                host.answer(self.registry, A, ['--text', 'yes'])  # Without --authorize
+            self.assertEqual(given, [])
+            # Somebody else was faster. An older container does not check that itself.
+            outcome = dict(revision=5, status='paused')
+            with self.assertRaisesRegex(ValueError, 'at the same time'):
+                give()
+            for outcome in (ValueError(host.STOPPED_REVISION), ValueError(host.MISSING)):
+                with self.assertRaisesRegex(ValueError, 'recover '+A+' --reconciled'):
+                    give()
+            # A running batch takes the issue back. An older one has to end first.
+            save(batchId=C, batchContinue=True)
+            batch_state = lambda status: (batch/'state.json').write_text(json.dumps(dict(id=C, status=status)))
+            batch_state('running')
+            outcome = dict(revision=4, status='paused', continues=True)
+            looks = []
+            def alive(*_):
+                looks.append(1)
+                if len(looks) == 3:
+                    save(batchId=C)
+                return True
+            with patch.object(host, 'scheduler_alive', side_effect=alive), patch.object(host.subprocess, 'run') as run:
+                self.assertEqual(give(), dict(id=A, revision=4, continues=True))
+                self.assertEqual(len(looks), 3)
+                save(batchId=C, batchContinue=True)
+                with patch.object(host.time, 'monotonic', side_effect=range(0, 1000, 10)):
+                    self.assertEqual(give(), dict(id=A, revision=4, continues=True, queued=True))
+                outcome = dict(revision=4, status='paused')
+                result = give()
+                self.assertEqual((result['continues'], result['next']), (False, host.resume_command(C)))
+                run.assert_not_called()
+            # Nobody runs the batch any more, also when it ended in this moment.
+            outcome = dict(revision=4, status='paused', continues=True)
+            def start(command, **_):
+                started.append(command)
+                save(batchId=C)
+            for lives in ([False], [True, False]):
+                started = []
+                batch_state('finished')
+                save(batchId=C, batchContinue=True)
+                with patch.object(host, 'scheduler_alive', side_effect=lives), patch.object(host.subprocess, 'run', side_effect=start):
+                    self.assertEqual(give(), dict(id=A, revision=4, continues=True))
+                self.assertEqual(started[0][1:], ['workflows', 'issues', '--resume', C, '--project', '/project', '--authorize', '--background', '--answered'])
+            # The start failed, or the owner stopped the batch. Then only the owner starts it again.
+            for status, calls in (('finished', 1), ('stopped', 0), ('running', 0)):
+                batch_state(status)
+                save(batchId=C, batchContinue=True)
+                with patch.object(host, 'scheduler_alive', return_value=False), patch.object(host.subprocess, 'run') as run:
+                    self.assertEqual(give()['next'], host.resume_command(C))
+                self.assertEqual(run.call_count, calls)
+
+    def test_answer_before_the_plan_in_an_older_container(self):
+        root = self.root/'workflows'/A
+        root.mkdir()
+        (root/'state.json').write_text(json.dumps(dict(id=A, status='blocked', revision=1, error='Which output?', brief=dict(scope=[], acceptance=[], decisions=[]))))
+        given = []
+
+        def control(*_, answered=None):
+            given.append(json.loads(answered[0]))
+            if not given[-1]['scope']:
+                raise ValueError('Workflow control failed: cx-workflow: '+host.OLDER_PLAN)
+            return dict(revision=2, status='paused')
+        with patch.dict(os.environ, CX_WORKFLOW_HOST_STORE=str(self.root)), patch.object(host, 'control', side_effect=control):
+            self.assertTrue(host.answer(self.registry, A, ['--text', 'stdout', '--authorize'])['continues'])
+        self.assertEqual([brief['scope'] for brief in given], [[], ['As described in the issue']])
+
+    def test_the_open_question_is_the_current_one(self):
+        from cx_workflows import open_question, workflow_summary
+        state = dict(id=A, status='blocked', revision=2, brief=dict(task='issue-1', decisions=[]))
+        self.assertIsNone(open_question(dict(state, status='paused')))
+        new = open_question(dict(state, question=dict(number=4, text='New?'), error='Old?'))
+        self.assertEqual(new, dict(id='4', revision=2, text='New?', answerable=True))
+        # Without the number, an answered reason is recognized. Otherwise both are shown.
+        old = dict(state, error='Old question?', decisions='Scope change needed?')
+        self.assertEqual(open_question(dict(old, brief=dict(decisions=['Question: Old question? Answer of the owner: x'])))['text'], 'Scope change needed?')
+        self.assertEqual(open_question(old)['text'], 'Old question? Last decision: Scope change needed?')
+        self.assertEqual(open_question(dict(old, revision=1))['text'], 'Old question?')
+        self.assertFalse(open_question(dict(old, decisions='Approve sensitive paths ["a"]?'))['answerable'])
+        self.assertNotEqual(open_question(old)['id'], open_question(dict(old, decisions='Other?'))['id'])
+        self.assertTrue(open_question(dict(state, error='x '*3000))['text'].endswith('…'))
+        queued = workflow_summary(dict(state, status='paused', batchId=C, batchContinue=True), 'demo')
+        self.assertEqual((queued['state'], queued['queued'], queued['batch']), ('paused', True, C))
+        self.assertNotIn('queued', workflow_summary(dict(state, status='paused'), 'demo'))
+
+    def test_answer_goes_through_the_checked_revision(self):
+        row = json.loads((self.registry/(B+'.service.json')).read_text())
+        self.assertEqual(row['id'], B)
+        commands = []
+        def fake(command, **kwargs):
+            commands.append((command, kwargs.get('input')))
+            if command[1] == 'inspect':
+                return SimpleNamespace(returncode=0, stdout='b'*32+' true '+'e'*64, stderr='')
+            return SimpleNamespace(returncode=0, stdout=json.dumps(dict(id=B, revision=2, status='paused')), stderr='')
+        with patch.object(host.subprocess, 'run', side_effect=fake), patch('sys.stdout', new_callable=io.StringIO) as output:
+            result = host.control(self.registry, 'revise', B, answered=('{"brief":1}', dict(id='3', revision=1)))
+        self.assertEqual(result, dict(revision=2, status='paused'))
+        self.assertEqual(output.getvalue(), '')
+        revise, resume = commands[-2:]
+        self.assertEqual(revise[0][6:], ['revise', B, '--brief-stdin', '--authorize', '--expect-revision', '1', '--expect-question', '3', '--continue'])
+        self.assertEqual(revise[1], '{"brief":1}')
+        self.assertEqual(resume[0][-2:], ['--resume', B])
+
     def test_symlink_fifo_oversize_and_unselected_context_refuse(self):
         link = self.root/'link';link.symlink_to(self.file)
         fifo = self.root/'pipe';os.mkfifo(fifo)

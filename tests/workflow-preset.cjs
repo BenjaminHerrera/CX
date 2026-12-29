@@ -188,6 +188,30 @@ assert.equal(plan({host:{maxParallel:4}, project:{maxParallel:3}}).maxParallel, 
 assert.throws(() => plan({processNotes:{maxParallel:8}}), /maxParallel/);
 assert.throws(() => plan({host:{maxParallel:21}}), /maxParallel/);
 
+async function refusedPlan() {
+  // CX never posts a plan that looks as if it held a secret. That is a question, not an interrupted write.
+  const {prepareIssue} = require('../container/cx-workflow');
+  const before = process.env.CX_WORKFLOW_HOME, dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'plan-'));
+  process.env.CX_WORKFLOW_HOME = dir;
+  try {
+    const id = require('node:crypto').randomUUID();
+    fs.mkdirSync(path.join(dir, id), {mode:0o700});
+    const state = {id, revision:2, status:'ready', active:null, sessions:[], github:{writes:[]}, preset:{authored:true, plan:plan(), rounds:0},
+      brief:{...scope, objective:'Test', platform:'codex', decisions:['Keep the password: field']}};
+    const posted = [], backend = {postBrief: async (_, body) => posted.push(body)};
+    await prepareIssue(state, backend);
+    assert.deepEqual([state.status, state.active, state.preset.authored, posted.length], ['blocked', null, undefined, 0]);
+    assert.match(state.question.text, /looks like a token or password/);
+    Object.assign(state, {status:'ready', preset:{...state.preset, authored:true}});
+    state.brief.decisions = ['Keep the field for the password'];
+    await prepareIssue(state, backend);
+    assert.deepEqual([state.preset.posted, posted.length], [true, 1]);
+  } finally {
+    fs.rmSync(dir, {recursive:true, force:true});
+    if (before === undefined) delete process.env.CX_WORKFLOW_HOME; else process.env.CX_WORKFLOW_HOME = before;
+  }
+}
+
 async function scheduling() {
   const row = (issue, dependencies = [], overlaps = []) => ({issue, dependencies, overlaps, outcome:'pending'});
   const batch = {max:2, plan:[row(1),row(2,[1]),row(3,[],[1]),row(4),row(5,[4]),row(6)]};
@@ -223,6 +247,26 @@ async function scheduling() {
   }});
   assert.equal(recovery.status, 'needs-recovery');
   assert.deepEqual(recovery.plan.map(r => r.outcome), ['needs-recovery','pending','pending','completed']);
+
+  // An answer brings a blocked issue back while another one is still working.
+  let wake = () => {}, release;
+  const order = [], answered = {max:2, plan:[row(1),row(2,[1]),row(3)]};
+  await schedule(answered, {...runtime,
+    admitted: () => new Promise(resolve => { wake = () => resolve({}); }),
+    async launch(child) {
+      order.push(child.issue);
+      if (child.issue === 3) await new Promise(resolve => { release = resolve; });
+      child.outcome = child.issue === 1 && order.filter(n => n === 1).length === 1 ? 'blocked' : 'merged';
+      if (child.issue === 1 && child.outcome === 'blocked') setTimeout(() => {
+        assert.equal(answered.plan[1].outcome, 'skipped');
+        for (const item of answered.plan.slice(0,2)) { item.outcome = 'pending'; delete item.unmerged; }
+        wake();
+      }, 20);
+      if (child.issue === 2) release();
+    }});
+  assert.deepEqual(order, [1,3,1,2]);
+  assert.deepEqual(answered.plan.map(r => r.outcome), ['merged','merged','merged']);
+  assert.equal(answered.status, 'finished');
 }
 
 {
@@ -1371,4 +1415,4 @@ async function interruptedComment() {
   }
 }
 
-scheduling().then(discovery).then(interruptedComment).then(() => console.log('Issue discovery passed'));
+refusedPlan().then(scheduling).then(discovery).then(interruptedComment).then(() => console.log('Issue discovery passed'));

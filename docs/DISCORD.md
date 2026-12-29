@@ -555,6 +555,12 @@ creates this channel with the first workflow, and it never expires.
 You get a notification when it ends or needs you: in the conversation where you
 used `/workflow`, or in the workflows channel if you started it elsewhere.
 
+**Answer a question.** The notification contains the question. Tap **Answer** and write
+what you decide. The workflow continues with it, and each new question notifies you
+again. An answer cannot approve sensitive files or raise a limit. For such a question,
+the card says that you need your computer. See
+[Answer a Question](WORKFLOWS.md#answer-a-question).
+
 <a id="when-something-goes-wrong"></a>
 
 ## 🩺 When Something Goes Wrong
