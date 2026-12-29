@@ -99,6 +99,30 @@ def copy_box(content):
     return dict(description=content[:4000], color=GREY)
 
 
+def scratch_warning(failure, known):
+    """Why the files in /tmp did not follow. Folder names come from the container."""
+    reason = getattr(failure, 'reason', 'failed')
+    if reason not in ('size', 'files'):
+        return ('⚠️ Copying /tmp failed. Files in /tmp may be missing. '
+                'Check the files you need, and keep important files in your project.')
+
+    def amount(value):
+        if reason == 'files':
+            return f'{value:,} file' + ('' if value == 1 else 's')
+        return f'{value / 1024 ** 2:,.1f} MiB' if value >= 1024 ** 2 else f'{-(-value // 1024):,} KiB'
+
+    content = '⚠️ /tmp was not copied because it ' + (
+        'is too large. The limit is 256 MiB.' if reason == 'size' else 'has too many files. The limit is 50,000 files.')
+    if failure.folders:
+        names = [f'{text.escape(text.plain(redact(name, known), 60)) or "unnamed"} ({amount(value)})'
+                 for name, value in failure.folders]
+        content += (' Largest folders: ' if reason == 'size' else ' Folders with the most files: ') + ', '.join(names) + '.'
+    if failure.direct and failure.direct > max((value for _, value in failure.folders), default=0):
+        content += f' Outside of folders: {amount(failure.direct)}.'
+    return content + (' Files in /tmp may be missing. Before the next switch, move important files '
+                      'to your project and delete what you no longer need from /tmp.')
+
+
 # A poll never starts a CLI. Search backwards in windows on first contact,
 # then read appends from the last complete JSON line. Keep the byte position
 # of each message so a Load earlier button survives new messages.
@@ -1001,7 +1025,7 @@ class Talk:
                         with contextlib.suppress(OSError):
                             handoff.save(state.path, state.data)
                     if not copied:
-                        self.bot.spawn(self.say('⚠️ ' + handoff.SCRATCH_WARNING))
+                        self.bot.spawn(self.say(scratch_warning(copied, self.bot.secrets)))
                 await driver.close(force=force)
                 if active and self.channel in self.bot.store.state['channels']:
                     await self._emit('done', dict(status='interrupted'))
@@ -4131,7 +4155,7 @@ class Bot:
                 item = surely[0]
                 copied = await asyncio.to_thread(handoff.scratch, state.archive, item['pid'], item['started'])
                 if not copied:
-                    await self.post(channel, '⚠️ ' + handoff.SCRATCH_WARNING)
+                    await self.post(channel, scratch_warning(copied, self.secrets))
                 if joined:
                     await driver.verify()
                 if item.get('pending'):

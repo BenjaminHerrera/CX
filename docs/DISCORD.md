@@ -465,8 +465,16 @@ such as inline Claude settings, CX leaves the conversation on the computer.
 
 Keep important work in your project. CX tries to copy up to 256 MiB and 50,000
 regular files from the container's `/tmp` in each direction. Links, sockets,
-processes and executable permissions do not follow. A warning means the copy
-was incomplete or unavailable. The new `/tmp` still disallows execution.
+processes and executable permissions do not follow. If `/tmp` exceeds a limit
+or the copy fails, CX copies nothing and a warning gives the reason:
+
+- **Too large** names up to three of the largest folders directly in `/tmp`.
+- **Too many files** names up to three folders with the most files.
+- **Copying failed** covers everything else, such as a timeout.
+
+The warning leaves out the folders if CX cannot measure them in time. Before the
+next switch, move important files to your project and delete what you no longer
+need. The new `/tmp` still disallows execution.
 
 <a id="channels-expire"></a>
 

@@ -118,8 +118,13 @@ brief supplies only the path within a known mount.
 The planner checks the full selection and collects consent for each changed
 worktree and unsaved branch before releasing ownership. It rejects symbolic
 links below the launcher’s canonical data home on paths to managed directories.
-Within worktrees and saved artifacts
-it unlinks symbolic links as entries and never follows their targets. After confirmation CX queues cancellation, verifies service identity
+At any depth inside a workflow's own folder
+it unlinks symbolic links as entries through directory handles and never follows
+their targets. A link in place of the folder itself, its `worktree` or `artifacts`
+folder or a record that CX must read is refused, as are links in Git metadata,
+batch, service and ownership records. The unsaved-commit check uses local objects only.
+It excludes the start commit in the workflow's `base` field if that is a full
+ID of a local commit and an ancestor of the branch. After confirmation CX queues cancellation, verifies service identity
 before stopping a dedicated container and signals only exactly marked workers
 through PID file descriptors. It checks final losses before deleting anything.
 Unverified ownership, live locks or unreadable records block cleanup. CX skips protected process environments after retries. For ended
@@ -640,7 +645,13 @@ into fresh noexec tmpfs. Both endpoints enforce 256 MiB of file data and
 headers. Directory descriptors, no-follow opens and exclusive
 creation keep both ends inside the scratch tree. The copy is removed after
 handoff or container exit. Later launches prune abandoned copies. Snapshot
-failure is reported and does not authorize replay.
+failure is reported and does not authorize replay. At a limit the program exits
+with its own status and sends the reason and up to three folder totals as JSON
+on stderr, apart from the archive. The totals follow the copy's rules for files
+and links. Measuring stops 80 seconds after the start, within the host's 90,
+and then reports no totals. The host treats this data as untrusted. It bounds
+and validates it and reports a plain failure if anything is unexpected. It
+discards the partial archive in every case.
 
 <a id="background-watch-transport"></a>
 
