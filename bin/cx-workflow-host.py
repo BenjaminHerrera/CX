@@ -1006,7 +1006,10 @@ def batch_selection(store, identity, cli, account):
     directory = Path(store)/'workflows'/'batches'/identity
     if directory.resolve() != directory.absolute():
         raise ValueError('Unsafe batch store path')
-    batch = json.loads(read_regular(directory/'state.json', 8*1024*1024))
+    try:
+        batch = json.loads(read_regular(directory/'state.json', 8*1024*1024))
+    except FileNotFoundError:
+        raise ValueError('No batch '+identity+' in this project. Check the ID and run from, or pass, the project it was started in') from None
     if not isinstance(batch, dict) or batch.get('id') != identity or not isinstance(batch.get('identity', {}), dict):
         raise ValueError('Invalid saved batch identity')
     selected = batch.get('identity', {})

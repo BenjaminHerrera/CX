@@ -36,27 +36,36 @@ class HistoryTimeout extends Error {}
 const retryableReads=new Set(['initialize','config/read','hooks/list','thread/list','thread/read','thread/turns/list']);
 
 export function historyClient(request,options={}){
-  const start=()=>historyServer(request,options);
-  let server=start(),initialization,initialized=false,closed=false;
-  return {
-    async rpc(method,params){
-      const current=server;
-      let result;
-      try {
-        result=await current.rpc(method,params);
-      } catch(error) {
-        if(!(error instanceof HistoryTimeout)||!retryableReads.has(method)||closed||server!==current)throw error;
-        await current.close();
-        if(closed||server!==current)throw error;
-        server=start();
-        // Recreate the handshake only. Never replay earlier requests.
-        if(method!=='initialize'&&initialization){
-          await server.rpc('initialize',initialization);
-          if(initialized)server.notify('initialized');
-        }
-        result=await server.rpc(method,params);
+  // Sessions and Discord wait two minutes for an answer. Both attempts and the
+  // start of the container have to fit into that.
+  let attempts=0;
+  const start=()=>historyServer(request,{timeoutMs:attempts++?60000:45000,...options});
+  let server=start(),initialization,initialized=false,closed=false,turn=Promise.resolve();
+  async function answer(method,params){
+    const current=server;
+    let result;
+    try {
+      result=await current.rpc(method,params);
+    } catch(error) {
+      if(!(error instanceof HistoryTimeout)||!retryableReads.has(method)||closed||server!==current)throw error;
+      await current.close();
+      if(closed||server!==current)throw error;
+      server=start();
+      // Recreate the handshake only. Never replay earlier requests.
+      if(method!=='initialize'&&initialization){
+        await server.rpc('initialize',initialization);
+        if(initialized)server.notify('initialized');
       }
-      if(method==='initialize')initialization=params;
+      result=await server.rpc(method,params);
+    }
+    if(method==='initialize')initialization=params;
+    return result;
+  }
+  return {
+    // One request at a time. A restart must never cut off a change that is under way.
+    rpc(method,params){
+      const result=turn.then(()=>answer(method,params));
+      turn=result.catch(()=>{});
       return result;
     },
     notify(method){
@@ -67,7 +76,7 @@ export function historyClient(request,options={}){
   };
 }
 
-function historyServer(request,{binary='codex',env=process.env,timeoutMs=60000}){
+function historyServer(request,{binary='codex',env=process.env,timeoutMs}){
   const child=spawn(binary,[...request.config,'app-server'],{env,stdio:['pipe','pipe','ignore']});
   const pending=new Map();let next=0,buffer='',failure;
   function fail(error){failure=error;for(const item of pending.values()){clearTimeout(item.timer);item.reject(error);}pending.clear();}

@@ -736,9 +736,10 @@ await test('a stopped batch clears only the paused child passes and reruns every
  assert.equal(state.checkPasses.length,2);
  Object.assign(state,{active:null,accepted:{head},github:{review:{head}}});
  const fresh=()=>workflow.main(['resume',state.id,'--fresh-checks']);
- for(const [status,command] of [['blocked','revise '+state.id],['ready','issues --resume '+batchId],
+ for(const [status,command,extra] of [['blocked','revise '+state.id],['ready','issues --resume '+batchId],
+     ['waiting-for-user','revise '+state.id],['paused','issues --resume '+batchId,{runLimitPause:'waiting',github:{...state.github,intent:{kind:'merge'}}}],
      ['needs-recovery','recover '+state.id+' --reconciled'],['completed','status '+state.id]]){
-  fs.writeFileSync(file,JSON.stringify({...state,status}));
+  fs.writeFileSync(file,JSON.stringify({...state,status,...extra}));
   await assert.rejects(fresh(),new RegExp(command));
   assert.equal(JSON.parse(fs.readFileSync(file)).checkPasses.length,2);
  }

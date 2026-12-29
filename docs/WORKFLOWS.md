@@ -482,7 +482,7 @@ If CX refuses, the message tells you why. The
 |---|---|
 | `Consumed native worker without validated completion` | [Decide](#abandoning-an-unresolved-native-worker) whether to give up the implementer's turn |
 | `still alive` | Add `--stop-leftovers`. It stops only processes of this workflow |
-| `Watcher stopped` | Check the exit code or signal and the last 2 KiB of redacted error output in `cx workflows status ID`. Fix the source before recovery |
+| `Watcher stopped` | Check the exit code or signal and the last 2 KiB of redacted error output in `cx workflows status ID`. Fix the source before recovery. CX writes nothing to GitHub after such an error |
 | `Codex history request timed out` | CX already tried the read once more on a new app server. Inspect status before recovery. CX never retries a change to a conversation |
 | `usage limit` | Wait for the reset, then recover |
 | `authentication failed` | Sign in with `cx --agent CLI --account NAME --login`, then recover |
