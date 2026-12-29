@@ -255,7 +255,8 @@ async function headers(rpc,threadId,{boundary,origin,latestOnly=false}={}){
     if(!page.nextCursor)return result;if(typeof page.nextCursor!=='string'||page.nextCursor.length>8192||page.nextCursor===cursor)throw Error('Invalid parent turn cursor');cursor=page.nextCursor;
   }throw Error('Parent turn scan bound reached; explicit reconciliation required');
 }
-const registerAgain=workflow=>'. Register again from the conversation: cx-workflow parent register '+workflow+' --current --authorize';
+// A new workflow has no ID yet while its parent is probed.
+const registerAgain=workflow=>workflow?'. Register again from the conversation: cx-workflow parent register '+workflow+' --current --authorize':'';
 async function checkTarget(rpc,target,workflow){const value=await rpc.call('thread/read',{threadId:target.threadId,includeTurns:false});if(value.thread?.id!==target.threadId||!['idle','active'].includes(value.thread?.status?.type)||!/^[a-zA-Z0-9_.-]{1,80}$/.test(value.thread?.modelProvider||''))throw Error('Parent target is missing, archived or not loaded'+registerAgain(workflow));if(target.modelProvider&&target.modelProvider!==value.thread.modelProvider)throw Error('Parent model provider changed');return value.thread;}
 // A notice is information and never a permission, and only the owner can revise a
 // brief. The registration therefore follows its workflow to a newer revision, while

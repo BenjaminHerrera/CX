@@ -47,8 +47,9 @@ Your projects, accounts, conversations and environments stay where they are.
 - **Issue workflows keep the version that they started with.** Let running ones
   finish before you upgrade, or [start them again](WORKFLOWS.md#start-over-after-an-upgrade).
   The fixes for notices and long output apply to those that you start with 2.6.2.
-- **Conversations that an old workflow blocked are free after the upgrade.** You do not
-  have to delete or recover that workflow first.
+- **Most conversations that an old workflow blocked are free after the upgrade.** Those
+  from the first minutes after the interrupted start stay protected. CX then names the
+  workflow and the command to look at it.
 
 **If you come from a version before 2.6.1,** these changes are new for you too:
 
