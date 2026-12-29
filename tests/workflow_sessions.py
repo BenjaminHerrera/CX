@@ -1664,7 +1664,22 @@ class RemovalTests(unittest.TestCase):
             nested.chmod(0)
             with self.assertRaisesRegex(ValueError, '"logs/deep".*cannot read this folder'):
                 self.remove()
+            nested.chmod(0o600)  # Names can be listed, but nothing in it can be checked.
+            with self.assertRaisesRegex(ValueError, '"logs/deep/entry".*cannot look into its folder'):
+                self.remove()
             nested.chmod(0o700)
+        # Checks leave most of their files in the temporary folder of the workflow.
+        saved, short = json.loads((root/'state.json').read_text()), B.replace('-', '')
+        temporary = self.store/'t'/short
+        temporary.mkdir(parents=True)
+        (root/'state.json').write_text(json.dumps(dict(saved, tmpdir='/cx-env/t/'+short)))
+        os.mkfifo(temporary/'pipe')
+        with self.assertRaisesRegex(ValueError, 'Unsafe entry ".*'+short+'/pipe".*Then retry'):
+            self.remove()
+        self.assertTrue(root.exists() and (temporary/'pipe').exists())
+        (temporary/'pipe').unlink()
+        temporary.rmdir()
+        (root/'state.json').write_text(json.dumps(saved))
         # Records that CX must read stay strict, and so do records elsewhere.
         for name in ('worktree', 'artifacts', 'control.json', 'parent.json'):
             (root/name).symlink_to(self.project)
@@ -1713,8 +1728,11 @@ class RemovalTests(unittest.TestCase):
         original = json.loads(state.read_text())
         self.assertEqual(original['status'], 'completed')
 
-        def unsaved(base=None):
-            state.write_text(json.dumps(dict(original, status='cancelled', **({} if base is None else dict(base=base)))))
+        # An issue workflow gets its start from GitHub.
+        issue = dict(preset=dict(plan=dict(github=dict(repository='owner/repo', issue=7))))
+
+        def unsaved(base=None, preset=issue):
+            state.write_text(json.dumps(dict(original, status='cancelled', **preset, **({} if base is None else dict(base=base)))))
             return self.request()['unsaved']
 
         ask = ['branch:'+B+':'+start]
@@ -1730,6 +1748,16 @@ class RemovalTests(unittest.TestCase):
             return command(*args)
         with patch.object(self.delete, 'command', broken):
             self.assertEqual(unsaved(start), ask)
+        # Any other workflow can start from commits that exist only here.
+        for preset in ({}, dict(preset=None), dict(preset=dict(plan=None)), dict(preset=dict(plan=dict(github=None)))):
+            self.assertEqual(unsaved(start, preset), ask)
+        self.git('update-ref', 'refs/heads/cx-workflow/'+C, start)  # This one can be deleted, too.
+        self.assertEqual(unsaved(start, {}), ask)
+        for ref in ('refs/heads/feature', 'refs/tags/kept'):
+            self.git('update-ref', ref, start)
+            self.assertEqual(unsaved(start, {}), [])
+            self.git('update-ref', '-d', ref)
+        self.assertEqual(unsaved(start, {}), ask)
         self.assertEqual(unsaved(start), [])
         (tree/'new-file').write_text('unfinished')
         self.assertEqual(self.request()['unsaved'], ['worktree:'+B])

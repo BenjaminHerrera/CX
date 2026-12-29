@@ -374,7 +374,7 @@ def scratch(path, pid, started):
                             output.write(data)
                 status = process.wait(timeout=2)
                 if status == OVER_LIMIT and len(report) <= REPORT_LIMIT:
-                    return scratch_failure(report)
+                    return scratch_failure(report.strip().rpartition(b'\n')[2])  # Docker can write its own lines first.
                 if status or not output.tell():
                     return ScratchFailure()
             finally:

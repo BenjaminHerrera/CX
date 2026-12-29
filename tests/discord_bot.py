@@ -4894,6 +4894,8 @@ class Handover(Case):
         with self.fake_container(source, program=noisy) as path:
             self.assertIs(handoff.scratch(path, 7, 1000), True)
             self.assertEqual(path.read_bytes(), b'whole')
+        with self.fake_container(source, program=program('WARNING: Error loading config file\n' + good + '\n')) as path:
+            self.assertEqual(handoff.scratch(path, 7, 1000).reason, 'size')
         reports = [program(good, 1), program(''), program('{'), program('[]'), program(good + ' ' * 9000),
                    program('[' * 5000), noisy + '\nsys.exit(3)', 'raise ValueError', '']
         for change in (dict(reason='failed'), dict(reason=['size']), dict(extra=1), dict(folders={}), dict(folders=None),
