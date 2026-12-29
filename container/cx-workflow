@@ -2142,13 +2142,28 @@ async function run(id, requestMerge, resumeClosure = false) {
     const key=event.deliveryId||createHash('sha256').update(line).digest('hex');state.github.watchSeen ||= [];
     if(state.github.watchSeen.includes(key))continue;if(state.github.watchSeen.length>=4096)throw Error('GitHub watch hint capacity reached');
     if(event.event==='error'){
-      if(!watcher)throw Error('GitHub watcher reported an error');
-      watchMessage=lineTail(safeOutput(event.data?.message),512)||'GitHub watcher reported an error';
+      // Without a watcher this is left over from a run that already ended. The
+      // new watcher reports it again if the source is still broken.
+      const message=lineTail(safeOutput(event.data?.message),512)||'GitHub watcher reported an error';
+      state.github.watchSeen.push(key);journal(state,'watch-error',{message,earlier:!watcher});save(state);
+      if(watcher)watchMessage=message;
       continue;
     }
     if(event.event==='end')state.github.watchEnd=event.data?.reason;
     if(!['heartbeat','end'].includes(event.event))githubDirty=true;state.github.watchSeen.push(key);save(state);
   }};
+  const checkWatcher=async()=>{
+    if(watchMessage&&!watchFailure){
+      // cx-watch writes its error event before the process and pipes close.
+      await new Promise(resolve=>{
+        const timer=setTimeout(resolve,1000);
+        wake=()=>{clearTimeout(timer);resolve();};
+      });
+      if(!watchFailure)throw Error('GitHub watcher reported an error: '+watchMessage);
+    }
+    if(watchFailure&&(watchMessage||!(backend&&['merged','closed'].includes(state.github.watchEnd))))
+      throw Error(['Watcher stopped or event delivery failed; reconcile event source',watchMessage,watchExit].filter(Boolean).join('\n'));
+  };
   const stop = new AbortController();
   let checkpoint;
   const recordStop = (reason, signal = null, control = null) => {
@@ -2250,16 +2265,7 @@ async function run(id, requestMerge, resumeClosure = false) {
       // The watcher can exit during a GitHub read before its final stdout hint
       // arrives. Check the durable end event before treating exit as failure.
       if (watchFailure && backend && !state.github.watchEnd) drain();
-      if(watchMessage&&!watchFailure){
-        // cx-watch writes its error event before the process and pipes close.
-        await new Promise(resolve=>{
-          const timer=setTimeout(resolve,1000);
-          wake=()=>{clearTimeout(timer);resolve();};
-        });
-        if(!watchFailure)throw Error('GitHub watcher reported an error: '+watchMessage);
-      }
-      if(watchFailure&&(watchMessage||!(backend&&['merged','closed'].includes(state.github.watchEnd))))
-        throw Error(['Watcher stopped or event delivery failed; reconcile event source',watchMessage,watchExit].filter(Boolean).join('\n'));
+      if(watchMessage||watchFailure)await checkWatcher();
       if(state.status==='waiting' && !state.pending.length) {
         checkWait(state);
         if((!watcher&&!backend)||(watchFailure&&!pollingMerge)) {state.status='waiting-for-user';break;}
@@ -2360,6 +2366,7 @@ async function run(id, requestMerge, resumeClosure = false) {
           }
           else if(decision.action==='approve'){
             drain();
+            if(watchMessage)await checkWatcher(); // Nothing is written to GitHub after a reported error.
             if(state.pending.length){state.status='ready';state.next='review';}
             else if(canReviewOnly(state,head) && !reviewOnly){
               state.reviewOnlyHead=head;state.status='ready';state.next='review';
@@ -2555,12 +2562,14 @@ function freshBatchChecks(batch, child) {
   if (batch.dryRun || batch.status==='cancelled' || child.cancelRequested || child.github?.merge ||
       child.github?.snapshot?.merged || ['completed','cancelled','failed'].includes(child.status))
     throw Error('Fresh checks unavailable for an ended issue or batch. Inspect '+status);
+  if (batchPause(child) && !child.active && child.github?.intent?.kind==='merge')
+    throw Error('Fresh checks are not possible while a merge is under way. Continue with '+nextCommand);
   if (child.active || child.github?.intent || child.status==='needs-recovery' ||
       child.github?.writes?.some(write=>write.outcome==='unknown') ||
       (child.status==='interrupted' && !child.idleStop) ||
       ['recovery.lock','control.json','host-restart.json'].some(name=>fs.existsSync(path.join(location(id),name))))
     throw Error('Inspect outstanding work before '+recoveryCommand(child,workflowSessions.unresolvedChild(child)));
-  if (child.status==='blocked' || (child.status==='paused' && !batchPause(child)))
+  if (['blocked','waiting-for-user'].includes(child.status) || (child.status==='paused' && !batchPause(child)))
     throw Error('Revise the issue first with cx workflows revise '+id+' --brief FILE --authorize');
   if (!batchPause(child) || child.consumer || child.consumerIdentity || child.watcher)
     throw Error('Fresh checks require a paused batch issue. Inspect '+status+' and continue with '+nextCommand);

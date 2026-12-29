@@ -1698,6 +1698,40 @@ for(const change of ['feedback','ci-attempt','local-head','brief-revision'])awai
   }
  }finally{await stopRemoteRun(f,running);await f.cleanup();}
 });
+await test('a reported watcher error keeps its text, and the workflow goes on after a recovery',async()=>{
+ const fs=require('node:fs'),path=require('node:path');
+ const f=await remoteCrashFixture('merge','request',{async:'pending',pending:false});
+ try{
+  await f.stopChildren();f.view({async:'pending'});
+  await f.runtime.main(['recover',f.state.id,'--reconciled']);
+  // A damaged state makes the real watcher report an error and exit.
+  const watch=path.join(path.dirname(f.config.stateFile),'watch.json'),good=fs.existsSync(watch)?fs.readFileSync(watch):null;
+  fs.writeFileSync(watch,'garbage');
+  const stopped=await remoteResult(f.runtime.run(f.state.id),'run with a broken watcher');
+  assert.equal(stopped.status,'needs-recovery');assert.match(stopped.error,/Watcher stopped[\s\S]*exit code 1/);
+  assert(stopped.error.split('\n').length>2,stopped.error);
+  if(good)fs.writeFileSync(watch,good);else fs.unlinkSync(watch);
+  await f.runtime.main(['recover',f.state.id,'--reconciled']);f.view({async:'merged',merged:true});
+  const finished=await remoteResult(f.runtime.run(f.state.id),'run after the source was fixed');
+  assert.equal(finished.status,'completed',finished.error);
+ }finally{await f.cleanup();}
+});
+await test('nothing is written to GitHub after the watcher reported an error',async()=>{
+ const fs=require('node:fs'),path=require('node:path');
+ const f=await remoteCrashFixture('review','wait');let running;
+ const control=path.join(path.dirname(process.env.CX_REMOTE_FIXTURE),'control');
+ try{
+  fs.unlinkSync(path.join(control,'wait'));
+  running=f.runtime.run(f.state.id);running.catch(()=>{});
+  await f.waitFor(()=>f.lines(f.config.native).length===1,'native review');
+  fixtureAppend(path.join(path.dirname(f.config.stateFile),'watch-events.jsonl'),
+   {event:'error',deliveryId:'e1',source:'github',target:'owner/repo',data:{message:'GitHub rejected the credential.'}});
+  await new Promise(resolve=>setTimeout(resolve,20));process.kill(f.read().watcher,'SIGKILL');
+  const result=await remoteResult(running,'review with a watcher error',40000);running=null;
+  assert.equal(result.status,'needs-recovery');assert.match(result.error,/GitHub rejected the credential\./);
+  assert.deepEqual(f.lines(f.config.calls).filter(row=>row.kind).map(row=>row.kind),[]);
+ }finally{await stopRemoteRun(f,running);await f.cleanup();}
+});
 currentGroup='baseline';
 await test('runtime resumes an async merge across a forced stale transport write without another model turn',async()=>{
  const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),{spawnSync}=require('node:child_process');const runtime=require('../container/cx-workflow');

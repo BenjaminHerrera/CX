@@ -76,6 +76,16 @@ await check('only read timeouts get one fresh initialized server',async()=>{
     if(attempts===2)assert.deepEqual(calls.slice(4),calls.slice(0,4));
   }
 });
+await check('a restart waits for a change that is under way',async()=>{
+  const file=log+'-queue';
+  const client=historyClient({config:[]},{timeoutMs:500,env:{...env,CX_TEST_LOG:file,CX_STALL:'thread/read',CX_STALL_COUNT:'1'}});
+  try{
+    await client.rpc('initialize',{clientInfo:{name:'fixture',version:'1'}});client.notify('initialized');
+    assert.deepEqual(await Promise.all([client.rpc('thread/read',{threadId:first}),client.rpc('thread/delete',{threadId:first}),client.rpc('thread/read',{threadId:first})]),[{},{},{}]);
+  }finally{await client.close();}
+  const calls=fs.readFileSync(file,'utf8').trim().split('\n').map(JSON.parse).map(x=>x.method||'start');
+  assert.deepEqual(calls,['start','initialize','initialized','thread/read','start','initialize','initialized','thread/read','thread/delete','thread/read']);
+});
 await check('a page of conversations with very long first prompts is read',async()=>{
   const client=historyClient({config:[]},{binary:path.join(bin,'codex'),env:{...env,CX_TEST_LONG_PROMPTS:'1',CX_TEST_LOG:log+'-long'}});
   try{
