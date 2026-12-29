@@ -4772,7 +4772,8 @@ class Handover(Case):
         await self.until(lambda: bot.rows)
         self.discord.press(bot.store.state['menu'], 'menu:open', ['claude:' + self.ONE])
         channel = await self.until(lambda: next(iter(bot.store.state['channels']), None))
-        with mock.patch.object(handoff, 'scratch', return_value=False) as copy:
+        failure = handoff.ScratchFailure('files', [('data_*' + SECRET, 60000), ('x' * 200, 1)], 0)
+        with mock.patch.object(handoff, 'scratch', return_value=failure) as copy:
             self.discord.write(channel, 'local')
             await self.until(lambda: self.find(channel, 'Take over only'))
             copy.assert_not_called()
@@ -4783,7 +4784,150 @@ class Handover(Case):
             env = bot.talks[channel].driver.environment
             self.assertNotIn('CX_SSH_BRIDGE_DIR', env)
             self.assertIn('Missing: scratch files', env['CX_SSH_INSTRUCTIONS'])
-            self.assertTrue(self.find(channel, handoff.SCRATCH_WARNING))
+            self.assertTrue(self.find(channel, 'too many files. The limit is 50,000 files. Folders with the most files: '
+                                               r'data\_\*\[redacted\] (60,000 files), ' + 'x' * 59 + '… (1 file).'))
+
+    async def test_return_to_the_computer_says_why_scratch_was_not_copied(self):
+        bot = await self.begin()
+        channel = await self.talk(bot, 'hello')
+        talk = bot.talks[channel]
+        await self.until(lambda: talk.driver and not talk.driver.active and not talk.pending and not talk.finishing)
+        failure = handoff.ScratchFailure('size', [('build_' + SECRET, 300 * 1024 ** 2)], 5)
+        with mock.patch.object(handoff, 'scratch', return_value=failure):
+            self.assertTrue(await bot.release('claude', talk.driver.identity))
+        message = await self.until(lambda: self.find(channel, 'too large'))
+        self.assertIn(r'Largest folders: build\_\[redacted\] (300.0 MiB).', message['content'])
+        self.assertNotIn(SECRET, message['content'])
+        self.assertFalse(talk.handoff().archive.exists())
+
+    async def test_scratch_warnings_name_only_the_actual_reason(self):
+        for failure in (handoff.ScratchFailure(), False):
+            words = module.scratch_warning(failure, ())
+            self.assertIn('Copying /tmp failed', words)
+            self.assertNotRegex(words, 'limit|MiB|50,000')
+        # Files outside of folders can be the only cause, or the main one.
+        words = module.scratch_warning(handoff.ScratchFailure('size', [], 300 * 1024 ** 2), ())
+        self.assertIn('Outside of folders: 300.0 MiB', words)
+        self.assertNotIn('Largest folders', words)
+        words = module.scratch_warning(handoff.ScratchFailure('files'), ())
+        self.assertIn('too many files. The limit is 50,000 files. Files in /tmp may be missing.', words)
+        words = module.scratch_warning(handoff.ScratchFailure('size', [('a', 1)], 2), ())
+        self.assertIn('Largest folders: a (1 KiB). Outside of folders: 1 KiB.', words)
+
+    @contextlib.contextmanager
+    def fake_container(self, root, replace=(), program=None):
+        """Run the real snapshot program, with another folder and lower limits."""
+        folder = self.home / 'fake-docker'
+        folder.mkdir(exist_ok=True)
+        docker = folder / 'docker'
+        docker.write_text(f'#!{sys.executable} -IS\n' + textwrap.dedent(f'''\
+            import sys
+            if sys.argv[1] == 'ps':
+                print('cx-1000-7')
+                sys.exit()
+            code = {program!r}
+            if code is None:
+                code = sys.argv[-2]
+                for old, new in {[("'/tmp'", repr(str(root))), *replace]!r}:
+                    assert old in code
+                    code = code.replace(old, new)
+            sys.argv[:] = ['-c', 'snapshot']
+            exec(compile(code, 'snapshot', 'exec'), dict(__name__='__main__'))
+            '''))
+        docker.chmod(0o755)
+        with mock.patch.dict(os.environ, PATH=str(folder) + os.pathsep + os.environ['PATH']):
+            yield self.home / 'copy.scratch'
+
+    def small_scratch(self):
+        source = self.home / 'source'
+        for name, files, size in [('many', 6, 1), ('large', 1, 900), ('some', 3, 100), ('few', 2, 20)]:
+            (source / name / 'nested').mkdir(parents=True)
+            for index in range(files):
+                (source / name / 'nested' / str(index)).write_bytes(b'x' * size)
+        (source / 'empty').mkdir()
+        (source / 'linked').symlink_to(source / 'large')
+        (source / 'few' / 'alias').symlink_to(source / 'large' / 'nested' / '0')
+        os.link(source / 'large' / 'nested' / '0', self.home / 'second-name')
+        (source / 'large' / 'nested' / '1').write_bytes(b'x' * 800)
+        return source
+
+    async def test_scratch_limits_report_the_largest_folders(self):
+        source = self.small_scratch()
+        size, files = ('LIMIT = 256 * 1024 * 1024', 'LIMIT = 1000'), ('FILES = 50000', 'FILES = 5')
+        with self.fake_container(source) as path:
+            self.assertIs(handoff.scratch(path, 7, 1000), True)
+            target = self.home / 'target'
+            target.mkdir()
+            with path.open('rb') as archive:
+                scratch.restore(archive, target)
+            self.assertEqual(len([p for p in target.rglob('*') if p.is_file()]), 12)
+        for change, reason, folders in [
+                (size, 'size', [('large', 800), ('some', 300), ('few', 40)]),
+                (files, 'files', [('many', 6), ('some', 3), ('few', 2)])]:
+            path.write_bytes(b'an older copy')
+            with self.subTest(reason), self.fake_container(source, [change]) as path:
+                failure = handoff.scratch(path, 7, 1000)
+                self.assertFalse(failure)
+                self.assertEqual((failure.reason, failure.folders, failure.direct), (reason, folders, 0))
+                # Neither the partial copy nor an older one can be restored.
+                self.assertFalse(path.exists() or list(self.home.glob('*.scratch')))
+        # The totals are not exact when measuring runs out of time.
+        with self.fake_container(source, [size, ('MEASURE_UNTIL = 80', 'MEASURE_UNTIL = -1')]) as path:
+            failure = handoff.scratch(path, 7, 1000)
+            self.assertEqual((failure.reason, failure.folders, failure.direct), ('size', [], None))
+        # A file outside of folders is counted on its own.
+        (source / 'file').write_bytes(b'x' * 2000)
+        with self.fake_container(source, [size]) as path:
+            self.assertEqual(handoff.scratch(path, 7, 1000).direct, 2000)
+
+    async def test_other_scratch_failures_never_claim_a_limit(self):
+        source = self.small_scratch()
+        good = json.dumps(dict(reason='size', folders=[['a', 2]], direct=0))
+
+        def program(report, status=scratch.OVER_LIMIT):
+            return f'import sys\nsys.stdout.write("partial")\nsys.stderr.write({report!r})\nsys.exit({status})'
+        with self.fake_container(source, program=program(good)) as path:
+            self.assertEqual(handoff.scratch(path, 7, 1000).reason, 'size')
+            self.assertEqual(handoff.scratch(path, 8, 1000).reason, 'failed')  # No such container
+        # A large amount on either pipe cannot block the other one.
+        noisy = 'import sys\nsys.stderr.write("x" * 1000000)\nsys.stderr.flush()\nsys.stdout.write("whole")'
+        with self.fake_container(source, program=noisy) as path:
+            self.assertIs(handoff.scratch(path, 7, 1000), True)
+            self.assertEqual(path.read_bytes(), b'whole')
+        reports = [program(good, 1), program(''), program('{'), program('[]'), program(good + ' ' * 9000),
+                   program('[' * 5000), noisy + '\nsys.exit(3)', 'raise ValueError', '']
+        for change in (dict(reason='failed'), dict(reason=['size']), dict(extra=1), dict(folders={}), dict(folders=None),
+                       dict(folders=[['a', 2]] * 4), dict(folders=[['a', 1], ['b', 2]]), dict(folders=[['a']]),
+                       dict(folders=[['a/b', 2]]), dict(folders=[['..', 2]]), dict(folders=[['', 2]]), dict(folders=[['x' * 256, 2]]),
+                       dict(folders=[['a', True]]), dict(folders=[['a', 0]]), dict(folders=[['a', 1.5]]), dict(folders=[['a', 1 << 60]]),
+                       dict(folders=[[1, 2]]), dict(direct=None), dict(direct=-1), dict(direct='1')):
+            reports.append(program(json.dumps(dict(json.loads(good), **change))))
+        for code in reports:
+            with self.subTest(code[:200]), self.fake_container(source, program=code) as path:
+                failure = handoff.scratch(path, 7, 1000)
+                self.assertEqual((failure.reason, failure.folders), ('failed', ()))
+                self.assertFalse(failure or path.exists())
+        # A deep folder is no limit that the user can act on.
+        deep = source.joinpath(*'d' * 66)
+        deep.mkdir(parents=True)
+        with self.fake_container(source) as path:
+            self.assertEqual(handoff.scratch(path, 7, 1000).reason, 'failed')
+        clock = iter([0, 0, 91, 91])
+        with self.fake_container(source, program='import time\nprint("x", flush=True)\ntime.sleep(30)') as path, \
+                mock.patch.object(handoff, 'time', SimpleNamespace(monotonic=lambda: next(clock))):
+            self.assertEqual(handoff.scratch(path, 7, 1000).reason, 'failed')
+        self.assertFalse(list(self.home.glob('*.scratch')))
+
+    async def test_scratch_folder_names_are_made_harmless(self):
+        name = 'ghp_' + 'a' * 10 + '\x1b' + 'a' * 20 + '\n\udcff@everyone'
+        failure = handoff.scratch_failure(json.dumps(dict(reason='size', folders=[[name, 2]], direct=0)))
+        words = module.scratch_warning(failure, ())
+        self.assertIn(r'ghp\_aaaaaaaaaa?aaaaaaaaaaaaaaaaaaaa??\@everyone (1 KiB)', words)
+        # A secret is removed before a long name is cut in the middle of it.
+        failure = handoff.ScratchFailure('size', [('x' * 55 + SECRET, 2)], 0)
+        words = module.scratch_warning(failure, [SECRET])
+        self.assertNotIn(SECRET[:4], words)
+        self.assertIn('x' * 55 + r'\[red… (1 KiB)', words)
 
     async def test_claude_phone_and_return_validate_with_ssh_mcp(self):
         state, bridge = self.binding('claude', self.ONE)
@@ -5093,7 +5237,7 @@ else:
                 self.assertIn('switched to phone', talk.driver.environment['CX_SSH_INSTRUCTIONS'])
                 if n == 0:
                     self.assertIn('Missing: scratch files', talk.driver.environment['CX_SSH_INSTRUCTIONS'])
-                    self.assertTrue(self.find(channel, handoff.SCRATCH_WARNING))
+                    self.assertTrue(self.find(channel, 'Copying /tmp failed'))
                 await self.quiet(bot, channel)
                 self.assertTrue(await bot.release('claude', self.ONE))
                 self.assertTrue(state.archive.exists())

@@ -194,7 +194,7 @@ after a restart, with no recovery or cancellation commands. CX then checks
 the final work and asks separately before discarding
 
 - changed files in a worktree
-- commits that are not on GitHub
+- commits of the workflow that are not on GitHub
 - a change on GitHub whose result CX does not know. Check it there first
 
 **If you keep one of them, CX deletes nothing. Workflows stay ended.** Files that Git ignores, such as
@@ -212,6 +212,7 @@ before supplying their exact IDs.
 |---|---|
 | The conversation is open | Close it on the computer or in Discord |
 | A workflow is running or was interrupted | Press **d** on its row or the starting conversation. Review which workflows will end |
+| An unsafe entry in the workflow folder is named | Follow the step in the message, then delete again |
 | The deletion was interrupted | Delete the same conversation or workflow again. CX removes the rest |
 | The row is gone, but files are left | Run `cx sessions remove ID` again. The next deletion also looks for such files |
 | A Claude deletion stays queued | Close all Claude assistants, then run `cx sessions cleanup-claude --agent claude` |
