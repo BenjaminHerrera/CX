@@ -22,7 +22,7 @@ directory.mkdir(parents=True, exist_ok=True)
 with (directory/'consumer.lock').open('a') as lock:
     if not fail:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    state = dict(id=identity, service=service, status='running', plan=[dict(issue=i, outcome='queued') for i in (40,41)])
+    state = dict(id=identity, service=service, status='running', identity=dict(platform='codex',account='alpha'), plan=[dict(issue=i, outcome='queued') for i in (40,41)])
     (directory/'state.json').write_text(json.dumps(state))
     print('Batch', identity, file=sys.stderr, flush=True)
     deadline = time.monotonic() + 20
@@ -132,6 +132,16 @@ check('batch launcher detaches the host, resumes in the same project and renders
   }
   // The fake Docker service has exited and released the scheduler lock.
   assert.equal(JSON.parse(ok(['workflows','status',id]).stdout).status,'stopped');
+  const bare=['workflows','issues','--resume',id,'--authorize'];
+  for(const flags of [[],['--cli','codex'],['--account','alpha']]){
+    ok([...bare,...flags]);
+    assert(last().includes('CX_ACCOUNT=alpha')&&last().includes('CX_AGENT=codex'));
+  }
+  for(const [flag,value,saved] of [['--cli','claude','codex'],['--account','beta','alpha']]){
+    const result=run([...bare,flag,value,'--background']);
+    assert.notEqual(result.status,0);
+    assert(result.stderr.includes(flag)&&result.stderr.includes(value)&&result.stderr.includes(saved),result.stderr);
+  }
   const resume=mode=>run([...args,'--resume',id,'--authorize'],{CX_TEST_BATCH_RUNNER:mode});
   const stopped=resume('stop');
   assert.equal(stopped.status,0,stopped.stderr);

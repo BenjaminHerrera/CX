@@ -170,8 +170,20 @@ To run all the tests again, pause the workflow and wait for `paused`. Run
 `cx-workflow resume ID --fresh-checks` inside CX. This clears the saved passes
 for the next local check step. Use it after changing installed dependencies
 or other inputs outside Git. If the workflow was paused in the middle of a
-step, [recover it](#explicit-recovery-and-storage) first. An issue in a batch
-has no such option.
+step, [recover it](#explicit-recovery-and-storage) first.
+
+For a stopped batch, you can clear the passes of one issue paused after a
+brief revision or at its run limit. Use its workflow ID first, then the batch ID.
+
+```bash
+cx workflows resume WORKFLOW_ID --fresh-checks
+cx workflows issues --resume BATCH_ID --authorize --background
+```
+
+The first command leaves the issue paused. Only the batch scheduler starts
+work again. For a blocked issue, [revise the brief](#answer-a-question) first.
+For an interrupted issue, inspect `cx workflows status WORKFLOW_ID` and follow
+its [recovery instructions](#recover-an-interrupted-issue).
 
 After each implementation step, CX runs all tests again, even if the
 implementer made no commit.
@@ -420,6 +432,10 @@ idle and names those that need recovery:
 cx workflows issues --resume BATCH_ID --authorize --background
 ```
 
+CX uses the batch's saved CLI and account even if you have no automation
+default. You can omit either `--cli` or `--account`. Any value you supply
+must match the saved one.
+
 ### Reboot or Update CX
 
 1. Pause single issues and stop batches. Nothing restarts by itself.
@@ -466,6 +482,8 @@ If CX refuses, the message tells you why. The
 |---|---|
 | `Consumed native worker without validated completion` | [Decide](#abandoning-an-unresolved-native-worker) whether to give up the implementer's turn |
 | `still alive` | Add `--stop-leftovers`. It stops only processes of this workflow |
+| `Watcher stopped` | Check the exit code or signal and the last 2 KiB of redacted error output in `cx workflows status ID`. Fix the source before recovery |
+| `Codex history request timed out` | CX already tried the read once more on a new app server. Inspect status before recovery. CX never retries a change to a conversation |
 | `usage limit` | Wait for the reset, then recover |
 | `authentication failed` | Sign in with `cx --agent CLI --account NAME --login`, then recover |
 | `No Git author identity` | [Set name and email](#before-you-start), then recover |

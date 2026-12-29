@@ -32,7 +32,42 @@ export function pickerRequest(args,cwd=process.cwd()){
   return resumeIndex<0?null:{resumeIndex,config,cwd:all?undefined:cwd,noninteractive};
 }
 
-export function historyClient(request,{binary='codex',env=process.env}={}){
+class HistoryTimeout extends Error {}
+const retryableReads=new Set(['initialize','config/read','hooks/list','thread/list','thread/read','thread/turns/list']);
+
+export function historyClient(request,options={}){
+  const start=()=>historyServer(request,options);
+  let server=start(),initialization,initialized=false,closed=false;
+  return {
+    async rpc(method,params){
+      const current=server;
+      let result;
+      try {
+        result=await current.rpc(method,params);
+      } catch(error) {
+        if(!(error instanceof HistoryTimeout)||!retryableReads.has(method)||closed||server!==current)throw error;
+        await current.close();
+        if(closed||server!==current)throw error;
+        server=start();
+        // Recreate the handshake only. Never replay earlier requests.
+        if(method!=='initialize'&&initialization){
+          await server.rpc('initialize',initialization);
+          if(initialized)server.notify('initialized');
+        }
+        result=await server.rpc(method,params);
+      }
+      if(method==='initialize')initialization=params;
+      return result;
+    },
+    notify(method){
+      if(method==='initialized')initialized=true;
+      server.notify(method);
+    },
+    close(){closed=true;return server.close();},
+  };
+}
+
+function historyServer(request,{binary='codex',env=process.env,timeoutMs=60000}){
   const child=spawn(binary,[...request.config,'app-server'],{env,stdio:['pipe','pipe','ignore']});
   const pending=new Map();let next=0,buffer='',failure;
   function fail(error){failure=error;for(const item of pending.values()){clearTimeout(item.timer);item.reject(error);}pending.clear();}
@@ -58,7 +93,7 @@ export function historyClient(request,{binary='codex',env=process.env}={}){
     rpc(method,params){
       if(failure)return Promise.reject(failure);
       return new Promise((resolve,reject)=>{
-        const id=++next,timer=setTimeout(()=>{pending.delete(id);reject(new Error('Codex history request timed out.'));},60000);
+        const id=++next,timer=setTimeout(()=>{pending.delete(id);reject(new HistoryTimeout('Codex history request timed out.'));},timeoutMs);
         pending.set(id,{resolve,reject,timer});child.stdin.write(JSON.stringify({id,method,params})+'\n');
       });
     },

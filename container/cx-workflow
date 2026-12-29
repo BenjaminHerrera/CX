@@ -33,6 +33,8 @@ const usage = `Usage: cx-workflow issue NN [--repo OWNER/REPO] [--project DIR] [
        cx-workflow recover ID --reconciled [--cleanup-only | [--stop-leftovers] [--abandon-native]]
        cx-workflow revise ID (--brief FILE | --brief-stdin) --authorize
        cx-workflow revision-ui ID preview|apply|template (bounded JSON stdin; managed Sessions)
+For a paused batch issue, resume ID --fresh-checks clears passes only.
+Then use issues --resume BATCH_ID --authorize to run the batch.
 Run inside the selected CX account environment. State defaults to /cx-env/workflows
 (or CX_WORKFLOW_HOME). Recovery requires reconciliation of recorded actions and worktree.
 Supports local tasks and scoped GitHub draft/review/check/merge workflows.
@@ -2062,6 +2064,32 @@ function continueIdle(state) {
   journal(state,'batch-idle-resume',{checkpoint:stop.id,head:stop.evidence.head});
 }
 
+function watchDiagnostics(child, onClose) {
+  let stderr='', truncated=false, startError;
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', chunk => {
+    stderr += chunk;
+    if (stderr.length > LIMIT) {
+      truncated=true;
+      stderr=stderr.slice(-LIMIT);
+    }
+  });
+  child.on('error', error => { startError=error.code; });
+  child.on('close', (code,signal) => {
+    // Keep enough context to scrub across writes and the final 2 KiB cut.
+    // Drop a partial first line if the raw capture itself overflowed.
+    if (truncated) {
+      const newline=stderr.indexOf('\n');
+      stderr=newline<0 ? '' : stderr.slice(newline+1);
+    }
+    const bytes=Buffer.from(safeOutput(stderr).trimEnd());
+    let start=Math.max(0,bytes.length-2048);
+    while ((bytes[start]&0xc0)===0x80) start++;
+    const reason=startError ? 'start error '+startError : signal ? 'signal '+signal : 'exit code '+code;
+    onClose(reason,bytes.toString('utf8',start));
+  });
+}
+
 async function run(id, requestMerge, resumeClosure = false) {
   if(fs.existsSync(path.join(location(id),'host-restart.json')))throw Error('Workflow service restarted; explicit recover --reconciled is required');
   const initial = read(id);
@@ -2096,14 +2124,20 @@ async function run(id, requestMerge, resumeClosure = false) {
     delete state.batchRevisionPending;
   }
   catch(error){lease.release();throw error;}
-  let watcher, wake, watchFailure, childController,githubDirty=true,lastGitHubRead=0,backend;
+  let watcher, wake, watchFailure, watchExit, watchMessage, childController,githubDirty=true,lastGitHubRead=0,backend;
   let generation, mergePollDelay = 1000;
   const spool=path.join(location(id),'watch-events.jsonl');
   const drain=()=>{if(!fs.existsSync(spool))return;const data=fs.readFileSync(spool,'utf8');if(data.length>8*1024*1024)throw Error('Watcher spool capacity reached');for(const line of data.split('\n').filter(Boolean)){
-    const event=JSON.parse(line);if(!backend){enqueue(state,event);continue;}
+    const event=JSON.parse(line);
+    if(!backend){enqueue(state,event);continue;}
     const key=event.deliveryId||createHash('sha256').update(line).digest('hex');state.github.watchSeen ||= [];
     if(state.github.watchSeen.includes(key))continue;if(state.github.watchSeen.length>=4096)throw Error('GitHub watch hint capacity reached');
-    if(event.event==='error')throw Error('GitHub watcher reported an error');if(event.event==='end')state.github.watchEnd=event.data?.reason;
+    if(event.event==='error'){
+      if(!watcher)throw Error('GitHub watcher reported an error');
+      watchMessage=lineTail(safeOutput(event.data?.message),512)||'GitHub watcher reported an error';
+      continue;
+    }
+    if(event.event==='end')state.github.watchEnd=event.data?.reason;
     if(!['heartbeat','end'].includes(event.event))githubDirty=true;state.github.watchSeen.push(key);save(state);
   }};
   const stop = new AbortController();
@@ -2161,12 +2195,15 @@ async function run(id, requestMerge, resumeClosure = false) {
     drain();
     const watchArgs=state.brief.watch||(backend?['github','--repo',state.github.repository,'--branch',state.github.branch,...(state.github.issue?['--issue',String(state.github.issue)]:[])]:null);
     if(watchArgs) {
-      watcher = spawn(process.execPath,[path.join(__dirname,'cx-watch'),...watchArgs,'--json','--state',path.join(location(id),'watch.json')],{cwd:state.worktree,env:{...process.env,CX_WATCH_SPOOL:spool,CX_WORKFLOW_ID:state.id},stdio:['ignore','pipe','ignore']});
+      watcher = spawn(process.execPath,[path.join(__dirname,'cx-watch'),...watchArgs,'--json','--state',path.join(location(id),'watch.json')],{cwd:state.worktree,env:{...process.env,CX_WATCH_SPOOL:spool,CX_WORKFLOW_ID:state.id},stdio:['ignore','pipe','pipe']});
       state.watcher=watcher.pid;save(state);
       const lines = createInterface({input:watcher.stdout});
       lines.on('line',line=>{try {if(line.length>16384)throw Error();drain();} catch {watchFailure=true;}wake?.();});
-      watcher.on('error',()=>{watchFailure=true;wake?.();});
-      watcher.on('exit',()=>{watchFailure=true;wake?.();});
+      watchDiagnostics(watcher,(reason,tail)=>{
+        watchExit=reason+(tail?'\n'+tail:'');
+        watchFailure=true;
+        wake?.();
+      });
     }
     while(!terminal.has(state.status) && !stop.signal.aborted) {
       drain();
@@ -2204,7 +2241,16 @@ async function run(id, requestMerge, resumeClosure = false) {
       // The watcher can exit during a GitHub read before its final stdout hint
       // arrives. Check the durable end event before treating exit as failure.
       if (watchFailure && backend && !state.github.watchEnd) drain();
-      if(watchFailure&&!(backend&&['merged','closed'].includes(state.github.watchEnd))) throw Error('Watcher stopped or event delivery failed; reconcile event source');
+      if(watchMessage&&!watchFailure){
+        // cx-watch writes its error event before the process and pipes close.
+        await new Promise(resolve=>{
+          const timer=setTimeout(resolve,1000);
+          wake=()=>{clearTimeout(timer);resolve();};
+        });
+        if(!watchFailure)throw Error('GitHub watcher reported an error: '+watchMessage);
+      }
+      if(watchFailure&&(watchMessage||!(backend&&['merged','closed'].includes(state.github.watchEnd))))
+        throw Error(['Watcher stopped or event delivery failed; reconcile event source',watchMessage,watchExit].filter(Boolean).join('\n'));
       if(state.status==='waiting' && !state.pending.length) {
         checkWait(state);
         if((!watcher&&!backend)||(watchFailure&&!pollingMerge)) {state.status='waiting-for-user';break;}
@@ -2373,7 +2419,7 @@ async function run(id, requestMerge, resumeClosure = false) {
     if(error.nativeDenial){state.nativeDenial={action:state.active?.id||null,...error.nativeDenial};journal(state,'native-hook-denied',state.nativeDenial);}
   } finally {
     clearInterval(backendControl);
-    if(watcher && watcher.exitCode===null && watcher.signalCode===null){
+    if(watcher?.pid && watcher.exitCode===null && watcher.signalCode===null){
       const exited=new Promise(resolve=>watcher.once('exit',resolve));watcher.kill();
       const escalation=setTimeout(()=>watcher.kill('SIGKILL'),2000);await exited;clearTimeout(escalation);
     }
@@ -2483,6 +2529,41 @@ function mergeScheduler(batch, stopping) {
   request.parallel = !!batch.parallel;
   request.generation = 0;
   return request;
+}
+
+function clearCheckPasses(state) {
+  state.checkPasses = [];
+  state.accepted = null;
+  if (state.github) {
+    state.github.review = null;
+    delete state.github.mergeRequest;
+  }
+}
+
+function freshBatchChecks(batch, child) {
+  const id=child.id, nextCommand='cx workflows issues --resume '+batch.id+' --authorize';
+  const status='cx workflows status '+id;
+  if (batch.dryRun || batch.status==='cancelled' || child.cancelRequested || child.github?.merge ||
+      child.github?.snapshot?.merged || ['completed','cancelled','failed'].includes(child.status))
+    throw Error('Fresh checks unavailable for an ended issue or batch. Inspect '+status);
+  if (child.active || child.github?.intent || child.status==='needs-recovery' ||
+      child.github?.writes?.some(write=>write.outcome==='unknown') ||
+      (child.status==='interrupted' && !child.idleStop) ||
+      ['recovery.lock','control.json','host-restart.json'].some(name=>fs.existsSync(path.join(location(id),name))))
+    throw Error('Inspect outstanding work before '+recoveryCommand(child,workflowSessions.unresolvedChild(child)));
+  if (child.status==='blocked' || (child.status==='paused' && !batchPause(child)))
+    throw Error('Revise the issue first with cx workflows revise '+id+' --brief FILE --authorize');
+  if (!batchPause(child) || child.consumer || child.consumerIdentity || child.watcher)
+    throw Error('Fresh checks require a paused batch issue. Inspect '+status+' and continue with '+nextCommand);
+  const lease=claimConsumer(id);
+  try {
+    const state=read(id);
+    if (JSON.stringify(state)!==JSON.stringify(child)) throw Error('Issue changed. Inspect '+status);
+    clearCheckPasses(state);
+    if (state.runLimitPause) state.runLimitPause='ready';
+    save(state);
+    console.log(JSON.stringify({id,status:state.status,nextCommand}));
+  } finally { lease.release(); }
 }
 
 function batchPause(state) {
@@ -2938,13 +3019,16 @@ async function main(args, dispatch, stoppedBatch) {
   if (args[0] === 'batch-control') {
     const [,batchId,mode,operation,workflow] = args;
     location(batchId);
-    if (!['cancel','revise','recover','status','events'].includes(operation)) throw Error('Invalid batch operation');
+    const fresh=operation==='resume' && args.length===6 && args[5]==='--fresh-checks';
+    if (fresh && (mode!=='stopped'||process.env.CX_WORKFLOW_ID))
+      throw Error('Fresh checks require a stopped batch. Inspect cx workflows status '+batchId);
+    if (!fresh && !['cancel','revise','recover','status','events'].includes(operation)) throw Error('Invalid batch operation');
     const dir = path.join(root(),'batches',batchId);
     const proof = operation === 'recover' && /^batch-stop-[a-z0-9_]+$/.test(mode) ? mode : null;
     const lock = mode === 'stopped' || proof ? fs.openSync(path.join(dir,'consumer.lock'),'a',0o600) : null;
     try {
       if (lock !== null && spawnSync('flock',['-n','3'],{stdio:['ignore','ignore','ignore',lock]}).status !== 0)
-        throw Error('Batch is active. Inspect the owning service before retrying');
+        throw Error('Batch is active. Inspect it with cx workflows status '+batchId);
       const batch = JSON.parse(fs.readFileSync(path.join(dir,'state.json'),'utf8'));
       const child = read(workflow);
       assertIdentity(batch);
@@ -2953,6 +3037,7 @@ async function main(args, dispatch, stoppedBatch) {
           (lock === null && (!batch.service || batch.service !== process.env.CX_BATCH_SERVICE)) ||
           !batch.plan.some(row => row.workflowId === child.id && row.issue === child.brief.github.issue))
         throw Error('Batch service or child changed');
+      if (fresh) return freshBatchChecks(batch,child);
       try { return await main(args.slice(3), undefined, proof); }
       finally {
         if (!['status','events'].includes(operation)) {
@@ -3419,9 +3504,12 @@ async function main(args, dispatch, stoppedBatch) {
     if (rest.some(option => option.startsWith('-') && option !== '--fresh-checks'))
       throw Error('Unknown option for resume. Use --fresh-checks or no option');
     assertIdentity(state);
+    if (state.batchId) {
+      if (fresh) return main(['batch-control',state.batchId,'stopped','resume',id,'--fresh-checks']);
+      throw Error('Resume through the batch scheduler with cx-workflow issues --resume '+state.batchId+' --authorize');
+    }
     if (fresh && !['paused','waiting-for-user'].includes(state.status))
       throw Error('Pause the workflow before requesting fresh checks');
-    if(state.batchId)throw Error('Resume through the batch scheduler');
     if(fs.existsSync(path.join(location(id),'host-restart.json')))throw Error('Workflow service restarted; explicit recover --reconciled is required');
     requireLocalConsumer(state);
     if(liveConsumer(lock,state)){
@@ -3441,9 +3529,7 @@ async function main(args, dispatch, stoppedBatch) {
       if (fresh) {
         if (state.github?.intent || state.github?.merge)
           throw Error('Cannot force fresh checks during a pending write or after merge');
-        state.checkPasses = [];
-        state.accepted = null;
-        if (state.github) state.github.review = null;
+        clearCheckPasses(state);
       }
       state.status=fresh ? 'ready' : state.runLimitPause || (state.wait ? 'waiting' : 'ready');
       if (state.runLimitPause) { delete state.runLimitPause; delete state.error; }

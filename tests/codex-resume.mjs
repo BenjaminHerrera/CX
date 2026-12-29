@@ -43,8 +43,10 @@ fs.writeFileSync(path.join(bin,'codex'),`#!/usr/bin/env node
 const fs=require('node:fs'),readline=require('node:readline');const args=process.argv.slice(2);
 fs.appendFileSync(process.env.CX_TEST_LOG,JSON.stringify({args})+'\\n');
 if(args.includes('app-server')){
+ const attempt=fs.readFileSync(process.env.CX_TEST_LOG,'utf8').trim().split('\\n').map(JSON.parse).filter(x=>x.args).length;
  const input=readline.createInterface({input:process.stdin});input.on('line',line=>{
   const message=JSON.parse(line);fs.appendFileSync(process.env.CX_TEST_LOG,JSON.stringify(message)+'\\n');
+  if(message.method===process.env.CX_STALL&&attempt<=Number(process.env.CX_STALL_COUNT))return;
   if(message.method==='thread/list'&&process.env.CX_TEST_BAD_HISTORY){console.log(JSON.stringify({id:message.id,error:{message:'native listing denied'}}));return;}
   if(message.method==='thread/list'&&process.env.CX_TEST_LONG_PROMPTS){const preview='x'.repeat(200*1024);
    process.stdout.write(JSON.stringify({id:message.id,result:{data:Array.from({length:100},()=>({id:'${first}',preview})),nextCursor:null}})+'\\n'+JSON.stringify({id:'next',result:{}})+'\\n');return;}
@@ -57,6 +59,23 @@ const runner=path.join(temp,'runner');fs.writeFileSync(runner,'#!/bin/bash\nexec
 const env=Object.fromEntries(Object.entries(process.env).filter(([k])=>!k.startsWith('CX_')&&!/^(CODEX|OPENAI|CLAUDE|ANTHROPIC)/.test(k)));
 Object.assign(env,{PATH:bin+path.delimiter+process.env.PATH,CX_MANAGED_HISTORY:'1',CODEX_SQLITE_HOME:path.join(temp,'sqlite'),CX_AGENT:'codex',CX_TEST_LOG:log,CX_TEST_RUNNER:runner,CX_TEST_ADAPTER:path.join(root,'container/cx-agent')});
 const pty=(input,extra={})=>spawnSync('script',['-q','-e','-c','exec "$CX_TEST_RUNNER"','/dev/null'],{env:{...env,...extra},input,encoding:'utf8',timeout:15000});
+await check('only read timeouts get one fresh initialized server',async()=>{
+  for(const [method,count,attempts] of [['thread/read',1,2],['thread/turns/list',2,2],['thread/delete',1,1]]){
+    const file=log+'-'+count+attempts;
+    const client=historyClient({config:['--profile','work']},{timeoutMs:500,
+      env:{...env,CX_TEST_LOG:file,CX_STALL:method,CX_STALL_COUNT:String(count)}});
+    try{
+      await client.rpc('initialize',{clientInfo:{name:'fixture',version:'1'}});
+      client.notify('initialized');
+      const result=client.rpc(method,{threadId:first});
+      if(count===attempts)await assert.rejects(result,/timed out/);
+      else assert.deepEqual(await result,{});
+    }finally{await client.close();}
+    const calls=fs.readFileSync(file,'utf8').trim().split('\n').map(JSON.parse);
+    assert.deepEqual(calls.map(x=>x.method||x.args),Array(attempts).fill([['--profile','work','app-server'],'initialize','initialized',method]).flat());
+    if(attempts===2)assert.deepEqual(calls.slice(4),calls.slice(0,4));
+  }
+});
 await check('a page of conversations with very long first prompts is read',async()=>{
   const client=historyClient({config:[]},{binary:path.join(bin,'codex'),env:{...env,CX_TEST_LONG_PROMPTS:'1',CX_TEST_LOG:log+'-long'}});
   try{
