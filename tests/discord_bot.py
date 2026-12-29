@@ -3370,7 +3370,7 @@ class Handover(Case):
         await self.shared_claude()
         for text in ('/clear', ' !ls', 'hello\x1b[201~', 'Exit', ' :q '):
             self.discord.write(self.channel, text)
-        await self.until(lambda: str(self.discord.texts(self.channel)).count('Commands,') == 5)
+        await self.until(lambda: str(self.discord.texts(self.channel)).count('Commands and control characters') == 5)
         self.assertFalse(self.path.exists())
         await self.send('once')
         term = self.term
@@ -7641,7 +7641,7 @@ class Commands(Case):
         (program / 'bin').mkdir(parents=True)
         for file in (ROOT / 'bin').glob('cx*discord*.py'):
             (program / 'bin' / file.name).write_bytes(file.read_bytes())
-        for name in ('cx_conversation.py', 'cx_open_session.py', 'cx_workflows.py', 'cx_handoff.py', 'cx_scratch.py', 'cx_agent.py'):
+        for name in ('cx_conversation.py', 'cx_open_session.py', 'cx_workflows.py', 'cx_handoff.py', 'cx_scratch.py', 'cx_supervisor.py', 'cx_agent.py'):
             (program / 'bin' / name).write_bytes((ROOT / 'bin' / name).read_bytes())
         (program / 'bin' / 'cx').write_text(f'#!/bin/sh\nexec {sys.executable} {ROOT}/tests/fixtures/discord-cx.py "$@"\n')
         (program / 'bin' / 'cx').chmod(0o755)
