@@ -623,6 +623,8 @@ class Talk:
         self.context = None
         self.checked_at, self.looking, self.look_again = 0.0, False, False
         self.note_failed = self.left = False
+        self.timed = False     # A timer starts the assistant, not the owner.
+        self.words = ''        # What the assistant wrote last
         self.tasks = [asyncio.create_task(self._inputs()), asyncio.create_task(self._events())]
 
     @property
@@ -774,6 +776,8 @@ class Talk:
         for key, entry in list(self.pending.items()):
             if entry['state'] == 'sent':
                 self.pending.pop(key)
+                if entry.get('timer'):
+                    self.bot.spawn(self.bot.timer_result([entry], 'failed'))
                 if entry.get('client') in unsent:
                     withdrawn += 1
                 else:
@@ -831,7 +835,7 @@ class Talk:
                     except (OSError, ValueError):
                         raise DriverError('The saved configuration could not be verified on this computer.') from None
                     if missing:
-                        await self.say('⚠️ Missing on the phone: ' + text.escape(redact(', '.join(missing), self.bot.secrets)))
+                        await self.say('⚠️ Missing on the phone: ' + text.escape(redact(', '.join(missing), self.bot.secrets)), silent=self.timed)
                     if shared:
                         await self.say('SSH stays on your computer. For login or manual interaction use Ctrl-] r there, then Ctrl-] c.', silent=True)
                 elif state and state.choice():
@@ -1103,6 +1107,9 @@ class Talk:
 
     async def prompt(self, identity, content, images):
         record, entry = self.record, self.pending[identity]
+        if entry.get('timer') and self._occupied(identity):
+            await self._leave_out(identity, entry)
+            return
         ask = self.bot.open_question(self.channel)
         if ask and content and not images and (not self.joined or self.bot.config.get('join', True)):
             entry['state'] = 'sent'
@@ -1135,6 +1142,9 @@ class Talk:
             await self.bot.timer_result([entry], 'failed')
             await self.say('⚠️ **The assistant could not start.** Your message was not sent.\n' + text.escape(redact(str(error), self.bot.secrets))[:900], controls)
             return
+        if entry.get('timer') and self._occupied(identity):  # Something started during the opening.
+            await self._leave_out(identity, entry)
+            return
         # From here on the assistant may have it. It is never sent again.
         options = {}
         if self.joined:
@@ -1151,10 +1161,23 @@ class Talk:
             if identity not in self.pending:
                 return
             self.settle(identity)
+            await self.bot.timer_result([entry], 'failed')
             if isinstance(error, RpcRefused):
                 await self.say('⚠️ ' + str(error) if record['agent'] == 'claude' else '⚠️ Codex refused the message. It was not sent.')
             else:
                 await self.say('⚠️ Delivery is unknown. CX will not send this message again.\n' + text.escape(redact(str(error), self.bot.secrets))[:900])
+
+    def _occupied(self, own=None):
+        """Whether a timer has to stay away: a message, a turn or a question is open. A held message only waits for the owner."""
+        driver = self.driver
+        return bool(any(entry['state'] != 'held' for key, entry in self.pending.items() if key != own)
+                    or self.finishing or self.held or self.returning or self.switching.locked()
+                    or driver and (driver.active or driver.asks) or self.bot.open_question(self.channel))
+
+    async def _leave_out(self, identity, entry):
+        self.settle(identity)
+        self.bot.timer_skipped(entry, 'the assistant was busy')
+        await self.say('⏰ Left out, because the assistant is busy.', silent=True)
 
     async def switch_workflows(self, chosen):
         tasks = []
@@ -1410,6 +1433,7 @@ class Talk:
                 self.look()
         elif kind == 'working':
             self.started, self.steps, self.turn = time.time(), [], secrets.token_hex(4)
+            self.words = ''
             self.spoke, self.failed, self.left = False, -60.0, False
             await self.type()
             await self._new_status()
@@ -1466,7 +1490,8 @@ class Talk:
         record = self.record
         self.started = None
         timers = [entry for entry in map(self.pending.get, data['finished']) if entry and entry.get('timer')]
-        nothing = self.held and any(entry.get('quiet') for entry in timers) and self.held[0].strip().strip('.*`"').upper() == clock.NOTHING
+        words = self.held[0] if self.held else self.words
+        nothing = any(entry.get('quiet') for entry in timers) and words.strip().strip('.*`"').upper() == clock.NOTHING
         silent = data.get('silent', False) or bool(nothing)
         await self._flush(silent=silent)
         if data['status'] == 'failed':
@@ -1500,6 +1525,7 @@ class Talk:
         if not self.held:
             return
         held, self.held = self.held, None
+        self.words = held[0]
         await self.bot.reply(self.channel, held[0], silent)
         if len(held) > 2:
             self.receipt('assistant', held[2])
@@ -1725,6 +1751,13 @@ class Bot:
         self.open_lock, self.board_lock = asyncio.Lock(), asyncio.Lock()
         self.menu_buried = False
         self.caught_up, self.buffer, self.catching = False, [], {}
+        saved = self.store.state['timers']
+        if not isinstance(saved, dict) or any(not isinstance(timers, list) or not all(isinstance(timer, dict) and clock.valid(timer) for timer in timers)
+                                              for timers in saved.values()):
+            self.log('Left out damaged timers.')
+            saved = saved if isinstance(saved, dict) else {}
+            self.store.state['timers'] = {key: good for key, timers in saved.items() if isinstance(timers, list)
+                                          and (good := [timer for timer in timers if isinstance(timer, dict) and clock.valid(timer)])}
         self.limits = {}     # (CLI, account): (pairs, when) of the usage that was last reported
         self.asked = {}      # (CLI, account): when the bot last asked for it
         self.killed = {}     # Notes of terminals that ended without a word: since when
@@ -3521,14 +3554,14 @@ class Bot:
         timers.append(timer)
         self.store.save()
         self.store.audit('timer', act.user, channel=act.channel, when=clock.describe(timer), characters=len(words))
-        await act.reply(f'⏰ **{clock.describe(timer).capitalize()}**, next <t:{int(timer["next"])}:f>\n> {text.escape(text.plain(words, 300))}\n'
+        await act.reply(f'⏰ **{clock.title(timer)}**, next <t:{int(timer["next"])}:f>\n> {text.escape(text.plain(redact(words, self.secrets), 300))}\n'
                         + ('Discord notifies you only if there is something new.' if quiet else 'Discord notifies you after every run.')
                         + ' Each run is a message to this conversation and uses the limits of your account.',
                         [row(button('All timers', 'timer:list'))])
 
     def timer_line(self, timer):
         state = '⏸️ paused' if timer.get('paused') else f'next <t:{int(timer["next"])}:R>'
-        return (f'**{clock.describe(timer).capitalize()}** · {state}' + (' · only news' if timer.get('quiet') else '')
+        return (f'**{clock.title(timer)}** · {state}' + (' · only news' if timer.get('quiet') else '')
                 + f'\n> {text.escape(text.plain(redact(timer["text"], self.secrets), 120))}')
 
     def timer_list(self, record):
@@ -3537,7 +3570,7 @@ class Bot:
         if not timers:
             return '⏰ This conversation has no timers. A timer sends your text at regular times, as if you wrote it here.', controls
         controls.insert(0, select('timer:show', 'Change a timer', [
-            option(clock.describe(timer).capitalize(), timer['id'], timer['text'], '⏸️' if timer.get('paused') else '⏰') for timer in timers]))
+            option(clock.title(timer), timer['id'], redact(timer['text'], self.secrets), '⏸️' if timer.get('paused') else '⏰') for timer in timers]))
         return '\n'.join(map(self.timer_line, timers))[:1900], controls
 
     async def on_timer(self, act, value):
@@ -3592,26 +3625,35 @@ class Bot:
             await asyncio.sleep(TIMER_LOOK)
             for key, timers in list(self.store.state['timers'].items()):
                 for timer in list(timers):
-                    if not timer.get('paused') and timer['next'] <= time.time():
-                        try:
+                    try:
+                        if not timer.get('paused') and clock.due(timer, time.time()):
                             await self.run_timer(key, timer)
-                        except Fatal as error:
-                            self.fail(error)
-                        except Exception as error:  # One bad timer must not end the bot.
-                            self.log(f'a timer did not run: {type(error).__name__}')
-                            timer['next'] = max(timer['next'], time.time() + 60)
+                    except Fatal as error:
+                        self.fail(error)
+                    except Exception as error:  # One bad timer must not end the bot.
+                        self.log(f'a timer did not run: {type(error).__name__}')
+                        timer['next'] = clock.following(timer, time.time())
 
     async def run_timer(self, key, timer):
         """Send the text of a due timer like a message of the owner. It never queues up and never ends a terminal."""
+        if not self.gateway or not self.gateway.connected:
+            return  # It runs once Discord is back.
         agent, _, identity = key.partition(':')
         channel, now = self.channel_of(dict(agent=agent, id=identity)), time.time()
-        reason = await self.timer_obstacle(channel)
+        try:
+            reason = await self.timer_obstacle(channel)
+        except (DriverError, OSError) as error:
+            timer.update(next=clock.following(timer, now), skipped=[text.plain(redact(str(error), self.secrets), 200) or 'the assistant could not start', now])
+            await self.timer_result([dict(timer=timer['id'])], 'failed')
+            return
         if reason:
             if reason != 'the channel is closed' and 'at' in timer and now - timer['next'] < clock.WAIT:
                 return  # A run at a fixed time waits a while. The next one is far away.
             timer.update(next=clock.following(timer, now), skipped=[reason, now])
             self.store.save()
             return
+        if timer not in self.store.state['timers'].get(key, []) or timer.get('paused'):
+            return  # Changed while the assistant started
         timer.update(next=clock.following(timer, now), last=now)
         timer.pop('skipped', None)
         self.store.save()
@@ -3626,20 +3668,19 @@ class Bot:
         if not record or not talk or not self.allowed(record['project']):
             return 'the channel is closed'
 
-        def busy():
-            driver = talk.driver
-            return (talk.pending or talk.finishing or talk.held or talk.returning or talk.opening.locked() or talk.switching.locked()
-                    or driver and (driver.active or driver.asks))
-        if busy() or not self.gateway or not self.gateway.connected:
-            return 'the assistant was busy' if busy() else 'Discord was not connected'
+        if talk._occupied() or talk.opening.locked():
+            return 'the assistant was busy'
         if not talk.driver or talk.joined:
             if not await sessions.locate(self, channel, record) and any(await self.terminals(record)):
                 return 'open on the computer'
+        talk.timed = True
         try:
             await talk.ensure()
         except Busy:
             return 'open on the computer'
-        if busy():
+        finally:
+            talk.timed = False
+        if talk._occupied():
             return 'the assistant was busy'
 
     def timer_skipped(self, entry, reason):
@@ -3651,8 +3692,11 @@ class Bot:
 
     async def timer_result(self, entries, status):
         for entry in entries:
-            for key, timers in self.store.state['timers'].items():
-                for timer in timers:
+            if entry.get('counted'):  # A failed delivery can also end a turn.
+                continue
+            entry['counted'] = True
+            for key, timers in list(self.store.state['timers'].items()):
+                for timer in list(timers):
                     if timer['id'] != entry.get('timer'):
                         continue
                     timer['failures'] = timer.get('failures', 0) + 1 if status == 'failed' else 0
@@ -3661,8 +3705,9 @@ class Bot:
                         agent, _, identity = key.partition(':')
                         channel = self.channel_of(dict(agent=agent, id=identity))
                         if channel:
+                            reason = f'\n> {text.escape(timer["skipped"][0])}' if timer.get('skipped') else ''
                             await self.post(channel, f'⏸️ **Timer paused** after {clock.FAILURES} failed runs in a row: {clock.describe(timer)}. '
-                                                     'Use `/timer` to resume it.', forever=True)
+                                                     'Use `/timer` to resume it.' + reason, forever=True)
                     self.store.save()
 
     async def on_model(self, act, value):
@@ -3737,11 +3782,12 @@ class Bot:
                     lines.append(f'🤖 <#{channel}> · local workflow ' + text.escape(redact(task, self.secrets)))
         lines += [f'⏰ <#{channel}> · next timer <t:{int(due)}:R>' for channel, record in self.store.state['channels'].items() if (due := self.next_run(record))]
         lines += [f'🤖 {text.escape(text.plain(item["task"], 80))} · {workflow_words(item)}' for item in self.workflows if item.get('running')]
-        lines = lines or ['Nothing is running.']
+        lines, usage = lines or ['Nothing is running.'], []
         for (agent, account), (limits, when) in sorted(self.limits.items()):
             if limits and time.time() - when < 86400:
-                lines.append(text.usage(None, limits).replace('📊 ', f'📊 {AGENTS[agent]}, account {text.escape(account)}: ') + f' · <t:{int(when)}:R>')
-        return '\n'.join(lines)[:1900]
+                usage.append(text.usage(None, limits).replace('📊 ', f'📊 {AGENTS[agent]}, account {text.escape(account)}: ') + f' · <t:{int(when)}:R>')
+        usage = '\n'.join(usage)[:900]
+        return '\n'.join(lines)[:1900 - len(usage)] + ('\n' + usage if usage else '')
 
     workflows = ()
     show_presence = None
@@ -4000,7 +4046,8 @@ class Bot:
                     if stamp and self.change_stamp()[0] != stamp[0]:
                         break
                     await self.delete_receipt_target('/channels/'+channel)
-                    self.store.state['timers'].pop(':'.join(key), None)
+                    if reason in ('deleted', 'missing'):  # An archived conversation keeps them.
+                        self.store.state['timers'].pop(':'.join(key), None)
                     await self.forget(channel)
                     if channel in receipts:
                         receipts[channel].unlink(missing_ok=True)
@@ -4837,7 +4884,7 @@ class Bot:
             sent = [identity for identity, entry in pending.items() if entry['state'] == 'sent']
             for identity in sent:
                 pending.pop(identity)
-            waiting = sum(entry['state'] == 'queued' for entry in pending.values())
+            waiting = sum(entry['state'] == 'queued' and not entry.get('timer') for entry in pending.values())
             self.store.save()
             with contextlib.suppress(Exception):
                 if status:

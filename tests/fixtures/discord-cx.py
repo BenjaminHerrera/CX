@@ -141,6 +141,8 @@ def turn(prompt, identity, say, step, ask, done, agents):
         os._exit(3)
     elif 'nothing here' in prompt:
         say('NOTHING NEW')
+    elif 'later nothing' in prompt:
+        time.sleep(3); say('NOTHING NEW'); time.sleep(2.8)
     elif 'agents' in prompt:
         agents()
     elif 'two forms' in prompt:  # Claude Code sends some updates as a marked thinking block.

@@ -6617,15 +6617,113 @@ class Timers(Case):
         bot, channel = await self.start()
         timer, _ = await self.add(bot, channel)
         await bot.talks[channel].close()
-        with mock.patch.object(bot.talks[channel], 'ensure', side_effect=[None, module.DriverError('no')] * 3):
+        no = module.DriverError('The image is missing')
+        for case, side_effect in (('before', [no] * 3), ('after', [None, no] * 3)):
+            with self.subTest(case), mock.patch.object(bot.talks[channel], 'ensure', side_effect=side_effect):
+                timer.pop('paused', None)
+                timer['failures'] = 0
+                before = sum('Timer paused' in text for text in self.discord.texts(channel))
+                for number in range(3):
+                    self.assertFalse(timer.get('paused'))
+                    await self.due(bot, timer)
+                    await self.until(lambda: timer['failures'] == number + 1)
+                    self.assertGreater(timer['next'], time.time() + 3000)  # Never in a tight loop
+                await self.until(lambda: sum('Timer paused' in text for text in self.discord.texts(channel)) == before + 1)
+                self.assertTrue(timer['paused'])
+                self.assertFalse(self.find(channel, 'Timer paused')['flags'] & module.SILENT)
+        self.assertIn('The image is missing', self.find(channel, 'Timer paused')['content'])
+        # A message that the assistant refuses is a failed run, too.
+        timer.pop('paused')
+        timer['failures'] = 0
+        with mock.patch.object(conversation.ClaudeDriver, 'deliver', side_effect=module.RpcRefused('No')):
             for number in range(3):
-                self.assertFalse(timer.get('paused'))
+                await self.quiet(bot, channel)
                 await self.due(bot, timer)
                 await self.until(lambda: timer['failures'] == number + 1)
-        await self.until(lambda: self.find(channel, 'Timer paused'))
         self.assertTrue(timer['paused'])
-        self.assertFalse(self.find(channel, 'Timer paused')['flags'] & module.SILENT)
-        self.assertEqual(sum('Timer paused' in text for text in self.discord.texts(channel)), 1)
+
+    async def test_never_answers_a_question(self):
+        """A question can appear while Discord still posts the text of the timer."""
+        bot, channel = await self.start()
+        timer, _ = await self.add(bot, channel)
+        post, held = bot.post, asyncio.Event()
+
+        async def slow(where, content, **options):
+            if 'Timer' in str(options.get('embeds')):
+                await held.wait()
+            return await post(where, content, **options)
+        bot.post = slow
+        await self.due(bot, timer)
+        await self.until(lambda: any(entry.get('timer') for entry in bot.talks[channel].pending.values()))
+        await bot.talks[channel].driver.prompt('question')  # For example after a background task
+        await self.until(lambda: self.find(channel, 'Tea or coffee?'))
+        held.set()
+        await self.until(lambda: self.find(channel, 'Left out'))
+        self.assertTrue(bot.open_question(channel))
+        self.assertEqual((self.sent(), timer['skipped'][0]), (0, 'the assistant was busy'))
+        self.discord.write(channel, 'Tea')
+        await self.until(lambda: 'You chose Tea.' in self.discord.texts(channel))
+
+    async def test_changes_during_the_start(self):
+        bot, channel = await self.start()
+        talk = bot.talks[channel]
+        for change in ('delete', 'pause', 'offline', 'held'):
+            with self.subTest(change):
+                timer, _ = await self.add(bot, channel)
+                before = self.sent()
+                if change in ('delete', 'pause'):
+                    async def ensure():
+                        self.discord.press(channel, f'timer:{change}:' + timer['id'])
+                        await self.until(lambda: timer.get('paused') or timer not in next(iter(bot.store.state['timers'].values())))
+                    with mock.patch.object(talk, 'ensure', ensure):
+                        await self.due(bot, timer)
+                elif change == 'offline':
+                    with mock.patch.object(bot.gateway, 'connected', False):
+                        await self.due(bot, timer)
+                    self.assertLess(timer['next'], time.time())  # It runs once Discord is back.
+                    await self.look(bot)
+                    await self.until(lambda: self.sent() == before + 1)
+                else:  # A message that only waits for the owner blocks nothing.
+                    talk.pending['5'] = dict(content='old', attachments=[], at=time.time(), state='held')
+                    await self.due(bot, timer)
+                    await self.until(lambda: self.sent() == before + 1)
+                    talk.pending.pop('5')
+                await self.quiet(bot, channel)
+                self.assertEqual(self.sent(), before + (change in ('offline', 'held')))
+                bot.store.state['timers'].clear()
+
+    async def test_archived_and_damaged(self):
+        bot, channel = await self.start()
+        timer, _ = await self.add(bot, channel, words=f'use {SECRET}')
+        key = next(iter(bot.store.state['timers']))
+        call = self.discord.interact(2, dict(name='timer'), channel)
+        await self.until(lambda: self.answer(call))
+        self.assertNotIn(SECRET, str(self.answer(call)))
+        await self.until(lambda: bot.gateway.connected and not bot.occupied(channel))
+        self.discord.interact(2, dict(name='archive'), channel)
+        await self.until(lambda: channel not in bot.store.state['channels'], 20)
+        self.assertEqual(bot.store.state['timers'][key], [timer])
+        for damaged in (dict(timer, next='soon'), dict(timer, every=0), dict(timer, every=None), 'x', dict(id='1', text='x', next=1, at=[25, 0], days=[1])):
+            bot.store.state['timers'][key].append(damaged)
+        bot.store.state['timers']['claude:broken'] = 5
+        await self.end(bot)
+        bot = await self.begin()
+        self.assertEqual(bot.store.state['timers'], {key: [timer]})
+        # The clock was set back after a wrong date.
+        timer, = bot.store.state['timers'][key]
+        timer['next'] = time.time() + 90 * 86400
+        self.assertFalse(clock.due(timer, time.time()))
+        self.assertLess(timer['next'], time.time() + 3601)
+
+    async def test_news_after_a_slow_end(self):
+        """The end of a turn can come some seconds after its last words."""
+        bot, channel = await self.start()
+        timer, _ = await self.add(bot, channel, words='later nothing', notify='news')
+        await self.due(bot, timer)
+        await self.until(lambda: 'NOTHING NEW' in self.discord.texts(channel), 12)
+        await self.quiet(bot, channel)
+        self.assertFalse(self.find(channel, 'Finished'))
+        self.assertTrue(self.find(channel, 'NOTHING NEW')['flags'] & module.SILENT)
 
     async def test_controls(self):
         bot, channel = await self.start()
@@ -6674,10 +6772,12 @@ class Timers(Case):
         for words, meaning, due in (
                 ('30m', 'every 30 minutes', '29 07:30'), ('every hour', 'every hour', '29 08:00'), ('2 days', 'every 2 days', '31 07:00'),
                 ('8:00', 'every day at 8:00', '29 08:00'), ('7:00', 'every day at 7:00', '30 07:00'), ('Weekdays 8:30', 'on weekdays at 8:30', '29 08:30'),
-                ('mon, thu 6 pm', 'Monday, Thursday at 18:00', '31 18:00'), ('every monday and friday at 9.15', 'Monday, Friday at 9:15', '01 09:15'),
+                ('mon, thu 6 pm', 'Monday, Thursday at 18:00', '31 18:00'), ('every weekend 9:00', 'Saturday, Sunday at 9:00', '02 09:00'), ('every monday and friday at 9.15', 'Monday, Friday at 9:15', '01 09:15'),
                 ('12 am', 'every day at 0:00', '30 00:00')):
             timer = clock.parse(words)
             self.assertEqual(clock.describe(timer), meaning)
+            self.assertEqual(clock.title(timer), meaning[0].upper() + meaning[1:])
+            self.assertTrue(clock.valid(dict(timer, id='1', text='x', next=now)))
             self.assertEqual(module.datetime.datetime.fromtimestamp(clock.following(timer, now)).strftime('%d %H:%M'), due, words)
         for words in ('', 'hour', '8', '25:00', '13 pm', 't 8:00', 'tomorrow 8:00', '9m', '99 days', '0h', 'mon-fri 8:00'):
             with self.assertRaises(ValueError, msg=words):
