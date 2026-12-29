@@ -112,7 +112,7 @@ class World:
         self.set(number, 'blocked', outcome, error=text, questions=count, question=dict(number=count, text=text))
 
     def interrupt(self, number, error='', **values):
-        self.set(number, 'needs-recovery', 'needs-recovery', **self.active(), **dict(dict(error=error) if error else {}, **values))
+        self.set(number, 'needs-recovery', 'needs-recovery', **{**self.active(), **(dict(error=error) if error else {}), **values})
 
     def done(self, number):
         self.set(number, 'completed', 'merged', github=dict(merge=dict(commit='c' * 40)))
@@ -151,7 +151,7 @@ class World:
                 self.processes[number] = []
                 return 0, json.dumps(dict(id=target, found=len(names), stopped=len(names), remaining=0, processes=[dict(name=name) for name in names])), ''
             return 0, json.dumps(dict(id=target, found=len(names), processes=[dict(name=name) for name in names])), ''
-        self.log.append((operation, number, *([given] if given else []), *(option for option in arguments if option in ('--stop-leftovers', '--supervised', '--continue'))))
+        self.log.append((operation, number, *([given] if given else []), *(option for option in arguments if option in ('--stop-leftovers', '--supervised', '--continue', '--abandon-native'))))
         refuse = self.refuse.get(operation)
         if isinstance(refuse, BaseException):
             raise refuse
@@ -777,6 +777,71 @@ class NoSilenceAndNoNoise(Case):
         self.assertEqual(self.did(), ['recover'])  # After there was space again
 
 
+class Boards(Case):
+    def test_problems_with_a_board_after_everything_is_done(self):
+        world = self.begin(1)
+        world.batch['board'] = dict(ref='me/4', title='Plan')
+        world.done(1)
+        world.live(False, 'finished')
+        self.look(1, 2)
+        self.assertEqual(len(self.texts('Everything on the board is done')), 1)
+        world.refuse['issues'] = 'Docker is not running'
+        self.look(10, 5)
+        self.assertEqual(self.texts('cannot look for new cards'), [])  # Once can pass.
+        self.look(10, 20)
+        text, = self.texts('cannot look for new cards')
+        self.assertIn('Docker is not running', text)
+        self.assertTrue(any(item['reminder'] for item in world.told))
+        world.refuse.clear()
+        self.look(10, 5)
+        self.assertEqual(self.queue.open('source'), [])
+        world.batch['board']['error'] = 'The project board me/4 is closed'
+        world.live(False)
+        self.look(10, 3)
+        self.assertEqual(len(self.texts('CX cannot use the project board. The project board me/4 is closed')), 1)
+
+    def test_a_look_at_the_board_is_no_news(self):
+        world = self.begin(1)
+        world.batch['board'] = dict(ref='me/4', title='Plan')
+        world.done(1)
+        world.live(False, 'finished')
+        self.look(1, 2)
+        for _ in range(4):  # The batch still looks when the supervisor does.
+            world.live(True, 'finished')
+            self.look()
+            world.live(False, 'finished')
+            self.look()
+        self.assertEqual(len(world.told), 1)
+
+    def test_a_cancelled_board_ends(self):
+        world = self.begin(1)
+        world.batch['board'] = dict(ref='me/4', title='Plan')
+        world.set(1, 'cancelled', 'cancelled')
+        world.live(False, 'cancelled')
+        self.look(20, 2)
+        self.assertEqual((world.log, self.record['active']), ([], False))
+        self.assertEqual(self.texts(), ['The queue has ended: 1 cancelled. #1: cancelled.'])
+
+    def test_a_parked_card_holds_up_nothing(self):
+        world = self.begin(1, 2)
+        world.batch['board'] = dict(ref='me/4', title='Plan')
+        world.pending(2, parked=True)
+        self.look()
+        self.assertEqual(self.states(), {1: 'working', 2: 'parked'})
+        world.done(1)
+        world.live(False, 'finished')
+        self.look(1, 20)
+        self.assertEqual((self.texts(), world.log), (['Everything on the board is done: 1 done, 1 parked on the board. CX keeps looking for new cards.'], []))
+
+    def test_an_added_issue_that_was_never_taken(self):
+        world = self.begin(1)
+        world.batch['refused'] = {'66': dict(reason='Issue exceeds 100 comments')}
+        world.done(1)
+        world.live(False, 'finished')
+        self.look()
+        self.assertEqual(self.texts('The queue has ended'), ['The queue has ended: 1 done. #66 was not taken: Issue exceeds 100 comments.'])
+
+
 class Alone(Case):
     """The owner said: work on this without my input."""
 
@@ -805,6 +870,37 @@ class Alone(Case):
         world.bot = True
         self.look(1, 2)
         self.assertEqual(len(self.texts('And now?')), 1)
+
+    def test_a_worker_without_a_proven_result(self):
+        spawned = lambda number: dict(active=dict(id=identity(number, 9), phase='implement', nativeSpawn=dict(phase='implement', child='x')))
+        for questions, escalation, expected in (('assistant', None, [('recover', 1, '--continue', '--abandon-native')]), ('owner', None, []),
+                                                ('assistant', dict(kind='usage-limit'), [('recover', 1, '--continue', '--abandon-native')]), ('owner', dict(kind='usage-limit'), [])):
+            with self.subTest(questions=questions, escalation=escalation):
+                file = self.data / 'policy.toml'
+                file.write_text(f'questions = "{questions}"\n')
+                world = self.begin(1, 2, policy=supervisor.read_policy(str(file)))
+                world.interrupt(1, 'x', **spawned(1), **(dict(escalation=escalation) if escalation else {}))
+                self.look(1, 40)
+                self.assertEqual([tuple(sorted(row, key=str)) for row in world.log], [tuple(sorted(row, key=str)) for row in expected])
+                if not expected:
+                    text, = self.texts()
+                    self.assertIn('--abandon-native', text)
+                    # The others end, and then nothing moves. The owner hears it again.
+                    world.done(2)
+                    world.live(True, 'waiting-limit')
+                    self.look(10, 20)
+                    self.assertTrue(any(item['reminder'] for item in world.told))
+        self.assertEqual(supervisor.read_policy(None, 'assistant')['abandon'], True)
+        file.write_text('questions = "owner"\n')  # The file has the last word.
+        self.assertEqual(supervisor.read_policy(str(file), 'assistant')['questions'], 'owner')
+
+    def test_an_account_that_never_recovers(self):
+        world = self.begin(1)
+        world.interrupt(1, 'limit', escalation=dict(kind='usage-limit'))
+        world.on['recover'] = lambda number: world.interrupt(number, 'limit', escalation=dict(kind='usage-limit'))
+        self.look(5, 12 * 60)  # 60 hours
+        self.assertEqual(len(self.texts('CX tries again at')), 1)
+        self.assertEqual(len(self.texts('still cannot go on, after')), 2)
 
     def test_the_owner_hears_why_an_assistant_did_not_decide(self):
         world = self.begin(34, policy=dict(questions='assistant'))
@@ -893,7 +989,7 @@ class Alone(Case):
         world.work(2)
         self.look(1, 5)
         self.assertEqual((len(self.texts('cannot use the project board')), len(self.texts('#66: Issue exceeds 100 comments'))), (1, 1))
-        self.assertEqual(self.report()['board'], dict(ref='me/4', title='Plan', error='The GitHub token cannot use project boards'))
+        self.assertEqual(self.report()['board'], dict(ref='me/4', title='Plan', error='The GitHub token cannot use project boards', taken=[], left={}))
         del world.batch['board']['error']
         world.live(True)
         self.look()
@@ -1050,6 +1146,18 @@ class Records(Case):
         self.assertEqual(calls[0][2:12], ('7', '--parallel', '--max', '2', '--supervised', '--board', 'me/4', '--board-status', 'Todo,Ready', '--account'))
         record = self.store.read(f'{BATCH}.json')
         self.assertEqual((record['settings'], record['account'], record['sequence']), (dict(CX_GH_TOKEN_FILE='/secrets/token'), 'work', 3))
+        self.assertEqual(record['incidents'], [])
+        # A session cannot start something in the name of the owner without a word to them.
+        self.store.write(f'{BATCH}.json', dict(record, active=False))
+        cx('supervise', '--board', 'me/4', '--project', str(self.data), '--decide', '--from-session', '--authorize', '--', '--approve-sensitive-path', 'deploy/app.yaml')
+        told, = self.store.read(f'{BATCH}.json')['incidents']
+        self.assertEqual(told['notice']['text'], f'A session of {os.path.basename(project)} has started a queue for the board me/4. An assistant decides ordinary questions. Approved in advance: deploy/app.yaml. '
+                                                 f'To end it: cx workflows supervise {BATCH[:8]} --stop')
+        # The same work is not started twice.
+        self.store.write(f'{BATCH}.json', dict(record, items={'40': dict(issue=40, state='working'), '41': dict(issue=41, state='done')}, board=dict(ref='me/4')))
+        for given, reason in ((('--board', 'me/4'), 'works on this board already'), (('40', '41'), 'has #40 already$')):
+            with self.assertRaisesRegex(supervisor.Problem, reason):
+                cx('supervise', *given, '--project', str(self.data), '--authorize')
         # Another project cannot see or change it.
         for arguments in (('supervision-status', BATCH, '--of-project', '/elsewhere'), ('supervision-events', BATCH, '--of-project', '/elsewhere'), ('supervise', BATCH, '--stop', '--project', '/elsewhere')):
             with self.assertRaisesRegex(supervisor.Problem, 'another project'):
@@ -1065,28 +1173,40 @@ class Records(Case):
         folder = self.data / 'environments' / 'demo' / 'workflows' / 'batches' / BATCH
         folder.mkdir(parents=True)
         self.store.write(f'{BATCH}.json', dict(id=BATCH, project='/p', kind='batch', active=False, settings=dict(CX_IMAGE='x')))
-        calls, alive = [], True
+        calls, alive, saved = [], True, 'running'
 
         def run(*arguments, given=None, timeout=None):
             calls.append(arguments[1])
             if arguments[0] == 'env':
                 return 0, f'Rule: path\nPath: {folder.parents[2]}\n', ''
-            return 0, json.dumps(dict(alive=alive)), ''
+            return 0, json.dumps(dict(alive=alive, saved=saved, issues=[dict(issue=40)])), ''
 
         def add(value):
-            with mock.patch.object(supervisor, 'runner', return_value=run) as made, mock.patch.object(supervisor, 'ensure'), contextlib.redirect_stdout(io.StringIO()):
+            with mock.patch.object(supervisor, 'runner', return_value=run) as made, mock.patch.object(supervisor, 'ensure'), contextlib.redirect_stdout(io.StringIO()) as output:
                 supervisor.main(['supervise', str(self.data), 'cx', BATCH[:8], '--add', value])
             self.assertEqual(made.call_args.args[1], dict(CX_IMAGE='x'))
-        add('#45,46')
+            return output.getvalue()
+        self.assertEqual(add('#45,46,40'), f'The queue {BATCH[:8]} takes #45, #46 within a minute. It has #40 already.\n')
         file, = folder.iterdir()
         self.assertRegex(file.name, '^add-[a-f0-9-]{36}\\.json$')
-        self.assertEqual((json.loads(file.read_text()), file.stat().st_mode & 0o777, calls), (dict(issues=[45, 46]), 0o600, ['which', 'list']))
+        self.assertEqual((json.loads(file.read_text()), file.stat().st_mode & 0o777, calls), (dict(issues=[45, 46]), 0o600, ['list', 'which']))
         self.assertTrue(self.store.read(f'{BATCH}.json')['active'])
         alive = False
         add('47')
-        self.assertEqual(calls[2:], ['which', 'list', 'issues'])
-        with self.assertRaisesRegex(supervisor.Problem, 'Use --add'):
-            add('x')
+        self.assertEqual(calls[2:], ['list', 'which', 'issues'])
+        for value, reason in (('x', 'Use --add'), ('40', 'has #40 already')):
+            with self.assertRaisesRegex(supervisor.Problem, reason):
+                add(value)
+        saved = 'cancelled'
+        with self.assertRaisesRegex(supervisor.Problem, 'was cancelled'):
+            add('48')
+        # The scheduler learns that nobody looks after it any more. Otherwise it would wait for ever at a usage limit.
+        for file in folder.iterdir():
+            file.unlink()
+        with mock.patch.object(supervisor, 'runner', return_value=run), contextlib.redirect_stdout(io.StringIO()):
+            supervisor.main(['supervise', str(self.data), 'cx', BATCH[:8], '--stop'])
+        file, = folder.iterdir()
+        self.assertEqual((json.loads(file.read_text()), self.store.read(f'{BATCH}.json')['active']), (dict(supervised=False), False))
 
     def test_settings_of_the_queue_and_not_of_the_starter(self):
         fake = self.data / 'cx'
@@ -1098,9 +1218,9 @@ class Records(Case):
 
     def test_a_thinker_reads_and_never_blocks(self):
         fake = self.data / 'cx'
-        fake.write_text(f'#!/bin/sh\necho "$@" > "{self.data}/how"\ncat\n')
+        fake.write_text(f'#!/bin/sh\necho "$@" > "{self.data}/how"\nsleep .3\ncat\n')
         fake.chmod(0o755)
-        for cli, option in (('codex', '--sandbox read-only'), ('claude', '--permission-mode dontAsk')):
+        for cli, option in (('codex', '--sandbox read-only'), ('claude', '--restricted --strict-mcp-config --permission-mode dontAsk --tools=Read,Grep,Glob')):
             think = supervisor.Thinker(str(fake))
             record = dict(cli=cli, account='work', project='/project')
             self.assertEqual(think(record, 'k', 'Tabs?')['state'], 'asking')

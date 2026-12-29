@@ -391,7 +391,8 @@ async function discoverJobs(workflows, branch, backend, root) {
   return {jobs,uncertainties};
 }
 
-async function discoverIssue(args, batch = false, inherited, previous) {
+// `cache` is shared by the issues of one start. What GitHub says about the repository is read once for all of them.
+async function discoverIssue(args, batch = false, inherited, previous, cache) {
   const invocation = parseIssue(args);
   if (inherited) {
     const original = parseIssue([String(invocation.issue), ...inherited]);
@@ -411,7 +412,14 @@ async function discoverIssue(args, batch = false, inherited, previous) {
   const {repository, url, options} = githubTransport(args => git(...args), undefined, true);
   if (repo && repo.toLowerCase() !== repository.toLowerCase())
     throw Error('Issue target must match the GitHub origin and push URL');
-  const backend = createBackend({execute: argv => run(project, argv)});
+  const ask = argv => {
+    const key = cache && !argv.some(arg => /\/(?:issues|pulls|git)\b/.test(arg)) && JSON.stringify(argv);
+    if (key && cache.has(key)) return cache.get(key);
+    const result = run(project, argv);
+    if (key && result.code === 0) cache.set(key, result);
+    return result;
+  };
+  const backend = createBackend({execute: ask});
   const root = '/repos/' + repository;
   const baseBranch = (await backend.api('GET', root)).default_branch;
   if (!/^[\w][\w./-]*$/.test(baseBranch) || baseBranch.includes('..')) throw Error('Invalid default branch');
@@ -603,8 +611,9 @@ function changeText(text) {
     .replace(/`?[\w./-]+`?\s+(?:is|remains?|stays?)\s+unchanged\b/g, '');
 }
 
-// `existing` are the rows of a running batch. Only the new rows are returned.
-function dispatchPlan(items, ignoreOverlap = false, exclusive = [], existing = []) {
+// `existing` are the rows of a running batch. Only the new rows are returned. With `refuse`,
+// issues that depend on each other are left out instead of stopping all of them.
+function dispatchPlan(items, ignoreOverlap = false, exclusive = [], existing = [], refuse) {
   const {base, invocation: {project}, plan: {github: {repository}}} = items[0];
   const scan = run(project, ['git', 'ls-tree', '-r', '--name-only', base]);
   if (scan.code) throw Error('Cannot scan repository paths');
@@ -633,14 +642,19 @@ function dispatchPlan(items, ignoreOverlap = false, exclusive = [], existing = [
       else if (name.includes('/') || /\w\.\w/.test(name)) paths.add(name);
     }
     files.set(issue, paths);
-    return {issue, dependencies: [...deps].filter(n => issues.has(n)), stopAt: plan.stopAt,
+    const missing = [...deps].filter(n => !issues.has(n)).slice(0,50);
+    return {issue, dependencies: [...deps].filter(n => issues.has(n)), ...(missing.length && {missing}), stopAt: plan.stopAt,
       workflowId: null, outcome: 'pending'};
   });
   const ended = row => !['pending','running','needs-recovery','interrupted','announcing'].includes(row.outcome);
   const order = [...existing];
   while (pending.length) {
     const index = pending.findIndex(row => row.dependencies.every(n => order.some(r => r.issue === n)));
-    if (index < 0) throw Error('Circular issue dependencies');
+    if (index < 0) {
+      if (!refuse) throw Error('Circular issue dependencies');
+      for (const row of pending) refuse(row.issue, 'It waits for an issue that waits for it: ' + row.dependencies.map(n => '#' + n).join(', '));
+      break;
+    }
     const [row] = pending.splice(index, 1);
     const paths = files.get(row.issue);
     row.overlaps = [];
@@ -660,6 +674,12 @@ function dispatchPlan(items, ignoreOverlap = false, exclusive = [], existing = [
     row.paths = [...paths].slice(0,200);
     order.push(row);
   }
+  // An issue that waits in the queue can depend on one that joins only now.
+  const waitsFor = (from, to, seen = new Set()) => from === to || !seen.has(from) && !!seen.add(from) &&
+    !!order.find(row => row.issue === from)?.dependencies.some(n => waitsFor(n, to, seen));
+  for (const row of existing) if (row.outcome === 'pending' && !row.workflowId) for (const number of row.missing || [])
+    if (order.slice(existing.length).some(other => other.issue === number) && !row.dependencies.includes(number) && !waitsFor(number, row.issue))
+      row.dependencies.push(number);
   return order.slice(existing.length);
 }
 
@@ -689,7 +709,7 @@ async function schedule(batch, {limit = batch.max, save, launch, stopping, overl
       // Whoever comes first runs. An answered issue can come back while the other one works.
       const heavy = row => batch.exclusive?.includes(row.issue) &&
         [...active.keys()].some(other => batch.exclusive.includes(other.issue));
-      const eligible = row => !row.dependencies.some(waiting) && !row.overlaps.some(waiting) && !heavy(row);
+      const eligible = row => !row.parked && !row.dependencies.some(waiting) && !row.overlaps.some(waiting) && !heavy(row);
       const ready = [...pending].find(row => row.workflowId && eligible(row)) || [...pending].find(eligible);
       if (ready && active.size < limit) {
         const unmet = ready.dependencies.filter(n => rows.get(n).outcome !== 'merged');

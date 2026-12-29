@@ -2763,7 +2763,8 @@ function refreshBatch(batch, resume = false, scheduling = false) {
 }
 
 function atUsageLimit(id) {
-  try { return read(id).escalation?.kind === 'usage-limit'; } catch { return false; }
+  // The limits of both CLIs are windows of at most five hours, or a week. After six hours, a new issue tests it.
+  try { const {kind, at} = read(id).escalation || {}; return kind === 'usage-limit' && Date.now() - Date.parse(at) < 6*3600000; } catch { return false; }
 }
 
 function persistBatch(batch) {
@@ -2851,7 +2852,7 @@ async function dispatchSequential(batch, saveBatch, stopping, more) {
   saveBatch(batch);
   // Each issue gets one turn. An earlier one gets another after its answer.
   const tried = new Set();
-  const open = row => row.outcome === 'pending' ||
+  const open = row => row.outcome === 'pending' && !row.parked ||
     (!tried.has(row) && ['running', 'needs-recovery', 'interrupted'].includes(row.outcome));
   for (let row; (row = batch.plan.find(open)) || await more?.();) {
     if (stopping()) return;
@@ -2881,42 +2882,85 @@ async function dispatchSequential(batch, saveBatch, stopping, more) {
 
 // Where new issues of a running batch come from: a project board, or a request of the
 // owner. Only the holder of the batch lock runs this, one step at a time.
-function batchSource(batch, dir, {backend, saveBatch, note, wake, execute:command = execute}) {
+function batchSource(batch, dir, {backend, saveBatch, note, wake, stopping = () => false, execute:command = execute, now = Date.now}) {
   const {repository} = batch.github;
   const gh = (argv, options) => command(['env','GH_PROMPT_DISABLED=1','GH_HOST=github.com',...argv],
     {...options, workflowId:undefined, cwd:batch.brief.repository});
-  let running = null, looked = 0, last = null;
+  let running = null, closed = false, next = 0, last = null, comment = 0;
+  const stop = () => closed || stopping();
   const known = number => batch.plan.some(row => row.issue === number);
+  // One unsuitable issue must not keep the others out. It is looked at again after an hour.
+  const refuse = (number, reason) => {
+    const known = batch.refused?.[number]?.reason;
+    (batch.refused ||= {})[number] = {reason, at:now()};
+    saveBatch(batch);
+    if (known !== reason) note('issue-refused', {issue:number, reason});
+  };
+  const due = number => !known(number) && !(batch.refused?.[number] && now() - batch.refused[number].at < 3600000);
+  // The comment only informs. A failure with one issue must not stop the board or the others.
   const announce = async () => {
+    let ready = 0;
     for (const row of batch.plan.filter(row => row.outcome === 'announcing')) {
-      await backend.postDispatchPlan(batch, row.issue, preset.batchComment(batch, row));
+      if (stop() || now() < comment) break;
+      try {
+        await backend.postDispatchPlan(batch, row.issue, preset.batchComment(batch, row));
+        delete row.error;
+      } catch (error) {
+        const reason = redact(error.message).slice(0,240);
+        note('announcement-failed', {issue:row.issue, reason});
+        if (batch.github.intent) {
+          // GitHub may have it. Nothing else can be written before that is known, so ask again later.
+          row.error = 'GitHub has not confirmed a comment yet: ' + reason;
+          row.tries = (row.tries || 0) + 1;
+          comment = now() + Math.min(5000 * 2 ** row.tries, 300000);
+          saveBatch(batch);
+          break;
+        }
+        // Refused for good. If something is wrong with the issue, its start says so.
+      }
+      delete row.tries;
       row.outcome = 'pending';
       saveBatch(batch);
+      ready++;
     }
+    return ready;
   };
   const add = async numbers => {
-    const items = [];
-    for (const number of numbers) {
-      if (known(number)) continue;
-      if (batch.plan.length + items.length >= 500) { note('queue-full', {issue:number}); break; }
-      try { items.push(await preset.discoverIssue([String(number), ...batch.shared], true)); }
-      catch (error) {
-        // One unsuitable issue must not keep the others out. A changed issue is looked at again.
-        const reason = redact(error.message).slice(0,240);
-        if (batch.refused?.[number]?.reason !== reason) note('issue-refused', {issue:number, reason});
-        (batch.refused ||= {})[number] = {reason, at:Date.now()};
-      }
+    const items = [], cache = new Map();
+    for (const number of numbers.filter(due)) {
+      if (stop()) return 0;
+      if (batch.plan.length + items.length >= 500) { refuse(number, 'The queue is full. It takes 500 issues'); continue; }
+      try { items.push(await preset.discoverIssue([String(number), ...batch.shared], true, undefined, undefined, cache)); }
+      catch (error) { refuse(number, redact(error.message).slice(0,240)); }
+      await new Promise(resolve => setImmediate(resolve));
     }
-    if (!items.length) return 0;
-    const rows = preset.dispatchPlan(items, batch.ignoreOverlap, batch.exclusive, batch.plan);
-    for (const row of rows) { row.outcome = 'announcing'; delete batch.refused?.[row.issue]; }
+    if (!items.length || stop()) return 0;
+    const rows = preset.dispatchPlan(items, batch.ignoreOverlap, batch.exclusive, batch.plan, refuse);
+    if (!rows.length) return 0;
+    for (const row of rows) {
+      row.outcome = 'announcing';
+      if (batch.asked?.includes(row.issue)) row.asked = true;
+      delete batch.refused?.[row.issue];
+    }
     batch.plan.push(...rows);
     saveBatch(batch);
     note('issues-added', {issues:rows.map(row => row.issue)});
-    await announce();
-    return rows.length;
+    return announce();
   };
-  const requests = () => fs.readdirSync(dir).filter(name => /^add-[a-f0-9-]{36}\.json$/.test(name));
+  // Requests of the owner. The numbers stay in the batch until each issue has joined.
+  const requests = () => {
+    for (const name of fs.readdirSync(dir).filter(name => /^add-[a-f0-9-]{36}\.json$/.test(name))) {
+      const file = path.join(dir,name);
+      let request = {};
+      try { request = JSON.parse(fs.readFileSync(file,'utf8')); } catch { note('request-unreadable', {name}); }
+      const numbers = (Array.isArray(request?.issues) ? request.issues : []).filter(number => Number.isSafeInteger(number) && number > 0).slice(0,100);
+      if (request?.supervised === false) delete batch.supervised;
+      for (const number of numbers) if (!known(number)) delete batch.refused?.[number];  // Asked again, so look at once.
+      batch.asked = [...new Set([...(batch.asked || []), ...numbers])].filter(number => !known(number)).slice(-500);
+      saveBatch(batch);
+      fs.unlinkSync(file);
+    }
+  };
   const stages = () => {
     const found = new Map();
     for (const row of batch.plan) {
@@ -2928,48 +2972,84 @@ function batchSource(batch, dir, {backend, saveBatch, note, wake, execute:comman
     }
     return found;
   };
-  const step = async full => {
-    let added = 0;
-    await announce();
-    for (const name of requests()) {
-      const file = path.join(dir,name), request = JSON.parse(fs.readFileSync(file,'utf8'));
-      added += await add((request.issues || []).filter(number => Number.isSafeInteger(number) && number > 0).slice(0,100));
-      fs.unlinkSync(file);
-    }
-    if (batch.board) {
-      const stage = stages(), mark = boards.stageDigest(stage);
-      if (full || mark !== last || Date.now() - looked > 300000) try {
-        const board = await boards.readBoard(gh, boards.parseBoard(batch.board.ref, repository), repository);
-        looked = Date.now();
-        const moved = await boards.moveCards(gh, board, stage);
-        if (moved.length) note('cards-moved', {cards:moved});
-        last = mark;
-        added += await add(boards.wanted(board, batch.board.columns).filter(number => !known(number) &&
-          !(batch.refused?.[number] && Date.now() - batch.refused[number].at < 3600000)));
-        if (batch.board.error || batch.board.title !== board.title) {
-          batch.board.title = board.title;
-          delete batch.board.error;
-          saveBatch(batch);
-        }
-      } catch (error) {
-        // The work goes on without the board. The supervisor tells the owner.
-        looked = Date.now();
-        const reason = redact(error.message).slice(0,240);
-        if (batch.board.error !== reason) { batch.board.error = reason; saveBatch(batch); note('board-error', {reason}); }
+  // The owner can move cards too. A waiting issue can be parked, and finished work is not done twice.
+  const follow = board => {
+    let freed = 0;
+    for (const row of batch.plan) {
+      const card = board.cards.get(row.issue);
+      if (row.outcome === 'pending' && !row.workflowId) {
+        // What the owner asked for by number is only parked if they move its card afterwards.
+        if (card && row.asked && row.column === undefined) { row.column = card.column; saveBatch(batch); }
+        const parked = !!card && !boards.eligible(card, batch.board.columns) && !(row.asked && card.open && card.column === row.column);
+        if (parked === !!row.parked) continue;
+        if (parked) row.parked = true; else { delete row.parked; freed++; }
+        note(parked ? 'issue-parked' : 'issue-freed', {issue:row.issue, column:card?.column});
+        saveBatch(batch);
+      } else if (['merged','completed'].includes(row.outcome)) {
+        const again = card && batch.board.moved?.[row.issue] === 'done' && boards.eligible(card, batch.board.columns);
+        if (again) refuse(row.issue, 'It was finished already. Open a new issue for more work');
+        else if (batch.refused?.[row.issue]) { delete batch.refused[row.issue]; saveBatch(batch); }
       }
     }
+    return freed;
+  };
+  const look = async full => {
+    const stage = stages(), mark = boards.stageDigest(stage);
+    if (now() < next && (batch.board.failed || !full && mark === last)) return 0;
+    let added = 0, moving = false;
+    try {
+      const board = await boards.readBoard(gh, boards.parseBoard(batch.board.ref, repository), repository);
+      added += follow(board);
+      added += await add(boards.wanted(board, batch.board.columns));
+      moving = true;
+      // Each stage moves a card once. Afterwards it stays where the owner puts it.
+      const moved = batch.board.moved ||= {};
+      const changed = new Map([...stage].filter(([number, value]) => board.cards.has(number) && moved[number] !== value));
+      if (changed.size && !stop()) {
+        const cards = await boards.moveCards(gh, board, changed);
+        for (const [number, value] of changed) moved[number] = value;
+        if (cards.length) note('cards-moved', {cards});
+        saveBatch(batch);
+      }
+      last = mark;
+      next = now() + 300000;
+      if (batch.board.failed || batch.board.title !== board.title) {
+        batch.board.title = board.title;
+        delete batch.board.error;
+        delete batch.board.failed;
+        saveBatch(batch);
+      }
+    } catch (error) {
+      // The work goes on without the board. One failure can pass, and the owner hears about the second.
+      const reason = (moving ? 'CX cannot move cards. ' : '') + redact(error.message).slice(0,240);
+      batch.board.failed = (batch.board.failed || 0) + 1;
+      next = now() + (batch.board.failed > 1 ? 300000 : 60000);
+      if ((batch.board.failed > 1 || error.scope) && batch.board.error !== reason) { batch.board.error = reason; note('board-error', {reason}); }
+      saveBatch(batch);
+    }
+    return added;
+  };
+  const step = async full => {
+    let added = await announce();
+    requests();
+    if (batch.asked?.some(due)) added += await add(batch.asked);
+    if (batch.board && !stop()) added += await look(full);
     if (added) wake();
     return added > 0;
   };
   // Calls that overlap share the running step. The last look before the end is a new one.
-  return async (full = false) => {
+  const source = async (full = false) => {
     if (running) {
       if (!full) return false;
       await running.catch(() => {});
     }
+    if (stop()) return false;
     running = step(full);
     try { return await running; } finally { running = null; }
   };
+  // Before the lock is released. A later step would write over the next owner of the batch.
+  source.close = async () => { closed = true; await running?.catch(() => {}); };
+  return source;
 }
 
 // Display ancestry only. Delivery registration is independent of this ID.
@@ -3025,12 +3105,15 @@ async function issueBatch(args, restart) {
       const {repository} = githubTransport(args => git(project,args),undefined,true);
       const board = await boards.readBoard((argv, given) => execute(['env','GH_PROMPT_DISABLED=1','GH_HOST=github.com',...argv],
         {...given, workflowId:undefined, cwd:project}), boards.parseBoard(options.board.ref,repository), repository);
-      options.board.title = board.title;
+      Object.assign(options.board, {title:board.title}, boards.overview(board,options.board.columns));
       options.issues = [...options.issues, ...boards.wanted(board,options.board.columns).filter(n => !listed.has(n))].slice(0,100);
-      if (!options.issues.length) throw Error('The board '+JSON.stringify(board.title)+' has no open issue of '+repository+' to work on');
+      if (!options.issues.length) throw Error('The board '+JSON.stringify(board.title)+' has no open issue of '+repository+' to work on. '+
+        (Object.keys(options.board.left).length ? 'Open cards are in '+Object.entries(options.board.left).map(([name,numbers]) => name+' ('+numbers.length+')').join(', ')+'. Use --board-status to take them' : 'Its columns have no open cards'));
     }
-    for (const n of options.issues) {
-      try { items.push(await preset.discoverIssue([String(n), ...options.shared], true)); }
+    const cache = new Map();
+    for (const [index, n] of options.issues.entries()) {
+      console.error('Reading issue '+(index+1)+' of '+options.issues.length);
+      try { items.push(await preset.discoverIssue([String(n), ...options.shared], true, undefined, undefined, cache)); }
       catch (error) {
         if (listed.has(n)) throw error;
         (options.refused ||= {})[n] = {reason:redact(error.message).slice(0,240), at:Date.now()};
@@ -3043,9 +3126,12 @@ async function issueBatch(args, restart) {
     options.shared = options.shared.filter(arg => !arg.startsWith('--project='));
     options.shared.push('--project=' + fs.realpathSync(invocation.project));
     options.max = options.parallel ? options.max ?? plan.maxParallel ?? 2 : 1;
+    const rows = preset.dispatchPlan(items, options.ignoreOverlap, options.exclusive, [], options.board && ((number, reason) => { (options.refused ||= {})[number] = {reason, at:Date.now()}; }));
+    if (!rows.length) throw Error('The issues of the board wait for each other');
+    if (options.board) for (const row of rows) if (listed.has(row.issue)) row.asked = true;
     batch = {...options, id: randomUUID(), revision: 1, authorizedAt: new Date().toISOString(),
       identity: captureIdentity(plan.platform), brief: {platform: plan.platform, repository: fs.realpathSync(invocation.project)},
-      startingSession: startingSession(plan.platform), base, plan: preset.dispatchPlan(items, options.ignoreOverlap, options.exclusive), status: 'posting',
+      startingSession: startingSession(plan.platform), base, plan: rows, status: 'posting',
       github: {repository: plan.github.repository, intent: null, writes: []}};
   }
   const id = batch?.id || args[1];
@@ -3072,6 +3158,7 @@ async function issueBatch(args, restart) {
     }
     batch.service = process.env.CX_BATCH_SERVICE;
     if (supervised) batch.supervised = true;
+    else if (args[0] === '--resume' && !answeredOnly && !restart) delete batch.supervised;
     const relative = path.relative(batch.brief.repository, fs.realpathSync(root()));
     if (!relative || !relative.startsWith('../')) throw Error('Workflow storage must be outside the project');
     const saveBatch = persistBatch;
@@ -3173,23 +3260,30 @@ async function issueBatch(args, restart) {
       saveBatch(batch);
     }
     let wake = () => {};
-    const source = batchSource(batch, dir, {backend, saveBatch, wake:() => wake(), note:(kind, data) => fs.appendFileSync(path.join(dir,'events.jsonl'),
+    let stopping = false;
+    const cancelled = () => stopping || fs.existsSync(cancellation);
+    const source = batchSource(batch, dir, {backend, saveBatch, stopping:cancelled, wake:() => wake(), note:(kind, data) => fs.appendFileSync(path.join(dir,'events.jsonl'),
       JSON.stringify({at:new Date().toISOString(), kind, ...data})+'\n', {mode:0o600})});
-    if (batch.status === 'finished' && !batch.dryRun && await source(true)) {
+    if (batch.status === 'finished' && !batch.dryRun && (await source(true) || batch.plan.some(row => row.outcome === 'announcing' || row.outcome === 'pending' && !row.parked))) {
       delete batch.finished;
       batch.status = 'running';
       saveBatch(batch);
     }
     if (batch.status === 'posting') {
-      for (const row of batch.plan) await backend.postDispatchPlan(batch, row.issue, preset.batchComment(batch, row));
+      for (const row of batch.plan) {
+        try { await backend.postDispatchPlan(batch, row.issue, preset.batchComment(batch, row)); }
+        catch (error) {
+          // In a long queue, one issue that GitHub refuses must not stop the others. Its start gives the reason.
+          if (!batch.supervised || batch.github.intent) throw error;
+          console.error('Issue #'+row.issue+': '+redact(error.message));
+        }
+      }
       batch.status = 'planned';
       saveBatch(batch);
     }
     if (!batch.dryRun && !['finished','cancelled'].includes(batch.status)) {
       // The child runner handles shutdown itself. Stop the outer loop too.
-      let stopping = false;
       const interrupt = () => { stopping = true; };
-      const cancelled = () => stopping || fs.existsSync(cancellation);
       process.on('SIGTERM', interrupt);
       process.on('SIGINT', interrupt);
       const refresh = () => {
@@ -3200,7 +3294,13 @@ async function issueBatch(args, restart) {
       const controls = setInterval(refresh, 1000);
       const looks = setInterval(() => source().catch(error => console.error('Batch source: '+redact(error.message))), 5000);
       const limited = () => batch.plan.some(row => row.outcome === 'needs-recovery' && row.workflowId && atUsageLimit(row.workflowId));
-      const more = () => source(true);
+      const more = async () => {
+        if (await source(true)) return true;
+        // A comment that GitHub has not confirmed yet holds back its issue. Wait for it instead of ending.
+        if (cancelled() || !batch.plan.some(row => row.outcome === 'announcing')) return false;
+        await new Promise(resolve => setTimeout(resolve, 5000));
+        return true;
+      };
       try {
         if (batch.parallel) {
           const requestMerge = mergeScheduler(batch, cancelled);
@@ -3222,6 +3322,7 @@ async function issueBatch(args, restart) {
       finally {
         clearInterval(controls);
         clearInterval(looks);
+        await source.close();
         process.removeListener('SIGTERM', interrupt);
         process.removeListener('SIGINT', interrupt);
       }
@@ -3325,7 +3426,8 @@ async function main(args, dispatch, stoppedBatch) {
       policy = fs.readFileSync(given[at+1] === '-' ? 0 : given[at+1],'utf8');
       given.splice(at,2);
     }
-    // In a session, the owner asked for work without further input. An assistant decides ordinary questions.
+    // In a session, the owner asked for work without further input. An assistant decides ordinary questions,
+    // unless the policy says something else.
     if (owner >= 0) given.splice(given.indexOf('--ask-owner'),1);
     else if (op === 'supervise' && !given.some(arg => ['--stop','--add'].includes(arg))) given.unshift('--decide');
     process.stdout.write(await workflowSessions.supervision(op,given,policy));

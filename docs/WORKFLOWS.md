@@ -320,16 +320,21 @@ cx workflows supervise QUEUE --add 45,46             # more issues
 cx workflows supervise QUEUE --stop                  # only stop the supervision
 ```
 
-**A board.** CX takes the open issues of this repository in the order of the board, except
-from columns such as *Backlog* or *On hold*. New cards join within five minutes, or within
-half an hour if everything was done. CX moves its cards to the columns that your board has:
-*In Progress*, *In Review*, *Blocked* and *Done*, or similar names. `--board-status
-"Todo,Ready"` limits the columns. The GitHub token needs
-[access to projects](#github-token-permissions).
+**A board.** CX takes the open issues of this repository in the order of the board. It leaves
+alone what looks parked or taken: columns such as *Backlog*, *On hold*, *Blocked*, *In
+Progress* and *Done*. The start names the columns that it takes and the cards that it leaves.
+`--board-status "Todo,In Progress"` chooses the columns yourself, for example to go on with
+cards of an earlier script.
+
+New cards join within five minutes, or within half an hour if everything was done. CX moves
+its cards to the columns that your board has, such as *In Progress*, *In Review*, *Blocked*
+and *Done*. You can move them too: put a waiting card into *Backlog*, and CX leaves it until
+you take it out again. The GitHub token needs [access to projects](#github-token-permissions).
 
 **Who decides.** With `--decide`, and always when a session starts the queue without
 `--ask-owner`, an assistant answers the questions. It is a new conversation that can only
-read your project, with the account of the queue. With Claude, also
+read your project, with the account of the queue. A session that starts a queue also tells you
+so in Discord, with everything that it approved in advance. With Claude, also
 [let it run commands](#before-you-start) once. Otherwise tests that only an issue asks for become
 questions for you.
 
@@ -338,7 +343,7 @@ questions for you.
 | A question that one of your rules covers | Gives your answer once, then checks that the work goes on |
 | Another question | An assistant decides, or you do in Discord with the **Answer** button. The other issues go on |
 | The usage limit of your account | Starts nothing new, and tries again after 30 minutes, an hour and then every two hours |
-| An interrupted issue | Recovers it, if CX can prove that this is safe, and only once until the issue has finished new work. An expired login or anything uncertain goes to you with the reason and the command |
+| An interrupted issue | Recovers it, if CX can prove that this is safe, and only once until the issue has finished new work. If an assistant decides, this includes a worker that has ended without a proven result: its commits and files stay, and the review looks at them. An expired login or anything uncertain goes to you with the reason and the command |
 | A batch that ended although issues can go on, for example with the computer | Starts it again. Issues at their time limit stay paused |
 | Nothing moves any more | Names every reason in one message. The first reminder comes after an hour, later ones less and less often, down to one per day |
 | All issues only wait for a place, for example because one cannot start | Tells you after 15 minutes |

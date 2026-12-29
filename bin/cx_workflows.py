@@ -843,6 +843,8 @@ def workflow_summary(state, project, snapshot=None):
                 elapsedSeconds=elapsed_seconds(state.get('authorizedAt'), None if running else state.get('updated')),
                 lastCheck=last_check, progress=progress_mark(state), work=work_mark(state), revision=state.get('revision') if type(state.get('revision')) is int else None,
                 **{key: display_text(value, 64) if value else None for key, value in workflow_heads(state).items()},
+                **{name: value if isinstance(value, str) and re.fullmatch('[A-Za-z0-9][A-Za-z0-9._-]{0,63}', value) else None
+                   for name, value in (('cli', (state.get('identity') or {}).get('platform')), ('account', (state.get('identity') or {}).get('account')))},
                 pr=pr if type(pr) is int else None)
 
 

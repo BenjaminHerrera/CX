@@ -1463,14 +1463,18 @@ class RevisionHostTests(unittest.TestCase):
         with patch.object(host.subprocess, 'run', side_effect=run):
             self.assertEqual(ask('supervise', '--decide', '--board', 'https://github.com/users/me/projects/4', '#7', '--max-active', '2', '--authorize', '--', '--max-rounds', '20', policy='guidance = "x"'), dict(output='{"id":"x"}\n'))
             command, policy = calls.pop()
-            self.assertEqual(command[:12], ['workflows', 'supervise', '--decide', '--board', 'https://github.com/users/me/projects/4', '#7', '--max-active', '2', '--authorize', '--project', '/projects/my app', '--cli'])
-            self.assertEqual((command[12:15], command[-3:], policy), (['claude', '--account', 'smoke'], ['--', '--max-rounds', '20'], ('guidance = "x"', 0o600)))
+            self.assertEqual(command[:12], ['workflows', 'supervise', '--decide', '--board', 'https://github.com/users/me/projects/4', '#7', '--max-active', '2', '--authorize', '--project', '/projects/my app', '--from-session'])
+            self.assertEqual((command[13:16], command[-3:], policy), (['claude', '--account', 'smoke'], ['--', '--max-rounds', '20'], ('guidance = "x"', 0o600)))
             with self.assertRaisesRegex(ValueError, 'account of this session are unknown'):
                 host.supervision_request(arguments[:6], dict(op='supervise', arguments=['7', '--authorize']))
             ask('supervision-status', A, '--json')
             self.assertEqual(calls.pop()[0], ['workflows', 'supervision-status', A, '--json', '--of-project', '/projects/my app'])
             ask('supervise', A, '--stop')
-            self.assertEqual(calls.pop()[0], ['workflows', 'supervise', A, '--stop', '--project', '/projects/my app'])
+            self.assertEqual(calls.pop()[0], ['workflows', 'supervise', A, '--stop', '--project', '/projects/my app', '--from-session'])
+            # Workers read what strangers write in issues. They cannot start or stop a queue on the computer.
+            for changed, environment in ((arguments + ['image', '--cx-workflow-control'], {}), (arguments, dict(CX_HOST_BATCH_INSTANCE='a'*32))):
+                with patch.dict(os.environ, environment), self.assertRaisesRegex(ValueError, 'cannot authorize owner controls'):
+                    host.supervision_request(changed, dict(op='supervise', arguments=[A, '--stop']))
             # The session fixes the project and the account. Nothing else than a queue can be asked for.
             for given in (['7', '--project', '/other'], ['7', '--authorize', '--', '--project=/other'], ['7', '--', '--cli', 'claude'], ['7', '--', '--account=x'], ['7', '--policy', '/etc/passwd'], ['../x'], ['7', '--of-project', '/other'], ['--board']):
                 with self.subTest(given=given), self.assertRaises(ValueError):
@@ -1487,9 +1491,8 @@ class RevisionHostTests(unittest.TestCase):
 
     def test_the_socket_answers_a_session(self):
         with tempfile.TemporaryDirectory() as folder:
-            server = host.socketserver.UnixStreamServer(folder + '/s', host.Handler)
+            server = host.Server(folder + '/s', host.Handler)
             server.arguments = []
-            threading = __import__('threading')
             threading.Thread(target=server.serve_forever, daemon=True).start()
             try:
                 script = "const s=require(process.argv[1]);s.supervision('supervise',['7','--authorize'],'a = 1').then(x=>console.log('OK '+x),e=>console.log('NO '+e.message));"
@@ -1499,6 +1502,22 @@ class RevisionHostTests(unittest.TestCase):
                     self.assertEqual(session(), 'OK [["7", "--authorize"], "a = 1"]')
                 with patch.object(host, 'supervision_request', side_effect=ValueError('Give issue numbers')):
                     self.assertEqual(session(), 'NO Give issue numbers')
+                # While a long queue starts, others are answered, and the session can end.
+                slow, started = threading.Event(), threading.Event()
+                def answer(_, request):
+                    if request['policy'] is None:
+                        started.set()
+                        slow.wait(20)
+                    return dict(output='x')
+                with patch.object(host, 'supervision_request', side_effect=answer):
+                    first = socket.socket(socket.AF_UNIX)
+                    first.connect(folder + '/s')
+                    first.sendall(json.dumps(dict(op='supervise', arguments=['7'], policy=None)).encode() + b'\n')
+                    self.assertTrue(started.wait(10))
+                    self.assertEqual(session(), 'OK x')
+                    slow.set()
+                    self.assertEqual(json.loads(first.recv(100)), dict(output='x'))
+                    first.close()
             finally:
                 server.shutdown()
                 server.server_close()

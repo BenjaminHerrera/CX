@@ -3,8 +3,10 @@
 // Setting a card to the same column again changes nothing, so a lost reply is safe.
 const {createHash} = require('node:crypto');
 
-const SKIP = /^(?:backlog|ice ?box|later|someday|on hold|parked|ideas?|won.?t(?: do| fix)?|not planned|duplicate)$/i;
-const DONE = /^(?:done|completed?|closed|released|shipped|cancell?ed)$/i;
+// Names are compared as plain words: "📋 Backlog" is "backlog", and "Won't do" is "wont do".
+const plain = name => String(name || '').normalize('NFKC').replace(/['’]/g,'').replace(/[^\p{L}\p{N}]+/gu,' ').trim().toLowerCase();
+const SKIP = /\b(?:backlog|ice ?box|later|someday|on hold|parked|ideas?|wont|not planned|not now|duplicates?|triage|blocked|blocking|waiting|needs (?:input|info|information|decision|discussion))\b/;
+const DONE = /^(?:done|completed?|closed|released|shipped|cancell?ed|archived?)\b/;
 const COLUMNS = {
   working: ['in progress', 'doing', 'in development', 'working', 'active', 'started'],
   review: ['in review', 'review', 'reviewing', 'testing', 'in testing'],
@@ -60,16 +62,31 @@ async function readBoard(execute, {owner, number}, repository) {
   return {id:project.id, title:String(project.title || '').slice(0,200), field:project.field?.id || null, options:project.field?.options || [], cards};
 }
 
-// Open issues in the order of the board. Columns for ideas and for finished work are left alone.
+// Whether CX may take a card from this column. Ideas, parked, blocked and finished work are left
+// alone, and also what somebody seems to be working on. With `columns`, only these count.
+function allowed(column, columns) {
+  const name = plain(column);
+  if (columns) return columns.some(other => plain(other) === name);
+  return !name || !SKIP.test(name) && !DONE.test(name) && ![...COLUMNS.working, ...COLUMNS.review].includes(name);
+}
+const eligible = (card, columns) => card.open && !card.archived && allowed(card.column, columns);
+
+// Open issues in the order of the board.
 function wanted(board, columns) {
-  const only = columns?.map(name => name.toLowerCase());
-  return [...board.cards].filter(([, card]) => card.open && !card.archived &&
-    (only ? only.includes((card.column || '').toLowerCase()) : !card.column || !SKIP.test(card.column) && !DONE.test(card.column)))
-    .map(([number]) => number);
+  return [...board.cards].filter(([, card]) => eligible(card, columns)).map(([number]) => number);
+}
+
+// What CX takes and what it leaves, so that the owner can correct it at the start.
+function overview(board, columns) {
+  const left = {};
+  for (const [number, card] of board.cards)
+    if (card.open && !card.archived && !eligible(card, columns)) (left[String(card.column).slice(0,60)] ||= []).push(number);
+  return {taken:board.options.map(option => String(option.name).slice(0,60)).filter(name => allowed(name, columns)).slice(0,20),
+    left:Object.fromEntries(Object.entries(left).slice(0,20).map(([name, numbers]) => [name, numbers.slice(0,50)]))};
 }
 
 function columnFor(board, stage) {
-  const find = names => names.map(name => board.options.find(option => option.name.trim().toLowerCase() === name)).find(Boolean);
+  const find = names => names.map(name => board.options.find(option => plain(option.name) === name)).find(Boolean);
   return find(COLUMNS[stage]) || (stage === 'review' ? find(COLUMNS.working) : undefined);
 }
 
@@ -89,4 +106,4 @@ async function moveCards(execute, board, stages) {
 }
 
 const stageDigest = stages => createHash('sha256').update(JSON.stringify([...stages])).digest('hex').slice(0,16);
-module.exports = {parseBoard, readBoard, wanted, columnFor, moveCards, stageDigest};
+module.exports = {parseBoard, readBoard, eligible, wanted, overview, columnFor, moveCards, stageDigest};

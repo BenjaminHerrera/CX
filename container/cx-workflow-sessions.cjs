@@ -292,7 +292,7 @@ module.exports.supervision = function supervision(op, args, policy) {
   if(!address)throw Error('A session can only start a queue if CX started it on your computer. Use cx workflows '+op+' there');
   return new Promise((resolve,reject)=>{
     const socket=require('node:net').createConnection(address);let data='';
-    socket.setTimeout(920000,()=>socket.destroy(Error('No answer from the computer. Look at cx-workflow supervision-status before you try again')));
+    socket.setTimeout(1220000,()=>socket.destroy(Error('No answer from the computer. Look at cx-workflow supervision-status before you try again')));
     socket.on('connect',()=>socket.end(JSON.stringify({op,arguments:args,policy})+'\n'));
     socket.on('data',chunk=>{data+=chunk;if(data.length>4*1024*1024)socket.destroy(Error('The answer is too long'));});
     socket.on('error',reject);

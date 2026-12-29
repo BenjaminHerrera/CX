@@ -19,7 +19,7 @@ function github(cards, {columns = ['Backlog','Todo','In Progress','Blocking','In
   return {log, cards, execute: async (argv, {input}) => {
     assert.deepEqual(argv.slice(-5), ['gh','api','graphql','--input','-']);
     const {query, variables} = JSON.parse(input);
-    if (fail?.current) return {code:1, out:JSON.stringify({errors:[fail.current]})};
+    if (fail?.current && (!fail.moves || query.startsWith('mutation'))) return {code:1, out:JSON.stringify({errors:[fail.current]})};
     if (query.startsWith('mutation')) {
       const number = Number(variables.item.slice(2)), name = options.find(row => row.id === variables.option).name;
       log.push([number, name]);
@@ -49,8 +49,17 @@ async function main() {
     cards[300] = ['Todo'];
     const board = await boards.readBoard(github(cards).execute, {owner:'o', number:1}, 'O/R');
     assert.equal(board.cards.size, 157);
-    assert.deepEqual(boards.wanted(board), [3,8,9,300]);  // JSON orders these numbers. GitHub keeps the order of the board.
+    assert.deepEqual(boards.wanted(board), [8,9,300]);  // JSON orders these numbers. GitHub keeps the order of the board.
     assert.deepEqual(boards.wanted(board, ['backlog','todo']), [4,9,300]);
+    assert.deepEqual(boards.overview(board), {taken:['Todo'], left:{'In Progress':[3], Backlog:[4], Done:[5]}});
+  });
+  await test('names with symbols, and columns that somebody else works in', async () => {
+    const names = ['📋 Backlog','Product backlog','Icebox ❄','Blocked','Waiting for review','Needs decision','🏗 In progress','👀 In review','✅ Done','Triage','Not now','Won’t do','🔖 Ready','Todo','Next up'];
+    const hub = github(Object.fromEntries(names.map((name, index) => [index + 1, [name]])), {columns:names});
+    const board = await boards.readBoard(hub.execute, {owner:'o', number:1}, 'o/r');
+    assert.deepEqual(boards.wanted(board).map(number => names[number - 1]), ['🔖 Ready','Todo','Next up']);
+    assert.deepEqual(boards.wanted(board, ['ready','In Progress']).map(number => names[number - 1]), ['🏗 In progress','🔖 Ready']);
+    assert.deepEqual(['working','review','blocked','done'].map(stage => boards.columnFor(board, stage)?.name), ['🏗 In progress','👀 In review','Blocked','✅ Done']);
   });
   await test('cards move only when they have to, to the columns that the board has', async () => {
     const hub = github({1:['Todo'], 2:['In Progress'], 3:['Todo'], 4:['Todo'], 5:['Todo']});
@@ -77,14 +86,17 @@ async function main() {
     const hub = github(cards, options), posted = [], notes = [];
     const batch = {id:'b', parallel:true, max:2, shared:['--authorize'], brief:{repository:'/'}, github:{repository:'o/r'}, plan:[{issue:1, workflowId:null, outcome:'pending', dependencies:[], overlaps:[]}], board:{ref:'1'}};
     let woken = 0, saves = 0;
+    const clock = {now:1e12}, post = {fail:null};
     preset.discoverIssue = async ([number]) => { if (number === '66') throw Error('Issue exceeds 100 comments'); return {invocation:{issue:+number}}; };
-    preset.dispatchPlan = (items, _overlap, _exclusive, existing) => {
+    preset.dispatchPlan = (items, _overlap, _exclusive, existing, refuse) => {
       assert.equal(existing, batch.plan);
+      for (const item of items.filter(item => item.invocation.issue === 77)) refuse(77, 'It waits for an issue that waits for it: #78');
+      items = items.filter(item => item.invocation.issue !== 77);
       return items.map(item => ({issue:item.invocation.issue, workflowId:null, outcome:'pending', stopAt:'merge', dependencies:[], overlaps:[]}));
     };
     const source = batchSource(batch, dir, {saveBatch:() => saves++, wake:() => woken++, note:(kind, data) => notes.push([kind, data]),
-      backend:{postDispatchPlan:async (_, issue) => posted.push(issue)}, execute:hub.execute});
-    return {dir, hub, batch, posted, notes, source, count:() => ({woken, saves})};
+      backend:{postDispatchPlan:async (_, issue) => { if (post.fail) post.fail(issue); posted.push(issue); }}, execute:hub.execute, now:() => clock.now});
+    return {dir, hub, batch, posted, notes, source, clock, post, later:minutes => { clock.now += minutes * 60000; }, count:() => ({woken, saves})};
   };
   await test('new cards join a running batch once, and an unsuitable one does not stop the others', async () => {
     const {batch, posted, notes, source, count} = setup({1:['Todo'], 2:['Todo'], 66:['Todo'], 3:['Backlog']});
@@ -96,7 +108,7 @@ async function main() {
     assert.equal(notes.filter(([kind]) => kind === 'issue-refused').length, 1);
   });
   await test('cards follow the states of their issues', async () => {
-    const {batch, hub, source} = setup({1:['Todo'], 2:['In Progress'], 3:['In Progress']});
+    const {batch, hub, source, later} = setup({1:['Todo'], 2:['In Progress'], 3:['In Progress']});
     batch.plan = [{issue:1, workflowId:randomUUID(), outcome:'running', dependencies:[], overlaps:[]}, {issue:2, outcome:'blocked', dependencies:[], overlaps:[]}, {issue:3, outcome:'merged', dependencies:[], overlaps:[]}];
     const child = path.join(home, batch.plan[0].workflowId), put = status => fs.writeFileSync(path.join(child,'state.json'), JSON.stringify({status}));
     fs.mkdirSync(child, {mode:0o700});
@@ -108,17 +120,77 @@ async function main() {
     put('waiting');
     await source();
     assert.deepEqual(hub.log.slice(4), ['read',[1,'In review']]);
+    // The owner has the last word about a card. CX moves it again only when the state changes.
+    hub.cards[2][0] = 'Todo';
+    later(6);
+    await source();
+    assert.equal(hub.cards[2][0], 'Todo');
+    put('ready');
+    await source();
+    assert.deepEqual([hub.cards[1][0], hub.cards[2][0]], ['In Progress','Todo']);
+    // A finished issue that is put back is not done twice, and says why.
+    hub.cards[3][0] = 'Todo';
+    later(6);
+    await source();
+    assert.deepEqual([hub.cards[3][0], batch.refused[3].reason], ['Todo','It was finished already. Open a new issue for more work']);
+    hub.cards[3][1] = false;
+    later(6);
+    await source();
+    assert.equal(batch.refused[3], undefined);
+  });
+  await test('the owner parks a waiting issue on the board', async () => {
+    const {dir, batch, hub, source, later} = setup({1:['Backlog']});
+    assert.equal(await source(true), false);
+    assert.equal(batch.plan[0].parked, true);
+    const started = [];
+    await preset.schedule(batch, {stopping:() => false, save() {}, overloaded:() => false, wait:async () => assert.fail('waits'), more:() => source(true), launch:async row => started.push(row.issue)});
+    assert.deepEqual([started, batch.status], [[], 'finished']);
+    hub.cards[1][0] = 'Todo';
+    later(6);
+    assert.equal(await source(true), true);
+    assert.equal(batch.plan[0].parked, undefined);
+    // An issue that the owner named is taken from any column, until they park it.
+    hub.cards[2] = ['In Progress'];
+    fs.writeFileSync(path.join(dir, `add-${randomUUID()}.json`), JSON.stringify({issues:[2]}));
+    later(6);
+    assert.equal(await source(true), true);
+    later(6);
+    await source(true);
+    assert.deepEqual([batch.plan[1].issue, batch.plan[1].asked, batch.plan[1].parked], [2, true, undefined]);
+    hub.cards[2][0] = 'Backlog';
+    later(6);
+    await source(true);
+    assert.equal(batch.plan[1].parked, true);
   });
   await test('the work goes on without a board that fails', async () => {
-    const fail = {current:null}, {batch, notes, source} = setup({1:['Todo'], 2:['Todo']}, {fail});
+    const fail = {current:null}, {batch, notes, source, later, hub} = setup({1:['Todo'], 2:['Todo']}, {fail});
     fail.current = {message:'Something went wrong'};
     assert.equal(await source(true), false);
+    assert.equal(batch.board.error, undefined);  // It can pass.
+    // A board that fails is not asked at every tick of five seconds.
+    fail.current = null;
+    const before = hub.log.length;
+    for (let tick = 0; tick < 10; tick++) await source();
+    assert.equal(hub.log.length, before);
+    fail.current = {message:'Something went wrong'};
+    later(2);
     assert.equal(await source(true), false);
     assert.match(batch.board.error, /refused the board: Something went wrong/);
     assert.equal(notes.filter(([kind]) => kind === 'board-error').length, 1);
     fail.current = null;
+    later(6);
     assert.equal(await source(true), true);
-    assert.equal(batch.board.error, undefined);
+    assert.deepEqual([batch.board.error, batch.board.failed], [undefined, undefined]);
+  });
+  await test('a token that can read but not move cards still brings new issues', async () => {
+    const fail = {current:{type:'INSUFFICIENT_SCOPES', message:'scope'}, moves:true}, {batch, source, hub} = setup({1:['Todo'], 2:['Todo']}, {fail});
+    batch.plan[0].outcome = 'blocked';
+    assert.equal(await source(true), true);
+    assert.deepEqual(batch.plan.map(row => row.issue), [1,2]);
+    assert.match(batch.board.error, /^CX cannot move cards. The GitHub token cannot use project boards/);
+    const before = hub.log.length;
+    for (let tick = 0; tick < 10; tick++) await source();
+    assert.equal(hub.log.length, before);
   });
   await test('the owner adds issues, also after a stop between planning and posting', async () => {
     const {dir, batch, posted, source} = setup({});
@@ -127,10 +199,95 @@ async function main() {
     assert.equal(await source(), true);
     assert.deepEqual([batch.plan.map(row => row.issue), posted, fs.readdirSync(dir)], [[1,7,8],[7,8],[]]);
     batch.plan.push({issue:9, workflowId:null, outcome:'announcing', dependencies:[], overlaps:[]});
-    assert.equal(await source(), false);
+    assert.equal(await source(), true);  // It can start now, so the batch must go on.
     assert.deepEqual([posted.at(-1), batch.plan.at(-1).outcome], [9,'pending']);
   });
+  await test('one bad issue or comment holds back only itself', async () => {
+    const {dir, batch, posted, notes, source, post, later} = setup({1:['Todo'], 3:['Todo'], 77:['Todo'], 78:['Todo']});
+    const ask = value => fs.writeFileSync(path.join(dir, `add-${randomUUID()}.json`), JSON.stringify(value));
+    // Closed between reading and posting: its own start will say so.
+    post.fail = issue => { if (issue === 3) throw Error('Issue no longer open'); };
+    ask({issues:[9]});
+    ask('nonsense');
+    assert.equal(await source(true), true);
+    assert.deepEqual([batch.plan.map(row => [row.issue,row.outcome]), posted, batch.refused[77].reason], [[[1,'pending'],[9,'pending'],[3,'pending'],[78,'pending']], [9,78], 'It waits for an issue that waits for it: #78']);
+    assert.deepEqual(fs.readdirSync(dir), []);
+    // GitHub does not confirm: nothing else is written, and it is not asked at every tick.
+    let tries = 0;
+    post.fail = () => { tries++; batch.github.intent = {kind:'dispatch-plan'}; throw Error('outcome unknown'); };
+    ask({issues:[10,11]});
+    await source();
+    for (let tick = 0; tick < 10; tick++) await source();
+    assert.deepEqual([tries, batch.plan.slice(-2).map(row => [row.outcome, !!row.error])], [1, [['announcing',true],['announcing',false]]]);
+    batch.github.intent = post.fail = null;
+    later(1);
+    assert.equal(await source(), true);
+    assert.deepEqual(batch.plan.slice(-2).map(row => [row.outcome, row.error]), [['pending',undefined],['pending',undefined]]);
+    assert(notes.some(([kind]) => kind === 'announcement-failed'));
+  });
+  await test('an added issue is tried again, and nothing gets lost', async () => {
+    const {dir, batch, source, later} = setup({});
+    delete batch.board;
+    batch.supervised = true;
+    let works = false;
+    preset.discoverIssue = async ([number]) => { if (!works) throw Error('GitHub did not answer'); return {invocation:{issue:+number}}; };
+    fs.writeFileSync(path.join(dir, `add-${randomUUID()}.json`), JSON.stringify({issues:[5], supervised:false}));
+    assert.equal(await source(), false);
+    assert.deepEqual([batch.refused[5].reason, batch.asked, batch.supervised], ['GitHub did not answer', [5], undefined]);
+    works = true;
+    assert.equal(await source(), false);
+    later(61);
+    assert.equal(await source(), true);
+    assert.deepEqual([batch.plan.at(-1).issue, batch.refused[5]], [5, undefined]);
+    batch.plan.push(...Array.from({length:498}, (_, index) => ({issue:1000 + index, outcome:'merged', dependencies:[], overlaps:[]})));
+    fs.writeFileSync(path.join(dir, `add-${randomUUID()}.json`), JSON.stringify({issues:[6]}));
+    await source();
+    assert.match(batch.refused[6].reason, /queue is full/);
+  });
+  await test('no step goes on after the batch has ended', async () => {
+    const {batch, posted, source, post} = setup({1:['Todo'], 2:['Todo'], 3:['Todo']});
+    let release;
+    const slow = new Promise(resolve => { release = resolve; });
+    preset.discoverIssue = async ([number]) => { await slow; return {invocation:{issue:+number}}; };
+    const step = source(true), closing = source.close();
+    release();
+    await Promise.all([step, closing]);
+    assert.deepEqual([posted, batch.plan.length, await source(true)], [[], 1, false]);
+  });
   Object.assign(preset, real);
+  await test('dependencies on issues that join later, and circles', () => {
+    const project = fs.mkdtempSync(path.join(os.tmpdir(), 'plan-')), git = (...args) => require('node:child_process').execFileSync('git', ['-C', project, ...args], {encoding:'utf8'}).trim();
+    git('init','-q'); fs.writeFileSync(path.join(project,'a.js'), ''); git('add','.'); git('-c','user.name=t','-c','user.email=t@t','commit','-qm','x');
+    const item = (issue, body = '') => ({base:git('rev-parse','HEAD'), context:{title:'T', body, blockers:[]}, invocation:{project, issue}, plan:{stopAt:'merge', github:{repository:'o/r'}}});
+    const plan = preset.dispatchPlan([item(41,'Depends on #40'), item(42)]);
+    assert.deepEqual(plan.map(row => [row.issue, row.dependencies, row.missing]), [[41,[],[40]],[42,[],undefined]]);
+    plan.push(...preset.dispatchPlan([item(40)], false, [], plan));
+    assert.deepEqual(plan[0].dependencies, [40]);
+    // The other direction must not make both wait for ever.
+    const loop = preset.dispatchPlan([item(51,'Depends on #50')]);
+    const joined = preset.dispatchPlan([item(50,'Depends on #51')], false, [], loop);
+    assert.deepEqual([loop[0].dependencies, joined[0].dependencies], [[], [51]]);
+    const refused = [];
+    assert.deepEqual(preset.dispatchPlan([item(7,'Depends on #8'), item(8,'Depends on #7'), item(9)], false, [], [], number => refused.push(number)).map(row => row.issue), [9]);
+    assert.deepEqual(refused, [7,8]);
+    assert.throws(() => preset.dispatchPlan([item(7,'Depends on #8'), item(8,'Depends on #7')]), /Circular/);
+    fs.rmSync(project, {recursive:true});
+  });
+  await test('a queue announces more than 64 issues', async () => {
+    const {createBackend} = require('../container/cx-workflow-github.cjs');
+    const comments = [];
+    const request = async (method, url, body) => {
+      if (url === '/user') return {status:200, body:{id:7}};
+      if (method === 'POST') { comments.push({id:comments.length + 1, body:body.body, user:{id:7}, url}); return {status:201, body:comments.at(-1)}; }
+      return {status:200, body:/\/comments\?/.test(url) ? comments.filter(comment => url.startsWith(comment.url)) : {state:'open'}};
+    };
+    const plan = Array.from({length:70}, (_, index) => ({issue:index + 1, dependencies:[], overlaps:[], overlapFiles:[], stopAt:'merge', workflowId:null, outcome:'pending'}));
+    const state = {id:randomUUID(), revision:1, authorizedAt:'x', plan, parallel:true, max:2, status:'posting', github:{repository:'o/r', intent:null, writes:[]}};
+    const backend = createBackend({request, save() {}, journal() {}, redact:value => value});
+    for (const row of plan) await backend.postDispatchPlan(state, row.issue, preset.batchComment(state, row));
+    assert.equal(comments.length, 70);
+    assert.equal(state.github.writes.length, 70);
+  });
 
   await test('a queue waits at the usage limit and looks for new work before it ends', async () => {
     const row = issue => ({issue, dependencies:[], overlaps:[], outcome:'pending'});
