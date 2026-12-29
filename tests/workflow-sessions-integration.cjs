@@ -26,7 +26,7 @@ let input='';process.stdin.on('data',x=>input+=x);process.stdin.on('end',()=>{
  const text=input.includes('role coordinator.')?JSON.stringify({action:process.env.CX_HOOK_ACTION||'wait',head:process.env.CX_HOOK_HEAD,summary:'Bounded fixture decision',feedback:''}):'Fixture implementation';
  const done=()=>{if(cli==='codex')console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text}}));else console.log(JSON.stringify({session_id:id,result:text}));};
  if(cli==='codex')console.log(JSON.stringify({type:'thread.started',thread_id:id}));
- if(cli==='codex'&&process.env.CX_HOOK_OUTPUT_BYTES)console.log(JSON.stringify({type:'item.completed',item:{type:'command_execution',aggregated_output:'RAW_TOOL_TRANSCRIPT_MARKER'+ 'x'.repeat(Number(process.env.CX_HOOK_OUTPUT_BYTES))}}));
+ if(cli==='codex'&&process.env.CX_HOOK_OUTPUT_BYTES)for(let n=Number(process.env.CX_HOOK_OUTPUT_EVENTS||1);n>0;n--)console.log(JSON.stringify({type:'item.completed',item:{type:'command_execution',aggregated_output:'RAW_TOOL_TRANSCRIPT_MARKER'+ 'x'.repeat(Number(process.env.CX_HOOK_OUTPUT_BYTES))}}));
  if(process.env.CX_HOOK_STREAM){const timer=setInterval(()=>{if(fs.existsSync(process.env.CX_HOOK_GATE)){clearInterval(timer);done();}},10);}else done();
 });
 `;
@@ -329,16 +329,31 @@ await test('native structured tool output above 256 KiB succeeds without wire tr
  for(const artifact of [file(s),path.join(home,s.id,'events.jsonl'),path.join(projection,s.id+'.json'),path.join(projection,s.id+'.outbox.json')])assert(!fs.readFileSync(artifact,'utf8').includes('RAW_TOOL_TRANSCRIPT_MARKER'));
  assert.equal(claims('codex',s).length,0);
 });
-await test('native output above 2 MiB retains context, budget and ownership for explicit recovery',async()=>{
- const s=state();s.active=null;s.implemented=true;s.corrections=1;write(s);process.env.CX_HOOK_ACTION='approve';process.env.CX_HOOK_OUTPUT_BYTES=String(2*1024*1024+65536);
+await test('a long turn with far more than 2 MiB in many events finishes and keeps no wire transcript',async()=>{
+ const s=state();s.active=null;s.implemented=true;s.corrections=1;write(s);Object.assign(process.env,{CX_HOOK_ACTION:'approve',CX_HOOK_OUTPUT_BYTES:String(256*1024),CX_HOOK_OUTPUT_EVENTS:'96'});
+ let result;try{result=await runtime.run(s.id);}finally{for(const key of ['CX_HOOK_ACTION','CX_HOOK_OUTPUT_BYTES','CX_HOOK_OUTPUT_EVENTS'])delete process.env[key];}
+ assert.equal(result.status,'completed');assert.equal(result.corrections,1);assert.equal(result.decisions,'Bounded fixture decision');
+ for(const artifact of [file(s),path.join(home,s.id,'events.jsonl'),path.join(projection,s.id+'.json')])assert(!fs.readFileSync(artifact,'utf8').includes('RAW_TOOL_TRANSCRIPT_MARKER'));
+ assert.equal(claims('codex',s).length,0);
+});
+await test('one native event above 16 MiB retains context, budget and ownership for explicit recovery',async()=>{
+ const s=state();s.active=null;s.implemented=true;s.corrections=1;write(s);process.env.CX_HOOK_ACTION='approve';process.env.CX_HOOK_OUTPUT_BYTES=String(16*1024*1024);
  let result;try{result=await runtime.run(s.id);}finally{delete process.env.CX_HOOK_ACTION;delete process.env.CX_HOOK_OUTPUT_BYTES;}
- assert.equal(result.status,'needs-recovery');assert.match(result.error,/output limit reached \(2097152 bytes\)/);assert.equal(result.corrections,1);assert(result.coordinator);assert.equal(result.active.session,result.coordinator);assert.equal(claims('codex',s).length,1);assert.equal(starts('codex',s).length,0);
+ assert.equal(result.status,'needs-recovery');assert.match(result.error,/^One event of the assistant is larger than 16 MiB.*write long output to a file/);assert.equal(result.corrections,1);assert(result.coordinator);assert.equal(result.active.session,result.coordinator);assert.equal(claims('codex',s).length,1);assert.equal(starts('codex',s).length,0);
  assert.throws(()=>ownership.mutation(history('codex'),'codex',[result.coordinator]),/owned/);assert(!fs.readFileSync(file(s),'utf8').includes('RAW_TOOL_TRANSCRIPT_MARKER'));assert(!fs.existsSync(path.join(home,s.id,'consumer.lock')));
  const release=ownership.mutation(history('codex'),'codex',[randomUUID()]);try{await assert.rejects(runtime.main(['recover',s.id,'--reconciled']),/busy/);}finally{release();}
  assert.equal(JSON.parse(fs.readFileSync(file(s))).error,result.error);
  await runtime.main(['recover',s.id,'--reconciled']);const recovered=JSON.parse(fs.readFileSync(file(s)));assert.equal(recovered.coordinator,result.coordinator);assert.equal(recovered.corrections,1);assert.equal(recovered.status,'ready');assert.equal(recovered.error,null);
  const events=fs.readFileSync(path.join(home,s.id,'events.jsonl'),'utf8').trim().split('\n').map(JSON.parse);assert(events.some(event=>event.kind==='error'&&event.message===result.error));assert(events.some(event=>event.kind==='explicit-recovery'&&event.previousError===result.error));
  process.env.CX_HOOK_ACTION='approve';let completed;try{completed=await runtime.run(s.id);}finally{delete process.env.CX_HOOK_ACTION;}assert.equal(completed.status,'completed');assert.equal(completed.error,null);assert.equal(completed.coordinator,result.coordinator);assert.equal(completed.corrections,1);assert.equal(ownership.record(path.join(projection,s.id+'.json')).summary,'Bounded fixture decision');
+});
+await test('event reader keeps selected lines, whole characters and its bounds',async()=>{
+ const run=(code,options)=>runtime.execute([process.execPath,'-e',code],{timeout:20000,...options}),seen=[];
+ const kept=await run("const fs=require('fs'),b=Buffer.from('keep äöü🧪\\n\\ndrop one\\nkeep last');for(const c of b){fs.writeSync(1,Buffer.from([c]));}fs.writeSync(2,'e'.repeat(300*1024));",{onEvent:line=>{seen.push(line);return line.startsWith('keep');}});
+ assert.deepEqual(seen,['keep äöü🧪','drop one']);assert.equal(kept.out,'keep äöü🧪\nkeep last\n');
+ await assert.rejects(run("for(let n=0;n<300;n++)console.log('k'.repeat(1023))",{onEvent:()=>true}),/output limit reached \(262144 bytes\)/);
+ await assert.rejects(run("for(let n=0;n<17;n++)process.stdout.write('k'.repeat(1024*1024))",{onEvent:()=>true}),/One event of the assistant is larger than 16 MiB/);
+ await assert.rejects(run("console.log('x');setInterval(()=>{},1000)",{onEvent:()=>{throw Error('Invalid fixture event');}}),/Invalid fixture event/);
 });
 await test('ordinary executor keeps 256 KiB bound and refuses unbounded overrides',async()=>{
  await assert.rejects(runtime.execute([process.execPath,'-e',"process.stdout.write('x'.repeat(300*1024))"]),/output limit reached \(262144 bytes\)/);
