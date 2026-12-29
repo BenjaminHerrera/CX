@@ -798,8 +798,9 @@ commands as you do and holds no credentials.
 | `clean` | Stop [leftover processes](#leftover-processes) before the work goes on | `true` |
 | `remind` | Repeat notices that are still open | `true` |
 
-With `questions = "assistant"`, a new conversation gets the question. It can read the
-project, but not change it or run commands. With `conversation`, the bot puts the question there as a
+With `questions = "assistant"`, a new conversation gets the question. Its
+container has the project and the work read-only, no GitHub token and no connection to your
+computer. With `conversation`, the bot puts the question there as a
 message. The assistant ends its reply with a decision or hands the question to you, and CX
 applies the decision. If it does not decide within 30 minutes, or after five questions of
 one issue, you are asked. Questions about sensitive files and limits always go to you.

@@ -1218,9 +1218,9 @@ class Records(Case):
 
     def test_a_thinker_reads_and_never_blocks(self):
         fake = self.data / 'cx'
-        fake.write_text(f'#!/bin/sh\necho "$@" > "{self.data}/how"\nsleep .3\ncat\n')
+        fake.write_text(f'#!/bin/sh\necho "$CX_LOOK_ONLY $@" > "{self.data}/how"\nsleep .3\ncat\n')
         fake.chmod(0o755)
-        for cli, option in (('codex', '--sandbox read-only'), ('claude', '--restricted --strict-mcp-config --permission-mode dontAsk --tools=Read,Grep,Glob')):
+        for cli, option in (('codex', '-'), ('claude', '--restricted --strict-mcp-config --permission-mode dontAsk --tools=Read,Grep,Glob --settings=\S+/cx-env/workflows\S+ -')):
             think = supervisor.Thinker(str(fake))
             record = dict(cli=cli, account='work', project='/project')
             self.assertEqual(think(record, 'k', 'Tabs?')['state'], 'asking')
@@ -1228,7 +1228,7 @@ class Records(Case):
             while think(record, 'k', 'Tabs?')['state'] == 'asking' and time.time() < end:
                 time.sleep(.05)
             self.assertEqual(think(record, 'k', 'Tabs?'), dict(state='answered', text='Tabs?'))
-            self.assertRegex((self.data / 'how').read_text(), f'^--agent {cli} --account work /project exec {option}.* -$')
+            self.assertRegex((self.data / 'how').read_text(), f'^1 --agent {cli} --account work /project exec {option}$')
 
     def test_a_hanging_command_is_ended_with_its_children(self):
         fake = self.data / 'cx'
