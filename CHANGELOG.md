@@ -2,9 +2,14 @@
 
 # 📜 Changelog
 
-<a id="unreleased"></a>
+<a id="270"></a>
 
-## 🚧 Unreleased
+## 🔄 2.7.0 — 2026-12-29
+
+Tell a session once to work on your project board or a list of issues, and CX does it without
+you, also after the session ends. It notices when nothing moves and tells you what only you
+can decide. Assistants also send you files in Discord, and you can answer the questions of a
+workflow there.
 
 ### ✨ New
 
@@ -14,8 +19,8 @@
   handled where this is safe, and you are told what only you can decide. New cards join, and
   CX moves the cards. See [Keep a Queue Moving](docs/WORKFLOWS.md#keep-a-queue-moving).
 - **Batches take up to 100 issues,** and `--exclusive` keeps heavy ones apart.
-- **Assistants send you files in Discord,** such as plots, PDFs and logs. Ask for one. Files
-  with passwords, keys or tokens stay on your computer. See [Files](docs/DISCORD.md#files).
+- **Assistants send you files in Discord,** such as plots, PDFs and logs. Ask for one. CX holds
+  back a file in which it finds a password, key or token. See [Files](docs/DISCORD.md#files).
 - **Restarted sessions join Discord again by themselves,** also after a restart of the bot.
   Until now, this took a message in the channel.
 - **Answer the questions of a workflow in Discord.** The notification contains the whole
@@ -23,7 +28,6 @@
   a running batch. On your computer, use `cx workflows answer ID --text ANSWER --authorize`.
   An answer never approves sensitive files or raises a limit. See
   [Answer a Question](docs/WORKFLOWS.md#answer-a-question).
-
 - **`cx-watch --alert-after SECONDS`** reports a check that keeps failing. Heartbeats name
   the last success, and `--once --exit-code` returns the result of the command. See
   [Read the Output](docs/WATCH.md#read-the-output).
@@ -37,6 +41,8 @@
 
 - **An unchanged Codex configuration follows an update.** The installer replaces
   `config.toml` if it is still the one that CX shipped, and keeps yours if you changed it.
+- **A busy computer no longer stops a whole batch.** With `--parallel`, one issue always
+  works, and only further ones wait for a lower load.
 - **Limits show what is left,** not what is used. The ⚠️ appears with 25% or less left.
 - **Notices from before a revised brief say that they are outdated,** so that an assistant
   does not act on them.
@@ -51,6 +57,8 @@
   closes the issue itself after the merge. Tests that an issue asks for become acceptance
   criteria.
 - **A question before the plan can be answered** without changing the issue and starting over.
+- **Workers start on a busy computer.** A check at their start had only 5 to 8 seconds, and
+  the issue then stopped with a *Native dispatch* error.
 
 <a id="263"></a>
 
