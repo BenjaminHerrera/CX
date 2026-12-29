@@ -213,6 +213,10 @@ test('a command that keeps failing is visible in heartbeats, alerts and the exit
     assert.deepEqual(await alert(), []);
     age(1300);
     assert.deepEqual((await alert()).map(item => item.event), ['failing']);
+    // A failure that is much older than the limit is one report, too.
+    age(86400);
+    assert.deepEqual((await alert()).map(item => item.event), ['failing']);
+    assert.deepEqual(await alert(), []);
     fs.writeFileSync(good, '');
     const recovered = await alert();
     assert.deepEqual(recovered.map(item => item.event), ['recovered','changed']);
@@ -220,6 +224,11 @@ test('a command that keeps failing is visible in heartbeats, alerts and the exit
     const healthy = (await run([...args,'--heartbeat','1','--max-runtime','1.5'])).events[0];
     assert.deepEqual(Object.keys(healthy.data), ['lastSuccess']);
     assert.match(healthy.data.lastSuccess, /^20/);
+    // The end of a watch is no success of the command.
+    const matched = await run(['local','--cmd','echo done; exit 3','--until-match','done','--once','--exit-code','--json','--state',path.join(folder,'matched')]);
+    assert.deepEqual([matched.status, matched.events.at(-1).event], [3, 'end']);
+    const cut = await run(['local','--cmd','sleep 5','--max-runtime','0.5','--once','--exit-code','--json','--state',path.join(folder,'cut')]);
+    assert.equal(cut.status, 1);
     // A check that never finishes is a failure as well.
     const hung = await run(['local','--cmd','sleep 15','--cmd-timeout','1','--once','--exit-code','--json','--state',path.join(folder,'hung')]);
     assert.equal(hung.status, 1);

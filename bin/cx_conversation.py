@@ -1147,7 +1147,7 @@ SECRET = re.compile('|'.join((
     r'\bsk-[A-Za-z0-9_-]{20,}', r'\bxox[abeoprs]-[A-Za-z0-9-]{10,}', r'\b(?:AKIA|ASIA)[A-Z0-9]{16}\b', r'\bAIza[A-Za-z0-9_-]{30,}',
     r'\bhf_[A-Za-z0-9]{20,}\b', r'\bnpm_[A-Za-z0-9]{30,}\b',
     r'\b[MNO][A-Za-z0-9_-]{22,27}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}',
-    r'\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}')))
+    r'\beyJ[A-Za-z0-9_-]{10,2000}\.eyJ[A-Za-z0-9_-]{10,8000}\.[A-Za-z0-9_-]{10,}')))
 
 
 def redact(text, known=()):

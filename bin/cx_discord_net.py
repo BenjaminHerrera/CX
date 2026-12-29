@@ -93,6 +93,10 @@ class Rest:
                 self.open.add(connection)
                 if self.closed:
                     raise ConnectionAbortedError('The bot stops')
+                # The limit covers a whole upload. A slow line needs more time for a file.
+                connection.timeout = 30 + len(body or b'') // 50000
+                if connection.sock:
+                    connection.sock.settimeout(connection.timeout)
                 try:
                     connection.request(method, urlsplit(self.base).path + path, body=body, headers=headers)
                     response = connection.getresponse()

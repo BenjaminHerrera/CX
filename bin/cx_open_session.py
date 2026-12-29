@@ -573,6 +573,8 @@ class OpenClaude(Joined, ClaudeDriver):
                     path = await attachments.keep(self.container, name, body)
                 except (OSError, asyncio.TimeoutError):
                     raise RpcRefused('CX could not save your file in the open session. Nothing was sent.') from None
+                if not self.alive or self.closing:
+                    raise RpcRefused('The session on the computer was closed. Your message was not sent.')
                 size = f'{len(body)} characters, {body.count(chr(10)) + 1} lines'
                 text += ('' if not text else '\n\n') + (
                     f'My message is long, so CX saved it as {path} ({size}). Read the whole file. It is my message to you.' if (name, body) in kept else

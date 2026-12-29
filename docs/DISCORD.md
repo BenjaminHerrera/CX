@@ -231,9 +231,9 @@ assistant about this line yourself.
 
 | Rule | Detail |
 |---|---|
-| Where from | The project, folders that you added to the session, and `/tmp`. A link that leads elsewhere is refused |
+| Where from | The project, folders that you added to the session, a mounted remote folder, and `/tmp`. A link that leads elsewhere is refused |
 | Never | Files that CX uses for tokens and accounts, files named like keys or passwords (`.env`, `*.pem`), and files that contain a known secret or text that looks like a token |
-| How much | 10 files in one reply, and 10 MB for each. A server with at least two boosts takes 50 MB |
+| How much | 10 files in one reply, and 10 MB for each. A server with boost level 2 or higher takes 50 MB |
 
 If a file is not sent, the channel says why. Like every message, a file is stored by
 Discord. The check for secrets cannot catch everything.

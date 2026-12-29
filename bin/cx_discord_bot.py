@@ -648,6 +648,7 @@ class Talk:
         self.status_at = 0.0
         self.held = None
         self.queued = set()
+        self.sending = asyncio.Lock()  # Files of one reply after those of another
         self.unhandled = 0     # Events that wait or are being shown now
         self.spoke = False
         self.opening = asyncio.Lock()
@@ -1592,50 +1593,57 @@ class Talk:
         if words or not paths:
             await self.bot.reply(self.channel, words, silent)
         if paths:
-            await self._send_files(paths, silent or bool(words))
+            self.bot.spawn(self._send_files(self.driver, paths, silent or bool(words)))
         if len(held) > 2:
             self.receipt('assistant', held[2])
         if not silent:
             self.spoke = True
 
-    async def _send_files(self, paths, silent):
-        """Attach the files that a reply names. Each one that stays behind is listed with the reason."""
-        paths = list(dict.fromkeys(paths))
-        sent, notes, size = [[]], [], 0
-        driver = self.driver
-        container = getattr(driver, 'container', None)
-        if driver and not container and driver.process:
-            container = await asyncio.to_thread(session_container, driver.process.pid, driver.started)
-        for path in paths[:files.MOST]:
-            try:
-                if not container:
-                    raise files.Refused('The session is not open any more.')
-                name, data = await files.fetch(container, path, self.bot.file_limit)
-                if not data:
-                    raise files.Refused('It is empty.')
-                if await asyncio.to_thread(self.bot.leaks, data):
-                    raise files.Refused(files.REASONS['secret'])
-            except files.Refused as refusal:
-                notes.append((path, str(refusal)))
-                continue
-            if sent[-1] and size + len(data) > self.bot.file_limit:
-                sent.append([])
-                size = 0
-            sent[-1].append((name, data))
-            size += len(data)
-        for group in filter(None, sent):
-            try:
-                await self.bot.post(self.channel, '', files=group, silent=silent, forever=True)
-                self.bot.store.audit('files', self.bot.owner, channel=self.channel, names=[name for name, _ in group], bytes=sum(len(data) for _, data in group))
-            except DiscordError as error:
-                if error.status in (403, 404):
-                    raise
-                self.bot.log(f'Discord refused a file: {error}')
-                notes += [(name, 'Discord refused it.') for name, _ in group]
-        if len(paths) > files.MOST:
-            notes.append((f'{len(paths) - files.MOST} more', f'One reply can send {files.MOST} files.'))
-        if notes:
-            await self.say('⚠️ **Not sent:**\n' + '\n'.join(f'• {text.escape(redact(files.short(path), self.bot.secrets))}: {why}' for path, why in notes)[:1800], silent=silent)
+    async def _send_files(self, driver, paths, silent):
+        """Attach the files that a reply names. Each one that stays behind is listed with the reason.
+
+        This runs beside the conversation, because a large file can take minutes.
+        """
+        paths, notes = list(dict.fromkeys(paths)), []
+        async with self.sending:
+            container = getattr(driver, 'container', None)
+            if driver and not container and driver.process:
+                container = await asyncio.to_thread(session_container, driver.process.pid, driver.started)
+            group, size = [], 0
+            for path in paths[:files.MOST]:
+                try:
+                    if not container:
+                        raise files.Refused('The session is not open any more.')
+                    name, data = await files.fetch(container, path, self.bot.file_limit)
+                    if not data:
+                        raise files.Refused('It is empty.')
+                    if any(len(value) >= 8 and part in data for value in self.bot.secrets for part in (value.encode(), value.encode('utf-16-le'))):
+                        raise files.Refused(files.REASONS['secret'])
+                except files.Refused as refusal:
+                    notes.append((path, str(refusal)))
+                    continue
+                if group and size + len(data) > self.bot.file_limit:
+                    notes += await self._send_group(group, silent)  # Only one group is in memory.
+                    group, size = [], 0
+                group.append((name, data))
+                size += len(data)
+                del data
+            if group:
+                notes += await self._send_group(group, silent)
+            if len(paths) > files.MOST:
+                notes.append((f'{len(paths) - files.MOST} more', f'One reply can send {files.MOST} files.'))
+            if notes:
+                await self.say('⚠️ **Not sent:**\n' + '\n'.join(f'• {text.escape(redact(files.short(path), self.bot.secrets))}: {why}' for path, why in notes)[:1800], silent=silent)
+
+    async def _send_group(self, group, silent):
+        try:
+            await self.bot.post(self.channel, '', files=group, silent=silent)
+        except (DiscordError, Uncertain, RateLimited, ConnectionError) as error:
+            self.bot.log(f'files not sent: {type(error).__name__}')
+            why = 'Discord refused it.' if isinstance(error, DiscordError) and error.status < 500 else 'Discord could not be reached, or the connection is too slow.'
+            return [(name, why) for name, _ in group]
+        self.bot.store.audit('files', self.bot.owner, channel=self.channel, names=[name for name, _ in group], bytes=sum(len(data) for _, data in group))
+        return []
 
     async def say(self, content, components=(), silent=False):
         return await self.bot.post(self.channel, content, components=components, silent=silent, forever=True)
@@ -2016,16 +2024,6 @@ class Bot:
         if talk and posted:
             talk.newest = posted['id']
         return posted
-
-    def leaks(self, data):
-        """Whether a file holds a known secret or text that looks like a token."""
-        if any(len(value) >= 8 and value.encode() in data for value in self.secrets):
-            return True
-        try:
-            words = data.decode('utf-8')
-        except ValueError:
-            return False
-        return redact(words, self.secrets) != words
 
     async def reply(self, channel, content, silent=False):
         """Post an assistant's text in as many parts and files as it needs."""
@@ -3310,11 +3308,11 @@ class Bot:
             # The reply to a prompt from here. Part of it may have been posted before the restart.
             before = '\n'.join(message.get('content') or '' for message in await self.rest.request(
                 'GET', f'/channels/{channel}/messages', query=dict(limit=50)))
-            rows = [item for item in rows if item['role'] != 'user' and text.convert(redact(item['text'], self.secrets))[0][:300] not in before]
+            rows = [item for item in rows if item['role'] != 'user' and text.convert(redact(files.split(item['text'])[0], self.secrets))[0][:300] not in before]
             if rows:
                 await self.post(channel, title)
             for item in rows:
-                await self.reply(channel, item['text'], silent=True)
+                await self.reply(channel, files.mention(item['text']), silent=True)
         else:
             seen = record.get('mirrored', []).copy()
             if record['agent'] == 'codex':
@@ -5044,7 +5042,7 @@ class Bot:
         lock = self.catching.setdefault(channel, asyncio.Lock())
         if lock.locked():
             return
-        if await self.relink(channel, record, talk, found):
+        if await self.relink(channel, record, talk, found) or talk.joined or talk.opening.locked():
             return
         try:
             async with lock:
@@ -5076,11 +5074,11 @@ class Bot:
         safe link are those of a message.
         """
         open_now = {(item['pid'], item['started']) for item in found
-                    if item['running'] and item['join'] and item['agent'] == record['agent']}
+                    if item['running'] and item['join'] and item['agent'] == record['agent'] and record['project'] == item['project']}
         delay, again, seen = talk.relink
         if seen != open_now:  # A terminal was opened or closed.
             delay = again = 0
-        if (not open_now or talk.driver or talk.pending or not (record.get('rejoin') or record.get('own'))
+        if (not open_now or talk.driver or talk.pending or talk.switching.locked() or not (record.get('rejoin') or record.get('own'))
                 or not self.recovered.is_set() or self.config.get('join', True) is not True or time.monotonic() < again):
             return False
         longest = 60  # Another conversation is on the screen, or the terminal is still starting.
@@ -5088,7 +5086,8 @@ class Bot:
             if await sessions.locate(self, channel, record, quiet=True):
                 longest = 3600  # A link that fails or breaks at once must not fill the channel.
                 async with talk.opening:
-                    if not talk.driver and not talk.pending and not talk.gone and await talk.join():
+                    # A takeover ends this terminal, and leaves the session first.
+                    if not talk.driver and not talk.pending and not talk.gone and not talk.switching.locked() and await talk.join():
                         stable = not talk.linked or time.monotonic() - talk.linked > RELINK_STABLE
                         delay, talk.linked = 0 if stable else delay, time.monotonic()
                         return True

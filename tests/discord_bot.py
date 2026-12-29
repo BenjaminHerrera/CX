@@ -2960,8 +2960,16 @@ class Handover(Case):
             await self.bot.look_for_work()
             await asyncio.sleep(.1)
         self.assertFalse(self.talk.joined)
-        # A link that breaks at once is tried less and less often.
+        # A takeover is ending this terminal. The bot does not go back into it.
         self.bot.config['join'] = True
+        async with self.talk.switching:
+            await asyncio.sleep(2)
+            self.assertFalse(self.talk.joined)
+        self.bot.config['join'] = False
+        await asyncio.sleep(.3)
+        await self.leave_joined()
+        self.bot.config['join'] = True
+        # A link that breaks at once is tried less and less often.
         attempts = []
         async def refuse():
             attempts.append(time.monotonic())
@@ -7288,12 +7296,15 @@ class Files(Case):
         write('github.txt', b'\0github-token-value')
         write('container.bin', b'\0value-from-the-container')
         write('shaped.md', b'use ghp_' + b'a' * 36)
+        write('latin.log', b'caf\xe9 ghp_' + b'a' * 36)  # One byte that is not UTF-8
+        write('wide.txt', ('use ghp_' + 'a' * 36).encode('utf-16'))
+        write('prod.env', b'A=1')
         write('empty.txt', b'')
         write('big.bin', b'x' * 2000)
         write('ok.txt', b'fine')
         reasons = {'link.txt': 'outside', 'folder/outside.txt': 'outside', '../outside.txt': 'outside', str(outside): 'outside', 'sub': 'folder', 'pipe': 'cannot be read',
-                   'linked': 'passwords', '.env': 'passwords', 'server.key': 'passwords', 'known.txt': 'password or token', 'github.txt': 'password or token',
-                   'container.bin': 'password or token', 'shaped.md': 'password or token', 'empty.txt': 'empty', 'big.bin': 'at most', 'none.txt': 'not exist'}
+                   'linked': 'passwords', '.env': 'passwords', 'server.key': 'passwords', 'github.txt': 'password or token',
+                   'container.bin': 'password or token', 'shaped.md': 'password or token', 'latin.log': 'password or token', 'wide.txt': 'password or token', 'prod.env': 'passwords', 'empty.txt': 'empty', 'big.bin': 'at most', 'none.txt': 'not exist'}
         bot = await self.begin()
         bot.file_limit = 1000
         for path, reason in reasons.items():
@@ -7302,8 +7313,6 @@ class Files(Case):
                     name, data = await module.files.fetch('cx-1-1', path, bot.file_limit)
                     if not data:
                         raise module.files.Refused('It is empty.')
-                    if bot.leaks(data):
-                        raise module.files.Refused(module.files.REASONS['secret'])
         self.assertEqual(await module.files.fetch('cx-1-1', '.env.example', 1000), ('.env.example', b'A='))
         # One good file still arrives, and the owner reads why the others do not.
         channel = await self.talk(bot, 'Mixed\n[[file: ok.txt]]\n[[file: known.txt]]\n[[file: empty.txt]]\n[[file: big.bin]]\n[[file: link.txt]]')
@@ -7323,11 +7332,22 @@ class Files(Case):
         await self.quiet(bot, channel)
         talk = bot.talks[channel]
         self.discord.failures[f'POST /channels/{channel}/messages'] = [413]
-        await talk._send_files(['ok.txt'], True)
+        await talk._send_files(talk.driver, ['ok.txt'], True)
         self.assertIn('ok.txt: Discord refused it', self.find(channel, 'Not sent')['content'].replace('\\', ''))
+        # A name that is no UTF-8 neither stops the bot nor the reply.
+        os.symlink(os.fsencode(self.project) + b'/bericht-\xfc.txt', self.project / 'bericht.txt')
+        (Path(os.fsdecode(os.fsencode(self.project) + b'/bericht-\xfc.txt'))).write_bytes(b'fine')
+        self.discord.write(channel, 'odd\n[[file: bericht.txt]]')
+        await self.until(lambda: any(name.startswith('bericht-') for name in self.sent(channel)))
+        await self.quiet(bot, channel)
+        # Discord cannot be reached: the files are given up, and the conversation goes on.
+        with mock.patch.object(module, 'PATIENCE', 0):
+            self.discord.failures[f'POST /channels/{channel}/messages'] = [503] * 5
+            await talk._send_files(talk.driver, ['ok.txt'], True)
+        self.assertIn('could not be reached', str(self.discord.texts(channel)))
         # The session has ended in the meantime.
         with mock.patch.object(module, 'session_container', return_value=None):
-            await talk._send_files(['ok.txt'], True)
+            await talk._send_files(talk.driver, ['ok.txt'], True)
         await self.until(lambda: self.find(channel, 'not open any more'))
         # A larger server takes larger files.
         for tier, limit in ((1, module.files.SMALL), (3, module.files.LARGE)):
@@ -7367,6 +7387,15 @@ class Files(Case):
         self.assertIn('It is my message to you', prompt)
         self.assertEqual(saved(prompt), [long.strip().encode()])
         self.assertEqual(sorted({oct(path.stat().st_mode & 0o777) for path in self.inbox.iterdir()}), ['0o600'])
+        # The terminal closes while the file is being saved. The message is not lost in a dead queue.
+        async def closing(*_, **__):
+            driver.closing = True
+            return 0, f'{self.inbox}/x.txt'.encode()
+        driver = self.talk.driver
+        with mock.patch.object(module.files, 'run', closing), self.assertRaisesRegex(conversation.RpcRefused, 'was closed'):
+            await driver.prompt('look', files=[('t.tsv', 'a\tb')])
+        driver.closing = False
+        self.assertFalse(driver.queue)
         # Without the copy, nothing is sent.
         before = len(self.term.prompts)
         with mock.patch.object(module.files, 'run', mock.AsyncMock(return_value=(1, b''))):
@@ -7378,6 +7407,9 @@ class Files(Case):
     async def test_file_lines_in_text(self):
         split, mention = module.files.split, module.files.mention
         self.assertEqual(split('a\n\n[[file: x y.txt]]\n\nb'), ('a\n\nb', ['x y.txt']))
+        started = time.monotonic()
+        module.redact('eyJabcdefghij-' * 6000)  # Text that looks like the start of a token again and again
+        self.assertLess(time.monotonic() - started, 3)
         for words in ('see [[file: x]] there', '```\n[[file: x]]\n```', '~~~~\n```\n[[file: x]]\n~~~~', '[[file: ]]', '[[files: x]]'):
             self.assertEqual(split(words), (words, []))
         self.assertEqual(split('```\ncode\n```\n**[[file: x]]**'), ('```\ncode\n```', ['x']))

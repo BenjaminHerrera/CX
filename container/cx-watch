@@ -419,8 +419,9 @@ async function monitor(config, apiBase) {
         state.failing = {since: time(), checks: 0, alerts: 0, ...state.failing, reason};
         state.failing.checks++;
         // Report again after twice the time, so that a long outage stays quiet.
-        if (options.alert && Date.now() - Date.parse(state.failing.since) >= options.alert * 2 ** state.failing.alerts) {
-            state.failing.alerts++;
+        const level = options.alert && 1 + Math.floor(Math.log2((Date.now() - Date.parse(state.failing.since)) / options.alert));
+        if (level > state.failing.alerts) {
+            state.failing.alerts = level;
             emit(target, 'failing', failing());
         }
         save(statePath, state);
@@ -480,7 +481,7 @@ async function monitor(config, apiBase) {
                     flush(Boolean(options.once || result.end));
                     if (result.end) {
                         emit(result.end.target || target, 'end', {reason: result.end.reason});
-                        return 0;
+                        return options['exit-code'] ? code : 0;
                     }
                     nextPoll = Date.now() + options.interval;
                 }
@@ -496,7 +497,7 @@ async function monitor(config, apiBase) {
         }
         flush(true);
         emit(target, 'end', {reason: controller.signal.aborted ? 'interrupted' : 'max-runtime'});
-        return controller.signal.aborted ? 130 : 0;
+        return controller.signal.aborted ? 130 : options['exit-code'] ? 1 : 0;
     } catch (error) {
         emit(target, 'error', {message: error instanceof WatchError ? error.message : 'Watch failed (' + (error.code || error.name) + ').'});
         return 1;

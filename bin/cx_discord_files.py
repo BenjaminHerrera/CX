@@ -6,15 +6,18 @@ program inside the container reads the file, so links are followed there, and
 nothing outside the project, the added folders and /tmp can leave.
 """
 import asyncio
+import contextlib
 import json
 import re
 import subprocess
+
+from cx_conversation import SECRET
 
 MARK = re.compile(r'\s*(?:[-*]\s+)?[`*_]{0,3}\[\[file:\s*(\S(?:.*?\S)?)\s*\]\][`*_]{0,3}\s*')
 FENCE = re.compile(r' {0,3}(`{3,}|~{3,})')
 MOST = 10                       # Files in one reply
 SMALL = 10 * 1024 * 1024        # What Discord takes from a bot in an ordinary server
-LARGE = 50 * 1024 * 1024        # In a server with two boosts or more
+LARGE = 50 * 1024 * 1024        # In a server with boost level 2 or higher
 PYTHON = '/usr/bin/python3'
 INBOX = '/workspace/.claude/discord-files'  # Claude reads it without a question. It ends with the container.
 
@@ -54,8 +57,8 @@ def short(path):
 
 
 READ = r'''
-import fnmatch, json, os, stat, sys
-path, limit = sys.argv[1], int(sys.argv[2])
+import fnmatch, json, os, re, stat, sys
+path, limit, shape = sys.argv[1], int(sys.argv[2]), sys.argv[3]
 def leave(**answer):
     sys.stdout.buffer.write(json.dumps(answer).encode() + b'\n')
     sys.stdout.flush()
@@ -65,7 +68,7 @@ roots = ('/workspace/main/', '/workspace/cx-external/', '/workspace/remote/', '/
 if not real.startswith(roots):
     leave(refused='outside')
 name = os.path.basename(real).lower()
-private = ('.env', '.env.*', '*.pem', '*.key', '*.p12', '*.pfx', '*.kdbx', 'id_rsa*', 'id_ed25519*', 'id_ecdsa*', '.netrc', '.git-credentials',
+private = ('*.env', '.env.*', '.envrc', '.pgpass', 'credentials', '*.pem', '*.key', '*.p12', '*.pfx', '*.kdbx', 'id_rsa*', 'id_ed25519*', 'id_ecdsa*', '.netrc', '.git-credentials',
            '.npmrc', '.pypirc', '.credentials.json', 'auth.json')
 if any(fnmatch.fnmatch(name, item) for item in private) and not name.endswith(('.example', '.sample', '.template', '.pub')):
     leave(refused='private')
@@ -103,8 +106,12 @@ while len(data) <= limit:
     data += part
 if len(data) > limit:
     leave(refused='size', size=len(data))
-if any(len(value) >= 8 and value.encode() in data for value in secrets):
-    leave(refused='secret')
+# Whatever the encoding is: UTF-16 puts a zero byte next to each letter.
+for view in (data, data.replace(b'\0', b'')):
+    if any(len(value) >= 8 and value.encode() in view for value in secrets) or re.search(shape.encode(), view):
+        leave(refused='secret')
+    if b'\0' not in data:
+        break
 sys.stdout.buffer.write(json.dumps(dict(name=os.path.basename(real), size=len(data))).encode() + b'\n' + data)
 '''
 
@@ -131,12 +138,26 @@ REASONS = dict(outside='It is outside the project, the added folders and `/tmp`.
                unreadable='It cannot be read.')
 
 
-async def run(container, program, *arguments, given=b'', timeout=60):
+async def run(container, program, *arguments, given=b'', timeout=60, most=65536):
+    """Run a fixed program in the container. It also ends when it writes more than expected."""
     process = await asyncio.create_subprocess_exec('docker', 'exec', '-i', container, PYTHON, '-I', '-c', program, *arguments,
                                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                                    start_new_session=True)
+
+    async def talk():
+        process.stdin.write(given)
+        with contextlib.suppress(ConnectionError):
+            await process.stdin.drain()
+        process.stdin.close()
+        output = bytearray()
+        while part := await process.stdout.read(1 << 18):
+            output += part
+            if len(output) > most:
+                raise ValueError('Too much output')
+        await process.wait()
+        return bytes(output)
     try:
-        output, _ = await asyncio.wait_for(process.communicate(given), timeout)
+        output = await asyncio.wait_for(talk(), timeout)
     except BaseException:
         if process.returncode is None:
             process.kill()
@@ -149,7 +170,8 @@ async def fetch(container, path, limit):
     if '\0' in path or len(path) > 4096:
         raise Refused(REASONS['missing'])
     try:
-        code, output = await run(container, READ, path, str(limit))
+        # The search for tokens runs there too. It can take long, and must not hold up the bot.
+        code, output = await run(container, READ, path, str(limit), SECRET.pattern, most=limit + 65536)
         header, _, data = output.partition(b'\n')
         answer = json.loads(header)
         if 'refused' in answer:
@@ -158,10 +180,10 @@ async def fetch(container, path, limit):
                           f'It has {answer["size"] / 1048576:.1f} MB. Discord takes at most {limit // 1048576} MB.')
         if code or len(data) != answer['size']:
             raise ValueError
-        return answer['name'], data
+        return answer['name'].encode('utf-8', 'replace').decode(), data
     except asyncio.TimeoutError:
         raise Refused('Reading it took too long.') from None
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         raise Refused('The session is not open any more, or CX could not read the file.') from None
 
 

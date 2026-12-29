@@ -930,8 +930,8 @@ batch has one receiver, which sends combined reports. Use the batch ID with
 - `parent status ID` shows the state. `parent stop ID` ends only the delivery.
   After an interruption, use `parent recover ID --reconciled`, then
   `parent run ID`.
-- After a revised brief, the notices go on by themselves. Those that were still
-  waiting say *Outdated* and name the current revision. A changed account, conversation or server ends the
+- After a revised brief, the notices go on by themselves. For a single workflow,
+  those that were still waiting say *Outdated* and name the current revision. A changed account, conversation or server ends the
   delivery. CX then names what changed. For Codex, you can register the
   conversation again.
 
