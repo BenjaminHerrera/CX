@@ -100,7 +100,7 @@ async function remoteTransport(cli,args){
  if(cli==='git'&&!args.includes('push')){
   const local=args[0]==='-C'?args.slice(2):args;if(args[0]==='-C')assert.equal(args[1],config.repo);
   assert(['rev-parse','branch','status','config','merge-base','log'].includes(local[0]),'Only enumerated local git operations may reach real git');
-  const allowed={ 'rev-parse':local.length===2&&local[1]==='HEAD',branch:local.join(' ')==='branch --show-current',status:local.join(' ')==='status --porcelain',config:local.length===4&&local[1]==='--null'&&local[2]==='--get-regexp','merge-base':local.length===4&&local[1]==='--is-ancestor',log:local.length===3&&local[1]==='--format=%B'};
+  const allowed={ 'rev-parse':local.length===2&&local[1]==='HEAD',branch:local.join(' ')==='branch --show-current',status:['status --porcelain','status --porcelain --untracked-files=normal'].includes(local.join(' ')),config:local.length===4&&local[1]==='--null'&&local[2]==='--get-regexp','merge-base':local.length===4&&local[1]==='--is-ancestor',log:local.length===3&&local[1]==='--format=%B'};
   assert(allowed[local[0]],'Unexpected local git arguments');const result=spawnSync(config.git,args,{cwd:config.repo,encoding:'utf8'});process.stdout.write(result.stdout||'');process.stderr.write(result.stderr||'');process.exitCode=result.status??42;return;
  }
  let input='';for await(const chunk of process.stdin)input+=chunk;
@@ -762,7 +762,7 @@ await test('review-only publication checks the unchanged base but refuses to pus
   assert.match(result.error,/already contains the reviewed HEAD/);
   const rows=f.lines(f.config.native);
   assert.match(rows[0].input,/first such approval triggers runtime checks/);
-  assert(rows[1].input.includes(JSON.stringify([{name:'probe',head:f.config.head,code:0,durationMs:result.checks[0].durationMs,timedOut:false}])));
+  assert(rows[1].input.includes(JSON.stringify([{name:'probe',head:f.config.head,code:0,durationMs:result.checks[0].durationMs,timedOut:false,passedAt:result.checks[0].passedAt}])));
   assert(!result.accepted);assert(!result.implemented);
   assert.equal(f.lines(f.config.calls).filter(row=>row.kind==='push').length,0);
  }finally{try{await stopRemoteRun(f,running);}finally{await f.cleanup();}}

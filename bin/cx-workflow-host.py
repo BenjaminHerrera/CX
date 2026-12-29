@@ -659,7 +659,7 @@ def recover_terminal(registry, workflow, cleanup_only, instance=None):
     return True
 
 
-def control(registry, operation, workflow, reconciled=False, cleanup_only=False, abandon_native=False, stop_leftovers=False, revision_options=(), container_gone=False):
+def control(registry, operation, workflow, reconciled=False, cleanup_only=False, abandon_native=False, stop_leftovers=False, revision_options=(), container_gone=False, fresh_checks=False):
     if operation not in ('status', 'events', 'cleanup', 'pause', 'cancel', 'resume', 'recover', 'revise'):
         raise ValueError('Invalid workflow control')
     workflow = control_identity(registry, operation, workflow)
@@ -779,7 +779,7 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
         raise ValueError('Workflow service stopped; inspect worktree/events then recover --reconciled')
     prefix = ['docker', 'exec', row['container'], '/usr/local/bin/cx-entrypoint', '--cx-workflow-control']
     return execute_control(prefix, operation, workflow, reconciled, cleanup_only, abandon_native,
-                           stop_leftovers, container=row['container'])
+                           stop_leftovers, container=row['container'], fresh_checks=fresh_checks)
 
 
 def ended(workflow):
@@ -792,7 +792,7 @@ def ended(workflow):
 
 
 def execute_control(prefix, operation, workflow, reconciled, cleanup_only, abandon_native,
-                    stop_leftovers, candidate=None, container=None, resume=False):
+                    stop_leftovers, candidate=None, container=None, resume=False, fresh_checks=False):
     command = prefix + [operation, workflow]
     if operation == 'revise':
         result = run_control(command + ['--brief-stdin', '--authorize'], candidate)
@@ -810,7 +810,8 @@ def execute_control(prefix, operation, workflow, reconciled, cleanup_only, aband
             run_control(['docker', 'exec', container, 'node', '/usr/local/bin/cx-workflow-service.cjs', '--resume', workflow])
         return 0
     if operation == 'resume':
-        command = ['docker', 'exec', container, 'node', '/usr/local/bin/cx-workflow-service.cjs', '--resume', workflow]
+        mode = '--resume-fresh-checks' if fresh_checks else '--resume'
+        command = ['docker', 'exec', container, 'node', '/usr/local/bin/cx-workflow-service.cjs', mode, workflow]
     if operation == 'recover':
         if not reconciled:
             raise ValueError('Recovery requires explicit --reconciled after inspecting actions and external outcomes')
@@ -1214,6 +1215,12 @@ def main():
                                                        '--abandon-native', '--stop-leftovers')
                 for flag in sys.argv[5:]):
             raise ValueError('Unknown missing-container recovery option')
+        if sys.argv[3] == 'resume' and any(flag.startswith('-') and flag != '--fresh-checks' for flag in sys.argv[5:]):
+            raise ValueError('Unknown option for resume. Use --fresh-checks or no option')
+        if '--fresh-checks' in sys.argv[5:]:
+            if sys.argv[3] != 'resume':
+                raise ValueError('Use --fresh-checks with resume')
+            return control(sys.argv[2], 'resume', sys.argv[4], fresh_checks=True)
         if sys.argv[3] == 'revise':
             return control(sys.argv[2], 'revise', sys.argv[4], revision_options=sys.argv[5:])
         result = control(sys.argv[2], sys.argv[3], sys.argv[4], '--reconciled' in sys.argv[5:], '--cleanup-only' in sys.argv[5:], '--abandon-native' in sys.argv[5:], '--stop-leftovers' in sys.argv[5:], container_gone='--container-gone' in sys.argv[5:])

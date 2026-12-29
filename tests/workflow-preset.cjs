@@ -1116,6 +1116,8 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
             const pull=JSON.parse(fs.readFileSync(fixtureEnv.POST+'.pr'));
             if(mode==='free'){
               assert(!pull.draft);
+              assert(state.checks.every(row=>row.reused && row.head===state.accepted.head));
+              assert.deepEqual(state.issueReport.checks.reused,state.checks.map(({name,passedAt})=>({name,passedAt})));
               assert.doesNotMatch(pull.body,/Work in progress/);
               assert.equal(state.github.writes.filter(w=>w.kind==='remove-notice'&&w.outcome==='confirmed').length,1);
               assert.equal(state.github.merge.head,fs.readFileSync(fixtureEnv.POST+'.sha','utf8').trim());
