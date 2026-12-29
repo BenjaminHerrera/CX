@@ -4710,19 +4710,28 @@ class Bot:
         lines = [f'**{words}**']
         if item.get('waitReason'):
             lines.append(text.escape(redact(item['waitReason'], self.secrets)))
-        lines += ['• ' + text.escape(redact(entry, self.secrets)) for entry in (report.get('decisionsNeeded') or [])[:3] + (report.get('failures') or [])[:3]]
+        question = item.get('question')
+        asked = redact(question['text'], self.secrets) if question else ''
+        # The report repeats a part of the question.
+        notes = [entry for entry in (report.get('decisionsNeeded') or [])[:3] + (report.get('failures') or [])[:3]
+                 if not question or entry.rstrip('…')[:200] not in question['text'] and question['text'][:200] not in entry]
+        if question:
+            lines.append('> ' + text.escape(asked))
+            if not question['answerable']:
+                lines.append(f"This needs more than an answer. See `cx workflows status {item['shortId']}` on your computer.")
+        lines += ['• ' + text.escape(redact(entry, self.secrets)) for entry in notes]
         if report.get('mergeSha'):
             rounds = report.get('rounds') or 1
             lines.append(f'Merged as `{report["mergeSha"][:7]}` after {rounds} round' + ('s' if rounds != 1 else ''))
         body = '\n'.join(lines)
         seconds = item.get('elapsedSeconds') or 0
         if item.get('running'):  # Keep one start time, so that it does not jump by a second.
-            if card.get('told') in ('interrupted', 'needs-recovery', 'stopped'):
+            if card.get('told') in ('interrupted', 'needs-recovery', 'stopped', 'blocked', 'waiting-for-user'):
                 card.pop('told')
             card.setdefault('since', int(time.time() - seconds))
         else:
             card.pop('since', None)
-        key = json.dumps([state, body, item.get('pr'), item.get('lastCheck'), card.get('since')])
+        key = json.dumps([state, body, question and question['revision'], item.get('pr'), item.get('lastCheck'), card.get('since')])
         if card.get('shown') == key:
             return
         fields = [dict(name='Project', value=text.escape(self.project_name(item['path'])), inline=True),
@@ -4731,18 +4740,28 @@ class Bot:
             origin = await self.origin(item['path'])
             fields.append(dict(name='Pull request', value=f'[#{item["pr"]}]({origin}/pull/{item["pr"]})' if origin else f'#{item["pr"]}', inline=True))
         embed = dict(title=text.plain(f'{mark} {task}', 250), description=body[:3000], color=color, fields=fields, footer=dict(text='Workflow ' + item['shortId']))
-        controls = [] if finished or item.get('nextCommand') or state == 'interrupted' else [row(*([button('Resume', 'flow:resume:' + item['id'], 1)] if state == 'paused' else [button('Pause', 'flow:pause:' + item['id'])]),
-                                            button('Cancel', 'flow:cancel:' + item['id'], 4))]
+        reply = [button('Answer', f"flow:answer:{item['id']}:{question['revision']}", 1, '✏️')] if question and question['answerable'] else []
+        first = reply if question else [button('Resume', 'flow:resume:' + item['id'], 1)] if state == 'paused' else [button('Pause', 'flow:pause:' + item['id'])]
+        controls = [] if finished or item.get('nextCommand') or state == 'interrupted' else [row(*first, button('Cancel', 'flow:cancel:' + item['id'], 4))]
         if card.get('message') and await self.edit(card['channel'], card['message'], '', controls, [embed]) is None:
             card['message'] = None
         if not card.get('message'):
             channel = await self.board()
             card.update(channel=channel, message=(await self.post(channel, '', embeds=[embed], components=controls, silent=True))['id'])
-        if (finished or stuck) and card.get('told') != state:
+        # Each question has its own revision, so the next one is news again.
+        news = f"question {question['revision']}" if question else state
+        if card.get('asked') and card.get('told') != news:
+            old = card.pop('asked')  # Its button would answer a question that is over.
+            await self.edit(old['channel'], old['message'], old['words'], [])
+        if (finished or stuck) and card.get('told') != news:
             # Tell it where the work was asked for. The card itself never notifies.
             origin = card.get('origin') if card.get('origin') in self.store.state['channels'] else card['channel']
-            await self.post(origin, f'{mark} **{text.escape(text.plain(task, 150))}:** {words}' + (f'\n<#{card["channel"]}>' if origin != card['channel'] else ''))
-            card['told'] = state
+            said = f'{mark} **{text.escape(text.plain(task, 150))}:** {words}' + ('\n> ' + text.escape(asked) if question else '')
+            said = said[:1900] + (f'\n<#{card["channel"]}>' if origin != card['channel'] else '')
+            posted = await self.post(origin, said, components=[row(*reply)] if reply else ())
+            if reply and posted:
+                card['asked'] = dict(channel=origin, message=posted['id'], words=said)
+            card['told'] = news
         card.update(shown=key, ended=finished)
 
     async def origin(self, path):
@@ -4758,14 +4777,42 @@ class Bot:
 
     async def on_flow(self, act, value):
         operation, _, identity = value.partition(':')
+        identity, _, revision = identity.partition(':')
         item = next((item for item in self.workflows if item['id'] == identity), None)
-        if not item or operation not in ('pause', 'resume', 'cancel'):
+        if not item or operation not in ('pause', 'resume', 'cancel', 'answer'):
             raise DriverError('This workflow is no longer in the list')
+        if operation == 'answer':
+            if str((item.get('question') or {}).get('revision')) != revision:
+                raise DriverError('This question is no longer open')
+            await act.respond(9, modal(f'flowtext:{identity}:{revision}', text.plain(item['task'].replace('issue-', 'Issue #'), 45), [
+                ('answer', 'Your answer', True, True, 4000, '', 'The workflow continues with it. CX can post it on GitHub with the plan')])['data'])
+            return
         await act.defer()
         code, output, errors = await self.run('workflows', operation, identity, item['path'], timeout=180)
         if code:
             raise DriverError(shorten((errors.strip() or output.strip()).split('\n')[-1].removeprefix('cx: '), 500) or 'The command failed')
         await act.reply(dict(pause='⏸️ Paused.', resume='▶️ Resumed.', cancel='⏹️ Cancelled.')[operation])
+
+    async def on_flowtext(self, act, value):
+        """The answer becomes a decision in the brief. It approves no files and raises no limits."""
+        identity, _, revision = value.partition(':')
+        item = next((item for item in self.workflows if item['id'] == identity), None)
+        if not item or not revision.isdecimal():
+            raise DriverError('This workflow is no longer in the list')
+        await act.defer()
+        self.store.audit('workflow-answer', act.user, workflow=identity, revision=int(revision))
+        code, output, errors = await self.run('workflows', 'answer', identity, item['path'], '--revision', revision, '--text-stdin', '--authorize',
+                                              stdin=act.field('answer').encode(), timeout=240)
+        self.workflows_due.set()
+        if code:
+            raise DriverError(shorten((errors.strip() or output.strip()).split('\n')[-1].removeprefix('cx: '), 500) or 'The answer did not arrive')
+        result = {}
+        with contextlib.suppress(ValueError):
+            result = json.loads(output.strip().split('\n')[-1])
+        if result.get('next'):
+            await act.reply(f"✅ The workflow has your answer. It continues with its batch. When the batch has ended, run this on your computer:\n```\n{result['next']}\n```")
+        else:
+            await act.reply('✅ The workflow has your answer and continues.')
 
     # Regular work
 

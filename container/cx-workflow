@@ -305,7 +305,8 @@ function installReuse(stage, tree) {
   fs.rmdirSync(stage);
 }
 
-function validateBrief(brief) {
+// The planner fills in scope and acceptance. Until then, only its question can be answered.
+function validateBrief(brief, planned = true) {
   preset.validateApprovals(brief.approvedSensitivePaths);
   if(brief.cleanup===undefined && process.env.CX_WORKFLOW_CLEANUP){
     if(!['none','on-success'].includes(process.env.CX_WORKFLOW_CLEANUP))
@@ -324,7 +325,7 @@ function validateBrief(brief) {
   for (const name of ['scope','exclusions','constraints','acceptance','decisions','actions']) {
     if (!Array.isArray(brief[name]) || brief[name].some(x => typeof x !== 'string')) throw Error('Brief requires string array ' + name);
   }
-  if (!brief.scope.length || !brief.acceptance.length || !brief.actions.includes('implement')) throw Error('Scope, acceptance and implementation authorization required');
+  if (planned && (!brief.scope.length || !brief.acceptance.length) || !brief.actions.includes('implement')) throw Error('Scope, acceptance and implementation authorization required');
   if (brief.actions.some(x => !['implement','check','push','draft-pr','merge','close-issue'].includes(x))) throw Error('Unsupported workflow action');
   if(!brief.github&&brief.actions.some(x=>!['implement','check'].includes(x)))throw Error('GitHub actions require a GitHub brief');
   validateGitHub(brief);
@@ -388,7 +389,7 @@ function canonical(value) {
 }
 function briefDigest(brief){return createHash('sha256').update(canonical(brief)).digest('hex');}
 function revisionBrief(state, value, narrativeOnly=false) {
-  const brief=validateBrief(value);brief.repository=fs.realpathSync(brief.repository);
+  const brief=validateBrief(value,!state.preset||!!state.preset.posted||!!state.preset.authored);brief.repository=fs.realpathSync(brief.repository);
   for(const key of ['task','repository','base','platform','profile'])if((brief[key]??null)!==(state.brief[key]??null))throw Error('Revision cannot migrate task/base/platform/profile identity');
   for(const key of ['repository','branch','baseBranch','pr','issue'])if((brief.github?.[key]??null)!==(state.brief.github?.[key]??null))throw Error('Revision cannot retarget GitHub identity');
   if(!!brief.github!==!!state.brief.github)throw Error('Revision cannot migrate local/GitHub identity');
@@ -2131,6 +2132,7 @@ async function run(id, requestMerge, resumeClosure = false) {
       throw Error('Workflow requires explicit recovery or is not runnable');
     if(state.next==='implement')assertImplementationDispatch(state);
     delete state.batchRevisionPending;
+    delete state.batchContinue;
   }
   catch(error){lease.release();throw error;}
   let watcher, wake, watchFailure, watchExit, watchMessage, childController,githubDirty=true,lastGitHubRead=0,backend;
@@ -2602,7 +2604,8 @@ function removedChild(batch, row) {
 
 // Only the holder of the batch lock writes the plan and notification history.
 // A host operation can settle a child while another issue is still running.
-function refreshBatch(batch, resume = false) {
+// A running scheduler also takes back an issue whose question was answered.
+function refreshBatch(batch, resume = false, scheduling = false) {
   let changed = false, admitted = false;
   for (const row of batch.plan) {
     if (row.workflowId && removedChild(batch, row)) {
@@ -2635,7 +2638,7 @@ function refreshBatch(batch, resume = false) {
     const closure = closureReview(child);
     if (row.outcome==='merged' && !closure) continue;
     const runnable = closure || child.status === 'interrupted' || batchPause(child) || ['ready','waiting'].includes(child.status);
-    if (resume && runnable) {
+    if (runnable && (resume || (scheduling && child.batchContinue && batchPause(child)))) {
       row.outcome = 'pending';
       delete row.finished;
       delete row.reportKey;
@@ -2750,9 +2753,13 @@ function measuredTokens(batch) {
 async function dispatchSequential(batch, saveBatch, stopping) {
   batch.status = 'running';
   saveBatch(batch);
-  for (const row of batch.plan) {
+  // Each issue gets one turn. An earlier one gets another after its answer.
+  const tried = new Set();
+  const open = row => row.outcome === 'pending' ||
+    (!tried.has(row) && ['running', 'needs-recovery', 'interrupted'].includes(row.outcome));
+  for (let row; (row = batch.plan.find(open));) {
     if (stopping()) return;
-    if (!['pending', 'running', 'needs-recovery', 'interrupted'].includes(row.outcome)) continue;
+    tried.add(row);
     delete row.finished;
     const unmet = row.dependencies.filter(n => batch.plan.find(other => other.issue === n).outcome !== 'merged');
     if (unmet.length) {
@@ -2964,7 +2971,12 @@ async function issueBatch(args, restart) {
       const cancelled = () => stopping || fs.existsSync(cancellation);
       process.on('SIGTERM', interrupt);
       process.on('SIGINT', interrupt);
-      const refresh = () => { if (refreshBatch(batch)) saveBatch(batch); };
+      let wake = () => {};
+      const refresh = () => {
+        if (!refreshBatch(batch, false, true)) return;
+        saveBatch(batch);
+        wake();
+      };
       const controls = setInterval(refresh, 1000);
       try {
         if (batch.parallel) {
@@ -2974,6 +2986,7 @@ async function issueBatch(args, restart) {
             save: saveBatch, stopping: cancelled, tokens: () => measuredTokens(batch),
             launch: row => dispatchChild(batch, row, saveBatch, cancelled, requestMerge),
             overloaded: () => os.loadavg()[0] >= os.cpus().length,
+            admitted: () => new Promise(resolve => { wake = () => resolve({}); }),
             wait: () => new Promise(resolve => setTimeout(resolve, 2000))
           });
         } else await dispatchSequential(batch, saveBatch, cancelled);
@@ -3395,8 +3408,15 @@ async function main(args, dispatch, stoppedBatch) {
     const lease=claimConsumer(id);
     try{state=read(id);clearForeignPids(state);assertIdentity(state);if(['completed','cancelled','failed'].includes(state.status))throw Error('Terminal workflow cannot be revised');
       if(stdin&&!['paused','blocked','needs-recovery','interrupted','ready'].includes(state.status))throw Error('Revision requires a stopped workflow');
+      if(rest.includes('--expect-revision')) {
+        // An answer belongs to one question. A late one must not reach the next.
+        const expected=Number(rest[rest.indexOf('--expect-revision')+1]);
+        if(!Number.isSafeInteger(expected)||expected<1)throw Error('Invalid expected revision');
+        if(state.status!=='blocked'||state.revision!==expected)throw Error('This question is no longer open');
+      }
       const brief=revisionBrief(state,candidate);reviseState(state,brief);
-      console.log(stdin?JSON.stringify({id,revision:state.revision,status:state.status}):JSON.stringify(state,null,2));return;
+      if(rest.includes('--continue')&&state.batchId&&state.status==='paused'){state.batchContinue=true;save(state);}
+      console.log(stdin?JSON.stringify({id,revision:state.revision,status:state.status,...(state.batchContinue&&{continues:true})}):JSON.stringify(state,null,2));return;
     }finally{lease.release();}
   }
   if(command==='recover') {
@@ -3557,5 +3577,5 @@ async function main(args, dispatch, stoppedBatch) {
   }
   throw Error('Unknown workflow command');
 }
-module.exports={sanitizeFeedback,runCheck,recordBashDenial,explainBlockedReview,answerJson,trackWait,batchContext,catchUp,withMergeLease,mergeScheduler,failedRequired,reviewRecord,reviewIssue,nativeOutput,cleanupSuccess,withShutdownGuard,redact,shortTemp,actionTiming,checkTiming,nativeFailure,environState,stopLeftovers,batchArguments,captureIdentity,validateBrief,prompt,accept,enqueue,native,capabilities,execute,groupAlive,run,main,revisionUI,briefDigest};
+module.exports={refreshBatch,dispatchSequential,sanitizeFeedback,runCheck,recordBashDenial,explainBlockedReview,answerJson,trackWait,batchContext,catchUp,withMergeLease,mergeScheduler,failedRequired,reviewRecord,reviewIssue,nativeOutput,cleanupSuccess,withShutdownGuard,redact,shortTemp,actionTiming,checkTiming,nativeFailure,environState,stopLeftovers,batchArguments,captureIdentity,validateBrief,prompt,accept,enqueue,native,capabilities,execute,groupAlive,run,main,revisionUI,briefDigest};
 if(require.main===module)main(process.argv.slice(2)).catch(error=>{console.error('cx-workflow: '+(process.argv[2]==='revision-ui'?'Sessions revision unavailable; inspect/reconcile before a fresh preview':redact(error.message)));process.exitCode=1;});

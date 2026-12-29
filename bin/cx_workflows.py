@@ -681,6 +681,23 @@ def display_text(value, limit=100):
     return value[:limit]
 
 
+# These need more than words: an approval, a limit or a look at GitHub.
+NEEDS_BRIEF = re.compile('Approve sensitive paths |Correction round limit reached|PR merge conflict[.] Correction round|'
+                         'Three consecutive failures of |PR catch-up limit reached|GitHub still reports behind|'
+                         'Authorize push in the brief|The base branch moved[.] Authorize push|Merge confirmed')
+
+
+def open_question(state):
+    """The question that stops a workflow, in full. Its revision tells it from the next one."""
+    if state.get('status') != 'blocked' or type(state.get('revision')) is not int:
+        return
+    words = display_text(' '.join(str(state.get('error') or state.get('decisions') or '').split()), 1200)
+    github = state.get('github') or {}
+    return dict(revision=state['revision'], text=words or 'How should CX proceed?',
+                # Without an unfinished step, an answer is a decision in the brief.
+                answerable=not (NEEDS_BRIEF.match(words) or state.get('active') or github.get('intent') or github.get('merge')))
+
+
 def workflow_summary(state, project, snapshot=None):
     active = state.get('active') or {}
     status = 'interrupted' if interrupted_session(state, {} if snapshot is None else snapshot) else state['status']
@@ -736,6 +753,11 @@ def workflow_summary(state, project, snapshot=None):
         for key in ('failures', 'decisionsNeeded'):
             summary[key] = [display_text(item, 240) for item in report.get(key, [])[:32]]
         extra['issueReport'] = summary
+    question = open_question(state)
+    if question:
+        extra['question'] = question
+    if UUID.fullmatch(str(state.get('batchId') or '')):
+        extra['batch'] = state['batchId']
     return dict(**extra, project=display_text(project), id=state['id'], shortId=state['id'][:8],
                 task=task or 'Unknown workflow '+state['id'][:8], state=display_text(status, 32),
                 phase=display_text(active.get('phase') or state.get('next') or '-', 32),

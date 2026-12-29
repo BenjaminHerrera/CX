@@ -223,6 +223,26 @@ async function scheduling() {
   }});
   assert.equal(recovery.status, 'needs-recovery');
   assert.deepEqual(recovery.plan.map(r => r.outcome), ['needs-recovery','pending','pending','completed']);
+
+  // An answer brings a blocked issue back while another one is still working.
+  let wake = () => {}, release;
+  const order = [], answered = {max:2, plan:[row(1),row(2,[1]),row(3)]};
+  await schedule(answered, {...runtime,
+    admitted: () => new Promise(resolve => { wake = () => resolve({}); }),
+    async launch(child) {
+      order.push(child.issue);
+      if (child.issue === 3) await new Promise(resolve => { release = resolve; });
+      child.outcome = child.issue === 1 && order.filter(n => n === 1).length === 1 ? 'blocked' : 'merged';
+      if (child.issue === 1 && child.outcome === 'blocked') setTimeout(() => {
+        assert.equal(answered.plan[1].outcome, 'skipped');
+        for (const item of answered.plan.slice(0,2)) { item.outcome = 'pending'; delete item.unmerged; }
+        wake();
+      }, 20);
+      if (child.issue === 2) release();
+    }});
+  assert.deepEqual(order, [1,3,1,2]);
+  assert.deepEqual(answered.plan.map(r => r.outcome), ['merged','merged','merged']);
+  assert.equal(answered.status, 'finished');
 }
 
 {

@@ -39,6 +39,7 @@ Usage:
   cx workflows list [PROJECT] [--all | --batch ID] [--json]
   cx workflows watch [ID | --batch ID] [PROJECT]
   cx workflows resume ID [PROJECT] [--fresh-checks]
+  cx workflows answer ID [PROJECT] --text ANSWER --authorize
   cx workflows revise ID [PROJECT] --brief FILE --authorize [--resume]
   cx workflows status|events|cleanup|pause|cancel|resume|recover ID [PROJECT] [--reconciled] [--container-gone | --cleanup-only | [--stop-leftovers] [--abandon-native]]
 
@@ -1716,6 +1717,14 @@ main() {
                 store="$HOST_WORKSPACE_ENV"
             fi
             python3 -B "$CX_ROOT/bin/cx-workflow-host.py" view "$operation" "$store" "$all" "$json" "$workflow_id" "$batch"
+            return
+        fi
+        if [[ "$operation" == answer ]]; then
+            [[ "$workflow_project" != --* ]] || workflow_project="$PWD"
+            check_data_home
+            prepare_environment_mount "$(canonical_directory "$workflow_project")" workflow-control
+            export CX_WORKFLOW_HOST_PROJECT="$(canonical_directory "$workflow_project")"
+            python3 "$CX_ROOT/bin/cx-workflow-host.py" answer "$CX_WORKFLOW_PROJECTION_DIR" "$workflow_id" "${@:3}"
             return
         fi
         [[ "$operation" == status || "$operation" == events || "$operation" == cleanup || "$operation" == pause || "$operation" == cancel || "$operation" == resume || "$operation" == recover || "$operation" == revise ]] || die "Usage: cx workflows status|events|cleanup|pause|cancel|resume|recover ID [PROJECT] [--reconciled] [--container-gone | --cleanup-only | [--stop-leftovers] [--abandon-native]]"
