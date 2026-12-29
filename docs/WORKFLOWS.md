@@ -329,7 +329,9 @@ half an hour if everything was done. CX moves its cards to the columns that your
 
 **Who decides.** With `--decide`, and always when a session starts the queue without
 `--ask-owner`, an assistant answers the questions. It is a new conversation that can only
-read your project, with the account of the queue.
+read your project, with the account of the queue. With Claude, also
+[let it run commands](#before-you-start) once. Otherwise tests that only an issue asks for become
+questions for you.
 
 | It sees | It does |
 |---|---|

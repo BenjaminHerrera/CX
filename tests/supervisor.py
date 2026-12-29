@@ -806,6 +806,29 @@ class Alone(Case):
         self.look(1, 2)
         self.assertEqual(len(self.texts('And now?')), 1)
 
+    def test_the_owner_hears_why_an_assistant_did_not_decide(self):
+        world = self.begin(34, policy=dict(questions='assistant'))
+        self.record.update(cli='claude', account='work')
+        world.ask(34, 'May I add a dependency?')
+        world.think = lambda record, values: dict(state='answered', text=f'OWNER {re.search("ANSWER ([0-9a-f]{6})", values["text"])[1]}: A new dependency needs the owner.')
+        self.look(1, 3)
+        text, = self.texts()
+        self.assertTrue(text.endswith('An assistant leaves this to you: A new dependency needs the owner.'), text)
+
+    def test_a_setting_that_avoids_questions(self):
+        home = self.data / 'profiles' / 'claude' / 'work' / 'home'
+        home.mkdir(parents=True)
+        project = self.data / 'project'
+        (project / '.claude').mkdir(parents=True)
+        note = lambda cli='claude': supervisor.advice(self.data, project, cli, 'work')
+        self.assertIsNone(note('codex'))
+        self.assertIn(str(home / 'settings.json'), note())
+        for text in ('{', '[]', '{"permissions": {"allow": ["Bash(npm test)"]}}', '{"permissions": null}'):
+            (home / 'settings.json').write_text(text)
+            self.assertIsNotNone(note(), text)
+        (project / '.claude' / 'settings.local.json').write_text('{"permissions": {"allow": ["Read", "Bash"]}}')
+        self.assertIsNone(note())
+
     def test_the_usage_limit_of_the_account(self):
         world = self.begin(1, 2, 3)
         world.pending(3)

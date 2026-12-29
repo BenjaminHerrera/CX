@@ -63,7 +63,8 @@ watchdog or a timer for this, and do not implement the issues here yourself.
    `--approve-sensitive-path` only for a path that the owner approved by name, and
    `--ask-owner` only if the owner wants to decide questions.
 5. Tell the owner the queue ID, how many issues it has, and what still comes to them:
-   sensitive files, higher limits, expired logins and writes with an unknown result. Then
+   sensitive files, higher limits, expired logins and writes with an unknown result. If the
+   output has a `note`, tell them that too: it is about a setting that avoids questions. Then
    end your turn. Do not watch the queue. CX reports in Discord.
 
 `cx-workflow supervision-status [ID]` shows what moves and what waits. Add issues with
