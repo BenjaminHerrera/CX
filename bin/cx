@@ -41,6 +41,9 @@ Usage:
   cx workflows resume ID [PROJECT] [--fresh-checks]
   cx workflows answer ID [PROJECT] --text ANSWER --authorize
   cx workflows leftovers ID [PROJECT] [--stop --authorize]
+  cx workflows supervise NN... [--project DIR] [--max-active N] [--policy FILE] --authorize
+  cx workflows supervise BATCH_ID|WORKFLOW_ID... [--project DIR] [--policy FILE] --authorize | QUEUE --stop
+  cx workflows supervision-status [QUEUE] [--json] | supervision-events QUEUE [--since ID]
   cx workflows revise ID [PROJECT] --brief FILE --authorize [--resume]
   cx workflows status|events|cleanup|pause|cancel|resume|recover ID [PROJECT] [--reconciled] [--container-gone | --cleanup-only | [--stop-leftovers] [--abandon-native]]
 
@@ -1690,6 +1693,11 @@ main() {
             check_data_home
             shift
             exec python3 -B "$CX_ROOT/bin/cx_delete.py" "$DATA_HOME" "$HOST_ENV_HOME" workflow "$@"
+        fi
+        if [[ "$operation" == supervise || "$operation" == supervision-status || "$operation" == supervision-events ]]; then
+            command -v python3 >/dev/null || die "Supervision requires Python 3.11 or newer on the host."
+            check_data_home
+            exec python3 -B "$CX_ROOT/bin/cx_supervisor.py" "$operation" "$DATA_HOME" "$CX_ROOT/bin/cx" "${@:2}"
         fi
         if [[ "$operation" == list || "$operation" == watch ]]; then
             shift

@@ -117,6 +117,7 @@ fi
 
 if group workflow-menu; then
   python3 -B tests/workflow_sessions.py
+  python3 -B tests/supervisor.py
 fi
 
 if group discord; then

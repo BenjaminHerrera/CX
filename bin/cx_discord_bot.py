@@ -32,6 +32,7 @@ import cx_discord_text as text
 import cx_discord_timer as clock
 import cx_handoff as handoff
 import cx_open_session as sessions
+import cx_supervisor as supervisor
 from cx_conversation import Busy, ConversationFile, DRIVERS, DriverError, RpcRefused, claude_tokens, claude_words, close_notes, end_container, launches, local_workflows, match_launch, process_start, redact, session_container, shorten, terminals
 from cx_discord_net import DiscordError, Fatal, RateLimited, Uncertain
 from cx_workflows import UUID, recovery_summary, displayed_claims, native_claim, private, projected_sessions, read_all_projections, start_message
@@ -1146,7 +1147,7 @@ class Talk:
         echo = entry.pop('echo', False)  # Discord does not show what was typed in a form.
         if echo:
             self.bot.store.save()
-            title = '⏰ **Timer**' if entry.get('timer') else '🧑 **You**'
+            title = '🧭 **Queue**' if str(entry.get('timer')).startswith('decision:') else '⏰ **Timer**' if entry.get('timer') else '🧑 **You**'
             await self.bot.post(self.channel, '', embeds=[copy_box(title + '\n' + text.split(content, 3500)[0])], silent=True, forever=True)
         if entry.get('quiet'):
             content += clock.ONLY_NEWS
@@ -1853,6 +1854,7 @@ class Bot:
         self.jobs = set()
         self.ready, self.recovered = asyncio.Event(), asyncio.Event()
         self.file_limit = files.SMALL
+        self.deciding = set()  # Questions of a queue that are just being put to a conversation
         self.gateway = None
         self.trouble = ''
         self.closing, self.starting = False, None
@@ -3816,6 +3818,12 @@ class Bot:
         return any(busy.record.get(name) for name in ('missing', 'closed', 'ambiguous'))
 
     def timer_skipped(self, entry, reason):
+        if str(entry.get('timer')).startswith('decision:'):  # The supervisor asks again.
+            found = self.store.state.get('decisions', {}).get(entry['timer'].removeprefix('decision:'))
+            if found:
+                found.update(state='waiting', error=reason)
+                self.store.save()
+            return
         for timers in self.store.state['timers'].values():
             for timer in timers:
                 if timer['id'] == entry['timer']:
@@ -3827,6 +3835,9 @@ class Bot:
             if entry.get('counted'):  # A failed delivery can also end a turn.
                 continue
             entry['counted'] = True
+            if str(entry.get('timer')).startswith('decision:'):
+                self.decided(entry['timer'].removeprefix('decision:'), status)
+                continue
             for key, timers in list(self.store.state['timers'].items()):
                 for timer in list(timers):
                     if timer['id'] != entry.get('timer'):
@@ -4900,6 +4911,101 @@ class Bot:
         else:
             await act.reply('✅ The workflow has your answer and continues.')
 
+    # Queues that the supervisor looks after
+
+    async def notice(self, request):
+        """Post one notice and return the ID of its message. The same key is posted once, also if the answer got lost."""
+        key, project, words = str(request.get('key'))[:300], str(request.get('project')), str(request.get('text') or '')
+        if not self.ready.is_set() or not self.gateway or not self.gateway.connected:
+            return dict(ok=False, error='Discord is not connected')
+        if not self.allowed(project):
+            return dict(ok=False, error='The project is not added to Discord')
+        told = self.store.state.setdefault('notices', {})
+        key = f"{request.get('queue')}:{key}"
+        if key in told:
+            return dict(ok=True, message=told[key])
+        question, identity = request.get('question'), str(request.get('workflow'))
+        item = next((item for item in self.workflows if item['id'] == identity), None)
+        asked = (item or {}).get('question') or {}
+        card = self.store.state['workflows'].get(identity) or {}
+        if question and not request.get('reminder'):
+            # The card of the workflow asks this itself, with the button for the answer.
+            if card.get('told') == f'question {question}' and card.get('asked'):
+                return dict(ok=True, message=card['asked']['message'])
+            if asked.get('id') != question:
+                self.workflows_due.set()
+                return dict(ok=False, error='The bot has not seen this question yet')
+        reply = ([row(button('Answer', f'flow:answer:{identity}:{question}', 1, '✏️'))]
+                 if question and asked.get('id') == question and asked.get('answerable') else ())
+        content = ('🔔 **Still open:** ' if request.get('reminder') else '🧭 **Queue** ') + f'{text.escape(self.project_name(project))}\n> ' + cut_question(redact(words, self.secrets), 1600, str(request.get('queue'))[:8])
+        posted = await asyncio.wait_for(self.post(await self.board(), content, components=reply), 45)
+        if not posted:
+            return dict(ok=False, error='Discord did not confirm the message')
+        told[key] = posted['id']
+        while len(told) > 500:
+            told.pop(next(iter(told)))
+        self.store.save()
+        return dict(ok=True, message=posted['id'])
+
+    async def queue_decision(self, request):
+        """Put a question of a queue to the conversation that the owner named. It never ends a terminal and never waits here."""
+        key, project = str(request.get('key'))[:300], str(request.get('project'))
+        decisions = self.store.state.setdefault('decisions', {})
+        found = decisions.get(key)
+        if found and found['state'] != 'waiting':
+            return dict(ok=True, state=found['state'], text=found.get('text'), error=found.get('error'))
+        if not self.ready.is_set() or not self.recovered.is_set() or not self.gateway or not self.gateway.connected:
+            return dict(ok=True, state='waiting', error='Discord is not connected')
+        if not self.allowed(project):
+            return dict(ok=False, state='failed', error='The project is not added to Discord')
+        agent, _, identity = str(request.get('conversation')).partition(':')
+        channel = self.channel_of(dict(agent=agent, id=identity))
+        if not channel:
+            item = next((item for item in self.rows if item['agent'] == agent and item['id'] == identity), None)
+            if not item or item['project'] != project:
+                return dict(ok=False, state='failed', error='The conversation is not in the menu of this project')
+            channel, _ = await self.open_channel(agent, item['project'], item['account'], identity=identity, title=item['name'] if item.get('titled') else '')
+        if self.store.state['channels'][channel]['project'] != project:
+            return dict(ok=False, state='failed', error='The conversation belongs to another project')
+        if not found:
+            found = decisions[key] = dict(state='waiting', at=time.time())
+            while len(decisions) > 200:
+                decisions.pop(next(iter(decisions)))
+            self.store.save()
+        if key not in self.deciding:
+            self.deciding.add(key)
+            self.spawn(self._put_decision(key, channel, str(request.get('text') or '')[:12000]))
+        return dict(ok=True, state='waiting', error=found.get('error'))
+
+    async def _put_decision(self, key, channel, words):
+        found = self.store.state['decisions'][key]
+        try:
+            reason = await self.timer_obstacle(channel)
+            if reason:
+                found['error'] = reason
+                return
+            found.update(state='asking', channel=channel)
+            found.pop('error', None)
+            self.store.save()
+            number = (int(time.time() * 1000) - DISCORD_EPOCH << 22) + secrets.randbelow(1 << 22)
+            self.talks[channel].accept(str(number), words, echo=True, timer=f'decision:{key}')
+        except (Busy, DriverError, OSError) as error:
+            found.update(state='failed', error=text.plain(redact(str(error), self.secrets), 200) or 'the assistant could not start')
+        finally:
+            self.deciding.discard(key)
+            self.store.save()
+
+    def decided(self, key, status):
+        found = self.store.state.get('decisions', {}).get(key)
+        if not found or found['state'] != 'asking':
+            return
+        talk = self.talks.get(found.get('channel'))
+        if status == 'completed' and talk and talk.words:
+            found.update(state='answered', text=redact(talk.words, self.secrets)[:4000])
+        else:
+            found.update(state='failed', error='The assistant did not finish its reply')
+        self.store.save()
+
     # Regular work
 
     async def sweep(self):
@@ -5049,7 +5155,9 @@ class Bot:
         while True:
             try:
                 await self.poll_workflows()
-            except (DriverError, DiscordError, RateLimited, Uncertain, ConnectionError, OSError) as error:
+                # A restart of the computer also ended the supervisor.
+                await asyncio.to_thread(supervisor.ensure, self.data_home, self.cx)
+            except (supervisor.Problem, DriverError, DiscordError, RateLimited, Uncertain, ConnectionError, OSError) as error:
                 self.log(f'workflows not updated: {redact(str(error), self.secrets)}')
             self.workflows_due.clear()
             with contextlib.suppress(asyncio.TimeoutError):

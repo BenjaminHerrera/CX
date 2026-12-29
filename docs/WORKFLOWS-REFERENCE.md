@@ -111,8 +111,7 @@ milliseconds. A missing number is `?`, or `null` in JSON.
 
 Scripts should use the fields in this table. Others belong to CX, can be missing and
 can change. `cx workflows list --json` adds `question` to a blocked workflow: its
-`text`, the `revision` that it belongs to, and whether words are enough to answer it
-(`answerable`).
+`id`, the `text`, and whether words are enough to answer it (`answerable`).
 
 `events` prints the journal, one JSON object per line. After an unexpected stop,
 look for `runner-stop`. It has the time, the process ID and the cause: a signal,
@@ -767,6 +766,52 @@ The issue stays paused until the scheduler resumes it. Plain `resume`, `pause`,
 `revise --resume` and `recover --container-gone` do not apply to batch members. After a restart, use the previous
 workflow ID with `status` or `events` to inspect the cancelled or failed run.
 Use the replacement workflow ID for controls.
+
+<a id="supervision"></a>
+
+### Supervision
+
+`cx workflows supervise` starts a batch and looks after it, or adopts a batch or single
+workflows by their full IDs. `--max-active` is 1 to 20, `--interval` 15 to 300 seconds
+(default 60). `--exclusive`, `--cli` and `--account` apply to a new batch. Put other
+options of `cx workflows issues` after `--`, for example `-- --no-merge`.
+
+One process per computer looks after all queues. It starts when needed and ends without
+work. A running bot starts it again after a restart of the computer. It uses the same `cx`
+commands as you do and holds no credentials.
+
+| Policy setting | Meaning | Default |
+|---|---|---|
+| `[[answers]]` with `match` and `answer` | Rules for questions, at most 50 | None |
+| `questions` | Who decides other questions: `"owner"`, or `"assistant"` in the conversation below | `"owner"` |
+| `conversation` | `"codex:ID"` or `"claude:ID"` of a conversation in the same project | None |
+| `recover` | Recover an interrupted issue once for each state | `true` |
+| `resume` | Start a batch again that ended without finishing | `true` |
+| `clean` | Stop [leftover processes](#leftover-processes) before the work goes on | `true` |
+| `remind` | Repeat notices that are still open | `true` |
+
+With `questions = "assistant"`, the bot puts the question to that conversation as a
+message. The assistant replies with `ANSWER:` or `OWNER:`, and CX applies the answer. If
+it does not decide within 30 minutes, you are asked. Questions about sensitive files and
+limits always go to you.
+
+`supervision-status QUEUE --json` has `"schema": 1` and these fields. Times are UTC or `null`:
+
+| Field | Content |
+|---|---|
+| `supervisor` | Whether the process runs, and its last sign of life |
+| `lastAttempt`, `lastSuccess`, `failedLooks`, `error`, `nextLook` | The last looks at the state. A growing gap between the first two means that CX cannot see the queue |
+| `lastProgress` | The last new step, commit, check, CI result, write or question. Reading the same state again does not count |
+| `issues` | For each issue `state`, `reason`, `lastSeen`, `lastProgress`, `phase`, `worker`, `revision`, `baseHead`, `candidateHead`, `question` and `nextCommand` |
+| `incidents` | What happened, `actions` with their `authority` and result, the time of the next check in `followUp`, and the `notice` with the ID of its message once it arrived |
+
+An issue is `working`, `checking`, `waiting`, `queued`, `pending`, `question`, `recovery`,
+`stopped`, `paused`, `run-limit`, `owner`, `unreadable`, `done`, `failed`, `cancelled` or
+`skipped`. An accepted command does not end an incident. If nothing moves within 10
+minutes after it, CX tells you instead of repeating it.
+
+`supervision-events QUEUE --since ID` prints the journal, one JSON object per line. The
+records are in `supervisor/` in the CX data directory and readable only by you.
 
 <a id="native-workers"></a>
 

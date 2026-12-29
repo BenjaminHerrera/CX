@@ -252,7 +252,7 @@ cx workflows issues 40 41 42 --authorize --background                      # one
 cx workflows issues 40 41 42 --parallel --max 2 --authorize --background   # in parallel
 ```
 
-This is a batch: 2 to 20 issues of one repository, by default one after another.
+This is a batch: up to 100 issues of one repository, by default one after another.
 Each issue starts from the latest default branch and gets its own PR. CX first
 posts the order on every issue.
 
@@ -277,6 +277,7 @@ With `--parallel`, CX works on independent issues at the same time:
 | `--max N` | At most `N` at once, 1 to 20. The default is 2 |
 | `--budget TOKENS` | Start no further issue after this many tokens. Running issues continue |
 | `--ignore-overlap` | Do not wait for issues that likely change the same files |
+| `--exclusive N,N` | Never run these issues at the same time, for example two with load tests |
 
 If one issue needs recovery, CX holds back only those that wait for it. All
 issues of a batch share one container with 4 CPUs and 8 GB of memory. Set
@@ -293,6 +294,52 @@ issues of a batch share one container with 4 CPUs and 8 GB of memory. Set
   your issues. The comment on each issue shows the result.
 - **Merging.** CX merges one PR at a time. When the default branch moves, CX
   merges it into the open PRs, then tests and reviews them again.
+
+<a id="keep-a-queue-moving"></a>
+
+### Keep a Queue Moving
+
+A batch stands still when its last active issue asks a question or is interrupted. A
+supervisor on your computer notices that within a minute or two and acts for you, also
+while no conversation is open:
+
+```bash
+cx workflows supervise 40 41 42 43 --max-active 2 --policy ~/queue.toml --authorize
+cx workflows supervise BATCH_ID --authorize          # look after a batch that runs already
+cx workflows supervision-status                      # what moves, what waits, and who was told
+cx workflows supervise BATCH_ID --stop               # only stop the supervision
+```
+
+| It sees | It does |
+|---|---|
+| A question that one of your rules covers | Gives your answer once, then checks that the work goes on |
+| Any other question | Tells you in Discord, with the **Answer** button. The other issues go on |
+| An interrupted issue | Recovers it once, if CX can prove that this is safe. Otherwise it tells you the reason and the command |
+| A batch that ended with the computer | Starts it again |
+| Nothing moves any more | Names every reason in one message, and reminds you after 1, 4, 12 and 24 hours |
+| Long checks, CI, an issue that waits for another one | Nothing. It never ends healthy work |
+
+It never approves sensitive files, a larger scope, higher limits or a write with an
+unknown result. Notices need the [Discord bot](DISCORD.md). Without it, they stay in
+`supervision-status`. To stop a supervised batch, stop its supervision first. The
+supervisor would otherwise start it again.
+
+**The policy** is optional. CX saves a copy when you start, so a later change of the file
+has no effect:
+
+```toml
+[[answers]]                       # your answer to questions that match
+match = "closing keyword"
+answer = "Use Refs #N. CX closes the issue after the merge."
+
+[[answers]]
+match = "test database|port .* in use"
+answer = "Start your own database on a free port and stop it afterwards."
+```
+
+`match` is a regular expression without regard to case. Each rule answers at most two
+questions of an issue. All settings are in the
+[reference](WORKFLOWS-REFERENCE.md#supervision).
 
 <a id="list-and-watch-workflows"></a>
 <a id="issue-reports"></a>

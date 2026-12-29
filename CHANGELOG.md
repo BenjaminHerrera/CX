@@ -8,6 +8,11 @@
 
 ### ✨ New
 
+- **A supervisor keeps a queue of issues moving** without an open conversation. It notices
+  when nothing moves, answers questions by your rules, recovers interrupted issues where
+  this is safe, starts a batch again after a restart, and tells you what needs you. See
+  [Keep a Queue Moving](docs/WORKFLOWS.md#keep-a-queue-moving).
+- **Batches take up to 100 issues,** and `--exclusive` keeps heavy ones apart.
 - **Assistants send you files in Discord,** such as plots, PDFs and logs. Ask for one. Files
   with passwords, keys or tokens stay on your computer. See [Files](docs/DISCORD.md#files).
 - **Restarted sessions join Discord again by themselves,** also after a restart of the bot.

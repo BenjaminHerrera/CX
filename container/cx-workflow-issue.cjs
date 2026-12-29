@@ -23,7 +23,7 @@ function parseIssue(args, batch = false) {
     options[name] = {type: 'boolean'};
   options['approve-sensitive-path'] = {type:'string', multiple:true};
   options.check = {type: 'string', multiple: true};
-  if (batch) { options['ignore-overlap'] = {type:'boolean'}; options.parallel = {type: 'boolean'}; options.max = {type: 'string'}; options.budget = {type: 'string'}; }
+  if (batch) { options['ignore-overlap'] = {type:'boolean'}; options.parallel = {type: 'boolean'}; options.max = {type: 'string'}; options.budget = {type: 'string'}; options.exclusive = {type: 'string'}; }
   const {values: v, positionals, tokens} = parseArgs({args, options, allowPositionals: true, tokens: true});
   if (!v.authorize) throw Error('Issue preset requires --authorize');
   const approvedSensitivePaths = v['approve-sensitive-path'];
@@ -38,9 +38,12 @@ function parseIssue(args, batch = false) {
   if (rounds !== undefined && (!/^\d+$/.test(rounds) || +rounds < 1 || +rounds > 25))
     throw Error('--max-rounds must be an integer from 1 through 25');
   if (batch) {
-    if (positionals.length < 2 || positionals.length > 20 || new Set(positionals).size !== positionals.length ||
+    if (positionals.length > 100 || !positionals.length || new Set(positionals).size !== positionals.length ||
         positionals.some(n => !/^[1-9]\d*$/.test(n) || !Number.isSafeInteger(+n)))
-      throw Error('Provide 2–20 distinct issue numbers');
+      throw Error('Provide 1–100 distinct issue numbers');
+    const exclusive = v.exclusive === undefined ? [] : v.exclusive.split(',').map(Number);
+    if (exclusive.some(n => !positionals.includes(String(n))) || v.exclusive !== undefined && (!v.parallel || exclusive.length < 2))
+      throw Error('Use --exclusive N,N with at least two issues of a --parallel batch');
     if (v['ignore-overlap'] && !v.parallel) throw Error('Use --ignore-overlap with --parallel');
     if (v.max && (!v.parallel || !/^(?:[1-9]|1\d|20)$/.test(v.max)))
       throw Error('Use --max 1–20 with --parallel');
@@ -50,9 +53,9 @@ function parseIssue(args, batch = false) {
     if (v['parent-target'] !== undefined && (!v['parent-target'] || v['parent-current']) ||
         (v['parent-target'] || v['parent-current']) && !v.background)
       throw Error('Choose one batch parent target with --background');
-    const shared = tokens.filter(t => t.kind === 'option' && !['parallel','ignore-overlap','max','budget','background','parent-target','parent-current'].includes(t.name))
+    const shared = tokens.filter(t => t.kind === 'option' && !['parallel','ignore-overlap','max','budget','exclusive','background','parent-target','parent-current'].includes(t.name))
       .map(t => t.rawName + (t.value === undefined ? '' : '=' + t.value));
-    return {ignoreOverlap:!!v['ignore-overlap'], parentTarget:v['parent-target'], parentCurrent:v['parent-current'], issues: positionals.map(Number), shared, parallel: !!v.parallel, max: v.max && Number(v.max), budget: v.budget && Number(v.budget),
+    return {ignoreOverlap:!!v['ignore-overlap'], ...(exclusive.length && {exclusive}), parentTarget:v['parent-target'], parentCurrent:v['parent-current'], issues: positionals.map(Number), shared, parallel: !!v.parallel, max: v.max && Number(v.max), budget: v.budget && Number(v.budget),
       background: !!v.background, dryRun: !!v['dry-run']};
   }
   const match = /^(?:(?:https:\/\/github\.com\/)?([\w.-]+\/[\w.-]+)(?:\/issues\/|#)|#?)([1-9]\d*)$/.exec(positionals[0]);
@@ -598,7 +601,7 @@ function changeText(text) {
     .replace(/`?[\w./-]+`?\s+(?:is|remains?|stays?)\s+unchanged\b/g, '');
 }
 
-function dispatchPlan(items, ignoreOverlap = false) {
+function dispatchPlan(items, ignoreOverlap = false, exclusive = []) {
   const {base, invocation: {project}, plan: {github: {repository}}} = items[0];
   const scan = run(project, ['git', 'ls-tree', '-r', '--name-only', base]);
   if (scan.code) throw Error('Cannot scan repository paths');
@@ -643,7 +646,10 @@ function dispatchPlan(items, ignoreOverlap = false) {
       const matches = (a, b) => [...a].filter(file => b.has(file) ||
         b.has(path.basename(file)) && names.get(path.basename(file))?.has(file));
       const common = [...matches(paths, prior), ...matches(prior, paths)];
-      if (common.length && !ignoreOverlap) row.overlaps.push(other.issue);
+      // Heavy work of two issues, such as load tests, must not run at the same time.
+      const heavy = exclusive.includes(row.issue) && exclusive.includes(other.issue);
+      if (common.length && !ignoreOverlap || heavy) row.overlaps.push(other.issue);
+      if (heavy) (row.exclusive ||= []).push(other.issue);
       for (const file of common) shared.add(file);
     }
     row.overlapFiles = [...shared];
@@ -725,6 +731,7 @@ function batchComment(batch, row) {
     (batch.parallel ? 'Parallel (limit ' + batch.max + '): ' : 'Sequential (limit 1): ') + refs(batch.plan.map(r => r.issue)) + '.',
     batch.budget && 'Stop new starts at ' + batch.budget + ' measured tokens.',
     row.dependencies.length && 'Requires merge of ' + refs(row.dependencies) + ' or this issue is skipped.',
+    row.exclusive?.length && 'Never at the same time as ' + refs(row.exclusive) + ' (--exclusive).',
     row.overlapFiles?.length && (batch.ignoreOverlap ? 'Owner override skips overlap waits' :
       'Waits for likely file overlap with ' + refs(row.overlaps)) +
       ' (' + row.overlapFiles.slice(0,10).map(file => '`'+file+'`').join(', ') + ').',

@@ -26,6 +26,12 @@ to the initial background dispatch. One receiver sends combined updates.
 Use the batch ID for parent controls and `cx workflows status ID PROJECT`.
 Reconcile uncertain sends before restarting the receiver.
 
+A conversation cannot wake itself, and a script inside the session ends with it. For a
+queue that has to keep moving unattended, do not write a dispatcher or a watchdog. Give
+the owner the host command `cx workflows supervise NN... --policy FILE --authorize` and
+propose a policy with answers for questions that you expect. Use `candidateHead` and
+`baseHead` from `status`, not internal fields. `candidateHead` is null before the first commit.
+
 Translate explicit modifiers into the highest priority `--owner` JSON object.
 “Stop at a draft PR” gives `{"stopAt":"draft-pr"}`, “don't merge” gives
 `{"stopAt":"review"}`, “don't close” gives `{"closeIssue":false}`, “use Claude”

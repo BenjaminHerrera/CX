@@ -2923,7 +2923,7 @@ async function issueBatch(args, restart) {
     options.max = options.parallel ? options.max ?? plan.maxParallel ?? 2 : 1;
     batch = {...options, id: randomUUID(), revision: 1, authorizedAt: new Date().toISOString(),
       identity: captureIdentity(plan.platform), brief: {platform: plan.platform, repository: fs.realpathSync(invocation.project)},
-      startingSession: startingSession(plan.platform), base, plan: preset.dispatchPlan(items, options.ignoreOverlap), status: 'posting',
+      startingSession: startingSession(plan.platform), base, plan: preset.dispatchPlan(items, options.ignoreOverlap, options.exclusive), status: 'posting',
       github: {repository: plan.github.repository, intent: null, writes: []}};
   }
   const id = batch?.id || args[1];

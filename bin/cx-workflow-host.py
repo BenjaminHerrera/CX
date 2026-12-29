@@ -1164,7 +1164,7 @@ def batch_identity(store, value):
     return matches[0]
 
 
-def batch_snapshot(store, identity):
+def batch_snapshot(store, identity, isolated=None):
     from cx_workflows import display_text, workflow_summary, next_command, recovery_summary
 
     def record(directory, key):
@@ -1184,7 +1184,7 @@ def batch_snapshot(store, identity):
 
     root = Path(store)/'workflows'
     batch = record(root/'batches'/identity, identity)
-    if not 2 <= len(batch['plan']) <= 20:
+    if not 1 <= len(batch['plan']) <= 100:
         raise ValueError('Invalid batch plan')
     rows = []
     recovery = None
@@ -1196,7 +1196,7 @@ def batch_snapshot(store, identity):
             raise ValueError('Invalid batch issue')
         outcome = display_text(item['outcome'], 32)
         counts = totals([])
-        sha = question = None
+        sha = question = summary = None
         wait_reason = None
         if child:
             try:
@@ -1223,6 +1223,11 @@ def batch_snapshot(store, identity):
             except FileNotFoundError:
                 counts = totals([{}])
                 outcome = 'unavailable'
+            except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError) as error:
+                if isolated is None:
+                    raise
+                counts = totals([{}])  # One damaged record must not hide the others.
+                outcome, isolated[child] = 'unavailable', type(error).__name__
         if stopped and (outcome in ('running', 'waiting', 'initializing', 'ready') or (child and outcome == 'pending')):
             outcome = 'stopped'
         reason = wait_reason or item.get('error') or item.get('reason', '')
@@ -1230,9 +1235,15 @@ def batch_snapshot(store, identity):
             reason = 'unmerged ' + ', '.join('#'+str(n) for n in item['unmerged'][:20])
         counts['tokens'] = (counts['input'] + counts['output']
                             if None not in (counts['input'], counts['output']) else None)
-        rows.append(dict(mergeSha=sha, question=question, issue=number, workflowId=child, outcome=outcome,
+        if outcome == 'pending':
+            open_rows = {row['issue'] for row in batch['plan'] if row['outcome'] in ('pending', 'running', 'needs-recovery', 'interrupted')}
+            waits = [n for n in [*(item.get('dependencies') or []), *(item.get('overlaps') or [])] if n in open_rows]
+            if waits:
+                reason = 'waits for ' + ', '.join('#'+str(n) for n in dict.fromkeys(waits))
+        rows.append(dict(mergeSha=sha, question=question, issue=number, workflowId=child, outcome=outcome, summary=summary,
                          reason=display_text(reason, 240), **counts))
-    snapshot = dict(id=identity, status=display_text(batch['status'], 32), issues=rows, totals=totals(rows))
+    snapshot = dict(id=identity, status=display_text(batch['status'], 32), saved=display_text(batch['status'], 32), alive=scheduler_alive(store, identity),
+                    issues=rows, totals=totals(rows))
     if recovery:
         snapshot.update(status='needs-recovery', nextCommand=recovery, summary=recovery_summary(recovery))
     elif stopped:
@@ -1274,8 +1285,10 @@ def view(operation, store, all_projects, as_json, identity, batch=''):
 
     def render():
         if batch:
-            snapshot = batch_snapshot(store, batch_identity(store, batch))
+            isolated = {} if as_json == 'true' else None
+            snapshot = batch_snapshot(store, batch_identity(store, batch), isolated)
             if as_json == 'true':
+                snapshot['unreadable'] = isolated
                 print(json.dumps(snapshot))
                 return
             lines = batch_lines(snapshot)

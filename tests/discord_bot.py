@@ -6823,6 +6823,56 @@ else:
         await bot.poll_workflows()
         self.assertEqual(sum('Asked in the night' in t for t in self.discord.texts(board)), 1)
 
+    async def test_notices_and_decisions_of_a_queue(self):
+        bot = await self.begin()
+        await bot.recovered.wait()
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        project, queue, identity = str(self.project), str(uuid.uuid4()), str(uuid.uuid4())
+        give = lambda key, words, **values: bot.notice(dict(dict(queue=queue, key=key, project=project, text=words), **values))
+        first = await give('standstill:1', 'Nothing moves. #34 has a *question*.')
+        board = bot.store.state['board']
+        message = next(m for m in self.discord.messages[board] if m['id'] == first['message'])
+        self.assertIn('Queue** demo\n> Nothing moves. \\#34 has a \\*question\\*', message['content'])
+        self.assertFalse(message['flags'] & module.SILENT)
+        # A lost answer does not post it twice, also not after a restart of the bot.
+        self.assertEqual(await give('standstill:1', 'Nothing moves.'), first)
+        self.assertEqual((await give('x', 'y', project='/elsewhere'))['error'], 'The project is not added to Discord')
+        # The card of a workflow asks its question itself. The queue only learns that it arrived.
+        self.assertFalse((await give('q', 'asks', workflow=identity, question='3'))['ok'])
+        item = dict(id=identity, shortId=identity[:8], task='issue-34', state='blocked', running=False, worker='-', elapsedSeconds=65, pr=None, updated=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+                    question=dict(id='3', revision=1, text='Which file?', answerable=True), nextCommand=None)
+        (self.home / 'workflows.json').write_text(json.dumps([item]))
+        await bot.poll_workflows()
+        asked = next(m for m in self.discord.messages[board] if 'Which file?' in m['content'])
+        self.assertEqual((await give('q', 'asks', workflow=identity, question='3'))['message'], asked['id'])
+        reminder = await give('q:1', 'asks: Which file?', workflow=identity, question='3', reminder=True)
+        message = next(m for m in self.discord.messages[board] if m['id'] == reminder['message'])
+        self.assertIn('Still open', message['content'])
+        self.assertEqual([b['custom_id'] for b in self.discord.buttons(message)], [f'flow:answer:{identity}:3'])
+        # A decision goes to the conversation that the owner named, like a message of the owner.
+        record = bot.store.state['channels'][channel]
+        ask = lambda key, conversation=None, **values: bot.queue_decision(dict(dict(key=key, project=project, conversation=conversation or f'claude:{record["id"]}', text='Tabs or spaces?'), **values))
+        self.assertEqual((await ask('d1'))['state'], 'waiting')
+        await self.until(lambda: bot.store.state['decisions']['d1']['state'] == 'answered')
+        self.assertEqual((await ask('d1'))['text'], 'Echo: Tabs or spaces?')
+        self.assertEqual(sum(p['prompt'] == 'Tabs or spaces?' for p in self.lines('prompts')), 1)
+        self.assertTrue(any('🧭 **Queue**' in t for t in self.discord.texts(channel)))
+        for conversation in (f'claude:{uuid.uuid4()}', f'codex:{record["id"]}'):
+            self.assertEqual((await ask('d2', conversation))['state'], 'failed')
+        self.assertEqual((await ask('d3', project='/elsewhere'))['state'], 'failed')
+        # A busy assistant is not interrupted. The next look asks again.
+        self.discord.write(channel, 'slow work')
+        await self.until(lambda: any('sleep 60' in t for t in self.discord.texts(channel)))
+        self.assertEqual((await ask('d4'))['state'], 'waiting')
+        await self.until(lambda: not bot.deciding)
+        self.assertEqual((await ask('d4'))['error'], 'the assistant was busy')
+        self.discord.press(channel, 'stop:' + channel)
+        await self.quiet(bot, channel)
+        await self.until(lambda: not bot.deciding)
+        await ask('d4')
+        await self.until(lambda: bot.store.state['decisions']['d4']['state'] == 'answered')
+
     async def test_many_workflows_leave_the_menu_alone(self):
         self.rows(dict(id=self.ONE, name='Plan'))
         self.known(self.ONE).release()
