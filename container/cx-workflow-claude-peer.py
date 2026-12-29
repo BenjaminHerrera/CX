@@ -93,10 +93,12 @@ def run(file):
                     state['registration']=dict(id=registration_id,file=target); result=dict(registered=True)
                 elif operation in ('snapshot','offer'):
                     if not receiver: raise ValueError('Receiver process identity mismatch')
-                    if os.path.exists(os.path.dirname(registration['file'])+'/parent-stop.json') or reg.get('status') in ('stopped','expired','needs-recovery') or reg.get('revision')!=read(os.path.dirname(registration['file'])+'/state.json').get('revision'): raise ValueError('Receiver stopped or brief changed')
+                    if os.path.exists(os.path.dirname(registration['file'])+'/parent-stop.json') or reg.get('status') in ('stopped','expired','needs-recovery'): raise ValueError('Receiver stopped')
                     if operation=='offer':
                         notice=request['notice']; body=notice['body']
-                        if notice.get('workflow')!=reg['workflow'] or notice.get('revision')!=reg['revision'] or len(body.encode())>1000 or hashlib.sha256(body.encode()).hexdigest()!=notice['bodyDigest']: raise ValueError('Invalid notice body')
+                        # Any revision is fine: a notice can be older than the
+                        # registration, or newer until the receiver follows.
+                        if notice.get('workflow')!=reg['workflow'] or type(notice.get('revision')) is not int or len(body.encode())>1000 or hashlib.sha256(body.encode()).hexdigest()!=notice['bodyDigest']: raise ValueError('Invalid notice body')
                         offer=dict(attempt=request['attempt'],noticeId=notice['id'],body=body,bodyDigest=notice['bodyDigest'],registration=registration['id'],phase='offered')
                         if state.get('offer') and state['offer']['attempt']!=offer['attempt']: raise ValueError('Prior notice outcome unresolved')
                         if not state.get('offer'): state['offer']=offer
@@ -139,7 +141,7 @@ def run(file):
                         else: state['waiter']=peer; result=dict(claimed=True)
                     elif event=='wait':
                         if not state.get('waiter') or not same(state['waiter'],peer): raise ValueError('Waiter ownership changed')
-                        if not registration or os.path.exists(os.path.dirname(registration['file'])+'/parent-stop.json') or reg.get('status') in ('stopped','expired','needs-recovery') or reg.get('revision')!=read(os.path.dirname(registration['file'])+'/state.json').get('revision'): result=dict(stop=True)
+                        if not registration or os.path.exists(os.path.dirname(registration['file'])+'/parent-stop.json') or reg.get('status') in ('stopped','expired','needs-recovery'): result=dict(stop=True)
                         else:
                             offer=state.get('offer')
                             if offer and offer['phase']=='offered':

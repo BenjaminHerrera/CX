@@ -212,6 +212,7 @@ embedded/named-profile/unsupported contexts refuse without daemon startup or
 workflow dispatch. Never export a guessed ID, install/bootstrap a server, or change
 profile/updater policy to make resolution pass. Stored bindings remain fixed on
 later owner turns; native restart/package/socket drift requires reconciliation.
+An authorized brief revision keeps the registration and its waiting notices.
 Use `parent status|stop ID` and `parent recover ID --reconciled`. The receiver has
 no default expiry, preserves uncertain sends without replay and verifies the full
 notice in a distinct completed parent turn before reporting received. Never guess

@@ -194,6 +194,9 @@ function observe(state){
       }
       return {notice:value.latest};
     }
+    // The receiver can still hold the state from before a revision. It must not
+    // reset the signature, or the same outcome would be reported twice.
+    if((state.revision||1)<(value.revision||0))return {notice:value.latest||null,error:value.error};
     if(registered&&value.pending.some(row=>row.delivery==='ui-only')){
       for(const row of value.pending)if(row.delivery==='ui-only')row.delivery='pending';
       if(value.latest?.delivery==='ui-only')value.latest.delivery='pending';
@@ -210,7 +213,7 @@ function observe(state){
         notice.body=state.preset && !stall ? body(notice,issueReport(state),state.preset.plan.report==='summary') : body(notice);
         notice.bodyDigest=hash(notice.body);if(Buffer.byteLength(notice.body)>1000)throw Error('Parent notice exceeds payload bound');value.pending.push(notice);value.latest=notice;
       }
-      value.lastSignature=signature;value.sequence=sequence;value.error=null;atomic(path.join(dir,'parent-notices.json'),value);
+      value.lastSignature=signature;value.revision=state.revision||1;value.sequence=sequence;value.error=null;atomic(path.join(dir,'parent-notices.json'),value);
     }
     fs.rmSync(path.join(dir,'parent-notices-error.json'),{force:true});return {notice:value.latest||null,error:value.error};
   }catch(error){
@@ -231,7 +234,7 @@ function endpoint(value){
   return {path:canonical,dev:st.dev,ino:st.ino,parentDev:dir.dev,parentIno:dir.ino,alias:{path:socket,dev:alias.dev,ino:alias.ino,parentDev:originalDir.dev,parentIno:originalDir.ino}};
 }
 function fingerprint(state,captureIdentity){
-  const identity=captureIdentity('codex',state.brief.profile||null);if(state.brief.platform!=='codex'||JSON.stringify(identity)!==JSON.stringify(state.identity))throw Error('Parent selected workflow identity changed or unsupported');
+  const identity=captureIdentity('codex',state.brief.profile||null);if(state.brief.platform!=='codex'||JSON.stringify(identity)!==JSON.stringify(state.identity))throw Error('Parent account identity changed or unsupported. Use the Codex account that started the workflow');
   const home=identity.nativeHome||path.join(identity.home||'','.codex');if(!path.isAbsolute(home))throw Error('Parent native home unavailable');
   const st=fs.lstatSync(home);if(!st.isDirectory()||st.isSymbolicLink()||fs.realpathSync(home)!==home||st.uid!==process.getuid()||(st.mode&0o022))throw Error('Unsafe parent native home');
   return {identity,home,dev:st.dev,ino:st.ino};
@@ -252,8 +255,23 @@ async function headers(rpc,threadId,{boundary,origin,latestOnly=false}={}){
     if(!page.nextCursor)return result;if(typeof page.nextCursor!=='string'||page.nextCursor.length>8192||page.nextCursor===cursor)throw Error('Invalid parent turn cursor');cursor=page.nextCursor;
   }throw Error('Parent turn scan bound reached; explicit reconciliation required');
 }
-async function checkTarget(rpc,target){const value=await rpc.call('thread/read',{threadId:target.threadId,includeTurns:false});if(value.thread?.id!==target.threadId||!['idle','active'].includes(value.thread?.status?.type)||!/^[a-zA-Z0-9_.-]{1,80}$/.test(value.thread?.modelProvider||''))throw Error('Parent target is missing, archived or not loaded');if(target.modelProvider&&target.modelProvider!==value.thread.modelProvider)throw Error('Parent model provider changed');return value.thread;}
-function checkBinding(state,reg,captureIdentity,{revision=true,workflow=state.id,claimTarget=true}={}){if(reg.schema!==1||reg.workflow!==workflow||state.id!==workflow||!UUID.test(reg.id||''))throw Error('Parent registration workflow identity mismatch');if(revision&&state.revision!==reg.revision||JSON.stringify(fingerprint(state,captureIdentity))!==JSON.stringify(reg.binding)||JSON.stringify(endpoint(reg.target.url))!==JSON.stringify(reg.target.endpoint))throw Error('Parent registration identity, revision or endpoint changed');if(reg.nativeDaemon)currentParent.inspect(reg.binding.home,processIdentity,reg.nativeDaemon);if(claimTarget)claim(reg);}
+// A new workflow has no ID yet while its parent is probed.
+const registerAgain=workflow=>workflow?'. Register again from the conversation: cx-workflow parent register '+workflow+' --current --authorize':'';
+async function checkTarget(rpc,target,workflow){const value=await rpc.call('thread/read',{threadId:target.threadId,includeTurns:false});if(value.thread?.id!==target.threadId||!['idle','active'].includes(value.thread?.status?.type)||!/^[a-zA-Z0-9_.-]{1,80}$/.test(value.thread?.modelProvider||''))throw Error('Parent target is missing, archived or not loaded'+registerAgain(workflow));if(target.modelProvider&&target.modelProvider!==value.thread.modelProvider)throw Error('Parent model provider changed');return value.thread;}
+// A notice is information and never a permission, and only the owner can revise a
+// brief. The registration therefore follows its workflow to a newer revision, while
+// a changed account, conversation or server still ends the delivery.
+function followRevision(state,reg){
+  if(state.revision===reg.revision)return false;
+  if(!Number.isSafeInteger(state.revision)||state.revision<reg.revision)throw Error('Parent registration revision is newer than the workflow');
+  reg.audit ||= [];audit(reg,'brief-revised',{from:reg.revision,to:state.revision});reg.revision=state.revision;return true;
+}
+function checkBinding(state,reg,captureIdentity,{workflow=state.id,claimTarget=true}={}){if(reg.schema!==1||reg.workflow!==workflow||state.id!==workflow||!UUID.test(reg.id||''))throw Error('Parent registration workflow identity mismatch');
+  const again=registerAgain(workflow);let server;
+  if(JSON.stringify(fingerprint(state,captureIdentity))!==JSON.stringify(reg.binding))throw Error('Parent account identity changed'+again);
+  try{server=endpoint(reg.target.url);}catch(error){if(error.code!=='ENOENT')throw error;throw Error('Parent server is not available'+again);}
+  if(JSON.stringify(server)!==JSON.stringify(reg.target.endpoint))throw Error('Parent server endpoint changed'+again);
+  if(reg.nativeDaemon)currentParent.inspect(reg.binding.home,processIdentity,reg.nativeDaemon);if(claimTarget)claim(reg);}
 async function probe(state,target,captureIdentity,{current=false,prepared}={}){
   const binding=fingerprint(state,captureIdentity);let nativeDaemon,source='explicit';
   if(current){
@@ -278,7 +296,7 @@ async function probe(state,target,captureIdentity,{current=false,prepared}={}){
   if(!nativeDaemon){const help=spawnSync('codex',['queue','--help'],{encoding:'utf8',timeout:5000,maxBuffer:256*1024});
     if(help.status!==0||['--thread','--message','--remote'].some(flag=>!help.stdout.includes(flag)))throw Error('Supported native Codex queue interface unavailable; rebuild or use manual notices');}
   if(target.deadline!==undefined&&(!Number.isSafeInteger(target.deadline)||target.deadline<=Date.now()))throw Error('Parent deadline must be an explicit future epoch millisecond');
-  const rpc=await connect(bound.path);try{const thread=await checkTarget(rpc,{threadId:target.threadId});const turns=await headers(rpc,target.threadId,{origin:target.originTurnId,latestOnly:!target.originTurnId});const origin=target.originTurnId?turns.find(row=>row.id===target.originTurnId):turns[0];if(!origin)throw Error('Exact parent origin unavailable');if(!['completed','inProgress'].includes(origin.status))throw Error('Parent origin failed or interrupted; explicit current-turn registration required');if(current){if(thread.status.type!=='active'||origin.status!=='inProgress'||turns[0].id!==origin.id)throw Error('Current parent requires the exact loaded active caller origin');if(nativeDaemon)currentParent.inspect(binding.home,processIdentity,nativeDaemon);}return {source,...(nativeDaemon?{nativeDaemon}:{}),binding,target:{url:target.endpoint,endpoint:bound,threadId:target.threadId,originTurnId:origin.id,modelProvider:thread.modelProvider}};}finally{rpc.close();}
+  const rpc=await connect(bound.path);try{const thread=await checkTarget(rpc,{threadId:target.threadId},state.id);const turns=await headers(rpc,target.threadId,{origin:target.originTurnId,latestOnly:!target.originTurnId});const origin=target.originTurnId?turns.find(row=>row.id===target.originTurnId):turns[0];if(!origin)throw Error('Exact parent origin unavailable');if(!['completed','inProgress'].includes(origin.status))throw Error('Parent origin failed or interrupted; explicit current-turn registration required');if(current){if(thread.status.type!=='active'||origin.status!=='inProgress'||turns[0].id!==origin.id)throw Error('Current parent requires the exact loaded active caller origin');if(nativeDaemon)currentParent.inspect(binding.home,processIdentity,nativeDaemon);}return {source,...(nativeDaemon?{nativeDaemon}:{}),binding,target:{url:target.endpoint,endpoint:bound,threadId:target.threadId,originTurnId:origin.id,modelProvider:thread.modelProvider}};}finally{rpc.close();}
 }
 async function register(state,target,captureIdentity,{authorize=false,current=false,prepared}={}){
   if(!authorize||process.env.CX_WORKFLOW_ID)throw Error('Parent registration requires explicit owner --authorize');
@@ -354,7 +372,7 @@ async function run(id,{read,captureIdentity,execute,publish,signal}={}){
     if(startId&&(!pending||startId!==pending.start.id))throw Error('Parent startup identity is absent or changed');
     if(pending&&!pending.ack){if(startId!==pending.start.id)throw Error('Parent startup unconfirmed; explicit recovery required');if(fs.existsSync(path.join(dir,'parent-stop.json')))throw Error('Parent startup stopped before ownership');}
     await retryTarget(()=>checkBinding(read(id),reg,captureIdentity,{workflow:id}),()=>{if(signal?.aborted)throw Error('Parent receiver start interrupted');});if(reg.status==='needs-recovery'||reg.intent)throw Error('Parent delivery requires explicit recovery');
-    close=lock(path.join(dir,'parent-run.lock'));fs.rmSync(path.join(dir,'parent-stop.json'),{force:true});reg.receiver=processIdentity();reg.status='armed';reg.error=null;atomic(file,reg);
+    close=lock(path.join(dir,'parent-run.lock'));fs.rmSync(path.join(dir,'parent-stop.json'),{force:true});followRevision(read(id),reg);reg.receiver=processIdentity();reg.status='armed';reg.error=null;atomic(file,reg);
     if(pending)atomic(path.join(dir,'parent-started.json'),{schema:1,workflow:id,registration:reg.id,startId:pending.start.id,receiver:reg.receiver});
   }catch(error){if(close){try{reg.receiver=null;reg.status='needs-recovery';reg.error=clean(error.message);atomic(file,reg);}finally{close();}}throw error;}finally{begin();}
   const controller=new AbortController();let rpc,stopped=false;
@@ -365,8 +383,8 @@ async function run(id,{read,captureIdentity,execute,publish,signal}={}){
   try{
     publish?.(read(id));if(reg.nativeDaemon)currentParent.peer(reg.nativeDaemon,processIdentity);rpc=await connect(reg.target.endpoint.path,{signal:controller.signal});checkBinding(read(id),reg,captureIdentity,{claimTarget:false});
     while(true){
-      control();const state=read(id);await retryTarget(()=>checkBinding(state,reg,captureIdentity,{workflow:id}),control);if(reg.deadline&&Date.now()>=reg.deadline){reg.status='expired';save();break;}
-      const notices=observe(state);if(notices?.busy){await new Promise(resolve=>setTimeout(resolve,200));continue;}if(notices?.error)throw Error(notices.error);await checkTarget(rpc,reg.target);
+      control();const state=read(id);await retryTarget(()=>checkBinding(state,reg,captureIdentity,{workflow:id}),control);if(followRevision(state,reg))save();if(reg.deadline&&Date.now()>=reg.deadline){reg.status='expired';save();break;}
+      const notices=observe(state);if(notices?.busy){await new Promise(resolve=>setTimeout(resolve,200));continue;}if(notices?.error)throw Error(notices.error);await checkTarget(rpc,reg.target,id);
       if(reg.intent){const proof=await receipt(rpc,reg);control();if(proof)commitReceipt(reg,proof);}
       const value=ledger(id);
       if(!reg.intent&&value.pending.length){
@@ -397,16 +415,16 @@ async function recover(id,{read,captureIdentity,groupAlive}={}){
   if(process.env.CX_WORKFLOW_ID)throw Error('Workflow workers cannot control parent delivery');
   const dir=base(id),close=lock(path.join(dir,'parent-control.lock'));let rpc;
   try{
-    const file=path.join(dir,'parent.json'),reg=registration(file,id),state=read(id);checkBinding(state,reg,captureIdentity,{revision:false,workflow:id,claimTarget:false});
+    const file=path.join(dir,'parent.json'),reg=registration(file,id),state=read(id);checkBinding(state,reg,captureIdentity,{workflow:id,claimTarget:false});
     if(reg.receiver&&live(reg.receiver)||reg.intent?.process&&(live(reg.intent.process)||!groupAlive||groupAlive(reg.intent.process.pid)))throw Error('Parent receiver or queue process group is still alive or unverified');
     const pending=startup(dir,id,reg);if(pending&&!pending.ack){
       if(pending.start.process){if(live(pending.start.process))throw Error('Parent startup child is still alive');}
       else throw Error('Parent startup outcome unknown; inspect before replacement');
     }
     clearStale(path.join(dir,'parent-run.lock'));clearStale(path.join(dir,'parent-notices.lock'));
-    if(reg.nativeDaemon)currentParent.peer(reg.nativeDaemon,processIdentity);rpc=await connect(reg.target.endpoint.path);checkBinding(state,reg,captureIdentity,{revision:false,claimTarget:false});await checkTarget(rpc,reg.target);
+    if(reg.nativeDaemon)currentParent.peer(reg.nativeDaemon,processIdentity);rpc=await connect(reg.target.endpoint.path);checkBinding(state,reg,captureIdentity,{claimTarget:false});followRevision(state,reg);await checkTarget(rpc,reg.target,id);
     if(reg.intent){const proof=await receipt(rpc,reg);if(!proof)throw Error('Parent send remains unknown; never automatically replay');commitReceipt(reg,proof);}
-    reg.status=fs.existsSync(path.join(dir,'parent-stop.json'))||state.revision!==reg.revision?'stopped':'registered';reg.error=state.revision!==reg.revision?'Brief changed; explicit parent registration required':null;reg.receiver=null;audit(reg,'explicit-recovery');atomic(file,reg);for(const name of ['parent-start.json','parent-started.json'])fs.rmSync(path.join(dir,name),{force:true});observe(read(id));if(reg.status==='stopped')await retryTarget(()=>release(reg,{strict:false}));return projection(id);
+    reg.status=fs.existsSync(path.join(dir,'parent-stop.json'))?'stopped':'registered';reg.error=null;reg.receiver=null;audit(reg,'explicit-recovery');atomic(file,reg);for(const name of ['parent-start.json','parent-started.json'])fs.rmSync(path.join(dir,name),{force:true});observe(read(id));if(reg.status==='stopped')await retryTarget(()=>release(reg,{strict:false}));return projection(id);
   }finally{rpc?.close();close();}
 }
 function stop(id){const dir=base(id),close=lock(path.join(dir,'parent-control.lock'));try{const file=path.join(dir,'parent.json'),reg=registration(file,id);atomic(path.join(dir,'parent-stop.json'),{at:new Date().toISOString()});if(!fs.existsSync(path.join(dir,'parent-run.lock'))){if(reg.intent){reg.status='needs-recovery';}else{reg.status='stopped';release(reg,{strict:false});}atomic(file,reg);}return projection(id);}finally{close();}}
@@ -418,4 +436,4 @@ function launch(id,runtime){
 }
 function claudeRegistration(id){const file=path.join(base(id),'parent.json');return fs.existsSync(file)&&record(file).platform==='claude';}
 const claude=()=>require('./cx-workflow-parent-claude.cjs');
-module.exports={recordBatchReport,issueReport,probe:(state,...args)=>state.brief.platform==='claude'?claude().probe(state,...args):probe(state,...args),register:(state,...args)=>state.brief.platform==='claude'?claude().register(state,...args):register(state,...args),run:(id,...args)=>claudeRegistration(id)?claude().run(id,...args):run(id,...args),recover:(id,...args)=>claudeRegistration(id)?claude().recover(id,...args):recover(id,...args),stop:(id,...args)=>claudeRegistration(id)?claude().stop(id,...args):stop(id,...args),projection:id=>{try{return claudeRegistration(id)?claude().projection(id):projection(id);}catch{return {delivery:'needs-recovery',parent:null};}},launch,observe,attention,clean,body,hash,headers,receipt,commitReceipt,record,readTarget,atomic,processIdentity,live,base,ledger,lock,clearStale,directory};
+module.exports={recordBatchReport,issueReport,probe:(state,...args)=>state.brief.platform==='claude'?claude().probe(state,...args):probe(state,...args),register:(state,...args)=>state.brief.platform==='claude'?claude().register(state,...args):register(state,...args),run:(id,...args)=>claudeRegistration(id)?claude().run(id,...args):run(id,...args),recover:(id,...args)=>claudeRegistration(id)?claude().recover(id,...args):recover(id,...args),stop:(id,...args)=>claudeRegistration(id)?claude().stop(id,...args):stop(id,...args),projection:id=>{try{return claudeRegistration(id)?claude().projection(id):projection(id);}catch{return {delivery:'needs-recovery',parent:null};}},launch,observe,followRevision,attention,clean,body,hash,headers,receipt,commitReceipt,record,readTarget,atomic,processIdentity,live,base,ledger,lock,clearStale,directory};
