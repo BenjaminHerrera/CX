@@ -7340,8 +7340,10 @@ class Files(Case):
             message = next(m for m in self.discord.messages[channel] if m.get('files'))
             self.assertEqual([bool(m['flags'] & module.SILENT) for m in (reply, message)], [False, True])
             self.assertNotIn('Not sent', str(self.discord.texts(channel)))
-        lines = [json.loads(line) for line in (self.data / 'discord' / 'audit.jsonl').read_text().splitlines()]
-        self.assertEqual([line['names'] for line in lines if line['action'] == 'files'], [['plot.png', 'my report.txt', 'data.csv']] * 2)
+        # The record follows the message.
+        names = lambda: [line['names'] for line in map(json.loads, (self.data / 'discord' / 'audit.jsonl').read_text().splitlines()) if line['action'] == 'files']
+        await self.until(lambda: len(names()) == 2)
+        self.assertEqual(names(), [['plot.png', 'my report.txt', 'data.csv']] * 2)
 
     async def test_only_harmless_files_leave(self):
         outside = self.home / 'outside.txt'
