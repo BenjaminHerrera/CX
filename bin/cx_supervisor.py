@@ -363,7 +363,9 @@ class Queue:
             if doing:
                 self.act(incident, doing['what'], doing['authority'], 'CX was stopped during this. The outcome is unknown', ok=None)
         self.handle_source()
-        self.look_at_board(items)
+        self.leave_to_others()
+        if self.look_at_board(items):
+            return  # The batch starts. The next look sees what it does.
         if self.finished(items):
             return
         self.follow_up(items, now)
@@ -553,6 +555,20 @@ class Queue:
         if refused:
             self.incident('refused', 'queue', trigger, 'CX cannot take these issues: ' + '. '.join(f'#{number}: {reason}' for number, reason in list(refused.items())[:20]) + '. It looks at them again every hour.', owner=True)
 
+    def leave_to_others(self):
+        """Two queues of a project must not work on the same card. What the other one gives up can join here."""
+        record = self.record
+        if not record.get('board') or record.get('batch') == 'cancelled':
+            return
+        busy = sorted(set().union(*(taken(other) for other in self.store.queues().values() if other and other.get('active') and other['project'] == record['project'] and other['id'] != record['id'])))
+        if busy == record.get('without', []):
+            return
+        try:
+            request(self.cx, record, dict(without=busy))
+            record['without'] = busy
+        except (Problem, OSError) as error:  # The next look tries it again.
+            self.store.event(record, 'error', error=words(error))
+
     def look_at_board(self, items):
         """New cards can come at any time. A batch that has ended looks at the board when it is started, also while an issue waits for the owner."""
         record = self.record
@@ -562,11 +578,14 @@ class Queue:
         looked = record.setdefault('boardLook', self.now())
         if self.now() - looked < BOARD_LOOK or any(item['state'] == 'usage-limit' and self.retries(item) for item in items):
             return
+        if not record['policy']['resume'] and any(item['state'] in ('stopped', 'queued', 'revised', 'pending') for item in items):
+            return  # The owner starts it again.
         record['boardLook'] = self.now()
         try:
             self.command('workflows', 'issues', '--resume', record['id'], '--project', record['project'], '--authorize', '--background', '--supervised')
             record['lookFailed'] = 0
             self.close('source', 'CX can look for new cards again')
+            return True
         except Problem as error:
             self.store.event(record, 'error', error=words(error))
             record['lookFailed'] = record.get('lookFailed', 0) + 1
@@ -1146,7 +1165,7 @@ def supervise(store, data_home, cx, arguments):
                 store.event(record, 'stopped', by='session' if args.from_session else 'owner')
                 if record['kind'] == 'batch':
                     with contextlib.suppress(Problem, OSError):  # It must not wait for a supervisor that is gone.
-                        request(cx, record, dict(supervised=False))
+                        request(runner(cx, record.get('settings')), record, dict(supervised=False))
             else:
                 print(add_issues(store, cx, record, args.add))
             store.write(f'{identity}.json', record)
@@ -1170,21 +1189,21 @@ def supervise(store, data_home, cx, arguments):
         if code:
             raise Problem(words((errors.strip() or output.strip() or 'no output').split('\n')[-1].removeprefix('cx: ')))
         return output
-    numbers = all(re.fullmatch(r'#?[1-9]\d*', item) for item in args.items)
+    numbers, busy = all(re.fullmatch(r'#?[1-9]\d*', item) for item in args.items), set()
     if args.board or args.items and numbers:
         if not numbers:
             raise Problem('Give a board, issue numbers or both')
-        wanted, busy, key = {int(item.lstrip('#')) for item in args.items}, set(), args.board and board_key(project, args.board)
+        wanted, key = {int(item.lstrip('#')) for item in args.items}, args.board and board_key(project, args.board)
         for other in store.queues().values():
             if other and other.get('active') and other['project'] == project:
                 name = other['id'][:8]
                 if key and key == ((other.get('board') or {}).get('key') or other.get('boardKey')):
                     raise Problem(f'The queue {name} works on this board already. Add issues with: cx workflows supervise {name} --add NN')
-                has = {entry.get('issue') for entry in other['items'].values() if entry.get('state') not in ('done', 'failed', 'cancelled')} if other.get('items') else set(other.get('wanted') or [])
+                has = taken(other)
                 twice = sorted(wanted & has)
                 if twice:
                     raise Problem(f'The queue {name} has ' + ', '.join(f'#{number}' for number in twice) + ' already')
-                busy |= has - {None}
+                busy |= has
         options = [item.lstrip('#') for item in args.items] + ['--parallel', '--max', str(args.max_active), '--supervised']
         for name in ('board', 'board_status', 'exclusive', 'cli', 'account'):
             if getattr(args, name):
@@ -1224,7 +1243,7 @@ def supervise(store, data_home, cx, arguments):
                 known = json.loads(command('workflows', 'list', project, '--batch', identity, '--json'))
                 record.update(cli=args.cli or known.get('cli'), account=args.account or known.get('account'), board=known.get('board'))
         # Until the first look, these say what the queue has.
-        record.update(wanted=sorted(int(item.lstrip('#')) for item in args.items) if numbers else [], boardKey=args.board and board_key(project, args.board))
+        record.update(wanted=sorted(int(item.lstrip('#')) for item in args.items) if numbers else [], boardKey=args.board and board_key(project, args.board), without=sorted(busy))
         store.event(record, 'supervised', authority='session, for the owner' if args.from_session else 'owner --authorize', policy=policy, options=[*args.items, *extra])
         if args.from_session:
             # The owner sees at once what was started in their name, and what it may do.
@@ -1237,7 +1256,7 @@ def supervise(store, data_home, cx, arguments):
     ensure(data_home, cx)
     note, board = advice(data_home, project, record['cli'], record['account']), record.get('board') or {}
     print(json.dumps(dict(id=identity, kind=kind, supervised=True, questions=policy['questions'], **(dict(note=note) if note else {}),
-                          **(dict(board=dict(title=board.get('title'), taken=board.get('taken'), left=board.get('left'))) if board else {}))))
+                          **(dict(board=dict(title=board.get('title'), taken=board.get('taken'), left=board.get('left'), otherQueues=sorted(busy))) if board else {}))))
     return 0
 
 
@@ -1267,9 +1286,15 @@ def advice(data_home, project, cli, account):
             f'To avoid that, the owner can add {{"permissions": {{"allow": ["Bash"]}}}} to {Path(data_home) / "profiles" / "claude" / str(account) / "home" / "settings.json"}. It counts from the next step on')
 
 
-def request(cx, record, value):
-    """Leave something for the scheduler of the batch. It looks every five seconds."""
-    code, output, _ = runner(cx, record.get('settings'))('env', 'which', record['project'], timeout=60)
+def taken(record):
+    """The issues that a queue works on or will work on."""
+    items = record.get('items')
+    return {entry['issue'] for entry in items.values() if entry.get('issue') and entry.get('state') not in ('done', 'failed', 'cancelled')} if items else set(record.get('wanted') or [])
+
+
+def request(run, record, value):
+    """Leave something for the scheduler of the batch. It looks every five seconds, or when it is started."""
+    code, output, _ = run('env', 'which', record['project'], timeout=60)
     found = re.search(r'(?m)^Path: (/.*)$', output)
     folder = Path(found[1]) / 'workflows' / 'batches' / record['id'] if found and code == 0 else None
     if not folder or folder.resolve() != folder or not folder.is_dir():
@@ -1297,7 +1322,7 @@ def add_issues(store, cx, record, value):
     had = ', '.join(f'#{number}' for number in issues if number in known)
     if not fresh:
         raise Problem(f'The queue has {had} already')
-    request(cx, record, dict(issues=fresh))
+    request(run, record, dict(issues=fresh))
     store.event(record, 'added', by='owner', issues=fresh)
     record.update(active=True)
     record.setdefault('clocks', {})['next'] = 0

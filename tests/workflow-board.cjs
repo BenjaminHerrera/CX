@@ -154,10 +154,13 @@ async function main() {
     assert.deepEqual([plain.hub.cards[1][0], plain.batch.refused], ['Todo', undefined]);
   });
   await test('issues of another queue are left to it', async () => {
-    const {batch, source} = setup({1:['Todo'], 2:['Todo'], 3:['Todo']});
+    const {dir, batch, source} = setup({1:['Todo'], 2:['Todo'], 3:['Todo']});
     batch.board.without = [2];
     await source(true);
     assert.deepEqual([batch.plan.map(row => row.issue), batch.board.key], [[1,3], 'o/1']);
+    fs.writeFileSync(path.join(dir, `add-${randomUUID()}.json`), JSON.stringify({without:[]}));
+    assert.equal(await source(), true);  // The other queue has given it up.
+    assert.deepEqual(batch.plan.map(row => row.issue), [1,3,2]);
     assert.deepEqual(preset.parseIssue(['7','--board','1','--without','40,41','--authorize'], true).board, {ref:'1', without:[40,41]});
   });
   await test('an issue waits for one whose comment is not confirmed yet', async () => {

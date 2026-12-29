@@ -2959,6 +2959,10 @@ function batchSource(batch, dir, {backend, saveBatch, note, wake, stopping = () 
       try { request = JSON.parse(fs.readFileSync(file,'utf8')); } catch { note('request-unreadable', {name}); }
       const numbers = (Array.isArray(request?.issues) ? request.issues : []).filter(number => Number.isSafeInteger(number) && number > 0).slice(0,100);
       if (request?.supervised === false) delete batch.supervised;
+      if (batch.board && Array.isArray(request?.without)) {
+        batch.board.without = request.without.filter(Number.isSafeInteger).slice(0,500);
+        next = 0;  // Cards that another queue has given up can join now.
+      }
       for (const number of numbers) if (!known(number)) delete batch.refused?.[number];  // Asked again, so look at once.
       batch.asked = [...new Set([...(batch.asked || []), ...numbers])].filter(number => !known(number)).slice(-500);
       saveBatch(batch);
@@ -3322,7 +3326,7 @@ async function issueBatch(args, restart) {
         } else await dispatchSequential(batch, saveBatch, cancelled, more);
         if (fs.existsSync(cancellation)) {
           batch.status = 'cancelled';
-          for (const row of batch.plan) if (!row.workflowId && row.outcome === 'pending') row.outcome = 'cancelled';
+          for (const row of batch.plan) if (!row.workflowId && ['pending','announcing'].includes(row.outcome)) row.outcome = 'cancelled';
           saveBatch(batch);
         }
       }

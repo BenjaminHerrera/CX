@@ -66,6 +66,7 @@ watchdog or a timer for this, and do not implement the issues here yourself.
 5. Read the answer. `board.taken` names the columns that CX takes, and `board.left` the open
    cards that it leaves alone. If the owner wants those too, for example cards that an
    earlier script left in *In Progress*, add them with `supervise ID --add NN,NN`.
+   `board.otherQueues` are issues that another queue has. They join if it gives them up.
 6. Tell the owner the queue ID, how many issues it has, and what still comes to them:
    sensitive files, higher limits, expired logins and writes with an unknown result. If the
    output has a `note`, tell them that too: it is about a setting that avoids questions. Then

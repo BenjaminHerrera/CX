@@ -832,6 +832,30 @@ class Boards(Case):
         self.look(5, 6)
         self.assertEqual(world.log, [])
 
+    def test_the_owner_starts_batches_alone(self):
+        world = self.begin(1, 2, policy=dict(resume=False))
+        world.batch['board'] = dict(ref='me/4', title='Plan')
+        world.pending(2)
+        world.done(1)
+        world.live(False, 'stopped')
+        self.look(10, 20)
+        self.assertEqual(world.log, [])
+        self.assertEqual(len(self.texts('To continue, run: cx workflows issues --resume')), 1)
+
+    def test_cards_of_another_queue(self):
+        world = self.begin(1)
+        world.batch['board'] = dict(ref='me/4', title='Plan')
+        world.live(True)
+        other = dict(id=str(uuid.UUID(int=7)), project='/project', active=True, items={'8': dict(issue=8, state='working'), '9': dict(issue=9, state='done')})
+        self.store.write(f'{other["id"]}.json', other)
+        sent = []
+        with mock.patch.object(supervisor, 'request', lambda run, record, value: sent.append(value)):
+            self.look(1, 3)
+            self.assertEqual(sent, [dict(without=[8])])
+            self.store.write(f'{other["id"]}.json', dict(other, active=False))  # The owner stopped it.
+            self.look(1, 3)
+        self.assertEqual(sent, [dict(without=[8]), dict(without=[])])
+
     def test_a_batch_that_ended_with_a_new_card(self):
         for outcome in ('announcing', 'pending'):
             world = self.begin(1, 2)
