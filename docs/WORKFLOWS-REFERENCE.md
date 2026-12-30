@@ -254,7 +254,8 @@ default branch.
    `run: node scripts/run_tests.js`. It ignores jobs with a matrix, services,
    conditions, dependencies or environment settings, and steps with other keys
    or shell expressions.
-3. `--check` and `checks` add more. `--check 'NAME=COMMAND'` runs in Bash.
+3. `--check` and `checks` add more. `--check 'NAME=COMMAND'` runs in Bash. In a batch,
+   `--check-for` and `--skip-check` apply to one issue.
 4. `git diff --check` always runs.
 
 ### Before the First Step
@@ -785,7 +786,7 @@ Use the replacement workflow ID for controls.
 `cx workflows supervise` starts a batch and looks after it, or adopts a batch or single
 workflows by their full IDs. `--max-active` is 1 to 20, `--interval` 15 to 300 seconds
 (default 60). `--board`, `--board-status`, `--exclusive`, `--cli` and `--account` apply to a
-new batch, and so do `--check`, `--draft` and `--continue-drafts`. Put other options of
+new batch, and so do `--check`, `--check-for`, `--skip-check`, `--draft` and `--continue-drafts`. Put other options of
 `cx workflows issues` after `--`, for example `-- --no-merge`.
 
 | Option | Effect |
@@ -795,12 +796,16 @@ new batch, and so do `--check`, `--draft` and `--continue-drafts`. Put other opt
 | `--continue-drafts` | Continue the [pull requests](WORKFLOWS.md#existing-pull-requests) that belong to the issues |
 | `--draft ISSUE=PR` | Continue exactly this pull request. Repeatable, or a list such as `35=80,37=79` |
 | `--share-limit` | One limit together with the other queues of this repository that have this option. It is one number for all of them, and the last `--max-active` counts |
+| `--across-repositories` | With `--share-limit`: one limit for all repositories in the project folder. If one queue of a repository has it, it counts for the others that share a limit there |
+| `--check-for ISSUE:NAME=COMMAND` | A local test for this issue only. It replaces one with the same name. Repeatable |
+| `--skip-check ISSUE=NAME` | This issue goes without this check. The checks `offline`, `docs` and `diff` always run, and one other test has to remain. Repeatable |
 
-`supervise QUEUE` with `--max-active`, `--share-limit`, `--continue-drafts` or `--draft` changes
-a queue that runs. A new limit does not interrupt anything: what works already ends its step first.
+`supervise QUEUE` with `--max-active`, `--share-limit`, `--continue-drafts`, `--draft`,
+`--check-for` or `--skip-check` changes a queue that runs. A new limit does not interrupt anything: what works already ends its step first.
 For several single workflows, `--max-active` also keeps their order: CX pauses the later ones
 between two steps and continues them one after the other. If you continue one yourself, CX leaves
-it alone. `cx workflows pause ID --between-steps` is the same kind of pause. `--stop` continues what
+it alone. `cx workflows pause ID --between-steps` is the same kind of pause. A
+workflow from before CX 2.7.2 does not know it. It goes on until it has ended, and the state says so. `--stop` continues what
 waited for its turn.
 
 `supervise QUEUE --retry NN` lets the supervisor recover an interrupted issue once more, with all
