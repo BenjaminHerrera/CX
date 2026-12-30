@@ -1309,6 +1309,51 @@ class Order(Case):
         self.look(times=3)
         self.assertEqual((len(world.log), self.states()[35]), (3, 'working'))
 
+    def test_after_a_restart_of_the_computer(self):
+        world = self.begin(37, 35, kind='workflows')
+        self.record['max'] = 1
+        self.share(); self.look()
+        world.set(35, 'paused', 'paused'); self.look()
+        world.done(37)
+        world.refuse['resume'] = 'Workflow service stopped; inspect worktree/events then recover --reconciled'
+        world.on['recover'] = lambda number: world.refuse.clear()
+        self.look(); self.share(); self.look(2)
+        self.assertEqual(world.log[1:4], [('resume', 35), ('recover', 35), ('resume', 35)])
+        world.work(35)
+        self.look(times=2)
+        self.assertEqual((self.states()[35], self.texts()), ('working', []))
+        # If that does not help either, the owner hears about it, and the others get the place.
+        world = self.begin(37, 35, 38, kind='workflows')
+        self.record['max'] = 1
+        self.share(); self.look()
+        world.set(35, 'paused', 'paused'); world.set(38, 'paused', 'paused'); self.look()
+        world.done(37)
+        world.on['resume'] = lambda number: world.work(number) if number == 38 else None
+        host_cx = world.cx
+        world.cx = lambda *arguments, **options: (1, '', 'cx: Workflow service unknown') if arguments[1] in ('resume', 'recover') and arguments[2] == world.id(35) else host_cx(*arguments, **options)
+        self.queue.cx = world.cx
+        for _ in range(6):
+            self.look(); self.share()
+        self.assertEqual((self.states()[35], self.states()[38]), ('paused', 'working'))
+        self.assertEqual(len(self.texts('waited for its turn, and CX cannot continue it: Workflow service unknown. Run: cx workflows recover')), 1)
+
+    def test_a_workflow_from_an_older_version_goes_on(self):
+        world = self.begin(37, 35, kind='workflows')
+        self.record['max'] = 1
+        world.refuse['pause'] = 'Unknown workflow command'
+        self.share(); self.look(times=8)
+        self.assertEqual((world.log, self.states()[35], self.texts()), ([('pause', 35, '--between-steps')] * 4, 'working', []))
+
+    def test_a_question_at_the_end_of_the_step(self):
+        world = self.begin(37, 35, kind='workflows')
+        self.record['max'] = 1
+        self.share(); self.look()
+        world.ask(35, 'Which color?')
+        self.look()
+        world.work(35)  # After the answer
+        self.look(); self.share(); self.look()
+        self.assertEqual(world.log, [('pause', 35, '--between-steps')] * 2)
+
     def test_a_stop_gives_everything_back(self):
         world = self.begin(37, 35, kind='workflows')
         self.record.update(max=1, settings={}, repository='/project')
@@ -1570,6 +1615,26 @@ class Records(Case):
             supervisor.share_places(self.store, 'cx', 100 + supervisor.YIELDS)
             self.assertEqual(places(), [1, 1])
 
+    def test_a_batch_that_knows_another_number_is_told_again(self):
+        one = '11111111-1111-4111-8111-111111111111'
+        put = lambda **values: self.store.write(f'{one}.json', dict(dict(id=one, project='/p', repository='/p/a', kind='batch', active=True, alive=True, created=1, settings={}, items={}, places=1, told=1000, known=dict(places=0)), **values))
+        with mock.patch.object(supervisor, 'request') as request, mock.patch.object(supervisor, 'runner'):
+            give = lambda places, now: (supervisor.give(self.store, 'cx', self.store.read(f'{one}.json'), places, now), request.call_count)[1]
+            put()
+            self.assertEqual([give(1, 1060), give(1, 1130), give(1, 1140), give(1, 1260)], [0, 1, 1, 2])
+            put(known=dict(places=1))
+            self.assertEqual(give(1, 5000), 2)
+            put(alive=False)  # It reads the number when it starts.
+            self.assertEqual(give(1, 5000), 2)
+            record = self.store.read(f'{one}.json')
+            put(active=False, places=None)  # Stopped while CX was about to give a place
+            supervisor.give(self.store, 'cx', record, 0, 5000)
+            self.assertEqual((request.call_count, self.store.read(f'{one}.json')['places']), (2, None))
+            # Without a shared limit any more
+            put(places=None, known=dict(places=0))
+            supervisor.share_places(self.store, 'cx', 5000)
+            self.assertEqual(request.call_args.args[2], dict(places=None))
+
     def test_words_about_other_queues(self):
         queue = supervisor.Queue(self.store, dict(id=BATCH, project='/p', repository='/p/web'), None, None)
         item = lambda reason: dict(reason=reason, state='pending')
@@ -1628,6 +1693,13 @@ class Records(Case):
         self.assertEqual([record(identity)['max'] for identity in (single[0], BATCH)], [2, 2])
         cx('supervise', BATCH, '--max-active', '3', '--project', str(self.data))
         self.assertEqual([record(identity)['max'] for identity in (single[0], BATCH)], [3, 3])
+        # Another queue of single workflows takes the number that is there, and does not bring its own.
+        third = dict(record(single[0]), id=single[1], workflows=[single[1], single[1], single[1]], items={}, share=None, max=None)
+        self.store.write(f'{single[1]}.json', third)
+        answers.append((0, json.dumps(dict(id='77777777-7777-4777-8777-777777777777')) + '\n', ''))
+        cx('supervise', single[1], '--add', '50', '--project', str(self.data))
+        self.assertEqual([record(identity)['max'] for identity in (single[0], BATCH, single[1])], [3, 3, 3])
+        (self.store.root / f'{single[1]}.json').unlink(); (self.store.root / '77777777-7777-4777-8777-777777777777.json').unlink()
         # A third one joins with the number that is there, and one from an older version keeps its own.
         self.assertEqual(supervisor.sharing(self.store, record(BATCH)).__len__(), 2)
         old = '99999999-9999-4999-8999-999999999999'

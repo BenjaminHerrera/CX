@@ -1143,6 +1143,9 @@ class RevisionHostTests(unittest.TestCase):
                 self.assertEqual(json.loads(output.getvalue())['id'], C)
                 saved = self.root/'workflow-folders'/C  # For every later start. No container can write here.
                 self.assertEqual((saved.read_text(), saved.stat().st_mode & 0o777, saved.parent.stat().st_mode & 0o777), ('/projects/my libs\n/data\n', 0o600, 0o700))
+                from cx_workflows import save_folders
+                save_folders(self.root, C, '/other')  # Whoever takes the batch over later
+                self.assertEqual(saved.read_text(), '/projects/my libs\n/data\n')
                 self.assertEqual(host.batch_snapshot(self.root, C)['status'], 'running')
             with self.assertRaisesRegex(ValueError, 'startup unconfirmed.*--resume '+C):
                 start()

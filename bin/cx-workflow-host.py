@@ -1047,7 +1047,7 @@ def ended(workflow):
 
 def execute_control(prefix, operation, workflow, reconciled, cleanup_only, abandon_native,
                     stop_leftovers, candidate=None, container=None, resume=False, fresh_checks=False, expected=None, proceed=False, between_steps=False):
-    command = prefix + [operation, workflow] + (['--between-steps'] if between_steps else [])
+    command = prefix + ['hold' if between_steps else operation, workflow]
     if operation == 'revise':
         only = ['--expect-revision', str(expected['revision']), *(['--expect-question', expected['id']] if expected['id'].isdecimal() else []),
                 '--continue'] if expected else []
