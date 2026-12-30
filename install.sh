@@ -85,27 +85,63 @@ done
 install -m 0644 "$package_root/scripts/cx-interactive-hook.sh" "$staging/bin/cx-interactive-hook.sh"
 install -m 0644 "$package_root/scripts/import-sessions.mjs" "$staging/bin/cx-import-sessions.mjs"
 # Keep the user's configuration separate from replaceable program files.
-# One that CX shipped and nobody changed follows the update. The sums are those of 2.3.0 to 2.6.3.
+# The text for Codex in it is part of the program, so an unchanged one follows the update. These are the sums of
+# every file and of every text that CX ever shipped before 2.7.2. Later ones are noted in .shipped.
 config="$install_root/config/config.toml"
-config_sum() { sha256sum -- "$1" 2>/dev/null | cut -c1-64; }
+new_config="$package_root/config/config.toml"
+guide_text() {
+    awk '/^developer_instructions = """/ { inside = 1 } inside { marks += gsub(/"""/, "\"\"\""); print; if (marks >= 2) exit }' "$1" 2>/dev/null
+}
+sum_of() { sha256sum | cut -c1-64; }
 shipped="$(cat "$install_root/config/.shipped" 2>/dev/null || true)
+2efb941104f0a3855963c62cb5072ac001881dc98315fd9b11356507ebd28cac
+7848b3e86cb9fabffd2fa3b6e4b2c9f544c3ec179032606377ab03410b292883
 ac620e841070caaeea540068e01bb5fdb957d1104c9812cf5d7a3cd64a7a8dd9
+f54ee7008a0235177a5e04fba9cc6147a0e7f427e45cf0637a26f93c390f8076
 4e07fb3fed696cd44393dd44e71b6069aadfff36b91c0e01af0b700a8509507a
 4e9b01123118be50065f9bf467bfad4889828047718464bfcc1a47eb7c095426
-069a3f32cd18be162aa6efac40d7cf3d28e4dd570d99d29e85fdfbef8d5db12c"
-new_config="$(config_sum "$package_root/config/config.toml")"
-if [[ ! -e "$config" ]]; then
-    install -m 0644 "$package_root/config/config.toml" "$config"
-elif [[ -f "$config" && ! -L "$config" && "$(config_sum "$config")" != "$new_config" ]]; then
-    if [[ -n "$new_config" ]] && grep -Fxq -- "$(config_sum "$config")" <<<"$shipped"; then
+d466356155fc7993da0dca920c0edf417be7a1900260b262ce09fdc10c985864
+069a3f32cd18be162aa6efac40d7cf3d28e4dd570d99d29e85fdfbef8d5db12c
+11a1de9267a9215bfb520d5148ebbf7cffd2f19945565fab1754f7d63613bc94
+b2da51d9db31fe1c04127085d7eb3a55d084f9eab43378d1298d09328424da55
+5abbef434a52097b6637df9cf21ae750cbbab49032b5ad3708942a135941ef0c
+0ed3844fa52972ab5860b2aff3951cf93568d26b4447284faa688c6eca74cced
+ca6d2a2d486c490fb5c3fa424ef3bae0d5279157402310a478867c4c1413c298
+c0cc5fb9bac88be30c4eda09792fd411b7b173cadd803c52c6059d8247876d52
+9ccf9aa53ea29d75d554bfaf17d5bebf57fbe6959379cd06171f04ab6091b475"
+is_shipped() { grep -Fxq -- "$(sum_of)" <<<"$shipped"; }
+guide_is_complete() {
+    local part
+    while IFS= read -r part; do
+        [[ -z "$part" ]] || grep -Fq -- "$part" "$config" || return 1
+    done <"$package_root/container/cx-guidance.txt"
+}
+if [[ ! -e "$config" && ! -L "$config" ]]; then
+    install -m 0644 "$new_config" "$config"
+elif [[ -f "$config" ]] && ! cmp -s -- "$config" "$new_config" && [[ "$(guide_text "$config")" != "$(guide_text "$new_config")" ]]; then
+    if [[ ! -L "$config" ]] && is_shipped <"$config"; then
         cp -p -- "$config" "$config.previous"
-        install -m 0644 "$package_root/config/config.toml" "$config"
+        install -m 0644 "$new_config" "$config"
         printf 'Updated the unchanged Codex configuration. The previous one is in %s\n' "$config.previous"
-    else
-        printf 'Kept your own %s. This version has new instructions for Codex: compare it with %s\n' "$config" "$package_root/config/config.toml"
+    elif [[ ! -L "$config" ]] && guide_text "$config" | is_shipped; then
+        # Only the text is from CX. The settings around it belong to the user.
+        cp -p -- "$config" "$config.previous"
+        guide_text "$new_config" >"$staging/guide"
+        cp -p -- "$config" "$staging/config.toml"
+        awk -v guide="$staging/guide" '
+            !done && /^developer_instructions = """/ { inside = 1; while ((getline line < guide) > 0) print line }
+            inside { marks += gsub(/"""/, "\"\"\""); if (marks >= 2) { inside = 0; done = 1 }; next }
+            { print }' "$config" >"$staging/config.toml"
+        mv -f -- "$staging/config.toml" "$config"
+        rm -f -- "$staging/guide"
+        printf 'Updated the text for Codex in %s and kept your settings. The previous file is in %s\n' "$config" "$config.previous"
+    elif ! guide_is_complete; then
+        printf '\nYour own text for Codex stays in %s\nCodex sessions without SSH do not learn what is new in this version, for example how to send files to Discord.\nCopy what is missing from %s\n\n' "$config" "$new_config"
     fi
 fi
-[[ -z "$new_config" ]] || printf '%s\n' "$new_config" >"$install_root/config/.shipped"
+printf '%s\n%s\n%s\n' "$(cat "$install_root/config/.shipped" 2>/dev/null || true)" "$(sum_of <"$new_config")" "$(guide_text "$new_config" | sum_of)" |
+    sed '/^$/d' | sort -u >"$staging/.shipped"
+mv -f -- "$staging/.shipped" "$install_root/config/.shipped"
 ln -s ../config "$staging/config"
 printf '%s\n' "$(cat "$package_root/VERSION")" > "$staging/.cx-managed"
 if [[ -d "$program" ]]; then

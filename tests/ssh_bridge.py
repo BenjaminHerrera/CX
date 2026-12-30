@@ -834,7 +834,9 @@ class MCPRegistrationTests(unittest.TestCase):
                 self.assertLessEqual(len(workflow_guidance), 16000)
                 instructions = json.loads(args[3].split('=', 1)[1])
                 self.assertIn('Use cx-watch ', instructions)
-                self.assertEqual(1, instructions.count('Scheduled tasks, automations and cloud agents'))
+                # An old installed file knows nothing of these. Codex has no other source.
+                for part in (ROOT / 'container/cx-guidance.txt').read_text().strip().split('\n\n')[1:]:
+                    self.assertEqual(1, instructions.count(part), part[:60])
                 self.assertIn('local container shell', instructions)
                 self.assertIn('--state PATH', instructions)
                 self.assertIn('--once', instructions)

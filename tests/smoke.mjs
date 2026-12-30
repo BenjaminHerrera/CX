@@ -449,30 +449,59 @@ for (const [edition, launcher] of [['portable',path.join(fixture,'cx')],['instal
     assert.match(which(third),/named\+tools\nRule: adopt/);
   });
 }
-check('an unchanged Codex configuration follows the update, and a changed one stays',()=>{
+check('the text for Codex follows the update, and what the user changed stays',()=>{
   const folder=path.join(prefix,'share/cx/config'),config=path.join(folder,'config.toml'),current=fs.readFileSync(config,'utf8');
-  const install=()=>bash('install.sh',['--no-build','--prefix',prefix]).stdout;
-  const sum=text=>createHash('sha256').update(text).digest('hex');
-  assert.equal(fs.readFileSync(path.join(folder,'.shipped'),'utf8').trim(),sum(current));
-  assert.doesNotMatch(install(),/configuration|Kept your own/);
-  // The last version shipped another text, and nobody changed it.
-  fs.writeFileSync(config,'model = "from an earlier version"\n');
-  fs.writeFileSync(path.join(folder,'.shipped'),sum('model = "from an earlier version"\n')+'\n');
+  const install=()=>bash('install.sh',['--no-build','--prefix',prefix]).stdout,doctor=()=>bash('cx',['--doctor'],{env:{CX_CONFIG_DIR:folder}}).stdout;
+  const sum=text=>createHash('sha256').update(text).digest('hex'),guide=text=>/^developer_instructions = """[^]*?"""$/m.exec(text)[0]+'\n';
+  const read=()=>fs.readFileSync(config,'utf8'),changed=/configuration|text for Codex/;
+  const noted=()=>fs.readFileSync(path.join(folder,'.shipped'),'utf8').trim().split('\n');
+  for(const text of [current,guide(current)])assert.ok(noted().includes(sum(text)));
+  // Every session without SSH reads only this file, so it has to say the same as the guide of the image.
+  assert.deepEqual(guide(current).slice(28,-4).trim().split('\n\n'),fs.readFileSync(path.join(root,'container/cx-guidance.txt'),'utf8').trim().split('\n\n'));
+  assert.doesNotMatch(install(),changed);
+  assert.doesNotMatch(doctor(),/NOTE: The text for Codex/);
+  // The very first version, which no update recognized before 2.7.2. Its sum is written in the installer.
+  const first=fs.readFileSync(path.join(root,'tests/fixtures/config-1.0.toml'),'utf8');
+  assert.equal(sum(first),'2efb941104f0a3855963c62cb5072ac001881dc98315fd9b11356507ebd28cac');
+  fs.writeFileSync(config,first);
+  assert.match(doctor(),/NOTE: The text for Codex/);
   assert.match(install(),/Updated the unchanged Codex configuration/);
-  assert.equal(fs.readFileSync(config,'utf8'),current);
-  assert.match(fs.readFileSync(config+'.previous','utf8'),/earlier version/);
-  // The owner changed it, or it is a link to a file of the owner.
-  fs.writeFileSync(config,current+'# mine\n');
-  assert.match(install(),/Kept your own/);
-  assert.match(fs.readFileSync(config,'utf8'),/# mine/);
-  const own=path.join(folder,'own.toml');
-  fs.renameSync(config,own);
-  fs.symlinkSync(own,config);
-  install();
-  assert.ok(fs.lstatSync(config).isSymbolicLink());
+  assert.equal(read(),current);
+  assert.equal(fs.readFileSync(config+'.previous','utf8'),first);
+  // Settings around the old text stay as they are, also with characters that awk or the shell could change.
+  const before='# mine & "own"\nmodel = "a\\\\b"\n\n',after='\n[mcp_servers.other]\ncommand = "x"\nargs = ["""a""", "$HOME", "\\\\1"]\n';
+  fs.writeFileSync(config,before+first+after);
+  fs.chmodSync(config,0o600);
+  assert.match(install(),/Updated the text for Codex in .* and kept your settings/);
+  assert.equal(read(),before+guide(current)+after);
+  assert.equal(fs.statSync(config).mode&0o777,0o600);
+  assert.equal(fs.readFileSync(config+'.previous','utf8'),before+first+after);
+  assert.doesNotMatch(install(),changed);
+  // A later version recognizes what this one has shipped, even if one version in between was not installed.
+  fs.writeFileSync(config,'x = 1\n'+guide(current).replace('You are','You were'));
+  fs.appendFileSync(path.join(folder,'.shipped'),sum(guide(read()))+'\n');
+  assert.match(install(),/Updated the text for Codex/);
+  assert.equal(read(),'x = 1\n'+guide(current));
+  // The user changed the text itself. It stays, and CX says what that means.
+  const own=current.replace('Scheduled tasks, automations','Tasks, automations');
+  fs.writeFileSync(config,own);
+  assert.match(install(),/Your own text for Codex stays .*[^]*do not learn what is new/);
+  assert.equal(read(),own);
+  assert.match(doctor(),/NOTE: The text for Codex/);
+  // Nothing is missing if the user only added something, and a link to a file of the user stays.
+  fs.writeFileSync(config,current.replace(/"""$/m,'\n\nAlways answer in French."""'));
+  assert.doesNotMatch(install(),changed);
+  assert.match(read(),/French/);
+  const target=path.join(folder,'own.toml');
+  fs.writeFileSync(target,first);
   fs.unlinkSync(config);
-  for(const file of [own,config+'.previous'])fs.rmSync(file);
-  fs.writeFileSync(config,current);
+  fs.symlinkSync(target,config);
+  assert.match(install(),/Your own text for Codex stays/);
+  assert.ok(fs.lstatSync(config).isSymbolicLink());
+  assert.equal(fs.readFileSync(target,'utf8'),first);
+  fs.unlinkSync(config);
+  for(const file of [target,config+'.previous'])fs.rmSync(file);
+  fs.writeFileSync(config,current,{mode:0o644});
 });
 check('managed upgrades preserve configuration and create a program backup',()=>{
   const config=path.join(prefix,'share/cx/config/config.toml'); fs.appendFileSync(config,'\n# local customization\n');

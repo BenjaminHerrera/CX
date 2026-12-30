@@ -1397,6 +1397,12 @@ doctor() {
     done
     if [[ -f "$CONFIG_DIRECTORY/config.toml" ]]; then
         printf 'OK: system config\n'
+        local part missing=false
+        while IFS= read -r part; do
+            [[ -z "$part" ]] || grep -Fq -- "$part" "$CONFIG_DIRECTORY/config.toml" || missing=true
+        done <"$CX_ROOT/container/cx-guidance.txt"
+        [[ "$missing" == false ]] ||
+            printf 'NOTE: The text for Codex in config.toml is your own or an old one. Codex sessions may not know every CX feature. Compare it with %s\n' "$CX_ROOT/container/cx-guidance.txt"
     else
         printf 'MISSING: system config\n'; failed=1
     fi
