@@ -1582,7 +1582,7 @@ class RevisionHostTests(unittest.TestCase):
                         ask(place)
                 self.assertEqual(calls, [])
                 # For a queue that runs already, the current folder of the session does not count.
-                for given in ((A, '--add', '45'), (A, '--max-active', '2'), (A, '--authorize')):
+                for given in ((A, '--add', '45'), (A, '--retry', '58'), (A, '--max-active', '2'), (A, '--authorize')):
                     ask('/workspace/remote/app', *given)
                     self.assertNotIn('--repository', calls.pop()[0])
 

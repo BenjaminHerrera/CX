@@ -325,6 +325,7 @@ cx workflows supervise BATCH_ID --authorize          # look after a batch that r
 cx workflows supervision-status                      # what moves, what waits, and who was told
 cx workflows supervise QUEUE --add 45,46             # more issues
 cx workflows supervise QUEUE --max-active 1          # another limit
+cx workflows supervise QUEUE --retry 45              # try to recover an interrupted issue again
 cx workflows supervise QUEUE --stop                  # only stop the supervision
 ```
 
@@ -387,7 +388,7 @@ questions for you.
 | A question that one of your rules covers | Gives your answer once, then checks that the work goes on |
 | Another question | An assistant decides, or you do in Discord with the **Answer** button. The other issues go on |
 | The usage limit of your account | Starts nothing new, and tries again after 30 minutes, an hour and then every two hours |
-| An interrupted issue | Recovers it, if CX can prove that this is safe, and only once until the issue has finished new work. If an assistant decides, this includes a worker that has ended without a proven result: its commits and files stay, and the review looks at them. An expired login or anything uncertain goes to you with the reason and the command |
+| An interrupted issue | Recovers it, if CX can prove that this is safe, and only once until the issue has finished new work. If an assistant decides, this includes a worker that has ended without a proven result: its commits and files stay, and the review looks at them. If a process of the stopped worker still runs, CX ends it or tries again for ten minutes. An expired login or anything uncertain goes to you with the reason and the command |
 | A batch that ended although issues can go on, for example with the computer | Starts it again. Issues at their time limit stay paused |
 | Nothing moves any more | Names every reason in one message. The first reminder comes after an hour, later ones less and less often, down to one per day |
 | All issues only wait for a place, for example because one cannot start | Tells you after 15 minutes |

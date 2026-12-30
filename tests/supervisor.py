@@ -1254,6 +1254,80 @@ class Decisions(Case):
         self.assertEqual(world.log, [('recover', 34)])
 
 
+class Late(Case):
+    """The worker of a stopped step can need a moment to end, and leave something running."""
+    ALIVE = 'Workflow child remains alive; reconcile process 16663'
+
+    def test_a_process_that_belongs_to_the_worker_is_stopped(self):
+        world = self.begin(57, 58)
+        world.refuse['recover'] = self.ALIVE
+        host_cx = world.cx
+
+        def cx(*arguments, **options):
+            if '--stop-leftovers' in arguments:
+                world.refuse.clear()
+                world.on['recover'] = lambda number: world.work(number)
+            return host_cx(*arguments, **options)
+        world.cx = self.queue.cx = cx
+        world.interrupt(58, 'Native action exceeded 900 seconds')
+        self.look()
+        self.assertEqual([row for row in world.log if row[0] == 'recover'], [('recover', 58, '--continue'), ('recover', 58, '--stop-leftovers', '--continue')])
+        self.look(times=2)
+        self.assertEqual((self.states()[58], self.texts()), ('working', []))
+
+    def test_a_process_that_ends_late(self):
+        world = self.begin(57, 58)
+        world.refuse['recover'] = self.ALIVE
+        world.interrupt(58, 'Native action exceeded 900 seconds')
+        self.look(1, 4)
+        tried = self.did().count('recover')
+        self.assertEqual((tried, self.texts(), self.record['items']['58'].get('recovered')), (8, [], []))  # Refused tries do not count.
+        world.refuse.clear()
+        world.on['recover'] = lambda number: world.work(number)
+        self.look(times=2)
+        self.assertEqual((self.states()[58], self.texts(), len(self.record['items']['58']['recovered'])), ('working', [], 1))
+
+    def test_a_process_that_never_ends(self):
+        world = self.begin(57, 58)
+        world.refuse['recover'] = self.ALIVE
+        world.interrupt(58, 'Native action exceeded 900 seconds')
+        self.look(1, 30)
+        self.assertEqual(len(self.texts('could not recover it by itself: Workflow child remains alive')), 1)
+        tried = self.did().count('recover')
+        self.assertLessEqual(tried, 24)
+        self.look(1, 10)
+        self.assertEqual(self.did().count('recover'), tried)
+        # A session or the owner can ask for another try. It is the same recovery with the same checks.
+        world.refuse.clear()
+        world.on['recover'] = lambda number: world.work(number)
+        self.record.update(repository='/project', settings={})
+        self.store.write(f'{BATCH}.json', self.record)
+
+        def ask(*arguments):
+            with mock.patch.object(supervisor, 'ensure'), contextlib.redirect_stdout(io.StringIO()) as output:
+                supervisor.main(['supervise', str(self.data), 'cx', BATCH, *arguments])
+            return output.getvalue()
+        for given, reason in (('57', '#57 cannot be tried again. Only an interrupted issue can'), ('99', '#99 cannot be tried again'), ('x', 'Give the numbers of issues')):
+            with self.assertRaisesRegex(supervisor.Problem, reason):
+                ask('--retry', given, '--project', '/project')
+        with self.assertRaisesRegex(supervisor.Problem, 'another project'):
+            ask('--retry', '58', '--project', '/other')
+        self.assertIn('tries #58 again', ask('--retry=58', '--project', '/project', '--from-session'))
+        self.record = self.store.read(f'{BATCH}.json')
+        self.again()
+        self.look(times=2)
+        self.assertEqual((self.did().count('recover'), self.states()[58]), (tried + 1, 'working'))
+
+    def test_a_question_is_not_tried_again(self):
+        world = self.begin(57)
+        world.ask(57, 'Approve sensitive paths ["src/auth.rs"]?')
+        self.look()
+        self.record.update(repository='/project')
+        self.store.write(f'{BATCH}.json', self.record)
+        with self.assertRaisesRegex(supervisor.Problem, 'cannot be tried again'):
+            supervisor.main(['supervise', str(self.data), 'cx', BATCH, '--retry', '57', '--project', '/project'])
+
+
 class Order(Case):
     """Single workflows with a limit run in the order in which they were handed over."""
 
@@ -1751,7 +1825,7 @@ class Records(Case):
         alive = False
         add('47')
         self.assertEqual(calls[2:], ['list', 'which', 'issues'])
-        for value, reason in (('x', 'Use --add'), ('40', 'has #40 already')):
+        for value, reason in (('x', 'Give the numbers of issues'), ('40', 'has #40 already')):
             with self.assertRaisesRegex(supervisor.Problem, reason):
                 add(value)
         saved = 'cancelled'
