@@ -1296,7 +1296,7 @@ def supervise(store, data_home, cx, arguments, policy=None, settings=None, linke
     # The same options as for `cx workflows issues`, without the need to write -- before them
     extra = [value for name in ('check', 'draft') for given in getattr(args, name) for value in ('--' + name, given)] + ['--continue-drafts'] * args.continue_drafts + extra
     project = os.path.realpath(args.project)
-    if (args.max_active or args.share_limit) and len(args.items) == 1 and re.fullmatch(r'[a-f0-9]{8}[a-f0-9-]*', args.items[0]) and not (args.stop or args.add):
+    if (args.max_active or args.share_limit or args.continue_drafts or args.draft) and len(args.items) == 1 and re.fullmatch(r'[a-f0-9]{8}[a-f0-9-]*', args.items[0]) and not (args.stop or args.add):
         # Another limit for a queue that runs already
         try:
             identity = store.find(args.items[0])
@@ -1305,8 +1305,15 @@ def supervise(store, data_home, cx, arguments, policy=None, settings=None, linke
         with store.editing(identity or 'start', 'cx: the supervisor is just looking at this queue. Waiting for it ...'):
             record = store.read(f'{identity}.json') if identity else {}
             if record.get('active') and record['project'] == project:
+                if record['kind'] != 'batch' and drafts(args):
+                    raise Problem('This queue has single workflows only. Add the issues with --add NN,NN and --continue-drafts')
                 change_limit(store, cx, record, args)
+                if drafts(args):
+                    request(runner(cx, record.get('settings')), record, dict(drafts=drafts(args)))
+                    print(f'The queue {identity[:8]} looks again at the issues that have a pull request already, within a minute.')
                 store.write(f'{identity}.json', record)
+                if not (args.max_active or args.share_limit):
+                    return 0
                 print(f'The queue {identity[:8]} works on at most {record["max"]} at the same time' + (', together with the other queues of this repository that share the limit.' if record.get('share') else '.'))
                 return 0
     if args.stop or args.add:
@@ -1325,7 +1332,7 @@ def supervise(store, data_home, cx, arguments, policy=None, settings=None, linke
                         request(runner(cx, record.get('settings')), record, dict(supervised=False))
             elif record['kind'] == 'batch':
                 change_limit(store, cx, record, args)
-                print(add_issues(store, cx, record, args.add))
+                print(add_issues(store, cx, record, args.add, drafts(args)))
             store.write(f'{identity}.json', record)
         if args.add and record['kind'] != 'batch':
             return add_after(store, data_home, cx, record, args, extra)
@@ -1433,7 +1440,7 @@ def supervise(store, data_home, cx, arguments, policy=None, settings=None, linke
     note, board = advice(data_home, record['repository'], record['cli'], record['account']), record.get('board') or {}
     print(json.dumps(dict(id=identity, kind=kind, supervised=True, questions=policy['questions'], **(dict(note=note) if note else {}),
                           **(dict(board=dict(title=board.get('title'), taken=board.get('taken'), left=board.get('left'), otherQueues=sorted(busy), **(dict(otherRepositories=board['others']) if board.get('others') else {}))) if board else {}),
-                          **(dict(repository=place(record)) if place(record) else {}))))
+                          **(dict(repository=place(record)) if place(record) else {}), **(dict(refused=known['refused']) if known.get('refused') else {}))))
     return 0
 
 
@@ -1525,7 +1532,7 @@ def add_after(store, data_home, cx, record, args, extra):
         with store.editing(known['id'], 'cx: the supervisor is just looking at this queue. Waiting for it ...'):
             known = store.read(f'{known["id"]}.json')
             change_limit(store, cx, known, args)
-            print(add_issues(store, cx, known, args.add))
+            print(add_issues(store, cx, known, args.add, drafts(args)))
             store.write(f'{known["id"]}.json', known)
         ensure(data_home, cx)
         return 0
@@ -1562,7 +1569,15 @@ def issue_numbers(value):
     return list(dict.fromkeys(int(item.lstrip('#')) for item in value.split(',')))
 
 
-def add_issues(store, cx, record, value):
+def drafts(args):
+    """What the owner said about pull requests that exist already, for a queue that runs."""
+    pairs = [pair.strip().replace('#', '') for value in args.draft for pair in value.split(',')]
+    if not all(re.fullmatch(r'[1-9]\d*=[1-9]\d*', pair) for pair in pairs):
+        raise Problem('Use --draft ISSUE=PULL_REQUEST, for example --draft 35=80')
+    return ['--continue-drafts'] * args.continue_drafts + ['--draft=' + pair for pair in pairs]
+
+
+def add_issues(store, cx, record, value, drafts=()):
     """Hand new issues to the batch. A running one takes them within seconds, and an ended one is started for them."""
     issues = issue_numbers(value)
     run = runner(cx, record.get('settings'))
@@ -1578,7 +1593,7 @@ def add_issues(store, cx, record, value):
     had = ', '.join(f'#{number}' for number in issues if number in known)
     if not fresh:
         raise Problem(f'The queue has {had} already')
-    request(run, record, dict(issues=fresh))
+    request(run, record, dict(issues=fresh, **(dict(drafts=list(drafts)) if drafts else {})))
     store.event(record, 'added', by='owner', issues=fresh)
     record.update(active=True)
     record.setdefault('clocks', {})['next'] = 0

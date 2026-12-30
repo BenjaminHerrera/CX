@@ -3130,6 +3130,13 @@ function batchSource(batch, dir, {backend, saveBatch, note, wake, outage, stoppi
         batch.board.without = request.without.filter(Number.isSafeInteger).slice(0,500);
         next = 0;  // Cards that another queue has given up can join now.
       }
+      // The owner lets the queue continue pull requests that exist already. Look again at what CX has left out so far.
+      const drafts = (Array.isArray(request?.drafts) ? request.drafts : []).filter(option => /^--(?:continue-drafts|draft=[1-9]\d*=[1-9]\d*)$/.test(option) && !batch.shared.includes(option));
+      if (drafts.length) {
+        batch.shared = [...batch.shared.filter(option => !drafts.some(draft => draft.startsWith('--draft=') && option.startsWith(draft.replace(/\d+$/, '')))), ...drafts];
+        delete batch.refused;
+        next = 0;
+      }
       for (const number of numbers) if (!known(number)) delete batch.refused?.[number];  // Asked again, so look at once.
       for (const row of batch.plan) if (numbers.includes(row.issue) && failedStart(row)) {
         retry(row);

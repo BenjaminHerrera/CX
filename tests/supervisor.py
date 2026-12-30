@@ -1440,6 +1440,11 @@ class Records(Case):
             asked.assert_called_once()
             self.assertEqual(asked.call_args.args[2], dict(max=4))
             self.assertIn('share the limit', cx('supervise', BATCH, '--project', str(root), '--share-limit'))
+        with mock.patch.object(supervisor, 'request') as asked:
+            self.assertIn('looks again', cx('supervise', BATCH, '--project', str(root), '--continue-drafts', '--draft', '#35=#80, 37=79'))
+            self.assertEqual(asked.call_args.args[2], dict(drafts=['--continue-drafts', '--draft=35=80', '--draft=37=79']))
+            with self.assertRaisesRegex(supervisor.Problem, 'Use --draft ISSUE=PULL_REQUEST'):
+                cx('supervise', BATCH, '--project', str(root), '--draft', '35')
         with self.assertRaisesRegex(supervisor.Problem, 'Use --max-active 1 to 20'):
             cx('supervise', BATCH, '--project', str(root), '--max-active', '21')
         self.assertEqual([self.store.read(f'{BATCH}.json')[name] for name in ('max', 'share')], [4, True])

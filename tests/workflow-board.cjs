@@ -464,6 +464,12 @@ async function main() {
       assert.equal('places' in batch, false);
       await ask({supervised:true});
       assert.equal(batch.supervised, true);
+      // Pull requests that exist already, as the owner wants it. Nothing else can get into the options of a batch.
+      batch.refused = {9:{reason:'x', at:Date.now()}};
+      await ask({drafts:['--continue-drafts', '--draft=35=80', '--check=x=rm -rf /', '--draft=1;2=3', 5]});
+      assert.deepEqual([batch.shared, batch.refused], [['--authorize', '--continue-drafts', '--draft=35=80'], undefined]);
+      await ask({drafts:['--draft=35=81', '--continue-drafts']});
+      assert.deepEqual(batch.shared, ['--authorize', '--continue-drafts', '--draft=35=81']);
     }
     const batch = {max:3, places:0, plan:[row(1),row(2),row(3)]}, seen = [];
     let peak = 0, active = 0, waits = 0;
