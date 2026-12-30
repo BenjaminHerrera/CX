@@ -577,7 +577,8 @@ async function discoverIssue(args, batch = false, inherited, previous, cache) {
       "Give one, for example --check 'unit=COMMAND'") + ', or set checks in .cx/workflow.toml');
   }
   let branchTitle = item.title;
-  if (previous?.preset && previous.brief.github.repository === repository && previous.brief.github.issue === issue) {
+  const continuing = !!(invocation.draft || invocation.continueDrafts);
+  if (previous?.preset && !continuing && previous.brief.github.repository === repository && previous.brief.github.issue === issue) {
     const original = previous.brief.github.branch;
     // Reapply today's branch settings to the original title, even across repeated restarts.
     // A batch member gets its inherited settings on the second pass under the batch lock.
@@ -592,7 +593,7 @@ async function discoverIssue(args, batch = false, inherited, previous, cache) {
   if (invocation.approvedSensitivePaths) plan.approvedSensitivePaths = invocation.approvedSensitivePaths;
   // Work that exists already is never done twice. The owner decides whether CX continues it.
   let start = base;
-  if (!previous) {
+  if (!previous || continuing) {
     let pull;
     if (invocation.draft) {
       pull = await backend.api('GET', root + '/pulls/' + invocation.draft).catch(error => { if (error.status === 404) throw Error('No pull request #' + invocation.draft + ' for issue #' + issue); throw error; });

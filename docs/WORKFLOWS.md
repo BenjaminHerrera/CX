@@ -694,6 +694,9 @@ gh pr close PR_NUMBER --delete-branch
 cx workflows issue 42 --restart --project PROJECT --authorize
 ```
 
+**To keep the pull request,** leave out `gh pr close` and add `--continue-drafts` to the last
+command. The new workflow [continues it](#existing-pull-requests).
+
 **To take over,** use the local branch `cx-workflow/ID` in your project. It has
 the commits of the workflow. Push it under a name of your own, then cancel the
 workflow:

@@ -3009,7 +3009,7 @@ function refuseEarlierWork({invocation, plan}) {
   try { state = read(fs.readFileSync(file,'utf8')); } catch { return; }  // Nothing, or a record that only the start can judge
   const name = 'Issue #' + invocation.issue + ' ', id = state.id;
   if (state.status === 'completed') throw Error(name + 'was finished by the workflow ' + id + '. Open a new issue for more work');
-  if (['cancelled','failed'].includes(state.status)) throw Error(name + 'has an earlier workflow that is ' + state.status + '. Start it again with cx-workflow issue ' + invocation.issue + ' --restart --authorize');
+  if (['cancelled','failed'].includes(state.status)) throw Error(name + 'has an earlier workflow that is ' + state.status + '. Start it again with cx-workflow issue ' + invocation.issue + ' --restart' + (plan.continues ? ' --continue-drafts' : '') + ' --authorize');
   throw Error(name + 'has an unfinished workflow (' + state.status + '). To continue it, hand it over with cx-workflow supervise ' + id + ' --authorize');
 }
 
@@ -3087,8 +3087,11 @@ function batchSource(batch, dir, {backend, saveBatch, note, wake, outage, stoppi
     for (const number of numbers.filter(due)) {
       if (stop()) return 0;
       if (batch.plan.length + items.length >= 500) { refuse(number, 'The queue is full. It takes 500 issues'); continue; }
-      try { items.push(await preset.discoverIssue([String(number), ...batch.shared], true, undefined, undefined, cache)); }
-      catch (error) {
+      try {
+        const item = await preset.discoverIssue([String(number), ...batch.shared], true, undefined, undefined, cache);
+        if (item.invocation.project) refuseEarlierWork(item);
+        items.push(item);
+      } catch (error) {
         const tries = (unread.get(number)?.tries || 0) + 1;
         if (temporary(error) && tries < 20) {
           unread.set(number, {tries, next:now() + Math.min(10000 * 2 ** (tries - 1), 300000)});
@@ -3902,7 +3905,7 @@ async function main(args, dispatch, stoppedBatch) {
           if (prior.brief.task !== brief.task) refuse('the same task');
           for (const key of ['repository','issue'])
             if (prior.brief.github[key] !== brief.github[key]) refuse('the same '+key);
-          if (prior.brief.github.branch !== brief.github.branch)
+          if (!issue.plan.continues && prior.brief.github.branch !== brief.github.branch)
             refuse('the same branch (previous ' + prior.brief.github.branch + ', requested ' + brief.github.branch + ')');
           if (!['cancelled','failed'].includes(prior.status))
             refuse('cancelled or failed status. Previous workflow is '+prior.status);

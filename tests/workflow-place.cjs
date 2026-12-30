@@ -208,6 +208,13 @@ process.exitCode = status < 400 ? 0 : 1;
       assert.equal(start('3', '5', '--continue-drafts'), '#3: The workflow ' + id + ' (blocked) already works on pull request #80. ' + hand + '. #5: Issue #5 has an unfinished workflow (blocked). ' + hand);
       save({status:'cancelled', brief:{github:{repository:'example/app', branch:'fix/login'}}});
       assert.equal(start('5'), 'Issue #5 has an earlier workflow that is cancelled. Start it again with cx-workflow issue 5 --restart --authorize');
+      fs.writeFileSync(claim.replace(/task-.*/, 'task-' + require('node:crypto').createHash('sha256').update(common + '\0issue-3').digest('hex')), id);
+      assert.equal(start('3', '--continue-drafts'), 'Issue #3 has an earlier workflow that is cancelled. Start it again with cx-workflow issue 3 --restart --continue-drafts --authorize');
+      // The new start continues the pull request of the cancelled one, whatever its branch is called.
+      const cancelled = {preset:{plan:{github:{title:'Title 3'}}}, brief:{github:{repository:'example/app', issue:3, branch:'fix/login'}}};
+      const again = await preset.discoverIssue(['3', '--project', app, '--check', 'unit=true', '--authorize', '--restart', '--continue-drafts'], false, undefined, cancelled);
+      assert.deepEqual([again.base, again.plan.github.branch, again.plan.continues.pr], [head, 'fix/login', 80]);
+      await assert.rejects(preset.discoverIssue(['3', '--project', app, '--check', 'unit=true', '--authorize', '--restart'], false, undefined, cancelled), /Restart requires the same branch/);
       save({status:'completed', brief:{}});
       assert.equal(start('5'), 'Issue #5 was finished by the workflow ' + id + '. Open a new issue for more work');
       fs.rmSync(claim); fs.rmSync(path.join(store, id), {recursive:true});
