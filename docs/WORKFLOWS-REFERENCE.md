@@ -732,8 +732,9 @@ authorization for the organization.
 - **GitHub does not answer.** After a server error, a rate limit or without a
   connection, CX starts no new issue (`waiting-github`). It asks again after 10
   seconds, then less and less often, down to every five minutes, and goes on by
-  itself. No issue fails because of that. If GitHub answers but the start of one
-  issue still fails, CX gives it up after eight tries.
+  itself. If GitHub answers only in part, an issue whose start failed has its own
+  next try, and the others start meanwhile. CX gives it up after eight tries if
+  others can start, and otherwise after six hours.
 - **Load.** With `--parallel`, CX starts no second issue while the load average of
   the last minute is at least the number of CPUs. One issue always works.
 - **Budget.** `--budget` counts input and output tokens of all issues. Unknown

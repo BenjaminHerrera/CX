@@ -294,6 +294,16 @@ async function main() {
     later(2);
     assert.equal(await source(true), true);
     assert.deepEqual(batch.plan.map(row => row.issue), [1,2]);
+    // What the owner asked for by number is not forgotten, and the batch does not end without it.
+    const asked = setup({});
+    delete asked.batch.board;
+    works = false;
+    fs.writeFileSync(path.join(asked.dir, `add-${randomUUID()}.json`), JSON.stringify({issues:[7]}));
+    preset.discoverIssue = async ([number]) => { if (!works) throw Object.assign(Error('GitHub response omitted HTTP status'), {temporary:true}); return {invocation:{issue:+number}}; };
+    assert.deepEqual([await asked.source(true), asked.source.waits(), asked.batch.refused], [false, true, undefined]);
+    works = true;
+    asked.later(1);
+    assert.deepEqual([await asked.source(true), asked.source.waits(), asked.batch.plan.map(row => row.issue)], [true, false, [1,7]]);
     const {source:quiet, hub:other, batch:held} = setup({1:['Todo'], 2:['Todo']}, {}, {active: () => true});
     const before = other.log.length;
     assert.deepEqual([await quiet(true), other.log.length - before, held.plan.length], [false, 0, 1]);
@@ -316,6 +326,25 @@ async function main() {
     assert.equal(await source(true), true);
     assert.deepEqual(batch.plan.map(row => [row.outcome, row.attempts, !!row.parked]), [['pending',undefined,false],['pending',undefined,false],['failed',undefined,false]]);
     assert.equal(notes.filter(([kind]) => kind === 'issue-retried').length, 2);
+    // It waits for issues with the same file that joined in between, but never in a circle.
+    const [one, two, three] = batch.plan;
+    Object.assign(one, {outcome:'failed', workflowId:null, paths:['a.js','b.js'], overlaps:[]});
+    Object.assign(two, {outcome:'running', paths:['a.js'], overlaps:[]});
+    Object.assign(three, {outcome:'pending', workflowId:null, paths:['b.js'], overlaps:[1]});
+    hub.cards[1][0] = 'Todo';
+    batch.board.moved = {1:'blocked', 2:'working'};
+    later(6);
+    await source(true);
+    assert.deepEqual([one.outcome, one.overlaps, one.overlapFiles], ['pending', [2], ['a.js']]);
+    // A column for blocked cards that the owner has named, and a card of another queue, are no request.
+    for (const change of [{columns:['Todo','Blocking']}, {without:[1]}]) {
+      const again = setup({1:['Blocking']});
+      Object.assign(again.batch.plan[0], {outcome:'failed'});
+      Object.assign(again.batch.board, {moved:{1:'blocked'}}, change);
+      if (change.without) again.hub.cards[1][0] = 'Todo';
+      for (let look = 0; look < 3; look++) { again.later(6); await again.source(true); }
+      assert.equal(again.batch.plan[0].outcome, 'failed', JSON.stringify(change));
+    }
   });
   await test('no step goes on after the batch has ended', async () => {
     const {batch, posted, source, post} = setup({1:['Todo'], 2:['Todo'], 3:['Todo']});

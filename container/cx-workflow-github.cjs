@@ -239,6 +239,8 @@ function ghTransport(execute){
       if (error.code === 'ENOBUFS') throw oversized(name);
       throw error;
     }
+    // Waiting does not repair the token file. cx-gh ends with this code before it asks GitHub.
+    if(response.code===78)throw new GitHubError('The GitHub token file is empty or cannot be read');
     const result=parseResponse(response.out,name);
     if(response.code!==0&&result.status<400)throw unanswered('GitHub command failed before a definitive response');
     return result;

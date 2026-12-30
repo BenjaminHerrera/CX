@@ -1016,15 +1016,23 @@ class Alone(Case):
             world.pending(number)
         since = lambda: time.strftime('%Y-%m-%dT%H:%M:%S.123Z', time.gmtime(world.now))
         error = 'GitHub repository read rejected (502)'
-        world.batch['outage'] = dict(since=since(), tries=1, error=error, next=since())
+        world.batch['outage'] = dict(since=since(), tries=1, error=error, next=since(), answers=False)
         world.live(True, 'waiting-github')
         self.look(5)
         self.assertEqual(world.told, [])  # Short ones pass without a message.
         self.assertEqual({item['reason'] for item in self.report()['issues']}, {'waits until GitHub answers again'})
         self.look(4, 60)
         text, = self.texts()  # One message, and not one for each issue or for the standstill
-        self.assertIn('CX starts no new issue until then, keeps asking, and goes on by itself. Last error: ' + error, text)
+        self.assertIn('CX starts no new issue until then. It keeps trying and goes on by itself. Last error: ' + error, text)
         self.assertIn('GitHub does not answer since', supervisor.show(self.report()))
+        # A restart of the batch in between is no news, and a batch that is gone is started again.
+        world.live(False)
+        self.look()
+        self.assertIn('start the batch again', str(self.report()['incidents']))
+        self.assertEqual(len(self.queue.open('outage')), 1)
+        world.live(True, 'waiting-github')
+        self.look()
+        self.assertEqual(len(self.texts('GitHub does not answer')), 1)
         del world.batch['outage']
         world.live(True)
         world.work(1)
@@ -1044,9 +1052,25 @@ class Alone(Case):
             with self.assertRaisesRegex(supervisor.Problem, 'has #2 already'):
                 supervisor.add_issues(self.store, 'cx', self.record, '2')
         self.assertEqual(asked, [dict(issues=[1])])
-        world.pending(1)  # The batch has taken it back.
+        # The next try can fail as well, before anybody looks. That is news again.
+        world.pending(1, 'failed', error='GitHub issue read rejected (404)', retried=1)
+        self.look()
+        self.assertEqual(len(self.texts('could not start')), 2)
+        self.look()
+        self.assertEqual(len(self.texts('could not start')), 2)
+        world.pending(1, retryAt='2027-01-15T08:00:00.000Z')
         self.look()
         self.assertEqual((self.states()[1], self.queue.open('failed')), ('pending', []))
+        self.assertEqual(self.report()['issues'][0]['reason'], 'GitHub did not answer when it started. CX tries again')
+
+    def test_a_part_of_github_answers(self):
+        world = self.begin(1)
+        world.pending(1, retryAt='2027-01-15T08:00:00.000Z')
+        world.batch['outage'] = dict(since=time.strftime('%Y-%m-%dT%H:%M:%S.000Z', time.gmtime(world.now)), tries=0, error='GitHub issue read rejected (502)', answers=True)
+        world.live(True, 'waiting-github')
+        self.look(4, 40)
+        text, = self.texts()
+        self.assertIn('CX cannot start new issues, although GitHub answers in part. It keeps trying', text)
 
     def test_the_usage_limit_of_the_account(self):
         world = self.begin(1, 2, 3)

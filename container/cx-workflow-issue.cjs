@@ -5,7 +5,7 @@ const {createHash} = require('node:crypto');
 const path = require('node:path');
 const {parseArgs} = require('node:util');
 const {spawnSync} = require('node:child_process');
-const {createBackend, githubTransport, maintainerComment, feedbackText, feedbackLocation} = require('./cx-workflow-github.cjs');
+const {createBackend, githubTransport, maintainerComment, feedbackText, feedbackLocation, temporary} = require('./cx-workflow-github.cjs');
 const {resolvePreset, requireIssueScope} = require('./cx-workflow-preset.cjs');
 
 function validateApprovals(paths) {
@@ -386,7 +386,7 @@ async function discoverJobs(workflows, branch, backend, root) {
         else uncertainties.push(file+' '+row.id+' has unresolved '+row.runtime+' names. Set requiredChecks to require them.');
       }
     } catch (error) {
-      if (error.status || error.githubRead) throw error;
+      if (error.status || error.githubRead || temporary(error)) throw error;
       uncertainties.push(file+' has unsupported workflow metadata. Verify requiredChecks.');
     }
   }
@@ -687,7 +687,7 @@ function dispatchPlan(items, ignoreOverlap = false, exclusive = [], existing = [
 
 // The dispatcher owns plan mutations. Child state is authoritative after a
 // restart, so revisit unfinished reservations before admitting new work.
-async function schedule(batch, {limit = batch.max, save, launch, stopping, overloaded, tokens, wait, admitted, limited, offline, more}) {
+async function schedule(batch, {limit = batch.max, save, launch, stopping, overloaded, tokens, wait, admitted, limited, offline, delayed = () => false, more}) {
   const rows = {get: issue => batch.plan.find(row => row.issue === issue)};  // It can grow.
   const pending = new Set(batch.plan.filter(row =>
     ['pending', 'running', 'needs-recovery', 'interrupted'].includes(row.outcome)));
@@ -721,7 +721,7 @@ async function schedule(batch, {limit = batch.max, save, launch, stopping, overl
       // Whoever comes first runs. An answered issue can come back while the other one works.
       const heavy = row => batch.exclusive?.includes(row.issue) &&
         [...active.keys()].some(other => batch.exclusive.includes(other.issue));
-      const eligible = row => !row.parked && !row.dependencies.some(waiting) && !row.overlaps.some(waiting) && !heavy(row);
+      const eligible = row => !row.parked && !delayed(row) && !row.dependencies.some(waiting) && !row.overlaps.some(waiting) && !heavy(row);
       const ready = [...pending].find(row => row.workflowId && eligible(row)) || [...pending].find(eligible);
       if (ready && active.size < limit) {
         const unmet = ready.dependencies.filter(n => rows.get(n).outcome !== 'merged');
@@ -752,13 +752,22 @@ async function schedule(batch, {limit = batch.max, save, launch, stopping, overl
         active.set(ready, launch(ready).then(() => ({ready}), error => ({ready, error})));
         continue;
       }
+      const later = [...pending].some(delayed);  // Their next try has a time of its own.
       if (!active.size) {
+        if (later) {
+          if (batch.status !== 'waiting-github') {
+            batch.status = 'waiting-github';
+            save(batch);
+          }
+          await wait();
+          continue;
+        }
         // An issue at the usage limit comes back later. A board can have new cards.
         if (batch.supervised && limited?.()) { await wait(); continue; }
         if (await more?.()) continue;
         break;
       }
-      await ended();
+      await ended(later ? wait() : undefined);
     }
   } finally {
     await Promise.all(active.values());

@@ -288,7 +288,7 @@ class Queue:
         found = {row['id']: row for row in listed if isinstance(row, dict) and UUID.fullmatch(str(row.get('id')))}
         items = []
         if batch:
-            record.update(batch=batch['saved'], alive=batch['alive'], board=batch.get('board'), refused=batch.get('refused') or {}, outage=batch.get('outage') if batch['alive'] else None)
+            record.update(batch=batch['saved'], alive=batch['alive'], board=batch.get('board'), refused=batch.get('refused') or {}, outage=batch.get('outage'))
             for name in ('cli', 'account'):
                 record[name] = record.get(name) or batch.get(name)
             for item in batch['issues']:
@@ -301,7 +301,7 @@ class Queue:
                     state = 'parked'
                 if state == 'pending' and not reason:
                     reason = {'waiting-load': 'waits until the computer is less busy', 'waiting-limit': 'waits for the usage limit of the account', 'waiting-github': 'waits until GitHub answers again'}.get(batch['saved'], 'waits for a free place')
-                items.append(dict(key=str(item['issue']), id=identity, issue=item['issue'], row=row, state=state, reason=reason))
+                items.append(dict(key=str(item['issue']), id=identity, issue=item['issue'], row=row, state=state, reason=reason, retried=item.get('retried') or 0))
         else:
             for identity in record['workflows']:
                 row = found.get(identity)
@@ -506,7 +506,7 @@ class Queue:
                     self.close(kind, 'This workflow does not belong to the queue any more', incident)
                     continue
                 now_is = item['state']
-                over = dict(question=now_is != 'question' or (item['entry'].get('question') or {}).get('id') != incident['trigger'], recovery=now_is != 'recovery', limit=now_is != 'usage-limit', failed=now_is != 'failed',
+                over = dict(question=now_is != 'question' or (item['entry'].get('question') or {}).get('id') != incident['trigger'], recovery=now_is != 'recovery', limit=now_is != 'usage-limit', failed=now_is != 'failed' or incident['trigger'] != f'failed {item.get("retried", 0)}',
                             owner=now_is != incident['trigger'], unreadable=now_is != 'unreadable', quiet=item['entry']['mark'] != incident['trigger'])[kind]
                 # After an action, a state in between is not enough.
                 if over and (not incident['actions'] or now_is not in ('stopped', 'revised', 'recovery', 'usage-limit', 'unreadable', 'pending')):
@@ -541,7 +541,7 @@ class Queue:
                 self.notify(incident, text)
             incident['later'] = later
         elif state == 'failed' and not item['row']:  # Without a workflow, nothing else in Discord shows it.
-            self.incident('failed', item['subject'], 'failed', f'{self.name(item)} could not start: {item["reason"] or "unknown reason"}. The other issues go on.' + (f' To try it again, run cx workflows supervise {self.record["id"][:8]} --add {item["issue"]}' if self.record['kind'] == 'batch' else ''), item, owner=True)
+            self.incident('failed', item['subject'], f'failed {item.get("retried", 0)}', f'{self.name(item)} could not start: {item["reason"] or "unknown reason"}. The other issues go on.' + (f' To try it again, run cx workflows supervise {self.record["id"][:8]} --add {item["issue"]}' if self.record['kind'] == 'batch' else ''), item, owner=True)
         elif state == 'unreadable' and entry['failures'] >= 5:
             self.incident('unreadable', item['subject'], 'unreadable', f'{self.name(item)}: its state cannot be read. {item["reason"]}. The other issues go on.', item, owner=True)
         elif state in ('working', 'checking', 'waiting') and now - entry['progress'] > QUIET and not entry.get('quiet'):
@@ -843,7 +843,9 @@ class Queue:
         if not outage:
             self.close('outage', 'GitHub answers again')
         elif now - (moment(outage['since']) or now) >= OUTAGE:
-            self.incident('outage', 'queue', outage['since'], f'GitHub does not answer since {stamp(moment(outage["since"]))}. CX starts no new issue until then, keeps asking, and goes on by itself. Last error: {words(outage["error"])}', owner=True)
+            since, error = stamp(moment(outage['since'])), words(outage['error'])
+            self.incident('outage', 'queue', outage['since'], (f'Since {since}, CX cannot start new issues, although GitHub answers in part.' if outage.get('answers') else f'GitHub does not answer since {since}. CX starts no new issue until then.')
+                          + f' It keeps trying and goes on by itself. Last error: {error}', owner=True)
 
     def needs(self, item):
         """The issues that this one waits for, from the reason that the batch gives."""
@@ -862,7 +864,7 @@ class Queue:
         acting = [incident for incident in self.open() if incident.get('due') or incident.get('asking') and not incident['asking']['over']]
         moving = [item for item in unfinished if item['state'] in ('working', 'checking', 'waiting') or item['state'] == 'usage-limit' and self.retries(item) or
                   item['state'] == 'unreadable' and item['entry']['failures'] < 5]  # One failed look says nothing.
-        moving = moving or bool(record.get('outage'))  # It has its own message.
+        moving = moving or bool(record.get('outage') and record.get('alive'))  # It has its own message.
         if not moving and not acting and record.get('alive') and any(item['state'] in ('pending', 'queued') for item in unfinished):
             # The batch will take the next issue, but not after any length of time.
             moving = now - record.setdefault('idle', now) < IDLE
@@ -1139,7 +1141,7 @@ def show(value):
     if value['board']:
         lines.append(f'  Board {value["board"]["title"] or value["board"]["ref"]}' + (f' · {value["board"]["error"]}' if value['board']['error'] else ''))
     if value['outage']:
-        lines.append(f'  GitHub does not answer since {value["outage"]["since"]}. New issues wait')
+        lines.append(f'  GitHub does not answer' + (' every request' if value['outage'].get('answers') else '') + f' since {value["outage"]["since"]}. New issues wait')
     for item in value['issues']:
         lines.append(f'  {"#" + str(item["issue"]) if item["issue"] else (item["workflow"] or "-")[:8]:<7} {item["state"]:<12} progress {ago(item["lastProgress"]):<9}'
                      + (f' {item["question"]["text"][:160]}' if item['question'] else f' {item["reason"]}' if item['reason'] else ''))

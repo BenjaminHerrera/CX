@@ -507,9 +507,17 @@ def recent(value, days=3):
     return False
 
 
-def question_buttons(identity, question):
+def shown_files(question, secrets):
+    """The files of a question as lines, or None if a message cannot show every name in full and unchanged."""
+    files = (question or {}).get('files') or []
+    lines = '\n'.join(f'• `{name}`' for name in files)
+    exact = all(name.isprintable() and name == ' '.join(name.split()) and '`' not in name and redact(name, secrets) == name for name in files)
+    return lines if files and exact and len(lines) <= 1500 else None
+
+
+def question_buttons(identity, question, secrets):
     """What the owner can do with a question here. Files need their own button, because words cannot approve them."""
-    if question and question.get('files'):
+    if shown_files(question, secrets):
         return [button('Allow This File' if len(question['files']) == 1 else f'Allow These {len(question["files"])} Files', f"flow:allow:{identity}:{question['id']}", 3, '🔓')]
     return [button('Answer', f"flow:answer:{identity}:{question['id']}", 1, '✏️')] if question and question['answerable'] else []
 
@@ -4853,7 +4861,7 @@ class Bot:
                  if not question or entry.rstrip('…')[:200] not in question['text'] and question['text'][:200] not in entry]
         if question:
             lines.append('> ' + cut_question(asked, 2500, item['shortId']))
-            if not question['answerable'] and not question.get('files'):
+            if not question['answerable'] and not shown_files(question, self.secrets):
                 lines.append(f"This needs more than an answer. See `cx workflows status {item['shortId']}` on your computer.")
         lines += ['• ' + text.escape(redact(entry, self.secrets)) for entry in notes]
         if report.get('mergeSha'):
@@ -4876,7 +4884,7 @@ class Bot:
             origin = await self.origin(item['path'])
             fields.append(dict(name='Pull request', value=f'[#{item["pr"]}]({origin}/pull/{item["pr"]})' if origin else f'#{item["pr"]}', inline=True))
         embed = dict(title=text.plain(f'{mark} {task}', 250), description=body[:3000], color=color, fields=fields, footer=dict(text='Workflow ' + item['shortId']))
-        reply = question_buttons(item['id'], question)
+        reply = question_buttons(item['id'], question, self.secrets)
         # An issue of a batch cannot be paused or resumed alone.
         first = reply if question or answered or item.get('batch') else [button('Resume', 'flow:resume:' + item['id'], 1)] if state == 'paused' else [button('Pause', 'flow:pause:' + item['id'])]
         controls = [] if finished or item.get('nextCommand') or state == 'interrupted' else [row(*first, button('Cancel', 'flow:cancel:' + item['id'], 4))]
@@ -4925,11 +4933,11 @@ class Bot:
         question = item.get('question') or {}
         if operation in ('answer', 'allow', 'approve') and question.get('id') != number:
             raise DriverError('This question is no longer open')
-        if operation in ('allow', 'approve') and not question.get('files'):
-            raise DriverError('This question does not ask for files')
+        files = shown_files(question, self.secrets)
+        if operation in ('allow', 'approve') and not files:
+            raise DriverError('CX cannot show these files here in full. Approve them on your computer')
         if operation == 'allow':  # One tap can be a mistake.
-            await act.reply('**Allow exactly this?**\n' + '\n'.join('• `' + redact(name, self.secrets).replace('`', "'")[:300] + '`' for name in question['files'])[:1500]
-                            + '\nThe pull request may then contain ' + ('this file' if len(question['files']) == 1 else 'these files') + '. CX still asks about any other sensitive file.',
+            await act.reply('**Allow exactly this?**\n' + files + '\nThe pull request may then contain ' + ('this file' if len(question['files']) == 1 else 'these files') + '. CX still asks about any other sensitive file.',
                             [row(button('Allow', f'flow:approve:{identity}:{number}', 3, '🔓'))])
             return
         if operation == 'approve':
@@ -4997,7 +5005,7 @@ class Bot:
             if asked.get('id') != question:
                 self.workflows_due.set()
                 return dict(ok=False, error='The bot has not seen this question yet')
-        reply = question_buttons(identity, asked) if question and asked.get('id') == question else []
+        reply = question_buttons(identity, asked, self.secrets) if question and asked.get('id') == question else []
         reply = [row(*reply)] if reply else ()
         content = ('🔔 **Still open:** ' if request.get('reminder') else '🧭 **Queue** ') + f'{text.escape(self.project_name(project))}\n> ' + cut_question(redact(words, self.secrets), 1600, str(request.get('queue'))[:8])
         places = [(channel, content) for channel in (self.asked_in(request.get('session')), await self.board()) if channel]

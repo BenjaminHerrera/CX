@@ -934,6 +934,12 @@ for(const [label,jobs,names,expected] of [
  assert.equal(uncertainties.length,1);
  assert.match(uncertainties[0],/Set requiredChecks/);
 });
+await test('a lost connection does not hide the names of checks',async()=>{
+ const file='.github/workflows/ci.yml',text='on: pull_request\njobs:\n  build:\n    strategy:\n      matrix: {node: [22, 24]}';
+ const {createBackend,temporary}=require('../container/cx-workflow-github.cjs');
+ const backend=createBackend({execute:async()=>({code:1,out:Buffer.from('')})});  // gh prints nothing without a network.
+ await assert.rejects(require('../container/cx-workflow-issue.cjs').discoverJobs([[file,text]],'main',backend,'/repos/owner/repo'),temporary);
+});
 for(const matrix of [false,true])await test('shared Build prefix keeps docs conditional, matrix='+matrix,async()=>{
  const file='.github/workflows/ci.yml';
  const text=`on: pull_request

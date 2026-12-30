@@ -581,6 +581,18 @@ await test('an answer reaches only the question that it was given for',async()=>
   assert.deepEqual([read().status,!!read().batchContinue],['paused',supervised]);
  }
 });
+await test('only the check of CX names files that the owner can approve',async()=>{
+ reset();
+ const state=fixture(),read=()=>JSON.parse(fs.readFileSync(path.join(storage,state.id,'state.json'))).question;
+ const stop=changes=>{Object.assign(state,changes);workflow.save(state);return read();};
+ const words='Approve sensitive paths ["deploy/a.key"]? Add to approvedSensitivePaths in the brief';
+ assert.equal(stop({status:'blocked',decisions:words}).files,undefined);  // The words of an assistant
+ stop({status:'ready'});
+ assert.deepEqual(stop({status:'blocked',decisions:words,unapproved:['deploy/a.key']}).files,['deploy/a.key']);
+ stop({status:'ready'});
+ assert.equal('unapproved' in state,false);
+ assert.equal(stop({status:'blocked',decisions:words}).files,undefined);
+});
 await test('each stop has its own numbered question with its full and current words',async()=>{
  reset();
  const state=fixture(),read=()=>JSON.parse(fs.readFileSync(path.join(storage,state.id,'state.json')));

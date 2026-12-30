@@ -364,7 +364,9 @@ channel, with a silent copy in **🔒-workflows**. Otherwise they only arrive th
 Otherwise two run at the same time.
 
 Notices need the [Discord bot](DISCORD.md). Without it, they stay in
-`supervision-status`. To stop a supervised batch, stop its supervision first. The
+`supervision-status`. The bot also starts the supervisor again if it is gone, for example
+after a restart of the computer. For that, let the
+[bot start with your computer](DISCORD.md#start-the-bot-with-your-computer). To stop a supervised batch, stop its supervision first. The
 supervisor would otherwise start it again.
 
 **The policy** is optional. CX saves a copy when you start, so a later change of the file
@@ -483,7 +485,8 @@ These questions need more than an answer:
   cx workflows answer ID --approve-files --authorize
   ```
 
-  To approve only some of them, add
+  The question on the phone shows every file. If the names are too long or unusual for
+  that, use the command. To approve only some files, add
   `"approvedSensitivePaths": ["src/auth/login.js", "secrets.yaml"]` to the
   brief with the exact paths. For a new issue, repeat
   `--approve-sensitive-path PATH` for each file.

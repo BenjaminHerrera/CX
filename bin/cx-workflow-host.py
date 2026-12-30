@@ -1296,7 +1296,7 @@ def batch_snapshot(store, identity, isolated=None):
         raise ValueError('Invalid batch plan')
     rows = []
     recovery = None
-    stopped = batch['status'] in ('running', 'posting', 'planned') and not batch.get('dryRun') and not scheduler_alive(store, identity)
+    stopped = batch['status'] in ('running', 'posting', 'planned', 'waiting-load', 'waiting-limit', 'waiting-github') and not batch.get('dryRun') and not scheduler_alive(store, identity)
     for item in batch['plan']:
         child = item.get('workflowId')
         number = item['issue']
@@ -1347,6 +1347,8 @@ def batch_snapshot(store, identity, isolated=None):
                             if None not in (counts['input'], counts['output']) else None)
         if outcome == 'pending' and item.get('parked') is True:
             reason = 'its card is in a column that CX leaves alone'
+        elif outcome == 'pending' and item.get('retryAt'):
+            reason = 'GitHub did not answer when it started. CX tries again'
         elif outcome == 'pending':
             open_rows = {row['issue'] for row in batch['plan'] if row['outcome'] in ('pending', 'running', 'needs-recovery', 'interrupted')}
             waits = [n for n in [*(item.get('dependencies') or []), *(item.get('overlaps') or [])] if n in open_rows]
@@ -1359,7 +1361,7 @@ def batch_snapshot(store, identity, isolated=None):
                 files = [name for name in item.get('overlapFiles') or [] if isinstance(name, str)]
                 if same and files:
                     reason += ', because ' + ('it names' if len(waits) == 1 else 'they name') + ' the same file' + ('s' if len(files) > 1 else '') + ': ' + ', '.join(files[:3])
-        rows.append(dict(parked=outcome == 'pending' and item.get('parked') is True, mergeSha=sha, question=question, issue=number, workflowId=child, outcome=outcome, summary=summary,
+        rows.append(dict(retried=item.get('retried') if type(item.get('retried')) is int else 0, parked=outcome == 'pending' and item.get('parked') is True, mergeSha=sha, question=question, issue=number, workflowId=child, outcome=outcome, summary=summary,
                          reason=display_text(reason, 240), **counts))
     snapshot = dict(id=identity, status=display_text(batch['status'], 32), saved=display_text(batch['status'], 32), alive=scheduler_alive(store, identity),
                     issues=rows, totals=totals(rows), cli=(batch.get('identity') or {}).get('platform'), account=(batch.get('identity') or {}).get('account'))
@@ -1369,7 +1371,7 @@ def batch_snapshot(store, identity, isolated=None):
                                  taken=[display_text(name, 60) for name in batch['board'].get('taken') or []][:20],
                                  left={display_text(name, 60): numbers[:50] for name, numbers in list((batch['board'].get('left') or {}).items())[:20]})
     if isinstance(batch.get('outage'), dict):
-        snapshot['outage'] = dict(since=display_text(batch['outage'].get('since') or '', 40), error=display_text(batch['outage'].get('error') or '', 240))
+        snapshot['outage'] = dict(since=display_text(batch['outage'].get('since') or '', 40), answers=batch['outage'].get('answers') is True, error=display_text(batch['outage'].get('error') or '', 240))
     if isinstance(batch.get('refused'), dict):
         snapshot['refused'] = {str(number): display_text((value or {}).get('reason') or '', 240) for number, value in list(batch['refused'].items())[:100]}
     if recovery:

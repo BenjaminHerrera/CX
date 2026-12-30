@@ -6830,11 +6830,16 @@ else:
         await told('has your approval. It continues as soon as its batch has a free place')
         self.assertEqual(self.lines('workflow-answers')[-1][0], [identity, str(self.project), '--question', '4', '--approve-files', '--authorize'])
         self.assertIn('"files": ["a.key"]', (bot.store.root / 'audit.jsonl').read_text())
-        for operation, question, reason in (('approve', '3', 'no longer open'), ('approve', '4', 'does not ask for files')):
-            if reason != 'no longer open':
-                await poll(dict(files, question=dict(files['question'], files=None)))
-            call = self.discord.press(channel, f'flow:{operation}:{identity}:{question}')
-            await self.until(lambda: reason in json.dumps(self.answer(call)))
+        call = self.discord.press(channel, f'flow:approve:{identity}:3')
+        await self.until(lambda: 'no longer open' in json.dumps(self.answer(call)))
+        # What a message cannot show in full and unchanged needs the computer.
+        for names in (['x' * 90 + str(number) for number in range(20)], ['keys/AKIAIOSFODNN7EXAMPLE.pem'], ['a  b.key'], ['a`b.key'], ['a\u200bb.key'], None):
+            await poll(dict(files, question=dict(files['question'], files=names)))
+            self.assertIn('more than an answer', card['embeds'][0]['description'])
+            self.assertEqual([b['label'] for b in self.discord.buttons(card)], ['Cancel'])
+            call = self.discord.press(channel, f'flow:approve:{identity}:4')
+            await self.until(lambda: 'Approve them on your computer' in json.dumps(self.answer(call)))
+        self.assertEqual(len(self.lines('workflow-answers')), count + 1)
         await poll(base)
         await poll(blocked(3, 'And now?'))
         seen = len(notices())
