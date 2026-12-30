@@ -610,7 +610,10 @@ if(prompt.startsWith('CX execution preflight')){
   }
   if(process.env.PARALLEL){
     fs.appendFileSync(process.env.POST+'.trace','+');
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,1200);
+    // The first one waits for the second. On a busy computer, that can take several seconds.
+    const cell=new Int32Array(new SharedArrayBuffer(4));
+    for(let n=0;n<200&&fs.readFileSync(process.env.POST+'.trace','utf8').split('+').length<3;n++)Atomics.wait(cell,0,0,100);
+    Atomics.wait(cell,0,0,300);
     fs.appendFileSync(process.env.POST+'.trace','-');
   }
   const thread_id=require('node:crypto').randomUUID();
