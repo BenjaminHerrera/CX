@@ -252,6 +252,31 @@ def session_setting(arguments, name):
     return value
 
 
+def shared_folders(arguments):
+    """The project of a session, and the folders that were added to it, in the order of its start."""
+    mounts = [re.fullmatch(r'type=bind,src=([^,]+),dst=(/workspace/main|/workspace/cx-external/[^/,]+)', value)
+              for flag, value in zip(arguments, arguments[1:]) if flag == '--mount']
+    mounts = [(match[1], match[2]) for match in mounts if match]
+    projects = [source for source, target in mounts if target == '/workspace/main']
+    if len(projects) != 1:
+        raise ValueError('The project of this session is unknown')
+    return projects[0], [(source, target) for source, target in mounts if target != '/workspace/main' and os.path.isdir(source)]
+
+
+def shared_place(place, folders):
+    """Where a folder of the session is on this computer. Nothing outside the shared folders can be named."""
+    if not isinstance(place, str) or len(place) > 4096 or any(ord(char) < 32 for char in place) or os.path.normpath(place) != place:
+        raise ValueError('Invalid folder of a repository')
+    for source, target in folders:
+        if place == target or place.startswith(target + '/'):
+            found = os.path.join(source, place[len(target)+1:]).rstrip('/')
+            if os.path.isdir(found) and (os.path.realpath(found) + '/').startswith(os.path.realpath(source) + '/'):
+                return found
+    if place.startswith('/workspace/remote'):
+        raise ValueError('The repository is on another computer. A queue needs one in the opened folder or in a folder from --add-dir')
+    raise ValueError('The repository is not in the opened folder or in a folder from --add-dir: ' + place[:300])
+
+
 def supervision_request(arguments, request):
     """A session starts or reads a queue of its own project. The project and the account are those of the session."""
     given, policy = request.get('arguments'), request.get('policy')
@@ -272,14 +297,18 @@ def supervision_request(arguments, request):
         position += 1
     if any(item.startswith(FIXED_BY_SESSION) for item in given[end+1:]):
         raise ValueError('The project, the account and the background are fixed by the session')
-    mounts = [value for flag, value in zip(arguments, arguments[1:]) if flag == '--mount' and value.endswith(',dst=/workspace/main') and value.startswith('type=bind,src=')]
-    if len(mounts) != 1:
-        raise ValueError('The project of this session is unknown')
-    project = mounts[0].removeprefix('type=bind,src=').removesuffix(',dst=/workspace/main')
+    project, folders = shared_folders(arguments)
     command = [str(Path(__file__).with_name('cx')), 'workflows', request['op'], *given[:end]]
+    environment = {key: value for key, value in os.environ.items() if key != 'CX_WORKFLOW_FOLDERS'}
     with tempfile.NamedTemporaryFile('w', prefix='cx-policy-', suffix='.toml') as file:
         if request['op'] == 'supervise':
             command += ['--project', project, '--from-session']
+            if '--stop' not in given and '--add' not in given:
+                # The workers get the folders of the session, wherever the repository is.
+                environment.update({'CX_WORKFLOW_FOLDERS': '\n'.join(source for source, _ in folders)} if folders else {})
+                place = request.get('place')
+                if place is not None and place != '/workspace/main':
+                    command += ['--repository', shared_place(place, [(project, '/workspace/main'), *folders])]
             # Discord reports in the channel of this conversation.
             if '--stop' not in given and '--add' not in given and isinstance(request.get('session'), str) and UUID.fullmatch(request['session']):
                 command += ['--session', session_setting(arguments, 'CX_AGENT') + ':' + request['session']]
@@ -291,7 +320,7 @@ def supervision_request(arguments, request):
                 command += ['--policy', file.name]
         else:
             command += ['--of-project', project]
-        result = subprocess.run(command + given[end:], stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace', timeout=1200)
+        result = subprocess.run(command + given[end:], stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace', timeout=1200, env=environment)
     if result.returncode:
         raise ValueError((result.stderr.strip() or result.stdout.strip() or 'The queue did not start').split('\n')[-1].removeprefix('cx: '))
     return dict(output=result.stdout[-1000000:])
@@ -1365,11 +1394,15 @@ def batch_snapshot(store, identity, isolated=None):
                          reason=display_text(reason, 240), **counts))
     snapshot = dict(id=identity, status=display_text(batch['status'], 32), saved=display_text(batch['status'], 32), alive=scheduler_alive(store, identity),
                     issues=rows, totals=totals(rows), cli=(batch.get('identity') or {}).get('platform'), account=(batch.get('identity') or {}).get('account'))
+    snapshot['repository'] = display_text((batch.get('brief') or {}).get('repository') or '', 4096) or None  # The folder inside the containers
     if isinstance(batch.get('board'), dict):
+        others = batch['board'].get('others')
         snapshot['board'] = dict(ref=display_text(batch['board'].get('ref') or '', 200), key=display_text(batch['board'].get('key') or '', 200) or None, title=display_text(batch['board'].get('title') or '', 200),
                                  error=display_text(batch['board'].get('error') or '', 240) or None,
                                  taken=[display_text(name, 60) for name in batch['board'].get('taken') or []][:20],
                                  left={display_text(name, 60): numbers[:50] for name, numbers in list((batch['board'].get('left') or {}).items())[:20]})
+        if isinstance(others, dict) and others:
+            snapshot['board']['others'] = {display_text(name, 200): numbers[:50] for name, numbers in list(others.items())[:20]}
     if isinstance(batch.get('outage'), dict):
         snapshot['outage'] = dict(since=display_text(batch['outage'].get('since') or '', 40), answers=batch['outage'].get('answers') is True, error=display_text(batch['outage'].get('error') or '', 240))
     if isinstance(batch.get('refused'), dict):

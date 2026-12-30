@@ -46,14 +46,19 @@ async function graphql(execute, query, variables) {
 }
 
 async function readBoard(execute, {owner, number}, repository) {
-  const cards = new Map();
+  const cards = new Map(), others = new Map();
   let project, after = null;
   for (let page = 0; page < 20; page++) {
     project = (await graphql(execute, ITEMS, {owner, number, after})).repositoryOwner?.projectV2;
     if (!project) throw Error('No project board ' + owner + '/' + number + ', or the GitHub token cannot see it');
     for (const item of project.items.nodes) {
       const issue = item?.content;
-      if (!issue?.number || issue.repository.nameWithOwner.toLowerCase() !== repository.toLowerCase()) continue;
+      if (!issue?.number) continue;
+      const home = issue.repository.nameWithOwner;
+      if (home.toLowerCase() !== repository.toLowerCase()) {
+        if (issue.state === 'OPEN' && item.isArchived !== true) others.set(home, [...(others.get(home) || []), issue.number]);
+        continue;
+      }
       cards.set(issue.number, {item:item.id, open:issue.state === 'OPEN', archived:item.isArchived === true,
         column:item.fieldValueByName?.name || null, option:item.fieldValueByName?.optionId || null});
     }
@@ -61,7 +66,7 @@ async function readBoard(execute, {owner, number}, repository) {
     after = project.items.pageInfo.endCursor;
   }
   if (project.closed) throw Error('The project board ' + owner + '/' + number + ' is closed');
-  return {key:(owner + '/' + number).toLowerCase(), id:project.id, title:String(project.title || '').slice(0,200), field:project.field?.id || null, options:project.field?.options || [], cards};
+  return {key:(owner + '/' + number).toLowerCase(), id:project.id, title:String(project.title || '').slice(0,200), field:project.field?.id || null, options:project.field?.options || [], cards, others};
 }
 
 // Whether CX may take a card from this column. Ideas, parked, blocked and finished work are left
@@ -84,7 +89,9 @@ function overview(board, columns) {
   for (const [number, card] of board.cards)
     if (card.open && !card.archived && !eligible(card, columns)) (left[String(card.column).slice(0,60)] ||= []).push(number);
   return {taken:board.options.map(option => String(option.name).slice(0,60)).filter(name => allowed(name, columns)).slice(0,20),
-    left:Object.fromEntries(Object.entries(left).slice(0,20).map(([name, numbers]) => [name, numbers.slice(0,50)]))};
+    left:Object.fromEntries(Object.entries(left).slice(0,20).map(([name, numbers]) => [name, numbers.slice(0,50)])),
+    // A board can have cards of several repositories. A queue takes those of one.
+    ...(board.others?.size && {others:Object.fromEntries([...board.others].slice(0,20).map(([name, numbers]) => [name.slice(0,200), numbers.slice(0,50)]))})};
 }
 
 function columnFor(board, stage) {

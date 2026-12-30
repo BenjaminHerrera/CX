@@ -139,6 +139,42 @@ function issueNotes(body) {
   return notes;
 }
 
+// The repositories below a folder, for a message that helps. Links and installed packages are left out.
+function repositoriesBelow(place) {
+  const found = [], waiting = [['', 0]];
+  for (let looked = 0; waiting.length && looked < 5000 && found.length < 10; looked++) {
+    const [folder, depth] = waiting.shift();
+    let entries;
+    try { entries = fs.readdirSync(path.join(place, folder), {withFileTypes:true}); } catch { continue; }
+    if (folder && entries.some(entry => entry.name === '.git')) { found.push(folder); continue; }
+    if (depth < 8) for (const entry of entries.sort((a, b) => a.name < b.name ? -1 : 1))
+      if (entry.isDirectory() && !entry.name.startsWith('.') && entry.name !== 'node_modules') waiting.push([path.join(folder, entry.name), depth + 1]);
+  }
+  return found;
+}
+
+// The repository is the one around the place where the command runs, as Git finds it.
+// No name, depth or number of repositories in a workspace is special.
+function repositoryRoot(place) {
+  if (!fs.statSync(place, {throwIfNoEntry:false})?.isDirectory()) throw Error('No such folder: ' + place);
+  const found = spawnSync('git', ['-C', place, 'rev-parse', '--show-toplevel'], {encoding:'utf8', timeout:30000});
+  if (found.status !== 0 || !found.stdout.trim()) {
+    if (/dubious ownership/.test(found.stderr || '')) throw Error('Git does not trust the repository at ' + place + ', because it belongs to another user');
+    for (let folder = fs.realpathSync(place); ; folder = path.dirname(folder)) {
+      if (fs.lstatSync(path.join(folder, '.git'), {throwIfNoEntry:false})?.isFile())
+        throw Error('The Git data of ' + folder + ' is outside the folders of this session. Open the folder that contains both, or use a clone');
+      if (folder === path.dirname(folder)) break;
+    }
+    const below = repositoriesBelow(place);
+    throw Error('No Git repository at ' + place + '. ' + (below.length ? 'Below it are: ' + below.join(', ') + '. Run the command in the one that you mean, or name it with --project' :
+      'Run the command in a repository, or name its folder with --project'));
+  }
+  const root = fs.realpathSync(found.stdout.replace(/\n$/, ''));
+  if (spawnSync('git', ['-C', root, 'config', '--get', 'remote.origin.url'], {timeout:30000}).status !== 0)
+    throw Error('The repository at ' + root + ' has no remote with the name origin. CX needs its address on GitHub there');
+  return root;
+}
+
 // Infer only simple test steps in a literal required job. Never copy arbitrary
 // workflow shell, setup, deployment or expression-bearing steps into the plan.
 function ciCommands(text, required) {
@@ -404,13 +440,13 @@ async function discoverIssue(args, batch = false, inherited, previous, cache) {
       invocation[key] = {...original[key], ...invocation[key]};
     }
   }
-  const {project, issue, repo, owner, flags} = invocation;
+  const {issue, repo, owner, flags} = invocation;
+  const project = invocation.project = repositoryRoot(invocation.project);
   function git(...args) {
     const result = run(project, ['git', ...args]);
     if (result.code) throw Error('Could not read Git project during issue discovery');
     return result.out;
   }
-  if (fs.realpathSync(project) !== git('rev-parse', '--show-toplevel').trim()) throw Error('Select the repository root');
   const {repository, url, options} = githubTransport(args => git(...args), undefined, true);
   if (repo && repo.toLowerCase() !== repository.toLowerCase())
     throw Error('Issue target must match the GitHub origin and push URL');
@@ -794,4 +830,4 @@ function batchComment(batch, row) {
   ].filter(Boolean).join('\n\n');
 }
 
-module.exports = {localChecks, discoverJobs, validateApprovals, schedule, dispatchPlan, batchComment, ciCommands, parseIssue, discoverIssue, initialBrief, authorPrompt, authoredBrief, publicBrief, issueNotes};
+module.exports = {repositoryRoot, localChecks, discoverJobs, validateApprovals, schedule, dispatchPlan, batchComment, ciCommands, parseIssue, discoverIssue, initialBrief, authorPrompt, authoredBrief, publicBrief, issueNotes};

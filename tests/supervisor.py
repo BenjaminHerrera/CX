@@ -1338,6 +1338,59 @@ class Records(Case):
                 cx('supervise', *arguments)
         self.assertEqual((self.store.root.stat().st_mode & 0o777, {file.stat().st_mode & 0o777 for file in self.store.root.iterdir()}), (0o700, {0o600}))
 
+    def test_repositories_below_one_folder(self):
+        """The repository can be anywhere in the project or in an added folder. Two of them do not mix."""
+        calls, batches = [], iter([BATCH, '33333333-3333-4333-8333-333333333333', '44444444-4444-4444-8444-444444444444'])
+        root = Path(os.path.realpath(self.data)) / 'space'
+        for name in ('space/v2/web', 'space/v2/api', 'my libs/tool'):
+            (root.parent / name).mkdir(parents=True)
+        libs, inside = root.parent / 'my libs', {}
+
+        def run(*arguments, given=None, timeout=None):
+            calls.append(arguments)
+            if arguments[1] == 'issues':
+                identity = next(batches)
+                where = arguments[arguments.index('--repository') + 1] if '--repository' in arguments else str(root)
+                inside[identity] = where.replace(str(root), '/workspace/main').replace(str(libs), '/workspace/cx-external/my_libs')
+                return 0, json.dumps(dict(id=identity)) + '\n', ''
+            return 0, json.dumps(dict(repository=inside.get(arguments[4]), board=dict(title='Plan', ref='me/4', key='me/4', error=None, others={'me/api': [3]}))), ''
+
+        def cx(*arguments):
+            with mock.patch.object(supervisor, 'runner', side_effect=lambda cx, settings=None, **extra: settings_seen.append(settings) or run), mock.patch.object(supervisor, 'ensure'), contextlib.redirect_stdout(io.StringIO()) as output:
+                supervisor.main([arguments[0], str(self.data), 'cx', *arguments[1:]])
+            return output.getvalue()
+        settings_seen = []
+        started = json.loads(cx('supervise', '7', '--board', 'me/4', '--project', str(root), '--repository', 'v2/web', '--add-dir', str(libs), '--authorize'))
+        self.assertEqual((started['repository'], started['board']['otherRepositories']), ('v2/web', {'me/api': [3]}))
+        self.assertEqual(calls[0][calls[0].index('--repository') + 1], str(root / 'v2/web'))
+        self.assertEqual(settings_seen[0]['CX_WORKFLOW_FOLDERS'], str(libs))
+        record = self.store.read(f'{BATCH}.json')
+        self.assertEqual((record['project'], record['repository'], record['folder'], record['settings']['CX_WORKFLOW_FOLDERS']), (str(root), str(root / 'v2/web'), '/workspace/main/v2/web', str(libs)))
+        self.assertIn(' · repository v2/web · supervised', cx('supervision-status'))
+        self.assertEqual(json.loads(cx('supervision-status', BATCH, '--json'))['repository'], str(root / 'v2/web'))
+        # The same number and the same board, but another repository
+        for repository, name in (('v2/api', 'v2/api'), (str(libs / 'tool'), str(libs / 'tool'))):
+            calls.clear()
+            self.assertEqual(json.loads(cx('supervise', '7', '--board', 'me/4', '--project', str(root), '--repository', repository, '--add-dir', str(libs), '--authorize'))['repository'], name)
+            self.assertNotIn('--without', calls[0])
+        for repository in ('v2/web', str(root / 'v2/web')):
+            with self.assertRaisesRegex(supervisor.Problem, 'works on this board already'):
+                cx('supervise', '--board', 'me/4', '--project', str(root), '--repository', repository, '--authorize')
+            with self.assertRaisesRegex(supervisor.Problem, 'has #7 already'):
+                cx('supervise', '7', '--project', str(root), '--repository', repository, '--authorize')
+        for option in ('--repository', '--add-dir'):
+            with self.assertRaisesRegex(supervisor.Problem, 'No such folder'):
+                cx('supervise', '7', '--project', str(root), option, 'missing', '--authorize')
+        # One from before 2.7.2 has no note about its repository. It is the project.
+        old = dict(record, repository=None, folder=None)
+        self.assertEqual((supervisor.home(old), supervisor.place(old)), (str(root), None))
+        self.assertEqual(supervisor.on_computer(str(root), [str(libs)], '/workspace/cx-external/my_libs/tool'), str(libs / 'tool'))
+        # What one queue has is only taken from another one of the same repository.
+        queue = supervisor.Queue(self.store, record, run, None)
+        with mock.patch.object(supervisor, 'request') as asked:
+            queue.leave_to_others()
+            asked.assert_not_called()
+
     def test_two_starts_at_the_same_time(self):
         """The second one waits for the first, and then sees its queue."""
         import threading

@@ -51,7 +51,7 @@ async function main() {
     assert.equal(board.cards.size, 157);
     assert.deepEqual(boards.wanted(board), [8,9,300]);  // JSON orders these numbers. GitHub keeps the order of the board.
     assert.deepEqual(boards.wanted(board, ['backlog','todo']), [4,9,300]);
-    assert.deepEqual(boards.overview(board), {taken:['Todo'], left:{'In Progress':[3], Backlog:[4], Done:[5]}});
+    assert.deepEqual(boards.overview(board), {taken:['Todo'], left:{'In Progress':[3], Backlog:[4], Done:[5]}, others:{'other/r':[7]}});
   });
   await test('names with symbols, and columns that somebody else works in', async () => {
     const names = ['📋 Backlog','Product backlog','Icebox ❄','Blocked','Waiting for review','Needs decision','🏗 In progress','👀 In review','✅ Done','Triage','Not now','Won’t do','🔖 Ready','Todo','Next up'];

@@ -1508,17 +1508,52 @@ class RevisionHostTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'The board has no open issue'):
                 ask('supervise', '--board', '4', '--authorize')
 
+    def test_the_repository_of_a_session(self):
+        """The session names a folder of its own. The computer finds it only inside what the session shares."""
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            for name in ('space/v2/my app', 'other libs/tool', 'file'):
+                (root / name).mkdir(parents=True)
+            (root / 'space/out').symlink_to(root / 'file')
+            (root / 'notes.md').write_text('x')
+            mount = lambda source, target: ['--mount', f'type=bind,src={root / source},dst={target}']
+            arguments = ['docker', 'run', *mount('space', '/workspace/main'), *mount('notes.md', '/workspace/cx-external/notes.md'), *mount('other libs', '/workspace/cx-external/other_libs'),
+                         '--mount', 'type=tmpfs,dst=/workspace/cx-external/other_libs/secret,tmpfs-mode=0555,readonly', '--mount', 'type=bind,src=/dev/null,dst=/workspace/main/.env,readonly',
+                         '--env', 'CX_AGENT=codex', '--env', 'CX_ACCOUNT=work']
+            calls = []
+
+            def run(command, **options):
+                calls.append((command[1:], options['env'].get('CX_WORKFLOW_FOLDERS')))
+                return SimpleNamespace(returncode=0, stdout='', stderr='')
+            ask = lambda place, *given: host.supervision_request(arguments, dict(op='supervise', arguments=list(given or ('7', '--authorize')), place=place))
+            with patch.object(host.subprocess, 'run', side_effect=run), patch.dict(os.environ, CX_WORKFLOW_FOLDERS='/from/elsewhere'):
+                for place, expected in (('/workspace/main/v2/my app', root / 'space/v2/my app'), ('/workspace/cx-external/other_libs/tool', root / 'other libs/tool'), ('/workspace/cx-external/other_libs', root / 'other libs')):
+                    ask(place)
+                    command, folders = calls.pop()
+                    self.assertEqual(command[command.index('--repository') + 1], str(expected))
+                    self.assertEqual((command[command.index('--project') + 1], folders), (str(root / 'space'), str(root / 'other libs')))
+                for place in (None, '/workspace/main'):
+                    ask(place)
+                    self.assertNotIn('--repository', calls.pop()[0])
+                ask('/workspace/main/v2/my app', A, '--stop')
+                self.assertNotIn('--repository', calls.pop()[0])
+                for place, reason in (('/etc', 'not in the opened folder'), ('/workspace/mainly', 'not in the opened folder'), ('/workspace/main/../..', 'Invalid folder'), ('/workspace/main/', 'Invalid folder'), ('/workspace/main/a\nb', 'Invalid folder'), (7, 'Invalid folder'),
+                                      ('/workspace/main/missing', 'not in the opened folder'), ('/workspace/main/out', 'not in the opened folder'), ('/workspace/cx-external/notes.md', 'not in the opened folder'), ('/workspace/remote/app', 'on another computer')):
+                    with self.subTest(place=place), self.assertRaisesRegex(ValueError, reason):
+                        ask(place)
+                self.assertEqual(calls, [])
+
     def test_the_socket_answers_a_session(self):
         with tempfile.TemporaryDirectory() as folder:
             server = host.Server(folder + '/s', host.Handler)
             server.arguments = []
             threading.Thread(target=server.serve_forever, daemon=True).start()
             try:
-                script = "const s=require(process.argv[1]);s.supervision('supervise',['7','--authorize'],'a = 1').then(x=>console.log('OK '+x),e=>console.log('NO '+e.message));"
+                script = "const s=require(process.argv[1]);s.supervision('supervise',['7','--authorize'],'a = 1',undefined,'/workspace/main/x').then(x=>console.log('OK '+x),e=>console.log('NO '+e.message));"
                 def session():
                     return subprocess.run(['node', '-e', script, str(ROOT/'container/cx-workflow-sessions.cjs')], capture_output=True, text=True, timeout=20, env=dict(os.environ, CX_WORKFLOW_HOST_SOCKET=folder + '/s')).stdout.strip()
-                with patch.object(host, 'supervision_request', side_effect=lambda _, request: dict(output=json.dumps([request['arguments'], request['policy']]))):
-                    self.assertEqual(session(), 'OK [["7", "--authorize"], "a = 1"]')
+                with patch.object(host, 'supervision_request', side_effect=lambda _, request: dict(output=json.dumps([request['arguments'], request['policy'], request.get('place')]))):
+                    self.assertEqual(session(), 'OK [["7", "--authorize"], "a = 1", "/workspace/main/x"]')
                 with patch.object(host, 'supervision_request', side_effect=ValueError('Give issue numbers')):
                     self.assertEqual(session(), 'NO Give issue numbers')
                 # While a long queue starts, others are answered, and the session can end.
