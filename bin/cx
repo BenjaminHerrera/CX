@@ -846,6 +846,15 @@ saved_folders() {
     export CX_WORKFLOW_FOLDERS
 }
 
+saved_login() {
+    # The same for the login. After an answer in Discord, that of the batch counts, and not the one of the bot.
+    [[ -z "${CX_GH_TOKEN_FILE:-}" || "${2:-}" == answered ]] || return 0
+    [[ -f "$DATA_HOME/workflow-logins/$1" || -f "$DATA_HOME/supervisor/$1.json" ]] || return 0
+    local file
+    file="$(python3 -B "$CX_ROOT/bin/cx_supervisor.py" saved-login "$DATA_HOME" "$1" 2>/dev/null)" || return 0
+    [[ -z "$file" ]] || export CX_GH_TOKEN_FILE="$file"
+}
+
 shared_repository() {
     # Print where a repository on this computer is inside the container.
     local workspace="$1" repository="$2" index
@@ -1692,6 +1701,7 @@ main() {
         issue_args=("${@:5}")
         set -- "$2" --agent "$3" --account "$4"
         saved_folders "${issue_args[0]:-}"
+        saved_login "${issue_args[0]:-}"
     fi
     if [[ "${1:-}" == workflows && ( "${2:-}" == issue || "${2:-}" == issues ) ]]; then
         local issue_command="$2"
@@ -1729,6 +1739,7 @@ main() {
         if [[ "$issue_command" == issues && "${issue_args[0]}" == --resume ]]; then
             check_data_home
             saved_folders "${issue_args[1]:-}"
+            if [[ " ${issue_args[*]} " == *" --answered "* ]]; then saved_login "${issue_args[1]:-}" answered; else saved_login "${issue_args[1]:-}"; fi
             prepare_environment_mount "$(canonical_directory "${issue_project:-$PWD}")" which
             local saved
             saved="$(python3 -B "$CX_ROOT/bin/cx-workflow-host.py" batch-selection "$HOST_WORKSPACE_ENV" "${issue_args[1]:-}" "$issue_cli" "$issue_account")" || return 1
@@ -1853,6 +1864,10 @@ main() {
         local image_protocol
         image_protocol="$(docker image inspect --format '{{index .Config.Labels "io.cx.accounts"}}' "$IMAGE")"
         [[ "$image_protocol" == 1 ]] || die "Image lacks account/Claude support. Run cx --rebuild."
+        # Queues go on after a restart of the computer, also if the Discord bot does not run.
+        if [[ "$launch_mode" != --cx-workflow-control ]] && compgen -G "$DATA_HOME/supervisor/*-*.json" >/dev/null; then
+            python3 -B "$CX_ROOT/bin/cx_supervisor.py" ensure "$DATA_HOME" "$CX_ROOT/bin/cx" </dev/null >/dev/null 2>&1 || true
+        fi
     else
         # Shells need no account selection and expose no managed credentials.
         check_data_home

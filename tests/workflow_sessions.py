@@ -1300,7 +1300,7 @@ class RevisionHostTests(unittest.TestCase):
                                               'resume',A,'--fresh-checks'])
             child.update(status='needs-recovery', active=dict(id=B), sessionContainer=batch['service'])
             (root/A/'state.json').write_text(json.dumps(child))
-            def control(command):
+            def control(command, timeout=None):
                 proof = root/A/command[6]
                 self.assertEqual(json.loads(proof.read_text()), dict(service=batch['service'], workflow=A, batch=C, action=B))
                 commands.append(command)
@@ -1404,6 +1404,9 @@ class RevisionHostTests(unittest.TestCase):
             self.assertEqual(brief['actions'], ['implement'])
             self.assertEqual(brief['decisions'][0], 'Keep it small')
             self.assertEqual(brief['decisions'][1], 'Question: '+words.strip()+' Answer of the owner: Yes, it is. [0m')
+            # A review may accept a gap only on the word of the owner.
+            give('/project', '--question', '5', '--by-assistant', words='It is complete.')
+            self.assertTrue(given.pop()[2]['decisions'][1].endswith(' Decision of an assistant, not of the owner: It is complete.'))
             # Too late, no question, or one that needs more than words. Nothing is sent.
             other = lambda text, **values: dict(question=dict(number=5, text=text, **values))
             for options, changes, reason in [
@@ -1522,13 +1525,14 @@ class RevisionHostTests(unittest.TestCase):
 
     def test_a_session_starts_a_queue_of_its_own_project(self):
         arguments = ['docker', 'run', '--mount', 'type=bind,src=/somewhere,dst=/workspace/main/x', '--mount', 'type=bind,src=/projects/my app,dst=/workspace/main', '--env', 'CX_AGENT=claude', '--env', 'CX_ACCOUNT=smoke']
-        for name in ('CX_AGENT', 'CX_ACCOUNT', 'CX_DATA_HOME'):  # A conversation that the bot starts has none of them here.
+        for name in ('CX_AGENT', 'CX_ACCOUNT', 'CX_DATA_HOME', 'CX_GH_TOKEN_FILE'):  # A conversation that the bot starts has none of them here.
             os.environ.pop(name, None)
-        calls = []
+        calls, logins = [], []
 
         def run(command, **options):
             policy = command[command.index('--policy') + 1] if '--policy' in command else None
             calls.append((command[1:], policy and (Path(policy).read_text(), Path(policy).stat().st_mode & 0o777)))
+            logins.append(options['env'].get('CX_GH_TOKEN_FILE'))
             return SimpleNamespace(returncode=code, stdout='{"id":"x"}\n', stderr='cx: The board has no open issue\n')
         ask = lambda op, *given, **values: host.supervision_request(arguments, dict(op=op, arguments=list(given), **values))
         code = 0
@@ -1537,6 +1541,11 @@ class RevisionHostTests(unittest.TestCase):
             command, policy = calls.pop()
             self.assertEqual(command[:12], ['workflows', 'supervise', '--decide', '--board', 'https://github.com/users/me/projects/4', '#7', '--max-active', '2', '--authorize', '--project', '/projects/my app', '--from-session'])
             self.assertEqual((command[13:16], command[-2:], policy), (['claude', '--account', 'smoke'], ['--', '--max-rounds=20'], ('guidance = "x"', 0o600)))
+            # The container of the queue needs the login of the session, and only its mount says for sure which one that is.
+            mounted = [*arguments, '--mount', 'type=bind,src=/home/me/my token,dst=/cx-github-token,readonly']
+            host.supervision_request(mounted, dict(op='supervise', arguments=['7', '--authorize']))
+            calls.pop()
+            self.assertEqual(logins, [None, '/home/me/my token'])
             with self.assertRaisesRegex(ValueError, 'account of this session are unknown'):
                 host.supervision_request(arguments[:6], dict(op='supervise', arguments=['7', '--authorize']))
             ask('supervision-status', A, '--json')
@@ -2404,7 +2413,7 @@ class RemovalTests(unittest.TestCase):
             directory = history/('sessions/example' if agent == 'codex' else 'projects/example')
             directory.mkdir(parents=True)
             (directory/(('rollout-' if agent == 'codex' else '')+C+'.jsonl')).touch()
-            for seconds, last in ((None, 1210), (60, 1210), (3600, 3910), ('x', 1210)):
+            for seconds, last in ((None, 3910), (60, 1210), (3600, 3910), ('x', 3910)):
                 (root/'state.json').write_text(json.dumps(dict(id=B, status='running',
                     brief=dict(platform=agent, **(dict(limits=dict(actionSeconds=seconds)) if seconds else {})))))
                 marker = claims/(C+'.starting')

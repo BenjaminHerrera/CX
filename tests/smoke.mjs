@@ -111,6 +111,19 @@ check('build uses bundle-relative context and requested version',()=>{
   assert.equal(build.includes('--no-cache'),false);
   reset(); bash('cx',['--rebuild']); assert.ok(calls().find(x=>x[0]==='build').includes('--no-cache'));
 });
+check('a session brings back the supervisor of saved queues',()=>{
+  const program=path.join(fixture,'bin/cx_supervisor.py'),saved=fs.readFileSync(program),folder=path.join(fixture,'data/supervisor'),seen=path.join(temp,'supervisor calls');
+  fs.writeFileSync(program,`import sys\nopen(${JSON.stringify(seen)}, 'a').write(' '.join(sys.argv[1:2]) + '\\n')\nsys.exit(1)\n`);
+  try{
+    bash('cx',[project,'exec','x']);
+    assert.equal(fs.existsSync(seen),false);  // Without a queue, there is nothing to look after.
+    fs.mkdirSync(folder,{recursive:true,mode:0o700});
+    fs.writeFileSync(path.join(folder,'11111111-1111-4111-8111-111111111111.json'),'{}');
+    reset();bash('cx',[project,'exec','a task']);
+    assert.equal(fs.readFileSync(seen,'utf8'),'ensure\n');
+    assert.equal(lastRun().at(-1),'a task');  // Its failure never stops a session.
+  }finally{fs.writeFileSync(program,saved);fs.rmSync(folder,{recursive:true,force:true});}
+});
 check('portable run mounts private data, writable project, and system configuration',()=>{
   reset(); bash('cx',[project,'exec','a task with spaces']);
   const args=lastRun();

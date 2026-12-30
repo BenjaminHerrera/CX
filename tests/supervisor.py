@@ -52,6 +52,7 @@ class World:
         self.lock_file = self.batch_dir / 'consumer.lock'
         self.lock_file.touch(0o600)
         self.states = {}
+        self.by_assistant = []
         self.log, self.failing, self.refuse, self.processes, self.on, self.service = [], None, {}, {}, {}, 'running'
         self.now, self.told, self.bot, self.decision, self.step_number = 1_800_000_000.0, [], True, None, 0
         self.think = lambda record, values: self.decision(values)
@@ -143,6 +144,7 @@ class World:
             return 0, output.getvalue(), ''
         operation, target = arguments[1], arguments[2]
         number = next((n for n in self.generation if self.id(n) == target), None)
+        self.by_assistant += [number] if '--by-assistant' in arguments else []
         if operation == 'status':
             return 0, json.dumps(dict(service=self.service, nextCommand=f'cx workflows recover {target} --reconciled')), ''
         if operation == 'leftovers':
@@ -333,18 +335,21 @@ class Acceptance(Case):
         world = self.begin(38)
         world.interrupt(38)
         world.refuse['recover'] = 'GitHub does not show whether the push arrived. Inspect it'
-        self.look(1, 30)
-        self.assertEqual(self.did(), ['recover'])  # Once. It checks GitHub and repeats nothing.
-        text, = self.texts('could not recover')
+        self.look(1, 3)
+        self.assertEqual((self.did(), self.texts()), (['recover'] * 2, []))
+        self.look(1, 27)
+        self.assertEqual(self.did(), ['recover'] * 3)  # Each one only asks GitHub again. Nothing is written again.
+        text, = self.texts('does not get past the same step after 3 tries')
         self.assertIn('whether the push arrived', text)
-        self.assertIn(f'cx workflows recover {world.id(38)} --reconciled', text)
+        self.assertIn('CX keeps trying with longer pauses', text)
+        self.assertIn(f'cx workflows status {world.id(38)}', text)
         # A worker without a proven result is only given up by the owner.
         world.refuse.clear()
         world.finish_step(38)
         self.look()
         world.set(38, 'needs-recovery', 'needs-recovery', active=dict(id=identity(5, 9), phase='implement', nativeSpawn=dict(phase='implement', child='x')))
         self.look(1, 3)
-        self.assertEqual((self.did(), len(self.texts('--abandon-native'))), (['recover'], 1))
+        self.assertEqual((self.did(), len(self.texts('--abandon-native'))), (['recover'] * 3, 1))
 
     def test_the_reason_for_waiting_names_the_same_file(self):
         world = self.begin(1, 2, 3, 4, depends={3: [1], 4: [1]})
@@ -414,9 +419,11 @@ class Acceptance(Case):
         self.look(1, 5)
         self.assertEqual((len(self.queue.open('recovery')), self.texts()), (1, []))
         self.look(1, 8)
-        self.assertEqual((len(self.texts()), len(self.texts('nothing has moved for 10 minutes'))), (1, 1))
-        self.assertEqual((len(self.queue.open('recovery')), self.did()), (1, ['recover']))
+        self.assertEqual((len(self.queue.open('recovery')), self.did(), self.texts()), (1, ['recover'] * 2, []))
         self.assertTrue(self.events('no-effect'))
+        # The owner hears about it after the third try, and once.
+        self.look(1, 60)
+        self.assertEqual((self.did().count('recover') >= 3, len(self.texts('does not get past the same step after 3 tries')), len(self.texts())), (True, 1, 1))
 
 
 class Silence(Case):
@@ -454,28 +461,35 @@ class Silence(Case):
         world.interrupt(1, 'Git needs a name and an address')
         world.on['recover'] = lambda number: world.interrupt(number, 'Git needs a name and an address')  # A new step, and the same end
         self.look(1, 180)
-        self.assertEqual(self.did(), ['recover'])
-        text, = self.texts('stopped again')
+        # At once, then after 2, 10, 30 and 60 minutes
+        self.assertEqual(self.did(), ['recover'] * 5)
+        text, = self.texts('does not get past the same step after 3 tries')
         self.assertIn('Git needs a name', text)
-        self.assertEqual(len(world.told), 2)  # And one reminder after an hour
-        # It worked for a while in between, but finished nothing.
+        row, = self.report()['issues']
+        self.assertEqual((row['tries'], row['nextTry']), (5, supervisor.stamp(next(iter(self.record['items']['1']['recovery']['tries'].values()))['at'])))
+        self.assertIn('tries again at ', supervisor.show(self.report()))
+        # The pauses grow, and they end.
+        self.look(10, 60)
+        self.assertEqual(self.did(), ['recover'] * 8)
+        self.assertEqual(len(self.texts('CX has recovered it 8 times without anything finished in between')), 1)
+        # It worked for a while in between, but finished nothing. That starts no new row of tries.
         world.work(1)
         self.look()
         world.interrupt(1, 'Git needs a name and an address')
-        self.look(1, 3)
-        self.assertEqual((self.did(), len(self.texts('without finishing anything'))), (['recover'], 1))
-        # After finished work, one more try is fine.
+        self.look(1, 30)
+        self.assertEqual(self.did(), ['recover'] * 8)
+        # After finished work, CX tries it again.
         world.finish_step(1)
         self.look()
         world.interrupt(1)
         self.look()
-        self.assertEqual(self.did(), ['recover'] * 2)
+        self.assertEqual(self.did(), ['recover'] * 9)
         # A usage limit or a login needs the owner or time, not another try.
         world.finish_step(1)
         self.look()
         world.interrupt(1, 'Usage limit reached. It resets at 4 PM', escalation=dict(kind='usage-limit'))
         self.look(1, 5)
-        self.assertEqual((self.did(), len(self.texts('It resets at 4 PM'))), (['recover'] * 2, 1))
+        self.assertEqual((self.did(), len(self.texts('It resets at 4 PM'))), (['recover'] * 9, 1))
 
     def test_a_brief_that_the_owner_revised(self):
         world = self.begin(1)
@@ -512,6 +526,7 @@ class Silence(Case):
 
     def test_a_time_limit_needs_the_owner_each_time(self):
         world = self.begin(1, 2)
+        world.states[1]['brief']['limits'] = dict(runSeconds=3600)
         for count in (1, 2):
             world.set(1, 'paused', 'paused', runLimitPause='waiting')
             self.look(1, 2)
@@ -527,8 +542,13 @@ class Silence(Case):
             world.set(1, 'ready', 'ready')
             world.live(False, 'running')
             self.look(1, 3)
-        self.assertEqual(self.did(), ['issues'])
-        self.assertEqual(len(self.texts('ended again, and nothing was finished')), 1)
+        self.assertEqual((self.did(), self.texts('ended again')), (['issues'] * 2, []))
+        self.look(1, 10)
+        self.assertEqual((self.did(), self.texts('ended again')), (['issues'] * 3, []))
+        world.set(1, 'ready', 'ready')
+        world.live(False, 'running')
+        self.look(1, 3)  # Only now it is clear that the third start did not help either.
+        self.assertEqual((self.did(), len(self.texts('ended again, and nothing was finished'))), (['issues'] * 3, 1))
         # It ends once more after it worked again.
         world.finish_step(1)
         world.live(True)
@@ -536,7 +556,251 @@ class Silence(Case):
         world.set(1, 'ready', 'ready')
         world.live(False, 'running')
         self.look()
-        self.assertEqual(self.did(), ['issues'] * 2)
+        self.assertEqual(self.did(), ['issues'] * 4)
+
+    def test_the_tries_end_for_the_whole_workflow(self):
+        # Each worker leaves a commit and is cut off. That is something new each time, and still not for ever.
+        world = self.begin(1)
+
+        def recover(number):
+            world.step_number += 1
+            world.states[number]['currentHead'] = f'{world.step_number:040x}'
+            world.interrupt(number, 'Native action exceeded 3600 seconds')
+        world.on['recover'] = recover
+        recover(1)
+        self.look(1, 90)
+        self.assertEqual(self.did(), ['recover'] * 20)
+        self.assertEqual((len(self.texts('was interrupted 10 times. CX goes on')), len(self.texts('CX has recovered it 20 times.'))), (1, 1))
+        # The same two places in turn are nothing new.
+        world = self.begin(1)
+        turn = [0]
+
+        def swap(number):
+            turn[0] += 1
+            world.states[number]['checks'] = [dict(name='lint', head='a' * 40, code=0)] if turn[0] % 2 else []
+            world.interrupt(number, 'killed')
+        world.on['recover'] = swap
+        swap(1)
+        self.look(5, 12 * 24)
+        self.assertEqual(self.did(), ['recover'] * 16)
+        self.assertEqual(len(self.texts('without anything finished in between')), 1)
+
+    def test_a_login_that_expires_for_a_night(self):
+        world = self.begin(1)
+        valid = [False]
+
+        def start(_):
+            if valid[0]:
+                world.live(True)
+                world.work(1)
+            else:
+                world.interrupt(1, 'Native authentication failed', escalation=dict(kind='auth'))
+                world.live(False, 'needs-recovery')
+        world.on['recover'] = lambda number: world.set(number, 'ready', 'ready', batchContinue='x')
+        world.on['issues'] = start
+        world.states[1]['identity'] = dict(platform='codex', account='second')
+        # It was stopped for another reason, and only the recovery shows that the login is gone.
+        world.interrupt(1, 'The worker ended')
+        world.live(False, 'needs-recovery')
+        self.look(5, 12 * 14)
+        self.assertEqual(len([t for t in world.told if not t['reminder']]), 1)
+        self.assertIn('--agent codex --account second --login', world.told[0]['text'])
+        self.assertGreater(self.did().count('issues'), 12)
+        # After a night, a new login is enough.
+        valid[0] = True
+        self.look(5, 14)
+        self.assertEqual(self.states(), {1: 'working'})
+
+    def test_a_queue_without_a_login(self):
+        error = supervisor.NO_LOGIN + '. It gets one from the file that CX_GH_TOKEN_FILE names'
+        world = self.begin(1, 2)
+        world.batch['outage'] = dict(since='2027-01-15T08:00:00Z', error=error, tries=1)
+        world.batch['board'] = dict(ref='me/4', error=error)
+        world.live(True)
+        self.look(1, 30)
+        said, = {t['text'] for t in world.told}  # At once, one message for all of it, and how to solve it
+        self.assertIn('has no GitHub login, so it cannot go on.', said)
+        self.assertIn('CX_GH_TOKEN_FILE=~/.config/cx/github-token cx workflows supervise 11111111 --restart', said)
+        self.assertIn('No GitHub login', supervisor.show(self.report()))
+        del world.batch['outage'], world.batch['board']
+        world.live(True)
+        self.look()
+        self.assertEqual(self.queue.open(), [])
+        # An issue in progress says it in its own words. Its tries in between are no news.
+        world = self.begin(1, 2)
+        missing = lambda number: world.interrupt(number, 'GitHub issue read failed. ' + error)
+        world.on['recover'] = lambda number: world.set(number, 'ready', 'ready', batchContinue='x')
+        for _ in range(24):
+            missing(1)
+            self.look(10, 6)
+        self.assertEqual(len([t for t in world.told if not t['reminder'] and 'has no GitHub login' in t['text']]), 1)
+        # Right after the queue got a login, the issue still shows its old reason.
+        self.record.pop('loginTold')
+        missing(1)
+        world.now += 60
+        self.record['loginAt'] = world.now
+        world.told.clear()
+        world.on['recover'] = world.work
+        self.look(1, 5)
+        self.assertEqual(self.texts('GitHub login'), [])
+        # GitHub answers again, and only the text of one start is old. Nothing is missing any more.
+        world = self.begin(1, 2)
+        world.batch['outage'] = dict(since='2027-01-15T08:00:00Z', error=error, tries=1, answers=True)
+        world.live(True)
+        self.look()
+        self.assertEqual((self.texts('GitHub login'), 'No GitHub login' in supervisor.show(self.report())), ([], False))
+
+    def test_a_step_that_the_issue_repeats_by_itself(self):
+        world = self.begin(1)
+        again = lambda count: world.work(1) or world.set(1, 'ready', 'running', consumer=world.states[1].get('consumer'), stumbles=dict(count=count, reason='Codex history service exited before replying.', until='2027-01-15T09:00:00Z'))
+        for count in range(1, 5):
+            again(count)
+            self.look(1, 2)
+        self.assertEqual(world.told, [])
+        again(5)
+        self.look(1, 30)
+        self.assertEqual(len(self.texts('#1 has failed 5 times at the same step: Codex history service exited before replying. CX keeps trying')), 1)
+        self.assertEqual((len(world.told), self.did()), (1, []))
+
+    def test_a_login_that_expires_again(self):
+        world = self.begin(1)
+        gone = lambda: world.interrupt(1, 'Native authentication failed', escalation=dict(kind='auth'))
+        world.on['recover'] = world.work
+        for count in (1, 2):  # The second time after two hours of work on the same step
+            gone()
+            self.look(1, 3)
+            self.assertEqual((self.did(), len(self.texts('If the login has expired'))), (['recover'] * count, count))
+            self.look(5, 60)
+        # With a login that stays invalid, one message is enough, also if a long check runs before each turn.
+        world.on['recover'] = lambda number: gone()
+        gone()
+        self.look(5, 12 * 10)
+        said = lambda: len([t for t in world.told if not t['reminder'] and 'If the login has expired' in t['text']])
+        self.assertEqual(said(), 3)
+        for _ in range(10):
+            world.work(1)
+            self.look(1, 15)
+            gone()
+            self.look(1, 3)
+        self.assertEqual(said(), 4)  # At most one in four hours
+
+    def test_answers_whose_outcome_stays_unknown(self):
+        world = self.begin(1, 2, policy=dict(answers=[dict(match='file', answer='a.py')]))
+        world.ask(1, 'Which file?')
+        world.refuse['answer'] = subprocess.TimeoutExpired('cx', 300)
+        for _ in range(48):
+            world.finish_step(2)
+            self.look(10, 3)
+        self.assertEqual(len(self.texts('does not know whether it arrives')), 1)
+        self.assertLess(len(self.did()), 15)
+        self.assertEqual(self.texts('nothing has moved'), [])
+
+    def test_after_the_last_try(self):
+        # The owner gets a new message if an issue that CX has given up works for a while and stops again.
+        world = self.begin(1, 2)
+        world.interrupt(1, 'x')
+        world.on['recover'] = lambda number: world.interrupt(number, 'x')
+        for _ in range(150):
+            world.finish_step(2)
+            self.look(10)
+        self.assertEqual((self.did(), len(self.texts('CX has recovered it 8 times'))), (['recover'] * 8, 1))
+        self.assertIsNone(self.report()['issues'][0]['nextTry'])
+        world.work(1)
+        self.look(1, 30)
+        world.interrupt(1, 'x')
+        self.look(1, 2)
+        self.assertEqual((self.did(), len(self.texts('CX has recovered it 8 times'))), (['recover'] * 8, 2))
+        # The same goes for the batch.
+        world = self.begin(1)
+        world.set(1, 'ready', 'ready')
+        world.live(False, 'running')
+        self.look(5, 12 * 24)
+        self.assertEqual((self.did(), len(self.texts('CX does not try it again by itself'))), (['issues'] * 8, 1))
+        world.live(True)
+        world.work(1)
+        self.look(1, 5)
+        world.set(1, 'ready', 'ready')
+        world.live(False, 'running')
+        self.look(1, 2)
+        self.assertEqual((self.did(), len(self.texts('CX does not try it again by itself'))), (['issues'] * 8, 2))
+        # Something else has changed in the meantime, so CX tries again. That it gives up once more is news.
+        world = self.begin(1, 2)
+        world.ask(2, 'Which file?')
+        world.set(1, 'ready', 'ready')
+        world.live(False, 'running')
+        self.look(5, 12 * 24)
+        world.set(2, 'ready', 'ready')
+        self.look(5, 12 * 24)
+        self.assertEqual((self.did(), len([t for t in self.texts('CX does not try it again by itself') if not t.startswith('Nothing moves')])), (['issues'] * 16, 2))
+
+    def test_a_try_that_only_the_owner_may_allow(self):
+        world = self.begin(1)
+        tries = []
+
+        def recover(number):
+            tries.append(number)
+            if len(tries) < 4:
+                world.interrupt(number, 'The worker ended')
+            else:
+                world.set(number, 'needs-recovery', 'needs-recovery', active=dict(id=identity(5, 9), phase='implement', nativeSpawn=dict(phase='implement', child='x')))
+        world.on['recover'] = recover
+        world.interrupt(1, 'The worker ended')
+        self.look(1, 100)
+        self.assertEqual((len(tries), len(self.texts('--reconciled --abandon-native'))), (4, 1))
+        self.assertIsNone(self.report()['issues'][0]['nextTry'])
+        self.assertEqual(self.texts('Please look at it'), [])
+        # The owner recovers one by hand, and the batch does not take it back, because another one waits.
+        world = self.begin(1, 2)
+        world.pending(2)
+        world.plan(2, 'pending', missing=[99], outside=[dict(name='#99')])
+        world.interrupt(1, 'refused')
+        world.refuse['recover'] = 'refused'
+        self.look(1, 20)
+        world.set(1, 'ready', 'ready')
+        self.look(1, 60)
+        self.assertEqual(len(self.texts('Nothing moves in this queue')), 1)
+
+    def test_a_message_that_did_not_arrive(self):
+        world = self.begin(1)
+        world.interrupt(1, 'x')
+        world.on['recover'] = lambda number: world.interrupt(number, 'x')
+        world.bot = False
+        self.look(1, 20)
+        world.work(1)
+        self.look(1, 3)
+        self.assertEqual(world.told, [])
+        world.interrupt(1, 'x')
+        world.bot = True
+        self.look(1, 2)
+        self.assertEqual(len(self.texts('does not get past the same step after 3 tries')), 1)
+        # A crash right at the third start of the batch
+        world = self.begin(1)
+        world.set(1, 'ready', 'ready')
+        world.live(False, 'running')
+        starts = []
+
+        def start(_):
+            starts.append(world.now)
+            if len(starts) == 3:
+                raise KeyboardInterrupt
+        world.on['issues'] = start
+        for _ in range(60):
+            try:
+                self.look(1)
+            except KeyboardInterrupt:
+                self.record = self.store.read(f'{BATCH}.json')
+                self.again()
+        self.assertEqual(len(self.texts('nothing was finished since CX started it the last 3 times')), 1)
+
+    def test_a_merged_issue_that_was_not_closed(self):
+        # Up to CX 2.7.3, the batch counted it as merged for ever.
+        for state in ('interrupted', 'ready', 'waiting'):
+            world = self.begin(1)
+            world.set(1, state, 'completed' if state != 'interrupted' else '', idleStop=True, github=dict(merge=dict(commit='c' * 40)))
+            world.plan(1, 'merged')
+            world.live(False, 'completed')
+            self.look(1, 2)
+            self.assertEqual((self.did(), self.texts('has ended')), (['issues'], []), state)
 
     def test_an_issue_that_was_started_over(self):
         world = self.begin(34, policy=dict(answers=[dict(issues=[34], answer='Upper case')]))
@@ -572,9 +836,13 @@ class Silence(Case):
                 self.record = self.store.read(f'{BATCH}.json')
                 self.assertTrue(any(incident.get('doing') for incident in self.record['incidents']))
                 self.again()
-                self.look(1, 15)
-                self.assertEqual(self.did(), [operation])  # Never blindly again
-                self.assertEqual(len(self.texts('outcome is unknown')), 1)
+                self.look(1, 9)
+                self.assertEqual((self.did(), self.texts()), ([operation], []))  # Never blindly again. First CX looks what happened.
+                self.look(1, 6)
+                if operation == 'answer':
+                    self.assertEqual((self.did(), len(self.texts('outcome is unknown'))), ([operation], 1))
+                else:  # Nothing moved in ten minutes. Both check first what is there.
+                    self.assertEqual((self.did(), self.texts()), ([operation] * 2, []))
 
     def test_a_command_without_an_answer(self):
         world = self.begin(1)
@@ -617,10 +885,27 @@ class Silence(Case):
         for number, values in ((1, {}), (2, dict(runLimitPause='ready'))):
             world.set(number, 'paused', '', **values)
             world.write(world.store / 'workflows' / world.id(number) / 'host-service.json', dict(instance='b' * 32))
+        world.refuse['resume'] = 'Workflow service stopped; inspect worktree/events then recover --reconciled'
         with mock.patch('cx_workflows.stopped_service', return_value=True):
-            self.look(1, 5)
-        self.assertEqual((world.log, self.states()), ([], {1: 'paused', 2: 'run-limit'}))
+            self.look(1, 20)
+            self.assertEqual((world.log, self.states()), ([('resume', 2), ('recover', 2)] * 3 + [('resume', 2)], {1: 'paused', 2: 'run-limit'}))
         self.assertTrue(self.texts('#1 is paused'))
+        self.assertTrue(self.texts('#2 reached its time limit'))
+
+    def test_the_usual_time_of_one_run_is_no_reason_to_stop(self):
+        world = self.begin(1, 2, kind='workflows')
+        world.on['resume'] = world.work
+        world.states[2]['brief']['limits'] = dict(runSeconds=3600)  # The owner's own limit
+        for number in (1, 2):
+            world.set(number, 'paused', '', runLimitPause='ready')
+        self.look(1, 3)
+        self.assertEqual((world.log, self.states()), ([('resume', 1)], {1: 'working', 2: 'run-limit'}))
+        self.assertEqual((self.texts('#1'), len(self.texts('#2 reached its time limit'))), ([], 1))
+        # Another whole run without any result is worth a question.
+        world.set(1, 'paused', '', runLimitPause='ready')
+        self.look(1, 3)
+        self.assertEqual(world.log, [('resume', 1)])
+        self.assertTrue(self.texts('#1 reached its time limit'))
 
 
 class NoSilenceAndNoNoise(Case):
@@ -687,8 +972,8 @@ class NoSilenceAndNoNoise(Case):
             world.interrupt(number, 'The worker ended')
         world.on['recover'] = recover
         world.interrupt(1, 'The worker ended')
-        self.look(1, 60)
-        self.assertEqual((self.did(), len(self.texts('stopped again'))), (['recover'], 1))
+        self.look(1, 40)
+        self.assertEqual((self.did(), len(self.texts('does not get past the same step after 3 tries'))), (['recover'] * 3, 1))
 
     def test_an_issue_that_could_not_start(self):
         world = self.begin(1, 2, 3, depends={2: [1]})
@@ -705,6 +990,7 @@ class NoSilenceAndNoNoise(Case):
 
     def test_the_time_limit_while_other_issues_run(self):
         world = self.begin(1, 2)
+        world.states[1]['brief']['limits'] = dict(runSeconds=3600)  # The owner's own limit
         world.set(1, 'paused', 'paused', runLimitPause=True)
         self.look(1, 3)
         text, = self.texts()
@@ -712,7 +998,13 @@ class NoSilenceAndNoNoise(Case):
         world.done(2)
         world.live(False, 'finished')
         self.look(1, 3)
-        self.assertEqual(len(self.texts(f'To continue, run cx workflows issues --resume {BATCH}')), 1)
+        self.assertEqual((len(self.texts(f'To continue, run cx workflows issues --resume {BATCH}')), self.did()), (1, []))
+        # The usual limit is from before the upgrade. It is no decision of the owner.
+        world = self.begin(1)
+        world.set(1, 'paused', 'paused', runLimitPause='ready')
+        world.live(False, 'finished')
+        self.look()
+        self.assertEqual((self.did(), world.told), (['issues'], []))
 
     def test_a_finished_workflow_is_removed(self):
         world = self.begin(1, 2, kind='workflows')
@@ -732,8 +1024,10 @@ class NoSilenceAndNoNoise(Case):
         world.interrupt(1, 'Login expired', escalation=dict(kind='login'))
         world.live(False, 'needs-recovery')
         self.look(1, 5)
-        self.assertEqual(world.log, [])
+        self.assertEqual(world.log, [('recover', 1, '--continue')])  # A login can fail for a moment.
         self.assertEqual(len(self.texts('#1 has stopped')), 1)
+        self.look(10, 30)
+        self.assertEqual((self.did(), len(self.texts())), (['recover'] * 6, 1))  # Then every hour, and no batch meanwhile
 
     def test_a_pattern_that_never_ends(self):
         world = self.begin(1, policy=dict(answers=[dict(match=r'^(\w+[ ,]*)+ closing keyword', answer='x'), dict(match='tabs', answer='Tabs.')]))
@@ -868,20 +1162,21 @@ class Boards(Case):
         self.look()
         world.live(False, 'stopped')
         self.look(10, 20)
-        self.assertEqual(self.did().count('issues'), 1)  # Started once, and it ended again. That needs the owner.
+        started = self.did().count('issues')
+        self.assertTrue(4 <= started <= 8, started)  # With growing pauses, in more than six hours
         self.assertEqual(len(self.texts(f'then run: cx workflows supervise {BATCH} --restart')), 1)
         # They use the command that CX shows for a batch. The queue is supervised, so #2 must not wait for ever.
         world.batch['stopped'] = True
         world.live(False, 'finished')
         self.look()
-        self.assertEqual(self.did().count('issues'), 2)
+        self.assertEqual(self.did().count('issues'), started + 1)
         self.look(4, 5)  # If that does not help at once, it is not repeated all the time.
-        self.assertEqual(self.did().count('issues'), 2)
+        self.assertEqual(self.did().count('issues'), started + 1)
         world.live(True)
         with mock.patch.object(supervisor, 'request') as request:
             self.look()
         self.assertEqual(request.call_args.args[2], dict(supervised=True))
-        self.assertEqual(self.did().count('issues'), 2)
+        self.assertEqual(self.did().count('issues'), started + 1)
 
     def test_cards_of_another_queue(self):
         world = self.begin(1)
@@ -950,6 +1245,21 @@ class Boards(Case):
 class Alone(Case):
     """The owner said: work on this without my input."""
 
+    def test_what_only_the_owner_can_do_on_github(self):
+        world = self.begin(1, 2, policy=dict(questions='assistant', conversation='codex:' + BATCH, answers=[dict(issues=[1], answer='Go on')]))
+        asked = []
+        world.decision = lambda values: asked.append(values) or dict(ok=True, state='asking')
+        world.ask(1, 'Pull request #7 was closed on GitHub without a merge. To go on with it, open it again there and then answer this question.')
+        self.look(1, 3)
+        self.assertEqual((asked, world.log, len(self.texts('#1 asks: Pull request'))), ([], [], 1))
+        question = self.report()['issues'][0]['question']
+        self.assertEqual(question['answeredBy'], 'owner')
+        # The question after a merge can be decided by an assistant, although other steps cannot be answered then.
+        world.set(2, 'blocked', 'blocked', questions=1, question=dict(number=1, text='Pull request #8 is merged, but it is not confirmed that issue #2 is complete.'),
+                  github=dict(merge=dict(commit='c' * 40), completion=dict(asked=True)))
+        self.look()
+        self.assertEqual((self.states()[2], len(asked)), ('question', 1))
+
     def test_a_new_conversation_decides_without_discord(self):
         world = self.begin(34, policy=dict(questions='assistant', guidance='Follow docs/PLAN.md.'))
         self.record.update(cli='codex', account='work')
@@ -968,17 +1278,37 @@ class Alone(Case):
         self.assertEqual(world.log, [('answer', 34, 'Spaces.')])
         self.assertIn('What the owner said about this queue:\n\nFollow docs/PLAN.md.', thought[0]['text'])
         self.assertEqual(self.record['incidents'][0]['actions'][0]['authority'], 'policy, decision of the assistant')
+        self.assertEqual(world.by_assistant, [34])
         # Without an account, the question stays with the owner instead of getting lost.
         self.record.update(account=None)
         self.world.batch['identity'] = {}
         world.ask(34, 'And now?')
         world.bot = True
-        self.look(1, 2)
+        self.look(1, 15)
         self.assertEqual(len(self.texts('And now?')), 1)
+
+    def test_an_assistant_says_once_where_the_proof_is(self):
+        world = self.begin(1, policy=dict(questions='assistant', conversation='codex:' + BATCH))
+        asked = []
+
+        def decide(values):
+            asked.append(values['text'])
+            return dict(ok=True, state='answered', text=re.search(r'ANSWER [0-9a-f]{6}: ', values['text'])[0] + 'See the unit tests.')
+        world.decision = decide
+        world.on['answer'] = world.work
+        for number in range(3):
+            world.ask(1, f'The change passed the review, but it is not confirmed that issue #1 is complete, so CX has not merged it. Point {number} lacks evidence. What is still needed, or is the issue complete as it is?')
+            self.look(1, 3)
+        self.assertEqual((len(asked), world.by_assistant, len(self.texts('lacks evidence'))), (1, [1], 2))
+        self.assertIn('only the owner can accept that', asked[0])
+        # Other questions of the same issue still go to the assistant.
+        world.ask(1, 'Tabs or spaces?')
+        self.look(1, 2)
+        self.assertEqual(len(asked), 2)
 
     def test_a_worker_without_a_proven_result(self):
         spawned = lambda number: dict(active=dict(id=identity(number, 9), phase='implement', nativeSpawn=dict(phase='implement', child='x')))
-        for questions, escalation, expected in (('assistant', None, [('recover', 1, '--continue', '--abandon-native')]), ('owner', None, []),
+        for questions, escalation, expected in (('assistant', None, [('recover', 1, '--continue', '--abandon-native')] * 3), ('owner', None, []),
                                                 ('assistant', dict(kind='usage-limit'), [('recover', 1, '--continue', '--abandon-native')]), ('owner', dict(kind='usage-limit'), [])):
             with self.subTest(questions=questions, escalation=escalation):
                 file = self.data / 'policy.toml'
@@ -1183,7 +1513,11 @@ class Alone(Case):
         world.work(2)
         self.look(1, 5)
         self.assertEqual((len(self.texts('cannot use the project board')), len(self.texts('#66: Issue exceeds 100 comments'))), (1, 1))
-        self.assertEqual(self.report()['board'], dict(ref='me/4', title='Plan', key=None, error='The GitHub token cannot use project boards', taken=[], left={}))
+        self.assertEqual(self.report()['board'], dict(ref='me/4', title='Plan', key=None, error='The GitHub token cannot use project boards', next=None, taken=[], left={}))
+        world.batch['board'].update(next='2027-01-15T09:00:00Z')
+        world.live(True)
+        self.look()
+        self.assertRegex(supervisor.show(self.report()), r'cannot use project boards · next try at \d\d:\d\d')
         del world.batch['board']['error']
         world.live(True)
         self.look()
@@ -1213,7 +1547,7 @@ class Decisions(Case):
         self.look(1, 3)
         self.assertEqual(world.log, [('answer', 34, 'Spaces, as in the other files.')])
         # It can hand a question on, stay vague, contradict itself, fail or take too long. Then the owner is asked once.
-        for state, reply, minutes in [('answered', 'OWNER CODE: this changes the scope', 3), ('answered', 'ANSWER: spaces', 3), ('answered', 'ANSWER CODE: a\nOWNER CODE: b', 3), ('asking', None, 40)]:
+        for state, reply, minutes in [('answered', 'OWNER CODE: this changes the scope', 3), ('answered', 'ANSWER: spaces', 15), ('answered', 'ANSWER CODE: a\nOWNER CODE: b', 3), ('asking', None, 110)]:
             world.told.clear()
             self.state, self.reply = state, reply
             world.ask(34, f'Question {reply}?')
@@ -1221,6 +1555,7 @@ class Decisions(Case):
             self.assertEqual((len(world.told), world.told[0]['question']), (1, str(world.states[34]['questions'])), (state, reply))
             world.work(34)
             self.look()
+        self.assertEqual(len(self.events('asked-again')), 4)  # Twice if the reply has no decision, and twice without a reply
         # One workflow cannot ask it for ever, and what needs more than words never goes there.
         asked.clear()
         self.state, self.reply = 'answered', 'ANSWER CODE: yes'
@@ -1311,22 +1646,22 @@ class Late(Case):
         world.interrupt(58, 'Native action exceeded 900 seconds')
         self.look(1, 4)
         tried = self.did().count('recover')
-        self.assertEqual((tried, self.texts(), self.record['items']['58'].get('recovered')), (8, [], []))  # Refused tries do not count.
+        self.assertEqual((tried, self.texts(), sum(row['count'] for row in self.record['items']['58']['recovery']['tries'].values())), (8, [], 1))  # They count as one try.
         world.refuse.clear()
         world.on['recover'] = lambda number: world.work(number)
         self.look(times=2)
-        self.assertEqual((self.states()[58], self.texts(), len(self.record['items']['58']['recovered'])), ('working', [], 1))
+        self.assertEqual((self.states()[58], self.texts(), sum(row['count'] for row in self.record['items']['58']['recovery']['tries'].values())), ('working', [], 1))
 
     def test_a_process_that_never_ends(self):
         world = self.begin(57, 58)
         world.refuse['recover'] = self.ALIVE
         world.interrupt(58, 'Native action exceeded 900 seconds')
         self.look(1, 30)
-        self.assertEqual(len(self.texts('could not recover it by itself: Workflow child remains alive')), 1)
+        self.assertEqual(len(self.texts('does not get past the same step after 3 tries. Workflow child remains alive')), 1)
         tried = self.did().count('recover')
-        self.assertLessEqual(tried, 24)
+        self.assertLessEqual(tried, 28)
         self.look(1, 10)
-        self.assertEqual(self.did().count('recover'), tried)
+        self.assertEqual(self.did().count('recover'), tried)  # The next one comes after half an hour.
         # A session or the owner can ask for another try. It is the same recovery with the same checks.
         world.refuse.clear()
         world.on['recover'] = lambda number: world.work(number)
@@ -1413,6 +1748,76 @@ class Order(Case):
         self.look(times=3)
         self.assertEqual((len(world.log), self.states()[35]), (3, 'working'))
 
+    def test_the_time_limit_of_a_single_workflow(self):
+        # Only one works at a time, also after twelve hours.
+        world = self.begin(1, 2, kind='workflows')
+        self.record['max'] = 1
+        self.share()
+        world.on['resume'] = world.work
+        self.look(1, 2)
+        world.set(2, 'paused', 'paused')
+        self.look()
+        world.set(1, 'paused', '', runLimitPause='ready')
+        for _ in range(5):
+            self.look()
+            self.share()
+        self.assertEqual((self.did().count('resume'), self.states()[2]), (1, 'pending'))
+        # Nobody knows whether it was continued. It was, and it keeps its place.
+        world = self.begin(1, 2, kind='workflows')
+        self.record['max'] = 1
+        self.share()
+        self.look(1, 2)
+        world.set(2, 'paused', 'paused')
+        self.look()
+        world.set(1, 'paused', '', runLimitPause='ready')
+        plain = world.cx
+
+        def lost(*arguments, **options):
+            if arguments[1] == 'resume':
+                world.log.append(('resume', 1))
+                world.work(1)
+                raise subprocess.TimeoutExpired('cx', 300)
+            return plain(*arguments, **options)
+        self.queue.cx = world.cx = lost
+        self.look()
+        self.queue.cx = world.cx = plain
+        for _ in range(10):
+            self.share()
+            self.look()
+        self.assertEqual((self.did().count('resume'), self.states()), (1, {1: 'working', 2: 'pending'}))
+        # Docker is away for some minutes. After that it works, so nobody has to know, and it keeps its place.
+        world = self.begin(1, 2, kind='workflows')
+        self.record['max'] = 1
+        self.share()
+        self.look(1, 2)
+        world.set(2, 'paused', 'paused')
+        self.look()
+        world.set(1, 'paused', '', runLimitPause='ready')
+        world.refuse['resume'] = world.refuse['recover'] = 'Cannot connect to the Docker daemon'
+        world.on['resume'] = world.work
+        for minute in range(30):
+            if minute == 5:
+                world.refuse.clear()
+            self.share()
+            self.look()
+        self.assertEqual((self.states(), world.told), ({1: 'working', 2: 'pending'}, []))
+        # It is accepted, and nothing happens.
+        world = self.begin(1, kind='workflows')
+        world.set(1, 'paused', '', runLimitPause='ready')
+        self.look(1, 120)
+        self.assertEqual((self.did(), len(self.texts('was continued 4 times, but it does not start'))), (['resume'] * 4, 1))
+        self.assertEqual((self.texts('reached its time limit'), self.texts('Nothing moves')), ([], []))
+        # Without a permission to recover, and with an answer that never came, CX recovers nothing.
+        for refuse in ('Workflow service stopped', subprocess.TimeoutExpired('cx', 300)):
+            world = self.begin(1, kind='workflows', policy=dict(recover=False))
+            world.on['resume'] = world.work
+            world.set(1, 'paused', '', runLimitPause='ready')
+            world.refuse['resume'] = refuse
+            self.look()
+            world.refuse.clear()
+            self.look(1, 3)
+            self.assertEqual((self.did(), self.states(), world.told), (['resume', 'resume'], {1: 'working'}, []))
+
     def test_after_a_restart_of_the_computer(self):
         world = self.begin(37, 35, kind='workflows')
         self.record['max'] = 1
@@ -1436,8 +1841,8 @@ class Order(Case):
         host_cx = world.cx
         world.cx = lambda *arguments, **options: (1, '', 'cx: Workflow service unknown') if arguments[1] in ('resume', 'recover') and arguments[2] == world.id(35) else host_cx(*arguments, **options)
         self.queue.cx = world.cx
-        for _ in range(6):
-            self.look(); self.share()
+        for _ in range(16):
+            self.look(1); self.share()
         self.assertEqual((self.states()[35], self.states()[38]), ('paused', 'working'))
         self.assertEqual(len(self.texts('waited for its turn, and CX cannot continue it: Workflow service unknown. Run: cx workflows recover')), 1)
 
@@ -1527,6 +1932,9 @@ class Records(Case):
                 supervisor.main([arguments[0], str(self.data), 'cx', *arguments[1:]])
             return output.getvalue(), ensure
         project = os.path.realpath(self.data)
+        login = self.data / 'token'
+        login.write_text('x')
+        self.enterContext(mock.patch.dict(os.environ, CX_GH_TOKEN_FILE=str(login)))
         output, ensure = cx('supervise', '40', '#41', '--project', str(self.data), '--max-active', '2', '--exclusive', '40,41', '--cli', 'codex', '--authorize', '--', '--no-merge')
         self.assertEqual(json.loads(output), dict(id=BATCH, kind='batch', supervised=True, questions='owner'))
         self.assertEqual(calls[0], ('workflows', 'issues', '40', '41', '--parallel', '--max', '2', '--supervised', '--exclusive', '40,41', '--cli', 'codex', '--project', project, '--no-merge', '--authorize', '--background'))
@@ -1537,9 +1945,26 @@ class Records(Case):
         self.assertEqual((value['schema'], value['active'], value['lastSuccess'], value['supervisor']['running']), (1, True, None, False))
         self.assertIn('Queue 11111111', cx('supervision-status')[0])
         self.assertIn('not supervised any more', cx('supervise', BATCH[:8], '--stop')[0])
+        # Whoever hands it over again without a login keeps the one that it had. Without any, the answer says what will happen.
+        with mock.patch.dict(os.environ):
+            del os.environ['CX_GH_TOKEN_FILE']
+            again = lambda: json.loads(cx('supervise', BATCH, '--project', str(self.data), '--authorize')[0])
+            self.assertNotIn('note', again())
+            self.assertEqual(self.store.read(f'{BATCH}.json')['settings'], dict(CX_GH_TOKEN_FILE=str(login)))
+            cx('supervise', BATCH[:8], '--stop')
+            # Another one that the batch has got since counts for everything that CX does with it later.
+            (self.data / 'newer').write_text('x')
+            supervisor.save_login(self.data, BATCH, str(self.data / 'newer'))
+            self.assertEqual(supervisor.settings_of(self.store, self.store.read(f'{BATCH}.json')), dict(CX_GH_TOKEN_FILE=str(self.data / 'newer')))
+            (self.data / 'newer').unlink()
+            self.assertEqual(supervisor.saved_login(self.data, BATCH), str(login))
+            login.rename(self.data / 'elsewhere')
+            self.assertRegex(again()['note'], r'^This queue has no GitHub login of its own\..* CX_GH_TOKEN_FILE=\S+ cx workflows supervise 11111111 --restart')
+            cx('supervise', BATCH[:8], '--stop')
+            (self.data / 'elsewhere').rename(login)
         self.assertEqual(cx('supervision-status')[0].strip(), 'No supervised queue.')
         kinds = lambda *options: [json.loads(line)['kind'] for line in cx('supervision-events', BATCH, *options)[0].splitlines()]
-        self.assertEqual((kinds(), kinds('--since', '1')), (['supervised', 'stopped'], ['stopped']))
+        self.assertEqual((kinds(), kinds('--since', '5')), (['supervised', 'stopped'] * 3, ['stopped']))
         self.assertEqual(json.loads(cx('supervise', *known, '--project', str(self.data), '--authorize')[0])['kind'], 'workflows')
         # A board, with the settings of this start for all later commands
         calls.clear()
@@ -1548,7 +1973,7 @@ class Records(Case):
         self.assertEqual(json.loads(output)['questions'], 'assistant')
         self.assertEqual(calls[0][2:12], ('7', '--parallel', '--max', '2', '--supervised', '--board', 'me/4', '--board-status', 'Todo,Ready', '--account'))
         record = self.store.read(f'{BATCH}.json')
-        self.assertEqual((record['settings'], record['account'], record['sequence']), (dict(CX_GH_TOKEN_FILE='/secrets/token'), 'work', 3))
+        self.assertEqual((record['settings'], record['account'], record['sequence']), (dict(CX_GH_TOKEN_FILE='/secrets/token'), 'work', 7))
         self.assertEqual(record['incidents'], [])
         # A session cannot start something in the name of the owner without a word to them.
         self.store.write(f'{BATCH}.json', dict(record, active=False))
@@ -1651,7 +2076,7 @@ class Records(Case):
         import random
         saved, asked, older = {}, {}, 0
         # Kept in memory, because this runs through many thousand steps.
-        store = mock.Mock(queues=lambda: saved, read=lambda name: json.loads(json.dumps(saved[name.removesuffix('.json')])), write=lambda name, value: saved.update({name.removesuffix('.json'): value}),
+        store = mock.Mock(root=Path('/nowhere/supervisor'), queues=lambda: saved, read=lambda name: json.loads(json.dumps(saved[name.removesuffix('.json')])), write=lambda name, value: saved.update({name.removesuffix('.json'): value}),
                           editing=lambda identity: contextlib.nullcontext())
 
         def request(run, record, value):
@@ -1912,7 +2337,7 @@ class Records(Case):
         project, instance, container = os.path.realpath(self.data), 'a' * 32, 'c' * 64
         (folder / 'state.json').write_text(json.dumps(dict(service='cx-12-34/' + instance)))
         put = lambda **values: self.store.write(f'{BATCH}.json', dict(dict(id=BATCH, kind='batch', project=project, repository=project, active=True, settings={}, items={}, incidents=[], places=1), **values))
-        calls, answers, taken, label, own, takes, stops = [], [], [], instance, ' own', True, True
+        calls, answers, taken, label, own, takes, stops, lost = [], [], [], instance, ' own', True, True, {}
         requests = lambda: sorted(folder.glob('add-*'), key=lambda file: file.stat().st_mtime_ns)
 
         def run(*arguments, given=None, timeout=None):
@@ -1923,7 +2348,7 @@ class Records(Case):
                     taken.append(json.loads(file.read_text())['places'])
                     file.unlink()
                 outcome, places = answers.pop(0) if len(answers) > 1 else answers[0]
-                return 0, json.dumps(dict(alive=outcome != 'ended', places=places, issues=[dict(issue=7, workflowId='x', outcome=outcome.removesuffix('+'), working=outcome.endswith('+')), dict(issue=8, workflowId=None, outcome='pending')])), ''
+                return 0, json.dumps(dict(lost, alive=outcome != 'ended', places=places, issues=[dict(issue=7, workflowId='x', outcome=outcome.removesuffix('+'), working=outcome.endswith('+')), dict(issue=8, workflowId=None, outcome='pending')])), ''
             calls.append(arguments[1:3])
             return 0, '{}', ''
 
@@ -1955,6 +2380,25 @@ class Records(Case):
             with self.assertRaisesRegex(supervisor.Problem, '#7 is in progress'):
                 cx()
             self.assertEqual((calls, asked()), (([('inspect', 'cx-12-34')], [0, 1]) if len(busy) > 1 else ([], [])))
+        # Without a login, nothing in it can finish, and the owner gives it one with this command.
+        lost, answers[:] = dict(outage=dict(error=supervisor.NO_LOGIN + '. It gets one')), [('running', 1), ('running', 0)]
+        put(items={'7': dict(issue=7, state='recovery', recovery=dict(total=8, tries={}, over=True))}, incidents=[dict(kind='login', key='login-1'), dict(kind='recovery', key='recovery-2')])
+        with mock.patch.dict(os.environ, CX_GH_TOKEN_FILE=str(self.data / 'token')):
+            with self.assertRaisesRegex(supervisor.Problem, 'no readable token file .*/token. Save a GitHub token there first, .* CX has changed nothing'):
+                cx()
+            self.assertEqual((calls, supervisor.saved_login(self.data, BATCH)), ([], None))
+            (self.data / 'token').write_text('x')
+            cx()
+        record = self.store.read(f'{BATCH}.json')
+        self.assertEqual((record['items']['7'].get('recovery'), all(incident['closed'] for incident in record['incidents'])), (None, True))
+        self.assertEqual((calls[1:], self.store.read(f'{BATCH}.json')['settings']), ([('stop', container), ('issues', '--resume')], dict(CX_GH_TOKEN_FILE=f'{project}/token')))
+        put(settings=None)
+        answers[:] = [('running', 1), ('running', 0)]
+        with mock.patch.dict(os.environ, CX_GH_TOKEN_FILE=str(self.data / 'token'), CX_IMAGE='mine'):
+            cx()
+        self.assertEqual({name: self.store.read(f'{BATCH}.json')['settings'][name] for name in ('CX_GH_TOKEN_FILE', 'CX_IMAGE')}, dict(CX_GH_TOKEN_FILE=f'{project}/token', CX_IMAGE='mine'))
+        lost = {}
+        put()
         # A container of a session holds more than this queue, and another container can have the name now.
         for label, own, reason in ((instance, '', 'runs inside a CX session'), ('b' * 32, ' own', 'cannot find the container of this queue for sure')):
             answers[:] = [('blocked', 1)]

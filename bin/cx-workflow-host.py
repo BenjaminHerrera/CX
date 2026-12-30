@@ -317,6 +317,9 @@ def supervision_request(arguments, request):
     project, folders = shared_folders(arguments)
     command = [str(Path(__file__).with_name('cx')), 'workflows', request['op'], *given[:end]]
     environment = {key: value for key, value in os.environ.items() if key != 'CX_WORKFLOW_FOLDERS'}
+    login = next((found[1] for item in arguments if (found := re.fullmatch(r'type=bind,src=([^,]+),dst=/cx-github-token,readonly', item))), None)
+    if login:  # A queue gets the login of the session that starts it.
+        environment['CX_GH_TOKEN_FILE'] = login
     with tempfile.NamedTemporaryFile('w', prefix='cx-policy-', suffix='.toml') as file:
         if request['op'] == 'supervise':
             command += ['--project', project, '--from-session']
@@ -457,8 +460,12 @@ class Handler(socketserver.StreamRequestHandler):
             self.wfile.write((json.dumps(response)+'\n').encode())
 
 
-def run_control(command, candidate=None):
-    result = subprocess.run(command, input=candidate, capture_output=True, text=True, errors='replace', timeout=30)
+def run_control(command, candidate=None, timeout=60):
+    from cx_workflows import NO_ANSWER
+    try:
+        result = subprocess.run(command, input=candidate, capture_output=True, text=True, errors='replace', timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise ValueError(f'{NO_ANSWER}, after {timeout} seconds. The outcome is unknown. Inspect cx workflows status before you try it again') from None
     if result.returncode:
         detail = result.stderr or result.stdout or ''
         for key, value in os.environ.items():
@@ -508,6 +515,7 @@ def answer(registry, workflow, options):
     given.add_argument('--text-stdin', action='store_true')
     given.add_argument('--approve-files', action='store_true')
     parser.add_argument('--question')
+    parser.add_argument('--by-assistant', action='store_true')
     parser.add_argument('--authorize', action='store_true', required=True)
     args = parser.parse_args(options)
     if not UUID.fullmatch(workflow):
@@ -550,7 +558,7 @@ def answer(registry, workflow, options):
         if args.approve_files:
             brief['approvedSensitivePaths'] = list(dict.fromkeys([*(brief.get('approvedSensitivePaths') or []), *question['files']]))
         else:
-            brief['decisions'] = [*(brief.get('decisions') or []), 'Question: '+question['text'][:1500]+' Answer of the owner: '+words]
+            brief['decisions'] = [*(brief.get('decisions') or []), 'Question: '+question['text'][:1500]+(' Decision of an assistant, not of the owner: ' if args.by_assistant else ' Answer of the owner: ')+words]
         candidate = json.dumps(brief, ensure_ascii=False)
         if len(candidate.encode('utf-8')) > 32768:
             raise ValueError('The brief has no room for this answer. Revise it on your computer')
@@ -600,18 +608,39 @@ def answer(registry, workflow, options):
     return dict(done, continues=False, batch=batch, next=resume_command(batch))
 
 
+def left_behind(lock):
+    """Remove the lock of a control that was killed. A living one of this version holds a kernel lock on it."""
+    if lock.name != 'recovery.lock':
+        return False
+    with open(os.open(lock, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK), 'r+') as file:
+        found = os.fstat(file.fileno())
+        if not stat.S_ISREG(found.st_mode) or found.st_uid != os.getuid() or time.time() - found.st_mtime < 300:
+            return False
+        try:
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        if os.path.samestat(os.lstat(lock), found):
+            lock.unlink()
+        return True
+
+
 @contextmanager
 def recovery_guard(lock):
     try:
         fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     except FileExistsError:
-        raise ValueError('Unresolved workflow lock: '+lock.name) from None
-    try:
-        with os.fdopen(fd, 'w') as guard:
+        if not left_behind(lock):
+            raise ValueError('Unresolved workflow lock: '+lock.name) from None
+        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    with os.fdopen(fd, 'w') as guard:
+        try:
+            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)  # As long as this process lives. See leftBehind() in cx-workflow.
             guard.write(str(os.getpid()))
-        yield
-    finally:
-        lock.unlink()
+            guard.flush()
+            yield
+        finally:
+            lock.unlink()
 
 
 @contextmanager
@@ -1086,7 +1115,7 @@ def execute_control(prefix, operation, workflow, reconciled, cleanup_only, aband
             command += ['--continue']
     if operation == 'leftovers':
         try:
-            print(run_control(command + (['--stop', '--authorize'] if stop_leftovers else [])).stdout.strip())
+            print(run_control(command + (['--stop', '--authorize'] if stop_leftovers else []), timeout=90).stdout.strip())
         except ValueError as error:
             if 'Invalid batch operation' in str(error) or 'Usage:' in str(error) or 'Unknown' in str(error):
                 raise ValueError('This workflow runs with an older CX version. Pause it, then stop its container to end its processes') from None
@@ -1094,7 +1123,8 @@ def execute_control(prefix, operation, workflow, reconciled, cleanup_only, aband
         return 0
     if operation == 'status' or operation == 'events':
         return subprocess.call(command)
-    result = run_control(command)
+    # A recovery starts a container, ends processes and can read the history of Codex twice. That takes time on a busy computer.
+    result = run_control(command, timeout=240 if operation in ('recover', 'cancel') else 60)
     if operation == 'cancel':
         try:
             receipt = json.loads(result.stdout[:512])
@@ -1221,7 +1251,9 @@ def background_batch(home, store, command, args):
     # Keep the host brokers, writer lease and foreground container alive together.
     instance = uuid.uuid4().hex
     with tempfile.NamedTemporaryFile(dir=home, prefix='batch-', suffix='.log', delete=False) as log:
-        from cx_workflows import own_scope, save_folders
+        from cx_workflows import own_scope, save_folders, save_login
+        # After an answer in Discord, this can be the file of the bot. It is better than none, but not the one to keep.
+        login = None if '--answered' in args else os.environ.get('CX_GH_TOKEN_FILE')
         process = subprocess.Popen([*own_scope(), str(Path(__file__).with_name('cx')), 'workflows', command, *args],
                                    env=dict(os.environ, CX_HOST_BATCH_INSTANCE=instance),
                                    stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
@@ -1246,6 +1278,7 @@ def background_batch(home, store, command, args):
                             if (state.get('id') == identity and process.poll() is None and
                                     re.fullmatch(r'cx-[0-9]+-[0-9]+/'+instance, state.get('service') or '')):
                                 save_folders(home, identity, os.environ.get('CX_WORKFLOW_FOLDERS'))
+                                save_login(home, identity, login)
                                 print(json.dumps(dict(id=identity, log=log.name)))
                                 return 0
                         break
@@ -1260,6 +1293,7 @@ def background_batch(home, store, command, args):
                     time.sleep(.1)
         if identity:
             save_folders(home, identity, os.environ.get('CX_WORKFLOW_FOLDERS'))
+            save_login(home, identity, login)
             # A finished batch that found nothing new on its board has ended again.
             with suppress(OSError, ValueError, AttributeError):
                 ended = json.loads(read_regular(Path(store)/'workflows'/'batches'/identity/'state.json', 8*1024*1024)).get('status') == 'finished'
@@ -1466,7 +1500,7 @@ def batch_snapshot(store, identity, isolated=None):
     if isinstance(batch.get('board'), dict):
         others = batch['board'].get('others')
         snapshot['board'] = dict(ref=display_text(batch['board'].get('ref') or '', 200), key=display_text(batch['board'].get('key') or '', 200) or None, title=display_text(batch['board'].get('title') or '', 200),
-                                 error=display_text(batch['board'].get('error') or '', 240) or None,
+                                 error=display_text(batch['board'].get('error') or '', 240) or None, next=display_text(batch['board'].get('next') or '', 40) or None,
                                  taken=[display_text(name, 60) for name in batch['board'].get('taken') or []][:20],
                                  left={display_text(name, 60): numbers[:50] for name, numbers in list((batch['board'].get('left') or {}).items())[:20]})
         if isinstance(others, dict) and others:
