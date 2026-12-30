@@ -24,8 +24,8 @@ const terminal = new Set(['completed', 'cancelled', 'failed', 'blocked', 'needs-
 const usage = `Usage: cx-workflow issue NN [--repo OWNER/REPO] [--project DIR] [--dry-run] [--restart] [--approve-sensitive-path PATH] --authorize [--background]
        cx-workflow issues NN NN... [--parallel [--ignore-overlap] [--max N] [--budget TOKENS]] [--dry-run] --authorize [--background [--parent-current | --parent-target FILE]]
        cx-workflow issues --resume ID --authorize [--background]
-       cx-workflow supervise NN...|--board REF [--project DIR] [--board-status A,B] [--max-active N] [--exclusive N,N] [--check NAME=CMD] [--policy FILE|-] [--ask-owner] --authorize [-- BATCH OPTIONS]
-       cx-workflow supervise QUEUE --add NN[,NN...]|--stop | supervision-status [QUEUE] [--json] | supervision-events QUEUE [--since N]
+       cx-workflow supervise NN...|--board REF [--project DIR] [--board-status A,B] [--max-active N [--share-limit]] [--exclusive N,N] [--check NAME=CMD] [--policy FILE|-] [--ask-owner] --authorize [-- BATCH OPTIONS]
+       cx-workflow supervise QUEUE --add NN[,NN...]|--max-active N|--share-limit|--stop | supervision-status [QUEUE] [--json] | supervision-events QUEUE [--since N]
        cx-workflow validate --brief FILE
        cx-workflow start --brief FILE --authorize [--background] [--parent-target FILE | --parent-current]
        cx-workflow parent register ID (--target FILE | --current) --authorize
@@ -2950,13 +2950,13 @@ async function dispatchSequential(batch, saveBatch, stopping, more, outage, laun
       if (batch.plan.some(delayed)) await outage.wait();
       continue;
     }
-    const status = outage?.active() ? 'waiting-github' : 'running';
+    const status = outage?.active() ? 'waiting-github' : batch.places === 0 ? 'waiting-place' : 'running';
     if (batch.status !== status) {
       batch.status = status;
       saveBatch(batch);
     }
     if (status !== 'running') {
-      await outage.wait();
+      await (outage?.wait ? outage.wait() : new Promise(resolve => setTimeout(resolve, 2000)));
       continue;
     }
     tried.add(row);
@@ -3089,7 +3089,7 @@ function batchSource(batch, dir, {backend, saveBatch, note, wake, outage, stoppi
   };
   // Requests of the owner. The numbers stay in the batch until each issue has joined.
   const requests = () => {
-    let again = 0;
+    let again = 0, room = false;
     for (const name of fs.readdirSync(dir).filter(name => /^add-[a-f0-9-]{36}\.json$/.test(name))) {
       const file = path.join(dir,name);
       let request = {};
@@ -3097,6 +3097,10 @@ function batchSource(batch, dir, {backend, saveBatch, note, wake, outage, stoppi
       const numbers = (Array.isArray(request?.issues) ? request.issues : []).filter(number => Number.isSafeInteger(number) && number > 0).slice(0,100);
       if (request?.supervised === false) delete batch.supervised;
       if (request?.supervised === true) batch.supervised = true;
+      // How many issues may run at once: the owner's limit, and the share of this queue if several have one limit together.
+      if (Number.isSafeInteger(request?.max) && request.max >= 1 && request.max <= 20 && batch.parallel) { batch.max = request.max; room = true; }
+      if (Number.isSafeInteger(request?.places) && request.places >= 0) { batch.places = request.places; room = true; }
+      if (request?.places === null) { delete batch.places; room = true; }
       if (batch.board && Array.isArray(request?.without)) {
         batch.board.without = request.without.filter(Number.isSafeInteger).slice(0,500);
         next = 0;  // Cards that another queue has given up can join now.
@@ -3111,6 +3115,7 @@ function batchSource(batch, dir, {backend, saveBatch, note, wake, outage, stoppi
       saveBatch(batch);
       fs.unlinkSync(file);
     }
+    if (room) wake();
     return again;
   };
   // Ask now and then whether the issues outside are closed, and whether the text still names them.
@@ -3534,7 +3539,6 @@ async function issueBatch(args, restart) {
         if (batch.parallel) {
           const requestMerge = mergeScheduler(batch, cancelled);
           await preset.schedule(batch, {
-            limit: batch.max,
             save: saveBatch, stopping: cancelled, tokens: () => measuredTokens(batch),
             launch: row => dispatchChild(batch, row, saveBatch, cancelled, requestMerge, outage),
             overloaded: () => os.loadavg()[0] >= os.cpus().length,
@@ -3656,14 +3660,14 @@ async function main(args, dispatch, stoppedBatch) {
     let policy;
     // The repository is the one in which the command runs. The host only knows the folder that the session shares.
     let place;
-    if (op === 'supervise' && !given.some(arg => ['--stop','--add'].includes(arg))) {
+    if (op === 'supervise' && !given.includes('--stop')) {
       const end = given.includes('--') ? given.indexOf('--') : given.length, named = given.indexOf('--project');
       if (named >= 0 && named < end) {
         if (named + 1 >= end) throw Error('Provide --project FOLDER');
         place = given.splice(named,2)[1];
       }
       const flag = value => !value || !value.startsWith('--') || ['--authorize','--decide','--ask-owner'].includes(value);
-      const fresh = given.includes('--board') || given.slice(0,end).some((arg, index, all) => /^#?[1-9]\d*$/.test(arg) && flag(all[index-1]));
+      const fresh = given.includes('--board') || !given.includes('--add') && given.slice(0,end).some((arg, index, all) => /^#?[1-9]\d*$/.test(arg) && flag(all[index-1]));
       try { place = preset.repositoryRoot(path.resolve(place || '.')); }
       catch (error) { if (fresh || place) throw error; }  // A batch that runs already knows its repository.
     }

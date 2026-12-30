@@ -1254,6 +1254,59 @@ class Decisions(Case):
         self.assertEqual(world.log, [('recover', 34)])
 
 
+class Order(Case):
+    """Single workflows with a limit run in the order in which they were handed over."""
+
+    def share(self):
+        self.store.write(f'{BATCH}.json', self.record)
+        supervisor.share_places(self.store, 'cx', self.world.now)
+        self.record['places'] = self.store.read(f'{BATCH}.json').get('places')
+
+    def test_one_after_the_other(self):
+        world = self.begin(37, 35, 38, kind='workflows')
+        self.assertEqual(world.log, [])  # Without a limit, they run at once as before.
+        self.record['max'] = 1
+        self.share()
+        self.look()
+        self.assertEqual(world.log, [('pause', 35), ('pause', 38)])
+        self.look(times=2)
+        self.assertEqual(len(world.log), 2)  # They end their step first. CX does not ask again.
+        world.set(35, 'paused', 'paused'); world.set(38, 'paused', 'paused')
+        self.share(); self.look()
+        self.assertEqual(self.states(), {37: 'working', 35: 'pending', 38: 'pending'})
+        self.assertIn('waits for its turn in this queue', [item['reason'] for item in self.report()['issues']])
+        self.look(20, 3)
+        self.assertEqual(self.texts(), [])  # That is no news for the owner.
+        # A question does not keep the next one from working. After the answer, the order counts again.
+        world.ask(37, 'Which color?')
+        self.look(); self.share(); self.look()
+        self.assertEqual(world.log[2:], [('resume', 35)])
+        world.work(35)
+        self.look(); self.share(); self.look()
+        world.done(37)
+        self.look(); self.share(); self.look()
+        self.assertEqual(world.log[3:], [])
+        world.done(35)
+        self.look(); self.share(); self.look()
+        self.assertEqual(world.log[3:], [('resume', 38)])
+        world.done(38)
+        self.look()
+        self.assertEqual(len(self.texts('The queue has ended')), 1)
+
+    def test_the_owner_has_the_last_word(self):
+        world = self.begin(37, 35, kind='workflows')
+        self.record['max'] = 1
+        self.share(); self.look()
+        world.set(35, 'paused', 'paused'); self.look()
+        world.work(35)  # The owner has continued it on the computer.
+        self.look(); self.share(); self.look(times=3)
+        self.assertEqual(world.log, [('pause', 35)])
+        # One that the owner has paused is not continued.
+        world.set(37, 'paused', 'paused')
+        self.look(); self.share(); self.look(times=3)
+        self.assertEqual((world.log, self.states()[37]), ([('pause', 35)], 'paused'))
+
+
 class Records(Case):
     def test_policy(self):
         def policy(text):
@@ -1366,7 +1419,7 @@ class Records(Case):
         self.assertEqual(settings_seen[0]['CX_WORKFLOW_FOLDERS'], str(libs))
         record = self.store.read(f'{BATCH}.json')
         self.assertEqual((record['project'], record['repository'], record['folder'], record['settings']['CX_WORKFLOW_FOLDERS']), (str(root), str(root / 'v2/web'), '/workspace/main/v2/web', str(libs)))
-        self.assertIn(' · repository v2/web · supervised', cx('supervision-status'))
+        self.assertIn(' · repository v2/web · at most 2 at once · supervised', cx('supervision-status'))
         self.assertEqual(json.loads(cx('supervision-status', BATCH, '--json'))['repository'], str(root / 'v2/web'))
         # The same number and the same board, but another repository
         for repository, name in (('v2/api', 'v2/api'), (str(libs / 'tool'), str(libs / 'tool'))):
@@ -1381,6 +1434,15 @@ class Records(Case):
         for option in ('--repository', '--add-dir'):
             with self.assertRaisesRegex(supervisor.Problem, 'No such folder'):
                 cx('supervise', '7', '--project', str(root), option, 'missing', '--authorize')
+        # Another limit for a queue that runs
+        with mock.patch.object(supervisor, 'request') as asked:
+            self.assertIn('at most 4 at the same time.', cx('supervise', BATCH[:8], '--project', str(root), '--max-active', '4'))
+            asked.assert_called_once()
+            self.assertEqual(asked.call_args.args[2], dict(max=4))
+            self.assertIn('share the limit', cx('supervise', BATCH, '--project', str(root), '--share-limit'))
+        with self.assertRaisesRegex(supervisor.Problem, 'Use --max-active 1 to 20'):
+            cx('supervise', BATCH, '--project', str(root), '--max-active', '21')
+        self.assertEqual([self.store.read(f'{BATCH}.json')[name] for name in ('max', 'share')], [4, True])
         # One from before 2.7.2 has no note about its repository. It is the project.
         old = dict(record, repository=None, folder=None)
         self.assertEqual((supervisor.home(old), supervisor.place(old)), (str(root), None))
@@ -1390,6 +1452,90 @@ class Records(Case):
         with mock.patch.object(supervisor, 'request') as asked:
             queue.leave_to_others()
             asked.assert_not_called()
+
+    def test_one_limit_for_several_queues(self):
+        """Whatever happens in between, there are never more issues at once than allowed, and all of them get their turn."""
+        import random
+        saved, asked = {}, {}
+        # Kept in memory, because this runs through many thousand steps.
+        store = mock.Mock(queues=lambda: saved, read=lambda name: json.loads(json.dumps(saved[name.removesuffix('.json')])), write=lambda name, value: saved.update({name.removesuffix('.json'): value}),
+                          editing=lambda identity: contextlib.nullcontext())
+
+        def request(run, record, value):
+            asked.setdefault(record['id'], []).append(value)
+        with mock.patch.object(supervisor, 'request', side_effect=request), mock.patch.object(supervisor, 'runner'):
+            for seed in range(150):
+                chance = random.Random(seed)
+                limit, now, asked = chance.choice((1, 1, 2, 3)), 1_800_000_000.0, {}
+                queues = {}
+                for index in range(chance.choice((2, 3))):
+                    identity = str(uuid.UUID(int=seed * 10 + index + 1, version=4))
+                    kind = 'workflows' if index == 0 and chance.random() < .6 else 'batch'
+                    # What is really going on. The supervisor only sees it at its looks.
+                    jobs = [dict(state='working' if kind == 'workflows' and number < limit else 'pending', left=chance.randint(1, 4)) for number in range(chance.randint(1, 4))]
+                    queues[identity] = dict(kind=kind, jobs=jobs, places=0 if kind == 'batch' else None)
+                    store.write(f'{identity}.json', dict(id=identity, project='/p', repository='/p/a', kind=kind, workflows=[None] * len(jobs), active=True, created=now + index, share=True, max=limit, places=0 if kind == 'batch' else None, settings={}, items={}))
+                for step in range(4000):
+                    now += 5
+                    for identity, queue in queues.items():
+                        record = saved[identity]
+                        busy = sum(job['state'] == 'working' for job in queue['jobs'])
+                        if queue['kind'] == 'batch':
+                            for value in asked.pop(identity, []):
+                                queue['places'] = value['places']
+                            for job in queue['jobs']:
+                                if job['state'] == 'pending' and (queue['places'] is None or busy < queue['places']) and chance.random() < .7:
+                                    job['state'], busy = 'working', busy + 1
+                        if chance.random() < .3:  # A look
+                            entries = {}
+                            for number, job in enumerate(queue['jobs']):
+                                if queue['kind'] == 'workflows' and record['places'] is not None:
+                                    turn = sum(other['state'] in ('working', 'pending') for other in queue['jobs'][:number]) < record['places']
+                                    if job['state'] in ('working', 'pending') and turn != (job['state'] == 'working'):
+                                        job['state'] = 'working' if turn else 'pending'
+                                reason = 'waits for its turn in this queue' if queue['kind'] == 'workflows' else 'waits for a free place'
+                                entries[str(number)] = dict(state=job['state'], reason=reason if job['state'] == 'pending' else '', progress=now)
+                            record['items'] = entries
+                            store.write(f'{identity}.json', record)
+                            supervisor.share_places(store, 'cx', now)
+                        for job in queue['jobs']:
+                            if job['state'] == 'working' and chance.random() < .1:
+                                job['left'] -= 1
+                                job['state'] = 'working' if job['left'] else 'done'
+                    active = sum(job['state'] == 'working' for queue in queues.values() for job in queue['jobs'])
+                    self.assertLessEqual(active, limit, f'seed {seed}, step {step}')
+                    if all(job['state'] == 'done' for queue in queues.values() for job in queue['jobs']):
+                        break
+                else:
+                    self.fail(f'seed {seed}: not everything had its turn')
+                saved.clear()
+
+    def test_places_are_not_shared_without_the_wish(self):
+        base = dict(project='/p', repository='/p/a', active=True, settings={}, items={'1': dict(state='pending', reason='waits for a free place')}, workflows=[], policy={}, incidents=[])
+        one, two, single = ('11111111-1111-4111-8111-11111111111%d' % number for number in (1, 2, 3))
+        put = lambda identity, created, **values: self.store.write(f'{identity}.json', dict(base, id=identity, created=created, **values))
+        places = lambda: [self.store.read(f'{identity}.json').get('places') for identity in (one, two)]
+        with mock.patch.object(supervisor, 'request') as request, mock.patch.object(supervisor, 'runner'):
+            put(one, 1, kind='batch', max=1); put(two, 2, kind='batch', max=1)
+            supervisor.share_places(self.store, 'cx', 100)
+            self.assertEqual((places(), request.called), ([None, None], False))
+            put(one, 1, kind='batch', max=1, share=True); put(two, 2, kind='batch', max=1, share=True)
+            supervisor.share_places(self.store, 'cx', 100)
+            self.assertEqual(places(), [0, 0])  # Both could have used a place until now.
+            supervisor.share_places(self.store, 'cx', 160)
+            self.assertEqual(places(), [1, 0])  # The older one first
+            # Another repository of the same workspace does not count.
+            put(two, 2, kind='batch', max=1, share=True, repository='/p/b', places=0)
+            supervisor.share_places(self.store, 'cx', 100)
+            self.assertEqual(places(), [None, None])
+            # An issue that only waits for a long time does not hold up the others, and keeps its own place.
+            waits = {'1': dict(state='waiting', progress=100), '2': dict(state='pending', reason='waits for a free place')}
+            put(one, 1, kind='batch', max=1, share=True, places=1, items=waits); put(two, 2, kind='batch', max=1, share=True, places=0)
+            supervisor.share_places(self.store, 'cx', 200)
+            self.assertEqual(places(), [1, 0])
+            put(one, 1, kind='batch', max=1, share=True, places=1, items={'1': waits['1']})
+            supervisor.share_places(self.store, 'cx', 100 + supervisor.YIELDS)
+            self.assertEqual(places(), [1, 1])
 
     def test_words_about_other_queues(self):
         queue = supervisor.Queue(self.store, dict(id=BATCH, project='/p', repository='/p/web'), None, None)
@@ -1401,6 +1547,50 @@ class Records(Case):
             with self.subTest(change=change), mock.patch.object(self.store, 'queues', return_value={'x': dict(other, **change)}):
                 self.assertEqual(queue.moves_elsewhere(waits), moves)
                 self.assertFalse(queue.moves_elsewhere(item('waits for #7')))  # In this queue
+
+    def test_issues_for_a_queue_of_single_workflows(self):
+        calls, single, answers = [], [str(uuid.uuid4()), str(uuid.uuid4())], [(1, '', 'cx: Start failed: Which test?'), (0, json.dumps(dict(id=BATCH)) + '\n', '')]
+        project = os.path.realpath(self.data)
+        (self.data / 'v2/web').mkdir(parents=True)
+
+        def run(*arguments, given=None, timeout=None):
+            calls.append(arguments)
+            if arguments[1] == 'issues':
+                return answers.pop(0)
+            if '--batch' in arguments:
+                return 0, json.dumps(dict(repository='/workspace/main/v2/web', saved='running', alive=True, issues=[])), ''
+            return 0, json.dumps([dict(id=identity, cli='codex', account='work') for identity in single]), ''
+
+        def cx(*arguments):
+            with mock.patch.object(supervisor, 'runner', return_value=run), mock.patch.object(supervisor, 'ensure'), mock.patch.object(supervisor, 'request') as self.asked, contextlib.redirect_stdout(io.StringIO()) as output:
+                supervisor.main([arguments[0], str(self.data), 'cx', *arguments[1:]])
+            return output.getvalue()
+        policy = self.data / 'p.toml'
+        policy.write_text('guidance = "Small changes."')
+        cx('supervise', single[0], '--project', str(self.data), '--policy', str(policy), '--session', 'codex:s', '--authorize')
+        record = lambda identity: self.store.read(f'{identity}.json')
+        add = ('supervise', single[0][:8], '--add', '35,#38,39', '--project', str(self.data), '--repository', 'v2/web', '--from-session', '--check', 'web=npm ci && npm test')
+        for value in ('x', '35;36', ''):
+            with self.assertRaises((supervisor.Problem, SystemExit)):
+                cx('supervise', single[0], '--add', value, '--project', str(self.data))
+        # A start that fails changes nothing.
+        with self.assertRaisesRegex(supervisor.Problem, 'Which test'):
+            cx(*add)
+        self.assertEqual([record(single[0]).get(name) for name in ('share', 'max')], [False, None])
+        calls.clear()
+        text = cx(*add)
+        self.assertIn(f'The queue {single[0][:8]} has single workflows only. CX has started this second queue for #35, #38, #39. Together they work on at most 1 at the same time', text)
+        self.assertEqual(json.loads(text.split('\n')[0])['id'], BATCH)
+        start = calls[0]
+        self.assertEqual(start[2:5], ('35', '38', '39'))
+        for option, value in (('--max', '1'), ('--places', '0'), ('--repository', os.path.join(project, 'v2/web')), ('--cli', 'codex'), ('--account', 'work'), ('--check', 'web=npm ci && npm test')):
+            self.assertEqual(start[start.index(option) + 1], value)
+        first, second = record(single[0]), record(BATCH)
+        self.assertEqual((first['share'], first['max'], second['share'], second['max'], second['places'], second['linked']), (True, 1, True, 1, 0, single[0]))
+        self.assertEqual((second['policy']['guidance'], second['session'], second['incidents'][0]['kind']), ('Small changes.', 'codex:s', 'started'))
+        # More issues later go to the same second queue.
+        self.assertIn(f'The queue {BATCH[:8]} takes #40', cx('supervise', single[0], '--add', '40', '--max-active', '2', '--project', str(self.data)))
+        self.assertEqual([call.args[2] for call in self.asked.call_args_list], [dict(max=2), dict(issues=[40])])
 
     def test_two_starts_at_the_same_time(self):
         """The second one waits for the first, and then sees its queue."""

@@ -9,7 +9,7 @@ const preset = require('../container/cx-workflow-issue.cjs');
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'board-'));
 process.env.CX_WORKFLOW_HOME = home;
-const {batchSource, waitsOutside, batchContext} = require('../container/cx-workflow');
+const {batchSource, waitsOutside, batchContext, dispatchSequential} = require('../container/cx-workflow');
 let passed = 0;
 async function test(name, fn) { await fn(); console.log('PASS ' + name); passed++; }
 
@@ -448,6 +448,35 @@ async function main() {
       more:async () => { if (batch.plan[0].outcome !== 'pending') return false; if (++looks === 3) batch.plan[0].outside = []; return true; },
       async launch(child) { started.push(child.issue); child.outcome = 'merged'; }});
     assert.deepEqual([started, looks, batch.status], [[2,1,3], 3, 'finished']);
+  });
+  await test('a new limit and a share of places count at once', async () => {
+    const row = issue => ({issue, dependencies:[], overlaps:[], outcome:'pending'});
+    for (const parallel of [true, false]) {
+      const {batch, dir, source, count} = setup({1:['Todo']});
+      Object.assign(batch, {parallel, places:0});
+      const ask = async value => { fs.writeFileSync(path.join(dir, `add-${randomUUID()}.json`), JSON.stringify(value)); await source(); };
+      await ask({max:5}); await ask({max:21}); await ask({max:'3'}); await ask({places:-1});
+      assert.deepEqual([batch.max, batch.places], [parallel ? 5 : 2, 0]);  // One without --parallel stays that way.
+      const before = count().woken;
+      await ask({places:3});
+      assert.deepEqual([batch.places, count().woken], [3, before + 1]);
+      await ask({places:null});
+      assert.equal('places' in batch, false);
+      await ask({supervised:true});
+      assert.equal(batch.supervised, true);
+    }
+    const batch = {max:3, places:0, plan:[row(1),row(2),row(3)]}, seen = [];
+    let peak = 0, active = 0, waits = 0;
+    await preset.schedule(batch, {stopping:() => false, save:() => { if (seen.at(-1) !== batch.status) seen.push(batch.status); }, overloaded:() => false,
+      wait:async () => { if (++waits === 3) batch.places = 1; },
+      async launch(child) { peak = Math.max(peak, ++active); await new Promise(resolve => setImmediate(resolve)); active--; child.outcome = 'merged'; if (child.issue === 1) batch.places = 5; }});
+    assert.deepEqual([peak, waits, seen], [2, 3, ['running','waiting-place','running','finished']]);
+    const single = {places:0, plan:[row(1)]}, order = [];
+    setTimeout(() => { order.push('place'); single.places = 1; }, 50);
+    await dispatchSequential(single, () => {}, () => false, undefined, undefined, async child => { order.push('start'); child.outcome = 'merged'; });
+    assert.deepEqual([order, single.status], [['place','start'], 'finished']);
+    assert.deepEqual([preset.parseIssue(['7','--parallel','--supervised','--places','0','--authorize'], true).places, preset.parseIssue(['7','--authorize'], true).places], [0, undefined]);
+    assert.throws(() => preset.parseIssue(['7','--parallel','--places','1','--authorize'], true), /Unsupported/);
   });
   await test('a queue announces more than 64 issues', async () => {
     const {createBackend} = require('../container/cx-workflow-github.cjs');

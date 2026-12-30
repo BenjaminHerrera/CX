@@ -239,7 +239,7 @@ def service_log(registry, workflow, append=False):
 
 SUPERVISION = ('supervise', 'supervision-status', 'supervision-events')
 QUEUE_VALUES = ('--board', '--board-status', '--max-active', '--exclusive', '--interval', '--add', '--since', '--check')
-QUEUE_FLAGS = ('--authorize', '--stop', '--decide', '--json')
+QUEUE_FLAGS = ('--share-limit', '--authorize', '--stop', '--decide', '--json')
 FIXED_BY_SESSION = ('--project', '--repo', '--cli', '--account', '--parent', '--background', '--supervised', '--resume', '--dry-run')
 
 
@@ -303,7 +303,7 @@ def supervision_request(arguments, request):
     with tempfile.NamedTemporaryFile('w', prefix='cx-policy-', suffix='.toml') as file:
         if request['op'] == 'supervise':
             command += ['--project', project, '--from-session']
-            if '--stop' not in given and '--add' not in given:
+            if '--stop' not in given:
                 # The workers get the folders of the session, wherever the repository is.
                 environment.update({'CX_WORKFLOW_FOLDERS': '\n'.join(source for source, _ in folders)} if folders else {})
                 place = request.get('place')
@@ -1348,7 +1348,7 @@ def batch_snapshot(store, identity, isolated=None):
         raise ValueError('Invalid batch plan')
     rows = []
     recovery = None
-    stopped = batch['status'] in ('running', 'posting', 'planned', 'waiting-load', 'waiting-limit', 'waiting-github') and not batch.get('dryRun') and not scheduler_alive(store, identity)
+    stopped = batch['status'] in ('running', 'posting', 'planned', 'waiting-load', 'waiting-limit', 'waiting-github', 'waiting-place') and not batch.get('dryRun') and not scheduler_alive(store, identity)
     for item in batch['plan']:
         child = item.get('workflowId')
         number = item['issue']
