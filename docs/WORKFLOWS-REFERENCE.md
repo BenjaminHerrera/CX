@@ -734,7 +734,8 @@ authorization for the organization.
   seconds, then less and less often, down to every five minutes, and goes on by
   itself. If GitHub answers only in part, an issue whose start failed has its own
   next try, and the others start meanwhile. CX gives it up after eight tries if
-  others can start, and otherwise after six hours.
+  others can start, and otherwise after six hours. An issue in progress repeats a
+  read request for up to two hours. CX never repeats a write request by itself.
 - **Load.** With `--parallel`, CX starts no second issue while the load average of
   the last minute is at least the number of CPUs. One issue always works.
 - **Budget.** `--budget` counts input and output tokens of all issues. Unknown

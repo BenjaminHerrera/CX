@@ -805,6 +805,10 @@ def workflow_summary(state, project, snapshot=None):
     extra = {}
     if status == 'waiting' and state.get('waitReason'):
         extra['waitReason'] = display_text(state['waitReason'], 240)
+    outage = state.get('outage')
+    if isinstance(outage, dict) and status in ('ready', 'running', 'waiting'):  # It repeats a request until GitHub answers.
+        extra['outage'] = dict(since=display_text(outage.get('since') or '', 40), error=display_text(outage.get('error') or '', 240))
+        extra['waitReason'] = 'GitHub, which does not answer since ' + extra['outage']['since']
     totals = state.get('measurements')
     if isinstance(totals, dict):
         extra['measurements'] = {
