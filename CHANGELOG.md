@@ -2,9 +2,9 @@
 
 # 📜 Changelog
 
-<a id="unreleased"></a>
+<a id="274"></a>
 
-## 🔄 Unreleased
+## 🔄 2.7.4 — 2026-12-30
 
 An unattended queue keeps going. Until now, many situations stopped it although nothing was
 wrong with the work, and Codex met them most often. Queues that already stand still because of them go on after
