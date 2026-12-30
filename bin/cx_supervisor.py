@@ -294,6 +294,8 @@ class Queue:
         if batch:
             # What the batch itself knows. It reads a new number of places a few seconds later than CX gives it.
             record.update(known=dict(places=batch.get('places'), max=batch.get('max')))
+            if batch.get('stopped'):
+                self.take_back(batch)
             record.update(batch=batch['saved'], alive=batch['alive'], board=batch.get('board'), refused=batch.get('refused') or {})
             for name in ('cli', 'account'):
                 record[name] = record.get(name) or batch.get(name)
@@ -602,6 +604,19 @@ class Queue:
         except (Problem, OSError) as error:  # The next look tries it again.
             self.store.event(record, 'error', error=words(error))
 
+    def take_back(self, batch):
+        """The owner has resumed the batch by hand. It thinks that nobody looks after it, and would never start what waits for others outside."""
+        record = self.record
+        try:
+            if batch['alive']:
+                request(self.cx, record, dict(supervised=True))
+            elif record['policy']['resume'] and self.now() - record.get('takenBack', 0) > BOARD_LOOK:
+                record['takenBack'] = self.now()
+                self.command('workflows', 'issues', '--resume', record['id'], '--project', record['project'], '--authorize', '--background', '--supervised')
+                batch['alive'] = True  # The next look sees what it does.
+        except (Problem, OSError) as error:  # The next look tries it again.
+            self.store.event(record, 'error', error=words(error))
+
     def look_at_board(self, items):
         """New cards can come at any time. A batch that has ended looks at the board when it is started, also while an issue waits for the owner."""
         record = self.record
@@ -852,7 +867,7 @@ class Queue:
         incident = self.incident('batch', 'batch', 'ended', 'The batch does not run any more, and issues wait for it.')
         if not incident['fresh']:
             return
-        command = f'cx workflows issues --resume {record["id"]} --authorize --background'
+        command = f'cx workflows supervise {record["id"]} --restart'  # It stays supervised.
         mark, tried = digest(sorted((item['key'], item['id'], item['state'], (item['row'] or {}).get('work')) for item in items)), record.setdefault('resumed', [])
         if not record['policy']['resume']:
             self.notify(incident, f'{incident["summary"]} To continue, run: {command}')
@@ -1238,7 +1253,7 @@ def share_places(store, cx, now=None):
                     given = max(given, most if known is None and record.get('known') else known or 0)
                 has = busy + max(0, given - len(running))
             # An older workflow cannot pause, so it keeps a place of its queue until it has ended. What works already goes on.
-            older = sum(bool(entry.get('older')) and entry.get('state') in ('working', 'checking', 'waiting') for entry in entries)
+            older = sum(bool(entry.get('older')) and (entry['state'] != 'waiting' or now - (entry.get('progress') or now) < YIELDS) for entry in entries if entry.get('state') in ('working', 'checking', 'waiting'))
             if older:  # What its queue got for the others comes on top.
                 has = max(busy, older + min(record['places'] if record.get('places') is not None else wanted, wanted))
             going = sum(not entry.get('own') and entry.get('state') in ('working', 'checking', 'waiting') for entry in entries)
@@ -1724,7 +1739,7 @@ def restart(store, cx, identity, project, args):
             asked = request(run, record, dict(places=0))
             try:
                 end = time.monotonic() + REPLY / 2
-                while look().get('places') != 0 and time.monotonic() < end:
+                while (look().get('places') != 0 or asked.exists()) and time.monotonic() < end:  # It can have had no place before.
                     time.sleep(1)
                 # A batch from before 2.7.2 takes the request, but does not know places.
                 if asked.exists():

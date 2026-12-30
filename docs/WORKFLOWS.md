@@ -387,6 +387,7 @@ each one if all queues of a repository should work on at most that many issues t
 several repositories in the opened folder, also add `--across-repositories` to each one. Then
 *one at a time* means one issue in the whole folder. The oldest queue comes first.
 An issue that has only waited for 30 minutes, for example for a review, gives its place away.
+A single workflow keeps its place.
 
 **Add issues to any queue.** If a queue was started from single workflows, `--add` starts a
 second one that shares its limit and comes after it.

@@ -1454,11 +1454,12 @@ def batch_snapshot(store, identity, isolated=None):
                 if same and files:
                     reason += ', because ' + ('it names' if len(waits) == 1 else 'they name') + ' the same file' + ('s' if len(files) > 1 else '') + ': ' + ', '.join(files[:3])
         # Also right after an answer, when the batch has not saved yet that it goes on
-        working = bool(summary) and summary['state'] in ('ready', 'running', 'waiting', 'initializing')
+        working = bool(summary) and summary['state'] in ('ready', 'running', 'waiting', 'initializing') and not summary.get('queued')
         rows.append(dict(working=working, ready=outcome == 'pending' and (not reason or bool(item.get('retryAt'))), retried=item.get('retried') if type(item.get('retried')) is int else 0, parked=outcome == 'pending' and item.get('parked') is True, mergeSha=sha, question=question, issue=number, workflowId=child, outcome=outcome, summary=summary,
                          reason=display_text(reason, 240), **counts))
     snapshot = dict(id=identity, status=display_text(batch['status'], 32), saved=display_text(batch['status'], 32), alive=scheduler_alive(store, identity),
                     issues=rows, totals=totals(rows), cli=(batch.get('identity') or {}).get('platform'), account=(batch.get('identity') or {}).get('account'))
+    snapshot['stopped'] = batch.get('stopped') is True
     snapshot['places'] = batch['places'] if type(batch.get('places')) is int else None
     snapshot['max'] = batch['max'] if batch.get('parallel') is True and type(batch.get('max')) is int else 1
     snapshot['repository'] = display_text((batch.get('brief') or {}).get('repository') or '', 4096) or None  # The folder inside the containers

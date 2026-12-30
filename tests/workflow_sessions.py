@@ -1175,6 +1175,8 @@ class RevisionHostTests(unittest.TestCase):
         for status, working in (('ready', True), ('waiting', True), ('blocked', False), ('completed', False)):
             (root/A/'state.json').write_text(json.dumps(dict(child, status=status)))
             self.assertEqual((status, host.batch_snapshot(self.root, C)['issues'][0]['working']), (status, working))
+        (root/A/'state.json').write_text(json.dumps(dict(child, status='ready', batchId=C, batchContinue=True)))  # It only waits for its place.
+        self.assertIs(host.batch_snapshot(self.root, C)['issues'][0]['working'], False)
         (root/'batches'/C/'state.json').write_text(saved)
         (root/A/'state.json').write_text(json.dumps(dict(child, active=dict(id=B))))
         interrupted = host.batch_snapshot(self.root, C)

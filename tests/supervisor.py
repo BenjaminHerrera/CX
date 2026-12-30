@@ -851,7 +851,37 @@ class Boards(Case):
         world.live(False, 'stopped')
         self.look(10, 20)
         self.assertEqual(world.log, [])
-        self.assertEqual(len(self.texts('To continue, run: cx workflows issues --resume')), 1)
+        self.assertEqual(len(self.texts(f'To continue, run: cx workflows supervise {BATCH} --restart')), 1)
+        world.batch['stopped'] = True  # They have continued it with the other command.
+        world.live(False, 'finished')
+        self.look(5, 6)
+        self.assertEqual(world.log, [])
+
+    def test_a_batch_that_the_owner_has_resumed_by_hand(self):
+        world = self.begin(1, 2)
+        world.done(1)
+        world.pending(2)
+        world.plan(2, 'pending', missing=[9], outside=[dict(name='#9')])
+        world.live(False, 'stopped')
+        self.look(10, 20)
+        world.live(True)
+        self.look()
+        world.live(False, 'stopped')
+        self.look(10, 20)
+        self.assertEqual(self.did().count('issues'), 1)  # Started once, and it ended again. That needs the owner.
+        self.assertEqual(len(self.texts(f'then run: cx workflows supervise {BATCH} --restart')), 1)
+        # They use the command that CX shows for a batch. The queue is supervised, so #2 must not wait for ever.
+        world.batch['stopped'] = True
+        world.live(False, 'finished')
+        self.look()
+        self.assertEqual(self.did().count('issues'), 2)
+        self.look(4, 5)  # If that does not help at once, it is not repeated all the time.
+        self.assertEqual(self.did().count('issues'), 2)
+        world.live(True)
+        with mock.patch.object(supervisor, 'request') as request:
+            self.look()
+        self.assertEqual(request.call_args.args[2], dict(supervised=True))
+        self.assertEqual(self.did().count('issues'), 2)
 
     def test_cards_of_another_queue(self):
         world = self.begin(1)
@@ -1224,7 +1254,7 @@ class Decisions(Case):
         world.live(False, 'running')
         self.look(1, 3)
         self.assertEqual(world.log, [])
-        self.assertTrue(self.texts('--reconciled') and self.texts('issues --resume'))
+        self.assertTrue(self.texts('--reconciled') and self.texts(f'cx workflows supervise {BATCH} --restart'))
 
     def test_paused_work_stays_paused(self):
         world = self.begin(1, 2)
@@ -1746,7 +1776,7 @@ class Records(Case):
             supervisor.share_places(self.store, 'cx', 100)
             return self.store.read(f'{name}.json')['places']
         waits = dict(state='pending')
-        self.assertEqual([places(working, old, waits), places(dict(state='done'), old, waits), places(dict(state='done'), dict(old, state='done'), waits), places(old, waits, waits, limit=2), places(old, waits, limit=2), places(old, waits, waits, limit=5), places(working, working, old, waits, limit=2)], [1, 0, 1, 1, 1, 2, 2])
+        self.assertEqual([places(working, old, waits), places(dict(state='done'), old, waits), places(dict(state='done'), dict(old, state='done'), waits), places(old, waits, waits, limit=2), places(old, waits, limit=2), places(old, waits, waits, limit=5), places(working, working, old, waits, limit=2), places(dict(old, state='waiting', progress=100 - supervisor.YIELDS), waits)], [1, 0, 1, 1, 1, 2, 2, 1])
         # Another queue does not get the place that comes on top of the older one.
         other = '22222222-2222-4222-8222-222222222222'
         self.store.write(f'{other}.json', dict(id=other, project='/p', repository='/p', kind='batch', active=True, max=2, share=True, created=2, settings={}, places=0, known=dict(places=0), items={'1': dict(state='pending', ready=True)}))
@@ -1903,11 +1933,11 @@ class Records(Case):
                 raise supervisor.Problem('Docker did not answer in time')
             return mock.Mock(returncode=0, stdout=f'{label} {container}{own}\n')
 
-        def cx(*arguments):
+        def cx(*arguments, sleep=None):
             calls.clear()
             taken.clear()
             [file.unlink() for file in folder.glob('add-*')]
-            with mock.patch.object(supervisor, 'runner', return_value=run), mock.patch.object(supervisor, 'ensure') as ensure, mock.patch.object(supervisor, 'docker', docker), mock.patch.object(supervisor, 'REPLY', .04), mock.patch.object(supervisor.time, 'sleep'), contextlib.redirect_stdout(io.StringIO()) as output:
+            with mock.patch.object(supervisor, 'runner', return_value=run), mock.patch.object(supervisor, 'ensure') as ensure, mock.patch.object(supervisor, 'docker', docker), mock.patch.object(supervisor, 'REPLY', .04), mock.patch.object(supervisor.time, 'sleep', side_effect=sleep), contextlib.redirect_stdout(io.StringIO()) as output:
                 try:
                     supervisor.main(['supervise', str(self.data), 'cx', BATCH[:8], '--restart', '--project', project, *arguments])
                 finally:
@@ -1936,6 +1966,18 @@ class Records(Case):
         with self.assertRaisesRegex(supervisor.Problem, 'has not answered yet'):
             cx()
         self.assertEqual((calls, asked()), ([('inspect', 'cx-12-34')], [0, 1]))
+        # It had no place before, because another queue works. It takes the request at its next look, a few seconds later.
+        put(places=0)
+        answers[:], looks = [('blocked', 0)], 0
+
+        def later(seconds):
+            nonlocal takes, looks
+            looks += 1
+            takes = looks > 2
+        with mock.patch.object(supervisor.time, 'monotonic', return_value=0):
+            cx(sleep=later)
+        self.assertEqual((calls[1:], asked()), ([('stop', container), ('issues', '--resume')], [0, 0]))
+        put()
         takes = True  # A batch from before 2.7.2 takes the request and does not know places.
         answers[:] = [('blocked', None)]
         cx()
