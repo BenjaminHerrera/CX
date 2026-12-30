@@ -324,7 +324,7 @@ for(const platform of ['codex','claude']){
   const modulePath=require.resolve('../container/cx-workflow'),cached=require.cache[modulePath];
   let runtime;
   try{
-   github.createBackend=()=>({initialize(){},reconcile(){},reconcileIntent:()=>true,feedback(){},postReview(){},
+   github.createBackend=()=>({initialize(){},finishMerged:()=>false,reconcile(){},reconcileIntent:()=>true,feedback(){},postReview(){},
     publishRound:()=>({checks:{required:[],successful:true}}),
     advance:(state,decision,{localAccept})=>localAccept(state,decision,decision.head)});
    delete require.cache[modulePath];runtime=require(modulePath);
