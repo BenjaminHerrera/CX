@@ -93,6 +93,10 @@ The order comes from the issues: `Depends on #40`, or `Depends on OWNER/REPO#12`
 repository. CX waits for such an issue even if it is not part of the queue, so the owner never
 has to say when the next one can start. Add missing dependencies to the issues before the
 start if the owner named an order.
+If CX could not recover an interrupted issue and the cause is gone, use
+`supervise ID --retry NN`. The computer then checks the container of the worker, which a session
+cannot do. Never recover an issue of a supervised queue with `cx-workflow recover` in a session,
+and never end processes of a worker yourself.
 If the start fails, the message names what is wrong with each issue. Solve what you can and
 try again. If it still fails, do not start the issues in another way. Give the owner the
 message. They can run the same command as `cx workflows` on their computer.

@@ -803,6 +803,10 @@ between two steps and continues them one after the other. If you continue one yo
 it alone. `cx workflows pause ID --between-steps` is the same kind of pause. `--stop` continues what
 waited for its turn.
 
+`supervise QUEUE --retry NN` lets the supervisor recover an interrupted issue once more, with all
+its checks. It is the way for a session if the worker ran in another container, because only the
+computer can prove that this container has stopped. It approves nothing.
+
 After `--`, a session can only use options that restrict or describe the work, such as `--check`,
 `--no-merge` or `--max-rounds`. The project, its folders and the account are fixed.
 

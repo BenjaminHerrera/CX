@@ -238,7 +238,7 @@ def service_log(registry, workflow, append=False):
 
 
 SUPERVISION = ('supervise', 'supervision-status', 'supervision-events')
-QUEUE_VALUES = ('--board', '--board-status', '--max-active', '--exclusive', '--interval', '--add', '--since', '--check', '--draft')
+QUEUE_VALUES = ('--board', '--board-status', '--max-active', '--exclusive', '--interval', '--add', '--retry', '--since', '--check', '--draft')
 QUEUE_FLAGS = ('--share-limit', '--continue-drafts', '--authorize', '--stop', '--decide', '--json')
 # What a session may say after `--`. Everything else, such as another folder, project or account, is fixed by the host.
 BATCH_VALUES = ('--check', '--draft', '--stop-at', '--max-rounds', '--owner', '--approve-sensitive-path', '--budget')
@@ -329,9 +329,9 @@ def supervision_request(arguments, request):
                     with nullcontext() if fresh else suppress(ValueError):
                         command += ['--repository', shared_place(place, [(project, '/workspace/main'), *folders])]
             # Discord reports in the channel of this conversation.
-            if '--stop' not in given and '--add' not in given and isinstance(request.get('session'), str) and UUID.fullmatch(request['session']):
+            if '--stop' not in given and '--add' not in given and '--retry' not in given and isinstance(request.get('session'), str) and UUID.fullmatch(request['session']):
                 command += ['--session', session_setting(arguments, 'CX_AGENT') + ':' + request['session']]
-            if '--stop' not in given and '--add' not in given:
+            if '--stop' not in given and '--add' not in given and '--retry' not in given:
                 command += ['--cli', session_setting(arguments, 'CX_AGENT'), '--account', session_setting(arguments, 'CX_ACCOUNT')]
             if policy is not None:
                 file.write(policy)

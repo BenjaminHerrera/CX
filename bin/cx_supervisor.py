@@ -39,6 +39,7 @@ MOST_RECOVERIES = 5          # For one workflow, each after finished work
 OUTAGE = 600                 # How long GitHub may not answer before the owner hears about it
 IDLE = 900                   # How long issues may only wait for a place before the owner hears about it
 ENDED = ('done', 'cancelled', 'failed', 'skipped', 'parked')
+LATE = 600  # So long can a process of a stopped worker need to end
 YIELDS = 1800  # An issue that has only waited for this long gives its place to other queues
 HELD = ('question', 'recovery', 'owner', 'run-limit', 'paused', 'parked', 'unreadable', 'usage-limit')  # States in which others wait for an issue
 MOST_ASKED = 5               # Decisions of an assistant for one workflow
@@ -743,6 +744,9 @@ class Queue:
         reason = f' {words(row["stopReason"], 300)}' if row.get('stopReason') else ''
         incident = self.incident('recovery', item['subject'], 'recovery', f'{self.name(item)} was interrupted.{reason}', item)
         command = row.get('nextCommand') or f'cx workflows recover {item["id"]} --reconciled'
+        if incident.get('again') and now >= incident['again']:
+            self.try_recovery(item, incident, command, now)
+            return
         if not incident['fresh']:
             # It was recovered, and stopped again before anything else was seen.
             if incident['actions'] and incident['actions'][-1]['ok'] and incident.get('mark') != row['progress'] and not incident.get('notice'):
@@ -758,11 +762,19 @@ class Queue:
             # Each new step has a new number. What counts is whether any work was finished since.
             self.notify(incident, f'{self.name(item)} was interrupted again without finishing anything since the last recovery.{reason} CX does not repeat it. Find the cause, then run: {command}')
         else:
-            done.append(row['work'])
-            incident['mark'] = row['progress']
-            error = self.recover(item, incident, 'recover', command)
-            if error:
-                self.notify(incident, f'{incident["summary"]} CX could not recover it by itself: {words(error, 400)} Inspect it and run: {command}')
+            self.try_recovery(item, incident, command, now)
+
+    def try_recovery(self, item, incident, command, now):
+        incident.update(mark=item['row']['progress'], again=None)
+        error = self.recover(item, incident, 'recover', command)
+        if not error:
+            item['entry'].setdefault('recovered', []).append(item['row']['work'])
+        elif re.search(r'remains alive|still alive|survived|stays unreadable|is still running', str(error)) and now - incident['opened'] < LATE:
+            # A process can end a little later than its worker. A refused try has changed nothing, so it does not count.
+            incident['again'] = now + 30
+        else:
+            item['entry'].setdefault('recovered', []).append(item['row']['work'])
+            self.notify(incident, f'{incident["summary"]} CX could not recover it by itself: {words(error, 400)} Inspect it and run: {command}')
 
     def recover(self, item, incident, what, command):
         """CX checks the processes, the worktree and GitHub itself, and refuses if anything is uncertain. Return the reason."""
@@ -773,7 +785,7 @@ class Queue:
                 output = self.perform(incident, label, 'policy, recover', 'workflows', 'recover', item['id'], self.record['project'], '--reconciled',
                                       *options, *(['--continue'] if self.record['kind'] == 'batch' else []))
             except Problem as error:
-                if '--stop-leftovers' not in options and self.record['policy']['clean'] and '--stop-leftovers' in str(error):
+                if '--stop-leftovers' not in options and self.record['policy']['clean'] and re.search('--stop-leftovers|remains alive', str(error)):
                     continue
                 self.act(incident, label, 'policy, recover', error, ok=False)
                 return error
@@ -821,7 +833,7 @@ class Queue:
         if record['alive'] or record['batch'] == 'cancelled':
             self.close('batch', 'The batch runs' if record['alive'] else 'The batch was cancelled')
             return
-        if any(incident.get('due') for incident in self.open('recovery') + self.open('limit') if any(item['subject'] == incident['subject'] and item['state'] in ('recovery', 'usage-limit') for item in items)):
+        if any(incident.get('due') or incident.get('again') for incident in self.open('recovery') + self.open('limit') if any(item['subject'] == incident['subject'] and item['state'] in ('recovery', 'usage-limit') for item in items)):
             return  # First the issue, then its batch.
         if any(item['state'] == 'usage-limit' and self.retries(item) for item in items):
             return  # Every other issue would meet the same limit.
@@ -931,7 +943,7 @@ class Queue:
         """Name everything that holds up the queue as soon as nothing moves any more."""
         record = self.record
         unfinished = [item for item in items if item['state'] not in ENDED]
-        acting = [incident for incident in self.open() if incident.get('due') or incident.get('asking') and not incident['asking']['over']]
+        acting = [incident for incident in self.open() if incident.get('due') or incident.get('again') or incident.get('asking') and not incident['asking']['over']]
         moving = [item for item in unfinished if item['state'] in ('working', 'checking', 'waiting') or item['state'] == 'usage-limit' and self.retries(item) or
                   item['state'] == 'unreadable' and item['entry']['failures'] < 5]  # One failed look says nothing.
         moving = moving or bool(record.get('outage') and record.get('alive'))  # It has its own message.
@@ -1223,6 +1235,8 @@ def give(store, cx, record, places, now=None):
                 store.event(record, 'error', error=words(error))
                 return
         record.update(places=places, told=now)
+        if record['kind'] == 'workflows':
+            record.setdefault('clocks', {})['next'] = 0  # CX itself pauses or continues them, so look at once.
         store.write(f'{record["id"]}.json', record)
 
 
@@ -1324,12 +1338,19 @@ def supervise(store, data_home, cx, arguments, policy=None, settings=None, linke
     parser.add_argument('--authorize', action='store_true')
     parser.add_argument('--stop', action='store_true')
     parser.add_argument('--add')
+    parser.add_argument('--retry')
     parser.add_argument('--from-session', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--session', help=argparse.SUPPRESS)
     args = parser.parse_args(arguments[:len(arguments) - len(extra) - (1 if '--' in arguments else 0)])
     # The same options as for `cx workflows issues`, without the need to write -- before them
     extra = [f'--{name}={given}' for name in ('check', 'draft') for given in getattr(args, name)] + ['--continue-drafts'] * args.continue_drafts + extra
     project = os.path.realpath(args.project)
+    if args.retry:
+        if len(args.items) != 1:
+            raise Problem('Name one queue')
+        print(retry(store, store.find(args.items[0]), project, args))
+        ensure(data_home, cx)
+        return 0
     if (args.max_active or args.share_limit or args.continue_drafts or args.draft) and len(args.items) == 1 and re.fullmatch(r'[a-f0-9]{8}[a-f0-9-]*', args.items[0]) and not (args.stop or args.add):
         # Another limit for a queue that runs already
         try:
@@ -1569,6 +1590,31 @@ def request(run, record, value):
     os.replace(folder / f'.{name}', folder / name)
 
 
+def retry(store, identity, project, args):
+    """Forget that a recovery was tried. The next look tries it again, with all its checks. This approves nothing."""
+    numbers = issue_numbers(args.retry)
+    with store.editing(identity, 'cx: the supervisor is just looking at this queue. Waiting for it ...'):
+        record = store.read(f'{identity}.json')
+        if record['project'] != project:
+            raise Problem('This queue belongs to another project')
+        if not record.get('active'):
+            raise Problem('Nobody looks after this queue any more. Hand it over again with cx workflows supervise ID --authorize')
+        entries = {entry['issue']: entry for entry in (record.get('items') or {}).values() if entry.get('issue') in numbers}
+        wrong = [f'#{number}' for number in numbers if (entries.get(number) or {}).get('state') not in ('recovery', 'usage-limit', 'unreadable')]
+        if wrong:
+            raise Problem(f'{", ".join(wrong)} cannot be tried again. Only an interrupted issue can. See cx workflows supervision-status {identity[:8]}')
+        for entry in entries.values():
+            entry.pop('recovered', None)
+            entry.pop('limit', None)
+        for incident in record.get('incidents', []):
+            if not incident.get('closed') and incident.get('issue') in numbers and incident['kind'] in ('recovery', 'limit', 'unreadable'):
+                incident.update(closed=time.time(), result='Tried again on request')
+        store.event(record, 'retry', by='session' if args.from_session else 'owner', issues=numbers)
+        record.setdefault('clocks', {})['next'] = 0
+        store.write(f'{identity}.json', record)
+    return f'The queue {identity[:8]} tries ' + ', '.join(f'#{number}' for number in numbers) + ' again within a few seconds. See supervision-status for the result.'
+
+
 def change_limit(store, cx, record, args):
     """Another limit for one queue, and whether it shares it. `agree` brings the other queues with the same limit along."""
     if args.max_active is None and not args.share_limit:
@@ -1654,7 +1700,7 @@ def add_after(store, data_home, cx, record, args, extra):
 
 def issue_numbers(value):
     if not re.fullmatch(r'#?[1-9]\d*(,#?[1-9]\d*){0,99}', value):
-        raise Problem('Use --add NN or --add NN,NN with the numbers of issues')
+        raise Problem('Give the numbers of issues, for example 45,46')
     return list(dict.fromkeys(int(item.lstrip('#')) for item in value.split(',')))
 
 
