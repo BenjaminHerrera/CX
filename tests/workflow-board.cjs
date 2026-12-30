@@ -455,6 +455,11 @@ async function main() {
     assert.deepEqual([started, batch.status, batch.plan[0].outcome], [[2], 'finished', 'pending']);  // The batch ends, and #1 is still there.
     tell({supervised:true});
     assert.deepEqual([held(batch.plan[0]), source.waits(), batch.stopped], [true, true, undefined]);
+    // The owner can also resume it by hand. What it waited for can be done by then, so CX looks before it ends.
+    tell({supervised:false});
+    batch.plan[0].outside = undefined;
+    await source(true);
+    assert.deepEqual([batch.plan[0].outside.map(item => item.name), held(batch.plan[0]), source.waits()], [['#9'], true, false]);
   });
   await test('the others go on while one waits for an issue outside', async () => {
     const row = (issue, more) => ({issue, dependencies:[], overlaps:[], outcome:'pending', ...more});

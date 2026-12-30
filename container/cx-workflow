@@ -3633,7 +3633,11 @@ async function issueBatch(args, restart) {
     }
     batch.service = process.env.CX_BATCH_SERVICE;
     if (supervised) { batch.supervised = true; delete batch.stopped; }
-    else if (args[0] === '--resume' && !answeredOnly && !restart) { delete batch.supervised; delete batch.stopped; }
+    else if (args[0] === '--resume' && !answeredOnly && !restart && batch.supervised) {
+      // Nobody looks after it any more. What waits for others outside stays, and the batch can end.
+      delete batch.supervised;
+      batch.stopped = true;
+    }
     const relative = path.relative(batch.brief.repository, fs.realpathSync(root()));
     if (!relative || !relative.startsWith('../')) throw Error('Workflow storage must be outside the project');
     const saveBatch = persistBatch;

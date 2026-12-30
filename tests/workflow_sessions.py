@@ -1167,6 +1167,15 @@ class RevisionHostTests(unittest.TestCase):
             host.control(self.registry, 'events', C[:8])
             self.assertEqual(output.getvalue(), '{}\n')
         self.assertEqual(json.loads((root/A/'state.json').read_text()), child)
+        # Right after an answer, only the issue itself says that it goes on. A restart of the queue must not interrupt it.
+        saved = (root/'batches'/C/'state.json').read_text()
+        batch = json.loads(saved)
+        batch['plan'][0]['outcome'] = 'pending'
+        (root/'batches'/C/'state.json').write_text(json.dumps(batch))
+        for status, working in (('ready', True), ('waiting', True), ('blocked', False), ('completed', False)):
+            (root/A/'state.json').write_text(json.dumps(dict(child, status=status)))
+            self.assertEqual((status, host.batch_snapshot(self.root, C)['issues'][0]['working']), (status, working))
+        (root/'batches'/C/'state.json').write_text(saved)
         (root/A/'state.json').write_text(json.dumps(dict(child, active=dict(id=B))))
         interrupted = host.batch_snapshot(self.root, C)
         self.assertEqual(interrupted['nextCommand'], 'cx workflows recover '+A+' --reconciled')
@@ -1203,6 +1212,7 @@ class RevisionHostTests(unittest.TestCase):
         self.assertEqual(why((7, 'pending', dict(commits=[1]))), 'CX checks whether the issues that it depends on are closed')
         self.assertEqual(why((7, 'pending', dict(missing=[8]))), 'CX checks whether the issues that it depends on are closed')
         self.assertEqual((why(outside()), why(outside('#8'), supervised=False)), ('', ''))
+        self.assertEqual(why(outside('#8'), supervised=False, stopped=True), 'waits for #8, which is still open and not part of this queue. This queue is not supervised any more. Hand it over again, so that the issue can start then')
         # An issue whose start failed because of GitHub wants a place as well. Otherwise it would never get one.
         ready = lambda *plan, **values: [row['ready'] for row in (rows(*plan, status='running', **values), host.batch_snapshot(self.root, C))[1]['issues']]
         self.assertEqual(ready((1, 'pending', {}), (2, 'pending', dict(retryAt=5)), (3, 'pending', dict(dependencies=[1])), (4, 'pending', dict(parked=True)), (5, 'running', {}), wait(6, 1), outside('#8'), supervised=True), [True, True, False, False, False, False, False])

@@ -1239,13 +1239,15 @@ def share_places(store, cx, now=None):
                 has = busy + max(0, given - len(running))
             # An older workflow cannot pause, so it keeps a place of its queue until it has ended. What works already goes on.
             older = sum(bool(entry.get('older')) and entry.get('state') in ('working', 'checking', 'waiting') for entry in entries)
+            if older:  # What its queue got for the others comes on top.
+                has = max(busy, older + min(record['places'] if record.get('places') is not None else wanted, wanted))
             going = sum(not entry.get('own') and entry.get('state') in ('working', 'checking', 'waiting') for entry in entries)
             uses.append((record, len(running), busy, wanted, has, older, going))
         taken = sum(use[4] for use in uses)
         for record, running, busy, wanted, has, older, going in uses:
             free = limit - (taken - has)
             gets = min(wanted, max(min(going, free), free - older))
-            taken += max(0, gets - has)
+            taken += max(0, older + gets - has)
             give(store, cx, record, max(0, gets) if record['kind'] == 'workflows' else running + max(0, gets - busy), now)
 
 
@@ -1382,16 +1384,19 @@ def supervise(store, data_home, cx, arguments, policy=None, settings=None, linke
     project = os.path.realpath(args.project)
     if args.across_repositories and not args.share_limit:
         raise Problem('Use --across-repositories together with --share-limit')
+    if args.restart:
+        others = [name for name, value in vars(args).items() if name not in ('items', 'project', 'restart', 'authorize', 'from_session', 'session') and value != parser.get_default(name)]
+        if len(args.items) != 1 or others or extra:
+            raise Problem('Name one queue, and use --restart alone. Change the queue before or after it')
+        try:
+            print(restart(store, cx, store.find(args.items[0]), project, args))
+        finally:
+            ensure(data_home, cx)  # Whatever happened, somebody looks after the queue.
+        return 0
     if args.retry:
         if len(args.items) != 1:
             raise Problem('Name one queue')
         print(retry(store, store.find(args.items[0]), project, args))
-        ensure(data_home, cx)
-        return 0
-    if args.restart:
-        if len(args.items) != 1:
-            raise Problem('Name one queue')
-        print(restart(store, cx, store.find(args.items[0]), project, args))
         ensure(data_home, cx)
         return 0
     if (args.max_active or args.share_limit or args.continue_drafts or args.draft or args.check_for or args.skip_check) and len(args.items) == 1 and re.fullmatch(r'[a-f0-9]{8}[a-f0-9-]*', args.items[0]) and not (args.stop or args.add):
@@ -1425,7 +1430,8 @@ def supervise(store, data_home, cx, arguments, policy=None, settings=None, linke
         if len(args.items) != 1:
             raise Problem('Name one queue')
         identity = store.find(args.items[0])
-        if args.add and check_options(args) and store.read(f'{identity}.json')['kind'] == 'batch' and store.read(f'{identity}.json')['project'] == project:
+        known = store.read(f'{identity}.json')
+        if args.add and check_options(args) and known['kind'] == 'batch' and ('--project' not in arguments or known['project'] == project):
             print(other_checks(store, data_home, cx, identity, args))  # First, so that the new issues start with them. A mistake adds nothing.
         with store.editing(identity, 'cx: the supervisor is just looking at this queue. Waiting for it ...'):
             record = store.read(f'{identity}.json')
@@ -1672,7 +1678,25 @@ def retry(store, identity, project, args):
 
 
 def docker(*arguments):
-    return subprocess.run(['docker', *arguments], stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace', timeout=90)
+    try:
+        return subprocess.run(['docker', *arguments], stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace', timeout=90)
+    except subprocess.TimeoutExpired:
+        raise Problem('Docker did not answer in time. See docker ps') from None
+    except OSError as error:
+        raise Problem(f'Docker cannot be used: {error.strerror}') from None
+
+
+def own_container(run, record):
+    """The container that was made for this batch alone. That of a session also holds a conversation, and maybe other queues."""
+    service = json.loads((batch_folder(run, record) / 'state.json').read_text()).get('service') or ''
+    name, _, instance = service.partition('/')
+    found = docker('inspect', '--format', '{{index .Config.Labels "io.cx.batch.instance"}} {{.Id}}{{range .Config.Env}}{{if eq . "CX_BATCH_FOREGROUND=1"}} own{{end}}{{end}}', name) if re.fullmatch(r'cx-[0-9]+-[0-9]+/[a-f0-9]{32}', service) else None
+    match = found and found.returncode == 0 and re.fullmatch(instance + r' ([a-f0-9]{64})( own)?', found.stdout.strip())
+    if not match:
+        raise Problem('CX cannot find the container of this queue for sure, and has changed nothing')
+    if not match[2]:
+        raise Problem('This queue runs inside a CX session, together with everything else there. Close that session when nothing in it is in progress, and run this command again')
+    return match[1]
 
 
 def restart(store, cx, identity, project, args):
@@ -1690,34 +1714,29 @@ def restart(store, cx, identity, project, args):
             if code:
                 raise Problem(words((errors.strip() or output.strip()).split('\n')[-1].removeprefix('cx: ')))
             batch = json.loads(output)
-            busy = [f'#{item["issue"]}' for item in batch['issues'] if item.get('workflowId') and item['outcome'] in ('running', 'ready', 'initializing', 'waiting')]
+            busy = [f'#{item["issue"]}' for item in batch['issues'] if item.get('workflowId') and (item.get('working') or item['outcome'] in ('running', 'ready', 'initializing', 'waiting'))]
             if batch['alive'] and busy:
                 raise Problem(f'{", ".join(busy)} {"is" if len(busy) == 1 else "are"} in progress. Try it again when nothing is. A restart now would interrupt the work')
             return batch
-        batch = look()
-        if batch['alive']:
-            # Nothing may start between this look and the stop. A batch from before 2.7.2 does not know places, so the wait has an end.
-            request(run, record, dict(places=0))
+        if look()['alive']:
+            container = own_container(run, record)
+            # Nothing may start between the last look and the stop.
+            asked = request(run, record, dict(places=0))
             try:
                 end = time.monotonic() + REPLY / 2
                 while look().get('places') != 0 and time.monotonic() < end:
                     time.sleep(1)
+                # A batch from before 2.7.2 takes the request, but does not know places.
+                if asked.exists():
+                    raise Problem('The queue has not answered yet, and CX has changed nothing. It may be reading a large board. Try it again in a few minutes')
                 time.sleep(REPLY / 10)  # An issue that was just starting is visible then.
-                look()
-            except Problem:
+                if look()['alive'] and docker('stop', '--time', '30', container).returncode:
+                    raise Problem('The container of this queue did not stop. See docker ps')
+            finally:  # Requests are taken in their order, also by the next container.
                 request(run, record, dict(places=record.get('places')))
-                raise
-            service = json.loads((batch_folder(run, record) / 'state.json').read_text()).get('service') or ''
-            name, _, instance = service.partition('/')
-            found = docker('inspect', '--format', '{{index .Config.Labels "io.cx.batch.instance"}} {{.Id}}', name) if re.fullmatch(r'cx-[0-9]+-[0-9]+/[a-f0-9]{32}', service) else None
-            match = found and found.returncode == 0 and re.fullmatch(instance + r' ([a-f0-9]{64})', found.stdout.strip())
-            if not match or docker('stop', '--time', '30', match[1]).returncode:
-                request(run, record, dict(places=record.get('places')))
-                raise Problem('The container of this queue did not stop. See docker ps' if match else 'CX cannot find the container of this queue for sure, and has changed nothing')
-            request(run, record, dict(places=record.get('places')))
         code, output, errors = run('workflows', 'issues', '--resume', identity, '--project', record['project'], '--authorize', '--background', '--supervised', timeout=600)
         if code:
-            raise Problem('The queue has stopped and did not start again: ' + words((errors.strip() or output.strip()).split('\n')[-1]))
+            raise Problem('The queue has stopped and did not start again. The supervisor tries it too. ' + words((errors.strip() or output.strip()).split('\n')[-1]))
         store.event(record, 'restarted', by='session' if args.from_session else 'owner')
         record.setdefault('clocks', {})['next'] = 0
         store.write(f'{identity}.json', record)

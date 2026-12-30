@@ -813,8 +813,10 @@ its checks. It is the way for a session if the worker ran in another container, 
 computer can prove that this container has stopped. It approves nothing.
 
 `supervise QUEUE --restart` starts the container of a queue again, for example after an upgrade. It
-refuses while an issue is in progress. After `--stop`, issues that wait for others outside of the
-queue do not start. The batch ends, and they wait until you hand it over again.
+refuses while an issue is in progress. If the queue runs inside a session, close that session first.
+After `--stop`, issues that wait for others outside of the queue do not start. The batch ends, and
+they wait until you hand it over again. `cx workflows issues --resume` does not start them either, as
+long as the others are open.
 
 After `--`, a session can only use options that restrict or describe the work, such as `--check`,
 `--no-merge` or `--max-rounds`. The project, its folders and the account are fixed.

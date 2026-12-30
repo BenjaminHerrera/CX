@@ -1619,7 +1619,7 @@ class Records(Case):
     def test_one_limit_for_several_queues(self):
         """Whatever happens in between, there are never more issues at once than allowed, and all of them get their turn."""
         import random
-        saved, asked = {}, {}
+        saved, asked, older = {}, {}, 0
         # Kept in memory, because this runs through many thousand steps.
         store = mock.Mock(queues=lambda: saved, read=lambda name: json.loads(json.dumps(saved[name.removesuffix('.json')])), write=lambda name, value: saved.update({name.removesuffix('.json'): value}),
                           editing=lambda identity: contextlib.nullcontext())
@@ -1636,8 +1636,12 @@ class Records(Case):
                     kind = 'workflows' if index == 0 and chance.random() < .6 else 'batch'
                     # What is really going on. The supervisor only sees it at its looks.
                     jobs = [dict(state='working' if kind == 'workflows' and number < limit else 'pending', left=chance.randint(1, 4)) for number in range(chance.randint(1, 4))]
+                    for job in jobs:  # One from an older version has refused to pause, so it goes on, whatever the supervisor says.
+                        job['older'] = job['state'] == 'working' and chance.random() < .5
+                        older += job['older']
+                    seen = lambda job: dict(state=job['state'], ready=job['state'] == 'pending', progress=now, **(dict(own=True, older=True) if job['older'] else {}))
                     queues[identity] = dict(kind=kind, jobs=jobs, places=0 if kind == 'batch' else None)
-                    store.write(f'{identity}.json', dict(id=identity, project='/p', repository=chance.choice(('/p/a', '/p/b')), kind=kind, workflows=[None] * len(jobs), active=True, created=now + index, share='project' if wide else True, max=limit, places=0 if kind == 'batch' else None, settings={}, items={}))
+                    store.write(f'{identity}.json', dict(id=identity, project='/p', repository=chance.choice(('/p/a', '/p/b')), kind=kind, workflows=[None] * len(jobs), active=True, created=now + index, share='project' if wide else True, max=limit, places=0 if kind == 'batch' else None, settings={}, items={str(number): seen(job) for number, job in enumerate(jobs)} if any(job['older'] for job in jobs) else {}))
                 for step in range(4000):
                     now += 5
                     for identity, queue in queues.items():
@@ -1653,11 +1657,11 @@ class Records(Case):
                         if chance.random() < .3:  # A look
                             entries = {}
                             for number, job in enumerate(queue['jobs']):
-                                if queue['kind'] == 'workflows' and record['places'] is not None:
-                                    turn = sum(other['state'] in ('working', 'pending') for other in queue['jobs'][:number]) < record['places']
+                                if queue['kind'] == 'workflows' and record['places'] is not None and not job['older']:
+                                    turn = sum(other['state'] in ('working', 'pending') and not other['older'] for other in queue['jobs'][:number]) < record['places']
                                     if job['state'] in ('working', 'pending') and turn != (job['state'] == 'working'):
                                         job['state'] = 'working' if turn else 'pending'
-                                entries[str(number)] = dict(state=job['state'], ready=job['state'] == 'pending', progress=now)
+                                entries[str(number)] = seen(job)
                             record.update(items=entries, known=dict(places=queue['places']))
                             store.write(f'{identity}.json', record)
                             supervisor.share_places(store, 'cx', now)
@@ -1673,6 +1677,7 @@ class Records(Case):
                 else:
                     self.fail(f'seed {seed}: not everything had its turn')
                 saved.clear()
+        self.assertGreater(older, 5)  # It really happened.
 
     def test_who_shares_a_limit(self):
         put = lambda number, repository, share, project='/p', **more: self.store.write(f'{number:08d}-1111-4111-8111-111111111111.json', dict(dict(id=str(number), project=project, repository=repository, share=share, active=True, kind='batch', max=1), **more))
@@ -1742,6 +1747,14 @@ class Records(Case):
             return self.store.read(f'{name}.json')['places']
         waits = dict(state='pending')
         self.assertEqual([places(working, old, waits), places(dict(state='done'), old, waits), places(dict(state='done'), dict(old, state='done'), waits), places(old, waits, waits, limit=2), places(old, waits, limit=2), places(old, waits, waits, limit=5), places(working, working, old, waits, limit=2)], [1, 0, 1, 1, 1, 2, 2])
+        # Another queue does not get the place that comes on top of the older one.
+        other = '22222222-2222-4222-8222-222222222222'
+        self.store.write(f'{other}.json', dict(id=other, project='/p', repository='/p', kind='batch', active=True, max=2, share=True, created=2, settings={}, places=0, known=dict(places=0), items={'1': dict(state='pending', ready=True)}))
+        self.store.write(f'{name}.json', dict(self.store.read(f'{name}.json'), max=2, share=True, places=None, workflows=[1, 1], items={'1': old, '2': waits}))
+        with mock.patch.object(supervisor, 'request'), mock.patch.object(supervisor, 'runner'):
+            for now in (100, 200):
+                supervisor.share_places(self.store, 'cx', now)
+        self.assertEqual([self.store.read(f'{key}.json')['places'] for key in (name, other)], [1, 0])
 
     def test_places_are_not_shared_without_the_wish(self):
         base = dict(project='/p', repository='/p/a', active=True, settings={}, items={'1': dict(state='pending', ready=True)}, workflows=[], policy={}, incidents=[])
@@ -1794,8 +1807,9 @@ class Records(Case):
         def cx(*arguments):
             asked.clear(); calls.clear()
             with mock.patch.object(supervisor, 'runner', return_value=run), mock.patch.object(supervisor, 'ensure'), mock.patch.object(supervisor, 'REPLY', .3), contextlib.redirect_stdout(io.StringIO()) as output:
-                supervisor.main(['supervise', str(self.data), 'cx', BATCH[:8], '--project', project, *arguments])
+                supervisor.main(['supervise', str(self.data), 'cx', BATCH[:8], *(['--project', project] if '--project' not in arguments and anywhere is None else []), *arguments])
             return output.getvalue().strip()
+        anywhere = None
         asked = []
         self.assertEqual(cx('--skip-check', '81=needs', '--check-for=9:unit=a = b', '--from-session'), 'The checks are changed. #81 uses them from now on, and goes on. #9 uses them at its start.')
         self.assertEqual(asked[0]['checks'], ['--check-for=9:unit=a = b', '--skip-check=81=needs'])
@@ -1840,6 +1854,17 @@ class Records(Case):
             with self.assertRaisesRegex(supervisor.Problem, 'Not changed'):  # Then nothing is added.
                 cx('--add', '82', '--skip-check', '82=x')
             self.assertEqual(sent, [dict(checks=['--skip-check=82=x'])])
+            # New issues can be added from any folder, so their checks go along from there too.
+            sent.clear()
+            anywhere, answers = True, {'82': dict(ok=True, when='at its start')}
+            self.assertNotEqual(os.path.realpath('.'), project)
+            cx('--add', '82', '--check-for', '82:unit=x')
+            self.assertEqual(sent, [dict(checks=['--check-for=82:unit=x']), dict(issues=[82])])
+            sent.clear()
+            with self.assertRaisesRegex(supervisor.Problem, 'another project'):
+                cx('--add', '82', '--check-for', '82:unit=x', '--project', str(self.data / 'other'))
+            self.assertEqual(sent, [])
+            anywhere = None
         run = given
         [file.unlink() for file in folder.iterdir()]
         self.store.write(f'{BATCH}.json', dict(self.store.read(f'{BATCH}.json'), kind='workflows', workflows=['x']))
@@ -1857,43 +1882,73 @@ class Records(Case):
         project, instance, container = os.path.realpath(self.data), 'a' * 32, 'c' * 64
         (folder / 'state.json').write_text(json.dumps(dict(service='cx-12-34/' + instance)))
         put = lambda **values: self.store.write(f'{BATCH}.json', dict(dict(id=BATCH, kind='batch', project=project, repository=project, active=True, settings={}, items={}, incidents=[], places=1), **values))
-        calls, answers, label = [], [], instance
+        calls, answers, taken, label, own, takes, stops = [], [], [], instance, ' own', True, True
+        requests = lambda: sorted(folder.glob('add-*'), key=lambda file: file.stat().st_mtime_ns)
 
         def run(*arguments, given=None, timeout=None):
             if arguments[0] == 'env':
                 return 0, f'Path: {os.path.realpath(self.data)}/env\n', ''
             if '--batch' in arguments:
+                for file in requests() if takes else ():
+                    taken.append(json.loads(file.read_text())['places'])
+                    file.unlink()
                 outcome, places = answers.pop(0) if len(answers) > 1 else answers[0]
-                return 0, json.dumps(dict(alive=outcome != 'ended', places=places, issues=[dict(issue=7, workflowId='x', outcome=outcome), dict(issue=8, workflowId=None, outcome='pending')])), ''
+                return 0, json.dumps(dict(alive=outcome != 'ended', places=places, issues=[dict(issue=7, workflowId='x', outcome=outcome.removesuffix('+'), working=outcome.endswith('+')), dict(issue=8, workflowId=None, outcome='pending')])), ''
             calls.append(arguments[1:3])
             return 0, '{}', ''
 
         def docker(*arguments):
             calls.append((arguments[0], arguments[-1]))
-            return mock.Mock(returncode=0, stdout=f'{label} {container}\n')
+            if arguments[0] == 'stop' and not stops:
+                raise supervisor.Problem('Docker did not answer in time')
+            return mock.Mock(returncode=0, stdout=f'{label} {container}{own}\n')
 
         def cx(*arguments):
             calls.clear()
+            taken.clear()
             [file.unlink() for file in folder.glob('add-*')]
-            with mock.patch.object(supervisor, 'runner', return_value=run), mock.patch.object(supervisor, 'ensure'), mock.patch.object(supervisor, 'docker', docker), mock.patch.object(supervisor, 'REPLY', .4), mock.patch.object(supervisor.time, 'sleep'), contextlib.redirect_stdout(io.StringIO()) as output:
-                supervisor.main(['supervise', str(self.data), 'cx', BATCH[:8], '--restart', '--project', project, *arguments])
+            with mock.patch.object(supervisor, 'runner', return_value=run), mock.patch.object(supervisor, 'ensure') as ensure, mock.patch.object(supervisor, 'docker', docker), mock.patch.object(supervisor, 'REPLY', .04), mock.patch.object(supervisor.time, 'sleep'), contextlib.redirect_stdout(io.StringIO()) as output:
+                try:
+                    supervisor.main(['supervise', str(self.data), 'cx', BATCH[:8], '--restart', '--project', project, *arguments])
+                finally:
+                    self.assertEqual(ensure.call_count, 0 if arguments else 1)  # Somebody looks after the queue, also after a failure.
             return output.getvalue().strip()
-        asked = lambda: [json.loads(file.read_text())['places'] for file in sorted(folder.glob('add-*'), key=lambda file: file.stat().st_mtime_ns)]
+        asked = lambda: [*taken, *(json.loads(file.read_text())['places'] for file in requests())]
         put()
         answers[:] = [('blocked', 1), ('blocked', 0)]
         self.assertIn('with the CX version that is installed now', cx())
         self.assertEqual((calls, asked()), ([('inspect', 'cx-12-34'), ('stop', container), ('issues', '--resume')], [0, 1]))  # Nothing starts meanwhile, and afterwards everything is as before.
         self.assertEqual(self.store.read(f'{BATCH}.json')['sequence'], 1)
-        for busy in ([('running', 1)], [('waiting', 1)], [('blocked', 1), ('blocked', 0), ('running', 0)]):  # Also one that starts at the last moment
+        # Also one that starts at the last moment, and an answered one that the batch has not saved yet
+        for busy in ([('running', 1)], [('waiting', 1)], [('pending+', 1)], [('blocked', 1), ('blocked', 0), ('running', 0)], [('blocked', 1), ('blocked', 0), ('pending+', 0)]):
             answers[:] = busy
             with self.assertRaisesRegex(supervisor.Problem, '#7 is in progress'):
                 cx()
-            self.assertEqual((calls, asked()), ([], [0, 1] if len(busy) > 1 else []))
-        answers[:] = [('blocked', 0)]
-        label = 'b' * 32  # Another container has the name now.
-        with self.assertRaisesRegex(supervisor.Problem, 'cannot find the container of this queue for sure'):
+            self.assertEqual((calls, asked()), (([('inspect', 'cx-12-34')], [0, 1]) if len(busy) > 1 else ([], [])))
+        # A container of a session holds more than this queue, and another container can have the name now.
+        for label, own, reason in ((instance, '', 'runs inside a CX session'), ('b' * 32, ' own', 'cannot find the container of this queue for sure')):
+            answers[:] = [('blocked', 1)]
+            with self.assertRaisesRegex(supervisor.Problem, reason):
+                cx()
+            self.assertEqual((calls, asked()), ([('inspect', 'cx-12-34')], []))
+        label = instance
+        takes = False  # It does something else for a long time. Something may have started that it has not saved.
+        with self.assertRaisesRegex(supervisor.Problem, 'has not answered yet'):
             cx()
         self.assertEqual((calls, asked()), ([('inspect', 'cx-12-34')], [0, 1]))
+        takes = True  # A batch from before 2.7.2 takes the request and does not know places.
+        answers[:] = [('blocked', None)]
+        cx()
+        self.assertEqual((calls[1:], asked()), ([('stop', container), ('issues', '--resume')], [0, 1]))
+        stops, answers[:] = False, [('blocked', 0)]
+        with self.assertRaisesRegex(supervisor.Problem, 'did not answer in time'):
+            cx()
+        self.assertEqual((calls[1:], asked()), ([('stop', container)], [0, 1]))  # The number of places is back in any case.
+        stops = True
+        for more in (('--max-active', '1'), ('--share-limit',), ('--check-for', '7:unit=x'), ('--add', '9'), ('--stop',), ('--retry', '7'), ('--', '--no-merge')):
+            with self.assertRaisesRegex(supervisor.Problem, 'use --restart alone'):
+                cx(*more)
+            self.assertEqual((calls, asked()), ([], []))
         answers[:] = [('ended', None)]
         cx()
         self.assertEqual((calls, asked()), ([('issues', '--resume')], []))

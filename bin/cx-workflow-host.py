@@ -1435,8 +1435,8 @@ def batch_snapshot(store, identity, isolated=None):
                             if None not in (counts['input'], counts['output']) else None)
         if outcome == 'pending' and item.get('parked') is True:
             reason = 'its card is in a column that CX leaves alone'
-        elif outcome == 'pending' and (batch.get('supervised') is True or item.get('recheck')) and not child and (item.get('outside') or item.get('outside') is None and (item.get('missing') or item.get('elsewhere') or item.get('commits') or item.get('recheck'))):
-            reason = outside_reason(item.get('outside'))
+        elif outcome == 'pending' and (batch.get('supervised') is True or batch.get('stopped') is True or item.get('recheck')) and not child and (item.get('outside') or item.get('outside') is None and (item.get('missing') or item.get('elsewhere') or item.get('commits') or item.get('recheck'))):
+            reason = outside_reason(item.get('outside')) + ('. This queue is not supervised any more. Hand it over again, so that the issue can start then' if batch.get('stopped') is True else '')
         elif outcome == 'pending' and item.get('retryAt'):
             reason = 'GitHub did not answer when it started. CX tries again'
         elif outcome == 'pending' and item.get('outcome') == 'skipped':
@@ -1453,7 +1453,9 @@ def batch_snapshot(store, identity, isolated=None):
                 files = [name for name in item.get('overlapFiles') or [] if isinstance(name, str)]
                 if same and files:
                     reason += ', because ' + ('it names' if len(waits) == 1 else 'they name') + ' the same file' + ('s' if len(files) > 1 else '') + ': ' + ', '.join(files[:3])
-        rows.append(dict(ready=outcome == 'pending' and (not reason or bool(item.get('retryAt'))), retried=item.get('retried') if type(item.get('retried')) is int else 0, parked=outcome == 'pending' and item.get('parked') is True, mergeSha=sha, question=question, issue=number, workflowId=child, outcome=outcome, summary=summary,
+        # Also right after an answer, when the batch has not saved yet that it goes on
+        working = bool(summary) and summary['state'] in ('ready', 'running', 'waiting', 'initializing')
+        rows.append(dict(working=working, ready=outcome == 'pending' and (not reason or bool(item.get('retryAt'))), retried=item.get('retried') if type(item.get('retried')) is int else 0, parked=outcome == 'pending' and item.get('parked') is True, mergeSha=sha, question=question, issue=number, workflowId=child, outcome=outcome, summary=summary,
                          reason=display_text(reason, 240), **counts))
     snapshot = dict(id=identity, status=display_text(batch['status'], 32), saved=display_text(batch['status'], 32), alive=scheduler_alive(store, identity),
                     issues=rows, totals=totals(rows), cli=(batch.get('identity') or {}).get('platform'), account=(batch.get('identity') or {}).get('account'))
