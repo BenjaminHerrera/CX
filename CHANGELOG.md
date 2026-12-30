@@ -2,6 +2,72 @@
 
 # 📜 Changelog
 
+<a id="unreleased"></a>
+
+## 🔄 Unreleased
+
+An unattended queue keeps going. Until now, many situations stopped it although nothing was
+wrong with the work, and Codex met them most often. Queues that already stand still because of them go on after
+the upgrade.
+
+### ✨ New
+
+- **CX repeats what fails for a moment.** Reviews, checks and requests to GitHub are tried again
+  with growing pauses, before an issue stops. See
+  [Repeated steps](docs/WORKFLOWS-REFERENCE.md#repeated-steps). `retries = 0` turns this off.
+- **The supervisor keeps trying.** It recovers an interrupted issue and starts a batch up to eight
+  times with growing pauses, instead of once, and tells you after the third try. If you sign in
+  again within two days after a login has expired, the work goes on by itself.
+- **Merge or close a pull request on GitHub yourself.** CX notices it and goes on from there.
+- **More time for slow tests:** `--owner '{"checkSeconds":7200}'`. `actionSeconds` and `retries`
+  work in the same way, also in `.cx/workflow.toml`.
+
+### 🔄 Changed
+
+- **An issue is only merged if the last review confirms that it is complete.** Otherwise CX asks
+  first, and issues that depend on it wait. Only you can accept that something is missing, not an
+  assistant that decides questions for you.
+- A worker has 60 minutes for one turn and a review 30, instead of 15 and 10.
+- You can change `AGENTS.md` and `CLAUDE.md` while issues are in progress. The next step uses the
+  new version.
+- In a supervised batch, an issue does not pause after 12 hours any more.
+- A tiny change skips the last review only if the first one calls the whole issue complete.
+- Files that you change in a worktree without a commit go to a worker, who checks and commits them.
+- With a merge queue, CX asks you to add the pull request to it, and goes on after the merge.
+
+### 🐛 Fixed
+
+- **Codex:** a lost connection threw away the finished turn, although Codex had connected again.
+- **Codex:** no capacity at the provider stopped the issue without a reason. A moment of too many
+  requests counted as the usage limit of the account.
+- An issue whose merge was not confirmed as complete stopped again and again after the merge.
+- An answer with a sentence around it, a long finding, or a password-like word in a review stopped
+  the issue. In the first step, the issue even failed for good.
+- Files that a test suite or a reviewer leaves, a changed lock file, and logs of more than 256 KiB
+  stopped the whole queue. A check that takes too long now goes back to the worker, and then to you.
+- In repositories that delete branches after a merge, every issue stopped after its merge.
+- After an interruption, the finished commits of a worker could end in the question *No
+  implementation to publish*, again and again after each answer. Now they get fresh checks and a review.
+- A queue could lose its GitHub login: if a session that was opened through Discord started it, or if it
+  was continued from a shell or a bot without `CX_GH_TOKEN_FILE`. CX took that for an outage or a
+  limit of GitHub. A queue now keeps its login. If it has none, CX says so at the hand-over and in
+  Discord, and `cx workflows supervise QUEUE --restart` gives it one.
+- An outage of GitHub was still shown after GitHub had answered again, if the issue was interrupted in between.
+- If the project board failed right before the end of a queue, its cards kept an old state for half an hour.
+- A browser that is missing in the container used up the correction rounds. CX now asks you the
+  second time. Tests also see where Playwright, Puppeteer and Cypress have their browsers.
+- If GitHub limits the requests, CX waits until the time that GitHub names. If `gh` has no answer,
+  CX gives its reason.
+- If CX was stopped between a merge and the closing of its issue, the issue stayed open for ever,
+  although the batch called it merged.
+- A lost answer of GitHub could not be solved with any command. CX now finds out whether the
+  request arrived.
+- A commit such as `Fix #42: ...` stopped the issue right before its merge.
+- A recovery that was stopped blocked every later one, and so did programs that have nothing to do
+  with the issue. An issue that was stopped while Git prepared its checkout could not go on.
+- After a restart of the computer, a CX session starts the supervisor again. Until now, only the
+  Discord bot did.
+
 <a id="273"></a>
 
 ## 🔄 2.7.3 — 2026-12-30

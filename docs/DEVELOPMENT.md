@@ -348,7 +348,14 @@ policy stays selected; a denied tool may be omitted from native tool definitions
 No permission bypass or permission-allow hook is added. These analysis fixtures
 do not establish ordinary native write/commit permissions or subscription tiers.
 
-Run `node tests/workflow.cjs`, `node tests/workflow-github.cjs` and `node tests/watch.cjs`. Use `CX_NATIVE_WORKFLOW=1 node tests/workflow-native.cjs` for real Codex and Claude loopback event-to-action checks. Set `CX_TEST_TMP` to an executable temporary directory if `/tmp` is mounted noexec. No subscription login or dependency installation is involved. See [CX-25 evidence and open gates](CX25-VALIDATION.md).
+`node tests/workflow-queue.mjs` runs one unattended queue in which nearly every issue meets a
+problem: lost connections, answers that CX cannot read, files left by reviews and checks,
+refused and lost GitHub requests, a dead worker, and a person who merges or closes a pull
+request. The scheduler, the workflows, Git and the worktrees are real. GitHub, Codex and the
+clock are simulated by `tests/fixtures/queue`. If a queue stops for a new reason, add it there
+first. `CX_QUEUE_TEST_KEEP=1` keeps its folder. It needs `curl`.
+
+Run `node tests/workflow.cjs`, `node tests/workflow-github.cjs` and `node tests/watch.cjs`. `node tests/workflow.cjs WORDS` runs only the tests whose name contains the words. Use `CX_NATIVE_WORKFLOW=1 node tests/workflow-native.cjs` for real Codex and Claude loopback event-to-action checks. Set `CX_TEST_TMP` to an executable temporary directory if `/tmp` is mounted noexec. No subscription login or dependency installation is involved. See [CX-25 evidence and open gates](CX25-VALIDATION.md).
 
 `node tests/workflow-sessions-integration.cjs` retains its 27 integration checks
 and then runs three joint watcher/consumer interruption checks. The latter also

@@ -141,6 +141,23 @@ check('workflow launcher finds a repository anywhere below the shared folders',(
   assert.ok(mounts(last()).includes('type=bind,src='+libs+',dst=/workspace/cx-external/my_libs'));
   ok(['--cx-batch-control',space,'codex','alpha',batchId,'stopped','recover','x']);
   assert.ok(mounts(last()).includes('type=bind,src='+libs+',dst=/workspace/cx-external/my_libs'));
+  // The same for the login of a supervised queue: a shell or a bot without CX_GH_TOKEN_FILE must not start it without one.
+  const login=path.join(temp,'saved token'),record=path.join(data,'supervisor',batchId+'.json'),token='type=bind,src='+login+',dst=/cx-github-token,readonly';
+  fs.mkdirSync(path.dirname(record),{recursive:true,mode:0o700});fs.writeFileSync(login,'fixture_token\n',{mode:0o600});
+  fs.writeFileSync(record,JSON.stringify({id:batchId,settings:{CX_GH_TOKEN_FILE:login}}),{mode:0o600});
+  for(const command of [['workflows','issues','--resume',batchId,'--project',space,'--authorize'],['--cx-batch-control',space,'codex','alpha',batchId,'stopped','recover','x']]){
+    ok(command);assert.ok(last().includes(token),command[0]);
+  }
+  // Every batch keeps the last login that somebody gave it, also without a supervisor. After an answer in Discord, the one of the bot does not count.
+  const newer=path.join(temp,'newer token'),kept=path.join(data,'workflow-logins',batchId),mounted=file=>'type=bind,src='+file+',dst=/cx-github-token,readonly';
+  fs.writeFileSync(newer,'fixture_token\n',{mode:0o600});fs.mkdirSync(path.dirname(kept),{recursive:true,mode:0o700});fs.writeFileSync(kept,newer+'\n',{mode:0o600});
+  ok(['workflows','issues','--resume',batchId,'--project',space,'--authorize']);assert.ok(last().includes(mounted(newer)));
+  ok(['workflows','issues','--resume',batchId,'--project',space,'--authorize'],{CX_GH_TOKEN_FILE:login});assert.ok(last().includes(mounted(login)));
+  ok(['workflows','issues','--resume',batchId,'--project',space,'--authorize','--answered'],{CX_GH_TOKEN_FILE:login});assert.ok(last().includes(mounted(newer)));
+  fs.rmSync(path.dirname(kept),{recursive:true});
+  fs.rmSync(login);ok(['workflows','issues','--resume',batchId,'--project',space,'--authorize']);
+  assert.ok(!last().some(item=>item.includes('/cx-github-token')));  // Its message then says what is missing.
+  fs.rmSync(path.dirname(record),{recursive:true});
   fs.rmSync(path.join(data,'workflow-folders'),{recursive:true});fs.rmSync(state,{recursive:true});
   // An assistant that only looks gets the folders without a way to change them. An ordinary session does not get them.
   const session=['--agent','codex','--account','alpha',space,'exec','x'];
