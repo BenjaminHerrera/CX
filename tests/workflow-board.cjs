@@ -98,7 +98,7 @@ async function main() {
       return items.map(item => ({issue:item.invocation.issue, workflowId:null, outcome:'pending', stopAt:'merge', dependencies:[], overlaps:[]}));
     };
     const source = batchSource(batch, dir, {outage, saveBatch:() => saves++, wake:() => woken++, note:(kind, data) => notes.push([kind, data]),
-      backend:{postDispatchPlan:async (_, issue) => { if (post.fail) post.fail(issue); posted.push(issue); }}, execute:hub.execute, now:() => clock.now});
+      backend:{list:async () => [], api:async url => { throw Object.assign(Error('No answer'), {temporary:true}); }, postDispatchPlan:async (_, issue) => { if (post.fail) post.fail(issue); posted.push(issue); }}, execute:hub.execute, now:() => clock.now});
     return {dir, hub, batch, posted, notes, source, clock, post, later:minutes => { clock.now += minutes * 60000; }, count:() => ({woken, saves})};
   };
   await test('new cards join a running batch once, and an unsuitable one does not stop the others', async () => {
@@ -499,7 +499,7 @@ async function main() {
     const {batch, dir, source, later} = setup({1:['Todo'], 2:['Todo'], 3:['Todo']});
     batch.shared = ['--check=needs=x', '--check=unit=y', '--check-for=3:unit=z', '--authorize'];
     const ask = async (...checks) => { const reply = randomUUID(); fs.writeFileSync(path.join(dir, `add-${randomUUID()}.json`), JSON.stringify({checks, reply})); await source(true); return JSON.parse(fs.readFileSync(path.join(dir, `reply-${reply}.json`))); };
-    assert.deepEqual(await ask('--skip-check=1=needs', '--check-for=1:unit=a=b'), {1:{ok:true, when:'at its start'}});
+    assert.deepEqual(await ask('--skip-check=1=needs', '--check-for=1:unit=a=b'), {1:{ok:true, when:'at its start, if it has a check with this name then'}});
     const of = issue => real.parse([String(issue), ...batch.shared]);
     assert.deepEqual([of(1).maybeSkip, of(1).flags.checks.map(check => check.name + ':' + check.argv[2])], [['needs'], ['needs:x','unit:a=b']]);
     assert.deepEqual([of(2).maybeSkip, of(2).flags.checks.length, of(3).flags.checks.at(-1).argv[2]], [undefined, 2, 'z']);  // The others keep theirs.
@@ -532,7 +532,10 @@ async function main() {
     await ask('--skip-check=1=own');
     const input = {repository:'o/r', issue:1, title:'T', baseBranch:'main', base:'a'.repeat(40), platform:'codex'};
     assert.deepEqual(resolvePreset({...input, flags:of(1).flags, maybeSkip:of(1).maybeSkip}).checks.map(check => check.name), ['unit','needs','diff']);
-    assert.match((await ask('--skip-check=2=nedes'))[2].error, /^This queue has no check with the name nedes\. It has: needs, unit/);
+    batch.plan.find(row => row.issue === 2).checkNames = ['toml','unit','diff'];  // As CX has read them, wherever they come from
+    assert.match((await ask('--skip-check=2=nedes'))[2].error, /^It has no check with the name nedes\. It has: toml, unit, diff$/);
+    assert.deepEqual((await ask('--skip-check=2=toml', '--check-for=2:more=x'))[2], {ok:true, when:'at its start'});
+    assert.deepEqual(batch.plan.find(row => row.issue === 2).checkNames, ['unit','diff','more']);
     assert.match((await ask('--skip-check=2=diff'))[2].error, /CX always runs the check diff/);
     // While an issue starts, it has read its checks already. The correction follows afterwards.
     const second = batch.plan.find(row => row.issue === 2);
@@ -540,6 +543,25 @@ async function main() {
     await ask('--skip-check=2=unit');
     assert.deepEqual(second.lateChecks, [{set:[], skip:['unit']}]);
     delete second.starting;
+    // The new command of a check can need other work. CX reads the issue again and waits for that.
+    const sha = 'd'.repeat(40), before2 = preset.discoverIssue;
+    Object.assign(second, {dependencies:[], commits:undefined, checkDependencies:undefined, outcome:'pending'});
+    batch.supervised = true;
+    const read = commits => { preset.discoverIssue = async ([number]) => ({invocation:{issue:+number}, context:{commits}, plan:{checks:[{name:'needs'},{name:'diff'}]}}); };
+    read([{sha, check:'needs', pull:80, base:'main', issue:3}]);
+    await ask('--check-for=2:needs=git merge-base --is-ancestor ' + sha + ' HEAD');
+    assert.deepEqual([second.recheck, waitsOutside(batch)(second), second.dependencies, second.checkDependencies, second.commits], [undefined, false, [3], {3:['needs']}, []]);
+    Object.assign(second, {dependencies:[]});
+    read([{sha, check:'needs', pull:90, base:'main', issue:35}]);
+    await ask('--check-for=2:needs=git merge-base --is-ancestor ' + sha + ' HEAD || false');
+    assert.deepEqual([second.commits.map(item => item.pull), waitsOutside(batch)(second)], [[90], true]);
+    preset.discoverIssue = async () => { throw Error('#2 and #35 wait for each other'); };
+    await ask('--check-for=2:needs=git merge-base --is-ancestor ' + sha + ' HEAD');
+    assert.deepEqual([second.outcome, second.error, second.recheck], ['failed', '#2 and #35 wait for each other', undefined]);
+    preset.discoverIssue = before2;
+    await ask('--skip-check=2=needs');
+    assert.deepEqual([second.outcome, waitsOutside(batch)(second)], ['pending', false]);
+    delete batch.supervised;
     // Nothing else can get in this way.
     const before = JSON.stringify(batch.shared);
     for (const option of ['--check=x=y', '--check-for=x', '--owner={}', '--skip-check=1=']) assert.ok((await ask(option)).error, option);

@@ -999,6 +999,7 @@ class Queue:
         count = lambda state: sum(item['state'] == state for item in items)
         parts = [f'{count(state)} {label}' for state, label in (('done', 'done'), ('failed', 'failed'), ('cancelled', 'cancelled'), ('skipped', 'left out'), ('parked', 'parked on the board')) if count(state)]
         left = [self.left_out(item, items) if item['state'] == 'skipped' else f'{self.name(item)}: {item["reason"] or item["entry"]["reason"] or item["state"]}' for item in items if item['state'] not in ('done', 'parked')]
+        left += [f'{self.name(item)}: {item["reason"]}' for item in items if item['state'] == 'done' and (item['reason'] or '').startswith('Other checks came too late')]
         # Without a board, nobody looks at them again.
         left += [] if board else [f'#{number} was not taken: {reason}' for number, reason in (self.record.get('refused') or {}).items()]
         # Something else than the last time is news, also if nobody saw the queue run in between.
@@ -1242,9 +1243,8 @@ def share_places(store, cx, now=None):
             uses.append((record, len(running), busy, wanted, has, older, going))
         taken = sum(use[4] for use in uses)
         for record, running, busy, wanted, has, older, going in uses:
-            gets = min(wanted, limit - (taken - has))
-            if older:
-                gets = min(gets, max(going, gets - older))
+            free = limit - (taken - has)
+            gets = min(wanted, max(min(going, free), free - older))
             taken += max(0, gets - has)
             give(store, cx, record, max(0, gets) if record['kind'] == 'workflows' else running + max(0, gets - busy), now)
 
@@ -1402,8 +1402,7 @@ def supervise(store, data_home, cx, arguments, policy=None, settings=None, linke
                 if record['kind'] != 'batch' and drafts(args):
                     raise Problem('This queue has single workflows only. Add the issues with --add NN,NN and --continue-drafts')
                 change_limit(store, cx, record, args)
-                if args.check_for or args.skip_check:
-                    store.event(record, 'checks', options=check_options(args), by='session' if args.from_session else 'owner')
+                check_options(args)
                 if drafts(args):
                     request(runner(cx, record.get('settings')), record, dict(drafts=drafts(args)))
                     print(f'The queue {identity[:8]} looks again at the issues that have a pull request already, within a minute.')
@@ -1419,6 +1418,8 @@ def supervise(store, data_home, cx, arguments, policy=None, settings=None, linke
         if len(args.items) != 1:
             raise Problem('Name one queue')
         identity = store.find(args.items[0])
+        if args.add and check_options(args) and store.read(f'{identity}.json')['kind'] == 'batch' and store.read(f'{identity}.json')['project'] == project:
+            print(other_checks(store, data_home, cx, identity, args))  # First, so that the new issues start with them. A mistake adds nothing.
         with store.editing(identity, 'cx: the supervisor is just looking at this queue. Waiting for it ...'):
             record = store.read(f'{identity}.json')
             if '--project' in arguments and record['project'] != project:
@@ -1435,7 +1436,7 @@ def supervise(store, data_home, cx, arguments, policy=None, settings=None, linke
                         print(f'CX could not continue the workflow {entry["workflow"]}, which waited for its turn. Run: cx workflows resume {entry["workflow"]}')
             elif record['kind'] == 'batch':
                 change_limit(store, cx, record, args)
-                print(add_issues(store, cx, record, args.add, drafts(args), check_options(args)))
+                print(add_issues(store, cx, record, args.add, drafts(args)))
             store.write(f'{identity}.json', record)
         if args.add and record['kind'] != 'batch':
             return add_after(store, data_home, cx, record, args, extra)
@@ -1698,12 +1699,13 @@ def agree(store, cx, identity):
     record = store.read(f'{identity}.json')
     if not record.get('share'):
         return
-    for other in sharing(store, record):
-        if other['id'] != identity and (other.get('max') != record['max'] or record['share'] == 'project' != other['share']):
+    members = sharing(store, record)
+    share = 'project' if any(other['share'] == 'project' for other in [record, *members]) else True
+    for other in members if record['share'] == share else [record, *(other for other in members if other['id'] != identity)]:
+        if other.get('max') != record['max'] or other['share'] != share:
             with store.editing(other['id'], 'cx: the supervisor is just looking at this queue. Waiting for it ...'):
                 other = store.read(f'{other["id"]}.json')
-                if record['share'] == 'project':
-                    other['share'] = 'project'
+                other['share'] = share
                 set_limit(store, cx, other, record['max'])
                 store.write(f'{other["id"]}.json', other)
 
@@ -1712,10 +1714,12 @@ def add_after(store, data_home, cx, record, args, extra):
     """Issues for a queue of single workflows. They get a queue of their own that starts after these and shares their limit."""
     known = next((other for other in store.queues().values() if other and other.get('active') and other.get('linked') == record['id']), None)
     if known:
+        if check_options(args):
+            print(other_checks(store, data_home, cx, known['id'], args))
         with store.editing(known['id'], 'cx: the supervisor is just looking at this queue. Waiting for it ...'):
             known = store.read(f'{known["id"]}.json')
             change_limit(store, cx, known, args)
-            print(add_issues(store, cx, known, args.add, drafts(args), check_options(args)))
+            print(add_issues(store, cx, known, args.add, drafts(args)))
             store.write(f'{known["id"]}.json', known)
         agree(store, cx, known['id'])
         ensure(data_home, cx)
@@ -1766,9 +1770,13 @@ def check_options(args):
 
 def other_checks(store, data_home, cx, identity, args):
     """Correct the checks of single issues in a queue that runs. The batch applies it and says what happened."""
-    record, reply = store.read(f'{identity}.json'), str(uuid.uuid4())
+    options, reply = check_options(args), str(uuid.uuid4())
+    with store.editing(identity, 'cx: the supervisor is just looking at this queue. Waiting for it ...'):
+        record = store.read(f'{identity}.json')
+        store.event(record, 'checks', options=options, by='session' if args.from_session else 'owner')
+        store.write(f'{identity}.json', record)
     run = runner(cx, record.get('settings'))
-    asked = request(run, record, dict(checks=check_options(args), reply=reply))
+    asked = request(run, record, dict(checks=options, reply=reply))
     code, output, errors = run('workflows', 'list', record['project'], '--batch', identity, '--json')
     if code == 0 and not json.loads(output)['alive']:
         code, output, errors = run('workflows', 'issues', '--resume', identity, '--project', record['project'], '--authorize', '--background', '--supervised', timeout=600)
@@ -1800,7 +1808,7 @@ def drafts(args):
     return ['--continue-drafts'] * args.continue_drafts + ['--draft=' + pair for pair in pairs]
 
 
-def add_issues(store, cx, record, value, drafts=(), checks=()):
+def add_issues(store, cx, record, value, drafts=()):
     """Hand new issues to the batch. A running one takes them within seconds, and an ended one is started for them."""
     issues = issue_numbers(value)
     run = runner(cx, record.get('settings'))
@@ -1816,7 +1824,7 @@ def add_issues(store, cx, record, value, drafts=(), checks=()):
     had = ', '.join(f'#{number}' for number in issues if number in known)
     if not fresh:
         raise Problem(f'The queue has {had} already')
-    request(run, record, dict(issues=fresh, **(dict(drafts=list(drafts)) if drafts else {}), **(dict(checks=list(checks)) if checks else {})))
+    request(run, record, dict(issues=fresh, **(dict(drafts=list(drafts)) if drafts else {})))
     store.event(record, 'added', by='owner', issues=fresh)
     record.update(active=True)
     record.setdefault('clocks', {})['next'] = 0

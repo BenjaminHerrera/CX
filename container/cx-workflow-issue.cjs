@@ -833,6 +833,17 @@ function dependenciesOf({title = '', body = '', blockers = [], elsewhere = []}, 
   return {own:[...own], others:[...others].slice(0,20)};
 }
 
+// What the checks of an issue need: `deps` gets the issues of this queue that bring it. `forChecks` says which of them
+// only a check asks for, so that they can go with it. The rest waits for a merge outside of the queue.
+function placeCommits(needed = [], issues, deps) {
+  const forChecks = {};
+  for (const {issue, check} of needed) if (issues.has(issue) && (forChecks[issue] || !deps.includes(issue))) {
+    if (!deps.includes(issue)) deps.push(issue);
+    (forChecks[issue] ||= []).push(check);
+  }
+  return {forChecks, commits:needed.filter(item => !issues.has(item.issue))};
+}
+
 function dispatchPlan(items, ignoreOverlap = false, exclusive = [], existing = [], refuse) {
   const {base, main = base, invocation: {project}, plan: {github: {repository}}} = items[0];
   const scan = run(project, ['git', 'ls-tree', '-r', '--name-only', main]);
@@ -850,12 +861,7 @@ function dispatchPlan(items, ignoreOverlap = false, exclusive = [], existing = [
     const text = (context.title + '\n' + context.body).toLowerCase();
     const {own:deps, others:elsewhere} = dependenciesOf(context, repository);
     // The work that a check needs is in this queue: an ordinary dependency. Otherwise the issue waits for its merge.
-    const forChecks = {};
-    for (const {issue:other, check} of context.commits || []) if (issues.has(other) && (forChecks[other] || !deps.includes(other))) {
-      if (!deps.includes(other)) deps.push(other);
-      (forChecks[other] ||= []).push(check);
-    }
-    const commits = (context.commits || []).filter(item => !issues.has(item.issue));
+    const {commits, forChecks} = placeCommits(context.commits, issues, deps);
     const paths = new Set((context.changes || []).map(file => file.toLowerCase()));  // What a draft has changed already
     for (const token of changeText(text).match(/[\w.-]+(?:\/[\w.-]+)*/g) || []) {
       const name = token.replace(/^\.\//, '').replace(/\.$/, '');
@@ -864,7 +870,7 @@ function dispatchPlan(items, ignoreOverlap = false, exclusive = [], existing = [
     }
     files.set(issue, paths);
     const missing = deps.filter(n => !issues.has(n)).slice(0,50);
-    return {issue, dependencies: deps.filter(n => issues.has(n)), ...(missing.length && {missing}), ...(elsewhere.length && {elsewhere}), ...(commits.length && {commits}), ...(Object.keys(forChecks).length && {checkDependencies:forChecks}), ...(plan.continues && {continues:plan.continues.pr}), stopAt: plan.stopAt,
+    return {issue, dependencies: deps.filter(n => issues.has(n)), ...(missing.length && {missing}), ...(elsewhere.length && {elsewhere}), ...(commits.length && {commits}), ...(Object.keys(forChecks).length && {checkDependencies:forChecks}), ...(plan.continues && {continues:plan.continues.pr}), ...(plan.checks && {checkNames:plan.checks.map(check => check.name)}), stopAt: plan.stopAt,
       workflowId: null, outcome: 'pending'};
   });
   const ended = row => !['pending','running','needs-recovery','interrupted','announcing'].includes(row.outcome);
@@ -1025,4 +1031,4 @@ function batchComment(batch, row) {
   ].filter(Boolean).join('\n\n');
 }
 
-module.exports = {issueChecks, neededCommits, pullsOf, testCommands, repositoryRoot, dependenciesOf, blockersOf, localChecks, discoverJobs, validateApprovals, schedule, dispatchPlan, batchComment, ciCommands, parseIssue, discoverIssue, initialBrief, authorPrompt, authoredBrief, publicBrief, issueNotes};
+module.exports = {placeCommits, issueChecks, neededCommits, pullsOf, testCommands, repositoryRoot, dependenciesOf, blockersOf, localChecks, discoverJobs, validateApprovals, schedule, dispatchPlan, batchComment, ciCommands, parseIssue, discoverIssue, initialBrief, authorPrompt, authoredBrief, publicBrief, issueNotes};

@@ -488,10 +488,10 @@ function takeChecks(state) {
   return true;
 }
 
-// The same commit is reviewed again because of other checks. That is no round without progress.
+// The same commit is reviewed again because of other checks. Nobody has worked on the findings in between, so CX
+// does not ask why there is no progress. The next implementation ends this.
 function reviewAgain(state) {
-  const p = state.preset;
-  if (p?.review && p.review.round === p.rounds) p.cleanUpdates = (p.cleanUpdates || 0) + 1;
+  if (state.preset?.review) state.preset.retryImplementation = true;
 }
 
 // The same for an issue that stands still. Afterwards it goes on, because its question was about something else then.
@@ -2980,6 +2980,7 @@ async function dispatchChild(batch, row, saveBatch, stopping, requestMerge, outa
         !fs.lstatSync(path.join(location(row.workflowId), 'state.json'), {throwIfNoEntry:false}))) {
       // Discovery runs again against the current default branch, using the
       // original absolute checkout even when resumed from another directory.
+      delete row.lateChecks;  // The options of the batch have them already.
       row.starting = true;  // It reads its checks now. What the owner changes meanwhile follows afterwards.
       try { await main(['issue', String(row.issue), ...batch.shared], {batch, row, saveBatch}); }
       finally { delete row.starting; }
@@ -3040,7 +3041,10 @@ async function dispatchChild(batch, row, saveBatch, stopping, requestMerge, outa
       fs.unlinkSync(checksFile(row.workflowId));
       correctChecks(row.workflowId, change);
     } catch (error) {
-      if (['merged','completed'].includes(row.outcome)) row.reason = 'Other checks came too late. It ended with the ones that it had';
+      if (['merged','completed'].includes(row.outcome)) {
+        row.reason = 'Other checks came too late. It ended with the ones that it had';
+        fs.appendFileSync(path.join(root(),'batches',batch.id,'events.jsonl'), JSON.stringify({at:new Date().toISOString(), kind:'checks-too-late', issue:row.issue})+'\n', {mode:0o600});
+      }
       console.error('Issue #'+row.issue+' did not take other checks: '+redact(error.message));
     }
   }
@@ -3114,8 +3118,8 @@ async function dispatchSequential(batch, saveBatch, stopping, more, outage, laun
 
 // An issue can depend on one that is not part of its queue, or that belongs to another repository. In a queue
 // that CX looks after it waits until that one is closed. Without a supervisor nobody would lift the wait.
-const waitsOutside = batch => row => !!batch.supervised && row.outcome === 'pending' && !row.workflowId && !row.parked &&
-  !!(row.missing?.length || row.elsewhere?.length || row.commits?.length) && (!row.outside || row.outside.length > 0);
+const waitsOutside = batch => row => !!(batch.supervised || row.recheck) && row.outcome === 'pending' && !row.workflowId && !row.parked &&
+  !!(row.recheck || row.missing?.length || row.elsewhere?.length || row.commits?.length) && (!row.outside || row.outside.length > 0);
 
 // Two workflows must not write to one pull request.
 function refusePullInUse({repository, branch, pr}) {
@@ -3244,9 +3248,6 @@ function batchSource(batch, dir, {backend, saveBatch, note, wake, outage, stoppi
     note('issues-added', {issues:rows.map(row => row.issue)});
     return announce();
   };
-  // The checks that issues of this queue are known to have
-  const checkNames = () => new Set([...batch.shared.map(option => /^--check=([^=]+)=/.exec(option)?.[1]).filter(Boolean),
-    ...batch.plan.flatMap(row => { try { return row.workflowId ? read(row.workflowId).brief.checks.map(check => check.name) : []; } catch { return []; } })]);
   // The owner corrects the checks of single issues: for later starts, and for what has started already.
   const otherChecks = (options, reply) => {
     const results = {}, own = /^--(check-for|skip-check|skip-check-if-any)=/;
@@ -3264,11 +3265,12 @@ function batchSource(batch, dir, {backend, saveBatch, note, wake, outage, stoppi
           if (builtin) throw Error('CX always runs the check ' + builtin + '. It cannot be changed');
           if (row?.workflowId) results[issue] = {ok:true, when:correctChecks(row.workflowId, change)};
           else {
-            // Nothing has started that could say which checks there are. A wrong name is found if others tell.
-            const known = checkNames(), extra = batch.shared.flatMap(says), wrong = known.size && change.skip.find(name => !known.has(name) && !extra.includes(name));
-            if (wrong) throw Error('This queue has no check with the name ' + wrong + '. It has: ' + [...known, ...extra].join(', '));
+            // An issue that has not joined yet cannot say which checks it has.
+            const wrong = row?.checkNames && change.skip.find(name => !row.checkNames.includes(name));
+            if (wrong) throw Error('It has no check with the name ' + wrong + '. It has: ' + row.checkNames.join(', '));
+            if (row?.checkNames) row.checkNames = [...new Set([...row.checkNames.filter(name => !change.skip.includes(name)), ...change.set.map(check => check.name)])];
             if (row?.starting) (row.lateChecks ||= []).push(change);
-            results[issue] = {ok:true, when:'at its start'};
+            results[issue] = {ok:true, when:'at its start' + (change.skip.length && !row?.checkNames ? ', if it has a check with this name then' : '')};
           }
         } catch (error) {
           results[issue] = {ok:false, error:redact(error.message).slice(0,400)};
@@ -3291,6 +3293,8 @@ function batchSource(batch, dir, {backend, saveBatch, note, wake, outage, stoppi
             row.dependencies = row.dependencies.filter(other => other !== +number);
             if (row.unmerged) row.unmerged = row.unmerged.filter(other => other !== +number);
           }
+          // Another command can need other work. CX reads the issue again before it starts.
+          if (preset.neededCommits(change.set).length) { row.recheck = true; delete row.outside; }
           if (row.outcome === 'skipped' && row.unmerged && !row.unmerged.length) { delete row.unmerged; delete row.finished; row.outcome = 'pending'; again++; }
           if (failedStart(row)) { retry(row); again++; }
         }
@@ -3361,6 +3365,12 @@ function batchSource(batch, dir, {backend, saveBatch, note, wake, outage, stoppi
       if (stop()) break;
       if (now() < (looked.get(row.issue) || 0)) continue;
       try {
+        if (row.recheck) {
+          const {context, plan} = await preset.discoverIssue([String(row.issue), ...batch.shared], true, undefined, undefined, new Map());
+          const {commits, forChecks} = preset.placeCommits(context.commits, new Set(batch.plan.filter(other => other !== row).map(other => other.issue)), row.dependencies);
+          Object.assign(row, {commits, checkDependencies:{...row.checkDependencies, ...forChecks}, checkNames:plan.checks.map(check => check.name)});
+          delete row.recheck;
+        }
         const item = await backend.api('GET', root + '/issues/' + row.issue);
         const links = item.issue_dependencies_summary?.blocked_by ? await backend.list(root + '/issues/' + row.issue + '/dependencies/blocked_by') : [];
         const {own, others} = preset.dependenciesOf({title:item.title, body:item.body || '', ...preset.blockersOf(links, repository)}, repository);
@@ -3389,6 +3399,8 @@ function batchSource(batch, dir, {backend, saveBatch, note, wake, outage, stoppi
       } catch (error) {
         looked.set(row.issue, now() + (temporary(error) ? 30000 : 300000));
         if (temporary(error)) outage?.suspect(error);
+        // For example, two issues that wait for each other. It can be tried again with other checks.
+        else if (row.recheck) { delete row.recheck; Object.assign(row, {outcome:'failed', error:redact(error.message).slice(0,400), finished:new Date().toISOString()}); note('issue-refused', {issue:row.issue, reason:row.error}); }
         // GitHub refuses to say. The coordinator asks about it before it plans anything.
         else { row.outside = []; row.closedOutside = []; freed++; note('outside-unknown', {issue:row.issue, reason:redact(error.message).slice(0,240)}); }
       }

@@ -1726,6 +1726,11 @@ class Records(Case):
         self.assertEqual([(read(index)['share'], read(index)['max']) for index in range(3)], [('project', 2)] * 3)
         put(1, '/p/web', 'project', active=False)  # The queue that brought it ends.
         self.assertEqual([len(members) for members in supervisor.limit_groups(self.store).values()], [2])
+        # One that joins later with the smaller option belongs to it as well, and also stays.
+        put(1, '/p/web', True, max=1)
+        with mock.patch.object(supervisor, 'request'), mock.patch.object(supervisor, 'runner'):
+            supervisor.agree(self.store, 'cx', names[1])
+        self.assertEqual([(read(index)['share'], read(index)['max']) for index in range(3)], [('project', 1)] * 3)
 
     def test_an_older_workflow_keeps_a_place(self):
         name = '11111111-1111-4111-8111-111111111111'
@@ -1736,7 +1741,7 @@ class Records(Case):
             supervisor.share_places(self.store, 'cx', 100)
             return self.store.read(f'{name}.json')['places']
         waits = dict(state='pending')
-        self.assertEqual([places(working, old, waits), places(dict(state='done'), old, waits), places(dict(state='done'), dict(old, state='done'), waits), places(old, waits, waits, limit=2)], [1, 0, 1, 1])
+        self.assertEqual([places(working, old, waits), places(dict(state='done'), old, waits), places(dict(state='done'), dict(old, state='done'), waits), places(old, waits, waits, limit=2), places(old, waits, limit=2), places(old, waits, waits, limit=5), places(working, working, old, waits, limit=2)], [1, 0, 1, 1, 1, 2, 2])
 
     def test_places_are_not_shared_without_the_wish(self):
         base = dict(project='/p', repository='/p/a', active=True, settings={}, items={'1': dict(state='pending', ready=True)}, workflows=[], policy={}, incidents=[])
@@ -1816,12 +1821,27 @@ class Records(Case):
         with self.assertRaisesRegex(supervisor.Problem, 'together with --share-limit'):
             cx('--across-repositories')
         # Together with new issues. Nothing that was said is dropped.
-        with mock.patch.object(supervisor, 'request') as request:
-            given = run
-            run = lambda *arguments, **options: (0, json.dumps(dict(alive=True, saved='running', issues=[])), '') if '--batch' in arguments else given(*arguments, **options)
-            cx('--add', '82', '--check-for', '82:unit=x', '--skip-check', '82=slow')
-            self.assertEqual(request.call_args.args[2], dict(issues=[82], checks=['--check-for=82:unit=x', '--skip-check=82=slow']))
-            run = given
+        real, sent = supervisor.request, []
+
+        def request(run_, record, value):
+            sent.append({key: item for key, item in value.items() if key != 'reply'})
+            path = real(run_, record, value)
+            if 'reply' in value:
+                (folder / f'reply-{value["reply"]}.json').write_text(json.dumps(answers))
+            return path
+        given = run
+        run = lambda *arguments, **options: (0, json.dumps(dict(alive=True, saved='running', issues=[])), '') if '--batch' in arguments else given(*arguments, **options)
+        with mock.patch.object(supervisor, 'request', side_effect=request):
+            answers = {'82': dict(ok=True, when='at its start')}
+            self.assertIn('takes #82', cx('--add', '82', '--check-for', '82:unit=x', '--skip-check', '82=slow'))
+            self.assertEqual(sent, [dict(checks=['--check-for=82:unit=x', '--skip-check=82=slow']), dict(issues=[82])])
+            sent.clear()
+            answers = {'82': dict(ok=False, error='It has no check with the name x')}
+            with self.assertRaisesRegex(supervisor.Problem, 'Not changed'):  # Then nothing is added.
+                cx('--add', '82', '--skip-check', '82=x')
+            self.assertEqual(sent, [dict(checks=['--skip-check=82=x'])])
+        run = given
+        [file.unlink() for file in folder.iterdir()]
         self.store.write(f'{BATCH}.json', dict(self.store.read(f'{BATCH}.json'), kind='workflows', workflows=['x']))
         with self.assertRaisesRegex(supervisor.Problem, 'single workflows only. Correct the checks in the brief'):
             cx('--skip-check', '81=needs')

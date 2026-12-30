@@ -1074,7 +1074,7 @@ await test('other checks for one issue, before its plan, between two steps and a
   assert.equal(workflow.correctChecks(busy.id,{skip:['extra']}),'after its current step');
   assert.equal(JSON.parse(fs.readFileSync(file)).length,3);
   const state=saved(busy);state.active=null;state.preset.review={round:1,head:'h'};state.preset.rounds=1;assert.equal(workflow.takeChecks(state),true);
-  assert.deepEqual([state.brief.checks.map(row=>row.name),state.status,state.preset.cleanUpdates,fs.existsSync(file)],[['unit','diff'],'ready',1,false]);  // Reviewed again, but no round without progress
+  assert.deepEqual([state.brief.checks.map(row=>row.name),state.status,state.preset.retryImplementation,fs.existsSync(file)],[['unit','diff'],'ready',true,false]);  // Reviewed again, but no round without progress
   assert.equal(workflow.takeChecks(state),false);}
  // A check that arrives during the last review still runs before the end.
  {reset('late-check');const late=fixture({...baseBrief,checks:[check('unit')]});process.env.CX_FIXTURE_LATE=path.join(storage,late.id,'checks.json');

@@ -1434,7 +1434,7 @@ def batch_snapshot(store, identity, isolated=None):
                             if None not in (counts['input'], counts['output']) else None)
         if outcome == 'pending' and item.get('parked') is True:
             reason = 'its card is in a column that CX leaves alone'
-        elif outcome == 'pending' and batch.get('supervised') is True and not child and (item.get('outside') or item.get('outside') is None and (item.get('missing') or item.get('elsewhere') or item.get('commits'))):
+        elif outcome == 'pending' and (batch.get('supervised') is True or item.get('recheck')) and not child and (item.get('outside') or item.get('outside') is None and (item.get('missing') or item.get('elsewhere') or item.get('commits') or item.get('recheck'))):
             reason = outside_reason(item.get('outside'))
         elif outcome == 'pending' and item.get('retryAt'):
             reason = 'GitHub did not answer when it started. CX tries again'
