@@ -2,6 +2,48 @@
 
 # 📜 Changelog
 
+<a id="272"></a>
+
+## 🔄 2.7.2 — 2026-12-30
+
+One sentence is enough for a whole board: a queue continues drafts that exist already, keeps the
+order of your issues, and waits for what is not finished yet, also in other repositories. Codex
+knows how to send you files again.
+
+### ✨ New
+
+- **Continue existing drafts.** CX finds the open pull request that belongs to an issue, builds on
+  its latest commit and reviews the whole change. Say *continue the existing drafts*, or add
+  `--continue-drafts`. See [Pull requests that exist already](docs/WORKFLOWS.md#existing-pull-requests).
+- **Your repository can be anywhere in the opened folder,** for example `v2/app`, or in a folder
+  from `--add-dir`. CX uses the one in which the command runs. Several repositories can each
+  have their own queue.
+- **A queue waits for open issues outside of it,** also in other repositories, for example
+  `Depends on me/backend#12`. You do not have to say when the next issue can start.
+- **Add issues to every queue,** change its limit while it runs with `--max-active`, and give several
+  queues one limit with `--share-limit`.
+- **CX suggests the test command of your repository** if you did not name one.
+
+### 🔄 Changed
+
+- An issue with an open pull request is not started a second time. CX names the pull request
+  and how to continue it.
+- If a queue cannot start, CX names what is wrong with each issue, and not only with the last one.
+- An issue behind one with a question stays `pending` and says so. It used to show `skipped`.
+- Single workflows with `--max-active` run in the order in which you handed them over.
+- `cx-workflow` works in every subfolder of a repository.
+
+### 🐛 Fixed
+
+- **Codex did not know that it can send files to Discord** if CX was first installed with an early
+  version. The installer kept its old text for Codex with every update. It now updates each text
+  that CX ever shipped, and your own settings stay.
+- Codex sessions with SSH missed the parts about boards and Discord files.
+- A session could not start a queue if its repository was inside of the opened folder.
+- A queue gave up an issue if a process of its stopped worker was still running for a moment. CX now
+  ends that process or tries again. A session can ask for another try with
+  `cx-workflow supervise QUEUE --retry NN`.
+
 <a id="271"></a>
 
 ## 🔄 2.7.1 — 2026-12-29
