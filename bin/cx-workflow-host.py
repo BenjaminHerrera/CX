@@ -238,10 +238,10 @@ def service_log(registry, workflow, append=False):
 
 
 SUPERVISION = ('supervise', 'supervision-status', 'supervision-events')
-QUEUE_VALUES = ('--board', '--board-status', '--max-active', '--exclusive', '--interval', '--add', '--retry', '--since', '--check', '--draft')
-QUEUE_FLAGS = ('--share-limit', '--continue-drafts', '--authorize', '--stop', '--decide', '--json')
+QUEUE_VALUES = ('--board', '--board-status', '--max-active', '--exclusive', '--interval', '--add', '--retry', '--since', '--check', '--check-for', '--skip-check', '--draft')
+QUEUE_FLAGS = ('--share-limit', '--across-repositories', '--continue-drafts', '--authorize', '--stop', '--decide', '--json')
 # What a session may say after `--`. Everything else, such as another folder, project or account, is fixed by the host.
-BATCH_VALUES = ('--check', '--draft', '--stop-at', '--max-rounds', '--owner', '--approve-sensitive-path', '--budget')
+BATCH_VALUES = ('--check', '--check-for', '--skip-check', '--draft', '--stop-at', '--max-rounds', '--owner', '--approve-sensitive-path', '--budget')
 BATCH_FLAGS = ('--continue-drafts', '--no-merge', '--keep-sessions', '--ignore-overlap')
 
 
@@ -1338,10 +1338,16 @@ def outside_reason(outside):
         return 'CX checks whether the issues that it depends on are closed'
     names = lambda hidden: [display_text(item['name'], 200) for item in outside if isinstance(item, dict) and isinstance(item.get('name'), str) and bool(item.get('hidden')) is hidden][:20]
     from cx_workflows import display_text
+    needed = [item for item in outside if isinstance(item, dict) and item.get('check') and item.get('commit')]
+    outside = [item for item in outside if item not in needed]
     waits, hidden = names(False), names(True)
     reasons = [f'waits for {", ".join(waits)}, which {"is" if len(waits) == 1 else "are"} still open and not part of this queue'] if waits else []
     if hidden:
         reasons.append(f'waits for {", ".join(hidden)}, which CX cannot see. Give the GitHub token access to that repository, or take it out of the issue')
+    for item in needed[:5]:
+        name, check, commit, pull = (display_text(str(item.get(key) or ''), 120) for key in ('name', 'check', 'commit', 'pull'))
+        reasons.append(f'waits for {name}, which is not merged yet and not part of this queue. The check {check} needs its commit {commit}' if not item.get('closed') else
+                       f'waits for commit {commit}, because the check {check} needs it. Pull request {pull} is closed, but the commit is not in the default branch. Correct the check with --check-for or --skip-check')
     return '. It also '.join(reasons)
 
 
@@ -1428,7 +1434,7 @@ def batch_snapshot(store, identity, isolated=None):
                             if None not in (counts['input'], counts['output']) else None)
         if outcome == 'pending' and item.get('parked') is True:
             reason = 'its card is in a column that CX leaves alone'
-        elif outcome == 'pending' and batch.get('supervised') is True and not child and (item.get('outside') or item.get('outside') is None and (item.get('missing') or item.get('elsewhere'))):
+        elif outcome == 'pending' and batch.get('supervised') is True and not child and (item.get('outside') or item.get('outside') is None and (item.get('missing') or item.get('elsewhere') or item.get('commits'))):
             reason = outside_reason(item.get('outside'))
         elif outcome == 'pending' and item.get('retryAt'):
             reason = 'GitHub did not answer when it started. CX tries again'

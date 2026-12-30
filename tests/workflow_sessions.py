@@ -1197,6 +1197,10 @@ class RevisionHostTests(unittest.TestCase):
         self.assertEqual(why(outside('#8')), 'waits for #8, which is still open and not part of this queue')
         self.assertEqual(why(outside('#8', 'me/api#2')), 'waits for #8, me/api#2, which are still open and not part of this queue')
         self.assertEqual(why(outside(hidden='me/x#1')), 'waits for me/x#1, which CX cannot see. Give the GitHub token access to that repository, or take it out of the issue')
+        needs = lambda name, **more: (7, 'pending', dict(commits=[1], outside=[dict(name=name, check='before', commit='abcdef1', pull=80, **more)]))
+        self.assertEqual(why(needs('#35')), 'waits for #35, which is not merged yet and not part of this queue. The check before needs its commit abcdef1')
+        self.assertIn('Pull request 80 is closed, but the commit is not in the default branch', why(needs('#35', closed=True)))
+        self.assertEqual(why((7, 'pending', dict(commits=[1]))), 'CX checks whether the issues that it depends on are closed')
         self.assertEqual(why((7, 'pending', dict(missing=[8]))), 'CX checks whether the issues that it depends on are closed')
         self.assertEqual((why(outside()), why(outside('#8'), supervised=False)), ('', ''))
         # An issue whose start failed because of GitHub wants a place as well. Otherwise it would never get one.
@@ -1605,9 +1609,11 @@ class RevisionHostTests(unittest.TestCase):
                     ask(*given)
             self.assertEqual(calls, [])
             # A value that looks like an option stays a value.
-            ask('--', '--check', '--add-dir', '--check', '/home/me', '--draft', '35=80', '--continue-drafts', '--owner', '{"closeIssue":false}')
+            ask('--', '--check', '--add-dir', '--check', '/home/me', '--draft', '35=80', '--continue-drafts', '--skip-check', '7=x', '--owner', '{"closeIssue":false}')
             command = calls.pop()
-            self.assertEqual(command[command.index('--')+1:], ['--check=--add-dir', '--check=/home/me', '--draft=35=80', '--continue-drafts', '--owner={"closeIssue":false}'])
+            self.assertEqual(command[command.index('--')+1:], ['--check=--add-dir', '--check=/home/me', '--draft=35=80', '--continue-drafts', '--skip-check=7=x', '--owner={"closeIssue":false}'])
+            ask('--share-limit', '--across-repositories', '--check-for', '7:unit=--add-dir /x')
+            self.assertEqual(calls.pop()[4:8], ['--share-limit', '--across-repositories', '--check-for', '7:unit=--add-dir /x'])
 
     def test_the_socket_answers_a_session(self):
         with tempfile.TemporaryDirectory() as folder:

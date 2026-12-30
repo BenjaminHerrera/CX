@@ -82,6 +82,7 @@ async function main() {
 
   // A batch that runs. Discovery, planning and comments are stand-ins.
   const real = {discoverIssue:preset.discoverIssue, dispatchPlan:preset.dispatchPlan};
+  Object.defineProperty(real, 'parse', {value:preset.parseIssue});  // Not restored, only used
   const setup = (cards, options, outage) => {
     const dir = path.join(home, 'batches', randomUUID());
     fs.mkdirSync(dir, {recursive:true, mode:0o700});
@@ -493,6 +494,57 @@ async function main() {
     assert.deepEqual([order, single.status], [['place','start'], 'finished']);
     assert.deepEqual([preset.parseIssue(['7','--parallel','--supervised','--places','0','--authorize'], true).places, preset.parseIssue(['7','--authorize'], true).places], [0, undefined]);
     assert.throws(() => preset.parseIssue(['7','--parallel','--places','1','--authorize'], true), /Unsupported/);
+  });
+  await test('the owner corrects the checks of one issue in a queue that runs', async () => {
+    const {batch, dir, source, later} = setup({1:['Todo'], 2:['Todo'], 3:['Todo']});
+    batch.shared = ['--check=needs=x', '--check=unit=y', '--check-for=3:unit=z', '--authorize'];
+    const ask = async (...checks) => { const reply = randomUUID(); fs.writeFileSync(path.join(dir, `add-${randomUUID()}.json`), JSON.stringify({checks, reply})); await source(true); return JSON.parse(fs.readFileSync(path.join(dir, `reply-${reply}.json`))); };
+    assert.deepEqual(await ask('--skip-check=1=needs', '--check-for=1:unit=a=b'), {1:{ok:true, when:'at its start'}});
+    const of = issue => real.parse([String(issue), ...batch.shared]);
+    assert.deepEqual([of(1).skipChecks, of(1).flags.checks.map(check => check.name + ':' + check.argv[2])], [['needs'], ['needs:x','unit:a=b']]);
+    assert.deepEqual([of(2).skipChecks, of(2).flags.checks.length, of(3).flags.checks.at(-1).argv[2]], [undefined, 2, 'z']);  // The others keep theirs.
+    await ask('--check-for=1:needs=c');  // The last word counts.
+    assert.deepEqual([of(1).skipChecks, of(1).flags.checks.map(check => check.name + ':' + check.argv[2])], [undefined, ['unit:a=b','needs:c']]);
+    // A start that failed because of the check is tried again, and an issue that was refused joins.
+    Object.assign(batch.plan.find(row => row.issue === 2), {outcome:'failed', error:'#2 and #3 wait for each other'});
+    batch.refused = {9:{reason:'x', at:Date.now()}, 8:{reason:'y', at:Date.now()}};
+    await ask('--skip-check=2=needs', '--skip-check=9=needs');
+    assert.deepEqual([batch.plan.find(row => row.issue === 2).outcome, Object.keys(batch.refused)], ['pending', ['8']]);
+    // One that waits for a commit no longer waits for it.
+    Object.assign(batch.plan.find(row => row.issue === 3), {commits:[{sha:'a'.repeat(40), check:'needs', pull:80, base:'main'}, {sha:'b'.repeat(40), check:'other', pull:81, base:'main'}]});
+    await ask('--skip-check=3=needs');
+    assert.deepEqual(batch.plan.find(row => row.issue === 3).commits.map(item => item.check), ['other']);
+    // Nothing else can get in this way.
+    const before = JSON.stringify(batch.shared);
+    for (const option of ['--check=x=y', '--check-for=x', '--owner={}', '--skip-check=1=']) assert.ok((await ask(option)).error, option);
+    batch.plan.push({issue:7, workflowId:randomUUID(), outcome:'merged', dependencies:[], overlaps:[]});
+    fs.mkdirSync(path.join(home, batch.plan.at(-1).workflowId), {mode:0o700});
+    fs.writeFileSync(path.join(home, batch.plan.at(-1).workflowId, 'state.json'), JSON.stringify({id:batch.plan.at(-1).workflowId, status:'completed', brief:{}}));
+    assert.deepEqual(await ask('--skip-check=7=needs'), {7:{ok:false, error:'It has ended already'}});
+    assert.equal(JSON.stringify(batch.shared), before);
+  });
+  await test('an issue waits for the commit that its check needs', async () => {
+    let merged = false, state = 'open', clock = 0;
+    const asked = [], sha = 'c'.repeat(40), backend = {list:async () => [], api:async (method, url) => {
+      asked.push(url);
+      if (/\/compare\//.test(url)) return {status:merged ? 'ahead' : 'diverged'};
+      return /\/pulls\//.test(url) ? {state} : {title:'T', body:/41$/.test(url) ? 'Depends on #35' : '', state:/35$/.test(url) ? state : 'open'};
+    }};
+    const row = (issue, commits) => ({issue, dependencies:[], overlaps:[], outcome:'pending', commits});
+    const batch = {supervised:true, github:{repository:'o/r'}, brief:{repository:'/'}, plan:[row(41, [{sha, check:'needs', pull:80, base:'main', issue:35}]), row(42, [{sha, check:'needs', pull:80, base:'main'}])]};
+    batch.plan[0].missing = [35];
+    const dir = fs.mkdtempSync(path.join(home, 'commit-')), held = waitsOutside(batch), waiting = () => batch.plan.filter(held).map(item => item.issue);
+    const source = batchSource(batch, dir, {backend, saveBatch() {}, note() {}, wake() {}, outage:{active:() => false, suspect() {}}, now:() => clock});
+    assert.deepEqual(waiting(), [41,42]);
+    await source();
+    assert.deepEqual([waiting(), batch.plan[0].outside, batch.plan[1].outside], [[41,42], [{name:'#35', check:'needs', commit:'ccccccc', pull:80}], [{name:'pull request #80', check:'needs', commit:'ccccccc', pull:80}]]);
+    assert.ok(asked.includes('/repos/o/r/compare/' + sha + '...main?per_page=1&page=2'));
+    state = 'closed'; clock += 200000;  // Closed is not merged.
+    await source();
+    assert.deepEqual([waiting(), batch.plan[0].outside[0].closed], [[41,42], true]);
+    merged = true; clock += 200000;
+    await source();
+    assert.deepEqual([waiting(), batchContext({...batch, id:'b'}, batch.plan[0], 'x').closedOutside], [[], ['#35']]);
   });
   await test('a queue announces more than 64 issues', async () => {
     const {createBackend} = require('../container/cx-workflow-github.cjs');

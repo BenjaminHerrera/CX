@@ -15,6 +15,22 @@ function validateApprovals(paths) {
     throw Error('approvedSensitivePaths requires exact repository-relative paths');
 }
 
+// Checks for single issues of a batch: 81:NAME=COMMAND sets one, and 81=NAME leaves one out.
+function issueChecks(set = [], skip = []) {
+  const found = new Map(), of = issue => found.get(+issue) || found.set(+issue, {set:[], skip:[]}).get(+issue);
+  for (const text of set) {
+    const [, issue, name, command] = /^\s*#?([1-9]\d*):([^=]+)=([^]*\S[^]*)$/.exec(text) || [];
+    if (!issue || !name.trim() || name.length > 120 || of(issue).set.some(check => check.name === name)) throw Error('Use --check-for ISSUE:NAME=COMMAND once for each check, for example --check-for \'81:unit=npm test\'');
+    of(issue).set.push({name, argv:['bash', '-c', command]});
+  }
+  for (const text of skip) {
+    const [, issue, name] = /^\s*#?([1-9]\d*)=(.*\S)\s*$/.exec(text) || [];
+    if (!issue || of(issue).skip.includes(name) || of(issue).set.some(check => check.name === name)) throw Error('Use --skip-check ISSUE=NAME once for each check, for example --skip-check 81=prerequisites');
+    of(issue).skip.push(name);
+  }
+  return found;
+}
+
 function parseIssue(args, batch = false) {
   const options = {};
   for (const name of ['repo', 'project', 'stop-at', 'cli', 'max-rounds', 'owner', 'parent-target'])
@@ -24,6 +40,8 @@ function parseIssue(args, batch = false) {
   options['approve-sensitive-path'] = {type:'string', multiple:true};
   options.check = {type: 'string', multiple: true};
   options.draft = {type: 'string', multiple: true};
+  options['check-for'] = {type: 'string', multiple: true};
+  options['skip-check'] = {type: 'string', multiple: true};
   if (batch) { options['ignore-overlap'] = {type:'boolean'}; options.parallel = {type: 'boolean'}; options.max = {type: 'string'}; options.budget = {type: 'string'}; options.places = {type: 'string'}; options.exclusive = {type: 'string'}; options.board = {type: 'string'}; options.without = {type: 'string'}; options['board-status'] = {type: 'string'}; options.supervised = {type: 'boolean'}; }
   const {values: v, positionals, tokens} = parseArgs({args, options, allowPositionals: true, tokens: true});
   if (!v.authorize) throw Error('Issue preset requires --authorize');
@@ -31,7 +49,7 @@ function parseIssue(args, batch = false) {
   validateApprovals(approvedSensitivePaths);
   const seen = new Set();
   for (const token of tokens) {
-    if (token.kind !== 'option' || ['check','draft','approve-sensitive-path'].includes(token.name)) continue;
+    if (token.kind !== 'option' || ['check','draft','check-for','skip-check','approve-sensitive-path'].includes(token.name)) continue;
     if (seen.has(token.name) || token.value === '') throw Error('Duplicate or empty option --' + token.name);
     seen.add(token.name);
   }
@@ -42,6 +60,7 @@ function parseIssue(args, batch = false) {
     if (!issue || drafts.has(+issue)) throw Error('Use --draft ISSUE=PULL_REQUEST once for each issue, for example --draft 35=80');
     drafts.set(+issue, +pull);
   }
+  const single = issueChecks(v['check-for'], v['skip-check']);
   const rounds = v['max-rounds'];
   if (rounds !== undefined && (!/^\d+$/.test(rounds) || +rounds < 1 || +rounds > 25))
     throw Error('--max-rounds must be an integer from 1 through 25');
@@ -92,10 +111,12 @@ function parseIssue(args, batch = false) {
     if (i < 1 || !spec.slice(i + 1).trim()) throw Error('Expected --check NAME=CMD');
     return {name: spec.slice(0, i), argv: ['bash', '-c', spec.slice(i + 1)]};
   });
+  const mine = single.get(+match[2]);
+  if (mine?.set.length) flags.checks = [...(flags.checks || []).filter(check => !mine.set.some(other => other.name === check.name)), ...mine.set];
   // The dispatching session maps only explicit owner modifiers to this object.
   const owner = v.owner ? JSON.parse(v.owner) : {};
   return {approvedSensitivePaths, issue: +match[2], repo: v.repo || match[1], project: path.resolve(v.project || '.'),
-    restart: !!v.restart, ...(v['continue-drafts'] && {continueDrafts:true}), ...(drafts.has(+match[2]) && {draft:drafts.get(+match[2])}), background: !!v.background, parentTarget: v['parent-target'], parentCurrent: !!v['parent-current'], flags, owner};
+    restart: !!v.restart, ...(v['continue-drafts'] && {continueDrafts:true}), ...(drafts.has(+match[2]) && {draft:drafts.get(+match[2])}), ...(mine?.skip.length && {skipChecks:mine.skip}), background: !!v.background, parentTarget: v['parent-target'], parentCurrent: !!v['parent-current'], flags, owner};
 }
 
 function run(cwd, argv, input = '') {
@@ -462,18 +483,44 @@ async function discoverJobs(workflows, branch, backend, root) {
   return {jobs,uncertainties};
 }
 
-// Open pull requests of this repository that belong to one issue: by a reference in the text or by the number in
-// the name of the branch. One that names several issues belongs to none of them. Those of a fork are left out.
+// A check can ask for the commit of work that is not merged yet. The usual form is `git merge-base --is-ancestor COMMIT HEAD`.
+function neededCommits(checks) {
+  return checks.flatMap(({name, argv}) => [...argv.join(' ').matchAll(/\bmerge-base\s+--is-ancestor\s+([a-f0-9]{7,40})\s+(?:HEAD|@)(?![\w~^])/g)].map(([, sha]) => ({check:name, sha})));
+}
+
+// Whether an open issue waits for another one, also over several steps. The texts on GitHub say so.
+async function waitsForIssue(backend, repository, from, target) {
+  const seen = new Set([from]), waiting = [from];
+  for (let looked = 0; waiting.length && looked < 30; looked++) {
+    const item = await backend.api('GET', '/repos/' + repository + '/issues/' + waiting.shift()).catch(error => { if (error.status === 404 || error.status === 410) return null; throw error; });
+    if (item?.state !== 'open' || item.pull_request) continue;
+    const links = item.issue_dependencies_summary?.blocked_by ? await backend.list('/repos/' + repository + '/issues/' + item.number + '/dependencies/blocked_by') : [];
+    for (const number of dependenciesOf({title:item.title, body:item.body || '', ...blockersOf(links, repository)}, repository).own) {
+      if (number === target) return true;
+      if (!seen.has(number)) { seen.add(number); waiting.push(number); }
+    }
+  }
+  return false;
+}
+
+// The issues that a pull request belongs to: those that its text refers to, or else the number in the name of its branch,
+// for example 35-login, fix/35-login, issue-35 and feature/cx-35-login, but not release-1.35 or grid-35-columns.
+function issuesOfPull(pull, repository) {
+  const named = new Set(), text = (pull.title || '') + '\n' + (pull.body || '');
+  for (const [, list] of text.matchAll(/\b(?:refs?|references?|part of|implements?|addresses|closes?|closed|fix(?:es|ed)?|resolve[sd]?)\b:?\s{1,5}((?:\s{0,3}(?:and\b|,|&)?\s{0,3}(?:https:\/\/github\.com\/)?(?:[\w.-]+\/[\w.-]+)?(?:#|\/issues\/)\d+)+)/gi))
+    for (const [, repo, number] of list.matchAll(/(?:https:\/\/github\.com\/)?([\w.-]+\/[\w.-]+)?(?:#|\/issues\/)(\d+)/g))
+      if (!repo || repo.toLowerCase() === repository.toLowerCase()) named.add(+number);
+  const number = named.size ? null : /(?:^|\/)(?:(?:issue|cx|gh)[-_]?)?([1-9]\d*)(?:[-_]|$)/i.exec(pull.head.ref)?.[1];
+  return number ? new Set([+number]) : named;
+}
+
+// Open pull requests of this repository that belong to one issue. One that names several issues belongs to
+// none of them. Those of a fork are left out.
 function pullsOf(pulls, {repository, issue, baseBranch, branch}) {
   return pulls.filter(pull => {
     if (pull.state !== 'open' || pull.base?.ref !== baseBranch || pull.head?.repo?.full_name?.toLowerCase() !== repository.toLowerCase()) return false;
-    const named = new Set(), text = (pull.title || '') + '\n' + (pull.body || '');
-    for (const [, list] of text.matchAll(/\b(?:refs?|references?|part of|implements?|addresses|closes?|closed|fix(?:es|ed)?|resolve[sd]?)\b:?\s{1,5}((?:\s{0,3}(?:and\b|,|&)?\s{0,3}(?:https:\/\/github\.com\/)?(?:[\w.-]+\/[\w.-]+)?(?:#|\/issues\/)\d+)+)/gi))
-      for (const [, repo, number] of list.matchAll(/(?:https:\/\/github\.com\/)?([\w.-]+\/[\w.-]+)?(?:#|\/issues\/)(\d+)/g))
-        if (!repo || repo.toLowerCase() === repository.toLowerCase()) named.add(+number);
-    if (named.size) return named.size === 1 && named.has(issue);
-    // For example 35-login, fix/35-login, issue-35 and feature/cx-35-login, but not release-1.35 or grid-35-columns
-    return pull.head.ref === branch || new RegExp('(?:^|/)(?:(?:issue|cx|gh)[-_]?)?' + issue + '(?:[-_]|$)', 'i').test(pull.head.ref);
+    const found = issuesOfPull(pull, repository);
+    return found.size ? found.size === 1 && found.has(issue) : pull.head.ref === branch;
   });
 }
 
@@ -494,6 +541,7 @@ async function discoverIssue(args, batch = false, inherited, previous, cache) {
         throw Error('Invalid restart options');
       invocation[key] = {...original[key], ...invocation[key]};
     }
+    if (!parseIssue(args).flags.checks && original.skipChecks) invocation.skipChecks ??= original.skipChecks;
   }
   const {issue, repo, owner, flags} = invocation;
   const project = invocation.project = repositoryRoot(invocation.project);
@@ -565,7 +613,7 @@ async function discoverIssue(args, batch = false, inherited, previous, cache) {
   const inputs = {repository, issue, baseBranch, base, title: item.title,
     platform: process.env.CX_AGENT || 'codex', offline, docs: files.includes(docs), requiredChecks,
     discovery, unavailableRules:github.unavailableRules, host, project:settings,
-    processNotes: issueNotes(context.body), flags, owner,
+    processNotes: issueNotes(context.body), flags, owner, skipChecks:invocation.skipChecks,
     inferChecks:required => localChecks(workflows.flatMap(file => ciCommands(read(file), required)))};
   let plan;
   try { plan = resolvePreset(inputs); }
@@ -632,6 +680,17 @@ async function discoverIssue(args, batch = false, inherited, previous, cache) {
       plan.checks = plan.checks.map(check => check.name === 'diff' ? {...check, argv:check.argv.map(arg => arg === base ? from : arg)} : check);
       context.changes = files.slice(0,200);
     }
+  }
+  // Work that a check asks for has to be merged first. If that work waits for this issue, neither could ever start.
+  for (const {check, sha} of neededCommits(plan.checks)) {
+    if (run(project, ['git', 'merge-base', '--is-ancestor', sha, start]).code === 0) continue;
+    const pulls = await backend.list(root + '/commits/' + sha + '/pulls').catch(error => { if ([404,422].includes(error.status)) return []; throw error; });
+    const pull = pulls.find(item => item.state === 'open' && item.base?.ref === baseBranch && item.number !== plan.github.pr);
+    if (!pull) continue;  // CX cannot know whether this work brings the commit in by itself.
+    const found = [...issuesOfPull(pull, repository)], other = found.length === 1 ? found[0] : undefined, short = sha.slice(0,7);
+    if (other && other !== issue && await waitsForIssue(backend, repository, other, issue))
+      throw Error('#' + issue + ' and #' + other + ' wait for each other. The check ' + check + ' of #' + issue + ' needs commit ' + short + ' from pull request #' + pull.number + ' for #' + other + ', and #' + other + ' depends on #' + issue + '. If #' + issue + ' can go without this check, use --skip-check ' + issue + '=' + check + ', also for a queue that runs');
+    (context.commits ||= []).push({sha, check, pull:pull.number, base:baseBranch, ...(other && other !== issue && {issue:other})});
   }
   // A leftover branch from an earlier run would stop this one at its first push.
   const work = plan.github.branch;
@@ -718,6 +777,7 @@ function publicBrief(state) {
     ...(plan.continues ? [['Continues', 'Pull request #' + plan.continues.pr + ' from commit ' + plan.continues.head.slice(0,12)]] : []),
     ['Actions', plan.actions.join(', ')],
     ['Checks', plan.checks.map(c => c.name + ' — ' + c.argv.join(' ') + ' (' + plan.sources['check.' + c.name] + ')').join(', ')],
+    ...(plan.skippedChecks?.length ? [['Checks that the owner left out', plan.skippedChecks.join(', ')]] : []),
     ['Remote checks', [...(plan.unavailableRules || []),
       ...remoteChecks,
       ...(plan.discovery?.uncertainties || [])].join(', ') || 'No named checks. Visible Actions runs must pass.'],
@@ -787,6 +847,9 @@ function dispatchPlan(items, ignoreOverlap = false, exclusive = [], existing = [
     if (plan.github.repository !== repository) throw Error('Batch repository changed');
     const text = (context.title + '\n' + context.body).toLowerCase();
     const {own:deps, others:elsewhere} = dependenciesOf(context, repository);
+    // The work that a check needs is in this queue: an ordinary dependency. Otherwise the issue waits for its merge.
+    for (const {issue:other} of context.commits || []) if (issues.has(other) && !deps.includes(other)) deps.push(other);
+    const commits = (context.commits || []).filter(item => !issues.has(item.issue));
     const paths = new Set((context.changes || []).map(file => file.toLowerCase()));  // What a draft has changed already
     for (const token of changeText(text).match(/[\w.-]+(?:\/[\w.-]+)*/g) || []) {
       const name = token.replace(/^\.\//, '').replace(/\.$/, '');
@@ -795,7 +858,7 @@ function dispatchPlan(items, ignoreOverlap = false, exclusive = [], existing = [
     }
     files.set(issue, paths);
     const missing = deps.filter(n => !issues.has(n)).slice(0,50);
-    return {issue, dependencies: deps.filter(n => issues.has(n)), ...(missing.length && {missing}), ...(elsewhere.length && {elsewhere}), ...(plan.continues && {continues:plan.continues.pr}), stopAt: plan.stopAt,
+    return {issue, dependencies: deps.filter(n => issues.has(n)), ...(missing.length && {missing}), ...(elsewhere.length && {elsewhere}), ...(commits.length && {commits}), ...(plan.continues && {continues:plan.continues.pr}), stopAt: plan.stopAt,
       workflowId: null, outcome: 'pending'};
   });
   const ended = row => !['pending','running','needs-recovery','interrupted','announcing'].includes(row.outcome);
@@ -956,4 +1019,4 @@ function batchComment(batch, row) {
   ].filter(Boolean).join('\n\n');
 }
 
-module.exports = {pullsOf, testCommands, repositoryRoot, dependenciesOf, blockersOf, localChecks, discoverJobs, validateApprovals, schedule, dispatchPlan, batchComment, ciCommands, parseIssue, discoverIssue, initialBrief, authorPrompt, authoredBrief, publicBrief, issueNotes};
+module.exports = {issueChecks, neededCommits, pullsOf, testCommands, repositoryRoot, dependenciesOf, blockersOf, localChecks, discoverJobs, validateApprovals, schedule, dispatchPlan, batchComment, ciCommands, parseIssue, discoverIssue, initialBrief, authorPrompt, authoredBrief, publicBrief, issueNotes};

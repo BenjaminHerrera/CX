@@ -118,8 +118,9 @@ if (path === root) body = {default_branch:'main'};
 else if (path === root + '/branches/main') body = {name:'main', commit:{sha:'${head}'}, protected:false, protection:{enabled:false}};
 else if (path === root + '/pulls') body = pulls;
 else if (/\\/pulls\\/\\d+$/.test(path)) { body = pulls.find(pull => path.endsWith('/' + pull.number)); if (!body) { status = 404; body = {message:'Not Found'}; } }
+else if (/\\/commits\\/[a-f0-9]+\\/pulls$/.test(path)) body = pulls.filter(pull => pull.commits?.includes(path.split('/').at(-2)));
 else if (issue === 4) { status = 404; body = {message:'Not Found'}; }
-else if (issue) body = {number:issue, title:'Title ' + issue, body:'Text', state:issue === 1 ? 'closed' : 'open', comments:issue === 2 ? 101 : 0, user:{id:1}};
+else if (issue) body = {number:issue, title:'Title ' + issue, body:JSON.parse(process.env.TEXTS || '{}')[issue] || 'Text', state:issue === 1 ? 'closed' : 'open', comments:issue === 2 ? 101 : 0, user:{id:1}};
 else if (/\\/git\\/ref\\//.test(path)) { status = 404; body = {message:'Not Found'}; }
 else if (/protection|rules/.test(path)) body = [];
 if (process.argv.includes('--include')) process.stdout.write('HTTP/2.0 ' + status + ' X\\r\\nContent-Type: application/json\\r\\n\\r\\n');
@@ -228,6 +229,61 @@ process.exitCode = status < 400 ? 0 : 1;
       save({status:'completed', brief:{}});
       assert.equal(start('5'), 'Issue #5 was finished by the workflow ' + id + '. Open a new issue for more work');
       fs.rmSync(claim); fs.rmSync(path.join(store, id), {recursive:true});
+    } finally { for (const key of Object.keys(process.env)) if (!(key in before)) delete process.env[key]; Object.assign(process.env, before); }
+  });
+  await test('checks for one issue, and what the owner leaves out', async () => {
+    const preset = require('../container/cx-workflow-issue.cjs'), {resolvePreset} = require('../container/cx-workflow-preset.cjs');
+    const args = ['81', '82', '--check', 'a=one', '--check', 'b=two', '--check-for', '81:b=three=3', '--check-for=#81:c=four', '--skip-check', '82=a', '--parallel', '--authorize'];
+    const {shared} = preset.parseIssue(args, true), of = issue => preset.parseIssue([String(issue), ...shared]);
+    assert.deepEqual(of(81).flags.checks.map(check => check.name + '=' + check.argv[2]), ['a=one', 'b=three=3', 'c=four']);
+    assert.deepEqual([of(82).flags.checks.length, of(82).skipChecks, of(81).skipChecks, of(83).skipChecks], [2, ['a'], undefined, undefined]);
+    for (const wrong of [['--check-for', 'b=two'], ['--check-for', '81:b'], ['--check-for', '81:=x'], ['--check-for', '81:b= '], ['--check-for', '81:b=x', '--check-for', '81:b=y'], ['--skip-check', 'a'], ['--skip-check', '81='],
+      ['--skip-check', '81=b', '--check-for', '81:b=x'], ['--skip-check', '81=b', '--skip-check', '81=b']]) assert.throws(() => preset.parseIssue(['81', ...wrong, '--authorize'], true), /^Error: Use --(?:check-for|skip-check) ISSUE/, wrong.join(' '));
+    const input = {repository:'o/r', issue:82, title:'T', baseBranch:'main', base:'a'.repeat(40), platform:'codex', flags:of(82).flags};
+    const plan = resolvePreset({...input, skipChecks:['a']});
+    assert.deepEqual([plan.checks.map(check => check.name), plan.skippedChecks, plan.sources['check.a']], [['b','diff'], ['a'], undefined]);
+    assert.throws(() => resolvePreset({...input, skipChecks:['x']}), /Issue #82 has no check with the name x\. It has: a, b$/);
+    assert.throws(() => resolvePreset({...input, skipChecks:['a','b']}), /No local test is left for issue #82/);
+    for (const name of ['diff','docs','offline']) assert.throws(() => resolvePreset({...input, skipChecks:[name]}), /CX always runs/);
+    assert.equal(resolvePreset(input).skippedChecks, undefined);
+    assert.deepEqual(preset.neededCommits([{name:'p', argv:['bash','-c','git merge-base --is-ancestor abcdef1234 HEAD && git  merge-base --is-ancestor ' + 'b'.repeat(40) + ' HEAD']}, {name:'q', argv:['git','merge-base','--is-ancestor','abcdef1','HEAD']},
+      {name:'r', argv:['bash','-c','git merge-base --is-ancestor abcdef1 HEAD~1; git merge-base --is-ancestor main HEAD; git merge-base --is-ancestor HEAD abcdef1']}]).map(({check, sha}) => check + ':' + sha.slice(0,8)), ['p:abcdef12','p:bbbbbbbb','q:abcdef1']);
+  });
+  await test('a check that needs work of another pull request', async () => {
+    const preset = require('../container/cx-workflow-issue.cjs');
+    const app = path.join(top, 'starts/services/app'), before = {...process.env};
+    const main = git(app, 'rev-parse', 'main').trim(), draft = git(app, 'rev-parse', 'fix/login').trim();
+    const pull = {number:80, state:'open', title:'Add the Login', body:'Refs #3', head:{ref:'fix/login', sha:draft, repo:{full_name:'example/app'}}, base:{ref:'main'}, commits:[draft]};
+    const put = (texts, ...pulls) => { fs.writeFileSync(path.join(top, 'pulls.json'), JSON.stringify(pulls)); process.env.TEXTS = JSON.stringify(texts); };
+    Object.assign(process.env, {PATH:path.join(top, 'bin') + ':' + env.PATH, PULLS:path.join(top, 'pulls.json'), CX_AGENT:'codex', CX_WORKFLOW_HOME:path.join(top, 'store')});
+    const discover = (issue, ...args) => preset.discoverIssue([String(issue), '--project', app, '--check', 'unit=true', '--check', 'before=git merge-base --is-ancestor ' + draft + ' HEAD', '--authorize', ...args], true, undefined, undefined, new Map());
+    try {
+      // The work is under way and does not wait for this issue. So this issue waits for it.
+      put({}, pull);
+      const item = await discover(5);
+      assert.deepEqual(item.context.commits, [{sha:draft, check:'before', pull:80, base:'main', issue:3}]);
+      assert.deepEqual(preset.dispatchPlan([item]).map(row => [row.dependencies, row.commits?.length]), [[[],1]]);
+      const first = {...await discover(6, '--skip-check', '6=before'), invocation:{...item.invocation, issue:3}};
+      assert.deepEqual(preset.dispatchPlan([item, first]).map(row => [row.issue, row.dependencies, row.commits]), [[3,[],undefined],[5,[3],undefined]]);  // In the same queue
+      // Both wait for each other, also over a third issue. CX says so and how to solve it.
+      const words = "#5 and #3 wait for each other. The check before of #5 needs commit " + draft.slice(0,7) + ' from pull request #80 for #3, and #3 depends on #5. If #5 can go without this check, use --skip-check 5=before, also for a queue that runs';
+      for (const texts of [{3:'Depends on #5'}, {3:'Depends on #6', 6:'- [ ] #5'}]) { put(texts, pull); await assert.rejects(discover(5), {message:words}); }
+      assert.equal((await discover(5, '--skip-check', '5=before')).context.commits, undefined);
+      put({3:'Depends on #1', 1:'Depends on #5'}, pull);  // #1 is closed, so it holds nothing up.
+      assert.equal((await discover(5)).context.commits.length, 1);
+      put({3:'Depends on #3'}, pull);
+      assert.equal((await discover(5)).context.commits.length, 1);
+      // Nothing to wait for: the commit is merged, belongs to no open pull request, or is unknown.
+      put({}, {...pull, state:'closed'});
+      assert.equal((await discover(5)).context.commits, undefined);
+      put({}, {...pull, commits:[]});
+      assert.equal((await discover(5)).context.commits, undefined);
+      put({}, {...pull, body:'Refs #3 and #7'});
+      assert.equal((await discover(5)).context.commits[0].issue, undefined);
+      const merged = await preset.discoverIssue(['5', '--project', app, '--check', 'before=git merge-base --is-ancestor ' + main + ' HEAD', '--authorize'], true, undefined, undefined, new Map());
+      assert.equal(merged.context.commits, undefined);
+      put({}, pull);  // Its own pull request has the commit already.
+      assert.equal((await discover(3, '--continue-drafts')).context.commits, undefined);
     } finally { for (const key of Object.keys(process.env)) if (!(key in before)) delete process.env[key]; Object.assign(process.env, before); }
   });
   await test('commits of an existing pull request may only close its own issue', () => {

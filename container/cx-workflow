@@ -19,13 +19,14 @@ const NATIVE_STREAM_LIMIT = 2 * 1024 * 1024;
 // One event can carry the full output of a command or an image.
 const NATIVE_EVENT_LIMIT = 16 * 1024 * 1024;
 const preset = require('./cx-workflow-issue.cjs');
+const {BUILT_IN} = require('./cx-workflow-preset.cjs');
 const boards = require('./cx-workflow-board.cjs');
 const terminal = new Set(['completed', 'cancelled', 'failed', 'blocked', 'needs-recovery']);
 const usage = `Usage: cx-workflow issue NN [--repo OWNER/REPO] [--project DIR] [--continue-drafts | --draft NN=PR] [--dry-run] [--restart] [--approve-sensitive-path PATH] --authorize [--background]
        cx-workflow issues NN NN... [--parallel [--ignore-overlap] [--max N] [--budget TOKENS]] [--dry-run] --authorize [--background [--parent-current | --parent-target FILE]]
        cx-workflow issues --resume ID --authorize [--background]
-       cx-workflow supervise NN...|--board REF [--project DIR] [--board-status A,B] [--max-active N [--share-limit]] [--exclusive N,N] [--check NAME=CMD] [--continue-drafts | --draft NN=PR] [--policy FILE|-] [--ask-owner] --authorize [-- BATCH OPTIONS]
-       cx-workflow supervise QUEUE --add NN[,NN...]|--retry NN|--max-active N|--share-limit|--stop | supervision-status [QUEUE] [--json] | supervision-events QUEUE [--since N]
+       cx-workflow supervise NN...|--board REF [--project DIR] [--board-status A,B] [--max-active N [--share-limit [--across-repositories]]] [--exclusive N,N] [--check NAME=CMD] [--check-for NN:NAME=CMD] [--skip-check NN=NAME] [--continue-drafts | --draft NN=PR] [--policy FILE|-] [--ask-owner] --authorize [-- BATCH OPTIONS]
+       cx-workflow supervise QUEUE --add NN[,NN...]|--retry NN|--max-active N|--share-limit [--across-repositories]|--check-for NN:NAME=CMD|--skip-check NN=NAME|--stop | supervision-status [QUEUE] [--json] | supervision-events QUEUE [--since N]
        cx-workflow validate --brief FILE
        cx-workflow start --brief FILE --authorize [--background] [--parent-target FILE | --parent-current]
        cx-workflow parent register ID (--target FILE | --current) --authorize
@@ -421,13 +422,95 @@ function revisionBrief(state, value, narrativeOnly=false) {
   }
   return brief;
 }
+// Before the plan is published, its checks can still change. CX's own tests stay, and one other test has to remain.
+function planChecks(state, brief) {
+  const {plan} = state.preset, own = checks => checks.filter(check => BUILT_IN.includes(check.name));
+  const before = state.brief.checks || [], after = brief.checks || [];
+  if (canonical(before) === canonical(after)) return;  // An ordinary answer
+  plan.sources ||= {};
+  if (canonical(own(before)) !== canonical(own(after))) throw Error('CX always runs the checks ' + own(before).map(check => check.name).join(', ') + '. They cannot be changed');
+  if (!after.some(check => !['docs','diff'].includes(check.name))) throw Error('No local test would be left. Keep or add one');
+  for (const check of before) if (!after.some(other => other.name === check.name)) {
+    delete plan.sources['check.' + check.name];
+    plan.skippedChecks = [...new Set([...(plan.skippedChecks || []), check.name])];
+  }
+  for (const check of after) if (canonical(before.find(other => other.name === check.name) ?? null) !== canonical(check)) {
+    plan.sources['check.' + check.name] = 'owner';
+    if (plan.skippedChecks) plan.skippedChecks = plan.skippedChecks.filter(name => name !== check.name);
+  }
+  if (!plan.skippedChecks?.length) delete plan.skippedChecks;
+  plan.checks = after;
+}
+
+// Other checks for one issue, as the owner wants it. Everything else in the brief stays.
+function correctedBrief(state, {set = [], skip = []}) {
+  const checks = new Map((state.brief.checks || []).map(check => [check.name, check])), names = [...checks.keys()];
+  for (const name of [...skip, ...set.map(check => check.name)]) if (BUILT_IN.includes(name)) throw Error('CX always runs the check ' + name + '. It cannot be changed');
+  for (const name of skip) if (!checks.delete(name)) throw Error('It has no check with the name ' + name + '. It has: ' + names.join(', '));
+  for (const check of set) checks.set(check.name, check);
+  if (![...checks.keys()].some(name => !['docs','diff'].includes(name))) throw Error('No local test would be left. Give one with --check-for');
+  if (canonical([...checks.values()]) === canonical(state.brief.checks || [])) return null;
+  const note = 'The owner has changed the checks of this issue.' + (skip.length ? ' Left out: ' + skip.join(', ') + '. Do nothing to fulfill it.' : '') + (set.length ? ' New or changed: ' + set.map(check => check.name).join(', ') + '.' : '');
+  return validateBrief({...state.brief, checks:[...checks.values()], decisions:[...(state.brief.decisions || []), note]}, !state.preset || !!state.preset.posted || !!state.preset.authored);
+}
+
+// A running issue takes other checks between two steps. The step in progress is not lost.
+const checksFile = id => path.join(location(id), 'checks.json');
+function takeChecks(state) {
+  const file = checksFile(state.id);
+  if (!fs.existsSync(file) || state.github?.intent) return false;
+  let brief = null;
+  try { brief = correctedBrief(state, JSON.parse(fs.readFileSync(file,'utf8'))); }
+  catch (error) { journal(state, 'checks-refused', {reason:redact(error.message).slice(0,240)}); }
+  fs.unlinkSync(file);
+  if (!brief) return false;
+  if (state.preset && !state.preset.posted) {
+    planChecks(state, brief);
+    state.brief = brief;
+    state.revision++;
+    journal(state, 'brief-revised', {revision:state.revision, authorization:'owner, other checks'});
+    save(state);
+  } else {
+    reviseState(state, brief);
+    delete state.batchRevisionPending;
+    state.status = 'ready';
+    save(state);
+  }
+  return true;
+}
+
+// The same for an issue that stands still. Afterwards it goes on, because its question was about something else then.
+function correctChecks(id, change) {
+  let state = read(id);
+  if (['completed','cancelled','failed'].includes(state.status)) throw Error('It has ended already');
+  assertIdentity(state);
+  if (liveConsumer(path.join(location(id),'consumer.lock'), state) || state.active || state.github?.intent) {
+    correctedBrief(state, change);  // A mistake is said at once.
+    atomic(checksFile(id), change);
+    return 'after its current step';
+  }
+  const lease = claimConsumer(id);
+  try {
+    state = read(id);
+    clearForeignPids(state);
+    const brief = correctedBrief(state, change);
+    if (!brief) return 'nothing to change';
+    if (state.preset && !state.preset.posted && !['blocked','paused'].includes(state.status)) state.status = 'paused';
+    reviseState(state, brief);
+    if (state.batchId && state.status === 'paused') { state.batchContinue = randomUUID(); save(state); }
+    return 'now';
+  } finally { lease.release(); }
+}
+
 function reviseState(state,brief) {
   if (state.preset && !state.preset.posted) {
-    if (state.status !== 'blocked' || state.preset.authored) throw Error('Issue planning must finish before revision');
+    if (!['blocked','paused'].includes(state.status) || state.active || state.preset.authored) throw Error('Issue planning must finish before revision');
     // Owner clarification can include path approvals while the rest of the plan stays fixed.
-    const original = {...state.brief, approvedSensitivePaths:brief.approvedSensitivePaths};
-    if (brief.approvedSensitivePaths === undefined) delete original.approvedSensitivePaths;
+    // The same applies to the checks. They come from the owner in every case, never from the issue.
+    const original = {...state.brief, approvedSensitivePaths:brief.approvedSensitivePaths, checks:brief.checks};
+    for (const key of ['approvedSensitivePaths','checks']) if (brief[key] === undefined) delete original[key];
     revisionBrief({...state, brief:original}, brief, true);
+    planChecks(state, brief);
     if (state.preset.plan.exclusions.some(item => !brief.exclusions.includes(item)))
       throw Error('Issue clarification cannot remove resolved exclusions');
   }
@@ -1958,6 +2041,7 @@ async function prepareIssue(state, backend, signal) {
     save(state);
     journal(state, 'issue-authored', {digest: briefDigest(state.brief)});
   }
+  takeChecks(state);  // So that the public plan names the checks that count.
   const body = preset.publicBrief(state);
   if (Buffer.byteLength(body) > 49152 || redact(body) !== body) {
     // Nothing was sent. Plan again with the next answer instead of asking for a recovery.
@@ -2341,6 +2425,7 @@ async function run(id, requestMerge, resumeClosure = false) {
         state.status = 'paused';
         break;
       }
+      if (takeChecks(state)) continue;
       if (pauseIfExpired()) break;
       if (requestMerge?.parallel && generation !== requestMerge.generation) {
         generation = requestMerge.generation;
@@ -2923,6 +3008,14 @@ async function dispatchChild(batch, row, saveBatch, stopping, requestMerge, outa
     console.error('Issue #'+row.issue+' requires reconciliation. After inspection run '+row.recovery+
       ' (host: cx workflows recover '+row.workflowId+' --reconciled)');
   } else delete row.recovery;
+  // Other checks can arrive during the last step before a question. They can be what the issue needs, so it goes on.
+  if (row.workflowId && fs.existsSync(checksFile(row.workflowId))) {
+    try {
+      const change = JSON.parse(fs.readFileSync(checksFile(row.workflowId),'utf8'));
+      fs.unlinkSync(checksFile(row.workflowId));
+      correctChecks(row.workflowId, change);
+    } catch (error) { console.error('Issue #'+row.issue+' did not take other checks: '+redact(error.message)); }
+  }
   // Persist before another child can settle in the same event-loop turn.
   saveBatch(batch);
 }
@@ -2994,7 +3087,7 @@ async function dispatchSequential(batch, saveBatch, stopping, more, outage, laun
 // An issue can depend on one that is not part of its queue, or that belongs to another repository. In a queue
 // that CX looks after it waits until that one is closed. Without a supervisor nobody would lift the wait.
 const waitsOutside = batch => row => !!batch.supervised && row.outcome === 'pending' && !row.workflowId && !row.parked &&
-  !!(row.missing?.length || row.elsewhere?.length) && (!row.outside || row.outside.length > 0);
+  !!(row.missing?.length || row.elsewhere?.length || row.commits?.length) && (!row.outside || row.outside.length > 0);
 
 // Two workflows must not write to one pull request.
 function refusePullInUse({repository, branch, pr}) {
@@ -3123,6 +3216,38 @@ function batchSource(batch, dir, {backend, saveBatch, note, wake, outage, stoppi
     note('issues-added', {issues:rows.map(row => row.issue)});
     return announce();
   };
+  // The owner corrects the checks of single issues: for later starts, and for what has started already.
+  const otherChecks = (options, reply) => {
+    const results = {};
+    let again = 0;
+    try {
+      const split = name => options.filter(option => option.startsWith(name)).map(option => option.slice(name.length));
+      if (options.some(option => !/^--(?:check-for|skip-check)=/.test(option)) || redact(JSON.stringify(options)) !== JSON.stringify(options)) throw Error('Unsupported or sensitive check');
+      const changes = preset.issueChecks(split('--check-for='), split('--skip-check='));
+      for (const [issue, change] of changes) {
+        const row = batch.plan.find(row => row.issue === issue), names = new Set([...change.skip, ...change.set.map(check => check.name)]);
+        try {
+          results[issue] = {ok:true, when:row?.workflowId ? correctChecks(row.workflowId, change) : 'at its start'};
+        } catch (error) {
+          results[issue] = {ok:false, error:redact(error.message).slice(0,400)};
+          continue;
+        }
+        // The last word about a check counts, also for a later new start of this issue.
+        const older = option => [...preset.issueChecks(option.startsWith('--check-for=') ? [option.slice(12)] : [], option.startsWith('--skip-check=') ? [option.slice(13)] : [])]
+          .some(([number, {set, skip}]) => number === issue && [...skip, ...set.map(check => check.name)].some(name => names.has(name)));
+        batch.shared = [...batch.shared.filter(option => !/^--(?:check-for|skip-check)=/.test(option) || !older(option)),
+          ...options.filter(option => option.startsWith('--check-for=') || option.startsWith('--skip-check=')).filter(option => older(option))];
+        delete batch.refused?.[issue];
+        looked.delete(issue);
+        if (row && failedStart(row)) { retry(row); again++; }
+        if (row && !row.workflowId) for (const item of row.commits || []) if (names.has(item.check)) row.commits = row.commits.filter(other => other !== item);
+        note('checks-changed', {issue, checks:[...names], when:results[issue].when});
+      }
+      next = 0;
+    } catch (error) { results.error = redact(error.message).slice(0,400); }
+    if (nativeSpawn.UUID.test(reply || '')) atomic(path.join(dir,'reply-'+reply+'.json'), results);
+    return again;
+  };
   // Requests of the owner. The numbers stay in the batch until each issue has joined.
   const requests = () => {
     let again = 0, room = false;
@@ -3149,6 +3274,7 @@ function batchSource(batch, dir, {backend, saveBatch, note, wake, outage, stoppi
         delete batch.refused;
         next = 0;
       }
+      if (Array.isArray(request?.checks)) again += otherChecks(request.checks.filter(option => typeof option === 'string').slice(0,100), request.reply);
       for (const number of numbers) if (!known(number)) delete batch.refused?.[number];  // Asked again, so look at once.
       for (const row of batch.plan) if (numbers.includes(row.issue) && failedStart(row)) {
         retry(row);
@@ -3190,6 +3316,13 @@ function batchSource(batch, dir, {backend, saveBatch, note, wake, outage, stoppi
         for (const name of names) {
           const state = await open(name);
           if (state !== 'closed') waits.push(state === 'hidden' ? {name, hidden:true} : {name});
+        }
+        // Work that a check needs has to be merged. A closed issue alone does not prove that.
+        for (const item of row.commits || []) {
+          const {status} = await backend.api('GET', root + '/compare/' + item.sha + '...' + encodeURIComponent(item.base) + '?per_page=1&page=2').catch(error => { if (error.status === 404) return {}; throw error; });
+          if (['ahead','identical'].includes(status)) continue;
+          const closed = (await backend.api('GET', root + '/pulls/' + item.pull)).state !== 'open', name = item.issue ? '#' + item.issue : 'pull request #' + item.pull;
+          waits.splice(0, waits.length, ...waits.filter(other => other.name !== name), {name, check:item.check, commit:item.sha.slice(0,7), pull:item.pull, ...(closed && {closed:true})});
         }
         row.missing = own.filter(number => number !== row.issue && !known(number)).slice(0,50);
         row.elsewhere = others;
@@ -3707,7 +3840,7 @@ async function main(args, dispatch, stoppedBatch) {
   if (['supervise','supervision-status','supervision-events'].includes(args[0])) {
     if (process.env.CX_WORKFLOW_ID) throw Error('Workflow workers cannot authorize owner controls');
     const op = args[0], border = args.includes('--') ? args.indexOf('--') : args.length;
-    const given = [...args.slice(1,border).flatMap(arg => { const [, name, value] = /^(--(?:board|board-status|max-active|exclusive|interval|add|retry|since|check|draft|policy|project))=([^]*)$/.exec(arg) || []; return name ? [name, value] : [arg]; }), ...args.slice(border)];
+    const given = [...args.slice(1,border).flatMap(arg => { const [, name, value] = /^(--(?:board|board-status|max-active|exclusive|interval|add|retry|since|check|check-for|skip-check|draft|policy|project))=([^]*)$/.exec(arg) || []; return name ? [name, value] : [arg]; }), ...args.slice(border)];
     if (given.includes('--help')) return console.log(usage);
     let policy;
     // The repository is the one in which the command runs. The host only knows the folder that the session shares.
@@ -3718,7 +3851,7 @@ async function main(args, dispatch, stoppedBatch) {
         if (named + 1 >= end) throw Error('Provide --project FOLDER');
         place = given.splice(named,2)[1];
       }
-      const flag = value => !value || !value.startsWith('--') || ['--authorize','--decide','--ask-owner','--share-limit','--continue-drafts'].includes(value);
+      const flag = value => !value || !value.startsWith('--') || ['--authorize','--decide','--ask-owner','--share-limit','--across-repositories','--continue-drafts'].includes(value);
       const fresh = given.includes('--board') || !given.includes('--add') && given.slice(0,end).some((arg, index, all) => /^#?[1-9]\d*$/.test(arg) && flag(all[index-1]));
       try { place = preset.repositoryRoot(path.resolve(place || '.')); }
       catch (error) { if (fresh || place) throw error; }  // A batch that runs already knows its repository.
@@ -4253,5 +4386,5 @@ async function main(args, dispatch, stoppedBatch) {
   }
   throw Error('Unknown workflow command');
 }
-module.exports={batchSource,waitsOutside,githubOutage,save,prepareIssue,leftovers,workflowHeads,refreshBatch,dispatchSequential,sanitizeFeedback,runCheck,recordBashDenial,explainBlockedReview,answerJson,trackWait,batchContext,catchUp,withMergeLease,mergeScheduler,failedRequired,reviewRecord,reviewIssue,nativeOutput,cleanupSuccess,withShutdownGuard,redact,shortTemp,actionTiming,checkTiming,nativeFailure,environState,stopLeftovers,batchArguments,captureIdentity,validateBrief,prompt,accept,enqueue,native,capabilities,execute,groupAlive,run,main,revisionUI,briefDigest};
+module.exports={correctChecks,takeChecks,correctedBrief,batchSource,waitsOutside,githubOutage,save,prepareIssue,leftovers,workflowHeads,refreshBatch,dispatchSequential,sanitizeFeedback,runCheck,recordBashDenial,explainBlockedReview,answerJson,trackWait,batchContext,catchUp,withMergeLease,mergeScheduler,failedRequired,reviewRecord,reviewIssue,nativeOutput,cleanupSuccess,withShutdownGuard,redact,shortTemp,actionTiming,checkTiming,nativeFailure,environState,stopLeftovers,batchArguments,captureIdentity,validateBrief,prompt,accept,enqueue,native,capabilities,execute,groupAlive,run,main,revisionUI,briefDigest};
 if(require.main===module)main(process.argv.slice(2)).catch(error=>{console.error('cx-workflow: '+(process.argv[2]==='revision-ui'?'Sessions revision unavailable; inspect/reconcile before a fresh preview':redact(error.message)));process.exitCode=1;});

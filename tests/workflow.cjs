@@ -1042,6 +1042,36 @@ await test('a pause between steps lets the worker finish and can be taken back',
  }
  const done=fixture();done.status='completed';fs.writeFileSync(path.join(storage,done.id,'state.json'),JSON.stringify(done));await assert.rejects(workflow.main(['pause',done.id,'--between-steps']),/cannot be paused/);
 });
+await test('other checks for one issue, before its plan, between two steps and at a question',async()=>{
+ const saved=state=>JSON.parse(fs.readFileSync(path.join(storage,state.id,'state.json'))),put=state=>fs.writeFileSync(path.join(storage,state.id,'state.json'),JSON.stringify(state));
+ const names=state=>saved(state).brief.checks.map(check=>check.name),diff={name:'diff',argv:['true']},check=(name,command='true')=>({name,argv:['bash','-c',command]});
+ const planned=(status,posted,more)=>{const state=fixture({...baseBrief,actions:['implement','check'],checks:[check('needs','false'),check('unit'),diff],...(posted?{}:{scope:[],acceptance:[]})});
+  Object.assign(state,{status,batchId:randomUUID(),question:{number:1,text:'Q?'},preset:{posted,authored:posted,plan:{checks:state.brief.checks,exclusions:[],sources:{'check.needs':'flags','check.unit':'flags','check.diff':'preset'}}}},more);put(state);return state;};
+ for(const [status,posted] of [['blocked',false],['paused',false],['ready',false],['blocked',true],['waiting',true]]){
+  const state=planned(status,posted);
+  assert.equal(workflow.correctChecks(state.id,{skip:['needs'],set:[check('unit','echo 2'),check('extra')]}),'now');
+  const after=saved(state);
+  assert.deepEqual([names(state),after.revision,after.status,!!after.batchContinue,after.id],[['unit','diff','extra'],2,'paused',true,state.id],status+' '+posted);
+  assert.match(after.brief.decisions.at(-1),/^The owner has changed the checks of this issue\. Left out: needs\. Do nothing to fulfill it\. New or changed: unit, extra\.$/);
+  if(!posted)assert.deepEqual([after.preset.plan.checks,after.preset.plan.skippedChecks,after.preset.plan.sources],[after.brief.checks,['needs'],{'check.unit':'owner','check.diff':'preset','check.extra':'owner'}]);
+  assert.equal(workflow.correctChecks(state.id,{set:[check('unit','echo 2')]}),'nothing to change');
+ }
+ const state=planned('blocked',false),before=fs.readFileSync(path.join(storage,state.id,'state.json'),'utf8');
+ for(const [change,reason] of [[{skip:['x']},/no check with the name x\. It has: needs, unit, diff/],[{skip:['diff']},/CX always runs the check diff/],[{set:[check('docs')]},/CX always runs the check docs/],[{skip:['needs','unit']},/No local test would be left/]])assert.throws(()=>workflow.correctChecks(state.id,change),reason);
+ // The same rules for a whole brief. Everything else stays fixed until the plan is published.
+ const revise=changes=>spawnSync(process.execPath,[require.resolve('../container/cx-workflow'),'revise',state.id,'--brief-stdin','--authorize','--expect-revision','1','--expect-question','1'],{input:JSON.stringify({...state.brief,...changes}),encoding:'utf8'});
+ for(const [changes,reason] of [[{checks:[check('unit')]},/CX always runs the checks diff/],[{checks:[check('unit'),{...diff,argv:['false']}]},/CX always runs/],[{checks:[diff]},/No local test would be left/],[{checks:undefined},/CX always runs/],[{checks:[check('unit'),diff],limits:{correctionRounds:20}},/narrative fields only/]])assert.match(revise(changes).stderr,reason);
+ assert.equal(fs.readFileSync(path.join(storage,state.id,'state.json'),'utf8'),before);
+ assert.equal(revise({checks:[check('unit'),diff]}).status,0);assert.deepEqual([names(state),saved(state).preset.plan.skippedChecks],[['unit','diff'],['needs']]);
+ for(const status of ['completed','cancelled']){const ended=planned(status,true);assert.throws(()=>workflow.correctChecks(ended.id,{skip:['needs']}),/ended already/);}
+ // A running issue finishes its step first and then uses the new checks.
+ reset('step');const running=fixture({...baseBrief,checks:[check('needs','false'),check('unit')]}),result=workflow.run(running.id);
+ for(let i=0;i<3000;i++){await new Promise(r=>setTimeout(r,20));const now=saved(running);if(now.active?.phase==='implement'&&now.active.pid)break;}
+ assert.throws(()=>workflow.correctChecks(running.id,{skip:['x']}),/no check with the name x/);
+ assert.equal(workflow.correctChecks(running.id,{skip:['needs']}),'after its current step');
+ const done=await result;assert.equal(done.status,'completed',done.error);assert.deepEqual([done.brief.checks.map(row=>row.name),done.checks.map(row=>row.name+row.code)],[['unit'],['unit0']]);assert(!fs.existsSync(path.join(storage,running.id,'checks.json')));
+ const events=fs.readFileSync(path.join(storage,running.id,'events.jsonl'),'utf8').trim().split('\n').map(JSON.parse);assert.equal(events.filter(row=>row.kind==='action-start').length,events.filter(row=>row.kind==='action-complete').length);
+});
 await test('terminal controls and rejected runs preserve recorded watcher identity',async()=>{
  const state=fixture();state.status='completed';fs.writeFileSync(path.join(storage,state.id,'state.json'),JSON.stringify(state));await assert.rejects(workflow.main(['pause',state.id]),/Terminal/);await assert.rejects(workflow.main(['resume',state.id]),/cannot resume/);
  state.status='needs-recovery';state.watcher=123456789;fs.writeFileSync(path.join(storage,state.id,'state.json'),JSON.stringify(state));await assert.rejects(workflow.run(state.id),/recovery/);assert.equal(JSON.parse(fs.readFileSync(path.join(storage,state.id,'state.json'))).watcher,state.watcher);
