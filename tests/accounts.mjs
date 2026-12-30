@@ -436,7 +436,7 @@ esac
     ['github_pat_valid',['auth','token'],1,/CX_GH_TOKEN_FILE/],
     ['github_pat_valid',['auth','git-credential','get'],0,/fixture-user/],
     ['github_pat_invalid',['auth','git-credential','get'],1,/401/],
-    ['bad token',['api','user'],1,/one nonempty token/],
+    ['bad token',['api','user'],78,/one nonempty token/],
   ]) {
     fs.writeFileSync(file,token+'\n',{mode:0o600});
     const result=gh(args,{GH_TOKEN:'ambient_host_token',GITHUB_TOKEN:'alternate_host_token',GH_DEBUG:'api'});
