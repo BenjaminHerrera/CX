@@ -324,6 +324,8 @@ class Queue:
                         known['turn'], state, reason = 'paused', 'pending', 'waits for its turn in this queue'
                     elif known['turn'] == 'paused' and state in ('working', 'checking', 'waiting'):
                         known.update(turn=None, own=True)  # The owner has continued it. They have the last word.
+                    elif state not in ('working', 'checking', 'waiting'):
+                        known['turn'] = None  # Its step has ended with a question, for example. Afterwards the order counts again.
                 items.append(dict(key=identity, id=identity, issue=int(task[1]) if task else None, task=name, row=row, state=state, reason=reason))
         # An issue in progress notices an outage as well, also while no other one wants to start.
         record['outage'] = (batch or {}).get('outage') or next((item['row']['outage'] for item in items if item['row'] and item['row'].get('outage')), None)
@@ -863,6 +865,9 @@ class Queue:
         if self.record['kind'] != 'workflows':
             return
         places = self.record.get('places')
+        for incident in self.open('turn'):
+            if not any(item['subject'] == incident['subject'] and item['state'] in ('pending', 'paused') for item in items):
+                self.close('turn', 'It goes on', incident)
         for number, item in enumerate(self.candidates(items)):
             entry, turn = item['entry'], places is None or number < places
             asked, waited = entry.get('turn'), self.now() - entry.get('turned', 0) > 60
@@ -874,9 +879,20 @@ class Queue:
                 continue
             try:
                 self.command('workflows', operation, item['id'], self.record['project'], *(['--between-steps'] if operation == 'pause' else []))
-            except Problem as error:  # The next look tries it again.
+            except Problem as error:
                 self.store.event(self.record, 'error', issue=item['issue'], error=words(error))
+                entry['tries'] = entry.get('tries', 0) + 1
+                if entry['tries'] <= 3:
+                    if turn:  # Its container has ended, for example with the computer. It stood still, so nothing is lost.
+                        with contextlib.suppress(Problem):
+                            self.command('workflows', 'recover', item['id'], self.record['project'], '--reconciled')
+                    continue  # The next look tries it again.
+                # One from an older version cannot pause between steps and goes on. One that cannot go on needs the owner. Neither holds up the others.
+                entry.update(own=True, turn=None)
+                if turn:
+                    self.incident('turn', item['subject'], 'turn', f'{self.name(item)} waited for its turn, and CX cannot continue it: {words(error, 300)}. Run: cx workflows recover {item["id"]} --reconciled, and then: cx workflows resume {item["id"]}', item, owner=True)
                 continue
+            entry.pop('tries', None)
             entry.update(turn='continued' if turn else 'asked', turned=self.now())
             self.store.event(self.record, 'turn', issue=item['issue'], workflow=item['id'], operation=operation)
 
@@ -920,8 +936,8 @@ class Queue:
                   item['state'] == 'unreadable' and item['entry']['failures'] < 5]  # One failed look says nothing.
         moving = moving or bool(record.get('outage') and record.get('alive'))  # It has its own message.
         moving = moving or any(item['state'] == 'pending' and self.moves_elsewhere(item) for item in unfinished)
-        if not moving and not acting and record.get('alive') and any(item['state'] in ('pending', 'queued') for item in unfinished):
-            # The batch will take the next issue, but not after any length of time.
+        if not moving and not acting and (record.get('alive') or record['kind'] == 'workflows') and any(item['state'] in ('pending', 'queued') for item in unfinished):
+            # The next issue starts, but not after any length of time.
             moving = now - record.setdefault('idle', now) < IDLE
         else:
             record.pop('idle', None)
@@ -1159,11 +1175,11 @@ def share_places(store, cx, now=None):
     for record in store.queues().values():
         if record and record.get('active') and (record.get('share') or record['kind'] == 'workflows' and record.get('max')):
             groups.setdefault((record['project'], home(record)) if record.get('share') else record['id'], []).append(record)
-        elif record and record.get('active') and record.get('places') is not None:
-            give(store, cx, record, None)
+        elif record and record.get('active') and (record.get('places') is not None or (record.get('known') or {}).get('places') is not None):
+            give(store, cx, record, None, now)
     for members in groups.values():
         if len(members) == 1 and members[0]['kind'] == 'batch':
-            give(store, cx, members[0], None)  # Its own limit is enough.
+            give(store, cx, members[0], None, now)  # Its own limit is enough.
             continue
         limit, uses = min([record['max'] for record in members if record.get('max')] or [1]), []
         for record in sorted(members, key=lambda record: record['created']):
@@ -1187,21 +1203,26 @@ def share_places(store, cx, now=None):
         for record, running, busy, wanted, has in uses:
             gets = min(wanted, limit - (taken - has))
             taken += max(0, gets - has)
-            give(store, cx, record, max(0, gets) if record['kind'] == 'workflows' else running + max(0, gets - busy))
+            give(store, cx, record, max(0, gets) if record['kind'] == 'workflows' else running + max(0, gets - busy), now)
 
 
-def give(store, cx, record, places):
-    if record.get('places') == places:
+def give(store, cx, record, places, now=None):
+    # A living batch says what it knows. If that stays wrong, it is told again.
+    now, known = now or time.time(), record.get('known') or {}
+    wrong = record['kind'] == 'batch' and record.get('alive') and known.get('places') != places and now - record.get('told', 0) > 120
+    if record.get('places') == places and not wrong:
         return
     with store.editing(record['id']):
         record = store.read(f'{record["id"]}.json')
+        if not record.get('active'):  # Stopped in the meantime
+            return
         if record['kind'] == 'batch':
             try:
                 request(runner(cx, record.get('settings')), record, dict(places=places))
             except (Problem, OSError) as error:
                 store.event(record, 'error', error=words(error))
                 return
-        record['places'] = places
+        record.update(places=places, told=now)
         store.write(f'{record["id"]}.json', record)
 
 
@@ -1374,6 +1395,9 @@ def supervise(store, data_home, cx, arguments, policy=None, settings=None, linke
         if not os.path.isdir(name):
             raise Problem(f'No such folder: {name}')
         folders.append(os.path.realpath(name))
+    if len(args.items) == 1 and UUID.fullmatch(args.items[0]):  # A batch keeps the folders of its start, whoever takes it over.
+        with contextlib.suppress(OSError):
+            folders = (Path(data_home) / 'workflow-folders' / args.items[0]).read_text().split('\n')[:-1] or folders
     if folders:
         settings['CX_WORKFLOW_FOLDERS'] = '\n'.join(dict.fromkeys(folders))
     repository = os.path.realpath(os.path.join(project, args.repository)) if args.repository else project
@@ -1434,7 +1458,7 @@ def supervise(store, data_home, cx, arguments, policy=None, settings=None, linke
             before = store.read(f'{identity}.json')
             if before.get('active'):
                 raise Problem(f'The queue {identity[:8]} is supervised already')
-        record = dict(id=identity, project=project, repository=repository, max=args.max_active or (2 if kind == 'batch' else None), share=args.share_limit, places=0 if args.share_limit and kind == 'batch' and (args.board or args.items and numbers) else None, linked=linked, kind=kind, workflows=members, created=now, authorizedAt=stamp(now), policy=policy, interval=args.interval, active=True,
+        record = dict(id=identity, project=project, repository=repository, max=args.max_active or (2 if kind == 'batch' else len(members) if args.share_limit else None), share=args.share_limit, places=0 if args.share_limit and kind == 'batch' and (args.board or args.items and numbers) else None, linked=linked, kind=kind, workflows=members, created=now, authorizedAt=stamp(now), policy=policy, interval=args.interval, active=True,
                       cli=args.cli, account=args.account, settings=settings, session=args.session,
                       clocks=dict(next=0), items={}, incidents=[], sequence=before.get('sequence', 0), count=before.get('count', 0))
         known = {}
@@ -1602,7 +1626,8 @@ def add_after(store, data_home, cx, record, args, extra):
         ensure(data_home, cx)
         return 0
     numbers = issue_numbers(args.add)
-    limit = args.max_active or record.get('max') or known_limit(cx, record)
+    shared = [other['max'] for other in sharing(store, dict(project=record['project'], repository=home(record))) if other.get('max')]
+    limit = args.max_active or (min(shared) if shared else record.get('max') or known_limit(cx, record))
     repository = home(record) if home(record) != record['project'] or not args.repository else os.path.realpath(os.path.join(record['project'], args.repository))
     before = {name: record.get(name) for name in ('share', 'max', 'repository')}
 

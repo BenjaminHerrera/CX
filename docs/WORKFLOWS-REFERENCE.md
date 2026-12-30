@@ -791,7 +791,7 @@ new batch, and so do `--check`, `--draft` and `--continue-drafts`. Put other opt
 | Option | Effect |
 |---|---|
 | `--repository DIR` | The [repository](WORKFLOWS.md#several-repositories) in the project or in a folder from `--add-dir`. In a session, use `--project DIR` or change to it |
-| `--add-dir DIR` | Another folder for the workers. Repeatable. A session passes on its own. CX saves them on your computer for every later start of the queue |
+| `--add-dir DIR` | Another folder for the workers. Repeatable. A session passes on its own. CX saves them on your computer for every later start of a queue or a background batch |
 | `--continue-drafts` | Continue the [pull requests](WORKFLOWS.md#existing-pull-requests) that belong to the issues |
 | `--draft ISSUE=PR` | Continue exactly this pull request. Repeatable, or a list such as `35=80,37=79` |
 | `--share-limit` | One limit together with the other queues of this repository that have this option. It is one number for all of them, and the last `--max-active` counts |

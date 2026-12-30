@@ -3126,7 +3126,8 @@ function batchSource(batch, dir, {backend, saveBatch, note, wake, outage, stoppi
   // Requests of the owner. The numbers stay in the batch until each issue has joined.
   const requests = () => {
     let again = 0, room = false;
-    for (const name of fs.readdirSync(dir).filter(name => /^add-[a-f0-9-]{36}\.json$/.test(name))) {
+    const written = name => fs.statSync(path.join(dir,name), {bigint:true}).mtimeNs;
+    for (const name of fs.readdirSync(dir).filter(name => /^add-[a-f0-9-]{36}\.json$/.test(name)).map(name => [written(name), name]).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([, name]) => name)) {
       const file = path.join(dir,name);
       let request = {};
       try { request = JSON.parse(fs.readFileSync(file,'utf8')); } catch { note('request-unreadable', {name}); }
@@ -3992,7 +3993,7 @@ async function main(args, dispatch, stoppedBatch) {
     return;
   }
   let state=read(id);
-  if(command==='pause' && state.batchId)throw Error('Cannot pause a single batch issue. Stop the batch service with docker stop CONTAINER or Ctrl-C in the foreground. Continue with cx-workflow issues --resume '+state.batchId+' --authorize');
+  if(['pause','hold'].includes(command) && state.batchId)throw Error('Cannot pause a single batch issue. Stop the batch service with docker stop CONTAINER or Ctrl-C in the foreground. Continue with cx-workflow issues --resume '+state.batchId+' --authorize');
   if(command==='status'){
     if (state.status==='needs-recovery' || (state.status==='interrupted' && !state.idleStop)) {
       const abandon=workflowSessions.unresolvedChild(state);
@@ -4005,7 +4006,8 @@ async function main(args, dispatch, stoppedBatch) {
   if(command==='events'){process.stdout.write(fs.readFileSync(path.join(location(id),'events.jsonl'),'utf8'));return;}
   if(command==='run'){console.log(JSON.stringify(await run(id),null,2));return;}
   const lock=path.join(location(id),'consumer.lock');
-  if(command==='pause' && rest.includes('--between-steps')) {
+  // A name of its own: a runtime from before CX 2.7.2 refuses it, and does not stop the step.
+  if(command==='hold' || command==='pause' && rest.includes('--between-steps')) {
     if(state.status==='paused')return console.log(JSON.stringify({id,status:'paused'}));
     if(!['ready','running','waiting'].includes(state.status))throw Error('Workflow is '+state.status+' and cannot be paused between steps');
     atomic(path.join(location(id),'hold.json'),{at:new Date().toISOString()});

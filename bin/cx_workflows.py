@@ -732,9 +732,9 @@ def workflow_heads(state):
 
 def save_folders(home, identity, folders):
     """The added folders of a batch, for every later start. The containers cannot write here, so none of them can add one."""
-    if not folders:
-        return
     directory = Path(home)/'workflow-folders'
+    if not folders or (directory/identity).is_file():  # Those of the first start count.
+        return
     directory.mkdir(mode=0o700, exist_ok=True)
     fd = os.open(directory/identity, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, 'w') as file:

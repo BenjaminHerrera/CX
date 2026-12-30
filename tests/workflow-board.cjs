@@ -465,6 +465,13 @@ async function main() {
       assert.deepEqual([batch.places, count().woken], [3, before + 1]);
       await ask({places:null});
       assert.equal('places' in batch, false);
+      // Several unread ones count in the order in which they were written, whatever their names are.
+      for (let round = 0; round < 12; round++) {
+        for (const places of [7, 5, 2]) { fs.writeFileSync(path.join(dir, `add-${randomUUID()}.json`), JSON.stringify({places})); await new Promise(resolve => setTimeout(resolve, 2)); }
+        await source();
+        assert.equal(batch.places, 2);
+      }
+      await ask({places:null});
       await ask({supervised:true});
       assert.equal(batch.supervised, true);
       // Pull requests that exist already, as the owner wants it. Nothing else can get into the options of a batch.
