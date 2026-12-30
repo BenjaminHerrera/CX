@@ -812,6 +812,10 @@ waited for its turn.
 its checks. It is the way for a session if the worker ran in another container, because only the
 computer can prove that this container has stopped. It approves nothing.
 
+`supervise QUEUE --restart` starts the container of a queue again, for example after an upgrade. It
+refuses while an issue is in progress. After `--stop`, issues that wait for others outside of the
+queue do not start. The batch ends, and they wait until you hand it over again.
+
 After `--`, a session can only use options that restrict or describe the work, such as `--check`,
 `--no-merge` or `--max-rounds`. The project, its folders and the account are fixed.
 

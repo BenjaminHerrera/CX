@@ -1851,6 +1851,60 @@ class Records(Case):
         self.assertIn('all repositories in this folder', cx('--share-limit', '--max-active', '2'))
         self.assertEqual([self.store.read(f'{BATCH}.json')[name] for name in ('share', 'max')], ['project', 2])
 
+    def test_a_queue_moves_to_another_version(self):
+        folder = self.data / 'env/workflows/batches' / BATCH
+        folder.mkdir(parents=True)
+        project, instance, container = os.path.realpath(self.data), 'a' * 32, 'c' * 64
+        (folder / 'state.json').write_text(json.dumps(dict(service='cx-12-34/' + instance)))
+        put = lambda **values: self.store.write(f'{BATCH}.json', dict(dict(id=BATCH, kind='batch', project=project, repository=project, active=True, settings={}, items={}, incidents=[], places=1), **values))
+        calls, answers, label = [], [], instance
+
+        def run(*arguments, given=None, timeout=None):
+            if arguments[0] == 'env':
+                return 0, f'Path: {os.path.realpath(self.data)}/env\n', ''
+            if '--batch' in arguments:
+                outcome, places = answers.pop(0) if len(answers) > 1 else answers[0]
+                return 0, json.dumps(dict(alive=outcome != 'ended', places=places, issues=[dict(issue=7, workflowId='x', outcome=outcome), dict(issue=8, workflowId=None, outcome='pending')])), ''
+            calls.append(arguments[1:3])
+            return 0, '{}', ''
+
+        def docker(*arguments):
+            calls.append((arguments[0], arguments[-1]))
+            return mock.Mock(returncode=0, stdout=f'{label} {container}\n')
+
+        def cx(*arguments):
+            calls.clear()
+            [file.unlink() for file in folder.glob('add-*')]
+            with mock.patch.object(supervisor, 'runner', return_value=run), mock.patch.object(supervisor, 'ensure'), mock.patch.object(supervisor, 'docker', docker), mock.patch.object(supervisor, 'REPLY', .4), mock.patch.object(supervisor.time, 'sleep'), contextlib.redirect_stdout(io.StringIO()) as output:
+                supervisor.main(['supervise', str(self.data), 'cx', BATCH[:8], '--restart', '--project', project, *arguments])
+            return output.getvalue().strip()
+        asked = lambda: [json.loads(file.read_text())['places'] for file in sorted(folder.glob('add-*'), key=lambda file: file.stat().st_mtime_ns)]
+        put()
+        answers[:] = [('blocked', 1), ('blocked', 0)]
+        self.assertIn('with the CX version that is installed now', cx())
+        self.assertEqual((calls, asked()), ([('inspect', 'cx-12-34'), ('stop', container), ('issues', '--resume')], [0, 1]))  # Nothing starts meanwhile, and afterwards everything is as before.
+        self.assertEqual(self.store.read(f'{BATCH}.json')['sequence'], 1)
+        for busy in ([('running', 1)], [('waiting', 1)], [('blocked', 1), ('blocked', 0), ('running', 0)]):  # Also one that starts at the last moment
+            answers[:] = busy
+            with self.assertRaisesRegex(supervisor.Problem, '#7 is in progress'):
+                cx()
+            self.assertEqual((calls, asked()), ([], [0, 1] if len(busy) > 1 else []))
+        answers[:] = [('blocked', 0)]
+        label = 'b' * 32  # Another container has the name now.
+        with self.assertRaisesRegex(supervisor.Problem, 'cannot find the container of this queue for sure'):
+            cx()
+        self.assertEqual((calls, asked()), ([('inspect', 'cx-12-34')], [0, 1]))
+        answers[:] = [('ended', None)]
+        cx()
+        self.assertEqual((calls, asked()), ([('issues', '--resume')], []))
+        for values in (dict(kind='workflows'), dict(active=False)):
+            put(**values)
+            with self.assertRaisesRegex(supervisor.Problem, 'Only a supervised queue of issues'):
+                cx()
+        put(project='/other')
+        with self.assertRaisesRegex(supervisor.Problem, 'another project'):
+            cx()
+
     def test_a_batch_that_knows_another_number_is_told_again(self):
         one = '11111111-1111-4111-8111-111111111111'
         put = lambda **values: self.store.write(f'{one}.json', dict(dict(id=one, project='/p', repository='/p/a', kind='batch', active=True, alive=True, created=1, settings={}, items={}, places=1, told=1000, known=dict(places=0)), **values))

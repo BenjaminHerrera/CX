@@ -338,6 +338,7 @@ cx workflows supervise QUEUE --add 45,46             # more issues
 cx workflows supervise QUEUE --max-active 1          # another limit
 cx workflows supervise QUEUE --skip-check 81=unit    # one issue goes without a check
 cx workflows supervise QUEUE --retry 45              # try to recover an interrupted issue again
+cx workflows supervise QUEUE --restart               # use the CX version that is installed now
 cx workflows supervise QUEUE --stop                  # only stop the supervision
 ```
 

@@ -1373,6 +1373,7 @@ def supervise(store, data_home, cx, arguments, policy=None, settings=None, linke
     parser.add_argument('--stop', action='store_true')
     parser.add_argument('--add')
     parser.add_argument('--retry')
+    parser.add_argument('--restart', action='store_true')
     parser.add_argument('--from-session', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--session', help=argparse.SUPPRESS)
     args = parser.parse_args(arguments[:len(arguments) - len(extra) - (1 if '--' in arguments else 0)])
@@ -1385,6 +1386,12 @@ def supervise(store, data_home, cx, arguments, policy=None, settings=None, linke
         if len(args.items) != 1:
             raise Problem('Name one queue')
         print(retry(store, store.find(args.items[0]), project, args))
+        ensure(data_home, cx)
+        return 0
+    if args.restart:
+        if len(args.items) != 1:
+            raise Problem('Name one queue')
+        print(restart(store, cx, store.find(args.items[0]), project, args))
         ensure(data_home, cx)
         return 0
     if (args.max_active or args.share_limit or args.continue_drafts or args.draft or args.check_for or args.skip_check) and len(args.items) == 1 and re.fullmatch(r'[a-f0-9]{8}[a-f0-9-]*', args.items[0]) and not (args.stop or args.add):
@@ -1620,13 +1627,18 @@ def taken(record):
     return {entry['issue'] for entry in items.values() if entry.get('issue') and entry.get('state') not in ('done', 'failed', 'cancelled')} if items else set(record.get('wanted') or [])
 
 
-def request(run, record, value):
-    """Leave something for the scheduler of the batch. It looks every five seconds, or when it is started."""
+def batch_folder(run, record):
     code, output, _ = run('env', 'which', record['project'], timeout=60)
     found = re.search(r'(?m)^Path: (/.*)$', output)
     folder = Path(found[1]) / 'workflows' / 'batches' / record['id'] if found and code == 0 else None
     if not folder or folder.resolve() != folder or not folder.is_dir():
         raise Problem('The saved state of this queue cannot be found')
+    return folder
+
+
+def request(run, record, value):
+    """Leave something for the scheduler of the batch. It looks every five seconds, or when it is started."""
+    folder = batch_folder(run, record)
     name = f'add-{uuid.uuid4()}.json'
     with open(os.open(folder / f'.{name}', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as target:
         json.dump(value, target)
@@ -1657,6 +1669,59 @@ def retry(store, identity, project, args):
         record.setdefault('clocks', {})['next'] = 0
         store.write(f'{identity}.json', record)
     return f'The queue {identity[:8]} tries ' + ', '.join(f'#{number}' for number in numbers) + ' again within a few seconds. See supervision-status for the result.'
+
+
+def docker(*arguments):
+    return subprocess.run(['docker', *arguments], stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace', timeout=90)
+
+
+def restart(store, cx, identity, project, args):
+    """Start the container of a batch again, for example with a new version of CX. Only while no issue is in progress."""
+    with store.editing(identity, 'cx: the supervisor is just looking at this queue. Waiting for it ...'):
+        record = store.read(f'{identity}.json')
+        if record['project'] != project:
+            raise Problem('This queue belongs to another project')
+        if record['kind'] != 'batch' or not record.get('active'):
+            raise Problem('Only a supervised queue of issues can be started again. Each single workflow keeps the version that it started with')
+        run = runner(cx, record.get('settings'))
+
+        def look():
+            code, output, errors = run('workflows', 'list', record['project'], '--batch', identity, '--json')
+            if code:
+                raise Problem(words((errors.strip() or output.strip()).split('\n')[-1].removeprefix('cx: ')))
+            batch = json.loads(output)
+            busy = [f'#{item["issue"]}' for item in batch['issues'] if item.get('workflowId') and item['outcome'] in ('running', 'ready', 'initializing', 'waiting')]
+            if batch['alive'] and busy:
+                raise Problem(f'{", ".join(busy)} {"is" if len(busy) == 1 else "are"} in progress. Try it again when nothing is. A restart now would interrupt the work')
+            return batch
+        batch = look()
+        if batch['alive']:
+            # Nothing may start between this look and the stop. A batch from before 2.7.2 does not know places, so the wait has an end.
+            request(run, record, dict(places=0))
+            try:
+                end = time.monotonic() + REPLY / 2
+                while look().get('places') != 0 and time.monotonic() < end:
+                    time.sleep(1)
+                time.sleep(REPLY / 10)  # An issue that was just starting is visible then.
+                look()
+            except Problem:
+                request(run, record, dict(places=record.get('places')))
+                raise
+            service = json.loads((batch_folder(run, record) / 'state.json').read_text()).get('service') or ''
+            name, _, instance = service.partition('/')
+            found = docker('inspect', '--format', '{{index .Config.Labels "io.cx.batch.instance"}} {{.Id}}', name) if re.fullmatch(r'cx-[0-9]+-[0-9]+/[a-f0-9]{32}', service) else None
+            match = found and found.returncode == 0 and re.fullmatch(instance + r' ([a-f0-9]{64})', found.stdout.strip())
+            if not match or docker('stop', '--time', '30', match[1]).returncode:
+                request(run, record, dict(places=record.get('places')))
+                raise Problem('The container of this queue did not stop. See docker ps' if match else 'CX cannot find the container of this queue for sure, and has changed nothing')
+            request(run, record, dict(places=record.get('places')))
+        code, output, errors = run('workflows', 'issues', '--resume', identity, '--project', record['project'], '--authorize', '--background', '--supervised', timeout=600)
+        if code:
+            raise Problem('The queue has stopped and did not start again: ' + words((errors.strip() or output.strip()).split('\n')[-1]))
+        store.event(record, 'restarted', by='session' if args.from_session else 'owner')
+        record.setdefault('clocks', {})['next'] = 0
+        store.write(f'{identity}.json', record)
+    return f'The queue {identity[:8]} runs again, with the CX version that is installed now.'
 
 
 def change_limit(store, cx, record, args):
@@ -1796,7 +1861,7 @@ def other_checks(store, data_home, cx, identity, args):
             return 'The checks are changed. ' + '. '.join(f'#{number} uses them ' + dict(now='from now on, and goes on').get(result['when'], result['when']) for number, result in results.items()) + '.'
         time.sleep(.5)
     if not asked.exists():
-        raise Problem('This queue runs with an older CX version, which cannot change checks. When nothing is in progress, stop it and start it again')
+        raise Problem('This queue runs with an older CX version, which cannot change checks. When nothing is in progress, move it to the new version with --restart, and try again')
     return 'The checks are noted. The batch takes them after what it does right now. See cx workflows status for the issue.'
 
 

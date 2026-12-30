@@ -43,7 +43,7 @@ Usage:
   cx workflows answer ID [PROJECT] --text ANSWER | --approve-files --authorize
   cx workflows leftovers ID [PROJECT] [--stop --authorize]
   cx workflows supervise NN...|--board REF [--project DIR [--repository DIR]] [--add-dir DIR] [--max-active N] [--policy FILE] [--decide] --authorize
-  cx workflows supervise BATCH_ID|WORKFLOW_ID... [--project DIR] [--policy FILE] --authorize | QUEUE --stop | QUEUE --add NN,NN | QUEUE --retry NN | QUEUE --max-active N [--share-limit]
+  cx workflows supervise BATCH_ID|WORKFLOW_ID... [--project DIR] [--policy FILE] --authorize | QUEUE --stop | QUEUE --restart | QUEUE --add NN,NN | QUEUE --retry NN | QUEUE --max-active N [--share-limit]
   cx workflows supervision-status [QUEUE] [--json] | supervision-events QUEUE [--since ID]
   cx workflows revise ID [PROJECT] --brief FILE --authorize [--resume]
   cx workflows status|events|cleanup|pause|cancel|resume|recover ID [PROJECT] [--reconciled] [--container-gone | --cleanup-only | [--stop-leftovers] [--abandon-native]]

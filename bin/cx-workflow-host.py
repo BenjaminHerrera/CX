@@ -239,7 +239,7 @@ def service_log(registry, workflow, append=False):
 
 SUPERVISION = ('supervise', 'supervision-status', 'supervision-events')
 QUEUE_VALUES = ('--board', '--board-status', '--max-active', '--exclusive', '--interval', '--add', '--retry', '--since', '--check', '--check-for', '--skip-check', '--draft')
-QUEUE_FLAGS = ('--share-limit', '--across-repositories', '--continue-drafts', '--authorize', '--stop', '--decide', '--json')
+QUEUE_FLAGS = ('--share-limit', '--across-repositories', '--continue-drafts', '--restart', '--authorize', '--stop', '--decide', '--json')
 # What a session may say after `--`. Everything else, such as another folder, project or account, is fixed by the host.
 BATCH_VALUES = ('--check', '--check-for', '--skip-check', '--draft', '--stop-at', '--max-rounds', '--owner', '--approve-sensitive-path', '--budget')
 BATCH_FLAGS = ('--continue-drafts', '--no-merge', '--keep-sessions', '--ignore-overlap')
@@ -329,9 +329,10 @@ def supervision_request(arguments, request):
                     with nullcontext() if fresh else suppress(ValueError):
                         command += ['--repository', shared_place(place, [(project, '/workspace/main'), *folders])]
             # Discord reports in the channel of this conversation.
-            if '--stop' not in given and '--add' not in given and '--retry' not in given and isinstance(request.get('session'), str) and UUID.fullmatch(request['session']):
+            ours = not any(name in given for name in ('--stop', '--add', '--retry', '--restart'))  # What a new or taken over queue gets from the session
+            if ours and isinstance(request.get('session'), str) and UUID.fullmatch(request['session']):
                 command += ['--session', session_setting(arguments, 'CX_AGENT') + ':' + request['session']]
-            if '--stop' not in given and '--add' not in given and '--retry' not in given:
+            if ours:
                 command += ['--cli', session_setting(arguments, 'CX_AGENT'), '--account', session_setting(arguments, 'CX_ACCOUNT')]
             if policy is not None:
                 file.write(policy)

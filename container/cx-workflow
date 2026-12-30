@@ -26,7 +26,7 @@ const usage = `Usage: cx-workflow issue NN [--repo OWNER/REPO] [--project DIR] [
        cx-workflow issues NN NN... [--parallel [--ignore-overlap] [--max N] [--budget TOKENS]] [--dry-run] --authorize [--background [--parent-current | --parent-target FILE]]
        cx-workflow issues --resume ID --authorize [--background]
        cx-workflow supervise NN...|--board REF [--project DIR] [--board-status A,B] [--max-active N [--share-limit [--across-repositories]]] [--exclusive N,N] [--check NAME=CMD] [--check-for NN:NAME=CMD] [--skip-check NN=NAME] [--continue-drafts | --draft NN=PR] [--policy FILE|-] [--ask-owner] --authorize [-- BATCH OPTIONS]
-       cx-workflow supervise QUEUE --add NN[,NN...]|--retry NN|--max-active N|--share-limit [--across-repositories]|--check-for NN:NAME=CMD|--skip-check NN=NAME|--stop | supervision-status [QUEUE] [--json] | supervision-events QUEUE [--since N]
+       cx-workflow supervise QUEUE --add NN[,NN...]|--retry NN|--max-active N|--share-limit [--across-repositories]|--check-for NN:NAME=CMD|--skip-check NN=NAME|--restart|--stop | supervision-status [QUEUE] [--json] | supervision-events QUEUE [--since N]
        cx-workflow validate --brief FILE
        cx-workflow start --brief FILE --authorize [--background] [--parent-target FILE | --parent-current]
        cx-workflow parent register ID (--target FILE | --current) --authorize
@@ -3118,7 +3118,7 @@ async function dispatchSequential(batch, saveBatch, stopping, more, outage, laun
 
 // An issue can depend on one that is not part of its queue, or that belongs to another repository. In a queue
 // that CX looks after it waits until that one is closed. Without a supervisor nobody would lift the wait.
-const waitsOutside = batch => row => !!(batch.supervised || row.recheck) && row.outcome === 'pending' && !row.workflowId && !row.parked &&
+const waitsOutside = batch => row => !!(batch.supervised || batch.stopped || row.recheck) && row.outcome === 'pending' && !row.workflowId && !row.parked &&
   !!(row.recheck || row.missing?.length || row.elsewhere?.length || row.commits?.length) && (!row.outside || row.outside.length > 0);
 
 // Two workflows must not write to one pull request.
@@ -3314,8 +3314,9 @@ function batchSource(batch, dir, {backend, saveBatch, note, wake, outage, stoppi
       let request = {};
       try { request = JSON.parse(fs.readFileSync(file,'utf8')); } catch { note('request-unreadable', {name}); }
       const numbers = (Array.isArray(request?.issues) ? request.issues : []).filter(number => Number.isSafeInteger(number) && number > 0).slice(0,100);
-      if (request?.supervised === false) delete batch.supervised;
-      if (request?.supervised === true) batch.supervised = true;
+      // Nobody looks after it any more. What waits for others must not start now. It stays for the next supervisor, and the batch can end.
+      if (request?.supervised === false) { delete batch.supervised; batch.stopped = true; }
+      if (request?.supervised === true) { batch.supervised = true; delete batch.stopped; }
       // How many issues may run at once: the owner's limit, and the share of this queue if several have one limit together.
       if (Number.isSafeInteger(request?.max) && request.max >= 1 && request.max <= 20 && batch.parallel) { batch.max = request.max; room = true; }
       if (Number.isSafeInteger(request?.places) && request.places >= 0) { batch.places = request.places; room = true; }
@@ -3508,7 +3509,7 @@ function batchSource(batch, dir, {backend, saveBatch, note, wake, outage, stoppi
   };
   // An issue that the owner asked for and that GitHub has not shown yet. The batch must not end without it.
   // The same applies while an issue waits for one outside of the queue.
-  source.waits = () => !!batch.asked?.some(number => !known(number) && unread.has(number) && !batch.refused?.[number]) || batch.plan.some(outside);
+  source.waits = () => !!batch.asked?.some(number => !known(number) && unread.has(number) && !batch.refused?.[number]) || !batch.stopped && batch.plan.some(outside);
   // Before the lock is released. A later step would write over the next owner of the batch.
   source.apply = requests;
   source.close = async () => { closed = true; await running?.catch(() => {}); };
@@ -3631,8 +3632,8 @@ async function issueBatch(args, restart) {
       }
     }
     batch.service = process.env.CX_BATCH_SERVICE;
-    if (supervised) batch.supervised = true;
-    else if (args[0] === '--resume' && !answeredOnly && !restart) delete batch.supervised;
+    if (supervised) { batch.supervised = true; delete batch.stopped; }
+    else if (args[0] === '--resume' && !answeredOnly && !restart) { delete batch.supervised; delete batch.stopped; }
     const relative = path.relative(batch.brief.repository, fs.realpathSync(root()));
     if (!relative || !relative.startsWith('../')) throw Error('Workflow storage must be outside the project');
     const saveBatch = persistBatch;
@@ -3910,13 +3911,13 @@ async function main(args, dispatch, stoppedBatch) {
     let policy;
     // The repository is the one in which the command runs. The host only knows the folder that the session shares.
     let place;
-    if (op === 'supervise' && !['--stop','--retry'].some(name => given.includes(name))) {
+    if (op === 'supervise' && !['--stop','--retry','--restart'].some(name => given.includes(name))) {
       const end = given.includes('--') ? given.indexOf('--') : given.length, named = given.indexOf('--project');
       if (named >= 0 && named < end) {
         if (named + 1 >= end) throw Error('Provide --project FOLDER');
         place = given.splice(named,2)[1];
       }
-      const flag = value => !value || !value.startsWith('--') || ['--authorize','--decide','--ask-owner','--share-limit','--across-repositories','--continue-drafts'].includes(value);
+      const flag = value => !value || !value.startsWith('--') || ['--authorize','--decide','--ask-owner','--share-limit','--across-repositories','--continue-drafts','--restart'].includes(value);
       const fresh = given.includes('--board') || !given.includes('--add') && given.slice(0,end).some((arg, index, all) => /^#?[1-9]\d*$/.test(arg) && flag(all[index-1]));
       try { place = preset.repositoryRoot(path.resolve(place || '.')); }
       catch (error) { if (fresh || place) throw error; }  // A batch that runs already knows its repository.
@@ -3930,7 +3931,7 @@ async function main(args, dispatch, stoppedBatch) {
     // In a session, the owner asked for work without further input. An assistant decides ordinary questions,
     // unless the policy says something else.
     if (owner >= 0) given.splice(given.indexOf('--ask-owner'),1);
-    else if (op === 'supervise' && !given.some(arg => ['--stop','--add','--retry'].includes(arg))) given.unshift('--decide');
+    else if (op === 'supervise' && !given.some(arg => ['--stop','--add','--retry','--restart'].includes(arg))) given.unshift('--decide');
     process.stdout.write(await workflowSessions.supervision(op,given,policy,op === 'supervise' ? startingSession(process.env.CX_AGENT) : undefined,place));
     return;
   }

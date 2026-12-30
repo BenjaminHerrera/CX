@@ -444,6 +444,18 @@ async function main() {
     batch.plan.push(row(46, {missing:[7]}));
     assert.deepEqual(waiting(), []);
   });
+  await test('a stop does not let waiting issues start', async () => {
+    const dir = fs.mkdtempSync(path.join(home, 'stop-')), row = (issue, more) => ({issue, dependencies:[], overlaps:[], outcome:'pending', ...more});
+    const batch = {supervised:true, max:2, github:{repository:'o/r'}, brief:{repository:'/'}, plan:[row(1, {missing:[9], outside:[{name:'#9'}]}), row(2)]}, held = waitsOutside(batch), started = [];
+    const source = batchSource(batch, dir, {backend:{list:async () => [], api:async (method, url) => ({title:'T', body:/1$/.test(url) ? 'Depends on #9' : '', state:'open'})}, saveBatch() {}, note() {}, wake() {}, outage:{active:() => false, suspect() {}}, now:() => 0});
+    const tell = value => { fs.writeFileSync(path.join(dir, `add-${randomUUID()}.json`), JSON.stringify(value)); source.apply(); };
+    tell({supervised:false, places:null});
+    assert.deepEqual([batch.supervised, held(batch.plan[0]), source.waits()], [undefined, true, false]);
+    await preset.schedule(batch, {stopping:() => false, save() {}, overloaded:() => false, wait:async () => assert.fail('waits'), held, more:async () => source.waits(), async launch(child) { started.push(child.issue); child.outcome = 'merged'; }});
+    assert.deepEqual([started, batch.status, batch.plan[0].outcome], [[2], 'finished', 'pending']);  // The batch ends, and #1 is still there.
+    tell({supervised:true});
+    assert.deepEqual([held(batch.plan[0]), source.waits(), batch.stopped], [true, true, undefined]);
+  });
   await test('the others go on while one waits for an issue outside', async () => {
     const row = (issue, more) => ({issue, dependencies:[], overlaps:[], outcome:'pending', ...more});
     const batch = {max:2, supervised:true, plan:[row(1, {missing:[9], outside:[{name:'#9'}]}), row(2), row(3, {dependencies:[1]})]}, started = [];
