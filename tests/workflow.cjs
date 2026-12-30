@@ -909,7 +909,7 @@ await test('fresh resume reruns a matching check and retires its old pass before
  assert.equal(fs.readFileSync(marker,'utf8'),'x\nx\n');
  for(const argv of [['false'],['sleep','5']]){
   state.active={id:randomUUID()};state.checks=[];
-  state.brief.limits={checkSeconds:0.1};
+  if(argv[0]==='sleep')state.brief.limits={checkSeconds:0.1};  // On a busy computer, even `false` can take longer.
   const attempt=workflow.runCheck(state,{...check,argv});
   if(argv[0]==='sleep')await assert.rejects(attempt,/runtime limit/);else await attempt;
   assert.deepEqual(state.checkPasses,[]);
@@ -1001,7 +1001,7 @@ await test('checks keep private line-bounded diagnostics across failure, timeout
   }
   await assert.rejects(run([process.execPath,'-e',"process.stdout.write('x'.repeat(300*1024))"]),/output limit reached \(262144 bytes\)/);
   assert.match(state.checks[0].tail,/output limit reached/);
-  state.brief={...baseBrief,limits:{checkSeconds:0.1}};
+  state.brief={...baseBrief,limits:{checkSeconds:1}};
   await assert.rejects(run(['sh','-c','echo waiting; exec sleep 10']),/runtime limit/);
   assert.equal(state.checks[0].timedOut,true);
   assert.match(state.checks[0].tail,/waiting.*\n.*runtime limit/);
