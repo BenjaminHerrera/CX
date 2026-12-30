@@ -40,6 +40,9 @@ knows how to send you files again.
   that CX ever shipped, and your own settings stay.
 - Codex sessions with SSH missed the parts about boards and Discord files.
 - A session could not start a queue if its repository was inside of the opened folder.
+- A queue gave up an issue if a process of its stopped worker was still running for a moment. CX now
+  ends that process or tries again. A session can ask for another try with
+  `cx-workflow supervise QUEUE --retry NN`.
 
 <a id="271"></a>
 
