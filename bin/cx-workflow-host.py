@@ -238,8 +238,8 @@ def service_log(registry, workflow, append=False):
 
 
 SUPERVISION = ('supervise', 'supervision-status', 'supervision-events')
-QUEUE_VALUES = ('--board', '--board-status', '--max-active', '--exclusive', '--interval', '--add', '--since', '--check')
-QUEUE_FLAGS = ('--share-limit', '--authorize', '--stop', '--decide', '--json')
+QUEUE_VALUES = ('--board', '--board-status', '--max-active', '--exclusive', '--interval', '--add', '--since', '--check', '--draft')
+QUEUE_FLAGS = ('--share-limit', '--continue-drafts', '--authorize', '--stop', '--decide', '--json')
 FIXED_BY_SESSION = ('--project', '--repo', '--cli', '--account', '--parent', '--background', '--supervised', '--resume', '--dry-run')
 
 

@@ -1280,6 +1280,8 @@ def supervise(store, data_home, cx, arguments, policy=None, settings=None, linke
     parser.add_argument('--share-limit', action='store_true')
     parser.add_argument('--exclusive')
     parser.add_argument('--check', action='append', default=[])
+    parser.add_argument('--draft', action='append', default=[])
+    parser.add_argument('--continue-drafts', action='store_true')
     parser.add_argument('--policy')
     parser.add_argument('--decide', action='store_true')
     parser.add_argument('--interval', type=int, default=INTERVAL)
@@ -1291,7 +1293,8 @@ def supervise(store, data_home, cx, arguments, policy=None, settings=None, linke
     parser.add_argument('--from-session', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--session', help=argparse.SUPPRESS)
     args = parser.parse_args(arguments[:len(arguments) - len(extra) - (1 if '--' in arguments else 0)])
-    extra = [value for check in args.check for value in ('--check', check)] + extra
+    # The same options as for `cx workflows issues`, without the need to write -- before them
+    extra = [value for name in ('check', 'draft') for given in getattr(args, name) for value in ('--' + name, given)] + ['--continue-drafts'] * args.continue_drafts + extra
     project = os.path.realpath(args.project)
     if (args.max_active or args.share_limit) and len(args.items) == 1 and re.fullmatch(r'[a-f0-9]{8}[a-f0-9-]*', args.items[0]) and not (args.stop or args.add):
         # Another limit for a queue that runs already

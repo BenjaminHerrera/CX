@@ -21,10 +21,10 @@ const NATIVE_EVENT_LIMIT = 16 * 1024 * 1024;
 const preset = require('./cx-workflow-issue.cjs');
 const boards = require('./cx-workflow-board.cjs');
 const terminal = new Set(['completed', 'cancelled', 'failed', 'blocked', 'needs-recovery']);
-const usage = `Usage: cx-workflow issue NN [--repo OWNER/REPO] [--project DIR] [--dry-run] [--restart] [--approve-sensitive-path PATH] --authorize [--background]
+const usage = `Usage: cx-workflow issue NN [--repo OWNER/REPO] [--project DIR] [--continue-drafts | --draft NN=PR] [--dry-run] [--restart] [--approve-sensitive-path PATH] --authorize [--background]
        cx-workflow issues NN NN... [--parallel [--ignore-overlap] [--max N] [--budget TOKENS]] [--dry-run] --authorize [--background [--parent-current | --parent-target FILE]]
        cx-workflow issues --resume ID --authorize [--background]
-       cx-workflow supervise NN...|--board REF [--project DIR] [--board-status A,B] [--max-active N [--share-limit]] [--exclusive N,N] [--check NAME=CMD] [--policy FILE|-] [--ask-owner] --authorize [-- BATCH OPTIONS]
+       cx-workflow supervise NN...|--board REF [--project DIR] [--board-status A,B] [--max-active N [--share-limit]] [--exclusive N,N] [--check NAME=CMD] [--continue-drafts | --draft NN=PR] [--policy FILE|-] [--ask-owner] --authorize [-- BATCH OPTIONS]
        cx-workflow supervise QUEUE --add NN[,NN...]|--max-active N|--share-limit|--stop | supervision-status [QUEUE] [--json] | supervision-events QUEUE [--since N]
        cx-workflow validate --brief FILE
        cx-workflow start --brief FILE --authorize [--background] [--parent-target FILE | --parent-current]
@@ -2502,7 +2502,7 @@ async function run(id, requestMerge, resumeClosure = false) {
               state.status='blocked';
               state.error='No new evidence in round 2. How should round 3 proceed?';
             }
-            else {state.next='implement';state.status='ready';state.dispatch={correction:!!(state.implemented||state.preset?.rounds),reviewAction:state.active.id,head,revision:state.revision,coordinator:state.coordinator,corrections:state.corrections,...(decision.assignments!==undefined?{assignments:nativeBatch.assignments(decision.assignments,state.brief)}:{})};}
+            else {state.next='implement';state.status='ready';state.dispatch={correction:!!(state.implemented||state.preset?.rounds)&&!(state.preset?.plan.continues&&!state.preset.lastImplementation),reviewAction:state.active.id,head,revision:state.revision,coordinator:state.coordinator,corrections:state.corrections,...(decision.assignments!==undefined?{assignments:nativeBatch.assignments(decision.assignments,state.brief)}:{})};}
           }
           explainBlockedReview(state, decision);
         }
@@ -2988,6 +2988,31 @@ async function dispatchSequential(batch, saveBatch, stopping, more, outage, laun
 const waitsOutside = batch => row => !!batch.supervised && row.outcome === 'pending' && !row.workflowId && !row.parked &&
   !!(row.missing?.length || row.elsewhere?.length) && (!row.outside || row.outside.length > 0);
 
+// Two workflows must not write to one pull request.
+function refusePullInUse({repository, branch, pr}) {
+  if (!fs.existsSync(root())) return;
+  for (const entry of fs.readdirSync(root(), {withFileTypes:true})) {
+    if (!entry.isDirectory() || !nativeSpawn.UUID.test(entry.name)) continue;
+    let state;
+    try { state = read(entry.name); } catch { continue; }
+    const github = state.github?.branch ? state.github : state.brief?.github;
+    if (!['completed','cancelled','failed'].includes(state.status) && github?.repository === repository && (github.branch === branch || github.pr === pr))
+      throw Error('The workflow ' + state.id + ' (' + state.status + ') already works on pull request #' + pr + '. To continue it, hand it over with cx-workflow supervise ' + state.id + ' --authorize');
+  }
+}
+
+// An issue has one workflow. What happened to an earlier one decides how it can go on.
+function refuseEarlierWork({invocation, plan}) {
+  if (plan.continues) refusePullInUse(plan.github);
+  const file = taskOwnership(commonDirectory(invocation.project), 'issue-' + invocation.issue);
+  let state;
+  try { state = read(fs.readFileSync(file,'utf8')); } catch { return; }  // Nothing, or a record that only the start can judge
+  const name = 'Issue #' + invocation.issue + ' ', id = state.id;
+  if (state.status === 'completed') throw Error(name + 'was finished by the workflow ' + id + '. Open a new issue for more work');
+  if (['cancelled','failed'].includes(state.status)) throw Error(name + 'has an earlier workflow that is ' + state.status + '. Start it again with cx-workflow issue ' + invocation.issue + ' --restart --authorize');
+  throw Error(name + 'has an unfinished workflow (' + state.status + '). To continue it, hand it over with cx-workflow supervise ' + id + ' --authorize');
+}
+
 // Where new issues of a running batch come from: a project board, or a request of the
 // owner. Only the holder of the batch lock runs this, one step at a time.
 function batchSource(batch, dir, {backend, saveBatch, note, wake, outage, stopping = () => false, execute:command = execute, now = Date.now}) {
@@ -3333,8 +3358,11 @@ async function issueBatch(args, restart) {
     let failed = false;
     for (const [index, n] of options.issues.entries()) {
       console.error('Reading issue '+(index+1)+' of '+options.issues.length);
-      try { items.push(await preset.discoverIssue([String(n), ...options.shared], true, undefined, undefined, cache)); }
-      catch (error) {
+      try {
+        const item = await preset.discoverIssue([String(n), ...options.shared], true, undefined, undefined, cache);
+        if (!options.dryRun) refuseEarlierWork(item);
+        items.push(item);
+      } catch (error) {
         const reason = redact(error.message).slice(0,400);
         reasons.set(reason, [...(reasons.get(reason) || []), n]);
         if (listed.has(n)) failed = true;
@@ -3346,7 +3374,7 @@ async function issueBatch(args, restart) {
     const everything = reasons.size === 1 ? [...reasons.keys()][0] : [...reasons].slice(0,20).map(([reason, numbers]) => numbers.map(n => '#'+n).join(', ')+': '+reason.replace(/\.$/,'')).join('. ');
     if (failed) throw Error(everything);
     if (!items.length) throw Error('CX cannot work on any issue of the board: '+everything);
-    const {plan, invocation, base} = items[0];
+    const {plan, invocation, base:start, main:base = start} = items[0];
     if (items.some(item => item.plan.platform !== plan.platform)) throw Error('Mixed batch platforms');
     if (invocation.owner.dryRun === true) options.dryRun = true;
     options.shared = options.shared.filter(arg => !arg.startsWith('--project='));
@@ -3666,7 +3694,7 @@ async function main(args, dispatch, stoppedBatch) {
         if (named + 1 >= end) throw Error('Provide --project FOLDER');
         place = given.splice(named,2)[1];
       }
-      const flag = value => !value || !value.startsWith('--') || ['--authorize','--decide','--ask-owner'].includes(value);
+      const flag = value => !value || !value.startsWith('--') || ['--authorize','--decide','--ask-owner','--share-limit','--continue-drafts'].includes(value);
       const fresh = given.includes('--board') || !given.includes('--add') && given.slice(0,end).some((arg, index, all) => /^#?[1-9]\d*$/.test(arg) && flag(all[index-1]));
       try { place = preset.repositoryRoot(path.resolve(place || '.')); }
       catch (error) { if (fresh || place) throw error; }  // A batch that runs already knows its repository.
@@ -3754,6 +3782,7 @@ async function main(args, dispatch, stoppedBatch) {
           issue.plan.platform !== dispatch.batch.brief.platform || issue.plan.stopAt !== dispatch.row.stopAt))
         throw Error('Issue repository, platform or stop rule changed since planning');
       if (Buffer.byteLength(JSON.stringify(issue.plan)) > 32768) throw Error('Issue plan too large');
+      if (issue.plan.continues) refusePullInUse(issue.plan.github);
       const {background, parentTarget, parentCurrent} = issue.invocation;
       args = [...(background ? ['--background'] : []), ...(parentCurrent ? ['--parent-current'] : []),
         ...(parentTarget ? ['--parent-target', parentTarget] : [])];
@@ -3829,6 +3858,11 @@ async function main(args, dispatch, stoppedBatch) {
         privateDir(dir);
         if (issue) {
           state.preset = {plan: issue.plan, branchTitle: issue.branchTitle, authored: false, posted: false};
+          if (issue.plan.continues) {
+            // The whole pull request is reviewed, from the point where it left the default branch.
+            state.reviewBase = issue.plan.continues.from;
+            if (issue.plan.continues.changed) Object.assign(state, {implemented:true, currentHead:base, report:'These commits were in the pull request before this workflow started.'}).preset.rounds = 1;
+          }
           atomic(path.join(dir, 'issue.json'), issue.context);
         }
         save(state);

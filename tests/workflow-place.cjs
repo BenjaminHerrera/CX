@@ -108,11 +108,14 @@ async function test(name, action) { await action(); console.log('PASS ' + name);
     git(app, 'add', '.'); git(app, 'commit', '-qm', 'Files');
     const head = git(app, 'rev-parse', 'HEAD').trim();
     fs.writeFileSync(path.join(bin, 'gh'), `#!${process.execPath}
+const pulls = require('node:fs').existsSync(process.env.PULLS || '') ? JSON.parse(require('node:fs').readFileSync(process.env.PULLS)) : [];
 const url = process.argv.find(arg => /^\\/?repos\\//.test(arg)) || '', path = '/' + url.replace(/^\\//, '').split('?')[0], root = '/repos/example/app';
 const issue = +/\\/issues\\/(\\d+)$/.exec(path)?.[1];
 let status = 200, body = [];
 if (path === root) body = {default_branch:'main'};
 else if (path === root + '/branches/main') body = {name:'main', commit:{sha:'${head}'}, protected:false, protection:{enabled:false}};
+else if (path === root + '/pulls') body = pulls;
+else if (/\\/pulls\\/\\d+$/.test(path)) { body = pulls.find(pull => path.endsWith('/' + pull.number)); if (!body) { status = 404; body = {message:'Not Found'}; } }
 else if (issue === 4) { status = 404; body = {message:'Not Found'}; }
 else if (issue) body = {number:issue, title:'Title ' + issue, body:'Text', state:issue === 1 ? 'closed' : 'open', comments:issue === 2 ? 101 : 0, user:{id:1}};
 else if (/\\/git\\/ref\\//.test(path)) { status = 404; body = {message:'Not Found'}; }
@@ -128,6 +131,95 @@ process.exitCode = status < 400 ? 0 : 1;
     assert.equal(start('3', '5'), 'cx-workflow: ' + question);
     assert.equal(start('1', '2', '3', '5'), 'cx-workflow: #1: Expected an open issue. #2: Issue exceeds 100 comments. #3, #5: ' + question);
     assert.deepEqual(fs.readdirSync(store), []);  // Nothing was saved or written.
+  });
+  await test('which pull requests belong to an issue', () => {
+    const {pullsOf} = require('../container/cx-workflow-issue.cjs');
+    const pull = (ref, body = '', more) => ({number:1, state:'open', title:'T', body, head:{ref, repo:{full_name:'Me/App'}}, base:{ref:'main'}, ...more});
+    const belongs = (...args) => pullsOf([pull(...args)], {repository:'me/app', issue:35, baseBranch:'main', branch:'cx-workflow/35-title'}).length === 1;
+    for (const body of ['Refs #35', 'closes #35.', 'Part of #35', 'Implements https://github.com/me/app/issues/35', 'Fixes me/app#35 and refs #35', 'Refs #35, other/lib#7']) assert.ok(belongs('any-name', body), body);
+    for (const body of ['Refs #36', 'Refs #35 and #36', 'Closes #36. Refs #35', 'Refs #350', 'See #35', 'Depends on #35', 'Refs other/lib#35']) assert.ok(!belongs('any-name', body), body);
+    for (const ref of ['cx-workflow/35-title', '35-login', 'fix/35-login', 'issue-35', 'feature/cx-35-login', 'gh-35']) assert.ok(belongs(ref), ref);
+    for (const ref of ['release-1.35', 'grid-35-columns', '350-login', 'v35', 'QA-35x', 'main35']) assert.ok(!belongs(ref), ref);
+    assert.ok(!belongs('35-login', 'Refs #36'));  // The text is clearer than a name.
+    assert.ok(!belongs('35-login', '', {state:'closed'}));
+    assert.ok(!belongs('35-login', '', {base:{ref:'next'}}));
+    assert.ok(!belongs('35-login', '', {head:{ref:'35-login', repo:{full_name:'stranger/app'}}}));
+    assert.ok(!belongs('35-login', '', {head:{ref:'35-login', repo:null}}));
+  });
+  await test('an existing pull request is named, and continued only on request', async () => {
+    const preset = require('../container/cx-workflow-issue.cjs'), {validateBrief} = require('../container/cx-workflow');
+    const app = path.join(top, 'starts/services/app'), pullsFile = path.join(top, 'pulls.json');
+    const from = git(app, 'rev-parse', 'HEAD').trim();
+    git(app, 'checkout', '-qb', 'fix/login');
+    fs.mkdirSync(path.join(app, 'src'), {recursive:true});
+    fs.writeFileSync(path.join(app, 'src/Login.js'), 'x\n');
+    git(app, 'add', '.'); git(app, 'commit', '-qm', 'Begin the login');
+    const head = git(app, 'rev-parse', 'HEAD').trim();
+    git(app, 'checkout', '-q', 'main');
+    const pull = {number:80, state:'open', title:'Add the Login', body:'Refs #3', draft:true, head:{ref:'fix/login', sha:head, repo:{full_name:'example/app'}}, base:{ref:'main'}};
+    const put = (...pulls) => fs.writeFileSync(pullsFile, JSON.stringify(pulls));
+    const before = {...process.env};
+    Object.assign(process.env, {PATH:path.join(top, 'bin') + ':' + env.PATH, PULLS:pullsFile, CX_AGENT:'codex', CX_WORKFLOW_HOME:path.join(top, 'store')});
+    const discover = (issue, ...args) => preset.discoverIssue([String(issue), '--project', app, '--check', 'unit=true', '--authorize', ...args], true, undefined, undefined, new Map());
+    const reason = async (...args) => { try { await discover(...args); } catch (error) { return error.message; } assert.fail('It was taken'); };
+    try {
+      put(pull);
+      assert.equal(await reason(3), 'There is already an open pull request #80 (fix/login) for issue #3. To continue it, add --continue-drafts. To start again, close it and delete its branch');
+      const plain = await discover(5);  // Another issue is not affected.
+      assert.deepEqual([plain.base, plain.plan.continues, plain.plan.github.pr], [from, undefined, undefined]);
+      for (const args of [['--continue-drafts'], ['--draft', '3=80'], ['--draft', '5=81,3=80']]) {
+        const {base, main, plan, context, invocation} = await discover(3, ...args);
+        assert.deepEqual([base, main, plan.continues], [head, from, {pr:80, head, from, changed:true}]);
+        assert.deepEqual([plan.github.branch, plan.github.pr, plan.github.title, context.changes], ['fix/login', 80, 'Add the Login', ['src/Login.js']]);
+        assert.deepEqual(plan.checks.at(-1).argv, ['git', 'diff', '--check', from, 'HEAD']);  // The whole pull request
+        const brief = preset.initialBrief({plan, invocation, base});
+        validateBrief({...brief, scope:['x'], acceptance:['y']});
+        assert.deepEqual([brief.base, brief.github.pr, brief.actions.includes('merge')], [head, 80, true]);
+        assert.match(preset.authorPrompt(context, plan), /continues the open pull request #80\. HEAD is its latest commit/);
+      }
+      // What was begun comes first, and its files count for the order.
+      const text = JSON.stringify;
+      const items = [await discover(5), await discover(6), await discover(3, '--continue-drafts')];
+      items[0].context.body = 'Change src/login.js';
+      const rows = preset.dispatchPlan(items);
+      assert.deepEqual(rows.map(row => [row.issue, row.continues, row.overlaps]), [[3,80,[]],[5,undefined,[3]],[6,undefined,[]]], text(rows));
+      put(pull, {...pull, number:81, head:{...pull.head, ref:'other'}});
+      assert.equal(await reason(3, '--continue-drafts'), 'Several open pull requests belong to issue #3: pull request #80 (fix/login) and pull request #81 (other). Choose one with --draft 3=NUMBER, or close the others');
+      assert.equal((await discover(3, '--draft', '3=81')).plan.github.branch, 'other');
+      put({...pull, body:'Closes #3'});
+      assert.match(await reason(3, '--continue-drafts'), /^Pull request #80 would close issues by itself\. Write "Refs #3" instead/);
+      for (const [change, words] of [[{state:'closed'}, 'is not open'], [{base:{ref:'next'}}, 'does not go into main'], [{head:{...pull.head, repo:{full_name:'stranger/app'}}}, 'comes from another repository']]) {
+        put({...pull, ...change});
+        assert.equal(await reason(3, '--draft', '3=80'), 'CX cannot continue pull request #80 for issue #3, because it ' + words);
+        assert.equal((await discover(3, '--continue-drafts')).plan.continues, undefined);  // It does not belong to the issue.
+      }
+      assert.equal(await reason(3, '--draft', '3=99'), 'No pull request #99 for issue #3');
+      for (const value of ['3', '3=80,3=81', 'x=1', '3=0']) assert.throws(() => preset.parseIssue(['3', '--draft', value, '--authorize']), /Use --draft ISSUE=PULL_REQUEST/);
+      assert.deepEqual(preset.parseIssue(['3', '4', '--draft', '3=80', '--draft=4=81', '--continue-drafts', '--authorize'], true).shared, ['--draft=3=80', '--draft=4=81', '--continue-drafts', '--authorize']);
+      // An unfinished workflow of the issue, or one that works on the pull request, is named with the way to continue it.
+      const store = path.join(top, 'store'), id = '22222222-2222-4222-8222-222222222222', common = fs.realpathSync(path.join(app, '.git'));
+      const claim = path.join(store, 'task-' + require('node:crypto').createHash('sha256').update(common + '\0issue-5').digest('hex'));
+      const save = value => { fs.mkdirSync(path.join(store, id), {recursive:true, mode:0o700}); fs.writeFileSync(path.join(store, id, 'state.json'), JSON.stringify({id, ...value}), {mode:0o600}); };
+      const start = (...args) => { try { execFileSync(process.execPath, [path.join(__dirname, '../container/cx-workflow'), 'issues', ...args, '--check', 'unit=true', '--authorize'], {cwd:app, encoding:'utf8', stdio:['ignore','pipe','pipe']}); } catch (error) { return error.stderr.trim().split('\n').at(-1).replace('cx-workflow: ', ''); } assert.fail('It started'); };
+      put(pull);
+      fs.writeFileSync(claim, id);
+      save({status:'blocked', brief:{github:{repository:'example/app', branch:'fix/login'}}});
+      const hand = 'To continue it, hand it over with cx-workflow supervise ' + id + ' --authorize';
+      assert.equal(start('3', '5', '--continue-drafts'), '#3: The workflow ' + id + ' (blocked) already works on pull request #80. ' + hand + '. #5: Issue #5 has an unfinished workflow (blocked). ' + hand);
+      save({status:'cancelled', brief:{github:{repository:'example/app', branch:'fix/login'}}});
+      assert.equal(start('5'), 'Issue #5 has an earlier workflow that is cancelled. Start it again with cx-workflow issue 5 --restart --authorize');
+      save({status:'completed', brief:{}});
+      assert.equal(start('5'), 'Issue #5 was finished by the workflow ' + id + '. Open a new issue for more work');
+      fs.rmSync(claim); fs.rmSync(path.join(store, id), {recursive:true});
+    } finally { for (const key of Object.keys(process.env)) if (!(key in before)) delete process.env[key]; Object.assign(process.env, before); }
+  });
+  await test('commits of an existing pull request may only close its own issue', () => {
+    const {closesOthers} = require('../container/cx-workflow-github.cjs');
+    const state = {brief:{github:{completeIssue:true}}, github:{repository:'me/app', issue:35}, preset:{plan:{continues:{}}}};
+    for (const words of ['Fixes #35', 'closes me/App#35', 'Resolves https://github.com/me/app/issues/35', 'Nothing']) assert.ok(!closesOthers(state, words), words);
+    for (const words of ['Fixes #36', 'Fixes #35\nCloses #36', 'closes me/other#35']) assert.ok(closesOthers(state, words), words);
+    assert.ok(closesOthers({...state, brief:{github:{completeIssue:false}}}, 'Fixes #35'));
+    assert.ok(closesOthers({...state, preset:{plan:{}}}, 'Fixes #35'));
   });
   fs.rmSync(top, {recursive:true, force:true});
 })().catch(error => { console.error(error); fs.rmSync(top, {recursive:true, force:true}); process.exitCode = 1; });
