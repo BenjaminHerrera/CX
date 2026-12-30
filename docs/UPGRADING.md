@@ -7,6 +7,7 @@
 An upgrade replaces the program on your computer and rebuilds the Docker image.
 Your projects, accounts, conversations and environments stay where they are.
 
+<a id="upgrade-to-v270"></a>
 <a id="upgrade-to-v263"></a>
 <a id="upgrade-to-v262"></a>
 <a id="upgrade-to-v261"></a>
@@ -19,7 +20,7 @@ Your projects, accounts, conversations and environments stay where they are.
 <a id="upgrade-to-v230"></a>
 <a id="update-from-an-earlier-cx-checkout"></a>
 
-## 🚀 Upgrade to 2.7.0
+## 🚀 Upgrade to 2.7.1
 
 1. Exit every running CX session.
 2. [Back up your data](#keep-the-right-data) if you have not done so recently.
@@ -31,12 +32,12 @@ Your projects, accounts, conversations and environments stay where they are.
    ./install.sh
    ```
 
-   From a release, extract `cx-2.7.0-install.tar.gz` and run `./install.sh`
+   From a release, extract `cx-2.7.1-install.tar.gz` and run `./install.sh`
    inside it. If you installed with `--prefix`, use the same prefix again.
 4. Check the result and start a new session:
 
    ```bash
-   cx --version     # cx 2.7.0
+   cx --version     # cx 2.7.1
    cx --doctor
    ```
 
@@ -46,8 +47,6 @@ Your projects, accounts, conversations and environments stay where they are.
   `./install.sh --no-build`, run `cx --build` afterwards.
 - **Restart the Discord bot.** Run `cx discord stop`, then `cx discord start`. If you
   started it with `cx discord enable`, run that command again instead.
-- **Open your terminals again.** Older ones keep working with the new bot, but their
-  assistants do not know how to [send files](DISCORD.md#files).
 - **Codex and your own `config.toml`.** The installer updates this file if it is still the
   one that CX shipped, and says so. If you changed it, it stays. Then copy the two paragraphs
   that start with *If the user wants a project board* and *If the user has the CX Discord
@@ -57,6 +56,17 @@ Your projects, accounts, conversations and environments stay where they are.
   finish before you upgrade, or [start them again](WORKFLOWS.md#start-over-after-an-upgrade).
   The new bot can answer their questions. A batch from an older version takes an answered
   issue back only after you resume it.
+- **A queue that runs already keeps the old behavior** until it has ended. If GitHub does not
+  answer for a moment, it can still give up its waiting issues. To avoid that, let the issues in
+  progress finish, [stop the queue](WORKFLOWS.md#stop-and-continue) and start it again after the
+  upgrade.
+- **Issues that CX 2.7.0 gave up because of GitHub** can be tried again: move their cards from
+  Blocked back to where they were, or use `cx workflows supervise QUEUE --add NN`.
+
+**If you come from a version before 2.7.0,** these changes are new for you too:
+
+- **Open your terminals again.** Older ones keep working with the new bot, but their
+  assistants do not know how to [send files](DISCORD.md#files).
 - **The limits in Discord now show what is left,** not what is used.
 - **New:** tell a session to [work on a board or a list of issues](WORKFLOWS.md#keep-a-queue-moving)
   without your input. If you or an assistant wrote a script for this, stop it first. For a

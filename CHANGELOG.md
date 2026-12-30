@@ -2,6 +2,42 @@
 
 # 📜 Changelog
 
+<a id="271"></a>
+
+## 🔄 2.7.1 — 2026-12-29
+
+A queue no longer gives up when GitHub does not answer for a moment, and it keeps going on a
+busy computer. You can approve sensitive files on your phone.
+
+### ✨ New
+
+- **Approve sensitive files in Discord.** If CX asks about a file with a sensitive name, the
+  notification shows the exact files and a button to allow them. It asks once more before
+  anything happens. On your computer, use `cx workflows answer ID --approve-files --authorize`.
+  A text answer, a policy rule and an assistant still cannot approve files.
+- **A queue says why an issue waits,** for example because it names the same file as another one.
+- **Try an issue again that could not start:** move its card back, or use
+  `cx workflows supervise QUEUE --add NN`.
+
+### 🔄 Changed
+
+- In a queue that CX looks after, an issue with a new brief takes the next free place. Until
+  now, it waited for the end of all the others.
+- If a request to GitHub takes too long, the message says so.
+- If an assistant leaves a question to you, `supervision-status` names you as the one to answer.
+
+### 🐛 Fixed
+
+- **A short outage of GitHub no longer makes all waiting issues fail.** CX starts nothing new,
+  asks again with growing pauses, and goes on by itself. You get one message if it takes longer
+  than 10 minutes. If GitHub answers only in part, each issue has its own next try.
+- Issues in progress repeat a request that GitHub did not answer, instead of stopping. An issue
+  whose pull request was merged just before an outage is closed afterwards. Until now, it was
+  stuck, together with all issues that depend on it.
+- A queue with two or more issues at the same time could stand still on a busy computer after
+  an issue was finished. One issue always works now.
+- A new card is not refused for an hour because GitHub did not answer once.
+
 <a id="270"></a>
 
 ## 🔄 2.7.0 — 2026-12-29
