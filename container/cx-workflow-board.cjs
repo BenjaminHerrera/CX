@@ -2,6 +2,7 @@
 // repository, takes new open issues along and moves the cards of its own issues.
 // Setting a card to the same column again changes nothing, so a lost reply is safe.
 const {createHash} = require('node:crypto');
+const {publicReason, ghReason, retryTime, NO_LOGIN, anonymous, anonymousError} = require('./cx-workflow-github.cjs');
 
 // Names are compared as plain words: "📋 Backlog" is "backlog", and "Won't do" is "wont do".
 const plain = name => String(name || '').normalize('NFKC').replace(/['’]/g,'').replace(/[^\p{L}\p{N}]+/gu,' ').trim().toLowerCase();
@@ -34,11 +35,21 @@ const MOVE = `mutation($project:ID!,$item:ID!,$field:ID!,$option:String!){update
  input:{projectId:$project,itemId:$item,fieldId:$field,value:{singleSelectOptionId:$option}}){projectV2Item{id}}}`;
 
 async function graphql(execute, query, variables) {
-  const result = await execute(['gh','api','graphql','--input','-'], {githubRead:!query.startsWith('mutation'), timeout:30000, input:JSON.stringify({query, variables})});
+  const result = await execute(['gh','api','graphql','--include','--input','-'], {githubRead:!query.startsWith('mutation'), keepErrors:true, timeout:30000, input:JSON.stringify({query, variables})});
+  if (result.code === 4 && !result.out.trim()) throw Object.assign(Error(NO_LOGIN), {scope:true});
+  // The headers say how long a limit lasts.
+  const [, headers = '', text] = /^(HTTP\/[\s\S]*?\r?\n)\r?\n([\s\S]*)$/.exec(result.out) || [, '', result.out];
   let answer;
-  try { answer = JSON.parse(result.out); } catch { throw Error('GitHub did not answer the request for the board'); }
+  try { answer = JSON.parse(text); }
+  catch { throw Error('GitHub did not answer the request for the board' + (ghReason(result.err) ? ' (' + ghReason(result.err) + ')' : '')); }
   if (answer.errors?.length || result.code !== 0) {
-    const reason = String(answer.errors?.[0]?.message || answer.message || 'unknown error').replace(/\s+/g,' ').slice(0,200);
+    const reason = publicReason(answer.errors?.[0]?.message || answer.message || 'unknown error');
+    if (anonymous(reason)) {
+      const error = anonymousError();
+      throw Object.assign(error, {scope:error.message === NO_LOGIN});
+    }
+    // The time is no part of the text. It is different each time, and the owner would hear about the same problem again.
+    if (/rate limit/i.test(reason)) throw Object.assign(Error('GitHub limits the requests for the board'), {rateLimited:true, retryAt:retryTime(headers)});
     const scope = answer.errors?.some(row => row.type === 'INSUFFICIENT_SCOPES') || /scope|resource not accessible/i.test(reason);
     throw Object.assign(Error(scope ? 'The GitHub token cannot use project boards. A classic token needs the scope "project"' : 'GitHub refused the board: ' + reason), {scope});
   }

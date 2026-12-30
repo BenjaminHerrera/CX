@@ -17,9 +17,9 @@ async function test(name, fn) { await fn(); console.log('PASS ' + name); passed+
 function github(cards, {columns = ['Backlog','Todo','In Progress','Blocking','In review','Done'], fail} = {}) {
   const log = [], options = columns.map(name => ({id:'o-' + name, name}));
   return {log, cards, execute: async (argv, {input}) => {
-    assert.deepEqual(argv.slice(-5), ['gh','api','graphql','--input','-']);
+    assert.deepEqual(argv.slice(-6), ['gh','api','graphql','--include','--input','-']);
     const {query, variables} = JSON.parse(input);
-    if (fail?.current && (!fail.moves || query.startsWith('mutation'))) return {code:1, out:JSON.stringify({errors:[fail.current]})};
+    if (fail?.current && (!fail.moves || query.startsWith('mutation'))) return {code:1, out:(fail.headers || '') + JSON.stringify({errors:[fail.current]})};
     if (query.startsWith('mutation')) {
       const number = Number(variables.item.slice(2)), name = options.find(row => row.id === variables.option).name;
       log.push([number, name]);
@@ -201,6 +201,7 @@ async function main() {
     fail.current = {message:'Something went wrong'};
     assert.equal(await source(true), false);
     assert.equal(batch.board.error, undefined);  // It can pass.
+    assert.equal(source.waits(), true);  // The batch does not end meanwhile. Otherwise its cards would show an old state.
     // A board that fails is not asked at every tick of five seconds.
     fail.current = null;
     const before = hub.log.length;
@@ -214,7 +215,56 @@ async function main() {
     fail.current = null;
     later(6);
     assert.equal(await source(true), true);
-    assert.deepEqual([batch.board.error, batch.board.failed], [undefined, undefined]);
+    assert.deepEqual([batch.board.error, batch.board.failed, source.waits()], [undefined, undefined, false]);
+    // It does not wait for ever, and not for a token that cannot use boards.
+    for (const [current, waits] of [[{message:'Something went wrong'}, [true, true, true, false]], [{type:'INSUFFICIENT_SCOPES', message:'scope'}, [false]]]) {
+      const again = setup({1:['Todo'], 2:['Todo']}, {fail:{current}});
+      for (const expected of waits) { await again.source(true); assert.equal(again.source.waits(), expected); again.later(6); }
+    }
+  });
+  await test('a limit of GitHub is waited for, and its reason names what is wrong', async () => {
+    const read = answer => boards.readBoard(async () => answer, {owner:'o', number:1}, 'o/r');
+    const http = (status, headers, body) => `HTTP/2.0 ${status} X\r\n${headers}\r\n${JSON.stringify(body)}`;
+    const reset = Math.floor(Date.now() / 1000) + 1200;
+    const none = `X-Ratelimit-Remaining: 0\r\nX-Ratelimit-Reset: ${reset}\r\n`;
+    for (const [status, headers, body, seconds] of [
+      [200, none, {errors:[{type:'RATE_LIMITED', message:'API rate limit exceeded for user ID 12.'}]}, 1200],
+      [403, 'Retry-After: 60\r\n', {message:'You have exceeded a secondary rate limit.'}, 60],
+      [403, '', {message:'You have exceeded a secondary rate limit.'}, undefined],
+    ]) await assert.rejects(read({code:1, out:http(status, headers, body)}), error => {
+      assert.match(error.message, /^GitHub limits the requests for the board/);
+      assert.ok(seconds ? Math.abs(error.retryAt - Date.now() - seconds * 1000) < 3000 : error.retryAt === undefined, error.retryAt);
+      assert.doesNotMatch(error.message, /\d:\d\d/);  // A new text each time would be a new message for the owner.
+      return error.rateLimited;
+    });
+    // The answers of GitHub and of gh 2.23 in a container without a login. The board asks with GH_HOST, so gh does not stop it.
+    const {hasLogin} = require('../container/cx-workflow-github.cjs'), known = {GH_TOKEN:process.env.GH_TOKEN, GITHUB_TOKEN:process.env.GITHUB_TOKEN};
+    const nobody = {code:1, out:http(403, none, {message:"API rate limit exceeded for 203.0.113.7. (But here's the good news: Authenticated requests get a higher rate limit.)"})};
+    try {
+      delete process.env.GH_TOKEN; delete process.env.GITHUB_TOKEN;
+      if (!hasLogin()) await assert.rejects(read(nobody), error => /^GitHub CLI has no login in this container\. It gets one from the file that CX_GH_TOKEN_FILE names$/.test(error.message) && error.scope && !error.retryAt);
+      // With one, GitHub has a problem. The limit of an address says nothing about it, so CX does not wait for its end.
+      process.env.GH_TOKEN = 'fixture';
+      await assert.rejects(read(nobody), error => /^GitHub did not recognize the login of this container/.test(error.message) && error.temporary && !error.retryAt && !error.rateLimited);
+    } finally { for (const [key, value] of Object.entries(known)) if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+    assert.deepEqual([hasLogin({}, '/missing'), hasLogin({GH_TOKEN:'x'}, '/missing'), hasLogin({}, __filename)], [false, true, true]);
+    await assert.rejects(read({code:4, out:'', err:'To get started with GitHub CLI, please run:  gh auth login'}), /has no login in this container/);
+    await assert.rejects(read({code:1, out:'', err:'dial tcp 203.0.113.7:443: connect: connection refused\nmore'}), /did not answer the request for the board \(dial tcp \[address\]:443: connect: connection refused\)/);
+    // A batch does not ask before that time.
+    const clock = Date.now;
+    Date.now = () => 1e12;  // The time of setup()
+    try {
+      const fail = {current:{type:'RATE_LIMITED', message:'API rate limit exceeded for user ID 12.'}, headers:'HTTP/2.0 200 OK\r\nX-Ratelimit-Remaining: 0\r\nX-Ratelimit-Reset: ' + (1e9 + 1200) + '\r\n\r\n'};
+      const {source, later, hub, batch} = setup({1:['Todo'], 2:['Todo']}, {fail});
+      await source(true);
+      assert.equal(batch.board.next, new Date(1e12 + 1201000).toISOString());
+      fail.current = null;
+      const before = hub.log.length;
+      for (let minute = 0; minute < 15; minute++) { later(1); await source(true); }
+      assert.equal(hub.log.length, before);
+      later(10);
+      assert.equal(await source(true), true);
+    } finally { Date.now = clock; }
   });
   await test('a token that can read but not move cards still brings new issues', async () => {
     const fail = {current:{type:'INSUFFICIENT_SCOPES', message:'scope'}, moves:true}, {batch, source, hub} = setup({1:['Todo'], 2:['Todo']}, {fail});

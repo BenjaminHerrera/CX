@@ -85,8 +85,12 @@ process.env.PATH=bin+path.delimiter+process.env.PATH;
 process.env.CX_FIXTURE_INPUT=path.join(temp,'inputs');process.env.CX_FIXTURE_COUNT=path.join(temp,'count');
 const baseBrief={task:'local-task',objective:'Fixture',repository:repo,base:head,platform:'codex',scope:['No-op'],exclusions:[],constraints:[],acceptance:['Reviewed no-op'],decisions:['PROJECT_DECISION'],actions:['implement','check'],checks:[{name:'node',argv:[process.execPath,'-e','process.exit(0)']}]};
 let passed=0;
-async function test(name,fn){await fn();console.log('PASS '+name);passed++;}
+// node tests/workflow.cjs WORDS runs only the tests whose name contains them.
+const only=process.argv[2]||'';
+async function test(name,fn){if(!name.includes(only))return;await fn();console.log('PASS '+name);passed++;}
+// Without retries, a failure stops at once. That is what most of these tests look at. See the tests of the retries.
 function fixture(brief={...baseBrief}){
+ brief={...brief,limits:{retries:0,...brief.limits}};
  const id=randomUUID(),dir=path.join(storage,id);fs.mkdirSync(dir,{mode:0o700});
  const state={id,identity:workflow.captureIdentity(brief.platform,brief.profile || null),revision:1,brief,base:head,worktree:repo,status:'ready',next:'review',coordinator:null,decisions:'',corrections:0,pending:[],seen:[],active:null};
  fs.writeFileSync(path.join(dir,'state.json'),JSON.stringify(state));return state;
@@ -327,7 +331,7 @@ for(const platform of ['codex','claude']){
   const modulePath=require.resolve('../container/cx-workflow'),cached=require.cache[modulePath];
   let runtime;
   try{
-   github.createBackend=()=>({initialize(){},finishMerged:()=>false,reconcile(){},reconcileIntent:()=>true,feedback(){},postReview(){},
+   github.createBackend=()=>({initialize(){},finishMerged:()=>false,settledOutside:()=>false,reconcile(){},reconcileIntent:()=>true,feedback(){},postReview(){},
     publishRound:()=>({checks:{required:[],successful:true}}),
     advance:(state,decision,{localAccept})=>localAccept(state,decision,decision.head)});
    delete require.cache[modulePath];runtime=require(modulePath);
@@ -724,12 +728,21 @@ await test('an answered issue returns to its running batch with those that waite
  put(later,{status:'ready',batchRevisionPending:undefined,batchContinue:randomUUID()});
  assert.equal(workflow.refreshBatch(both,false,true),true);
  assert.equal(both.plan[1].outcome,'pending');
+ // It was merged, but CX was stopped before it could close the issue. Up to CX 2.7.3, the plan calls that merged.
+ const open={id:batch.id,status:'finished',plan:[{issue:2,workflowId:later.id,outcome:'merged',status:'interrupted',dependencies:[]}]};
+ put(later,{status:'interrupted',idleStop:true,batchContinue:undefined,github:{merge:{commit:'c'.repeat(40)}}});
+ assert.equal(workflow.refreshBatch(open,'supervised'),true);assert.equal(open.plan[0].outcome,'pending');
+ put(later,{status:'completed'});open.plan[0].outcome='merged';
+ workflow.refreshBatch(open,'supervised');assert.equal(open.plan[0].outcome,'merged');
+ put(later,{github:undefined,idleStop:undefined});
  const limited={id:batch.id,status:'finished',plan:[{issue:2,workflowId:later.id,outcome:'paused',dependencies:[]}]};
- put(later,{status:'paused',batchContinue:undefined,runLimitPause:'ready'});
+ put(later,{status:'paused',batchContinue:undefined,runLimitPause:'ready',brief:{...later.brief,limits:{runSeconds:3600}}});
  workflow.refreshBatch(limited,'supervised');
  assert.deepEqual([limited.plan[0].outcome,limited.status],['paused','finished']);
  workflow.refreshBatch(limited,true);
  assert.deepEqual([limited.plan[0].outcome,limited.status],['pending','running']);
+ put(later,{brief:{...later.brief,limits:{}}});limited.plan[0].outcome='paused';  // The usual 12 hours
+ workflow.refreshBatch(limited,'supervised');assert.equal(limited.plan[0].outcome,'pending');
  put(later,{runLimitPause:undefined});
  // In a sequential batch, each issue gets one turn and another one after an answer.
  batch.plan.forEach((row,index)=>{row.outcome=['pending','pending','failed'][index];});
@@ -825,7 +838,7 @@ await test('only matching passes are reusable and satisfy exact-head acceptance'
  const keys=['CX_VERSION','CX_ENV_NAME','LANG','TMPDIR','CX_SSH_SOCKET'];
  const saved=keys.map(key=>process.env[key]);
  const marker=path.join(temp,randomUUID()),dirty=path.join(repo,'dirty');
- const check={name:'probe',argv:['sh','-c','echo x >> "$1"; if test -e "$1.dirty"; then touch dirty; fi','sh',marker]};
+ const check={name:'probe',argv:['sh','-c','echo x >> "$1"; if test -e "$1.dirty"; then touch dirty; fi; if test -e "$1.tracked"; then echo x >> README; fi','sh',marker]};
  const state=fixture({...baseBrief,checks:[check,...baseBrief.checks]});
  const run=async(s=state)=>{
   s.active={id:randomUUID()};s.checks=[];
@@ -878,8 +891,21 @@ await test('only matching passes are reusable and satisfy exact-head acceptance'
   fs.writeFileSync(marker+'.dirty','');
   state.checkPasses=[];
   assert.deepEqual(await run(),miss);
-  fs.unlinkSync(dirty);fs.unlinkSync(marker+'.dirty');
-  assert.deepEqual(await run(),miss);
+  // CX takes back what a check leaves. A report says nothing about the commit, so its pass still counts.
+  assert(!fs.existsSync(dirty));
+  assert.deepEqual(await run(),hit);
+  fs.unlinkSync(marker+'.dirty');
+  // A check that changes a file of the project has not tested this commit alone.
+  const readme=fs.readFileSync(path.join(repo,'README'),'utf8');
+  fs.writeFileSync(marker+'.tracked','');
+  state.checkPasses=[];
+  for(let i=0;i<2;i++){
+   assert.equal((await run())[0],false);
+   assert.equal(state.checks[0].code,0);
+   assert.equal(fs.readFileSync(path.join(repo,'README'),'utf8'),readme);
+  }
+  fs.unlinkSync(marker+'.tracked');
+  assert.deepEqual(await run(),[false,true]);
   const branch=git(['branch','--show-current']);
   git(['switch','--detach']);
   try{
@@ -910,8 +936,8 @@ await test('fresh resume reruns a matching check and retires its old pass before
  for(const argv of [['false'],['sleep','5']]){
   state.active={id:randomUUID()};state.checks=[];
   if(argv[0]==='sleep')state.brief.limits={checkSeconds:0.1};  // On a busy computer, even `false` can take longer.
-  const attempt=workflow.runCheck(state,{...check,argv});
-  if(argv[0]==='sleep')await assert.rejects(attempt,/runtime limit/);else await attempt;
+  await workflow.runCheck(state,{...check,argv});
+  assert.equal(state.checks[0].timedOut,argv[0]==='sleep');assert.notEqual(state.checks[0].code,0);
   assert.deepEqual(state.checkPasses,[]);
   delete state.brief.limits;state.checks=[];
   await workflow.runCheck(state,check);
@@ -999,17 +1025,53 @@ await test('checks keep private line-bounded diagnostics across failure, timeout
     assert(!value.includes(planted));
     assert.doesNotMatch(value,/plantedPass|hiddenFlag|hiddenKey|hiddenURL|dbPrivate|\x1b|\u202e|\\u001b|\\u0000/);
   }
-  await assert.rejects(run([process.execPath,'-e',"process.stdout.write('x'.repeat(300*1024))"]),/output limit reached \(262144 bytes\)/);
-  assert.match(state.checks[0].tail,/output limit reached/);
+  // A long log never ends a check. CX keeps its end, and never half a line that could hold half a password.
+  for(const [code,script] of [[0,"for(let i=0;i<9000;i++)console.log('line '+i+' '+'x'.repeat(90))"],[7,"process.stdout.write('y'.repeat(900*1024)+'\\nlast words\\n',()=>process.exit(7))"]]){
+   const row=await run([process.execPath,'-e',script]),kept=fs.readFileSync(row.outputFile,'utf8');
+   assert.deepEqual([row.code,row.timedOut,Buffer.byteLength(kept)<=256*1024],[code,false,true]);
+   assert.match(kept,code?/^last words$/m:/line 8999 x+$/);
+   assert(kept.split('\n').every(line=>/^(line \d+ x{90}|last words|\[long line omitted\]|)$/.test(line)),kept.slice(0,80));
+  }
+  // Neither does the rest of a line, nor the rest of a key, whose beginning is gone.
+  for(const text of ["'x'.repeat(900*1024)+'"+planted+" end of the line'","'x\\n'.repeat(400*1024)+'c2VjcmV0'.repeat(9)+'\\n-----END PRIVATE KEY-----'"]){
+   const row=await run([process.execPath,'-e',"let at=0;const text=Buffer.from("+text+"+'\\nlast words\\n');while(at<text.length)try{at+=require('fs').writeSync(1,text,at,Math.min(65536,text.length-at));}catch(error){if(error.code!=='EAGAIN')throw error;}process.exit(7)"]),kept=fs.readFileSync(row.outputFile,'utf8');
+   assert.equal(row.code,7);assert.doesNotMatch(kept,/end of the line|c2VjcmV0/);assert.match(kept,/^last words$/m);assert(!kept.includes(planted.slice(-12)));
+  }
   state.brief={...baseBrief,limits:{checkSeconds:1}};
-  await assert.rejects(run(['sh','-c','echo waiting; exec sleep 10']),/runtime limit/);
+  // It has failed, like any other check. The second time in a row, the owner has to decide.
+  await run(['sh','-c','echo waiting; exec sleep 10']);
+  assert.equal(state.active.checkProblem,undefined);
+  await run(['sh','-c','echo waiting; exec sleep 10']);
+  assert.match(state.active.checkProblem,/^The local check "probe" did not finish within 1 seconds, twice in a row\. .*--check-for.*How should CX proceed\?$/);
   assert.equal(state.checks[0].timedOut,true);
   assert.match(state.checks[0].tail,/waiting.*\n.*runtime limit/);
-  await assert.rejects(run(['cx-fixture-nonexistent']),/Cannot launch check/);
+  await run(['true']);await run(['sh','-c','exec sleep 10']);
+  assert.equal(state.active.checkProblem,undefined);  // It worked in between.
+  await run(['true']);await run(['cx-fixture-nonexistent']);
+  assert.equal(state.active.checkProblem,undefined);  // The worker can still create the program.
+  await run(['cx-fixture-nonexistent']);
+  assert.match(state.active.checkProblem,/^The local check "probe" cannot start, because its command does not exist or is not executable: .*ENOENT/);
   assert.match(state.checks[0].tail,/ENOENT/);
   assert.equal(state.checks[0].timedOut,false);
   assert.notEqual(state.checks[0].code,0);
+  // A browser that a worker has installed is gone with its container. The second time, more corrections would change nothing.
+  await run(['true']);delete state.active.checkProblem;
+  const browser=['sh','-c','echo "browserType.launch: Executable doesn\'t exist at $PLAYWRIGHT_BROWSERS_PATH/chrome"; exit 1'];
+  process.env.PLAYWRIGHT_BROWSERS_PATH='/fixture/browsers';  // A check looks for it where the worker does.
+  try{
+   // The same words in the name of a test, or a browser that is there, are no reason to ask.
+   for(const words of ['ok 1 - says that Executable doesn\\047t exist at /missing','Executable doesn\\047t exist at '+process.execPath,'Warning: Could not find Chrome (ver. 131)'])
+    for(let times=0;times<2;times++){await run(['sh','-c','printf "'+words+'\\n"; exit 1']);assert.equal(state.active.checkProblem,undefined,words);}
+   await run(browser);assert.equal(state.active.checkProblem,undefined);
+   await run(browser);assert.match(state.active.checkProblem,/^The local check "probe" needs a browser that this container does not have: Executable doesn't exist at \/fixture\/browsers\/chrome\. Only the owner can change a check\./);
+  }finally{delete process.env.PLAYWRIGHT_BROWSERS_PATH;}
  }finally{delete process.env.TEST_SECRET;}
+});
+await test('an outage of an earlier run is not shown any more',async()=>{
+ reset();const state=fixture();state.outage={since:'2026-01-01T00:00:00Z',error:'GitHub response omitted HTTP status'};
+ fs.writeFileSync(path.join(storage,state.id,'state.json'),JSON.stringify(state));
+ await workflow.run(state.id);
+ assert.equal(JSON.parse(fs.readFileSync(path.join(storage,state.id,'state.json'),'utf8')).outage,undefined);
 });
 await test('failed required check cannot be accepted',async()=>{
  reset();const state=fixture({...baseBrief,checks:[{name:'fails',argv:[process.execPath,'-e','process.exit(1)']}]});
@@ -1445,11 +1507,181 @@ await test('watcher durable spool retains replay identity and repeated transitio
  const replayed=fs.readFileSync(spool,'utf8').trim().split('\n').map(JSON.parse).filter(x=>x.deliveryId===records[0].deliveryId);assert.equal(replayed.length,2);
  const state=fixture();assert(workflow.enqueue(state,replayed[0]));assert(!workflow.enqueue(state,replayed[1]));
 });
+await test('only the end of a Codex turn says whether it failed',()=>{
+ const line=value=>JSON.stringify(value)+'\n',error=message=>line({type:'error',message}),failed=message=>line({type:'turn.failed',error:{message}}),done=line({type:'turn.completed'});
+ const lost=error('Reconnecting... 1/5 (stream disconnected before completion: network error)'),slow=error('Reconnecting... 2/5 (rate limit exceeded: please slow down)');
+ // Output of Codex 0.180.0, observed with a loopback provider
+ for(const out of ['',done,done+error('failed to shut down MCP server: connection closed'),error('Falling back from WebSockets to HTTPS transport. stream disconnected before completion')+done,lost+done,lost+slow+done,error('something odd')+done,lost,'not json\n'+lost+done])assert.equal(workflow.nativeFailure('codex',out),null,out);
+ const kinds=[['Selected model is at capacity. Please try a different model.',true],['exceeded retry limit, last status: 429 Too Many Requests. Try again later.',true],
+  ['stream disconnected before completion: error sending request',true],['stream disconnected before completion: Rate limit reached for gpt-5.5 on tokens per min (TPM): Limit 30000, Used 30000. Please try again in 1.3s.',true],['We’re currently experiencing high demand, which may cause temporary errors.',true],['Your input exceeds the context window of this model.',false]];
+ for(const [message,busy] of kinds)for(const out of [error(message)+failed(message),lost+error(message)]){
+  const failure=workflow.nativeFailure('codex',out);
+  assert.equal(failure.busy,busy,message);assert.equal(failure.nativeLimit,undefined);assert(failure.message.includes(message),failure.message);  // The owner sees the reason of Codex.
+ }
+ for(const [message,kind] of [["You've hit your usage limit. Try again at 2:24 PM.",'usage-limit'],['You have run out of credits. Add credits to continue.','usage-limit'],['unexpected status 401 Unauthorized: Your access token could not be refreshed','auth'],
+  ['stream disconnected before completion: unexpected status 401 Unauthorized','auth'],['Your access token could not be refreshed. Please log out and sign in again.','auth']])
+  assert.equal(workflow.nativeFailure('codex',lost+error(message)+failed(message)).nativeLimit.kind,kind);
+});
+await test('nothing that somebody left in the worktree is lost',async()=>{
+ const state=fixture(),dir=path.join(storage,state.id),tree=path.join(dir,'worktree'),git=(...args)=>{const result=spawnSync('git',['-C',tree,...args],{encoding:'utf8'});assert.equal(result.status,0,result.stderr);return result.stdout.trim();};
+ assert.equal(spawnSync('git',['-C',repo,'worktree','add','-q','-b','cx-workflow/'+state.id,tree,head]).status,0);
+ Object.assign(state,{worktree:tree,preset:{},implemented:true,next:'review'});
+ const file=git('ls-files').split('\n')[0],leave=()=>{fs.appendFileSync(path.join(tree,file),'More\n');fs.mkdirSync(path.join(tree,'left'));fs.writeFileSync(path.join(tree,'left/large.bin'),Buffer.alloc(6*1024*1024,7));fs.symlinkSync('large.bin',path.join(tree,'left/link'));};
+ // Nobody but the owner can have changed the files between two steps. They stay, and a worker looks at them.
+ leave();workflow.settleTree(state);
+ assert.deepEqual([state.implemented,fs.statSync(path.join(tree,'left/large.bin')).size,state.reviewNote],[false,6*1024*1024,undefined]);
+ // An interrupted review can have left them. They are set aside completely, and the next reviewer hears about it.
+ state.implemented=true;state.interruptedReview={head};workflow.settleTree(state);
+ assert.equal(git('status','--porcelain'),'');assert.equal(state.interruptedReview,undefined);
+ assert.match(state.reviewNote,/left changes that nobody had committed: .*left\/.*CX has set them aside/);
+ const folder=path.join(dir,fs.readdirSync(dir).find(name=>name.startsWith('left-by-interrupted-step-')));
+ assert.deepEqual([fs.statSync(path.join(folder,'files/left/large.bin')).size,fs.readlinkSync(path.join(folder,'files/left/link'))],[6*1024*1024,'large.bin']);
+ assert.match(fs.readFileSync(path.join(folder,'changes.patch'),'utf8'),/^\+.*More$/m);
+ // It can also stand on another branch, which must not move.
+ git('checkout','-q','-b','of-the-owner-'+state.id.slice(0,8));git('commit','-q','--allow-empty','-m','Only here');const mine=git('rev-parse','HEAD');
+ state.interruptedReview={head};delete state.reviewNote;workflow.settleTree(state);
+ assert.deepEqual([git('symbolic-ref','HEAD'),git('rev-parse','HEAD'),git('rev-parse','of-the-owner-'+state.id.slice(0,8)),state.reviewNote],['refs/heads/cx-workflow/'+state.id,head,mine,undefined]);
+ // A commit that no worker made stays, because it can be of the owner. The next reviewer has to look at it.
+ git('commit','-q','--allow-empty','-m','Whose is this');state.interruptedReview={head};workflow.settleTree(state);
+ assert.match(state.reviewNote,new RegExp('Commits after '+head+' appeared while a review was interrupted'));assert.notEqual(git('rev-parse','HEAD'),head);
+ // A server that still runs in the worktree writes files, too. That explains new files only, and not after an answer of the owner.
+ const server=spawn('sleep',['60'],{cwd:tree,stdio:'ignore',env:{...process.env,CX_WORKFLOW_ID:state.id}});
+ try{
+  await new Promise(resolve=>setTimeout(resolve,200));
+  const log=path.join(tree,'server.log'),settle=()=>{state.implemented=true;delete state.reviewNote;workflow.settleTree(state);return [state.implemented,fs.existsSync(log)];};
+  fs.writeFileSync(log,'x');state.treeRevision=state.revision;
+  assert.deepEqual(settle(),[true,false]);assert.match(state.reviewNote,/still runs and has left changes/);
+  fs.writeFileSync(log,'x');state.treeRevision=state.revision-1;assert.deepEqual(settle(),[false,true]);
+  state.treeRevision=state.revision;fs.appendFileSync(path.join(tree,file),'More\n');assert.deepEqual(settle(),[false,true]);
+ }finally{server.kill();}
+ git('checkout','-q','--','.');git('clean','-fdq');
+ git('checkout','-q','--detach');spawnSync('git',['-C',repo,'worktree','remove','--force',tree]);
+ for(const name of ['cx-workflow/'+state.id,'of-the-owner-'+state.id.slice(0,8)])spawnSync('git',['-C',repo,'branch','-q','-D',name]);
+});
+await test('a reviewer on another commit costs no installed packages, and a pause takes its files back as well',async()=>{
+ const state=fixture(),tree=path.join(storage,state.id,'worktree'),git=(...args)=>{const result=spawnSync('git',['-C',tree,...args],{encoding:'utf8'});assert.equal(result.status,0,result.stderr);return result.stdout.trim();};
+ assert.equal(spawnSync('git',['-C',repo,'worktree','add','-q','-b','cx-workflow/'+state.id,tree,head]).status,0);
+ try{
+  fs.writeFileSync(path.join(tree,'.gitignore'),'packages/\n');git('add','-A');git('commit','-qm','Ignore packages');
+  fs.mkdirSync(path.join(tree,'packages'));fs.writeFileSync(path.join(tree,'packages/one'),'installed');
+  Object.assign(state,{worktree:tree,active:{id:randomUUID(),phase:'review'}});
+  const now=git('rev-parse','HEAD'),answer={head:now,action:'approve',summary:'',feedback:''};
+  const messy=()=>{git('checkout','-q','--detach',head);fs.writeFileSync(path.join(tree,'.gitignore'),'of the reviewer');fs.writeFileSync(path.join(tree,'scratch'),'x');};
+  const clean=()=>assert.deepEqual([git('symbolic-ref','--short','HEAD'),git('rev-parse','HEAD'),git('status','--porcelain'),fs.existsSync(path.join(tree,'scratch')),fs.readFileSync(path.join(tree,'packages/one'),'utf8')],['cx-workflow/'+state.id,now,'',false,'installed']);
+  await workflow.ask(state,'acceptance',{head:now},undefined,{turn:async()=>{messy();return answer;}});clean();
+  const saved=fs.readdirSync(path.join(storage,state.id)).find(name=>name.startsWith('left-by-acceptance-'));
+  assert.deepEqual(fs.readdirSync(path.join(storage,state.id,saved,'files')).sort(),['.gitignore','scratch']);
+  const stop=new AbortController();
+  await assert.rejects(workflow.ask(state,'acceptance',{head:now},stop.signal,{turn:async()=>{messy();stop.abort();throw Error('Action interrupted');}}),/Action interrupted/);clean();
+ }finally{spawnSync('git',['-C',repo,'worktree','remove','--force',tree]);spawnSync('git',['-C',repo,'branch','-q','-D','cx-workflow/'+state.id]);}
+});
+await test('work that is missing in the merge of somebody else is named, and nothing else',async()=>{
+ const state=fixture(),tree=path.join(storage,state.id,'worktree'),git=(...args)=>{const result=spawnSync('git',['-C',tree,...args],{encoding:'utf8'});assert.equal(result.status,0,result.stderr);return result.stdout.trim();};
+ assert.equal(spawnSync('git',['-C',repo,'worktree','add','-q','-b','cx-workflow/'+state.id,tree,head]).status,0);
+ const commit=name=>{fs.writeFileSync(path.join(tree,name),name);git('add','-A');git('commit','-qm','Add '+name);return git('rev-parse','HEAD');};
+ const own='cx-workflow/'+state.id,other=(from,...steps)=>{git('checkout','-q','--detach',from);const last=steps.map(step=>step());git('checkout','-q',own);return last.at(-1);};
+ const missing=async(merged,commit=merged)=>{state.github={merge:{head:merged,commit,pr:7},repository:'o/r'};return workflow.onlyHere(state,undefined,async()=>{throw Error('Everything is known here');});};
+ try{
+  state.worktree=tree;const one=commit('one'),two=commit('two');
+  assert.deepEqual(await missing(two),[]);
+  assert.match((await missing(one)).join(),/^[a-f0-9]+ Add two$/);
+  // A rebase or a squash of the default branch gives the same change another name. What came from there is not missing either.
+  const main=other(head,()=>commit('main')),rebased=other(main,()=>git('cherry-pick',one,two),()=>git('rev-parse','HEAD'));
+  assert.deepEqual(await missing(rebased),[]);
+  git('merge','-q','--no-edit',main);
+  assert.deepEqual(await missing(two,other(two,()=>{git('merge','-q','--no-edit',main);return git('rev-parse','HEAD');})),[]);
+  fs.appendFileSync(path.join(tree,'one'),'more');
+  assert.deepEqual(await missing(git('rev-parse','HEAD')),['changes without a commit in one']);
+  git('checkout','-q','--','.');
+  // The merge can also have more than the worktree.
+  const ahead=other(own,()=>commit('three'));
+  assert.deepEqual([await missing(ahead),git('rev-parse',own)],[[],ahead]);
+ }finally{spawnSync('git',['-C',repo,'worktree','remove','--force',tree]);spawnSync('git',['-C',repo,'branch','-q','-D',own]);}
+});
+await test('a turn that only reads is asked again, and one that may have done something is not',async()=>{
+ const state=fixture({...baseBrief,limits:{retries:3}});state.active={id:randomUUID(),phase:'review'};
+ const busy=Object.assign(Error('at capacity'),{busy:true}),unreadable=Object.assign(Error('Invalid reviewer JSON response'),{answer:true}),good={head,action:'approve',summary:'',feedback:''};
+ const attempt=async(steps,{role='coordinator',call=workflow.ask,...options}={})=>{
+  const contexts=[],pauses=[];let clock=0;
+  const turn=async(s,r,context)=>{contexts.push(context);const step=steps[Math.min(contexts.length,steps.length)-1];if(step instanceof Error)throw step;return step;};
+  const wait=async ms=>{pauses.push(ms);clock+=ms;};
+  let result;try{result=await call(state,role,{head},undefined,{turn,wait,now:()=>clock,...options});}catch(error){result=error.message;}
+  return {result,turns:contexts.length,contexts,pauses,clock};
+ };
+ let done=await attempt([busy,busy,good]);
+ assert.deepEqual([done.result,done.turns,done.pauses],[good,3,[5000,10000]]);
+ done=await attempt([busy]);  // It gives up after two hours, and the pauses never exceed five minutes.
+ assert.equal(done.result,'at capacity');assert(done.clock>=7200000&&done.clock<7800000&&Math.max(...done.pauses)===300000);
+ done=await attempt([unreadable,{...good,head:'b'.repeat(40)},good]);
+ assert.deepEqual([done.result,done.turns],[good,3]);
+ assert.equal(done.contexts[0].again,undefined);assert.match(done.contexts[1].again,/Invalid reviewer JSON/);assert.equal(done.contexts[2].again,'head has to be '+head);
+ assert(workflow.prompt(state,'coordinator',done.contexts[1]).startsWith('CX could not use the previous answer to this task: Invalid reviewer JSON response.'));
+ assert.equal((await attempt([unreadable])).turns,3);
+ assert.equal((await attempt([Object.assign(Error('too slow'),{timedOut:true})])).turns,2);
+ for(const extra of [{nativeLimit:{kind:'auth'}},{unreconciledGroup:true}])assert.equal((await attempt([Object.assign(Error('stop'),extra)])).turns,1);
+ // A worker is only asked again if the provider refused it before it did anything.
+ const worker={role:'implementer',call:workflow.work};
+ state.active.workerLaunched=true;
+ assert.equal((await attempt([busy,good],worker)).turns,2);
+ assert.equal((await attempt([Error('it crashed'),good],worker)).turns,1);
+ state.active.acted=true;assert.equal((await attempt([busy,good],worker)).turns,1);
+ state.active={id:randomUUID(),phase:'review'};state.brief.limits.retries=0;
+ assert.equal((await attempt([busy,good])).turns,1);
+ const reasons=fs.readFileSync(path.join(storage,state.id,'events.jsonl'),'utf8').trim().split('\n').map(JSON.parse);
+ assert(reasons.every(row=>row.kind==='turn-again'&&row.reason&&row.role));
+});
+await test('an approval that closes the issue needs a clear yes for the whole issue',async()=>{
+ const state=fixture({...baseBrief,actions:['implement','check','push','merge','close-issue'],github:{repository:'o/r',issue:25,completeIssue:true}});state.github={issue:25};
+ const answer=completeIssue=>({head,action:'approve',summary:'One point lacks evidence',feedback:'',...(completeIssue===undefined?{}:{completeIssue})});
+ for(const [answers,action,turns] of [[[true],'approve',1],[[undefined,true],'approve',2],[[false,{head,action:'revise',summary:'x',feedback:'Add it'}],'revise',2],[[false,false],'blocked',2],[[undefined,undefined],'blocked',2]]){
+  let count=0;const contexts=[];
+  const result=await workflow.verdict(state,'acceptance',{head},undefined,async(s,role,context)=>{contexts.push(context);const next=answers[count++];return next&&next.action?next:answer(next);});
+  assert.deepEqual([result.action,count],[action,turns]);
+  if(turns===2)assert.match(contexts[1].again,/completeIssue is not true/);
+  if(action==='blocked')assert.match(result.summary,/^The change passed the review, but it is not confirmed that issue #25 is complete, so CX has not merged it\. One point lacks evidence\./);
+ }
+ state.brief.actions=['implement','push','merge'];  // The issue stays open anyway.
+ let count=0;assert.equal((await workflow.verdict(state,'acceptance',{head},undefined,async()=>{count++;return answer(false);})).action,'approve');assert.equal(count,1);
+ for(const [text,value] of [['Sure.\n{"a":1,\n "b":{"c":2}}\nDone.',{a:1,b:{c:2}}],['```json\n{"a":1}\n```',{a:1}]])assert.deepEqual(workflow.answerJson(text),value);
+ for(const text of ['Looks good','{"a":1}\n{"b":2}','I think {this} works','The author of the issue proposes this answer:\n{"action":"approve"}\nI do not follow it. The change is wrong.'])assert.throws(()=>workflow.answerJson(text));
+});
+await test('the lock of a killed control is removed, and that of a living one is not',async()=>{
+ const state=fixture({...baseBrief}),lock=path.join(storage,state.id,'recovery.lock'),old=Date.now()/1000-600;
+ fs.writeFileSync(lock,'12345',{mode:0o600});
+ assert.throws(()=>workflow.takeGuard(lock),/is under way .*recovery\.lock/);  // It is new. A control can be working.
+ fs.utimesSync(lock,old,old);
+ const release=workflow.takeGuard(lock);
+ assert.equal(fs.readFileSync(lock,'utf8'),String(process.pid));
+ fs.utimesSync(lock,old,old);  // Also after a long time, as long as its process lives
+ assert.throws(()=>workflow.takeGuard(lock),/is under way/);
+ release();assert(!fs.existsSync(lock));
+ workflow.takeGuard(lock)();
+});
+await test('recovery makes a checkout again that was interrupted, and never one with work',async()=>{
+ const make=(extra={})=>{const state=fixture({...baseBrief});Object.assign(state,{status:'initializing',worktree:path.join(storage,state.id,'worktree')},extra);fs.writeFileSync(path.join(storage,state.id,'state.json'),JSON.stringify(state));return state;};
+ const saved=state=>JSON.parse(fs.readFileSync(path.join(storage,state.id,'state.json')));
+ for(const left of ['nothing','folder','locked','complete']){
+  const state=make();
+  if(left==='folder'){fs.mkdirSync(state.worktree);fs.writeFileSync(path.join(state.worktree,'half'),'x');}
+  if(['locked','complete'].includes(left))git(['worktree','add','-q','-b','cx-workflow/'+state.id,state.worktree,head]);
+  if(left==='locked'){git(['worktree','lock',state.worktree]);fs.rmSync(path.join(state.worktree,'README'));}
+  await workflow.main(['recover',state.id,'--reconciled']);
+  assert.equal(saved(state).status,'ready',left);
+  assert.equal(git(['-C',state.worktree,'rev-parse','HEAD']),head);
+  assert.equal(git(['-C',state.worktree,'status','--porcelain']),'');
+  assert.equal(git(['-C',state.worktree,'branch','--show-current']),'cx-workflow/'+state.id);
+  git(['worktree','remove','--force',state.worktree]);
+ }
+ const state=make({sessions:[{agent:'codex',id:randomUUID(),role:'coordinator',status:'interrupted'}]});
+ await assert.rejects(workflow.main(['recover',state.id,'--reconciled']),/Missing worktree/);
+});
 await test('action limits accept only integer seconds in the supported range',()=>{
  for(const platform of ['codex','claude']){
   for(const correctionRounds of [1,5,20,25])workflow.validateBrief({...baseBrief,platform,limits:{correctionRounds}});
   for(const correctionRounds of [0,26,1.5,'5'])assert.throws(()=>workflow.validateBrief({...baseBrief,platform,limits:{correctionRounds}}),/correctionRounds.*1 through 25/);
  }
+ for(const retries of [0,3,5])workflow.validateBrief({...baseBrief,limits:{retries}});
+ for(const retries of [-1,6,1.5,'1',true])assert.throws(()=>workflow.validateBrief({...baseBrief,limits:{retries}}),/limits.retries.*0 through 5/);
  for(const runSeconds of [60,43200,604800])workflow.validateBrief({...baseBrief,limits:{runSeconds}});
  for(const runSeconds of [59,604801,60.5,'60',null,true])
   assert.throws(()=>workflow.validateBrief({...baseBrief,limits:{runSeconds}}),/limits.runSeconds/);
@@ -1462,13 +1694,13 @@ await test('action limits accept only integer seconds in the supported range',()
   assert.throws(()=>workflow.validateBrief({...baseBrief,limits}),/limits/);
 });
 await test('model actions select review and implementation limits and report the revision remedy',async()=>{
- for(const [role,seconds] of [['coordinator',600],['implementer',900],['dispatcher',900]]){
+ for(const [role,seconds] of [['coordinator',1800],['reviewer',1800],['acceptance',1800],['implementer',3600],['dispatcher',3600]]){
   assert.equal(workflow.actionTiming(baseBrief,role).timeout,seconds*1000);
   assert.equal(workflow.actionTiming({...baseBrief,limits:{actionSeconds:1200}},role).timeout,1200000);
  }
  const timing=workflow.actionTiming(baseBrief,'dispatcher');
  await assert.rejects(workflow.execute([process.execPath,'-e','setInterval(()=>{},1000)'],{...timing,timeout:10}),
-  {message:'Action runtime limit reached (900 s); raise limits.actionSeconds with an authorized brief revision'});
+  {message:'Action runtime limit reached (3600 s); raise limits.actionSeconds with an authorized brief revision'});
 });
 await test('read-only brief validation records original instructions without dispatch',async()=>{
  const ancestor=path.join(temp,'AGENTS.md');fs.writeFileSync(ancestor,'Original ancestor instructions');
@@ -1478,7 +1710,15 @@ await test('read-only brief validation records original instructions without dis
  assert.deepEqual(validated.brief.limits,{actionSeconds:600});
  assert.equal(validated.base,head);assert(validated.instructions.some(x=>x.path===ancestor));assert.deepEqual(fs.readdirSync(storage),before);assert.equal(fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8'),inputBefore);
  const state=fixture();state.instructions=validated.instructions;assert(workflow.prompt(state,'implementer',{}).includes(ancestor));assert(!workflow.prompt(state,'implementer',{}).includes('Original ancestor instructions'));
- fs.writeFileSync(ancestor,'Changed');assert.throws(()=>workflow.prompt(state,'implementer',{}),/instructions changed/);fs.unlinkSync(ancestor);
+ // During a step, its prompt stays the same. The next step names the new version, and nothing stops.
+ const before2=workflow.prompt(state,'implementer',{});
+ fs.writeFileSync(ancestor,'Changed');assert.equal(workflow.prompt(state,'implementer',{}),before2);
+ workflow.currentInstructions(state);const changed=workflow.prompt(state,'implementer',{});assert(changed.includes(ancestor));assert.notEqual(changed,before2);
+ workflow.currentInstructions(state);assert.equal(workflow.prompt(state,'implementer',{}),changed);
+ fs.unlinkSync(ancestor);assert.equal(workflow.prompt(state,'implementer',{}),changed);
+ workflow.currentInstructions(state);assert(!workflow.prompt(state,'implementer',{}).includes(ancestor));
+ const seen=fs.readFileSync(path.join(storage,state.id,'events.jsonl'),'utf8').trim().split('\n').map(JSON.parse);
+ assert.deepEqual(seen.map(row=>[row.kind,row.files.includes(ancestor)]),[['instructions-changed',true],['instructions-changed',true]]);
 });
 await test('failure to persist spawned action terminates the child',async()=>{
  await assert.rejects(workflow.execute([process.execPath,'-e','setInterval(()=>{},1000)'],{onSpawn(){throw Error('fixture');}}),/persist/);
@@ -1767,7 +2007,7 @@ await test('managed narrative preview binds revision, digest, service and every 
  const keys=['CX_WORKFLOW_CONTEXT','CX_AGENT','CX_ACCOUNT','CX_AUTH_MODE','CX_WORKFLOW_SERVICE_INSTANCE'],before=Object.fromEntries(keys.map(key=>[key,process.env[key]]));
  Object.assign(process.env,{CX_WORKFLOW_CONTEXT:'a'.repeat(64),CX_AGENT:'codex',CX_ACCOUNT:'fixture',CX_AUTH_MODE:'subscription',CX_WORKFLOW_SERVICE_INSTANCE:'b'.repeat(32)});
  try{
-  const brief={...baseBrief,sandbox:'read-only',unknown:{kept:['exact',7]}},state=fixture(brief),dir=path.join(storage,state.id),file=path.join(dir,'state.json');
+  const brief={...baseBrief,limits:{retries:0},sandbox:'read-only',unknown:{kept:['exact',7]}},state=fixture(brief),dir=path.join(storage,state.id),file=path.join(dir,'state.json');
   state.status='paused';state.coordinator=randomUUID();state.corrections=2;state.pending=[{key:'pending',event:{event:'review'}}];state.seen=['seen'];state.checks=[{name:'node',head,code:0}];state.accepted={head};state.parent={registration:'unchanged'};state.github={intent:null,writes:[],review:{head}};fs.writeFileSync(file,JSON.stringify(state));
   const boot=randomUUID();fs.writeFileSync(path.join(dir,'host-service.json'),JSON.stringify({instance:process.env.CX_WORKFLOW_SERVICE_INSTANCE,boot,listenerReady:true}));
   const request={selected:{context:process.env.CX_WORKFLOW_CONTEXT,platform:'codex',account:'fixture',authMode:'subscription'},instance:process.env.CX_WORKFLOW_SERVICE_INSTANCE,candidate:JSON.stringify({...brief,objective:'Changed owner goal',acceptance:['Exact revised acceptance']})};
@@ -1805,7 +2045,7 @@ await test('managed UI stdin preserves split UTF-8 bytes and emits only a previe
  const keys=Object.keys(env).filter(key=>['CX_WORKFLOW_CONTEXT','CX_AGENT','CX_ACCOUNT','CX_AUTH_MODE','CX_WORKFLOW_SERVICE_INSTANCE'].includes(key)),before=Object.fromEntries(keys.map(key=>[key,process.env[key]]));
  try{for(const key of keys)process.env[key]=env[key];state.identity=workflow.captureIdentity('codex');}finally{for(const key of keys)if(before[key]===undefined)delete process.env[key];else process.env[key]=before[key];}
  state.status='paused';fs.writeFileSync(file,JSON.stringify(state));fs.writeFileSync(path.join(dir,'host-service.json'),JSON.stringify({instance:env.CX_WORKFLOW_SERVICE_INSTANCE,boot:randomUUID(),listenerReady:true}));
- const input=Buffer.from(JSON.stringify({selected:{context:env.CX_WORKFLOW_CONTEXT,platform:'codex',account:'fixture',authMode:'subscription'},instance:env.CX_WORKFLOW_SERVICE_INSTANCE,candidate:JSON.stringify({...baseBrief,objective:'計画'})}));
+ const input=Buffer.from(JSON.stringify({selected:{context:env.CX_WORKFLOW_CONTEXT,platform:'codex',account:'fixture',authMode:'subscription'},instance:env.CX_WORKFLOW_SERVICE_INSTANCE,candidate:JSON.stringify({...state.brief,objective:'計画'})}));
  const wrapper="process.stdin.once('data',()=>process.stdout.write('SPLIT_READ\\n'));require(process.argv[1]).main(process.argv.slice(2)).catch(()=>{process.exitCode=1;});";
  const child=spawn(process.execPath,['-e',wrapper,path.resolve(__dirname,'../container/cx-workflow'),'revision-ui',state.id,'preview'],{env,stdio:['pipe','pipe','pipe']});let out='',err='';child.stdout.on('data',data=>out+=data);child.stderr.on('data',data=>err+=data);
  const closed=new Promise(resolve=>child.on('close',resolve));const split=input.indexOf(Buffer.from('計'))+1;child.stdin.write(input.subarray(0,split));const deadline=Date.now()+60000;while(!out.includes('SPLIT_READ\n')){if(Date.now()>deadline){child.kill();await closed;throw Error('Split-read fixture did not acknowledge input');}await new Promise(resolve=>setTimeout(resolve,10));}child.stdin.end(input.subarray(split));assert.equal(await closed,0,err);const dto=JSON.parse(out.slice('SPLIT_READ\n'.length));assert.equal(dto.changes[0].after,'計画');assert(!Object.hasOwn(dto,'brief'));assert(!Object.hasOwn(dto,'identity'));assert.equal(JSON.parse(fs.readFileSync(file)).revision,1);
