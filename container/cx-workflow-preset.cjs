@@ -48,11 +48,14 @@ function validateSetting(source, key, value) {
     throw Error('Unknown standing exclusion');
 }
 
+// Tests that CX adds by itself
+const BUILT_IN = ['offline', 'docs', 'diff'];
+
 // Inputs are normalized by the dispatcher. Only explicit issue process notes
 // belong in processNotes, never linked material or comment suggestions.
 function resolvePreset({repository, issue, title, base, baseBranch, platform,
   offline = false, docs = false, ciChecks = [], requiredChecks = [], discovery, unavailableRules, inferChecks,
-  host = {}, project = {}, processNotes = {}, flags = {}, owner = {}}) {
+  host = {}, project = {}, processNotes = {}, flags = {}, owner = {}, skipChecks = [], maybeSkip = []}) {
   if (!validText(title) || !validText(repository) || !validText(baseBranch) ||
       !Number.isSafeInteger(issue) || issue < 1 || typeof base !== 'string' || !/^[a-f0-9]{40}$/.test(base))
     throw Error('Which issue, repository and resolved base should be used?');
@@ -78,7 +81,7 @@ function resolvePreset({repository, issue, title, base, baseBranch, platform,
       validateSetting(source, key, value);
       if (key === 'checks') {
         for (const check of value) {
-          if (source !== 'preset' && ['offline', 'docs', 'diff'].includes(check.name))
+          if (source !== 'preset' && BUILT_IN.includes(check.name))
             throw Error('Cannot replace a built-in check');
           checks.set(check.name, {name: check.name, argv: check.argv});
           sources['check.' + check.name] = source === 'preset' && !offline ? 'ci' : source;
@@ -115,6 +118,15 @@ function resolvePreset({repository, issue, title, base, baseBranch, platform,
     title, body: 'Refs #' + issue, mergeMethod: 'merge', completeIssue, requiredChecks};
   validateGitHub({actions, github});
   if (github.branch === baseBranch) throw Error('Issue branch must differ from the base branch');
+  // What the owner leaves out for this issue only. The tests that CX adds by itself always run.
+  skipChecks = [...skipChecks, ...maybeSkip.filter(name => checks.has(name) && !skipChecks.includes(name))];
+  for (const name of skipChecks) {
+    if (BUILT_IN.includes(name)) throw Error('CX always runs the check ' + name + '. It cannot be left out');
+    if (!checks.has(name)) throw Error('Issue #' + issue + ' has no check with the name ' + name + '. It has: ' + ([...checks.keys()].join(', ') || 'none'));
+    checks.delete(name);
+    delete sources['check.' + name];
+  }
+  if (!checks.size && skipChecks.length) throw Error('No local test is left for issue #' + issue + '. Give one with --check-for ' + issue + ":'NAME=COMMAND'");
   if (!checks.size) throw Error('Which local test command should run? Supply a check with --check name=command.');
   if (settings.docs) {
     checks.set('docs', {name: 'docs', argv: ['node', 'scripts/docs.mjs', '--check']});
@@ -132,7 +144,7 @@ function resolvePreset({repository, issue, title, base, baseBranch, platform,
     sources['path.' + path] = source;
   }
   return {discovery, unavailableRules, platform: cli, ...(settings.stallSeconds && {stallSeconds:settings.stallSeconds}), ...(settings.maxParallel && {maxParallel:settings.maxParallel}), ...execution, dispatch: settings.dispatch, cleanup, dryRun, maxRounds, stopAt, report, github, actions,
-    checks: [...checks.values()], exclusions, allowed, sources};
+    checks: [...checks.values()], ...(skipChecks.length && {skippedChecks:[...skipChecks]}), exclusions, allowed, sources};
 }
 
 // The coordinator assesses testability. Missing or uncertain evidence blocks
@@ -146,4 +158,4 @@ function requireIssueScope({scope, acceptance, question}) {
   }
 }
 
-module.exports = {resolvePreset, requireIssueScope};
+module.exports = {BUILT_IN, resolvePreset, requireIssueScope};

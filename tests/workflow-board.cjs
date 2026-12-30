@@ -82,6 +82,7 @@ async function main() {
 
   // A batch that runs. Discovery, planning and comments are stand-ins.
   const real = {discoverIssue:preset.discoverIssue, dispatchPlan:preset.dispatchPlan};
+  Object.defineProperty(real, 'parse', {value:preset.parseIssue});  // Not restored, only used
   const setup = (cards, options, outage) => {
     const dir = path.join(home, 'batches', randomUUID());
     fs.mkdirSync(dir, {recursive:true, mode:0o700});
@@ -97,7 +98,7 @@ async function main() {
       return items.map(item => ({issue:item.invocation.issue, workflowId:null, outcome:'pending', stopAt:'merge', dependencies:[], overlaps:[]}));
     };
     const source = batchSource(batch, dir, {outage, saveBatch:() => saves++, wake:() => woken++, note:(kind, data) => notes.push([kind, data]),
-      backend:{postDispatchPlan:async (_, issue) => { if (post.fail) post.fail(issue); posted.push(issue); }}, execute:hub.execute, now:() => clock.now});
+      backend:{list:async () => [], api:async url => { throw Object.assign(Error('No answer'), {temporary:true}); }, postDispatchPlan:async (_, issue) => { if (post.fail) post.fail(issue); posted.push(issue); }}, execute:hub.execute, now:() => clock.now});
     return {dir, hub, batch, posted, notes, source, clock, post, later:minutes => { clock.now += minutes * 60000; }, count:() => ({woken, saves})};
   };
   await test('new cards join a running batch once, and an unsuitable one does not stop the others', async () => {
@@ -443,6 +444,23 @@ async function main() {
     batch.plan.push(row(46, {missing:[7]}));
     assert.deepEqual(waiting(), []);
   });
+  await test('a stop does not let waiting issues start', async () => {
+    const dir = fs.mkdtempSync(path.join(home, 'stop-')), row = (issue, more) => ({issue, dependencies:[], overlaps:[], outcome:'pending', ...more});
+    const batch = {supervised:true, max:2, github:{repository:'o/r'}, brief:{repository:'/'}, plan:[row(1, {missing:[9], outside:[{name:'#9'}]}), row(2)]}, held = waitsOutside(batch), started = [];
+    const source = batchSource(batch, dir, {backend:{list:async () => [], api:async (method, url) => ({title:'T', body:/1$/.test(url) ? 'Depends on #9' : '', state:'open'})}, saveBatch() {}, note() {}, wake() {}, outage:{active:() => false, suspect() {}}, now:() => 0});
+    const tell = value => { fs.writeFileSync(path.join(dir, `add-${randomUUID()}.json`), JSON.stringify(value)); source.apply(); };
+    tell({supervised:false, places:null});
+    assert.deepEqual([batch.supervised, held(batch.plan[0]), source.waits()], [undefined, true, false]);
+    await preset.schedule(batch, {stopping:() => false, save() {}, overloaded:() => false, wait:async () => assert.fail('waits'), held, more:async () => source.waits(), async launch(child) { started.push(child.issue); child.outcome = 'merged'; }});
+    assert.deepEqual([started, batch.status, batch.plan[0].outcome], [[2], 'finished', 'pending']);  // The batch ends, and #1 is still there.
+    tell({supervised:true});
+    assert.deepEqual([held(batch.plan[0]), source.waits(), batch.stopped], [true, true, undefined]);
+    // The owner can also resume it by hand. What it waited for can be done by then, so CX looks before it ends.
+    tell({supervised:false});
+    batch.plan[0].outside = undefined;
+    await source(true);
+    assert.deepEqual([batch.plan[0].outside.map(item => item.name), held(batch.plan[0]), source.waits()], [['#9'], true, false]);
+  });
   await test('the others go on while one waits for an issue outside', async () => {
     const row = (issue, more) => ({issue, dependencies:[], overlaps:[], outcome:'pending', ...more});
     const batch = {max:2, supervised:true, plan:[row(1, {missing:[9], outside:[{name:'#9'}]}), row(2), row(3, {dependencies:[1]})]}, started = [];
@@ -493,6 +511,105 @@ async function main() {
     assert.deepEqual([order, single.status], [['place','start'], 'finished']);
     assert.deepEqual([preset.parseIssue(['7','--parallel','--supervised','--places','0','--authorize'], true).places, preset.parseIssue(['7','--authorize'], true).places], [0, undefined]);
     assert.throws(() => preset.parseIssue(['7','--parallel','--places','1','--authorize'], true), /Unsupported/);
+  });
+  await test('the owner corrects the checks of one issue in a queue that runs', async () => {
+    const {batch, dir, source, later} = setup({1:['Todo'], 2:['Todo'], 3:['Todo']});
+    batch.shared = ['--check=needs=x', '--check=unit=y', '--check-for=3:unit=z', '--authorize'];
+    const ask = async (...checks) => { const reply = randomUUID(); fs.writeFileSync(path.join(dir, `add-${randomUUID()}.json`), JSON.stringify({checks, reply})); await source(true); return JSON.parse(fs.readFileSync(path.join(dir, `reply-${reply}.json`))); };
+    assert.deepEqual(await ask('--skip-check=1=needs', '--check-for=1:unit=a=b'), {1:{ok:true, when:'at its start, if it has a check with this name then'}});
+    const of = issue => real.parse([String(issue), ...batch.shared]);
+    assert.deepEqual([of(1).maybeSkip, of(1).flags.checks.map(check => check.name + ':' + check.argv[2])], [['needs'], ['needs:x','unit:a=b']]);
+    assert.deepEqual([of(2).maybeSkip, of(2).flags.checks.length, of(3).flags.checks.at(-1).argv[2]], [undefined, 2, 'z']);  // The others keep theirs.
+    await ask('--check-for=1:needs=c');  // The last word counts.
+    assert.deepEqual([of(1).maybeSkip, of(1).flags.checks.map(check => check.name + ':' + check.argv[2])], [undefined, ['unit:a=b','needs:c']]);
+    // A start that failed because of the check is tried again, and an issue that was refused joins.
+    Object.assign(batch.plan.find(row => row.issue === 2), {outcome:'failed', error:'#2 and #3 wait for each other'});
+    batch.refused = {9:{reason:'x', at:Date.now()}, 8:{reason:'y', at:Date.now()}};
+    await ask('--skip-check=2=needs', '--skip-check=9=needs');
+    assert.deepEqual([batch.plan.find(row => row.issue === 2).outcome, Object.keys(batch.refused)], ['pending', ['8']]);
+    // One that waits for a commit no longer waits for it.
+    Object.assign(batch.plan.find(row => row.issue === 3), {outside:[{name:'#35'}], commits:[{sha:'a'.repeat(40), check:'needs', pull:80, base:'main'}, {sha:'b'.repeat(40), check:'other', pull:81, base:'main'}]});
+    await ask('--skip-check=3=needs');
+    const third = batch.plan.find(row => row.issue === 3);
+    assert.deepEqual([third.commits.map(item => item.check), third.outside], [['other'], undefined]);  // CX looks again.
+    await ask('--check-for=3:other=true');
+    batch.supervised = true;
+    assert.deepEqual([third.commits, waitsOutside(batch)(third)], [[], false]);  // Nothing holds it up any more.
+    delete batch.supervised;
+    // Work in the same queue that only this check needs is no dependency any more. One that the issue names stays.
+    Object.assign(third, {dependencies:[1,2], checkDependencies:{1:['needs','unit'], 2:['needs']}, outcome:'skipped', unmerged:[1,2]});
+    batch.shared.push('--check-for=3:needs=x');
+    await ask('--skip-check=3=needs');
+    assert.deepEqual([third.dependencies, third.checkDependencies, third.unmerged, third.outcome], [[1], {1:['unit']}, [1], 'skipped']);
+    await ask('--check-for=3:unit=z');
+    assert.deepEqual([third.dependencies, third.unmerged, third.outcome], [[], undefined, 'pending']);
+    // A check that only an earlier correction had set can be left out as well, and a wrong name is noticed.
+    const {resolvePreset} = require('../container/cx-workflow-preset.cjs');
+    await ask('--check-for=1:own=x');
+    await ask('--skip-check=1=own');
+    const input = {repository:'o/r', issue:1, title:'T', baseBranch:'main', base:'a'.repeat(40), platform:'codex'};
+    assert.deepEqual(resolvePreset({...input, flags:of(1).flags, maybeSkip:of(1).maybeSkip}).checks.map(check => check.name), ['unit','needs','diff']);
+    batch.plan.find(row => row.issue === 2).checkNames = ['toml','unit','diff'];  // As CX has read them, wherever they come from
+    assert.match((await ask('--skip-check=2=nedes'))[2].error, /^It has no check with the name nedes\. It has: toml, unit, diff$/);
+    assert.deepEqual((await ask('--skip-check=2=toml', '--check-for=2:more=x'))[2], {ok:true, when:'at its start'});
+    assert.deepEqual(batch.plan.find(row => row.issue === 2).checkNames, ['unit','diff','more']);
+    assert.match((await ask('--skip-check=2=diff'))[2].error, /CX always runs the check diff/);
+    // While an issue starts, it has read its checks already. The correction follows afterwards.
+    const second = batch.plan.find(row => row.issue === 2);
+    second.starting = true;
+    await ask('--skip-check=2=unit');
+    assert.deepEqual(second.lateChecks, [{set:[], skip:['unit']}]);
+    delete second.starting;
+    // The new command of a check can need other work. CX reads the issue again and waits for that.
+    const sha = 'd'.repeat(40), before2 = preset.discoverIssue;
+    Object.assign(second, {dependencies:[], commits:undefined, checkDependencies:undefined, outcome:'pending'});
+    batch.supervised = true;
+    const read = commits => { preset.discoverIssue = async ([number]) => ({invocation:{issue:+number}, context:{commits}, plan:{checks:[{name:'needs'},{name:'diff'}]}}); };
+    read([{sha, check:'needs', pull:80, base:'main', issue:3}]);
+    await ask('--check-for=2:needs=git merge-base --is-ancestor ' + sha + ' HEAD');
+    assert.deepEqual([second.recheck, waitsOutside(batch)(second), second.dependencies, second.checkDependencies, second.commits], [undefined, false, [3], {3:['needs']}, []]);
+    Object.assign(second, {dependencies:[]});
+    read([{sha, check:'needs', pull:90, base:'main', issue:35}]);
+    await ask('--check-for=2:needs=git merge-base --is-ancestor ' + sha + ' HEAD || false');
+    assert.deepEqual([second.commits.map(item => item.pull), waitsOutside(batch)(second)], [[90], true]);
+    preset.discoverIssue = async () => { throw Error('#2 and #35 wait for each other'); };
+    await ask('--check-for=2:needs=git merge-base --is-ancestor ' + sha + ' HEAD');
+    assert.deepEqual([second.outcome, second.error, second.recheck], ['failed', '#2 and #35 wait for each other', undefined]);
+    preset.discoverIssue = before2;
+    await ask('--skip-check=2=needs');
+    assert.deepEqual([second.outcome, waitsOutside(batch)(second)], ['pending', false]);
+    delete batch.supervised;
+    // Nothing else can get in this way.
+    const before = JSON.stringify(batch.shared);
+    for (const option of ['--check=x=y', '--check-for=x', '--owner={}', '--skip-check=1=']) assert.ok((await ask(option)).error, option);
+    batch.plan.push({issue:7, workflowId:randomUUID(), outcome:'merged', dependencies:[], overlaps:[]});
+    fs.mkdirSync(path.join(home, batch.plan.at(-1).workflowId), {mode:0o700});
+    fs.writeFileSync(path.join(home, batch.plan.at(-1).workflowId, 'state.json'), JSON.stringify({id:batch.plan.at(-1).workflowId, status:'completed', brief:{}}));
+    assert.deepEqual(await ask('--skip-check=7=needs'), {7:{ok:false, error:'It has ended already'}});
+    assert.equal(JSON.stringify(batch.shared), before);
+  });
+  await test('an issue waits for the commit that its check needs', async () => {
+    let merged = false, state = 'open', clock = 0;
+    const asked = [], sha = 'c'.repeat(40), backend = {list:async () => [], api:async (method, url) => {
+      asked.push(url);
+      if (/\/compare\//.test(url)) return {status:merged ? 'ahead' : 'diverged'};
+      return /\/pulls\//.test(url) ? {state} : {title:'T', body:/41$/.test(url) ? 'Depends on #35' : '', state:/35$/.test(url) ? state : 'open'};
+    }};
+    const row = (issue, commits) => ({issue, dependencies:[], overlaps:[], outcome:'pending', commits});
+    const batch = {supervised:true, github:{repository:'o/r'}, brief:{repository:'/'}, plan:[row(41, [{sha, check:'needs', pull:80, base:'main', issue:35}]), row(42, [{sha, check:'needs', pull:80, base:'main'}])]};
+    batch.plan[0].missing = [35];
+    const dir = fs.mkdtempSync(path.join(home, 'commit-')), held = waitsOutside(batch), waiting = () => batch.plan.filter(held).map(item => item.issue);
+    const source = batchSource(batch, dir, {backend, saveBatch() {}, note() {}, wake() {}, outage:{active:() => false, suspect() {}}, now:() => clock});
+    assert.deepEqual(waiting(), [41,42]);
+    await source();
+    assert.deepEqual([waiting(), batch.plan[0].outside, batch.plan[1].outside], [[41,42], [{name:'#35', check:'needs', commit:'ccccccc', pull:80}], [{name:'pull request #80', check:'needs', commit:'ccccccc', pull:80}]]);
+    assert.ok(asked.includes('/repos/o/r/compare/' + sha + '...main?per_page=1&page=2'));
+    state = 'closed'; clock += 200000;  // Closed is not merged.
+    await source();
+    assert.deepEqual([waiting(), batch.plan[0].outside[0].closed], [[41,42], true]);
+    merged = true; clock += 200000;
+    await source();
+    assert.deepEqual([waiting(), batchContext({...batch, id:'b'}, batch.plan[0], 'x').closedOutside], [[], ['#35']]);
   });
   await test('a queue announces more than 64 issues', async () => {
     const {createBackend} = require('../container/cx-workflow-github.cjs');

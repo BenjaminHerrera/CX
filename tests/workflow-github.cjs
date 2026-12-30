@@ -401,13 +401,15 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
   }
   const batchFile=file('batches/'+id);
   fs.mkdirSync(path.dirname(batchFile),{recursive:true,mode:0o700});
-  fixtureAtomic(batchFile,batch);
+  fixtureAtomic(batchFile,{...batch,supervised:true});
   const poll=children.get(batch.plan[0].workflowId);
   Object.assign(poll.world,{denied:true,requiredApp:15368});
   poll.state.brief.github.requiredChecks[0].appId=15368;
   fixtureAtomic(file(poll.state.id),poll.state);
   console.log=()=>{};
   await runtime.main(['issues','--resume',id,'--authorize']);
+  // Resumed by hand, nobody looks after it. What waits for others outside must still not start.
+  assert.deepEqual((({supervised,stopped})=>[supervised,stopped])(JSON.parse(fs.readFileSync(batchFile))),[undefined,true]);
   const first=batch.plan[0].workflowId;
   const interrupted=JSON.parse(fs.readFileSync(file(first)));
   assert.equal(interrupted.status,'interrupted',interrupted.error);

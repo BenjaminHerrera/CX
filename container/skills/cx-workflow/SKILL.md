@@ -62,10 +62,16 @@ watchdog or a timer for this, and do not implement the issues here yourself.
 
    Without `--max-active`, two issues run at the same time. For “one at a time”, use
    `--max-active 1`. If other queues of this repository run and the limit is meant for all of
-   them, add `--share-limit` here and to the others with `supervise ID --share-limit`.
+   them, add `--share-limit` here and to the others with `supervise ID --share-limit`. If the
+   workspace has several repositories and the owner says “one at a time”, use
+   `--share-limit --across-repositories` for each queue, because the limit is meant for all of them.
    If CX asks for a test command, take the one from the contributor guide of the repository:
    `--check 'unit=npm ci && npm test'`. The tests run in a fresh worktree, so install first.
-   Tests that only one issue asks for belong into that issue, not into `--check`. Use `--exclusive 41,42` for issues with load tests or other heavy work, and
+   Tests that only one issue asks for belong into that issue, or into `--check-for 81:NAME=COMMAND`.
+   Never use `--check` to keep an order, such as a check for the commit of another branch. CX waits
+   for `Depends on #40` by itself. If a check does not fit one issue, or CX says that two issues
+   wait for each other because of it, use `supervise ID --skip-check 81=NAME`. That needs the
+   agreement of the owner if the check is a test of the project. Use `--exclusive 41,42` for issues with load tests or other heavy work, and
    `--board-status "Todo,Ready"` if only some columns count. Put options of
    `cx-workflow issues` after `--`, for example `-- --no-merge`. Pass
    `--approve-sensitive-path` only for a path that the owner approved by name in this

@@ -159,6 +159,17 @@ such as `run: npm test`. To add one, use `--check 'unit=npm test'`. If CX has no
 test, it does not start. It then suggests a command that fits your repository, for example from
 `package.json`, a `Makefile` or `Cargo.toml`. You choose.
 
+`--check` applies to every issue of a batch, also to cards that join later. For a single issue,
+use `--check-for '81:unit=npm test'` to set a check, and `--skip-check 81=unit` to leave one out.
+Both also work for a [queue that runs](#keep-a-queue-moving), before and after the plan of the
+issue. A step in progress ends first. Its commits and its pull request stay. An issue, its
+comments and the workers cannot change checks.
+
+You do not need a check to keep an order. Write [`Depends on #40`](#dependencies-and-overlapping-files)
+instead. If a check asks for a commit with `git merge-base --is-ancestor COMMIT HEAD`, the issue
+waits until the pull request with this commit is merged. If that work waits for this issue in
+turn, CX does not start it. It names both issues and the check to leave out.
+
 The tests run in a new worktree. Files that Git ignores, such as `node_modules`,
 are missing at first. Tokens and other variables of your shell are not passed
 on. See [Check Environment](WORKFLOWS-REFERENCE.md#check-environment).
@@ -325,7 +336,9 @@ cx workflows supervise BATCH_ID --authorize          # look after a batch that r
 cx workflows supervision-status                      # what moves, what waits, and who was told
 cx workflows supervise QUEUE --add 45,46             # more issues
 cx workflows supervise QUEUE --max-active 1          # another limit
+cx workflows supervise QUEUE --skip-check 81=unit    # one issue goes without a check
 cx workflows supervise QUEUE --retry 45              # try to recover an interrupted issue again
+cx workflows supervise QUEUE --restart               # use the CX version that is installed now
 cx workflows supervise QUEUE --stop                  # only stop the supervision
 ```
 
@@ -370,8 +383,11 @@ reviews the whole pull request. Drafts come first, as far as the dependencies al
 - For a queue that runs already: `cx workflows supervise QUEUE --continue-drafts`.
 
 **One limit for several queues.** `--max-active` counts for each queue. Add `--share-limit` to
-each one if they should work on at most that many issues together. The oldest queue comes first.
+each one if all queues of a repository should work on at most that many issues together. With
+several repositories in the opened folder, also add `--across-repositories` to each one. Then
+*one at a time* means one issue in the whole folder. The oldest queue comes first.
 An issue that has only waited for 30 minutes, for example for a review, gives its place away.
+A single workflow keeps its place.
 
 **Add issues to any queue.** If a queue was started from single workflows, `--add` starts a
 second one that shares its limit and comes after it.

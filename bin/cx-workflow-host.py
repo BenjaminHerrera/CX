@@ -238,10 +238,10 @@ def service_log(registry, workflow, append=False):
 
 
 SUPERVISION = ('supervise', 'supervision-status', 'supervision-events')
-QUEUE_VALUES = ('--board', '--board-status', '--max-active', '--exclusive', '--interval', '--add', '--retry', '--since', '--check', '--draft')
-QUEUE_FLAGS = ('--share-limit', '--continue-drafts', '--authorize', '--stop', '--decide', '--json')
+QUEUE_VALUES = ('--board', '--board-status', '--max-active', '--exclusive', '--interval', '--add', '--retry', '--since', '--check', '--check-for', '--skip-check', '--draft')
+QUEUE_FLAGS = ('--share-limit', '--across-repositories', '--continue-drafts', '--restart', '--authorize', '--stop', '--decide', '--json')
 # What a session may say after `--`. Everything else, such as another folder, project or account, is fixed by the host.
-BATCH_VALUES = ('--check', '--draft', '--stop-at', '--max-rounds', '--owner', '--approve-sensitive-path', '--budget')
+BATCH_VALUES = ('--check', '--check-for', '--skip-check', '--draft', '--stop-at', '--max-rounds', '--owner', '--approve-sensitive-path', '--budget')
 BATCH_FLAGS = ('--continue-drafts', '--no-merge', '--keep-sessions', '--ignore-overlap')
 
 
@@ -329,9 +329,10 @@ def supervision_request(arguments, request):
                     with nullcontext() if fresh else suppress(ValueError):
                         command += ['--repository', shared_place(place, [(project, '/workspace/main'), *folders])]
             # Discord reports in the channel of this conversation.
-            if '--stop' not in given and '--add' not in given and '--retry' not in given and isinstance(request.get('session'), str) and UUID.fullmatch(request['session']):
+            ours = not any(name in given for name in ('--stop', '--add', '--retry', '--restart'))  # What a new or taken over queue gets from the session
+            if ours and isinstance(request.get('session'), str) and UUID.fullmatch(request['session']):
                 command += ['--session', session_setting(arguments, 'CX_AGENT') + ':' + request['session']]
-            if '--stop' not in given and '--add' not in given and '--retry' not in given:
+            if ours:
                 command += ['--cli', session_setting(arguments, 'CX_AGENT'), '--account', session_setting(arguments, 'CX_ACCOUNT')]
             if policy is not None:
                 file.write(policy)
@@ -1338,10 +1339,16 @@ def outside_reason(outside):
         return 'CX checks whether the issues that it depends on are closed'
     names = lambda hidden: [display_text(item['name'], 200) for item in outside if isinstance(item, dict) and isinstance(item.get('name'), str) and bool(item.get('hidden')) is hidden][:20]
     from cx_workflows import display_text
+    needed = [item for item in outside if isinstance(item, dict) and item.get('check') and item.get('commit')]
+    outside = [item for item in outside if item not in needed]
     waits, hidden = names(False), names(True)
     reasons = [f'waits for {", ".join(waits)}, which {"is" if len(waits) == 1 else "are"} still open and not part of this queue'] if waits else []
     if hidden:
         reasons.append(f'waits for {", ".join(hidden)}, which CX cannot see. Give the GitHub token access to that repository, or take it out of the issue')
+    for item in needed[:5]:
+        name, check, commit, pull = (display_text(str(item.get(key) or ''), 120) for key in ('name', 'check', 'commit', 'pull'))
+        reasons.append(f'waits for {name}, which is not merged yet and not part of this queue. The check {check} needs its commit {commit}' if not item.get('closed') else
+                       f'waits for commit {commit}, because the check {check} needs it. Pull request {pull} is closed, but the commit is not in the default branch. Correct the check with --check-for or --skip-check')
     return '. It also '.join(reasons)
 
 
@@ -1428,8 +1435,8 @@ def batch_snapshot(store, identity, isolated=None):
                             if None not in (counts['input'], counts['output']) else None)
         if outcome == 'pending' and item.get('parked') is True:
             reason = 'its card is in a column that CX leaves alone'
-        elif outcome == 'pending' and batch.get('supervised') is True and not child and (item.get('outside') or item.get('outside') is None and (item.get('missing') or item.get('elsewhere'))):
-            reason = outside_reason(item.get('outside'))
+        elif outcome == 'pending' and (batch.get('supervised') is True or batch.get('stopped') is True or item.get('recheck')) and not child and (item.get('outside') or item.get('outside') is None and (item.get('missing') or item.get('elsewhere') or item.get('commits') or item.get('recheck'))):
+            reason = outside_reason(item.get('outside')) + ('. This queue is not supervised any more. Hand it over again, so that the issue can start then' if batch.get('stopped') is True else '')
         elif outcome == 'pending' and item.get('retryAt'):
             reason = 'GitHub did not answer when it started. CX tries again'
         elif outcome == 'pending' and item.get('outcome') == 'skipped':
@@ -1446,10 +1453,13 @@ def batch_snapshot(store, identity, isolated=None):
                 files = [name for name in item.get('overlapFiles') or [] if isinstance(name, str)]
                 if same and files:
                     reason += ', because ' + ('it names' if len(waits) == 1 else 'they name') + ' the same file' + ('s' if len(files) > 1 else '') + ': ' + ', '.join(files[:3])
-        rows.append(dict(ready=outcome == 'pending' and (not reason or bool(item.get('retryAt'))), retried=item.get('retried') if type(item.get('retried')) is int else 0, parked=outcome == 'pending' and item.get('parked') is True, mergeSha=sha, question=question, issue=number, workflowId=child, outcome=outcome, summary=summary,
+        # Also right after an answer, when the batch has not saved yet that it goes on
+        working = bool(summary) and summary['state'] in ('ready', 'running', 'waiting', 'initializing') and not summary.get('queued')
+        rows.append(dict(working=working, ready=outcome == 'pending' and (not reason or bool(item.get('retryAt'))), retried=item.get('retried') if type(item.get('retried')) is int else 0, parked=outcome == 'pending' and item.get('parked') is True, mergeSha=sha, question=question, issue=number, workflowId=child, outcome=outcome, summary=summary,
                          reason=display_text(reason, 240), **counts))
     snapshot = dict(id=identity, status=display_text(batch['status'], 32), saved=display_text(batch['status'], 32), alive=scheduler_alive(store, identity),
                     issues=rows, totals=totals(rows), cli=(batch.get('identity') or {}).get('platform'), account=(batch.get('identity') or {}).get('account'))
+    snapshot['stopped'] = batch.get('stopped') is True
     snapshot['places'] = batch['places'] if type(batch.get('places')) is int else None
     snapshot['max'] = batch['max'] if batch.get('parallel') is True and type(batch.get('max')) is int else 1
     snapshot['repository'] = display_text((batch.get('brief') or {}).get('repository') or '', 4096) or None  # The folder inside the containers

@@ -1167,6 +1167,17 @@ class RevisionHostTests(unittest.TestCase):
             host.control(self.registry, 'events', C[:8])
             self.assertEqual(output.getvalue(), '{}\n')
         self.assertEqual(json.loads((root/A/'state.json').read_text()), child)
+        # Right after an answer, only the issue itself says that it goes on. A restart of the queue must not interrupt it.
+        saved = (root/'batches'/C/'state.json').read_text()
+        batch = json.loads(saved)
+        batch['plan'][0]['outcome'] = 'pending'
+        (root/'batches'/C/'state.json').write_text(json.dumps(batch))
+        for status, working in (('ready', True), ('waiting', True), ('blocked', False), ('completed', False)):
+            (root/A/'state.json').write_text(json.dumps(dict(child, status=status)))
+            self.assertEqual((status, host.batch_snapshot(self.root, C)['issues'][0]['working']), (status, working))
+        (root/A/'state.json').write_text(json.dumps(dict(child, status='ready', batchId=C, batchContinue=True)))  # It only waits for its place.
+        self.assertIs(host.batch_snapshot(self.root, C)['issues'][0]['working'], False)
+        (root/'batches'/C/'state.json').write_text(saved)
         (root/A/'state.json').write_text(json.dumps(dict(child, active=dict(id=B))))
         interrupted = host.batch_snapshot(self.root, C)
         self.assertEqual(interrupted['nextCommand'], 'cx workflows recover '+A+' --reconciled')
@@ -1197,8 +1208,13 @@ class RevisionHostTests(unittest.TestCase):
         self.assertEqual(why(outside('#8')), 'waits for #8, which is still open and not part of this queue')
         self.assertEqual(why(outside('#8', 'me/api#2')), 'waits for #8, me/api#2, which are still open and not part of this queue')
         self.assertEqual(why(outside(hidden='me/x#1')), 'waits for me/x#1, which CX cannot see. Give the GitHub token access to that repository, or take it out of the issue')
+        needs = lambda name, **more: (7, 'pending', dict(commits=[1], outside=[dict(name=name, check='before', commit='abcdef1', pull=80, **more)]))
+        self.assertEqual(why(needs('#35')), 'waits for #35, which is not merged yet and not part of this queue. The check before needs its commit abcdef1')
+        self.assertIn('Pull request 80 is closed, but the commit is not in the default branch', why(needs('#35', closed=True)))
+        self.assertEqual(why((7, 'pending', dict(commits=[1]))), 'CX checks whether the issues that it depends on are closed')
         self.assertEqual(why((7, 'pending', dict(missing=[8]))), 'CX checks whether the issues that it depends on are closed')
         self.assertEqual((why(outside()), why(outside('#8'), supervised=False)), ('', ''))
+        self.assertEqual(why(outside('#8'), supervised=False, stopped=True), 'waits for #8, which is still open and not part of this queue. This queue is not supervised any more. Hand it over again, so that the issue can start then')
         # An issue whose start failed because of GitHub wants a place as well. Otherwise it would never get one.
         ready = lambda *plan, **values: [row['ready'] for row in (rows(*plan, status='running', **values), host.batch_snapshot(self.root, C))[1]['issues']]
         self.assertEqual(ready((1, 'pending', {}), (2, 'pending', dict(retryAt=5)), (3, 'pending', dict(dependencies=[1])), (4, 'pending', dict(parked=True)), (5, 'running', {}), wait(6, 1), outside('#8'), supervised=True), [True, True, False, False, False, False, False])
@@ -1582,7 +1598,7 @@ class RevisionHostTests(unittest.TestCase):
                         ask(place)
                 self.assertEqual(calls, [])
                 # For a queue that runs already, the current folder of the session does not count.
-                for given in ((A, '--add', '45'), (A, '--retry', '58'), (A, '--max-active', '2'), (A, '--authorize')):
+                for given in ((A, '--add', '45'), (A, '--retry', '58'), (A, '--restart'), (A, '--max-active', '2'), (A, '--authorize')):
                     ask('/workspace/remote/app', *given)
                     self.assertNotIn('--repository', calls.pop()[0])
 
@@ -1605,9 +1621,11 @@ class RevisionHostTests(unittest.TestCase):
                     ask(*given)
             self.assertEqual(calls, [])
             # A value that looks like an option stays a value.
-            ask('--', '--check', '--add-dir', '--check', '/home/me', '--draft', '35=80', '--continue-drafts', '--owner', '{"closeIssue":false}')
+            ask('--', '--check', '--add-dir', '--check', '/home/me', '--draft', '35=80', '--continue-drafts', '--skip-check', '7=x', '--owner', '{"closeIssue":false}')
             command = calls.pop()
-            self.assertEqual(command[command.index('--')+1:], ['--check=--add-dir', '--check=/home/me', '--draft=35=80', '--continue-drafts', '--owner={"closeIssue":false}'])
+            self.assertEqual(command[command.index('--')+1:], ['--check=--add-dir', '--check=/home/me', '--draft=35=80', '--continue-drafts', '--skip-check=7=x', '--owner={"closeIssue":false}'])
+            ask('--share-limit', '--across-repositories', '--check-for', '7:unit=--add-dir /x')
+            self.assertEqual(calls.pop()[4:8], ['--share-limit', '--across-repositories', '--check-for', '7:unit=--add-dir /x'])
 
     def test_the_socket_answers_a_session(self):
         with tempfile.TemporaryDirectory() as folder:
