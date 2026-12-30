@@ -70,7 +70,7 @@ read only the saved state and do not contact Docker.
 
 | Level | Values |
 |---|---|
-| Batch | `posting`, `planned`, `running`, `waiting-load`, `needs-recovery`, `finished`, `cancelled`, `stopped` |
+| Batch | `posting`, `planned`, `running`, `waiting-load`, `waiting-limit`, `waiting-github`, `needs-recovery`, `finished`, `cancelled`, `stopped` |
 | Issue | `pending`, `running`, `merged`, `skipped`, or the state of its workflow |
 
 `skipped` names the unmerged dependency or `token budget reached`. A batch with
@@ -727,7 +727,13 @@ authorization for the organization.
 - **Overlap** matters only with `--parallel`. It is an estimate from file names
   in the title and text, compared with the files of the repository. Test
   commands and files described as read-only or unchanged do not count. The later
-  issue waits until the earlier one has ended, merged or not.
+  issue waits until the earlier one has ended, merged or not. The queue names the
+  issue and the file that it waits for.
+- **GitHub does not answer.** After a server error, a rate limit or without a
+  connection, CX starts no new issue (`waiting-github`). It asks again after 10
+  seconds, then less and less often, down to every five minutes, and goes on by
+  itself. No issue fails because of that. If GitHub answers but the start of one
+  issue still fails, CX gives it up after eight tries.
 - **Load.** With `--parallel`, CX starts no second issue while the load average of
   the last minute is at least the number of CPUs. One issue always works.
 - **Budget.** `--budget` counts input and output tokens of all issues. Unknown

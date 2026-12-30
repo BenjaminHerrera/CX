@@ -644,6 +644,7 @@ This section lists the commands.
 | `cx workflows resume ID [PROJECT] --fresh-checks` | [Run local tests again](WORKFLOWS.md#check-environment) on a paused workflow. For a batch member, resume the batch separately |
 | `cx workflows pause`, `resume` or `cancel ID [PROJECT]` | Control a workflow |
 | `cx workflows answer ID [PROJECT] --text ANSWER --authorize` | [Answer the question](WORKFLOWS.md#answer-a-question) of a blocked workflow and let it continue |
+| `cx workflows answer ID [PROJECT] --approve-files --authorize` | Approve exactly the [sensitive files](WORKFLOWS-REFERENCE.md#sensitive-paths) that the question names |
 | `cx workflows leftovers ID [PROJECT] [--stop --authorize]` | [List or stop processes](WORKFLOWS-REFERENCE.md#leftover-processes) that a finished step left running |
 | `cx workflows revise ID [PROJECT] --brief FILE --authorize [--resume]` | Replace the brief of a stopped workflow |
 | `cx workflows recover ID [PROJECT] --reconciled` | Recover after an interruption that you have [checked](WORKFLOWS.md#explicit-recovery-and-storage). The work continues, unless the workflow was paused or cancelled |
