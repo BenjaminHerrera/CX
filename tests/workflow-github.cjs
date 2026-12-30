@@ -6,7 +6,7 @@ const assert=require('node:assert/strict');
 const {createBackend,validateGitHub,parseResponse,ghTransport,closingReferences}=require('../container/cx-workflow-github.cjs');
 const {randomUUID}=require('node:crypto');
 const a='a'.repeat(40),b='b'.repeat(40),c='c'.repeat(40),uuid='11111111-1111-1111-1111-111111111111';
-function fixture({existing=true,head=a,requestMerge,checkpoint,localGit,sanitizeFeedback}={}){
+function fixture({existing=true,head=a,requestMerge,checkpoint,localGit,sanitizeFeedback,options={}}={}){
  const state={id:randomUUID(),revision:1,base:b,coordinator:uuid,active:{phase:'review'},worktree:'/fixture',implemented:true,pending:[],seen:[],checks:[],brief:{actions:['implement','check','push','draft-pr','merge'],github:{repository:'owner/repo',branch:'feature/task',baseBranch:'main',pr:existing?7:undefined,issue:25,title:'Fix the Parser',body:'Refs #25',requiredChecks:[{context:'ci',appId:10}]}}};
  const world={remote:existing?head:null,local:head,pr:existing,title:'Fix the Parser',body:'Refs #25',draft:false,merged:false,attempt:1,runStatus:'completed',runConclusion:'success',checkStatus:'completed',checkConclusion:'success',checkApp:10,feedback:[],requiredApp:10,queue:false,async:'immediate',issueClosed:false,requests:[],saves:[],fail:null,pushes:0,commitMessage:'Refs #25'};
  const save=()=>{world.saves.push(structuredClone(state));checkpoint?.(state,world);};
@@ -63,7 +63,7 @@ function fixture({existing=true,head=a,requestMerge,checkpoint,localGit,sanitize
   throw Error('Unexpected fake GitHub operation '+method+' '+url);
  }
  const execute=async argv=>{assert.equal(argv.at(-2),'https://github.com/owner/repo.git');world.pushArgs=argv;assert(state.github.intent);world.pushes++;world.includesTip=state.reviewBase;world.remote=world.local;if(world.pendingPush){world.checkStatus='in_progress';world.checkConclusion=null;}if(world.throwPush)throw Error('lost push response');return {code:0,out:''};};
- const backend=createBackend({requestMerge,request,execute,git:localGit||git,save,journal(s,kind,data){(world.events||=[]).push({kind,data});},enqueue,sanitizeFeedback,redact:text=>text});
+ const backend=createBackend({requestMerge,request,execute,git:localGit||git,save,journal(s,kind,data){(world.events||=[]).push({kind,data});},enqueue,sanitizeFeedback,redact:text=>text,...options});
  const approve=()=>backend.advance(state,{head:world.local,completeIssue:state.brief.github.completeIssue===true},{role:'coordinator',localAccept(s,d,h){assert.equal(d.head,h);assert(!s.pending.length);s.accepted={head:h,revision:s.revision,coordinator:s.coordinator};s.status='completed';}});
  const consume=()=>{state.pending=[];state.active={phase:'review'};};
  return {state,world,backend,approve,consume,request};
@@ -933,6 +933,48 @@ for(const [label,jobs,names,expected] of [
  assert.deepEqual(found.map(job=>job.names),expected);
  assert.equal(uncertainties.length,1);
  assert.match(uncertainties[0],/Set requiredChecks/);
+});
+await test('a running issue repeats a read that fails for a moment, but never a write',async()=>{
+ const {temporary}=require('../container/cx-workflow-github.cjs');
+ let clock=0,stop=false;const calls=[],seen=[];
+ const make=(answers,patience=600000)=>createBackend({patience,now:()=>clock,wait:async ms=>{clock+=ms;},shouldStop:()=>stop,onOutage:error=>seen.push(error?error.status??'none':null),save(){},
+  request:async method=>{calls.push(method);const next=answers.length>1?answers.shift():answers[0];if(next instanceof Error)throw next;return next;}});
+ const bad={status:502,body:{}},limited={status:403,body:{},rateLimited:true},good={status:200,body:{ok:true}};
+ assert.deepEqual(await make([bad,limited,bad,good]).api('GET','/repos/o/r'),{ok:true});
+ assert.deepEqual([calls.length,seen],[4,[502,403,502,null]]);
+ // Not for ever, not for a refusal, and not without patience, as for a new issue.
+ clock=calls.length=0;
+ await assert.rejects(make([bad]).api('GET','/repos/o/r'),temporary);
+ assert(clock>=600000&&clock<700000&&calls.length<16,clock+' '+calls.length);
+ for(const [answer,patience] of [[{status:404,body:{}},600000],[{status:401,body:{}},600000],[bad,0]]){
+  calls.length=0;await assert.rejects(make([answer],patience).api('GET','/repos/o/r'));assert.equal(calls.length,1);
+ }
+ const f=fixture({existing:false,options:{patience:600000,now:()=>clock,wait:async ms=>{clock+=ms;}}});
+ f.world.fail={path:'/pulls',method:'POST',status:502};
+ await assert.rejects(f.approve(),/never replay/);
+ assert.equal(f.world.requests.filter(row=>row.method==='POST').length,1);
+ // A pause or a cancellation ends the waiting.
+ const waiting=createBackend({patience:600000,now:()=>clock,wait:async ms=>{clock+=ms;stop=true;},shouldStop:()=>stop,save(){},request:async()=>bad});
+ await assert.rejects(waiting.api('GET','/repos/o/r'),/stopped before GitHub request/);
+});
+await test('an issue whose pull request was merged is finished after a recovery',async()=>{
+ for(const closed of [false,true]){
+  const f=fixture();let down=true;
+  Object.defineProperty(f.world,'fail',{get:()=>down&&f.world.merged&&f.state.github.merge?.commit?{path:'/issues/25',method:'GET',status:502}:undefined});
+  Object.assign(f.state.brief,{actions:[...f.state.brief.actions,'close-issue']});Object.assign(f.state.brief.github,{issue:25,completeIssue:true});
+  await f.backend.reconcile(f.state);f.consume();
+  await assert.rejects(f.approve(),/read rejected \(502\)/);  // GitHub fails right after the merge.
+  assert.deepEqual([f.world.merged,!!f.state.github.merge.commit,f.state.github.intent],[true,true,null]);
+  // What a recovery leaves behind
+  Object.assign(f.state,{status:'ready',next:'review',active:null,accepted:null,error:null});down=false;f.world.issueClosed=closed;f.state.github.review=null;
+  const before=f.world.requests.length;
+  assert.equal(await f.backend.finishMerged(f.state),true);
+  assert.equal(f.state.status,'completed');
+  assert.deepEqual(f.world.requests.slice(before).filter(row=>row.method!=='GET').map(row=>row.method),closed?[]:['PATCH']);
+ }
+ // Without a confirmed merge there is nothing to finish.
+ const open=fixture();open.backend.initialize(open.state);
+ assert.equal(await open.backend.finishMerged(open.state),false);
 });
 await test('a lost connection does not hide the names of checks',async()=>{
  const file='.github/workflows/ci.yml',text='on: pull_request\njobs:\n  build:\n    strategy:\n      matrix: {node: [22, 24]}';

@@ -280,10 +280,27 @@ function rejection(method,url,{status,body}){
   const needs=[403,404].includes(status)&&permission?'; needs '+permission:'';
   return new GitHubError(message+needs+'; reconcile permissions, authentication or server state',status,body);
 }
-function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=value=>value,sanitizeFeedback=redact,request=ghTransport(execute),signal,shouldStop=()=>false}){
+function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=value=>value,sanitizeFeedback=redact,request=ghTransport(execute),signal,shouldStop=()=>false,patience=0,onOutage=()=>{},now=Date.now,wait=ms=>new Promise(resolve=>setTimeout(resolve,ms))}){
   let writingState;
   const grant = Symbol('batch merge grant');
+  // A running issue repeats a read that fails for a moment. Otherwise it would stop and need a recovery.
+  // A write is never repeated here, because nobody knows whether it has arrived.
   async function api(method,url,body,options={}){
+    for (let tries=0,since=now();;tries++) {
+      try {
+        const found=await once(method,url,body,options);
+        if (tries && patience) onOutage(null);
+        return found;
+      } catch (error) {
+        if (method!=='GET' || !temporary(error) || error.unreconciledGroup || now()-since>=patience) throw error;
+        onOutage(error,since);
+        // Look for a pause or a cancellation every second.
+        for (const next=now()+Math.min(2000*2**tries,60000); now()<next; await wait(1000))
+          if (signal?.aborted||shouldStop()) throw Error('Workflow stopped before GitHub request');
+      }
+    }
+  }
+  async function once(method,url,body,options={}){
     if(signal?.aborted||shouldStop())throw Error('Workflow stopped before GitHub request');
     if(method!=='GET'&&!writingState)throw Error('GitHub writes require a durable coordinator intent');
     const tracked=method!=='GET'?{workflowId:writingState.id,onSpawn:pid=>{writingState.github.intent.pid=pid;save(writingState);}}:{};
@@ -801,6 +818,16 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     await reconcile(state);
     await completeMerge(state,review);
   }
+  // The merge is confirmed, but the workflow ended before it could close the issue. There is no open
+  // pull request any more, so a new round is impossible and not needed.
+  async function finishMerged(state) {
+    const g=state.github,write=g?.writes?.findLast(row=>row.kind==='merge'&&row.outcome==='confirmed'),review=write?.payload?.review;
+    if(!fullSha(g?.merge?.commit)||g.merge.pr!==g.pr||g.intent||!review||review.head!==g.merge.head||write.payload.head!==review.head) return false;
+    requireAction(state,'merge');
+    await reconcile(state);
+    await completeMerge(state,review);
+    return true;
+  }
   async function finish(state,{role='implementer',authority}={}){
     coordinator(state,role);requireAction(state,'merge');const g=state.github,review=g.review||g.intent?.payload?.review;if(g.intent){if(g.intent.kind!=='merge')throw Error('Unreconciled GitHub write blocks merge');if(!await reconcileIntent(state)){await reconcile(state);waitFor(state,'GitHub asynchronous merge confirmation');save(state);return false;}}if(!review)return false;
     await reconcile(state);
@@ -880,6 +907,6 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     const issue=await api('GET',base(state)+'/issues/'+g.issue);if(issue.state==='closed')return;
     await write(state,'close-issue',{issue:g.issue,head:review.head},()=>api('PATCH',base(state)+'/issues/'+g.issue,{state:'closed'}));
   }
-  return {initialize,feedback,resumeClosure,postDispatchPlan,postBrief,publishRound,postReview,reconcile,reconcileIntent,advance,finish,api,list,requirements};
+  return {initialize,feedback,resumeClosure,finishMerged,postDispatchPlan,postBrief,publishRound,postReview,reconcile,reconcileIntent,advance,finish,api,list,requirements};
 }
 module.exports={maintainerComment,feedbackText,feedbackLocation,matchesCheck,githubTransport,closureReview,waitFor,pendingRequirements,closingReferences,validateGitHub,createBackend,ghTransport,parseResponse,GitHubError,NoCommitsError,temporary};

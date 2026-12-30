@@ -995,6 +995,7 @@ class Alone(Case):
         self.look(1, 3)
         text, = self.texts()
         self.assertTrue(text.endswith('An assistant leaves this to you: A new dependency needs the owner.'), text)
+        self.assertEqual(self.report()['issues'][0]['question']['answeredBy'], 'owner')
 
     def test_a_setting_that_avoids_questions(self):
         home = self.data / 'profiles' / 'claude' / 'work' / 'home'
@@ -1062,6 +1063,22 @@ class Alone(Case):
         self.look()
         self.assertEqual((self.states()[1], self.queue.open('failed')), ('pending', []))
         self.assertEqual(self.report()['issues'][0]['reason'], 'GitHub did not answer when it started. CX tries again')
+
+    def test_an_issue_in_progress_waits_for_github(self):
+        for kind in ('batch', 'workflows'):
+            world = self.begin(1, kind=kind)
+            world.work(1, checkRunning=False)
+            world.states[1]['outage'] = dict(since=time.strftime('%Y-%m-%dT%H:%M:%S.000Z', time.gmtime(world.now)), error='GitHub issue read rejected (502)')
+            world.set(1, 'ready', 'running', **world.active())
+            world.live(True)
+            self.look(4, 5)
+            text, = self.texts()
+            self.assertIn('GitHub does not answer since', text)
+            self.assertIn('GitHub, which does not answer since', str(self.report()['issues'][0]['reason']))
+            del world.states[1]['outage']
+            world.finish_step(1)
+            self.look()
+            self.assertEqual((self.queue.open(), self.report()['outage']), ([], None))
 
     def test_a_part_of_github_answers(self):
         world = self.begin(1)

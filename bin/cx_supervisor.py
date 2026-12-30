@@ -288,7 +288,7 @@ class Queue:
         found = {row['id']: row for row in listed if isinstance(row, dict) and UUID.fullmatch(str(row.get('id')))}
         items = []
         if batch:
-            record.update(batch=batch['saved'], alive=batch['alive'], board=batch.get('board'), refused=batch.get('refused') or {}, outage=batch.get('outage'))
+            record.update(batch=batch['saved'], alive=batch['alive'], board=batch.get('board'), refused=batch.get('refused') or {})
             for name in ('cli', 'account'):
                 record[name] = record.get(name) or batch.get(name)
             for item in batch['issues']:
@@ -311,6 +311,8 @@ class Queue:
                 ended = not row and known.get('state') in ('done', 'failed', 'cancelled')  # It was removed after its end.
                 items.append(dict(key=identity, id=identity, issue=int(task[1]) if task else None, task=name, row=row, state=known['state'] if ended else classify(row),
                                   reason=known.get('reason') or '' if ended else '' if row else 'Its saved state cannot be read'))
+        # An issue in progress notices an outage as well, also while no other one wants to start.
+        record['outage'] = (batch or {}).get('outage') or next((item['row']['outage'] for item in items if item['row'] and item['row'].get('outage')), None)
         return items
 
     def probe(self, items, now):
@@ -1105,13 +1107,15 @@ def report(store, record):
     running = store.running()
     busy = info.get('looking') and running and time.time() - info['alive']
     items = []
+    # What an assistant has left to the owner
+    left = {(incident.get('workflow'), incident['trigger']) for incident in record.get('incidents', []) if incident['kind'] == 'question' and (incident.get('asking') or {}).get('over')}
     for key, entry in (record.get('items') or {}).items():
         question = entry.get('question')
         items.append(dict(issue=entry.get('issue'), workflow=entry.get('workflow'), state=entry.get('state'), reason=entry.get('reason') or None, since=stamp(entry.get('since')),
                           lastSeen=stamp(entry.get('seen')), lastProgress=stamp(entry.get('progress')), failedLooks=entry.get('failures', 0), phase=entry.get('phase'),
                           worker=entry.get('worker'), workerId=entry.get('workerId'), revision=entry.get('revision'), baseHead=entry.get('baseHead'), candidateHead=entry.get('candidateHead'),
                           pr=entry.get('pr'), nextCommand=entry.get('nextCommand'),
-                          question=question and dict(id=question['id'], text=question['text'], answeredBy='owner' if not question['answerable'] or record['policy']['questions'] == 'owner' else 'assistant')))
+                          question=question and dict(id=question['id'], text=question['text'], answeredBy='owner' if not question['answerable'] or record['policy']['questions'] == 'owner' or (entry.get('workflow'), question['id']) in left else 'assistant')))
     incidents = []
     for incident in record.get('incidents', []):
         notice = incident.get('notice')

@@ -2295,7 +2295,13 @@ async function run(id, requestMerge, resumeClosure = false) {
     state.consumer = process.pid;state.consumerIdentity={...parentDelivery.processIdentity(),flock:true};
     state.sessionContainer = process.env.CX_WORKFLOW_SERVICE_INSTANCE ? undefined : process.env.CX_BATCH_SERVICE;
     save(state);
-    if(state.brief.github){backend=createBackend({requestMerge,execute,git,save,journal,enqueue,redact,sanitizeFeedback,signal:stop.signal,shouldStop:()=>{if(fs.existsSync(path.join(location(id),'control.json'))){stop.abort();return true;}return false;}});backend.initialize(state);}
+    if(state.brief.github){backend=createBackend({requestMerge,execute,git,save,journal,enqueue,redact,sanitizeFeedback,signal:stop.signal,shouldStop:()=>{if(fs.existsSync(path.join(location(id),'control.json'))){stop.abort();return true;}return false;},patience:7200000,
+      onOutage:(error,since)=>{
+        if(!error){if(state.outage){journal(state,'github-answers',{since:state.outage.since});delete state.outage;save(state);}return;}
+        if(state.outage)return;
+        state.outage={since:new Date(since).toISOString(),error:redact(String(error.message)).slice(0,240)};
+        journal(state,'github-outage',{reason:state.outage.error});save(state);
+      }});backend.initialize(state);}
     if (resumeClosure) {
       await backend.resumeClosure(state);
       return state;
@@ -2304,6 +2310,7 @@ async function run(id, requestMerge, resumeClosure = false) {
       await prepareIssue(state, backend, stop.signal);
       if (state.status !== 'ready') return state;
     }
+    if (backend && state.preset && state.status === 'ready' && state.next !== 'implement' && await backend.finishMerged(state)) return state;
     drain();
     const watchArgs=state.brief.watch||(backend?['github','--repo',state.github.repository,'--branch',state.github.branch,...(state.github.issue?['--issue',String(state.github.issue)]:[])]:null);
     if(watchArgs) {
