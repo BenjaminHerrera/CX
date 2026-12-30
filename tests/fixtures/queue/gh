@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# The part of `gh` that CX uses, connected to the simulated GitHub.
+case "${1:-}" in
+    auth) [[ ${2:-} == token ]] && echo fixture-token; exit 0 ;;
+    api) shift ;;
+    *) echo "gh fixture: $*" >&2; exit 1 ;;
+esac
+method=GET endpoint='' input=()
+while (($#)); do
+    case "$1" in
+        --include) ;;
+        --method) method=$2; shift ;;
+        -H) shift ;;
+        --input) input=(--data-binary @-); [[ $method == GET ]] && method=POST; shift ;;
+        *) endpoint=$1 ;;
+    esac
+    shift
+done
+answer=$(curl -sS -i --unix-socket "$QUEUE_TEST_DIR/gh.sock" -X "$method" -H 'Expect:' "${input[@]}" "http://github/${endpoint#/}"; echo x) || exit 1
+answer=${answer%x}
+printf %s "$answer"
+status=${answer#HTTP/1.1 }
+[[ ${status:0:3} -lt 400 && ${answer#*$'\r\n\r\n'} != '{"errors"'* ]]

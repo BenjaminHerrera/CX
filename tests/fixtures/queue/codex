@@ -1,0 +1,72 @@
+#!/usr/bin/env node
+// A scripted Codex. The simulated world says what it does in each turn of an issue: see `does` in workflow-queue.mjs.
+const fs = require('node:fs'), http = require('node:http');
+const {execFileSync, execSync} = require('node:child_process'), {randomUUID} = require('node:crypto');
+const argv = process.argv.slice(2);
+if (argv.includes('--version')) { console.log('codex-cli 0.180.0'); process.exit(); }
+if (argv.includes('--help')) { console.log('codex exec --json resume --config --profile'); process.exit(); }
+const world = body => new Promise((resolve, reject) => {
+  const request = http.request({socketPath:process.env.QUEUE_TEST_DIR + '/gh.sock', method:'POST', path:'/__world'}, response => {
+    const parts = [];
+    response.on('data', part => parts.push(part));
+    response.on('end', () => resolve(JSON.parse(Buffer.concat(parts))));
+  });
+  request.on('error', reject);
+  request.end(JSON.stringify(body));
+});
+const git = (...args) => execFileSync('git', args, {encoding:'utf8'}).trim();
+const event = value => console.log(JSON.stringify(value));
+const say = text => {
+  event({type:'item.completed', item:{type:'agent_message', text:typeof text === 'string' ? text : JSON.stringify(text)}});
+  event({type:'turn.completed', usage:{input_tokens:1000, output_tokens:100, cached_input_tokens:500}});
+};
+const fail = message => { event({type:'error', message}); event({type:'turn.failed', error:{message}}); process.exitCode = 1; };
+const reconnect = why => event({type:'error', message:'Reconnecting... 1/5 (' + why + ')'});
+const prompt = fs.readFileSync(0, 'utf8');
+const ROLES = [['preflight', 'CX execution preflight'], ['reviewer', 'Fresh reviewer. Write'], ['acceptance', 'Fresh coordinator acceptance. Map'],
+  ['author', 'First coordinator action. Author'], ['coordinator', 'You own review. Inspect'], ['worker', 'role implementer.']];
+
+(async () => {
+  event({type:'thread.started', thread_id:argv.includes('resume') ? argv[argv.indexOf('resume') + 1] : randomUUID()});
+  const state = JSON.parse(fs.readFileSync('../state.json')), issue = state.brief.github.issue, head = git('rev-parse', 'HEAD');
+  const role = ROLES.find(([, words]) => prompt.includes(words))[0], file = 'items/' + issue + '.txt';
+  const does = (await world({turn:role, issue})).does;
+  if (does === 'reconnects') reconnect('stream disconnected before completion: error decoding response body');
+  if (does === 'reconnects-slowly') reconnect('rate limit exceeded: please slow down');
+  if (does === 'detaches' || does === 'serves') {  // A test server in its own session, as assistants start them
+    const child = require('node:child_process').spawn('sh', ['-c', 'while sleep 0.2; do echo x >> server.log; done'], {detached:true, stdio:'ignore'});
+    child.unref();
+    fs.writeFileSync(process.env.QUEUE_TEST_DIR + '/' + does, String(child.pid));
+  }
+  if (does === 'capacity' || does === 'detaches') return fail('Selected model is at capacity. Please try a different model.');
+  if (does === 'prose') return say('I looked at everything, and it seems fine to me.');
+
+  if (role === 'preflight') {
+    const digest = execSync(prompt.split('\n').pop(), {encoding:'utf8'}).slice(0,64);
+    return say(does === 'chatty' ? 'The digest is ' + digest + '.' : digest);
+  }
+  if (role === 'author') return say({objective:'Add item ' + issue, scope:['Add the item'], acceptance:['The item exists']});
+  if (role === 'coordinator')
+    return say({action:does === 'approves' || fs.existsSync(file) && state.implemented ? 'approve' : 'implement', head, summary:'Reviewed', feedback:'Add the item', completeIssue:true});
+  if (role === 'worker') {
+    fs.mkdirSync('items', {recursive:true});
+    fs.appendFileSync(file, ('A line of #' + issue + '\n').repeat(12));
+    if (does === 'tiny') fs.writeFileSync(file, 'One line\n');
+    if (does === 'owner-merges') await world({owner:'merges', issue});
+    if (does === 'commits-and-dies') { git('add', '-A'); git('commit', '-qm', 'Add it'); }
+    if (does === 'dies' || does === 'commits-and-dies') { process.exitCode = 1; return; }
+    if (does === 'closes') { git('add', '-A'); git('commit', '-qm', 'Fix #' + issue + ': add it, and fixes #1 as well'); }
+    return say('Added the item.');
+  }
+  if (role === 'reviewer') {
+    if (does === 'switches') { git('checkout', '-q', 'develop'); fs.writeFileSync('scratch-test.js', 'left'); fs.appendFileSync('mine.txt', 'More\n'); }
+    if (does === 'commits') { fs.writeFileSync('scratch-test.js', 'left'); git('add', '-A'); git('commit', '-qm', 'My test'); }
+    if (does === 'owner-merges' || does === 'owner-closes') await world({owner:does.slice(6), issue});
+    const open = does === 'long-finding', known = prompt.includes('"id":"F1"');
+    return say({head:does === 'wrong-head' ? 'b'.repeat(40) : head, notes:[], coverage:{full:true, check:'CI test 1', evidence:'The item exists'},
+      summary:does === 'bad-words' ? 'It checks that password: secret1 works.\nIt fixes #1 in part.' : 'Results',
+      ...(does === 'complete' && {completeIssue:true}), findings:open ? [{id:'F1', status:'open', kind:'wrong-output', evidence:'word '.repeat(300)}] : known ? [{id:'F1', status:'fixed-with-evidence', kind:'passing-test', evidence:'It is right now'}] : []});
+  }
+  const accepted = /Answer of the owner: /.test(prompt), incomplete = does === 'incomplete' && !accepted;
+  say({head, action:'approve', summary:incomplete ? 'One requirement still lacks evidence.' : 'All requirements are met', feedback:'', ...(does === 'no-verdict' ? {} : {completeIssue:!incomplete})});
+})().catch(error => { console.error(error); process.exitCode = 1; });
