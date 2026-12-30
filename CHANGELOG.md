@@ -2,6 +2,38 @@
 
 # 📜 Changelog
 
+<a id="273"></a>
+
+## 🔄 2.7.3 — 2026-12-30
+
+You can correct the checks of a single issue in a queue that runs, and *one at a time* can mean one
+issue in the whole workspace, over all its repositories.
+
+### ✨ New
+
+- **Checks for one issue.** `--check-for '81:unit=npm test'` sets a check for one issue, and
+  `--skip-check 81=unit` leaves one out. Both work at the start and for a queue that runs. The
+  issue keeps its ID, commits and pull request, and the others keep their checks.
+- **One limit across repositories.** Add `--share-limit --across-repositories` to your queues, and
+  CX works on one issue after the other, whatever repository it belongs to.
+- **Move an idle queue to the new version.** `cx workflows supervise QUEUE --restart` starts its
+  container again. CX refuses while an issue is in progress.
+
+### 🔄 Changed
+
+- If a check needs the commit of a pull request that is not merged yet, the issue waits for it.
+- If two issues wait for each other because of such a check, CX says so before it starts, and names
+  the check to leave out.
+- For a workflow from before 2.7.2, the state says that it cannot pause between two steps. The
+  journal no longer shows `Unknown workflow command`.
+
+### 🐛 Fixed
+
+- `revise` refused to change checks until the plan of an issue was published. An issue could start
+  with a check that can never pass.
+- `cx workflows supervise QUEUE --stop` also started issues that still waited for work outside of the
+  queue. Now they stay until you hand the queue over again.
+
 <a id="272"></a>
 
 ## 🔄 2.7.2 — 2026-12-30

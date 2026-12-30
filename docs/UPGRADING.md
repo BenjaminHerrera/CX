@@ -7,6 +7,7 @@
 An upgrade replaces the program on your computer and rebuilds the Docker image.
 Your projects, accounts, conversations and environments stay where they are.
 
+<a id="upgrade-to-v272"></a>
 <a id="upgrade-to-v271"></a>
 <a id="upgrade-to-v270"></a>
 <a id="upgrade-to-v263"></a>
@@ -21,7 +22,7 @@ Your projects, accounts, conversations and environments stay where they are.
 <a id="upgrade-to-v230"></a>
 <a id="update-from-an-earlier-cx-checkout"></a>
 
-## 🚀 Upgrade to 2.7.2
+## 🚀 Upgrade to 2.7.3
 
 1. Exit every running CX session.
 2. [Back up your data](#keep-the-right-data) if you have not done so recently.
@@ -33,12 +34,12 @@ Your projects, accounts, conversations and environments stay where they are.
    ./install.sh
    ```
 
-   From a release, extract `cx-2.7.2-install.tar.gz` and run `./install.sh`
+   From a release, extract `cx-2.7.3-install.tar.gz` and run `./install.sh`
    inside it. If you installed with `--prefix`, use the same prefix again.
 4. Check the result and start a new session:
 
    ```bash
-   cx --version     # cx 2.7.2
+   cx --version     # cx 2.7.3
    cx --doctor
    ```
 
@@ -48,6 +49,22 @@ Your projects, accounts, conversations and environments stay where they are.
   `./install.sh --no-build`, run `cx --build` afterwards.
 - **Restart the Discord bot.** Run `cx discord stop`, then `cx discord start`. If you
   started it with `cx discord enable`, run that command again instead.
+- **Issue workflows keep the version that they started with.** Let running ones
+  finish before you upgrade, or [start them again](WORKFLOWS.md#start-over-after-an-upgrade).
+  The new bot can answer their questions. A batch from an older version takes an answered
+  issue back only after you resume it.
+- **A queue that runs already keeps the old behavior** as long as its container runs. It cannot
+  change the checks of an issue yet. To move it to the new version, run
+  `cx workflows supervise QUEUE --restart` when no issue is in progress. If the queue runs inside
+  a session, close that session first. Do not use `--stop` for this: in 2.7.2, it also starts the
+  issues that wait for others.
+- **One issue at a time in a workspace with several repositories:** run
+  `cx workflows supervise QUEUE --share-limit --across-repositories --max-active 1` for each queue.
+- **You no longer need a check to keep an order.** Remove one that only waits for the commit of
+  another branch, and write `Depends on #40` into the issue.
+
+**If you come from a version before 2.7.2,** these changes are new for you too:
+
 <a id="your-own-text-for-codex"></a>
 
 - **Codex gets the current guide now.** Some installations still had the text of an old
@@ -62,13 +79,6 @@ Your projects, accounts, conversations and environments stay where they are.
   [continues it](WORKFLOWS.md#existing-pull-requests).
 - **A queue waits for open issues outside of it.** An issue that says `Depends on #40` starts
   after #40 is closed, also if #40 is not part of the queue or belongs to another repository.
-- **Issue workflows keep the version that they started with.** Let running ones
-  finish before you upgrade, or [start them again](WORKFLOWS.md#start-over-after-an-upgrade).
-  The new bot can answer their questions. A batch from an older version takes an answered
-  issue back only after you resume it.
-- **A queue that runs already keeps the old behavior** until it has ended. To use what is new, let
-  the issues in progress finish, [stop the queue](WORKFLOWS.md#stop-and-continue) and start it
-  again after the upgrade.
 
 **If you come from 2.7.0,** issues that it gave up because of a short outage of GitHub can be tried
 again: move their cards from Blocked back to where they were, or use
