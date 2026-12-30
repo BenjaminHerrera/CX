@@ -229,6 +229,49 @@ async function refusedPlan() {
   }
 }
 
+// GitHub is away while issues wait: none of them fails, and all are done after it is back.
+async function outages() {
+  const {githubOutage, dispatchSequential} = require('../container/cx-workflow'), {GitHubError, createBackend, temporary} = require('../container/cx-workflow-github.cjs');
+  const row = issue => ({issue, workflowId:null, dependencies:[], overlaps:[], outcome:'pending'}), sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+  // What counts as temporary, from the answers of the GitHub CLI
+  for (const [answer, expected] of [[{code:1, out:'HTTP/2.0 502 Bad Gateway\r\n\r\n'}, true], [{code:1, out:''}, true], [{code:1, out:'HTTP/2.0 429 Too Many\r\n\r\n{}'}, true],
+    [{code:1, out:'HTTP/2.0 403 Forbidden\r\n\r\n{"message":"API rate limit exceeded"}'}, true], [{code:1, out:'HTTP/2.0 403 Forbidden\r\n\r\n{"message":"Resource not accessible"}'}, false],
+    [{code:1, out:'HTTP/2.0 401 Unauthorized\r\n\r\n{"message":"Bad credentials"}'}, false], [{code:1, out:'HTTP/2.0 404 Not Found\r\n\r\n{}'}, false]]) {
+    const backend = createBackend({execute:async () => ({...answer, out:Buffer.from(answer.out)})});
+    await assert.rejects(backend.api('GET', '/repos/o/r'), error => { assert.equal(temporary(error), expected, answer.out); return true; });
+  }
+  assert(!temporary(Error('Expected an open issue')));
+  for (const parallel of [true, false]) {
+    let up = false, clock = 1e12, asked = 0, started = [], wake = () => {};
+    const batch = {max:3, parallel, github:{repository:'o/r'}, plan:[1,2,3,4,5].map(row)}, notes = [], seen = new Set();
+    const outage = githubOutage(batch, {saveBatch: () => seen.add(batch.status), note: kind => notes.push(kind), wake: () => wake(), now: () => clock, wait: () => sleep(3),
+      backend:{api:async () => { asked++; if (!up) throw new GitHubError('GitHub repository read rejected (502)', 502); }}});
+    const launch = async child => {
+      await sleep(1);
+      if (!up) { assert(outage.hold(child, new GitHubError('GitHub repository read rejected (502)', 502))); return; }
+      started.push(child.issue);
+      child.outcome = 'merged';
+    };
+    const away = (async () => { await sleep(40); assert(batch.plan.every(item => item.outcome === 'pending')); assert.equal(asked, 0);  // No question before the pause is over
+      for (let look = 0; look < 4; look++) { clock += 400000; await sleep(15); }
+      assert(asked >= 2 && asked <= 4, 'one question for each pause: ' + asked); up = true; clock += 400000; })();
+    if (parallel) await schedule(batch, {stopping: () => false, save() {}, overloaded: () => false, offline: outage.active, wait: () => sleep(3), admitted: () => new Promise(resolve => { wake = () => resolve({}); }), launch});
+    else {
+      const main = require('../container/cx-workflow');
+      await main.dispatchSequential(batch, () => seen.add(batch.status), () => false, undefined, outage, launch);
+    }
+    await away;
+    assert.deepEqual([started.sort(), batch.plan.map(item => item.outcome), batch.outage, batch.status], [[1,2,3,4,5], Array(5).fill('merged'), undefined, 'finished']);
+    assert.deepEqual([notes.filter(kind => kind === 'github-outage').length, notes.filter(kind => kind === 'github-answers').length], [1, 1]);
+  }
+  // GitHub answers, but this one start fails again and again. It does not hold up the queue for ever.
+  const batch = {github:{repository:'o/r'}, plan:[row(1)]}, outage = githubOutage(batch, {saveBatch() {}, note() {}, wake() {}, now: () => 0, backend:{api:async () => {}}});
+  let tries = 0;
+  while (outage.hold(batch.plan[0], new GitHubError('x', 502))) { tries++; delete batch.outage; }
+  assert.equal(tries, 8);
+  assert.equal(outage.hold(row(2), Error('Expected an open issue')), false);
+}
+
 async function scheduling() {
   const row = (issue, dependencies = [], overlaps = []) => ({issue, dependencies, overlaps, outcome:'pending'});
   const batch = {max:2, plan:[row(1),row(2,[1]),row(3,[],[1]),row(4),row(5,[4]),row(6)]};
@@ -264,6 +307,19 @@ async function scheduling() {
   }});
   assert.equal(recovery.status, 'needs-recovery');
   assert.deepEqual(recovery.plan.map(r => r.outcome), ['needs-recovery','pending','pending','completed']);
+
+  // A computer that stays busy holds back the second issue, but one always works.
+  const busyRow = [], busyBatch = {max:3, plan:[row(1),row(2),row(3)]};
+  let working = 0;
+  await schedule(busyBatch, {...runtime, overloaded: () => true, wait: () => new Promise(resolve => setTimeout(resolve, 5)),
+    async launch(child) {
+      assert.equal(++working, 1);
+      busyRow.push(child.issue);
+      await new Promise(resolve => setTimeout(resolve, 12));
+      working--;
+      child.outcome = 'merged';
+    }});
+  assert.deepEqual([busyRow, busyBatch.status], [[1,2,3], 'finished']);
 
   // An answer brings a blocked issue back while another one is still working.
   let wake = () => {}, release;
@@ -1449,4 +1505,4 @@ async function interruptedComment() {
   }
 }
 
-refusedPlan().then(scheduling).then(discovery).then(interruptedComment).then(() => console.log('Issue discovery passed'));
+refusedPlan().then(outages).then(scheduling).then(discovery).then(interruptedComment).then(() => console.log('Issue discovery passed'));

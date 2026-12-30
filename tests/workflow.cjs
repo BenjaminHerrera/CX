@@ -567,6 +567,19 @@ await test('an answer reaches only the question that it was given for',async()=>
  // The same answer again, or a late one, changes nothing.
  assert.match(answer(1).stderr,/no longer open/);
  assert.equal(read().revision,2);
+ // A new brief goes on at once in a queue that CX looks after. Otherwise the owner resumes the batch.
+ for(const supervised of [false,true]){
+  const batchId=randomUUID(),folder=path.join(storage,'batches',batchId);
+  fs.mkdirSync(folder,{recursive:true,mode:0o700});
+  fs.writeFileSync(path.join(folder,'state.json'),JSON.stringify({id:batchId,...(supervised&&{supervised})}));
+  Object.assign(state,read());
+  save({status:'blocked',error:'Approve sensitive paths ["a"]?',batchId,batchContinue:undefined});
+  const brief=path.join(storage,'brief.json');
+  fs.writeFileSync(brief,JSON.stringify({...state.brief,approvedSensitivePaths:['a']}));
+  const revised=spawnSync(process.execPath,[require.resolve('../container/cx-workflow'),'revise',state.id,'--brief',brief,'--authorize'],{encoding:'utf8',timeout:10000});
+  assert.equal(revised.status,0,revised.stderr);
+  assert.deepEqual([read().status,!!read().batchContinue],['paused',supervised]);
+ }
 });
 await test('each stop has its own numbered question with its full and current words',async()=>{
  reset();

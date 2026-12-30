@@ -507,6 +507,13 @@ def recent(value, days=3):
     return False
 
 
+def question_buttons(identity, question):
+    """What the owner can do with a question here. Files need their own button, because words cannot approve them."""
+    if question and question.get('files'):
+        return [button('Allow This File' if len(question['files']) == 1 else f'Allow These {len(question["files"])} Files', f"flow:allow:{identity}:{question['id']}", 3, '🔓')]
+    return [button('Answer', f"flow:answer:{identity}:{question['id']}", 1, '✏️')] if question and question['answerable'] else []
+
+
 def cut_question(words, limit, identity):
     """Markdown for a question. A part that does not fit is announced, because it can hold the point."""
     shown = text.escape(words)
@@ -4840,13 +4847,13 @@ class Bot:
         if item.get('waitReason'):
             lines.append(text.escape(redact(item['waitReason'], self.secrets)))
         question = item.get('question')
-        asked = redact(question['text'], self.secrets) if question else ''
+        asked = redact(question.get('plain') or question['text'], self.secrets) if question else ''
         # The report repeats a part of the question.
         notes = [entry for entry in (report.get('decisionsNeeded') or [])[:3] + (report.get('failures') or [])[:3]
                  if not question or entry.rstrip('…')[:200] not in question['text'] and question['text'][:200] not in entry]
         if question:
             lines.append('> ' + cut_question(asked, 2500, item['shortId']))
-            if not question['answerable']:
+            if not question['answerable'] and not question.get('files'):
                 lines.append(f"This needs more than an answer. See `cx workflows status {item['shortId']}` on your computer.")
         lines += ['• ' + text.escape(redact(entry, self.secrets)) for entry in notes]
         if report.get('mergeSha'):
@@ -4869,7 +4876,7 @@ class Bot:
             origin = await self.origin(item['path'])
             fields.append(dict(name='Pull request', value=f'[#{item["pr"]}]({origin}/pull/{item["pr"]})' if origin else f'#{item["pr"]}', inline=True))
         embed = dict(title=text.plain(f'{mark} {task}', 250), description=body[:3000], color=color, fields=fields, footer=dict(text='Workflow ' + item['shortId']))
-        reply = [button('Answer', f"flow:answer:{item['id']}:{question['id']}", 1, '✏️')] if question and question['answerable'] else []
+        reply = question_buttons(item['id'], question)
         # An issue of a batch cannot be paused or resumed alone.
         first = reply if question or answered or item.get('batch') else [button('Resume', 'flow:resume:' + item['id'], 1)] if state == 'paused' else [button('Pause', 'flow:pause:' + item['id'])]
         controls = [] if finished or item.get('nextCommand') or state == 'interrupted' else [row(*first, button('Cancel', 'flow:cancel:' + item['id'], 4))]
@@ -4913,11 +4920,22 @@ class Bot:
         operation, _, identity = value.partition(':')
         identity, _, number = identity.partition(':')
         item = next((item for item in self.workflows if item['id'] == identity), None)
-        if not item or operation not in ('pause', 'resume', 'cancel', 'answer'):
+        if not item or operation not in ('pause', 'resume', 'cancel', 'answer', 'allow', 'approve'):
             raise DriverError('This workflow is no longer in the list')
+        question = item.get('question') or {}
+        if operation in ('answer', 'allow', 'approve') and question.get('id') != number:
+            raise DriverError('This question is no longer open')
+        if operation in ('allow', 'approve') and not question.get('files'):
+            raise DriverError('This question does not ask for files')
+        if operation == 'allow':  # One tap can be a mistake.
+            await act.reply('**Allow exactly this?**\n' + '\n'.join('• `' + redact(name, self.secrets).replace('`', "'")[:300] + '`' for name in question['files'])[:1500]
+                            + '\nThe pull request may then contain ' + ('this file' if len(question['files']) == 1 else 'these files') + '. CX still asks about any other sensitive file.',
+                            [row(button('Allow', f'flow:approve:{identity}:{number}', 3, '🔓'))])
+            return
+        if operation == 'approve':
+            await self.settle(act, identity, item, number, ['--approve-files'], None, 'approval')
+            return
         if operation == 'answer':
-            if (item.get('question') or {}).get('id') != number:
-                raise DriverError('This question is no longer open')
             await act.respond(9, modal(f'flowtext:{identity}:{number}', text.plain(item['task'].replace('issue-', 'Issue #'), 45), [
                 ('answer', 'Your answer', True, True, 4000, '', 'The workflow continues with it. CX can post it on GitHub with the plan')])['data'])
             return
@@ -4933,13 +4951,15 @@ class Bot:
         item = next((item for item in self.workflows if item['id'] == identity), None)
         if not item or not re.fullmatch('[0-9a-fx]{1,16}', number):
             raise DriverError('This workflow is no longer in the list')
+        await self.settle(act, identity, item, number, ['--text-stdin'], act.field('answer').encode(), 'answer')
+
+    async def settle(self, act, identity, item, number, given, stdin, what):
         await act.defer()
-        self.store.audit('workflow-answer', act.user, workflow=identity, question=number)
-        code, output, errors = await self.run('workflows', 'answer', identity, item['path'], '--question', number, '--text-stdin', '--authorize',
-                                              stdin=act.field('answer').encode(), timeout=240)
+        self.store.audit('workflow-' + what, act.user, workflow=identity, question=number, **(dict(files=item['question']['files']) if what == 'approval' else {}))
+        code, output, errors = await self.run('workflows', 'answer', identity, item['path'], '--question', number, *given, '--authorize', **(dict(stdin=stdin) if stdin is not None else {}), timeout=240)
         self.workflows_due.set()
         if code:
-            raise DriverError(shorten((errors.strip() or output.strip()).split('\n')[-1].removeprefix('cx: '), 500) or 'The answer did not arrive')
+            raise DriverError(shorten((errors.strip() or output.strip()).split('\n')[-1].removeprefix('cx: '), 500) or f'The {what} did not arrive')
         result = {}
         with contextlib.suppress(ValueError):
             result = json.loads(output.strip().split('\n')[-1])
@@ -4947,11 +4967,11 @@ class Bot:
         if card is not None:
             card['answered'] = time.time()
         if result.get('next'):
-            await act.reply(f"✅ The workflow has your answer. Its batch is not running now or is from an older version. To continue, run this on your computer when it has ended:\n```\n{result['next']}\n```")
+            await act.reply(f"✅ The workflow has your {what}. Its batch is not running now or is from an older version. To continue, run this on your computer when it has ended:\n```\n{result['next']}\n```")
         elif result.get('queued'):
-            await act.reply('✅ The workflow has your answer. It continues as soon as its batch has a free place.')
+            await act.reply(f'✅ The workflow has your {what}. It continues as soon as its batch has a free place.')
         else:
-            await act.reply('✅ The workflow has your answer and continues.')
+            await act.reply(f'✅ The workflow has your {what} and continues.')
 
     # Queues that the supervisor looks after
 
@@ -4977,8 +4997,8 @@ class Bot:
             if asked.get('id') != question:
                 self.workflows_due.set()
                 return dict(ok=False, error='The bot has not seen this question yet')
-        reply = ([row(button('Answer', f'flow:answer:{identity}:{question}', 1, '✏️'))]
-                 if question and asked.get('id') == question and asked.get('answerable') else ())
+        reply = question_buttons(identity, asked) if question and asked.get('id') == question else []
+        reply = [row(*reply)] if reply else ()
         content = ('🔔 **Still open:** ' if request.get('reminder') else '🧭 **Queue** ') + f'{text.escape(self.project_name(project))}\n> ' + cut_question(redact(words, self.secrets), 1600, str(request.get('queue'))[:8])
         places = [(channel, content) for channel in (self.asked_in(request.get('session')), await self.board()) if channel]
         posted = await asyncio.wait_for(self.tell(places, reply), 45)

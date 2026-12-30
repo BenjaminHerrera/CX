@@ -82,7 +82,7 @@ async function main() {
 
   // A batch that runs. Discovery, planning and comments are stand-ins.
   const real = {discoverIssue:preset.discoverIssue, dispatchPlan:preset.dispatchPlan};
-  const setup = (cards, options) => {
+  const setup = (cards, options, outage) => {
     const dir = path.join(home, 'batches', randomUUID());
     fs.mkdirSync(dir, {recursive:true, mode:0o700});
     const hub = github(cards, options), posted = [], notes = [];
@@ -96,7 +96,7 @@ async function main() {
       items = items.filter(item => item.invocation.issue !== 77);
       return items.map(item => ({issue:item.invocation.issue, workflowId:null, outcome:'pending', stopAt:'merge', dependencies:[], overlaps:[]}));
     };
-    const source = batchSource(batch, dir, {saveBatch:() => saves++, wake:() => woken++, note:(kind, data) => notes.push([kind, data]),
+    const source = batchSource(batch, dir, {outage, saveBatch:() => saves++, wake:() => woken++, note:(kind, data) => notes.push([kind, data]),
       backend:{postDispatchPlan:async (_, issue) => { if (post.fail) post.fail(issue); posted.push(issue); }}, execute:hub.execute, now:() => clock.now});
     return {dir, hub, batch, posted, notes, source, clock, post, later:minutes => { clock.now += minutes * 60000; }, count:() => ({woken, saves})};
   };
@@ -283,6 +283,39 @@ async function main() {
     fs.writeFileSync(path.join(dir, `add-${randomUUID()}.json`), JSON.stringify({issues:[6]}));
     await source();
     assert.match(batch.refused[6].reason, /queue is full/);
+  });
+  await test('a short outage does not refuse a new card, and nothing is asked during it', async () => {
+    const {batch, hub, source, later} = setup({1:['Todo'], 2:['Todo']});
+    let works = false;
+    preset.discoverIssue = async ([number]) => { if (!works) throw Object.assign(Error('GitHub repository read rejected (502)'), {status:502}); return {invocation:{issue:+number}}; };
+    assert.equal(await source(true), false);
+    assert.deepEqual([batch.plan.length, batch.refused], [1, undefined]);
+    works = true;
+    later(2);
+    assert.equal(await source(true), true);
+    assert.deepEqual(batch.plan.map(row => row.issue), [1,2]);
+    const {source:quiet, hub:other, batch:held} = setup({1:['Todo'], 2:['Todo']}, {}, {active: () => true});
+    const before = other.log.length;
+    assert.deepEqual([await quiet(true), other.log.length - before, held.plan.length], [false, 0, 1]);
+  });
+  await test('a start that failed can be tried again by number and by moving its card back', async () => {
+    const {dir, batch, hub, notes, source, later} = setup({1:['Todo'], 2:['Todo'], 3:['Todo']});
+    await source(true);
+    const fail = number => Object.assign(batch.plan.find(row => row.issue === number), {outcome:'failed', error:'x', finished:'y', attempts:8});
+    fail(1); fail(2);
+    Object.assign(batch.plan.find(row => row.issue === 3), {outcome:'failed', workflowId:randomUUID()});  // This one has work to look at.
+    await source(true);
+    assert.deepEqual([1,2,3].map(number => hub.cards[number][0]), ['Blocking','Blocking','Blocking']);
+    for (let look = 0; look < 3; look++) { later(6); await source(true); }  // Nothing by itself
+    assert.deepEqual(batch.plan.map(row => row.outcome), ['failed','failed','failed']);
+    fs.writeFileSync(path.join(dir, `add-${randomUUID()}.json`), JSON.stringify({issues:[1,3]}));
+    assert.equal(await source(true), true);
+    assert.deepEqual(batch.plan.map(row => [row.outcome, row.error, !!row.parked]), [['pending',undefined,false],['failed','x',false],['failed',undefined,false]]);
+    hub.cards[2][0] = hub.cards[3][0] = 'Todo';
+    later(6);
+    assert.equal(await source(true), true);
+    assert.deepEqual(batch.plan.map(row => [row.outcome, row.attempts, !!row.parked]), [['pending',undefined,false],['pending',undefined,false],['failed',undefined,false]]);
+    assert.equal(notes.filter(([kind]) => kind === 'issue-retried').length, 2);
   });
   await test('no step goes on after the batch has ended', async () => {
     const {batch, posted, source, post} = setup({1:['Todo'], 2:['Todo'], 3:['Todo']});
