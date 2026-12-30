@@ -730,6 +730,17 @@ def workflow_heads(state):
     return dict(baseHead=state.get('base'), candidateHead=head if head and head != state.get('base') else None)
 
 
+def save_folders(home, identity, folders):
+    """The added folders of a batch, for every later start. The containers cannot write here, so none of them can add one."""
+    directory = Path(home)/'workflow-folders'
+    if not folders or (directory/identity).is_file():  # Those of the first start count.
+        return
+    directory.mkdir(mode=0o700, exist_ok=True)
+    fd = os.open(directory/identity, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'w') as file:
+        file.write(folders + '\n')
+
+
 def own_scope():
     """systemd ends everything that belongs to the bot when the bot restarts. Long work gets a group of its own."""
     command = ['systemd-run', '--user', '--scope', '--quiet', '--collect']

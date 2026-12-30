@@ -104,6 +104,52 @@ check('issue launcher selects managed CLI and preserves preset arguments',()=>{
     ['--cx-workflow-control','issue','--project','/workspace/main','33','--cli','codex','--check','unit=echo test','--authorize','--background']);
   clear();
 });
+check('workflow launcher finds a repository anywhere below the shared folders',()=>{
+  const space=path.join(temp,'space'),web=path.join(space,'v2/my web'),libs=path.join(temp,'my libs'),tool=path.join(libs,'tool');
+  for(const folder of [web,tool])fs.mkdirSync(folder,{recursive:true});
+  fs.symlinkSync(libs,path.join(space,'outside'));
+  const start=(...args)=>['workflows','issue','33','--project',space,'--cli','codex','--account','alpha','--authorize',...args];
+  const inside=docker=>docker[docker.indexOf('--project')+1],mounts=docker=>docker.filter(value=>/^type=bind,.*dst=\/workspace\//.test(value));
+  for(const repository of ['v2/my web',web,path.join(space,'v2/../v2/my web/')]){
+    ok(start('--repository',repository));
+    assert.equal(inside(last()),'/workspace/main/v2/my web');
+    assert.deepEqual(mounts(last()),['type=bind,src='+space+',dst=/workspace/main']);
+  }
+  ok(start('--repository',space));
+  assert.equal(inside(last()),'/workspace/main');
+  // An added folder is there for the workers, also if the repository is somewhere else.
+  for(const [repository,expected] of [[tool,'/workspace/cx-external/my_libs/tool'],[libs,'/workspace/cx-external/my_libs'],[web,'/workspace/main/v2/my web']]){
+    ok(start('--add-dir',libs,'--repository',repository));
+    assert.equal(inside(last()),expected);
+    assert.ok(mounts(last()).includes('type=bind,src='+libs+',dst=/workspace/cx-external/my_libs'));
+    assert.ok(!last().includes('--add-dir'));
+  }
+  // The same through the setting that a queue keeps for all its later commands.
+  ok(start('--repository',tool),{CX_WORKFLOW_FOLDERS:libs+'\n'});
+  assert.equal(inside(last()),'/workspace/cx-external/my_libs/tool');
+  assert.match(run(start('--repository',tool)).stderr,/has to be inside the project or a folder from --add-dir/);
+  assert.match(run(start('--repository','outside')).stderr,/has to be inside the project or a folder from --add-dir/);
+  assert.match(run(start('--repository','missing')).stderr,/No such folder/);
+  assert.match(run(start('--add-dir',path.join(temp,'missing'))).stderr,/requires a directory/);
+  assert.match(run(['workflows','issues','--resume',batchId,'--repository',web,'--authorize']).stderr,/A batch keeps its repository/);
+  // Every later start of a batch gets the folders of the first one, also the start after an answer in Discord, which knows nothing of them.
+  const saved=path.join(data,'workflow-folders',batchId);
+  fs.mkdirSync(path.dirname(saved),{recursive:true,mode:0o700});fs.writeFileSync(saved,libs+'\n',{mode:0o600});
+  const store=/^Path: (.*)$/m.exec(ok(['env','which',space]).stdout)[1],state=path.join(store,'workflows/batches',batchId);
+  fs.mkdirSync(state,{recursive:true,mode:0o700});fs.writeFileSync(path.join(state,'state.json'),JSON.stringify({id:batchId,identity:{platform:'codex',account:'alpha'}}));
+  ok(['workflows','issues','--resume',batchId,'--project',space,'--authorize']);
+  assert.ok(mounts(last()).includes('type=bind,src='+libs+',dst=/workspace/cx-external/my_libs'));
+  ok(['--cx-batch-control',space,'codex','alpha',batchId,'stopped','recover','x']);
+  assert.ok(mounts(last()).includes('type=bind,src='+libs+',dst=/workspace/cx-external/my_libs'));
+  fs.rmSync(path.join(data,'workflow-folders'),{recursive:true});fs.rmSync(state,{recursive:true});
+  // An assistant that only looks gets the folders without a way to change them. An ordinary session does not get them.
+  const session=['--agent','codex','--account','alpha',space,'exec','x'];
+  ok(session,{CX_WORKFLOW_FOLDERS:libs,CX_LOOK_ONLY:'1'});
+  assert.deepEqual(mounts(last()),['type=bind,src='+space+',dst=/workspace/main,readonly','type=bind,src='+libs+',dst=/workspace/cx-external/my_libs,readonly']);
+  ok(session,{CX_WORKFLOW_FOLDERS:libs});
+  assert.deepEqual(mounts(last()),['type=bind,src='+space+',dst=/workspace/main']);
+  clear();
+});
 check('batch launcher detaches the host, resumes in the same project and renders totals',()=>{
   const id=batchId,child='22222222-2222-4222-8222-222222222222';
   const args=['workflows','issues','--project',project,'--cli','codex','--account','alpha'];

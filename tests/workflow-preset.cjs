@@ -580,7 +580,7 @@ jobs:
       fs.writeFileSync(post+'.sha','b'.repeat(40));
       await assert.rejects(discoverIssue(args),/^Error: Branch \S+ already exists on GitHub\. .*delete the branch, then start issue #33 again$/);
       fs.writeFileSync(post+'.pr','{}');
-      await assert.rejects(discoverIssue(args),/with open PR #34\. Merge or close the pull request and delete the branch/);
+      await assert.rejects(discoverIssue(args),/There is already an open pull request #34 .* for issue #33\. To continue it, add --continue-drafts\. To start again, close it and delete its branch/);
       for(const end of ['.sha','.pr'])fs.unlinkSync(post+end);
       assert.equal((await discoverIssue(args)).base,head);
       if(saved===undefined)delete process.env.POST;else process.env.POST=saved;

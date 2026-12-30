@@ -6,7 +6,7 @@ import hashlib
 import json
 import os
 import stat
-from contextlib import contextmanager, ExitStack, suppress
+from contextlib import contextmanager, ExitStack, nullcontext, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 import re
@@ -238,9 +238,25 @@ def service_log(registry, workflow, append=False):
 
 
 SUPERVISION = ('supervise', 'supervision-status', 'supervision-events')
-QUEUE_VALUES = ('--board', '--board-status', '--max-active', '--exclusive', '--interval', '--add', '--since')
-QUEUE_FLAGS = ('--authorize', '--stop', '--decide', '--json')
-FIXED_BY_SESSION = ('--project', '--repo', '--cli', '--account', '--parent', '--background', '--supervised', '--resume', '--dry-run')
+QUEUE_VALUES = ('--board', '--board-status', '--max-active', '--exclusive', '--interval', '--add', '--retry', '--since', '--check', '--draft')
+QUEUE_FLAGS = ('--share-limit', '--continue-drafts', '--authorize', '--stop', '--decide', '--json')
+# What a session may say after `--`. Everything else, such as another folder, project or account, is fixed by the host.
+BATCH_VALUES = ('--check', '--draft', '--stop-at', '--max-rounds', '--owner', '--approve-sensitive-path', '--budget')
+BATCH_FLAGS = ('--continue-drafts', '--no-merge', '--keep-sessions', '--ignore-overlap')
+
+
+def batch_options(given):
+    """The same options with each value in one word, so that no value can be read as an option of its own."""
+    result, rest = [], list(given)
+    while rest:
+        name, equals, value = rest.pop(0).partition('=')
+        if name in BATCH_FLAGS and not equals:
+            result.append(name)
+        elif name in BATCH_VALUES and (equals or rest):
+            result.append(name + '=' + (value if equals else rest.pop(0)))
+        else:
+            raise ValueError('A session cannot use this option for a queue: ' + name[:60] + '. The project, the folders, the account and the background are fixed by the session')
+    return result
 
 
 def session_setting(arguments, name):
@@ -250,6 +266,31 @@ def session_setting(arguments, name):
     if not value:
         raise ValueError('The assistant and the account of this session are unknown. Start the queue on the computer with cx workflows supervise')
     return value
+
+
+def shared_folders(arguments):
+    """The project of a session, and the folders that were added to it, in the order of its start."""
+    mounts = [re.fullmatch(r'type=bind,src=([^,]+),dst=(/workspace/main|/workspace/cx-external/[^/,]+)', value)
+              for flag, value in zip(arguments, arguments[1:]) if flag == '--mount']
+    mounts = [(match[1], match[2]) for match in mounts if match]
+    projects = [source for source, target in mounts if target == '/workspace/main']
+    if len(projects) != 1:
+        raise ValueError('The project of this session is unknown')
+    return projects[0], [(source, target) for source, target in mounts if target != '/workspace/main' and os.path.isdir(source)]
+
+
+def shared_place(place, folders):
+    """Where a folder of the session is on this computer. Nothing outside the shared folders can be named."""
+    if not isinstance(place, str) or len(place) > 4096 or any(ord(char) < 32 for char in place) or os.path.normpath(place) != place:
+        raise ValueError('Invalid folder of a repository')
+    for source, target in folders:
+        if place == target or place.startswith(target + '/'):
+            found = os.path.join(source, place[len(target)+1:]).rstrip('/')
+            if os.path.isdir(found) and (os.path.realpath(found) + '/').startswith(os.path.realpath(source) + '/'):
+                return found
+    if place.startswith('/workspace/remote'):
+        raise ValueError('The repository is on another computer. A queue needs one in the opened folder or in a folder from --add-dir')
+    raise ValueError('The repository is not in the opened folder or in a folder from --add-dir: ' + place[:300])
 
 
 def supervision_request(arguments, request):
@@ -267,23 +308,30 @@ def supervision_request(arguments, request):
         item = given[position]
         if item in QUEUE_VALUES and position + 1 < end:
             position += 1
+            if given[position].startswith('-'):
+                raise ValueError('The value of ' + item + ' is missing')
         elif item not in QUEUE_FLAGS and not re.fullmatch(r'#?[1-9][0-9]*|[a-f0-9]{8}[a-f0-9-]*', item):
             raise ValueError('Unknown option for a queue: ' + item[:60])
         position += 1
-    if any(item.startswith(FIXED_BY_SESSION) for item in given[end+1:]):
-        raise ValueError('The project, the account and the background are fixed by the session')
-    mounts = [value for flag, value in zip(arguments, arguments[1:]) if flag == '--mount' and value.endswith(',dst=/workspace/main') and value.startswith('type=bind,src=')]
-    if len(mounts) != 1:
-        raise ValueError('The project of this session is unknown')
-    project = mounts[0].removeprefix('type=bind,src=').removesuffix(',dst=/workspace/main')
+    options = batch_options(given[end+1:])
+    project, folders = shared_folders(arguments)
     command = [str(Path(__file__).with_name('cx')), 'workflows', request['op'], *given[:end]]
+    environment = {key: value for key, value in os.environ.items() if key != 'CX_WORKFLOW_FOLDERS'}
     with tempfile.NamedTemporaryFile('w', prefix='cx-policy-', suffix='.toml') as file:
         if request['op'] == 'supervise':
             command += ['--project', project, '--from-session']
+            if '--stop' not in given:
+                # The workers get the folders of the session, wherever the repository is.
+                environment.update({'CX_WORKFLOW_FOLDERS': '\n'.join(source for source, _ in folders)} if folders else {})
+                place = request.get('place')
+                fresh = '--board' in given[:end] or any(re.fullmatch(r'#?[1-9][0-9]*', item) and (index == 0 or given[index-1] not in QUEUE_VALUES) for index, item in enumerate(given[:end]))
+                if place is not None and place != '/workspace/main':
+                    with nullcontext() if fresh else suppress(ValueError):
+                        command += ['--repository', shared_place(place, [(project, '/workspace/main'), *folders])]
             # Discord reports in the channel of this conversation.
-            if '--stop' not in given and '--add' not in given and isinstance(request.get('session'), str) and UUID.fullmatch(request['session']):
+            if '--stop' not in given and '--add' not in given and '--retry' not in given and isinstance(request.get('session'), str) and UUID.fullmatch(request['session']):
                 command += ['--session', session_setting(arguments, 'CX_AGENT') + ':' + request['session']]
-            if '--stop' not in given and '--add' not in given:
+            if '--stop' not in given and '--add' not in given and '--retry' not in given:
                 command += ['--cli', session_setting(arguments, 'CX_AGENT'), '--account', session_setting(arguments, 'CX_ACCOUNT')]
             if policy is not None:
                 file.write(policy)
@@ -291,7 +339,7 @@ def supervision_request(arguments, request):
                 command += ['--policy', file.name]
         else:
             command += ['--of-project', project]
-        result = subprocess.run(command + given[end:], stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace', timeout=1200)
+        result = subprocess.run(command + (['--', *options] if options else []), stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace', timeout=1200, env=environment)
     if result.returncode:
         raise ValueError((result.stderr.strip() or result.stdout.strip() or 'The queue did not start').split('\n')[-1].removeprefix('cx: '))
     return dict(output=result.stdout[-1000000:])
@@ -861,7 +909,7 @@ def recover_terminal(registry, workflow, cleanup_only, instance=None):
     return True
 
 
-def control(registry, operation, workflow, reconciled=False, cleanup_only=False, abandon_native=False, stop_leftovers=False, revision_options=(), container_gone=False, fresh_checks=False, answered=None, proceed=False):
+def control(registry, operation, workflow, reconciled=False, cleanup_only=False, abandon_native=False, stop_leftovers=False, revision_options=(), container_gone=False, fresh_checks=False, answered=None, proceed=False, between_steps=False):
     if operation not in ('status', 'events', 'cleanup', 'pause', 'cancel', 'resume', 'recover', 'revise', 'leftovers'):
         raise ValueError('Invalid workflow control')
     workflow = control_identity(registry, operation, workflow)
@@ -985,7 +1033,7 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
         raise ValueError('Workflow service stopped; inspect worktree/events then recover --reconciled')
     prefix = ['docker', 'exec', row['container'], '/usr/local/bin/cx-entrypoint', '--cx-workflow-control']
     return execute_control(prefix, operation, workflow, reconciled, cleanup_only, abandon_native,
-                           stop_leftovers, container=row['container'], fresh_checks=fresh_checks, proceed=proceed)
+                           stop_leftovers, container=row['container'], fresh_checks=fresh_checks, proceed=proceed, between_steps=between_steps)
 
 
 def ended(workflow):
@@ -998,8 +1046,8 @@ def ended(workflow):
 
 
 def execute_control(prefix, operation, workflow, reconciled, cleanup_only, abandon_native,
-                    stop_leftovers, candidate=None, container=None, resume=False, fresh_checks=False, expected=None, proceed=False):
-    command = prefix + [operation, workflow]
+                    stop_leftovers, candidate=None, container=None, resume=False, fresh_checks=False, expected=None, proceed=False, between_steps=False):
+    command = prefix + ['hold' if between_steps else operation, workflow]
     if operation == 'revise':
         only = ['--expect-revision', str(expected['revision']), *(['--expect-question', expected['id']] if expected['id'].isdecimal() else []),
                 '--continue'] if expected else []
@@ -1172,7 +1220,7 @@ def background_batch(home, store, command, args):
     # Keep the host brokers, writer lease and foreground container alive together.
     instance = uuid.uuid4().hex
     with tempfile.NamedTemporaryFile(dir=home, prefix='batch-', suffix='.log', delete=False) as log:
-        from cx_workflows import own_scope
+        from cx_workflows import own_scope, save_folders
         process = subprocess.Popen([*own_scope(), str(Path(__file__).with_name('cx')), 'workflows', command, *args],
                                    env=dict(os.environ, CX_HOST_BATCH_INSTANCE=instance),
                                    stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
@@ -1196,6 +1244,7 @@ def background_batch(home, store, command, args):
                             state = json.loads(read_regular(file, 8*1024*1024))
                             if (state.get('id') == identity and process.poll() is None and
                                     re.fullmatch(r'cx-[0-9]+-[0-9]+/'+instance, state.get('service') or '')):
+                                save_folders(home, identity, os.environ.get('CX_WORKFLOW_FOLDERS'))
                                 print(json.dumps(dict(id=identity, log=log.name)))
                                 return 0
                         break
@@ -1209,6 +1258,7 @@ def background_batch(home, store, command, args):
                         break
                     time.sleep(.1)
         if identity:
+            save_folders(home, identity, os.environ.get('CX_WORKFLOW_FOLDERS'))
             # A finished batch that found nothing new on its board has ended again.
             with suppress(OSError, ValueError, AttributeError):
                 ended = json.loads(read_regular(Path(store)/'workflows'/'batches'/identity/'state.json', 8*1024*1024)).get('status') == 'finished'
@@ -1226,7 +1276,7 @@ def background_batch(home, store, command, args):
             # The launcher may add notes of its own after the reason.
             reasons = [line for line in reasons if line.startswith('cx-workflow: ')] or reasons
             if reasons:
-                raise ValueError('Start failed: ' + reasons[-1].split(': ', 1)[1][:600] + ' (log: ' + log.name + ')')
+                raise ValueError('Start failed: ' + reasons[-1].split(': ', 1)[1][:3000] + ' (log: ' + log.name + ')')
         hint = '. After reconciliation use ' + resume_command(identity) if identity else ''
         raise ValueError('Scheduler startup unconfirmed. Inspect before retrying ' + log.name + hint)
 
@@ -1272,6 +1322,29 @@ def batch_identity(store, value):
     return matches[0]
 
 
+def can_merge(batch, issue, seen=()):
+    """Whether an issue of a batch can still be merged, for example after an answer."""
+    row = next((row for row in batch['plan'] if row['issue'] == issue), None)
+    if not row or issue in seen:
+        return False
+    if row['outcome'] == 'skipped':
+        return bool(row.get('unmerged')) and all(can_merge(batch, n, (*seen, issue)) for n in row['unmerged'])
+    return row['outcome'] in ('merged', 'pending', 'announcing', 'running', 'needs-recovery', 'interrupted', 'blocked', 'paused', 'stopped')
+
+
+def outside_reason(outside):
+    """Why an issue waits for others that are not part of its queue."""
+    if not outside:
+        return 'CX checks whether the issues that it depends on are closed'
+    names = lambda hidden: [display_text(item['name'], 200) for item in outside if isinstance(item, dict) and isinstance(item.get('name'), str) and bool(item.get('hidden')) is hidden][:20]
+    from cx_workflows import display_text
+    waits, hidden = names(False), names(True)
+    reasons = [f'waits for {", ".join(waits)}, which {"is" if len(waits) == 1 else "are"} still open and not part of this queue'] if waits else []
+    if hidden:
+        reasons.append(f'waits for {", ".join(hidden)}, which CX cannot see. Give the GitHub token access to that repository, or take it out of the issue')
+    return '. It also '.join(reasons)
+
+
 def batch_snapshot(store, identity, isolated=None):
     from cx_workflows import display_text, workflow_summary, next_command, recovery_summary
 
@@ -1296,7 +1369,7 @@ def batch_snapshot(store, identity, isolated=None):
         raise ValueError('Invalid batch plan')
     rows = []
     recovery = None
-    stopped = batch['status'] in ('running', 'posting', 'planned', 'waiting-load', 'waiting-limit', 'waiting-github') and not batch.get('dryRun') and not scheduler_alive(store, identity)
+    stopped = batch['status'] in ('running', 'posting', 'planned', 'waiting-load', 'waiting-limit', 'waiting-github', 'waiting-place') and not batch.get('dryRun') and not scheduler_alive(store, identity)
     for item in batch['plan']:
         child = item.get('workflowId')
         number = item['issue']
@@ -1343,12 +1416,24 @@ def batch_snapshot(store, identity, isolated=None):
         reason = wait_reason or item.get('error') or item.get('reason', '')
         if item.get('unmerged'):
             reason = 'unmerged ' + ', '.join('#'+str(n) for n in item['unmerged'][:20])
+            if outcome == 'skipped' and all(can_merge(batch, n) for n in item['unmerged']):
+                # The batch takes it back by itself as soon as the others go on.
+                outcome, words = 'pending', dict(blocked='which has a question', paused='which is paused')
+                states = {row['issue']: row['outcome'] for row in batch['plan']}
+                left = [n for n in item['unmerged'] if states.get(n) != 'merged']
+                waits_on = 'waits for ' + ', '.join('#'+str(n) for n in left[:20])
+                if len(left) == 1:
+                    waits_on += ', ' + (words | {'needs-recovery': 'which was interrupted'})[states[left[0]]] if states.get(left[0]) in ('blocked', 'paused', 'needs-recovery') else ''
         counts['tokens'] = (counts['input'] + counts['output']
                             if None not in (counts['input'], counts['output']) else None)
         if outcome == 'pending' and item.get('parked') is True:
             reason = 'its card is in a column that CX leaves alone'
+        elif outcome == 'pending' and batch.get('supervised') is True and not child and (item.get('outside') or item.get('outside') is None and (item.get('missing') or item.get('elsewhere'))):
+            reason = outside_reason(item.get('outside'))
         elif outcome == 'pending' and item.get('retryAt'):
             reason = 'GitHub did not answer when it started. CX tries again'
+        elif outcome == 'pending' and item.get('outcome') == 'skipped':
+            reason = waits_on
         elif outcome == 'pending':
             open_rows = {row['issue'] for row in batch['plan'] if row['outcome'] in ('pending', 'running', 'needs-recovery', 'interrupted')}
             waits = [n for n in [*(item.get('dependencies') or []), *(item.get('overlaps') or [])] if n in open_rows]
@@ -1361,19 +1446,27 @@ def batch_snapshot(store, identity, isolated=None):
                 files = [name for name in item.get('overlapFiles') or [] if isinstance(name, str)]
                 if same and files:
                     reason += ', because ' + ('it names' if len(waits) == 1 else 'they name') + ' the same file' + ('s' if len(files) > 1 else '') + ': ' + ', '.join(files[:3])
-        rows.append(dict(retried=item.get('retried') if type(item.get('retried')) is int else 0, parked=outcome == 'pending' and item.get('parked') is True, mergeSha=sha, question=question, issue=number, workflowId=child, outcome=outcome, summary=summary,
+        rows.append(dict(ready=outcome == 'pending' and (not reason or bool(item.get('retryAt'))), retried=item.get('retried') if type(item.get('retried')) is int else 0, parked=outcome == 'pending' and item.get('parked') is True, mergeSha=sha, question=question, issue=number, workflowId=child, outcome=outcome, summary=summary,
                          reason=display_text(reason, 240), **counts))
     snapshot = dict(id=identity, status=display_text(batch['status'], 32), saved=display_text(batch['status'], 32), alive=scheduler_alive(store, identity),
                     issues=rows, totals=totals(rows), cli=(batch.get('identity') or {}).get('platform'), account=(batch.get('identity') or {}).get('account'))
+    snapshot['places'] = batch['places'] if type(batch.get('places')) is int else None
+    snapshot['max'] = batch['max'] if batch.get('parallel') is True and type(batch.get('max')) is int else 1
+    snapshot['repository'] = display_text((batch.get('brief') or {}).get('repository') or '', 4096) or None  # The folder inside the containers
     if isinstance(batch.get('board'), dict):
+        others = batch['board'].get('others')
         snapshot['board'] = dict(ref=display_text(batch['board'].get('ref') or '', 200), key=display_text(batch['board'].get('key') or '', 200) or None, title=display_text(batch['board'].get('title') or '', 200),
                                  error=display_text(batch['board'].get('error') or '', 240) or None,
                                  taken=[display_text(name, 60) for name in batch['board'].get('taken') or []][:20],
                                  left={display_text(name, 60): numbers[:50] for name, numbers in list((batch['board'].get('left') or {}).items())[:20]})
+        if isinstance(others, dict) and others:
+            snapshot['board']['others'] = {display_text(name, 200): numbers[:50] for name, numbers in list(others.items())[:20]}
     if isinstance(batch.get('outage'), dict):
         snapshot['outage'] = dict(since=display_text(batch['outage'].get('since') or '', 40), answers=batch['outage'].get('answers') is True, error=display_text(batch['outage'].get('error') or '', 240))
     if isinstance(batch.get('refused'), dict):
         snapshot['refused'] = {str(number): display_text((value or {}).get('reason') or '', 240) for number, value in list(batch['refused'].items())[:100]}
+    if batch['status'] == 'finished' and any(row['outcome'] in ('pending', 'blocked', 'paused') and not row['parked'] for row in rows):
+        snapshot['status'] = 'waiting'  # Nothing runs now, but it is not over.
     if recovery:
         snapshot.update(status='needs-recovery', nextCommand=recovery, summary=recovery_summary(recovery))
     elif stopped:
@@ -1535,6 +1628,11 @@ def main():
             if args.stop != args.authorize:
                 raise ValueError('To stop them, use leftovers ID --stop --authorize')
             return control(sys.argv[2], 'leftovers', sys.argv[4], stop_leftovers=args.stop)
+        if '--between-steps' in sys.argv[5:]:
+            if sys.argv[3] != 'pause':
+                raise ValueError('Use --between-steps with pause')
+            print(json.dumps(dict(id=sys.argv[4], operation='pause', ok=control(sys.argv[2], 'pause', sys.argv[4], between_steps=True) == 0)))
+            return 0
         if sys.argv[3] == 'revise':
             return control(sys.argv[2], 'revise', sys.argv[4], revision_options=sys.argv[5:])
         result = control(sys.argv[2], sys.argv[3], sys.argv[4], '--reconciled' in sys.argv[5:], '--cleanup-only' in sys.argv[5:], '--abandon-native' in sys.argv[5:], '--stop-leftovers' in sys.argv[5:], proceed='--continue' in sys.argv[5:], container_gone='--container-gone' in sys.argv[5:])

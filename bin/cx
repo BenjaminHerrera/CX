@@ -33,16 +33,17 @@ Usage:
   cx sessions select [PROJECT] [--agent codex|claude --account NAME]
   cx discord setup|start|stop|status|enable|disable|logs
   cx discord add PROJECT | remove PROJECT | projects | appearance | join [on|off]
-  cx workflows issue NN [--project DIR] [--cli CLI --account NAME] [preset flags] --authorize [--background]
-  cx workflows issues NN NN... [--project DIR] [--cli CLI --account NAME] [preset flags] --authorize [--background]
+  cx workflows issue NN [--project DIR [--repository DIR]] [--add-dir DIR] [--cli CLI --account NAME] [preset flags] --authorize [--background]
+  cx workflows issues NN NN... [--project DIR [--repository DIR]] [--add-dir DIR] [--cli CLI --account NAME] [preset flags] --authorize [--background]
   cx workflows issues --resume ID [--project DIR] [--cli CLI] [--account NAME] --authorize [--background]
   cx workflows list [PROJECT] [--all | --batch ID] [--json]
   cx workflows watch [ID | --batch ID] [PROJECT]
+  cx workflows pause ID [PROJECT] [--between-steps]
   cx workflows resume ID [PROJECT] [--fresh-checks]
   cx workflows answer ID [PROJECT] --text ANSWER | --approve-files --authorize
   cx workflows leftovers ID [PROJECT] [--stop --authorize]
-  cx workflows supervise NN...|--board REF [--project DIR] [--max-active N] [--policy FILE] [--decide] --authorize
-  cx workflows supervise BATCH_ID|WORKFLOW_ID... [--project DIR] [--policy FILE] --authorize | QUEUE --stop | QUEUE --add NN,NN
+  cx workflows supervise NN...|--board REF [--project DIR [--repository DIR]] [--add-dir DIR] [--max-active N] [--policy FILE] [--decide] --authorize
+  cx workflows supervise BATCH_ID|WORKFLOW_ID... [--project DIR] [--policy FILE] --authorize | QUEUE --stop | QUEUE --add NN,NN | QUEUE --retry NN | QUEUE --max-active N [--share-limit]
   cx workflows supervision-status [QUEUE] [--json] | supervision-events QUEUE [--since ID]
   cx workflows revise ID [PROJECT] --brief FILE --authorize [--resume]
   cx workflows status|events|cleanup|pause|cancel|resume|recover ID [PROJECT] [--reconciled] [--container-gone | --cleanup-only | [--stop-leftovers] [--abandon-native]]
@@ -827,6 +828,35 @@ prepare_workspace_mounts() {
         CODEX_ARGS+=("$1")
         shift
     done
+    # Issue workflows, and an assistant that decides for them, get the folders of the queue. The native CLI needs no option for that.
+    if [[ "${launch_mode:-}" == --cx-workflow-control || "${CX_LOOK_ONLY:-}" == 1 ]] && [[ -n "${CX_WORKFLOW_FOLDERS:-}" ]]; then
+        local -a native=("${CODEX_ARGS[@]}")
+        while IFS= read -r requested; do
+            [[ -z "$requested" ]] || register_additional_directory "$workspace" "$requested"
+        done <<<"$CX_WORKFLOW_FOLDERS"
+        CODEX_ARGS=("${native[@]}")
+    fi
+}
+
+saved_folders() {
+    # A batch gets the folders of its first start again. What the caller sets has priority.
+    local file="$DATA_HOME/workflow-folders/$1"
+    [[ -z "${CX_WORKFLOW_FOLDERS:-}" && "$1" =~ ^[a-f0-9-]{36}$ && -f "$file" && ! -L "$file" && -O "$file" ]] || return 0
+    CX_WORKFLOW_FOLDERS="$(<"$file")"
+    export CX_WORKFLOW_FOLDERS
+}
+
+shared_repository() {
+    # Print where a repository on this computer is inside the container.
+    local workspace="$1" repository="$2" index
+    if [[ "$repository" == "$workspace" ]]; then printf '/workspace/main\n'; return; fi
+    if [[ "$repository" == "$workspace/"* ]]; then printf '/workspace/main/%s\n' "${repository#"$workspace/"}"; return; fi
+    for ((index = 0; index < ${#EXTERNAL_DIRECTORIES[@]}; index += 2)); do
+        if [[ "$repository" == "${EXTERNAL_DIRECTORIES[index]}" || "$repository" == "${EXTERNAL_DIRECTORIES[index]}/"* ]]; then
+            printf '%s%s\n' "${EXTERNAL_DIRECTORIES[index+1]}" "${repository#"${EXTERNAL_DIRECTORIES[index]}"}"; return
+        fi
+    done
+    return 1
 }
 
 prepare_browser_exec() {
@@ -1053,7 +1083,16 @@ run_container() {
         done
     fi
     prepare_workspace_mounts "$workspace" "$@"
+    if [[ "${CX_LOOK_ONLY:-}" == 1 ]]; then
+        for index in "${!ADDITIONAL_MOUNT_ARGS[@]}"; do
+            [[ "${ADDITIONAL_MOUNT_ARGS[index]}" != type=bind,* || "${ADDITIONAL_MOUNT_ARGS[index]}" == *,readonly ]] || ADDITIONAL_MOUNT_ARGS[index]+=,readonly
+        done
+    fi
     if [[ "$launch_mode" == --cx-workflow-control ]]; then
+        if [[ -n "${issue_repository:-}" ]]; then
+            issue_args[1]="$(shared_repository "$workspace" "$issue_repository")" ||
+                die "The repository has to be inside the project or a folder from --add-dir: $issue_repository"
+        fi
         CODEX_ARGS=("$issue_command" "${issue_args[@]}")
         if [[ "$issue_command" == issue && "${CX_DISCORD_STARTER:-}" =~ ^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$ ]]; then
             local session_variable=CODEX_THREAD_ID
@@ -1397,6 +1436,12 @@ doctor() {
     done
     if [[ -f "$CONFIG_DIRECTORY/config.toml" ]]; then
         printf 'OK: system config\n'
+        local part missing=false
+        while IFS= read -r part; do
+            [[ -z "$part" ]] || grep -Fq -- "$part" "$CONFIG_DIRECTORY/config.toml" || missing=true
+        done <"$CX_ROOT/container/cx-guidance.txt"
+        [[ "$missing" == false ]] ||
+            printf 'NOTE: The text for Codex in config.toml is your own or an old one. Codex sessions may not know every CX feature. Compare it with %s\n' "$CX_ROOT/container/cx-guidance.txt"
     else
         printf 'MISSING: system config\n'; failed=1
     fi
@@ -1646,15 +1691,21 @@ main() {
         launch_mode=--cx-workflow-control
         issue_args=("${@:5}")
         set -- "$2" --agent "$3" --account "$4"
+        saved_folders "${issue_args[0]:-}"
     fi
     if [[ "${1:-}" == workflows && ( "${2:-}" == issue || "${2:-}" == issues ) ]]; then
         local issue_command="$2"
         shift 2
-        local issue_project="" issue_cli="" issue_account="" authorized=false background=false restart=false
+        local issue_project="" issue_repository="" issue_cli="" issue_account="" authorized=false background=false restart=false
         while (($#)); do
             case "$1" in
                 --project) [[ -z "$issue_project" && -d "${2:-}" ]] || die "Expected one project directory."
                     issue_project="$2"; shift 2; continue ;;
+                --repository) [[ -z "$issue_repository" && -n "${2:-}" ]] || die "Expected one folder of a repository."
+                    issue_repository="$2"; shift 2; continue ;;
+                --add-dir) [[ -d "${2:-}" ]] || die "--add-dir requires a directory."
+                    export CX_WORKFLOW_FOLDERS="${CX_WORKFLOW_FOLDERS:+$CX_WORKFLOW_FOLDERS$'\n'}$(canonical_directory "$2")"
+                    shift 2; continue ;;
                 --account) [[ -z "$issue_account" && -n "${2:-}" ]] || die "Expected one account."
                     issue_account="$2"; shift 2; continue ;;
                 --cli) [[ -z "$issue_cli" && -n "${2:-}" ]] || die "Expected one CLI."
@@ -1663,14 +1714,21 @@ main() {
                 --authorize) authorized=true ;;
                 --restart) restart=true ;;
                 --background) background=true; shift; continue ;;
-                --parent-*|--project=*|--account=*) die "Use --project DIR and --account NAME. Parent delivery requires a running owner session." ;;
+                --parent-*|--project=*|--account=*|--repository=*|--add-dir=*) die "Use --project DIR, --repository DIR, --add-dir DIR and --account NAME. Parent delivery requires a running owner session." ;;
             esac
             issue_args+=("$1"); shift
         done
         [[ "$authorized" == true ]] || die "Issue workflows require --authorize."
+        if [[ -n "$issue_repository" ]]; then
+            [[ "$issue_command" == issue || "${issue_args[0]}" != --resume ]] || die "A batch keeps its repository. Leave out --repository."
+            [[ "$issue_repository" == /* ]] || issue_repository="${issue_project:-$PWD}/$issue_repository"
+            [[ -d "$issue_repository" ]] || die "No such folder: $issue_repository"
+            issue_repository="$(realpath -e -- "$issue_repository")"
+        fi
         command -v python3 >/dev/null || die "Host issue workflows require Python 3."
         if [[ "$issue_command" == issues && "${issue_args[0]}" == --resume ]]; then
             check_data_home
+            saved_folders "${issue_args[1]:-}"
             prepare_environment_mount "$(canonical_directory "${issue_project:-$PWD}")" which
             local saved
             saved="$(python3 -B "$CX_ROOT/bin/cx-workflow-host.py" batch-selection "$HOST_WORKSPACE_ENV" "${issue_args[1]:-}" "$issue_cli" "$issue_account")" || return 1
@@ -1683,6 +1741,7 @@ main() {
             local -a selection=(--project "${issue_project:-$PWD}")
             [[ "$issue_command" == issue || -z "$issue_cli" ]] || selection+=(--cli "$issue_cli")
             [[ -z "$issue_account" ]] || selection+=(--account "$issue_account")
+            [[ -z "$issue_repository" ]] || selection+=(--repository "$issue_repository")
             python3 -B "$CX_ROOT/bin/cx-workflow-host.py" background-batch "$DATA_HOME" "$HOST_WORKSPACE_ENV" "$issue_command" "${selection[@]}" "${issue_args[@]}"
             return
         fi

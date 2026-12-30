@@ -769,6 +769,7 @@ and `config/` inside the bundle.
 | `CX_GH_TOKEN_FILE` | Unset | File with a [GitHub token](ACCOUNTS.md#github-cli-access) |
 | `CX_CODEX_HOME` | Unset | Use [your own Codex directory](ACCOUNTS.md#use-your-own-codex-directory) without accounts and Sessions |
 | `CX_WORKFLOW_DEFAULTS` | Unset | TOML file with [defaults](WORKFLOWS.md#issue-overrides) for `cx workflows issue` and `issues`. At most 32 KiB, not a symlink |
+| `CX_WORKFLOW_FOLDERS` | Unset | More folders for the workers of `cx workflows` commands, one path per line, like `--add-dir`. A [queue](WORKFLOWS.md#several-repositories) saves its own |
 | `CX_WORKFLOW_CLEANUP` | Unset | `on-success` archives the conversations of finished workflows whose brief does not set `cleanup`. `none` keeps them |
 
 **Limits of the assistant container**
@@ -816,7 +817,7 @@ container. Provider keys, proxy settings and your SSH agent are examples.
 | `CX_DATA_HOME/profiles/codex/NAME/home/config.toml` | Codex settings of one account, such as `model = "YOUR_MODEL"` |
 | `CX_DATA_HOME/profiles/claude/NAME/home/settings.json` | Claude settings of one account |
 | `CX_DATA_HOME/trusted-projects` | [Folders that you trust](WORKSPACES.md#trust-a-project) for Claude, one per line |
-| `PREFIX/share/cx/config/config.toml` | Defaults for every Codex session, with the instructions about the container. An upgrade replaces it only if you never changed it |
+| `PREFIX/share/cx/config/config.toml` | Defaults for every Codex session, with the instructions about the container. An upgrade updates this text if you never changed it, and keeps the settings that you added |
 | `PROJECT/.codexignore` | [Hidden paths](#hide-specific-project-paths) |
 | `PROJECT/.cx/env` | [Environment store](#environment-stores) of the project |
 | `PROJECT/.cx/workflow.toml` | [Workflow defaults](WORKFLOWS.md#issue-overrides) of the repository |

@@ -32,12 +32,12 @@ files=(
     container/mcp/package.json container/mcp/package-lock.json container/mcp/server.mjs
     container/cx-sessions.mjs container/cx-session-menu.mjs tests/sessions.mjs tests/session-menu.mjs tests/session_menu.py tests/session-archive.mjs tests/session-routing.py
     container/cx-workflow container/cx-workflow-github.cjs tests/workflow-github.cjs container/skills/cx-workflow/SKILL.md tests/workflow.cjs tests/workflow-native.cjs
-    container/cx-workflow-preset.cjs container/cx-workflow-issue.cjs container/cx-workflow-board.cjs tests/workflow-preset.cjs tests/workflow-board.cjs
+    container/cx-workflow-preset.cjs container/cx-workflow-issue.cjs container/cx-workflow-board.cjs tests/workflow-preset.cjs tests/workflow-board.cjs tests/workflow-place.cjs
     container/cx-workflow-native-spawn.cjs tests/workflow-native-spawn.cjs
     container/cx-workflow-native-batch.cjs tests/workflow-native-batch.cjs
     container/cx-workflow-native-claude.cjs tests/workflow-native-claude.cjs tests/workflow-native-claude-native.cjs
     tests/workflow-native-spawn-native.cjs tests/fixtures/workflow-native-dispatch-supervisor.py
-    tests/fixtures/workflow-native-dispatch-events.cjs
+    tests/fixtures/workflow-native-dispatch-events.cjs tests/fixtures/config-1.0.toml
     bin/cx_delete.py bin/cx_workflows.py bin/cx-workflow-host.py container/cx-workflow-sessions.cjs container/cx-workflow-service.cjs tests/workflow-sessions.cjs tests/workflow_sessions.py tests/workflow-sessions-integration.cjs
     tests/workflow-claude-membership.cjs
     tests/workflow-joint-restart.cjs tests/fixtures/workflow-joint-hook.cjs tests/fixtures/workflow-joint-native.cjs tests/fixtures/workflow-joint-subreaper.py

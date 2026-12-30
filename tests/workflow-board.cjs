@@ -9,7 +9,7 @@ const preset = require('../container/cx-workflow-issue.cjs');
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'board-'));
 process.env.CX_WORKFLOW_HOME = home;
-const {batchSource} = require('../container/cx-workflow');
+const {batchSource, waitsOutside, batchContext, dispatchSequential} = require('../container/cx-workflow');
 let passed = 0;
 async function test(name, fn) { await fn(); console.log('PASS ' + name); passed++; }
 
@@ -51,7 +51,7 @@ async function main() {
     assert.equal(board.cards.size, 157);
     assert.deepEqual(boards.wanted(board), [8,9,300]);  // JSON orders these numbers. GitHub keeps the order of the board.
     assert.deepEqual(boards.wanted(board, ['backlog','todo']), [4,9,300]);
-    assert.deepEqual(boards.overview(board), {taken:['Todo'], left:{'In Progress':[3], Backlog:[4], Done:[5]}});
+    assert.deepEqual(boards.overview(board), {taken:['Todo'], left:{'In Progress':[3], Backlog:[4], Done:[5]}, others:{'other/r':[7]}});
   });
   await test('names with symbols, and columns that somebody else works in', async () => {
     const names = ['📋 Backlog','Product backlog','Icebox ❄','Blocked','Waiting for review','Needs decision','🏗 In progress','👀 In review','✅ Done','Triage','Not now','Won’t do','🔖 Ready','Todo','Next up'];
@@ -374,6 +374,125 @@ async function main() {
     assert.deepEqual(refused, [7,8]);
     assert.throws(() => preset.dispatchPlan([item(7,'Depends on #8'), item(8,'Depends on #7')]), /Circular/);
     fs.rmSync(project, {recursive:true});
+  });
+  await test('what an issue says about its order', () => {
+    const read = body => preset.dependenciesOf({title:'T', body, blockers:[9], elsewhere:['Me/Api#4']}, 'o/r');
+    assert.deepEqual(read(''), {own:[9], others:['me/api#4']});
+    assert.deepEqual(read('Depends on #1, O/R#2 and https://github.com/o/r/pull/3.\n- [ ] #5\n- [x] #6\nSee #7'), {own:[9,1,2,3,5], others:['me/api#4']});
+    assert.deepEqual(read('Blocked by: other/lib#8 and https://github.com/other/lib/issues/9'), {own:[9], others:['me/api#4','other/lib#8','other/lib#9']});
+    const link = (repository, number) => ({repository_url:'https://api.github.com/repos/' + repository, number});
+    assert.deepEqual(preset.blockersOf([link('O/r', 1), link('me/api', 2), {number:3}], 'o/R'), {blockers:[1], elsewhere:['me/api#2']});
+  });
+  await test('an issue waits for open ones outside its queue', async () => {
+    const states = {7:'open', 'me/api#2':'open'}, texts = {41:'Depends on #7 and me/api#2', 42:'Depends on #8', 43:'Depends on me/secret#1'}, asked = [], notes = [];
+    let failing = null, clock = 0, woken = 0, suspected = 0;
+    const backend = {list:async () => [], api:async (method, url) => {
+      asked.push(url);
+      if (failing) throw failing;
+      const [, repository, number] = /^\/repos\/(.+)\/issues\/(\d+)$/.exec(url), name = repository === 'o/r' ? number : repository + '#' + number;
+      if (texts[name] !== undefined) return {title:'T', body:texts[name], state:'open'};
+      if (!states[name]) throw Object.assign(Error('Not Found'), {status:404});
+      return {state:states[name]};
+    }};
+    const row = (issue, more) => ({issue, dependencies:[], overlaps:[], outcome:'pending', ...more});
+    const batch = {supervised:true, github:{repository:'o/r'}, brief:{repository:'/'}, plan:[row(40), row(41, {missing:[7], elsewhere:['me/api#2']}), row(42, {missing:[8]}), row(43, {elsewhere:['me/secret#1']})]};
+    const dir = fs.mkdtempSync(path.join(home, 'outside-'));
+    const source = batchSource(batch, dir, {backend, saveBatch() {}, note:(...args) => notes.push(args), wake:() => { woken++; }, outage:{active:() => false, suspect:() => { suspected++; }}, now:() => clock});
+    const held = waitsOutside(batch), waiting = () => batch.plan.filter(held).map(item => item.issue);
+    assert.deepEqual(waiting(), [41,42,43]);  // Not before CX has looked.
+    failing = Object.assign(Error('GitHub did not answer'), {temporary:true});
+    await source();
+    assert.deepEqual([waiting(), suspected, source.waits()], [[41,42,43], 3, true]);
+    failing = null;
+    await source();
+    assert.equal(asked.length, 3);  // Not every five seconds.
+    clock += 31000;
+    assert.equal(await source(), true);
+    // A deleted issue of this repository holds nothing up. One that CX cannot see could be open.
+    assert.deepEqual([waiting(), woken, batch.plan[1].outside, batch.plan[3].outside], [[41,43], 1, [{name:'#7'},{name:'me/api#2'}], [{name:'me/secret#1', hidden:true}]]);
+    asked.length = 0;
+    clock += 100000;
+    await source();
+    assert.deepEqual(asked, []);
+    states[7] = 'closed';
+    clock += 35000;
+    assert.equal(await source(), false);
+    assert.deepEqual(batch.plan[1].outside, [{name:'me/api#2'}]);
+    states['me/api#2'] = 'closed';
+    texts[43] = 'It needs nothing any more';  // The owner has changed the text.
+    clock += 131000;
+    assert.equal(await source(), true);
+    assert.deepEqual([waiting(), source.waits(), batch.plan[1].outside, notes.map(([kind, data]) => [kind, data.issue])], [[], false, [], [['issue-waits-outside',41],['issue-freed',42],['issue-waits-outside',43],['issue-waits-outside',41],['issue-freed',41],['issue-freed',43]]]);
+    assert.deepEqual(batchContext({...batch, id:'b'}, batch.plan[1], 'c').closedOutside, ['#7','me/api#2']);
+    // An answer that says no is a question for the coordinator, and no reason to wait for ever.
+    batch.plan.push(row(44, {missing:[7]}));
+    failing = Object.assign(Error('Forbidden'), {status:403});
+    assert.equal(await source(), true);
+    assert.deepEqual([waiting(), notes.at(-1)[0]], [[], 'outside-unknown']);
+    // The coordinator only hears of those that were really seen as closed.
+    assert.equal(batchContext({...batch, id:'b'}, batch.plan.at(-1), 'c').closedOutside, undefined);
+    assert.deepEqual(batch.plan[3].closedOutside, []);
+    // One that joins the queue is an ordinary dependency from then on.
+    failing = null; states[7] = 'open';
+    batch.plan.push(row(45, {missing:[7]}), row(7));
+    texts[45] = 'Depends on #7';
+    await source();
+    assert.deepEqual(waiting(), []);
+    // Without a supervisor nobody would lift it, so everything stays as it was.
+    delete batch.supervised;
+    batch.plan.push(row(46, {missing:[7]}));
+    assert.deepEqual(waiting(), []);
+  });
+  await test('the others go on while one waits for an issue outside', async () => {
+    const row = (issue, more) => ({issue, dependencies:[], overlaps:[], outcome:'pending', ...more});
+    const batch = {max:2, supervised:true, plan:[row(1, {missing:[9], outside:[{name:'#9'}]}), row(2), row(3, {dependencies:[1]})]}, started = [];
+    let looks = 0;
+    await preset.schedule(batch, {stopping:() => false, save() {}, overloaded:() => false, wait:async () => assert.fail('waits'), held:waitsOutside(batch),
+      more:async () => { if (batch.plan[0].outcome !== 'pending') return false; if (++looks === 3) batch.plan[0].outside = []; return true; },
+      async launch(child) { started.push(child.issue); child.outcome = 'merged'; }});
+    assert.deepEqual([started, looks, batch.status], [[2,1,3], 3, 'finished']);
+  });
+  await test('a new limit and a share of places count at once', async () => {
+    const row = issue => ({issue, dependencies:[], overlaps:[], outcome:'pending'});
+    for (const parallel of [true, false]) {
+      const {batch, dir, source, count} = setup({1:['Todo']});
+      Object.assign(batch, {parallel, places:0});
+      const ask = async value => { fs.writeFileSync(path.join(dir, `add-${randomUUID()}.json`), JSON.stringify(value)); await source(); };
+      await ask({max:5}); await ask({max:21}); await ask({max:'3'}); await ask({places:-1});
+      assert.deepEqual([batch.max, batch.places], [parallel ? 5 : 2, 0]);  // One without --parallel stays that way.
+      const before = count().woken;
+      await ask({places:3});
+      assert.deepEqual([batch.places, count().woken], [3, before + 1]);
+      await ask({places:null});
+      assert.equal('places' in batch, false);
+      // Several unread ones count in the order in which they were written, whatever their names are.
+      for (let round = 0; round < 12; round++) {
+        for (const places of [7, 5, 2]) { fs.writeFileSync(path.join(dir, `add-${randomUUID()}.json`), JSON.stringify({places})); await new Promise(resolve => setTimeout(resolve, 2)); }
+        await source();
+        assert.equal(batch.places, 2);
+      }
+      await ask({places:null});
+      await ask({supervised:true});
+      assert.equal(batch.supervised, true);
+      // Pull requests that exist already, as the owner wants it. Nothing else can get into the options of a batch.
+      batch.refused = {9:{reason:'x', at:Date.now()}};
+      await ask({drafts:['--continue-drafts', '--draft=35=80', '--check=x=rm -rf /', '--draft=1;2=3', 5]});
+      assert.deepEqual([batch.shared, batch.refused], [['--authorize', '--continue-drafts', '--draft=35=80'], undefined]);
+      await ask({drafts:['--draft=35=81', '--continue-drafts']});
+      assert.deepEqual(batch.shared, ['--authorize', '--continue-drafts', '--draft=35=81']);
+    }
+    const batch = {max:3, places:0, plan:[row(1),row(2),row(3)]}, seen = [];
+    let peak = 0, active = 0, waits = 0;
+    await preset.schedule(batch, {stopping:() => false, save:() => { if (seen.at(-1) !== batch.status) seen.push(batch.status); }, overloaded:() => false,
+      wait:async () => { if (++waits === 3) batch.places = 1; },
+      async launch(child) { peak = Math.max(peak, ++active); await new Promise(resolve => setImmediate(resolve)); active--; child.outcome = 'merged'; if (child.issue === 1) batch.places = 5; }});
+    assert.deepEqual([peak, waits, seen], [2, 3, ['running','waiting-place','running','finished']]);
+    const single = {places:0, plan:[row(1)]}, order = [];
+    setTimeout(() => { order.push('place'); single.places = 1; }, 50);
+    await dispatchSequential(single, () => {}, () => false, undefined, undefined, async child => { order.push('start'); child.outcome = 'merged'; });
+    assert.deepEqual([order, single.status], [['place','start'], 'finished']);
+    assert.deepEqual([preset.parseIssue(['7','--parallel','--supervised','--places','0','--authorize'], true).places, preset.parseIssue(['7','--authorize'], true).places], [0, undefined]);
+    assert.throws(() => preset.parseIssue(['7','--parallel','--places','1','--authorize'], true), /Unsupported/);
   });
   await test('a queue announces more than 64 issues', async () => {
     const {createBackend} = require('../container/cx-workflow-github.cjs');

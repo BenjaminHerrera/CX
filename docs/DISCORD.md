@@ -226,8 +226,9 @@ the change on the computer.
 **From the assistant.** Ask for a file, for example *send me the plot as PNG*. The
 assistant puts a line such as `[[file: out/plot.png]]` in its reply, and the bot attaches
 the file instead of the line. This works with Codex and Claude Code, in an open session
-and phone-only. In a session that you opened before the update to 2.7.0, tell the
-assistant about this line yourself.
+and phone-only. If an assistant says that it has no Discord sender or cannot attach files, its
+session is older than the last update, or your `config.toml` has [a text of your
+own](UPGRADING.md#your-own-text-for-codex). Tell it about this line, or open a new session.
 
 | Rule | Detail |
 |---|---|
@@ -579,8 +580,9 @@ creates this channel with the first workflow, and it never expires.
 You get a notification when it ends or needs you: in the conversation where you
 used `/workflow`, or in the workflows channel if you started it elsewhere.
 
-**Look after a queue.** With `cx workflows supervise` on your computer, CX keeps several
-issues moving and writes here when it needs you. See
+**Look after a queue.** Tell the assistant to work on a board or a list of issues without your
+input. It starts the queue itself, and you have nothing to run on your computer. CX then keeps
+the issues moving and writes here when it needs you. See
 [Keep a Queue Moving](WORKFLOWS.md#keep-a-queue-moving).
 
 **Answer a question.** The notification contains the question. Tap **Answer** and write

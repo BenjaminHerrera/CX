@@ -16,8 +16,9 @@ def ssh_overrides(*, agent, launcher, host, directory, interactive_root, mount_p
     # Installed configurations are preserved on upgrade; current monitoring
     # and scheduling guidance still needs to reach both agents without editing those files.
     guidance = Path(__file__).resolve().parents[1] / 'container' / 'cx-guidance.txt'
-    for part in guidance.read_text().split('\n\n'):
-        if part.startswith(('Use cx-watch ', 'Scheduled tasks, ')) and part.strip() not in instructions:
+    for part in guidance.read_text().split('\n\n')[1:]:
+        # Claude gets the whole guide from the image. Codex has only the installed file, which can be old.
+        if (agent == 'codex' or part.startswith(('Use cx-watch ', 'Scheduled tasks, '))) and part.strip() not in instructions:
             instructions += ' ' + part.strip()
     workflow_offset = len(instructions)
     instructions += (' SSH mode is active. Run cx-remote status first. Use cx-remote exec with one quoted '

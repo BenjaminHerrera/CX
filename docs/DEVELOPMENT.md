@@ -104,7 +104,7 @@ rebuilds these projections from durable rollout records.
 | `bin/cx_screen.py`, `bin/vendor/` | Terminal rendering and bundled libraries |
 | `container/mcp/` | Stdio MCP adapter and locked npm dependencies |
 | `bin/cx-slurm-setup.py`, `scripts/cx-interactive-hook.sh` | Per-alias remote setup and shell readiness |
-| `config/config.toml` | Default Codex developer instructions |
+| `config/config.toml` | Default Codex developer instructions. The same text as `container/cx-guidance.txt`, which Claude Code gets. Change both |
 | `install.sh`, `uninstall.sh`, `scripts/package.sh` | Managed installation, removal, source archives |
 
 <a id="choosing-validation"></a>

@@ -172,6 +172,12 @@ function temporary(error) {
 }
 const unanswered = message => Object.assign(new GitHubError(message), {temporary:true});
 function closingReferences(text){return /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+(?:[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)?#\d+|\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+https:\/\/github\.com\/[^\s]+\/issues\/\d+/i.test(text||'');}
+// Commits that were there before can close the issue of this workflow. CX closes it after the merge anyway.
+function closesOthers(state,text){
+  if(!closingReferences(text)||!state.preset?.plan.continues||!state.brief.github.completeIssue)return closingReferences(text);
+  const own=new RegExp('^(?:'+state.github.repository.replace(/[.]/g,'\\.')+')?#'+state.github.issue+'$','i');
+  return [...text.matchAll(/\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+(\S*?(?:#|\/issues\/)\d+)/gi)].some(([,name])=>!own.test(name.replace(/^https:\/\/github\.com\//i,'').replace('/issues/','#')));
+}
 function validateGitHub(brief){
   const g=brief.github;if(!g)return;
   if(!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(g.repository||''))throw Error('GitHub repository must be OWNER/REPO');
@@ -851,7 +857,7 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
       save(state);
       return false;
     }
-    if(closingReferences(git(state.worktree,['log','--format=%B',state.base+'..'+review.head])))throw Error('Implementation commits contain automatic issue-closing references');
+    if(closesOthers(state,git(state.worktree,['log','--format=%B',(state.preset?.plan.continues&&state.reviewBase||state.base)+'..'+review.head])))throw Error('Implementation commits contain automatic issue-closing references');
     const method=state.brief.github.mergeMethod||'merge';
     if (state.batchId) {
       if (method !== 'merge') throw Error('Batch workflows require regular merges');
@@ -909,4 +915,4 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
   }
   return {initialize,feedback,resumeClosure,finishMerged,postDispatchPlan,postBrief,publishRound,postReview,reconcile,reconcileIntent,advance,finish,api,list,requirements};
 }
-module.exports={maintainerComment,feedbackText,feedbackLocation,matchesCheck,githubTransport,closureReview,waitFor,pendingRequirements,closingReferences,validateGitHub,createBackend,ghTransport,parseResponse,GitHubError,NoCommitsError,temporary};
+module.exports={closesOthers,maintainerComment,feedbackText,feedbackLocation,matchesCheck,githubTransport,closureReview,waitFor,pendingRequirements,closingReferences,validateGitHub,createBackend,ghTransport,parseResponse,GitHubError,NoCommitsError,temporary};

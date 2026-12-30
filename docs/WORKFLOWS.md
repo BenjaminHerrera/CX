@@ -156,7 +156,8 @@ GitHub enforces restrictions. CX applies its checks to its own merges.
 CX checks your test results before each review. It uses `scripts/offline-checks.sh all`
 if that script exists, otherwise plain test commands from your required CI jobs,
 such as `run: npm test`. To add one, use `--check 'unit=npm test'`. If CX has no
-test, it does not start.
+test, it does not start. It then suggests a command that fits your repository, for example from
+`package.json`, a `Makefile` or `Cargo.toml`. You choose.
 
 The tests run in a new worktree. Files that Git ignores, such as `node_modules`,
 are missing at first. Tokens and other variables of your shell are not passed
@@ -289,8 +290,13 @@ issues of a batch share one container with 4 CPUs and 8 GB of memory. Set
 
 - **Dependencies.** Write `Depends on #40` or `Blocked by #40` in the issue, add
   `- [ ] #40` to a task list, or use GitHub's "blocked by" relation. CX merges
-  #40 first. If #40 is not merged, the dependent issue is `skipped`. If the
-  other issue is not part of the batch, CX asks you.
+  #40 first. While #40 has a question, is paused or was interrupted, the dependent
+  issue stays `pending`. If #40 cannot be merged any more, it is `skipped`.
+- **Issues outside the queue.** In a queue that CX [looks after](#keep-a-queue-moving), an
+  issue also waits for an open one that is not part of it. That includes other
+  repositories, for example `Depends on me/backend#12`, if your GitHub token can read them.
+  CX looks every few minutes. To lift the wait, close that issue or change the text. In
+  other batches, CX asks you.
 - **Overlapping files.** With `--parallel`, issues that name the same file run
   one after another. This is an estimate from the text, so name the files in
   your issues. This includes a file that they only mention, such as `AGENTS.md`.
@@ -318,6 +324,8 @@ cx workflows supervise 40 41 42 43 --max-active 2 --policy ~/queue.toml --author
 cx workflows supervise BATCH_ID --authorize          # look after a batch that runs already
 cx workflows supervision-status                      # what moves, what waits, and who was told
 cx workflows supervise QUEUE --add 45,46             # more issues
+cx workflows supervise QUEUE --max-active 1          # another limit
+cx workflows supervise QUEUE --retry 45              # try to recover an interrupted issue again
 cx workflows supervise QUEUE --stop                  # only stop the supervision
 ```
 
@@ -332,6 +340,42 @@ its cards to the columns that your board has, such as *In Progress*, *In Review*
 and *Done*. With `-- --no-merge`, a card stays in review until you merge. You can move cards too: put a waiting card into *Backlog*, and CX leaves it until
 you take it out again. The GitHub token needs [access to projects](#github-token-permissions).
 
+<a id="several-repositories"></a>
+
+**A folder with several repositories.** CX takes the repository in which the command runs,
+wherever it is below the opened folder or in a folder from `--add-dir`. The assistant changes
+to it before the start. If CX finds no repository there, it lists those below and starts
+nothing. The workers see the same folders as the session. On your computer, name both:
+
+```bash
+cx workflows supervise --board https://github.com/users/me/projects/4 --project ~/work --repository v2/app --authorize
+```
+
+Each repository gets a queue of its own, also from the same board. The start names the cards
+of other repositories.
+
+<a id="existing-pull-requests"></a>
+
+**Pull requests that exist already.** CX does not start an issue again if an open pull request
+belongs to it. It tells you which one. Say *continue the existing drafts*, or add
+`--continue-drafts`. CX then builds on the latest commit, keeps the branch and the number, and
+reviews the whole pull request. Drafts come first, as far as the dependencies allow it.
+
+- A pull request belongs to an issue if its text says `Refs #35`, `Part of #35` or similar, or
+  if its branch starts with the number, such as `35-login` or `fix/35-login`. If it names several
+  issues, it belongs to none of them.
+- For all others, name the pair: `--draft 35=80`.
+- CX does not continue one from a fork, one for another target branch, or one that says
+  `Closes #35`. Write `Refs #35` instead. CX closes the issue after the merge.
+- For a queue that runs already: `cx workflows supervise QUEUE --continue-drafts`.
+
+**One limit for several queues.** `--max-active` counts for each queue. Add `--share-limit` to
+each one if they should work on at most that many issues together. The oldest queue comes first.
+An issue that has only waited for 30 minutes, for example for a review, gives its place away.
+
+**Add issues to any queue.** If a queue was started from single workflows, `--add` starts a
+second one that shares its limit and comes after it.
+
 **Who decides.** With `--decide`, and always when a session starts the queue without
 `--ask-owner`, an assistant answers the questions. It is a new conversation that can only
 read your project, with the account of the queue. A session that starts a queue also tells you
@@ -344,7 +388,7 @@ questions for you.
 | A question that one of your rules covers | Gives your answer once, then checks that the work goes on |
 | Another question | An assistant decides, or you do in Discord with the **Answer** button. The other issues go on |
 | The usage limit of your account | Starts nothing new, and tries again after 30 minutes, an hour and then every two hours |
-| An interrupted issue | Recovers it, if CX can prove that this is safe, and only once until the issue has finished new work. If an assistant decides, this includes a worker that has ended without a proven result: its commits and files stay, and the review looks at them. An expired login or anything uncertain goes to you with the reason and the command |
+| An interrupted issue | Recovers it, if CX can prove that this is safe, and only once until the issue has finished new work. If an assistant decides, this includes a worker that has ended without a proven result: its commits and files stay, and the review looks at them. If a process of the stopped worker still runs, CX ends it or tries again for ten minutes. An expired login or anything uncertain goes to you with the reason and the command |
 | A batch that ended although issues can go on, for example with the computer | Starts it again. Issues at their time limit stay paused |
 | Nothing moves any more | Names every reason in one message. The first reminder comes after an hour, later ones less and less often, down to one per day |
 | All issues only wait for a place, for example because one cannot start | Tells you after 15 minutes |
@@ -529,7 +573,7 @@ issue.
 **One issue.** Use your terminal, even if you started it in a conversation:
 
 ```bash
-cx workflows pause ID
+cx workflows pause ID                        # --between-steps lets the current step end first
 cx workflows resume ID
 cx workflows cancel ID                       # final. Files, commits and the PR stay
 ```
@@ -650,6 +694,9 @@ cx workflows recover ID PROJECT --reconciled   # only for needs-recovery
 gh pr close PR_NUMBER --delete-branch
 cx workflows issue 42 --restart --project PROJECT --authorize
 ```
+
+**To keep the pull request,** leave out `gh pr close` and add `--continue-drafts` to the last
+command. The new workflow [continues it](#existing-pull-requests).
 
 **To take over,** use the local branch `cx-workflow/ID` in your project. It has
 the commits of the workflow. Push it under a name of your own, then cancel the

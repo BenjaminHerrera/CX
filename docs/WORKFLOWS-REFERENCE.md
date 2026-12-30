@@ -70,11 +70,14 @@ read only the saved state and do not contact Docker.
 
 | Level | Values |
 |---|---|
-| Batch | `posting`, `planned`, `running`, `waiting-load`, `waiting-limit`, `waiting-github`, `needs-recovery`, `finished`, `cancelled`, `stopped` |
+| Batch | `posting`, `planned`, `running`, `waiting-load`, `waiting-limit`, `waiting-github`, `waiting-place`, `waiting`, `needs-recovery`, `finished`, `cancelled`, `stopped` |
 | Issue | `pending`, `running`, `merged`, `skipped`, or the state of its workflow |
 
-`skipped` names the unmerged dependency or `token budget reached`. A batch with
-`--dry-run` ends as `planned`.
+`skipped` names the unmerged dependency or `token budget reached`. Such an issue cannot start
+any more. One whose dependency can still go on, for example after an answer, is `pending`, and
+its batch is `waiting`. `waiting-place` means that another queue with the same
+[limit](WORKFLOWS.md#keep-a-queue-moving) has the place. A batch with `--dry-run` ends as
+`planned`.
 
 ### List and Watch
 
@@ -782,13 +785,35 @@ Use the replacement workflow ID for controls.
 `cx workflows supervise` starts a batch and looks after it, or adopts a batch or single
 workflows by their full IDs. `--max-active` is 1 to 20, `--interval` 15 to 300 seconds
 (default 60). `--board`, `--board-status`, `--exclusive`, `--cli` and `--account` apply to a
-new batch. Put other options of `cx workflows issues` after `--`, for example
-`-- --no-merge`.
+new batch, and so do `--check`, `--draft` and `--continue-drafts`. Put other options of
+`cx workflows issues` after `--`, for example `-- --no-merge`.
+
+| Option | Effect |
+|---|---|
+| `--repository DIR` | The [repository](WORKFLOWS.md#several-repositories) in the project or in a folder from `--add-dir`. In a session, use `--project DIR` or change to it |
+| `--add-dir DIR` | Another folder for the workers. Repeatable. A session passes on its own. CX saves them on your computer for every later start of a queue or a background batch |
+| `--continue-drafts` | Continue the [pull requests](WORKFLOWS.md#existing-pull-requests) that belong to the issues |
+| `--draft ISSUE=PR` | Continue exactly this pull request. Repeatable, or a list such as `35=80,37=79` |
+| `--share-limit` | One limit together with the other queues of this repository that have this option. It is one number for all of them, and the last `--max-active` counts |
+
+`supervise QUEUE` with `--max-active`, `--share-limit`, `--continue-drafts` or `--draft` changes
+a queue that runs. A new limit does not interrupt anything: what works already ends its step first.
+For several single workflows, `--max-active` also keeps their order: CX pauses the later ones
+between two steps and continues them one after the other. If you continue one yourself, CX leaves
+it alone. `cx workflows pause ID --between-steps` is the same kind of pause. `--stop` continues what
+waited for its turn.
+
+`supervise QUEUE --retry NN` lets the supervisor recover an interrupted issue once more, with all
+its checks. It is the way for a session if the worker ran in another container, because only the
+computer can prove that this container has stopped. It approves nothing.
+
+After `--`, a session can only use options that restrict or describe the work, such as `--check`,
+`--no-merge` or `--max-rounds`. The project, its folders and the account are fixed.
 
 **From a session,** use `cx-workflow supervise` with the same options. The project and the
 account are those of the session, and it sees only queues of its project. The workers of a
 batch cannot use these commands. You get a notice about each queue that a session starts.
-A project can have several queues. A second one for the same board is refused, and a board
+A project can have several queues. A second one for the same board and repository is refused, and a board
 leaves out issues that another queue has, until that one ends or gives them up. The queue keeps the
 settings of the start, such as `CX_GH_TOKEN_FILE` and `CX_IMAGE`.
 
@@ -823,6 +848,7 @@ one issue, you are asked. Questions about sensitive files and limits always go t
 | `lastAttempt`, `lastSuccess`, `failedLooks`, `error`, `nextLook` | The last looks at the state. A growing gap between the first two means that CX cannot see the queue |
 | `lastProgress` | The last new step, commit, check, CI result, write or question. Reading the same state again does not count |
 | `board`, `refused` | The board with its last error, the columns that CX takes and the cards that it left at the start. Issues that CX cannot take, with the reason. It looks at them again every hour |
+| `repository`, `limit`, `sharesLimit` | The folder of the repository, and how many issues may run at once |
 | `issues` | For each issue `state`, `reason`, `lastSeen`, `lastProgress`, `phase`, `worker`, `revision`, `baseHead`, `candidateHead`, `question` and `nextCommand` |
 | `incidents` | What happened, `actions` with their `authority` and result, the time of the next check in `followUp`, and the `notice` with the ID of its message once it arrived |
 
