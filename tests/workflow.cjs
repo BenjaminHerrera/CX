@@ -38,6 +38,8 @@ let input='';process.stdin.on('data',x=>input+=x);process.stdin.on('end',()=>{
  }
  if(process.env.CX_FIXTURE_MODE==='sleep' && role==='implementer'){setInterval(()=>{},1000);return;}
  if(process.env.CX_FIXTURE_MODE==='step' && role==='implementer')Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,900);
+ if(process.env.CX_FIXTURE_MODE==='late-check' && role==='coordinator' && fs.existsSync(process.env.CX_FIXTURE_LATE+'.next')){fs.renameSync(process.env.CX_FIXTURE_LATE+'.next',process.env.CX_FIXTURE_LATE);}
+ if(process.env.CX_FIXTURE_MODE==='late-check' && role==='implementer')fs.writeFileSync(process.env.CX_FIXTURE_LATE+'.next',JSON.stringify([{set:[{name:'late',argv:['true']}],skip:[]}]));
  if(process.env.CX_FIXTURE_MODE==='fail' && role==='implementer')process.exit(1);
  if(process.env.CX_FIXTURE_MODE==='interrupted-correction' && role==='implementer' && !fs.readFileSync('README','utf8').endsWith('correction')){
   fs.appendFileSync('README','correction');
@@ -1064,6 +1066,19 @@ await test('other checks for one issue, before its plan, between two steps and a
  assert.equal(fs.readFileSync(path.join(storage,state.id,'state.json'),'utf8'),before);
  assert.equal(revise({checks:[check('unit'),diff]}).status,0);assert.deepEqual([names(state),saved(state).preset.plan.skippedChecks],[['unit','diff'],['needs']]);
  for(const status of ['completed','cancelled']){const ended=planned(status,true);assert.throws(()=>workflow.correctChecks(ended.id,{skip:['needs']}),/ended already/);}
+ // Several corrections during one step all count, in their order. The last word about a check counts.
+ {const busy=planned('blocked',true,{active:{id:randomUUID(),phase:'implement'}}),file=path.join(storage,busy.id,'checks.json');
+  assert.equal(workflow.correctChecks(busy.id,{skip:['needs']}),'after its current step');
+  assert.equal(workflow.correctChecks(busy.id,{set:[check('extra')]}),'after its current step');
+  assert.throws(()=>workflow.correctChecks(busy.id,{skip:['needs']}),/no check with the name needs\. It has: unit, diff, extra/);
+  assert.equal(workflow.correctChecks(busy.id,{skip:['extra']}),'after its current step');
+  assert.equal(JSON.parse(fs.readFileSync(file)).length,3);
+  const state=saved(busy);state.active=null;state.preset.review={round:1,head:'h'};state.preset.rounds=1;assert.equal(workflow.takeChecks(state),true);
+  assert.deepEqual([state.brief.checks.map(row=>row.name),state.status,state.preset.cleanUpdates,fs.existsSync(file)],[['unit','diff'],'ready',1,false]);  // Reviewed again, but no round without progress
+  assert.equal(workflow.takeChecks(state),false);}
+ // A check that arrives during the last review still runs before the end.
+ {reset('late-check');const late=fixture({...baseBrief,checks:[check('unit')]});process.env.CX_FIXTURE_LATE=path.join(storage,late.id,'checks.json');
+  const done=await workflow.run(late.id);delete process.env.CX_FIXTURE_LATE;assert.equal(done.status,'completed',done.error);assert.deepEqual(done.checks.map(row=>row.name+row.code),['unit0','late0']);}
  // A running issue finishes its step first and then uses the new checks.
  reset('step');const running=fixture({...baseBrief,checks:[check('needs','false'),check('unit')]}),result=workflow.run(running.id);
  for(let i=0;i<3000;i++){await new Promise(r=>setTimeout(r,20));const now=saved(running);if(now.active?.phase==='implement'&&now.active.pid)break;}

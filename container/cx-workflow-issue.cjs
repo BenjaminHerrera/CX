@@ -42,6 +42,7 @@ function parseIssue(args, batch = false) {
   options.draft = {type: 'string', multiple: true};
   options['check-for'] = {type: 'string', multiple: true};
   options['skip-check'] = {type: 'string', multiple: true};
+  options['skip-check-if-any'] = {type: 'string', multiple: true};  // From a correction in a queue that runs
   if (batch) { options['ignore-overlap'] = {type:'boolean'}; options.parallel = {type: 'boolean'}; options.max = {type: 'string'}; options.budget = {type: 'string'}; options.places = {type: 'string'}; options.exclusive = {type: 'string'}; options.board = {type: 'string'}; options.without = {type: 'string'}; options['board-status'] = {type: 'string'}; options.supervised = {type: 'boolean'}; }
   const {values: v, positionals, tokens} = parseArgs({args, options, allowPositionals: true, tokens: true});
   if (!v.authorize) throw Error('Issue preset requires --authorize');
@@ -49,7 +50,7 @@ function parseIssue(args, batch = false) {
   validateApprovals(approvedSensitivePaths);
   const seen = new Set();
   for (const token of tokens) {
-    if (token.kind !== 'option' || ['check','draft','check-for','skip-check','approve-sensitive-path'].includes(token.name)) continue;
+    if (token.kind !== 'option' || ['check','draft','check-for','skip-check','skip-check-if-any','approve-sensitive-path'].includes(token.name)) continue;
     if (seen.has(token.name) || token.value === '') throw Error('Duplicate or empty option --' + token.name);
     seen.add(token.name);
   }
@@ -60,7 +61,7 @@ function parseIssue(args, batch = false) {
     if (!issue || drafts.has(+issue)) throw Error('Use --draft ISSUE=PULL_REQUEST once for each issue, for example --draft 35=80');
     drafts.set(+issue, +pull);
   }
-  const single = issueChecks(v['check-for'], v['skip-check']);
+  const single = issueChecks(v['check-for'], v['skip-check']), corrected = issueChecks([], v['skip-check-if-any']);
   const rounds = v['max-rounds'];
   if (rounds !== undefined && (!/^\d+$/.test(rounds) || +rounds < 1 || +rounds > 25))
     throw Error('--max-rounds must be an integer from 1 through 25');
@@ -116,7 +117,7 @@ function parseIssue(args, batch = false) {
   // The dispatching session maps only explicit owner modifiers to this object.
   const owner = v.owner ? JSON.parse(v.owner) : {};
   return {approvedSensitivePaths, issue: +match[2], repo: v.repo || match[1], project: path.resolve(v.project || '.'),
-    restart: !!v.restart, ...(v['continue-drafts'] && {continueDrafts:true}), ...(drafts.has(+match[2]) && {draft:drafts.get(+match[2])}), ...(mine?.skip.length && {skipChecks:mine.skip}), background: !!v.background, parentTarget: v['parent-target'], parentCurrent: !!v['parent-current'], flags, owner};
+    restart: !!v.restart, ...(v['continue-drafts'] && {continueDrafts:true}), ...(drafts.has(+match[2]) && {draft:drafts.get(+match[2])}), ...(mine?.skip.length && {skipChecks:mine.skip}), ...(corrected.has(+match[2]) && {maybeSkip:corrected.get(+match[2]).skip}), background: !!v.background, parentTarget: v['parent-target'], parentCurrent: !!v['parent-current'], flags, owner};
 }
 
 function run(cwd, argv, input = '') {
@@ -541,7 +542,8 @@ async function discoverIssue(args, batch = false, inherited, previous, cache) {
         throw Error('Invalid restart options');
       invocation[key] = {...original[key], ...invocation[key]};
     }
-    if (!parseIssue(args).flags.checks && original.skipChecks) invocation.skipChecks ??= original.skipChecks;
+    // New checks of the owner replace everything that was said about them before.
+    if (!parseIssue(args).flags.checks) for (const key of ['skipChecks','maybeSkip']) if (original[key]) invocation[key] ??= original[key];
   }
   const {issue, repo, owner, flags} = invocation;
   const project = invocation.project = repositoryRoot(invocation.project);
@@ -613,7 +615,7 @@ async function discoverIssue(args, batch = false, inherited, previous, cache) {
   const inputs = {repository, issue, baseBranch, base, title: item.title,
     platform: process.env.CX_AGENT || 'codex', offline, docs: files.includes(docs), requiredChecks,
     discovery, unavailableRules:github.unavailableRules, host, project:settings,
-    processNotes: issueNotes(context.body), flags, owner, skipChecks:invocation.skipChecks,
+    processNotes: issueNotes(context.body), flags, owner, skipChecks:invocation.skipChecks, maybeSkip:invocation.maybeSkip,
     inferChecks:required => localChecks(workflows.flatMap(file => ciCommands(read(file), required)))};
   let plan;
   try { plan = resolvePreset(inputs); }
@@ -848,7 +850,11 @@ function dispatchPlan(items, ignoreOverlap = false, exclusive = [], existing = [
     const text = (context.title + '\n' + context.body).toLowerCase();
     const {own:deps, others:elsewhere} = dependenciesOf(context, repository);
     // The work that a check needs is in this queue: an ordinary dependency. Otherwise the issue waits for its merge.
-    for (const {issue:other} of context.commits || []) if (issues.has(other) && !deps.includes(other)) deps.push(other);
+    const forChecks = {};
+    for (const {issue:other, check} of context.commits || []) if (issues.has(other) && (forChecks[other] || !deps.includes(other))) {
+      if (!deps.includes(other)) deps.push(other);
+      (forChecks[other] ||= []).push(check);
+    }
     const commits = (context.commits || []).filter(item => !issues.has(item.issue));
     const paths = new Set((context.changes || []).map(file => file.toLowerCase()));  // What a draft has changed already
     for (const token of changeText(text).match(/[\w.-]+(?:\/[\w.-]+)*/g) || []) {
@@ -858,7 +864,7 @@ function dispatchPlan(items, ignoreOverlap = false, exclusive = [], existing = [
     }
     files.set(issue, paths);
     const missing = deps.filter(n => !issues.has(n)).slice(0,50);
-    return {issue, dependencies: deps.filter(n => issues.has(n)), ...(missing.length && {missing}), ...(elsewhere.length && {elsewhere}), ...(commits.length && {commits}), ...(plan.continues && {continues:plan.continues.pr}), stopAt: plan.stopAt,
+    return {issue, dependencies: deps.filter(n => issues.has(n)), ...(missing.length && {missing}), ...(elsewhere.length && {elsewhere}), ...(commits.length && {commits}), ...(Object.keys(forChecks).length && {checkDependencies:forChecks}), ...(plan.continues && {continues:plan.continues.pr}), stopAt: plan.stopAt,
       workflowId: null, outcome: 'pending'};
   });
   const ended = row => !['pending','running','needs-recovery','interrupted','announcing'].includes(row.outcome);

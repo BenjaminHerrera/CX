@@ -501,19 +501,45 @@ async function main() {
     const ask = async (...checks) => { const reply = randomUUID(); fs.writeFileSync(path.join(dir, `add-${randomUUID()}.json`), JSON.stringify({checks, reply})); await source(true); return JSON.parse(fs.readFileSync(path.join(dir, `reply-${reply}.json`))); };
     assert.deepEqual(await ask('--skip-check=1=needs', '--check-for=1:unit=a=b'), {1:{ok:true, when:'at its start'}});
     const of = issue => real.parse([String(issue), ...batch.shared]);
-    assert.deepEqual([of(1).skipChecks, of(1).flags.checks.map(check => check.name + ':' + check.argv[2])], [['needs'], ['needs:x','unit:a=b']]);
-    assert.deepEqual([of(2).skipChecks, of(2).flags.checks.length, of(3).flags.checks.at(-1).argv[2]], [undefined, 2, 'z']);  // The others keep theirs.
+    assert.deepEqual([of(1).maybeSkip, of(1).flags.checks.map(check => check.name + ':' + check.argv[2])], [['needs'], ['needs:x','unit:a=b']]);
+    assert.deepEqual([of(2).maybeSkip, of(2).flags.checks.length, of(3).flags.checks.at(-1).argv[2]], [undefined, 2, 'z']);  // The others keep theirs.
     await ask('--check-for=1:needs=c');  // The last word counts.
-    assert.deepEqual([of(1).skipChecks, of(1).flags.checks.map(check => check.name + ':' + check.argv[2])], [undefined, ['unit:a=b','needs:c']]);
+    assert.deepEqual([of(1).maybeSkip, of(1).flags.checks.map(check => check.name + ':' + check.argv[2])], [undefined, ['unit:a=b','needs:c']]);
     // A start that failed because of the check is tried again, and an issue that was refused joins.
     Object.assign(batch.plan.find(row => row.issue === 2), {outcome:'failed', error:'#2 and #3 wait for each other'});
     batch.refused = {9:{reason:'x', at:Date.now()}, 8:{reason:'y', at:Date.now()}};
     await ask('--skip-check=2=needs', '--skip-check=9=needs');
     assert.deepEqual([batch.plan.find(row => row.issue === 2).outcome, Object.keys(batch.refused)], ['pending', ['8']]);
     // One that waits for a commit no longer waits for it.
-    Object.assign(batch.plan.find(row => row.issue === 3), {commits:[{sha:'a'.repeat(40), check:'needs', pull:80, base:'main'}, {sha:'b'.repeat(40), check:'other', pull:81, base:'main'}]});
+    Object.assign(batch.plan.find(row => row.issue === 3), {outside:[{name:'#35'}], commits:[{sha:'a'.repeat(40), check:'needs', pull:80, base:'main'}, {sha:'b'.repeat(40), check:'other', pull:81, base:'main'}]});
     await ask('--skip-check=3=needs');
-    assert.deepEqual(batch.plan.find(row => row.issue === 3).commits.map(item => item.check), ['other']);
+    const third = batch.plan.find(row => row.issue === 3);
+    assert.deepEqual([third.commits.map(item => item.check), third.outside], [['other'], undefined]);  // CX looks again.
+    await ask('--check-for=3:other=true');
+    batch.supervised = true;
+    assert.deepEqual([third.commits, waitsOutside(batch)(third)], [[], false]);  // Nothing holds it up any more.
+    delete batch.supervised;
+    // Work in the same queue that only this check needs is no dependency any more. One that the issue names stays.
+    Object.assign(third, {dependencies:[1,2], checkDependencies:{1:['needs','unit'], 2:['needs']}, outcome:'skipped', unmerged:[1,2]});
+    batch.shared.push('--check-for=3:needs=x');
+    await ask('--skip-check=3=needs');
+    assert.deepEqual([third.dependencies, third.checkDependencies, third.unmerged, third.outcome], [[1], {1:['unit']}, [1], 'skipped']);
+    await ask('--check-for=3:unit=z');
+    assert.deepEqual([third.dependencies, third.unmerged, third.outcome], [[], undefined, 'pending']);
+    // A check that only an earlier correction had set can be left out as well, and a wrong name is noticed.
+    const {resolvePreset} = require('../container/cx-workflow-preset.cjs');
+    await ask('--check-for=1:own=x');
+    await ask('--skip-check=1=own');
+    const input = {repository:'o/r', issue:1, title:'T', baseBranch:'main', base:'a'.repeat(40), platform:'codex'};
+    assert.deepEqual(resolvePreset({...input, flags:of(1).flags, maybeSkip:of(1).maybeSkip}).checks.map(check => check.name), ['unit','needs','diff']);
+    assert.match((await ask('--skip-check=2=nedes'))[2].error, /^This queue has no check with the name nedes\. It has: needs, unit/);
+    assert.match((await ask('--skip-check=2=diff'))[2].error, /CX always runs the check diff/);
+    // While an issue starts, it has read its checks already. The correction follows afterwards.
+    const second = batch.plan.find(row => row.issue === 2);
+    second.starting = true;
+    await ask('--skip-check=2=unit');
+    assert.deepEqual(second.lateChecks, [{set:[], skip:['unit']}]);
+    delete second.starting;
     // Nothing else can get in this way.
     const before = JSON.stringify(batch.shared);
     for (const option of ['--check=x=y', '--check-for=x', '--owner={}', '--skip-check=1=']) assert.ok((await ask(option)).error, option);

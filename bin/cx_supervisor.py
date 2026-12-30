@@ -1194,8 +1194,10 @@ def limit_groups(store):
 def sharing(store, record):
     """All active queues that have one limit together with this one, or would have it."""
     groups, key = limit_groups(store), (record['project'], home(record))
-    whole = groups.get(key[:1], [])
-    return whole if record.get('share') == 'project' or any(home(other) == key[1] for other in whole) else groups.get(key, [])
+    whole, own = groups.get(key[:1], []), groups.get(key, [])
+    if record.get('share') == 'project':
+        return [*whole, *own]  # Those of its repository come along.
+    return whole if any(home(other) == key[1] for other in whole) else own
 
 
 def share_places(store, cx, now=None):
@@ -1234,10 +1236,15 @@ def share_places(store, cx, now=None):
                     known = (record.get('known') or {}).get('places')
                     given = max(given, most if known is None and record.get('known') else known or 0)
                 has = busy + max(0, given - len(running))
-            uses.append((record, len(running), busy, wanted, has))
-        taken = sum(has for *_, has in uses)
-        for record, running, busy, wanted, has in uses:
+            # An older workflow cannot pause, so it keeps a place of its queue until it has ended. What works already goes on.
+            older = sum(bool(entry.get('older')) and entry.get('state') in ('working', 'checking', 'waiting') for entry in entries)
+            going = sum(not entry.get('own') and entry.get('state') in ('working', 'checking', 'waiting') for entry in entries)
+            uses.append((record, len(running), busy, wanted, has, older, going))
+        taken = sum(use[4] for use in uses)
+        for record, running, busy, wanted, has, older, going in uses:
             gets = min(wanted, limit - (taken - has))
+            if older:
+                gets = min(gets, max(going, gets - older))
             taken += max(0, gets - has)
             give(store, cx, record, max(0, gets) if record['kind'] == 'workflows' else running + max(0, gets - busy), now)
 
@@ -1428,7 +1435,7 @@ def supervise(store, data_home, cx, arguments, policy=None, settings=None, linke
                         print(f'CX could not continue the workflow {entry["workflow"]}, which waited for its turn. Run: cx workflows resume {entry["workflow"]}')
             elif record['kind'] == 'batch':
                 change_limit(store, cx, record, args)
-                print(add_issues(store, cx, record, args.add, drafts(args)))
+                print(add_issues(store, cx, record, args.add, drafts(args), check_options(args)))
             store.write(f'{identity}.json', record)
         if args.add and record['kind'] != 'batch':
             return add_after(store, data_home, cx, record, args, extra)
@@ -1684,14 +1691,19 @@ def set_limit(store, cx, record, limit):
 
 
 def agree(store, cx, identity):
-    """Queues that share one limit have one number. The last change counts. No other lock may be held here."""
+    """Queues that share one limit have one number. The last change counts. No other lock may be held here.
+
+    Those of a repository keep the larger limit, also after the queue that brought it has ended.
+    """
     record = store.read(f'{identity}.json')
     if not record.get('share'):
         return
     for other in sharing(store, record):
-        if other['id'] != identity and other.get('max') != record['max']:
+        if other['id'] != identity and (other.get('max') != record['max'] or record['share'] == 'project' != other['share']):
             with store.editing(other['id'], 'cx: the supervisor is just looking at this queue. Waiting for it ...'):
                 other = store.read(f'{other["id"]}.json')
+                if record['share'] == 'project':
+                    other['share'] = 'project'
                 set_limit(store, cx, other, record['max'])
                 store.write(f'{other["id"]}.json', other)
 
@@ -1703,13 +1715,14 @@ def add_after(store, data_home, cx, record, args, extra):
         with store.editing(known['id'], 'cx: the supervisor is just looking at this queue. Waiting for it ...'):
             known = store.read(f'{known["id"]}.json')
             change_limit(store, cx, known, args)
-            print(add_issues(store, cx, known, args.add, drafts(args)))
+            print(add_issues(store, cx, known, args.add, drafts(args), check_options(args)))
             store.write(f'{known["id"]}.json', known)
         agree(store, cx, known['id'])
         ensure(data_home, cx)
         return 0
     numbers = issue_numbers(args.add)
-    shared = [other['max'] for other in sharing(store, record) if other.get('max')]
+    share = 'project' if args.across_repositories or record.get('share') == 'project' else True
+    shared = [other['max'] for other in sharing(store, dict(record, share=share)) if other.get('max')]
     limit = args.max_active or (min(shared) if shared else record.get('max') or known_limit(cx, record))
     repository = home(record) if home(record) != record['project'] or not args.repository else os.path.realpath(os.path.join(record['project'], args.repository))
     before = {name: record.get(name) for name in ('share', 'max', 'repository')}
@@ -1720,8 +1733,8 @@ def add_after(store, data_home, cx, record, args, extra):
             saved.update(values)
             store.event(saved, 'limit', max=saved.get('max'), shared=bool(saved.get('share')))
             store.write(f'{record["id"]}.json', saved)
-    note(share=record.get('share') or True, max=limit, repository=repository)
-    given = [*map(str, numbers), '--project', record['project'], '--repository', repository, '--max-active', str(limit), '--share-limit', *(['--across-repositories'] if record.get('share') == 'project' else []), '--authorize']
+    note(share=share, max=limit, repository=repository)
+    given = [*map(str, numbers), '--project', record['project'], '--repository', repository, '--max-active', str(limit), '--share-limit', *(['--across-repositories'] if share == 'project' else []), '--authorize']
     for name in ('cli', 'account', 'session'):
         given += ['--' + name, record[name]] if record.get(name) else []
     try:
@@ -1787,7 +1800,7 @@ def drafts(args):
     return ['--continue-drafts'] * args.continue_drafts + ['--draft=' + pair for pair in pairs]
 
 
-def add_issues(store, cx, record, value, drafts=()):
+def add_issues(store, cx, record, value, drafts=(), checks=()):
     """Hand new issues to the batch. A running one takes them within seconds, and an ended one is started for them."""
     issues = issue_numbers(value)
     run = runner(cx, record.get('settings'))
@@ -1803,7 +1816,7 @@ def add_issues(store, cx, record, value, drafts=()):
     had = ', '.join(f'#{number}' for number in issues if number in known)
     if not fresh:
         raise Problem(f'The queue has {had} already')
-    request(run, record, dict(issues=fresh, **(dict(drafts=list(drafts)) if drafts else {})))
+    request(run, record, dict(issues=fresh, **(dict(drafts=list(drafts)) if drafts else {}), **(dict(checks=list(checks)) if checks else {})))
     store.event(record, 'added', by='owner', issues=fresh)
     record.update(active=True)
     record.setdefault('clocks', {})['next'] = 0

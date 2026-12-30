@@ -1688,6 +1688,9 @@ class Records(Case):
         self.assertEqual([together(record(1)), together(record(3)), together(record(5))], [['1', '2', '3'], ['1', '2', '3'], ['5']])
         # A new queue sees with whom it would share.
         self.assertEqual([together(dict(project='/p', repository='/p/new', share=share)) for share in (True, 'project')], [[], ['1', '2', '3']])
+        put(6, '/p/lib', True)  # It would come along with a queue of its repository that brings the larger limit.
+        self.assertEqual([together(dict(project='/p', repository='/p/lib', share=share)) for share in (True, 'project')], [['6'], ['1', '2', '3', '6']])
+        put(6, '/p/lib', True, active=False)
         put(1, '/p/web', True, active=False)
         self.assertEqual(groups(), [['2', '3'], ['5']])
 
@@ -1712,6 +1715,28 @@ class Records(Case):
             put(1, kind='batch', repository='/p/web', items={'1': dict(state='done')}, places=0, known=dict(places=0))
             supervisor.share_places(self.store, 'cx', 400)
             self.assertEqual(places(), [0, 0, 1])  # After each merge the next repository, without a word of the owner
+
+    def test_the_larger_limit_stays(self):
+        names = [f'{number}1111111-1111-4111-8111-111111111111' for number in (1, 2, 3)]
+        put = lambda index, repository, share, **more: self.store.write(f'{names[index]}.json', dict(dict(id=names[index], project='/p', repository=repository, share=share, max=1, active=True, kind='batch', created=index, settings={}, items={}), **more))
+        put(0, '/p/web', True); put(1, '/p/web', 'project', max=2); put(2, '/p/api', 'project', max=2)
+        with mock.patch.object(supervisor, 'request'), mock.patch.object(supervisor, 'runner'):
+            supervisor.agree(self.store, 'cx', names[1])
+        read = lambda index: self.store.read(f'{names[index]}.json')
+        self.assertEqual([(read(index)['share'], read(index)['max']) for index in range(3)], [('project', 2)] * 3)
+        put(1, '/p/web', 'project', active=False)  # The queue that brought it ends.
+        self.assertEqual([len(members) for members in supervisor.limit_groups(self.store).values()], [2])
+
+    def test_an_older_workflow_keeps_a_place(self):
+        name = '11111111-1111-4111-8111-111111111111'
+        old, working = dict(state='working', own=True, older=True), dict(state='working')
+
+        def places(*entries, limit=1):
+            self.store.write(f'{name}.json', dict(id=name, project='/p', repository='/p', kind='workflows', active=True, max=limit, created=1, settings={}, workflows=[1] * len(entries), items={str(index): entry for index, entry in enumerate(entries)}))
+            supervisor.share_places(self.store, 'cx', 100)
+            return self.store.read(f'{name}.json')['places']
+        waits = dict(state='pending')
+        self.assertEqual([places(working, old, waits), places(dict(state='done'), old, waits), places(dict(state='done'), dict(old, state='done'), waits), places(old, waits, waits, limit=2)], [1, 0, 1, 1])
 
     def test_places_are_not_shared_without_the_wish(self):
         base = dict(project='/p', repository='/p/a', active=True, settings={}, items={'1': dict(state='pending', ready=True)}, workflows=[], policy={}, incidents=[])
@@ -1790,6 +1815,13 @@ class Records(Case):
             self.assertEqual(asked, [])
         with self.assertRaisesRegex(supervisor.Problem, 'together with --share-limit'):
             cx('--across-repositories')
+        # Together with new issues. Nothing that was said is dropped.
+        with mock.patch.object(supervisor, 'request') as request:
+            given = run
+            run = lambda *arguments, **options: (0, json.dumps(dict(alive=True, saved='running', issues=[])), '') if '--batch' in arguments else given(*arguments, **options)
+            cx('--add', '82', '--check-for', '82:unit=x', '--skip-check', '82=slow')
+            self.assertEqual(request.call_args.args[2], dict(issues=[82], checks=['--check-for=82:unit=x', '--skip-check=82=slow']))
+            run = given
         self.store.write(f'{BATCH}.json', dict(self.store.read(f'{BATCH}.json'), kind='workflows', workflows=['x']))
         with self.assertRaisesRegex(supervisor.Problem, 'single workflows only. Correct the checks in the brief'):
             cx('--skip-check', '81=needs')

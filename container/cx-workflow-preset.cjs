@@ -55,7 +55,7 @@ const BUILT_IN = ['offline', 'docs', 'diff'];
 // belong in processNotes, never linked material or comment suggestions.
 function resolvePreset({repository, issue, title, base, baseBranch, platform,
   offline = false, docs = false, ciChecks = [], requiredChecks = [], discovery, unavailableRules, inferChecks,
-  host = {}, project = {}, processNotes = {}, flags = {}, owner = {}, skipChecks = []}) {
+  host = {}, project = {}, processNotes = {}, flags = {}, owner = {}, skipChecks = [], maybeSkip = []}) {
   if (!validText(title) || !validText(repository) || !validText(baseBranch) ||
       !Number.isSafeInteger(issue) || issue < 1 || typeof base !== 'string' || !/^[a-f0-9]{40}$/.test(base))
     throw Error('Which issue, repository and resolved base should be used?');
@@ -119,6 +119,7 @@ function resolvePreset({repository, issue, title, base, baseBranch, platform,
   validateGitHub({actions, github});
   if (github.branch === baseBranch) throw Error('Issue branch must differ from the base branch');
   // What the owner leaves out for this issue only. The tests that CX adds by itself always run.
+  skipChecks = [...skipChecks, ...maybeSkip.filter(name => checks.has(name) && !skipChecks.includes(name))];
   for (const name of skipChecks) {
     if (BUILT_IN.includes(name)) throw Error('CX always runs the check ' + name + '. It cannot be left out');
     if (!checks.has(name)) throw Error('Issue #' + issue + ' has no check with the name ' + name + '. It has: ' + ([...checks.keys()].join(', ') || 'none'));

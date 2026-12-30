@@ -443,7 +443,14 @@ function planChecks(state, brief) {
 }
 
 // Other checks for one issue, as the owner wants it. Everything else in the brief stays.
-function correctedBrief(state, {set = [], skip = []}) {
+function correctedBrief(state, changes) {
+  // Several can wait for the end of a step. The last word about a check counts.
+  if (Array.isArray(changes)) {
+    let brief = null;
+    for (const change of changes) brief = correctedBrief({...state, brief:brief || state.brief}, change) || brief;
+    return brief;
+  }
+  const {set = [], skip = []} = changes;
   const checks = new Map((state.brief.checks || []).map(check => [check.name, check])), names = [...checks.keys()];
   for (const name of [...skip, ...set.map(check => check.name)]) if (BUILT_IN.includes(name)) throw Error('CX always runs the check ' + name + '. It cannot be changed');
   for (const name of skip) if (!checks.delete(name)) throw Error('It has no check with the name ' + name + '. It has: ' + names.join(', '));
@@ -464,6 +471,7 @@ function takeChecks(state) {
   catch (error) { journal(state, 'checks-refused', {reason:redact(error.message).slice(0,240)}); }
   fs.unlinkSync(file);
   if (!brief) return false;
+  if (state.github) delete state.github.mergeRequest;
   if (state.preset && !state.preset.posted) {
     planChecks(state, brief);
     state.brief = brief;
@@ -472,11 +480,18 @@ function takeChecks(state) {
     save(state);
   } else {
     reviseState(state, brief);
+    reviewAgain(state);
     delete state.batchRevisionPending;
     state.status = 'ready';
     save(state);
   }
   return true;
+}
+
+// The same commit is reviewed again because of other checks. That is no round without progress.
+function reviewAgain(state) {
+  const p = state.preset;
+  if (p?.review && p.review.round === p.rounds) p.cleanUpdates = (p.cleanUpdates || 0) + 1;
 }
 
 // The same for an issue that stands still. Afterwards it goes on, because its question was about something else then.
@@ -485,8 +500,10 @@ function correctChecks(id, change) {
   if (['completed','cancelled','failed'].includes(state.status)) throw Error('It has ended already');
   assertIdentity(state);
   if (liveConsumer(path.join(location(id),'consumer.lock'), state) || state.active || state.github?.intent) {
-    correctedBrief(state, change);  // A mistake is said at once.
-    atomic(checksFile(id), change);
+    const waiting = fs.existsSync(checksFile(id)) ? [JSON.parse(fs.readFileSync(checksFile(id),'utf8'))].flat() : [];
+    const all = [...waiting, change].flat();
+    if (!correctedBrief(state, all) && !waiting.length) return 'nothing to change';  // A mistake is said at once.
+    atomic(checksFile(id), all);
     return 'after its current step';
   }
   const lease = claimConsumer(id);
@@ -497,6 +514,8 @@ function correctChecks(id, change) {
     if (!brief) return 'nothing to change';
     if (state.preset && !state.preset.posted && !['blocked','paused'].includes(state.status)) state.status = 'paused';
     reviseState(state, brief);
+    reviewAgain(state);
+    save(state);
     if (state.batchId && state.status === 'paused') { state.batchContinue = randomUUID(); save(state); }
     return 'now';
   } finally { lease.release(); }
@@ -2557,7 +2576,7 @@ async function run(id, requestMerge, resumeClosure = false) {
           else if(decision.action==='approve'){
             drain();
             if(watchMessage)await checkWatcher(); // Nothing is written to GitHub after a reported error.
-            if(state.pending.length){state.status='ready';state.next='review';}
+            if(state.pending.length||fs.existsSync(checksFile(id))){state.status='ready';state.next='review';}
             else if(canReviewOnly(state,head) && !reviewOnly){
               state.reviewOnlyHead=head;state.status='ready';state.next='review';
             }
@@ -2722,7 +2741,7 @@ function mergeScheduler(batch, stopping) {
          prior.at === state.github.mergeRequest.at && other.issue < row.issue);
     });
     while (!stopping() && !signal?.aborted) {
-      if (fs.existsSync(path.join(location(state.id),'control.json'))) return false;
+      if (fs.existsSync(path.join(location(state.id),'control.json')) || fs.existsSync(checksFile(state.id))) return false;
       const result = earlier() ? null : await withMergeLease(batch.github.repository, state.id, merge, batch);
       if (result !== null) return result;
       checkWait(state);
@@ -2961,9 +2980,15 @@ async function dispatchChild(batch, row, saveBatch, stopping, requestMerge, outa
         !fs.lstatSync(path.join(location(row.workflowId), 'state.json'), {throwIfNoEntry:false}))) {
       // Discovery runs again against the current default branch, using the
       // original absolute checkout even when resumed from another directory.
-      await main(['issue', String(row.issue), ...batch.shared], {batch, row, saveBatch});
+      row.starting = true;  // It reads its checks now. What the owner changes meanwhile follows afterwards.
+      try { await main(['issue', String(row.issue), ...batch.shared], {batch, row, saveBatch}); }
+      finally { delete row.starting; }
       outage?.started(row);
     }
+    for (const change of row.workflowId ? row.lateChecks || [] : []) {
+      try { correctChecks(row.workflowId, change); } catch { /* It started with this change already. */ }
+    }
+    delete row.lateChecks;
     if (stopping()) return;
     const state = read(row.workflowId);
     assertIdentity(state);
@@ -3014,7 +3039,10 @@ async function dispatchChild(batch, row, saveBatch, stopping, requestMerge, outa
       const change = JSON.parse(fs.readFileSync(checksFile(row.workflowId),'utf8'));
       fs.unlinkSync(checksFile(row.workflowId));
       correctChecks(row.workflowId, change);
-    } catch (error) { console.error('Issue #'+row.issue+' did not take other checks: '+redact(error.message)); }
+    } catch (error) {
+      if (['merged','completed'].includes(row.outcome)) row.reason = 'Other checks came too late. It ended with the ones that it had';
+      console.error('Issue #'+row.issue+' did not take other checks: '+redact(error.message));
+    }
   }
   // Persist before another child can settle in the same event-loop turn.
   saveBatch(batch);
@@ -3216,31 +3244,56 @@ function batchSource(batch, dir, {backend, saveBatch, note, wake, outage, stoppi
     note('issues-added', {issues:rows.map(row => row.issue)});
     return announce();
   };
+  // The checks that issues of this queue are known to have
+  const checkNames = () => new Set([...batch.shared.map(option => /^--check=([^=]+)=/.exec(option)?.[1]).filter(Boolean),
+    ...batch.plan.flatMap(row => { try { return row.workflowId ? read(row.workflowId).brief.checks.map(check => check.name) : []; } catch { return []; } })]);
   // The owner corrects the checks of single issues: for later starts, and for what has started already.
   const otherChecks = (options, reply) => {
-    const results = {};
+    const results = {}, own = /^--(check-for|skip-check|skip-check-if-any)=/;
     let again = 0;
     try {
       const split = name => options.filter(option => option.startsWith(name)).map(option => option.slice(name.length));
       if (options.some(option => !/^--(?:check-for|skip-check)=/.test(option)) || redact(JSON.stringify(options)) !== JSON.stringify(options)) throw Error('Unsupported or sensitive check');
-      const changes = preset.issueChecks(split('--check-for='), split('--skip-check='));
-      for (const [issue, change] of changes) {
+      for (const [issue, change] of preset.issueChecks(split('--check-for='), split('--skip-check='))) {
         const row = batch.plan.find(row => row.issue === issue), names = new Set([...change.skip, ...change.set.map(check => check.name)]);
+        // What an option says about this issue
+        const says = option => { const [, kind] = own.exec(option) || [], value = kind && option.slice(kind.length + 3);
+          return kind ? [...preset.issueChecks(kind === 'check-for' ? [value] : [], kind === 'check-for' ? [] : [value])].filter(([number]) => number === issue).flatMap(([, {set, skip}]) => [...skip, ...set.map(check => check.name)]) : []; };
         try {
-          results[issue] = {ok:true, when:row?.workflowId ? correctChecks(row.workflowId, change) : 'at its start'};
+          const builtin = [...names].find(name => BUILT_IN.includes(name));
+          if (builtin) throw Error('CX always runs the check ' + builtin + '. It cannot be changed');
+          if (row?.workflowId) results[issue] = {ok:true, when:correctChecks(row.workflowId, change)};
+          else {
+            // Nothing has started that could say which checks there are. A wrong name is found if others tell.
+            const known = checkNames(), extra = batch.shared.flatMap(says), wrong = known.size && change.skip.find(name => !known.has(name) && !extra.includes(name));
+            if (wrong) throw Error('This queue has no check with the name ' + wrong + '. It has: ' + [...known, ...extra].join(', '));
+            if (row?.starting) (row.lateChecks ||= []).push(change);
+            results[issue] = {ok:true, when:'at its start'};
+          }
         } catch (error) {
           results[issue] = {ok:false, error:redact(error.message).slice(0,400)};
           continue;
         }
-        // The last word about a check counts, also for a later new start of this issue.
-        const older = option => [...preset.issueChecks(option.startsWith('--check-for=') ? [option.slice(12)] : [], option.startsWith('--skip-check=') ? [option.slice(13)] : [])]
-          .some(([number, {set, skip}]) => number === issue && [...skip, ...set.map(check => check.name)].some(name => names.has(name)));
-        batch.shared = [...batch.shared.filter(option => !/^--(?:check-for|skip-check)=/.test(option) || !older(option)),
-          ...options.filter(option => option.startsWith('--check-for=') || option.startsWith('--skip-check=')).filter(option => older(option))];
+        // The last word about a check counts, also for a later new start of this issue. By then, a check that is
+        // left out may not even exist any more, for example because only an earlier --check-for had set it.
+        batch.shared = [...batch.shared.filter(option => !says(option).some(name => names.has(name))),
+          ...options.filter(option => says(option).length).map(option => option.replace(/^--skip-check=/, '--skip-check-if-any='))];
         delete batch.refused?.[issue];
         looked.delete(issue);
-        if (row && failedStart(row)) { retry(row); again++; }
-        if (row && !row.workflowId) for (const item of row.commits || []) if (names.has(item.check)) row.commits = row.commits.filter(other => other !== item);
+        if (row && !row.workflowId) {
+          // It waited for work that only this check needs.
+          const commits = (row.commits || []).filter(item => !names.has(item.check));
+          if (row.commits?.length !== commits.length) { row.commits = commits; delete row.outside; }
+          for (const [number, checks] of Object.entries(row.checkDependencies || {})) {
+            const left = checks.filter(name => !names.has(name));
+            if (left.length) { row.checkDependencies[number] = left; continue; }
+            delete row.checkDependencies[number];
+            row.dependencies = row.dependencies.filter(other => other !== +number);
+            if (row.unmerged) row.unmerged = row.unmerged.filter(other => other !== +number);
+          }
+          if (row.outcome === 'skipped' && row.unmerged && !row.unmerged.length) { delete row.unmerged; delete row.finished; row.outcome = 'pending'; again++; }
+          if (failedStart(row)) { retry(row); again++; }
+        }
         note('checks-changed', {issue, checks:[...names], when:results[issue].when});
       }
       next = 0;
