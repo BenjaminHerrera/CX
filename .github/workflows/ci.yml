@@ -17,7 +17,7 @@ jobs:
   offline:
     name: Offline checks
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
@@ -40,8 +40,11 @@ jobs:
       - name: Account Isolation and CLI Adapter Checks
         run: bash scripts/offline-checks.sh accounts
       - name: Workflow Runtime Checks
-        timeout-minutes: 3
+        timeout-minutes: 5
         run: bash scripts/offline-checks.sh workflow
+      - name: Unattended Queue Checks
+        timeout-minutes: 8
+        run: bash scripts/offline-checks.sh queue
       - name: Native Dispatch Authority
         timeout-minutes: 3
         run: bash scripts/offline-checks.sh native-dispatch

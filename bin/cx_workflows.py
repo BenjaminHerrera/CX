@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import os
+from contextlib import suppress
 from pathlib import Path
 import re
 import shutil
@@ -12,6 +13,7 @@ import stat
 import subprocess
 import time
 
+NO_ANSWER = 'No answer in time'  # Begins the message of a command that can still take effect
 UUID = re.compile(r'^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$')
 NATIVE_ID = re.compile(r'^[A-Za-z0-9_-]{1,128}$')
 
@@ -390,8 +392,8 @@ def unrelated_start(history, agent, ids, marker, environment):
 def start_seconds(state):
     """Longest time in which an interrupted start could create a conversation."""
     limit = (state['brief'].get('limits') or {}).get('actionSeconds')
-    # 900 seconds is the longest default. The rest covers launch and termination.
-    return max(limit if type(limit) is int and limit <= 3600 else 0, 900)+300
+    # A worker has 3600 seconds by default. The rest covers launch and termination, and changes of the limit in between.
+    return max(limit if type(limit) is int and 0 < limit <= 3600 else 3600, 900)+300
 
 
 def start_end(marker, environment):
@@ -685,7 +687,12 @@ def display_text(value, limit=100):
 # These need more than words: an approval, a limit or a look at GitHub.
 NEEDS_BRIEF = re.compile('Approve sensitive paths |Correction round limit reached|PR merge conflict[.] Correction round|'
                          'Three consecutive failures of |PR catch-up limit reached|GitHub still reports behind|'
-                         'Authorize push in the brief|The base branch moved[.] Authorize push|Merge confirmed')
+                         'Authorize push in the brief|The base branch moved[.] Authorize push|Merge confirmed|'
+                         'The local check "[^"]*" (?:cannot start|did not finish)')
+
+
+# The owner has to do something on GitHub first. An answer then lets the workflow go on, but no assistant can give it.
+OWNER_ACTS = re.compile('was closed on GitHub without a merge|was merged on GitHub without the last work of CX|closes another issue on GitHub|has a merge queue, which CX does not use')
 
 
 def open_question(state):
@@ -707,9 +714,14 @@ def open_question(state):
     words = plain_words(words) or 'How should CX proceed?'
     github = state.get('github') or {}
     # Without an unfinished step, an answer is a decision in the brief.
-    settled = not (state.get('active') or github.get('intent') or github.get('merge'))
+    # The same applies to the question whether an issue is complete, which can still be open after the merge.
+    settled = not (state.get('active') or github.get('intent') or github.get('merge') and not (github.get('completion') or {}).get('asked'))
     question = dict(id=str(number) if number else 'x' + hashlib.sha256(json.dumps([state['revision'], words]).encode()).hexdigest()[:12],
                     revision=state['revision'], text=words, answerable=settled and not NEEDS_BRIEF.search(words))
+    if question['answerable'] and OWNER_ACTS.search(words):
+        question['ownerActs'] = True
+    if re.search(r'it is not confirmed that issue #\d+ is complete', words):
+        question['proof'] = True
     # Only the check of CX saves files with a question. The words alone can come from an assistant.
     files = known.get('files') if settled and isinstance(known, dict) else None
     if isinstance(files, list) and 0 < len(files) <= 200 and all(isinstance(name, str) and name for name in files):
@@ -739,6 +751,32 @@ def save_folders(home, identity, folders):
     fd = os.open(directory/identity, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, 'w') as file:
         file.write(folders + '\n')
+
+
+def save_login(home, identity, file):
+    """The token file of a batch, for every later start. Only its path is saved, and the last one that somebody gave counts."""
+    if not file:
+        return
+    directory = Path(home)/'workflow-logins'
+    directory.mkdir(mode=0o700, exist_ok=True)
+    fd = os.open(directory/identity, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'w') as target:
+        target.write(os.path.realpath(file) + '\n')
+
+
+def saved_login(home, identity):
+    """The token file that a batch was started with, or None. One that was handed over before CX 2.7.4 has it in its record."""
+    if not re.fullmatch(r'[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}', identity or ''):
+        return None
+    with suppress(OSError, ValueError, AttributeError):
+        file = (Path(home)/'workflow-logins'/identity).read_text().strip()
+        if os.path.isfile(file):
+            return file
+    with suppress(OSError, ValueError, AttributeError):
+        file = (json.loads((Path(home)/'supervisor'/f'{identity}.json').read_text()).get('settings') or {}).get('CX_GH_TOKEN_FILE')
+        if file and os.path.isfile(file):
+            return file
+    return None
 
 
 def own_scope():
@@ -773,7 +811,7 @@ def work_mark(state):
     github, preset = state.get('github') or {}, state.get('preset') or {}
     parts = [state.get('revision'), state.get('currentHead'), (state.get('accepted') or {}).get('head'),
              [[row.get('name'), row.get('head'), row.get('code')] for row in state.get('checks') or []],
-             [[row.get('kind'), row.get('outcome')] for row in github.get('writes') or []], github.get('pr'), bool(github.get('merge')),
+             [[row.get('kind'), row.get('outcome')] for row in github.get('writes') or [] if row.get('outcome') == 'confirmed'], github.get('pr'), bool(github.get('merge')),
              preset.get('rounds'), preset.get('authored'), preset.get('posted'), state.get('questions')]
     return hashlib.sha256(json.dumps(parts, default=str).encode()).hexdigest()[:16]
 
@@ -816,8 +854,12 @@ def workflow_summary(state, project, snapshot=None):
     extra = {}
     if status == 'waiting' and state.get('waitReason'):
         extra['waitReason'] = display_text(state['waitReason'], 240)
+    stumbles = state.get('stumbles')
+    if isinstance(stumbles, dict) and stumbles.get('until') and status in ('ready', 'running'):
+        extra['waitReason'] = 'the next try of this step, because it failed: ' + display_text(stumbles.get('reason') or '', 200)
+        extra['stumbles'] = dict(count=stumbles['count'] if type(stumbles.get('count')) is int else 0, reason=display_text(stumbles.get('reason') or '', 400), until=display_text(stumbles['until'], 40))
     outage = state.get('outage')
-    if isinstance(outage, dict) and status in ('ready', 'running', 'waiting'):  # It repeats a request until GitHub answers.
+    if isinstance(outage, dict) and status in ('ready', 'running', 'waiting') and state.get('consumer'):  # It repeats a request until GitHub answers.
         extra['outage'] = dict(since=display_text(outage.get('since') or '', 40), error=display_text(outage.get('error') or '', 240))
         extra['waitReason'] = 'GitHub, which does not answer since ' + extra['outage']['since']
     totals = state.get('measurements')
@@ -842,6 +884,8 @@ def workflow_summary(state, project, snapshot=None):
         extra['question'] = question
     if state.get('runLimitPause') and (status == 'paused' or state.get('savedStatus') == 'paused'):
         extra['runLimit'] = True
+        if (brief.get('limits') or {}).get('runSeconds'):
+            extra['ownLimit'] = True
     if state.get('savedStatus'):
         extra['savedStatus'] = display_text(state['savedStatus'], 32)
     if state.get('error') and status in ('needs-recovery', 'interrupted', 'failed', 'paused'):

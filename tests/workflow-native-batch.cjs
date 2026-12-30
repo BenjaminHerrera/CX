@@ -217,8 +217,13 @@ function abandoned(f,window){
   const f=await recoverable();await children(f);f.interrupt();const live=await sleeper({CX_WORKFLOW_ID:f.state.id});
   let restore=emptyEnviron(live.identity.pid,2);
   try{await assert.rejects(f.recover('--abandon-native'),/remains alive|still live/);}finally{restore();}
+  // One whose environment never becomes readable counts if it is related to this workflow, and only then.
   restore=emptyEnviron(live.identity.pid,-1);
-  try{await assert.rejects(f.recover(),/environment stays unreadable/);}finally{restore();await live.stop();}
+  const file=path.join(process.env.CX_WORKFLOW_HOME,f.state.id,'state.json'),saved=fs.readFileSync(file,'utf8');
+  fs.writeFileSync(file,JSON.stringify({...JSON.parse(saved),watcher:live.identity.pid}));
+  try{await assert.rejects(f.recover(),/environment stays unreadable/);
+   fs.writeFileSync(file,saved);await assert.rejects(f.recover(),error=>!/environment stays unreadable/.test(error.message));
+  }finally{restore();await live.stop();}
   assert(!fs.existsSync(f.marker));assert.equal(f.events().length,0);await f.recover('--abandon-native');abandoned(f,'child-started');
  });
  await check('ordinary recovery re-reads Codex completion evidence and reaches review without abandonment',async()=>{

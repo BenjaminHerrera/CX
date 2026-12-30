@@ -79,8 +79,9 @@ function recoverable(){const runtime=require('../container/cx-workflow');process
         }};
       }});
     }
-    for(const status of ['interrupted','completed'])assert.equal((await preflight({id,status})).boundary,id);
-    for(const header of [null,{id:'bad',status:'interrupted'},{id,status:'failed'},{id,status:'inProgress'}])
+    // A turn that the provider refused has ended as well. Before CX 2.7.4, nothing could be dispatched after it.
+    for(const status of ['interrupted','completed','failed'])assert.equal((await preflight({id,status})).boundary,id);
+    for(const header of [null,{id:'bad',status:'interrupted'},{id,status:'inProgress'}])
       await assert.rejects(preflight(header),/boundary unavailable/);
     for(const header of [{...interrupted,id:randomUUID()},{id,status:'completed'}])
       await assert.rejects(preflight(interrupted,header),/activation unverified/);

@@ -120,6 +120,20 @@ function closureReview(state) {
       write.payload.head===review.head && review.head===g.merge.head && review.coordinator===state.coordinator && review.revision===state.revision &&
       state.pending.every(({event})=>event.event==='metadata' && matchesReview(state,review,event.data))) return review;
 }
+// CX closes the issue after the merge, so it needs a clear yes for the whole issue. The permission in the brief is no
+// such yes. Without it, nothing is merged. An older CX could merge first and then had no way to go on.
+const closesIssue=state=>!!state.brief.actions?.includes('close-issue');
+const lastMerge=state=>state.github?.writes?.findLast(row=>row.kind==='merge'&&row.outcome==='confirmed');
+function unconfirmedMerge(state) {
+  const g=state.github,write=lastMerge(state);
+  return closesIssue(state) && !state.cancelRequested && !g?.intent && fullSha(g?.merge?.commit) && !g.completion?.confirmed &&
+    !g.writes.some(row=>row.kind==='close-issue'&&row.outcome==='confirmed') && (g.merge.outside || !!write) && (write?.payload.review?.completeIssue!==true || !!g.completion);
+}
+function incomplete(state,summary) {
+  const g=state.github,text=String(summary||'No reason was given').replace(/\s+/g,' ').trim().slice(0,1500).replace(/[.?!]?$/,'.');
+  return g.merge ? 'Pull request #'+g.pr+' is merged, but it is not confirmed that issue #'+g.issue+' is complete. '+text+' Is the issue complete as it is, or what has to be checked before CX closes it?'
+    : 'The change passed the review, but it is not confirmed that issue #'+g.issue+' is complete, so CX has not merged it. '+text+' What is still needed, or is the issue complete as it is?';
+}
 function waitFor(state,reason) {
   state.status='waiting';
   state.waitReason=reason.slice(0,1000);
@@ -172,9 +186,10 @@ function temporary(error) {
 }
 const unanswered = message => Object.assign(new GitHubError(message), {temporary:true});
 function closingReferences(text){return /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+(?:[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)?#\d+|\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+https:\/\/github\.com\/[^\s]+\/issues\/\d+/i.test(text||'');}
-// Commits that were there before can close the issue of this workflow. CX closes it after the merge anyway.
+const plainReferences=text=>text.replace(/\b(close[sd]?|fix(?:e[sd])?|resolve[sd]?)(\s*:?\s+)(?=(?:[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)?#\d|https:\/\/github\.com\/[^\s]+\/issues\/\d)/gi,'$1$2issue ');
+// Commits can close the issue of this workflow. CX closes it after the merge anyway, and only merges if it is complete.
 function closesOthers(state,text){
-  if(!closingReferences(text)||!state.preset?.plan.continues||!state.brief.github.completeIssue)return closingReferences(text);
+  if(!closingReferences(text)||!closesIssue(state)||!state.github.issue)return closingReferences(text);
   const own=new RegExp('^(?:'+state.github.repository.replace(/[.]/g,'\\.')+')?#'+state.github.issue+'$','i');
   return [...text.matchAll(/\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+(\S*?(?:#|\/issues\/)\d+)/gi)].some(([,name])=>!own.test(name.replace(/^https:\/\/github\.com\//i,'').replace('/issues/','#')));
 }
@@ -198,6 +213,26 @@ function oversized(name) {
   const error = new GitHubError('GitHub '+name+' response is oversized (limit '+RESPONSE_LIMIT+' bytes)');
   error.code = 'ENOBUFS';
   return error;
+}
+// Reasons come from GitHub or from gh. They name no address of a network, and no token.
+const publicReason = text => String(text || '').replace(/\s+/g,' ').trim()
+  .replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^\s/]+@/gi,'$1[REDACTED]@')
+  .replace(/(?<![\w:])(?=[0-9a-f.:]*::|(?:[0-9a-f.]*:){3})[0-9a-f.:]+(?:%\w+)?|\b\d{1,3}(?:\.\d{1,3}){3}\b/gi,'[address]')
+  .replace(/\b(?:gh[pousr]_|github_pat_)\w+/g,'[REDACTED]').slice(0,200);
+const ghReason = text => publicReason(String(text || '').split('\n').find(line => line.trim()));
+// A container only gets a login with CX_GH_TOKEN_FILE. Without one, gh gives up with code 4. If GH_HOST is set or its
+// settings name the host, it asks without a login, and GitHub answers with a limit for the address, which is 0 for boards.
+const NO_LOGIN = 'GitHub CLI has no login in this container. It gets one from the file that CX_GH_TOKEN_FILE names';
+const hasLogin = (env = process.env, file = '/cx-github-token') => !!(env.GH_TOKEN || env.GITHUB_TOKEN) || require('node:fs').existsSync(file);
+const anonymous = message => /authenticated requests get a higher rate limit/i.test(message || '');
+function anonymousError(known = hasLogin()) {
+  return known ? unanswered('GitHub did not recognize the login of this container, although CX sent it') : new GitHubError(NO_LOGIN,401);
+}
+// When GitHub accepts requests again. It says so in seconds, or as the time at which the hour of the limit ends.
+function retryTime(headers, now = Date.now()) {
+  const after = /^retry-after:\s*(\d+)\s*$/im.exec(headers), reset = /^x-ratelimit-reset:\s*(\d+)\s*$/im.exec(headers);
+  const at = after ? now + after[1] * 1000 : reset && /^x-ratelimit-remaining:\s*0\s*$/im.test(headers) ? reset[1] * 1000 : 0;
+  return at > now ? Math.min(at,now + 3600000) + 1000 : undefined;
 }
 function parseResponse(out, name='API') {
   if (!Buffer.isBuffer(out)) out = Buffer.from(out);
@@ -224,7 +259,11 @@ function parseResponse(out, name='API') {
   catch { throw new GitHubError('Invalid GitHub JSON response'); }
   const result = {status, body};
   if (status === 429 || status === 403 && (/^(?:retry-after:|x-ratelimit-remaining:\s*0\s*$)/im.test(headers)
-      || /rate limit/i.test(body?.message))) result.rateLimited = true;
+      || /rate limit/i.test(body?.message))) {
+    result.rateLimited = true;
+    const at = retryTime(headers);
+    if (at) result.retryAt = at;
+  }
   return result;
 }
 function ghTransport(execute){
@@ -240,14 +279,20 @@ function ghTransport(execute){
     if(body!==undefined)args.push('--input','-');
     let response;
     try {
-      response=await execute(args,{timeoutMessage:'GitHub did not answer within 30 seconds',...options,githubRead:method==='GET',binary:true,timeout:30000,input:body===undefined?'':JSON.stringify(body)});
+      response=await execute(args,{timeoutMessage:'GitHub did not answer within 30 seconds',...options,githubRead:method==='GET',binary:true,keepErrors:true,timeout:30000,input:body===undefined?'':JSON.stringify(body)});
     } catch (error) {
       if (error.code === 'ENOBUFS') throw oversized(name);
       throw error;
     }
     // Waiting does not repair the token file. cx-gh ends with this code before it asks GitHub.
     if(response.code===78)throw new GitHubError('The GitHub token file is empty or cannot be read');
-    const result=parseResponse(response.out,name);
+    if(response.code===4 && !response.out.length)throw new GitHubError(NO_LOGIN,401);
+    let result;
+    try { result=parseResponse(response.out,name); }
+    catch (error) {
+      if (!error.temporary) throw error;
+      throw unanswered('GitHub did not answer the '+name+' request (gh exit code '+response.code+(ghReason(response.err) ? ', ' + ghReason(response.err) : '')+')');
+    }
     if(response.code!==0&&result.status<400)throw unanswered('GitHub command failed before a definitive response');
     return result;
   };
@@ -286,7 +331,7 @@ function rejection(method,url,{status,body}){
   const needs=[403,404].includes(status)&&permission?'; needs '+permission:'';
   return new GitHubError(message+needs+'; reconcile permissions, authentication or server state',status,body);
 }
-function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=value=>value,sanitizeFeedback=redact,request=ghTransport(execute),signal,shouldStop=()=>false,patience=0,onOutage=()=>{},now=Date.now,wait=ms=>new Promise(resolve=>setTimeout(resolve,ms))}){
+function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=value=>value,sanitizeFeedback=redact,safeOutput=redact,request=ghTransport(execute),signal,shouldStop=()=>false,patience=0,onOutage=()=>{},now=Date.now,wait=ms=>new Promise(resolve=>setTimeout(resolve,ms))}){
   let writingState;
   const grant = Symbol('batch merge grant');
   // A running issue repeats a read that fails for a moment. Otherwise it would stop and need a recovery.
@@ -295,13 +340,13 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     for (let tries=0,since=now();;tries++) {
       try {
         const found=await once(method,url,body,options);
-        if (tries && patience) onOutage(null);
+        if (patience) onOutage(null);  // Also the note of a request that another one has answered
         return found;
       } catch (error) {
         if (method!=='GET' || !temporary(error) || error.unreconciledGroup || now()-since>=patience) throw error;
         onOutage(error,since);
         // Look for a pause or a cancellation every second.
-        for (const next=now()+Math.min(2000*2**tries,60000); now()<next; await wait(1000))
+        for (const next=Math.max(now()+Math.min(2000*2**tries,60000),error.retryAt||0); now()<next; await wait(1000))
           if (signal?.aborted||shouldStop()) throw Error('Workflow stopped before GitHub request');
       }
     }
@@ -312,9 +357,12 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     const tracked=method!=='GET'?{workflowId:writingState.id,onSpawn:pid=>{writingState.github.intent.pid=pid;save(writingState);}}:{};
     const response=await request(method,url,body,{signal,...tracked,...options});
     if(!response||!Number.isInteger(response.status))throw unanswered('GitHub response unavailable');
+    // GitHub has refused it. For a write, that is a result. A read is repeated.
+    if (anonymous(response.body?.message)) throw method === 'GET' ? anonymousError() : Object.assign(anonymousError(),{status:response.status});
     if (response.rateLimited) {
       const error = new GitHubError('GitHub '+requestClass(method,url).name+' rate limited ('+response.status+')',response.status);
       error.rateLimited = true;
+      error.retryAt = response.retryAt;
       throw error;
     }
     if(response.status<200||response.status>=300)throw rejection(method,url,response);
@@ -526,9 +574,11 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     for(let delay=500;;delay=Math.min(8000,delay*2)){
       pr=await findPR(state);head=await remote(state);
       if(!pr)break;
-      if(closingReferences(pr.body)||closingReferences(pr.title))throw Error('PR contains automatic issue-closing references; remove them before CX merge');
+      if(closesOthers(state,(pr.title||'')+'\n'+(pr.body||'')))throw Error('PR contains automatic issue-closing references; remove them before CX merge');
       const matches=pr.head?.repo?.full_name===g.repository&&pr.head?.ref===g.branch&&pr.base?.ref===g.baseBranch;
       if(matches&&pr.head.sha===head)break;
+      // Many repositories delete the branch together with the merge. The pull request still names its last commit.
+      if(matches&&head===null&&pr.state==='closed'&&fullSha(pr.head.sha)){head=pr.head.sha;break;}
       const remaining=Date.parse(push?.confirmedAt)+60000-Date.now();
       if(!matches||push?.kind!=='push'||push.outcome!=='confirmed'||!push.payload.before||
          push.payload.before!==pr.head.sha||push.payload.head!==head||g.expectedRemote!==head||
@@ -566,7 +616,9 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
         if(fallback) return;
         if(kind==='draft-pr' && error.noCommits)
           throw new NoCommitsError('GitHub found no commits between the target and draft branches (422). Add an implementation commit before publishing again.');
-        throw Error('GitHub '+kind+' rejected ('+error.status+'); owner decision required');}
+        throw Object.assign(Error('GitHub '+kind+' rejected ('+error.status+'); owner decision required'),{retryAt:error.retryAt});}
+      // A push can take minutes. Only from now on can its result still arrive.
+      if(g.intent){g.intent.endedAt=new Date(now()).toISOString();save(state);}
       const detail = error instanceof GitHubError && error.code === 'ENOBUFS' ? error.message+'. ' : '';
       throw Error(detail+'GitHub '+kind+' outcome unknown; explicit reconciliation required, never replay');
     }finally{writingState=null;}
@@ -647,11 +699,11 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     // The latest check tail can change between confirmation and recovery.
     const reviewHash = digest(body);
     if (!state.preset?.posted || !g.pr || round !== state.preset.rounds ||
-        !body.startsWith('[CX reviewer] round ' + round + '\n') ||
-        Buffer.byteLength(body) > 16384 || redact(body) !== body || closingReferences(body))
-      throw Error('Invalid or unsafe public review');
-    body = publicReview(body,state.lastFailures);
-    if (Buffer.byteLength(body) > 16384) throw Error('Public review exceeds size limit');
+        !body.startsWith('[CX reviewer] round ' + round + '\n')) throw Error('Invalid public review');
+    // The words of a reviewer must never stop the workflow. Remove what could be a password, and what GitHub reads as an order.
+    body = plainReferences(safeOutput(publicReview(safeOutput(body),state.lastFailures)));
+    if (Buffer.byteLength(body) > 15000) body = Buffer.from(body).subarray(0,14900).toString().replace(/\ufffd$/,'') + '\n[Shortened. The whole review is in the workflow]';
+    if (closingReferences(body)) throw Error('Unsafe public review');
     const hash = digest(body);
     const prior = g.writes.find(w => w.kind === 'review-comment' && w.payload.round === round && w.outcome === 'confirmed');
     if (prior) {
@@ -715,7 +767,35 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     if(intent.kind==='push')g.expectedRemote=intent.payload.head;
     g.writes.push({...intent,outcome:'confirmed',confirmedAt:new Date().toISOString()});
     // A batch writes one comment for each of its up to 500 issues.
-    if(g.writes.length>(intent.kind==='dispatch-plan'?600:64))throw Error('Write audit capacity exhausted');g.intent=null;save(state);journal(state,'github-write-confirmed',{id:intent.id,kind:intent.kind});return true;
+    // Every round writes twice, and a batch writes one comment for each of its up to 500 issues.
+    if(g.writes.length>2000)throw Error('Write audit capacity exhausted');g.intent=null;save(state);journal(state,'github-write-confirmed',{id:intent.id,kind:intent.kind});return true;
+  }
+  // Nobody saw the answer to a write. If GitHub still shows the state from before it, minutes later, it never arrived.
+  // Then its result is known, and the workflow can go on. Anything else stays unresolved, and nothing is repeated.
+  async function neverArrived(state,{after=120000}={}) {
+    const g=state.github,intent=g?.intent;
+    if(!intent || intent.request || intent.commentId) return false;
+    // Without an end, CX itself was stopped during the write. A push takes 5 minutes at most.
+    const ended=intent.endedAt?Date.parse(intent.endedAt):Date.parse(intent.at)+(intent.kind==='push'?300000:0);
+    if(!(now()-ended>=after)) return false;
+    const {kind,payload}=intent;let absent=false;
+    if(kind==='push') absent=(await remote(state))===(payload.before??null);
+    else if(kind==='draft-pr') absent=!g.pr && await findPR(state)===null && (await remote(state))===payload.head;
+    else if(['ready','merge','remove-notice'].includes(kind)) {
+      const pr=await findPR(state);
+      absent=!!pr && pr.state==='open' && !pr.merged && pr.head?.sha===payload.head && (kind!=='ready' || pr.draft===true);
+    }
+    else if(kind==='close-issue') absent=(await api('GET',base(state)+'/issues/'+g.issue)).state==='open';
+    else if(['issue-brief','review-comment','dispatch-plan'].includes(kind) && payload.marker) {
+      const expected=commentMarker(state,kind,payload);
+      const comments=await list(base(state)+'/issues/'+(kind==='review-comment'?g.pr:payload.issue||g.issue)+'/comments');
+      absent=!comments.some(c=>String(c.body||'').includes(expected));
+    }
+    if(!absent || g.intent!==intent) return false;
+    g.writes.push({...intent,outcome:'rejected',status:'never arrived'});
+    g.intent=null;save(state);
+    journal(state,'github-write-absent',{id:intent.id,write:kind});
+    return true;
   }
   async function requireUnpublishedCommit(state,head) {
     if (state.preset) throw new NoCommitsError('Publication requires a commit beyond the accepted base. What should CX implement?');
@@ -733,7 +813,10 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     }
     throw new NoCommitsError('The live base branch already contains the reviewed HEAD.');
   }
-  async function publish(state,head){const g=state.github;const actual=await remote(state);if(actual!==g.expectedRemote)throw Error('Remote branch advanced outside this workflow; owner reconciliation required');
+  async function publish(state,head){const g=state.github;const actual=await remote(state);
+    // A push of CX that seemed to be lost has arrived after all.
+    if(actual&&actual!==g.expectedRemote&&g.writes.some(row=>row.kind==='push'&&row.status==='never arrived'&&row.payload.head===actual)){g.expectedRemote=actual;save(state);}
+    if(actual!==g.expectedRemote)throw Error('Remote branch advanced outside this workflow; owner reconciliation required');
     const createDraft = !g.pr && state.brief.actions.includes('draft-pr');
     if (actual !== head || createDraft) {
       if (head === state.base) await requireUnpublishedCommit(state,head);
@@ -787,6 +870,9 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
         state.accepted=null;state.status='ready';state.next='review';save(state);return false;
       }
     }
+    if(state.brief.actions.includes('merge') && closesIssue(state) && decision.completeIssue!==true){
+      state.accepted=null;state.status='blocked';state.error=incomplete(state,decision.summary);save(state);return false;
+    }
     g.review={head:decision.head,revision:state.revision,coordinator:state.coordinator,fingerprint:g.fingerprint,contentHash:digest([g.snapshot.title,g.snapshot.body]),checkGeneration:g.snapshot.checks.generation,feedbackGeneration:g.snapshot.feedbackGeneration,completeIssue:decision.completeIssue===true,at:new Date().toISOString()};state.accepted={...state.accepted,github:g.review};save(state);
     if(!state.brief.actions.includes('merge')){state.status='completed';save(state);return true;}
     if(g.snapshot.draft){
@@ -808,8 +894,18 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
       matchesReview(state,review,g.snapshot);
     if(unchanged) state.pending=state.pending.filter(({event})=>
       event.event!=='metadata' || !matchesReview(state,review,event.data));
+    const reviewable=!!state.preset && closesIssue(state) && !state.cancelRequested;
     if(!unchanged || state.pending.length) {
+      // New comments or checks: somebody looks at them before the issue is closed.
+      if(reviewable && !g.completion) {
+        g.completion={reason:'New comments, checks or a new brief arrived with the merge'};
+        state.accepted=null;state.status='ready';state.next='review';save(state);return false;
+      }
       state.status='blocked';state.error=mergeBlocked;save(state);return false;
+    }
+    if(reviewable && !review.completeIssue) {
+      g.completion ||= {reason:'The review before the merge did not confirm the whole issue'};
+      state.accepted=null;state.status='ready';state.next='review';save(state);return false;
     }
     g.review=review;
     state.accepted={head:review.head,revision:review.revision,coordinator:review.coordinator,github:review};
@@ -824,24 +920,74 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     await reconcile(state);
     await completeMerge(state,review);
   }
+  // A new review has looked at the merged pull request. The merge and its own review stay as they were.
+  async function confirmCompletion(state,decision) {
+    coordinator(state,'coordinator');
+    const g=state.github,head=git(state.worktree,['rev-parse','HEAD']);
+    if(!unconfirmedMerge(state) || decision.head!==head || decision.completeIssue!==true) throw Error('Missing confirmed merge review');
+    g.completion={...g.completion,confirmed:true,head,revision:state.revision,coordinator:state.coordinator,at:new Date().toISOString()};
+    delete g.completion.asked;
+    state.accepted={head,revision:state.revision,coordinator:state.coordinator,at:g.completion.at};
+    save(state);
+    await closeIssue(state,{head:g.merge.head,completeIssue:true});
+    delete state.error;
+    state.status='completed';save(state);
+  }
+  // Somebody has merged or closed the pull request on GitHub. Both are decisions of a person, so CX goes on from there.
+  function settledOutside(state) {
+    const g=state.github,seen=g?.snapshot;
+    if(!g?.pr || g.intent || g.merge || seen?.state!=='closed' || state.cancelRequested) return false;
+    if(seen.merged && (!fullSha(seen.mergeCommit) || !fullSha(seen.head))) return false;
+    state.pending=state.pending.filter(({event})=>event.event!=='metadata');
+    state.accepted=g.review=null;state.dispatch=null;state.next='review';
+    delete g.mergeRequest;
+    if(!seen.merged) {
+      state.status='blocked';
+      state.error='Pull request #'+g.pr+' was closed on GitHub without a merge. To go on with it, open it again there and then answer this question. To give it up, cancel this issue.';
+    } else {
+      g.merge={head:seen.head,commit:seen.mergeCommit,pr:g.pr,outside:true};
+      journal(state,'merged-outside',{pr:g.pr,commit:seen.mergeCommit});
+      state.status=closesIssue(state)?'ready':'completed';
+      if(closesIssue(state)) g.completion={reason:'Somebody merged the pull request on GitHub, before or without the last review of CX'};
+    }
+    save(state);
+    return true;
+  }
+  // The issue can be closed already, by the owner or by a keyword in the pull request.
+  async function closedAlready(state) {
+    if((await api('GET',base(state)+'/issues/'+state.github.issue)).state!=='closed') return false;
+    delete state.error;state.status='completed';save(state);return true;
+  }
   // The merge is confirmed, but the workflow ended before it could close the issue. There is no open
   // pull request any more, so a new round is impossible and not needed.
   async function finishMerged(state) {
-    const g=state.github,write=g?.writes?.findLast(row=>row.kind==='merge'&&row.outcome==='confirmed'),review=write?.payload?.review;
+    const g=state.github,write=lastMerge(state),review=write?.payload?.review;
+    if(g?.completion?.confirmed && !g.intent) {  // Only closing the issue is left.
+      await closeIssue(state,{head:g.merge.head,completeIssue:true});
+      delete state.error;state.status='completed';save(state);return true;
+    }
     if(!fullSha(g?.merge?.commit)||g.merge.pr!==g.pr||g.intent||!review||review.head!==g.merge.head||write.payload.head!==review.head) return false;
+    if(unconfirmedMerge(state)) return false;
     requireAction(state,'merge');
     await reconcile(state);
-    await completeMerge(state,review);
-    return true;
+    return completeMerge(state,review);
   }
   async function finish(state,{role='implementer',authority}={}){
     coordinator(state,role);requireAction(state,'merge');const g=state.github,review=g.review||g.intent?.payload?.review;if(g.intent){if(g.intent.kind!=='merge')throw Error('Unreconciled GitHub write blocks merge');if(!await reconcileIntent(state)){await reconcile(state);waitFor(state,'GitHub asynchronous merge confirmation');save(state);return false;}}if(!review)return false;
     await reconcile(state);
     if(g.merge?.head===review.head) return completeMerge(state,review);
     if(!g.review||state.pending.length||review.revision!==state.revision||review.coordinator!==state.coordinator||review.head!==g.snapshot.head||review.head!==git(state.worktree,['rev-parse','HEAD'])||review.fingerprint!==g.fingerprint||!g.snapshot.checks?.successful){state.accepted=null;state.status='ready';state.next='review';save(state);return false;}
+    // A review that an older CX has saved without a clear yes. Ask again before anything is merged.
+    if(closesIssue(state) && !review.completeIssue && !g.snapshot.merged){
+      state.accepted=g.review=null;delete g.mergeRequest;state.status='ready';state.next='review';save(state);return false;
+    }
     if(git(state.worktree,['status','--porcelain']))throw Error('Merge requires a clean reviewed worktree');
     if(g.snapshot.merged){await closeIssue(state,review);state.status='completed';save(state);return true;}
-    if(g.queueRequired)throw Error('Merge queue requires external handling; CX will not bypass queue rules');
+    if(g.queueRequired) {  // The queue decides when it merges, so CX cannot wait here with a review of one exact state.
+      state.accepted=null;state.status='blocked';
+      state.error='This repository has a merge queue, which CX does not use. Pull request #'+g.pr+' is reviewed and its checks have passed. Add it to the queue on GitHub, and answer here after it was merged. CX goes on from there.';
+      save(state);return false;
+    }
     const {mergeable,draft}=g.snapshot;
     if(g.snapshot.state!=='open')throw Error('Expected an open PR for merge');
     if(draft || mergeable!=='clean'){
@@ -857,7 +1003,11 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
       save(state);
       return false;
     }
-    if(closesOthers(state,git(state.worktree,['log','--format=%B',(state.preset?.plan.continues&&state.reviewBase||state.base)+'..'+review.head])))throw Error('Implementation commits contain automatic issue-closing references');
+    if(closesOthers(state,git(state.worktree,['log','--format=%B',(state.reviewBase||state.base)+'..'+review.head]))) {
+      state.accepted=null;state.status='blocked';
+      state.error='A commit message of this pull request closes another issue on GitHub, for example with "Fixes #12". CX does not merge that. Merge pull request #'+g.pr+' on GitHub if this is right, and then answer here. CX goes on from there.';
+      save(state);return false;
+    }
     const method=state.brief.github.mergeMethod||'merge';
     if (state.batchId) {
       if (method !== 'merge') throw Error('Batch workflows require regular merges');
@@ -913,6 +1063,6 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     const issue=await api('GET',base(state)+'/issues/'+g.issue);if(issue.state==='closed')return;
     await write(state,'close-issue',{issue:g.issue,head:review.head},()=>api('PATCH',base(state)+'/issues/'+g.issue,{state:'closed'}));
   }
-  return {initialize,feedback,resumeClosure,finishMerged,postDispatchPlan,postBrief,publishRound,postReview,reconcile,reconcileIntent,advance,finish,api,list,requirements};
+  return {initialize,feedback,resumeClosure,finishMerged,confirmCompletion,settledOutside,closedAlready,neverArrived,postDispatchPlan,postBrief,publishRound,postReview,reconcile,reconcileIntent,advance,finish,api,list,requirements};
 }
-module.exports={closesOthers,maintainerComment,feedbackText,feedbackLocation,matchesCheck,githubTransport,closureReview,waitFor,pendingRequirements,closingReferences,validateGitHub,createBackend,ghTransport,parseResponse,GitHubError,NoCommitsError,temporary};
+module.exports={publicReason,ghReason,retryTime,NO_LOGIN,hasLogin,anonymous,anonymousError,closesIssue,unconfirmedMerge,incomplete,closesOthers,maintainerComment,feedbackText,feedbackLocation,matchesCheck,githubTransport,closureReview,waitFor,pendingRequirements,closingReferences,validateGitHub,createBackend,ghTransport,parseResponse,GitHubError,NoCommitsError,temporary};

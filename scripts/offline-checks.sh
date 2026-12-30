@@ -57,6 +57,10 @@ if group workflow; then
   node tests/workflow.cjs
 fi
 
+if group queue; then
+  node tests/workflow-queue.mjs
+fi
+
 if group native-dispatch; then
   node tests/workflow-native-spawn.cjs
   node tests/workflow-native-claude.cjs

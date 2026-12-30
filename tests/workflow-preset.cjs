@@ -110,6 +110,18 @@ assert(limited.exclusions.includes('deploy'));
 assert.deepEqual(limited.checks.map(c => c.name), ['offline', 'unit', 'diff']);
 assert.equal(limited.sources['check.unit'], 'flags');
 assert.equal(limited.sources.docs, 'owner');
+{
+  // More time for a slow test suite, from the owner or their files, and never from the text of an issue
+  const {initialBrief} = require('../container/cx-workflow-issue.cjs');
+  const slow = plan({host:{checkSeconds:7200}, project:{actionSeconds:1800}, owner:{actionSeconds:3600, retries:0}});
+  const {limits} = initialBrief({plan:slow, invocation:{project:'/repo'}, base:input.base});
+  assert.deepEqual(limits, {correctionRounds:10, actionSeconds:3600, checkSeconds:7200, retries:0});
+  validateBrief({...initialBrief({plan:slow, invocation:{project:'/repo'}, base:input.base}), ...scope});
+  for (const [key, bad] of [['actionSeconds',3601], ['checkSeconds',59], ['retries',6], ['retries','1']]) {
+    assert.throws(() => plan({owner:{[key]:bad}}), new RegExp('invalid owner preset setting ' + key));
+    assert.throws(() => plan({processNotes:{[key]:60}}), new RegExp('invalid issue preset setting ' + key));
+  }
+}
 assert.equal(plan({processNotes: {allow: ['wiki publication']}}).allowed[0], 'wiki publication');
 assert.equal(plan({flags: {stopAt: 'draft-pr'}}).actions.at(-1), 'draft-pr');
 assert.equal(plan({flags: {stopAt: 'merge'}}).actions.at(-1), 'merge');
@@ -1080,7 +1092,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
 `,{mode:0o755});
         const invoke = (...argv) => execFileSync(process.execPath,[workflow,...argv],{env,stdio:'pipe',timeout});
         const launch = (...flags) => invoke('issue',...args.filter(x=>x!=='--background')
-          .map(x=>x.includes('independent')?'{"maxRounds":10}':x),...flags);
+          .map(x=>x.includes('independent')?'{"maxRounds":10,"retries":0}':x),...flags);
         launch();
         const owner = path.join(storage,fs.readdirSync(storage).find(x=>x.startsWith('task-')));
         const current = () => fs.readFileSync(owner,'utf8');

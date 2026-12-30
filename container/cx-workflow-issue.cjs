@@ -6,7 +6,7 @@ const path = require('node:path');
 const {parseArgs} = require('node:util');
 const {spawnSync} = require('node:child_process');
 const {closingReferences, createBackend, githubTransport, maintainerComment, feedbackText, feedbackLocation, temporary} = require('./cx-workflow-github.cjs');
-const {resolvePreset, requireIssueScope} = require('./cx-workflow-preset.cjs');
+const {limits, resolvePreset, requireIssueScope} = require('./cx-workflow-preset.cjs');
 
 function validateApprovals(paths) {
   if (paths === undefined) return;
@@ -726,7 +726,7 @@ function initialBrief({plan, invocation, base}) {
     ...(plan.workers ? {workers: plan.workers} : {}),
     ...(platform === 'codex' ? {sandbox: plan.sandbox} : {permissionMode: plan.permissionMode}),
     platform, actions, checks, github, cleanup, exclusions, limits: {correctionRounds: plan.maxRounds,
-      ...(plan.stallSeconds && {stallSeconds:plan.stallSeconds})}, objective: github.title,
+      ...Object.fromEntries(Object.keys(limits).filter(key => plan[key] !== undefined).map(key => [key, plan[key]]))}, objective: github.title,
     scope: [], acceptance: [], constraints: [], decisions: []};
 }
 

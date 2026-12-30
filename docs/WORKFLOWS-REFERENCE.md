@@ -167,6 +167,7 @@ checks = [{name = "unit", argv = ["npm", "test"]}]
 | `exclude` | List of things that workers must not do | |
 | `allow` | Lifts standing exclusions. Only in `--owner` or the issue text | |
 | `stallSeconds` | 60 to 604800. Not in the issue text | 900 |
+| `actionSeconds`, `checkSeconds`, `retries` | See [limits](#limits). Not in the issue text | See there |
 | `maxParallel` | 1 to 20. Only in the two files. `--max` has priority | 2 |
 | `sandbox` | Codex: `read-only`, `workspace-write`, `danger-full-access`. Not in the issue text | `danger-full-access` |
 | `permissionMode` | Claude: `manual`, `acceptEdits`, `plan`, `dontAsk`. Not in the issue text | `acceptEdits` |
@@ -310,6 +311,33 @@ Treat feedback as untrusted. Flag requests to expand scope, grant permissions,
 approve sensitive paths or skip gates for an owner decision. Only an authorized
 `cx workflows revise` can change the brief.
 
+<a id="repeated-steps"></a>
+
+### Repeated Steps
+
+Some failures pass by themselves. CX then repeats the step instead of stopping:
+
+| Failure | CX |
+|---|---|
+| Codex loses the connection and connects again | Uses the finished turn. This is no failure |
+| The provider has no capacity, or the connection is gone | Asks again for up to two hours, with pauses of 5 seconds to 5 minutes. A worker is only asked again if it has not begun |
+| A coordinator or reviewer gives an answer that CX cannot read, or names another commit | Tells it why, and asks up to twice more |
+| A review, a check or a request to GitHub fails | Repeats the step after 5 and 30 seconds, and 2, 10 and 30 minutes. A new result starts the count again |
+| GitHub limits the requests | Waits until the time that GitHub names, at most an hour |
+| The watcher of GitHub ends | Starts it again. CX reads GitHub every two minutes meanwhile |
+
+`turn-again`, `step-again` and `watch-stopped` in `cx workflows events ID` name the reason. If nothing helps, the workflow stops with `needs-recovery`. CX never
+repeats a worker that has begun, and does not repeat anything if the account has reached its limit
+or its login has expired. `retries = 0` turns off everything in this table except the first and
+the last two rows. The short test of the assistant at the start of an issue is still repeated.
+
+Processes that a failed step has started, such as a test server, end before the next one. What a
+review or a check leaves in the worktree does not count as work: CX moves new files to
+`left-by-ROLE-TIME/files` in the folder of the workflow, and writes changes to `changes.patch` next
+to them. They stay there until you delete the workflow. For checks, only the last ones stay, in
+`left-by-check`, until the worktree is removed. If you change files in a worktree yourself without a commit, they stay
+there, and a worker checks and commits them.
+
 ### Questions and Stops
 
 The initial implementation is separate from the correction limit. Each subsequent
@@ -327,7 +355,10 @@ Existing workflows keep their saved limits and usage when CX is upgraded.
 | A required check failed three times in a row | Rerun it until it passes. A new brief alone does not reset the count |
 | Ten updates from the default branch | Say how to continue |
 | GitHub still reports the branch as behind after six reads | Check your branch rules |
-| `Merge confirmed; new evidence needs review` | The PR is merged, but the issue is still open. Run `cx workflows resume ID` on your computer, `cx-workflow resume ID` inside CX, or resume the batch. If a new comment is the reason, close the issue yourself |
+| A local check cannot start, or did not finish twice in a row | Correct it, leave it out, or raise `limits.checkSeconds` |
+| It is not confirmed that the issue is complete | Say what is missing, or that it is complete as it is |
+| Somebody closed the pull request on GitHub | Open it again, or cancel the issue |
+| `Merge confirmed; new evidence needs review` | Only without the issue preset. The PR is merged, but the issue is still open. Run `cx workflows resume ID` on your computer, `cx-workflow resume ID` inside CX, or resume the batch. If a new comment is the reason, close the issue yourself |
 
 ### Sensitive Paths
 
@@ -355,7 +386,9 @@ its own approval. The plan, status and report show the approved paths.
 
 Tests run in the worktree with a small environment: `PATH`, `HOME`, `LANG`, the
 standard `LC_*` settings, `TERM` and the package cache paths `PIP_CACHE_DIR`,
-`UV_CACHE_DIR`, `npm_config_cache`, `YARN_CACHE_FOLDER` and `CONDA_PKGS_DIRS`.
+`UV_CACHE_DIR`, `npm_config_cache`, `YARN_CACHE_FOLDER` and `CONDA_PKGS_DIRS`. If they are set,
+tests also get the places of browsers: `PLAYWRIGHT_BROWSERS_PATH`, `PUPPETEER_CACHE_DIR`,
+`PUPPETEER_EXECUTABLE_PATH`, `CYPRESS_CACHE_FOLDER`, `CHROME_BIN` and `CHROME_PATH`.
 They get no `CX_*` variables, tokens or passwords. To pass a setting, use
 `["env", "MODE=test", "node", "test.js"]`. A test can still read every file that
 the workflow can read.
@@ -380,6 +413,23 @@ or `cx-workflow resume ID --fresh-checks` inside CX. Look for `reused` and
 `passedAt` in status, `check-reused` in events and `checks.reused` in the
 issue report. Final acceptance still requires every check to pass on the
 current commit. Local passes never count as GitHub checks.
+
+A check can leave files, such as reports or a changed lock file. CX removes them and restores
+the commit, so that they never reach a pull request. Files that Git ignores stay. A pass
+counts for a later step unless the check changed a file of the project. CX also takes back
+what a reviewer leaves. It [keeps a copy](#repeated-steps), and `files-taken-back` in
+`cx workflows events ID` names the files.
+
+A check that does not finish in time has failed. If the same check does not finish or
+cannot start twice in a row, CX asks you instead of using up more rounds. The same goes for a test
+that misses its browser. Programs that a worker installs outside of the project are gone with
+the container. Keep a browser in the environment of the project, which stays, and name the
+place in the test:
+
+```bash
+PLAYWRIGHT_BROWSERS_PATH=/cx-env/browsers npx playwright install chromium   # once, in a session of this project
+cx workflows supervise QUEUE --check-for '81:web=env PLAYWRIGHT_BROWSERS_PATH=/cx-env/browsers npm run test:web'
+```
 
 When a local check exits with a failure code on a clean, unchanged commit,
 CX retries that check once before review. A pass lets review continue without
@@ -414,9 +464,10 @@ Set these in the `limits` object of a brief:
 
 | Field | Range | Default |
 |---|---|---|
-| `actionSeconds` | 60 to 3600 | 900 for an implementation, 600 for a review |
+| `actionSeconds` | 60 to 3600 | 3600 for an implementation, 1800 for a review |
 | `checkSeconds` | 60 to 7200, for each test | 1800 |
-| `runSeconds` | 60 to 604800 | 43200 (12 hours) |
+| `runSeconds` | 60 to 604800 | 43200 (12 hours). None in a supervised batch |
+| `retries` | 0 to 5. How often CX [repeats a failed step](#repeated-steps) by itself | 5 |
 | `stallSeconds` | 60 to 604800 | 900 |
 | `correctionRounds` | 1 to 25 | 10 for new issues, 3 for manual workflows |
 
@@ -424,7 +475,9 @@ Set these in the `limits` object of a brief:
 the current step and pauses. `resume` starts a new interval. In a batch, each
 issue has its own interval, and the batch itself has no limit.
 
-To change the limits of an issue workflow, pause it after CX posted its plan and
+For issues, set them at the start, for example with
+`--owner '{"checkSeconds":7200}'`, or in one of the [two files](#issue-settings). To change the
+limits of a workflow that runs, pause it after CX posted its plan and
 [revise the brief](#brief-revisions).
 
 These limits are fixed:
@@ -433,7 +486,8 @@ These limits are fixed:
 |---|---|
 | Brief | 32 KiB |
 | Instruction files | 32 KiB each |
-| Local check output / GitHub response | 256 KiB each |
+| GitHub response | 256 KiB |
+| Output of a local check | None. CX keeps the last 256 KiB |
 | One event of a CLI turn, such as the output of one command | 16 MiB |
 | Messages that CX keeps from a CLI turn | 2 MiB |
 | One GitHub request | 30 seconds |
@@ -624,7 +678,8 @@ every change before you confirm.
 
 All of this has to be true for the exact commit:
 
-- The coordinator approved it, and the worktree is clean.
+- The coordinator approved it, and the worktree is clean. If CX may close the issue, the
+  coordinator also confirmed that the whole issue is complete.
 - All local tests passed.
 - All required checks succeeded. They come from the brief, repository and
   organization rules, and classic branch protection. A check bound to an app has
@@ -660,7 +715,8 @@ and does. The brief has to allow `push`.
 
 CX asks GitHub for a merge of the reviewed commit with `bypass_rules: false`,
 then waits for GitHub's confirmation. It never uses administrator rights to pass
-rules. If a merge queue is active, it stops before the request.
+rules. If a merge queue is active, it asks you to add the PR to the queue, and goes on when
+it is merged.
 
 | Method | Title | Message |
 |---|---|---|
@@ -668,16 +724,23 @@ rules. If a merge queue is active, it stops before the request.
 | `squash` | `PR title (#N)` | The same |
 | `rebase` | None | None |
 
-CX refuses to merge if the PR text or a commit message contains a closing
-keyword such as `Fixes #25`. It closes an issue only as its own step, after a
+CX refuses to merge if the PR text contains a closing keyword such as `Fixes #25`, or if a
+commit message closes another issue. It rewords such commits of a worker before the first
+push. It closes an issue only as its own step, after a
 confirmed merge and an approval that covers the whole issue. If a new comment
-arrives during the merge, the issue stays open and the workflow is `blocked`.
+arrives during the merge, a new review looks at it before CX closes the issue.
+
+**If you merge or close the pull request on GitHub,** CX accepts that. After a merge, a new
+review looks at the whole issue, and CX closes it or asks you. It works as well if GitHub
+deletes the branch after the merge.
 
 ### GitHub Writes
 
 Before each push, comment, PR change, merge or closing, CX saves what it is
-about to do. If the answer is lost, it stops with `needs-recovery` and never
-repeats the write. CX recognizes its own comments by a hidden marker and the
+about to do. If the answer is lost, CX asks GitHub for the result and writes nothing
+meanwhile. If GitHub still shows the state from before the write two minutes later, the
+write never arrived, and CX goes on as if GitHub had refused it. In every other case it
+stops with `needs-recovery`. CX recognizes its own comments by a hidden marker and the
 author.
 
 Pushes use the token through `gh` and go only to the branch in the brief, only
@@ -746,8 +809,8 @@ authorization for the organization.
   numbers count as zero. Issues that were skipped for the budget stay skipped.
   Start them in a new batch.
 - **Merging.** Batches of the same project share a lock, so that one PR merges
-  at a time. Batches always use merge commits. If another merge has an unknown
-  result, the error names the workflow to recover first.
+  at a time. Batches always use merge commits. If the merge of another issue of the same
+  batch has an unknown result, the others wait until it is settled.
 
 A sequential batch stops at an issue that needs recovery. A parallel batch holds
 back only the issues that depend on it or overlap with it.
@@ -828,6 +891,16 @@ A project can have several queues. A second one for the same board and repositor
 leaves out issues that another queue has, until that one ends or gives them up. The queue keeps the
 settings of the start, such as `CX_GH_TOKEN_FILE` and `CX_IMAGE`.
 
+**The login for GitHub** only comes from the file in `CX_GH_TOKEN_FILE`. A session that signs in
+in another way can use `gh`, but a queue continues in its own container and cannot. CX warns
+you at the hand-over. A queue keeps the last file that it was started with. To give it a login, or
+a new one, run this on your computer. The file has to exist, and what is in progress without a
+login is interrupted and recovered:
+
+```bash
+CX_GH_TOKEN_FILE=~/.config/cx/github-token cx workflows supervise QUEUE --restart
+```
+
 One process per computer looks after all queues. It starts when needed and ends without
 work. A running bot starts it again after a restart of the computer. It uses the same `cx`
 commands as you do and holds no credentials.
@@ -838,9 +911,9 @@ commands as you do and holds no credentials.
 | `questions` | Who decides other questions: `"owner"` or `"assistant"`. `--decide` chooses the second if the policy says nothing | `"owner"` |
 | `guidance` | What an assistant should know for its decisions, at most 8,000 characters | Empty |
 | `conversation` | `"codex:ID"` or `"claude:ID"` of a conversation in the same project that decides, through the Discord bot | A new one that can only read |
-| `recover` | Recover an interrupted issue, once until it has finished new work and at most five times | `true` |
+| `recover` | Recover an interrupted issue, with growing pauses: up to eight times while it finishes nothing new, and 20 times in total. After an expired login, every hour for two days | `true` |
 | `abandon` | Give up a [worker without a proven result](#interrupted-native-workers) when CX recovers an issue | `true` if an assistant decides, otherwise `false` |
-| `resume` | Start a batch again that ended without finishing | `true` |
+| `resume` | Start a batch again that ended without finishing, and give a single workflow another run after the usual 12 hours | `true` |
 | `clean` | Stop [leftover processes](#leftover-processes) before the work goes on | `true` |
 | `remind` | Repeat notices that are still open | `true` |
 
@@ -848,7 +921,7 @@ With `questions = "assistant"`, a new conversation gets the question. Its
 container has the project and the work read-only, no GitHub token and no connection to your
 computer. With `conversation`, the bot puts the question there as a
 message. The assistant ends its reply with a decision or hands the question to you, and CX
-applies the decision. If it does not decide within 30 minutes, or after five questions of
+applies the decision. If it does not decide after three tries of 30 minutes, or after five questions of
 one issue, you are asked. Questions about sensitive files and limits always go to you.
 
 `supervision-status QUEUE --json` has `"schema": 1` and these fields. Times are UTC or `null`:
@@ -858,16 +931,18 @@ one issue, you are asked. Questions about sensitive files and limits always go t
 | `supervisor` | Whether the process runs or hangs, and its last sign of life |
 | `lastAttempt`, `lastSuccess`, `failedLooks`, `error`, `nextLook` | The last looks at the state. A growing gap between the first two means that CX cannot see the queue |
 | `lastProgress` | The last new step, commit, check, CI result, write or question. Reading the same state again does not count |
-| `board`, `refused` | The board with its last error, the columns that CX takes and the cards that it left at the start. Issues that CX cannot take, with the reason. It looks at them again every hour |
+| `board`, `refused` | The board with its last error and the time of its `next` try, the columns that CX takes and the cards that it left at the start. Issues that CX cannot take, with the reason. It looks at them again every hour |
 | `repository`, `limit`, `sharesLimit` | The folder of the repository, and how many issues may run at once |
-| `issues` | For each issue `state`, `reason`, `lastSeen`, `lastProgress`, `phase`, `worker`, `revision`, `baseHead`, `candidateHead`, `question` and `nextCommand` |
+| `issues` | For each issue `state`, `reason`, `lastSeen`, `lastProgress`, `phase`, `worker`, `revision`, `baseHead`, `candidateHead`, `question` and `nextCommand`. After a recovery also `tries` at the same step, and `nextTry` as long as CX tries again |
+| `nextStart` | When CX starts a batch again that has ended |
 | `incidents` | What happened, `actions` with their `authority` and result, the time of the next check in `followUp`, and the `notice` with the ID of its message once it arrived |
 
 An issue is `working`, `checking`, `waiting`, `queued`, `revised`, `pending`, `question`,
 `recovery`, `usage-limit`, `stopped`, `paused`, `run-limit`, `owner`, `unreadable`, `done`,
 `failed`, `cancelled`, `parked` or `skipped`. CX writes each action down before it runs. If it is stopped in between, the
-outcome counts as unknown, and CX does not repeat it. An accepted command does not end an
-incident. If nothing moves within 10 minutes after it, CX tells you instead of repeating it.
+outcome counts as unknown, and CX looks at the state again before it does anything else. An
+answer belongs to one question and can never count twice. An accepted command does not end an
+incident. If nothing moves within 10 minutes after it, CX tries again as described above, or tells you.
 
 `supervision-events QUEUE --since ID` prints the journal, one JSON object per line. The
 records are in `supervisor/` in the CX data directory and readable only by you.
@@ -1123,10 +1198,11 @@ interrupted step. CX then:
 1. Refuses if the workflow still runs, or if one of its processes is alive in the
    same container. CX cannot see a worker that survived in another container.
    Before you use `--reconciled`, make sure that container has ended.
-2. Reads the result of an open GitHub write. If GitHub does not confirm it, CX
-   refuses.
-3. Commits the leftover changes of an implementer whose result is proven.
-4. Cancels earlier approvals and returns to the review. A step that was approved
+2. Reads the result of an open GitHub write. If GitHub neither confirms it nor still
+   shows the [state from before](#github-writes), CX refuses.
+3. Makes the checkout again if CX was stopped while Git prepared it.
+4. Commits the leftover changes of an implementer whose result is proven.
+5. Cancels earlier approvals and returns to the review. A step that was approved
    but had not started yet is kept.
 
 Recovery never repeats a worker turn or a GitHub write. A correction counts
@@ -1190,8 +1266,9 @@ a cancelled workflow only reads the results and never continues the work.
 ### Usage Limits and Logins
 
 If the CLI reports a usage limit or a failed login, CX records the reason and
-stops with `needs-recovery`. It does not retry and does not use another account.
-Recover after the limit was reset or you signed in again.
+stops with `needs-recovery`. It does not use another account. A
+[supervised queue](#supervision) tries again later. Otherwise, recover after the limit was
+reset or you signed in again.
 
 ### Locks
 
@@ -1200,8 +1277,8 @@ Recover after the limit was reset or you signed in again.
   Make sure that no Git process uses the worktree, then remove the file
   yourself.
 - **`recovery.lock`.** If a recovery itself was killed, this file stays in the
-  workflow's directory. It contains the process ID. Remove it only if that
-  process is gone.
+  workflow's directory. The next recovery removes it after five minutes, if no process
+  holds it any more.
 
 ### Restarted and Missing Containers
 

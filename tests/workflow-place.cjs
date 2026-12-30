@@ -288,11 +288,12 @@ process.exitCode = status < 400 ? 0 : 1;
   });
   await test('commits of an existing pull request may only close its own issue', () => {
     const {closesOthers} = require('../container/cx-workflow-github.cjs');
-    const state = {brief:{github:{completeIssue:true}}, github:{repository:'me/app', issue:35}, preset:{plan:{continues:{}}}};
+    const state = {brief:{actions:['merge', 'close-issue'], github:{completeIssue:true}}, github:{repository:'me/app', issue:35}, preset:{plan:{continues:{}}}};
     for (const words of ['Fixes #35', 'closes me/App#35', 'Resolves https://github.com/me/app/issues/35', 'Nothing']) assert.ok(!closesOthers(state, words), words);
     for (const words of ['Fixes #36', 'Fixes #35\nCloses #36', 'closes me/other#35']) assert.ok(closesOthers(state, words), words);
-    assert.ok(closesOthers({...state, brief:{github:{completeIssue:false}}}, 'Fixes #35'));
-    assert.ok(closesOthers({...state, preset:{plan:{}}}, 'Fixes #35'));
+    assert.ok(closesOthers({...state, brief:{actions:['merge'], github:{completeIssue:true}}}, 'Fixes #35'), 'Nobody has allowed CX to close it');
+    // CX closes the issue itself after this merge, and merges only if it is complete.
+    assert.ok(!closesOthers({...state, preset:{plan:{}}}, 'Fixes #35'));
   });
   fs.rmSync(top, {recursive:true, force:true});
 })().catch(error => { console.error(error); fs.rmSync(top, {recursive:true, force:true}); process.exitCode = 1; });

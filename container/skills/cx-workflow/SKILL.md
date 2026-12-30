@@ -88,8 +88,10 @@ watchdog or a timer for this, and do not implement the issues here yourself.
    earlier script left in *In Progress*, add them with `supervise ID --add NN,NN`.
    `board.otherQueues` are issues that another queue has. They join if it gives them up.
 7. Tell the owner the queue ID, how many issues it has, and what still comes to them:
-   sensitive files, higher limits, expired logins and writes with an unknown result. If the
-   output has a `note`, tell them that too: it is about a setting that avoids questions. Then
+   sensitive files, higher limits, expired logins and what only they can do on GitHub. With
+   `--ask-owner`, also every other question, for example whether an issue is complete. If the
+   output has a `note`, tell them that too: it is about a setting that avoids questions, or about a
+   missing GitHub login that would stop the queue later. Then
    end your turn. Do not watch the queue. CX reports in Discord.
 
 `cx-workflow supervision-status [ID]` shows what moves and what waits. Add issues with
@@ -99,7 +101,8 @@ The order comes from the issues: `Depends on #40`, or `Depends on OWNER/REPO#12`
 repository. CX waits for such an issue even if it is not part of the queue, so the owner never
 has to say when the next one can start. Add missing dependencies to the issues before the
 start if the owner named an order.
-If CX could not recover an interrupted issue and the cause is gone, use
+CX repeats failed steps, recoveries and starts by itself with growing pauses. `nextTry` of an
+issue and `nextStart` of a batch in `supervision-status --json` say when. If the cause is gone and it should not wait, use
 `supervise ID --retry NN`. The computer then checks the container of the worker, which a session
 cannot do. Never recover an issue of a supervised queue with `cx-workflow recover` in a session,
 and never end processes of a worker yourself.
@@ -129,7 +132,8 @@ still count. If a worker makes no commit and failed checks now pass, CX
 returns the round and reviews again. A revised brief also triggers fresh
 review of an existing implementation before another worker is assigned.
 Watch reports role time and tokens. Mark completeIssue true only for
-authorized full completion. Relay issueReport questions and outcomes. Await
+authorized full completion. With the action close-issue, the last approval needs it, or
+CX asks before it merges anything. Relay issueReport questions and outcomes. Await
 the owner on ambiguity, recovery or a dry run. Never replay uncertain writes.
 
 For manual JSON briefs, cleanup defaults to none. Use on-success to archive sessions and clean published work, or on-success-delete for explicit deletion.
@@ -156,8 +160,11 @@ state or granting authority. The checks themselves can still modify files.
 
 Checks get only PATH, HOME, LANG, standard LC_* settings, TERM, package cache paths and private executable TMPDIR. Pass extra nonsecret settings via argv like `["env","MODE=test","node","test.js"]`.
 Optional `limits` accepts `checkSeconds` (60–7200 integer seconds per runtime or worker check, default 1800) and/or `actionSeconds`, an integer from 60 through 3600
-that overrides both defaults (900 seconds for implementation and 600 for review).
-Set `limits.runSeconds` to 60–604800 integer seconds per run (default 43200).
+that overrides both defaults (3600 seconds for implementation and 1800 for review).
+Optional `limits.retries` (0–5, default 5) is how often CX repeats a failed review, check or
+GitHub request by itself. Issue presets take all three with `--owner`.
+Set `limits.runSeconds` to 60–604800 integer seconds per run (default 43200, none in a
+supervised queue).
 Expiry pauses between actions. Resume for a fresh interval. Batch children
 have independent intervals and the scheduler has no overall deadline.
 The host installation/source bundle includes `docs/WORKFLOWS.md`; it may not
@@ -273,9 +280,10 @@ commits absent from the live GitHub base branch. A coordinator
 `wait` before publication blocks progress. CX requests fresh review of the
 exact HEAD after required CI.
 GitHub checks, active rules and legacy protection are fetched authoritatively;
-unavailable permissions block. Unknown remote-write outcomes require explicit
-recovery, never automatic replay. Merge is SHA bound, asynchronous and sets
-`bypass_rules: false`; active merge-queue rules require external handling.
+unavailable permissions block. CX asks GitHub for the result of a write whose answer was
+lost, and goes on only when it is known. Merge is SHA bound, asynchronous and sets
+`bypass_rules: false`; with an active merge queue, CX asks the owner to add the PR to it.
+If the owner merges or closes the PR on GitHub, CX goes on from there.
 
 Managed Sessions group workflow participants with role/status details and bounded
 unread notices. Opening a notice acknowledges only that UI notice; automatic

@@ -51,7 +51,7 @@ To allow less, add one of these options:
 | `--stop-at merge` | After the merge. The issue stays open |
 
 CX does not bypass branch rules, delete branches on GitHub or repeat a GitHub
-write whose result is unknown. Workers are told not to make releases, change
+write whose result is unknown. It asks GitHub until it knows the result. Workers are told not to make releases, change
 versions, deploy or change repository settings.
 
 - **The plan is as public as the issue.** Keep secrets out of issues, settings
@@ -401,19 +401,24 @@ questions for you.
 
 | It sees | It does |
 |---|---|
+| A step that fails for a reason that can pass, for example a lost connection, no capacity at the provider or an answer that CX cannot read | The issue tries the step again by itself, with growing pauses. This also works without a supervisor. After about a quarter of an hour, you get one message. See [what CX repeats](WORKFLOWS-REFERENCE.md#repeated-steps) |
 | A question that one of your rules covers | Gives your answer once, then checks that the work goes on |
 | Another question | An assistant decides, or you do in Discord with the **Answer** button. The other issues go on |
 | The usage limit of your account | Starts nothing new, and tries again after 30 minutes, an hour and then every two hours |
-| An interrupted issue | Recovers it, if CX can prove that this is safe, and only once until the issue has finished new work. If an assistant decides, this includes a worker that has ended without a proven result: its commits and files stay, and the review looks at them. If a process of the stopped worker still runs, CX ends it or tries again for ten minutes. An expired login or anything uncertain goes to you with the reason and the command |
-| A batch that ended although issues can go on, for example with the computer | Starts it again. Issues at their time limit stay paused |
+| An interrupted issue | Recovers it, if CX can prove that this is safe. If it stops again without finishing anything, CX tries again after 2, 10 and 30 minutes, then after one to four hours, up to eight times. You hear about it after the third try, and when CX gives up. If an assistant decides, this includes a worker that has ended without a proven result: its commits and files stay, and the review looks at them. If a process of the stopped worker still runs, CX ends it or waits for its end |
+| An expired login | Tells you at once, and tries again after two minutes, after half an hour and then every hour, for two days. Sign in again, and the work goes on |
+| A batch that ended although issues can go on, for example with the computer | Starts it again, with the same growing pauses. Issues at a time limit that you have set stay paused |
 | Nothing moves any more | Names every reason in one message. The first reminder comes after an hour, later ones less and less often, down to one per day |
 | All issues only wait for a place, for example because one cannot start | Tells you after 15 minutes |
 | GitHub does not answer | Starts nothing new, asks again and goes on by itself. It only tells you after 10 minutes |
+| The queue has no [login for GitHub](ACCOUNTS.md#github-cli-access) | Tells you at once, with the command that solves it |
 | An issue that could not start | Tells you at once, and goes on with the others. To try it again, move its card back to where it was, or use `--add` |
 | Long checks, CI, an issue that waits for another one | Nothing. It mentions a step once that shows nothing new for 90 minutes, and never ends healthy work |
 
-**What still comes to you:** sensitive files, a larger scope, higher limits, expired logins and
-writes with an unknown result. The other issues go on meanwhile. You can approve sensitive
+**What still comes to you:** sensitive files, a larger scope, higher limits, expired logins, and
+what only you can do on GitHub, for example with a pull request that somebody closed. If a review
+cannot confirm that an issue is complete, this is a question like others: an assistant can say
+once where the proof is or what is still to do. Only you can accept that something is missing. The other issues go on meanwhile. You can approve sensitive
 files [in Discord](DISCORD.md#follow-issue-workflows). To avoid the stop, approve known files
 at the start, for example with `-- --approve-sensitive-path deploy/app.yaml`.
 
@@ -425,7 +430,8 @@ Otherwise two run at the same time.
 
 Notices need the [Discord bot](DISCORD.md). Without it, they stay in
 `supervision-status`. The bot also starts the supervisor again if it is gone, for example
-after a restart of the computer. For that, let the
+after a restart of the computer. Without the bot, the next CX session or `supervision-status`
+does that. For that, let the
 [bot start with your computer](DISCORD.md#start-the-bot-with-your-computer). To stop a supervised batch, stop its supervision first. The
 supervisor would otherwise start it again.
 
@@ -554,6 +560,21 @@ These questions need more than an answer:
   passes. Then send the brief back.
 - **`Correction round limit reached`** Raise `limits.correctionRounds` in the brief, or
   finish the work yourself.
+- **`The local check ... cannot start`** or **`did not finish`**. Correct the check with
+  `cx workflows supervise QUEUE --check-for 42:'NAME=COMMAND'`, leave it out with `--skip-check 42=NAME`,
+  or give it [more time](WORKFLOWS-REFERENCE.md#limits).
+
+For these, do something on GitHub first and then answer with any words. CX looks at GitHub and
+goes on from there:
+
+- **`was closed on GitHub without a merge`** Open the pull request again, or cancel the issue.
+- **`has a merge queue`** or **`closes another issue`** Merge the pull request on GitHub.
+
+**Is the issue complete?** CX closes an issue after the merge, so the last review has to confirm
+that every requirement is met. If it does not, CX asks before it merges anything, and issues
+that depend on this one wait. Answer what is missing, or that the issue is complete as it is.
+If the pull request is merged already, for example because you merged it on GitHub, a new
+review looks at the whole issue, and CX closes it or asks you.
 
 <a id="issue-overrides"></a>
 <a id="change-the-defaults"></a>
@@ -639,9 +660,9 @@ must match the saved one.
 
 ## 🩺 Recover an Interrupted Issue
 
-`needs-recovery` means that a step was cut off and CX cannot tell how it ended.
-CX stops, because repeating the step could change files or GitHub twice. Your
-files, commits and PR are kept.
+`needs-recovery` means that a step was cut off, or that it [failed again and
+again](WORKFLOWS-REFERENCE.md#repeated-steps). Your files, commits and PR are kept. In a
+queue with a [supervisor](#keep-a-queue-moving), CX recovers the issue by itself.
 
 After a reboot, use the original workflow ID. A Codex or Claude Code coordinator
 can dispatch again after recovery, even if its last turn was interrupted.
@@ -670,13 +691,12 @@ If CX refuses, the message tells you why. The
 |---|---|
 | `Consumed native worker without validated completion` | [Decide](#abandoning-an-unresolved-native-worker) whether to give up the implementer's turn |
 | `still alive` | Add `--stop-leftovers`. It stops only processes of this workflow |
-| `Watcher stopped` | Check the exit code or signal and the last 2 KiB of redacted error output in `cx workflows status ID`. Fix the source before recovery. CX writes nothing to GitHub after such an error |
+| `Watcher stopped` | Only for a workflow with its own `watch` source. Check the exit code or signal and the last 2 KiB of redacted error output in `cx workflows status ID`. Fix the source before recovery |
 | `Codex history request timed out` | CX already tried the read once more on a new app server. Inspect status before recovery. CX never retries a change to a conversation |
 | `usage limit` | Wait for the reset, then recover |
 | `authentication failed` | Sign in with `cx --agent CLI --account NAME --login`, then recover |
 | `No Git author identity` | [Set name and email](#before-you-start), then recover |
-| `GitHub write outcome unresolved` | Check the outcome on GitHub before recovery. Never repeat an uncertain write |
-| `Applicable instructions changed` | `AGENTS.md` or `CLAUDE.md` in your checkout changed. Restore it, or start over |
+| `GitHub write outcome unresolved` | GitHub shows neither the new nor the old state yet. Try it again after two minutes. If it stays, check the outcome on GitHub |
 | `container missing` | The container was deleted. Check stopped workers and GitHub writes. For `waiting` or `needs-recovery`, run `cx workflows recover ID --reconciled --container-gone` to cancel. For other active states use `cx-workflow cancel ID` inside CX |
 
 <a id="abandoning-an-unresolved-native-worker"></a>
@@ -733,8 +753,8 @@ If a cancelled workflow still shows `needs-recovery`, recover it once.
 
 | Limit | Default |
 |---|---|
-| One run, before it pauses | 12 hours |
-| One implementation turn / one review turn | 15 minutes / 10 minutes |
+| One run, before it pauses | 12 hours. None in a supervised batch. A supervised single workflow goes on by itself, unless it finished nothing in the last 12 hours |
+| One implementation turn / one review turn | 60 minutes / 30 minutes |
 | One local test | 30 minutes |
 | Correction rounds | 10 for new issues, 3 for manual briefs |
 | Updates of a PR after the default branch moved | 10 |
@@ -749,8 +769,8 @@ You can change most of these [in the brief](WORKFLOWS-REFERENCE.md#limits).
   contains [a sensitive word or protected filename](WORKFLOWS-REFERENCE.md#sensitive-paths).
   CX splits paths at separators, digits and camelCase boundaries, so `authService.ts` and `ssh_config` stop a push while `docs/authors.md` and `tokenizer.ts` pass. Add path
   prefixes with `sensitivePaths`.
-- **Instructions.** Do not change `AGENTS.md` or `CLAUDE.md` in your checkout
-  while a workflow runs. This includes `git pull` and switching branches.
+- **Instructions.** If you change `AGENTS.md` or `CLAUDE.md` in your checkout while a
+  workflow runs, for example with `git pull`, the next step uses the new version.
 - **Isolation.** Workers have the same access as an assistant in a CX session.
   Their roles are rules, not a
   [security boundary](WORKFLOWS-REFERENCE.md#security-properties).

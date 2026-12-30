@@ -17,6 +17,7 @@ const ordinary=process.env.CX_NATIVE_WORKFLOW_DISPATCH_POLICY==='ordinary';if(or
 const providerFail=process.env.CX_NATIVE_WORKFLOW_DISPATCH_PROVIDER_FAIL||'';if(!['','limit','auth'].includes(providerFail)||providerFail&&(kill||caseName!=='positive'))throw Error('Unsupported provider failure for this case');
 // Live OpenAI shape: spawn_agent.message arrives as an opaque Fernet token marked by
 // encrypted_function_args. 'denied' ends after the guard refuses a changed envelope.
+const cut=process.env.CX_NATIVE_WORKFLOW_DISPATCH_CUT==='1';if(cut&&(kill||providerFail||!['positive','write'].includes(caseName)))throw Error('Unsupported interruption for this case');
 const encrypted=process.env.CX_NATIVE_WORKFLOW_DISPATCH_MESSAGE==='encrypted';if(!['','encrypted'].includes(process.env.CX_NATIVE_WORKFLOW_DISPATCH_MESSAGE||''))throw Error('Unsupported native message form');
 const denied=caseName==='denied';if(denied&&(kill||providerFail))throw Error('The denied case runs alone');
 const sealed=new Map(),seal=args=>{if(!encrypted)return args;const token='gAAAAAB'+require('node:crypto').randomBytes(Math.max(64,Buffer.byteLength(args.message))).toString('base64url');sealed.set(token,args.task_name);return {...args,message:token};};
@@ -41,6 +42,8 @@ function tool(body,name){const all=(body.tools||[]).flatMap(t=>t.tools?t.tools.m
   try{
     server=http.createServer((request,response)=>{(async()=>{assert.equal(request.method,'POST');assert.equal(request.url,'/v1/responses');assert.equal(request.headers.authorization,'Bearer disposable-native-dispatch-key');let bytes=0,chunks=[];for await(const chunk of request){bytes+=chunk.length;assert(bytes<=2*1024*1024);chunks.push(chunk);}assert(requests.length<(kill==='review'?13:12));const body=JSON.parse(Buffer.concat(chunks)),id=request.headers['thread-id'],s=await until(()=>{const value=state();return value?.coordinator?value:null;});assert(guard.UUID.test(id||''));parentId ||= s.coordinator;
       let role='parent';if(id!==parentId){const known=await until(()=>batch?state()?.active?.nativeSpawn?.children.find(row=>row.nativeId===id)?.nativeId:state()?.active?.nativeSpawn?.child);assert.equal(id,known,'Child classification requires persisted native child identity');childId=known;role='child';}
+      // Codex loses the connection in the middle of an answer, connects again and goes on. That is no failure of the turn.
+      if(cut&&!receipt.cuts?.includes(role+':'+flow)&&(role==='child'||['review','spawn','duplicate','done'].includes(flow))){(receipt.cuts ||= []).push(role+':'+flow);response.writeHead(200,{'content-type':'text/event-stream'});response.write('data: '+JSON.stringify({type:'response.created',response:{id:'resp_cut',object:'response',status:'in_progress',output:[]}})+'\n\n');setTimeout(()=>response.destroy(),20);return;}
       const encoded=JSON.stringify(body),row={role,thread:id,bytes,digest:sha(encoded),parentHistory:encoded.includes('CX_NATIVE_DISPATCH_PARENT_ONLY_A'),focusedBrief:encoded.includes('CX_NATIVE_DISPATCH_FOCUSED_B'),projectInstructions:encoded.includes('CX_NATIVE_DISPATCH_PROJECT_INSTRUCTIONS'),ciphertext:[...sealed.keys()].some(token=>encoded.includes(token))};requests.push(row);
       if(refusal&&receipt.killed){response.destroy();return;}
       if(role==='child'){

@@ -3,7 +3,7 @@
 // Fixtures must never appear in the Sessions list of the CX session running this suite.
 delete process.env.CX_WORKFLOW_PROJECTION_DIR; delete process.env.CX_WORKFLOW_CONTEXT;
 const assert=require('node:assert/strict');
-const {createBackend,validateGitHub,parseResponse,ghTransport,closingReferences}=require('../container/cx-workflow-github.cjs');
+const {createBackend,validateGitHub,parseResponse,ghTransport,closingReferences,closesOthers}=require('../container/cx-workflow-github.cjs');
 const {randomUUID}=require('node:crypto');
 const a='a'.repeat(40),b='b'.repeat(40),c='c'.repeat(40),uuid='11111111-1111-1111-1111-111111111111';
 function fixture({existing=true,head=a,requestMerge,checkpoint,localGit,sanitizeFeedback,options={}}={}){
@@ -944,6 +944,16 @@ await test('a running issue repeats a read that fails for a moment, but never a 
  const bad={status:502,body:{}},limited={status:403,body:{},rateLimited:true},good={status:200,body:{ok:true}};
  assert.deepEqual(await make([bad,limited,bad,good]).api('GET','/repos/o/r'),{ok:true});
  assert.deepEqual([calls.length,seen],[4,[502,403,502,null]]);
+ // GitHub says when it accepts requests again. Until then, one more would only prolong the limit.
+ clock=calls.length=seen.length=0;
+ assert.deepEqual(await make([{...limited,retryAt:300000},good]).api('GET','/repos/o/r'),{ok:true});
+ assert.deepEqual([calls.length,clock>=300000&&clock<310000],[2,true]);
+ // GitHub does not recognize the login for a moment. The limit that it names is the one of the address, so CX asks again soon.
+ const token=process.env.GH_TOKEN;clock=calls.length=0;process.env.GH_TOKEN='fixture';
+ try{
+  assert.deepEqual(await make([{...limited,retryAt:3000000,body:{message:'API rate limit exceeded for 203.0.113.7. (But here\'s the good news: Authenticated requests get a higher rate limit.)'}},good]).api('GET','/repos/o/r'),{ok:true});
+  assert(calls.length===2&&clock<10000,String(clock));
+ }finally{if(token===undefined)delete process.env.GH_TOKEN;else process.env.GH_TOKEN=token;}
  // Not for ever, not for a refusal, and not without patience, as for a new issue.
  clock=calls.length=0;
  await assert.rejects(make([bad]).api('GET','/repos/o/r'),temporary);
@@ -958,6 +968,18 @@ await test('a running issue repeats a read that fails for a moment, but never a 
  // A pause or a cancellation ends the waiting.
  const waiting=createBackend({patience:600000,now:()=>clock,wait:async ms=>{clock+=ms;stop=true;},shouldStop:()=>stop,save(){},request:async()=>bad});
  await assert.rejects(waiting.api('GET','/repos/o/r'),/stopped before GitHub request/);
+});
+await test('the reason why gh has no answer is kept, without an address or a token',async()=>{
+ const ask=answer=>ghTransport(async(args,options)=>{assert(options.keepErrors);return {out:Buffer.alloc(0),...answer};})('GET','/repos/o/r/pulls/7');
+ const {temporary}=require('../container/cx-workflow-github.cjs');
+ for(const [err,reason] of [['error connecting to api.github.com\ncheck your internet connection','error connecting to api.github.com'],
+  ['Get "https://api.github.com": dial tcp 203.0.113.7:443: i/o timeout','Get "https://api.github.com": dial tcp [address]:443: i/o timeout'],['dial tcp [2001:db8::7]:443: ghp_abcdefghijklmnop','dial tcp [[address]]:443: [REDACTED]'],
+  ['lookup 2a01::1, fe80::1%eth0 and ::ffff:203.0.113.7 at 12:34:56','lookup [address], [address] and [address] at 12:34:56'],['proxy "http://me:hunter2secret@proxy.corp:3128"','proxy "http://[REDACTED]@proxy.corp:3128"']])
+  await assert.rejects(ask({code:1,err}),error=>{assert(error.message.endsWith('request (gh exit code 1, '+reason+')'),error.message);return temporary(error);});
+ await assert.rejects(ask({code:1}),/\(gh exit code 1\)$/);
+ await assert.rejects(ask({code:4,err:'To get started with GitHub CLI, please run:  gh auth login'}),error=>error.status===401&&/no login in this container/.test(error.message));
+ const {execute}=require('../container/cx-workflow'),failed=await execute([process.execPath,'-e',"console.error('why');process.exit(3)"],{keepErrors:true});
+ assert.deepEqual([failed.code,failed.err],[3,'why\n']);assert.equal((await execute([process.execPath,'-e',"console.error('why')"])).err,undefined);
 });
 await test('an issue whose pull request was merged is finished after a recovery',async()=>{
  for(const closed of [false,true]){
@@ -974,6 +996,15 @@ await test('an issue whose pull request was merged is finished after a recovery'
   assert.equal(f.state.status,'completed');
   assert.deepEqual(f.world.requests.slice(before).filter(row=>row.method!=='GET').map(row=>row.method),closed?[]:['PATCH']);
  }
+ // A comment arrived in the meantime. A new review looks at it, so the workflow is not at its end here.
+ const later=fixture();let refused=true;later.state.preset={posted:true,rounds:1,plan:{}};
+ Object.defineProperty(later.world,'fail',{get:()=>refused&&later.world.merged&&later.state.github.merge?.commit?{path:'/issues/25',method:'GET',status:502}:undefined});
+ Object.assign(later.state.brief,{actions:[...later.state.brief.actions,'close-issue']});Object.assign(later.state.brief.github,{issue:25,completeIssue:true});
+ await later.backend.reconcile(later.state);later.consume();await assert.rejects(later.approve(),/read rejected \(502\)/);refused=false;
+ Object.assign(later.state,{status:'ready',next:'review',active:null,accepted:null});
+ later.world.feedback=[{id:77,author_association:'OWNER',user:{id:17},body:'Please look at this as well',updated_at:'2026-01-02T00:00:00Z'}];
+ assert.equal(await later.backend.finishMerged(later.state),false);
+ assert.deepEqual([later.state.status,later.state.next,!!later.world.issueClosed,require('../container/cx-workflow-github.cjs').unconfirmedMerge(later.state)],['ready','review',false,true]);
  // Without a confirmed merge there is nothing to finish.
  const open=fixture();open.backend.initialize(open.state);
  assert.equal(await open.backend.finishMerged(open.state),false);
@@ -1505,8 +1536,109 @@ await test('an open read after durable confirmation cannot restart merge or revi
  assert.deepEqual(f.world.requests.filter(row=>row.method!=='GET').map(row=>row.method),['PUT','PATCH']);
 });
 await test('unknown merge result and asynchronous pending state never count as merged',async()=>{const f=fixture();await f.backend.reconcile(f.state);f.world.throwMerge=true;await assert.rejects(f.approve(),/outcome unknown/);assert(f.state.github.intent);assert(await f.backend.reconcileIntent(f.state));assert.equal(f.state.github.merge.commit,c);assert.equal(f.world.requests.filter(x=>x.method==='PUT').length,1);const g=fixture();await g.backend.reconcile(g.state);g.world.async='pending';assert.equal(await g.approve(),false);assert.equal(g.state.status,'waiting');assert(!g.world.merged);assert(g.state.github.intent);g.state.active=null;assert.equal(await g.backend.finish(g.state,{role:'coordinator'}),false);assert.equal(g.world.requests.filter(x=>x.method==='PUT').length,1);g.world.merged=true;assert(await g.backend.finish(g.state,{role:'coordinator'}));assert.equal(g.world.requests.filter(x=>x.method==='PUT').length,1);});
-await test('merge queue and automatic closing commit messages are blocked',async()=>{const f=fixture();await f.backend.reconcile(f.state);f.world.queue=true;await assert.rejects(f.approve(),/queue/);assert(!f.world.merged);const g=fixture();await g.backend.reconcile(g.state);g.world.commitMessage='Fixes #99';await assert.rejects(g.approve(),/closing/);assert(!g.world.merged);});
-await test('full issue closure needs explicit accepted scope and coordinator completion evidence',async()=>{const f=fixture();f.state.brief.actions.push('close-issue');f.state.brief.github.completeIssue=true;await f.backend.reconcile(f.state);assert(await f.approve());assert(f.world.issueClosed);assert.equal(f.state.github.writes.at(-1).kind,'close-issue');const g=fixture();g.state.brief.actions.push('close-issue');g.state.brief.github.completeIssue=true;await g.backend.reconcile(g.state);await assert.rejects(g.backend.advance(g.state,{head:a,completeIssue:false},{role:'coordinator',localAccept(s){s.accepted={head:a};}}),/Full issue/);assert(!g.world.issueClosed);});
+await test('merge queue and automatic closing commit messages are blocked',async()=>{const f=fixture();await f.backend.reconcile(f.state);f.world.queue=true;assert.equal(await f.approve(),false);assert.equal(f.state.status,'blocked');assert.match(f.state.error,/merge queue/);assert(!f.world.merged);const g=fixture();await g.backend.reconcile(g.state);g.world.commitMessage='Fixes #99';assert.equal(await g.approve(),false);assert.equal(g.state.status,'blocked');assert.match(g.state.error,/closes another issue/);assert(!g.world.merged);for(const x of [f,g])assert(!x.world.requests.some(row=>row.method==='PUT'));});
+await test('full issue closure needs explicit accepted scope and coordinator completion evidence',async()=>{const f=fixture();f.state.brief.actions.push('close-issue');f.state.brief.github.completeIssue=true;await f.backend.reconcile(f.state);assert(await f.approve());assert(f.world.issueClosed);assert.equal(f.state.github.writes.at(-1).kind,'close-issue');const g=fixture();g.state.brief.actions.push('close-issue');g.state.brief.github.completeIssue=true;await g.backend.reconcile(g.state);
+ for(const completeIssue of [false,undefined]){
+  g.state.status='ready';g.state.active={phase:'review'};
+  assert.equal(await g.backend.advance(g.state,{head:a,completeIssue,summary:'One requirement lacks evidence'},{role:'coordinator',localAccept(s){s.accepted={head:a};}}),false);
+  assert.equal(g.state.status,'blocked');assert.match(g.state.error,/not confirmed that issue #25 is complete, so CX has not merged it\. One requirement lacks evidence\./);
+  assert(!g.world.issueClosed&&!g.world.merged&&!g.state.github.review);assert(!g.world.requests.some(row=>['PUT','PATCH'].includes(row.method)));
+ }
+});
+await test('a merge without a clear verdict is kept, and the issue is closed once after a new review',async()=>{
+ const {unconfirmedMerge,incomplete}=require('../container/cx-workflow-github.cjs');
+ // An older CX has merged although its last review did not find the whole issue complete, directly or through GitHub's queue.
+ for(const pending of [false,true]){
+  const f=fixture(),{state,backend,world}=f;
+  Object.assign(state,{preset:{plan:{},rounds:1}});state.brief.actions.push('close-issue');Object.assign(state.brief.github,{issue:25,completeIssue:true});
+  await backend.reconcile(state);
+  if(pending)world.async='pending';
+  state.brief.actions=state.brief.actions.filter(action=>action!=='close-issue');  // The old version did not look at the verdict.
+  await backend.advance(state,{head:a,completeIssue:false},{role:'coordinator',localAccept(s){s.accepted={head:a};s.status='completed';}});
+  state.brief.actions.push('close-issue');state.active=null;
+  if(pending){
+   assert(state.github.intent&&!state.github.merge);world.merged=true;
+   assert.equal(await backend.finish(state,{role:'coordinator'}),false);
+   assert.deepEqual([state.status,state.next],['ready','review']);
+  }
+  const merge=state.github.writes.findLast(row=>row.kind==='merge'),before=structuredClone(merge);
+  assert.equal(merge.payload.review.completeIssue,false);
+  // Recovery, again and again, neither merges nor closes, and does not end in an error.
+  for(let i=0;i<3;i++){state.status='ready';assert.equal(await backend.finishMerged(state),false);assert(unconfirmedMerge(state));}
+  assert(!world.issueClosed);
+  assert.match(incomplete(state,'No proof for the second point'),/^Pull request #7 is merged, but it is not confirmed that issue #25 is complete\. No proof for the second point\. Is the issue complete/);
+  state.active={phase:'review'};
+  await assert.rejects(backend.confirmCompletion(state,{head:a,completeIssue:undefined}),/Missing confirmed merge review/);
+  await backend.confirmCompletion(state,{head:a,completeIssue:true});
+  assert.deepEqual([state.status,world.issueClosed,unconfirmedMerge(state)],['completed',true,false]);
+  state.status='ready';assert.equal(await backend.finishMerged(state),true);
+  assert.deepEqual(state.github.writes.find(row=>row.id===merge.id),before);
+  assert.deepEqual(world.requests.filter(row=>['PUT','PATCH'].includes(row.method)).map(row=>row.method),['PUT','PATCH']);
+ }
+ // Without the action close-issue, a merge alone is enough, and the issue stays open.
+ const g=fixture();await g.backend.reconcile(g.state);assert(await g.backend.advance(g.state,{head:a,completeIssue:false},{role:'coordinator',localAccept(s){s.accepted={head:a};}}));
+ assert.deepEqual([g.state.status,g.world.merged,!!g.world.issueClosed],['completed',true,false]);
+});
+await test('a write that never arrived is known after two minutes, and only then CX goes on',async()=>{
+ let now=Date.parse('2026-01-01T00:00:00Z');
+ const cases={
+  push:{payload:{head:a,before:b},before:world=>{world.remote=b;},after:world=>{world.remote=a;}},
+  ready:{payload:{head:a},before:world=>{world.draft=true;},after:world=>{world.draft=false;}},
+  merge:{payload:{head:a},before(){},after:world=>{world.merged=true;}},
+  'close-issue':{payload:{head:a},before(){},after:world=>{world.issueClosed=true;}},
+'review-comment':{payload:{head:a,round:1,marker:'x',author:17},before(){},after:(world,state)=>{world.feedback=[{id:61,user:{id:17},body:'Text\n<!-- cx-review:'+state.id+':1:'+a+' -->'}];}},
+ };
+ for(const [kind,{payload,before,after}] of Object.entries(cases))for(const arrived of [false,true]){
+  const f=fixture({options:{now:()=>now}}),{state,backend,world}=f;
+  world.pr=true;state.github={...state.github,repository:'owner/repo',branch:'feature/task',baseBranch:'main',pr:7,issue:25,feedbackSeen:[],writes:[],expectedRemote:a};
+  state.github.intent={id:uuid,kind,payload,at:new Date(now).toISOString(),coordinator:state.coordinator};
+  before(world);if(arrived)after(world,state);
+  assert.equal(await backend.neverArrived(state),false,kind+' is not judged at once');
+  now+=121000;
+  // CX was stopped during this push, so Git can have worked on it for up to five minutes.
+  if(kind==='push'){assert.equal(await backend.neverArrived(state),false);now+=300000;}
+  assert.equal(await backend.neverArrived(state),!arrived,kind);
+  assert.equal(!!state.github.intent,arrived);
+  if(!arrived)assert.deepEqual(state.github.writes.map(row=>[row.kind,row.outcome,row.status]),[[kind,'rejected','never arrived']]);
+  assert(!world.requests.some(row=>row.method!=='GET'),'Nothing is written to find that out');
+ }
+ // GitHub has accepted a merge and works on it. That is no lost request.
+ const f=fixture({options:{now:()=>now}});f.state.github={repository:'owner/repo',branch:'feature/task',baseBranch:'main',pr:7,writes:[],feedbackSeen:[],intent:{id:uuid,kind:'merge',payload:{head:a},request:{uuid,status:'pending'},at:'2020-01-01T00:00:00Z'}};
+ assert.equal(await f.backend.neverArrived(f.state),false);assert(f.state.github.intent);
+});
+await test('a push that arrives after its limit is no change of somebody else',async()=>{
+ let now=Date.parse('2026-01-01T00:00:00Z');
+ const f=fixture({options:{now:()=>now,execute:async()=>{now+=300000;throw Object.assign(Error('limit'),{timedOut:true});}}}),{state,backend,world}=f;
+ Object.assign(state,{preset:{posted:true,rounds:1,plan:{}},status:'ready'});
+ state.github={...state.github,repository:'owner/repo',branch:'feature/task',baseBranch:'main',pr:7,issue:25,feedbackSeen:[],writes:[],expectedRemote:b};
+ world.remote=b;
+ await assert.rejects(backend.publishRound(state,a),/push outcome unknown/);
+ now+=5000;
+ assert.equal(await backend.neverArrived(state),false,'The time counts from the end of the attempt');
+ now+=120000;
+ assert.equal(await backend.neverArrived(state),true);
+ world.remote=a;
+ await backend.publishRound(state,a);
+ assert.deepEqual([state.github.expectedRemote,state.github.writes.length],[a,1]);
+ world.remote='f'.repeat(40);
+ await assert.rejects(backend.publishRound(state,a),/advanced outside this workflow/);
+});
+await test('a review never publishes a password, and only an authorized issue may be closed',async()=>{
+ const posted=[],{safeOutput}=require('../container/cx-workflow');
+ const f=fixture({options:{safeOutput,request:async(method,url,body)=>{
+  if(method==='POST'){posted.push(body.body);return {status:201,body:{id:61}};}
+  return url==='/user'?{status:200,body:{id:17}}:f.request(method,url,body);
+ }}}),{state,backend}=f;
+ Object.assign(state,{preset:{posted:true,rounds:1,plan:{}},lastFailures:[]});
+ state.github={repository:'owner/repo',branch:'feature/task',baseBranch:'main',pr:7,issue:25,feedbackSeen:[],writes:[],intent:null};
+ await backend.postReview(state,{round:1,head:a,body:'[CX reviewer] round 1\n'+a+'\nThe test uses password: "correct horse battery staple" there.\nThe login test works for password: correct horse battery staple\ncurl -u admin:hunter2secret works.\nIt also fixes #12.'});
+ assert.equal(posted.length,1);
+ assert(!/horse|staple|hunter2/.test(posted[0])&&/fixes issue #12/.test(posted[0]),posted[0]);
+ const brief=actions=>({brief:{actions,github:{completeIssue:true}},github:{repository:'owner/repo',issue:25}});
+ assert.equal(closesOthers(brief(['merge']),'Fixes #25'),true);
+ assert.equal(closesOthers(brief(['merge','close-issue']),'Fixes #25'),false);
+ assert.equal(closesOthers(brief(['merge','close-issue']),'Fixes #26'),true);
+});
 currentGroup='write-crash';
 for(const kind of ['review','push','merge'])await test('SIGTERM during '+kind+' requires reconciliation',async()=>{
  const f=await remoteCrashFixture(kind,'effect',{signal:'SIGTERM'});
@@ -1669,7 +1801,7 @@ await test('SIGKILL after async UUID save resumes polling past watcher end with 
 await test('a known async failure after crash records rejection without another model turn or merge request',async()=>{
  const f=await remoteCrashFixture('merge','request',{async:'pending',pending:false});let running;
  try{
-  const intent=f.read().github.intent;await f.stopChildren();await f.runtime.main(['recover',f.state.id,'--reconciled']);f.view({async:'failed'});running=f.runtime.run(f.state.id);const failed=await remoteResult(running,'failed async request');running=null;
+  const intent=f.read().github.intent;await f.stopChildren();await f.runtime.main(['recover',f.state.id,'--reconciled']);f.view({async:'failed'});{const file=f.config.stateFile,saved=JSON.parse(require('node:fs').readFileSync(file));saved.brief.limits={...saved.brief.limits,retries:0};require('node:fs').writeFileSync(file,JSON.stringify(saved));}running=f.runtime.run(f.state.id);const failed=await remoteResult(running,'failed async request');running=null;
   assert.equal(failed.status,'needs-recovery');assert.match(failed.error,/rejected async merge/);assert.equal(failed.github.intent,null);assert.equal(failed.github.writes.filter(row=>row.id===intent.id).length,1);assert.equal(failed.github.writes.at(-1).outcome,'rejected');assert.equal(f.lines(f.config.native).length,1);assert.equal(f.lines(f.config.calls).filter(row=>row.kind==='merge').length,1);assert(!failed.github.merge);assert.equal(failed.corrections,2);
   await f.runtime.main(['recover',f.state.id,'--reconciled']);assert.equal(f.read().status,'ready');assert.equal(f.lines(f.config.native).length,1);assert.equal(f.lines(f.config.calls).filter(row=>row.kind==='merge').length,1);
  }finally{await stopRemoteRun(f,running);await f.cleanup();}
@@ -1748,25 +1880,26 @@ for(const change of ['feedback','ci-attempt','local-head','brief-revision'])awai
   }
  }finally{await stopRemoteRun(f,running);await f.cleanup();}
 });
-await test('a reported watcher error keeps its text, and the workflow goes on after a recovery',async()=>{
- const fs=require('node:fs'),path=require('node:path');
- const f=await remoteCrashFixture('merge','request',{async:'pending',pending:false});
+// The watcher only makes CX notice changes sooner. Before CX 2.7.4, its end stopped the workflow.
+const watchEvents=f=>f.lines(path_(f,'events.jsonl')).filter(row=>row.kind==='watch-stopped');
+const path_=(f,name)=>require('node:path').join(require('node:path').dirname(f.config.stateFile),name);
+await test('a watcher that cannot start is started again, and the workflow goes on without it',async()=>{
+ const fs=require('node:fs'),f=await remoteCrashFixture('merge','request',{async:'pending',pending:false});let running;
  try{
   await f.stopChildren();f.view({async:'pending'});
   await f.runtime.main(['recover',f.state.id,'--reconciled']);
   // A damaged state makes the real watcher report an error and exit.
-  const watch=path.join(path.dirname(f.config.stateFile),'watch.json'),good=fs.existsSync(watch)?fs.readFileSync(watch):null;
-  fs.writeFileSync(watch,'garbage');
-  const stopped=await remoteResult(f.runtime.run(f.state.id),'run with a broken watcher');
-  assert.equal(stopped.status,'needs-recovery');assert.match(stopped.error,/Watcher stopped[\s\S]*exit code 1/);
-  assert(stopped.error.split('\n').length>2,stopped.error);
-  if(good)fs.writeFileSync(watch,good);else fs.unlinkSync(watch);
-  await f.runtime.main(['recover',f.state.id,'--reconciled']);f.view({async:'merged',merged:true});
-  const finished=await remoteResult(f.runtime.run(f.state.id),'run after the source was fixed');
+  fs.writeFileSync(path_(f,'watch.json'),'garbage');
+  running=f.runtime.run(f.state.id);running.catch(()=>{});
+  await f.waitFor(()=>watchEvents(f).length,'end of the watcher');
+  const [{reason,next}]=watchEvents(f);
+  assert.match(reason,/exit code 1/);assert(reason.length>40&&Date.parse(next)>0,reason);
+  f.view({async:'merged',merged:true});
+  const finished=await remoteResult(running,'end without a watcher');running=null;
   assert.equal(finished.status,'completed',finished.error);
- }finally{await f.cleanup();}
+ }finally{await stopRemoteRun(f,running);await f.cleanup();}
 });
-await test('nothing is written to GitHub after the watcher reported an error',async()=>{
+await test('an error of the watcher is kept, and nothing is written twice because of it',async()=>{
  const fs=require('node:fs'),path=require('node:path');
  const f=await remoteCrashFixture('review','wait');let running;
  const control=path.join(path.dirname(process.env.CX_REMOTE_FIXTURE),'control');
@@ -1774,12 +1907,14 @@ await test('nothing is written to GitHub after the watcher reported an error',as
   fs.unlinkSync(path.join(control,'wait'));
   running=f.runtime.run(f.state.id);running.catch(()=>{});
   await f.waitFor(()=>f.lines(f.config.native).length===1,'native review');
-  fixtureAppend(path.join(path.dirname(f.config.stateFile),'watch-events.jsonl'),
+  fixtureAppend(path_(f,'watch-events.jsonl'),
    {event:'error',deliveryId:'e1',source:'github',target:'owner/repo',data:{message:'GitHub rejected the credential.'}});
   await new Promise(resolve=>setTimeout(resolve,20));process.kill(f.read().watcher,'SIGKILL');
   const result=await remoteResult(running,'review with a watcher error',40000);running=null;
-  assert.equal(result.status,'needs-recovery');assert.match(result.error,/GitHub rejected the credential\./);
-  assert.deepEqual(f.lines(f.config.calls).filter(row=>row.kind).map(row=>row.kind),[]);
+  assert.equal(result.status,'completed',result.error);
+  assert(f.lines(path_(f,'events.jsonl')).some(row=>row.kind==='watch-error'&&/GitHub rejected the credential\./.test(row.message)));
+  const kinds=f.lines(f.config.calls).filter(row=>row.kind).map(row=>row.kind);
+  assert.equal(new Set(kinds).size,kinds.length,kinds.join());
  }finally{await stopRemoteRun(f,running);await f.cleanup();}
 });
 currentGroup='baseline';

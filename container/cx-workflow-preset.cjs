@@ -15,6 +15,8 @@ const choices = {
 };
 const switches = ['dryRun', 'closeIssue', 'docs'];
 const lists = ['allow', 'exclude', 'sensitivePaths'];
+// How long a step may take, and how often CX repeats one that failed. The text of an issue cannot set them.
+const limits = {stallSeconds: [60,604800], actionSeconds: [60,3600], checkSeconds: [60,7200], retries: [0,5]};
 const validText = value => typeof value === 'string' && value.trim() && !/[\x00-\x1f]/.test(value);
 
 function validateSetting(source, key, value) {
@@ -29,7 +31,7 @@ function validateSetting(source, key, value) {
     return;
   }
   if (key === 'maxParallel' && ['host', 'project'].includes(source)) ok = Number.isSafeInteger(value) && value > 0 && value <= 20;
-  if (key === 'stallSeconds' && source !== 'issue') ok = Number.isSafeInteger(value) && value >= 60 && value <= 604800;
+  if (Object.hasOwn(limits, key) && source !== 'issue') ok = Number.isSafeInteger(value) && value >= limits[key][0] && value <= limits[key][1];
   if (key === 'branch') ok = validText(value);
   if (key === 'requiredChecks') ok = ['owner','project','host'].includes(source) &&
     Array.isArray(value) && value.every(validText);
@@ -143,7 +145,7 @@ function resolvePreset({repository, issue, title, base, baseBranch, platform,
     exclusions.push('Sensitive path ' + path);
     sources['path.' + path] = source;
   }
-  return {discovery, unavailableRules, platform: cli, ...(settings.stallSeconds && {stallSeconds:settings.stallSeconds}), ...(settings.maxParallel && {maxParallel:settings.maxParallel}), ...execution, dispatch: settings.dispatch, cleanup, dryRun, maxRounds, stopAt, report, github, actions,
+  return {discovery, unavailableRules, platform: cli, ...Object.fromEntries(Object.keys(limits).filter(key => settings[key] !== undefined).map(key => [key, settings[key]])), ...(settings.maxParallel && {maxParallel:settings.maxParallel}), ...execution, dispatch: settings.dispatch, cleanup, dryRun, maxRounds, stopAt, report, github, actions,
     checks: [...checks.values()], ...(skipChecks.length && {skippedChecks:[...skipChecks]}), exclusions, allowed, sources};
 }
 
@@ -158,4 +160,4 @@ function requireIssueScope({scope, acceptance, question}) {
   }
 }
 
-module.exports = {BUILT_IN, resolvePreset, requireIssueScope};
+module.exports = {BUILT_IN, limits, resolvePreset, requireIssueScope};

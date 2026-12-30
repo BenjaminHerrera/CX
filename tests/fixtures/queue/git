@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Real Git. Only the address of the simulated repository leads to a local one.
+arguments=()
+while (($#)); do
+    case "$1" in
+        -c) case "${2:-}" in url.https://github.com/*|credential.helper*) shift 2; continue ;; esac ;;
+        https://github.com/sim/board.git) arguments+=("$QUEUE_TEST_DIR/repo.git"); shift; continue ;;
+    esac
+    arguments+=("$1")
+    shift
+done
+# The checks of an issue run without the variables of the test.
+exec "${QUEUE_TEST_GIT:-$(PATH=/usr/bin:/bin command -v git)}" "${arguments[@]}"

@@ -33,6 +33,7 @@ files=(
     container/cx-sessions.mjs container/cx-session-menu.mjs tests/sessions.mjs tests/session-menu.mjs tests/session_menu.py tests/session-archive.mjs tests/session-routing.py
     container/cx-workflow container/cx-workflow-github.cjs tests/workflow-github.cjs container/skills/cx-workflow/SKILL.md tests/workflow.cjs tests/workflow-native.cjs
     container/cx-workflow-preset.cjs container/cx-workflow-issue.cjs container/cx-workflow-board.cjs tests/workflow-preset.cjs tests/workflow-board.cjs tests/workflow-place.cjs
+    tests/workflow-queue.mjs tests/fixtures/queue/preload.cjs tests/fixtures/queue/github.mjs tests/fixtures/queue/gh tests/fixtures/queue/git tests/fixtures/queue/codex
     container/cx-workflow-native-spawn.cjs tests/workflow-native-spawn.cjs
     container/cx-workflow-native-batch.cjs tests/workflow-native-batch.cjs
     container/cx-workflow-native-claude.cjs tests/workflow-native-claude.cjs tests/workflow-native-claude-native.cjs

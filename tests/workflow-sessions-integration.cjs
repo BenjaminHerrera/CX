@@ -37,7 +37,7 @@ assert.equal(spawnSync(path.join(bin,'codex'),['--version'],{encoding:'utf8'}).s
 process.env.PATH=bin+path.delimiter+process.env.PATH;
 function state(platform='codex'){
  process.env.CX_AGENT=platform;const id=randomUUID();fs.mkdirSync(path.join(home,id),{mode:0o700});
- const value={id,revision:1,identity:runtime.captureIdentity(platform),base:head,worktree:repo,brief:{task:'fixture-'+id,objective:'Fixture',repository:repo,base:head,platform,scope:['Fixture'],exclusions:[],constraints:[],acceptance:['Fixture reviewed'],decisions:[],actions:['implement'],checks:[]},status:'ready',next:'review',coordinator:null,decisions:'',corrections:0,active:{id:randomUUID(),phase:'review'},pending:[],seen:[]};
+ const value={id,revision:1,identity:runtime.captureIdentity(platform),base:head,worktree:repo,brief:{task:'fixture-'+id,objective:'Fixture',repository:repo,base:head,platform,scope:['Fixture'],exclusions:[],constraints:[],acceptance:['Fixture reviewed'],decisions:[],actions:['implement'],checks:[],limits:{retries:0}},status:'ready',next:'review',coordinator:null,decisions:'',corrections:0,active:{id:randomUUID(),phase:'review'},pending:[],seen:[]};
  write(value);return value;
 }
 function file(s){return path.join(home,s.id,'state.json');}
