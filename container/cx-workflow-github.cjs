@@ -234,7 +234,7 @@ function ghTransport(execute){
     if(body!==undefined)args.push('--input','-');
     let response;
     try {
-      response=await execute(args,{...options,githubRead:method==='GET',binary:true,timeout:30000,input:body===undefined?'':JSON.stringify(body)});
+      response=await execute(args,{timeoutMessage:'GitHub did not answer within 30 seconds',...options,githubRead:method==='GET',binary:true,timeout:30000,input:body===undefined?'':JSON.stringify(body)});
     } catch (error) {
       if (error.code === 'ENOBUFS') throw oversized(name);
       throw error;
