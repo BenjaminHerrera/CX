@@ -6,7 +6,7 @@ import hashlib
 import json
 import os
 import stat
-from contextlib import contextmanager, ExitStack, suppress
+from contextlib import contextmanager, ExitStack, nullcontext, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 import re
@@ -240,7 +240,23 @@ def service_log(registry, workflow, append=False):
 SUPERVISION = ('supervise', 'supervision-status', 'supervision-events')
 QUEUE_VALUES = ('--board', '--board-status', '--max-active', '--exclusive', '--interval', '--add', '--since', '--check', '--draft')
 QUEUE_FLAGS = ('--share-limit', '--continue-drafts', '--authorize', '--stop', '--decide', '--json')
-FIXED_BY_SESSION = ('--project', '--repo', '--cli', '--account', '--parent', '--background', '--supervised', '--resume', '--dry-run')
+# What a session may say after `--`. Everything else, such as another folder, project or account, is fixed by the host.
+BATCH_VALUES = ('--check', '--draft', '--stop-at', '--max-rounds', '--owner', '--approve-sensitive-path', '--budget')
+BATCH_FLAGS = ('--continue-drafts', '--no-merge', '--keep-sessions', '--ignore-overlap')
+
+
+def batch_options(given):
+    """The same options with each value in one word, so that no value can be read as an option of its own."""
+    result, rest = [], list(given)
+    while rest:
+        name, equals, value = rest.pop(0).partition('=')
+        if name in BATCH_FLAGS and not equals:
+            result.append(name)
+        elif name in BATCH_VALUES and (equals or rest):
+            result.append(name + '=' + (value if equals else rest.pop(0)))
+        else:
+            raise ValueError('A session cannot use this option for a queue: ' + name[:60] + '. The project, the folders, the account and the background are fixed by the session')
+    return result
 
 
 def session_setting(arguments, name):
@@ -292,11 +308,12 @@ def supervision_request(arguments, request):
         item = given[position]
         if item in QUEUE_VALUES and position + 1 < end:
             position += 1
+            if given[position].startswith('-'):
+                raise ValueError('The value of ' + item + ' is missing')
         elif item not in QUEUE_FLAGS and not re.fullmatch(r'#?[1-9][0-9]*|[a-f0-9]{8}[a-f0-9-]*', item):
             raise ValueError('Unknown option for a queue: ' + item[:60])
         position += 1
-    if any(item.startswith(FIXED_BY_SESSION) for item in given[end+1:]):
-        raise ValueError('The project, the account and the background are fixed by the session')
+    options = batch_options(given[end+1:])
     project, folders = shared_folders(arguments)
     command = [str(Path(__file__).with_name('cx')), 'workflows', request['op'], *given[:end]]
     environment = {key: value for key, value in os.environ.items() if key != 'CX_WORKFLOW_FOLDERS'}
@@ -307,8 +324,10 @@ def supervision_request(arguments, request):
                 # The workers get the folders of the session, wherever the repository is.
                 environment.update({'CX_WORKFLOW_FOLDERS': '\n'.join(source for source, _ in folders)} if folders else {})
                 place = request.get('place')
+                fresh = '--board' in given[:end] or any(re.fullmatch(r'#?[1-9][0-9]*', item) and (index == 0 or given[index-1] not in QUEUE_VALUES) for index, item in enumerate(given[:end]))
                 if place is not None and place != '/workspace/main':
-                    command += ['--repository', shared_place(place, [(project, '/workspace/main'), *folders])]
+                    with nullcontext() if fresh else suppress(ValueError):
+                        command += ['--repository', shared_place(place, [(project, '/workspace/main'), *folders])]
             # Discord reports in the channel of this conversation.
             if '--stop' not in given and '--add' not in given and isinstance(request.get('session'), str) and UUID.fullmatch(request['session']):
                 command += ['--session', session_setting(arguments, 'CX_AGENT') + ':' + request['session']]
@@ -320,7 +339,7 @@ def supervision_request(arguments, request):
                 command += ['--policy', file.name]
         else:
             command += ['--of-project', project]
-        result = subprocess.run(command + given[end:], stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace', timeout=1200, env=environment)
+        result = subprocess.run(command + (['--', *options] if options else []), stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace', timeout=1200, env=environment)
     if result.returncode:
         raise ValueError((result.stderr.strip() or result.stdout.strip() or 'The queue did not start').split('\n')[-1].removeprefix('cx: '))
     return dict(output=result.stdout[-1000000:])
@@ -890,7 +909,7 @@ def recover_terminal(registry, workflow, cleanup_only, instance=None):
     return True
 
 
-def control(registry, operation, workflow, reconciled=False, cleanup_only=False, abandon_native=False, stop_leftovers=False, revision_options=(), container_gone=False, fresh_checks=False, answered=None, proceed=False):
+def control(registry, operation, workflow, reconciled=False, cleanup_only=False, abandon_native=False, stop_leftovers=False, revision_options=(), container_gone=False, fresh_checks=False, answered=None, proceed=False, between_steps=False):
     if operation not in ('status', 'events', 'cleanup', 'pause', 'cancel', 'resume', 'recover', 'revise', 'leftovers'):
         raise ValueError('Invalid workflow control')
     workflow = control_identity(registry, operation, workflow)
@@ -1014,7 +1033,7 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
         raise ValueError('Workflow service stopped; inspect worktree/events then recover --reconciled')
     prefix = ['docker', 'exec', row['container'], '/usr/local/bin/cx-entrypoint', '--cx-workflow-control']
     return execute_control(prefix, operation, workflow, reconciled, cleanup_only, abandon_native,
-                           stop_leftovers, container=row['container'], fresh_checks=fresh_checks, proceed=proceed)
+                           stop_leftovers, container=row['container'], fresh_checks=fresh_checks, proceed=proceed, between_steps=between_steps)
 
 
 def ended(workflow):
@@ -1027,8 +1046,8 @@ def ended(workflow):
 
 
 def execute_control(prefix, operation, workflow, reconciled, cleanup_only, abandon_native,
-                    stop_leftovers, candidate=None, container=None, resume=False, fresh_checks=False, expected=None, proceed=False):
-    command = prefix + [operation, workflow]
+                    stop_leftovers, candidate=None, container=None, resume=False, fresh_checks=False, expected=None, proceed=False, between_steps=False):
+    command = prefix + [operation, workflow] + (['--between-steps'] if between_steps else [])
     if operation == 'revise':
         only = ['--expect-revision', str(expected['revision']), *(['--expect-question', expected['id']] if expected['id'].isdecimal() else []),
                 '--continue'] if expected else []
@@ -1201,7 +1220,7 @@ def background_batch(home, store, command, args):
     # Keep the host brokers, writer lease and foreground container alive together.
     instance = uuid.uuid4().hex
     with tempfile.NamedTemporaryFile(dir=home, prefix='batch-', suffix='.log', delete=False) as log:
-        from cx_workflows import own_scope
+        from cx_workflows import own_scope, save_folders
         process = subprocess.Popen([*own_scope(), str(Path(__file__).with_name('cx')), 'workflows', command, *args],
                                    env=dict(os.environ, CX_HOST_BATCH_INSTANCE=instance),
                                    stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
@@ -1225,6 +1244,7 @@ def background_batch(home, store, command, args):
                             state = json.loads(read_regular(file, 8*1024*1024))
                             if (state.get('id') == identity and process.poll() is None and
                                     re.fullmatch(r'cx-[0-9]+-[0-9]+/'+instance, state.get('service') or '')):
+                                save_folders(home, identity, os.environ.get('CX_WORKFLOW_FOLDERS'))
                                 print(json.dumps(dict(id=identity, log=log.name)))
                                 return 0
                         break
@@ -1238,6 +1258,7 @@ def background_batch(home, store, command, args):
                         break
                     time.sleep(.1)
         if identity:
+            save_folders(home, identity, os.environ.get('CX_WORKFLOW_FOLDERS'))
             # A finished batch that found nothing new on its board has ended again.
             with suppress(OSError, ValueError, AttributeError):
                 ended = json.loads(read_regular(Path(store)/'workflows'/'batches'/identity/'state.json', 8*1024*1024)).get('status') == 'finished'
@@ -1425,10 +1446,12 @@ def batch_snapshot(store, identity, isolated=None):
                 files = [name for name in item.get('overlapFiles') or [] if isinstance(name, str)]
                 if same and files:
                     reason += ', because ' + ('it names' if len(waits) == 1 else 'they name') + ' the same file' + ('s' if len(files) > 1 else '') + ': ' + ', '.join(files[:3])
-        rows.append(dict(retried=item.get('retried') if type(item.get('retried')) is int else 0, parked=outcome == 'pending' and item.get('parked') is True, mergeSha=sha, question=question, issue=number, workflowId=child, outcome=outcome, summary=summary,
+        rows.append(dict(ready=outcome == 'pending' and (not reason or bool(item.get('retryAt'))), retried=item.get('retried') if type(item.get('retried')) is int else 0, parked=outcome == 'pending' and item.get('parked') is True, mergeSha=sha, question=question, issue=number, workflowId=child, outcome=outcome, summary=summary,
                          reason=display_text(reason, 240), **counts))
     snapshot = dict(id=identity, status=display_text(batch['status'], 32), saved=display_text(batch['status'], 32), alive=scheduler_alive(store, identity),
                     issues=rows, totals=totals(rows), cli=(batch.get('identity') or {}).get('platform'), account=(batch.get('identity') or {}).get('account'))
+    snapshot['places'] = batch['places'] if type(batch.get('places')) is int else None
+    snapshot['max'] = batch['max'] if batch.get('parallel') is True and type(batch.get('max')) is int else 1
     snapshot['repository'] = display_text((batch.get('brief') or {}).get('repository') or '', 4096) or None  # The folder inside the containers
     if isinstance(batch.get('board'), dict):
         others = batch['board'].get('others')
@@ -1605,6 +1628,11 @@ def main():
             if args.stop != args.authorize:
                 raise ValueError('To stop them, use leftovers ID --stop --authorize')
             return control(sys.argv[2], 'leftovers', sys.argv[4], stop_leftovers=args.stop)
+        if '--between-steps' in sys.argv[5:]:
+            if sys.argv[3] != 'pause':
+                raise ValueError('Use --between-steps with pause')
+            print(json.dumps(dict(id=sys.argv[4], operation='pause', ok=control(sys.argv[2], 'pause', sys.argv[4], between_steps=True) == 0)))
+            return 0
         if sys.argv[3] == 'revise':
             return control(sys.argv[2], 'revise', sys.argv[4], revision_options=sys.argv[5:])
         result = control(sys.argv[2], sys.argv[3], sys.argv[4], '--reconciled' in sys.argv[5:], '--cleanup-only' in sys.argv[5:], '--abandon-native' in sys.argv[5:], '--stop-leftovers' in sys.argv[5:], proceed='--continue' in sys.argv[5:], container_gone='--container-gone' in sys.argv[5:])

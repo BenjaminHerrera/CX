@@ -572,7 +572,7 @@ issue.
 **One issue.** Use your terminal, even if you started it in a conversation:
 
 ```bash
-cx workflows pause ID
+cx workflows pause ID                        # --between-steps lets the current step end first
 cx workflows resume ID
 cx workflows cancel ID                       # final. Files, commits and the PR stay
 ```

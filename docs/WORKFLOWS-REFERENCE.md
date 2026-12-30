@@ -791,15 +791,20 @@ new batch, and so do `--check`, `--draft` and `--continue-drafts`. Put other opt
 | Option | Effect |
 |---|---|
 | `--repository DIR` | The [repository](WORKFLOWS.md#several-repositories) in the project or in a folder from `--add-dir`. In a session, use `--project DIR` or change to it |
-| `--add-dir DIR` | Another folder for the workers. Repeatable. A session passes on its own. CX saves them with the queue. For other `cx workflows` commands, set `CX_WORKFLOW_FOLDERS` |
+| `--add-dir DIR` | Another folder for the workers. Repeatable. A session passes on its own. CX saves them on your computer for every later start of the queue |
 | `--continue-drafts` | Continue the [pull requests](WORKFLOWS.md#existing-pull-requests) that belong to the issues |
 | `--draft ISSUE=PR` | Continue exactly this pull request. Repeatable, or a list such as `35=80,37=79` |
-| `--share-limit` | One limit together with the other queues of this repository that have this option. The smallest `--max-active` counts |
+| `--share-limit` | One limit together with the other queues of this repository that have this option. It is one number for all of them, and the last `--max-active` counts |
 
 `supervise QUEUE` with `--max-active`, `--share-limit`, `--continue-drafts` or `--draft` changes
-a queue that runs. A new limit does not interrupt anything. For several single workflows,
-`--max-active` also keeps their order: CX pauses the later ones between two steps and continues
-them one after the other. If you continue one yourself, CX leaves it alone.
+a queue that runs. A new limit does not interrupt anything: what works already ends its step first.
+For several single workflows, `--max-active` also keeps their order: CX pauses the later ones
+between two steps and continues them one after the other. If you continue one yourself, CX leaves
+it alone. `cx workflows pause ID --between-steps` is the same kind of pause. `--stop` continues what
+waited for its turn.
+
+After `--`, a session can only use options that restrict or describe the work, such as `--check`,
+`--no-merge` or `--max-rounds`. The project, its folders and the account are fixed.
 
 **From a session,** use `cx-workflow supervise` with the same options. The project and the
 account are those of the session, and it sees only queues of its project. The workers of a

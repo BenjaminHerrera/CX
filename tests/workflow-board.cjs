@@ -429,6 +429,9 @@ async function main() {
     failing = Object.assign(Error('Forbidden'), {status:403});
     assert.equal(await source(), true);
     assert.deepEqual([waiting(), notes.at(-1)[0]], [[], 'outside-unknown']);
+    // The coordinator only hears of those that were really seen as closed.
+    assert.equal(batchContext({...batch, id:'b'}, batch.plan.at(-1), 'c').closedOutside, undefined);
+    assert.deepEqual(batch.plan[3].closedOutside, []);
     // One that joins the queue is an ordinary dependency from then on.
     failing = null; states[7] = 'open';
     batch.plan.push(row(45, {missing:[7]}), row(7));

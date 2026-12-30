@@ -577,7 +577,7 @@ async function discoverIssue(args, batch = false, inherited, previous, cache) {
       "Give one, for example --check 'unit=COMMAND'") + ', or set checks in .cx/workflow.toml');
   }
   let branchTitle = item.title;
-  const continuing = !!(invocation.draft || invocation.continueDrafts);
+  const earlier = previous?.preset?.plan.continues?.pr, continuing = !!(invocation.draft || invocation.continueDrafts || earlier);
   if (previous?.preset && !continuing && previous.brief.github.repository === repository && previous.brief.github.issue === issue) {
     const original = previous.brief.github.branch;
     // Reapply today's branch settings to the original title, even across repeated restarts.
@@ -607,9 +607,12 @@ async function discoverIssue(args, batch = false, inherited, previous, cache) {
         cache ||= new Map([['pulls', open]]);
       }
       const found = pullsOf(cache.get('pulls'), {repository, issue, baseBranch, branch:plan.github.branch});
+      // A restart goes on with the pull request of the earlier workflow. If it is closed, the work begins anew.
+      const same = earlier && !invocation.continueDrafts && cache.get('pulls').find(item => item.number === earlier && item.state === 'open');
+      if (same) found.splice(0, found.length, same);
       const names = found.map(item => 'pull request #' + item.number + ' (' + item.head.ref + ')').join(' and ');
       if (found.length > 1) throw Error('Several open pull requests belong to issue #' + issue + ': ' + names + '. Choose one with --draft ' + issue + '=NUMBER, or close the others');
-      if (found.length && !invocation.continueDrafts) throw Error('There is already an open ' + names + ' for issue #' + issue + '. To continue it, add --continue-drafts. To start again, close it and delete its branch');
+      if (found.length && !invocation.continueDrafts && !same) throw Error('There is already an open ' + names + ' for issue #' + issue + '. To continue it, add --continue-drafts. To start again, close it and delete its branch');
       pull = found[0];
     }
     if (pull) {

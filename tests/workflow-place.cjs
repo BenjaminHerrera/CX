@@ -79,6 +79,8 @@ async function test(name, action) { await action(); console.log('PASS ' + name);
     // Named instead of entered. The option does not reach the computer, which decides on its own about the project.
     const named = await asked(up, 'supervise', '7', '--project', 'v2/api', '--max-active', '1', '--authorize', '--', '--max-rounds', '5');
     assert.deepEqual([named.place, named.arguments], [api, ['--decide', '7', '--max-active', '1', '--authorize', '--', '--max-rounds', '5']]);
+    const joined = await asked(web, 'supervise', '--board=o/1', '--max-active=1', '--check=unit=a=b', '--authorize', '--', '--max-rounds=5');
+    assert.deepEqual(joined.arguments, ['--decide', '--board', 'o/1', '--max-active', '1', '--check', 'unit=a=b', '--authorize', '--', '--max-rounds=5']);
     // No request without a repository, but what runs already can be handed over and read from everywhere.
     requests.length = 0;
     for (const args of [['--board', 'o/1'], ['7'], ['#7', '--max-active', '1'], ['--authorize', '8']]) {
@@ -215,6 +217,14 @@ process.exitCode = status < 400 ? 0 : 1;
       const again = await preset.discoverIssue(['3', '--project', app, '--check', 'unit=true', '--authorize', '--restart', '--continue-drafts'], false, undefined, cancelled);
       assert.deepEqual([again.base, again.plan.github.branch, again.plan.continues.pr], [head, 'fix/login', 80]);
       await assert.rejects(preset.discoverIssue(['3', '--project', app, '--check', 'unit=true', '--authorize', '--restart'], false, undefined, cancelled), /Restart requires the same branch/);
+      // One that already continued a pull request goes on with it, also without the option. If it is closed, the work begins anew.
+      const bare = ['3', '--project', app, '--check', 'unit=true', '--authorize', '--restart'], continued = {...cancelled, preset:{plan:{github:{title:'Title 3'}, continues:{pr:80}}}};
+      const same = await preset.discoverIssue(bare, false, undefined, continued);
+      assert.deepEqual([same.base, same.plan.github.branch, same.plan.continues.pr], [head, 'fix/login', 80]);
+      put({...pull, state:'closed'});
+      const fresh = await preset.discoverIssue(bare, false, undefined, continued);
+      assert.deepEqual([fresh.base, fresh.plan.github.branch, fresh.plan.continues], [from, 'cx-workflow/3-title-3', undefined]);
+      put(pull);
       save({status:'completed', brief:{}});
       assert.equal(start('5'), 'Issue #5 was finished by the workflow ' + id + '. Open a new issue for more work');
       fs.rmSync(claim); fs.rmSync(path.join(store, id), {recursive:true});

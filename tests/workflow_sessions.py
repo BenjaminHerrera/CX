@@ -1138,8 +1138,11 @@ class RevisionHostTests(unittest.TestCase):
                 patch('sys.stdout', new_callable=io.StringIO) as output:
             with (directory/'consumer.lock').open('w') as lock:
                 host.fcntl.flock(lock, host.fcntl.LOCK_EX)
-                self.assertEqual(start(), 0)
+                with patch.dict(os.environ, CX_WORKFLOW_FOLDERS='/projects/my libs\n/data'):
+                    self.assertEqual(start(), 0)
                 self.assertEqual(json.loads(output.getvalue())['id'], C)
+                saved = self.root/'workflow-folders'/C  # For every later start. No container can write here.
+                self.assertEqual((saved.read_text(), saved.stat().st_mode & 0o777, saved.parent.stat().st_mode & 0o777), ('/projects/my libs\n/data\n', 0o600, 0o700))
                 self.assertEqual(host.batch_snapshot(self.root, C)['status'], 'running')
             with self.assertRaisesRegex(ValueError, 'startup unconfirmed.*--resume '+C):
                 start()
@@ -1193,6 +1196,11 @@ class RevisionHostTests(unittest.TestCase):
         self.assertEqual(why(outside(hidden='me/x#1')), 'waits for me/x#1, which CX cannot see. Give the GitHub token access to that repository, or take it out of the issue')
         self.assertEqual(why((7, 'pending', dict(missing=[8]))), 'CX checks whether the issues that it depends on are closed')
         self.assertEqual((why(outside()), why(outside('#8'), supervised=False)), ('', ''))
+        # An issue whose start failed because of GitHub wants a place as well. Otherwise it would never get one.
+        ready = lambda *plan, **values: [row['ready'] for row in (rows(*plan, status='running', **values), host.batch_snapshot(self.root, C))[1]['issues']]
+        self.assertEqual(ready((1, 'pending', {}), (2, 'pending', dict(retryAt=5)), (3, 'pending', dict(dependencies=[1])), (4, 'pending', dict(parked=True)), (5, 'running', {}), wait(6, 1), outside('#8'), supervised=True), [True, True, False, False, False, False, False])
+        snapshot = lambda **values: [(rows((1, 'pending', {}), **values), host.batch_snapshot(self.root, C))[1][name] for name in ('places', 'max')]
+        self.assertEqual((snapshot(parallel=True, max=5), snapshot(parallel=True, max=5, places=0), snapshot(max=5)), ([None, 5], [0, 5], [None, 1]))
 
     def test_restarted_batch_preserves_child_inspection(self):
         root = self.root/'workflows'
@@ -1509,7 +1517,7 @@ class RevisionHostTests(unittest.TestCase):
             self.assertEqual(ask('supervise', '--decide', '--board', 'https://github.com/users/me/projects/4', '#7', '--max-active', '2', '--authorize', '--', '--max-rounds', '20', policy='guidance = "x"'), dict(output='{"id":"x"}\n'))
             command, policy = calls.pop()
             self.assertEqual(command[:12], ['workflows', 'supervise', '--decide', '--board', 'https://github.com/users/me/projects/4', '#7', '--max-active', '2', '--authorize', '--project', '/projects/my app', '--from-session'])
-            self.assertEqual((command[13:16], command[-3:], policy), (['claude', '--account', 'smoke'], ['--', '--max-rounds', '20'], ('guidance = "x"', 0o600)))
+            self.assertEqual((command[13:16], command[-2:], policy), (['claude', '--account', 'smoke'], ['--', '--max-rounds=20'], ('guidance = "x"', 0o600)))
             with self.assertRaisesRegex(ValueError, 'account of this session are unknown'):
                 host.supervision_request(arguments[:6], dict(op='supervise', arguments=['7', '--authorize']))
             ask('supervision-status', A, '--json')
@@ -1570,6 +1578,33 @@ class RevisionHostTests(unittest.TestCase):
                     with self.subTest(place=place), self.assertRaisesRegex(ValueError, reason):
                         ask(place)
                 self.assertEqual(calls, [])
+                # For a queue that runs already, the current folder of the session does not count.
+                for given in ((A, '--add', '45'), (A, '--max-active', '2'), (A, '--authorize')):
+                    ask('/workspace/remote/app', *given)
+                    self.assertNotIn('--repository', calls.pop()[0])
+
+    def test_a_session_cannot_reach_other_folders(self):
+        """The launcher knows options for folders and accounts. A session can neither use them nor hide them in a value."""
+        arguments = ['docker', 'run', '--mount', 'type=bind,src=/projects/app,dst=/workspace/main', '--env', 'CX_AGENT=codex', '--env', 'CX_ACCOUNT=work']
+        calls = []
+
+        def run(command, **options):
+            calls.append(command[1:])
+            return SimpleNamespace(returncode=0, stdout='', stderr='')
+        ask = lambda *given: host.supervision_request(arguments, dict(op='supervise', arguments=['7', '--authorize', *given]))
+        with patch.object(host.subprocess, 'run', side_effect=run):
+            for given in (['--add-dir', '/home/me'], ['--add-dir=/home/me'], ['--repository', '/x'], ['--project', '/x'], ['--account', 'x'], ['--cli', 'claude'], ['--background'], ['--resume', A], ['--supervised'], ['--places', '9'],
+                          ['--check', 'x=y', '--add-dir', '/home/me'], ['/home/me'], ['8'], ['--parallel'], ['--no-merge=x'], ['--check'], ['--board', 'x'], ['--parent-target', '/x'], ['--', '--add-dir', '/x']):
+                with self.subTest(given=given), self.assertRaisesRegex(ValueError, 'A session cannot use this option'):
+                    ask('--', *given)
+            for given in (['--add-dir', '/home/me'], ['--repository', '/x'], ['--places', '3'], ['--board', '--add-dir'], ['--check', '--add-dir', '--check', '/home/me'], ['--draft', '-x']):
+                with self.subTest(given=given), self.assertRaises(ValueError):
+                    ask(*given)
+            self.assertEqual(calls, [])
+            # A value that looks like an option stays a value.
+            ask('--', '--check', '--add-dir', '--check', '/home/me', '--draft', '35=80', '--continue-drafts', '--owner', '{"closeIssue":false}')
+            command = calls.pop()
+            self.assertEqual(command[command.index('--')+1:], ['--check=--add-dir', '--check=/home/me', '--draft=35=80', '--continue-drafts', '--owner={"closeIssue":false}'])
 
     def test_the_socket_answers_a_session(self):
         with tempfile.TemporaryDirectory() as folder:

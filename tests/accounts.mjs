@@ -132,6 +132,16 @@ check('workflow launcher finds a repository anywhere below the shared folders',(
   assert.match(run(start('--repository','missing')).stderr,/No such folder/);
   assert.match(run(start('--add-dir',path.join(temp,'missing'))).stderr,/requires a directory/);
   assert.match(run(['workflows','issues','--resume',batchId,'--repository',web,'--authorize']).stderr,/A batch keeps its repository/);
+  // Every later start of a batch gets the folders of the first one, also the start after an answer in Discord, which knows nothing of them.
+  const saved=path.join(data,'workflow-folders',batchId);
+  fs.mkdirSync(path.dirname(saved),{recursive:true,mode:0o700});fs.writeFileSync(saved,libs+'\n',{mode:0o600});
+  const store=/^Path: (.*)$/m.exec(ok(['env','which',space]).stdout)[1],state=path.join(store,'workflows/batches',batchId);
+  fs.mkdirSync(state,{recursive:true,mode:0o700});fs.writeFileSync(path.join(state,'state.json'),JSON.stringify({id:batchId,identity:{platform:'codex',account:'alpha'}}));
+  ok(['workflows','issues','--resume',batchId,'--project',space,'--authorize']);
+  assert.ok(mounts(last()).includes('type=bind,src='+libs+',dst=/workspace/cx-external/my_libs'));
+  ok(['--cx-batch-control',space,'codex','alpha',batchId,'stopped','recover','x']);
+  assert.ok(mounts(last()).includes('type=bind,src='+libs+',dst=/workspace/cx-external/my_libs'));
+  fs.rmSync(path.join(data,'workflow-folders'),{recursive:true});fs.rmSync(state,{recursive:true});
   // An assistant that only looks gets the folders without a way to change them. An ordinary session does not get them.
   const session=['--agent','codex','--account','alpha',space,'exec','x'];
   ok(session,{CX_WORKFLOW_FOLDERS:libs,CX_LOOK_ONLY:'1'});

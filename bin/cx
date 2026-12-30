@@ -38,6 +38,7 @@ Usage:
   cx workflows issues --resume ID [--project DIR] [--cli CLI] [--account NAME] --authorize [--background]
   cx workflows list [PROJECT] [--all | --batch ID] [--json]
   cx workflows watch [ID | --batch ID] [PROJECT]
+  cx workflows pause ID [PROJECT] [--between-steps]
   cx workflows resume ID [PROJECT] [--fresh-checks]
   cx workflows answer ID [PROJECT] --text ANSWER | --approve-files --authorize
   cx workflows leftovers ID [PROJECT] [--stop --authorize]
@@ -835,6 +836,14 @@ prepare_workspace_mounts() {
         done <<<"$CX_WORKFLOW_FOLDERS"
         CODEX_ARGS=("${native[@]}")
     fi
+}
+
+saved_folders() {
+    # A batch gets the folders of its first start again. What the caller sets has priority.
+    local file="$DATA_HOME/workflow-folders/$1"
+    [[ -z "${CX_WORKFLOW_FOLDERS:-}" && "$1" =~ ^[a-f0-9-]{36}$ && -f "$file" && ! -L "$file" && -O "$file" ]] || return 0
+    CX_WORKFLOW_FOLDERS="$(<"$file")"
+    export CX_WORKFLOW_FOLDERS
 }
 
 shared_repository() {
@@ -1682,6 +1691,7 @@ main() {
         launch_mode=--cx-workflow-control
         issue_args=("${@:5}")
         set -- "$2" --agent "$3" --account "$4"
+        saved_folders "${issue_args[0]:-}"
     fi
     if [[ "${1:-}" == workflows && ( "${2:-}" == issue || "${2:-}" == issues ) ]]; then
         local issue_command="$2"
@@ -1718,6 +1728,7 @@ main() {
         command -v python3 >/dev/null || die "Host issue workflows require Python 3."
         if [[ "$issue_command" == issues && "${issue_args[0]}" == --resume ]]; then
             check_data_home
+            saved_folders "${issue_args[1]:-}"
             prepare_environment_mount "$(canonical_directory "${issue_project:-$PWD}")" which
             local saved
             saved="$(python3 -B "$CX_ROOT/bin/cx-workflow-host.py" batch-selection "$HOST_WORKSPACE_ENV" "${issue_args[1]:-}" "$issue_cli" "$issue_account")" || return 1

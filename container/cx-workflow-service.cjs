@@ -96,6 +96,7 @@ function startService({root,id,instance,spawnChild=spawn,runtime='/usr/local/bin
     if(fresh && (child || !['paused','waiting-for-user'].includes(state.status)))
       throw Error('Pause the workflow before requesting fresh checks');
     if(child){
+      if(!afterRecovery)fs.rmSync(path.join(root,'hold.json'),{force:true});  // It goes on, so a pause that waits for the end of the step is over.
       if(!afterRecovery&&metadata.consumerStarted&&state.consumer===child.pid&&child.exitCode===null&&child.signalCode===null)
         return {alreadyRunning:true,status:state.status};
       throw Error('Workflow consumer ownership transition in progress');

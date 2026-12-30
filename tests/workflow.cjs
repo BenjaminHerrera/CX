@@ -37,6 +37,7 @@ let input='';process.stdin.on('data',x=>input+=x);process.stdin.on('end',()=>{
   setInterval(()=>{},1000);return;
  }
  if(process.env.CX_FIXTURE_MODE==='sleep' && role==='implementer'){setInterval(()=>{},1000);return;}
+ if(process.env.CX_FIXTURE_MODE==='step' && role==='implementer')Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,900);
  if(process.env.CX_FIXTURE_MODE==='fail' && role==='implementer')process.exit(1);
  if(process.env.CX_FIXTURE_MODE==='interrupted-correction' && role==='implementer' && !fs.readFileSync('README','utf8').endsWith('correction')){
   fs.appendFileSync('README','correction');
@@ -1021,6 +1022,25 @@ await test('pause and cancel interrupt owned workers and preserve dirty work',as
  assert.equal(git(['rev-parse','HEAD']),head,'An interrupted implementer is never committed');assert.equal(result.lastRuntimeCommit,undefined);assert(!fs.readdirSync(path.join(storage,state.id)).some(name=>name.startsWith('implementer-')));fs.unlinkSync(path.join(repo,'dirty'));
  if(action==='pause'){await workflow.main(['recover',state.id,'--reconciled']);}
  }
+});
+await test('a pause between steps lets the worker finish and can be taken back',async()=>{
+ const working=async state=>{for(let i=0;i<3000;i++){await new Promise(r=>setTimeout(r,20));const current=JSON.parse(fs.readFileSync(path.join(storage,state.id,'state.json')));if(current.active?.phase==='implement'&&current.active.pid)return;}};
+ for(const back of [false,true]){
+  reset('step');const state=fixture(),hold=path.join(storage,state.id,'hold.json');const running=workflow.run(state.id);
+  await working(state);
+  await workflow.main(['pause',state.id,'--between-steps']);assert(fs.existsSync(hold));
+  if(back)await workflow.main(['resume',state.id]);
+  const result=await running;assert(!fs.existsSync(hold));
+  // The step has ended normally, so there is nothing to recover.
+  assert.equal(result.implemented,true);assert.equal(result.active,null);
+  assert.equal(result.status,back?'completed':'paused',result.error);
+  if(back)continue;
+  const events=fs.readFileSync(path.join(storage,state.id,'events.jsonl'),'utf8').trim().split('\n').map(JSON.parse);
+  assert.equal(events.filter(row=>row.kind==='action-start').length,events.filter(row=>row.kind==='action-complete').length);
+  await workflow.main(['pause',state.id,'--between-steps']);assert(!fs.existsSync(hold));  // It stands still already.
+  await workflow.main(['resume',state.id]);assert.equal(JSON.parse(fs.readFileSync(path.join(storage,state.id,'state.json'))).status,'completed');
+ }
+ const done=fixture();done.status='completed';fs.writeFileSync(path.join(storage,done.id,'state.json'),JSON.stringify(done));await assert.rejects(workflow.main(['pause',done.id,'--between-steps']),/cannot be paused/);
 });
 await test('terminal controls and rejected runs preserve recorded watcher identity',async()=>{
  const state=fixture();state.status='completed';fs.writeFileSync(path.join(storage,state.id,'state.json'),JSON.stringify(state));await assert.rejects(workflow.main(['pause',state.id]),/Terminal/);await assert.rejects(workflow.main(['resume',state.id]),/cannot resume/);
