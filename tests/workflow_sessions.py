@@ -19,7 +19,7 @@ from types import SimpleNamespace
 ROOT = Path(__file__).resolve().parents[1]
 os.environ.pop('INVOCATION_ID', None)  # Set under systemd, also on GitHub. Long work then gets a group of its own.
 sys.path.insert(0, str(ROOT/'bin'))
-from cx_workflows import grouped, read_projections, native_owned, read_all_projections, elapsed_seconds, workflow_summary
+from cx_workflows import grouped, open_question, read_projections, native_owned, read_all_projections, elapsed_seconds, workflow_summary
 spec = importlib.util.spec_from_file_location('host', ROOT/'bin/cx-workflow-host.py')
 host = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(host)
@@ -1350,7 +1350,7 @@ class RevisionHostTests(unittest.TestCase):
             self.assertEqual(brief['decisions'][0], 'Keep it small')
             self.assertEqual(brief['decisions'][1], 'Question: '+words.strip()+' Answer of the owner: Yes, it is. [0m')
             # Too late, no question, or one that needs more than words. Nothing is sent.
-            other = lambda text: dict(question=dict(number=5, text=text))
+            other = lambda text, **values: dict(question=dict(number=5, text=text, **values))
             for options, changes, reason in [
                     (['--question', '4'], {}, 'no longer open'), ([], dict(status='paused'), 'no longer open'),
                     ([], other('Approve sensitive paths ["a.key"]? Add to'), 'Words are not enough'),
@@ -1360,6 +1360,22 @@ class RevisionHostTests(unittest.TestCase):
                 save(**changes)
                 with self.subTest(reason=reason, changes=str(changes)[:60]), self.assertRaisesRegex(ValueError, reason):
                     give(*options)
+            # The files that a question names can be approved, exactly these and only with this option.
+            asked = 'Approve sensitive paths ["deploy/a.key","b secret.js"]? Add to approvedSensitivePaths in the brief and run cx workflows revise'
+            approve = lambda *options: host.answer(self.registry, A, ['--approve-files', '--authorize', *options])
+            save(**other(asked, files=['deploy/a.key', 'b  secret.js']), brief=dict(state['brief'], approvedSensitivePaths=['old.key']))
+            with self.assertRaisesRegex(ValueError, 'approve the files with --approve-files'):
+                give()
+            outcome = dict(revision=4, status='paused')
+            self.assertEqual(approve('/project', '--question', '5'), dict(id=A, revision=4, files=['deploy/a.key', 'b  secret.js'], continues=True))  # Exactly the names that CX has saved, and not those in the words
+            brief = given.pop()[2]
+            self.assertEqual((brief['approvedSensitivePaths'], brief['decisions']), (['old.key', 'deploy/a.key', 'b  secret.js'], ['Keep it small']))
+            shown = open_question(json.loads((root/'state.json').read_text()))
+            self.assertEqual((shown['answerable'], shown['text'][:23], shown['plain'][:32]), (False, 'Approve sensitive paths', 'CX treats these files as sensitiv'[:32]))
+            for changes in (other(words), other(asked), dict(other(asked, files=['a.key']), github=dict(intent=dict(kind='push'))), other(asked, files=[1]), other(asked, files=[])):
+                save(**changes)
+                with self.subTest(changes=str(changes)[:80]), self.assertRaisesRegex(ValueError, 'does not ask for files'):
+                    approve()
             save()
             for text, reason in (('', '1 to 4000'), (' \n ', '1 to 4000'), ('x'*4001, '1 to 4000'),
                                  ('Keep the password: field', 'looks like a token'), ('Send a bearer token.', 'looks like a token')):

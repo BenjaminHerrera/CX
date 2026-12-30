@@ -293,7 +293,8 @@ issues of a batch share one container with 4 CPUs and 8 GB of memory. Set
   other issue is not part of the batch, CX asks you.
 - **Overlapping files.** With `--parallel`, issues that name the same file run
   one after another. This is an estimate from the text, so name the files in
-  your issues. The comment on each issue shows the result.
+  your issues. This includes a file that they only mention, such as `AGENTS.md`.
+  The queue and the comment on each issue name the file.
 - **Merging.** CX merges one PR at a time. When the default branch moves, CX
   merges it into the open PRs, then tests and reviews them again.
 
@@ -347,12 +348,14 @@ questions for you.
 | A batch that ended although issues can go on, for example with the computer | Starts it again. Issues at their time limit stay paused |
 | Nothing moves any more | Names every reason in one message. The first reminder comes after an hour, later ones less and less often, down to one per day |
 | All issues only wait for a place, for example because one cannot start | Tells you after 15 minutes |
-| An issue that could not start | Tells you at once, and goes on with the others |
+| GitHub does not answer | Starts nothing new, asks again and goes on by itself. It only tells you after 10 minutes |
+| An issue that could not start | Tells you at once, and goes on with the others. To try it again, move its card back to where it was, or use `--add` |
 | Long checks, CI, an issue that waits for another one | Nothing. It mentions a step once that shows nothing new for 90 minutes, and never ends healthy work |
 
 **What still comes to you:** sensitive files, a larger scope, higher limits, expired logins and
-writes with an unknown result. The other issues go on meanwhile. To avoid such a stop, approve
-known files at the start, for example with `-- --approve-sensitive-path deploy/app.yaml`.
+writes with an unknown result. The other issues go on meanwhile. You can approve sensitive
+files [in Discord](DISCORD.md#follow-issue-workflows). To avoid the stop, approve known files
+at the start, for example with `-- --approve-sensitive-path deploy/app.yaml`.
 
 **What you hear in Discord:** a message for each finished issue, one when the whole queue has
 ended, and one when something needs you. Questions and interruptions that CX handles itself
@@ -361,7 +364,9 @@ channel, with a silent copy in **🔒-workflows**. Otherwise they only arrive th
 Otherwise two run at the same time.
 
 Notices need the [Discord bot](DISCORD.md). Without it, they stay in
-`supervision-status`. To stop a supervised batch, stop its supervision first. The
+`supervision-status`. The bot also starts the supervisor again if it is gone, for example
+after a restart of the computer. For that, let the
+[bot start with your computer](DISCORD.md#start-the-bot-with-your-computer). To stop a supervised batch, stop its supervision first. The
 supervisor would otherwise start it again.
 
 **The policy** is optional. CX saves a copy when you start, so a later change of the file
@@ -451,7 +456,7 @@ batch has finished, CX starts it again for the answered issue only. A batch that
 stopped stays stopped, and one from before CX 2.7.0 does not notice the answer. In both
 cases, CX prints the command that [resumes it](#stop-and-continue).
 
-An answer never approves files, raises a limit or settles a step with an unknown
+A text answer never approves files, raises a limit or settles a step with an unknown
 result. For that, and to change more than one decision, revise the brief:
 
 1. Save the current brief:
@@ -462,8 +467,9 @@ result. For that, and to change more than one decision, revise the brief:
 2. Add your answer to `decisions`, for example `["Empty input returns null"]`.
    You can also change the scope, the acceptance criteria and the
    [limits](WORKFLOWS-REFERENCE.md#limits). Leave the rest as it is.
-3. Send it back and continue. For an issue in a batch, leave out `--resume`,
-   wait until the batch has ended and [resume it](#stop-and-continue).
+3. Send it back and continue. For an issue in a batch, leave out `--resume`. In a
+   [queue that CX looks after](#keep-a-queue-moving), it takes the next free place.
+   Otherwise, wait until the batch has ended and [resume it](#stop-and-continue).
 
    ```bash
    cx workflows revise ID --brief ~/brief.json --authorize --resume
@@ -471,11 +477,19 @@ result. For that, and to change more than one decision, revise the brief:
 
 These questions need more than an answer:
 
-- **Sensitive files.** Review the changes. To approve specific files, add
+- **Sensitive files.** Review the changes. To approve exactly the files that
+  the question names, tap **Allow This File** in Discord, or run this command.
+  Other sensitive files still stop the workflow:
+
+  ```bash
+  cx workflows answer ID --approve-files --authorize
+  ```
+
+  The question on the phone shows every file. If the names are too long or unusual for
+  that, use the command. To approve only some files, add
   `"approvedSensitivePaths": ["src/auth/login.js", "secrets.yaml"]` to the
-  brief with the exact paths you approve. Other sensitive files still stop
-  the workflow. For a new issue, repeat `--approve-sensitive-path PATH` for
-  each file.
+  brief with the exact paths. For a new issue, repeat
+  `--approve-sensitive-path PATH` for each file.
 - **`Three consecutive failures of ...`** Run the check on GitHub again until it
   passes. Then send the brief back.
 - **`Correction round limit reached`** Raise `limits.correctionRounds` in the brief, or

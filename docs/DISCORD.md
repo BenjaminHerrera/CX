@@ -585,8 +585,9 @@ issues moving and writes here when it needs you. See
 
 **Answer a question.** The notification contains the question. Tap **Answer** and write
 what you decide. The workflow continues with it, and each new question notifies you
-again. An answer cannot approve sensitive files or raise a limit. For such a question,
-the card says that you need your computer. See
+again. A text answer cannot approve sensitive files or raise a limit. If CX asks about
+sensitive files, tap **Allow This File** instead. CX shows you the exact paths and asks once
+more. For other limits, the card says that you need your computer. See
 [Answer a Question](WORKFLOWS.md#answer-a-question).
 
 <a id="when-something-goes-wrong"></a>

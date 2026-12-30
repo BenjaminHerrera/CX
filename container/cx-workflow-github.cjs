@@ -166,6 +166,11 @@ class GitHubError extends Error {
       (Array.isArray(response?.errors) && response.errors.some(row => noCommits(row?.message ?? row))));
   }
 }
+// GitHub or the connection fails now, and the same request can succeed later. A refusal is no such error.
+function temporary(error) {
+  return !!error && !!(error.temporary || error.timedOut || error.rateLimited || error.status === 429 || error.status >= 500);
+}
+const unanswered = message => Object.assign(new GitHubError(message), {temporary:true});
 function closingReferences(text){return /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+(?:[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)?#\d+|\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+https:\/\/github\.com\/[^\s]+\/issues\/\d+/i.test(text||'');}
 function validateGitHub(brief){
   const g=brief.github;if(!g)return;
@@ -194,7 +199,7 @@ function parseResponse(out, name='API') {
   const boundary = /\r?\n\r?\n/.exec(out.toString('latin1'));
   const headers = out.toString('latin1', 0, boundary?.index);
   const match = headers.match(/^HTTP\/\S+\s+(\d{3})\b/);
-  if (!match) throw new GitHubError('GitHub response omitted HTTP status');
+  if (!match) throw unanswered('GitHub response omitted HTTP status');
   if (!boundary) throw new GitHubError('Invalid GitHub response headers');
   const status = Number(match[1]);
   const start = boundary.index + boundary[0].length;
@@ -229,13 +234,15 @@ function ghTransport(execute){
     if(body!==undefined)args.push('--input','-');
     let response;
     try {
-      response=await execute(args,{...options,githubRead:method==='GET',binary:true,timeout:30000,input:body===undefined?'':JSON.stringify(body)});
+      response=await execute(args,{timeoutMessage:'GitHub did not answer within 30 seconds',...options,githubRead:method==='GET',binary:true,timeout:30000,input:body===undefined?'':JSON.stringify(body)});
     } catch (error) {
       if (error.code === 'ENOBUFS') throw oversized(name);
       throw error;
     }
+    // Waiting does not repair the token file. cx-gh ends with this code before it asks GitHub.
+    if(response.code===78)throw new GitHubError('The GitHub token file is empty or cannot be read');
     const result=parseResponse(response.out,name);
-    if(response.code!==0&&result.status<400)throw new GitHubError('GitHub command failed before a definitive response');
+    if(response.code!==0&&result.status<400)throw unanswered('GitHub command failed before a definitive response');
     return result;
   };
 }
@@ -281,7 +288,7 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     if(method!=='GET'&&!writingState)throw Error('GitHub writes require a durable coordinator intent');
     const tracked=method!=='GET'?{workflowId:writingState.id,onSpawn:pid=>{writingState.github.intent.pid=pid;save(writingState);}}:{};
     const response=await request(method,url,body,{signal,...tracked,...options});
-    if(!response||!Number.isInteger(response.status))throw new GitHubError('GitHub response unavailable');
+    if(!response||!Number.isInteger(response.status))throw unanswered('GitHub response unavailable');
     if (response.rateLimited) {
       const error = new GitHubError('GitHub '+requestClass(method,url).name+' rate limited ('+response.status+')',response.status);
       error.rateLimited = true;
@@ -875,4 +882,4 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
   }
   return {initialize,feedback,resumeClosure,postDispatchPlan,postBrief,publishRound,postReview,reconcile,reconcileIntent,advance,finish,api,list,requirements};
 }
-module.exports={maintainerComment,feedbackText,feedbackLocation,matchesCheck,githubTransport,closureReview,waitFor,pendingRequirements,closingReferences,validateGitHub,createBackend,ghTransport,parseResponse,GitHubError,NoCommitsError};
+module.exports={maintainerComment,feedbackText,feedbackLocation,matchesCheck,githubTransport,closureReview,waitFor,pendingRequirements,closingReferences,validateGitHub,createBackend,ghTransport,parseResponse,GitHubError,NoCommitsError,temporary};

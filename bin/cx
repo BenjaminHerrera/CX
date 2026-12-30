@@ -39,7 +39,7 @@ Usage:
   cx workflows list [PROJECT] [--all | --batch ID] [--json]
   cx workflows watch [ID | --batch ID] [PROJECT]
   cx workflows resume ID [PROJECT] [--fresh-checks]
-  cx workflows answer ID [PROJECT] --text ANSWER --authorize
+  cx workflows answer ID [PROJECT] --text ANSWER | --approve-files --authorize
   cx workflows leftovers ID [PROJECT] [--stop --authorize]
   cx workflows supervise NN...|--board REF [--project DIR] [--max-active N] [--policy FILE] [--decide] --authorize
   cx workflows supervise BATCH_ID|WORKFLOW_ID... [--project DIR] [--policy FILE] --authorize | QUEUE --stop | QUEUE --add NN,NN

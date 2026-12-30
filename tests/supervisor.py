@@ -346,6 +346,16 @@ class Acceptance(Case):
         self.look(1, 3)
         self.assertEqual((self.did(), len(self.texts('--abandon-native'))), (['recover'], 1))
 
+    def test_the_reason_for_waiting_names_the_same_file(self):
+        world = self.begin(1, 2, 3, 4, depends={3: [1], 4: [1]})
+        world.pending(2, overlaps=[1], overlapFiles=['AGENTS.md'])
+        world.pending(3, overlaps=[1], overlapFiles=['a.js', 'b.js'])  # It would wait anyway.
+        world.pending(4, overlaps=[1, 2], overlapFiles=['a.js', 'b.js', 'c.js', 'd.js'])
+        world.work(1)
+        self.look()
+        self.assertEqual({item['issue']: item['reason'] for item in self.report()['issues'] if item['issue'] > 1}, {
+            2: 'waits for #1, because it names the same file: AGENTS.md', 3: 'waits for #1', 4: 'waits for #1, #2, because they name the same files: a.js, b.js, c.js'})
+
     def test_08_waiting_for_another_issue_is_no_standstill(self):
         world = self.begin(1, 2, 3, 4, depends={3: [1]}, exclusive=(1, 4))
         world.pending(3)
@@ -686,7 +696,7 @@ class NoSilenceAndNoNoise(Case):
         world.pending(2, 'skipped', unmerged=[1])
         self.look(1, 3)
         text, = self.texts()
-        self.assertEqual(text, '#1 could not start: gh: HTTP 502. The other issues go on.')
+        self.assertEqual(text, '#1 could not start: gh: HTTP 502. The other issues go on. To try it again, run cx workflows supervise 11111111 --add 1')
         world.ask(3, 'Which file?')
         world.live(False, 'finished')
         self.look()
@@ -999,6 +1009,68 @@ class Alone(Case):
             self.assertIsNotNone(note(), text)
         (project / '.claude' / 'settings.local.json').write_text('{"permissions": {"allow": ["Read", "Bash"]}}')
         self.assertIsNone(note())
+
+    def test_github_does_not_answer(self):
+        world = self.begin(1, 2, 3)
+        for number in (1, 2, 3):
+            world.pending(number)
+        since = lambda: time.strftime('%Y-%m-%dT%H:%M:%S.123Z', time.gmtime(world.now))
+        error = 'GitHub repository read rejected (502)'
+        world.batch['outage'] = dict(since=since(), tries=1, error=error, next=since(), answers=False)
+        world.live(True, 'waiting-github')
+        self.look(5)
+        self.assertEqual(world.told, [])  # Short ones pass without a message.
+        self.assertEqual({item['reason'] for item in self.report()['issues']}, {'waits until GitHub answers again'})
+        self.look(4, 60)
+        text, = self.texts()  # One message, and not one for each issue or for the standstill
+        self.assertIn('CX starts no new issue until then. It keeps trying and goes on by itself. Last error: ' + error, text)
+        self.assertIn('GitHub does not answer since', supervisor.show(self.report()))
+        # A restart of the batch in between is no news, and a batch that is gone is started again.
+        world.live(False)
+        self.look()
+        self.assertIn('start the batch again', str(self.report()['incidents']))
+        self.assertEqual(len(self.queue.open('outage')), 1)
+        world.live(True, 'waiting-github')
+        self.look()
+        self.assertEqual(len(self.texts('GitHub does not answer')), 1)
+        del world.batch['outage']
+        world.live(True)
+        world.work(1)
+        self.look()
+        self.assertEqual(([item['text'] for item in world.told[1:]], self.queue.open(), self.report()['outage']), ([], [], None))
+
+    def test_a_start_that_failed_can_be_asked_for_again(self):
+        world = self.begin(1, 2)
+        world.pending(1, 'failed', error='GitHub issue read rejected (404)')
+        self.look()
+        text, = self.texts('could not start')
+        self.assertIn('--add 1', text)
+        world.live(True)
+        asked = []
+        with mock.patch.object(supervisor, 'runner', return_value=world.cx), mock.patch.object(supervisor, 'request', side_effect=lambda run, record, value: asked.append(value)):
+            self.assertIn('takes #1 within a minute. It has #2 already', supervisor.add_issues(self.store, 'cx', self.record, '1,2'))
+            with self.assertRaisesRegex(supervisor.Problem, 'has #2 already'):
+                supervisor.add_issues(self.store, 'cx', self.record, '2')
+        self.assertEqual(asked, [dict(issues=[1])])
+        # The next try can fail as well, before anybody looks. That is news again.
+        world.pending(1, 'failed', error='GitHub issue read rejected (404)', retried=1)
+        self.look()
+        self.assertEqual(len(self.texts('could not start')), 2)
+        self.look()
+        self.assertEqual(len(self.texts('could not start')), 2)
+        world.pending(1, retryAt='2027-01-15T08:00:00.000Z')
+        self.look()
+        self.assertEqual((self.states()[1], self.queue.open('failed')), ('pending', []))
+        self.assertEqual(self.report()['issues'][0]['reason'], 'GitHub did not answer when it started. CX tries again')
+
+    def test_a_part_of_github_answers(self):
+        world = self.begin(1)
+        world.pending(1, retryAt='2027-01-15T08:00:00.000Z')
+        world.batch['outage'] = dict(since=time.strftime('%Y-%m-%dT%H:%M:%S.000Z', time.gmtime(world.now)), tries=0, error='GitHub issue read rejected (502)', answers=True)
+        world.live(True, 'waiting-github')
+        self.look(4, 40)
+        text, = self.texts()
+        self.assertIn('CX cannot start new issues, although GitHub answers in part. It keeps trying', text)
 
     def test_the_usage_limit_of_the_account(self):
         world = self.begin(1, 2, 3)

@@ -229,6 +229,86 @@ async function refusedPlan() {
   }
 }
 
+// GitHub is away while issues wait: none of them fails, and all are done after it is back.
+async function outages() {
+  const {githubOutage, dispatchSequential} = require('../container/cx-workflow'), {GitHubError, createBackend, temporary} = require('../container/cx-workflow-github.cjs');
+  const row = issue => ({issue, workflowId:null, dependencies:[], overlaps:[], outcome:'pending'}), sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+  // What counts as temporary, from the answers of the GitHub CLI
+  for (const [answer, expected] of [[{code:1, out:'HTTP/2.0 502 Bad Gateway\r\n\r\n'}, true], [{code:1, out:''}, true], [{code:1, out:'HTTP/2.0 429 Too Many\r\n\r\n{}'}, true],
+    [{code:1, out:'HTTP/2.0 403 Forbidden\r\n\r\n{"message":"API rate limit exceeded"}'}, true], [{code:1, out:'HTTP/2.0 403 Forbidden\r\n\r\n{"message":"Resource not accessible"}'}, false],
+    [{code:1, out:'HTTP/2.0 401 Unauthorized\r\n\r\n{"message":"Bad credentials"}'}, false], [{code:1, out:'HTTP/2.0 404 Not Found\r\n\r\n{}'}, false]]) {
+    const backend = createBackend({execute:async () => ({...answer, out:Buffer.from(answer.out)})});
+    await assert.rejects(backend.api('GET', '/repos/o/r'), error => { assert.equal(temporary(error), expected, answer.out); return true; });
+  }
+  assert(!temporary(Error('Expected an open issue')));
+  // A world with its own clock: `down` says which starts fail, `answers` whether GitHub answers other requests.
+  const world = async ({parallel, count = 5, max = 3, down, answers, until = 48}) => {
+    let clock = 1e12, wake = () => {};
+    const begin = clock, hours = () => (clock - begin) / 3600000, started = [], notes = [];
+    let asked = 0, outageSince = null, longest = 0;
+    const batch = {max, parallel, github:{repository:'o/r'}, plan:Array.from({length:count}, (_, index) => row(index + 1))};
+    const error = new GitHubError('GitHub issue read rejected (502)', 502);
+    const wait = async () => { clock += 20000; await sleep(0); };
+    const outage = githubOutage(batch, {saveBatch() {}, note: kind => notes.push(kind), wake: () => wake(), now: () => clock, wait,
+      backend:{api:async () => { asked++; if (!answers(hours())) throw error; }}});
+    const launch = async child => {
+      await sleep(0);
+      longest = Math.max(longest, batch.outage ? clock - Date.parse(batch.outage.since) : 0);
+      if (down(child.issue, hours())) { if (!outage.hold(child, error)) child.outcome = 'failed'; return; }
+      outage.started(child);
+      started.push(child.issue);
+      child.outcome = 'merged';
+    };
+    const stopping = () => hours() > until;
+    if (parallel) await schedule(batch, {stopping, save() {}, overloaded: () => false, offline: outage.active, delayed: outage.delayed, wait, admitted: () => new Promise(resolve => { wake = () => resolve({}); }), launch});
+    else await dispatchSequential(batch, () => {}, stopping, undefined, outage, launch);
+    return {batch, started, notes, asked, hours:hours(), longest:longest / 60000, outage, outcomes:batch.plan.map(item => item.outcome)};
+  };
+  for (const parallel of [true, false]) {
+    // Nothing answers for three hours. Nothing fails, and GitHub is asked at most every five minutes.
+    let seen = await world({parallel, down: (_, at) => at < 3, answers: at => at >= 3});
+    assert.deepEqual([seen.started.sort(), seen.outcomes, seen.batch.outage, seen.batch.status], [[1,2,3,4,5], Array(5).fill('merged'), undefined, 'finished']);
+    assert(seen.hours < 3.3 && seen.asked < 60, `${seen.hours} h, ${seen.asked} questions`);
+    assert.equal(seen.notes.filter(kind => kind === 'github-outage').length, 1);
+    // Only a part of GitHub answers. That is one outage with one start time, and all issues are done soon after it.
+    seen = await world({parallel, count:12, down: (_, at) => at < 2, answers: () => true});
+    assert.deepEqual([new Set(seen.outcomes), seen.notes.filter(kind => kind === 'github-outage').length], [new Set(['merged']), 1]);
+    assert(seen.hours < 2.3 && seen.longest > 100, `${seen.hours} h, outage of ${seen.longest} min`);
+    // The problem belongs to one issue. The others go on, and it is given up after its tries.
+    seen = await world({parallel, down: issue => issue === 1, answers: () => true});
+    assert.deepEqual([seen.started.sort(), seen.outcomes[0], seen.batch.outage], [[2,3,4,5], 'failed', undefined]);
+    assert(seen.hours < .5, seen.hours + ' h');
+    // Nothing ever starts, for example because Git may not read the repository. That ends as well.
+    seen = await world({parallel, count:3, down: () => true, answers: () => true});
+    assert.deepEqual([seen.outcomes, seen.batch.status], [['failed','failed','failed'], 'finished']);
+    assert(seen.hours > 5 && seen.hours < 7, seen.hours + ' h');
+  }
+  // An issue that depends on a delayed one waits for it instead of being skipped.
+  let first = true, clock = 0;
+  const chain = {github:{repository:'o/r'}, plan:[row(1), {...row(2), dependencies:[1]}]}, order = [];
+  const pause = githubOutage(chain, {saveBatch() {}, note() {}, wake() {}, now: () => clock, wait:async () => { clock += 5000; await sleep(0); }, backend:{api:async () => {}}});
+  await dispatchSequential(chain, () => {}, () => false, undefined, pause, async child => {
+    order.push(child.issue);
+    if (child.issue === 1 && first) { first = false; pause.hold(child, new GitHubError('x', 502)); return; }
+    pause.started(child);
+    child.outcome = 'merged';
+  });
+  assert.deepEqual([order, chain.plan.map(item => item.outcome)], [[1,1,2], ['merged','merged']]);
+  assert.equal(pause.hold(row(3), Error('Expected an open issue')), false);
+  // The batch can have a new owner when a late answer arrives. It must not write any more.
+  let answer, saves = 0;
+  const late = {github:{repository:'o/r'}, plan:[row(1)]}, closing = githubOutage(late, {saveBatch: () => saves++, note() {}, wake() {}, now: () => 0, backend:{api: () => new Promise(resolve => { answer = resolve; })}});
+  closing.hold(late.plan[0], new GitHubError('x', 502));
+  assert(closing.active());
+  const before = saves;
+  closing.close();
+  answer();
+  await sleep(5);
+  assert.deepEqual([saves, late.outage.answers], [before, false]);
+  // Waiting does not repair an empty token file, and discovery does not hide a lost connection.
+  await assert.rejects(createBackend({execute:async () => ({code:78, out:Buffer.from('')})}).api('GET', '/repos/o/r'), error => !temporary(error) && /token file/.test(error.message));
+}
+
 async function scheduling() {
   const row = (issue, dependencies = [], overlaps = []) => ({issue, dependencies, overlaps, outcome:'pending'});
   const batch = {max:2, plan:[row(1),row(2,[1]),row(3,[],[1]),row(4),row(5,[4]),row(6)]};
@@ -264,6 +344,19 @@ async function scheduling() {
   }});
   assert.equal(recovery.status, 'needs-recovery');
   assert.deepEqual(recovery.plan.map(r => r.outcome), ['needs-recovery','pending','pending','completed']);
+
+  // A computer that stays busy holds back the second issue, but one always works.
+  const busyRow = [], busyBatch = {max:3, plan:[row(1),row(2),row(3)]};
+  let working = 0;
+  await schedule(busyBatch, {...runtime, overloaded: () => true, wait: () => new Promise(resolve => setTimeout(resolve, 5)),
+    async launch(child) {
+      assert.equal(++working, 1);
+      busyRow.push(child.issue);
+      await new Promise(resolve => setTimeout(resolve, 12));
+      working--;
+      child.outcome = 'merged';
+    }});
+  assert.deepEqual([busyRow, busyBatch.status], [[1,2,3], 'finished']);
 
   // An answer brings a blocked issue back while another one is still working.
   let wake = () => {}, release;
@@ -1449,4 +1542,4 @@ async function interruptedComment() {
   }
 }
 
-refusedPlan().then(scheduling).then(discovery).then(interruptedComment).then(() => console.log('Issue discovery passed'));
+refusedPlan().then(outages).then(scheduling).then(discovery).then(interruptedComment).then(() => console.log('Issue discovery passed'));

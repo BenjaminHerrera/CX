@@ -447,8 +447,9 @@ OLDER_PLAN = 'Scope, acceptance and implementation authorization required'
 def answer(registry, workflow, options):
     """Give the owner's answer to the open question of a workflow, and let it go on.
 
-    The answer becomes a decision in the brief. It cannot approve files, raise
-    limits or settle a step with an unknown outcome.
+    The answer becomes a decision in the brief. Words cannot approve files, raise
+    limits or settle a step with an unknown outcome. --approve-files approves
+    exactly the files that the open question names, and nothing else.
     """
     from cx_workflows import display_text, open_question
     parser = argparse.ArgumentParser(prog='cx workflows answer ID', allow_abbrev=False)
@@ -456,12 +457,13 @@ def answer(registry, workflow, options):
     given = parser.add_mutually_exclusive_group(required=True)
     given.add_argument('--text')
     given.add_argument('--text-stdin', action='store_true')
+    given.add_argument('--approve-files', action='store_true')
     parser.add_argument('--question')
     parser.add_argument('--authorize', action='store_true', required=True)
     args = parser.parse_args(options)
     if not UUID.fullmatch(workflow):
         raise ValueError('answer requires the full workflow ID')
-    words = args.text if args.text is not None else sys.stdin.buffer.read(16385).decode('utf-8', 'replace')
+    words = 'yes' if args.approve_files else args.text if args.text is not None else sys.stdin.buffer.read(16385).decode('utf-8', 'replace')
     words = ' '.join(''.join(c if c.isprintable() else ' ' for c in words).split())
     if not words or len(words) > 4000:
         raise ValueError('Give an answer with 1 to 4000 characters')
@@ -488,12 +490,18 @@ def answer(registry, workflow, options):
     question = open_question(state)
     if not question or args.question not in (None, question['id']):
         raise ValueError('This question is no longer open')
-    if not question['answerable']:
-        raise ValueError('Words are not enough here. Inspect cx workflows status '+workflow[:8]+' and revise the brief')
+    if args.approve_files and not question.get('files'):
+        raise ValueError('The open question does not ask for files. Inspect cx workflows status '+workflow[:8])
+    if not args.approve_files and not question['answerable']:
+        raise ValueError('Words are not enough here. Inspect cx workflows status '+workflow[:8]+' and ' +
+                         ('approve the files with --approve-files' if question.get('files') else 'revise the brief'))
 
     def revise(**changes):
         brief = dict(state['brief'], **changes)
-        brief['decisions'] = [*(brief.get('decisions') or []), 'Question: '+question['text'][:1500]+' Answer of the owner: '+words]
+        if args.approve_files:
+            brief['approvedSensitivePaths'] = list(dict.fromkeys([*(brief.get('approvedSensitivePaths') or []), *question['files']]))
+        else:
+            brief['decisions'] = [*(brief.get('decisions') or []), 'Question: '+question['text'][:1500]+' Answer of the owner: '+words]
         candidate = json.dumps(brief, ensure_ascii=False)
         if len(candidate.encode('utf-8')) > 32768:
             raise ValueError('The brief has no room for this answer. Revise it on your computer')
@@ -510,7 +518,7 @@ def answer(registry, workflow, options):
         result = revise(scope=['As described in the issue'], acceptance=['As described in the issue'])
     if result['revision'] != question['revision']+1:
         raise ValueError('Another answer or brief arrived at the same time. Inspect cx workflows status '+workflow[:8])
-    done = dict(id=workflow, revision=result['revision'])
+    done = dict(id=workflow, revision=result['revision'], **(dict(files=question['files']) if args.approve_files else {}))
     batch = state.get('batchId')
     if not batch:
         return dict(done, continues=True)
@@ -1288,7 +1296,7 @@ def batch_snapshot(store, identity, isolated=None):
         raise ValueError('Invalid batch plan')
     rows = []
     recovery = None
-    stopped = batch['status'] in ('running', 'posting', 'planned') and not batch.get('dryRun') and not scheduler_alive(store, identity)
+    stopped = batch['status'] in ('running', 'posting', 'planned', 'waiting-load', 'waiting-limit', 'waiting-github') and not batch.get('dryRun') and not scheduler_alive(store, identity)
     for item in batch['plan']:
         child = item.get('workflowId')
         number = item['issue']
@@ -1339,6 +1347,8 @@ def batch_snapshot(store, identity, isolated=None):
                             if None not in (counts['input'], counts['output']) else None)
         if outcome == 'pending' and item.get('parked') is True:
             reason = 'its card is in a column that CX leaves alone'
+        elif outcome == 'pending' and item.get('retryAt'):
+            reason = 'GitHub did not answer when it started. CX tries again'
         elif outcome == 'pending':
             open_rows = {row['issue'] for row in batch['plan'] if row['outcome'] in ('pending', 'running', 'needs-recovery', 'interrupted')}
             waits = [n for n in [*(item.get('dependencies') or []), *(item.get('overlaps') or [])] if n in open_rows]
@@ -1346,7 +1356,12 @@ def batch_snapshot(store, identity, isolated=None):
             waits += [row['issue'] for row in batch['plan'] if number in heavy and row['issue'] in heavy and row['issue'] != number and row['outcome'] == 'running']
             if waits:
                 reason = 'waits for ' + ', '.join('#'+str(n) for n in dict.fromkeys(waits))
-        rows.append(dict(parked=outcome == 'pending' and item.get('parked') is True, mergeSha=sha, question=question, issue=number, workflowId=child, outcome=outcome, summary=summary,
+                # Two issues that only mention the same file wait for each other as well. Say so, because it looks slow.
+                same = [n for n in dict.fromkeys(item.get('overlaps') or []) if n in open_rows and n not in (item.get('dependencies') or [])]
+                files = [name for name in item.get('overlapFiles') or [] if isinstance(name, str)]
+                if same and files:
+                    reason += ', because ' + ('it names' if len(waits) == 1 else 'they name') + ' the same file' + ('s' if len(files) > 1 else '') + ': ' + ', '.join(files[:3])
+        rows.append(dict(retried=item.get('retried') if type(item.get('retried')) is int else 0, parked=outcome == 'pending' and item.get('parked') is True, mergeSha=sha, question=question, issue=number, workflowId=child, outcome=outcome, summary=summary,
                          reason=display_text(reason, 240), **counts))
     snapshot = dict(id=identity, status=display_text(batch['status'], 32), saved=display_text(batch['status'], 32), alive=scheduler_alive(store, identity),
                     issues=rows, totals=totals(rows), cli=(batch.get('identity') or {}).get('platform'), account=(batch.get('identity') or {}).get('account'))
@@ -1355,6 +1370,8 @@ def batch_snapshot(store, identity, isolated=None):
                                  error=display_text(batch['board'].get('error') or '', 240) or None,
                                  taken=[display_text(name, 60) for name in batch['board'].get('taken') or []][:20],
                                  left={display_text(name, 60): numbers[:50] for name, numbers in list((batch['board'].get('left') or {}).items())[:20]})
+    if isinstance(batch.get('outage'), dict):
+        snapshot['outage'] = dict(since=display_text(batch['outage'].get('since') or '', 40), answers=batch['outage'].get('answers') is True, error=display_text(batch['outage'].get('error') or '', 240))
     if isinstance(batch.get('refused'), dict):
         snapshot['refused'] = {str(number): display_text((value or {}).get('reason') or '', 240) for number, value in list(batch['refused'].items())[:100]}
     if recovery:

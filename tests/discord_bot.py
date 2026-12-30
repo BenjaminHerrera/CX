@@ -6811,10 +6811,42 @@ else:
         bot = await self.begin()
         await bot.poll_workflows()
         self.assertEqual(len(notices()), 3)
+        # Files have their own button, which shows them and asks once more.
+        files = dict(blocked(4, 'Approve sensitive paths ["a.key"]? Add to approvedSensitivePaths in the brief'),
+                     question=dict(id='4', revision=4, text='Approve sensitive paths ["a.key"]?', plain='CX treats this file as sensitive: a.key. May it?', answerable=False, files=['a.key']))
+        await poll(files)
+        self.assertIn('CX treats this file as sensitive', notices()[-1]['content'])
+        self.assertNotIn('approvedSensitivePaths', notices()[-1]['content'] + card['embeds'][0]['description'])
+        self.assertNotIn('more than an answer', card['embeds'][0]['description'])
+        allow, = self.discord.buttons(notices()[-1])
+        self.assertEqual((allow['label'], allow['custom_id']), ('Allow This File', f'flow:allow:{identity}:4'))
+        count = len(self.lines('workflow-answers'))
+        call = self.discord.press(channel, allow['custom_id'])
+        shown = await self.until(lambda: self.answer(call))
+        self.assertIn('Allow exactly this?**\n• `a.key`', shown['data']['content'])
+        self.assertEqual((shown['data']['flags'], len(self.lines('workflow-answers'))), (module.EPHEMERAL, count))  # Nothing has happened yet.
+        (self.home / 'answer.json').write_text(json.dumps(dict(id=identity, revision=5, continues=True, queued=True)))
+        call = self.discord.press(channel, shown['data']['components'][0]['components'][0]['custom_id'])
+        await told('has your approval. It continues as soon as its batch has a free place')
+        self.assertEqual(self.lines('workflow-answers')[-1][0], [identity, str(self.project), '--question', '4', '--approve-files', '--authorize'])
+        self.assertIn('"files": ["a.key"]', (bot.store.root / 'audit.jsonl').read_text())
+        call = self.discord.press(channel, f'flow:approve:{identity}:3')
+        await self.until(lambda: 'no longer open' in json.dumps(self.answer(call)))
+        # What a message cannot show in full and unchanged needs the computer.
+        for names in (['x' * 90 + str(number) for number in range(20)], ['keys/AKIAIOSFODNN7EXAMPLE.pem'], ['a  b.key'], ['a`b.key'], ['a\u200bb.key'], None):
+            await poll(dict(files, question=dict(files['question'], files=names)))
+            self.assertIn('more than an answer', card['embeds'][0]['description'])
+            self.assertEqual([b['label'] for b in self.discord.buttons(card)], ['Cancel'])
+            call = self.discord.press(channel, f'flow:approve:{identity}:4')
+            await self.until(lambda: 'Approve them on your computer' in json.dumps(self.answer(call)))
+        self.assertEqual(len(self.lines('workflow-answers')), count + 1)
+        await poll(base)
+        await poll(blocked(3, 'And now?'))
+        seen = len(notices())
         # The same words again after a recovery are a new question, although the revision did not change.
         await poll(base)
         await poll(dict(blocked(3, 'And now?'), question=dict(id='7', revision=3, text='And now?', answerable=True)))
-        self.assertEqual(len(notices()), 4)
+        self.assertEqual(len(notices()), seen + 1)
         # An answered issue that waits for its batch is not reported as paused.
         for changes, words in ((dict(queued=True, batch=identity), 'It continues with its batch'), (dict(revised=True, batch=identity), 'Its new brief is saved'), ({}, 'Your answer has arrived')):
             bot.store.state['workflows'][identity]['answered'] = 0 if changes else time.time()
@@ -6835,7 +6867,7 @@ else:
         await poll(base)
         # Some questions need more than words.
         await poll(blocked(4, 'Approve sensitive paths ["a.key"]?', answerable=False))
-        self.assertEqual(len(notices()), 6)
+        self.assertEqual(len(notices()), seen + 3)
         self.assertEqual(self.discord.buttons(notices()[-1]), [])
         self.assertIn('needs more than an answer', card['embeds'][0]['description'])
         self.assertEqual([b['label'] for b in self.discord.buttons(card)], ['Cancel'])

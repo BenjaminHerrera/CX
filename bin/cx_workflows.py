@@ -706,10 +706,17 @@ def open_question(state):
             words += ' Last decision: ' + decided
     words = plain_words(words) or 'How should CX proceed?'
     github = state.get('github') or {}
-    return dict(id=str(number) if number else 'x' + hashlib.sha256(json.dumps([state['revision'], words]).encode()).hexdigest()[:12],
-                revision=state['revision'], text=words,
-                # Without an unfinished step, an answer is a decision in the brief.
-                answerable=not (NEEDS_BRIEF.search(words) or state.get('active') or github.get('intent') or github.get('merge')))
+    # Without an unfinished step, an answer is a decision in the brief.
+    settled = not (state.get('active') or github.get('intent') or github.get('merge'))
+    question = dict(id=str(number) if number else 'x' + hashlib.sha256(json.dumps([state['revision'], words]).encode()).hexdigest()[:12],
+                    revision=state['revision'], text=words, answerable=settled and not NEEDS_BRIEF.search(words))
+    # Only the check of CX saves files with a question. The words alone can come from an assistant.
+    files = known.get('files') if settled and isinstance(known, dict) else None
+    if isinstance(files, list) and 0 < len(files) <= 200 and all(isinstance(name, str) and name for name in files):
+        one = len(files) == 1
+        question.update(files=files, plain='CX treats ' + ('this file as sensitive, because of its name or place' if one else 'these files as sensitive, because of their names or places')
+                        + ': ' + plain_words(', '.join(files)) + '. May the pull request contain ' + ('it?' if one else 'them?'))
+    return question
 
 
 def plain_words(value):

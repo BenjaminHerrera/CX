@@ -5,7 +5,7 @@ const {createHash} = require('node:crypto');
 const path = require('node:path');
 const {parseArgs} = require('node:util');
 const {spawnSync} = require('node:child_process');
-const {createBackend, githubTransport, maintainerComment, feedbackText, feedbackLocation} = require('./cx-workflow-github.cjs');
+const {createBackend, githubTransport, maintainerComment, feedbackText, feedbackLocation, temporary} = require('./cx-workflow-github.cjs');
 const {resolvePreset, requireIssueScope} = require('./cx-workflow-preset.cjs');
 
 function validateApprovals(paths) {
@@ -94,7 +94,8 @@ function run(cwd, argv, input = '') {
     killSignal: 'SIGKILL', maxBuffer: 256 * 1024, env: {...process.env, GH_PROMPT_DISABLED: '1',
       GH_HOST: 'github.com', GIT_TERMINAL_PROMPT: '0', GIT_SSH_COMMAND: 'ssh -o BatchMode=yes'}});
   if (argv[0] === 'gh' && result.error?.code === 'ENOBUFS') throw result.error;
-  if (result.error || result.signal) throw Error('Failed ' + argv[0] + ' discovery response');
+  if (result.error || result.signal)
+    throw Object.assign(Error('Failed ' + argv[0] + ' discovery response'), {temporary:result.error?.code === 'ETIMEDOUT'});
   return {code: result.status, out: result.stdout};
 }
 
@@ -385,7 +386,7 @@ async function discoverJobs(workflows, branch, backend, root) {
         else uncertainties.push(file+' '+row.id+' has unresolved '+row.runtime+' names. Set requiredChecks to require them.');
       }
     } catch (error) {
-      if (error.status || error.githubRead) throw error;
+      if (error.status || error.githubRead || temporary(error)) throw error;
       uncertainties.push(file+' has unsupported workflow metadata. Verify requiredChecks.');
     }
   }
@@ -441,9 +442,9 @@ async function discoverIssue(args, batch = false, inherited, previous, cache) {
   const github = {repository};
   const requiredChecks = (await backend.requirements({github, brief: {github: {requiredChecks: []}}},
     baseBranch, branch)).map(c => c.appId ? c : c.context);
-  if (run(project, ['git', 'cat-file', '-e', base + '^{commit}']).code)
-    git(...options,
-      'fetch', '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules', url, base);
+  if (run(project, ['git', 'cat-file', '-e', base + '^{commit}']).code &&
+      run(project, ['git', ...options, 'fetch', '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules', url, base]).code)
+    throw Object.assign(Error('Could not fetch the default branch from GitHub'), {temporary:true});  // The API has just answered.
   const config = '.cx/workflow.toml', script = 'scripts/offline-checks.sh', docs = 'scripts/docs.mjs';
   const files = git('ls-tree', '-rz', base, '--', config, script, docs, '.github/workflows')
     .split('\0').filter(Boolean).map(line => {
@@ -686,7 +687,7 @@ function dispatchPlan(items, ignoreOverlap = false, exclusive = [], existing = [
 
 // The dispatcher owns plan mutations. Child state is authoritative after a
 // restart, so revisit unfinished reservations before admitting new work.
-async function schedule(batch, {limit = batch.max, save, launch, stopping, overloaded, tokens, wait, admitted, limited, more}) {
+async function schedule(batch, {limit = batch.max, save, launch, stopping, overloaded, tokens, wait, admitted, limited, offline, delayed = () => false, more}) {
   const rows = {get: issue => batch.plan.find(row => row.issue === issue)};  // It can grow.
   const pending = new Set(batch.plan.filter(row =>
     ['pending', 'running', 'needs-recovery', 'interrupted'].includes(row.outcome)));
@@ -695,6 +696,16 @@ async function schedule(batch, {limit = batch.max, save, launch, stopping, overl
     ['needs-recovery', 'announcing'].includes(rows.get(n).outcome);
   batch.status = 'running';
   save(batch);
+  // The next active issue that ends. A pause with a time limit returns nothing.
+  const ended = async pause => {
+    const {ready: row, error} = await Promise.race([...active.values(), ...(pause ? [pause.then(() => ({}))] : admitted ? [admitted()] : [])]);
+    if (!row) return;
+    active.delete(row);
+    if (error) throw error;
+    // Without a finish, the issue waits for its next try, for example because GitHub did not answer.
+    if (!['needs-recovery', 'pending'].includes(row.outcome)) row.finished = new Date().toISOString();
+    save(batch);
+  };
   try {
     while (!stopping()) {
       // An answered issue joins again, together with those that waited for it.
@@ -710,7 +721,7 @@ async function schedule(batch, {limit = batch.max, save, launch, stopping, overl
       // Whoever comes first runs. An answered issue can come back while the other one works.
       const heavy = row => batch.exclusive?.includes(row.issue) &&
         [...active.keys()].some(other => batch.exclusive.includes(other.issue));
-      const eligible = row => !row.parked && !row.dependencies.some(waiting) && !row.overlaps.some(waiting) && !heavy(row);
+      const eligible = row => !row.parked && !delayed(row) && !row.dependencies.some(waiting) && !row.overlaps.some(waiting) && !heavy(row);
       const ready = [...pending].find(row => row.workflowId && eligible(row)) || [...pending].find(eligible);
       if (ready && active.size < limit) {
         const unmet = ready.dependencies.filter(n => rows.get(n).outcome !== 'merged');
@@ -723,14 +734,15 @@ async function schedule(batch, {limit = batch.max, save, launch, stopping, overl
         }
         // At the usage limit of the account, each new issue would only fail as well.
         // A busy computer holds back further issues only. Otherwise other programs could stop the whole batch for hours.
-        const hold = ready.workflowId ? null : limited?.() ? 'waiting-limit' : active.size && overloaded() ? 'waiting-load' : null;
+        // Without GitHub, no issue can start or go on.
+        const hold = offline?.() ? 'waiting-github' : ready.workflowId ? null : limited?.() ? 'waiting-limit' : active.size && overloaded() ? 'waiting-load' : null;
         if (hold) {
           if (batch.status !== hold) {
             batch.status = hold;
             save(batch);
           }
           if (hold === 'waiting-limit' && !batch.supervised && !active.size) break;  // Nobody would lift it.
-          await wait();
+          await ended(wait());  // An issue that ends meanwhile frees its place at once.
           continue;
         }
         batch.status = 'running';
@@ -740,18 +752,22 @@ async function schedule(batch, {limit = batch.max, save, launch, stopping, overl
         active.set(ready, launch(ready).then(() => ({ready}), error => ({ready, error})));
         continue;
       }
+      const later = [...pending].some(delayed);  // Their next try has a time of its own.
       if (!active.size) {
+        if (later) {
+          if (batch.status !== 'waiting-github') {
+            batch.status = 'waiting-github';
+            save(batch);
+          }
+          await wait();
+          continue;
+        }
         // An issue at the usage limit comes back later. A board can have new cards.
         if (batch.supervised && limited?.()) { await wait(); continue; }
         if (await more?.()) continue;
         break;
       }
-      const {ready: row, error} = await Promise.race([...active.values(), ...(admitted ? [admitted()] : [])]);
-      if (!row) continue;
-      active.delete(row);
-      if (error) throw error;
-      if (row.outcome !== 'needs-recovery') row.finished = new Date().toISOString();
-      save(batch);
+      await ended(later ? wait() : undefined);
     }
   } finally {
     await Promise.all(active.values());
