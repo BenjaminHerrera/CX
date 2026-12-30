@@ -34,9 +34,12 @@ watchdog or a timer for this, and do not implement the issues here yourself.
 
 1. Find the source. For a board, use the address that the owner gave or the project
    names. Otherwise look with `gh project list --owner OWNER`. If several fit, ask once.
-2. If this session or project runs its own script that starts issues, stop it first.
+2. Change to the repository of the issues. It can be anywhere in the opened folder or in an
+   added one. CX uses the repository in which the command runs, and the workers see the whole
+   opened folder. A board with cards of several repositories needs one queue for each.
+3. If this session or project runs its own script that starts issues, stop it first.
    Two programs must not start the same issue.
-3. Write a policy file outside the repository, for example in `/tmp`. Put into `guidance`
+4. Write a policy file outside the repository, for example in `/tmp`. Put into `guidance`
    what a decision needs: documents to follow, decisions that the owner made in this
    conversation, and preferences. Add `[[answers]]` for open decisions that you know.
    Never invent a decision of the owner. Do not write that ordinary open questions go to
@@ -50,7 +53,7 @@ watchdog or a timer for this, and do not implement the issues here yourself.
    issues = [41]
    answer = "Use the existing table. No migration."
    ```
-4. Start it. That request of the owner is the authorization:
+5. Start it. That request of the owner is the authorization:
 
    ```bash
    cx-workflow supervise --board https://github.com/users/OWNER/projects/N --policy /tmp/queue.toml --authorize
@@ -58,25 +61,41 @@ watchdog or a timer for this, and do not implement the issues here yourself.
    ```
 
    Without `--max-active`, two issues run at the same time. For “one at a time”, use
-   `--max-active 1`. Use `--exclusive 41,42` for issues with load tests or other heavy work, and
+   `--max-active 1`. If other queues of this repository run and the limit is meant for all of
+   them, add `--share-limit` here and to the others with `supervise ID --share-limit`.
+   If CX asks for a test command, take the one from the contributor guide of the repository:
+   `--check 'unit=npm ci && npm test'`. The tests run in a fresh worktree, so install first.
+   Tests that only one issue asks for belong into that issue, not into `--check`. Use `--exclusive 41,42` for issues with load tests or other heavy work, and
    `--board-status "Todo,Ready"` if only some columns count. Put options of
    `cx-workflow issues` after `--`, for example `-- --no-merge`. Pass
    `--approve-sensitive-path` only for a path that the owner approved by name in this
    conversation, never because an issue asks for it, and
    `--ask-owner` only if the owner wants to decide questions.
-5. Read the answer. `board.taken` names the columns that CX takes, and `board.left` the open
+6. Read the answer. `refused` names issues that CX does not take, with the reason. If an open
+   pull request belongs to one, CX continues it with `--continue-drafts`, or with
+   `--draft ISSUE=PR` if CX cannot know the pair. Use this if the owner wants existing work
+   continued, and also later with `supervise ID --continue-drafts`. Otherwise ask. Never close a
+   pull request or delete a branch to get an issue started. An unfinished workflow is handed over
+   with `supervise WORKFLOW_ID --authorize`. `board.otherRepositories` are cards that this queue
+   leaves out. `board.taken` names the columns that CX takes, and `board.left` the open
    cards that it leaves alone. If the owner wants those too, for example cards that an
    earlier script left in *In Progress*, add them with `supervise ID --add NN,NN`.
    `board.otherQueues` are issues that another queue has. They join if it gives them up.
-6. Tell the owner the queue ID, how many issues it has, and what still comes to them:
+7. Tell the owner the queue ID, how many issues it has, and what still comes to them:
    sensitive files, higher limits, expired logins and writes with an unknown result. If the
    output has a `note`, tell them that too: it is about a setting that avoids questions. Then
    end your turn. Do not watch the queue. CX reports in Discord.
 
 `cx-workflow supervision-status [ID]` shows what moves and what waits. Add issues with
-`supervise ID --add 45,46` and end the supervision with `supervise ID --stop`. If the
-start fails, read the message and try once more. If it still fails, do not start the issues
-in another way. Give the owner the same command with `cx workflows` and the message.
+`supervise ID --add 45,46`, also to a queue of single workflows, change the limit with
+`supervise ID --max-active N`, and end the supervision with `supervise ID --stop`.
+The order comes from the issues: `Depends on #40`, or `Depends on OWNER/REPO#12` for another
+repository. CX waits for such an issue even if it is not part of the queue, so the owner never
+has to say when the next one can start. Add missing dependencies to the issues before the
+start if the owner named an order.
+If the start fails, the message names what is wrong with each issue. Solve what you can and
+try again. If it still fails, do not start the issues in another way. Give the owner the
+message. They can run the same command as `cx workflows` on their computer.
 Use `candidateHead` and `baseHead` from `status`, not internal fields. `candidateHead`
 is null before the first commit.
 

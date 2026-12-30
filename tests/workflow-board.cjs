@@ -411,16 +411,16 @@ async function main() {
     // A deleted issue of this repository holds nothing up. One that CX cannot see could be open.
     assert.deepEqual([waiting(), woken, batch.plan[1].outside, batch.plan[3].outside], [[41,43], 1, [{name:'#7'},{name:'me/api#2'}], [{name:'me/secret#1', hidden:true}]]);
     asked.length = 0;
-    clock += 200000;
+    clock += 100000;
     await source();
     assert.deepEqual(asked, []);
     states[7] = 'closed';
-    clock += 101000;
+    clock += 35000;
     assert.equal(await source(), false);
     assert.deepEqual(batch.plan[1].outside, [{name:'me/api#2'}]);
     states['me/api#2'] = 'closed';
     texts[43] = 'It needs nothing any more';  // The owner has changed the text.
-    clock += 301000;
+    clock += 131000;
     assert.equal(await source(), true);
     assert.deepEqual([waiting(), source.waits(), batch.plan[1].outside, notes.map(([kind, data]) => [kind, data.issue])], [[], false, [], [['issue-waits-outside',41],['issue-freed',42],['issue-waits-outside',43],['issue-waits-outside',41],['issue-freed',41],['issue-freed',43]]]);
     assert.deepEqual(batchContext({...batch, id:'b'}, batch.plan[1], 'c').closedOutside, ['#7','me/api#2']);

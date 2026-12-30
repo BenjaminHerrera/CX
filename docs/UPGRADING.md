@@ -47,21 +47,31 @@ Your projects, accounts, conversations and environments stay where they are.
   `./install.sh --no-build`, run `cx --build` afterwards.
 - **Restart the Discord bot.** Run `cx discord stop`, then `cx discord start`. If you
   started it with `cx discord enable`, run that command again instead.
-- **Codex and your own `config.toml`.** The installer updates this file if it is still the
-  one that CX shipped, and says so. If you changed it, it stays. Then copy the two paragraphs
-  that start with *If the user wants a project board* and *If the user has the CX Discord
-  bot* from the new `config/config.toml` to your `developer_instructions`. SSH sessions and
-  Claude Code get them without this step.
+<a id="your-own-text-for-codex"></a>
+
+- **Codex gets the current guide now.** Some installations still had the text of an old
+  version, and Codex did not know that it can send files to Discord or hand a board to a queue.
+  The installer updates every text that CX ever shipped, keeps your settings around it and saves
+  the old file as `config.toml.previous`. If you wrote your own text, it stays. The installer
+  then says so, and `cx --doctor` shows a note. In this case, copy what is missing from
+  `container/cx-guidance.txt` to your `developer_instructions`. SSH sessions and Claude Code get
+  everything without this step. Open your Codex sessions again.
+- **An issue with an open pull request is not started again.** Until now, CX could open a
+  second one. It now names the first one, and `--continue-drafts`
+  [continues it](WORKFLOWS.md#existing-pull-requests).
+- **A queue waits for open issues outside of it.** An issue that says `Depends on #40` starts
+  after #40 is closed, also if #40 is not part of the queue or belongs to another repository.
 - **Issue workflows keep the version that they started with.** Let running ones
   finish before you upgrade, or [start them again](WORKFLOWS.md#start-over-after-an-upgrade).
   The new bot can answer their questions. A batch from an older version takes an answered
   issue back only after you resume it.
-- **A queue that runs already keeps the old behavior** until it has ended. If GitHub does not
-  answer for a moment, it can still give up its waiting issues. To avoid that, let the issues in
-  progress finish, [stop the queue](WORKFLOWS.md#stop-and-continue) and start it again after the
-  upgrade.
-- **Issues that CX 2.7.0 gave up because of GitHub** can be tried again: move their cards from
-  Blocked back to where they were, or use `cx workflows supervise QUEUE --add NN`.
+- **A queue that runs already keeps the old behavior** until it has ended. To use what is new, let
+  the issues in progress finish, [stop the queue](WORKFLOWS.md#stop-and-continue) and start it
+  again after the upgrade.
+
+**If you come from 2.7.0,** issues that it gave up because of a short outage of GitHub can be tried
+again: move their cards from Blocked back to where they were, or use
+`cx workflows supervise QUEUE --add NN`.
 
 **If you come from a version before 2.7.0,** these changes are new for you too:
 

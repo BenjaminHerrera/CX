@@ -3165,7 +3165,8 @@ function batchSource(batch, dir, {backend, saveBatch, note, wake, outage, stoppi
       }
       return states.get(name);
     };
-    for (const row of batch.plan.filter(outside)) {
+    const rows = batch.plan.filter(outside), pause = 120000 + 5000 * rows.length;  // Many of them must not use up the requests of the account.
+    for (const row of rows) {
       if (stop()) break;
       if (now() < (looked.get(row.issue) || 0)) continue;
       try {
@@ -3180,7 +3181,7 @@ function batchSource(batch, dir, {backend, saveBatch, note, wake, outage, stoppi
         }
         row.missing = own.filter(number => number !== row.issue && !known(number)).slice(0,50);
         row.elsewhere = others;
-        looked.set(row.issue, now() + 300000);
+        looked.set(row.issue, now() + pause);
         if (JSON.stringify(row.outside) !== JSON.stringify(waits)) {
           row.outside = waits;
           note(waits.length ? 'issue-waits-outside' : 'issue-freed', {issue:row.issue, ...(waits.length && {outside:waits.map(item => item.name)})});
