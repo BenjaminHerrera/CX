@@ -92,5 +92,42 @@ async function test(name, action) { await action(); console.log('PASS ' + name);
     assert.equal((await asked(web, 'supervise', id, '--stop')).place, undefined);
     server.close();
   });
+  await test('the start names every problem at once, and suggests the tests of the repository', async () => {
+    const {testCommands} = require('../container/cx-workflow-issue.cjs');
+    const seen = files => testCommands(Object.keys(files), name => files[name]).map(([name, command]) => name + '=' + command);
+    const node = (lock, scripts) => seen({[lock]:'', 'package.json':JSON.stringify({scripts})});
+    assert.deepEqual(node('package-lock.json', {test:'echo "Error: no test specified" && exit 1', check:'x', build:'y', lint:'z'}), ['check=npm ci && npm run check', 'lint=npm ci && npm run lint']);
+    assert.deepEqual([node('pnpm-lock.yaml', {test:'v'}), node('yarn.lock', {test:'v'}), node('bun.lockb', {test:'v'})].flat(),
+      ['test=pnpm install --frozen-lockfile && pnpm run test', 'test=yarn install --immutable && yarn run test', 'test=bun install --frozen-lockfile && bun run test']);
+    assert.deepEqual([{'Cargo.toml':''}, {'go.mod':''}, {Makefile:'.PHONY: test\ntest: build\n\tx\ncheck := 1\n'}, {'pyproject.toml':'[tool.pytest.ini_options]\n'}, {'README.md':'make test'}, {'package.json':'{'}].map(seen),
+      [['cargo=cargo test'], ['go=go test ./...'], ['test=make test'], ['pytest=python -m pytest'], [], []]);
+    // The whole start, with a stand-in for GitHub
+    const app = create('starts', 'services', 'app'), bin = folder('bin'), store = folder('store');
+    fs.writeFileSync(path.join(app, 'package.json'), JSON.stringify({scripts:{check:'x'}}));
+    fs.writeFileSync(path.join(app, 'package-lock.json'), '{}');
+    git(app, 'add', '.'); git(app, 'commit', '-qm', 'Files');
+    const head = git(app, 'rev-parse', 'HEAD').trim();
+    fs.writeFileSync(path.join(bin, 'gh'), `#!${process.execPath}
+const url = process.argv.find(arg => /^\\/?repos\\//.test(arg)) || '', path = '/' + url.replace(/^\\//, '').split('?')[0], root = '/repos/example/app';
+const issue = +/\\/issues\\/(\\d+)$/.exec(path)?.[1];
+let status = 200, body = [];
+if (path === root) body = {default_branch:'main'};
+else if (path === root + '/branches/main') body = {name:'main', commit:{sha:'${head}'}, protected:false, protection:{enabled:false}};
+else if (issue === 4) { status = 404; body = {message:'Not Found'}; }
+else if (issue) body = {number:issue, title:'Title ' + issue, body:'Text', state:issue === 1 ? 'closed' : 'open', comments:issue === 2 ? 101 : 0, user:{id:1}};
+else if (/\\/git\\/ref\\//.test(path)) { status = 404; body = {message:'Not Found'}; }
+else if (/protection|rules/.test(path)) body = [];
+if (process.argv.includes('--include')) process.stdout.write('HTTP/2.0 ' + status + ' X\\r\\nContent-Type: application/json\\r\\n\\r\\n');
+process.stdout.write(JSON.stringify(body));
+process.exitCode = status < 400 ? 0 : 1;
+`, {mode:0o755});
+    const start = (...args) => { try { execFileSync(process.execPath, [path.join(__dirname, '../container/cx-workflow'), 'issues', ...args, '--authorize'],
+      {cwd:folder('starts', 'services', 'app', 'src'), encoding:'utf8', stdio:['ignore','pipe','pipe'], env:{...env, PATH:bin + ':' + env.PATH, HOME:top, CX_WORKFLOW_HOME:store, CX_AGENT:'codex'}}); } catch (error) { return error.stderr.trim().split('\n').at(-1); } assert.fail('It started'); };
+    const question = "Which local test command should run? CX found none in the required CI jobs. This repository seems to have one: --check 'check=npm ci && npm run check'. Give the one that you want, or set checks in .cx/workflow.toml";
+    assert.equal(start('3'), 'cx-workflow: ' + question);
+    assert.equal(start('3', '5'), 'cx-workflow: ' + question);
+    assert.equal(start('1', '2', '3', '5'), 'cx-workflow: #1: Expected an open issue. #2: Issue exceeds 100 comments. #3, #5: ' + question);
+    assert.deepEqual(fs.readdirSync(store), []);  // Nothing was saved or written.
+  });
   fs.rmSync(top, {recursive:true, force:true});
 })().catch(error => { console.error(error); fs.rmSync(top, {recursive:true, force:true}); process.exitCode = 1; });

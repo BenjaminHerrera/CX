@@ -1166,6 +1166,34 @@ class RevisionHostTests(unittest.TestCase):
         self.assertEqual(interrupted['nextCommand'], 'cx workflows recover '+A+' --reconciled')
         self.assertNotIn('resume', interrupted)
 
+    def test_why_an_issue_waits(self):
+        directory = self.root/'workflows/batches'/C
+        directory.mkdir(parents=True)
+
+        def rows(*plan, status='finished', **values):
+            batch = dict(id=C, status=status, brief=dict(repository='/workspace/main/v2/app'), plan=[dict(dict(dependencies=[], overlaps=[], workflowId=None), issue=number, outcome=outcome, **more) for number, outcome, more in plan], **values)
+            (directory/'state.json').write_text(json.dumps(batch))
+            snapshot = host.batch_snapshot(self.root, C)
+            return snapshot['status'], [(row['issue'], row['outcome'], row['reason']) for row in snapshot['issues']]
+        wait = lambda number, *others: (number, 'skipped', dict(unmerged=list(others), dependencies=list(others)))
+        # The batch takes them back by itself, so nothing is lost. The owner sees that.
+        self.assertEqual(rows((1, 'blocked', {}), wait(2, 1), wait(3, 2), wait(4, 1, 2), (5, 'merged', {})),
+                         ('waiting', [(1, 'blocked', ''), (2, 'pending', 'waits for #1, which has a question'), (3, 'pending', 'waits for #2'), (4, 'pending', 'waits for #1, #2'), (5, 'merged', '')]))
+        self.assertEqual(rows((1, 'paused', {}), wait(2, 1))[1][1], (2, 'pending', 'waits for #1, which is paused'))
+        self.assertEqual(rows((1, 'needs-recovery', {}), wait(2, 1))[1][1], (2, 'pending', 'waits for #1, which was interrupted'))
+        # These cannot start any more.
+        self.assertEqual(rows((1, 'failed', {}), wait(2, 1), wait(3, 2), (4, 'completed', {}), wait(5, 4), (6, 'skipped', dict(reason='token budget reached'))),
+                         ('finished', [(1, 'failed', ''), (2, 'skipped', 'unmerged #1'), (3, 'skipped', 'unmerged #2'), (4, 'completed', ''), (5, 'skipped', 'unmerged #4'), (6, 'skipped', 'token budget reached')]))
+        self.assertEqual(rows(wait(1, 2), wait(2, 1))[1], [(1, 'skipped', 'unmerged #2'), (2, 'skipped', 'unmerged #1')])
+        # Open issues outside of the queue
+        outside = lambda *names, **more: (7, 'pending', dict(missing=[8], outside=[dict(name=name) for name in names] + ([dict(name=more['hidden'], hidden=True)] if more else [])))
+        why = lambda row, **values: rows(row, status='running', **dict(dict(supervised=True), **values))[1][0][2]
+        self.assertEqual(why(outside('#8')), 'waits for #8, which is still open and not part of this queue')
+        self.assertEqual(why(outside('#8', 'me/api#2')), 'waits for #8, me/api#2, which are still open and not part of this queue')
+        self.assertEqual(why(outside(hidden='me/x#1')), 'waits for me/x#1, which CX cannot see. Give the GitHub token access to that repository, or take it out of the issue')
+        self.assertEqual(why((7, 'pending', dict(missing=[8]))), 'CX checks whether the issues that it depends on are closed')
+        self.assertEqual((why(outside()), why(outside('#8'), supervised=False)), ('', ''))
+
     def test_restarted_batch_preserves_child_inspection(self):
         root = self.root/'workflows'
         (root/'batches'/C).mkdir(parents=True)

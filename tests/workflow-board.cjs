@@ -9,7 +9,7 @@ const preset = require('../container/cx-workflow-issue.cjs');
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'board-'));
 process.env.CX_WORKFLOW_HOME = home;
-const {batchSource} = require('../container/cx-workflow');
+const {batchSource, waitsOutside, batchContext} = require('../container/cx-workflow');
 let passed = 0;
 async function test(name, fn) { await fn(); console.log('PASS ' + name); passed++; }
 
@@ -374,6 +374,80 @@ async function main() {
     assert.deepEqual(refused, [7,8]);
     assert.throws(() => preset.dispatchPlan([item(7,'Depends on #8'), item(8,'Depends on #7')]), /Circular/);
     fs.rmSync(project, {recursive:true});
+  });
+  await test('what an issue says about its order', () => {
+    const read = body => preset.dependenciesOf({title:'T', body, blockers:[9], elsewhere:['Me/Api#4']}, 'o/r');
+    assert.deepEqual(read(''), {own:[9], others:['me/api#4']});
+    assert.deepEqual(read('Depends on #1, O/R#2 and https://github.com/o/r/pull/3.\n- [ ] #5\n- [x] #6\nSee #7'), {own:[9,1,2,3,5], others:['me/api#4']});
+    assert.deepEqual(read('Blocked by: other/lib#8 and https://github.com/other/lib/issues/9'), {own:[9], others:['me/api#4','other/lib#8','other/lib#9']});
+    const link = (repository, number) => ({repository_url:'https://api.github.com/repos/' + repository, number});
+    assert.deepEqual(preset.blockersOf([link('O/r', 1), link('me/api', 2), {number:3}], 'o/R'), {blockers:[1], elsewhere:['me/api#2']});
+  });
+  await test('an issue waits for open ones outside its queue', async () => {
+    const states = {7:'open', 'me/api#2':'open'}, texts = {41:'Depends on #7 and me/api#2', 42:'Depends on #8', 43:'Depends on me/secret#1'}, asked = [], notes = [];
+    let failing = null, clock = 0, woken = 0, suspected = 0;
+    const backend = {list:async () => [], api:async (method, url) => {
+      asked.push(url);
+      if (failing) throw failing;
+      const [, repository, number] = /^\/repos\/(.+)\/issues\/(\d+)$/.exec(url), name = repository === 'o/r' ? number : repository + '#' + number;
+      if (texts[name] !== undefined) return {title:'T', body:texts[name], state:'open'};
+      if (!states[name]) throw Object.assign(Error('Not Found'), {status:404});
+      return {state:states[name]};
+    }};
+    const row = (issue, more) => ({issue, dependencies:[], overlaps:[], outcome:'pending', ...more});
+    const batch = {supervised:true, github:{repository:'o/r'}, brief:{repository:'/'}, plan:[row(40), row(41, {missing:[7], elsewhere:['me/api#2']}), row(42, {missing:[8]}), row(43, {elsewhere:['me/secret#1']})]};
+    const dir = fs.mkdtempSync(path.join(home, 'outside-'));
+    const source = batchSource(batch, dir, {backend, saveBatch() {}, note:(...args) => notes.push(args), wake:() => { woken++; }, outage:{active:() => false, suspect:() => { suspected++; }}, now:() => clock});
+    const held = waitsOutside(batch), waiting = () => batch.plan.filter(held).map(item => item.issue);
+    assert.deepEqual(waiting(), [41,42,43]);  // Not before CX has looked.
+    failing = Object.assign(Error('GitHub did not answer'), {temporary:true});
+    await source();
+    assert.deepEqual([waiting(), suspected, source.waits()], [[41,42,43], 3, true]);
+    failing = null;
+    await source();
+    assert.equal(asked.length, 3);  // Not every five seconds.
+    clock += 31000;
+    assert.equal(await source(), true);
+    // A deleted issue of this repository holds nothing up. One that CX cannot see could be open.
+    assert.deepEqual([waiting(), woken, batch.plan[1].outside, batch.plan[3].outside], [[41,43], 1, [{name:'#7'},{name:'me/api#2'}], [{name:'me/secret#1', hidden:true}]]);
+    asked.length = 0;
+    clock += 200000;
+    await source();
+    assert.deepEqual(asked, []);
+    states[7] = 'closed';
+    clock += 101000;
+    assert.equal(await source(), false);
+    assert.deepEqual(batch.plan[1].outside, [{name:'me/api#2'}]);
+    states['me/api#2'] = 'closed';
+    texts[43] = 'It needs nothing any more';  // The owner has changed the text.
+    clock += 301000;
+    assert.equal(await source(), true);
+    assert.deepEqual([waiting(), source.waits(), batch.plan[1].outside, notes.map(([kind, data]) => [kind, data.issue])], [[], false, [], [['issue-waits-outside',41],['issue-freed',42],['issue-waits-outside',43],['issue-waits-outside',41],['issue-freed',41],['issue-freed',43]]]);
+    assert.deepEqual(batchContext({...batch, id:'b'}, batch.plan[1], 'c').closedOutside, ['#7','me/api#2']);
+    // An answer that says no is a question for the coordinator, and no reason to wait for ever.
+    batch.plan.push(row(44, {missing:[7]}));
+    failing = Object.assign(Error('Forbidden'), {status:403});
+    assert.equal(await source(), true);
+    assert.deepEqual([waiting(), notes.at(-1)[0]], [[], 'outside-unknown']);
+    // One that joins the queue is an ordinary dependency from then on.
+    failing = null; states[7] = 'open';
+    batch.plan.push(row(45, {missing:[7]}), row(7));
+    texts[45] = 'Depends on #7';
+    await source();
+    assert.deepEqual(waiting(), []);
+    // Without a supervisor nobody would lift it, so everything stays as it was.
+    delete batch.supervised;
+    batch.plan.push(row(46, {missing:[7]}));
+    assert.deepEqual(waiting(), []);
+  });
+  await test('the others go on while one waits for an issue outside', async () => {
+    const row = (issue, more) => ({issue, dependencies:[], overlaps:[], outcome:'pending', ...more});
+    const batch = {max:2, supervised:true, plan:[row(1, {missing:[9], outside:[{name:'#9'}]}), row(2), row(3, {dependencies:[1]})]}, started = [];
+    let looks = 0;
+    await preset.schedule(batch, {stopping:() => false, save() {}, overloaded:() => false, wait:async () => assert.fail('waits'), held:waitsOutside(batch),
+      more:async () => { if (batch.plan[0].outcome !== 'pending') return false; if (++looks === 3) batch.plan[0].outside = []; return true; },
+      async launch(child) { started.push(child.issue); child.outcome = 'merged'; }});
+    assert.deepEqual([started, looks, batch.status], [[2,1,3], 3, 'finished']);
   });
   await test('a queue announces more than 64 issues', async () => {
     const {createBackend} = require('../container/cx-workflow-github.cjs');

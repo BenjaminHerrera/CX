@@ -203,6 +203,30 @@ function ciCommands(text, required) {
   return checks;
 }
 
+// Commands that look like the tests of this repository, for the question which one CX should run. The owner
+// chooses. The tests run in a new worktree, so packages have to be installed first.
+function testCommands(names, read) {
+  const has = name => names.includes(name), found = [];
+  const text = name => { try { return has(name) ? read(name) : ''; } catch { return ''; } };
+  let scripts = {};
+  try { scripts = JSON.parse(text('package.json')).scripts || {}; } catch { /* Not a Node.js project */ }
+  const [install, run] = has('pnpm-lock.yaml') ? ['pnpm install --frozen-lockfile', 'pnpm run'] : has('yarn.lock') ? ['yarn install --immutable', 'yarn run'] :
+    has('bun.lock') || has('bun.lockb') ? ['bun install --frozen-lockfile', 'bun run'] : has('package-lock.json') || has('npm-shrinkwrap.json') ? ['npm ci', 'npm run'] : ['npm install', 'npm run'];
+  const useful = name => typeof scripts[name] === 'string' && !/no test specified/.test(scripts[name]);
+  for (const name of ['check', 'test', 'verify', 'ci', 'validate', 'test:unit', 'lint']) if (useful(name)) found.push([name, install + ' && ' + run + ' ' + name]);
+  for (const [file, runner] of [['Makefile', 'make'], ['makefile', 'make'], ['GNUmakefile', 'make'], ['justfile', 'just'], ['Justfile', 'just']])
+    for (const name of ['check', 'test']) if (new RegExp('^' + name + '\\b[^:=\\n]*:(?!=)', 'm').test(text(file))) found.push([name, runner + ' ' + name]);
+  if (has('Cargo.toml')) found.push(['cargo', 'cargo test']);
+  if (has('go.mod')) found.push(['go', 'go test ./...']);
+  if (has('mix.exs')) found.push(['mix', 'mix deps.get && mix test']);
+  if (has('gradlew')) found.push(['gradle', './gradlew test']);
+  if (has('mvnw')) found.push(['maven', './mvnw test']);
+  else if (has('pom.xml')) found.push(['maven', 'mvn test']);
+  if (has('tox.ini')) found.push(['tox', 'tox']);
+  if (has('pytest.ini') || /^\[(?:tool\.pytest|tool:pytest)/m.test(text('pyproject.toml') + '\n' + text('setup.cfg')) || names.some(name => name === 'conftest.py')) found.push(['pytest', 'python -m pytest']);
+  return found.slice(0,3);
+}
+
 // Two workflow files can use the same job name or run the same command.
 function localChecks(checks) {
   const commands = new Set(), names = new Set();
@@ -429,6 +453,13 @@ async function discoverJobs(workflows, branch, backend, root) {
   return {jobs,uncertainties};
 }
 
+// GitHub's own "blocked by" relation. It can name issues of other repositories.
+function blockersOf(links, repository) {
+  const home = link => /\/repos\/([^/]+\/[^/]+)$/.exec(link.repository_url || '')?.[1];
+  return {blockers:links.filter(link => home(link)?.toLowerCase() === repository.toLowerCase()).map(link => link.number),
+    elsewhere:links.filter(link => home(link) && home(link).toLowerCase() !== repository.toLowerCase()).map(link => home(link) + '#' + link.number)};
+}
+
 // `cache` is shared by the issues of one start. What GitHub says about the repository is read once for all of them.
 async function discoverIssue(args, batch = false, inherited, previous, cache) {
   const invocation = parseIssue(args);
@@ -512,7 +543,15 @@ async function discoverIssue(args, batch = false, inherited, previous, cache) {
     discovery, unavailableRules:github.unavailableRules, host, project:settings,
     processNotes: issueNotes(context.body), flags, owner,
     inferChecks:required => localChecks(workflows.flatMap(file => ciCommands(read(file), required)))};
-  const plan = resolvePreset(inputs);
+  let plan;
+  try { plan = resolvePreset(inputs); }
+  catch (error) {
+    if (!/^Which local test command/.test(error.message)) throw error;
+    const quote = ([name, command]) => "--check '" + name + '=' + command + "'";
+    const [first, ...more] = testCommands(git('ls-tree', '-z', '--name-only', base).split('\0').filter(Boolean), read);
+    throw Error('Which local test command should run? CX found none in the required CI jobs. ' + (first ? 'This repository seems to have one: ' + quote(first) + (more.length ? ', or ' + more.map(quote).join(', or ') : '') + '. Give the one that you want' :
+      "Give one, for example --check 'unit=COMMAND'") + ', or set checks in .cx/workflow.toml');
+  }
   let branchTitle = item.title;
   if (previous?.preset && previous.brief.github.repository === repository && previous.brief.github.issue === issue) {
     const original = previous.brief.github.branch;
@@ -546,8 +585,7 @@ async function discoverIssue(args, batch = false, inherited, previous, cache) {
   }
   if (batch && item.issue_dependencies_summary?.blocked_by) {
     const links = await backend.list(target + '/dependencies/blocked_by');
-    context.blockers = links.filter(link => link.repository_url?.toLowerCase() ===
-      ('https://api.github.com' + root).toLowerCase()).map(link => link.number);
+    Object.assign(context, blockersOf(links, repository));
   }
   return {invocation, base, context, plan, branchTitle};
 }
@@ -651,6 +689,19 @@ function changeText(text) {
 
 // `existing` are the rows of a running batch. Only the new rows are returned. With `refuse`,
 // issues that depend on each other are left out instead of stopping all of them.
+// What an issue waits for: numbers of its own repository, and OWNER/REPO#NN for others.
+function dependenciesOf({title = '', body = '', blockers = [], elsewhere = []}, repository) {
+  const own = new Set(blockers), others = new Set(elsewhere.map(name => name.toLowerCase()));
+  for (const line of (title + '\n' + body).toLowerCase().split('\n')) {
+    const clause = /(?:\bdepends on\b|\bblocked by\b|^\s*[-*] \[ \])\s*:?\s*(.*)/.exec(line);
+    if (!clause) continue;
+    for (const [, repo, n] of clause[1].matchAll(/(?<![\w/.-])(?:(?:https:\/\/github\.com\/)?([\w.-]+\/[\w.-]+))?(?:#|\/(?:issues|pull)\/)(\d+)\b/g))
+      if (!repo || repo === repository.toLowerCase()) own.add(Number(n));
+      else others.add(repo + '#' + n);
+  }
+  return {own:[...own], others:[...others].slice(0,20)};
+}
+
 function dispatchPlan(items, ignoreOverlap = false, exclusive = [], existing = [], refuse) {
   const {base, invocation: {project}, plan: {github: {repository}}} = items[0];
   const scan = run(project, ['git', 'ls-tree', '-r', '--name-only', base]);
@@ -666,13 +717,7 @@ function dispatchPlan(items, ignoreOverlap = false, exclusive = [], existing = [
   const pending = items.map(({context, invocation: {issue}, plan}) => {
     if (plan.github.repository !== repository) throw Error('Batch repository changed');
     const text = (context.title + '\n' + context.body).toLowerCase();
-    const deps = new Set(context.blockers);
-    for (const line of text.split('\n')) {
-      const clause = /(?:\bdepends on\b|\bblocked by\b|^\s*[-*] \[ \])\s*:?\s*(.*)/.exec(line);
-      if (!clause) continue;
-      for (const [, repo, n] of clause[1].matchAll(/(?<![\w/.-])(?:(?:https:\/\/github\.com\/)?([\w.-]+\/[\w.-]+))?(?:#|\/issues\/)(\d+)\b/g))
-        if (!repo || repo === repository.toLowerCase()) deps.add(Number(n));
-    }
+    const {own:deps, others:elsewhere} = dependenciesOf(context, repository);
     const paths = new Set();
     for (const token of changeText(text).match(/[\w.-]+(?:\/[\w.-]+)*/g) || []) {
       const name = token.replace(/^\.\//, '').replace(/\.$/, '');
@@ -680,8 +725,8 @@ function dispatchPlan(items, ignoreOverlap = false, exclusive = [], existing = [
       else if (name.includes('/') || /\w\.\w/.test(name)) paths.add(name);
     }
     files.set(issue, paths);
-    const missing = [...deps].filter(n => !issues.has(n)).slice(0,50);
-    return {issue, dependencies: [...deps].filter(n => issues.has(n)), ...(missing.length && {missing}), stopAt: plan.stopAt,
+    const missing = deps.filter(n => !issues.has(n)).slice(0,50);
+    return {issue, dependencies: deps.filter(n => issues.has(n)), ...(missing.length && {missing}), ...(elsewhere.length && {elsewhere}), stopAt: plan.stopAt,
       workflowId: null, outcome: 'pending'};
   });
   const ended = row => !['pending','running','needs-recovery','interrupted','announcing'].includes(row.outcome);
@@ -723,7 +768,7 @@ function dispatchPlan(items, ignoreOverlap = false, exclusive = [], existing = [
 
 // The dispatcher owns plan mutations. Child state is authoritative after a
 // restart, so revisit unfinished reservations before admitting new work.
-async function schedule(batch, {limit = batch.max, save, launch, stopping, overloaded, tokens, wait, admitted, limited, offline, delayed = () => false, more}) {
+async function schedule(batch, {limit = batch.max, save, launch, stopping, overloaded, tokens, wait, admitted, limited, offline, delayed = () => false, held = () => false, more}) {
   const rows = {get: issue => batch.plan.find(row => row.issue === issue)};  // It can grow.
   const pending = new Set(batch.plan.filter(row =>
     ['pending', 'running', 'needs-recovery', 'interrupted'].includes(row.outcome)));
@@ -757,7 +802,7 @@ async function schedule(batch, {limit = batch.max, save, launch, stopping, overl
       // Whoever comes first runs. An answered issue can come back while the other one works.
       const heavy = row => batch.exclusive?.includes(row.issue) &&
         [...active.keys()].some(other => batch.exclusive.includes(other.issue));
-      const eligible = row => !row.parked && !delayed(row) && !row.dependencies.some(waiting) && !row.overlaps.some(waiting) && !heavy(row);
+      const eligible = row => !row.parked && !held(row) && !delayed(row) && !row.dependencies.some(waiting) && !row.overlaps.some(waiting) && !heavy(row);
       const ready = [...pending].find(row => row.workflowId && eligible(row)) || [...pending].find(eligible);
       if (ready && active.size < limit) {
         const unmet = ready.dependencies.filter(n => rows.get(n).outcome !== 'merged');
@@ -830,4 +875,4 @@ function batchComment(batch, row) {
   ].filter(Boolean).join('\n\n');
 }
 
-module.exports = {repositoryRoot, localChecks, discoverJobs, validateApprovals, schedule, dispatchPlan, batchComment, ciCommands, parseIssue, discoverIssue, initialBrief, authorPrompt, authoredBrief, publicBrief, issueNotes};
+module.exports = {testCommands, repositoryRoot, dependenciesOf, blockersOf, localChecks, discoverJobs, validateApprovals, schedule, dispatchPlan, batchComment, ciCommands, parseIssue, discoverIssue, initialBrief, authorPrompt, authoredBrief, publicBrief, issueNotes};

@@ -851,7 +851,14 @@ class Queue:
 
     def needs(self, item):
         """The issues that this one waits for, from the reason that the batch gives."""
-        return {int(number) for number in re.findall(r'#(\d+)', item['reason'])} if re.match(r'waits for #|unmerged #', item['reason'] or '') else set()
+        return {int(number) for number in re.findall(r'(?<![\w.-])#(\d+)', item['reason'])} if re.match(r'waits for #|unmerged #', item['reason'] or '') else set()
+
+    def moves_elsewhere(self, item):
+        """Whether another queue of the same repository works on what this issue waits for. That is no standstill."""
+        needs = self.needs(item) if 'not part of this queue' in (item['reason'] or '') else ()
+        return bool(needs) and any(entry.get('issue') in needs and entry.get('state') in ('working', 'checking', 'waiting') for other in self.store.queues().values()
+                                   if other and other.get('active') and other['id'] != self.record['id'] and other['project'] == self.record['project'] and home(other) == home(self.record)
+                                   for entry in (other.get('items') or {}).values())
 
     def left_out(self, item, items):
         ended = {other['issue']: other['state'] for other in items}
@@ -867,6 +874,7 @@ class Queue:
         moving = [item for item in unfinished if item['state'] in ('working', 'checking', 'waiting') or item['state'] == 'usage-limit' and self.retries(item) or
                   item['state'] == 'unreadable' and item['entry']['failures'] < 5]  # One failed look says nothing.
         moving = moving or bool(record.get('outage') and record.get('alive'))  # It has its own message.
+        moving = moving or any(item['state'] == 'pending' and self.moves_elsewhere(item) for item in unfinished)
         if not moving and not acting and record.get('alive') and any(item['state'] in ('pending', 'queued') for item in unfinished):
             # The batch will take the next issue, but not after any length of time.
             moving = now - record.setdefault('idle', now) < IDLE
@@ -1170,6 +1178,7 @@ def supervise(store, data_home, cx, arguments):
     parser.add_argument('--add-dir', action='append', default=[])
     parser.add_argument('--max-active', type=int, default=2)
     parser.add_argument('--exclusive')
+    parser.add_argument('--check', action='append', default=[])
     parser.add_argument('--policy')
     parser.add_argument('--decide', action='store_true')
     parser.add_argument('--interval', type=int, default=INTERVAL)
@@ -1181,6 +1190,7 @@ def supervise(store, data_home, cx, arguments):
     parser.add_argument('--from-session', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--session', help=argparse.SUPPRESS)
     args = parser.parse_args(arguments[:len(arguments) - len(extra) - (1 if '--' in arguments else 0)])
+    extra = [value for check in args.check for value in ('--check', check)] + extra
     project = os.path.realpath(args.project)
     if args.stop or args.add:
         if len(args.items) != 1:
@@ -1227,7 +1237,7 @@ def supervise(store, data_home, cx, arguments):
     def command(*values, timeout=600):
         code, output, errors = run(*values, timeout=timeout)
         if code:
-            raise Problem(words((errors.strip() or output.strip() or 'no output').split('\n')[-1].removeprefix('cx: ')))
+            raise Problem(words((errors.strip() or output.strip() or 'no output').split('\n')[-1].removeprefix('cx: '), 3200))
         return output
     numbers, busy = all(re.fullmatch(r'#?[1-9]\d*', item) for item in args.items), set()
     if args.board or args.items and numbers:

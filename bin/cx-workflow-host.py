@@ -238,7 +238,7 @@ def service_log(registry, workflow, append=False):
 
 
 SUPERVISION = ('supervise', 'supervision-status', 'supervision-events')
-QUEUE_VALUES = ('--board', '--board-status', '--max-active', '--exclusive', '--interval', '--add', '--since')
+QUEUE_VALUES = ('--board', '--board-status', '--max-active', '--exclusive', '--interval', '--add', '--since', '--check')
 QUEUE_FLAGS = ('--authorize', '--stop', '--decide', '--json')
 FIXED_BY_SESSION = ('--project', '--repo', '--cli', '--account', '--parent', '--background', '--supervised', '--resume', '--dry-run')
 
@@ -1255,7 +1255,7 @@ def background_batch(home, store, command, args):
             # The launcher may add notes of its own after the reason.
             reasons = [line for line in reasons if line.startswith('cx-workflow: ')] or reasons
             if reasons:
-                raise ValueError('Start failed: ' + reasons[-1].split(': ', 1)[1][:600] + ' (log: ' + log.name + ')')
+                raise ValueError('Start failed: ' + reasons[-1].split(': ', 1)[1][:3000] + ' (log: ' + log.name + ')')
         hint = '. After reconciliation use ' + resume_command(identity) if identity else ''
         raise ValueError('Scheduler startup unconfirmed. Inspect before retrying ' + log.name + hint)
 
@@ -1299,6 +1299,29 @@ def batch_identity(store, value):
         raise ValueError('Several batches start with '+value+'. Use the full ID' if matches else
                          'No batch in this project starts with '+value)
     return matches[0]
+
+
+def can_merge(batch, issue, seen=()):
+    """Whether an issue of a batch can still be merged, for example after an answer."""
+    row = next((row for row in batch['plan'] if row['issue'] == issue), None)
+    if not row or issue in seen:
+        return False
+    if row['outcome'] == 'skipped':
+        return bool(row.get('unmerged')) and all(can_merge(batch, n, (*seen, issue)) for n in row['unmerged'])
+    return row['outcome'] in ('merged', 'pending', 'announcing', 'running', 'needs-recovery', 'interrupted', 'blocked', 'paused', 'stopped')
+
+
+def outside_reason(outside):
+    """Why an issue waits for others that are not part of its queue."""
+    if not outside:
+        return 'CX checks whether the issues that it depends on are closed'
+    names = lambda hidden: [display_text(item['name'], 200) for item in outside if isinstance(item, dict) and isinstance(item.get('name'), str) and bool(item.get('hidden')) is hidden][:20]
+    from cx_workflows import display_text
+    waits, hidden = names(False), names(True)
+    reasons = [f'waits for {", ".join(waits)}, which {"is" if len(waits) == 1 else "are"} still open and not part of this queue'] if waits else []
+    if hidden:
+        reasons.append(f'waits for {", ".join(hidden)}, which CX cannot see. Give the GitHub token access to that repository, or take it out of the issue')
+    return '. It also '.join(reasons)
 
 
 def batch_snapshot(store, identity, isolated=None):
@@ -1372,12 +1395,24 @@ def batch_snapshot(store, identity, isolated=None):
         reason = wait_reason or item.get('error') or item.get('reason', '')
         if item.get('unmerged'):
             reason = 'unmerged ' + ', '.join('#'+str(n) for n in item['unmerged'][:20])
+            if outcome == 'skipped' and all(can_merge(batch, n) for n in item['unmerged']):
+                # The batch takes it back by itself as soon as the others go on.
+                outcome, words = 'pending', dict(blocked='which has a question', paused='which is paused')
+                states = {row['issue']: row['outcome'] for row in batch['plan']}
+                left = [n for n in item['unmerged'] if states.get(n) != 'merged']
+                waits_on = 'waits for ' + ', '.join('#'+str(n) for n in left[:20])
+                if len(left) == 1:
+                    waits_on += ', ' + (words | {'needs-recovery': 'which was interrupted'})[states[left[0]]] if states.get(left[0]) in ('blocked', 'paused', 'needs-recovery') else ''
         counts['tokens'] = (counts['input'] + counts['output']
                             if None not in (counts['input'], counts['output']) else None)
         if outcome == 'pending' and item.get('parked') is True:
             reason = 'its card is in a column that CX leaves alone'
+        elif outcome == 'pending' and batch.get('supervised') is True and not child and (item.get('outside') or item.get('outside') is None and (item.get('missing') or item.get('elsewhere'))):
+            reason = outside_reason(item.get('outside'))
         elif outcome == 'pending' and item.get('retryAt'):
             reason = 'GitHub did not answer when it started. CX tries again'
+        elif outcome == 'pending' and item.get('outcome') == 'skipped':
+            reason = waits_on
         elif outcome == 'pending':
             open_rows = {row['issue'] for row in batch['plan'] if row['outcome'] in ('pending', 'running', 'needs-recovery', 'interrupted')}
             waits = [n for n in [*(item.get('dependencies') or []), *(item.get('overlaps') or [])] if n in open_rows]
@@ -1407,6 +1442,8 @@ def batch_snapshot(store, identity, isolated=None):
         snapshot['outage'] = dict(since=display_text(batch['outage'].get('since') or '', 40), answers=batch['outage'].get('answers') is True, error=display_text(batch['outage'].get('error') or '', 240))
     if isinstance(batch.get('refused'), dict):
         snapshot['refused'] = {str(number): display_text((value or {}).get('reason') or '', 240) for number, value in list(batch['refused'].items())[:100]}
+    if batch['status'] == 'finished' and any(row['outcome'] in ('pending', 'blocked', 'paused') and not row['parked'] for row in rows):
+        snapshot['status'] = 'waiting'  # Nothing runs now, but it is not over.
     if recovery:
         snapshot.update(status='needs-recovery', nextCommand=recovery, summary=recovery_summary(recovery))
     elif stopped:

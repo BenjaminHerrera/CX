@@ -296,7 +296,7 @@ module.exports.supervision = function supervision(op, args, policy, session, pla
     socket.on('connect',()=>socket.end(JSON.stringify({op,arguments:args,policy,session,place})+'\n'));
     socket.on('data',chunk=>{data+=chunk;if(data.length>4*1024*1024)socket.destroy(Error('The answer is too long'));});
     socket.on('error',reject);
-    socket.on('end',()=>{try{const response=JSON.parse(data);if(response.error)reject(Error(String(response.error).slice(0,1000)));else resolve(String(response.output));}
+    socket.on('end',()=>{try{const response=JSON.parse(data);if(response.error)reject(Error(String(response.error).slice(0,4000)));else resolve(String(response.output));}
       catch{reject(Error('This session was started by an older CX version. Open it again, or use cx workflows '+op+' on your computer'));}});
   });
 };

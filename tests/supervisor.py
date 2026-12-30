@@ -1391,6 +1391,17 @@ class Records(Case):
             queue.leave_to_others()
             asked.assert_not_called()
 
+    def test_words_about_other_queues(self):
+        queue = supervisor.Queue(self.store, dict(id=BATCH, project='/p', repository='/p/web'), None, None)
+        item = lambda reason: dict(reason=reason, state='pending')
+        self.assertEqual(queue.needs(item('waits for #7, me/api#2, which are still open and not part of this queue')), {7})
+        other = dict(id='x', active=True, project='/p', repository='/p/web', items={'a': dict(issue=7, state='working')})
+        waits = item('waits for #7, which is still open and not part of this queue')
+        for change, moves in ((dict(), True), (dict(repository='/p/api'), False), (dict(active=False), False), (dict(items={'a': dict(issue=7, state='question')}), False), (dict(items={'a': dict(issue=8, state='working')}), False)):
+            with self.subTest(change=change), mock.patch.object(self.store, 'queues', return_value={'x': dict(other, **change)}):
+                self.assertEqual(queue.moves_elsewhere(waits), moves)
+                self.assertFalse(queue.moves_elsewhere(item('waits for #7')))  # In this queue
+
     def test_two_starts_at_the_same_time(self):
         """The second one waits for the first, and then sees its queue."""
         import threading
