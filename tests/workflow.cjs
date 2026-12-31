@@ -419,6 +419,17 @@ for(const platform of ['codex','claude']){
    }else assert.equal(result.accepted.head,implementation);
   }
  });
+ await test(platform+' tells workers which long checks CX runs itself and when their step ends',async()=>{
+  const state=fixture({...baseBrief,platform,checks:[{name:'web',argv:['true']},{name:'quick',argv:['true']}],limits:{actionSeconds:1800}}),context={head};
+  assert.doesNotMatch(workflow.prompt(state,'implementer',context),/Do not run them in full/);
+  state.checkTimes={web:460000,quick:2000};
+  const worker=workflow.prompt(state,'implementer',context),reviewer=workflow.prompt(state,'reviewer',context);
+  assert.match(worker,/CX runs these checks itself on your commit, right after you: "web" \(8 min\)\. Do not run them in full/);
+  assert.match(worker,/CX ends this step after 30 minutes/);
+  assert.match(reviewer,/CX has run these checks on this commit already.*"web" \(8 min\)/);
+  assert.doesNotMatch(worker+reviewer,/"quick" \(/);
+  assert.doesNotMatch(workflow.prompt(state,'coordinator',context)+workflow.prompt(state,'acceptance',context),/Do not run them in full/);
+ });
  await test(platform+' settles a standstill once, also after an interruption, and only calls something a disagreement that the worker has seen',async()=>{
   const {standstill,standstillQuestion,disagreement}=workflow,tip=git(['-C',repo,'rev-parse','HEAD']);
   const open=(...ids)=>ids.map(id=>({id,status:'open',evidence:'wrong-output '+id}));

@@ -18,6 +18,10 @@
 - **Goals that nobody can reach come to you before the work starts,** for example measurements on a physical
   phone. Until now, an assistant could decide that the work waits for them, and a queue went in circles for hours.
 - **An answer that you prepared counts once,** also after a queue was stopped and taken up again.
+- **Long checks run once in a round.** CX tells the worker and the reviewer which checks it runs itself, and the worker
+  when its step ends. Until now, a worker often ran the same long test right before CX did.
+- **Messages name the real reason first.** If a worker tries to report its progress, CX still refuses that, but it no longer
+  hides why a step failed.
 - **A check that never got a machine from GitHub is no failed test.** The issue waits without holding up others, tells you the
   reason, and CX starts the check again later. See [Checks without a machine](docs/WORKFLOWS-REFERENCE.md#checks-without-a-machine).
 
