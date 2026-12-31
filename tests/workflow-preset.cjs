@@ -18,8 +18,8 @@ for (const platform of ['codex', 'claude']) {
     platform === 'codex' ? 'danger-full-access' : 'acceptEdits');
   assert.equal(resolved.sources.hookAuthorization,'preset');
   assert.equal(brief.limits.correctionRounds,10);
-  for (const maxRounds of [1,25]) assert.equal(plan({platform,owner:{maxRounds}}).maxRounds,maxRounds);
-  for (const maxRounds of [0,26,1.5,'5']) assert.throws(()=>plan({platform,owner:{maxRounds}}),/maxRounds.*1 through 25/);
+  for (const maxRounds of [1,100]) assert.equal(plan({platform,owner:{maxRounds}}).maxRounds,maxRounds);
+  for (const maxRounds of [0,101,1.5,'5']) assert.throws(()=>plan({platform,owner:{maxRounds}}),/maxRounds.*1 through 100/);
 }
 assert.throws(() => plan({processNotes:{sandbox:'danger-full-access'}}), /permissions/);
 assert.equal(plan({platform:'codex',host:{sandbox:'read-only'},owner:{sandbox:'workspace-write'}}).sources.sandbox,'owner');
@@ -90,8 +90,31 @@ assert.equal(JSON.parse(long.split('```json\n')[1].split('\n```')[0]).objective.
 const layers = {};
 for (const [index, key] of ['host', 'project', 'processNotes', 'flags', 'owner'].entries()) {
   layers[key] = {maxRounds: 6 + index};
-  assert.equal(plan(layers).maxRounds, 6 + index);
-  assert.equal(plan(layers).sources.maxRounds, key === 'processNotes' ? 'issue' : key);
+  // The text of an issue cannot raise what the owner allows.
+  assert.equal(plan(layers).maxRounds, key === 'processNotes' ? 7 : 6 + index);
+  assert.equal(plan(layers).sources.maxRounds, key === 'processNotes' ? 'project' : key);
+}
+{
+  const {TIERS, limitOf} = require('../container/cx-workflow-preset.cjs');
+  assert.deepEqual(Object.keys(TIERS), ['standard', 'extended', 'marathon']);
+  for (const [tier, limits] of Object.entries(TIERS)) {
+    assert.deepEqual(Object.keys(limits), Object.keys(TIERS.standard), tier);
+    const chosen = plan({flags: {tier}});
+    assert.equal(chosen.maxRounds, limits.correctionRounds);
+    assert.equal(chosen.tier, tier === 'standard' ? undefined : tier);
+    for (const key of Object.keys(limits)) assert.equal(limitOf({limits: {tier}}, key), limits[key], tier + ' ' + key);
+    assert.equal(plan({flags: {tier}, processNotes: {maxRounds: 4}}).maxRounds, 4);
+    assert.equal(plan({flags: {tier}, processNotes: {maxRounds: 100}}).maxRounds, limits.correctionRounds);
+    assert.equal(plan({flags: {tier}, owner: {maxRounds: 7}, processNotes: {maxRounds: 4}}).maxRounds, 7);
+  }
+  // What a brief from before 2.9 says counts as before.
+  assert.equal(limitOf({}, 'actionSeconds'), 3600);
+  assert.equal(limitOf(undefined, 'reviewSeconds'), 1800);
+  assert.equal(limitOf({limits: {actionSeconds: 900}}, 'reviewSeconds'), 900);
+  assert.equal(limitOf({limits: {actionSeconds: 900, reviewSeconds: 600, tier: 'marathon'}}, 'reviewSeconds'), 600);
+  assert.throws(() => plan({processNotes: {tier: 'marathon'}}), /Only the owner chooses the limits/);
+  assert.throws(() => plan({owner: {tier: 'marathon'}}), /--limits standard\|extended\|marathon/);
+  assert.throws(() => plan({flags: {tier: 'endless'}}), /tier/);
 }
 const limited = plan({host: {report: 'summary'}, project: {branch: 'work/{issue}-{slug}', sensitivePaths: ['private/']},
   processNotes: {stopAt: 'review', allow: ['deploy']}, flags: {cleanup: 'none', checks: ciChecks, dryRun: true},
@@ -117,7 +140,7 @@ assert.equal(limited.sources.docs, 'owner');
   const {limits} = initialBrief({plan:slow, invocation:{project:'/repo'}, base:input.base});
   assert.deepEqual(limits, {correctionRounds:10, actionSeconds:3600, checkSeconds:7200, retries:0});
   validateBrief({...initialBrief({plan:slow, invocation:{project:'/repo'}, base:input.base}), ...scope});
-  for (const [key, bad] of [['actionSeconds',3601], ['checkSeconds',59], ['retries',6], ['retries','1']]) {
+  for (const [key, bad] of [['actionSeconds',14401], ['reviewSeconds',7201], ['checkSeconds',59], ['retries',6], ['retries','1']]) {
     assert.throws(() => plan({owner:{[key]:bad}}), new RegExp('invalid owner preset setting ' + key));
     assert.throws(() => plan({processNotes:{[key]:60}}), new RegExp('invalid issue preset setting ' + key));
   }
@@ -144,8 +167,21 @@ const {execFileSync} = require('node:child_process');
 assert.throws(() => parseIssue(['33']), /authorize/);
 for (const platform of ['codex','claude']) {
   const args = ['33','--authorize','--cli',platform,'--max-rounds'];
-  for (const value of ['1','25']) assert.equal(parseIssue([...args,value]).flags.maxRounds,+value);
-  for (const value of ['0','26','2.5']) assert.throws(()=>parseIssue([...args,value]),/max-rounds.*1 through 25/);
+  for (const value of ['1','100']) assert.equal(parseIssue([...args,value]).flags.maxRounds,+value);
+  for (const value of ['0','101','2.5']) assert.throws(()=>parseIssue([...args,value]),/max-rounds.*1 through 100/);
+}
+{
+  // The last word counts, and one for this issue more than one for all.
+  const tier = (...options) => parseIssue(['33','--authorize',...options]).flags.tier;
+  assert.equal(tier(), undefined);
+  assert.equal(tier('--limits','marathon'), 'marathon');
+  assert.equal(tier('--limits=marathon','--limits-for=33=extended','--limits-for','34=standard'), 'extended');
+  assert.equal(tier('--limits-for=34=marathon'), undefined);
+  assert.equal(tier('--limits-for=33=marathon','--limits-for=#33=standard'), 'standard');
+  for (const bad of [['--limits','endless'],['--limits='],['--limits-for','33'],['--limits-for','33=toString'],['--limits','constructor']]) assert.throws(()=>tier(...bad),/limits/);
+  assert.throws(()=>parseIssue(['33','--authorize','--owner','{"tier":"marathon"}']) && plan({owner:{tier:'marathon'}}),/--limits/);
+  const queue = parseIssue(['33','34','--authorize','--parallel','--supervised','--limits=extended','--limits-for=34=marathon'], true);
+  assert.deepEqual(queue.shared.filter(option => /limits/.test(option)), ['--limits=extended','--limits-for=34=marathon']);
 }
 assert.throws(()=>plan({host:{maxParallel:21}}),/maxParallel/);
 assert.throws(() => parseIssue(['33', '--authorize', '--no-merge', '--stop-at', 'merge']), /Conflicting/);
@@ -699,7 +735,7 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
 `, {mode:0o755});
     // Replace the network watcher in a private runtime copy.
     const container = path.resolve(__dirname, '../container');
-    for (const file of fs.readdirSync(container).filter(name=>name.startsWith('cx-workflow')))
+    for (const file of fs.readdirSync(container).filter(name=>name.startsWith('cx-workflow') || name==='cx-limits.json'))
       fs.copyFileSync(path.join(container,file), path.join(dir,file));
     fs.writeFileSync(dir+'/cx-watch','setInterval(()=>{},1000)');
     const workflow = dir+'/cx-workflow';

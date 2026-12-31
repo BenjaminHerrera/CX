@@ -330,10 +330,21 @@ async function main() {
     later(61);
     assert.equal(await source(), true);
     assert.deepEqual([batch.plan.at(-1).issue, batch.refused[5]], [5, undefined]);
-    batch.plan.push(...Array.from({length:498}, (_, index) => ({issue:1000 + index, outcome:'merged', dependencies:[], overlaps:[]})));
+    // Only what is not finished counts, so that a queue can work through a board for months.
+    const many = (from, length, outcome) => Array.from({length}, (_, index) => ({issue:from + index, outcome, dependencies:[], overlaps:[]}));
+    batch.plan.push(...many(1000, 498, 'merged'));
     fs.writeFileSync(path.join(dir, `add-${randomUUID()}.json`), JSON.stringify({issues:[6]}));
     await source();
-    assert.match(batch.refused[6].reason, /queue is full/);
+    assert.equal(batch.plan.at(-1).issue, 6);
+    batch.plan.push(...many(2000, 498, 'blocked'));
+    fs.writeFileSync(path.join(dir, `add-${randomUUID()}.json`), JSON.stringify({issues:[7]}));
+    await source();
+    assert.match(batch.refused[7].reason, /500 issues that are not finished/);
+    batch.plan = batch.plan.filter(row => row.outcome !== 'blocked');
+    batch.plan.push(...many(3000, 2000 - batch.plan.length, 'merged'));
+    fs.writeFileSync(path.join(dir, `add-${randomUUID()}.json`), JSON.stringify({issues:[8]}));
+    await source();
+    assert.match(batch.refused[8].reason, /has had 2000 issues. Hand the rest to a new one/);
   });
   await test('a short outage does not refuse a new card, and nothing is asked during it', async () => {
     const {batch, hub, source, later} = setup({1:['Todo'], 2:['Todo']});

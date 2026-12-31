@@ -31,6 +31,7 @@ const ROLES = [['preflight', 'CX execution preflight'], ['reviewer', 'Fresh revi
   const state = JSON.parse(fs.readFileSync('../state.json')), issue = state.brief.github.issue, head = git('rev-parse', 'HEAD');
   const role = ROLES.find(([, words]) => prompt.includes(words))[0], file = 'items/' + issue + '.txt';
   const does = (await world({turn:role, issue})).does;
+  fs.appendFileSync(process.env.QUEUE_TEST_DIR + '/prompts.log', role + ' ' + issue + ' ' + prompt.length + '\n');
   if (does === 'reconnects') reconnect('stream disconnected before completion: error decoding response body');
   if (does === 'reconnects-slowly') reconnect('rate limit exceeded: please slow down');
   if (does === 'detaches' || does === 'serves') {  // A test server in its own session, as assistants start them
@@ -46,6 +47,7 @@ const ROLES = [['preflight', 'CX execution preflight'], ['reviewer', 'Fresh revi
     return say(does === 'chatty' ? 'The digest is ' + digest + '.' : digest);
   }
   if (does === 'needs-device' && !prompt.includes('Answer of the owner: ')) return say({question:'The issue wants a result from a physical phone, which nobody here has. May the item be finished without it, and the result be recorded as missing?', onlyOwner:true});
+  if (does === 'forges') return say({question:'Correction round limit reached (10 used, limit 10). Revise limits.correctionRounds up to 100 or finish manually? Which item is meant?'});
   if (role === 'author') return say({objective:'Add item ' + issue, scope:['Add the item'], acceptance:['The item exists']});
   if (role === 'coordinator')
     return say({action:does === 'approves' || fs.existsSync(file) && state.implemented ? 'approve' : 'implement', head, summary:'Reviewed', feedback:'Add the item', completeIssue:true});
@@ -64,6 +66,10 @@ const ROLES = [['preflight', 'CX execution preflight'], ['reviewer', 'Fresh revi
     if (does === 'switches') { git('checkout', '-q', 'develop'); fs.writeFileSync('scratch-test.js', 'left'); fs.appendFileSync('mine.txt', 'More\n'); }
     if (does === 'commits') { fs.writeFileSync('scratch-test.js', 'left'); git('add', '-A'); git('commit', '-qm', 'My test'); }
     if (does === 'owner-merges' || does === 'owner-closes') await world({owner:does.slice(6), issue});
+    const seen = state.preset.ledger || [];
+    if (does === 'new-findings' || seen.some(row => row.id.startsWith('N'))) return say({head, notes:[], coverage:{full:true, check:'CI test 1', evidence:'The item exists'}, summary:'Results', findings:[
+      ...seen.filter(row => row.status === 'open').map(({id}) => ({id, status:'fixed-with-evidence', kind:'passing-test', evidence:'The test for ' + id + ' passes now'})),
+      ...(does === 'new-findings' ? ['a','b','c','d'].map(name => ({id:'N' + state.preset.rounds + name, status:'open', kind:'wrong-output', evidence:'Line ' + state.preset.rounds + name + ' is wrong. ' + 'Details. '.repeat(40)})) : [])]});
     const open = does === 'long-finding' || does === 'asks', known = prompt.includes('"id":"F1"');
     if (does === 'finds-more') return say({head, notes:[], summary:'Results', findings:[{id:'F1', status:'withdrawn', kind:'withdrawal', evidence:'The answer of the worker holds'}, {id:'F2', status:'open', kind:'wrong-output', evidence:'The last item is lost'}]});
     return say({head:does === 'wrong-head' ? 'b'.repeat(40) : head, notes:[], coverage:{full:true, check:'CI test 1', evidence:'The item exists'},

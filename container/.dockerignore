@@ -26,6 +26,7 @@
 !skills/cx-workflow/SKILL.md
 !cx-workflow-github.cjs
 !cx-workflow-preset.cjs
+!cx-limits.json
 !cx-workflow-issue.cjs
 !cx-workflow-board.cjs
 !cx-workflow-sessions.cjs

@@ -120,7 +120,7 @@ else if (path === root + '/pulls') body = pulls;
 else if (/\\/pulls\\/\\d+$/.test(path)) { body = pulls.find(pull => path.endsWith('/' + pull.number)); if (!body) { status = 404; body = {message:'Not Found'}; } }
 else if (/\\/commits\\/[a-f0-9]+\\/pulls$/.test(path)) body = pulls.filter(pull => pull.commits?.includes(path.split('/').at(-2)));
 else if (issue === 4) { status = 404; body = {message:'Not Found'}; }
-else if (issue) body = {number:issue, title:'Title ' + issue, body:JSON.parse(process.env.TEXTS || '{}')[issue] || 'Text', state:issue === 1 ? 'closed' : 'open', comments:issue === 2 ? 101 : 0, user:{id:1}};
+else if (issue) body = {number:issue, title:'Title ' + issue, body:JSON.parse(process.env.TEXTS || '{}')[issue] || 'Text', state:issue === 1 ? 'closed' : 'open', comments:issue === 2 ? 501 : 0, user:{id:1}};
 else if (/\\/git\\/ref\\//.test(path)) { status = 404; body = {message:'Not Found'}; }
 else if (/protection|rules/.test(path)) body = [];
 if (process.argv.includes('--include')) process.stdout.write('HTTP/2.0 ' + status + ' X\\r\\nContent-Type: application/json\\r\\n\\r\\n');
@@ -132,7 +132,7 @@ process.exitCode = status < 400 ? 0 : 1;
     const question = "Which local test command should run? CX found none in the required CI jobs. This repository seems to have one: --check 'check=npm ci && npm run check'. Give the one that you want, or set checks in .cx/workflow.toml";
     assert.equal(start('3'), 'cx-workflow: ' + question);
     assert.equal(start('3', '5'), 'cx-workflow: ' + question);
-    assert.equal(start('1', '2', '3', '5'), 'cx-workflow: #1: Expected an open issue. #2: Issue exceeds 100 comments. #3, #5: ' + question);
+    assert.equal(start('1', '2', '3', '5'), 'cx-workflow: #1: Expected an open issue. #2: Issue exceeds 500 comments. #3, #5: ' + question);
     assert.deepEqual(fs.readdirSync(store), []);  // Nothing was saved or written.
   });
   await test('which pull requests belong to an issue', () => {

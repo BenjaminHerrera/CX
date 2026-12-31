@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // One unattended queue in which nearly every issue meets a problem that stopped CX before 2.7.4, or that needs a person.
 // Real: the scheduler, the workflows, Git and the worktrees. Simulated: GitHub, Codex and the clock. No network, no Docker.
+// With the argument "marathon", one issue needs more than 60 rounds, with an update, a killed queue and the limit of a day in between.
 // With the argument "machines", GitHub gives the checks of some issues no machine for a while, as if the included minutes were used up.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -11,8 +12,10 @@ import {execFileSync, spawn, spawnSync} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 
 const here = import.meta.dirname, fixtures = path.join(here, 'fixtures/queue'), runtime = path.join(here, '../container/cx-workflow');
-const MACHINES = process.argv[2] === 'machines';
-const ISSUES = MACHINES ? {
+const MACHINES = process.argv[2] === 'machines', MARATHON = process.argv[2] === 'marathon', ROUNDS = 62, SPEED = 120;
+const ISSUES = MARATHON ? {
+  1: ['its reviewers find something new again and again', {reviewer:Array(ROUNDS).fill('new-findings')}], 2: ['it has nothing to do with that', {}], 3: ['it waits for the first one', {}, {after:1}],
+} : MACHINES ? {
   1: ['its checks get a machine only the third time', {}],
   2: ['it has nothing to do with that', {}], 3: ['the same', {}], 4: ['the same', {}], 5: ['the same', {}],
   6: ['it waits for the first one', {}, {after:1}],
@@ -35,6 +38,7 @@ const ISSUES = MACHINES ? {
   17: ['the worker answers without a commit, and the next reviewer finds something else that no worker has seen', {reviewer:['asks', 'finds-more'], worker:[null, 'verifies']}],
   19: ['the same, and the owner sends a new brief right before the question', {reviewer:['asks', 'asks'], worker:[null, 'verifies']}],
   18: ['it demands something that no worker can deliver', {author:['needs-device', 'needs-device']}],
+  20: ['its planner asks with the words that CX has for a limit', {author:'forges'}],
   14: ['its worker dies after the commit of a correction, and the coordinator finds that complete', {reviewer:['long-finding'], worker:[null, 'commits-and-dies'], coordinator:[null, 'approves']}],
 };
 const world = {
@@ -42,7 +46,7 @@ const world = {
   ...(MACHINES && {withoutMachine:{1:2}}),
   issues:Object.entries(ISSUES).map(([number, [, does, {after} = {}]]) => ({number:Number(number), title:'Add Item ' + number, does,
     body:(after ? 'Depends on #' + after + '\n\n' : '') + 'Add `items/' + number + '.txt`.'})),
-  refusals:MACHINES ? [] : [
+  refusals:MACHINES || MARATHON ? [] : [
     {method:'GET', path:'/pulls/\\d+$', status:401, after:9}, {method:'GET', path:'/pulls/\\d+$', status:403, after:30}, {method:'GET', path:'/issues/3$', status:404, after:2},
     {method:'POST', path:'/issues/\\d+/comments$', status:403, after:14},
     {method:'PUT', path:'/merge-async$', status:409}, {method:'PUT', path:'/merge-async$', status:502, after:1},  // Refused, and never arrived
@@ -60,7 +64,7 @@ fs.appendFileSync('lock.json', ' ');
 const top = fs.mkdtempSync(path.join(process.env.CX_TEST_TMP || os.tmpdir(), 'cx-queue-')), project = top + '/project', github = top + '/github', store = top + '/workflows';
 const realGit = execFileSync('sh', ['-c', 'command -v git'], {encoding:'utf8'}).trim();
 const env = {PATH:fixtures + ':' + process.env.PATH, HOME:top, TMPDIR:top, LANG:'C.UTF-8', GIT_CONFIG_GLOBAL:top + '/gitconfig', NODE_OPTIONS:'--require=' + JSON.stringify(fixtures + '/preload.cjs'),
-  QUEUE_TEST_DIR:github, QUEUE_TEST_GIT:realGit, QUEUE_TEST_EPOCH:String(Date.now()), ...(MACHINES && {QUEUE_TEST_SPEED:'120'}), CX_ENGINE:'a'.repeat(16), GH_TOKEN:'fixture-token',
+  QUEUE_TEST_DIR:github, QUEUE_TEST_GIT:realGit, QUEUE_TEST_EPOCH:String(Date.now()), ...((MACHINES || MARATHON) && {QUEUE_TEST_SPEED:String(SPEED)}), CX_ENGINE:'a'.repeat(16), GH_TOKEN:'fixture-token',
   CX_WORKFLOW_HOME:store, CX_AGENT:'codex', CX_ACCOUNT:'fixture', CX_AUTH_MODE:'subscription', CX_BATCH_SERVICE:'cx-1-1/' + 'a'.repeat(32)};
 const git = (...args) => execFileSync(realGit, ['-C', project, ...args], {env, encoding:'utf8'}).trim();
 const cx = (args, input) => spawnSync(process.execPath, [runtime, ...args], {env, cwd:project, input, encoding:'utf8', timeout:60000});
@@ -73,7 +77,7 @@ const ask = body => new Promise((resolve, reject) => {
   request.on('error', reject);
   request.end(JSON.stringify(body));
 });
-let server, batch, passed = 0;
+let server, batch, scheduler, passed = 0;
 const read = file => JSON.parse(fs.readFileSync(file, 'utf8'));
 const plan = () => new Map(read(path.join(store, 'batches', batch, 'state.json')).plan.map(row => [row.issue, row]));
 const child = number => read(path.join(store, plan().get(number).workflowId, 'state.json'));
@@ -82,7 +86,7 @@ const check = (name, run) => { run(); console.log('PASS ' + name); passed++; };
 // The scheduler ends as soon as nothing can go on without a person or a recovery.
 async function work(...args) {
   const log = fs.openSync(top + '/queue.log', 'a');
-  const scheduler = spawn(process.execPath, [runtime, 'issues', ...args, '--supervised', '--authorize'], {env, cwd:project, stdio:['ignore', log, log]});
+  scheduler = spawn(process.execPath, [runtime, 'issues', ...args, '--supervised', '--authorize'], {env, cwd:project, stdio:['ignore', log, log]});
   const timer = setTimeout(() => scheduler.kill("SIGTERM"), Number(process.env.CX_QUEUE_TEST_LIMIT) || 280000);
   await new Promise(resolve => scheduler.on('exit', resolve));
   clearTimeout(timer);
@@ -107,7 +111,82 @@ try {
   server = spawn(process.execPath, [fixtures + '/github.mjs', github], {env:{...env, NODE_OPTIONS:''}, stdio:['ignore', 'pipe', 'inherit']});
   await new Promise(resolve => server.stdout.once('data', resolve));
 
-  if (MACHINES) {
+  if (MARATHON) {
+    const tell = value => fs.writeFileSync(path.join(store, 'batches', batch, 'add-' + randomUUID() + '.json'), JSON.stringify(value));
+    const clock = () => Math.round(Number(env.QUEUE_TEST_EPOCH) + (Date.now() - Number(env.QUEUE_TEST_EPOCH)) * SPEED);
+    const when = (corrections, phase, run) => {  // Once, as soon as the first issue has got that far
+      const timer = setInterval(() => {
+        try { batch ||= fs.readdirSync(store + '/batches')[0]; const state = child(1); if (state.corrections < corrections || state.active?.phase !== phase) return; } catch { return; }
+        clearInterval(timer);
+        run();
+      }, 20);
+    };
+    let told, rest;
+    // While the first issue works, the queue has used up what the owner allows for one day. Later, during a review that has already
+    // decided the next correction, the owner lowers the limits below what the issue has used.
+    when(3, 'implement', () => { told = clock(); rest = told + 40 * 60000; tell({rest:new Date(rest).toISOString()}); });
+    when(12, 'review', () => tell({limits:{tier:'standard'}}));
+    await work(...Object.keys(ISSUES), '--parallel', '--max', '1', '--owner', '{"dispatch":"independent"}', '--limits', 'extended');
+    check('no step begins before the next day, also not of an issue that works', () => {
+      const between = events(1).filter(row => row.kind === 'action-start' && Date.parse(row.at) > told + 90000 && Date.parse(row.at) < rest);
+      assert.deepEqual(between.map(row => row.phase + ' ' + row.at), []);
+      assert.ok(events(1).some(row => row.kind === 'action-start' && Date.parse(row.at) >= rest));
+    });
+    check('lower limits end an issue with a question, never in the middle, and the queue goes on with the others', () => {
+      const one = child(1);
+      assert.deepEqual(states(), {1:'blocked', 2:'merged', 3:'skipped'}, why());
+      assert.match(one.question.text, /^Correction round limit reached \(1[23] used, limit 10\)/);
+      assert.deepEqual([one.brief.limits.tier, one.tier, one.question.raise], ['extended', 'standard', ['extended', 'marathon']]);
+      assert.ok(!events(1).some(row => ['step-again', 'error'].includes(row.kind)), JSON.stringify(events(1).filter(row => ['step-again', 'error'].includes(row.kind))));
+    });
+    // The owner gives this one more room again, although the queue has ended. The highest limits arrive in the very step that would
+    // stop at the old ones.
+    const first = randomUUID(), second = randomUUID(), replied = reply => read(path.join(store, 'batches', batch, 'reply-' + reply + '.json'))[1];
+    tell({limits:{issues:{1:'extended'}}, reply:first});
+    when(25, 'review', () => tell({limits:{issues:{1:'marathon'}}, reply:second}));
+    // In the middle of a step, another version of CX is installed. Later, the queue is killed during a review.
+    when(40, 'implement', () => { tell({move:'a'.repeat(16)}); env.CX_ENGINE = 'b'.repeat(16); });
+    await work('--resume', batch);
+    check('with higher limits it goes on by itself, also if they arrive during its last step', () => {
+      assert.deepEqual([replied(first), replied(second)], [{ok:true, tier:'extended', when:'now'}, {ok:true, tier:'marathon', when:'from its next step on'}]);
+      assert.ok(child(1).corrections >= 40);
+    });
+    check('it moves to another version between two rounds', () => {
+      const state = child(1);
+      assert.ok(state.idleStop && state.corrections < ROUNDS, state.status + ' ' + state.corrections);
+      assert.equal(state.tier, 'marathon');
+    });
+    // Everything in the container ends at once, as after a crash of the computer.
+    when(50, 'review', () => {
+      for (const pid of fs.readdirSync('/proc').filter(name => /^\d+$/.test(name) && +name !== server.pid)) try {
+        if (fs.readFileSync('/proc/' + pid + '/environ', 'latin1').includes(top)) process.kill(+pid, 'SIGKILL');
+      } catch { /* It belongs to somebody else, or has ended. */ }
+    });
+    await work('--resume', batch);
+    assert.equal(child(1).active.phase, 'review');
+    const recovered = cx(['batch-control', batch, 'stopped', 'recover', child(1).id, '--reconciled', '--continue']);
+    assert.equal(recovered.status, 0, recovered.stderr);
+    await work('--resume', batch);
+    const {log, issues} = await ask({}), one = child(1);
+    check('it finishes after more than 60 rounds, and then what waited for it', () => {
+      assert.deepEqual(states(), {1:'merged', 2:'merged', 3:'merged'}, why());
+      // The same commit gets a second review after a limit was raised, and the killed one may have counted for the simulation.
+      assert.ok(one.corrections >= ROUNDS - 3 && one.corrections <= ROUNDS && one.preset.ledger.length >= (ROUNDS - 1) * 4, one.corrections + ' corrections, ' + one.preset.ledger.length + ' findings');
+      assert.ok(one.preset.ledger.every(row => row.status === 'fixed-with-evidence'));
+    });
+    check('nothing happens twice', () => {
+      assert.deepEqual(log.filter(row => /twice|unknown|mistake/.test(row.kind)), []);
+      assert.equal(issues.find(row => row.number === 1).turns.worker, one.corrections + 1);
+    });
+    check('it stays cheap: neither its record nor what an assistant has to read grows without an end', () => {
+      const prompts = fs.readFileSync(github + '/prompts.log', 'utf8').trim().split('\n').map(line => line.split(' ')).filter(([, issue]) => issue === '1').map(([role, , size]) => [role, +size]);
+      const largest = Math.max(...prompts.map(([, size]) => size)), size = fs.statSync(path.join(store, one.id, 'state.json')).size;
+      console.log('  largest prompt ' + largest + ' characters, record ' + size + ' bytes, ' + events(1).length + ' events, ' + one.github.watchSeen.length + ' hints');
+      assert.ok(largest < 120000, 'prompt ' + largest);
+      assert.ok(size < 2 * 1024 * 1024, 'record ' + size);
+    });
+    console.log(passed + ' queue checks passed; one issue with ' + ROUNDS + ' rounds');
+  } else if (MACHINES) {
     // While the first issue waits and another one is in the middle of a step, a new version of CX is installed.
     const move = setInterval(() => {
       try {
@@ -169,7 +248,7 @@ try {
   batch = fs.readdirSync(store + '/batches')[0];
 
   check('a queue finishes every issue that needs no person, whatever happens to it', () => assert.deepEqual(states(),
-    {1:'merged', 2:'merged', 3:'merged', 4:'merged', 5:'merged', 6:'merged', 7:'blocked', 8:'skipped', 9:'merged', 10:'blocked', 11:'needs-recovery', 12:'blocked', 13:'merged', 14:'needs-recovery', 15:'merged', 16:'blocked', 17:'blocked', 18:'blocked', 19:'merged'}, why()));
+    {1:'merged', 2:'merged', 3:'merged', 4:'merged', 5:'merged', 6:'merged', 7:'blocked', 8:'skipped', 9:'merged', 10:'blocked', 11:'needs-recovery', 12:'blocked', 13:'merged', 14:'needs-recovery', 15:'merged', 16:'blocked', 17:'blocked', 18:'blocked', 19:'merged', 20:'blocked'}, why()));
   let {log, issues, pulls} = await ask({});
   check('nothing is written twice, also after lost answers', () => {
     assert.deepEqual(log.filter(row => /twice|unknown|mistake/.test(row.kind)), []);
@@ -199,6 +278,9 @@ try {
     assert.match(child(18).question.text, /^The issue wants a result from a physical phone/);
     assert.equal(child(18).question.onlyOwner, true);
     assert.equal(child(18).implemented, undefined);
+    // The words of a limit in a question of an assistant do not continue anything.
+    assert.deepEqual([child(20).questions, child(20).atLimit, child(20).question.raise], [1, null, undefined]);
+    assert.equal(issues.find(row => row.number === 20).turns.author, 1);
     // With no round left, only the owner can accept what a reviewer still finds.
     assert.deepEqual([16, 17].map(number => child(number).question.onlyOwner), [true, undefined]);
   });
@@ -262,13 +344,13 @@ try {
   await work('--resume', batch);
   ({log, issues, pulls} = await ask({}));
   check('an answer and a recovery finish the rest, each once', () => {
-    assert.deepEqual(states(), {...Object.fromEntries(Object.keys(ISSUES).map(number => [number, 'merged'])), 10:'blocked', 17:'blocked'}, why());
+    assert.deepEqual(states(), {...Object.fromEntries(Object.keys(ISSUES).map(number => [number, 'merged'])), 10:'blocked', 17:'blocked', 20:'blocked'}, why());
     assert.deepEqual(log.filter(row => /twice|unknown|mistake/.test(row.kind)), []);
     assert.equal(log.filter(row => row.kind === 'merged').length, 17);
     assert.ok(events(7).some(row => row.kind === 'commits-taken-over'));
     assert.ok(events(14).some(row => row.kind === 'commits-taken-over') && child(14).corrections === 1);
     assert.match(execFileSync(realGit, ['--git-dir', github + '/repo.git', 'show', 'main:items/7.txt'], {encoding:'utf8'}), /Written by the owner/);
-    assert.deepEqual(issues.filter(row => row.state === 'open').map(row => row.number), [10, 17]);
+    assert.deepEqual(issues.filter(row => row.state === 'open').map(row => row.number), [10, 17, 20]);
   });
   console.log(passed + ' queue checks passed; simulated GitHub, Codex and clock');
   }
