@@ -737,6 +737,8 @@ def open_question(state):
         question['onlyOwner'] = True
     if isinstance(known, dict) and isinstance(known.get('raise'), list):  # It stands still at a limit, and goes on by itself with one of these tiers.
         question['raise'] = [tier for tier in ('standard', 'extended', 'marathon') if tier in known['raise']]
+    if state.get('atLimit'):  # Also if no tier would help, for example at a limit that the owner has set.
+        question['limit'] = True
     if re.search(r'it is not confirmed that issue #\d+ is complete', words):
         question['proof'] = True
     # Only the check of CX saves files with a question. The words alone can come from an assistant.

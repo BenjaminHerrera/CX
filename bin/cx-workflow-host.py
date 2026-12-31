@@ -240,6 +240,7 @@ def service_log(registry, workflow, append=False):
 
 
 MOST_BRIEF, ROOMY = 32768, 28672  # Other checks or another tier need some room as well.
+MOST_ANSWER = 8000  # Characters. The supervisor can pass on a rule together with the guidance of a queue.
 DECIDED = re.compile(r'Question: (.*?) (Decision of an assistant, not of the owner|Answer of the owner): (.*)', re.DOTALL)
 MARKERS = re.compile(r'(Decision of an assistant, not of the owner|Answer of the owner):')
 
@@ -618,9 +619,9 @@ def answer(registry, workflow, options):
         raise ValueError('answer requires the full workflow ID')
     words = 'yes' if args.approve_files else args.text if args.text is not None else sys.stdin.buffer.read(16385).decode('utf-8', 'replace')
     words = ' '.join(''.join(c if c.isprintable() else ' ' for c in words).split())
-    if not words or len(words) > 4000:
-        raise ValueError('Give an answer with 1 to 4000 characters')
-    if display_text(words, 4001) != words:
+    if not words or len(words) > MOST_ANSWER:
+        raise ValueError(f'Give an answer with 1 to {MOST_ANSWER} characters')
+    if display_text(words, MOST_ANSWER + 1) != words:
         # CX would refuse to publish it with the plan, when nobody can change it any more.
         raise ValueError('A part of this answer looks like a token or password, such as "password: value" or "bearer ...". Word it differently')
     store = os.environ.get('CX_WORKFLOW_HOST_STORE')

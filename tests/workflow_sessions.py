@@ -1435,7 +1435,7 @@ class RevisionHostTests(unittest.TestCase):
                 with self.subTest(changes=str(changes)[:80]), self.assertRaisesRegex(ValueError, 'does not ask for files'):
                     approve()
             save()
-            for text, reason in (('', '1 to 4000'), (' \n ', '1 to 4000'), ('x'*4001, '1 to 4000'),
+            for text, reason in (('', '1 to 8000'), (' \n ', '1 to 8000'), ('x'*8001, '1 to 8000'),
                                  ('Keep the password: field', 'looks like a token'), ('Send a bearer token.', 'looks like a token')):
                 with self.assertRaisesRegex(ValueError, reason):
                     give(words=text)

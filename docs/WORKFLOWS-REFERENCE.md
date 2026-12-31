@@ -948,7 +948,7 @@ commands as you do and holds no credentials.
 |---|---|---|
 | `[[answers]]` with `answer`, and `match`, `issues` or both | Rules for questions, at most 50 | None |
 | `questions` | Who decides other questions: `"owner"` or `"assistant"`. `--decide` chooses the second if the policy says nothing | `"owner"` |
-| `guidance` | What an assistant should know for its decisions, at most 8,000 characters. A paragraph that says what to do also answers a question that [only you can answer](WORKFLOWS.md#keep-a-queue-moving) | Empty |
+| `guidance` | What an assistant should know for its decisions, at most 8,000 characters. If it says what to do, it also answers a question that [only you can answer](WORKFLOWS.md#keep-a-queue-moving), at most twice for an issue. CX then passes it on as a whole, or if it is longer than 3,500 characters, its sections under the highest headings | Empty |
 | `conversation` | `"codex:ID"` or `"claude:ID"` of a conversation in the same project that decides, through the Discord bot | A new one that can only read |
 | `recover` | Recover an interrupted issue, with growing pauses: up to eight times while it finishes nothing new, and 20 times in total, or more often with [higher limits](WORKFLOWS.md#limit-tiers). After an expired login, every hour for two days | `true` |
 | `abandon` | Give up a [worker without a proven result](#interrupted-native-workers) when CX recovers an issue | `true` if an assistant decides, otherwise `false` |

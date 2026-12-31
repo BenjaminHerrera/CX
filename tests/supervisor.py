@@ -1950,39 +1950,73 @@ class Decisions(Case):
 
     def test_what_the_owner_has_already_written(self):
         """The real case (#174): the rule of an issue and the guidance answered the question, and it still went to the owner."""
-        rule, lab, wish = 'Verify the three merges in the read-only checkout.', 'Use the existing lab alone and clean it up. An independent CX review and the checks are enough.', 'Work without questions.'
-        needs = lambda text: dict(number=1, text=text, onlyOwner=True)
-        world, asked = self.decided(1, 2)
-        self.record['policy'].update(answers=[dict(issues=[2], answer='Not for this one'), dict(issues=[1], answer=rule), dict(match='never', answer='No')], guidance=f'{wish}\n\n{lab}')
+        rule, guidance = 'Verify the three merges in the read-only checkout.', 'Do not do any of these:\n\n- Leave out the test in the lab\n- Use a second lab\n\nAn independent CX review and the checks are enough.'
+        world, asked = self.decided(1, 2, 3)
+        self.record['policy'].update(answers=[dict(issues=[2], answer='Not for this one'), dict(issues=[1], answer=rule), dict(match='old table', issues=[1], answer='Yes, leave it out')], guidance=guidance)
         replies = []
 
         def decide(values):
             asked.append(values['text'])
             return dict(ok=True, state='answered', text='I looked.\n' + replies.pop(0).replace('CODE', re.search(r'"WRITTEN ([0-9a-f]{6}): "', values['text'])[1]))
         world.decision = decide
-        ask = lambda number, text, **more: world.set(number, 'blocked', 'blocked', questions=len(asked) + 1, question=dict(needs(text), number=len(asked) + 1, **more))
-        replies.append('WRITTEN CODE: 1, 3')
+
+        def ask(issue, text, **more):
+            ask.number = getattr(ask, 'number', 0) + 1
+            world.set(issue, 'blocked', 'blocked', questions=ask.number, question=dict(number=ask.number, text=text, onlyOwner=True, **more))
+        wrote = lambda *parts: 'This is what I wrote for this queue:\n\n' + '\n\n'.join(parts)
+        replies.append('WRITTEN CODE: 1 and 2')
         ask(1, 'Who provides the history, coordinates the lab and reviews the revision?')
         self.look(1, 2)
-        # The workers get the words of the owner and none of the assistant.
-        self.assertEqual(world.log, [('answer', 1, f'This is what I wrote for this queue:\n\n{rule}\n\n{lab}')])
+        # The workers get the words of the owner, complete, and none of the assistant.
+        self.assertEqual(world.log, [('answer', 1, wrote(rule, guidance))])
         self.assertEqual((world.by_assistant, self.texts('Who provides')), ([], []))
-        self.assertIn(f'1. {rule}\n\n2. {wish}\n\n3. {lab}\n\n', asked[0])
-        self.assertNotIn('Not for this one', asked[0])
+        self.assertIn(f'--- Passage 1 ---\n{rule}\n\n--- Passage 2 ---\n{guidance}\n\nThe question', asked[0])
+        self.assertNotRegex(asked[0], 'Not for this one|Yes, leave it out')  # For another issue, and for other words
         self.assertEqual(self.record['incidents'][0]['actions'][0]['authority'], 'policy, written by the owner: answer rule 2, guidance')
-        # A passage counts once. What stays open goes to the owner with the reason, and costs no decision.
+        # What stays open goes to the owner with the reason, and costs no decision, also not the one about a missing proof.
         replies.append('OWNER CODE: Nobody has said what happens without the phone.')
-        ask(1, 'May the test on the physical phone be left out?')
+        ask(1, 'It is not confirmed that issue #1 is complete, because it is not confirmed that issue #1 is complete without the physical phone.')
         self.look(1, 2)
-        self.assertIn(f'1. {wish}\n\nThe question', asked[1])
+        self.assertNotIn(rule, asked[1])
         self.assertEqual((len(world.log), len(self.texts('physical phone'))), (1, 1))
         self.assertIn('What you have written for this queue does not settle it: Nobody has said what happens without the phone.', self.texts('physical phone')[0])
-        self.assertEqual((self.question()['answeredBy'], self.question()['decisionsLeft']), ('owner', 5))
-        # A passage that does not exist, or a decision of its own, never reaches the workers.
-        replies.extend(['WRITTEN CODE: 7', 'WRITTEN CODE: 1, leave the phone out', 'ANSWER CODE: Leave it out'])
+        self.assertEqual((self.question()['answeredBy'], self.question()['decisionsLeft'], self.record['items'][next(iter(self.record['items']))].get('proof')), ('owner', 5, None))
+        # The guidance counts twice for an issue. Then the owner is asked, and nobody looks again.
+        replies.append('WRITTEN CODE: 1')
+        ask(1, 'May a second lab be used?')
+        self.look(1, 2)
+        ask(1, 'May a third lab be used?')
+        self.look(1, 2)
+        self.assertEqual((world.log[1:], len(asked), len(self.texts('third lab'))), ([('answer', 1, wrote(guidance))], 3, 1))
+        # A passage that does not exist, a condition, or a decision of its own never reaches the workers.
+        self.record['policy']['answers'][0] = dict(issues=[3], answer='Not for this one')
+        replies.extend(['WRITTEN CODE: 7', 'WRITTEN CODE: 1, but only without the phone', 'ANSWER CODE: Leave it out'])
         ask(2, 'May the second phone be left out?')
         self.look(5, 12)
-        self.assertEqual((replies, len(world.log), len(self.texts('second phone'))), ([], 1, 1))
+        self.assertEqual((replies, len(world.log), len(self.texts('second phone'))), ([], 2, 1))
+
+    def test_passages_of_the_owner(self):
+        found = lambda guidance, question={}, used={}, **policy: supervisor.passages(dict(dict(questions='assistant', answers=[], guidance=guidance), **policy), dict(issue=1, rules=used), question)
+        texts = lambda *given, **more: [row[2] for row in found(*given, **more)]
+        self.assertEqual(texts('Never do this:\r\n\r\n- Merge\r\n\r\nException: docs'), ['Never do this:\n\n- Merge\n\nException: docs'])
+        # Long guidance is only split where its highest headings are, and a part that is too long is left out.
+        long = 'x' * 3470
+        self.assertEqual(texts(f'# Lab\n{long}\n## Never\n- Share it\n# Review\nCX is enough'), [f'# Lab\n{long}\n## Never\n- Share it', '# Review\nCX is enough'])
+        self.assertEqual((texts(f'{long}\n\n{long}'), texts(f'# A\n{long}{long}\n# B\nShort')), ([], ['# B\nShort']))
+        self.assertEqual((texts('Go', {'raise': ['extended']}), texts('Go', {'limit': True}), texts('Go', questions='owner'), texts('')), ([], [], [], []))
+        rule = dict(issues=[1], answer='Yes')
+        self.assertEqual((texts('', answers=[rule]), texts('', used={'1': 1}, answers=[rule]), texts('', used={supervisor.digest(rule): 1}, answers=[rule])), (['Yes'], [], []))
+
+    def test_a_question_that_the_owner_knows_already(self):
+        """Of a queue that ran with CX 2.8. The status and the summary must not say that an assistant is at it."""
+        world, asked = self.decided(1)
+        world.set(1, 'blocked', 'blocked', questions=1, question=dict(number=1, text='May the phone be left out?', onlyOwner=True))
+        self.look(1, 2)
+        self.record['policy']['guidance'] = 'Follow the plan.'
+        self.look(1, 2)
+        self.assertEqual((asked, len(self.texts('phone be left')), self.question()['answeredBy']), ([], 1, 'owner'))
+        # An answer that CX could not give is no matter of what the owner has written.
+        self.assertEqual(supervisor.decides(dict(questions='assistant', answers=[]), {}, dict(answerable=True, onlyOwner=True), dict(over=True, decided=False, failed=True, declined='CX could not give its answer'))[1], 'CX could not give its answer')
 
     def test_nobody_looks_up_what_cannot_be_written(self):
         """Limits, a queue in which the owner decides, and one without any words of the owner."""

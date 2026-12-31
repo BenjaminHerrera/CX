@@ -456,7 +456,7 @@ what only you can do on GitHub, for example with a pull request that somebody cl
 cannot confirm that an issue is complete, this is a question like others: an assistant can say
 once where the proof is or what is still to do. Only you can accept that something is missing. The other issues go on meanwhile.
 If only you can answer a question, for example about a test on a physical phone, an assistant first looks whether you already
-have, in `guidance` or in a rule for this issue. CX then gives the workers your own words, each passage once. You can approve sensitive
+have, in `guidance` or in a rule with only `issues` for this one. CX then gives the workers your own words. You can approve sensitive
 files [in Discord](DISCORD.md#follow-issue-workflows). To avoid the stop, approve known files
 at the start, for example with `-- --approve-sensitive-path deploy/app.yaml`.
 
