@@ -2,6 +2,33 @@
 
 # 📜 Changelog
 
+<a id="unreleased"></a>
+
+## 🔄 Unreleased
+
+### ✨ New
+
+- **Three tiers of limits:** *Standard*, *Extended* and *Marathon*. One word says how far a queue goes by itself, for example
+  `cx workflows supervise --board URL --limits marathon --authorize`. Marathon allows 100 correction rounds, steps of four hours
+  and 200 decisions of an assistant for each issue. See [How far it goes by itself](docs/WORKFLOWS.md#limit-tiers).
+  ([#169](https://github.com/BenjaminHerrera/CX/issues/169))
+- **Change the limits while a queue works,** for all of it or for one issue with `--limits-for 37=extended`. Nothing is interrupted,
+  and an issue that has stopped at a limit goes on by itself. Until now, that needed a new brief.
+- **A summary every morning** for a Marathon queue: what is finished, what is in progress and what needs you.
+- **A limit for the usage of one day:** `--tokens-per-day 50M`. The next steps begin after midnight.
+
+### 🔄 Changed
+
+- A queue takes 500 issues that are not finished. Finished ones no longer count, up to 2,000 in total.
+- The text of an issue can only lower its number of correction rounds, not raise it.
+- `reviewSeconds` limits a review on its own. `actionSeconds`, `checkSeconds` and `correctionRounds` allow more than before.
+- An issue can have 500 comments when it starts, instead of 100.
+- After many rounds, an assistant reads the open findings and the last 64 in full, and older ones shortened.
+
+### 🐛 Fixed
+
+- An issue whose checks or limits you changed after its queue had ended did not go on right away.
+
 <a id="280"></a>
 
 ## 🔄 2.8.0 — 2026-12-31
