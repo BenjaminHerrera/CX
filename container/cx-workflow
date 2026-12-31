@@ -3130,13 +3130,13 @@ async function runOnce(id, requestMerge, resumeClosure) {
       if (backend && state.stumbles && state.status === 'ready' && state.github.merge && !state.github.intent && !unconfirmedMerge(state) && await backend.finishMerged(state)) continue;
       // An issue that had no machine gave its place away. It needs a free one before its next step.
       const mayGoOn = async () => {
-        const free = !requestMerge?.place || requestMerge.place(state);
+        const free = requestMerge.place(state);
         if (free !== !state.awaitsPlace) { if (free) delete state.awaitsPlace; else state.awaitsPlace = true; save(state); }
         if (!free) await new Promise(resolve=>{wake=resolve;setTimeout(resolve,500);});
         return free;
       };
       if (backend && state.status === 'ready' && unconfirmedMerge(state)) {
-        if (!await mayGoOn()) { if (stop.signal.aborted || pauseIfExpired()) break; continue; }
+        if (requestMerge?.place && !await mayGoOn()) { if (stop.signal.aborted || pauseIfExpired()) break; continue; }
         childController = new AbortController();
         const poll = setInterval(()=>{if(fs.existsSync(control)){childController.abort();stop.abort();}},200);
         try { settleTree(state,true); await reviewCompletion(state, backend, childController.signal); }
@@ -3201,7 +3201,7 @@ async function runOnce(id, requestMerge, resumeClosure) {
         await new Promise(resolve=>{wake=resolve;setTimeout(resolve,500);});continue;
       }
       if(backend&&state.github.intent&&state.github.intent.kind!=='merge')throw Error('GitHub write requires explicit recovery');
-      if (!await mayGoOn()) continue;
+      if (requestMerge?.place && !await mayGoOn()) continue;  // Without places, nothing waits here.
       currentInstructions(state);
       const phase = state.next || 'review';
       const head = git(state.worktree,['rev-parse','HEAD']);

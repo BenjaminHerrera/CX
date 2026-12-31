@@ -1028,7 +1028,7 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
         container = running.group(1)
         prefix = ['docker', 'exec', '-i', container, '/usr/local/bin/cx-entrypoint', '--cx-workflow-control']
         return execute_control(prefix, operation, workflow, reconciled, cleanup_only, abandon_native,
-                               stop_leftovers, candidate, container, resume or bool(answered), expected=answered and answered[1])
+                               stop_leftovers, candidate, container, resume or bool(answered), expected=answered and answered[1], between_steps=between_steps)
     if operation == 'cleanup':
         stopped = re.fullmatch(row['instance']+r' false ([a-f0-9]{64})', inspected.stdout.strip())
         if not stopped:
