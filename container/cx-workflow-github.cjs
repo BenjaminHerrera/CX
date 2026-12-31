@@ -134,12 +134,18 @@ function incomplete(state,summary) {
   return g.merge ? 'Pull request #'+g.pr+' is merged, but it is not confirmed that issue #'+g.issue+' is complete. '+text+' Is the issue complete as it is, or what has to be checked before CX closes it?'
     : 'The change passed the review, but it is not confirmed that issue #'+g.issue+' is complete, so CX has not merged it. '+text+' What is still needed, or is the issue complete as it is?';
 }
+// Up to about a month, because that is how long a quota can take. GitHub allows 50 restarts of a run, within 30 days.
+const AGAIN=[15,30,60,120,...Array(12).fill(240),...Array(12).fill(480),1440].map(minutes=>minutes*60000),AGAIN_MOST=45;
+const NO_MACHINE='GitHub gave no machine to ';  // The supervisor knows these words.
 function waitFor(state,reason) {
   state.status='waiting';
   state.waitReason=reason.slice(0,1000);
 }
 function pendingRequirements(state) {
   const {checks,mergeable}=state.github.snapshot;
+  if(checks?.unstarted)return NO_MACHINE+checks.unstarted.map(row=>JSON.stringify(row.name)).join(', ')+', so no test has run. '+
+    (state.github.again?.refused==='token'?'Start it again on GitHub later, because the token of CX may not (Actions: write). ':state.github.again?.refused?'CX has started it again '+AGAIN_MOST+' times, and stops now. Start it again on GitHub. ':
+      state.preset&&state.brief.actions.includes('merge')?'CX starts it again later. ':'Start it again on GitHub later. ')+(checks.unstarted.find(row=>row.reason)?'GitHub says: '+checks.unstarted.find(row=>row.reason).reason:'GitHub names no reason. Often the included minutes are used up, or a spending limit or a payment is the cause');
   const missing=(checks?.missing||[]).map(check=>'check '+check.context+(check.file?' ('+check.file+')':''));
   for(const run of checks?.actions||[]) {
     if(run.status!=='completed'||run.conclusion!=='success')
@@ -163,6 +169,7 @@ class GitHubError extends Error {
     super(message);this.status=status;
     // Retain only the exact signal, never arbitrary server text.
     this.branchNotProtected=status===404&&response?.message==='Branch not protected';
+    this.notAllowed=[401,404].includes(status)||status===403&&/not accessible|must have|permission|scope/i.test(String(response?.message||''));
     // Distinguish plan limitations from permission, validation and quota errors.
     const reason = response?.message || '';
     this.planLimited = status === 403 && (
@@ -336,6 +343,7 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
   const grant = Symbol('batch merge grant');
   // A running issue repeats a read that fails for a moment. Otherwise it would stop and need a recovery.
   // A write is never repeated here, because nobody knows whether it has arrived.
+  let impatient=false;
   async function api(method,url,body,options={}){
     for (let tries=0,since=now();;tries++) {
       try {
@@ -343,7 +351,7 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
         if (patience) onOutage(null);  // Also the note of a request that another one has answered
         return found;
       } catch (error) {
-        if (method!=='GET' || !temporary(error) || error.unreconciledGroup || now()-since>=patience) throw error;
+        if (method!=='GET' || impatient || !temporary(error) || error.unreconciledGroup || now()-since>=patience) throw error;
         onOutage(error,since);
         // Look for a pause or a cancellation every second.
         for (const next=Math.max(now()+Math.min(2000*2**tries,60000),error.retryAt||0); now()<next; await wait(1000))
@@ -477,6 +485,35 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     }
     return {jobs,started:actions.filter(run=>!notStarted.has(run.id))};
   }
+  // GitHub also reports a failure if it never gave a job a machine, for example because the included minutes are used up. Then
+  // no test has run, and no worker can correct anything. Its own words are an annotation of the job.
+  const idle=new Map();
+  async function withoutMachine(state,head,root,actions){
+    const found=[];
+    // If the change touches the workflows, a job that never starts can be its fault. A worker looks at that.
+    const own=()=>{try{return !!git(state.worktree,['diff','--name-only',state.reviewBase||state.base,head,'--','.github']);}catch{return false;}};
+    for(const run of actions){
+      if(run.status!=='completed'||run.conclusion!=='failure'||!Number.isSafeInteger(run.id))continue;
+      const key=run.id+':'+run.attempt;
+      if(!idle.has(key)){
+        const rows=await list(root+'/actions/runs/'+run.id+'/jobs?filter=latest','jobs');
+        const failed=rows.filter(job=>!['success','skipped','neutral'].includes(job.conclusion));
+        const never=job=>(job.runner_id===0||job.runner_id===null)&&Array.isArray(job.steps)&&!job.steps.length&&job.conclusion==='failure';
+        let value=null;
+        if(failed.length&&failed.every(never)&&!own()){
+          let reason='';
+          try{reason=(await list(root+'/check-runs/'+failed[0].id+'/annotations')).map(row=>row.message).filter(text=>typeof text==='string').join(' ');}
+          catch(error){if(error.githubRead&&error.status!==403&&error.status!==404)throw error;}
+          // GitHub refuses these for a reason of the project. That is a failure like others.
+          if(!/not allowed to deploy|protection rule|invalid|unexpected|not found|syntax/i.test(reason)) value={run:run.id,attempt:run.attempt,name:String(failed[0].name).slice(0,100),jobs:rows.filter(job=>job.conclusion!=='success').map(job=>job.id),
+            reason:redact(reason.replace(/\s+/g,' ').trim()).slice(0,300)};
+        }
+        idle.set(key,value);
+      }
+      if(idle.get(key))found.push(idle.get(key));
+    }
+    return found;
+  }
   async function checks(state,head,required){
     const root=base(state);const status=await api('GET',root+'/commits/'+head+'/status');if(status.sha!==head)throw Error('Commit status returned another head');
     const statuses=await list(root+'/commits/'+head+'/statuses');
@@ -517,7 +554,8 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
          commit && commit.state!=='success') missing.push(check);
     }
     const successful=missing.length===0&&actions.every(run=>run.status==='completed'&&run.conclusion==='success');
-    return {head,source,required,observations,statuses:commits,actions,successful,missing,generation:digest({source,required,observations,commits,actions})};
+    const unstarted=successful?[]:await withoutMachine(state,head,root,actions);
+    return {head,source,required,observations,statuses:commits,actions,successful,missing,...(unstarted.length&&{unstarted}),generation:digest({source,required,observations,commits,actions})};
   }
   async function feedback(state,head){const reviews=new Map();const g=state.github,root=base(state);const sources=[];
     let bytes = 0;
@@ -600,6 +638,7 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     if(g.expectedRemote===undefined)g.expectedRemote=head;
     if(evidence&&evidence.generation!==g.snapshot?.checks?.generation)
       journal(state,'github-checks',{head,source:evidence.source,successful:evidence.successful});
+    if(evidence&&!evidence.unstarted&&evidence.actions.some(run=>run.status==='completed')){delete g.noMachine;delete g.again;}  // The next shortage starts with short pauses again.
     g.snapshot=snapshot;g.fingerprint=fingerprint;save(state);return snapshot;
   }
   async function write(state,kind,payload,operation){if(signal?.aborted||shouldStop())throw Error('Workflow stopped before remote write');const g=state.github;if(g.intent)throw Error('Unresolved GitHub write intent; explicit recovery required');
@@ -616,7 +655,7 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
         if(fallback) return;
         if(kind==='draft-pr' && error.noCommits)
           throw new NoCommitsError('GitHub found no commits between the target and draft branches (422). Add an implementation commit before publishing again.');
-        throw Object.assign(Error('GitHub '+kind+' rejected ('+error.status+'); owner decision required'),{retryAt:error.retryAt});}
+        throw Object.assign(Error('GitHub '+kind+' rejected ('+error.status+'); owner decision required'),{retryAt:error.retryAt,notAllowed:!!error.notAllowed&&!error.rateLimited});}
       // A push can take minutes. Only from now on can its result still arrive.
       if(g.intent){g.intent.endedAt=new Date(now()).toISOString();save(state);}
       const detail = error instanceof GitHubError && error.code === 'ENOBUFS' ? error.message+'. ' : '';
@@ -762,6 +801,7 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
         if(!['pending','enqueued','merged'].includes(result.status))throw Error('Unknown async merge state');
       }
     }
+    else if(intent.kind==='rerun')confirmed=!!intent.accepted||(await api('GET',base(state)+'/actions/runs/'+intent.payload.run)).run_attempt>intent.payload.attempt;
     else if(intent.kind==='close-issue'){const issue=await api('GET',base(state)+'/issues/'+g.issue);confirmed=issue.state==='closed';}
     if(!confirmed)return false;
     if(intent.kind==='push')g.expectedRemote=intent.payload.head;
@@ -785,6 +825,7 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
       const pr=await findPR(state);
       absent=!!pr && pr.state==='open' && !pr.merged && pr.head?.sha===payload.head && (kind!=='ready' || pr.draft===true);
     }
+    else if(kind==='rerun') { const run=await api('GET',base(state)+'/actions/runs/'+payload.run);absent=run.run_attempt===payload.attempt && run.status==='completed'; }
     else if(kind==='close-issue') absent=(await api('GET',base(state)+'/issues/'+g.issue)).state==='open';
     else if(['issue-brief','review-comment','dispatch-plan'].includes(kind) && payload.marker) {
       const expected=commentMarker(state,kind,payload);
@@ -796,6 +837,44 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     g.intent=null;save(state);
     journal(state,'github-write-absent',{id:intent.id,write:kind});
     return true;
+  }
+  // As soon as GitHub has machines again, somebody has to start these jobs once more. Nothing has run, so nothing runs twice.
+  async function runAgain(state) {
+    const g=state.github,snapshot=g?.snapshot,rows=snapshot?.checks?.unstarted;
+    if(!rows || g.intent || !state.preset || !state.brief.actions.includes('merge')) return;
+    // A new commit has a run of its own, but the pause goes on. Otherwise it would start from the beginning each time.
+    if(g.again?.head!==snapshot.head) { g.again={...(g.again?.refused!=='over'&&g.again),head:snapshot.head,count:g.again?.refused==='over'?0:g.again?.count||0,at:Math.max(g.again?.at||0,now()+AGAIN[0])};save(state); }
+    const again=g.again;
+    if(!again.refused && again.count>=AGAIN_MOST) { again.refused='over';save(state); }
+    if(again.refused || now()<again.at) return;
+    again.count++;
+    again.at=now()+AGAIN[Math.min(again.count,AGAIN.length-1)];
+    for(const row of rows) try {
+      await write(state,'rerun',{run:row.run,attempt:row.attempt,head:snapshot.head},async()=>{
+        await api('POST',base(state)+'/actions/runs/'+row.run+'/rerun-failed-jobs',{});
+        g.intent.accepted=true;
+      });
+    } catch(error) {
+      const last=g.writes.at(-1);
+      if(g.intent || last?.kind!=='rerun' || last.outcome!=='rejected') throw error;
+      if(error.notAllowed) again.refused='token';
+      else if(error.retryAt) again.at=Math.max(again.at,error.retryAt);
+      save(state);
+      break;
+    }
+  }
+  // Only for the owner, who may not hear of it otherwise. It decides nothing, so a failed look does not matter.
+  async function lookForMachines(state,head) {
+    const g=state.github;
+    impatient=true;  // Nothing waits for this.
+    try {
+      const root=base(state),runs=latestActions(head,await list(root+'/actions/runs?head_sha='+head,'workflow_runs'),false,g.snapshot?.checks?.required||[]);
+      const found=await withoutMachine(state,head,root,runs);
+      if(found.length) g.noMachine={head,names:found.map(row=>row.name),reason:found.find(row=>row.reason)?.reason||''};
+      else if(runs.some(run=>run.status==='completed')) delete g.noMachine;
+      save(state);
+    } catch(error) { if(signal?.aborted||shouldStop()) throw error; }
+    finally { impatient=false; }
   }
   async function requireUnpublishedCommit(state,head) {
     if (state.preset) throw new NoCommitsError('Publication requires a commit beyond the accepted base. What should CX implement?');
@@ -1063,6 +1142,6 @@ function createBackend({requestMerge,execute,git,save,journal,enqueue,redact=val
     const issue=await api('GET',base(state)+'/issues/'+g.issue);if(issue.state==='closed')return;
     await write(state,'close-issue',{issue:g.issue,head:review.head},()=>api('PATCH',base(state)+'/issues/'+g.issue,{state:'closed'}));
   }
-  return {initialize,feedback,resumeClosure,finishMerged,confirmCompletion,settledOutside,closedAlready,neverArrived,postDispatchPlan,postBrief,publishRound,postReview,reconcile,reconcileIntent,advance,finish,api,list,requirements};
+  return {initialize,feedback,resumeClosure,finishMerged,confirmCompletion,settledOutside,closedAlready,neverArrived,runAgain,lookForMachines,postDispatchPlan,postBrief,publishRound,postReview,reconcile,reconcileIntent,advance,finish,api,list,requirements};
 }
 module.exports={publicReason,ghReason,retryTime,NO_LOGIN,hasLogin,anonymous,anonymousError,closesIssue,unconfirmedMerge,incomplete,closesOthers,maintainerComment,feedbackText,feedbackLocation,matchesCheck,githubTransport,closureReview,waitFor,pendingRequirements,closingReferences,validateGitHub,createBackend,ghTransport,parseResponse,GitHubError,NoCommitsError,temporary};

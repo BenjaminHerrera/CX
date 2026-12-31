@@ -26,6 +26,7 @@ import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import cx_calls
 import cx_discord_files as files
 import cx_discord_questions as claude
 import cx_discord_text as text
@@ -1160,11 +1161,17 @@ class Talk:
                            [row(button('Run it', f'run:{self.channel}:{identity}', 1), button('Ignore', f'leave:{self.channel}:{identity}'))])
             return
         self.bot.store.audit('prompt', self.bot.owner, channel=self.channel, message=identity, characters=len(content), images=len(images), files=len(texts))
+        if str(entry.get('timer')).startswith('call:') and not await self.bot.call_wanted(entry):  # The call ended while Discord held it up.
+            self.settle(identity)
+            return
         echo = entry.pop('echo', False)  # Discord does not show what was typed in a form.
         if echo:
             self.bot.store.save()
-            title = '🧭 **Queue**' if str(entry.get('timer')).startswith('decision:') else '⏰ **Timer**' if entry.get('timer') else '🧑 **You**'
+            title = '📞 **Call**' if str(entry.get('timer')).startswith('call:') else '🧭 **Queue**' if str(entry.get('timer')).startswith('decision:') else '⏰ **Timer**' if entry.get('timer') else '🧑 **You**'
             await self.bot.post(self.channel, '', embeds=[copy_box(title + '\n' + text.split(content, 3500)[0])], silent=True, forever=True)
+            if str(entry.get('timer')).startswith('call:') and not await self.bot.call_wanted(entry):  # Discord can hold up this message for long.
+                self.settle(identity)
+                return
         if entry.get('quiet'):
             content += clock.ONLY_NEWS
         await self.prompt(identity, content, images, texts)
@@ -1877,6 +1884,8 @@ class Bot:
         self.jobs = set()
         self.ready, self.recovered = asyncio.Event(), asyncio.Event()
         self.file_limit = files.SMALL
+        self.called = {}  # When a channel was last named as one that can be called
+        self.ring_rest = {}  # Calls that cannot ring for a while
         self.deciding = set()  # Questions of a queue that are just being put to a conversation
         self.gateway = None
         self.trouble = ''
@@ -3831,6 +3840,11 @@ class Bot:
         return any(busy.record.get(name) for name in ('missing', 'closed', 'ambiguous'))
 
     def timer_skipped(self, entry, reason):
+        if str(entry.get('timer')).startswith('call:'):  # It rings again as soon as the assistant is free.
+            _, identity, name, number = entry['timer'].split(':')
+            with contextlib.suppress(OSError, ValueError, KeyError, cx_calls.Problem):
+                cx_calls.Calls(self.data_home).rung(identity, name, skipped=int(number))
+            return
         if str(entry.get('timer')).startswith('decision:'):  # The supervisor asks again.
             found = self.store.state.get('decisions', {}).get(entry['timer'].removeprefix('decision:'))
             if found:
@@ -3848,6 +3862,8 @@ class Bot:
             if entry.get('counted'):  # A failed delivery can also end a turn.
                 continue
             entry['counted'] = True
+            if str(entry.get('timer')).startswith('call:'):
+                continue
             if str(entry.get('timer')).startswith('decision:'):
                 self.decided(entry['timer'].removeprefix('decision:'), status)
                 continue
@@ -5050,6 +5066,77 @@ class Bot:
             self.deciding.add(key)
             self.spawn(self._put_decision(key, channel, str(request.get('text') or '')[:12000]))
         return dict(ok=True, state='waiting', error=found.get('error'))
+
+    async def ring_loop(self):
+        """Wake a conversation that another session calls, as long as it does not wait for a message itself."""
+        await self.recovered.wait()
+        while True:
+            try:
+                await self.ring()
+            except Fatal as error:
+                self.fail(error)
+            except Exception as error:  # Calls must not end the bot.
+                self.log(f'calls not looked at: {type(error).__name__}: {redact(str(error), self.secrets)[:300]}')
+            await asyncio.sleep(5)
+
+    async def ring(self):
+        calls = cx_calls.Calls(self.data_home)
+        if calls.off:
+            return
+        # Every conversation with a channel can be called, also if its assistant is closed right now.
+        for channel, record in list(self.store.state['channels'].items()):
+            if record.get('id') and self.allowed(record['project']) and time.time() - self.called.get(channel, 0) > 120:
+                await asyncio.to_thread(calls.register, f'discord-{channel}', project=os.path.realpath(record['project']), agent=record['agent'], account=record['account'],
+                                        conversation=record['id'], channel=channel, title=text.plain(record.get('title') or '', 80))
+                self.called[channel] = time.time()
+        if time.time() - self.called.get('terminals', 0) > 120:
+            self.called['terminals'] = time.time()
+            running = [item for item in await asyncio.to_thread(launches, self.data_home / 'conversations') if item['running']]
+            shown = {sessions.container_name(item): identity for item, identity in await sessions.displays(running, self.data_home)}
+            await asyncio.to_thread(calls.shows, shown)
+        if not self.gateway or not self.gateway.connected:
+            return
+        for found in await asyncio.to_thread(calls.ringing):
+            identity, name = found['call']['id'], found['member']['name']
+            channel = self.member_channel(found['member'], await asyncio.to_thread(calls.conversations, found['member']))
+            if not channel or time.time() < self.ring_rest.get((identity, name), 0):
+                continue
+            try:
+                await self.ring_one(calls, found, channel)
+            except Fatal:
+                raise
+            except Exception as error:  # The others still ring. This one tries again later, as if it had rung.
+                self.log(f'call {identity} could not ring: {type(error).__name__}: {redact(str(error), self.secrets)[:300]}')
+                with contextlib.suppress(OSError, ValueError, KeyError, cx_calls.Problem):
+                    await asyncio.to_thread(calls.rung, identity, name)
+
+    def member_channel(self, member, conversations):
+        """The channel of a member of a call. A session can claim any conversation, so its project has to be the same one, too."""
+        ours = {record['id']: channel for channel, record in self.store.state['channels'].items() if record.get('id') and self.allowed(record['project'])
+                and (os.path.realpath(record['project']), record['agent'], record['account']) == (member['project'], member['agent'], member['account'])}
+        return next((ours[identity] for identity in conversations if identity in ours), None)
+
+    async def call_wanted(self, entry):
+        _, identity, name, number = entry['timer'].split(':')
+        try:
+            return await asyncio.to_thread(cx_calls.Calls(self.data_home).wanted, identity, name, int(number))
+        except (OSError, ValueError, KeyError, cx_calls.Problem):
+            return False
+
+    async def ring_one(self, calls, found, channel):
+        identity, name = found['call']['id'], found['member']['name']
+        obstacle = await self.timer_obstacle(channel)  # This can start the assistant, which takes a while.
+        if obstacle:
+            if obstacle != 'the assistant was busy':  # It is open in a terminal that CX cannot join.
+                self.ring_rest = {key: until for key, until in self.ring_rest.items() if until > time.time()}
+                self.ring_rest[identity, name] = time.time() + 60
+            return
+        # Before the turn, so that a crash cannot repeat it. The call may have ended in the meantime.
+        number = await asyncio.to_thread(calls.rung, identity, name)
+        talk = self.talks.get(channel)
+        if number and talk:
+            message = (int(time.time() * 1000) - DISCORD_EPOCH << 22) + secrets.randbelow(1 << 22)
+            talk.accept(str(message), found['text'], echo=True, timer=f'call:{identity}:{name}:{number}')
 
     async def _put_decision(self, key, channel, words):
         found = self.store.state['decisions'][key]

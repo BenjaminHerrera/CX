@@ -53,6 +53,8 @@ function recoverable(){const runtime=require('../container/cx-workflow');process
     config.launcher.start='0';save();assert.equal(call(f.event).status,2);
     read=native.denials(file);assert.deepEqual(read.denials.map(row=>row.check),['arguments','session','input-json','follow-up','guard']);assert.match(read.denials[4].reason,/generation unavailable/);
     for(let n=0;n<6;n++)call('{');read=native.denials(file);assert.equal(read.count,11);assert.equal(read.denials.length,8);assert(!fs.existsSync(f.intent));
+    for(let n=0;n<9;n++)native.recordDenial(file,{...f.event,session_id:randomUUID(),tool_name:'send_message'},Object.assign(Error('x'),{check:'follow-up'}));
+    assert.deepEqual(native.denials(file).denials.map(row=>row.agent),[...Array(6).fill(false),true,true]);  // Messages of a worker push nothing else out.
     // Unsafe or foreign locations are never written.
     const other=path.join(root,'not-native','config.json');fs.mkdirSync(path.dirname(other),{recursive:true});native.recordDenial(other,null,native.denial('arguments','x'));assert(!fs.existsSync(path.join(path.dirname(other),native.DENIAL_FILE)));
     // A system error keeps only its code.
@@ -166,15 +168,17 @@ function recoverable(){const runtime=require('../container/cx-workflow');process
           message(undefined,'unknown');
           message(require('node:crypto').randomUUID(),'foreign');
           event.tool_name='send_message';
+          if(process.env.CX_STALL_WORKER)event.session_id=process.env.CX_STALL_CHILD;
           try{native.check(event,config);}catch(error){native.recordDenial(file,event,error);}
-          setTimeout(()=>process.exit(2),10000);
+          setTimeout(()=>process.exit(2),process.env.CX_STALL_WORKER?1500:10000);
         });
       `,{mode:0o755});
       process.env.CX_WORKFLOW_NATIVE_ADAPTER=adapter;
       native.codexFlags=async file=>{process.env.CX_STALL_FILE=file;return {flags:[],boundary:randomUUID()};};
       global.setTimeout=(fn,ms,...args)=>timer(fn,ms===60000?20:ms,...args);
-      for(const [code,proven] of [['',true],['143',true],['130',false]]){
-        process.env.CX_STALL_EXIT=code;
+      // The last one: the worker itself wanted to report its progress. That neither ends the wait earlier nor hides the real reason.
+      for(const [code,proven,worker] of [['',true],['143',true],['130',false],['130',false,true]]){
+        process.env.CX_STALL_EXIT=code;process.env.CX_STALL_WORKER=worker?'1':'';
         fixture();recoverable();state.capabilities={version:'codex-cli 0.180.0'};
         const context={head:config.head},child=process.env.CX_STALL_CHILD=randomUUID();
         assert.match(runtime.prompt(state,'dispatcher',context),/unavailable and denied/);
@@ -192,10 +196,14 @@ function recoverable(){const runtime=require('../container/cx-workflow');process
             state.dispatch={reviewAction:randomUUID(),head:config.head,revision:1,coordinator,corrections:2};
             state.next='implement';state.active=null;save();
             const result=await runtime.run(workflow);
-            assert.equal(result.status,'needs-recovery');assert.match(result.error,/follow-up denied.*--abandon-native.*completed turn evidence/);
+            assert.equal(result.status,'needs-recovery');
+            if(worker){
+              assert.doesNotMatch(result.error,/follow-up|send_message/);
+              assert.equal(result.nativeDenial.denials[0].agent,true);
+            }else assert.match(result.error,/^Native completed turn evidence unavailable\. Native follow-up denied.*--abandon-native.*guard denied send_message/);  // The real reason comes first.
             assert(!result.active.nativeSpawn.parentCompleted);
           }
-          assert(observed&&verified);
+          assert(worker?!observed:observed&&verified);
         }finally{native.childFinished=probe;native.verifyCompletion=verify;}
       }
     }finally{global.setTimeout=timer;native.codexFlags=flags;process.env=saved;}

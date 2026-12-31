@@ -87,6 +87,8 @@ const baseBrief={task:'local-task',objective:'Fixture',repository:repo,base:head
 let passed=0;
 // node tests/workflow.cjs WORDS runs only the tests whose name contains them.
 const only=process.argv[2]||'';
+// A shell creates a file first and writes into it a moment later.
+const written=file=>fs.existsSync(file)&&fs.statSync(file).size>0;
 async function test(name,fn){if(!name.includes(only))return;await fn();console.log('PASS '+name);passed++;}
 // Without retries, a failure stops at once. That is what most of these tests look at. See the tests of the retries.
 function fixture(brief={...baseBrief}){
@@ -391,7 +393,8 @@ for(const platform of ['codex','claude']){
     assert.equal(result.corrections,0);
    }else{
     assert.equal(result.status,'blocked',result.error);
-    assert.match(result.decisions,/no new commit/);
+    // The worker changed nothing twice, and a fresh reviewer judged that each time. Then somebody else has to decide.
+    assert.match(result.decisions,/^Reviewer and worker do not agree.*Missing output.*Worker: Implemented no-op/);
     const brief=path.join(dir,'updated.json'),log=console.log;
     fs.writeFileSync(brief,JSON.stringify({...state.brief,objective:mode==='settled'?'Treat as a note':'Still fix the output'}));
     try{
@@ -400,16 +403,88 @@ for(const platform of ['codex','claude']){
      await runtime.main(['resume',state.id]);
     }finally{console.log=log;}
     result=JSON.parse(fs.readFileSync(file));
-    assert.equal(result.corrections,mode==='open'?2:1);
+    assert.equal(result.corrections,2);
    }
    const turns=fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8').trim().split('\n').map(JSON.parse);
-   assert.deepEqual(turns.map(row=>row.role),['reviewer','implementer','reviewer',mode==='open'?'implementer':'acceptance'],result.error);
+   // The coordinator settles the repeated finding once, before anybody is asked. The reviewer gets the worker's answer, the decision and the revised brief.
+   if(mode!=='flaky'){
+    assert.deepEqual(turns.map(row=>row.role),['reviewer','implementer','reviewer','coordinator','implementer','reviewer','reviewer',...mode==='open'?[]:['acceptance']],result.error);
+    assert.doesNotMatch(turns[0].input,/The worker made no new commit/);
+    assert.match(turns[2].input,/The worker made no new commit since the last review and answers.*"answer":"Implemented no-op fixture/s);
+    assert.match(turns[3].input,/did not settle what is in "open"|did not settle what is in \\"open\\"/);
+    assert.match(turns[5].input,/The coordinator of this issue has decided about an open finding/);
+   }else assert.deepEqual(turns.map(row=>row.role),['reviewer','implementer','reviewer','acceptance'],result.error);
    if(mode==='open'){
     assert.match(turns.at(-1).input,/Still fix the output/);
     assert.equal(result.status,'blocked');
-    assert.match(result.decisions,/2 used, limit 2/);
+    assert.match(result.error,/2 used, limit 2/);
    }else assert.equal(result.accepted.head,implementation);
   }
+ });
+ await test(platform+' tells workers which long checks CX runs itself and when their step ends',async()=>{
+  const state=fixture({...baseBrief,platform,checks:[{name:'web',argv:['true']},{name:'quick',argv:['true']}],limits:{actionSeconds:1800}}),context={head};
+  assert.doesNotMatch(workflow.prompt(state,'implementer',context),/Do not run them in full/);
+  state.checkTimes={web:460000,quick:2000};
+  const worker=workflow.prompt(state,'implementer',context),reviewer=workflow.prompt(state,'reviewer',context);
+  assert.match(worker,/CX runs these checks itself on your commit, right after you: "web" \(8 min\)\. Do not run them in full/);
+  assert.match(worker,/CX ends this step after 30 minutes/);
+  assert.match(reviewer,/CX has run these checks on this commit already.*"web" \(8 min\)/);
+  assert.doesNotMatch(worker+reviewer,/"quick" \(/);
+  assert.doesNotMatch(workflow.prompt(state,'coordinator',context)+workflow.prompt(state,'acceptance',context),/Do not run them in full/);
+ });
+ await test(platform+' settles a standstill once, also after an interruption, and only calls something a disagreement that the worker has seen',async()=>{
+  const {standstill,standstillQuestion,disagreement}=workflow,tip=git(['-C',repo,'rev-parse','HEAD']);
+  const open=(...ids)=>ids.map(id=>({id,status:'open',evidence:'wrong-output '+id}));
+  const make=preset=>Object.assign(fixture({...baseBrief,platform}),{implemented:true,coordinator:randomUUID(),feedback:'Look',decisions:'',report:'Report',checks:[],
+   preset:{posted:true,plan:{},rounds:2,lastImplementation:'w1',ledger:open('F1'),review:{head:tip,novel:false},...preset}});
+  const next=(state,action,preset)=>Object.assign(state.preset,{lastImplementation:action,rounds:state.preset.rounds+1},preset);
+  const asked=[],answer=action=>async(state,role,context)=>{asked.push([role,context.open]);return{head:tip,action,summary:'Decided',feedback:'Do it so'};};
+  const revise={summary:'Resolve findings',feedback:''};
+  // An interrupted decision is asked for again, and the round does not count twice.
+  let state=make();
+  await assert.rejects(standstill(state,revise,tip,undefined,async()=>{throw Error('interrupted');}),/interrupted/);
+  assert.equal(await standstill(state,revise,tip,undefined,answer('revise')),undefined);
+  assert.equal(await standstill(state,revise,tip,undefined,()=>assert.fail('asked twice')),undefined);
+  assert.deepEqual([state.preset.stalls.count,asked.length,state.feedback],[1,1,'Do it so\n\nLook']);
+  next(state,'w2');
+  assert.equal(await standstill(state,revise,tip,undefined,()=>assert.fail('asked twice')),'ask');
+  assert.match(standstillQuestion(state,revise),/^No new evidence in round 3, also after the coordinator decided.*Still open: wrong-output F1\. How should/);
+  // Nobody has finished work yet, as after an interruption or in a workflow from before CX 2.8.
+  state=make({lastImplementation:undefined});
+  assert.equal(await standstill(state,revise,tip,undefined,answer('revise')),undefined);
+  assert.equal(await standstill(state,revise,tip,undefined,()=>assert.fail('asked twice')),undefined);
+  assert.equal(JSON.parse(JSON.stringify(state.preset)).stalls.action,null);
+  asked.length=1;
+  // A question of the coordinator itself
+  assert.equal(await standstill(make(),revise,tip,undefined,answer('blocked')),'blocked');
+  // The same finding with other words after each new commit: the coordinator looks at it, and nobody is asked.
+  asked.length=0;state=make({review:{head:tip,novel:true}});
+  for(const action of ['w1','w2','w3','w4','w5']){next(state,action,{ledger:[{id:'F1',status:'open',evidence:'wrong-output after '+action}]});assert.equal(await standstill(state,revise,tip,undefined,answer('revise')),undefined);}
+  assert.equal(asked.length,1);
+  // Progress: another finding is open now, or one of two is settled.
+  asked.length=0;state=make({ledger:open('F1','F2'),review:{head:tip,novel:true}});
+  for(const [action,...ids] of [['w1','F1','F2'],['w2','F1'],['w3','F3'],['w4','F4']]){next(state,action,{ledger:open(...ids)});assert.equal(await standstill(state,revise,tip,undefined,answer('revise')),undefined);}
+  assert.equal(asked.length,0);
+  // The acceptance wants the same twice. Its words are in the question.
+  const accept={summary:'The change log does not name the item.',feedback:''};
+  state=make({ledger:[],rounds:1});
+  assert.equal(await standstill(state,accept,tip,undefined,answer('revise')),undefined);assert.equal(asked.length,0);
+  next(state,'w2');assert.equal(await standstill(state,accept,tip,undefined,answer('revise')),undefined);assert.deepEqual(asked,[['coordinator','The change log does not name the item.']]);
+  next(state,'w3');assert.equal(await standstill(state,accept,tip,undefined,answer('revise')),'ask');
+  assert.match(standstillQuestion(state,accept),/Still open: The change log does not name the item\. How should/);
+  // Only what the worker has seen can be a disagreement.
+  state=make({answer:{action:'w1',revision:1,report:'It is right.',findings:['F1'],judged:true}});
+  assert.match(disagreement(state).text,/Reviewer: wrong-output F1 Worker: It is right\. Does this have to change/);
+  // Another finding than the one that the worker has answered is new evidence, also under the same name.
+  asked.length=0;
+  Object.assign(state.preset,{lastImplementation:'w1',review:{head:tip,novel:true}});
+  for(const action of ['w1','w2','w3']){next(state,action,{answer:{action,revision:1,report:'It is right.',findings:['F1'],judged:true},ledger:[{id:'F1',status:'open',evidence:'failing-test '+action}]});assert.equal(await standstill(state,revise,tip,undefined,answer('revise')),undefined);}
+  assert.equal(asked.length,1);
+  state=make({answer:{action:'w1',revision:1,report:'It is right.',findings:['F1'],judged:true}});
+  state.preset.ledger=open('F1','F2');assert.equal(disagreement(state),undefined);
+  state.preset.ledger=open('F1');state.revision=2;assert.equal(disagreement(state),undefined);state.revision=1;
+  state.preset.answer.judged=false;assert.equal(disagreement(state),undefined);
+  Object.assign(state.preset,{lastImplementation:'w2'});state.preset.answer.judged=true;assert.equal(disagreement(state),undefined);
  });
  await test(platform+' revises an empty 2.6.0 issue round without losing its preset limit',async()=>{
   reset();
@@ -508,7 +583,7 @@ await test('recovery identifies and stops the recorded check group after consume
  const child=spawn(process.execPath,[require.resolve('../container/cx-workflow'),'run',state.id],{stdio:'ignore'});
  const exited=new Promise(resolve=>child.once('exit',resolve));
  try{
-  for(let n=0;n<3000&&(!fs.existsSync(ready)||!read().active?.group?.check);n++)await new Promise(resolve=>setTimeout(resolve,20));
+  for(let n=0;n<3000&&(!written(ready)||!read().active?.group?.check);n++)await new Promise(resolve=>setTimeout(resolve,20));
   const pid=Number(fs.readFileSync(ready,'utf8'));assert.equal(read().active.pid,pid);
   child.kill('SIGKILL');await exited;
   assert.deepEqual(read().checkPasses,[]);
@@ -811,7 +886,7 @@ for(const signal of ['SIGINT','SIGTERM','SIGKILL'])await test('worker check inte
  const exited=new Promise(resolve=>child.once('exit',resolve));
  let pid;
  try{
-  for(let n=0;n<3000&&!fs.existsSync(ready);n++)await new Promise(resolve=>setTimeout(resolve,20));
+  for(let n=0;n<3000&&!written(ready);n++)await new Promise(resolve=>setTimeout(resolve,20));
   pid=Number(fs.readFileSync(ready));assert(pid>1);
   child.kill(signal);await exited;
   if(signal==='SIGKILL'){
@@ -1855,6 +1930,8 @@ await test('foreign consumers keep ownership until they consume a queued pause o
   reset('sleep');
   const {id}=fixture(),dir=path.join(storage,id),file=path.join(dir,'state.json');
   const running=workflow.run(id);
+  // On a slow computer, the runner would otherwise write its own state over the simulated one.
+  for(let n=0;n<3000&&!fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8').includes('"implementer"');n++)await new Promise(resolve=>setTimeout(resolve,20));
   const state=JSON.parse(fs.readFileSync(file));
   // Simulate a PID absent locally and a PID collision with this process.
   const pid=action==='pause'?2147483647:process.pid;

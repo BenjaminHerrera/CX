@@ -226,7 +226,7 @@ and pending observations/intents, and invalidates earlier acceptance/checks. Tas
 base, native account/profile and GitHub target identity cannot migrate.
 
 With the workflow stopped and its service running, the owner can use
-`cx workflows revise ID [PROJECT] --brief FILE --authorize [--resume]` on the
+`cx workflows revise ID [PROJECT] --brief FILE --authorize [--resume]` (with `--between-steps` for one that works, which interrupts nothing) on the
 host with a complete regular JSON file (32 KiB maximum) without a model turn.
 
 Prefer host `cx workflows pause ID` or `cx workflows cancel ID`. From another

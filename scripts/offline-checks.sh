@@ -59,6 +59,7 @@ fi
 
 if group queue; then
   node tests/workflow-queue.mjs
+  node tests/workflow-queue.mjs machines
 fi
 
 if group native-dispatch; then
@@ -126,6 +127,7 @@ fi
 if group workflow-menu; then
   python3 -B tests/workflow_sessions.py
   python3 -B tests/supervisor.py
+  python3 -B tests/calls.py
 fi
 
 if group discord; then

@@ -720,6 +720,8 @@ def open_question(state):
                     revision=state['revision'], text=words, answerable=settled and not NEEDS_BRIEF.search(words))
     if question['answerable'] and OWNER_ACTS.search(words):
         question['ownerActs'] = True
+    if isinstance(known, dict) and known.get('onlyOwner') is True:
+        question['onlyOwner'] = True
     if re.search(r'it is not confirmed that issue #\d+ is complete', words):
         question['proof'] = True
     # Only the check of CX saves files with a question. The words alone can come from an assistant.
@@ -739,7 +741,7 @@ def plain_words(value):
 def workflow_heads(state):
     """The base and the newest commit of the work. The second is missing before the first commit."""
     head = state.get('currentHead') or (state.get('accepted') or {}).get('head')
-    return dict(baseHead=state.get('base'), candidateHead=head if head and head != state.get('base') else None)
+    return dict(baseHead=state.get('base'), workHead=state.get('workHead'), candidateHead=head if head and head != state.get('base') else None)
 
 
 def save_folders(home, identity, folders):
@@ -854,6 +856,11 @@ def workflow_summary(state, project, snapshot=None):
     extra = {}
     if status == 'waiting' and state.get('waitReason'):
         extra['waitReason'] = display_text(state['waitReason'], 240)
+    if state.get('awaitsPlace') and status in ('ready', 'running', 'waiting'):
+        extra.update(awaitsPlace=True, waitReason='a free place in this queue')
+    idle = (state.get('github') or {}).get('noMachine')
+    if isinstance(idle, dict):  # GitHub gave the checks of the last commit no machine, although the work goes on.
+        extra['noMachine'] = display_text(idle.get('reason') or 'GitHub names no reason', 300)
     stumbles = state.get('stumbles')
     if isinstance(stumbles, dict) and stumbles.get('until') and status in ('ready', 'running'):
         extra['waitReason'] = 'the next try of this step, because it failed: ' + display_text(stumbles.get('reason') or '', 200)

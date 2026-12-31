@@ -10,6 +10,8 @@ from contextlib import contextmanager, ExitStack, nullcontext, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 import re
+import select
+import socket
 import socketserver
 import subprocess
 import sys
@@ -349,6 +351,58 @@ def supervision_request(arguments, request):
     return dict(output=result.stdout[-1000000:])
 
 
+def call_request(server, request, connection=None):
+    """A session talks to another one of the same owner. See cx_calls.py."""
+    import cx_calls
+    # Workers read what strangers write in issues, and an assistant that decides for a queue only looks.
+    if not getattr(server, 'calls', None):
+        return dict(error='This session cannot call. Only the sessions that the owner has opened can')
+    def gone():
+        """Whether the session stopped waiting for the answer. It sends nothing after its request."""
+        try:
+            return bool(connection and select.select([connection], [], [], 0)[0]) and connection.recv(1, socket.MSG_PEEK) == b''
+        except (OSError, ValueError):
+            return True
+    try:
+        project, _ = shared_folders(server.arguments)
+        if not (server.calls.root / 'here' / f'{server.call_key}.json').exists():  # The store was in use when the session started.
+            server.calls.register(server.call_key, **server.call_row)
+        return cx_calls.handle(server.calls, cx_calls.sender(server.arguments, session_setting, project, request, server.call_key), request, gone)
+    except cx_calls.Problem as error:
+        return dict(error=str(error))
+    except Exception as error:  # For example a full disk
+        return dict(error=f'The calls on this computer do not work right now ({type(error).__name__}: {str(error)[:200]}). If you sent a message, look with cx-call read CALL --all before you send it again')
+
+
+@contextmanager
+def callable_session(server):
+    """Others can see and call this session as long as it is open."""
+    server.calls = server.call_key = None
+    arguments = server.arguments
+    if os.environ.get('CX_HOST_BATCH_INSTANCE') or os.environ.get('CX_LOOK_ONLY') == '1' or any(item in ('--cx-workflow-control', '--cx-workflow-service') for item in arguments):
+        yield
+        return
+    try:
+        import cx_calls
+        calls, key = cx_calls.Calls(server.registry.parents[1]), uuid.uuid4().hex
+        project, _ = shared_folders(arguments)
+        server.call_row = dict(project=os.path.realpath(project), agent=session_setting(arguments, 'CX_AGENT'), account=session_setting(arguments, 'CX_ACCOUNT'),
+                               pid=os.getpid(), started=cx_calls.started(os.getpid()), conversation=cx_calls.launched(arguments),
+                               container=arguments[arguments.index('--name') + 1] if '--name' in arguments else None, bot=os.environ.get('CX_CONVERSATION_LOCKED') == '1')
+        with suppress(cx_calls.Problem):
+            calls.register(key, **server.call_row)
+        server.calls, server.call_key = calls, key
+    except Exception as error:  # A session never fails to start because of this.
+        print('cx: This session cannot take part in calls: ' + str(error)[:200], file=sys.stderr)
+        yield
+        return
+    try:
+        yield
+    finally:
+        with suppress(OSError):
+            calls.forget(key)
+
+
 class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     """The start of a long queue takes minutes. Other requests of the session, and its end, do not wait for it."""
     daemon_threads = True
@@ -364,7 +418,10 @@ class Handler(socketserver.StreamRequestHandler):
         registered = starting = False
         try:
             self.connection.settimeout(30)
-            request = json.loads(self.rfile.readline(400001))
+            request = json.loads(self.rfile.readline(1000001))
+            if isinstance(request, dict) and request.get('op') == 'call':
+                self.answer(call_request(self.server, request, self.connection))
+                return
             if isinstance(request, dict) and request.get('op') in SUPERVISION:
                 try:
                     response = supervision_request(self.server.arguments, request)
@@ -484,7 +541,10 @@ def revision_candidate(options):
     parser.add_argument('--brief', required=True)
     parser.add_argument('--authorize', action='store_true', required=True)
     parser.add_argument('--resume', action='store_true')
+    parser.add_argument('--between-steps', action='store_true')
     args = parser.parse_args(options)
+    if args.resume and args.between_steps:
+        raise ValueError('Use either --resume or --between-steps')
     def invalid_constant(_):
         raise ValueError()
     try:
@@ -494,7 +554,7 @@ def revision_candidate(options):
             raise ValueError()
     except (OSError, ValueError, RecursionError):
         raise ValueError('Expected an owned regular JSON brief (maximum 32768 bytes, no symlinks)') from None
-    return candidate, args.resume
+    return candidate, args.resume, args.between_steps
 
 
 OLDER_PLAN = 'Scope, acceptance and implementation authorization required'
@@ -944,7 +1004,7 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
         raise ValueError('Invalid workflow control')
     workflow = control_identity(registry, operation, workflow)
     if operation == 'revise':
-        candidate, resume = (answered[0], False) if answered else revision_candidate(revision_options)
+        candidate, resume, between_steps = (answered[0], False, False) if answered else revision_candidate(revision_options)
     if container_gone and (operation != 'recover' or not reconciled or cleanup_only or abandon_native or stop_leftovers):
         raise ValueError('Use recover --reconciled --container-gone without other recovery options')
     if cleanup_only and (operation != 'recover' or not reconciled):
@@ -982,7 +1042,7 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
             if not batch:
                 return stored_control(workflow, operation, registered=False)
             return execute_control(batch, operation, workflow, reconciled, cleanup_only, abandon_native,
-                                   stop_leftovers, candidate if operation == 'revise' else None, expected=answered and answered[1], proceed=proceed)
+                                   stop_leftovers, candidate if operation == 'revise' else None, expected=answered and answered[1], proceed=proceed, between_steps=between_steps)
     if not file.is_file() or file.is_symlink() or st.st_uid != os.getuid() or st.st_mode & 0o077 or st.st_size > 4096:
         raise ValueError('Unsafe workflow service registry')
     row = json.loads(file.read_text())
@@ -1025,7 +1085,7 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
         container = running.group(1)
         prefix = ['docker', 'exec', '-i', container, '/usr/local/bin/cx-entrypoint', '--cx-workflow-control']
         return execute_control(prefix, operation, workflow, reconciled, cleanup_only, abandon_native,
-                               stop_leftovers, candidate, container, resume or bool(answered), expected=answered and answered[1])
+                               stop_leftovers, candidate, container, resume or bool(answered), expected=answered and answered[1], between_steps=between_steps)
     if operation == 'cleanup':
         stopped = re.fullmatch(row['instance']+r' false ([a-f0-9]{64})', inspected.stdout.strip())
         if not stopped:
@@ -1077,18 +1137,21 @@ def ended(workflow):
 
 def execute_control(prefix, operation, workflow, reconciled, cleanup_only, abandon_native,
                     stop_leftovers, candidate=None, container=None, resume=False, fresh_checks=False, expected=None, proceed=False, between_steps=False):
-    command = prefix + ['hold' if between_steps else operation, workflow]
+    command = prefix + ['hold' if between_steps and operation == 'pause' else operation, workflow]
     if operation == 'revise':
         only = ['--expect-revision', str(expected['revision']), *(['--expect-question', expected['id']] if expected['id'].isdecimal() else []),
                 '--continue'] if expected else []
-        result = run_control(command + ['--brief-stdin', '--authorize'] + only, candidate)
+        result = run_control(command + ['--brief-stdin', '--authorize', *(['--between-steps'] if between_steps else [])] + only, candidate)
         try:
             response = json.loads(result.stdout[:512])
             if (len(result.stdout) > 512 or not isinstance(response, dict) or response.get('id') != workflow
-                    or type(response.get('revision')) is not int or response.get('status') not in ('paused', 'needs-recovery')):
+                    or type(response.get('revision')) is not int or response.get('pending') is not True and response.get('status') not in ('paused', 'needs-recovery')):
                 raise ValueError()
         except (ValueError, RecursionError):
             raise ValueError('Revision outcome unknown; inspect status before retry') from None
+        if response.get('pending'):
+            print(json.dumps(dict(id=workflow, revision=response['revision'], status=response['status'], pending=True, message='The new brief counts from the next step on')), flush=True)
+            return 0
         if expected:
             response = {key: response[key] for key in ('revision', 'status', 'continues') if key in response}
         else:
@@ -1495,6 +1558,7 @@ def batch_snapshot(store, identity, isolated=None):
                     issues=rows, totals=totals(rows), cli=(batch.get('identity') or {}).get('platform'), account=(batch.get('identity') or {}).get('account'))
     snapshot['stopped'] = batch.get('stopped') is True
     snapshot['places'] = batch['places'] if type(batch.get('places')) is int else None
+    snapshot.update(engine=display_text(batch.get('engine') or '', 16) or None, moving=batch.get('moving') is True, service=display_text(batch.get('service') or '', 80) or None)
     snapshot['max'] = batch['max'] if batch.get('parallel') is True and type(batch.get('max')) is int else 1
     snapshot['repository'] = display_text((batch.get('brief') or {}).get('repository') or '', 4096) or None  # The folder inside the containers
     if isinstance(batch.get('board'), dict):
@@ -1694,18 +1758,19 @@ def main():
             server.arguments = args
             server.store = Path(os.environ['CX_WORKFLOW_HOST_STORE'])
             server.registry = Path(os.environ['CX_WORKFLOW_PROJECTION_DIR'])
-            threading.Thread(target=server.serve_forever, daemon=True).start()
-            mount = ['--mount', 'type=bind,src='+directory+',dst=/cx-workflow-host,readonly', '--env', 'CX_WORKFLOW_HOST_SOCKET=/cx-workflow-host/control.sock']
-            if '--name' in args:
-                instance = os.environ.get('CX_HOST_BATCH_INSTANCE') or uuid.uuid4().hex
-                if os.environ.get('CX_HOST_BATCH_INSTANCE'):
-                    mount += ['--env', 'CX_BATCH_FOREGROUND=1']
-                name = args[args.index('--name')+1]
-                mount += ['--label', 'io.cx.batch.instance='+instance, '--env', 'CX_BATCH_SERVICE='+name+'/'+instance]
-            try:
-                return subprocess.call([sys.executable, str(Path(__file__).with_name('cx-watch-launch.py'))]+args[:2]+mount+args[2:])
-            finally:
-                server.shutdown()
+            with callable_session(server):
+                threading.Thread(target=server.serve_forever, daemon=True).start()
+                mount = ['--mount', 'type=bind,src='+directory+',dst=/cx-workflow-host,readonly', '--env', 'CX_WORKFLOW_HOST_SOCKET=/cx-workflow-host/control.sock']
+                if '--name' in args:
+                    instance = os.environ.get('CX_HOST_BATCH_INSTANCE') or uuid.uuid4().hex
+                    if os.environ.get('CX_HOST_BATCH_INSTANCE'):
+                        mount += ['--env', 'CX_BATCH_FOREGROUND=1']
+                    name = args[args.index('--name')+1]
+                    mount += ['--label', 'io.cx.batch.instance='+instance, '--env', 'CX_BATCH_SERVICE='+name+'/'+instance]
+                try:
+                    return subprocess.call([sys.executable, str(Path(__file__).with_name('cx-watch-launch.py'))]+args[:2]+mount+args[2:])
+                finally:
+                    server.shutdown()
 
 
 if __name__ == '__main__':

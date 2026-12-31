@@ -97,18 +97,24 @@ async function hook(file,run=consume){let event=null;try{event=await input();awa
 // Only our own static guard messages are kept; anything else is 'internal'.
 const DENIAL_FILE='hook-denied.json',DENIAL_LIMIT=8;
 function denialReason(error){if(typeof error?.check==='string'&&/^[a-z-]{1,32}$/.test(error.check))return {check:error.check,reason:String(error.message).slice(0,160)};if(error?.constructor===Error&&!error.code&&/^[\x20-\x7e]{1,160}$/.test(String(error.message))&&!/[\/]|sk-|gh[pousr]_|bearer|token|key=/i.test(error.message))return {check:'guard',reason:error.message};return {check:'internal',reason:typeof error?.code==='string'&&/^[A-Z0-9_]{1,32}$/.test(error.code)?error.code:'Native guard error'};}
+// A worker that wants to report its progress is refused as well, but that says nothing about the coordinator that waits for it.
+function fromWorker(file,event){
+  try{const {coordinator}=common.record(file);return UUID.test(event?.session_id||'')&&UUID.test(coordinator||'')&&event.session_id!==coordinator;}catch{return false;}
+}
 function recordDenial(file,event,error){
   try{
     const directory=path.dirname(file);if(!path.isAbsolute(file)||path.basename(file)!=='config.json'||!/^native-[a-f0-9-]{36}$/i.test(path.basename(directory)))return;
     const st=fs.lstatSync(directory);if(!st.isDirectory()||st.uid!==process.getuid())return;
     const target=path.join(directory,DENIAL_FILE);let previous={denials:[],count:0};try{const value=common.record(target);if(Array.isArray(value.denials)&&Number.isInteger(value.count))previous=value;}catch{}
     const clean=value=>typeof value==='string'&&/^[A-Za-z0-9_-]{1,128}$/.test(value)?value:null;
-    const row={at:new Date().toISOString(),...denialReason(error),tool:clean(event?.tool_name),toolUseId:clean(event?.tool_use_id),agent:!!event?.agent_id};
-    common.atomic(target,{schema:1,count:previous.count+1,denials:[...previous.denials,row].slice(-DENIAL_LIMIT)});
+    const row={at:new Date().toISOString(),...denialReason(error),tool:clean(event?.tool_name),toolUseId:clean(event?.tool_use_id),agent:!!event?.agent_id||fromWorker(file,event)};
+    // A worker can try to send any number of messages. That must not push out what the coordinator was refused.
+    const rows=[...previous.denials,row],messages=rows.filter(old=>old.agent&&old.check==='follow-up').slice(0,-2);
+    common.atomic(target,{schema:1,count:previous.count+1,denials:rows.filter(old=>!messages.includes(old)).slice(-DENIAL_LIMIT)});
   }catch{}
 }
 // Read by the runtime only after a failed native action; bounded and validated.
-function denials(file){try{const value=common.record(path.join(path.dirname(file),DENIAL_FILE));if(value.schema!==1||!Number.isInteger(value.count)||!Array.isArray(value.denials))return null;const rows=value.denials.slice(-DENIAL_LIMIT).map(row=>({at:String(row.at).slice(0,32),check:/^[a-z-]{1,32}$/.test(row.check)?row.check:'internal',reason:String(row.reason||'').slice(0,160),tool:typeof row.tool==='string'?row.tool.slice(0,128):null,toolUseId:typeof row.toolUseId==='string'?row.toolUseId.slice(0,128):null}));return rows.length?{count:value.count,denials:rows}:null;}catch{return null;}}
+function denials(file){try{const value=common.record(path.join(path.dirname(file),DENIAL_FILE));if(value.schema!==1||!Number.isInteger(value.count)||!Array.isArray(value.denials))return null;const rows=value.denials.slice(-DENIAL_LIMIT).map(row=>({at:String(row.at).slice(0,32),check:/^[a-z-]{1,32}$/.test(row.check)?row.check:'internal',reason:String(row.reason||'').slice(0,160),tool:typeof row.tool==='string'?row.tool.slice(0,128):null,toolUseId:typeof row.toolUseId==='string'?row.toolUseId.slice(0,128):null,agent:row.agent===true}));return rows.length?{count:value.count,denials:rows}:null;}catch{return null;}}
 function recordIntent(file){const config=record(file),value=record(path.join(path.dirname(file),'spawn-intent.json'));for(const key of ['workflow','action','revision','coordinator','head','argumentsDigest'])if(value[key]!==config[key])throw Error('Native spawn intent identity changed');if(!/^[A-Za-z0-9_-]{1,128}$/.test(value.toolUseId||''))throw Error('Native spawn tool identity unavailable');if(value.messageForm!==undefined&&(!['plaintext','encrypted'].includes(value.messageForm)||!/^[a-f0-9]{64}$/.test(value.messageDigest||'')||!Number.isInteger(value.messageBytes)))throw Error('Native spawn input record changed');return value;}
 // Child observation only starts a grace period. Never return a completion proof here.
 async function childFinished(file,options){await inspectTurns(file,options,true);}

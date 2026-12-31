@@ -15,13 +15,17 @@ const pulls = new Map(), runs = new Map(), requests = new Map(), log = [];
 let identity = 5000;
 const note = (kind, details) => log.push({kind, ...details});
 const branch = name => { try { return git('rev-parse', '--verify', 'refs/heads/' + name); } catch { return null; } };
+const branches = sha => git('for-each-ref', '--points-at', sha, '--format=%(refname:short)', 'refs/heads').split('\n');
+// How many more runs of an issue get no machine, whatever their commit is
+const noMachine = sha => !!world.withoutMachine && branches(sha).some(name => world.withoutMachine[issueOf(name)] > 0 && !!world.withoutMachine[issueOf(name)]--);
 const issueOf = name => Number(/^cx-workflow\/(\d+)-/.exec(name)?.[1]);
 
-// One run of the checks for each commit. It takes a moment.
+// One run of the checks for each commit. It takes a moment, and longer if it was started again and gets no machine. During that time
+// it looks as if it ran.
 function run(sha) {
-  if (!runs.has(sha)) runs.set(sha, {id:++identity, job:++identity, check:++identity, at:Date.now()});
-  const row = runs.get(sha), done = Date.now() - row.at > 300, time = ms => new Date(ms).toISOString();
-  return {...row, status:done ? 'completed' : 'in_progress', conclusion:done ? 'success' : null, started_at:time(row.at), completed_at:done ? time(row.at + 300) : null};
+  if (!runs.has(sha)) { const job = ++identity; runs.set(sha, {id:++identity, job, check:job, attempt:1, at:Date.now(), idle:noMachine(sha)}); }  // The check of a job has its number.
+  const row = runs.get(sha), {idle} = row, done = Date.now() - row.at > (idle && row.attempt > 1 ? 4000 : 300), time = ms => new Date(ms).toISOString();
+  return {...row, status:done ? 'completed' : 'in_progress', conclusion:done ? idle ? 'failure' : 'success' : null, runner_id:idle ? 0 : 7, steps:idle ? [] : [{name:'test'}], started_at:time(row.at), completed_at:done ? time(row.at + 300) : null};
 }
 function pull(row) {
   if (row.state === 'open') row.head = branch(row.ref);
@@ -96,12 +100,23 @@ function rest(method, url, body) {
     const head = url.searchParams.get('head_sha');
     if (!head || !runs.has(head)) return list([], 'workflow_runs');
     const {id, status, conclusion} = run(head);
-    return list([{id, workflow_id:1, run_attempt:1, head_sha:head, status, conclusion, event:'pull_request', path:'.github/workflows/test.yml', name:'test'}], 'workflow_runs');
+    return list([{id, workflow_id:1, run_attempt:runs.get(head).attempt, head_sha:head, status, conclusion, event:'pull_request', path:'.github/workflows/test.yml', name:'test'}], 'workflow_runs');
   }
   if (/^\/actions\/runs\/\d+\/jobs$/.test(route)) {
     const [head] = [...runs].find(([, row]) => row.id === Number(parts[3])), row = run(head);
-    return list([{id:row.job, run_id:row.id, name:'test', head_sha:head, status:row.status, conclusion:row.conclusion, started_at:row.started_at, completed_at:row.completed_at}], 'jobs');
+    return list([{id:row.job, run_id:row.id, name:'test', head_sha:head, status:row.status, conclusion:row.conclusion, runner_id:row.runner_id, steps:row.steps, started_at:row.started_at, completed_at:row.completed_at}], 'jobs');
   }
+  if (/^\/actions\/runs\/\d+(\/rerun-failed-jobs)?$/.test(route)) {
+    const [head, row] = [...runs].find(([, row]) => row.id === Number(parts[3]));
+    if (method === 'GET') return ok({id:row.id, head_sha:head, run_attempt:row.attempt, status:run(head).status, conclusion:run(head).conclusion});
+    if (world.noReruns) return ok({message:'Resource not accessible by personal access token'}, 403);
+    if (run(head).conclusion !== 'failure') note('started-twice', {run:row.id});
+    note('rerun', {run:row.id});
+    Object.assign(row, {attempt:row.attempt + 1, job:++identity, at:Date.now(), idle:noMachine(head)});
+    row.check = row.job;
+    return ok({}, 201);
+  }
+  if (/^\/check-runs\/\d+\/annotations$/.test(route)) return list([{annotation_level:'failure', path:'.github', message:'The job was not started because recent account payments have failed or your spending limit needs to be increased. Please check the \'Billing & plans\' section in your settings'}]);
   if (route.startsWith('/compare/')) return ok({commits:[]});
   note('unknown-request', {method, route});
   return missing;
@@ -118,7 +133,7 @@ function control(request) {
     if (request.owner === 'merges') merge(row, branch(row.ref), 'owner'); else row.state = 'closed';
     return {};
   }
-  return {log, issues:[...issues.values()].map(({number, state}) => ({number, state})), pulls:[...pulls.values()].map(({comments, ...row}) => ({...row, comments:comments.map(comment => comment.body)}))};
+  return {log, issues:[...issues.values()].map(({number, state, turns}) => ({number, state, turns})), pulls:[...pulls.values()].map(({comments, ...row}) => ({...row, comments:comments.map(comment => comment.body)}))};
 }
 
 http.createServer((request, response) => {

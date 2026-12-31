@@ -43,6 +43,7 @@ Run these on your computer, outside CX.
 | `cx discord ...` | [Use CX from your phone](DISCORD.md) |
 | `cx env which`, `adopt` | [Show or change a project's environment store](#environment-stores) |
 | `cx cache path`, `clear` | [Show or empty the package cache](#share-package-downloads) |
+| `cx calls` | [Follow, end or switch off calls between sessions](SESSIONS.md#calls-between-sessions) |
 | `cx test_connection` | [Test both providers](#test-both-provider-connections) |
 | `cx --setup-slurm ALIAS --shared-dir DIR` | [Set up Slurm for a server](#interactive-cpu-and-gpu-sessions) |
 | `cx --build` | Build the image and reuse cached layers |
@@ -58,6 +59,7 @@ Run these inside a CX session or `cx --shell`:
 | `cx-env` | [Select and run development environments](#choose-persistent-development-environments) |
 | `cx-remote` | [Run commands on the server](#remote-commands) in SSH mode |
 | `cx-watch` | [Wait for CI, reviews, commands or files](#watch-for-changes) |
+| `cx-call` | [Talk to another session](SESSIONS.md#calls-between-sessions) |
 | `cx-workflow` | [Run issue workflows](#commands-inside-a-session) from a conversation |
 | `gh` | [GitHub CLI](ACCOUNTS.md#github-cli-access). Needs a token file |
 
@@ -646,7 +648,7 @@ This section lists the commands.
 | `cx workflows answer ID [PROJECT] --text ANSWER --authorize` | [Answer the question](WORKFLOWS.md#answer-a-question) of a blocked workflow and let it continue |
 | `cx workflows answer ID [PROJECT] --approve-files --authorize` | Approve exactly the [sensitive files](WORKFLOWS-REFERENCE.md#sensitive-paths) that the question names |
 | `cx workflows leftovers ID [PROJECT] [--stop --authorize]` | [List or stop processes](WORKFLOWS-REFERENCE.md#leftover-processes) that a finished step left running |
-| `cx workflows revise ID [PROJECT] --brief FILE --authorize [--resume]` | Replace the brief of a stopped workflow |
+| `cx workflows revise ID [PROJECT] --brief FILE --authorize [--resume]` | Replace the brief of a stopped workflow, or with `--between-steps` of one that works |
 | `cx workflows recover ID [PROJECT] --reconciled` | Recover after an interruption that you have [checked](WORKFLOWS.md#explicit-recovery-and-storage). The work continues, unless the workflow was paused or cancelled |
 | `cx workflows remove ID [--yes] [--end-running] [--discard ITEM]...` | [Delete a workflow](WORKFLOWS.md#clean-up) |
 | `cx workflows cleanup ID [PROJECT]` | Remove the stopped container of a finished workflow |

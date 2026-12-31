@@ -50,7 +50,8 @@ LATE = 600  # So long can a process of a stopped worker need to end
 REPLY = 30  # So long a command waits for the answer of a batch
 YIELDS = 1800  # An issue that has only waited for this long gives its place to other queues
 HELD = ('question', 'recovery', 'owner', 'run-limit', 'paused', 'parked', 'unreadable', 'usage-limit')  # States in which others wait for an issue
-MOST_ASKED = 5               # Decisions of an assistant for one workflow
+MOST_ASKED = 5               # Decisions of an assistant for one workflow in a row, without a new commit in between
+MOST_DECIDED = 20            # And in total
 LIMIT_WAITS = (1800, 3600, 7200)  # When work that stopped at the usage limit of the account is tried again
 BOARD_LOOK = 1800            # How often the board of a finished queue is read
 # What the start of a queue has to know later. Only settings and paths, never a secret.
@@ -115,11 +116,11 @@ def read_policy(path=None, questions='owner'):
             value = tomllib.loads(data.decode())
         except ValueError as error:
             raise Problem(f'The policy is no valid TOML: {error}') from None
-    unknown = set(value) - {'answers', 'questions', 'guidance', 'conversation', 'recover', 'abandon', 'resume', 'clean', 'remind'}
+    unknown = set(value) - {'answers', 'questions', 'guidance', 'conversation', 'recover', 'abandon', 'resume', 'clean', 'remind', 'update'}
     if unknown:
         raise Problem('Unknown policy setting: ' + ', '.join(sorted(unknown)))
-    policy = dict(questions='owner', conversation=None, recover=True, resume=True, clean=True, remind=True, answers=[])
-    for key in ('recover', 'resume', 'clean', 'remind'):
+    policy = dict(questions='owner', conversation=None, recover=True, resume=True, clean=True, remind=True, update=True, answers=[])
+    for key in ('recover', 'resume', 'clean', 'remind', 'update'):
         if not isinstance(value.get(key, True), bool):
             raise Problem(f'Policy setting {key} must be true or false')
         policy[key] = value.get(key, True)
@@ -269,6 +270,34 @@ def classify(row, outcome=None):
     return 'unreadable'
 
 
+def policy_asks(value):
+    return value['policy']['questions'] == 'assistant'
+
+
+def decides(policy, entry, question, asking):
+    """Who has to answer a question, why that is so, and how many more an assistant may decide. The supervisor acts on this, and
+    the status shows it, so the two cannot say different things."""
+    left = max(0, min(MOST_ASKED - entry.get('asked', 0), MOST_DECIDED - entry.get('decided', 0))) if policy['questions'] == 'assistant' else 0
+    if question.get('ownerActs'):
+        return 'owner', 'Only you can do this on GitHub.', left
+    if not question['answerable']:
+        return 'owner', 'It needs more than an answer in words: an approval, a limit, or a look at GitHub.', left
+    if policy['questions'] != 'assistant':
+        return 'owner', '', left
+    if question.get('onlyOwner'):
+        return 'owner', 'It is about something that no assistant can deliver or decide.', left
+    if asking:
+        if asking.get('over') and not asking.get('decided'):
+            return 'owner', f'An assistant leaves this to you: {asking["declined"]}' if asking.get('declined') else 'An assistant could not decide this.', left
+        return 'assistant', '', left
+    if question.get('proof') and entry.get('proof'):  # If the review still misses the proof, only the owner can accept that.
+        return 'owner', 'An assistant has already said once where the proof is, and the review still misses it.', left
+    if not left:
+        most = entry.get('asked', 0) < MOST_ASKED
+        return 'owner', f'An assistant has decided {entry.get("decided") if most else entry["asked"]} questions of this issue' + (', which is the most.' if most else ' in a row, and no new commit came out of it.'), left
+    return 'assistant', '', left
+
+
 class Queue:
     """Decisions for one queue. `cx` runs a command, `tell` hands something to the bot.
 
@@ -310,7 +339,7 @@ class Queue:
             record.update(known=dict(places=batch.get('places'), max=batch.get('max')))
             if batch.get('stopped'):
                 self.take_back(batch)
-            record.update(batch=batch['saved'], alive=batch['alive'], board=batch.get('board'), refused=batch.get('refused') or {})
+            record.update(engine=batch.get('engine'), service=batch.get('service'), moving=bool(batch.get('moving')), batch=batch['saved'], alive=batch['alive'], board=batch.get('board'), refused=batch.get('refused') or {})
             for name in ('cli', 'account'):
                 record[name] = record.get(name) or batch.get(name)
             for item in batch['issues']:
@@ -413,6 +442,8 @@ class Queue:
             doing = incident.get('doing')
             if doing:
                 self.act(incident, doing['what'], doing['authority'], 'CX was stopped during this. The outcome is unknown', ok=None)
+        if self.handle_leaving(items):
+            return
         self.handle_source()
         self.handle_login(items)
         self.leave_to_others()
@@ -428,17 +459,23 @@ class Queue:
                 self.handle(item, now)
             except (Problem, OSError, ValueError) as error:
                 self.store.event(self.record, 'error', issue=item['issue'], error=words(error))
+        self.handle_update(items)
         self.handle_batch(items, now)
         self.handle_outage(now)
+        self.handle_machines(items, now)
         self.standstill(items, now)
 
     def observe(self, items, now):
         record, saved = self.record, self.record.setdefault('items', {})
         for item in items:
-            entry = saved.setdefault(item['key'], dict(progress=now, since=now, failures=0))
+            if item['key'] not in saved:
+                # Whoever takes up a queue again goes on with what was decided before. Old answers do not count anew.
+                carried = (record.get('carried') or {}).pop(item['key'], {})
+                saved[item['key']] = dict(progress=now, since=now, failures=0, **(carried if carried.get('workflow') == item['id'] else {}))
+            entry = saved[item['key']]
             row = item['row'] or {}
             if entry.get('workflow') != item['id']:  # Started over. Its questions count from one again.
-                for name in ('rules', 'recovery', 'asked', 'probed', 'gone', 'limit'):
+                for name in ('rules', 'recovery', 'asked', 'decided', 'head', 'probed', 'gone', 'limit'):
                     entry.pop(name, None)
             mark = digest(item['id'], item['state'], row.get('progress'))
             if item['state'] == 'unreadable':
@@ -453,6 +490,11 @@ class Queue:
                     record['clocks']['progress'] = now
             if entry.get('state') != item['state']:
                 entry['since'] = now
+            work = row.get('workHead') or row.get('candidateHead') or ''  # A workflow from before CX 2.8 does not tell its own commits from updates of the branch.
+            if 'head' not in entry:
+                entry['head'] = work
+            elif work and work != entry['head']:
+                entry.update(head=work, asked=0)  # The decisions led to new work, so an assistant may go on.
             entry.update(state=item['state'], ready=bool(item.get('ready')), reason=item['reason'] or words(row.get('waitReason') or row.get('stopReason'), 300), workflow=item['id'], issue=item['issue'], task=item.get('task'),
                          phase=row.get('phase'), worker=row.get('worker'), workerId=row.get('workerId'), revision=row.get('revision'), baseHead=row.get('baseHead'),
                          candidateHead=row.get('candidateHead'), question=row.get('question'), nextCommand=row.get('nextCommand'), pr=row.get('pr'))
@@ -511,9 +553,9 @@ class Queue:
             item.pop('notice', None)
             self.store.event(self.record, 'closed', key=item['key'], issue=item['issue'], result=result)
 
-    def notify(self, incident, text, question=None, more=False, tells=None):
+    def notify(self, incident, text, question=None, more=False, tells=None, once=False):
         """Queue a notice for the owner. It counts as delivered only with the ID of its message."""
-        incident['notice'] = dict(tells=tells, text=words(text, 1500), question=question, more=more, created=self.now(), delivered=None, message=None, attempts=0, reminded=0)
+        incident['notice'] = dict(tells=tells, once=once, text=words(text, 1500), question=question, more=more, created=self.now(), delivered=None, message=None, attempts=0, reminded=0)
 
     def deliver(self):
         for incident in self.open():
@@ -538,7 +580,7 @@ class Queue:
                 notice['error'] = 'The Discord bot is not running' if answer is None else words((answer or {}).get('error') or 'The bot could not post it')
         if self.record['policy']['remind']:
             # A standstill names everything that is open. One reminder is enough for all of it.
-            told = [incident for incident in self.open() if incident.get('notice') and incident['kind'] not in ('quiet', 'finished', 'refused', 'failed', 'started', 'outage') and not incident.get('retries')]
+            told = [incident for incident in self.open() if incident.get('notice') and incident['kind'] not in ('quiet', 'finished', 'refused', 'failed', 'started', 'outage') and not incident.get('retries') and not incident['notice'].get('once')]
             for incident in [item for item in told if item['kind'] == 'standstill'] or told:
                 notice = incident['notice']
                 if notice['delivered'] and self.now() - notice['delivered'] >= REMINDERS[min(notice['reminded'], len(REMINDERS) - 1)]:
@@ -610,7 +652,7 @@ class Queue:
             entry['stumbled'], stumbles = item['row']['work'], item['row']['stumbles']
             self.incident('quiet', item['subject'], entry['mark'], f'{self.name(item)} has failed {stumbles["count"]} times at the same step: {words(stumbles["reason"], 400).rstrip(".")}. '
                           f'CX keeps trying with longer pauses. To look at it yourself, run: cx workflows status {item["id"]}', item, owner=True)
-        elif state in ('working', 'checking', 'waiting') and now - entry['progress'] > QUIET and not entry.get('quiet'):
+        elif state in ('working', 'checking', 'waiting') and now - entry['progress'] > QUIET and not entry.get('quiet') and not self.without_machine(item) and not item['row'].get('awaitsPlace'):
             entry['quiet'] = True
             doing = dict(working='works on the same step', checking='runs the same check', waiting='waits' + (f' for {entry["reason"]}' if entry['reason'] else ''))[state]
             self.incident('quiet', item['subject'], entry['mark'], f'{self.name(item)} {doing} for {int(now - entry["progress"]) // 60} minutes. CX does not end it.', item, owner=True)
@@ -731,26 +773,27 @@ class Queue:
             return
         if not incident['fresh'] and (not asking or asking['over']):
             return
-        for_others = question['answerable'] and not question.get('ownerActs')
-        if for_others and not asking:
+        if question['answerable'] and not question.get('ownerActs') and not asking:
             for number, rule in enumerate(policy['answers'], 1):
+                if question.get('onlyOwner') and not rule.get('match'):
+                    continue  # It was not written for this question.
                 if rule.get('issues') and item['issue'] not in rule['issues'] or rule.get('match') and not self.fits(rule['match'], question['text']):
                     continue
-                used = entry.setdefault('rules', {})
+                used, mark = entry.setdefault('rules', {}), digest(rule)
+                if mark not in used and str(number) in used:  # Saved by a version before CX 2.8
+                    used[mark] = used.pop(str(number))
                 # A rule that did not settle it is not repeated. Without a pattern it can only fit once.
-                if used.get(str(number), 0) >= (2 if rule.get('match') else 1):
+                if used.get(mark, 0) >= (2 if rule.get('match') else 1):
                     continue
-                used[str(number)] = used.get(str(number), 0) + 1
+                used[mark] = used.get(mark, 0) + 1
                 self.answer(item, incident, question, rule['answer'], f'policy, answer rule {number}')
                 return
-        # An assistant can say once where the proof is. If the review still misses it, only the owner can accept that.
-        once = question.get('proof') and entry.get('proof') and not asking
-        if for_others and policy['questions'] == 'assistant' and not once and (asking or entry.get('asked', 0) < MOST_ASKED):
+        if decides(policy, entry, question, asking)[0] == 'assistant':
             entry['proof'] = bool(entry.get('proof') or question.get('proof'))
             if self.ask_assistant(item, incident, question, now):
                 return
-        declined = (incident.get('asking') or {}).get('declined')
-        self.notify(incident, incident['summary'] + (f' An assistant leaves this to you: {declined}' if declined else ''), question=question['id'])
+        why = decides(policy, entry, question, incident.get('asking'))[1]
+        self.notify(incident, incident['summary'] + (f' {why}' if policy['questions'] == 'assistant' and question['answerable'] and why else ''), question=question['id'])
 
     def fits(self, pattern, text):
         """Some patterns need years for some texts. The search ends after two seconds, and the rule does not fit."""
@@ -783,6 +826,8 @@ class Queue:
                 incident['answer'] = dict(text=text, authority=authority, tries=tries, at=self.now() + WAITS[tries])
                 return
             incident.pop('answer', None)
+            if incident.get('asking'):
+                incident['asking'].update(decided=False, declined='CX could not give its answer')
             self.notify(incident, f'{incident["summary"]} CX could not give the answer "{words(text, 200)}": {words(error, 300)}', question=question['id'], more=True)
             return
         before = incident.pop('answer', None) or {}
@@ -798,7 +843,11 @@ class Queue:
         """Hand one decision to the named conversation. CX applies the answer, not the assistant."""
         asking = incident.get('asking')
         if not asking:
-            item['entry']['asked'] = item['entry'].get('asked', 0) + 1
+            item['entry'].update(asked=item['entry'].get('asked', 0) + 1, decided=item['entry'].get('decided', 0) + 1)
+            if item['entry']['asked'] == MOST_ASKED or item['entry']['decided'] == MOST_DECIDED:
+                many = f'{item["entry"]["asked"]} questions of this issue in a row, and no new commit came out of it. ' if item['entry']['asked'] == MOST_ASKED else f'{MOST_DECIDED} questions of this issue, which is the most. '
+                self.notify(incident, f'{incident["summary"]} An assistant decides this now. It is the last time: with this one, it has decided {many}'
+                            'The next question comes to you, and until you answer it, whatever depends on this issue waits. Please look at whether the issue can be finished at all.', more=True, once=True)
             asking = incident['asking'] = dict(at=now, over=False, code=secrets.token_hex(3))
             self.store.event(self.record, 'asked', key=incident['key'], issue=item['issue'], conversation=self.record['policy']['conversation'] or 'a new one that only reads')
         # The question was written by another assistant, from text that anybody could have put in an issue.
@@ -817,6 +866,7 @@ class Queue:
             f'Look at the repository{" in " + folder if (folder := self.record.get("folder")) and folder != "/workspace/main" else ""} if you need to, and change nothing. The work on this issue so far is in /cx-env/workflows/{item["id"]}/worktree.'
             '  Prefer the smallest solution that fits the issue and the existing code. '
             + ('The review could not confirm that the whole issue is complete. You may say where the proof is, or what a worker has to add. If a requirement stays without a proof, only the owner can accept that.\n\n' if question.get('proof') else '') +
+            'If the question is about something that neither a worker nor you can deliver, such as a physical device, a deployment, production data, a payment or another person, do not decide that the work waits for it, and do not lower the requirement. Leave that to the owner.\n\n'
             'Your decision only becomes a text in the brief of the workers. It cannot give permissions, add checks or run anything. If that is what is missing, only the owner can help.\n\n'
             f'End your reply with one line: "ANSWER {asking["code"]}: " and your decision for the workers, '
             f'or "OWNER {asking["code"]}: " and the reason if only the owner can decide.'))
@@ -831,6 +881,7 @@ class Queue:
                 return True
             asking['over'] = True
             if found and all(kind == 'ANSWER' for kind, _ in found):
+                asking['decided'] = True
                 self.answer(item, incident, question, words(found[-1][1], 2000), BY_ASSISTANT)
                 return True
             asking['declined'] = words(found[-1][1], 400) if found else ''
@@ -1122,6 +1173,58 @@ class Queue:
             entry.update(turn='continued' if turn else 'asked', turned=self.now())
             self.store.event(self.record, 'turn', issue=item['issue'], workflow=item['id'], operation=operation)
 
+    def handle_update(self, items):
+        """The image has another version of CX. The batch ends as soon as each issue has ended its step, and `handle_batch` starts it
+        again with the new one. Once for each version, whatever comes of it."""
+        record, limited = self.record, any(item['state'] == 'usage-limit' for item in items)
+        if record['kind'] != 'batch' or not record.get('alive') or moves(record, self.now()) or limited or not record['policy'].get('update', True) or not record['policy']['resume']:
+            return
+        if not record.get('engine'):  # A batch from before CX 2.8 has no version, and does not know the request.
+            return
+        try:
+            settings = settings_of(self.store, record)
+            installed = engine(settings)
+            if not installed or installed == record['engine']:
+                self.close('update', 'The queue has this version')
+                return
+            if installed == record.get('movedTo'):
+                return
+            reason = None if (settings or {}).get('CX_GH_TOKEN_FILE') else 'it has no GitHub login of its own, and would have none afterwards'
+            if not reason:
+                try:
+                    own_container(self.cx, record)
+                except Problem as error:
+                    if 'inside a CX session' not in str(error):
+                        raise  # Docker can be slow for a moment.
+                    reason = 'it runs inside a CX session'
+            if reason:
+                incident = self.incident('update', 'queue', installed, f'Another version of CX is installed. This queue cannot move to it by itself, because {reason}. It goes on with the version that it has.')
+                if incident['fresh']:
+                    self.notify(incident, incident['summary'], once=True)
+                return
+            request(self.cx, record, dict(move=record['engine']))
+        except (Problem, OSError, ValueError) as error:  # The next look tries it again.
+            self.store.event(record, 'error', error='The queue could not be asked to move to the new version: ' + words(error))
+            return
+        record.update(movedTo=installed, movesFrom=dict(service=record.get('service'), at=self.now()))
+        self.store.event(record, 'moves', before=record['engine'], after=installed)
+
+    def handle_leaving(self, items):
+        """The owner does not want supervision any more, but the queue was just moving to another version. It gets there first, with
+        everything that belongs to it: questions are told, and `handle_batch` starts it again."""
+        record = self.record
+        if not record.get('leaving') or moves(record, self.now()) or not record['alive'] and any(item['state'] in ('stopped', 'queued', 'revised', 'pending', 'recovery') for item in items):
+            return False
+        try:
+            if record['alive']:
+                request(self.cx, record, dict(supervised=False, places=None))
+        except (Problem, OSError) as error:  # The next look tries it again.
+            self.store.event(record, 'error', error=words(error))
+            return False
+        record.update(active=False, places=None, leaving=False)
+        self.store.event(record, 'stopped', by='owner')
+        return True
+
     def handle_outage(self, now):
         """The batch waits for GitHub and goes on by itself. The owner only hears about it if it takes long."""
         outage = self.record.get('outage')
@@ -1131,6 +1234,30 @@ class Queue:
             since, error = stamp(moment(outage['since'])), words(outage['error'])
             self.incident('outage', 'queue', outage['since'], (f'Since {since}, CX cannot start new issues, although GitHub answers in part.' if outage.get('answers') else f'GitHub does not answer since {since}. CX starts no new issue until then.')
                           + (f' It rejects the login. If the token has expired, write a new one into its file and run: cx workflows supervise {self.record["id"][:8]} --restart' if '(401)' in error and self.record['kind'] == 'batch' else ' It keeps trying and goes on by itself.') + (f' Last error: {error}' if error else ''), owner=True)
+
+    def handle_machines(self, items, now):
+        """GitHub gave the checks of an issue no machine. That can last until the next month, and only the owner can change it."""
+        idle, others = [item for item in items if self.without_machine(item)], [item for item in items if (item['row'] or {}).get('noMachine') and item['state'] not in ('done', 'failed', 'cancelled')]
+        for item in idle or others:
+            item['entry']['machine'] = False
+        if idle or others:
+            clocks, cause = self.record['clocks'], 'Often the included minutes of GitHub Actions are used up, or a payment or a spending limit stops it. You find that on GitHub under Billing.'
+            text = (f'{", ".join(map(self.name, idle))}: {idle[0]["entry"]["reason"].rstrip(".")}. Nothing is wrong with the work, and waiting uses nothing up. ' if idle else
+                    f'{", ".join(map(self.name, others))}: GitHub gives the checks no machine, so they test nothing. GitHub says: {others[0]["row"]["noMachine"].rstrip(".")}. The work goes on, but nothing can be merged until this is solved. ') + cause
+            incident = self.incident('machines', 'queue', 'machines', text)
+            notice = incident.get('notice')
+            if notice and notice['delivered']:
+                clocks['machines'] = max(clocks.get('machines', 0), notice['delivered'])
+            elif not notice and now - clocks.get('machines', 0) > 24 * 3600:  # Not again and again if a check gets a machine in between
+                self.notify(incident, text, once=True)
+        # CX starts the checks again from time to time, and the batch can be stopped. Only new work or an end shows that this is over.
+        elif not any(item['entry'].get('machine') is False and item['state'] in ('waiting', 'stopped', 'queued', 'revised', 'pending', 'paused', 'unreadable', 'recovery') for item in items):
+            for item in items:
+                item['entry'].pop('machine', None)
+            self.close('machines', 'No issue waits for a machine any more')
+
+    def without_machine(self, item):
+        return item['state'] == 'waiting' and (item['entry'].get('reason') or '').startswith('GitHub gave no machine to ')
 
     def needs(self, item):
         """The issues that this one waits for, from the reason that the batch gives."""
@@ -1209,7 +1336,7 @@ class Queue:
         count = lambda state: sum(item['state'] == state for item in items)
         parts = [f'{count(state)} {label}' for state, label in (('done', 'done'), ('failed', 'failed'), ('cancelled', 'cancelled'), ('skipped', 'left out'), ('parked', 'parked on the board')) if count(state)]
         left = [self.left_out(item, items) if item['state'] == 'skipped' else f'{self.name(item)}: {item["reason"] or item["entry"]["reason"] or item["state"]}' for item in items if item['state'] not in ('done', 'parked')]
-        left += [f'{self.name(item)}: {item["reason"]}' for item in items if item['state'] == 'done' and (item['reason'] or '').startswith(('Other checks came too late', 'It was merged on GitHub without'))]
+        left += [f'{self.name(item)}: {item["reason"]}' for item in items if item['state'] == 'done' and (item['reason'] or '').startswith(('Other checks came too late', 'It ended before the new brief', 'It was merged on GitHub without'))]
         # Without a board, nobody looks at them again.
         left += [] if board else [f'#{number} was not taken: {reason}' for number, reason in (self.record.get('refused') or {}).items()]
         # Something else than the last time is news, also if nobody saw the queue run in between.
@@ -1263,6 +1390,20 @@ def build():
     """Changes when an update replaces the program."""
     here = Path(__file__).resolve().parent
     return digest(*(hashlib.sha256((here / name).read_bytes()).hexdigest() for name in ('cx_supervisor.py', 'cx_workflows.py')))
+
+
+def engine(settings=None):
+    """The version of CX in the image that this queue would start with. `cx --build` writes it, and a batch saves the one that it runs with."""
+    image = (os.environ if settings is None else settings).get('CX_IMAGE') or 'local/codex-isolated:latest'  # As in `runner`
+    found = docker('image', 'inspect', '--format', '{{index .Config.Labels "io.cx.engine"}}', image)
+    value = found.stdout.strip()
+    return value if not found.returncode and re.fullmatch('[a-f0-9]{16}', value) else None
+
+
+def moves(record, now):
+    """Whether the batch was asked to end for another version, and that container still runs. A step can take an hour, and its checks as well."""
+    asked = record.get('movesFrom') or {}
+    return bool(record.get('alive') and (record.get('moving') or asked.get('service') and asked['service'] == record.get('service') and now - asked['at'] < 4 * 3600))
 
 
 def runner(cx, settings=None, **extra):
@@ -1514,15 +1655,15 @@ def report(store, record):
         return dict(tries=state['count'], nextTry=stamp(state['at']) if planned else None) if state.get('count') else {}
     ended = next((incident for incident in record.get('incidents', []) if incident['kind'] == 'batch' and not incident.get('closed')), {})
     start = (record.get('restarts') or {}).get(ended.get('mark')) or {}
-    # What an assistant has left to the owner
-    left = {(incident.get('workflow'), incident['trigger']) for incident in record.get('incidents', []) if incident['kind'] == 'question' and (incident.get('asking') or {}).get('over')}
+    asked = {(incident.get('workflow'), incident['trigger']): incident.get('asking') for incident in record.get('incidents', []) if incident['kind'] == 'question'}
     for key, entry in (record.get('items') or {}).items():
         question = entry.get('question')
+        who, why, more = decides(record['policy'], entry, question, asked.get((entry.get('workflow'), question['id']))) if question else ('', '', None)
         items.append(dict(issue=entry.get('issue'), workflow=entry.get('workflow'), state=entry.get('state'), reason=entry.get('reason') or None, since=stamp(entry.get('since')),
                           lastSeen=stamp(entry.get('seen')), lastProgress=stamp(entry.get('progress')), failedLooks=entry.get('failures', 0), phase=entry.get('phase'),
                           worker=entry.get('worker'), workerId=entry.get('workerId'), revision=entry.get('revision'), baseHead=entry.get('baseHead'), candidateHead=entry.get('candidateHead'),
                           pr=entry.get('pr'), nextCommand=entry.get('nextCommand'), **tries(entry),
-                          question=question and dict(id=question['id'], text=question['text'], answeredBy='owner' if not question['answerable'] or question.get('ownerActs') or record['policy']['questions'] == 'owner' or (entry.get('workflow'), question['id']) in left else 'assistant')))
+                          question=question and dict(id=question['id'], text=question['text'], answeredBy=who, reason=why or None, decisionsLeft=more)))
     incidents = []
     for incident in record.get('incidents', []):
         notice = incident.get('notice')
@@ -1536,6 +1677,7 @@ def report(store, record):
                 board=record.get('board'), refused=record.get('refused') or {}, outage=record.get('outage'),
                 error=clocks.get('error'), nextLook=stamp(clocks.get('next')) if record.get('active') else None, batch=record.get('batch'), schedulerAlive=record.get('alive'),
                 nextStart=stamp(start['at']) if start and record.get('active') and record['policy']['resume'] and start['count'] < len(WAITS) and not ended.get('due') else None,
+                moving=moves(record, time.time()),
                 issues=items, incidents=incidents, policy=record['policy'])
 
 
@@ -1552,6 +1694,8 @@ def show(value):
              + (f' · {value["failedLooks"]} failed since: {value["error"]}' if value['failedLooks'] else '') + f' · last progress {ago(value["lastProgress"])}']
     if value['board']:
         lines.append(f'  Board {value["board"]["title"] or value["board"]["ref"]}' + (f' · {value["board"]["error"]}' + (f' · next try at {time.strftime("%H:%M", time.localtime(moment(value["board"]["next"])))}' if moment(value['board'].get('next')) else '') if value['board']['error'] else ''))
+    if value['moving']:
+        lines.append('  Another version of CX is installed. The queue moves to it as soon as each issue has ended its step')
     if login_lost(value['outage']):
         lines.append('  No GitHub login. Nothing can go on until it has one')
     elif value['outage']:
@@ -1559,7 +1703,8 @@ def show(value):
     for item in value['issues']:
         lines.append(f'  {"#" + str(item["issue"]) if item["issue"] else (item["workflow"] or "-")[:8]:<7} {item["state"]:<12} progress {ago(item["lastProgress"]):<9}'
                      + (f' tries again at {time.strftime("%H:%M", time.localtime(moment(item["nextTry"])))}.' if item.get('nextTry') else '')
-                     + (f' {item["question"]["text"][:160]}' if item['question'] else f' {item["reason"]}' if item['reason'] else ''))
+                     + (f' {"An assistant decides" if item["question"]["answeredBy"] == "assistant" else "Waits for you"}: {item["question"]["text"][:160]}'
+                        + (f' [{item["question"]["reason"]}]' if item['question'].get('reason') and policy_asks(value) else '') if item['question'] else f' {item["reason"]}' if item['reason'] else ''))
     for incident in value['incidents']:
         if not incident['closed']:
             last = incident['actions'][-1] if incident['actions'] else None
@@ -1659,7 +1804,10 @@ def supervise(store, data_home, cx, arguments, policy=None, settings=None, linke
             record = store.read(f'{identity}.json')
             if '--project' in arguments and record['project'] != project:
                 raise Problem('This queue belongs to another project')
-            if args.stop:
+            moving = args.stop and record['kind'] == 'batch' and record.get('active') and moves(record, time.time())
+            if moving:  # The batch ends for the new version and reads nothing any more. If nobody started it again, its issues would stay behind.
+                record['leaving'] = True
+            elif args.stop:
                 record.update(active=False, places=None)
                 store.event(record, 'stopped', by='session' if args.from_session else 'owner')
                 run = runner(cx, settings_of(store, record))
@@ -1678,6 +1826,9 @@ def supervise(store, data_home, cx, arguments, policy=None, settings=None, linke
         if args.add:
             agree(store, cx, identity)
             ensure(data_home, cx)
+        elif moving:
+            ensure(data_home, cx)
+            print(f'The queue {identity[:8]} is just moving to another version of CX, and each issue ends its step first. As soon as it runs again, nobody supervises it any more. Its workflows go on.')
         else:
             print(f'The queue {identity[:8]} is not supervised any more. Its workflows go on.')
         return 0
@@ -1761,6 +1912,7 @@ def supervise(store, data_home, cx, arguments, policy=None, settings=None, linke
                 raise Problem(f'The queue {identity[:8]} is supervised already')
         record = dict(id=identity, project=project, repository=repository, max=args.max_active or (2 if kind == 'batch' else len(members) if args.share_limit else None), share=args.share_limit and ('project' if args.across_repositories else True), places=0 if args.share_limit and kind == 'batch' and (args.board or args.items and numbers) else None, linked=linked, kind=kind, workflows=members, created=now, authorizedAt=stamp(now), policy=policy, interval=args.interval, active=True,
                       cli=args.cli, account=args.account, settings=settings, session=args.session,
+                      carried={**(before.get('carried') or {}), **{key: {name: entry[name] for name in ('workflow', 'rules', 'asked', 'decided', 'head', 'proof') if name in entry} for key, entry in (before.get('items') or {}).items()}},
                       clocks=dict(next=0), items={}, incidents=[], sequence=before.get('sequence', 0), count=before.get('count', 0))
         known = {}
         if kind == 'batch':

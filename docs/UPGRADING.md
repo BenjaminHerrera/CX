@@ -7,6 +7,7 @@
 An upgrade replaces the program on your computer and rebuilds the Docker image.
 Your projects, accounts, conversations and environments stay where they are.
 
+<a id="upgrade-to-v274"></a>
 <a id="upgrade-to-v273"></a>
 <a id="upgrade-to-v272"></a>
 <a id="upgrade-to-v271"></a>
@@ -23,7 +24,7 @@ Your projects, accounts, conversations and environments stay where they are.
 <a id="upgrade-to-v230"></a>
 <a id="update-from-an-earlier-cx-checkout"></a>
 
-## 🚀 Upgrade to 2.7.4
+## 🚀 Upgrade to 2.8.0
 
 1. Exit every running CX session.
 2. [Back up your data](#keep-the-right-data) if you have not done so recently.
@@ -35,12 +36,12 @@ Your projects, accounts, conversations and environments stay where they are.
    ./install.sh
    ```
 
-   From a release, extract `cx-2.7.4-install.tar.gz` and run `./install.sh`
+   From a release, extract `cx-2.8.0-install.tar.gz` and run `./install.sh`
    inside it. If you installed with `--prefix`, use the same prefix again.
 4. Check the result and start a new session:
 
    ```bash
-   cx --version     # cx 2.7.4
+   cx --version     # cx 2.8.0
    cx --doctor
    ```
 
@@ -50,17 +51,25 @@ Your projects, accounts, conversations and environments stay where they are.
   `./install.sh --no-build`, run `cx --build` afterwards.
 - **Restart the Discord bot.** Run `cx discord stop`, then `cx discord start`. If you
   started it with `cx discord enable`, run that command again instead.
-- **Issue workflows keep the version that they started with.** Let running ones
+- **Move your queues once.** A queue that works keeps the old behavior until you run
+  `cx workflows supervise QUEUE --restart`, best when no issue is in progress. If the queue runs
+  inside a session, close that session first. From this version on, queues move by themselves as
+  soon as the image of a new version is built. `update = false` in the
+  [policy](WORKFLOWS-REFERENCE.md#supervision) turns that off.
+- **Single workflows keep the version that they started with.** Let running ones
   finish before you upgrade, or [start them again](WORKFLOWS.md#start-over-after-an-upgrade).
-  The new bot can answer their questions. A batch from an older version takes an answered
-  issue back only after you resume it.
+- **CX can start checks again that never got a machine from GitHub.** That needs a token with
+  *Actions: write*. Without it, CX waits and tells you.
+- **CX may ask you before the work starts,** if an issue has a goal that nobody can reach there, such as
+  a measurement on a physical phone.
+- **Sessions can call each other** if you ask them to. `cx calls off` switches this off.
+
+**If you come from 2.7.3,** these changes are new for you too:
+
 - **A queue that stands still goes on after the upgrade,** as soon as the supervisor runs. It comes
   with the bot or with the next CX session. For an issue that failed in its very first step, use
   `cx workflows issue NN --restart`.
-- **A queue that works keeps the old behavior** as long as its container runs. To move it to the new
-  version, run `cx workflows supervise QUEUE --restart` when no issue is in progress. If the queue
-  runs inside a session, close that session first. Do not use `--stop` for this: in 2.7.2, it also
-  starts the issues that wait for others.
+- **Do not use `--stop` to move a queue of 2.7.2:** it also starts the issues that wait for others.
 - **CX asks before it merges an issue that the last review does not call complete.**
 - **Longer turns:** a worker has 60 minutes and a review 30. If you have set `actionSeconds`, your value stays.
 

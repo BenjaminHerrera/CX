@@ -343,15 +343,23 @@ there, and a worker checks and commits them.
 The initial implementation is separate from the correction limit. Each subsequent
 implementation attempt normally counts once, even if it produces no commit. Review comments
 have their own round numbers. New reviews alone cost no correction rounds.
+
+A worker does not need a commit to answer a review. If it checked or measured what the review asked for, or can
+show that a finding is wrong, a fresh reviewer judges that answer. If a round brings nothing new, the
+coordinator decides once how to go on before anybody is asked. When no round is left, only you can accept an open finding.
+
 Existing workflows keep their saved limits and usage when CX is upgraded.
 
 | Reason | What helps |
 |---|---|
 | The issue is unclear, or has no testable requirements | Answer it, or improve the issue and restart |
+| The issue demands evidence that no worker can deliver, for example from a physical device, a deployment or production data | Say whether it can be finished without it. CX asks this before the first worker starts, and never an assistant |
 | A [sensitive path](#sensitive-paths) changed | Review the files and approve exact paths in the brief |
-| The implementer made no new commit | Revise the brief. CX reviews the existing implementation again and sends remaining findings to the implementer |
-| Round 2 brought no new evidence | Say how to continue |
+| The first worker made no commit at all | Revise the brief |
+| Reviewer and worker do not agree, and the worker changed nothing | Say whether it has to change or is fine as it is. The next reviewer gets your answer |
+| Two rounds in a row brought nothing new, also after the coordinator said how to go on | Say how to continue |
 | The round limit is reached | Raise `limits.correctionRounds` up to 25 or finish manually |
+| GitHub gave a check [no machine](#checks-without-a-machine) | Nothing. The issue waits and does not ask |
 | A required check failed three times in a row | Rerun it until it passes. A new brief alone does not reset the count |
 | Ten updates from the default branch | Say how to continue |
 | GitHub still reports the branch as behind after six reads | Check your branch rules |
@@ -649,6 +657,11 @@ cx workflows revise ID [PROJECT] --brief FILE --authorize [--resume]   # on your
 cx-workflow revise ID --brief FILE --authorize                         # inside CX
 ```
 
+**While the workflow works,** add `--between-steps` in either place. The new brief then counts from the next step
+on, and nothing is interrupted. If the step ends in a question first, the issue goes on with the new brief. An answer
+or other checks that arrive in the meantime stay. This works from the moment when CX has posted its plan until the merge
+begins. If CX cannot take the brief after all, the issue stops with a question.
+
 - **The file** has to contain the complete brief. On your computer, it has to be
   a regular file that you own, with at most 32 KiB. Keep `repository` as the
   path inside CX.
@@ -669,6 +682,21 @@ cx-workflow revise ID --brief FILE --authorize                         # inside 
 [Sessions](SESSIONS.md#workflow-groups) can revise a paused workflow of the
 current project and account. It changes the same text fields as above, and shows
 every change before you confirm.
+
+<a id="checks-without-a-machine"></a>
+
+### Checks Without a Machine
+
+GitHub also reports a failure if it never gave a check a machine, for example because the included minutes of
+GitHub Actions are used up or a payment is missing. No test has run then. CX recognizes this from the empty job,
+uses no correction round for it, and shows the reason that GitHub gives. The issue waits and gives its place to
+another one. In a queue that CX looks after, you get one message, also if the work itself still goes on.
+
+Until a check has really run, CX leaves the branch as it is, also if the default branch moves on. A restart then costs
+no review and none of the updates from the default branch.
+
+If the workflow may merge, CX starts these jobs again after 15 and 30 minutes, then less and less often, down to once a
+day, and 45 times at most. That needs a token with *Actions: write*. Without it, start them again on GitHub, and CX goes on by itself.
 
 <a id="github-access-and-merging"></a>
 
@@ -766,6 +794,7 @@ These are the names that GitHub uses for fine-grained tokens:
 | `push` | `git push` | Contents: write. Workflows: write for workflow files |
 | `draft-pr` | Create the PR, mark it ready | Pull requests: write |
 | `merge` | Merge | Contents: write |
+| | Start checks again that [never got a machine](#checks-without-a-machine) | Actions: write. Without it, you start them again on GitHub |
 | `close-issue` | Close the issue | Issues: write |
 
 If GitHub refuses to show check runs (403), CX compares the latest push and
@@ -916,13 +945,15 @@ commands as you do and holds no credentials.
 | `resume` | Start a batch again that ended without finishing, and give a single workflow another run after the usual 12 hours | `true` |
 | `clean` | Stop [leftover processes](#leftover-processes) before the work goes on | `true` |
 | `remind` | Repeat notices that are still open | `true` |
+| `update` | Move the queue to a new version of CX as soon as its image is built. Each issue ends its step first, which can take up to an hour, and nothing is lost. This needs a queue with a container and a [login](#github-access-and-merging) of its own. Otherwise you get one message | `true` |
 
 With `questions = "assistant"`, a new conversation gets the question. Its
 container has the project and the work read-only, no GitHub token and no connection to your
 computer. With `conversation`, the bot puts the question there as a
 message. The assistant ends its reply with a decision or hands the question to you, and CX
-applies the decision. If it does not decide after three tries of 30 minutes, or after five questions of
-one issue, you are asked. Questions about sensitive files and limits always go to you.
+applies the decision. If it does not decide after three tries of 30 minutes, you are asked. The same
+applies after five questions in a row without a new commit, or after 20 questions of one issue. You get
+a notice before the last decision. Questions about sensitive files and limits always go to you.
 
 `supervision-status QUEUE --json` has `"schema": 1` and these fields. Times are UTC or `null`:
 
@@ -933,7 +964,7 @@ one issue, you are asked. Questions about sensitive files and limits always go t
 | `lastProgress` | The last new step, commit, check, CI result, write or question. Reading the same state again does not count |
 | `board`, `refused` | The board with its last error and the time of its `next` try, the columns that CX takes and the cards that it left at the start. Issues that CX cannot take, with the reason. It looks at them again every hour |
 | `repository`, `limit`, `sharesLimit` | The folder of the repository, and how many issues may run at once |
-| `issues` | For each issue `state`, `reason`, `lastSeen`, `lastProgress`, `phase`, `worker`, `revision`, `baseHead`, `candidateHead`, `question` and `nextCommand`. After a recovery also `tries` at the same step, and `nextTry` as long as CX tries again |
+| `issues` | For each issue `state`, `reason`, `lastSeen`, `lastProgress`, `phase`, `worker`, `revision`, `baseHead`, `candidateHead`, `question` and `nextCommand`. After a recovery also `tries` at the same step, and `nextTry` as long as CX tries again. A question has `answeredBy`, the `reason` if you have to answer it, and `decisionsLeft` for an assistant |
 | `nextStart` | When CX starts a batch again that has ended |
 | `incidents` | What happened, `actions` with their `authority` and result, the time of the next check in `followUp`, and the `notice` with the ID of its message once it arrived |
 

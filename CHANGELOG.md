@@ -2,6 +2,41 @@
 
 # 📜 Changelog
 
+<a id="280"></a>
+
+## 🔄 2.8.0 — 2026-12-31
+
+A queue meets fewer dead ends: an answer without a commit, a goal that nobody can reach, a check that GitHub never
+starts, and a new version of CX no longer stop it for hours. And sessions can call each other.
+
+### ✨ New
+
+- **A worker can answer a review without a commit.** If it checked or measured what was asked for, or can
+  show that a finding is wrong, a fresh reviewer judges the answer. Until now, the queue stopped with a question. If
+  the two do not agree, one question names both sides. ([#165](https://github.com/BenjaminHerrera/CX/issues/165))
+- **The coordinator settles a finding that comes back,** once, before anybody is asked.
+- **An assistant decides as long as that helps.** The limit of five decisions counts again from zero after
+  a new commit, up to 20 for one issue. The status names who has to act and why, and you get a message before the
+  last decision. ([#164](https://github.com/BenjaminHerrera/CX/issues/164))
+- **Goals that nobody can reach come to you before the work starts,** for example measurements on a physical
+  phone. Until now, an assistant could decide that the work waits for them, and a queue went in circles for hours.
+- **An answer that you prepared counts once,** also after a queue was stopped and taken up again.
+- **Queues move to a new version by themselves.** From this version on, a queue that CX looks after ends the steps in progress as
+  soon as the image of the new version is built, and goes on with it. Move queues that run with an older version once with
+  `cx workflows supervise QUEUE --restart`. `update = false` in the policy turns it off.
+- **Change the brief of an issue while it works.** `cx workflows revise ID --brief FILE --authorize --between-steps` counts
+  from the next step on. Until now, the issue had to stop first.
+- **Long checks run once in a round.** CX tells the worker and the reviewer which checks it runs itself, and the worker
+  when its step ends. Until now, a worker often ran the same long test right before CX did.
+- **Messages name the real reason first.** If a worker tries to report its progress, CX still refuses that, but it no longer
+  hides why a step failed.
+- **A check that never got a machine from GitHub is no failed test.** The issue waits without holding up others, tells you the
+  reason, and CX starts the check again later. See [Checks without a machine](docs/WORKFLOWS-REFERENCE.md#checks-without-a-machine).
+- **Sessions can call each other.** Ask one session to talk to another one, also from another
+  project. They exchange messages and files, and the Discord bot wakes the one that is called. See
+  [Let sessions call each other](docs/SESSIONS.md#calls-between-sessions). `cx calls` shows every call on
+  your computer, and `cx calls off` switches them off.
+
 <a id="274"></a>
 
 ## 🔄 2.7.4 — 2026-12-30
