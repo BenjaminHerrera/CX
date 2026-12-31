@@ -18,8 +18,8 @@
 - **Goals that nobody can reach come to you before the work starts,** for example measurements on a physical
   phone. Until now, an assistant could decide that the work waits for them, and a queue went in circles for hours.
 - **An answer that you prepared counts once,** also after a queue was stopped and taken up again.
-- **Queues move to a new version by themselves.** From this version on, a queue that CX looks after ends the steps in progress after
-  an upgrade, and goes on with the new version. Move queues that run with an older version once with
+- **Queues move to a new version by themselves.** From this version on, a queue that CX looks after ends the steps in progress as
+  soon as the image of the new version is built, and goes on with it. Move queues that run with an older version once with
   `cx workflows supervise QUEUE --restart`. `update = false` in the policy turns it off.
 - **Change the brief of an issue while it works.** `cx workflows revise ID --brief FILE --authorize --between-steps` counts
   from the next step on. Until now, the issue had to stop first.

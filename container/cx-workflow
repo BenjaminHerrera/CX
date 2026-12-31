@@ -498,10 +498,21 @@ function takeChecks(state) {
   return true;
 }
 
+// Whether this command was started from a step of a workflow of this store, also without its variable.
+function insideWorker() {
+  for (let pid = process.ppid, depth = 0; pid > 1 && depth < 64; depth++) {
+    let found = '';
+    try { found = /(?:^|\0)CX_WORKFLOW_ID=([a-f0-9-]{36})(?:\0|$)/.exec(fs.readFileSync('/proc/'+pid+'/environ','latin1'))?.[1] || ''; } catch { /* Not readable */ }
+    if (found && fs.existsSync(location(found))) return true;
+    pid = procStat(pid)?.ppid || 0;
+  }
+  return false;
+}
 // A whole new brief for an issue that works. It counts from the next step on, so nothing is interrupted.
 const briefFile = id => path.join(location(id), 'next-brief.json');
 function leaveBrief(state, candidate) {
   const value = structuredClone(candidate);
+  if (state.github?.merge || state.github?.intent?.kind === 'merge') throw Error('The pull request is being merged right now, so a new brief would come too late');
   revisionBrief(state, structuredClone(candidate));  // A mistake is said at once.
   atomic(briefFile(state.id), {brief:value, from:state.revision, before:{checks:state.brief.checks || null, decisions:state.brief.decisions || []}, at:new Date().toISOString()});
 }
@@ -517,9 +528,17 @@ function takeBrief(state) {
   if (!fs.existsSync(briefFile(state.id)) || state.github?.intent) return false;
   let brief;
   try { brief = nextBrief(state); }
-  catch (error) { journal(state, 'brief-refused', {reason:redact(error.message).slice(0,240)}); }
+  catch (error) {
+    // The owner counts on it, so this must not go unnoticed.
+    const reason = redact(error.message).slice(0,240);
+    journal(state, 'brief-refused', {reason});
+    fs.unlinkSync(briefFile(state.id));
+    state.status = 'blocked';
+    state.error = 'CX could not take the new brief: ' + reason + '. How should this issue go on? You can also send a corrected brief.';
+    save(state);
+    return true;
+  }
   fs.unlinkSync(briefFile(state.id));
-  if (!brief) return false;
   if (state.github) delete state.github.mergeRequest;
   reviseState(state, brief);
   reviewAgain(state);
@@ -530,13 +549,14 @@ function takeBrief(state) {
 }
 // The step ended in a question before the new brief was taken. The brief may be the answer, so the issue goes on.
 // After a pause or an interruption, the next run takes it.
-function takeBriefAfterwards(id) {
+function takeBriefAfterwards(id, later = false) {
   if (!fs.existsSync(briefFile(id)) || read(id).status !== 'blocked') return false;
   const lease = claimConsumer(id);
   try {
     const state = read(id);
-    if (state.status !== 'blocked' || state.active || !takeBrief(state)) return false;
-    state.status = 'ready';
+    if (state.status !== 'blocked' || state.active || !takeBrief(state) || state.status === 'blocked') return false;
+    state.status = later ? 'paused' : 'ready';
+    if (later) Object.assign(state, {batchContinue:randomUUID(), batchRevisionPending:true});  // Like an answer: it joins its batch again.
     delete state.error;
     save(state);
     return true;
@@ -2917,12 +2937,18 @@ function resultMark(state) {
 
 async function run(id, requestMerge, resumeClosure = false) {
   for (;;) {
-    const result = await runOnce(id, requestMerge, resumeClosure);
-    if (!takeBriefAfterwards(id)) return result;
+    const ending = {}, result = await runOnce(id, requestMerge, resumeClosure, ending);
+    if (['completed','cancelled','failed'].includes(result?.status) && fs.existsSync(briefFile(id))) {
+      fs.unlinkSync(briefFile(id));
+      journal(result, 'brief-too-late', {status:result.status});
+      result.briefTooLate = true;
+    }
+    // Whoever stops the queue in this moment must not have to wait for another step.
+    if (ending.stopped || requestMerge?.stopping?.() || !takeBriefAfterwards(id)) return result;
     resumeClosure = false;
   }
 }
-async function runOnce(id, requestMerge, resumeClosure) {
+async function runOnce(id, requestMerge, resumeClosure, ending = {}) {
   if(fs.existsSync(path.join(location(id),'host-restart.json')))throw Error('Workflow service restarted; explicit recover --reconciled is required');
   const initial = read(id);
   assertIdentity(initial);
@@ -3016,6 +3042,7 @@ async function runOnce(id, requestMerge, resumeClosure) {
     stop.abort();childController?.abort();wake?.();
   };
   process.on('SIGTERM',interrupt);process.on('SIGINT',interrupt);
+  if (requestMerge?.stopping?.()) interrupt('SIGTERM');  // The signal came right before this run could hear it.
   // Only the individual runner has a deadline. Check it between actions,
   // never through the signal path that aborts active process groups.
   // In a queue that CX looks after, nobody is there to start another run. The rounds of an issue are limited anyway.
@@ -3125,7 +3152,13 @@ async function runOnce(id, requestMerge, resumeClosure) {
         break;
       }
       // The queue moves to another version of CX. Between two steps, this is an ordinary stop, and nothing is lost.
-      if (requestMerge?.moving?.() && !state.active && !state.github?.intent && ['ready','waiting'].includes(state.status)) { interrupt('SIGTERM'); break; }
+      if (requestMerge?.moving?.() && !state.active && !state.github?.intent && ['ready','waiting'].includes(state.status)) {
+        // What a worker left running would make it look as if something was interrupted.
+        const own = watcher?.pid && procStat(watcher.pid);
+        try { endLeftovers(state, new Set(own ? [watcher.pid+':'+own.start] : [])); } catch (error) { journal(state,'error',{message:redact(error.message)}); }
+        interrupt('SIGTERM');
+        break;
+      }
       if (takeChecks(state) || takeBrief(state)) continue;
       if (pauseIfExpired()) break;
       // The merge is done, and a request after it has failed. There is no branch to review any more, only the end is left.
@@ -3426,6 +3459,7 @@ async function runOnce(id, requestMerge, resumeClosure) {
       try{save(state);cleanupSuccess(state);if(state.cleanup)save(state);}finally{lease.release();}
     });
     process.removeListener('SIGTERM',interrupt);process.removeListener('SIGINT',interrupt);
+    ending.stopped = stop.signal.aborted;
   }
   return state;
 }
@@ -3461,12 +3495,6 @@ async function withMergeLease(repository, id, merge, batch) {
   }
 }
 
-// What runs here, as the supervisor computes it from the installed files. See engine() in bin/cx_supervisor.py.
-function engineVersion() {
-  const hash = createHash('sha256');
-  for (const name of ['cx-workflow','cx-workflow-issue.cjs','cx-workflow-github.cjs']) hash.update(createHash('sha256').update(fs.readFileSync(path.join(__dirname,name))).digest('hex'));
-  return hash.digest('hex').slice(0,16);
-}
 function mergeScheduler(batch, stopping) {
   const request = async (state, merge, signal) => {
     const row = batch.plan.find(item => item.workflowId === state.id);
@@ -3501,6 +3529,7 @@ function mergeScheduler(batch, stopping) {
   };
   request.batchId = batch.id;
   request.moving = () => !!batch.moving;
+  request.stopping = stopping;
   request.updateBatch = () => persistBatch(batch);
   request.parallel = !!batch.parallel;
   request.generation = 0;
@@ -3783,6 +3812,7 @@ async function dispatchChild(batch, row, saveBatch, stopping, requestMerge, outa
       row.outcome = ['initializing', 'needs-recovery'].includes(result.status) ||
         (result.status === 'interrupted' && !result.idleStop) ? 'needs-recovery' :
         childOutcome(result);
+      if (result.briefTooLate) row.reason = 'It ended before the new brief could count';
       if (result.mergedWithout) row.reason = 'It was merged on GitHub without the last work of CX: ' + result.mergedWithout;
       row.status = result.status;
     }
@@ -4089,7 +4119,8 @@ function batchSource(batch, dir, {backend, saveBatch, note, wake, outage, stoppi
       if (Number.isSafeInteger(request?.places) && request.places >= 0) { batch.places = request.places; room = true; }
       if (request?.places === null) { delete batch.places; room = true; }
       // Another version of CX is installed. Each issue ends its step, then the batch ends, and the supervisor starts it again.
-      if (request?.move === true) { batch.moving = true; note('moves', {}); }
+      // A request that an earlier container has not read is meant for that one.
+      if (request?.move && request.move === batch.engine) { batch.moving = true; note('moves', {}); }
       if (batch.board && Array.isArray(request?.without)) {
         batch.board.without = request.without.filter(Number.isSafeInteger).slice(0,500);
         next = 0;  // Cards that another queue has given up can join now.
@@ -4404,10 +4435,12 @@ async function issueBatch(args, restart) {
       for (const row of batch.plan) {
         if (row.workflowId && fs.existsSync(path.join(location(row.workflowId),'state.json')))
           requireLocalConsumer(read(row.workflowId));
+        // The queue was stopped in the moment between a question and the brief that answers it.
+        if (row.workflowId) try { takeBriefAfterwards(row.workflowId, true); } catch (error) { console.error('Issue #'+row.issue+' did not take its new brief: '+redact(error.message)); }
       }
     }
     batch.service = process.env.CX_BATCH_SERVICE;
-    batch.engine = engineVersion();
+    batch.engine = process.env.CX_ENGINE || null;  // Which image this is. The supervisor compares it with the installed one.
     delete batch.moving;
     if (supervised) { batch.supervised = true; delete batch.stopped; }
     else if (args[0] === '--resume' && !answeredOnly && !restart && batch.supervised) {
@@ -5063,6 +5096,8 @@ async function main(args, dispatch, stoppedBatch) {
     const stdin=rest.includes('--brief-stdin'),index=rest.indexOf('--brief');
     if(stdin?index>=0:index<0||!rest[index+1])throw Error('Provide --brief FILE or --brief-stdin');
     const candidate=stdin?await readRevisionInput(32768):JSON.parse(fs.readFileSync(rest[index+1],'utf8'));
+    // It takes away the barrier that a running worker is for everybody else, so a worker must not reach it in another way.
+    if(rest.includes('--between-steps')&&insideWorker())throw Error('Workflow workers cannot authorize owner controls');
     if(works){
       if(state.preset&&!state.preset.posted)throw Error('CX is still planning this issue. Change the issue on GitHub, or wait for its question');
       leaveBrief(state,candidate);
@@ -5079,6 +5114,7 @@ async function main(args, dispatch, stoppedBatch) {
         if(state.status!=='blocked'||state.revision!==expected||state.question?.number!==number)throw Error('This question is no longer open');
       }
       const brief=revisionBrief(state,candidate);reviseState(state,brief);
+      if(!rest.includes('--expect-revision'))fs.rmSync(briefFile(id),{force:true});  // An older one that still waits must not replace this one.
       if(state.batchId&&state.status==='paused'&&(rest.includes('--continue')||supervisedBatch(state.batchId))){state.batchContinue=randomUUID();save(state);}
       console.log(stdin?JSON.stringify({id,revision:state.revision,status:state.status,...(state.batchContinue&&{continues:true})}):JSON.stringify(state,null,2));return;
     }finally{lease.release();}

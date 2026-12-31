@@ -659,7 +659,8 @@ cx-workflow revise ID --brief FILE --authorize                         # inside 
 
 **While the workflow works,** add `--between-steps` in either place. The new brief then counts from the next step
 on, and nothing is interrupted. If the step ends in a question first, the issue goes on with the new brief. An answer
-or other checks that arrive in the meantime stay. This works as soon as CX has posted its plan.
+or other checks that arrive in the meantime stay. This works from the moment when CX has posted its plan until the merge
+begins. If CX cannot take the brief after all, the issue stops with a question.
 
 - **The file** has to contain the complete brief. On your computer, it has to be
   a regular file that you own, with at most 32 KiB. Keep `repository` as the
@@ -941,7 +942,7 @@ commands as you do and holds no credentials.
 | `resume` | Start a batch again that ended without finishing, and give a single workflow another run after the usual 12 hours | `true` |
 | `clean` | Stop [leftover processes](#leftover-processes) before the work goes on | `true` |
 | `remind` | Repeat notices that are still open | `true` |
-| `update` | Move the queue to a new version of CX as soon as one is installed. Each issue ends its step first, and nothing is lost | `true` |
+| `update` | Move the queue to a new version of CX as soon as its image is built. Each issue ends its step first, which can take up to an hour, and nothing is lost. This needs a queue with a container and a [login](#github-access-and-merging) of its own. Otherwise you get one message | `true` |
 
 With `questions = "assistant"`, a new conversation gets the question. Its
 container has the project and the work read-only, no GitHub token and no connection to your

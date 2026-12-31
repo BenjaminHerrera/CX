@@ -1665,46 +1665,93 @@ class Decisions(Case):
         self.assertIn('It is about something that no assistant can deliver or decide.', self.texts('physical phone')[0])
         self.assertEqual((self.question()['answeredBy'], self.question()['decisionsLeft']), ('owner', 5))
 
+    @contextlib.contextmanager
+    def versions(self, asked, login=True, container=None):
+        """The image has the version self.installed. Requests to the batch end up in `asked`."""
+        self.record['settings'] = dict(CX_GH_TOKEN_FILE='/secrets/token') if login else {}
+        with mock.patch.object(supervisor, 'request', lambda run, record, value: asked.append(value)), mock.patch.object(supervisor, 'engine', lambda settings: self.installed), \
+                mock.patch.object(supervisor, 'own_container', side_effect=container, return_value='c'):
+            yield
+
+    def runs(self, version, **values):
+        self.world.batch.update(engine=version, **values)
+        self.world.live(True)
+
     def test_a_queue_moves_to_the_installed_version(self):
         world, asked = self.begin(1, 2), []
         world.pending(2)
         world.work(1)
-        take = lambda run, record, value: asked.append(value)
-        with mock.patch.object(supervisor, 'request', take), mock.patch.object(supervisor, 'engine', lambda: self.installed):
+        with self.versions(asked):
             self.installed = 'new'
             self.look(1, 3)
             self.assertEqual(asked, [])  # It runs with a version that does not know this.
-            world.batch['engine'] = 'new'
-            world.live(True)
+            self.runs('new')
+            self.look(1, 3)
+            self.installed = None  # An image from before CX 2.8, or none
             self.look(1, 3)
             self.assertEqual(asked, [])
             self.installed = 'newer'
             self.look(1, 3)
-            self.assertEqual(asked, [dict(move=True)])  # Once, although it ends its step first.
-            world.batch.update(moving=True)
-            world.live(True)
+            self.assertEqual(asked, [dict(move='new')])  # Once, although it ends its step first.
+            self.assertIn('moves to it as soon as each issue has ended its step', supervisor.show(self.report()))
+            self.runs('new', moving=True)
             self.look(1, 30)
-            self.assertEqual((asked, world.log, world.told), ([dict(move=True)], [], []))
+            self.assertEqual((asked, world.log, world.told), ([dict(move='new')], [], []))
             # The batch has ended between two steps. It starts again at once, and nobody is bothered.
             world.batch.update(moving=False)
             world.set(1, 'interrupted', 'interrupted', idleStop=dict(id='x'))
             world.live(False, 'running')
             self.look(1, 2)
             self.assertEqual(([row[0] for row in world.log], world.told), (['issues'], []))
-            # It does not try again for ever if the container has another version all the same.
-            world.live(True)
+            # It does not try again for ever if the container has the old version all the same.
+            self.runs('new')
             world.work(1)
             self.look(1, 5)
             self.assertEqual(len(asked), 1)
+            self.assertNotIn('moves to it', supervisor.show(self.report()))
             self.installed = 'newest'
             self.record['policy']['update'] = False
             self.look(1, 3)
             self.assertEqual(len(asked), 1)
             self.record['policy']['update'] = True
+            # An issue at the usage limit would keep the batch from starting again.
+            world.set(1, 'needs-recovery', 'needs-recovery', escalation=dict(kind='usage-limit'), error='usage limit')
+            self.look()
+            self.assertEqual((self.states()[1], len(asked)), ('usage-limit', 1))
+            world.work(1)
             self.look()
             self.assertEqual(len(asked), 2)
         self.assertEqual([(row['before'], row['after']) for row in self.events('moves')], [('new', 'newer'), ('new', 'newest')])
-        self.assertRegex(supervisor.engine(), r'^[a-f0-9]{16}$')
+
+    def test_a_queue_that_cannot_move(self):
+        for login, container, reason in ((False, None, 'no GitHub login of its own'), (True, supervisor.Problem('This queue runs inside a CX session, together with everything else there.'), 'it runs inside a CX session')):
+            world, asked = self.begin(1), []
+            world.work(1)
+            self.runs('old')
+            with self.versions(asked, login, container):
+                self.installed = 'new'
+                self.look(30, 60)
+                self.assertEqual((asked, len(self.texts(reason)), len([item for item in world.told if 'cannot move' in item['text']])), ([], 1, 1))
+                self.runs('new')
+                self.look()
+                self.assertEqual(self.queue.open('update'), [])
+
+    def test_the_owner_takes_a_queue_back_while_it_moves(self):
+        world, asked = self.begin(1), []
+        world.work(1)
+        self.runs('old')
+        with self.versions(asked):
+            self.installed = 'new'
+            self.look()
+            self.record['leaving'] = True  # --stop
+            self.runs('old', moving=True)
+            self.look(1, 5)
+            self.assertEqual((self.record['active'], world.log), (True, []))
+            world.batch.update(moving=False)
+            world.set(1, 'interrupted', 'interrupted', idleStop=dict(id='x'))
+            world.live(False, 'running')
+            self.look()
+        self.assertEqual((self.record['active'], [row for row in world.log]), (False, [('issues', None)]))  # Started, and not supervised any more
 
     def test_github_gives_no_machine(self):
         world = self.begin(1, 2)
@@ -2170,6 +2217,12 @@ class Records(Case):
         value = json.loads(cx('supervision-status', BATCH[:8], '--json')[0])
         self.assertEqual((value['schema'], value['active'], value['lastSuccess'], value['supervisor']['running']), (1, True, None, False))
         self.assertIn('Queue 11111111', cx('supervision-status')[0])
+        # In the middle of a move, the batch reads no request any more. It goes on first, and is left alone then.
+        before = self.store.read(f'{BATCH}.json')
+        self.store.write(f'{BATCH}.json', dict(before, engine='x', movesFrom='x'))
+        self.assertIn('is just moving to another version', cx('supervise', BATCH[:8], '--stop')[0])
+        self.assertEqual([self.store.read(f'{BATCH}.json')[name] for name in ('active', 'leaving')], [True, True])
+        self.store.write(f'{BATCH}.json', before)
         self.assertIn('not supervised any more', cx('supervise', BATCH[:8], '--stop')[0])
         # What was decided counts on, also if nobody looked at the queue in between.
         self.store.write(f'{BATCH}.json', dict(self.store.read(f'{BATCH}.json'), items={'40': dict(workflow='w', rules={'x': 1}, asked=3, state='question')}))

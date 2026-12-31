@@ -442,6 +442,10 @@ class Queue:
             doing = incident.get('doing')
             if doing:
                 self.act(incident, doing['what'], doing['authority'], 'CX was stopped during this. The outcome is unknown', ok=None)
+        if not self.record.get('alive'):
+            self.record.pop('movesFrom', None)
+        if self.handle_leaving(items):
+            return
         self.handle_source()
         self.handle_login(items)
         self.leave_to_others()
@@ -457,7 +461,7 @@ class Queue:
                 self.handle(item, now)
             except (Problem, OSError, ValueError) as error:
                 self.store.event(self.record, 'error', issue=item['issue'], error=words(error))
-        self.handle_update()
+        self.handle_update(items)
         self.handle_batch(items, now)
         self.handle_outage(now)
         self.handle_machines(items, now)
@@ -1171,23 +1175,63 @@ class Queue:
             entry.update(turn='continued' if turn else 'asked', turned=self.now())
             self.store.event(self.record, 'turn', issue=item['issue'], workflow=item['id'], operation=operation)
 
-    def handle_update(self):
-        """Another version of CX is installed. The batch ends as soon as each issue has ended its step, and `handle_batch` starts it
+    def handle_update(self, items):
+        """The image has another version of CX. The batch ends as soon as each issue has ended its step, and `handle_batch` starts it
         again with the new one. Once for each version, whatever comes of it."""
-        record, installed = self.record, engine()
-        if record['kind'] != 'batch' or not record.get('alive') or record.get('moving') or not record['policy'].get('update', True) or not record['policy']['resume']:
+        record, limited = self.record, any(item['state'] == 'usage-limit' for item in items)
+        if record['kind'] != 'batch' or not record.get('alive') or self.moves() or limited or not record['policy'].get('update', True) or not record['policy']['resume']:
             return
-        # A batch from before CX 2.8 has no version, and does not know the request.
-        if not record.get('engine') or not installed or installed in (record['engine'], record.get('movedTo')):
+        if not record.get('engine'):  # A batch from before CX 2.8 has no version, and does not know the request.
             return
-        record['movedTo'] = installed
         try:
-            request(self.cx, record, dict(move=True))
-        except (Problem, OSError, ValueError) as error:
-            record.pop('movedTo')
+            settings = settings_of(self.store, record)
+            installed = engine(settings)
+            if not installed or installed == record['engine']:
+                self.close('update', 'The queue has this version')
+                return
+            if installed == record.get('movedTo'):
+                return
+            reason = None if (settings or {}).get('CX_GH_TOKEN_FILE') else 'it has no GitHub login of its own, and would have none afterwards'
+            if not reason:
+                try:
+                    own_container(self.cx, record)
+                except Problem as error:
+                    reason = 'it runs inside a CX session' if 'inside a CX session' in str(error) else words(error)
+            if reason:
+                incident = self.incident('update', 'queue', installed, f'Another version of CX is installed. This queue cannot move to it by itself, because {reason}. It goes on with the version that it has.')
+                if incident['fresh']:
+                    self.notify(incident, incident['summary'], once=True)
+                return
+            request(self.cx, record, dict(move=record['engine']))
+        except (Problem, OSError, ValueError) as error:  # The next look tries it again.
             self.store.event(record, 'error', error='The queue could not be asked to move to the new version: ' + words(error))
             return
+        record.update(movedTo=installed, movesFrom=record['engine'])
         self.store.event(record, 'moves', before=record['engine'], after=installed)
+
+    def moves(self):
+        """Whether the batch was asked to end for another version, and still runs."""
+        record = self.record
+        return bool(record.get('alive') and (record.get('moving') or record.get('movesFrom') and record['movesFrom'] == record.get('engine')))
+
+    def handle_leaving(self, items):
+        """The owner does not want supervision any more, but the queue was just moving to another version. It gets there first."""
+        record = self.record
+        if not record.get('leaving'):
+            return False
+        if self.moves():
+            return True
+        try:
+            if record['alive']:
+                request(self.cx, record, dict(supervised=False, places=None))
+            elif any(item['state'] not in ('done', 'failed', 'cancelled', 'skipped') for item in items):
+                self.command('workflows', 'issues', '--resume', record['id'], '--project', record['project'], '--authorize', '--background')
+        except (Problem, OSError) as error:  # The next look tries it again.
+            self.store.event(record, 'error', error=words(error))
+            return True
+        record.update(active=False, places=None, leaving=False)
+        self.store.event(record, 'stopped', by='owner')
+        return True
 
     def handle_outage(self, now):
         """The batch waits for GitHub and goes on by itself. The owner only hears about it if it takes long."""
@@ -1356,12 +1400,12 @@ def build():
     return digest(*(hashlib.sha256((here / name).read_bytes()).hexdigest() for name in ('cx_supervisor.py', 'cx_workflows.py')))
 
 
-def engine():
-    """The installed version of what runs in the container of a batch. The batch saves what it has. See engineVersion() in container/cx-workflow."""
-    here = Path(__file__).resolve().parents[1] / 'container'
-    with contextlib.suppress(OSError):
-        parts = [hashlib.sha256((here / name).read_bytes()).hexdigest() for name in ('cx-workflow', 'cx-workflow-issue.cjs', 'cx-workflow-github.cjs')]
-        return hashlib.sha256(''.join(parts).encode()).hexdigest()[:16]
+def engine(settings=None):
+    """The version of CX in the image that this queue would start with. `cx --build` writes it, and a batch saves the one that it runs with."""
+    image = (settings or {}).get('CX_IMAGE') or os.environ.get('CX_IMAGE') or 'local/codex-isolated:latest'
+    found = docker('image', 'inspect', '--format', '{{index .Config.Labels "io.cx.engine"}}', image)
+    value = found.stdout.strip()
+    return value if not found.returncode and re.fullmatch('[a-f0-9]{16}', value) else None
 
 
 def runner(cx, settings=None, **extra):
@@ -1635,6 +1679,7 @@ def report(store, record):
                 board=record.get('board'), refused=record.get('refused') or {}, outage=record.get('outage'),
                 error=clocks.get('error'), nextLook=stamp(clocks.get('next')) if record.get('active') else None, batch=record.get('batch'), schedulerAlive=record.get('alive'),
                 nextStart=stamp(start['at']) if start and record.get('active') and record['policy']['resume'] and start['count'] < len(WAITS) and not ended.get('due') else None,
+                moving=bool(record.get('alive') and (record.get('moving') or record.get('movesFrom') and record['movesFrom'] == record.get('engine'))),
                 issues=items, incidents=incidents, policy=record['policy'])
 
 
@@ -1651,6 +1696,8 @@ def show(value):
              + (f' · {value["failedLooks"]} failed since: {value["error"]}' if value['failedLooks'] else '') + f' · last progress {ago(value["lastProgress"])}']
     if value['board']:
         lines.append(f'  Board {value["board"]["title"] or value["board"]["ref"]}' + (f' · {value["board"]["error"]}' + (f' · next try at {time.strftime("%H:%M", time.localtime(moment(value["board"]["next"])))}' if moment(value['board'].get('next')) else '') if value['board']['error'] else ''))
+    if value['moving']:
+        lines.append('  Another version of CX is installed. The queue moves to it as soon as each issue has ended its step')
     if login_lost(value['outage']):
         lines.append('  No GitHub login. Nothing can go on until it has one')
     elif value['outage']:
@@ -1759,7 +1806,10 @@ def supervise(store, data_home, cx, arguments, policy=None, settings=None, linke
             record = store.read(f'{identity}.json')
             if '--project' in arguments and record['project'] != project:
                 raise Problem('This queue belongs to another project')
-            if args.stop:
+            moves = args.stop and record['kind'] == 'batch' and record.get('active') and (record.get('moving') or record.get('movesFrom'))
+            if moves:  # The batch ends for the new version and reads nothing any more. If nobody started it again, its issues would stay behind.
+                record['leaving'] = True
+            elif args.stop:
                 record.update(active=False, places=None)
                 store.event(record, 'stopped', by='session' if args.from_session else 'owner')
                 run = runner(cx, settings_of(store, record))
@@ -1778,6 +1828,9 @@ def supervise(store, data_home, cx, arguments, policy=None, settings=None, linke
         if args.add:
             agree(store, cx, identity)
             ensure(data_home, cx)
+        elif moves:
+            ensure(data_home, cx)
+            print(f'The queue {identity[:8]} is just moving to another version of CX, and each issue ends its step first. As soon as it runs again, nobody supervises it any more. Its workflows go on.')
         else:
             print(f'The queue {identity[:8]} is not supervised any more. Its workflows go on.')
         return 0
