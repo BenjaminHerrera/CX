@@ -692,6 +692,9 @@ GitHub Actions are used up or a payment is missing. No test has run then. CX rec
 uses no correction round for it, and shows the reason that GitHub gives. The issue waits and gives its place to
 another one. In a queue that CX looks after, you get one message, also if the work itself still goes on.
 
+Until a check has really run, CX leaves the branch as it is, also if the default branch moves on. A restart then costs
+no review and none of the updates from the default branch.
+
 If the workflow may merge, CX starts these jobs again after 15 and 30 minutes, then less and less often, down to once a
 day, and 45 times at most. That needs a token with *Actions: write*. Without it, start them again on GitHub, and CX goes on by itself.
 
