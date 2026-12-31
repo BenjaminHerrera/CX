@@ -389,11 +389,24 @@ def unrelated_start(history, agent, ids, marker, environment):
     return stopped is None and start_end(marker, environment) == 0
 
 
+def tiers():
+    """How far CX goes by itself: the limits of Standard, Extended and Marathon. The container has the same file. None means no end."""
+    return json.loads((Path(__file__).resolve().parent.parent/'container'/'cx-limits.json').read_text())
+
+
+def tier_of(state):
+    """The limits of a workflow. The owner can have chosen others since it started."""
+    found = state.get('tier') or ((state.get('brief') or {}).get('limits') or {}).get('tier')
+    return found if found in ('extended', 'marathon') else 'standard'
+
+
 def start_seconds(state):
     """Longest time in which an interrupted start could create a conversation."""
-    limit = (state['brief'].get('limits') or {}).get('actionSeconds')
+    known, own = tiers(), state['brief'].get('limits') or {}
+    most, usual = known['marathon']['actionSeconds'], known[tier_of(state)]['actionSeconds']
+    review, longest, own = own.get('reviewSeconds'), state.get('longestStep'), own.get('actionSeconds')
     # A worker has 3600 seconds by default. The rest covers launch and termination, and changes of the limit in between.
-    return max(limit if type(limit) is int and 0 < limit <= 3600 else 3600, 900)+300
+    return max(own if type(own) is int and 0 < own <= most else usual, *(value for value in (review, longest) if type(value) is int and value <= most), 900)+300
 
 
 def start_end(marker, environment):
@@ -686,7 +699,7 @@ def display_text(value, limit=100):
 
 # These need more than words: an approval, a limit or a look at GitHub.
 NEEDS_BRIEF = re.compile('Approve sensitive paths |Correction round limit reached|PR merge conflict[.] Correction round|'
-                         'Three consecutive failures of |PR catch-up limit reached|GitHub still reports behind|'
+                         r'(?:Three|\d+) consecutive failures of |PR catch-up limit reached|GitHub still reports behind|'
                          'Authorize push in the brief|The base branch moved[.] Authorize push|Merge confirmed|'
                          'The local check "[^"]*" (?:cannot start|did not finish)')
 
@@ -722,6 +735,8 @@ def open_question(state):
         question['ownerActs'] = True
     if isinstance(known, dict) and known.get('onlyOwner') is True:
         question['onlyOwner'] = True
+    if isinstance(known, dict) and isinstance(known.get('raise'), list):  # It stands still at a limit, and goes on by itself with one of these tiers.
+        question['raise'] = [tier for tier in ('standard', 'extended', 'marathon') if tier in known['raise']]
     if re.search(r'it is not confirmed that issue #\d+ is complete', words):
         question['proof'] = True
     # Only the check of CX saves files with a question. The words alone can come from an assistant.
@@ -858,6 +873,10 @@ def workflow_summary(state, project, snapshot=None):
         extra['waitReason'] = display_text(state['waitReason'], 240)
     if state.get('awaitsPlace') and status in ('ready', 'running', 'waiting'):
         extra.update(awaitsPlace=True, waitReason='a free place in this queue')
+    if tier_of(state) != 'standard':
+        extra['tier'] = tier_of(state)
+    if state.get('rests') and status in ('ready', 'running', 'waiting'):
+        extra.update(rests=display_text(state['rests'], 40), waitReason='the next day, because this queue has used what you allow for one day')
     idle = (state.get('github') or {}).get('noMachine')
     if isinstance(idle, dict):  # GitHub gave the checks of the last commit no machine, although the work goes on.
         extra['noMachine'] = display_text(idle.get('reason') or 'GitHub names no reason', 300)
@@ -869,6 +888,8 @@ def workflow_summary(state, project, snapshot=None):
     if isinstance(outage, dict) and status in ('ready', 'running', 'waiting') and state.get('consumer'):  # It repeats a request until GitHub answers.
         extra['outage'] = dict(since=display_text(outage.get('since') or '', 40), error=display_text(outage.get('error') or '', 240))
         extra['waitReason'] = 'GitHub, which does not answer since ' + extra['outage']['since']
+    if type(state.get('measuredTokens')) is int:
+        extra['tokens'] = state['measuredTokens']
     totals = state.get('measurements')
     if isinstance(totals, dict):
         extra['measurements'] = {

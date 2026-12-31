@@ -7884,6 +7884,8 @@ class Commands(Case):
         (program / 'bin' / 'cx').write_text(f'#!/bin/sh\nexec {sys.executable} {ROOT}/tests/fixtures/discord-cx.py "$@"\n')
         (program / 'bin' / 'cx').chmod(0o755)
         (program / 'VERSION').write_text('9.9.9\n')
+        (program / 'container').mkdir()
+        (program / 'container' / 'cx-limits.json').write_bytes((ROOT / 'container' / 'cx-limits.json').read_bytes())
         (program / 'docs' / 'assets').mkdir(parents=True)
         for file in (ROOT / 'docs' / 'assets').glob('discord-*.png'):
             (program / 'docs' / 'assets' / file.name).write_bytes(file.read_bytes())
