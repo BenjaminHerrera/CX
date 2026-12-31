@@ -18,6 +18,8 @@
 - **Goals that nobody can reach come to you before the work starts,** for example measurements on a physical
   phone. Until now, an assistant could decide that the work waits for them, and a queue went in circles for hours.
 - **An answer that you prepared counts once,** also after a queue was stopped and taken up again.
+- **Change the brief of an issue while it works.** `cx workflows revise ID --brief FILE --authorize --between-steps` counts
+  from the next step on. Until now, the issue had to stop first.
 - **Long checks run once in a round.** CX tells the worker and the reviewer which checks it runs itself, and the worker
   when its step ends. Until now, a worker often ran the same long test right before CX did.
 - **Messages name the real reason first.** If a worker tries to report its progress, CX still refuses that, but it no longer

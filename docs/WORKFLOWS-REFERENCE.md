@@ -657,6 +657,10 @@ cx workflows revise ID [PROJECT] --brief FILE --authorize [--resume]   # on your
 cx-workflow revise ID --brief FILE --authorize                         # inside CX
 ```
 
+**While the workflow works,** add `--between-steps` in either place. The new brief then counts from the next step
+on, and nothing is interrupted. If the step ends in a question first, the issue goes on with the new brief. An answer
+or other checks that arrive in the meantime stay. This works as soon as CX has posted its plan.
+
 - **The file** has to contain the complete brief. On your computer, it has to be
   a regular file that you own, with at most 32 KiB. Keep `repository` as the
   path inside CX.

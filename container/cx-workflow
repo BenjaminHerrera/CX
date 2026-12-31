@@ -36,7 +36,7 @@ const usage = `Usage: cx-workflow issue NN [--repo OWNER/REPO] [--project DIR] [
        cx-workflow run ID | pause ID [--between-steps] | resume ID [--fresh-checks] | cancel ID
        cx-workflow recover ID --reconciled [--cleanup-only | [--stop-leftovers] [--abandon-native]]
        cx-workflow leftovers ID [--stop --authorize]  (processes that a finished step left running)
-       cx-workflow revise ID (--brief FILE | --brief-stdin) --authorize
+       cx-workflow revise ID (--brief FILE | --brief-stdin) --authorize [--between-steps]
        cx-workflow revision-ui ID preview|apply|template (bounded JSON stdin; managed Sessions)
 For a paused batch issue, resume ID --fresh-checks clears passes only.
 Then use issues --resume BATCH_ID --authorize to run the batch.
