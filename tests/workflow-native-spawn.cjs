@@ -166,15 +166,17 @@ function recoverable(){const runtime=require('../container/cx-workflow');process
           message(undefined,'unknown');
           message(require('node:crypto').randomUUID(),'foreign');
           event.tool_name='send_message';
+          if(process.env.CX_STALL_WORKER)event.session_id=process.env.CX_STALL_CHILD;
           try{native.check(event,config);}catch(error){native.recordDenial(file,event,error);}
-          setTimeout(()=>process.exit(2),10000);
+          setTimeout(()=>process.exit(2),process.env.CX_STALL_WORKER?1500:10000);
         });
       `,{mode:0o755});
       process.env.CX_WORKFLOW_NATIVE_ADAPTER=adapter;
       native.codexFlags=async file=>{process.env.CX_STALL_FILE=file;return {flags:[],boundary:randomUUID()};};
       global.setTimeout=(fn,ms,...args)=>timer(fn,ms===60000?20:ms,...args);
-      for(const [code,proven] of [['',true],['143',true],['130',false]]){
-        process.env.CX_STALL_EXIT=code;
+      // The last one: the worker itself wanted to report its progress. That neither ends the wait earlier nor hides the real reason.
+      for(const [code,proven,worker] of [['',true],['143',true],['130',false],['130',false,true]]){
+        process.env.CX_STALL_EXIT=code;process.env.CX_STALL_WORKER=worker?'1':'';
         fixture();recoverable();state.capabilities={version:'codex-cli 0.180.0'};
         const context={head:config.head},child=process.env.CX_STALL_CHILD=randomUUID();
         assert.match(runtime.prompt(state,'dispatcher',context),/unavailable and denied/);
@@ -192,10 +194,14 @@ function recoverable(){const runtime=require('../container/cx-workflow');process
             state.dispatch={reviewAction:randomUUID(),head:config.head,revision:1,coordinator,corrections:2};
             state.next='implement';state.active=null;save();
             const result=await runtime.run(workflow);
-            assert.equal(result.status,'needs-recovery');assert.match(result.error,/follow-up denied.*--abandon-native.*completed turn evidence/);
+            assert.equal(result.status,'needs-recovery');
+            if(worker){
+              assert.doesNotMatch(result.error,/follow-up|send_message/);
+              assert.equal(result.nativeDenial.denials[0].agent,true);
+            }else assert.match(result.error,/^Native completed turn evidence unavailable\. Native follow-up denied.*--abandon-native.*guard denied send_message/);  // The real reason comes first.
             assert(!result.active.nativeSpawn.parentCompleted);
           }
-          assert(observed&&verified);
+          assert(worker?!observed:observed&&verified);
         }finally{native.childFinished=probe;native.verifyCompletion=verify;}
       }
     }finally{global.setTimeout=timer;native.codexFlags=flags;process.env=saved;}
