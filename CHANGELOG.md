@@ -2,6 +2,17 @@
 
 # 📜 Changelog
 
+<a id="unreleased"></a>
+
+## 🔄 Unreleased
+
+### ✨ New
+
+- **Sessions can call each other.** Ask one session to talk to another one, also from another
+  project. They exchange messages and files, and the Discord bot wakes the one that is called. See
+  [Let sessions call each other](docs/SESSIONS.md#calls-between-sessions). `cx calls` shows every call on
+  your computer, and `cx calls off` switches them off.
+
 <a id="274"></a>
 
 ## 🔄 2.7.4 — 2026-12-30

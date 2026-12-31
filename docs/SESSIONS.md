@@ -231,6 +231,49 @@ unreadable or a conversation is only hidden.
 `cx accounts remove NAME` removes an account and keeps its conversations. See
 [Remove an Account](ACCOUNTS.md#remove-an-account).
 
+<a id="calls-between-sessions"></a>
+
+## 📞 Let Sessions Call Each Other
+
+Two sessions can talk to each other, also from different projects and between Codex and Claude
+Code. That helps if one session builds a tool and another one uses it. You say what the call is
+about, and the sessions exchange messages until they have found the answer:
+
+> Call the session of my-app and find out together why its queue stops.
+
+- **Name the other session by its folder.** A name belongs to one folder for good. If another folder
+  is called the same, its name also has the folder above, such as `work-my-app`. If several sessions
+  of a folder are open, the assistant sees their titles and asks you if it is not sure.
+- **The other session learns about it** through its Discord channel, if you use the
+  [bot](DISCORD.md). It wakes the conversation for new messages, unless it is at work or already
+  waits for one. If nobody reads a message, it tries three times, half an hour apart. Without a
+  channel, tell the other session once: *Answer the call* and the code that the first one shows.
+- **You always have the last word.** A message is information from another assistant and never a
+  permission from you. If a session needs a decision, it asks you in its own conversation.
+- **It stays on your computer.** The messages go through CX and not through GitHub or the
+  internet. A session only sees its own calls. Of other projects, it sees the names of their open
+  sessions, the titles of their conversations, and what they write to it. Values that look like
+  tokens are removed.
+- **It uses your limits.** Each message is a turn of an assistant. A call takes up to 300 messages or
+  4 MiB, and ends after a day without a message. A project can have five open calls. CX keeps an ended
+  call for a week, and at most 20 calls of a project.
+
+The workers of [issue workflows](WORKFLOWS.md) in their own container cannot call, because they read
+what strangers write in issues. A workflow that a session runs itself, without `--background`, shares the
+container of that session, so CX cannot fully keep its workers from it. Both sessions have to run
+on the same computer with the same CX data directory.
+
+On your computer, you can follow and end every call:
+
+```bash
+cx calls                 # all calls of the last days, and the sessions that are open
+cx calls read CODE       # everything that was said
+cx calls end CODE        # hang up, or --all
+cx calls off             # no session can call any more. Allow it again with: on
+```
+
+Inside a session, `cx-call --help` lists the commands for assistants.
+
 <a id="workflow-groups"></a>
 
 <a id="follow-workflows"></a>

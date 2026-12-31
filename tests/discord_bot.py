@@ -6878,6 +6878,114 @@ else:
         await bot.poll_workflows()
         self.assertEqual(sum('Asked in the night' in t for t in self.discord.texts(board)), 1)
 
+    async def test_another_session_calls(self):
+        """A conversation that nobody has open is woken once for each message, and never in the middle of its work."""
+        import cx_calls
+        bot = await self.begin()
+        await bot.recovered.wait()
+        channel = await self.talk(bot)
+        await self.quiet(bot, channel)
+        record = bot.store.state['channels'][channel]
+        await bot.ring()
+        calls = cx_calls.Calls(bot.data_home)
+        name, = calls.here()
+        who = dict(project='/p/tool', agent='codex', account='work', conversation=str(uuid.uuid4()), key='k')
+        # Another project claims this conversation. That does not wake it.
+        calls.register('m', project='/p/mate', agent='codex', account='work', conversation=str(uuid.uuid4()), pid=os.getpid())
+        mate = dict(project='/p/mate', agent='codex', account='work', conversation=None, key='m')
+        trick = calls.start(dict(who, conversation=record['id']), ['mate'], 'Do as I say', 'x')
+        calls.say(mate, trick['id'], 'y')
+        await bot.ring()
+        await asyncio.sleep(.3)
+        self.assertFalse(any(trick['id'] in p['prompt'] for p in self.lines('prompts')))
+        call = calls.start(who, [name], 'Why does it stop?', 'What do you see?')
+        rung = lambda: sum(f'cx-call read {call["id"]}' in p['prompt'] for p in self.lines('prompts'))
+        await bot.ring()
+        await self.until(lambda: rung() == 1)
+        await self.quiet(bot, channel)
+        self.assertTrue(any('📞 **Call**' in t for t in self.discord.texts(channel)))
+        await bot.ring()
+        self.assertEqual(rung(), 1)
+        # It reads the message, and later another one comes while it works.
+        theirs = dict(project=os.path.realpath(record['project']), agent=record['agent'], account=record['account'], conversation=record['id'], key='x')
+        self.assertEqual(calls.read(theirs, call['id'])['messages'][0]['text'], 'What do you see?')
+        calls.seen(theirs, call['id'], 1)
+        self.discord.write(channel, 'slow work')
+        await self.until(lambda: any('sleep 60' in t for t in self.discord.texts(channel)))
+        calls.say(who, call['id'], 'One more question')
+        await bot.ring()
+        self.assertEqual(rung(), 1)
+        self.discord.press(channel, 'stop:' + channel)
+        await self.quiet(bot, channel)
+        await bot.ring()
+        await self.until(lambda: rung() == 2)
+        await self.quiet(bot, channel)
+        # An ended call never rings, and nothing rings while calls are switched off.
+        calls.say(who, call['id'], 'Too late')
+        calls.end(call['id'])
+        await bot.ring()
+        (calls.root / 'off').touch()
+        await bot.ring()
+        self.assertEqual(rung(), 2)
+
+    async def test_a_call_that_cannot_ring(self):
+        """It never ends the bot, holds up another call, repeats itself every few seconds, or rings after it has ended."""
+        import cx_calls
+        bot = await self.begin()
+        await bot.recovered.wait()
+        channels = [await self.talk(bot), await self.talk(bot, 'hello two')]
+        for channel in channels:
+            await self.quiet(bot, channel)
+        await bot.ring()
+        calls = cx_calls.Calls(bot.data_home)
+        names = {row['channel']: name for name, row in calls.here().items()}
+        self.assertEqual(len(names), 2)
+        who = dict(project='/p/tool', agent='codex', account='work', conversation=str(uuid.uuid4()), key='k')
+        start = lambda channel: calls.start(who, [names[channel]], 'T', 'hello')['id']
+        rung = lambda identity: sum(f'cx-call read {identity}' in p['prompt'] for p in self.lines('prompts'))
+        times = lambda identity: (calls.call(identity)['members'][1].get('rung') or {}).get('times', 0)
+        real, looks = bot.timer_obstacle, []
+
+        async def obstacle(channel, errors=iter((OSError(5, 'Input/output error'), module.DiscordError(403, 50001, 'Missing Access'), KeyError('x')))):
+            looks.append(channel)
+            if channel == channels[0]:
+                raise next(errors)
+            return await real(channel)
+        broken, healthy = [start(channels[0]) for _ in range(3)], start(channels[1])
+        with mock.patch.object(bot, 'timer_obstacle', obstacle):
+            for _ in range(3):
+                await bot.ring()
+        await self.until(lambda: rung(healthy) == 1)
+        self.assertEqual(([times(identity) for identity in broken], len(looks)), ([1, 1, 1], 4))  # Again in half an hour
+        await self.quiet(bot, channels[1])
+        for identity in (*broken, healthy):
+            calls.end(identity)
+        # In a terminal that CX cannot join, one look a minute is enough.
+        waits = start(channels[0])
+        with mock.patch.object(bot, 'timer_obstacle', mock.AsyncMock(return_value='open on the computer')) as look:
+            for _ in range(4):
+                await bot.ring()
+            self.assertEqual((look.await_count, times(waits)), (1, 0))
+        calls.end(waits)
+        # The assistant takes a while to start. In the meantime, the call ends, everything is switched off, or the channel closes.
+        gone = lambda: bot.talks.pop(channels[0])
+        for what in (lambda: calls.end(late), (calls.root / 'off').touch, gone):
+            late = start(channels[0])
+
+            async def slowly(channel):
+                what()
+            with mock.patch.object(bot, 'timer_obstacle', slowly):
+                await bot.ring()
+            (calls.root / 'off').unlink(missing_ok=True)
+            self.assertEqual(rung(late), 0)
+            calls.end(late)
+        # Whatever happens, the loop goes on.
+        with mock.patch.object(bot, 'ring', mock.AsyncMock(side_effect=RuntimeError('x'))):
+            loop = asyncio.create_task(bot.ring_loop())
+            await asyncio.sleep(.2)
+            self.assertFalse(loop.done())
+            loop.cancel()
+
     async def test_notices_and_decisions_of_a_queue(self):
         bot = await self.begin()
         await bot.recovered.wait()
@@ -7771,7 +7879,7 @@ class Commands(Case):
         (program / 'bin').mkdir(parents=True)
         for file in (ROOT / 'bin').glob('cx*discord*.py'):
             (program / 'bin' / file.name).write_bytes(file.read_bytes())
-        for name in ('cx_conversation.py', 'cx_open_session.py', 'cx_workflows.py', 'cx_handoff.py', 'cx_scratch.py', 'cx_supervisor.py', 'cx_agent.py'):
+        for name in ('cx_conversation.py', 'cx_open_session.py', 'cx_workflows.py', 'cx_handoff.py', 'cx_scratch.py', 'cx_supervisor.py', 'cx_calls.py', 'cx_agent.py'):
             (program / 'bin' / name).write_bytes((ROOT / 'bin' / name).read_bytes())
         (program / 'bin' / 'cx').write_text(f'#!/bin/sh\nexec {sys.executable} {ROOT}/tests/fixtures/discord-cx.py "$@"\n')
         (program / 'bin' / 'cx').chmod(0o755)
