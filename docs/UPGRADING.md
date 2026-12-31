@@ -7,6 +7,7 @@
 An upgrade replaces the program on your computer and rebuilds the Docker image.
 Your projects, accounts, conversations and environments stay where they are.
 
+<a id="upgrade-to-v280"></a>
 <a id="upgrade-to-v274"></a>
 <a id="upgrade-to-v273"></a>
 <a id="upgrade-to-v272"></a>
@@ -24,7 +25,7 @@ Your projects, accounts, conversations and environments stay where they are.
 <a id="upgrade-to-v230"></a>
 <a id="update-from-an-earlier-cx-checkout"></a>
 
-## 🚀 Upgrade to 2.8.0
+## 🚀 Upgrade to 2.9.0
 
 1. Exit every running CX session.
 2. [Back up your data](#keep-the-right-data) if you have not done so recently.
@@ -36,12 +37,12 @@ Your projects, accounts, conversations and environments stay where they are.
    ./install.sh
    ```
 
-   From a release, extract `cx-2.8.0-install.tar.gz` and run `./install.sh`
+   From a release, extract `cx-2.9.0-install.tar.gz` and run `./install.sh`
    inside it. If you installed with `--prefix`, use the same prefix again.
 4. Check the result and start a new session:
 
    ```bash
-   cx --version     # cx 2.8.0
+   cx --version     # cx 2.9.0
    cx --doctor
    ```
 
@@ -51,13 +52,21 @@ Your projects, accounts, conversations and environments stay where they are.
   `./install.sh --no-build`, run `cx --build` afterwards.
 - **Restart the Discord bot.** Run `cx discord stop`, then `cx discord start`. If you
   started it with `cx discord enable`, run that command again instead.
-- **Move your queues once.** A queue that works keeps the old behavior until you run
-  `cx workflows supervise QUEUE --restart`, best when no issue is in progress. If the queue runs
-  inside a session, close that session first. From this version on, queues move by themselves as
-  soon as the image of a new version is built. `update = false` in the
-  [policy](WORKFLOWS-REFERENCE.md#supervision) turns that off.
+- **Queues of 2.8.0 move by themselves** as soon as the image is built. The steps in progress end first, so
+  this can take up to an hour. `update = false` in the [policy](WORKFLOWS-REFERENCE.md#supervision) turns it off.
+- **Nothing changes in the limits of your queues.** They are the tier *Standard* now. For more, choose another
+  [tier](WORKFLOWS.md#limit-tiers), also while a queue works: `cx workflows supervise QUEUE --limits marathon`.
+- **Marathon can use a lot of your subscription.** Set a limit for one day with `--tokens-per-day`.
+- **The text of an issue can no longer raise its number of correction rounds,** only lower it. Raise it with
+  `--limits-for ISSUE=TIER`.
 - **Single workflows keep the version that they started with.** Let running ones
   finish before you upgrade, or [start them again](WORKFLOWS.md#start-over-after-an-upgrade).
+
+**If you come from 2.7.4,** these changes are new for you too:
+
+- **Move your queues once.** A queue that works keeps the old behavior until you run
+  `cx workflows supervise QUEUE --restart`, best when no issue is in progress. If the queue runs
+  inside a session, close that session first. From 2.8.0 on, queues move by themselves.
 - **CX can start checks again that never got a machine from GitHub.** That needs a token with
   *Actions: write*. Without it, CX waits and tells you.
 - **CX may ask you before the work starts,** if an issue has a goal that nobody can reach there, such as

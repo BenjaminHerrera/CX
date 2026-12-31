@@ -2,9 +2,11 @@
 
 # 📜 Changelog
 
-<a id="unreleased"></a>
+<a id="290"></a>
 
-## 🔄 Unreleased
+## 🔄 2.9.0 — 2026-12-31
+
+You decide with one word how far a queue goes by itself: *Standard*, *Extended* or *Marathon*.
 
 ### ✨ New
 
