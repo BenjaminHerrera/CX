@@ -40,6 +40,7 @@ const ISSUES = MARATHON ? {
   18: ['it demands something that no worker can deliver', {author:['needs-device', 'needs-device']}],
   20: ['its planner asks with the words that CX has for a limit', {author:'forges'}],
   14: ['its worker dies after the commit of a correction, and the coordinator finds that complete', {reviewer:['long-finding'], worker:[null, 'commits-and-dies'], coordinator:[null, 'approves']}],
+  21: ['the same, but its worker runs out of time', {reviewer:['long-finding'], worker:[null, 'commits-and-hangs'], coordinator:[null, 'approves']}],
 };
 const world = {
   deletesBranches:true,
@@ -225,14 +226,15 @@ try {
     console.log(passed + ' queue checks passed; GitHub without machines');
   } else {
 
-  // The owner gives two issues a new brief while they work: one in the middle of a step, and one whose step then ends in a question.
-  const briefs = {4:child => child.active?.phase === 'implement', 19:child => child.corrections === 1 && child.active?.phase === 'review'}, answers = {};
+  // The owner gives issues a new brief while they work: two in the middle of a step, one of which gives the next worker little time, and
+  // one whose step then ends in a question.
+  const briefs = {4:child => child.active?.phase === 'implement', 19:child => child.corrections === 1 && child.active?.phase === 'review', 21:child => child.active?.phase === 'implement'}, answers = {};
   const revise = setInterval(() => {
     for (const [number, now] of Object.entries(briefs)) if (!answers[number]) try {
       batch ||= fs.readdirSync(store + '/batches')[0];
       const {id, brief, preset, ...rest} = child(Number(number));
       if (preset?.posted && now({...rest, preset})) answers[number] = cx(['revise', id, '--brief-stdin', '--authorize', '--between-steps'],
-        JSON.stringify({...brief, decisions:[...brief.decisions, 'New brief for ' + number]}));
+        JSON.stringify({...brief, decisions:[...brief.decisions, 'New brief for ' + number], ...(number === '21' && {limits:{...brief.limits, actionSeconds:61, reviewSeconds:1800}})}));
     } catch { /* It has not started yet. */ }
   }, 60);
 
@@ -248,7 +250,7 @@ try {
   batch = fs.readdirSync(store + '/batches')[0];
 
   check('a queue finishes every issue that needs no person, whatever happens to it', () => assert.deepEqual(states(),
-    {1:'merged', 2:'merged', 3:'merged', 4:'merged', 5:'merged', 6:'merged', 7:'blocked', 8:'skipped', 9:'merged', 10:'blocked', 11:'needs-recovery', 12:'blocked', 13:'merged', 14:'needs-recovery', 15:'merged', 16:'blocked', 17:'blocked', 18:'blocked', 19:'merged', 20:'blocked'}, why()));
+    {1:'merged', 2:'merged', 3:'merged', 4:'merged', 5:'merged', 6:'merged', 7:'blocked', 8:'skipped', 9:'merged', 10:'blocked', 11:'needs-recovery', 12:'blocked', 13:'merged', 14:'needs-recovery', 15:'merged', 16:'blocked', 17:'blocked', 18:'blocked', 19:'merged', 20:'blocked', 21:'needs-recovery'}, why()));
   let {log, issues, pulls} = await ask({});
   check('nothing is written twice, also after lost answers', () => {
     assert.deepEqual(log.filter(row => /twice|unknown|mistake/.test(row.kind)), []);
@@ -324,9 +326,14 @@ try {
     assert.ok([...plan().keys()].some(number => plan().get(number).workflowId && events(number).some(row => row.kind === 'github-write-absent')));
   });
 
+  check('a worker that runs out of time leaves its commits to the recovery', () => {
+    assert.match(child(21).error, /^Action runtime limit reached \(61 s\)/);
+    assert.notEqual(git('-C', child(21).worktree, 'rev-parse', 'HEAD'), child(21).github.snapshot.head);
+  });
+
   // What the supervisor and the owner do afterwards
   const control = (number, input, ...args) => cx(['batch-control', batch, 'stopped', args[0], plan().get(number).workflowId, ...args.slice(1)], input);
-  for (const number of [11, 14]) {
+  for (const number of [11, 14, 21]) {
     const recovered = control(number, undefined, 'recover', '--reconciled', '--continue');
     assert.equal(recovered.status, 0, recovered.stderr);
   }
@@ -346,9 +353,9 @@ try {
   check('an answer and a recovery finish the rest, each once', () => {
     assert.deepEqual(states(), {...Object.fromEntries(Object.keys(ISSUES).map(number => [number, 'merged'])), 10:'blocked', 17:'blocked', 20:'blocked'}, why());
     assert.deepEqual(log.filter(row => /twice|unknown|mistake/.test(row.kind)), []);
-    assert.equal(log.filter(row => row.kind === 'merged').length, 17);
+    assert.equal(log.filter(row => row.kind === 'merged').length, 18);
     assert.ok(events(7).some(row => row.kind === 'commits-taken-over'));
-    assert.ok(events(14).some(row => row.kind === 'commits-taken-over') && child(14).corrections === 1);
+    for (const number of [14, 21]) assert.ok(events(number).some(row => row.kind === 'commits-taken-over') && child(number).corrections === 1 && !child(number).questions, 'Issue ' + number);
     assert.match(execFileSync(realGit, ['--git-dir', github + '/repo.git', 'show', 'main:items/7.txt'], {encoding:'utf8'}), /Written by the owner/);
     assert.deepEqual(issues.filter(row => row.state === 'open').map(row => row.number), [10, 17, 20]);
   });

@@ -57,7 +57,8 @@ const ROLES = [['preflight', 'CX execution preflight'], ['reviewer', 'Fresh revi
     fs.appendFileSync(file, ('A line of #' + issue + '\n').repeat(12));
     if (does === 'tiny') fs.writeFileSync(file, 'One line\n');
     if (does === 'owner-merges') await world({owner:'merges', issue});
-    if (does === 'commits-and-dies') { git('add', '-A'); git('commit', '-qm', 'Add it'); }
+    if (does === 'commits-and-dies' || does === 'commits-and-hangs') { git('add', '-A'); git('commit', '-qm', 'Add it'); }
+    if (does === 'commits-and-hangs') return setTimeout(() => {}, 600000);
     if (does === 'dies' || does === 'commits-and-dies') { process.exitCode = 1; return; }
     if (does === 'closes') { git('add', '-A'); git('commit', '-qm', 'Fix #' + issue + ': add it, and fixes #1 as well'); }
     return say('Added the item.');
