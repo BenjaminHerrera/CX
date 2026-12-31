@@ -401,6 +401,7 @@ function abandoned(f,window){
  await check('an interrupted writer commit and index.lock are retained and block dispatch',async()=>{
   const f=await recoverable(),ids=await children(f);fs.writeFileSync(f.state.worktree+'/first.txt','writer commit');f.commit();
   const lock=path.resolve(f.state.worktree,f.git(['rev-parse','--git-path','index.lock']));fs.writeFileSync(lock,'');f.interrupt();
+  // This checkout is no worktree that CX made, so a person could be at work there. In its own ones, CX removes the lock.
   await assert.rejects(f.recover(),/unresolved/);await f.recover('--abandon-native');const event=abandoned(f,'child-started');
   assert.deepEqual(event.git.locks,['index.lock']);assert.equal(event.git.commits,1);assert(fs.existsSync(lock));assert.notEqual(f.git(['rev-parse','HEAD']),f.config.head);
   assert.deepEqual(f.saved().gitLocks,['index.lock']);assert(ids.length===2);

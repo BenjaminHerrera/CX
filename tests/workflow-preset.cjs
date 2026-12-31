@@ -891,9 +891,13 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
         saved.plan[2].outcome = 'running';
         const lock = path.join(store, first.workflowId, 'consumer.lock');
         fs.writeFileSync(lock, 'busy');
+        const held = fs.openSync(path.join(store, first.workflowId, 'consumer.flock'), 'a+', 0o600);  // As a command holds it that still runs
+        assert.equal(require('node:child_process').spawnSync('flock', ['-n','3'], {stdio:['ignore','ignore','ignore',held]}).status, 0);
         fs.writeFileSync(file, JSON.stringify(saved));
         const blocked = JSON.parse(launch('--resume', result.id).stdout);
         assert.equal(blocked.status, 'needs-recovery');
+        assert.match(blocked.plan[0].error, /another process still works on it/);
+        fs.closeSync(held);
         assert.equal(blocked.plan[1].outcome, 'pending');
         fs.unlinkSync(lock);
         const resumed = launch('--resume', result.id);

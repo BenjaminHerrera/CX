@@ -713,10 +713,10 @@ function environState(pid, ...markers) {
     Atomics.wait(environPause,0,0,5);
   }
 }
-// Locks a killed native writer can leave behind. Recovery never deletes them,
-// because only the owner knows whether the Git operation that made them finished.
-// Recovery and status only report them; the dispatch gate is strict and also
-// refuses when the repository cannot be inspected.
+// Locks a killed native writer can leave behind. A recovery removes those of the
+// workflow itself, see removeOwnGitLocks. Shared ones stay, because another Git
+// process can hold them. The dispatch gate is strict and also refuses when the
+// repository cannot be inspected.
 function gitLocks(worktree, strict=false) {
   const unknown=()=>{if(strict)throw Error('Git locks cannot be inspected; the owner must reconcile the worktree before dispatch');return [];};
   if(!worktree||!fs.existsSync(worktree))return unknown();
@@ -725,6 +725,22 @@ function gitLocks(worktree, strict=false) {
   const located=spawnSync('git',['-C',worktree,'rev-parse',...names.flatMap(name=>['--git-path',name])],{encoding:'utf8'}),paths=located.stdout?.split('\n').filter(Boolean)||[];
   if(located.status!==0||paths.length!==names.length)return unknown();
   return names.filter((name,index)=>fs.existsSync(path.resolve(worktree,paths[index])));
+}
+// Git writes into the lock and puts it in place of the real file at the very end, so the real one is complete. Here, no process of the
+// workflow is alive any more. Only locks that belong to its own worktree or to the branch that CX made for it, never a shared one.
+function removeOwnGitLocks(state) {
+  const inside=path.join(location(state.id),'worktree');
+  if(state.worktree!==inside||!gitLocks(inside).length)return;
+  const ask=(...args)=>{const found=spawnSync('git',['-C',inside,...args],{encoding:'utf8'});return found.status===0?found.stdout.trim():'';};
+  const own=path.resolve(inside,ask('rev-parse','--git-dir')||'/'),shared=path.resolve(inside,ask('rev-parse','--git-common-dir')||'/'),branch=ask('symbolic-ref','-q','HEAD');
+  if(path.dirname(own)!==path.join(shared,'worktrees'))return;  // Not a linked worktree
+  const files=['index.lock','HEAD.lock'].map(name=>path.join(own,name));
+  if(/^refs\/heads\/cx-workflow\/[^\s]+$/.test(branch)&&!branch.includes('..'))files.push(path.join(shared,branch+'.lock'));
+  const removed=files.filter(file=>{
+    if(!fs.lstatSync(file,{throwIfNoEntry:false})?.isFile())return false;
+    fs.unlinkSync(file);return true;
+  });
+  if(removed.length)journal(state,'git-locks-removed',{locks:removed.map(file=>path.relative(file.startsWith(own+path.sep)?own:shared,file))});
 }
 function assertNoGitLocks(state) {
   const locks=gitLocks(state.worktree,true);state.gitLocks=locks;if(locks.length)throw Error('Git lock present ('+locks.join(', ')+'); the owner must resolve it before any new dispatch or commit');
@@ -849,6 +865,22 @@ function localConsumer(lock,state) {
   }
   return false;
 }
+// Every consumer holds the lifetime lock as long as it lives, and a run names itself in the state. If nobody does, the marker is what a
+// killed command has left, for example an answer that arrived while the container of its queue ended. The caller holds the lifetime lock.
+function dropDeadMarker(id, state) {
+  const lock=path.join(location(id),'consumer.lock');
+  if(state.consumer||state.consumerIdentity||state.watcher||!fs.lstatSync(lock,{throwIfNoEntry:false})?.isFile())return false;
+  fs.unlinkSync(lock);
+  journal(state,'lock-left-behind',{file:'consumer.lock'});
+  return true;
+}
+// Whether somebody still works on the issue or changes it.
+function markerHeld(id) {
+  if(!fs.existsSync(path.join(location(id),'consumer.lock')))return false;
+  const fd=lifetime(id);
+  if(fd===null)return true;
+  try {return !dropDeadMarker(id,read(id));} finally {fs.closeSync(fd);}
+}
 function claimConsumer(id, mode='writer') {
   const lock=path.join(location(id),'consumer.lock');
   const replaceMarker=pid=>{
@@ -873,7 +905,7 @@ function claimConsumer(id, mode='writer') {
       } else if(mode!=='writer' && fs.existsSync(lock)){
         if(localConsumer(lock,state))throw busyConsumer(state);
         fs.unlinkSync(lock);
-      }
+      } else dropDeadMarker(id,state);
     }
     if(previous)replaceMarker(process.pid);
     else fs.writeFileSync(lock,String(process.pid),{flag:'wx',mode:0o600});
@@ -3802,8 +3834,7 @@ function refreshBatch(batch, resume = false, scheduling = false) {
     if (row.outcome==='merged' && !closure && !(child.github?.merge?.commit && ['ready','waiting','interrupted','paused'].includes(child.status))) continue;
     const runnable = closure || child.status === 'interrupted' || batchPause(child) || ['ready','waiting'].includes(child.status);
     // An answer or a recovery still holds the issue while its lock exists. Each one counts once.
-    const answered = scheduling && child.batchContinue && row.answered !== child.batchContinue &&
-      !fs.existsSync(path.join(location(child.id),'consumer.lock'));
+    const answered = scheduling && child.batchContinue && row.answered !== child.batchContinue && !markerHeld(child.id);
     // The supervisor does not lift a time limit that the owner has set. The usual one does not count in its queues.
     const limited = resume === 'supervised' && child.runLimitPause && child.brief.limits?.runSeconds !== undefined && !child.batchRevisionPending;
     if (runnable && !limited && (resume || answered)) {
@@ -3959,12 +3990,14 @@ async function dispatchChild(batch, row, saveBatch, stopping, requestMerge, outa
       (state.status === 'waiting' && foreignConsumer(state));
     const stale = resumable && state.consumerIdentity?.flock &&
       !liveConsumer(path.join(location(state.id),'consumer.lock'),state);
-    if (state.status === 'running' || (!stale && (state.consumerIdentity || state.consumer || state.watcher ||
-        fs.existsSync(path.join(location(state.id),'consumer.lock')))) || state.active ||
-        (intent && !polling) ||
-        ['recovery.lock','control.json','host-restart.json']
-          .some(name => fs.existsSync(path.join(location(state.id), name)))) {
+    const left = ['recovery.lock','control.json','host-restart.json'].find(name => fs.existsSync(path.join(location(state.id), name)));
+    // The queue ends here. Without the reason, nobody could tell why.
+    const held = state.active ? 'its last step was interrupted' : intent && !polling ? 'nobody knows yet whether a write to GitHub arrived (' + intent.kind + ')' :
+      state.status === 'running' || !stale && (state.consumerIdentity || state.consumer || state.watcher || markerHeld(state.id)) ? 'another process still works on it, or was killed there' :
+      left ? 'a command was interrupted and left ' + left : null;
+    if (held) {
       row.outcome = 'needs-recovery';
+      row.error = 'CX cannot go on with this issue: ' + held;
     } else {
       const closure = !!closureReview(state);
       if (closure || ['ready', 'waiting', 'interrupted'].includes(state.status) || batchPause(state)) {
@@ -5383,7 +5416,7 @@ async function main(args, dispatch, stoppedBatch) {
         reapedGeneration(state,state.active.group,restarted);
       // --abandon-native is the owner's explicit exit for a consumed native worker
       // whose outcome cannot be established. It never replays or refunds a
-      // correction and never touches GitHub intents, Git locks, commits or files.
+      // correction and never touches GitHub intents, commits or files.
       let abandonment=null;
       if(abandonNative){
         const native=nativeSpawn.abandonable(state);
@@ -5400,6 +5433,7 @@ async function main(args, dispatch, stoppedBatch) {
         if(!journaled)journal(state,'native-abandoned',abandonment);
         state.nativeAbandonment={action:abandonment.action,window:abandonment.window,platform:abandonment.platform,batch:abandonment.batch,at:abandonment.at};
       }
+      removeOwnGitLocks(state);
       state.gitLocks=gitLocks(state.worktree);
       // Only a committed, unlaunched action can reuse the coordinator's existing verdict.
       let reverifyError=null;if(!abandonment)try{await reverifyCompletion(state);}catch(error){reverifyError=error;}

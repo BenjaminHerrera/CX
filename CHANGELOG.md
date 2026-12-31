@@ -2,6 +2,18 @@
 
 # 📜 Changelog
 
+<a id="unreleased"></a>
+
+## 🔄 Unreleased
+
+### 🐛 Fixed
+
+- **A queue stood still after an answer that arrived in the second in which it ended.** The answer was saved, but a lock stayed
+  behind. The queue then ended after each start, and nothing named the reason. It now removes such a lock if nobody holds it
+  any more, and says why if it cannot go on with an issue. ([#176](https://github.com/BenjaminHerrera/CX/issues/176))
+- **A crash in the middle of a Git command no longer needs you.** A recovery removes the Git locks of the worktree and the branch
+  of this issue. Shared locks still stop it. ([#175](https://github.com/BenjaminHerrera/CX/issues/175))
+
 <a id="290"></a>
 
 ## 🔄 2.9.0 — 2026-12-31

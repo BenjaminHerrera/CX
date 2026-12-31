@@ -11,6 +11,8 @@ for(const name of ['CX_WORKFLOW_CLEANUP','CX_AGENT','CX_ACCOUNT','CX_AUTH_MODE',
 const workflow=require('../container/cx-workflow');
 const temp=fs.mkdtempSync(path.join(process.env.CX_TEST_TMP || os.tmpdir(),'cx-workflow-test-'));
 const storage=path.join(temp,'state');fs.mkdirSync(storage,{mode:0o700});
+// A command that works on a workflow holds this lock as long as it lives.
+function alive(id){const fd=fs.openSync(path.join(storage,id,'consumer.flock'),'a+',0o600);assert.equal(spawnSync('flock',['-n','3'],{stdio:['ignore','ignore','ignore',fd]}).status,0);return()=>fs.closeSync(fd);}
 process.env.CX_WORKFLOW_HOME=storage;
 const repo=path.join(temp,'project');fs.mkdirSync(repo);
 function git(args){const r=spawnSync('git',['-C',repo,...args],{encoding:'utf8'});assert.equal(r.status,0,r.stderr);return r.stdout.trim();}
@@ -779,9 +781,15 @@ await test('an answered issue returns to its running batch with those that waite
  assert.equal(workflow.refreshBatch(batch),false);  // Nobody would run it.
  const lock=path.join(storage,asked.id,'consumer.lock');
  fs.writeFileSync(lock,'1');
+ const release=alive(asked.id);
  assert.equal(workflow.refreshBatch(batch,false,true),false);  // The answer is still being written.
- fs.unlinkSync(lock);
+ assert(fs.existsSync(lock));
+ release();  // The command was killed after it had saved the answer (#176).
+ put(asked,{consumer:1});
+ assert.equal(workflow.refreshBatch(batch,false,true),false);  // The state names somebody. Only a recovery may decide that.
+ put(asked,{consumer:null});
  assert.equal(workflow.refreshBatch(batch,false,true),true);
+ assert(!fs.existsSync(lock));
  assert.deepEqual(batch.plan.map(row=>row.outcome),['pending','pending','failed']);
  assert(!batch.plan[1].unmerged&&!batch.plan[1].finished);
  // An answered issue that cannot start is not started again every second.
@@ -2212,7 +2220,7 @@ await test('managed narrative preview binds revision, digest, service and every 
   for(const changed of [{unknown:{kept:['changed']}},{checks:[{name:'node',argv:['false']}]},{actions:['implement']},{sandbox:'workspace-write'},{watch:['local','printf unsafe']},{model:'different'}])reject({...apply,candidate:JSON.stringify({...brief,objective:'Changed owner goal',...changed})});
   reject({...apply,candidate:JSON.stringify({...brief,objective:'Hidden\u202echange'})});
   const nativeHome=process.env.CODEX_HOME;process.env.CODEX_HOME=path.join(temp,'different-profile');try{reject(apply);}finally{if(nativeHome===undefined)delete process.env.CODEX_HOME;else process.env.CODEX_HOME=nativeHome;}
-  fs.writeFileSync(path.join(dir,'consumer.lock'),String(process.pid));assert.throws(()=>workflow.revisionUI(state.id,'apply',apply),/EEXIST/);fs.unlinkSync(path.join(dir,'consumer.lock'));
+  fs.writeFileSync(path.join(dir,'consumer.lock'),String(process.pid));const release=alive(state.id);assert.throws(()=>workflow.revisionUI(state.id,'apply',apply),/still alive/);release();fs.unlinkSync(path.join(dir,'consumer.lock'));
   const result=workflow.revisionUI(state.id,'apply',apply),updated=JSON.parse(fs.readFileSync(file));assert.equal(result.revision,2);assert.equal(updated.status,'paused');assert.equal(updated.coordinator,state.coordinator);assert.equal(updated.corrections,2);assert.deepEqual(updated.pending,state.pending);assert.deepEqual(updated.seen,state.seen);assert.deepEqual(updated.parent,state.parent);assert.deepEqual(updated.brief.unknown,brief.unknown);assert.equal(updated.accepted,null);assert.equal(updated.github.review,null);assert.deepEqual(updated.checks,[]);assert.equal(updated.next,'review');assert.equal(JSON.parse(fs.readFileSync(path.join(dir,'revisions','1.json'))).brief.objective,brief.objective);
   const saved=fs.readFileSync(file,'utf8');assert.throws(()=>workflow.revisionUI(state.id,'apply',apply),/stale/);assert.equal(fs.readFileSync(file,'utf8'),saved);
  }finally{for(const key of keys)if(before[key]===undefined)delete process.env[key];else process.env[key]=before[key];}
