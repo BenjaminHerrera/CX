@@ -116,11 +116,11 @@ def read_policy(path=None, questions='owner'):
             value = tomllib.loads(data.decode())
         except ValueError as error:
             raise Problem(f'The policy is no valid TOML: {error}') from None
-    unknown = set(value) - {'answers', 'questions', 'guidance', 'conversation', 'recover', 'abandon', 'resume', 'clean', 'remind'}
+    unknown = set(value) - {'answers', 'questions', 'guidance', 'conversation', 'recover', 'abandon', 'resume', 'clean', 'remind', 'update'}
     if unknown:
         raise Problem('Unknown policy setting: ' + ', '.join(sorted(unknown)))
-    policy = dict(questions='owner', conversation=None, recover=True, resume=True, clean=True, remind=True, answers=[])
-    for key in ('recover', 'resume', 'clean', 'remind'):
+    policy = dict(questions='owner', conversation=None, recover=True, resume=True, clean=True, remind=True, update=True, answers=[])
+    for key in ('recover', 'resume', 'clean', 'remind', 'update'):
         if not isinstance(value.get(key, True), bool):
             raise Problem(f'Policy setting {key} must be true or false')
         policy[key] = value.get(key, True)
@@ -339,7 +339,7 @@ class Queue:
             record.update(known=dict(places=batch.get('places'), max=batch.get('max')))
             if batch.get('stopped'):
                 self.take_back(batch)
-            record.update(batch=batch['saved'], alive=batch['alive'], board=batch.get('board'), refused=batch.get('refused') or {})
+            record.update(engine=batch.get('engine'), moving=bool(batch.get('moving')), batch=batch['saved'], alive=batch['alive'], board=batch.get('board'), refused=batch.get('refused') or {})
             for name in ('cli', 'account'):
                 record[name] = record.get(name) or batch.get(name)
             for item in batch['issues']:
@@ -457,6 +457,7 @@ class Queue:
                 self.handle(item, now)
             except (Problem, OSError, ValueError) as error:
                 self.store.event(self.record, 'error', issue=item['issue'], error=words(error))
+        self.handle_update()
         self.handle_batch(items, now)
         self.handle_outage(now)
         self.handle_machines(items, now)
@@ -1170,6 +1171,24 @@ class Queue:
             entry.update(turn='continued' if turn else 'asked', turned=self.now())
             self.store.event(self.record, 'turn', issue=item['issue'], workflow=item['id'], operation=operation)
 
+    def handle_update(self):
+        """Another version of CX is installed. The batch ends as soon as each issue has ended its step, and `handle_batch` starts it
+        again with the new one. Once for each version, whatever comes of it."""
+        record, installed = self.record, engine()
+        if record['kind'] != 'batch' or not record.get('alive') or record.get('moving') or not record['policy'].get('update', True) or not record['policy']['resume']:
+            return
+        # A batch from before CX 2.8 has no version, and does not know the request.
+        if not record.get('engine') or not installed or installed in (record['engine'], record.get('movedTo')):
+            return
+        record['movedTo'] = installed
+        try:
+            request(self.cx, record, dict(move=True))
+        except (Problem, OSError, ValueError) as error:
+            record.pop('movedTo')
+            self.store.event(record, 'error', error='The queue could not be asked to move to the new version: ' + words(error))
+            return
+        self.store.event(record, 'moves', before=record['engine'], after=installed)
+
     def handle_outage(self, now):
         """The batch waits for GitHub and goes on by itself. The owner only hears about it if it takes long."""
         outage = self.record.get('outage')
@@ -1335,6 +1354,14 @@ def build():
     """Changes when an update replaces the program."""
     here = Path(__file__).resolve().parent
     return digest(*(hashlib.sha256((here / name).read_bytes()).hexdigest() for name in ('cx_supervisor.py', 'cx_workflows.py')))
+
+
+def engine():
+    """The installed version of what runs in the container of a batch. The batch saves what it has. See engineVersion() in container/cx-workflow."""
+    here = Path(__file__).resolve().parents[1] / 'container'
+    with contextlib.suppress(OSError):
+        parts = [hashlib.sha256((here / name).read_bytes()).hexdigest() for name in ('cx-workflow', 'cx-workflow-issue.cjs', 'cx-workflow-github.cjs')]
+        return hashlib.sha256(''.join(parts).encode()).hexdigest()[:16]
 
 
 def runner(cx, settings=None, **extra):

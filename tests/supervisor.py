@@ -1665,6 +1665,47 @@ class Decisions(Case):
         self.assertIn('It is about something that no assistant can deliver or decide.', self.texts('physical phone')[0])
         self.assertEqual((self.question()['answeredBy'], self.question()['decisionsLeft']), ('owner', 5))
 
+    def test_a_queue_moves_to_the_installed_version(self):
+        world, asked = self.begin(1, 2), []
+        world.pending(2)
+        world.work(1)
+        take = lambda run, record, value: asked.append(value)
+        with mock.patch.object(supervisor, 'request', take), mock.patch.object(supervisor, 'engine', lambda: self.installed):
+            self.installed = 'new'
+            self.look(1, 3)
+            self.assertEqual(asked, [])  # It runs with a version that does not know this.
+            world.batch['engine'] = 'new'
+            world.live(True)
+            self.look(1, 3)
+            self.assertEqual(asked, [])
+            self.installed = 'newer'
+            self.look(1, 3)
+            self.assertEqual(asked, [dict(move=True)])  # Once, although it ends its step first.
+            world.batch.update(moving=True)
+            world.live(True)
+            self.look(1, 30)
+            self.assertEqual((asked, world.log, world.told), ([dict(move=True)], [], []))
+            # The batch has ended between two steps. It starts again at once, and nobody is bothered.
+            world.batch.update(moving=False)
+            world.set(1, 'interrupted', 'interrupted', idleStop=dict(id='x'))
+            world.live(False, 'running')
+            self.look(1, 2)
+            self.assertEqual(([row[0] for row in world.log], world.told), (['issues'], []))
+            # It does not try again for ever if the container has another version all the same.
+            world.live(True)
+            world.work(1)
+            self.look(1, 5)
+            self.assertEqual(len(asked), 1)
+            self.installed = 'newest'
+            self.record['policy']['update'] = False
+            self.look(1, 3)
+            self.assertEqual(len(asked), 1)
+            self.record['policy']['update'] = True
+            self.look()
+            self.assertEqual(len(asked), 2)
+        self.assertEqual([(row['before'], row['after']) for row in self.events('moves')], [('new', 'newer'), ('new', 'newest')])
+        self.assertRegex(supervisor.engine(), r'^[a-f0-9]{16}$')
+
     def test_github_gives_no_machine(self):
         world = self.begin(1, 2)
         world.pending(2)

@@ -941,6 +941,7 @@ commands as you do and holds no credentials.
 | `resume` | Start a batch again that ended without finishing, and give a single workflow another run after the usual 12 hours | `true` |
 | `clean` | Stop [leftover processes](#leftover-processes) before the work goes on | `true` |
 | `remind` | Repeat notices that are still open | `true` |
+| `update` | Move the queue to a new version of CX as soon as one is installed. Each issue ends its step first, and nothing is lost | `true` |
 
 With `questions = "assistant"`, a new conversation gets the question. Its
 container has the project and the work read-only, no GitHub token and no connection to your

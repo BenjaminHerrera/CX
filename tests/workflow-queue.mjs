@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import {execFileSync, spawn, spawnSync} from 'node:child_process';
+import {randomUUID} from 'node:crypto';
 
 const here = import.meta.dirname, fixtures = path.join(here, 'fixtures/queue'), runtime = path.join(here, '../container/cx-workflow');
 const MACHINES = process.argv[2] === 'machines';
@@ -106,11 +107,29 @@ try {
   await new Promise(resolve => server.stdout.once('data', resolve));
 
   if (MACHINES) {
+    // While the first issue waits and another one is in the middle of a step, a new version of CX is installed.
+    const move = setInterval(() => {
+      try {
+        batch ||= fs.readdirSync(store + '/batches')[0];
+        const running = Object.keys(ISSUES).map(Number).filter(number => plan().get(number).workflowId && child(number).active?.phase === 'implement');
+        if (child(1).status !== 'waiting' || !child(1).github.snapshot?.checks?.unstarted || !running.length) return;
+        fs.writeFileSync(path.join(store, 'batches', batch, 'add-' + randomUUID() + '.json'), JSON.stringify({move:true}));
+        clearInterval(move);
+      } catch { /* It has not started yet. */ }
+    }, 30);
     await work(...Object.keys(ISSUES), '--parallel', '--max', '1', '--owner', '{"dispatch":"independent","maxRounds":1}');
-    batch = fs.readdirSync(store + '/batches')[0];
+    clearInterval(move);
+    const between = read(path.join(store, 'batches', batch, 'state.json'));
+    check('a queue ends between two steps when it moves to another version', () => {
+      assert.equal(between.moving, true);
+      assert.match(between.engine, /^[a-f0-9]{16}$/);
+      assert.ok(!Object.keys(ISSUES).some(number => plan().get(Number(number)).outcome === 'needs-recovery'), why());
+      assert.ok(child(1).idleStop);
+    });
+    await work('--resume', batch);
     const {log, issues} = await ask({}), one = child(1), order = log.filter(row => row.kind === 'merged').map(row => row.issue);
     check('a queue goes on while one issue has no machine, and finishes that one as well', () => assert.deepEqual(states(), Object.fromEntries(Object.keys(ISSUES).map(number => [number, 'merged'])), why()));
-    check('the issue gives its place away, although only one may work', () => assert.ok(order.indexOf(1) >= 4 && order.at(-1) === 6, order.join()));
+    check('the issue gives its place away, although only one may work', () => assert.ok(order.indexOf(1) >= 2 && order.indexOf(6) > order.indexOf(1), order.join()));
     check('it costs no correction, and no review for each merge of the others', () => {
       assert.deepEqual([one.corrections, one.question], [0, undefined]);
       assert.ok(issues.find(row => row.number === 1).turns.reviewer <= 2, JSON.stringify(issues[0]));

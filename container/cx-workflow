@@ -3124,6 +3124,8 @@ async function runOnce(id, requestMerge, resumeClosure) {
         state.status = 'paused';
         break;
       }
+      // The queue moves to another version of CX. Between two steps, this is an ordinary stop, and nothing is lost.
+      if (requestMerge?.moving?.() && !state.active && !state.github?.intent && ['ready','waiting'].includes(state.status)) { interrupt('SIGTERM'); break; }
       if (takeChecks(state) || takeBrief(state)) continue;
       if (pauseIfExpired()) break;
       // The merge is done, and a request after it has failed. There is no branch to review any more, only the end is left.
@@ -3459,6 +3461,12 @@ async function withMergeLease(repository, id, merge, batch) {
   }
 }
 
+// What runs here, as the supervisor computes it from the installed files. See engine() in bin/cx_supervisor.py.
+function engineVersion() {
+  const hash = createHash('sha256');
+  for (const name of ['cx-workflow','cx-workflow-issue.cjs','cx-workflow-github.cjs']) hash.update(createHash('sha256').update(fs.readFileSync(path.join(__dirname,name))).digest('hex'));
+  return hash.digest('hex').slice(0,16);
+}
 function mergeScheduler(batch, stopping) {
   const request = async (state, merge, signal) => {
     const row = batch.plan.find(item => item.workflowId === state.id);
@@ -3492,6 +3500,7 @@ function mergeScheduler(batch, stopping) {
     return false;
   };
   request.batchId = batch.id;
+  request.moving = () => !!batch.moving;
   request.updateBatch = () => persistBatch(batch);
   request.parallel = !!batch.parallel;
   request.generation = 0;
@@ -4079,6 +4088,8 @@ function batchSource(batch, dir, {backend, saveBatch, note, wake, outage, stoppi
       if (Number.isSafeInteger(request?.max) && request.max >= 1 && request.max <= 20 && batch.parallel) { batch.max = request.max; room = true; }
       if (Number.isSafeInteger(request?.places) && request.places >= 0) { batch.places = request.places; room = true; }
       if (request?.places === null) { delete batch.places; room = true; }
+      // Another version of CX is installed. Each issue ends its step, then the batch ends, and the supervisor starts it again.
+      if (request?.move === true) { batch.moving = true; note('moves', {}); }
       if (batch.board && Array.isArray(request?.without)) {
         batch.board.without = request.without.filter(Number.isSafeInteger).slice(0,500);
         next = 0;  // Cards that another queue has given up can join now.
@@ -4396,6 +4407,8 @@ async function issueBatch(args, restart) {
       }
     }
     batch.service = process.env.CX_BATCH_SERVICE;
+    batch.engine = engineVersion();
+    delete batch.moving;
     if (supervised) { batch.supervised = true; delete batch.stopped; }
     else if (args[0] === '--resume' && !answeredOnly && !restart && batch.supervised) {
       // Nobody looks after it any more. What waits for others outside stays, and the batch can end.
@@ -4504,7 +4517,7 @@ async function issueBatch(args, restart) {
     }
     let wake = () => {};
     let stopping = false;
-    const cancelled = () => stopping || fs.existsSync(cancellation);
+    const cancelled = () => stopping || !!batch.moving || fs.existsSync(cancellation);
     const note = (kind, data) => fs.appendFileSync(path.join(dir,'events.jsonl'),
       JSON.stringify({at:new Date().toISOString(), kind, ...data})+'\n', {mode:0o600});
     const outage = githubOutage(batch, {backend, saveBatch, note, wake:() => wake()});
