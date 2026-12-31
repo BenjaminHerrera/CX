@@ -27,6 +27,10 @@
 
 ### 🐛 Fixed
 
+- **CX no longer asks you what you have already written.** Before a question comes to you that only you can answer, an assistant
+  looks whether the guidance of the queue or a rule for this issue settles it. The workers then get your own words. And the
+  planner no longer asks who reviews, reads the history or uses a local test environment, because CX does that itself.
+  ([#174](https://github.com/BenjaminHerrera/CX/issues/174))
 - An issue whose checks or limits you changed after its queue had ended did not go on right away.
 
 <a id="280"></a>

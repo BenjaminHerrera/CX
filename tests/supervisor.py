@@ -1948,6 +1948,52 @@ class Decisions(Case):
         self.assertIn('It is about something that no assistant can deliver or decide.', self.texts('physical phone')[0])
         self.assertEqual((self.question()['answeredBy'], self.question()['decisionsLeft']), ('owner', 5))
 
+    def test_what_the_owner_has_already_written(self):
+        """The real case (#174): the rule of an issue and the guidance answered the question, and it still went to the owner."""
+        rule, lab, wish = 'Verify the three merges in the read-only checkout.', 'Use the existing lab alone and clean it up. An independent CX review and the checks are enough.', 'Work without questions.'
+        needs = lambda text: dict(number=1, text=text, onlyOwner=True)
+        world, asked = self.decided(1, 2)
+        self.record['policy'].update(answers=[dict(issues=[2], answer='Not for this one'), dict(issues=[1], answer=rule), dict(match='never', answer='No')], guidance=f'{wish}\n\n{lab}')
+        replies = []
+
+        def decide(values):
+            asked.append(values['text'])
+            return dict(ok=True, state='answered', text='I looked.\n' + replies.pop(0).replace('CODE', re.search(r'"WRITTEN ([0-9a-f]{6}): "', values['text'])[1]))
+        world.decision = decide
+        ask = lambda number, text, **more: world.set(number, 'blocked', 'blocked', questions=len(asked) + 1, question=dict(needs(text), number=len(asked) + 1, **more))
+        replies.append('WRITTEN CODE: 1, 3')
+        ask(1, 'Who provides the history, coordinates the lab and reviews the revision?')
+        self.look(1, 2)
+        # The workers get the words of the owner and none of the assistant.
+        self.assertEqual(world.log, [('answer', 1, f'This is what I wrote for this queue:\n\n{rule}\n\n{lab}')])
+        self.assertEqual((world.by_assistant, self.texts('Who provides')), ([], []))
+        self.assertIn(f'1. {rule}\n\n2. {wish}\n\n3. {lab}\n\n', asked[0])
+        self.assertNotIn('Not for this one', asked[0])
+        self.assertEqual(self.record['incidents'][0]['actions'][0]['authority'], 'policy, written by the owner: answer rule 2, guidance')
+        # A passage counts once. What stays open goes to the owner with the reason, and costs no decision.
+        replies.append('OWNER CODE: Nobody has said what happens without the phone.')
+        ask(1, 'May the test on the physical phone be left out?')
+        self.look(1, 2)
+        self.assertIn(f'1. {wish}\n\nThe question', asked[1])
+        self.assertEqual((len(world.log), len(self.texts('physical phone'))), (1, 1))
+        self.assertIn('What you have written for this queue does not settle it: Nobody has said what happens without the phone.', self.texts('physical phone')[0])
+        self.assertEqual((self.question()['answeredBy'], self.question()['decisionsLeft']), ('owner', 5))
+        # A passage that does not exist, or a decision of its own, never reaches the workers.
+        replies.extend(['WRITTEN CODE: 7', 'WRITTEN CODE: 1, leave the phone out', 'ANSWER CODE: Leave it out'])
+        ask(2, 'May the second phone be left out?')
+        self.look(5, 12)
+        self.assertEqual((replies, len(world.log), len(self.texts('second phone'))), ([], 1, 1))
+
+    def test_nobody_looks_up_what_cannot_be_written(self):
+        """Limits, a queue in which the owner decides, and one without any words of the owner."""
+        for policy, more in ((dict(guidance='Finish it.'), {'raise': ['extended']}), (dict(guidance='Finish it.', questions='owner'), {}), (dict(answers=[dict(issues=[2], answer='Go on')]), {})):
+            with self.subTest(policy=policy):
+                world, asked = self.decided(1)
+                self.record['policy'].update(policy)
+                world.set(1, 'blocked', 'blocked', questions=1, question=dict(number=1, text='May it be finished without the phone?', onlyOwner=True, **more))
+                self.look(1, 2)
+                self.assertEqual((asked, world.log, len(self.texts('without the phone'))), ([], [], 1))
+
     @contextlib.contextmanager
     def versions(self, asked, login=True, container=None):
         """The image has the version self.installed. Requests to the batch end up in `asked`."""

@@ -454,7 +454,9 @@ questions for you.
 **What still comes to you:** sensitive files, a larger scope, higher limits, expired logins, and
 what only you can do on GitHub, for example with a pull request that somebody closed. If a review
 cannot confirm that an issue is complete, this is a question like others: an assistant can say
-once where the proof is or what is still to do. Only you can accept that something is missing. The other issues go on meanwhile. You can approve sensitive
+once where the proof is or what is still to do. Only you can accept that something is missing. The other issues go on meanwhile.
+If only you can answer a question, for example about a test on a physical phone, an assistant first looks whether you already
+have, in `guidance` or in a rule for this issue. CX then gives the workers your own words, each passage once. You can approve sensitive
 files [in Discord](DISCORD.md#follow-issue-workflows). To avoid the stop, approve known files
 at the start, for example with `-- --approve-sensitive-path deploy/app.yaml`.
 
@@ -489,7 +491,8 @@ answer = "The greeting is in upper case."
 `match` is a regular expression without regard to case. An assistant writes the questions,
 so the words can differ from what you expect. If you know what an issue will ask, use
 `issues`, or write the decision into the issue. A rule with `match` answers at most two
-questions of an issue, and one with only `issues` answers one. All settings are in the
+questions of an issue, and one with only `issues` answers one. If the question is one that only you can answer, a
+rule with only `issues` counts if an assistant finds that it settles every point. All settings are in the
 [reference](WORKFLOWS-REFERENCE.md#supervision).
 
 <a id="list-and-watch-workflows"></a>
