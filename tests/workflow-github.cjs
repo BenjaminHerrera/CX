@@ -657,7 +657,11 @@ await test('external base updates during catch-up use the live branch with and w
    if(mode==='same-tip')state.reviewBase=tip;
    await backend.reconcile(state);
    assert.equal(state.github.snapshot.mergeable,world.strict?'behind':'clean');
-   if(mode==='limit')state.github.catchUps=10;
+   if(mode==='limit'){  // The last update that each tier allows, and the first that it does not
+    const {TIERS}=require('../container/cx-workflow-preset.cjs');
+    assert.deepEqual(Object.values(TIERS).map(row=>row.updates),[10,30,100]);
+    state.tier='extended';state.github.catchUps=30;
+   }
    const fetch=async()=>{world.tip=next;return {code:0};};
    await runtime.catchUp(state,undefined,fetch);
    if(['unauthorized','limit'].includes(mode)){

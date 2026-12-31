@@ -10,7 +10,8 @@ globalThis.Date = class extends RealDate {
 };
 for (const name of ['setTimeout', 'setInterval']) {
   const real = globalThis[name];
-  globalThis[name] = Object.assign((run, ms, ...rest) => real(run, ms >= 400 && ms <= 10000 ? ms / SPEED : ms, ...rest), real);
+  // 61 seconds is what one worker gets that never ends.
+  globalThis[name] = Object.assign((run, ms, ...rest) => real(run, ms >= 400 && ms <= 10000 ? ms / SPEED : ms === 61000 ? 6000 : ms, ...rest), real);
 }
 const fetchReal = globalThis.fetch;
 globalThis.fetch = async (url, options = {}) => {

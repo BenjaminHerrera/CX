@@ -335,7 +335,8 @@ cx workflows supervise 40 41 42 43 --max-active 2 --policy ~/queue.toml --author
 cx workflows supervise BATCH_ID --authorize          # look after a batch that runs already
 cx workflows supervision-status                      # what moves, what waits, and who was told
 cx workflows supervise QUEUE --add 45,46             # more issues
-cx workflows supervise QUEUE --max-active 1          # another limit
+cx workflows supervise QUEUE --max-active 1          # another number of issues at once
+cx workflows supervise QUEUE --limits marathon       # let it go further by itself
 cx workflows supervise QUEUE --skip-check 81=unit    # one issue goes without a check
 cx workflows supervise QUEUE --retry 45              # try to recover an interrupted issue again
 cx workflows supervise QUEUE --restart               # use the CX version that is installed now
@@ -392,6 +393,40 @@ A single workflow keeps its place.
 **Add issues to any queue.** If a queue was started from single workflows, `--add` starts a
 second one that shares its limit and comes after it.
 
+<a id="limit-tiers"></a>
+
+**How far it goes by itself.** One word chooses the limits of a queue: *Standard*, *Extended* for large issues, or
+*Marathon* for a whole board that may take days. Say it to the assistant, such as *Work through the board in
+Marathon mode*, or use `--limits`:
+
+| For each issue | Standard | Extended | Marathon |
+|---|---|---|---|
+| Correction rounds | 10 | 25 | 100 |
+| One step of a worker | 1 hour | 2 hours | 4 hours |
+| One review | 30 minutes | 1 hour | 2 hours |
+| One local test | 30 minutes | 2 hours | 6 hours |
+| Decisions of an assistant in a row, without a new commit | 5 | 8 | 15 |
+| Decisions of an assistant in total | 20 | 60 | 200 |
+| Updates after the default branch moved | 10 | 30 | 100 |
+| Failures of the same required check in a row | 3 | 5 | 10 |
+| Rounds in a row that bring nothing new | 2 | 3 | 5 |
+| Recoveries without progress / in total | 8 / 20 | 12 / 50 | 20 / 200 |
+| Tries after an expired login | 2 days | 2 days | Without an end |
+
+- **At a limit, only this issue stops.** You get the reason, and the others go on. Issues that depend on it wait.
+- **Change it at any time,** also while the queue works: `cx workflows supervise QUEUE --limits extended`, or for one
+  issue `--limits-for 37=marathon`. Nothing is interrupted. An issue that has stopped at such a limit goes on by itself, as
+  long as you have not set exactly this limit yourself. If you lower the limits, a correction that was already decided still runs.
+- **A single limit of yours wins,** for example `-- --max-rounds 40`.
+- **A Marathon queue reports every morning at 8:** what is finished, what is in progress, what needs you, and the measured
+  usage. `summary = true` or `false` in the [policy](WORKFLOWS-REFERENCE.md#supervision) changes that for any queue.
+- **Limit the usage of one day** with `--tokens-per-day 50M`. When a queue has used that much, steps in progress end, and the next
+  ones begin after midnight. `none` removes the limit. `supervision-status` shows what today has used.
+
+No choice changes what protects your work: reviews and tests before each merge, your word for sensitive files and
+for goals that nobody can reach, and no repetition of a step with an unclear result. Only you choose the limits. The
+text of an issue can lower its own number of rounds, never raise it.
+
 **Who decides.** With `--decide`, and always when a session starts the queue without
 `--ask-owner`, an assistant answers the questions. It is a new conversation that can only
 read your project, with the account of the queue. A session that starts a queue also tells you
@@ -406,7 +441,7 @@ questions for you.
 | Another question | An assistant decides, or you do in Discord with the **Answer** button. The other issues go on |
 | Checks that [get no machine from GitHub](WORKFLOWS-REFERENCE.md#checks-without-a-machine), for example because the included minutes are used up | Tells you once with the reason. The issue waits without a correction round, and CX starts the checks again from time to time |
 | The usage limit of your account | Starts nothing new, and tries again after 30 minutes, an hour and then every two hours |
-| An interrupted issue | Recovers it, if CX can prove that this is safe. If it stops again without finishing anything, CX tries again after 2, 10 and 30 minutes, then after one to four hours, up to eight times. You hear about it after the third try, and when CX gives up. If an assistant decides, this includes a worker that has ended without a proven result: its commits and files stay, and the review looks at them. If a process of the stopped worker still runs, CX ends it or waits for its end |
+| An interrupted issue | Recovers it, if CX can prove that this is safe. If it stops again without finishing anything, CX tries again after 2, 10 and 30 minutes, then after one to four hours, up to eight times with [Standard limits](#limit-tiers). You hear about it after the third try, and when CX gives up. If an assistant decides, this includes a worker that has ended without a proven result: its commits and files stay, and the review looks at them. If a process of the stopped worker still runs, CX ends it or waits for its end |
 | An expired login | Tells you at once, and tries again after two minutes, after half an hour and then every hour, for two days. Sign in again, and the work goes on |
 | A batch that ended although issues can go on, for example with the computer | Starts it again, with the same growing pauses. Issues at a time limit that you have set stay paused |
 | Nothing moves any more | Names every reason in one message. The first reminder comes after an hour, later ones less and less often, down to one per day |
@@ -414,12 +449,14 @@ questions for you.
 | GitHub does not answer | Starts nothing new, asks again and goes on by itself. It only tells you after 10 minutes |
 | The queue has no [login for GitHub](ACCOUNTS.md#github-cli-access) | Tells you at once, with the command that solves it |
 | An issue that could not start | Tells you at once, and goes on with the others. To try it again, move its card back to where it was, or use `--add` |
-| Long checks, CI, an issue that waits for another one | Nothing. It mentions a step once that shows nothing new for 90 minutes, and never ends healthy work |
+| Long checks, CI, an issue that waits for another one | Nothing. It mentions a step once that shows nothing new for 90 minutes, or longer with higher limits, and never ends healthy work |
 
 **What still comes to you:** sensitive files, a larger scope, higher limits, expired logins, and
 what only you can do on GitHub, for example with a pull request that somebody closed. If a review
 cannot confirm that an issue is complete, this is a question like others: an assistant can say
-once where the proof is or what is still to do. Only you can accept that something is missing. The other issues go on meanwhile. You can approve sensitive
+once where the proof is or what is still to do. Only you can accept that something is missing. The other issues go on meanwhile.
+If only you can answer a question, for example about a test on a physical phone, an assistant first looks whether you already
+have, in `guidance` or in a rule with only `issues` for this one. CX then gives the workers your own words. You can approve sensitive
 files [in Discord](DISCORD.md#follow-issue-workflows). To avoid the stop, approve known files
 at the start, for example with `-- --approve-sensitive-path deploy/app.yaml`.
 
@@ -454,7 +491,8 @@ answer = "The greeting is in upper case."
 `match` is a regular expression without regard to case. An assistant writes the questions,
 so the words can differ from what you expect. If you know what an issue will ask, use
 `issues`, or write the decision into the issue. A rule with `match` answers at most two
-questions of an issue, and one with only `issues` answers one. All settings are in the
+questions of an issue, and one with only `issues` answers one. If the question is one that only you can answer, a
+rule with only `issues` counts if an assistant finds that it settles every point. All settings are in the
 [reference](WORKFLOWS-REFERENCE.md#supervision).
 
 <a id="list-and-watch-workflows"></a>
@@ -585,7 +623,8 @@ review looks at the whole issue, and CX closes it or asks you.
 | Option | Effect |
 |---|---|
 | `--check 'NAME=COMMAND'` | Add a local test. Repeatable |
-| `--max-rounds N` | Allow 1 to 25 correction rounds after initial implementation. New issues default to 10 |
+| `--limits standard\|extended\|marathon` | [How far CX goes](#limit-tiers) by itself. `tier` in one of the files below |
+| `--max-rounds N` | Allow 1 to 100 correction rounds after initial implementation. New issues default to 10 |
 | `--keep-sessions` | Keep the conversations and the worktree after success |
 | `--owner JSON` | Set anything else, such as `'{"closeIssue":false}'` |
 
@@ -595,7 +634,7 @@ to the full path of such a file. It applies to workflows that you start from
 your terminal. An issue can also restrict its workflow, for example with the
 words "don't merge". It cannot add commands or change permissions.
 
-If settings differ, the first of these wins: `--owner`, options, the issue,
+If settings differ, the first of these wins (an issue can only lower `maxRounds`): `--owner`, options, the issue,
 `.cx/workflow.toml`, `CX_WORKFLOW_DEFAULTS`, built-in defaults. The
 [reference](WORKFLOWS-REFERENCE.md#issue-settings) lists every setting.
 
@@ -751,6 +790,8 @@ If a cancelled workflow still shows `needs-recovery`, recover it once.
 <a id="limits-and-costs"></a>
 
 ## 🚧 Limits and Costs
+
+These are the *Standard* limits. [Two other tiers](#limit-tiers) allow more.
 
 | Limit | Default |
 |---|---|

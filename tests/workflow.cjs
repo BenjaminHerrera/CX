@@ -311,7 +311,7 @@ for(const platform of ['codex','claude']){
   assert.equal(result.currentHead,head);
  });
  await test(platform+' retains 2.6.0 usage and bounds persistent failures at the stored limit',async()=>{
-  for(const limit of [5,25]){
+  for(const limit of [5,25,100]){
    reset('corrections');
    const state=fixture({...baseBrief,platform,limits:{correctionRounds:limit},checks:[{name:'fails',argv:['false']}]});
    Object.assign(state,{implemented:true,corrections:limit-1,coordinator:randomUUID(),next:'implement'});
@@ -322,7 +322,7 @@ for(const platform of ['codex','claude']){
    assert.equal(result.status,'blocked',result.error);
    assert.equal(result.corrections,limit);
    assert(result.error.includes(limit+' used, limit '+limit));
-   if(limit===25)assert.doesNotMatch(result.error,/higher|increase|raise|revise/i);
+   if(limit===100)assert.doesNotMatch(result.error,/higher|increase|raise|revise/i);
    else assert.match(result.error,/limits.correctionRounds/);
    assert.equal(fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8').trim().split('\n').map(JSON.parse).filter(row=>row.role==='implementer').length,2);
   }
@@ -1752,21 +1752,137 @@ await test('recovery makes a checkout again that was interrupted, and never one 
 });
 await test('action limits accept only integer seconds in the supported range',()=>{
  for(const platform of ['codex','claude']){
-  for(const correctionRounds of [1,5,20,25])workflow.validateBrief({...baseBrief,platform,limits:{correctionRounds}});
-  for(const correctionRounds of [0,26,1.5,'5'])assert.throws(()=>workflow.validateBrief({...baseBrief,platform,limits:{correctionRounds}}),/correctionRounds.*1 through 25/);
+  for(const correctionRounds of [1,5,25,100])workflow.validateBrief({...baseBrief,platform,limits:{correctionRounds}});
+  for(const correctionRounds of [0,101,1.5,'5'])assert.throws(()=>workflow.validateBrief({...baseBrief,platform,limits:{correctionRounds}}),/correctionRounds.*1 through 100/);
  }
  for(const retries of [0,3,5])workflow.validateBrief({...baseBrief,limits:{retries}});
  for(const retries of [-1,6,1.5,'1',true])assert.throws(()=>workflow.validateBrief({...baseBrief,limits:{retries}}),/limits.retries.*0 through 5/);
  for(const runSeconds of [60,43200,604800])workflow.validateBrief({...baseBrief,limits:{runSeconds}});
  for(const runSeconds of [59,604801,60.5,'60',null,true])
   assert.throws(()=>workflow.validateBrief({...baseBrief,limits:{runSeconds}}),/limits.runSeconds/);
- for(const checkSeconds of [60,1800,7200])workflow.validateBrief({...baseBrief,limits:{checkSeconds}});
- for(const checkSeconds of [59,7201,60.5,'60',null,true])
+ for(const checkSeconds of [60,1800,21600])workflow.validateBrief({...baseBrief,limits:{checkSeconds}});
+ for(const checkSeconds of [59,21601,60.5,'60',null,true])
   assert.throws(()=>workflow.validateBrief({...baseBrief,limits:{checkSeconds}}),/limits.checkSeconds/);
  assert.equal(workflow.checkTiming({...baseBrief,limits:{actionSeconds:60}},baseBrief.checks[0]).timeout,1800000);
- for(const actionSeconds of [60,1200,3600])workflow.validateBrief({...baseBrief,limits:{actionSeconds}});
- for(const limits of [null,[],60,{}, {actionSeconds:60,extra:true},...[59,3601,60.5,'60',null,true].map(actionSeconds=>({actionSeconds}))])
+ for(const actionSeconds of [60,1200,14400])workflow.validateBrief({...baseBrief,limits:{actionSeconds}});
+ for(const limits of [null,[],60,{}, {actionSeconds:60,extra:true},...[59,14401,60.5,'60',null,true].map(actionSeconds=>({actionSeconds}))])
   assert.throws(()=>workflow.validateBrief({...baseBrief,limits}),/limits/);
+});
+await test('each tier allows what its table says, and a single limit of the owner wins',async()=>{
+ const {TIERS}=require('../container/cx-workflow-preset.cjs'),tip=git(['-C',repo,'rev-parse','HEAD']);
+ for(const [tier,most] of Object.entries(TIERS)){
+  const brief={...baseBrief,limits:{tier}};workflow.validateBrief(brief);
+  assert.equal(workflow.actionTiming(brief,'implementer').timeout,most.actionSeconds*1000);
+  assert.equal(workflow.actionTiming(brief,'reviewer').timeout,most.reviewSeconds*1000);
+  assert.equal(workflow.checkTiming(brief,baseBrief.checks[0]).timeout,most.checkSeconds*1000);
+  assert.equal(workflow.actionTiming({...brief,limits:{tier,actionSeconds:600}},'reviewer').timeout,600000);
+  // A failing check that is required
+  const row=id=>({observations:[{id,name:'unit',status:'completed',conclusion:'failure',app:{id:1}}],statuses:[],actions:[],required:[{context:'unit'}]}),progress={};
+  const stuck=Array.from({length:most.sameCheck},(_,index)=>workflow.failedRequired(progress,row(index+1),most.sameCheck).stuck);
+  assert.deepEqual(stuck,[...Array(most.sameCheck-1).fill(undefined),'unit'],tier);
+  // Findings. What comes after the last one is only a note.
+  const p={rounds:1,ledger:[]},finding=n=>({id:'F'+n,status:'open',kind:'wrong-output',evidence:'Wrong '+n});
+  const review=workflow.reviewRecord(p,{head:tip,summary:'Many',notes:[],findings:Array.from({length:most.findings+2},(_,n)=>finding(n+1))},tip,1,most.findings);
+  assert.equal(p.ledger.length,most.findings);assert.match(review.body,new RegExp('F'+(most.findings+2)+' Wrong'));
+  // Rounds that bring nothing new: the coordinator decides after each, and the owner is asked after the last.
+  const state=Object.assign(fixture(brief),{implemented:true,coordinator:randomUUID(),feedback:'Look',decisions:'',report:'Report',checks:[],
+   preset:{posted:true,plan:{},rounds:2,lastImplementation:'w0',ledger:[{id:'F1',status:'open',evidence:'wrong-output F1'}],review:{head:tip,novel:false}}});
+  let decided=0;const found=[];
+  for(let round=1;round<=most.nothingNew;round++){
+   Object.assign(state.preset,{lastImplementation:'w'+round,rounds:state.preset.rounds+1});
+   found.push(await workflow.standstill(state,{summary:'Resolve findings',feedback:''},tip,undefined,async()=>{decided++;return {head:tip,action:'revise',summary:'Decided',feedback:'Do it so'};}));
+  }
+  assert.deepEqual(found,[...Array(most.nothingNew-1).fill(undefined),'ask'],tier);assert.equal(decided,most.nothingNew-1);
+ }
+ for(const limits of [{tier:'endless'},{tier:null},{reviewSeconds:59},{reviewSeconds:7201}])assert.throws(()=>workflow.validateBrief({...baseBrief,limits}),/limits/);
+});
+await test('another tier keeps approvals and continues only what stopped at a limit',async()=>{
+ const {changeTier,takeTier,goesOnWith,correctionLimit}=workflow;
+ const plan=(maxRounds,source)=>({posted:true,plan:{maxRounds,sources:{maxRounds:source}},rounds:3}),make=(limits,values)=>Object.assign(fixture({...baseBrief,limits}),values);
+ // The number in the brief is that of the tier, unless somebody chose it.
+ const usual=make({correctionRounds:10},{preset:plan(10,'preset')}),own=make({correctionRounds:7},{preset:plan(7,'flags')}),manual=make(undefined,{}),revised=make({correctionRounds:12},{preset:plan(10,'preset')});
+ assert.deepEqual([usual,own,manual,revised].map(state=>correctionLimit(state)),[10,7,3,12]);
+ for(const state of [usual,own,manual,revised])state.tier='marathon';
+ assert.deepEqual([usual,own,manual,revised].map(state=>correctionLimit(state)),[100,7,100,12]);
+ // Between two steps
+ const working=make({correctionRounds:10},{preset:plan(10,'preset'),accepted:{head},checkPasses:[{name:'unit'}],revision:4});
+ assert.equal(takeTier(working,'standard'),false);assert.equal(takeTier(working,undefined),false);assert.equal(takeTier(working,'extended'),true);
+ assert.deepEqual([working.tier,working.revision,working.accepted,working.checkPasses.length,working.longestStep],['extended',4,{head},1,7200]);
+ takeTier(working,'marathon');takeTier(working,'standard');assert.equal(working.longestStep,14400);
+ // Only a limit is lifted, never a question. The words alone are not enough either.
+ const blocked=(error,values={},limits={correctionRounds:10})=>make(limits,{status:'blocked',error,preset:plan(10,'preset'),corrections:0,...values});
+ for(const [state,extended,marathon] of [
+  [blocked('Correction round limit reached (10 used, limit 10).',{corrections:10}),true,true],
+  [blocked('Correction round limit reached (25 used, limit 25).',{corrections:25}),false,true],
+  [blocked('Correction round limit reached (7 used, limit 7).',{corrections:7,preset:plan(7,'owner')},{correctionRounds:7}),false,false],
+  [blocked('PR catch-up limit reached after 10 updates. How should CX proceed?',{github:{catchUps:10}}),true,true],
+  [blocked('PR catch-up limit reached after 30 updates. How should CX proceed?',{github:{catchUps:30}}),false,true],
+  [blocked(undefined,{decisions:'Three consecutive failures of unit. How should CX proceed?',preset:{...plan(10,'preset'),ciFailures:{a:{count:3},b:{count:1}}}}),true,true],
+  [blocked(undefined,{decisions:'No new evidence in round 4. Still open: F1.',atLimit:'nothingNew',preset:{...plan(10,'preset'),stalls:{count:3}}}),false,true],
+  [blocked('The local check "soak" did not finish within 1800 seconds, twice in a row.',{atLimit:'checkSeconds',checkTook:1800}),true,true],
+  [blocked('The local check "soak" did not finish within 7200 seconds, twice in a row.',{atLimit:'checkSeconds',checkTook:7200}),false,true],
+  [blocked('Correction round limit reached (10 used, limit 10). Which one?',{corrections:0}),false,false],
+  // An old version of CX had 5 rounds, and only the owner gives more.
+  [blocked('Correction round limit reached (5 used, limit 5).',{corrections:5,preset:plan(5,'preset')},{correctionRounds:5}),false,false],
+  // An assistant writes these words, or CX itself says that it is no limit.
+  [blocked(undefined,{onlyOwner:true,decisions:'There were two consecutive failures of the emulator test. This needs a physical phone. May the goal be dropped?',preset:{...plan(10,'preset'),ciFailures:{a:{count:3}}}}),false,false],
+  [blocked(undefined,{decisions:'I looked at it. Correction round limit reached (10 used, limit 10). Which one?',corrections:10}),false,false],
+  [blocked('Correction round limit reached (10 used, limit 10).',{corrections:10,atLimit:null}),false,false],
+  [blocked('Approve sensitive paths deploy.sh?',{corrections:10}),false,false],
+  [blocked('Which colour should it have?'),false,false],
+  [blocked('PR catch-up limit reached after 10 updates.',{github:{catchUps:10,merge:{commit:'c'}}}),false,false],
+ ])assert.deepEqual([goesOnWith(state,'extended'),goesOnWith(state,'marathon')],[extended,marathon],state.error||state.decisions);
+ // What stands still goes on with a new review of the same commit. A question stays, and later work uses the new limits.
+ const put=state=>{fs.writeFileSync(path.join(storage,state.id,'state.json'),JSON.stringify(state));return state.id;};
+ const read=id=>JSON.parse(fs.readFileSync(path.join(storage,id,'state.json'),'utf8'));
+ const stopped=put(blocked('Correction round limit reached (10 used, limit 10).',{corrections:10}));
+ assert.equal(changeTier(stopped,'extended'),'now');
+ assert.deepEqual([read(stopped).status,read(stopped).next,read(stopped).tier,read(stopped).error],['paused','review','extended',undefined]);
+ assert.equal(changeTier(stopped,'extended'),'nothing to change');
+ const asks=put(blocked('Which colour should it have?'));
+ assert.equal(changeTier(asks,'marathon'),'after its question is answered');
+ assert.deepEqual([read(asks).status,read(asks).tier,read(asks).revision],['blocked','marathon',1]);
+ assert.throws(()=>changeTier(put(make({correctionRounds:10},{status:'completed'})),'marathon'),/ended already/);
+ // Killed right after the tier was saved: the same request brings it back.
+ assert.equal(changeTier(put(blocked('Correction round limit reached (10 used, limit 10).',{corrections:10,tier:'marathon'})),'marathon'),'now');
+ // The choice for the queue counts when it changes. In between, a new brief can choose something else.
+ const {takeChoice}=workflow,mine=make({correctionRounds:10,tier:'extended'},{preset:plan(10,'preset')});
+ const queue={shared:['--limits=extended']},say=()=>takeChoice(mine,workflow.choiceFor(queue,7));
+ say();assert.deepEqual([mine.tier,mine.chosenTier],[undefined,'extended 0']);
+ takeTier(mine,'marathon');say();assert.equal(mine.tier,'marathon');
+ // The same word again is a new choice. One for this issue counts more than one for all.
+ queue.limitMarks={count:1,all:1};say();assert.equal(mine.tier,'extended');
+ queue.shared.push('--limits-for=7=standard');queue.limitMarks={count:2,all:1,7:2};say();assert.equal(mine.tier,'standard');
+ queue.limitMarks={count:3,all:3,7:2};takeTier(mine,'marathon');say();assert.equal(mine.tier,'marathon');
+ assert.equal(workflow.choiceFor({shared:['--limits-for=8=standard']},7),undefined);takeChoice(mine,undefined);assert.equal(mine.tier,'marathon');
+ // Words alone are never a limit in a question of this version.
+ const forged=blocked('Correction round limit reached (10 used, limit 10).',{corrections:10});workflow.save(forged);
+ assert.deepEqual([forged.atLimit,forged.question.raise,goesOnWith(forged,'marathon')],[null,undefined,false]);
+ // The question names the tiers that help.
+ const asked=blocked('Correction round limit reached (25 used, limit 25).',{corrections:25,atLimit:'correctionRounds'});workflow.save(asked);
+ assert.deepEqual([asked.question.raise,asked.atLimit],[['marathon'],'correctionRounds']);
+ asked.status='ready';workflow.save(asked);assert.deepEqual([asked.question,asked.atLimit],[undefined,undefined]);
+});
+await test('the events of a long issue on GitHub never use up their room',()=>{
+ const state=Object.assign(fixture(baseBrief),{github:{},seen:Array.from({length:4096},(_,n)=>'k'+n)});
+ assert.equal(workflow.enqueue(state,{source:'github',event:'metadata',deliveryId:'m1',data:{}}),true);
+ assert.deepEqual([state.seen.length,state.seen[0],state.pending.length],[1025,'k3072',1]);
+ assert.equal(workflow.enqueue(state,{source:'github',event:'metadata',deliveryId:'m1',data:{}}),false);
+ // Another source is read from its beginning each time, so nothing may be forgotten.
+ const local=Object.assign(fixture(baseBrief),{seen:Array.from({length:4096},(_,n)=>'k'+n)});
+ assert.throws(()=>workflow.enqueue(local,{source:'file',event:'change',deliveryId:'f1',data:{}}),/capacity/);
+});
+await test('an assistant reads what is open and what was settled last, and of the rest only what it was about',()=>{
+ const row=(n,status)=>({id:'F'+n,status,evidence:'wrong-output '+'x'.repeat(700)}),many=Array.from({length:300},(_,n)=>row(n,n%50?'fixed-with-evidence':'open'));
+ const seen=workflow.findingsFor({ledger:many});
+ assert.deepEqual(seen.map(item=>[item.id,item.status]),many.map(item=>[item.id,item.status]));
+ assert.ok(seen.every((item,n)=>item.evidence===many[n].evidence||item.status!=='open'&&item.evidence.length===120));
+ assert.equal(seen.filter(item=>item.evidence.length>120).length,6+64);assert.ok(JSON.stringify(seen).length<100000);
+ // Its shortened words are nothing new, and the full ones stay.
+ const p={rounds:9,ledger:structuredClone(many)},again=seen.map(({id,status,evidence})=>({id,status:'open',kind:'wrong-output',evidence:evidence.replace('wrong-output ','')}));
+ const review=workflow.reviewRecord(p,{head:'h',summary:'Again',notes:[],findings:again},'h',1,512);
+ assert.equal(review.novel,false);assert.deepEqual(p.ledger.map(item=>item.evidence),many.map(item=>item.evidence));
+ assert.equal(workflow.findingsFor({ledger:many.slice(0,64)}).filter(item=>item.evidence.length>120).length,64);assert.deepEqual(workflow.findingsFor(undefined),[]);
 });
 await test('model actions select review and implementation limits and report the revision remedy',async()=>{
  for(const [role,seconds] of [['coordinator',1800],['reviewer',1800],['acceptance',1800],['implementer',3600],['dispatcher',3600]]){

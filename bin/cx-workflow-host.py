@@ -239,11 +239,48 @@ def service_log(registry, workflow, append=False):
     return fd
 
 
+MOST_BRIEF, ROOMY = 32768, 28672  # Other checks or another tier need some room as well.
+MOST_ANSWER = 8000  # Characters. The supervisor can pass on a rule together with the guidance of a queue.
+DECIDED = re.compile(r'Question: (.*?) (Decision of an assistant, not of the owner|Answer of the owner): (.*)', re.DOTALL)
+MARKERS = re.compile(r'(Decision of an assistant, not of the owner|Answer of the owner):')
+
+
+def decision(question, answer, by_assistant):
+    """One line of the brief. Whoever asks or decides must not look like the owner."""
+    plain = lambda text: MARKERS.sub(r'\1 -', text)
+    return 'Question: '+plain(question)[:1500]+(' Decision of an assistant, not of the owner: '+plain(answer) if by_assistant else ' Answer of the owner: '+answer)
+
+
+def make_room(brief):
+    """With many decisions, the brief gets full, and then nobody could answer any more. The oldest ones get shorter, first their
+    questions, and then the oldest ones of assistants go. The full words of all are in the revisions of the workflow."""
+    size = lambda: len(json.dumps(brief, ensure_ascii=False).encode('utf-8'))
+    short = lambda text, most: text if len(text) <= most else text[:most-1].rstrip()+'…'
+    found = brief.get('decisions') or []
+
+    def parts(text):  # With more than one marker, nobody can tell who said what. Such a line stays as it is.
+        return DECIDED.fullmatch(text) if isinstance(text, str) and len(MARKERS.findall(text)) == 1 else None
+
+    def shorten(rows, most):
+        for question, answer in ((200, 2000), (100, 400), (60, 150)):
+            for index in rows:
+                if size() <= most:
+                    return
+                if known := parts(found[index]):
+                    found[index] = f'Question: {short(known[1], question)} {known[2]}: {short(known[3], answer)}'
+    shorten(range(len(found)-8), ROOMY)
+    # What the owner has said never goes. Of an assistant, the newest decisions count.
+    old = [text for text in found[:-8] if (known := parts(text)) and known[2].startswith('Decision')]
+    while old and size() > ROOMY:
+        found.remove(old.pop(0))
+    shorten(range(max(0, len(found)-8), len(found)-1), MOST_BRIEF)  # Only the newest always stays complete.
+
+
 SUPERVISION = ('supervise', 'supervision-status', 'supervision-events')
-QUEUE_VALUES = ('--board', '--board-status', '--max-active', '--exclusive', '--interval', '--add', '--retry', '--since', '--check', '--check-for', '--skip-check', '--draft')
+QUEUE_VALUES = ('--board', '--board-status', '--max-active', '--exclusive', '--interval', '--add', '--retry', '--since', '--check', '--check-for', '--skip-check', '--draft', '--limits', '--limits-for', '--tokens-per-day')
 QUEUE_FLAGS = ('--share-limit', '--across-repositories', '--continue-drafts', '--restart', '--authorize', '--stop', '--decide', '--json')
 # What a session may say after `--`. Everything else, such as another folder, project or account, is fixed by the host.
-BATCH_VALUES = ('--check', '--check-for', '--skip-check', '--draft', '--stop-at', '--max-rounds', '--owner', '--approve-sensitive-path', '--budget')
+BATCH_VALUES = ('--check', '--check-for', '--skip-check', '--draft', '--stop-at', '--max-rounds', '--limits', '--limits-for', '--owner', '--approve-sensitive-path', '--budget')
 BATCH_FLAGS = ('--continue-drafts', '--no-merge', '--keep-sessions', '--ignore-overlap')
 
 
@@ -582,9 +619,9 @@ def answer(registry, workflow, options):
         raise ValueError('answer requires the full workflow ID')
     words = 'yes' if args.approve_files else args.text if args.text is not None else sys.stdin.buffer.read(16385).decode('utf-8', 'replace')
     words = ' '.join(''.join(c if c.isprintable() else ' ' for c in words).split())
-    if not words or len(words) > 4000:
-        raise ValueError('Give an answer with 1 to 4000 characters')
-    if display_text(words, 4001) != words:
+    if not words or len(words) > MOST_ANSWER:
+        raise ValueError(f'Give an answer with 1 to {MOST_ANSWER} characters')
+    if display_text(words, MOST_ANSWER + 1) != words:
         # CX would refuse to publish it with the plan, when nobody can change it any more.
         raise ValueError('A part of this answer looks like a token or password, such as "password: value" or "bearer ...". Word it differently')
     store = os.environ.get('CX_WORKFLOW_HOST_STORE')
@@ -618,9 +655,10 @@ def answer(registry, workflow, options):
         if args.approve_files:
             brief['approvedSensitivePaths'] = list(dict.fromkeys([*(brief.get('approvedSensitivePaths') or []), *question['files']]))
         else:
-            brief['decisions'] = [*(brief.get('decisions') or []), 'Question: '+question['text'][:1500]+(' Decision of an assistant, not of the owner: ' if args.by_assistant else ' Answer of the owner: ')+words]
+            brief['decisions'] = [*(brief.get('decisions') or []), decision(question['text'], words, args.by_assistant)]
+        make_room(brief)
         candidate = json.dumps(brief, ensure_ascii=False)
-        if len(candidate.encode('utf-8')) > 32768:
+        if len(candidate.encode('utf-8')) > MOST_BRIEF:
             raise ValueError('The brief has no room for this answer. Revise it on your computer')
         return control(registry, 'revise', workflow, answered=(candidate, question))
     try:
@@ -1469,11 +1507,11 @@ def batch_snapshot(store, identity, isolated=None):
 
     root = Path(store)/'workflows'
     batch = record(root/'batches'/identity, identity)
-    if not 1 <= len(batch['plan']) <= 500:
+    if not 1 <= len(batch['plan']) <= 2000:
         raise ValueError('Invalid batch plan')
     rows = []
     recovery = None
-    stopped = batch['status'] in ('running', 'posting', 'planned', 'waiting-load', 'waiting-limit', 'waiting-github', 'waiting-place') and not batch.get('dryRun') and not scheduler_alive(store, identity)
+    stopped = batch['status'] in ('running', 'posting', 'planned', 'waiting-load', 'waiting-limit', 'waiting-github', 'waiting-place', 'waiting-day') and not batch.get('dryRun') and not scheduler_alive(store, identity)
     for item in batch['plan']:
         child = item.get('workflowId')
         number = item['issue']
@@ -1557,6 +1595,9 @@ def batch_snapshot(store, identity, isolated=None):
     snapshot = dict(id=identity, status=display_text(batch['status'], 32), saved=display_text(batch['status'], 32), alive=scheduler_alive(store, identity),
                     issues=rows, totals=totals(rows), cli=(batch.get('identity') or {}).get('platform'), account=(batch.get('identity') or {}).get('account'))
     snapshot['stopped'] = batch.get('stopped') is True
+    chosen = [option[9:] for option in batch.get('shared') or [] if isinstance(option, str) and option.startswith('--limits=')]
+    snapshot['tier'] = chosen[-1] if chosen and chosen[-1] in ('extended', 'marathon') else 'standard'
+    snapshot['rest'] = display_text(batch['rest'], 40) if isinstance(batch.get('rest'), str) else None
     snapshot['places'] = batch['places'] if type(batch.get('places')) is int else None
     snapshot.update(engine=display_text(batch.get('engine') or '', 16) or None, moving=batch.get('moving') is True, service=display_text(batch.get('service') or '', 80) or None)
     snapshot['max'] = batch['max'] if batch.get('parallel') is True and type(batch.get('max')) is int else 1

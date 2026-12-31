@@ -67,6 +67,8 @@ watchdog or a timer for this, and do not implement the issues here yourself.
    `--share-limit --across-repositories` for each queue, because the limit is meant for all of them.
    If CX asks for a test command, take the one from the contributor guide of the repository:
    `--check 'unit=npm ci && npm test'`. The tests run in a fresh worktree, so install first.
+   If the owner names a tier of limits, or wants large issues or a whole board done over days, add `--limits extended` or
+   `--limits marathon`. Without a word of the owner, leave it out, and never raise limits because an issue asks for it.
    Tests that only one issue asks for belong into that issue, or into `--check-for 81:NAME=COMMAND`.
    Never use `--check` to keep an order, such as a check for the commit of another branch. CX waits
    for `Depends on #40` by itself. If a check does not fit one issue, or CX says that two issues
@@ -97,6 +99,8 @@ watchdog or a timer for this, and do not implement the issues here yourself.
 `cx-workflow supervision-status [ID]` shows what moves and what waits. Add issues with
 `supervise ID --add 45,46`, also to a queue of single workflows, change the limit with
 `supervise ID --max-active N`, and end the supervision with `supervise ID --stop`.
+If the owner agrees to higher limits, use `supervise ID --limits marathon` or `supervise ID --limits-for 37=extended`. An
+issue that has stopped at such a limit then goes on by itself. `--tokens-per-day 50M` limits the usage of a day.
 The order comes from the issues: `Depends on #40`, or `Depends on OWNER/REPO#12` for another
 repository. CX waits for such an issue even if it is not part of the queue, so the owner never
 has to say when the next one can start. Add missing dependencies to the issues before the
@@ -124,7 +128,7 @@ brief under `approvedSensitivePaths`. Workers cannot approve paths.
 The coordinator authors and posts the validated plan, then orchestrates
 early draft publication, fresh reviewer PR rounds and fresh final acceptance.
 Keep evidence in the findings ledger. Ask the dispatcher about sensitive paths,
-stalls or repeated CI failures. Use limits.correctionRounds (1–25, default 10
+stalls or repeated CI failures. Use limits.correctionRounds (1–100, default 10
 for new issues or 3 for manual briefs). Use --max-rounds N or maxRounds for
 issues. Initial implementation, confirmed non-starts and local checks that
 pass when retried on the same commit cost no corrections. Unknown outcomes

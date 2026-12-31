@@ -70,13 +70,13 @@ read only the saved state and do not contact Docker.
 
 | Level | Values |
 |---|---|
-| Batch | `posting`, `planned`, `running`, `waiting-load`, `waiting-limit`, `waiting-github`, `waiting-place`, `waiting`, `needs-recovery`, `finished`, `cancelled`, `stopped` |
+| Batch | `posting`, `planned`, `running`, `waiting-load`, `waiting-limit`, `waiting-github`, `waiting-place`, `waiting-day`, `waiting`, `needs-recovery`, `finished`, `cancelled`, `stopped` |
 | Issue | `pending`, `running`, `merged`, `skipped`, or the state of its workflow |
 
 `skipped` names the unmerged dependency or `token budget reached`. Such an issue cannot start
 any more. One whose dependency can still go on, for example after an answer, is `pending`, and
 its batch is `waiting`. `waiting-place` means that another queue with the same
-[limit](WORKFLOWS.md#keep-a-queue-moving) has the place. A batch with `--dry-run` ends as
+[limit](WORKFLOWS.md#keep-a-queue-moving) has the place, and `waiting-day` that the queue has used what you allow for one day. A batch with `--dry-run` ends as
 `planned`.
 
 ### List and Watch
@@ -157,7 +157,8 @@ checks = [{name = "unit", argv = ["npm", "test"]}]
 | `stopAt` | `draft-pr`, `review`, `merge`, `complete` | `complete` |
 | `dryRun` | `true`, `false` | `false` |
 | `closeIssue` | `true`, `false` | `true` |
-| `maxRounds` | 1 to 25 | 10 |
+| `tier` | `standard`, `extended` or `marathon`. Not in the issue text, and not in `--owner`: use `--limits` | `standard` |
+| `maxRounds` | 1 to 100. The issue text can only lower it | 10, or what the [tier](WORKFLOWS.md#limit-tiers) allows |
 | `checks` | List of `{name, argv}`. Not in the issue text | See [below](#how-cx-finds-tests) |
 | `requiredChecks` | List of GitHub check or status names. Only in `--owner` or the two files | Discover pull request jobs when GitHub requires no checks |
 | `docs` | `true`, `false`. Runs `node scripts/docs.mjs --check` | `true` if the script exists |
@@ -167,7 +168,7 @@ checks = [{name = "unit", argv = ["npm", "test"]}]
 | `exclude` | List of things that workers must not do | |
 | `allow` | Lifts standing exclusions. Only in `--owner` or the issue text | |
 | `stallSeconds` | 60 to 604800. Not in the issue text | 900 |
-| `actionSeconds`, `checkSeconds`, `retries` | See [limits](#limits). Not in the issue text | See there |
+| `actionSeconds`, `reviewSeconds`, `checkSeconds`, `retries` | See [limits](#limits). Not in the issue text | See there |
 | `maxParallel` | 1 to 20. Only in the two files. `--max` has priority | 2 |
 | `sandbox` | Codex: `read-only`, `workspace-write`, `danger-full-access`. Not in the issue text | `danger-full-access` |
 | `permissionMode` | Claude: `manual`, `acceptEdits`, `plan`, `dontAsk`. Not in the issue text | `acceptEdits` |
@@ -357,11 +358,11 @@ Existing workflows keep their saved limits and usage when CX is upgraded.
 | A [sensitive path](#sensitive-paths) changed | Review the files and approve exact paths in the brief |
 | The first worker made no commit at all | Revise the brief |
 | Reviewer and worker do not agree, and the worker changed nothing | Say whether it has to change or is fine as it is. The next reviewer gets your answer |
-| Two rounds in a row brought nothing new, also after the coordinator said how to go on | Say how to continue |
-| The round limit is reached | Raise `limits.correctionRounds` up to 25 or finish manually |
+| Two rounds in a row brought nothing new, also after the coordinator said how to go on. More with [higher limits](WORKFLOWS.md#limit-tiers) | Say how to continue, or allow more |
+| The round limit is reached | Choose a [higher tier](WORKFLOWS.md#limit-tiers) for the issue, raise `limits.correctionRounds` up to 100, or finish manually |
 | GitHub gave a check [no machine](#checks-without-a-machine) | Nothing. The issue waits and does not ask |
-| A required check failed three times in a row | Rerun it until it passes. A new brief alone does not reset the count |
-| Ten updates from the default branch | Say how to continue |
+| A required check failed three times in a row, or more often with higher limits | Rerun it until it passes, or allow more. A new brief alone does not reset the count |
+| Ten updates from the default branch, or more with higher limits | Allow more, or say how to continue |
 | GitHub still reports the branch as behind after six reads | Check your branch rules |
 | A local check cannot start, or did not finish twice in a row | Correct it, leave it out, or raise `limits.checkSeconds` |
 | It is not confirmed that the issue is complete | Say what is missing, or that it is complete as it is |
@@ -472,14 +473,16 @@ Set these in the `limits` object of a brief:
 
 | Field | Range | Default |
 |---|---|---|
-| `actionSeconds` | 60 to 3600 | 3600 for an implementation, 1800 for a review |
-| `checkSeconds` | 60 to 7200, for each test | 1800 |
+| `tier` | `standard`, `extended` or `marathon`: the [defaults](WORKFLOWS.md#limit-tiers) for everything that you do not set yourself | `standard` |
+| `actionSeconds` | 60 to 14400 | 3600 for an implementation, 1800 for a review |
+| `reviewSeconds` | 60 to 7200, only for reviews | `actionSeconds` if you set it, otherwise 1800 |
+| `checkSeconds` | 60 to 21600, for each test | 1800 |
 | `runSeconds` | 60 to 604800 | 43200 (12 hours). None in a supervised batch |
 | `retries` | 0 to 5. How often CX [repeats a failed step](#repeated-steps) by itself | 5 |
 | `stallSeconds` | 60 to 604800 | 900 |
-| `correctionRounds` | 1 to 25 | 10 for new issues, 3 for manual workflows |
+| `correctionRounds` | 1 to 100 | 10 for new issues, 3 for manual workflows |
 
-`actionSeconds` replaces both defaults. When `runSeconds` is over, CX finishes
+`actionSeconds` replaces both defaults, unless `reviewSeconds` is there. When `runSeconds` is over, CX finishes
 the current step and pauses. `resume` starts a new interval. In a batch, each
 issue has its own interval, and the batch itself has no limit.
 
@@ -503,9 +506,13 @@ These limits are fixed:
 | Events | 4,096 in total, 256 pending, 8 MiB file |
 | Public plan / dispatch comment / review comment | 48 KiB / 4 KiB / 16 KiB |
 | New feedback per read / retained maintainer feedback | 48 KiB / 64 KiB |
-| Findings per workflow | 64 |
+| Findings per workflow | 64, 128 with Extended and 512 with Marathon limits. Later ones are only notes |
+| Findings that an assistant reads in full | All that are open, and the last 64 that were settled |
+| Issues of a queue | 500 that are not finished, and 2,000 in total |
+| Comments on an issue at its start | 500 |
+| Tries for a check that [gets no machine](#checks-without-a-machine) | 45. GitHub allows 50 within 30 days |
 | Conversations per workflow | 1,024 |
-| Updates from the default branch per PR | 10 |
+| Updates from the default branch per PR | 10, 30 or 100, by [tier](WORKFLOWS.md#limit-tiers) |
 | Time for GitHub to show a pushed commit on the PR | 1 minute |
 
 At a fixed limit, CX stops and keeps everything for inspection. A step that is
@@ -889,11 +896,14 @@ new batch, and so do `--check`, `--check-for`, `--skip-check`, `--draft` and `--
 | `--draft ISSUE=PR` | Continue exactly this pull request. Repeatable, or a list such as `35=80,37=79` |
 | `--share-limit` | One limit together with the other queues of this repository that have this option. It is one number for all of them, and the last `--max-active` counts |
 | `--across-repositories` | With `--share-limit`: one limit for all repositories in the project folder. If one queue of a repository has it, it counts for the others that share a limit there |
+| `--limits TIER` | [How far CX goes](WORKFLOWS.md#limit-tiers) by itself: `standard`, `extended` or `marathon` |
+| `--limits-for ISSUE=TIER` | Other limits for this issue only. Repeatable |
+| `--tokens-per-day N` | Start no new step after this many input and output tokens on one day, such as `50M`, until the next midnight of your computer. The conversations that answer questions are not measured. `none` removes it |
 | `--check-for ISSUE:NAME=COMMAND` | A local test for this issue only. It replaces one with the same name. Repeatable |
 | `--skip-check ISSUE=NAME` | This issue goes without this check. The checks `offline`, `docs` and `diff` always run, and one other test has to remain. Repeatable |
 
-`supervise QUEUE` with `--max-active`, `--share-limit`, `--continue-drafts`, `--draft`,
-`--check-for` or `--skip-check` changes a queue that runs. A new limit does not interrupt anything: what works already ends its step first.
+`supervise QUEUE` with `--max-active`, `--share-limit`, `--limits`, `--limits-for`, `--tokens-per-day`, `--continue-drafts`,
+`--draft`, `--check-for` or `--skip-check` changes a queue that runs. A new limit does not interrupt anything: what works already ends its step first.
 For several single workflows, `--max-active` also keeps their order: CX pauses the later ones
 between two steps and continues them one after the other. If you continue one yourself, CX leaves
 it alone. `cx workflows pause ID --between-steps` is the same kind of pause. A
@@ -938,21 +948,23 @@ commands as you do and holds no credentials.
 |---|---|---|
 | `[[answers]]` with `answer`, and `match`, `issues` or both | Rules for questions, at most 50 | None |
 | `questions` | Who decides other questions: `"owner"` or `"assistant"`. `--decide` chooses the second if the policy says nothing | `"owner"` |
-| `guidance` | What an assistant should know for its decisions, at most 8,000 characters | Empty |
+| `guidance` | What an assistant should know for its decisions, at most 8,000 characters. If it says what to do, it also answers a question that [only you can answer](WORKFLOWS.md#keep-a-queue-moving), at most twice for an issue. CX then passes it on as a whole, or if it is longer than 3,500 characters, its sections under the highest headings | Empty |
 | `conversation` | `"codex:ID"` or `"claude:ID"` of a conversation in the same project that decides, through the Discord bot | A new one that can only read |
-| `recover` | Recover an interrupted issue, with growing pauses: up to eight times while it finishes nothing new, and 20 times in total. After an expired login, every hour for two days | `true` |
+| `recover` | Recover an interrupted issue, with growing pauses: up to eight times while it finishes nothing new, and 20 times in total, or more often with [higher limits](WORKFLOWS.md#limit-tiers). After an expired login, every hour for two days | `true` |
 | `abandon` | Give up a [worker without a proven result](#interrupted-native-workers) when CX recovers an issue | `true` if an assistant decides, otherwise `false` |
 | `resume` | Start a batch again that ended without finishing, and give a single workflow another run after the usual 12 hours | `true` |
 | `clean` | Stop [leftover processes](#leftover-processes) before the work goes on | `true` |
 | `remind` | Repeat notices that are still open | `true` |
+| `summary` | One message each morning at 8 with what was finished, what is in progress and what needs you | Only with Marathon limits |
 | `update` | Move the queue to a new version of CX as soon as its image is built. Each issue ends its step first, which can take up to an hour, and nothing is lost. This needs a queue with a container and a [login](#github-access-and-merging) of its own. Otherwise you get one message | `true` |
 
+After many decisions, CX shortens the oldest ones in the brief. The revisions of the workflow keep the full words.
 With `questions = "assistant"`, a new conversation gets the question. Its
 container has the project and the work read-only, no GitHub token and no connection to your
 computer. With `conversation`, the bot puts the question there as a
 message. The assistant ends its reply with a decision or hands the question to you, and CX
 applies the decision. If it does not decide after three tries of 30 minutes, you are asked. The same
-applies after five questions in a row without a new commit, or after 20 questions of one issue. You get
+applies after five questions in a row without a new commit, or after 20 questions of one issue, or later with [higher limits](WORKFLOWS.md#limit-tiers). You get
 a notice before the last decision. Questions about sensitive files and limits always go to you.
 
 `supervision-status QUEUE --json` has `"schema": 1` and these fields. Times are UTC or `null`:
@@ -964,7 +976,8 @@ a notice before the last decision. Questions about sensitive files and limits al
 | `lastProgress` | The last new step, commit, check, CI result, write or question. Reading the same state again does not count |
 | `board`, `refused` | The board with its last error and the time of its `next` try, the columns that CX takes and the cards that it left at the start. Issues that CX cannot take, with the reason. It looks at them again every hour |
 | `repository`, `limit`, `sharesLimit` | The folder of the repository, and how many issues may run at once |
-| `issues` | For each issue `state`, `reason`, `lastSeen`, `lastProgress`, `phase`, `worker`, `revision`, `baseHead`, `candidateHead`, `question` and `nextCommand`. After a recovery also `tries` at the same step, and `nextTry` as long as CX tries again. A question has `answeredBy`, the `reason` if you have to answer it, and `decisionsLeft` for an assistant |
+| `limits`, `today` | The [tier](WORKFLOWS.md#limit-tiers) of the queue. The measured `tokens` since midnight, the `most` that you allow, and `waitsUntil` if they are used up |
+| `issues` | For each issue `state`, its `limits`, `reason`, `lastSeen`, `lastProgress`, `phase`, `worker`, `revision`, `baseHead`, `candidateHead`, `question` and `nextCommand`. After a recovery also `tries` at the same step, and `nextTry` as long as CX tries again. A question has `answeredBy`, the `reason` if you have to answer it, and `decisionsLeft` for an assistant |
 | `nextStart` | When CX starts a batch again that has ended |
 | `incidents` | What happened, `actions` with their `authority` and result, the time of the next check in `followUp`, and the `notice` with the ID of its message once it arrived |
 

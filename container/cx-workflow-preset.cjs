@@ -1,6 +1,9 @@
 'use strict';
 
 const {validateGitHub} = require('./cx-workflow-github.cjs');
+// How far CX goes by itself. The computer reads the same file for the limits that the supervisor keeps. null means no end.
+const TIERS = require('./cx-limits.json');
+const most = TIERS.marathon;
 
 const standing = ['release', 'version change', 'wiki publication', 'deploy',
   'CI settings', 'repository settings', 'security-sensitive paths'];
@@ -12,22 +15,26 @@ const choices = {
   cleanup: ['none', 'on-success'],
   stopAt: ['draft-pr', 'review', 'merge', 'complete'],
   report: ['summary', 'full'],
+  tier: Object.keys(TIERS),
 };
 const switches = ['dryRun', 'closeIssue', 'docs'];
 const lists = ['allow', 'exclude', 'sensitivePaths'];
 // How long a step may take, and how often CX repeats one that failed. The text of an issue cannot set them.
-const limits = {stallSeconds: [60,604800], actionSeconds: [60,3600], checkSeconds: [60,7200], retries: [0,5]};
+const limits = {stallSeconds: [60,604800], actionSeconds: [60,most.actionSeconds], reviewSeconds: [60,most.reviewSeconds],
+  checkSeconds: [60,most.checkSeconds], retries: [0,5]};
 const validText = value => typeof value === 'string' && value.trim() && !/[\x00-\x1f]/.test(value);
 
 function validateSetting(source, key, value) {
   if (source === 'issue' && ['sandbox', 'permissionMode', 'dispatch'].includes(key))
     throw Error('Issue text cannot set execution permissions');
+  if (key === 'tier' && source === 'issue') throw Error('Only the owner chooses the limits, not the text of an issue');
+  if (key === 'tier' && source === 'owner') throw Error('Choose the limits with --limits ' + Object.keys(TIERS).join('|'));
   let ok = false;
   if (Object.hasOwn(choices, key)) ok = choices[key].includes(value);
   if (switches.includes(key)) ok = typeof value === 'boolean';
   if (key === 'maxRounds') {
-    if (!Number.isInteger(value) || value < 1 || value > 25)
-      throw Error('maxRounds must be an integer from 1 through 25');
+    if (!Number.isInteger(value) || value < 1 || value > most.correctionRounds)
+      throw Error('maxRounds must be an integer from 1 through ' + most.correctionRounds);
     return;
   }
   if (key === 'maxParallel' && ['host', 'project'].includes(source)) ok = Number.isSafeInteger(value) && value > 0 && value <= 20;
@@ -71,9 +78,10 @@ function resolvePreset({repository, issue, title, base, baseBranch, platform,
     validText(name) && !requiredChecks.some(rule=>(rule.context || rule) === name)))];
   if (!offline && inferChecks && requiredChecks.length)
     ciChecks = inferChecks(requiredChecks.map(check=>typeof check==='string'?{context:check}:check));
-  const defaults = {cli: platform, dispatch: 'native', cleanup: 'on-success', maxRounds: 10, stopAt: 'complete',
+  const defaults = {cli: platform, dispatch: 'native', cleanup: 'on-success', tier: 'standard', stopAt: 'complete',
     dryRun: false, closeIssue: true, docs, report: 'full', branch: prefix + issue + '-' + slug,
     checks: offline ? [{name: 'offline', argv: ['cx-env', 'run', '--', 'bash', 'scripts/offline-checks.sh', 'all']}] : ciChecks};
+  let asked;
   const settings = {}, sources = {}, checks = new Map(), restrictions = new Map(), paths = new Map();
   for (const item of standing) restrictions.set(item, {excluded: true, source: 'preset'});
   // Fold low to high. Checks merge by name and sensitive paths accumulate.
@@ -96,11 +104,21 @@ function resolvePreset({repository, issue, title, base, baseBranch, platform,
             throw Error('Conflicting exclusions in ' + source);
           restrictions.set(item, {excluded: key === 'exclude', source});
         }
-      } else {
+      } else if (key === 'maxRounds' && source === 'issue') asked = value;
+      else {
         settings[key] = value;
         sources[key] = source;
       }
     }
+  }
+  if (settings.maxRounds === undefined) {
+    settings.maxRounds = TIERS[settings.tier].correctionRounds;
+    sources.maxRounds = 'preset';
+  }
+  // Whoever writes an issue can ask for fewer rounds, never for more than the owner allows.
+  if (asked < settings.maxRounds && !['flags','owner'].includes(sources.maxRounds)) {
+    settings.maxRounds = asked;
+    sources.maxRounds = 'issue';
   }
   const {cli, cleanup, maxRounds, stopAt, dryRun, report, branch} = settings;
   const policy = cli === 'codex' ? 'sandbox' : 'permissionMode';
@@ -145,7 +163,7 @@ function resolvePreset({repository, issue, title, base, baseBranch, platform,
     exclusions.push('Sensitive path ' + path);
     sources['path.' + path] = source;
   }
-  return {discovery, unavailableRules, platform: cli, ...Object.fromEntries(Object.keys(limits).filter(key => settings[key] !== undefined).map(key => [key, settings[key]])), ...(settings.maxParallel && {maxParallel:settings.maxParallel}), ...execution, dispatch: settings.dispatch, cleanup, dryRun, maxRounds, stopAt, report, github, actions,
+  return {discovery, unavailableRules, platform: cli, ...(settings.tier !== 'standard' && {tier:settings.tier}), ...Object.fromEntries(Object.keys(limits).filter(key => settings[key] !== undefined).map(key => [key, settings[key]])), ...(settings.maxParallel && {maxParallel:settings.maxParallel}), ...execution, dispatch: settings.dispatch, cleanup, dryRun, maxRounds, stopAt, report, github, actions,
     checks: [...checks.values()], ...(skipChecks.length && {skippedChecks:[...skipChecks]}), exclusions, allowed, sources};
 }
 
@@ -160,4 +178,11 @@ function requireIssueScope({scope, acceptance, question}) {
   }
 }
 
-module.exports = {BUILT_IN, limits, resolvePreset, requireIssueScope};
+// A single limit of the owner wins over the tier. Before 2.9, a brief had no tier, and one time for workers and reviews.
+// `tier` is a later choice of the owner for an issue that works already.
+function limitOf(brief, key, tier) {
+  const own = brief?.limits || {};
+  return own[key] ?? (key === 'reviewSeconds' ? own.actionSeconds : undefined) ?? TIERS[tier || own.tier || 'standard'][key];
+}
+
+module.exports = {BUILT_IN, TIERS, limitOf, limits, resolvePreset, requireIssueScope};

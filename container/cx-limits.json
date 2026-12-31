@@ -1,0 +1,17 @@
+{
+  "standard": {
+    "correctionRounds": 10, "actionSeconds": 3600, "reviewSeconds": 1800, "checkSeconds": 1800,
+    "sameCheck": 3, "nothingNew": 2, "updates": 10, "machineTries": 45, "findings": 64,
+    "answersInARow": 5, "answers": 20, "recoveriesInARow": 8, "recoveries": 20, "loginTries": 50
+  },
+  "extended": {
+    "correctionRounds": 25, "actionSeconds": 7200, "reviewSeconds": 3600, "checkSeconds": 7200,
+    "sameCheck": 5, "nothingNew": 3, "updates": 30, "machineTries": 45, "findings": 128,
+    "answersInARow": 8, "answers": 60, "recoveriesInARow": 12, "recoveries": 50, "loginTries": 50
+  },
+  "marathon": {
+    "correctionRounds": 100, "actionSeconds": 14400, "reviewSeconds": 7200, "checkSeconds": 21600,
+    "sameCheck": 10, "nothingNew": 5, "updates": 100, "machineTries": 45, "findings": 512,
+    "answersInARow": 15, "answers": 200, "recoveriesInARow": 20, "recoveries": 200, "loginTries": null
+  }
+}
