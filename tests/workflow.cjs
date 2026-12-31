@@ -87,6 +87,8 @@ const baseBrief={task:'local-task',objective:'Fixture',repository:repo,base:head
 let passed=0;
 // node tests/workflow.cjs WORDS runs only the tests whose name contains them.
 const only=process.argv[2]||'';
+// A shell creates a file first and writes into it a moment later.
+const written=file=>fs.existsSync(file)&&fs.statSync(file).size>0;
 async function test(name,fn){if(!name.includes(only))return;await fn();console.log('PASS '+name);passed++;}
 // Without retries, a failure stops at once. That is what most of these tests look at. See the tests of the retries.
 function fixture(brief={...baseBrief}){
@@ -581,7 +583,7 @@ await test('recovery identifies and stops the recorded check group after consume
  const child=spawn(process.execPath,[require.resolve('../container/cx-workflow'),'run',state.id],{stdio:'ignore'});
  const exited=new Promise(resolve=>child.once('exit',resolve));
  try{
-  for(let n=0;n<3000&&(!fs.existsSync(ready)||!read().active?.group?.check);n++)await new Promise(resolve=>setTimeout(resolve,20));
+  for(let n=0;n<3000&&(!written(ready)||!read().active?.group?.check);n++)await new Promise(resolve=>setTimeout(resolve,20));
   const pid=Number(fs.readFileSync(ready,'utf8'));assert.equal(read().active.pid,pid);
   child.kill('SIGKILL');await exited;
   assert.deepEqual(read().checkPasses,[]);
@@ -884,7 +886,7 @@ for(const signal of ['SIGINT','SIGTERM','SIGKILL'])await test('worker check inte
  const exited=new Promise(resolve=>child.once('exit',resolve));
  let pid;
  try{
-  for(let n=0;n<3000&&!fs.existsSync(ready);n++)await new Promise(resolve=>setTimeout(resolve,20));
+  for(let n=0;n<3000&&!written(ready);n++)await new Promise(resolve=>setTimeout(resolve,20));
   pid=Number(fs.readFileSync(ready));assert(pid>1);
   child.kill(signal);await exited;
   if(signal==='SIGKILL'){
