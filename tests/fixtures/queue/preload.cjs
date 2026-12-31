@@ -1,8 +1,8 @@
-// Loaded into every process of the queue test. The clock and all pauses run eight times as fast, the watcher reaches the
+// Loaded into every process of the queue test. The clock and all pauses run eight times as fast, or as QUEUE_TEST_SPEED says, the watcher reaches the
 // simulated GitHub, and the load of the computer does not count. Limits for commands keep their real length.
 const os = require('node:os'), http = require('node:http');
 os.loadavg = () => [0, 0, 0];
-const SPEED = 8, RealDate = Date, epoch = Number(process.env.QUEUE_TEST_EPOCH);
+const SPEED = Number(process.env.QUEUE_TEST_SPEED) || 8, RealDate = Date, epoch = Number(process.env.QUEUE_TEST_EPOCH);
 const now = () => Math.round(epoch + (RealDate.now() - epoch) * SPEED);
 globalThis.Date = class extends RealDate {
   constructor(...given) { if (given.length) super(...given); else super(now()); }

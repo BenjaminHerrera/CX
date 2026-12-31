@@ -1552,6 +1552,8 @@ class Decisions(Case):
             self.state, self.reply = state, reply
             world.ask(34, f'Question {reply}?')
             self.look(1, minutes)
+            if state == 'asking':  # The fifth one in a row. The owner hears that before it is decided.
+                self.assertIn('It is the last time: with this one, it has decided 5 questions of this issue in a row', world.told.pop(0)['text'])
             self.assertEqual((len(world.told), world.told[0]['question']), (1, str(world.states[34]['questions'])), (state, reply))
             world.work(34)
             self.look()
@@ -1563,6 +1565,189 @@ class Decisions(Case):
             world.ask(34, question)
             self.look()
         self.assertEqual((asked, len(world.log)), ([], 1))
+
+    def decided(self, *issues):
+        """A queue in which an assistant answers every question at once."""
+        world, asked = self.begin(*issues, policy=dict(questions='assistant', conversation='codex:' + BATCH)), []
+
+        def decide(values):
+            asked.append(values)
+            return dict(ok=True, state='answered', text=re.search(r'ANSWER [0-9a-f]{6}: ', values['text'])[0] + 'Go on.')
+        world.decision = decide
+        world.on['answer'] = world.work
+        return world, asked
+
+    def question(self):
+        return self.report()['issues'][0]['question']
+
+    def test_an_assistant_decides_as_long_as_that_helps(self):
+        world, asked = self.decided(1, 2)
+        world.pending(2)
+        for number in range(1, 21):
+            world.ask(1, f'Question {number}: this one or that one?')
+            self.look(1, 2)
+            self.assertEqual((len(asked), self.states()[1]), (number, 'working'))
+            world.finish_step(1)  # A new commit
+            self.look()
+        self.assertRegex(self.texts().pop(), r'with this one, it has decided 20 questions of this issue, which is the most\.')
+        self.assertEqual(len(self.texts()), 1)
+        world.ask(1, 'One more?')
+        self.look(1, 2)
+        self.assertEqual((len(asked), self.question()['answeredBy'], self.question()['reason']), (20, 'owner', 'An assistant has decided 20 questions of this issue, which is the most.'))
+
+    def test_updates_of_the_branch_are_no_new_work(self):
+        world, asked = self.decided(1)
+        for number in range(1, 8):
+            world.ask(1, f'Question {number}?')
+            self.look(1, 2)
+            world.set(1, 'ready', 'running', currentHead=f'{number:040x}', workHead='d' * 40)  # The default branch has moved.
+            self.look()
+        self.assertEqual(len(asked), 6)  # One before the first commit, and five after it
+
+    def test_decisions_that_lead_to_nothing(self):
+        """The real case: five answers, and none of them led to new work. The queue then waited for hours, and its status named the assistant."""
+        world, asked = self.decided(1, 2)
+        world.pending(2)
+        for number in range(1, 6):
+            world.ask(1, f'Question {number}: this one or that one?')
+            self.look(1, 2)
+            self.assertEqual((self.states()[1], len(self.texts())), ('working', number == 5), number)
+        self.assertRegex(self.texts()[0], r'Question 5.* It is the last time: with this one, it has decided 5 questions of this issue in a row, and no new commit came out of it')
+        world.told.clear()
+        world.ask(1, 'Which one?')
+        self.look()
+        again = supervisor.report(self.store, json.loads(json.dumps(self.record)))  # As after a restart of the supervisor
+        for report in (self.report(), again):
+            question = report['issues'][0]['question']
+            self.assertEqual((question['answeredBy'], question['decisionsLeft']), ('owner', 0))
+            self.assertEqual(question['reason'], 'An assistant has decided 5 questions of this issue in a row, and no new commit came out of it.')
+        self.assertEqual(len(asked), 5)
+        self.assertEqual([(item['question'], question['reason'] in item['text']) for item in world.told], [('6', True)])
+        self.assertIn('waits for you', supervisor.show(self.report()).lower())
+        # An answer of the owner and a new commit give it back to the assistant.
+        world.work(1)
+        self.look()
+        world.finish_step(1)
+        self.look()
+        world.ask(1, 'And now?')
+        self.look(1, 2)
+        self.assertEqual((len(asked), self.states()[1]), (6, 'working'))
+
+    def test_an_old_answer_does_not_count_anew(self):
+        """The real case: the queue was taken up again, and an answer from hours ago was given to another question."""
+        world = self.begin(1, policy=dict(answers=[dict(issues=[1], answer='Only check what is there')]))
+        world.on['answer'] = world.work
+        world.ask(1, 'What now?')
+        self.look(1, 2)
+        self.assertEqual([row[2] for row in world.log], ['Only check what is there'])
+        entry = self.record['items'].popitem()
+        self.record.update(items={}, incidents=[], carried={entry[0]: {name: entry[1][name] for name in ('workflow', 'rules')}})
+        self.again()
+        world.ask(1, 'Which of the two files?')
+        self.look(1, 3)
+        self.assertEqual((len(world.log), len(self.texts('Which of the two files'))), (1, 1))
+        # CX 2.7.4 counted the rules by their number.
+        world = self.begin(1, policy=dict(answers=[dict(issues=[1], answer='Only check what is there')]))
+        self.record['items'] = {}
+        self.look(0)
+        self.record['items'][next(iter(self.record['items']))]['rules'] = {'1': 1}
+        world.ask(1, 'Which of the two files?')
+        self.look(1, 3)
+        self.assertEqual(world.log, [])
+
+    def test_what_nobody_can_deliver(self):
+        """The real case: the planner asked for measurements of a phone, and an assistant decided that the work waits for them."""
+        world, asked = self.decided(1)
+        world.policy_answers = self.record['policy']['answers'] = [dict(answer='Go on')]
+        world.set(1, 'blocked', 'blocked', questions=1, question=dict(number=1, text='The issue wants a result from a physical phone. May it be finished without it?', onlyOwner=True))
+        self.look(1, 3)
+        self.assertEqual((asked, world.log), ([], []))
+        self.assertIn('It is about something that no assistant can deliver or decide.', self.texts('physical phone')[0])
+        self.assertEqual((self.question()['answeredBy'], self.question()['decisionsLeft']), ('owner', 5))
+
+    def test_github_gives_no_machine(self):
+        world = self.begin(1, 2)
+        world.pending(2)
+        reason = 'GitHub gave no machine to "test", so no test has run. CX starts it again later. GitHub says: The job was not started because a quota is used up.'
+        writes = []
+        for pause in (15, 30, 60, 120, *[240] * 12):  # For three days, CX starts the checks again, and they fail in the same way.
+            world.set(1, 'waiting', 'running', waitReason=reason, github=dict(writes=writes))
+            self.look(15, pause // 15)
+            writes = [*writes, dict(kind='rerun', outcome='confirmed')]
+            world.set(1, 'waiting', 'running', waitReason='check test, Actions run 5 queued', github=dict(writes=writes))
+            self.look()
+        world.live(False)  # The computer restarts.
+        world.set(1, 'interrupted', 'interrupted')
+        self.look(5, 8)
+        world.live(True)
+        world.set(1, 'waiting', 'running', waitReason=reason)
+        self.look()
+        self.assertEqual([item['text'][:60] for item in world.told if 'machine' in item['text']][1:], [])
+        told, = self.texts('GitHub gave no machine')
+        self.assertRegex(told, r'^#1.*: GitHub gave no machine to "test".* a quota is used up\. Nothing is wrong with the work')
+        world.work(1)
+        self.look()
+        self.assertEqual(self.queue.open('machines'), [])
+        # The next time, days later or with a bot that was off, the owner hears about it again.
+        world.told.clear()
+        world.bot = False
+        world.set(1, 'waiting', 'running', waitReason=reason)
+        self.look(30, 60)
+        self.assertEqual(self.texts('GitHub gave no machine'), [])
+        world.bot = True
+        self.look(1, 3)
+        self.assertEqual(len(self.texts('GitHub gave no machine')), 1)
+        # Another one that hangs is not covered by that.
+        world.told.clear()
+        world.work(2)
+        self.look(60, 6)
+        self.assertEqual([item['text'][:2] for item in world.told], ['#2'])
+        # One that waits for a place does not hang.
+        world.told.clear()
+        world.set(2, 'ready', 'running', awaitsPlace=True)
+        self.look(60, 6)
+        self.assertEqual(world.told, [])
+        self.assertEqual(self.report()['issues'][1]['reason'], 'a free place in this queue')
+        # What has ended says nothing about the next shortage.
+        world.done(1)
+        world.set(1, 'completed', 'merged', github=dict(merge=dict(commit='c' * 40), noMachine=dict(reason='x')))
+        self.look()
+        self.assertEqual(self.queue.open('machines'), [])
+
+    def test_the_work_goes_on_without_a_machine(self):
+        """The real case: each review found something, so CX never looked at the check again, and the owner did not hear of the billing."""
+        world = self.begin(1)
+        world.set(1, 'ready', 'running', **world.active(), github=dict(noMachine=dict(head='a' * 40, names=['test'], reason='The job was not started because recent account payments have failed or your spending limit needs to be increased.')))
+        self.look(1, 5)
+        told, = self.texts('no machine')
+        self.assertRegex(told, r'^#1.*: GitHub gives the checks no machine, so they test nothing\. GitHub says: The job was not started because recent account payments.*nothing can be merged until this is solved')
+        world.set(1, 'ready', 'running', **world.active(), github={})
+        self.look()
+        self.assertEqual(self.queue.open('machines'), [])
+
+    def test_who_has_to_act(self):
+        world, _ = self.decided(1)
+        world.decision = lambda values: dict(ok=True, state='asking')
+        for text, who, why in (('This or that?', 'assistant', None), ('Approve sensitive paths ["x"]? Add', 'owner', 'It needs more than an answer in words'), ('It has a merge queue, which CX does not use.', 'owner', 'Only you can do this on GitHub.')):
+            world.ask(1, text)
+            self.look()
+            question = self.question()
+            self.assertEqual((question['answeredBy'], (question['reason'] or '')[:len(why or '')] or None), (who, why))
+        # What 2.7.4 has given to the owner stays there: it saved neither the head nor why its assistant did not decide.
+        world.decision = lambda values: dict(ok=True, state='failed', error='x')
+        world.ask(1, 'This or that?')
+        self.look(30, 12)
+        self.assertEqual(self.question()['reason'], 'An assistant could not decide this.')
+        entry = self.record['items'][next(iter(self.record['items']))]
+        for name in ('head', 'decided'):
+            entry.pop(name, None)
+        entry['asked'] = 5
+        self.look()
+        self.assertEqual((self.question()['answeredBy'], entry['asked']), ('owner', 5))
+        self.record['policy']['questions'] = 'owner'
+        world.ask(1, 'This or that?')
+        self.look()
+        self.assertEqual((self.question()['answeredBy'], self.question()['reason'], self.question()['decisionsLeft']), ('owner', None, 0))
 
     def test_reminders_become_rarer(self):
         world = self.begin(34)
@@ -1945,10 +2130,16 @@ class Records(Case):
         self.assertEqual((value['schema'], value['active'], value['lastSuccess'], value['supervisor']['running']), (1, True, None, False))
         self.assertIn('Queue 11111111', cx('supervision-status')[0])
         self.assertIn('not supervised any more', cx('supervise', BATCH[:8], '--stop')[0])
+        # What was decided counts on, also if nobody looked at the queue in between.
+        self.store.write(f'{BATCH}.json', dict(self.store.read(f'{BATCH}.json'), items={'40': dict(workflow='w', rules={'x': 1}, asked=3, state='question')}))
         # Whoever hands it over again without a login keeps the one that it had. Without any, the answer says what will happen.
         with mock.patch.dict(os.environ):
             del os.environ['CX_GH_TOKEN_FILE']
             again = lambda: json.loads(cx('supervise', BATCH, '--project', str(self.data), '--authorize')[0])
+            for _ in range(2):
+                self.assertNotIn('note', again())
+                self.assertEqual(self.store.read(f'{BATCH}.json')['carried'], {'40': dict(workflow='w', rules={'x': 1}, asked=3)})
+                cx('supervise', BATCH[:8], '--stop')
             self.assertNotIn('note', again())
             self.assertEqual(self.store.read(f'{BATCH}.json')['settings'], dict(CX_GH_TOKEN_FILE=str(login)))
             cx('supervise', BATCH[:8], '--stop')
@@ -1964,7 +2155,7 @@ class Records(Case):
             (self.data / 'elsewhere').rename(login)
         self.assertEqual(cx('supervision-status')[0].strip(), 'No supervised queue.')
         kinds = lambda *options: [json.loads(line)['kind'] for line in cx('supervision-events', BATCH, *options)[0].splitlines()]
-        self.assertEqual((kinds(), kinds('--since', '5')), (['supervised', 'stopped'] * 3, ['stopped']))
+        self.assertEqual((kinds(), kinds('--since', '9')), (['supervised', 'stopped'] * 5, ['stopped']))
         self.assertEqual(json.loads(cx('supervise', *known, '--project', str(self.data), '--authorize')[0])['kind'], 'workflows')
         # A board, with the settings of this start for all later commands
         calls.clear()
@@ -1973,7 +2164,7 @@ class Records(Case):
         self.assertEqual(json.loads(output)['questions'], 'assistant')
         self.assertEqual(calls[0][2:12], ('7', '--parallel', '--max', '2', '--supervised', '--board', 'me/4', '--board-status', 'Todo,Ready', '--account'))
         record = self.store.read(f'{BATCH}.json')
-        self.assertEqual((record['settings'], record['account'], record['sequence']), (dict(CX_GH_TOKEN_FILE='/secrets/token'), 'work', 7))
+        self.assertEqual((record['settings'], record['account'], record['sequence']), (dict(CX_GH_TOKEN_FILE='/secrets/token'), 'work', 11))
         self.assertEqual(record['incidents'], [])
         # A session cannot start something in the name of the owner without a word to them.
         self.store.write(f'{BATCH}.json', dict(record, active=False))

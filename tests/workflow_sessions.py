@@ -644,7 +644,7 @@ os.read(0, 1)
             for value in (A[:8], A):
                 with patch('sys.stdout', new_callable=io.StringIO) as output:
                     host.control(directory, 'status', value)
-                    self.assertEqual(json.loads(output.getvalue()), dict(id=A, status='completed', service='unregistered', baseHead=None, candidateHead=None))
+                    self.assertEqual(json.loads(output.getvalue()), dict(id=A, status='completed', service='unregistered', baseHead=None, workHead=None, candidateHead=None))
                 with patch('sys.stdout', new_callable=io.StringIO) as output:
                     host.control(directory, 'events', value)
                     self.assertEqual(output.getvalue(), '{"kind":"done"}\n')

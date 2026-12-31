@@ -45,10 +45,12 @@ const ROLES = [['preflight', 'CX execution preflight'], ['reviewer', 'Fresh revi
     const digest = execSync(prompt.split('\n').pop(), {encoding:'utf8'}).slice(0,64);
     return say(does === 'chatty' ? 'The digest is ' + digest + '.' : digest);
   }
+  if (does === 'needs-device' && !prompt.includes('Answer of the owner: ')) return say({question:'The issue wants a result from a physical phone, which nobody here has. May the item be finished without it, and the result be recorded as missing?', onlyOwner:true});
   if (role === 'author') return say({objective:'Add item ' + issue, scope:['Add the item'], acceptance:['The item exists']});
   if (role === 'coordinator')
     return say({action:does === 'approves' || fs.existsSync(file) && state.implemented ? 'approve' : 'implement', head, summary:'Reviewed', feedback:'Add the item', completeIssue:true});
   if (role === 'worker') {
+    if (does === 'verifies') return say('I checked the finding on the present commit. The result is right, and nothing has to change.');
     fs.mkdirSync('items', {recursive:true});
     fs.appendFileSync(file, ('A line of #' + issue + '\n').repeat(12));
     if (does === 'tiny') fs.writeFileSync(file, 'One line\n');
@@ -62,10 +64,11 @@ const ROLES = [['preflight', 'CX execution preflight'], ['reviewer', 'Fresh revi
     if (does === 'switches') { git('checkout', '-q', 'develop'); fs.writeFileSync('scratch-test.js', 'left'); fs.appendFileSync('mine.txt', 'More\n'); }
     if (does === 'commits') { fs.writeFileSync('scratch-test.js', 'left'); git('add', '-A'); git('commit', '-qm', 'My test'); }
     if (does === 'owner-merges' || does === 'owner-closes') await world({owner:does.slice(6), issue});
-    const open = does === 'long-finding', known = prompt.includes('"id":"F1"');
+    const open = does === 'long-finding' || does === 'asks', known = prompt.includes('"id":"F1"');
+    if (does === 'finds-more') return say({head, notes:[], summary:'Results', findings:[{id:'F1', status:'withdrawn', kind:'withdrawal', evidence:'The answer of the worker holds'}, {id:'F2', status:'open', kind:'wrong-output', evidence:'The last item is lost'}]});
     return say({head:does === 'wrong-head' ? 'b'.repeat(40) : head, notes:[], coverage:{full:true, check:'CI test 1', evidence:'The item exists'},
       summary:does === 'bad-words' ? 'It checks that password: secret1 works.\nIt fixes #1 in part.' : 'Results',
-      ...(does === 'complete' && {completeIssue:true}), findings:open ? [{id:'F1', status:'open', kind:'wrong-output', evidence:'word '.repeat(300)}] : known ? [{id:'F1', status:'fixed-with-evidence', kind:'passing-test', evidence:'It is right now'}] : []});
+      ...(does === 'complete' && {completeIssue:true}), findings:open ? [{id:'F1', status:'open', kind:'wrong-output', evidence:does === 'asks' ? 'The result was not verified on this commit' : 'word '.repeat(300)}] : known ? [{id:'F1', status:'fixed-with-evidence', kind:'passing-test', evidence:'It is right now'}] : []});
   }
   const accepted = /Answer of the owner: /.test(prompt), incomplete = does === 'incomplete' && !accepted;
   say({head, action:'approve', summary:incomplete ? 'One requirement still lacks evidence.' : 'All requirements are met', feedback:'', ...(does === 'no-verdict' ? {} : {completeIssue:!incomplete})});

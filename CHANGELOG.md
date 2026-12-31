@@ -2,6 +2,25 @@
 
 # 📜 Changelog
 
+<a id="unreleased"></a>
+
+## 🔄 Unreleased
+
+### ✨ New
+
+- **A worker can answer a review without a commit.** If it checked or measured what was asked for, or can
+  show that a finding is wrong, a fresh reviewer judges the answer. Until now, the queue stopped with a question. If
+  the two do not agree, one question names both sides. ([#165](https://github.com/BenjaminHerrera/CX/issues/165))
+- **The coordinator settles a finding that comes back,** once, before anybody is asked.
+- **An assistant decides as long as that helps.** The limit of five decisions counts again from zero after
+  a new commit, up to 20 for one issue. The status names who has to act and why, and you get a message before the
+  last decision. ([#164](https://github.com/BenjaminHerrera/CX/issues/164))
+- **Goals that nobody can reach come to you before the work starts,** for example measurements on a physical
+  phone. Until now, an assistant could decide that the work waits for them, and a queue went in circles for hours.
+- **An answer that you prepared counts once,** also after a queue was stopped and taken up again.
+- **A check that never got a machine from GitHub is no failed test.** The issue waits without holding up others, tells you the
+  reason, and CX starts the check again later. See [Checks without a machine](docs/WORKFLOWS-REFERENCE.md#checks-without-a-machine).
+
 <a id="274"></a>
 
 ## 🔄 2.7.4 — 2026-12-30

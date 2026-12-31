@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // One unattended queue in which nearly every issue meets a problem that stopped CX before 2.7.4, or that needs a person.
 // Real: the scheduler, the workflows, Git and the worktrees. Simulated: GitHub, Codex and the clock. No network, no Docker.
+// With the argument "machines", GitHub gives the checks of some issues no machine for a while, as if the included minutes were used up.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -9,7 +10,12 @@ import http from 'node:http';
 import {execFileSync, spawn, spawnSync} from 'node:child_process';
 
 const here = import.meta.dirname, fixtures = path.join(here, 'fixtures/queue'), runtime = path.join(here, '../container/cx-workflow');
-const ISSUES = {
+const MACHINES = process.argv[2] === 'machines';
+const ISSUES = MACHINES ? {
+  1: ['its checks get a machine only the third time', {}],
+  2: ['it has nothing to do with that', {}], 3: ['the same', {}], 4: ['the same', {}], 5: ['the same', {}],
+  6: ['it waits for the first one', {}, {after:1}],
+} : {
   1: ['its worker and its reviewer lose the connection for a moment', {worker:['reconnects'], reviewer:['reconnects-slowly', 'reconnects']}],
   2: ['the provider has no capacity, a failed turn leaves a process, and answers contain other words', {preflight:['chatty'], author:['prose'], worker:['capacity'], reviewer:['detaches', 'prose']}, {after:1}],
   3: ['a reviewer commits its own test, and then leaves files on a branch of the owner', {reviewer:['commits', 'switches']}],
@@ -23,13 +29,18 @@ const ISSUES = {
   11: ['its worker dies in the middle, and the coordinator calls the open files complete', {worker:['dies'], coordinator:[null, 'approves']}],
   12: ['the owner merges while a worker corrects a finding', {reviewer:['long-finding'], worker:[null, 'owner-merges']}],
   13: ['the change is tiny, and its reviewer finds the whole issue complete', {worker:['tiny'], reviewer:'complete'}],
+  15: ['its reviewer wants something verified, and the worker finds nothing to change', {reviewer:['asks'], worker:[null, 'verifies']}],
+  16: ['the same, but reviewer and worker do not agree', {reviewer:['asks', 'asks'], worker:[null, 'verifies']}],
+  17: ['the worker answers without a commit, and the next reviewer finds something else that no worker has seen', {reviewer:['asks', 'finds-more'], worker:[null, 'verifies']}],
+  18: ['it demands something that no worker can deliver', {author:['needs-device', 'needs-device']}],
   14: ['its worker dies after the commit of a correction, and the coordinator finds that complete', {reviewer:['long-finding'], worker:[null, 'commits-and-dies'], coordinator:[null, 'approves']}],
 };
 const world = {
   deletesBranches:true,
+  ...(MACHINES && {withoutMachine:{1:2}}),
   issues:Object.entries(ISSUES).map(([number, [, does, {after} = {}]]) => ({number:Number(number), title:'Add Item ' + number, does,
     body:(after ? 'Depends on #' + after + '\n\n' : '') + 'Add `items/' + number + '.txt`.'})),
-  refusals:[
+  refusals:MACHINES ? [] : [
     {method:'GET', path:'/pulls/\\d+$', status:401, after:9}, {method:'GET', path:'/pulls/\\d+$', status:403, after:30}, {method:'GET', path:'/issues/3$', status:404, after:2},
     {method:'POST', path:'/issues/\\d+/comments$', status:403, after:14},
     {method:'PUT', path:'/merge-async$', status:409}, {method:'PUT', path:'/merge-async$', status:502, after:1},  // Refused, and never arrived
@@ -47,7 +58,7 @@ fs.appendFileSync('lock.json', ' ');
 const top = fs.mkdtempSync(path.join(process.env.CX_TEST_TMP || os.tmpdir(), 'cx-queue-')), project = top + '/project', github = top + '/github', store = top + '/workflows';
 const realGit = execFileSync('sh', ['-c', 'command -v git'], {encoding:'utf8'}).trim();
 const env = {PATH:fixtures + ':' + process.env.PATH, HOME:top, TMPDIR:top, LANG:'C.UTF-8', GIT_CONFIG_GLOBAL:top + '/gitconfig', NODE_OPTIONS:'--require=' + JSON.stringify(fixtures + '/preload.cjs'),
-  QUEUE_TEST_DIR:github, QUEUE_TEST_GIT:realGit, QUEUE_TEST_EPOCH:String(Date.now()), GH_TOKEN:'fixture-token',
+  QUEUE_TEST_DIR:github, QUEUE_TEST_GIT:realGit, QUEUE_TEST_EPOCH:String(Date.now()), ...(MACHINES && {QUEUE_TEST_SPEED:'120'}), GH_TOKEN:'fixture-token',
   CX_WORKFLOW_HOME:store, CX_AGENT:'codex', CX_ACCOUNT:'fixture', CX_AUTH_MODE:'subscription', CX_BATCH_SERVICE:'cx-1-1/' + 'a'.repeat(32)};
 const git = (...args) => execFileSync(realGit, ['-C', project, ...args], {env, encoding:'utf8'}).trim();
 const cx = (args, input) => spawnSync(process.execPath, [runtime, ...args], {env, cwd:project, input, encoding:'utf8', timeout:60000});
@@ -70,7 +81,7 @@ const check = (name, run) => { run(); console.log('PASS ' + name); passed++; };
 async function work(...args) {
   const log = fs.openSync(top + '/queue.log', 'a');
   const scheduler = spawn(process.execPath, [runtime, 'issues', ...args, '--supervised', '--authorize'], {env, cwd:project, stdio:['ignore', log, log]});
-  const timer = setTimeout(() => scheduler.kill('SIGTERM'), 280000);
+  const timer = setTimeout(() => scheduler.kill("SIGTERM"), Number(process.env.CX_QUEUE_TEST_LIMIT) || 280000);
   await new Promise(resolve => scheduler.on('exit', resolve));
   clearTimeout(timer);
   fs.closeSync(log);
@@ -94,6 +105,24 @@ try {
   server = spawn(process.execPath, [fixtures + '/github.mjs', github], {env:{...env, NODE_OPTIONS:''}, stdio:['ignore', 'pipe', 'inherit']});
   await new Promise(resolve => server.stdout.once('data', resolve));
 
+  if (MACHINES) {
+    await work(...Object.keys(ISSUES), '--parallel', '--max', '1', '--owner', '{"dispatch":"independent","maxRounds":1}');
+    batch = fs.readdirSync(store + '/batches')[0];
+    const {log, issues} = await ask({}), one = child(1), order = log.filter(row => row.kind === 'merged').map(row => row.issue);
+    check('a queue goes on while one issue has no machine, and finishes that one as well', () => assert.deepEqual(states(), Object.fromEntries(Object.keys(ISSUES).map(number => [number, 'merged'])), why()));
+    check('the issue gives its place away, although only one may work', () => assert.ok(order.indexOf(1) >= 4 && order.at(-1) === 6, order.join()));
+    check('it costs no correction, and no review for each merge of the others', () => {
+      assert.deepEqual([one.corrections, one.question], [0, undefined]);
+      assert.ok(issues.find(row => row.number === 1).turns.reviewer <= 2, JSON.stringify(issues[0]));
+    });
+    check('CX starts the checks again, each time once', () => {
+      assert.equal(log.filter(row => row.kind === 'rerun').length, 2);
+      assert.deepEqual(log.filter(row => /twice|unknown|mistake/.test(row.kind)), []);
+      assert.equal(one.github.noMachine, undefined);
+    });
+    console.log(passed + ' queue checks passed; GitHub without machines');
+  } else {
+
   // The owner changes the instructions while the issues are in progress.
   const change = setInterval(() => {
     if (!fs.existsSync(store) || !fs.readdirSync(store).some(name => { try { return read(path.join(store, name, 'state.json')).implemented; } catch { return false; } })) return;
@@ -105,12 +134,12 @@ try {
   batch = fs.readdirSync(store + '/batches')[0];
 
   check('a queue finishes every issue that needs no person, whatever happens to it', () => assert.deepEqual(states(),
-    {1:'merged', 2:'merged', 3:'merged', 4:'merged', 5:'merged', 6:'merged', 7:'blocked', 8:'skipped', 9:'merged', 10:'blocked', 11:'needs-recovery', 12:'blocked', 13:'merged', 14:'needs-recovery'}, why()));
+    {1:'merged', 2:'merged', 3:'merged', 4:'merged', 5:'merged', 6:'merged', 7:'blocked', 8:'skipped', 9:'merged', 10:'blocked', 11:'needs-recovery', 12:'blocked', 13:'merged', 14:'needs-recovery', 15:'merged', 16:'blocked', 17:'blocked', 18:'blocked'}, why()));
   let {log, issues, pulls} = await ask({});
   check('nothing is written twice, also after lost answers', () => {
     assert.deepEqual(log.filter(row => /twice|unknown|mistake/.test(row.kind)), []);
     assert.equal(log.filter(row => row.kind === 'refused').length, world.refusals.length, 'Each refusal has to happen: ' + JSON.stringify(log.filter(row => row.kind === 'refused')));
-    assert.deepEqual(issues.filter(row => row.state === 'closed').map(row => row.number), [1,2,3,4,5,6,9,13]);
+    assert.deepEqual(issues.filter(row => row.state === 'closed').map(row => row.number), [1,2,3,4,5,6,9,13,15]);
   });
   check('without a clear verdict, nothing is merged and nothing that depends on it starts', () => {
     assert.ok(!log.some(row => row.kind === 'merged' && row.issue === 7));
@@ -118,6 +147,18 @@ try {
     assert.ok(events(6).some(row => row.kind === 'verdict-unclear'));
     assert.equal(plan().get(8).workflowId, null);
     assert.deepEqual([6, 13].map(number => child(number).preset.smallChange), [{trigger:true, used:false}, {trigger:true, used:true}]);
+  });
+  check('a worker can answer a review without a commit, and only a disagreement becomes a question', () => {
+    assert.deepEqual([child(15).corrections, child(15).question], [1, undefined]);
+    assert.match(child(16).question.text, /^Reviewer and worker do not agree, and the worker changed nothing\. Reviewer: wrong-output The result was not verified on this commit Worker: I checked the finding/);
+    assert.match(child(17).question.text, /^Correction round limit reached/, 'No answer in words settles a finding that no worker has seen');
+  });
+  check('a goal that nobody can reach goes to the owner before a worker starts', () => {
+    assert.match(child(18).question.text, /^The issue wants a result from a physical phone/);
+    assert.equal(child(18).question.onlyOwner, true);
+    assert.equal(child(18).implemented, undefined);
+    // With no round left, only the owner can accept what a reviewer still finds.
+    assert.deepEqual([16, 17].map(number => child(number).question.onlyOwner), [true, undefined]);
   });
   check('a person who merges or closes a pull request on GitHub has the last word', () => {
     assert.deepEqual([child(9).status, child(9).github.merge.outside], ['completed', true]);
@@ -162,18 +203,23 @@ try {
   assert.equal(seen.status, 0, seen.stderr);
   const {brief} = child(7), answered = control(7, JSON.stringify({...brief, decisions:[...brief.decisions, 'Question: ' + child(7).question.text + ' Answer of the owner: It is complete as it is.']}), 'revise', '--brief-stdin', '--authorize', '--continue');
   assert.equal(answered.status, 0, answered.stderr);
+  const last = child(16), settled = control(16, JSON.stringify({...last.brief, decisions:[...last.brief.decisions, 'Question: ' + last.question.text + ' Answer of the owner: It is fine as it is.']}), 'revise', '--brief-stdin', '--authorize', '--continue');
+  assert.equal(settled.status, 0, settled.stderr);
+  const goal = child(18), known = control(18, JSON.stringify({...goal.brief, decisions:[...goal.brief.decisions, 'Question: ' + goal.question.text + ' Answer of the owner: Yes, record it as missing.']}), 'revise', '--brief-stdin', '--authorize', '--continue');
+  assert.equal(known.status, 0, known.stderr);
   await work('--resume', batch);
   ({log, issues, pulls} = await ask({}));
   check('an answer and a recovery finish the rest, each once', () => {
-    assert.deepEqual(states(), {...Object.fromEntries(Object.keys(ISSUES).map(number => [number, 'merged'])), 10:'blocked'}, why());
+    assert.deepEqual(states(), {...Object.fromEntries(Object.keys(ISSUES).map(number => [number, 'merged'])), 10:'blocked', 17:'blocked'}, why());
     assert.deepEqual(log.filter(row => /twice|unknown|mistake/.test(row.kind)), []);
-    assert.equal(log.filter(row => row.kind === 'merged').length, 13);
+    assert.equal(log.filter(row => row.kind === 'merged').length, 16);
     assert.ok(events(7).some(row => row.kind === 'commits-taken-over'));
     assert.ok(events(14).some(row => row.kind === 'commits-taken-over') && child(14).corrections === 1);
     assert.match(execFileSync(realGit, ['--git-dir', github + '/repo.git', 'show', 'main:items/7.txt'], {encoding:'utf8'}), /Written by the owner/);
-    assert.deepEqual(issues.filter(row => row.state === 'open').map(row => row.number), [10]);
+    assert.deepEqual(issues.filter(row => row.state === 'open').map(row => row.number), [10, 17]);
   });
   console.log(passed + ' queue checks passed; simulated GitHub, Codex and clock');
+  }
 } catch (error) {
   console.error(error);
   if (batch) console.error(why());
