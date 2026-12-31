@@ -16,6 +16,7 @@ import time
 import unittest
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -1674,7 +1675,7 @@ class Decisions(Case):
             yield
 
     def runs(self, version, **values):
-        self.world.batch.update(engine=version, **values)
+        self.world.batch.update(dict(engine=version, service=f'cx-1-1/{version}'), **values)
         self.world.live(True)
 
     def test_a_queue_moves_to_the_installed_version(self):
@@ -1703,8 +1704,8 @@ class Decisions(Case):
             world.live(False, 'running')
             self.look(1, 2)
             self.assertEqual(([row[0] for row in world.log], world.told), (['issues'], []))
-            # It does not try again for ever if the container has the old version all the same.
-            self.runs('new')
+            # It does not try again for ever if the next container has the old version all the same.
+            self.runs('new', service='cx-9-9/next')
             world.work(1)
             self.look(1, 5)
             self.assertEqual(len(asked), 1)
@@ -1750,8 +1751,43 @@ class Decisions(Case):
             world.batch.update(moving=False)
             world.set(1, 'interrupted', 'interrupted', idleStop=dict(id='x'))
             world.live(False, 'running')
+            # It cannot start at first. The owner hears of that like in every other case, and not once a minute.
+            world.refuse['issues'] = 'No such image'
+            self.look(1, 120)
+            self.assertTrue(self.record['active'])
+            self.assertEqual(len(self.texts('No such image')), 1)
+            self.assertLess(len(world.log), 10)
+            del world.refuse['issues']
+            self.look(60, 5)
+            self.runs('new')
+            world.work(1)
             self.look()
-        self.assertEqual((self.record['active'], [row for row in world.log]), (False, [('issues', None)]))  # Started, and not supervised any more
+            self.assertEqual((self.record['active'], asked[-1]), (False, dict(supervised=False, places=None)))
+
+    def test_a_move_that_never_ends(self):
+        world, asked = self.begin(1), []
+        world.work(1)
+        self.runs('old')
+        with self.versions(asked):
+            self.installed = 'new'
+            self.look()
+            moves = lambda: supervisor.moves(self.record, world.now)
+            self.assertTrue(moves())
+            # Somebody has started it again by hand between two looks, with the old version.
+            self.runs('old', service='cx-2-2/other')
+            self.look()
+            self.assertFalse(moves())
+            self.runs('old')
+            self.look()
+            self.assertTrue(moves())
+            self.look(60, 5)
+            self.assertFalse(moves())
+
+    def test_the_image_of_a_queue(self):
+        seen = []
+        with mock.patch.object(supervisor, 'docker', lambda *arguments: seen.append(arguments[-1]) or SimpleNamespace(returncode=0, stdout='a' * 16 + '\n')), mock.patch.dict(os.environ, CX_IMAGE='local/mine'):
+            self.assertEqual({supervisor.engine(settings) for settings in (None, {}, dict(CX_IMAGE='local/theirs'))}, {'a' * 16})
+        self.assertEqual(seen, ['local/mine', 'local/codex-isolated:latest', 'local/theirs'])
 
     def test_github_gives_no_machine(self):
         world = self.begin(1, 2)
@@ -2219,7 +2255,7 @@ class Records(Case):
         self.assertIn('Queue 11111111', cx('supervision-status')[0])
         # In the middle of a move, the batch reads no request any more. It goes on first, and is left alone then.
         before = self.store.read(f'{BATCH}.json')
-        self.store.write(f'{BATCH}.json', dict(before, engine='x', movesFrom='x'))
+        self.store.write(f'{BATCH}.json', dict(before, alive=True, service='x', movesFrom=dict(service='x', at=time.time())))
         self.assertIn('is just moving to another version', cx('supervise', BATCH[:8], '--stop')[0])
         self.assertEqual([self.store.read(f'{BATCH}.json')[name] for name in ('active', 'leaving')], [True, True])
         self.store.write(f'{BATCH}.json', before)

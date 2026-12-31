@@ -339,7 +339,7 @@ class Queue:
             record.update(known=dict(places=batch.get('places'), max=batch.get('max')))
             if batch.get('stopped'):
                 self.take_back(batch)
-            record.update(engine=batch.get('engine'), moving=bool(batch.get('moving')), batch=batch['saved'], alive=batch['alive'], board=batch.get('board'), refused=batch.get('refused') or {})
+            record.update(engine=batch.get('engine'), service=batch.get('service'), moving=bool(batch.get('moving')), batch=batch['saved'], alive=batch['alive'], board=batch.get('board'), refused=batch.get('refused') or {})
             for name in ('cli', 'account'):
                 record[name] = record.get(name) or batch.get(name)
             for item in batch['issues']:
@@ -442,8 +442,6 @@ class Queue:
             doing = incident.get('doing')
             if doing:
                 self.act(incident, doing['what'], doing['authority'], 'CX was stopped during this. The outcome is unknown', ok=None)
-        if not self.record.get('alive'):
-            self.record.pop('movesFrom', None)
         if self.handle_leaving(items):
             return
         self.handle_source()
@@ -1179,7 +1177,7 @@ class Queue:
         """The image has another version of CX. The batch ends as soon as each issue has ended its step, and `handle_batch` starts it
         again with the new one. Once for each version, whatever comes of it."""
         record, limited = self.record, any(item['state'] == 'usage-limit' for item in items)
-        if record['kind'] != 'batch' or not record.get('alive') or self.moves() or limited or not record['policy'].get('update', True) or not record['policy']['resume']:
+        if record['kind'] != 'batch' or not record.get('alive') or moves(record, self.now()) or limited or not record['policy'].get('update', True) or not record['policy']['resume']:
             return
         if not record.get('engine'):  # A batch from before CX 2.8 has no version, and does not know the request.
             return
@@ -1196,7 +1194,9 @@ class Queue:
                 try:
                     own_container(self.cx, record)
                 except Problem as error:
-                    reason = 'it runs inside a CX session' if 'inside a CX session' in str(error) else words(error)
+                    if 'inside a CX session' not in str(error):
+                        raise  # Docker can be slow for a moment.
+                    reason = 'it runs inside a CX session'
             if reason:
                 incident = self.incident('update', 'queue', installed, f'Another version of CX is installed. This queue cannot move to it by itself, because {reason}. It goes on with the version that it has.')
                 if incident['fresh']:
@@ -1206,29 +1206,21 @@ class Queue:
         except (Problem, OSError, ValueError) as error:  # The next look tries it again.
             self.store.event(record, 'error', error='The queue could not be asked to move to the new version: ' + words(error))
             return
-        record.update(movedTo=installed, movesFrom=record['engine'])
+        record.update(movedTo=installed, movesFrom=dict(service=record.get('service'), at=self.now()))
         self.store.event(record, 'moves', before=record['engine'], after=installed)
 
-    def moves(self):
-        """Whether the batch was asked to end for another version, and still runs."""
-        record = self.record
-        return bool(record.get('alive') and (record.get('moving') or record.get('movesFrom') and record['movesFrom'] == record.get('engine')))
-
     def handle_leaving(self, items):
-        """The owner does not want supervision any more, but the queue was just moving to another version. It gets there first."""
+        """The owner does not want supervision any more, but the queue was just moving to another version. It gets there first, with
+        everything that belongs to it: questions are told, and `handle_batch` starts it again."""
         record = self.record
-        if not record.get('leaving'):
+        if not record.get('leaving') or moves(record, self.now()) or not record['alive'] and any(item['state'] in ('stopped', 'queued', 'revised', 'pending', 'recovery') for item in items):
             return False
-        if self.moves():
-            return True
         try:
             if record['alive']:
                 request(self.cx, record, dict(supervised=False, places=None))
-            elif any(item['state'] not in ('done', 'failed', 'cancelled', 'skipped') for item in items):
-                self.command('workflows', 'issues', '--resume', record['id'], '--project', record['project'], '--authorize', '--background')
         except (Problem, OSError) as error:  # The next look tries it again.
             self.store.event(record, 'error', error=words(error))
-            return True
+            return False
         record.update(active=False, places=None, leaving=False)
         self.store.event(record, 'stopped', by='owner')
         return True
@@ -1344,7 +1336,7 @@ class Queue:
         count = lambda state: sum(item['state'] == state for item in items)
         parts = [f'{count(state)} {label}' for state, label in (('done', 'done'), ('failed', 'failed'), ('cancelled', 'cancelled'), ('skipped', 'left out'), ('parked', 'parked on the board')) if count(state)]
         left = [self.left_out(item, items) if item['state'] == 'skipped' else f'{self.name(item)}: {item["reason"] or item["entry"]["reason"] or item["state"]}' for item in items if item['state'] not in ('done', 'parked')]
-        left += [f'{self.name(item)}: {item["reason"]}' for item in items if item['state'] == 'done' and (item['reason'] or '').startswith(('Other checks came too late', 'It was merged on GitHub without'))]
+        left += [f'{self.name(item)}: {item["reason"]}' for item in items if item['state'] == 'done' and (item['reason'] or '').startswith(('Other checks came too late', 'It ended before the new brief', 'It was merged on GitHub without'))]
         # Without a board, nobody looks at them again.
         left += [] if board else [f'#{number} was not taken: {reason}' for number, reason in (self.record.get('refused') or {}).items()]
         # Something else than the last time is news, also if nobody saw the queue run in between.
@@ -1402,10 +1394,16 @@ def build():
 
 def engine(settings=None):
     """The version of CX in the image that this queue would start with. `cx --build` writes it, and a batch saves the one that it runs with."""
-    image = (settings or {}).get('CX_IMAGE') or os.environ.get('CX_IMAGE') or 'local/codex-isolated:latest'
+    image = (os.environ if settings is None else settings).get('CX_IMAGE') or 'local/codex-isolated:latest'  # As in `runner`
     found = docker('image', 'inspect', '--format', '{{index .Config.Labels "io.cx.engine"}}', image)
     value = found.stdout.strip()
     return value if not found.returncode and re.fullmatch('[a-f0-9]{16}', value) else None
+
+
+def moves(record, now):
+    """Whether the batch was asked to end for another version, and that container still runs. A step can take an hour, and its checks as well."""
+    asked = record.get('movesFrom') or {}
+    return bool(record.get('alive') and (record.get('moving') or asked.get('service') and asked['service'] == record.get('service') and now - asked['at'] < 4 * 3600))
 
 
 def runner(cx, settings=None, **extra):
@@ -1679,7 +1677,7 @@ def report(store, record):
                 board=record.get('board'), refused=record.get('refused') or {}, outage=record.get('outage'),
                 error=clocks.get('error'), nextLook=stamp(clocks.get('next')) if record.get('active') else None, batch=record.get('batch'), schedulerAlive=record.get('alive'),
                 nextStart=stamp(start['at']) if start and record.get('active') and record['policy']['resume'] and start['count'] < len(WAITS) and not ended.get('due') else None,
-                moving=bool(record.get('alive') and (record.get('moving') or record.get('movesFrom') and record['movesFrom'] == record.get('engine'))),
+                moving=moves(record, time.time()),
                 issues=items, incidents=incidents, policy=record['policy'])
 
 
@@ -1806,8 +1804,8 @@ def supervise(store, data_home, cx, arguments, policy=None, settings=None, linke
             record = store.read(f'{identity}.json')
             if '--project' in arguments and record['project'] != project:
                 raise Problem('This queue belongs to another project')
-            moves = args.stop and record['kind'] == 'batch' and record.get('active') and (record.get('moving') or record.get('movesFrom'))
-            if moves:  # The batch ends for the new version and reads nothing any more. If nobody started it again, its issues would stay behind.
+            moving = args.stop and record['kind'] == 'batch' and record.get('active') and moves(record, time.time())
+            if moving:  # The batch ends for the new version and reads nothing any more. If nobody started it again, its issues would stay behind.
                 record['leaving'] = True
             elif args.stop:
                 record.update(active=False, places=None)
@@ -1828,7 +1826,7 @@ def supervise(store, data_home, cx, arguments, policy=None, settings=None, linke
         if args.add:
             agree(store, cx, identity)
             ensure(data_home, cx)
-        elif moves:
+        elif moving:
             ensure(data_home, cx)
             print(f'The queue {identity[:8]} is just moving to another version of CX, and each issue ends its step first. As soon as it runs again, nobody supervises it any more. Its workflows go on.')
         else:

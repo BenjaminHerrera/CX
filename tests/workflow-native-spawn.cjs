@@ -53,6 +53,8 @@ function recoverable(){const runtime=require('../container/cx-workflow');process
     config.launcher.start='0';save();assert.equal(call(f.event).status,2);
     read=native.denials(file);assert.deepEqual(read.denials.map(row=>row.check),['arguments','session','input-json','follow-up','guard']);assert.match(read.denials[4].reason,/generation unavailable/);
     for(let n=0;n<6;n++)call('{');read=native.denials(file);assert.equal(read.count,11);assert.equal(read.denials.length,8);assert(!fs.existsSync(f.intent));
+    for(let n=0;n<9;n++)native.recordDenial(file,{...f.event,session_id:randomUUID(),tool_name:'send_message'},Object.assign(Error('x'),{check:'follow-up'}));
+    assert.deepEqual(native.denials(file).denials.map(row=>row.agent),[...Array(6).fill(false),true,true]);  // Messages of a worker push nothing else out.
     // Unsafe or foreign locations are never written.
     const other=path.join(root,'not-native','config.json');fs.mkdirSync(path.dirname(other),{recursive:true});native.recordDenial(other,null,native.denial('arguments','x'));assert(!fs.existsSync(path.join(path.dirname(other),native.DENIAL_FILE)));
     // A system error keeps only its code.

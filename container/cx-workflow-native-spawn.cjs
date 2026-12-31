@@ -108,7 +108,9 @@ function recordDenial(file,event,error){
     const target=path.join(directory,DENIAL_FILE);let previous={denials:[],count:0};try{const value=common.record(target);if(Array.isArray(value.denials)&&Number.isInteger(value.count))previous=value;}catch{}
     const clean=value=>typeof value==='string'&&/^[A-Za-z0-9_-]{1,128}$/.test(value)?value:null;
     const row={at:new Date().toISOString(),...denialReason(error),tool:clean(event?.tool_name),toolUseId:clean(event?.tool_use_id),agent:!!event?.agent_id||fromWorker(file,event)};
-    common.atomic(target,{schema:1,count:previous.count+1,denials:[...previous.denials.filter(old=>!old.agent).slice(row.agent?-DENIAL_LIMIT+2:-DENIAL_LIMIT+1),...(row.agent?previous.denials.filter(old=>old.agent).slice(-1):[]),row]});  // Those of a worker never push out one of the coordinator.
+    // A worker can try to send any number of messages. That must not push out what the coordinator was refused.
+    const rows=[...previous.denials,row],messages=rows.filter(old=>old.agent&&old.check==='follow-up').slice(0,-2);
+    common.atomic(target,{schema:1,count:previous.count+1,denials:rows.filter(old=>!messages.includes(old)).slice(-DENIAL_LIMIT)});
   }catch{}
 }
 // Read by the runtime only after a failed native action; bounded and validated.

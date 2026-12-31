@@ -1501,7 +1501,7 @@ def batch_snapshot(store, identity, isolated=None):
                     issues=rows, totals=totals(rows), cli=(batch.get('identity') or {}).get('platform'), account=(batch.get('identity') or {}).get('account'))
     snapshot['stopped'] = batch.get('stopped') is True
     snapshot['places'] = batch['places'] if type(batch.get('places')) is int else None
-    snapshot.update(engine=display_text(batch.get('engine') or '', 16) or None, moving=batch.get('moving') is True)
+    snapshot.update(engine=display_text(batch.get('engine') or '', 16) or None, moving=batch.get('moving') is True, service=display_text(batch.get('service') or '', 80) or None)
     snapshot['max'] = batch['max'] if batch.get('parallel') is True and type(batch.get('max')) is int else 1
     snapshot['repository'] = display_text((batch.get('brief') or {}).get('repository') or '', 4096) or None  # The folder inside the containers
     if isinstance(batch.get('board'), dict):

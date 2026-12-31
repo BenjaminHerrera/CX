@@ -499,7 +499,11 @@ function takeChecks(state) {
 }
 
 // Whether this command was started from a step of a workflow of this store, also without its variable.
+// This keeps a worker from doing it by mistake or because an issue says so. It is no barrier against one that hides its traces.
 function insideWorker() {
+  const temporary = path.resolve(process.env.TMPDIR || '/');
+  if (fs.existsSync(root())) for (const id of fs.readdirSync(root()).filter(name => /^[a-f0-9-]{36}$/.test(name)))
+    if ([shortTemp(id), path.join(location(id),'tmp')].some(own => temporary === own || temporary.startsWith(own + path.sep))) return true;
   for (let pid = process.ppid, depth = 0; pid > 1 && depth < 64; depth++) {
     let found = '';
     try { found = /(?:^|\0)CX_WORKFLOW_ID=([a-f0-9-]{36})(?:\0|$)/.exec(fs.readFileSync('/proc/'+pid+'/environ','latin1'))?.[1] || ''; } catch { /* Not readable */ }
@@ -654,7 +658,7 @@ function revisionUI(id,operation,request) {
     if(!changes.length)throw Error('No narrative changes to authorize');
     if(Buffer.byteLength(JSON.stringify(changes))>24576)throw Error('Narrative diff too large for Sessions review; use the explicit CLI');
     if(operation==='apply'){
-      reviseState(state,brief);return {id,revision:state.revision,digest:candidateDigest,status:state.status};
+      reviseState(state,brief);fs.rmSync(briefFile(id),{force:true});return {id,revision:state.revision,digest:candidateDigest,status:state.status};
     }
     return {...binding,candidateDigest,changes};
   } finally {lease.release();}
@@ -3155,7 +3159,11 @@ async function runOnce(id, requestMerge, resumeClosure, ending = {}) {
       if (requestMerge?.moving?.() && !state.active && !state.github?.intent && ['ready','waiting'].includes(state.status)) {
         // What a worker left running would make it look as if something was interrupted.
         const own = watcher?.pid && procStat(watcher.pid);
-        try { endLeftovers(state, new Set(own ? [watcher.pid+':'+own.start] : [])); } catch (error) { journal(state,'error',{message:redact(error.message)}); }
+        try {
+          settleTree(state);  // It has to know that the process still runs in order to see whose files these are.
+          endLeftovers(state, new Set(own ? [watcher.pid+':'+own.start] : []));
+          settleTree(state);
+        } catch (error) { journal(state,'error',{message:redact(error.message)}); }
         interrupt('SIGTERM');
         break;
       }
