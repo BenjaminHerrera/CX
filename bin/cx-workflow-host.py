@@ -484,7 +484,10 @@ def revision_candidate(options):
     parser.add_argument('--brief', required=True)
     parser.add_argument('--authorize', action='store_true', required=True)
     parser.add_argument('--resume', action='store_true')
+    parser.add_argument('--between-steps', action='store_true')
     args = parser.parse_args(options)
+    if args.resume and args.between_steps:
+        raise ValueError('Use either --resume or --between-steps')
     def invalid_constant(_):
         raise ValueError()
     try:
@@ -494,7 +497,7 @@ def revision_candidate(options):
             raise ValueError()
     except (OSError, ValueError, RecursionError):
         raise ValueError('Expected an owned regular JSON brief (maximum 32768 bytes, no symlinks)') from None
-    return candidate, args.resume
+    return candidate, args.resume, args.between_steps
 
 
 OLDER_PLAN = 'Scope, acceptance and implementation authorization required'
@@ -944,7 +947,7 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
         raise ValueError('Invalid workflow control')
     workflow = control_identity(registry, operation, workflow)
     if operation == 'revise':
-        candidate, resume = (answered[0], False) if answered else revision_candidate(revision_options)
+        candidate, resume, between_steps = (answered[0], False, False) if answered else revision_candidate(revision_options)
     if container_gone and (operation != 'recover' or not reconciled or cleanup_only or abandon_native or stop_leftovers):
         raise ValueError('Use recover --reconciled --container-gone without other recovery options')
     if cleanup_only and (operation != 'recover' or not reconciled):
@@ -982,7 +985,7 @@ def control(registry, operation, workflow, reconciled=False, cleanup_only=False,
             if not batch:
                 return stored_control(workflow, operation, registered=False)
             return execute_control(batch, operation, workflow, reconciled, cleanup_only, abandon_native,
-                                   stop_leftovers, candidate if operation == 'revise' else None, expected=answered and answered[1], proceed=proceed)
+                                   stop_leftovers, candidate if operation == 'revise' else None, expected=answered and answered[1], proceed=proceed, between_steps=between_steps)
     if not file.is_file() or file.is_symlink() or st.st_uid != os.getuid() or st.st_mode & 0o077 or st.st_size > 4096:
         raise ValueError('Unsafe workflow service registry')
     row = json.loads(file.read_text())
@@ -1077,18 +1080,21 @@ def ended(workflow):
 
 def execute_control(prefix, operation, workflow, reconciled, cleanup_only, abandon_native,
                     stop_leftovers, candidate=None, container=None, resume=False, fresh_checks=False, expected=None, proceed=False, between_steps=False):
-    command = prefix + ['hold' if between_steps else operation, workflow]
+    command = prefix + ['hold' if between_steps and operation == 'pause' else operation, workflow]
     if operation == 'revise':
         only = ['--expect-revision', str(expected['revision']), *(['--expect-question', expected['id']] if expected['id'].isdecimal() else []),
                 '--continue'] if expected else []
-        result = run_control(command + ['--brief-stdin', '--authorize'] + only, candidate)
+        result = run_control(command + ['--brief-stdin', '--authorize', *(['--between-steps'] if between_steps else [])] + only, candidate)
         try:
             response = json.loads(result.stdout[:512])
             if (len(result.stdout) > 512 or not isinstance(response, dict) or response.get('id') != workflow
-                    or type(response.get('revision')) is not int or response.get('status') not in ('paused', 'needs-recovery')):
+                    or type(response.get('revision')) is not int or response.get('pending') is not True and response.get('status') not in ('paused', 'needs-recovery')):
                 raise ValueError()
         except (ValueError, RecursionError):
             raise ValueError('Revision outcome unknown; inspect status before retry') from None
+        if response.get('pending'):
+            print(json.dumps(dict(id=workflow, revision=response['revision'], status=response['status'], pending=True, message='The new brief counts from the next step on')), flush=True)
+            return 0
         if expected:
             response = {key: response[key] for key in ('revision', 'status', 'continues') if key in response}
         else:

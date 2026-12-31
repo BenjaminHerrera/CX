@@ -498,6 +498,51 @@ function takeChecks(state) {
   return true;
 }
 
+// A whole new brief for an issue that works. It counts from the next step on, so nothing is interrupted.
+const briefFile = id => path.join(location(id), 'next-brief.json');
+function leaveBrief(state, candidate) {
+  const value = structuredClone(candidate);
+  revisionBrief(state, structuredClone(candidate));  // A mistake is said at once.
+  atomic(briefFile(state.id), {brief:value, from:state.revision, before:{checks:state.brief.checks || null, decisions:state.brief.decisions || []}, at:new Date().toISOString()});
+}
+function nextBrief(state) {
+  const {brief, from, before} = JSON.parse(fs.readFileSync(briefFile(state.id),'utf8'));
+  if (state.revision !== from) {  // An answer or other checks came first. They stay, unless the new brief changes the same.
+    brief.decisions = [...(brief.decisions || []), ...(state.brief.decisions || []).filter(text => !before.decisions.includes(text) && !(brief.decisions || []).includes(text))];
+    if (canonical(brief.checks || null) === canonical(before.checks)) brief.checks = state.brief.checks;
+  }
+  return revisionBrief(state, brief);
+}
+function takeBrief(state) {
+  if (!fs.existsSync(briefFile(state.id)) || state.github?.intent) return false;
+  let brief;
+  try { brief = nextBrief(state); }
+  catch (error) { journal(state, 'brief-refused', {reason:redact(error.message).slice(0,240)}); }
+  fs.unlinkSync(briefFile(state.id));
+  if (!brief) return false;
+  if (state.github) delete state.github.mergeRequest;
+  reviseState(state, brief);
+  reviewAgain(state);
+  delete state.batchRevisionPending;
+  if (state.status === 'paused') state.status = 'ready';
+  save(state);
+  return true;
+}
+// The step ended in a question before the new brief was taken. The brief may be the answer, so the issue goes on.
+// After a pause or an interruption, the next run takes it.
+function takeBriefAfterwards(id) {
+  if (!fs.existsSync(briefFile(id)) || read(id).status !== 'blocked') return false;
+  const lease = claimConsumer(id);
+  try {
+    const state = read(id);
+    if (state.status !== 'blocked' || state.active || !takeBrief(state)) return false;
+    state.status = 'ready';
+    delete state.error;
+    save(state);
+    return true;
+  } finally { lease.release(); }
+}
+
 // The same commit is reviewed again because of other checks. Nobody has worked on the findings in between, so CX
 // does not ask why there is no progress. The next implementation ends this.
 function reviewAgain(state) {
@@ -2871,6 +2916,13 @@ function resultMark(state) {
 }
 
 async function run(id, requestMerge, resumeClosure = false) {
+  for (;;) {
+    const result = await runOnce(id, requestMerge, resumeClosure);
+    if (!takeBriefAfterwards(id)) return result;
+    resumeClosure = false;
+  }
+}
+async function runOnce(id, requestMerge, resumeClosure) {
   if(fs.existsSync(path.join(location(id),'host-restart.json')))throw Error('Workflow service restarted; explicit recover --reconciled is required');
   const initial = read(id);
   assertIdentity(initial);
@@ -3072,7 +3124,7 @@ async function run(id, requestMerge, resumeClosure = false) {
         state.status = 'paused';
         break;
       }
-      if (takeChecks(state)) continue;
+      if (takeChecks(state) || takeBrief(state)) continue;
       if (pauseIfExpired()) break;
       // The merge is done, and a request after it has failed. There is no branch to review any more, only the end is left.
       if (backend && state.stumbles && state.status === 'ready' && state.github.merge && !state.github.intent && !unconfirmedMerge(state) && await backend.finishMerged(state)) continue;
@@ -3252,7 +3304,7 @@ async function run(id, requestMerge, resumeClosure = false) {
           }
           else if(decision.action==='approve'){
             drain();
-            if(state.pending.length||fs.existsSync(checksFile(id))){state.status='ready';state.next='review';}
+            if(state.pending.length||fs.existsSync(checksFile(id))||fs.existsSync(briefFile(id))){state.status='ready';state.next='review';}
             else if(canReviewOnly(state,head) && !reviewOnly){
               state.reviewOnlyHead=head;state.status='ready';state.next='review';
             }
@@ -3431,7 +3483,7 @@ function mergeScheduler(batch, stopping) {
          prior.at === state.github.mergeRequest.at && other.issue < row.issue);
     });
     while (!stopping() && !signal?.aborted) {
-      if (fs.existsSync(path.join(location(state.id),'control.json')) || fs.existsSync(checksFile(state.id))) return false;
+      if (fs.existsSync(path.join(location(state.id),'control.json')) || fs.existsSync(checksFile(state.id)) || fs.existsSync(briefFile(state.id))) return false;
       const result = earlier() ? null : await withMergeLease(batch.github.repository, state.id, merge, batch);
       if (result !== null) return result;
       checkWait(state);
@@ -4992,11 +5044,17 @@ async function main(args, dispatch, stoppedBatch) {
     return;
   }
   if(command==='revise') {
-    requireLocalConsumer(state);
+    const works=rest.includes('--between-steps')&&!['completed','cancelled','failed'].includes(state.status)&&(liveConsumer(lock,state)||state.active||state.github?.intent);
+    if(!works)requireLocalConsumer(state);
     assertIdentity(state);if(!rest.includes('--authorize'))throw Error('Brief revision requires explicit --authorize');
     const stdin=rest.includes('--brief-stdin'),index=rest.indexOf('--brief');
     if(stdin?index>=0:index<0||!rest[index+1])throw Error('Provide --brief FILE or --brief-stdin');
     const candidate=stdin?await readRevisionInput(32768):JSON.parse(fs.readFileSync(rest[index+1],'utf8'));
+    if(works){
+      if(state.preset&&!state.preset.posted)throw Error('CX is still planning this issue. Change the issue on GitHub, or wait for its question');
+      leaveBrief(state,candidate);
+      console.log(JSON.stringify({id,revision:state.revision,status:state.status,pending:true,message:'The new brief counts from the next step on'}));return;
+    }
     const lease=claimConsumer(id);
     try{state=read(id);clearForeignPids(state);assertIdentity(state);if(['completed','cancelled','failed'].includes(state.status))throw Error('Terminal workflow cannot be revised');
       if(stdin&&!['paused','blocked','needs-recovery','interrupted','ready'].includes(state.status))throw Error('Revision requires a stopped workflow');

@@ -123,6 +123,17 @@ try {
     console.log(passed + ' queue checks passed; GitHub without machines');
   } else {
 
+  // The owner gives two issues a new brief while they work: one in the middle of a step, and one whose step then ends in a question.
+  const briefs = {4:child => child.active?.phase === 'implement', 16:child => child.corrections === 1 && child.active?.phase === 'review'}, answers = {};
+  const revise = setInterval(() => {
+    for (const [number, now] of Object.entries(briefs)) if (!answers[number]) try {
+      batch ||= fs.readdirSync(store + '/batches')[0];
+      const {id, brief, preset, ...rest} = child(Number(number));
+      if (preset?.posted && now({...rest, preset})) answers[number] = cx(['revise', id, '--brief-stdin', '--authorize', '--between-steps'],
+        JSON.stringify({...brief, decisions:[...brief.decisions, 'New brief for ' + number]}));
+    } catch { /* It has not started yet. */ }
+  }, 60);
+
   // The owner changes the instructions while the issues are in progress.
   const change = setInterval(() => {
     if (!fs.existsSync(store) || !fs.readdirSync(store).some(name => { try { return read(path.join(store, name, 'state.json')).implemented; } catch { return false; } })) return;
@@ -131,6 +142,7 @@ try {
   }, 50);
   await work(...Object.keys(ISSUES), '--parallel', '--max', '4', '--owner', '{"dispatch":"independent","maxRounds":1}');
   clearInterval(change);
+  clearInterval(revise);
   batch = fs.readdirSync(store + '/batches')[0];
 
   check('a queue finishes every issue that needs no person, whatever happens to it', () => assert.deepEqual(states(),
@@ -152,6 +164,13 @@ try {
     assert.deepEqual([child(15).corrections, child(15).question], [1, undefined]);
     assert.match(child(16).question.text, /^Reviewer and worker do not agree, and the worker changed nothing\. Reviewer: wrong-output The result was not verified on this commit Worker: I checked the finding/);
     assert.match(child(17).question.text, /^Correction round limit reached/, 'No answer in words settles a finding that no worker has seen');
+  });
+  check('a new brief counts from the next step on and interrupts nothing', () => {
+    for (const number of [4, 16]) {
+      assert.equal(JSON.parse(answers[number].stdout).pending, true, answers[number].stderr);
+      assert.ok(child(number).brief.decisions.includes('New brief for ' + number));
+      assert.ok(!events(number).some(row => ['runner-stop', 'brief-refused'].includes(row.kind)));
+    }
   });
   check('a goal that nobody can reach goes to the owner before a worker starts', () => {
     assert.match(child(18).question.text, /^The issue wants a result from a physical phone/);
