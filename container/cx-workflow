@@ -3228,7 +3228,10 @@ async function runOnce(id, requestMerge, resumeClosure, ending = {}) {
       }
       if (state.status !== 'waiting' || state.pending.length) settleTree(state);
       // Without a machine, no update can be tested. Each one would only cost another push and another review.
-      if (backend && state.brief.actions.includes('merge') && !state.github.snapshot?.checks?.unstarted) await catchUp(state, stop.signal);
+      // Checks that CX has started again look as if they ran until GitHub refuses the machine once more. An update in this
+      // moment would cost a review and one of the updates each time, although nothing can be merged yet.
+      const noMachineYet = state.github?.snapshot?.checks?.unstarted || state.github?.again && state.github.again.head === state.github.snapshot?.head;
+      if (backend && state.brief.actions.includes('merge') && !noMachineYet) await catchUp(state, stop.signal);
       if(stop.signal.aborted || terminal.has(state.status) || pauseIfExpired())break;
       // The watcher can exit during a GitHub read before its final stdout hint
       // arrives. Check the durable end event before treating exit as failure.

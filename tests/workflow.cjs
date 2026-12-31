@@ -1928,6 +1928,8 @@ await test('foreign consumers keep ownership until they consume a queued pause o
   reset('sleep');
   const {id}=fixture(),dir=path.join(storage,id),file=path.join(dir,'state.json');
   const running=workflow.run(id);
+  // On a slow computer, the runner would otherwise write its own state over the simulated one.
+  for(let n=0;n<3000&&!fs.readFileSync(process.env.CX_FIXTURE_INPUT,'utf8').includes('"implementer"');n++)await new Promise(resolve=>setTimeout(resolve,20));
   const state=JSON.parse(fs.readFileSync(file));
   // Simulate a PID absent locally and a PID collision with this process.
   const pid=action==='pause'?2147483647:process.pid;

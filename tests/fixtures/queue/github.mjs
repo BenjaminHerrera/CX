@@ -20,10 +20,11 @@ const branches = sha => git('for-each-ref', '--points-at', sha, '--format=%(refn
 const noMachine = sha => !!world.withoutMachine && branches(sha).some(name => world.withoutMachine[issueOf(name)] > 0 && !!world.withoutMachine[issueOf(name)]--);
 const issueOf = name => Number(/^cx-workflow\/(\d+)-/.exec(name)?.[1]);
 
-// One run of the checks for each commit. It takes a moment.
+// One run of the checks for each commit. It takes a moment, and longer if it was started again and gets no machine. During that time
+// it looks as if it ran.
 function run(sha) {
   if (!runs.has(sha)) { const job = ++identity; runs.set(sha, {id:++identity, job, check:job, attempt:1, at:Date.now(), idle:noMachine(sha)}); }  // The check of a job has its number.
-  const row = runs.get(sha), {idle} = row, done = Date.now() - row.at > 300, time = ms => new Date(ms).toISOString();
+  const row = runs.get(sha), {idle} = row, done = Date.now() - row.at > (idle && row.attempt > 1 ? 4000 : 300), time = ms => new Date(ms).toISOString();
   return {...row, status:done ? 'completed' : 'in_progress', conclusion:done ? idle ? 'failure' : 'success' : null, runner_id:idle ? 0 : 7, steps:idle ? [] : [{name:'test'}], started_at:time(row.at), completed_at:done ? time(row.at + 300) : null};
 }
 function pull(row) {

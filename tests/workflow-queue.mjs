@@ -113,7 +113,7 @@ try {
       try {
         batch ||= fs.readdirSync(store + '/batches')[0];
         const running = Object.keys(ISSUES).map(Number).filter(number => plan().get(number).workflowId && child(number).active?.phase === 'implement');
-        if (child(1).status !== 'waiting' || !child(1).github.snapshot?.checks?.unstarted || !running.length) return;
+        if (child(1).status !== 'waiting' || !child(1).github.again || !running.length) return;
         fs.writeFileSync(path.join(store, 'batches', batch, 'add-' + randomUUID() + '.json'), JSON.stringify({move:'a'.repeat(16)}));
         env.CX_ENGINE = 'b'.repeat(16);
         clearInterval(move);
