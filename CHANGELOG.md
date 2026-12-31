@@ -2,9 +2,12 @@
 
 # 📜 Changelog
 
-<a id="unreleased"></a>
+<a id="280"></a>
 
-## 🔄 Unreleased
+## 🔄 2.8.0 — 2026-12-31
+
+A queue meets fewer dead ends: an answer without a commit, a goal that nobody can reach, a check that GitHub never
+starts, and a new version of CX no longer stop it for hours. And sessions can call each other.
 
 ### ✨ New
 
