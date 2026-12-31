@@ -165,6 +165,9 @@ try {
     });
     await work('--resume', batch);
     assert.equal(child(1).active.phase, 'review');
+    // If that hit a Git command, its lock is still there. CX leaves it to the owner, who removes it as the handbook says (#175).
+    const {worktree, gitLocks} = JSON.parse(cx(['status', child(1).id]).stdout);
+    for (const name of gitLocks) fs.rmSync(path.resolve(worktree, execFileSync(realGit, ['-C', worktree, 'rev-parse', '--git-path', name], {encoding:'utf8'}).trim()));
     const recovered = cx(['batch-control', batch, 'stopped', 'recover', child(1).id, '--reconciled', '--continue']);
     assert.equal(recovered.status, 0, recovered.stderr);
     await work('--resume', batch);
