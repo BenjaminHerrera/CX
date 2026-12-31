@@ -43,6 +43,7 @@ Run these on your computer, outside CX.
 | `cx discord ...` | [Use CX from your phone](DISCORD.md) |
 | `cx env which`, `adopt` | [Show or change a project's environment store](#environment-stores) |
 | `cx cache path`, `clear` | [Show or empty the package cache](#share-package-downloads) |
+| `cx calls` | [Follow, end or switch off calls between sessions](SESSIONS.md#calls-between-sessions) |
 | `cx test_connection` | [Test both providers](#test-both-provider-connections) |
 | `cx --setup-slurm ALIAS --shared-dir DIR` | [Set up Slurm for a server](#interactive-cpu-and-gpu-sessions) |
 | `cx --build` | Build the image and reuse cached layers |
@@ -58,6 +59,7 @@ Run these inside a CX session or `cx --shell`:
 | `cx-env` | [Select and run development environments](#choose-persistent-development-environments) |
 | `cx-remote` | [Run commands on the server](#remote-commands) in SSH mode |
 | `cx-watch` | [Wait for CI, reviews, commands or files](#watch-for-changes) |
+| `cx-call` | [Talk to another session](SESSIONS.md#calls-between-sessions) |
 | `cx-workflow` | [Run issue workflows](#commands-inside-a-session) from a conversation |
 | `gh` | [GitHub CLI](ACCOUNTS.md#github-cli-access). Needs a token file |
 

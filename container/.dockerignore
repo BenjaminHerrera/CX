@@ -9,6 +9,7 @@
 !cx_codex_open.py
 !cx-gh
 !cx-watch
+!cx-call
 !cx-watch-github.cjs
 !cx-claude-config.mjs
 !cx-claude-trust.mjs

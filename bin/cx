@@ -31,6 +31,7 @@ Usage:
   cx sessions remove ID [--agent codex|claude] [--yes] [--end-running] [--discard ITEM]...
   cx workflows remove ID [--yes] [--end-running] [--discard ITEM]...
   cx sessions select [PROJECT] [--agent codex|claude --account NAME]
+  cx calls [list | read CODE | end CODE|--all | off | on]
   cx discord setup|start|stop|status|enable|disable|logs
   cx discord add PROJECT | remove PROJECT | projects | appearance | join [on|off]
   cx workflows issue NN [--project DIR [--repository DIR]] [--add-dir DIR] [--cli CLI --account NAME] [preset flags] --authorize [--background]
@@ -1686,6 +1687,12 @@ main() {
         return
     fi
     if [[ "${1:-}" == accounts ]]; then shift; accounts_command "$@"; return; fi
+    if [[ "${1:-}" == calls ]]; then
+        shift
+        command -v python3 >/dev/null || die "Calls require Python 3.11 or newer on the host."
+        check_data_home
+        exec python3 -B "$CX_ROOT/bin/cx_calls.py" "$DATA_HOME" "$@"
+    fi
     if [[ "${1:-}" == discord ]]; then
         shift
         command -v python3 >/dev/null || die "The Discord bot requires Python 3.11 or newer on the host."

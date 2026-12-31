@@ -10,6 +10,8 @@ from contextlib import contextmanager, ExitStack, nullcontext, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 import re
+import select
+import socket
 import socketserver
 import subprocess
 import sys
@@ -349,6 +351,58 @@ def supervision_request(arguments, request):
     return dict(output=result.stdout[-1000000:])
 
 
+def call_request(server, request, connection=None):
+    """A session talks to another one of the same owner. See cx_calls.py."""
+    import cx_calls
+    # Workers read what strangers write in issues, and an assistant that decides for a queue only looks.
+    if not getattr(server, 'calls', None):
+        return dict(error='This session cannot call. Only the sessions that the owner has opened can')
+    def gone():
+        """Whether the session stopped waiting for the answer. It sends nothing after its request."""
+        try:
+            return bool(connection and select.select([connection], [], [], 0)[0]) and connection.recv(1, socket.MSG_PEEK) == b''
+        except (OSError, ValueError):
+            return True
+    try:
+        project, _ = shared_folders(server.arguments)
+        if not (server.calls.root / 'here' / f'{server.call_key}.json').exists():  # The store was in use when the session started.
+            server.calls.register(server.call_key, **server.call_row)
+        return cx_calls.handle(server.calls, cx_calls.sender(server.arguments, session_setting, project, request, server.call_key), request, gone)
+    except cx_calls.Problem as error:
+        return dict(error=str(error))
+    except Exception as error:  # For example a full disk
+        return dict(error=f'The calls on this computer do not work right now ({type(error).__name__}: {str(error)[:200]}). If you sent a message, look with cx-call read CALL --all before you send it again')
+
+
+@contextmanager
+def callable_session(server):
+    """Others can see and call this session as long as it is open."""
+    server.calls = server.call_key = None
+    arguments = server.arguments
+    if os.environ.get('CX_HOST_BATCH_INSTANCE') or os.environ.get('CX_LOOK_ONLY') == '1' or any(item in ('--cx-workflow-control', '--cx-workflow-service') for item in arguments):
+        yield
+        return
+    try:
+        import cx_calls
+        calls, key = cx_calls.Calls(server.registry.parents[1]), uuid.uuid4().hex
+        project, _ = shared_folders(arguments)
+        server.call_row = dict(project=os.path.realpath(project), agent=session_setting(arguments, 'CX_AGENT'), account=session_setting(arguments, 'CX_ACCOUNT'),
+                               pid=os.getpid(), started=cx_calls.started(os.getpid()), conversation=cx_calls.launched(arguments),
+                               container=arguments[arguments.index('--name') + 1] if '--name' in arguments else None, bot=os.environ.get('CX_CONVERSATION_LOCKED') == '1')
+        with suppress(cx_calls.Problem):
+            calls.register(key, **server.call_row)
+        server.calls, server.call_key = calls, key
+    except Exception as error:  # A session never fails to start because of this.
+        print('cx: This session cannot take part in calls: ' + str(error)[:200], file=sys.stderr)
+        yield
+        return
+    try:
+        yield
+    finally:
+        with suppress(OSError):
+            calls.forget(key)
+
+
 class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     """The start of a long queue takes minutes. Other requests of the session, and its end, do not wait for it."""
     daemon_threads = True
@@ -364,7 +418,10 @@ class Handler(socketserver.StreamRequestHandler):
         registered = starting = False
         try:
             self.connection.settimeout(30)
-            request = json.loads(self.rfile.readline(400001))
+            request = json.loads(self.rfile.readline(1000001))
+            if isinstance(request, dict) and request.get('op') == 'call':
+                self.answer(call_request(self.server, request, self.connection))
+                return
             if isinstance(request, dict) and request.get('op') in SUPERVISION:
                 try:
                     response = supervision_request(self.server.arguments, request)
@@ -1694,18 +1751,19 @@ def main():
             server.arguments = args
             server.store = Path(os.environ['CX_WORKFLOW_HOST_STORE'])
             server.registry = Path(os.environ['CX_WORKFLOW_PROJECTION_DIR'])
-            threading.Thread(target=server.serve_forever, daemon=True).start()
-            mount = ['--mount', 'type=bind,src='+directory+',dst=/cx-workflow-host,readonly', '--env', 'CX_WORKFLOW_HOST_SOCKET=/cx-workflow-host/control.sock']
-            if '--name' in args:
-                instance = os.environ.get('CX_HOST_BATCH_INSTANCE') or uuid.uuid4().hex
-                if os.environ.get('CX_HOST_BATCH_INSTANCE'):
-                    mount += ['--env', 'CX_BATCH_FOREGROUND=1']
-                name = args[args.index('--name')+1]
-                mount += ['--label', 'io.cx.batch.instance='+instance, '--env', 'CX_BATCH_SERVICE='+name+'/'+instance]
-            try:
-                return subprocess.call([sys.executable, str(Path(__file__).with_name('cx-watch-launch.py'))]+args[:2]+mount+args[2:])
-            finally:
-                server.shutdown()
+            with callable_session(server):
+                threading.Thread(target=server.serve_forever, daemon=True).start()
+                mount = ['--mount', 'type=bind,src='+directory+',dst=/cx-workflow-host,readonly', '--env', 'CX_WORKFLOW_HOST_SOCKET=/cx-workflow-host/control.sock']
+                if '--name' in args:
+                    instance = os.environ.get('CX_HOST_BATCH_INSTANCE') or uuid.uuid4().hex
+                    if os.environ.get('CX_HOST_BATCH_INSTANCE'):
+                        mount += ['--env', 'CX_BATCH_FOREGROUND=1']
+                    name = args[args.index('--name')+1]
+                    mount += ['--label', 'io.cx.batch.instance='+instance, '--env', 'CX_BATCH_SERVICE='+name+'/'+instance]
+                try:
+                    return subprocess.call([sys.executable, str(Path(__file__).with_name('cx-watch-launch.py'))]+args[:2]+mount+args[2:])
+                finally:
+                    server.shutdown()
 
 
 if __name__ == '__main__':
