@@ -648,7 +648,7 @@ This section lists the commands.
 | `cx workflows answer ID [PROJECT] --text ANSWER --authorize` | [Answer the question](WORKFLOWS.md#answer-a-question) of a blocked workflow and let it continue |
 | `cx workflows answer ID [PROJECT] --approve-files --authorize` | Approve exactly the [sensitive files](WORKFLOWS-REFERENCE.md#sensitive-paths) that the question names |
 | `cx workflows leftovers ID [PROJECT] [--stop --authorize]` | [List or stop processes](WORKFLOWS-REFERENCE.md#leftover-processes) that a finished step left running |
-| `cx workflows revise ID [PROJECT] --brief FILE --authorize [--resume]` | Replace the brief of a stopped workflow |
+| `cx workflows revise ID [PROJECT] --brief FILE --authorize [--resume]` | Replace the brief of a stopped workflow, or with `--between-steps` of one that works |
 | `cx workflows recover ID [PROJECT] --reconciled` | Recover after an interruption that you have [checked](WORKFLOWS.md#explicit-recovery-and-storage). The work continues, unless the workflow was paused or cancelled |
 | `cx workflows remove ID [--yes] [--end-running] [--discard ITEM]...` | [Delete a workflow](WORKFLOWS.md#clean-up) |
 | `cx workflows cleanup ID [PROJECT]` | Remove the stopped container of a finished workflow |

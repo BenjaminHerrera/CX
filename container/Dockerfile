@@ -83,6 +83,9 @@ ENV MAMBA_ROOT_PREFIX=/cx-env
 ENV PAGER=less
 ENV LESS=-FRX
 ENV TERM=xterm-256color
+# At the end, because it changes with every version. See build_image in bin/cx.
+ARG CX_ENGINE=""
+ENV CX_ENGINE=$CX_ENGINE
 
 WORKDIR /workspace
 

@@ -686,6 +686,54 @@ async function main() {
       more:async () => { if (batch.plan.length > 2) return false; batch.plan.push(row(3)); return true; },
       async launch(child) { started.push(child.issue); if (started.length === 1) { limit = true; child.outcome = 'needs-recovery'; } else child.outcome = 'merged'; }};
     await preset.schedule(batch, runtime);
+    // An issue that waits for a machine of GitHub keeps its process, but not its place. That can last for weeks.
+    {
+      const plan = [1,2,3].map(issue => ({issue, outcome:'pending', dependencies:[], overlaps:[]})), order = [];
+      let release, waits = 0;
+      await preset.schedule({plan, max:1}, {stopping:() => false, save() {}, overloaded:() => false, wait:async () => { waits++; await new Promise(resolve => setTimeout(resolve, 5)); },
+        idle:row => row.issue === 1 && waits > 2,
+        launch:async row => {
+          order.push(row.issue);
+          if (row.issue === 1) await new Promise(resolve => { release = resolve; });
+          if (row.issue === 3) release();
+          row.outcome = 'merged';
+        }});
+      assert.deepEqual([order, plan.map(row => row.outcome)], [[1,2,3], ['merged','merged','merged']]);
+      assert.ok(waits > 2 && waits < 20);
+      // When it has a machine again, it needs a free place before its next step.
+      const seen = []; let free, away = true;
+      const two = [1,2].map(issue => ({issue, outcome:'pending', dependencies:[], overlaps:[]}));
+      await preset.schedule({plan:two, max:1}, {stopping:() => false, save() {}, overloaded:() => false, wait:() => new Promise(resolve => setTimeout(resolve, 5)),
+        idle:row => row.issue === 1 && away, free:look => { free = look; },
+        launch:async row => {
+          if (row.issue === 1) {
+            while (!seen.includes('2 starts')) await new Promise(resolve => setTimeout(resolve, 2));
+            seen.push('1 may ' + free());
+            while (!free()) await new Promise(resolve => setTimeout(resolve, 2));
+            away = false;
+            seen.push('1 goes on');
+          } else { seen.push('2 starts'); await new Promise(resolve => setTimeout(resolve, 40)); seen.push('2 ends'); }
+          row.outcome = 'merged';
+        }});
+      assert.deepEqual(seen, ['2 starts', '1 may false', '2 ends', '1 goes on']);
+      // It comes before new ones. Otherwise a board with new cards would keep it waiting for ever.
+      const started = []; let wants = 0, gone = true;
+      const three = [1,2,3,4].map(issue => ({issue, outcome:'pending', dependencies:[], overlaps:[]}));
+      await preset.schedule({plan:three, max:1}, {stopping:() => false, save() {}, overloaded:() => false, wait:() => new Promise(resolve => setTimeout(resolve, 5)),
+        idle:row => row.issue === 1 && gone, free:look => { free = look; }, returning:() => wants,
+        launch:async row => {
+          started.push(row.issue);
+          if (row.issue === 1) {
+            while (started.length < 2) await new Promise(resolve => setTimeout(resolve, 2));
+            wants = 1;
+            while (!free()) await new Promise(resolve => setTimeout(resolve, 2));
+            wants = 0; gone = false; started.push('back');
+          }
+          await new Promise(resolve => setTimeout(resolve, 30));
+          row.outcome = 'merged';
+        }});
+      assert.deepEqual(started, [1, 2, 'back', 3, 4]);
+    }
     assert.deepEqual([started.toSorted(), started.at(-1), batch.status], [[1,1,2,3], 3, 'finished']);
     // Without a supervisor, nobody lifts the limit, so the batch ends and names the recovery.
     const alone = {max:1, plan:[row(1),row(2)]};

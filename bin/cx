@@ -46,7 +46,7 @@ Usage:
   cx workflows supervise NN...|--board REF [--project DIR [--repository DIR]] [--add-dir DIR] [--max-active N] [--policy FILE] [--decide] --authorize
   cx workflows supervise BATCH_ID|WORKFLOW_ID... [--project DIR] [--policy FILE] --authorize | QUEUE --stop | QUEUE --restart | QUEUE --add NN,NN | QUEUE --retry NN | QUEUE --max-active N [--share-limit]
   cx workflows supervision-status [QUEUE] [--json] | supervision-events QUEUE [--since ID]
-  cx workflows revise ID [PROJECT] --brief FILE --authorize [--resume]
+  cx workflows revise ID [PROJECT] --brief FILE --authorize [--resume|--between-steps]
   cx workflows status|events|cleanup|pause|cancel|resume|recover ID [PROJECT] [--reconciled] [--container-gone | --cleanup-only | [--stop-leftovers] [--abandon-native]]
 
 Examples:
@@ -1422,7 +1422,11 @@ validate_workspace() {
 build_image() {
     local -a build_args=(--pull)
     [[ "${1:-}" != "fresh" ]] || build_args+=(--no-cache)
+    # A queue compares this mark of the image with the one that it runs with. It changes with every file of the build.
+    local engine
+    engine="$(cd "$BUILD_DIRECTORY" && find . -type f ! -path '*/__pycache__/*' -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -c1-16)"
     docker build "${build_args[@]}" \
+        --build-arg "CX_ENGINE=$engine" --label "io.cx.engine=$engine" \
         --build-arg "CODEX_VERSION=${CX_CODEX_VERSION:-0.180.0}" \
         --build-arg "CLAUDE_VERSION=${CX_CLAUDE_VERSION:-2.1.358}" \
         -t "$IMAGE" "$BUILD_DIRECTORY"

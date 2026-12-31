@@ -3,7 +3,7 @@
 // Fixtures must never appear in the Sessions list of the CX session running this suite.
 delete process.env.CX_WORKFLOW_PROJECTION_DIR; delete process.env.CX_WORKFLOW_CONTEXT;
 const assert=require('node:assert/strict');
-const {createBackend,validateGitHub,parseResponse,ghTransport,closingReferences,closesOthers}=require('../container/cx-workflow-github.cjs');
+const {createBackend,validateGitHub,parseResponse,ghTransport,closingReferences,closesOthers,pendingRequirements}=require('../container/cx-workflow-github.cjs');
 const {randomUUID}=require('node:crypto');
 const a='a'.repeat(40),b='b'.repeat(40),c='c'.repeat(40),uuid='11111111-1111-1111-1111-111111111111';
 function fixture({existing=true,head=a,requestMerge,checkpoint,localGit,sanitizeFeedback,options={}}={}){
@@ -11,7 +11,7 @@ function fixture({existing=true,head=a,requestMerge,checkpoint,localGit,sanitize
  const world={remote:existing?head:null,local:head,pr:existing,title:'Fix the Parser',body:'Refs #25',draft:false,merged:false,attempt:1,runStatus:'completed',runConclusion:'success',checkStatus:'completed',checkConclusion:'success',checkApp:10,feedback:[],requiredApp:10,queue:false,async:'immediate',issueClosed:false,requests:[],saves:[],fail:null,pushes:0,commitMessage:'Refs #25'};
  const save=()=>{world.saves.push(structuredClone(state));checkpoint?.(state,world);};
  function enqueue(s,event){if(s.seen.includes(event.deliveryId))return;s.seen.push(event.deliveryId);s.pending.push({key:event.deliveryId,event});}
- const git=(cwd,args)=>{switch(args[0]){case'branch':return'feature/task';case'rev-parse':return world.local;case'status':return world.dirty?'dirty':'';case'config':return'remote.origin.url\nhttps://github.com/owner/repo.git\0';case'merge-base':return'';case'log':return world.commitMessage;default:throw Error('Unexpected fixture git '+args);}};
+ const git=(cwd,args)=>{switch(args[0]){case'branch':return'feature/task';case'rev-parse':return world.local;case'status':return world.dirty?'dirty':'';case'config':return'remote.origin.url\nhttps://github.com/owner/repo.git\0';case'merge-base':return'';case'diff':if(args.at(-1)==='.github')return world.changedWorkflows||'';throw Error('Unexpected diff');case'log':return world.commitMessage;default:throw Error('Unexpected fixture git '+args);}};
  const response=(status,body)=>({status,body});
  async function request(method,url,body){world.requests.push({method,url,body});if(world.fail&&(!world.fail.method||method===world.fail.method)&&url.includes(world.fail.path))return response(world.fail.status,world.fail.body===undefined?{}:world.fail.body);const pathname=url.split('?')[0];
   if(method!=='GET')assert(world.saves.at(-1).github.intent,'write must be durable before transport');
@@ -26,6 +26,8 @@ function fixture({existing=true,head=a,requestMerge,checkpoint,localGit,sanitize
    if(pathname.endsWith('/status'))return response(200,{sha:world.remote,state:'success'});
    if(pathname.endsWith('/statuses'))return response(200,world.statuses||[]);
    if(pathname.endsWith('/check-runs')&&world.denied)return response(403,{});
+   if(pathname.endsWith('/annotations'))return response(200,world.annotations||[]);
+   if(pathname.endsWith('/actions/runs/50'))return response(200,{id:50,run_attempt:world.attempt,status:'completed'});
    if(pathname.endsWith('/actions/runs/51/jobs'))return response(200,{jobs:[{id:201,name:'ci',head_sha:world.remote,run_id:51,status:'completed',conclusion:'success'}]});
    if(pathname.endsWith('/actions/runs/50/jobs'))return response(200,{jobs:[{id:101,name:'ci',head_sha:world.remote,run_id:50,status:'completed',conclusion:'success',...world.job},...(world.extraJobs||[])]});
    if(pathname.endsWith('/check-runs'))return response(200,{check_runs:[{id:100,name:'ci',app:{id:world.checkApp},head_sha:world.remote,status:world.checkStatus,conclusion:world.checkConclusion,started_at:'2026-01-01T00:00:00Z'}]});
@@ -58,6 +60,7 @@ function fixture({existing=true,head=a,requestMerge,checkpoint,localGit,sanitize
    if(pathname.endsWith('/pulls')){world.pr=true;world.body=body.body;world.draft=!!body.draft;if(world.throwPR)throw Error('lost PR response');return response(201,{number:7});}
    if(pathname==='graphql'){world.draft=false;return response(200,{data:{markPullRequestReadyForReview:{pullRequest:{id:'PR_fixture',isDraft:false}}}});}
    if(pathname.endsWith('/merge-async')){assert.equal(body.sha,world.local);assert.equal(body.bypass_rules,false);assert.equal(body.merge_action,'direct_merge');if(world.async==='immediate')world.merged=true;if(world.lateMergeFeedback)world.feedback=[{id:999,author_association:'OWNER',body:'New finding after merge confirmation',updated_at:'late'}];if(world.lateMergeCheck)world.checkConclusion='failure';if(world.throwMerge)throw Error('lost response');return response(202,{status:world.merged?'merged':'pending',details:{uuid}});}
+   if(pathname.endsWith('/rerun-failed-jobs')){if(world.loseRerun){if(world.loseRerun==='done')world.attempt=2;throw Error('lost rerun response');}return response(201,{});}
    if(pathname.endsWith('/issues/25')){world.issueClosed=true;return response(200,{state:'closed'});}
   }
   throw Error('Unexpected fake GitHub operation '+method+' '+url);
@@ -886,6 +889,85 @@ jobs:
  f.consume();
  assert(await f.approve());
  assert(f.world.merged);
+});
+await test('jobs without a machine are no failed checks and start again later',async()=>{
+ const {failedRequired}=require('../container/cx-workflow');
+ let time=1e12;
+ const make=(job={})=>{
+  const f=fixture({options:{now:()=>time}});
+  Object.assign(f.world,{remote:f.world.local,pr:true,body:'<!-- cx-workflow:'+f.state.id+' -->',checkStatus:'completed',checkConclusion:'failure',runStatus:'completed',runConclusion:'failure',
+   job:{id:100,status:'completed',conclusion:'failure',runner_id:0,steps:[],...job},annotations:[{message:'The job was not started because\n a quota is used up.'}]});
+  f.state.brief.github.requiredChecks=['ci'];f.state.brief.actions=['push','draft-pr','merge'];f.state.preset={};
+  return f;
+ };
+ let f=make(),checks=(await f.backend.reconcile(f.state)).checks;
+ assert.deepEqual(checks.unstarted,[{run:50,attempt:1,name:'ci',jobs:[100],reason:'The job was not started because a quota is used up.'}]);
+ assert.equal(checks.successful,false);
+ const progress={};
+ assert.deepEqual(failedRequired(progress,checks),{failures:[],novel:false});
+ assert(Object.values(progress.ciFailures).every(row=>row.count===0));
+ assert.match(pendingRequirements(f.state),/^GitHub gave no machine to "ci", so no test has run\. CX starts it again later\. GitHub says: The job was not started/);
+ // A job that ran, or that somebody stopped, is judged as always. So is one from a GitHub that does not name the machine.
+ for(const job of [{runner_id:7,steps:[{name:'x'}]},{runner_id:7},{steps:[{name:'x'}]},{conclusion:'cancelled'},{conclusion:'timed_out'},{runner_id:undefined},{steps:undefined}]) {
+  const other=make(job),found=(await other.backend.reconcile(other.state)).checks;
+  assert.equal(found.unstarted,undefined,JSON.stringify(job));
+  assert(failedRequired({},found).failures.length);
+ }
+ // One failed job that did run is enough.
+ const mixed=make();mixed.world.extraJobs=[{id:102,name:'more',head_sha:mixed.world.remote,run_id:50,status:'completed',conclusion:'failure',runner_id:7,steps:[{name:'x'}]}];
+ assert.equal((await mixed.backend.reconcile(mixed.state)).checks.unstarted,undefined);
+ // GitHub refuses some jobs because of the project, and a change of the workflows can keep a job from starting. A worker looks at that.
+ const refused=make();refused.world.annotations=[{message:'Branch "feature/task" is not allowed to deploy to live due to environment protection rules.'}];
+ assert.equal((await refused.backend.reconcile(refused.state)).checks.unstarted,undefined);
+ const changed=make();changed.world.changedWorkflows='.github/workflows/ci.yml';
+ assert.equal((await changed.backend.reconcile(changed.state)).checks.unstarted,undefined);
+ // The reason is a help and no condition.
+ const silent=make();silent.world.fail={path:'/annotations',status:403};
+ assert.equal((await silent.backend.reconcile(silent.state)).checks.unstarted[0].reason,'');
+ assert.match(pendingRequirements(silent.state),/GitHub names no reason\. Often the included minutes/);
+
+ const reruns=()=>f.world.requests.filter(row=>row.method==='POST'&&row.url.endsWith('/actions/runs/50/rerun-failed-jobs')).length;
+ await f.backend.runAgain(f.state);
+ assert.equal(reruns(),0,'It waits first');
+ for(const [minutes,count] of [[14,0],[2,1],[1,1],[30,2],[59,2],[2,3]]) { time+=minutes*60000;await f.backend.runAgain(f.state);assert.equal(reruns(),count,minutes+' minutes'); }
+ assert.equal(f.state.github.intent,null);
+ assert.equal(f.state.github.writes.filter(row=>row.kind==='rerun'&&row.outcome==='confirmed').length,3);
+ // Another refusal only counts for this time.
+ for(const body of [{message:'You have exceeded a secondary rate limit.'},{message:'This workflow is already running'}]) {
+  f=make();await f.backend.reconcile(f.state);await f.backend.runAgain(f.state);time+=16*60000;
+  f.world.fail={method:'POST',path:'rerun-failed-jobs',status:403,body};await f.backend.runAgain(f.state);
+  assert.equal(f.state.github.again.refused,undefined);
+  delete f.world.fail;time+=31*60000;await f.backend.runAgain(f.state);
+  assert.equal(f.state.github.writes.filter(row=>row.kind==='rerun').at(-1).outcome,'confirmed');
+ }
+ // It ends at some time, and says so.
+ f=make();await f.backend.reconcile(f.state);await f.backend.runAgain(f.state);
+ for(let n=0;n<60;n++){time+=1441*60000;await f.backend.runAgain(f.state);}
+ assert.equal(reruns(),45);
+ assert.match(pendingRequirements(f.state),/CX has started it again 45 times, and stops now\. Start it again on GitHub/);
+ // Without the permission, the owner has to do it.
+ f=make();await f.backend.reconcile(f.state);await f.backend.runAgain(f.state);time+=16*60000;
+ f.world.fail={method:'POST',path:'rerun-failed-jobs',status:403,body:{message:'Resource not accessible by personal access token'}};
+ await f.backend.runAgain(f.state);time+=9e8;await f.backend.runAgain(f.state);
+ assert.equal(reruns(),1);
+ assert.equal(f.state.github.intent,null);
+ assert.match(pendingRequirements(f.state),/Start it again on GitHub later, because the token of CX may not/);
+ // A lost answer: GitHub shows whether the jobs were started.
+ for(const arrived of [true,false]) {
+  f=make();await f.backend.reconcile(f.state);await f.backend.runAgain(f.state);time+=16*60000;f.world.loseRerun=arrived?'done':'lost';
+  await assert.rejects(f.backend.runAgain(f.state),/outcome unknown/);
+  assert.equal(f.state.github.intent.kind,'rerun');
+  assert.equal(await f.backend.reconcileIntent(f.state),arrived);
+  time+=180000;
+  if(!arrived)assert.equal(await f.backend.neverArrived(f.state),true);
+  assert.equal(f.state.github.intent,null);assert.equal(reruns(),1);
+ }
+ // Only a workflow that may merge by itself starts anything.
+ for(const change of [state=>{state.brief.actions=['push','draft-pr'];},state=>{delete state.preset;}]) {
+ f=make();change(f.state);await f.backend.reconcile(f.state);time+=9e8;await f.backend.runAgain(f.state);time+=9e8;await f.backend.runAgain(f.state);
+ assert.equal(reruns(),0);
+ assert.match(pendingRequirements(f.state),/Start it again on GitHub later\. GitHub says/);
+ }
 });
 await test('job names are read like YAML or reported as unknown',async()=>{
  const {discoverJobs}=require('../container/cx-workflow-issue.cjs');

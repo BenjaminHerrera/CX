@@ -59,6 +59,7 @@ fi
 
 if group queue; then
   node tests/workflow-queue.mjs
+  node tests/workflow-queue.mjs machines
 fi
 
 if group native-dispatch; then

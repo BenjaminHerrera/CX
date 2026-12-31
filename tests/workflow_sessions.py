@@ -644,7 +644,7 @@ os.read(0, 1)
             for value in (A[:8], A):
                 with patch('sys.stdout', new_callable=io.StringIO) as output:
                     host.control(directory, 'status', value)
-                    self.assertEqual(json.loads(output.getvalue()), dict(id=A, status='completed', service='unregistered', baseHead=None, candidateHead=None))
+                    self.assertEqual(json.loads(output.getvalue()), dict(id=A, status='completed', service='unregistered', baseHead=None, workHead=None, candidateHead=None))
                 with patch('sys.stdout', new_callable=io.StringIO) as output:
                     host.control(directory, 'events', value)
                     self.assertEqual(output.getvalue(), '{"kind":"done"}\n')
@@ -1716,6 +1716,23 @@ class RevisionHostTests(unittest.TestCase):
         self.assertIsNone(workflow_summary(dict(state, currentHead='a'*40), 'demo')['candidateHead'])
         self.assertEqual(workflow_summary(dict(state, currentHead='b'*40), 'demo')['candidateHead'], 'b'*40)
         self.assertEqual(workflow_summary(dict(id=A, status='paused', brief=dict(task='x')), 'demo')['baseHead'], None)
+
+    def test_a_new_brief_between_steps(self):
+        commands, answer = [], dict(id=B, revision=1, status='running', pending=True)
+        def fake(command, **kwargs):
+            commands.append(command)
+            return SimpleNamespace(returncode=0, stdout='b'*32+' true '+'e'*64 if command[1] == 'inspect' else json.dumps(answer), stderr='')
+        options = ['--brief', str(self.file), '--authorize']
+        with patch.object(host.subprocess, 'run', side_effect=fake), patch('sys.stdout', new_callable=io.StringIO) as output:
+            self.assertEqual(host.control(self.registry, 'revise', B, revision_options=[*options, '--between-steps']), 0)
+            self.assertEqual(commands[-1][6:], ['revise', B, '--brief-stdin', '--authorize', '--between-steps'])
+            self.assertIn('counts from the next step on', json.loads(output.getvalue())['message'])
+            with self.assertRaisesRegex(ValueError, 'either --resume or --between-steps'):
+                host.control(self.registry, 'revise', B, revision_options=[*options, '--between-steps', '--resume'])
+            # It never sounds as if a brief had been taken that was not.
+            answer = dict(id=B, revision=2, status='running')
+            with self.assertRaisesRegex(ValueError, 'outcome unknown'):
+                host.control(self.registry, 'revise', B, revision_options=options)
 
     def test_answer_goes_through_the_checked_revision(self):
         row = json.loads((self.registry/(B+'.service.json')).read_text())
