@@ -642,7 +642,7 @@ check('clean releases exclude runtime data and run after extraction',()=>{
     else { reset(); run('bash',[path.join(bundle,'cx'),project],{env:{...env,CX_CODEX_HOME:path.join(bundle,'data/codex')}}); contains(lastRun(),`src=${bundle}/data/codex`); }
   }
 });
-await test('each part of the tests runs on GitHub',() => {
+check('each part of the tests runs on GitHub',() => {
   const ci=fs.readFileSync(path.join(root,'.github/workflows/ci.yml'),'utf8'),script=fs.readFileSync(path.join(root,'scripts/offline-checks.sh'),'utf8');
   const parts=script.match(/^parts=\(\n([^)]*)\n\)/m)[1].split('\n').map(line => line.trim().replaceAll('"','').split(' '));
   const groups=[...script.matchAll(/^if group ([a-z-]+);/gm)].map(match => match[1]),named=parts.flat();
