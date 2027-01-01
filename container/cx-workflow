@@ -159,8 +159,9 @@ function save(state) {
 function journal(state, kind, data = {}) {
   fs.appendFileSync(path.join(location(state.id), 'events.jsonl'), JSON.stringify({at:new Date().toISOString(), kind, ...data}) + '\n', {mode:0o600});
 }
-// A status or diff only takes index.lock to save time the next time. Killed in that moment, it would leave the lock behind.
-process.env.GIT_OPTIONAL_LOCKS ??= '0';
+// A status only takes index.lock to save time the next time. Killed in that moment, it would leave the lock behind.
+const ownStatusOnly = process.env.GIT_OPTIONAL_LOCKS === undefined;
+if (ownStatusOnly) process.env.GIT_OPTIONAL_LOCKS = '0';
 function git(cwd, args) {
   const result = spawnSync('git', ['-C', cwd, ...args], {encoding:'utf8', maxBuffer:LIMIT});
   if (result.status !== 0) throw Error('Git operation failed: ' + args[0]);
@@ -573,6 +574,7 @@ function takeBriefAfterwards(id, later = false) {
   const lease = claimConsumer(id);
   try {
     const state = read(id);
+    clearDeadConsumer(state);
     if (state.status !== 'blocked' || state.active || !takeBrief(state) || state.status === 'blocked') return false;
     state.status = later ? 'paused' : 'ready';
     if (later) Object.assign(state, {batchContinue:randomUUID(), batchRevisionPending:true});  // Like an answer: it joins its batch again.
@@ -604,6 +606,7 @@ function correctChecks(id, change) {
   try {
     state = read(id);
     clearForeignPids(state);
+    clearDeadConsumer(state);
     const brief = correctedBrief(state, change);
     if (!brief) return 'nothing to change';
     if (state.preset && !state.preset.posted && !['blocked','paused'].includes(state.status)) state.status = 'paused';
@@ -729,13 +732,15 @@ function gitLocks(worktree, strict=false) {
   return names.filter((name,index)=>fs.existsSync(path.resolve(worktree,paths[index])));
 }
 // Git writes a new index into the lock and puts it in place at the very end, so the real one is complete. Only for the worktree that
-// CX made for this workflow, and only if none of its processes can be alive. Any other lock could belong to a Git command of the owner.
-function removeOwnIndexLock(state) {
+// CX made for this workflow. `proven` says that its container has ended, and with it every Git command. Otherwise one can still be at
+// work, for example a merge whose parent was killed, or the owner in an editor. Then the lock has to be a few minutes old.
+function removeOwnIndexLock(state, proven) {
   const tree=path.join(location(state.id),'worktree');
   if(state.worktree!==tree||!fs.existsSync(tree))return;
   const ask=(...args)=>{const found=spawnSync('git',['-C',tree,...args],{encoding:'utf8'});return found.status===0?found.stdout.trim():'';};
   const own=path.resolve(tree,ask('rev-parse','--git-dir')||'/'),shared=path.resolve(tree,ask('rev-parse','--git-common-dir')||'/'),lock=path.join(own,'index.lock');
-  if(path.dirname(own)!==path.join(shared,'worktrees')||!fs.lstatSync(lock,{throwIfNoEntry:false})?.isFile())return;
+  const found=fs.lstatSync(lock,{throwIfNoEntry:false});
+  if(path.dirname(own)!==path.join(shared,'worktrees')||!found?.isFile()||!proven&&Date.now()-found.mtimeMs<LEFT_BEHIND)return;
   // After "git worktree prune", another worktree can have got the same entry.
   let back='';try{back=fs.readFileSync(path.join(own,'gitdir'),'utf8').trim();}catch{}
   if(path.resolve(own,back)!==path.join(tree,'.git')||ask('symbolic-ref','-q','HEAD')!=='refs/heads/cx-workflow/'+state.id)return;
@@ -854,7 +859,8 @@ function liveConsumer(lock,state) {
   } finally {fs.closeSync(fd);}
 }
 function localConsumer(lock,state) {
-  if(!fs.existsSync(lock))return false;
+  // The caller holds the lifetime lock. If the state names nobody either, the number can belong to any other program by now.
+  if(!fs.existsSync(lock)||!state.consumer&&!state.consumerIdentity)return false;
   const pid=Number(fs.readFileSync(lock,'utf8'));
   if(!Number.isSafeInteger(pid)||pid<1)throw Error('Invalid consumer lock');
   const current=procStat(pid);
@@ -957,7 +963,8 @@ function clearDeadConsumer(state) {
   if(state.active||state.github?.intent)return;
   state.consumer=null;
   delete state.consumerIdentity;
-  if(state.watcher&&!procStat(state.watcher))state.watcher=null;
+  // Its old number can belong to any other program by now.
+  if(state.watcher&&(!procStat(state.watcher)||environState(state.watcher,...workflowMarkers(state))!=='marked'))state.watcher=null;
 }
 function procStat(pid) {try{const raw=fs.readFileSync('/proc/'+pid+'/stat','utf8'),fields=raw.slice(raw.lastIndexOf(')')+2).split(' ');return {state:fields[0],ppid:Number(fields[1]),pgrp:Number(fields[2]),session:Number(fields[3]),start:fields[19]};}catch(error){if(['ENOENT','ESRCH'].includes(error.code))return null;throw error;}}
 // Stop exactly this workflow's leftover processes after a crash: same-user ones
@@ -1194,6 +1201,7 @@ function actionEnvironment(id, check) {
   privateDir(TMPDIR);
   if (!check) {
     const env = {...process.env, CX_WORKFLOW_ID:id, TMPDIR};
+    if (ownStatusOnly) delete env.GIT_OPTIONAL_LOCKS;  // For a worker, "git status" still makes a later "git diff-index" exact.
     if (serviceDisconnected()) {
       for (const key of Object.keys(env)) if (key.startsWith('CX_SSH_') || key === 'CX_TRUST_REMOTE') delete env[key];
     }
@@ -2773,6 +2781,7 @@ function changeTier(id, tier, mark) {
   try {
     state = read(id);
     clearForeignPids(state);
+    clearDeadConsumer(state);
     const goesOn = goesOnWith(state, tier);
     if (mark) state.chosenTier = mark;
     takeTier(state, tier);
@@ -3130,12 +3139,14 @@ async function runOnce(id, requestMerge, resumeClosure, ending = {}) {
   try {
     state=read(id);
     assertIdentity(state);
-    // No step is open, so no worker can be at it. Nobody would recover this issue, because nothing was interrupted.
-    if (!state.active && !markedChildren(state)) removeOwnIndexLock(state);
-    if (requestMerge && state.batchId && state.status === 'waiting' && foreignConsumer(state))
+    if (requestMerge && state.batchId && state.status === 'waiting' && foreignConsumer(state)) {
+      removeOwnIndexLock(state, false);
       idleEvidence(state);
+    }
     clearForeignPids(state);
     if (state.batchId && state.brief.github && !requestMerge) throw Error('Resume through the batch scheduler');
+    // A stop between two steps interrupts nothing, so nobody recovers this issue, and a lock would stop it for ever.
+    if (!state.active && (['ready','waiting','interrupted'].includes(state.status) || batchPause(state))) removeOwnIndexLock(state, false);
     if (requestMerge && state.batchId && state.status === 'interrupted') {
       if (requestMerge.batchId !== state.batchId) throw Error('Batch owner changed');
       continueIdle(state);
@@ -5393,7 +5404,6 @@ async function main(args, dispatch, stoppedBatch) {
       lease=claimConsumer(id,'recover');
       state=read(id);assertIdentity(state);
       const restarted=lease.restarted || (stoppedBatch && workflowSessions.verifyBatchStop(state,stoppedBatch));
-      const foreign=foreignConsumer(state);  // Its processes cannot be seen from here.
       clearForeignPids(state);
       // A batch control container can reuse old PIDs after a reboot. Only
       // discard those numbers under the consumer lease, never the launch identity.
@@ -5453,7 +5463,7 @@ async function main(args, dispatch, stoppedBatch) {
         if(!journaled)journal(state,'native-abandoned',abandonment);
         state.nativeAbandonment={action:abandonment.action,window:abandonment.window,platform:abandonment.platform,batch:abandonment.batch,at:abandonment.at};
       }
-      if(!foreign||restarted||rebooted||!state.active)removeOwnIndexLock(state);
+      removeOwnIndexLock(state,!!(restarted||rebooted));
       state.gitLocks=gitLocks(state.worktree);
       // Only a committed, unlaunched action can reuse the coordinator's existing verdict.
       let reverifyError=null;if(!abandonment)try{await reverifyCompletion(state);}catch(error){reverifyError=error;}

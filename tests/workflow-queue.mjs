@@ -84,10 +84,12 @@ const read = file => JSON.parse(fs.readFileSync(file, 'utf8'));
 const plan = () => new Map(read(path.join(store, 'batches', batch, 'state.json')).plan.map(row => [row.issue, row]));
 const child = number => read(path.join(store, plan().get(number).workflowId, 'state.json'));
 const events = number => fs.readFileSync(path.join(store, plan().get(number).workflowId, 'events.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
-// What a killed Git command leaves behind
-const gitLock = number => {
+// What a Git command leaves behind that was killed a while ago, or has still been alive right now
+const gitLock = (number, age = 'old') => {
   const {worktree} = child(number), file = path.resolve(worktree, execFileSync(realGit, ['-C', worktree, 'rev-parse', '--git-path', 'index.lock'], {encoding:'utf8'}).trim());
   fs.writeFileSync(file, 'half an index');
+  const at = age === 'old' ? 1 : Date.now() / 1000 + 86400;
+  fs.utimesSync(file, at, at);
   return file;
 };
 const check = (name, run) => { run(); console.log('PASS ' + name); passed++; };
@@ -345,11 +347,14 @@ try {
 
   // What the supervisor and the owner do afterwards
   const control = (number, input, ...args) => cx(['batch-control', batch, 'stopped', args[0], plan().get(number).workflowId, ...args.slice(1)], input);
-  const lock = gitLock(14);
+  const lock = gitLock(14), young = gitLock(21, 'new');
   for (const number of [11, 14, 21]) {
     const recovered = control(number, undefined, 'recover', '--reconciled', '--continue');
     assert.equal(recovered.status, 0, recovered.stderr);
   }
+  // Nothing proves here that the container has ended. A merge of CX could still be at work, so its lock has to wait.
+  assert.deepEqual([fs.existsSync(lock), fs.existsSync(young), child(21).gitLocks], [false, true, ['index.lock']]);
+  fs.utimesSync(young, 1, 1);
   // The owner finishes one issue by hand, without a commit, and closes the other one on GitHub.
   fs.appendFileSync(child(7).worktree + '/items/7.txt', 'Written by the owner\n');
   await ask({close:12});

@@ -788,6 +788,7 @@ await test('an answered issue returns to its running batch with those that waite
  put(asked,{consumer:1});
  assert.equal(workflow.refreshBatch(batch,false,true),false);  // The state names somebody. Only a recovery may decide that.
  put(asked,{consumer:null});
+ fs.writeFileSync(lock,String(process.pid));  // By now, the number belongs to another program.
  assert.equal(workflow.refreshBatch(batch,false,true),true);
  assert(!fs.existsSync(lock));
  assert.deepEqual(batch.plan.map(row=>row.outcome),['pending','pending','failed']);
