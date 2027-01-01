@@ -23,12 +23,12 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 REPOSITORY = 'BenjaminHerrera/CX'
-DAY = 86400
+HOUR, DAY = 3600, 86400
 TRIES = 3  # An automatic update that fails is tried again on the next days, and then left to the owner.
 LARGEST = 64 * 1024 * 1024
 USAGE = '''Usage: cx update                 Install the newest release
        cx update --check         Only say whether there is one
-       cx update --auto on|off   Look once a day and install a new release by itself (default: off)
+       cx update --auto on|off   Look once an hour and install a new release by itself (default: off)
        cx update --sessions on|off
                                  Whether open sessions move to an installed version by themselves (default: on)
 
@@ -269,13 +269,17 @@ def update(home, image, place, show=print):
 
 
 def due(home, now=None):
-    """Whether the daily look is wanted now. Cheap, because every open session asks."""
+    """Whether the hourly look is wanted now. Cheap, because every open session asks."""
     now, saved = time.time() if now is None else now, settings(home)
-    checked = saved.get('checked')
-    return saved.get('auto') is True and not (isinstance(checked, (int, float)) and 0 <= now - checked < DAY)
+    return saved.get('auto') is True and not within(saved.get('checked'), HOUR, now)
 
 
-def daily(home, image):
+def within(then, seconds, now):
+    """Whether it was less than this long ago. A time in the future comes from a wrong clock and does not count."""
+    return isinstance(then, (int, float)) and 0 <= now - then < seconds
+
+
+def look(home, image):
     """Without anybody at the computer. What goes wrong is noted for the Discord bot and for cx update --check."""
     if not due(home):
         return
@@ -288,22 +292,25 @@ def daily(home, image):
             version, _ = newest()
         except Problem:
             return  # No connection is no failure of an update.
-        tried = settings(home).get('tried') or {}
+        saved = settings(home)
+        tried = saved.get('tried') or {}
         if number(version) <= number(current()) or tried.get(version, 0) >= TRIES:
             return
-        change(home, tried={version: tried.get(version, 0) + 1})
+        if tried.get(version) and within(saved.get('tried_at'), DAY, time.time()):
+            return  # Each try builds an image and, if it fails, sends a message.
+        change(home, tried={version: tried.get(version, 0) + 1}, tried_at=time.time())
         try:
             update(home, image, place, show=lambda *_: None)
         except (Problem, OSError, ValueError, subprocess.SubprocessError) as problem:
             change(home, failed=dict(version=version, reason=str(problem)[:600], at=time.time(), last=tried.get(version, 0) + 1 >= TRIES))
 
 
-def start_daily(home, image):
+def start_look(home, image):
     """Look for a new release beside the work, if it is time."""
     if due(home):
         with contextlib.suppress(OSError, Problem):
             prefix()  # A portable copy can share the settings, and never updates itself.
-            subprocess.Popen([sys.executable, '-B', str(Path(__file__).resolve()), str(home), image, '--daily'], stdin=subprocess.DEVNULL,
+            subprocess.Popen([sys.executable, '-B', str(Path(__file__).resolve()), str(home), image, '--look'], stdin=subprocess.DEVNULL,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, cwd='/')
 
 
@@ -321,9 +328,9 @@ def main(arguments):
     if rest == ['--installed']:
         installed(home, image)
     elif rest == ['--due']:
-        start_daily(home, image)
-    elif rest == ['--daily']:
-        daily(home, image)
+        start_look(home, image)
+    elif rest in (['--look'], ['--daily']):  # A bot or session of 2.10 or 2.11 that still runs uses the second name.
+        look(home, image)
     elif rest == ['--check']:
         version, _ = newest()
         newer = number(version) > number(current())
@@ -338,7 +345,7 @@ def main(arguments):
             if rest[1] == 'on':
                 prefix()
             change(home, auto=rest[1] == 'on', checked=None, tried={})
-        print('CX looks for a new release once a day and installs it by itself.' if settings(home).get('auto') is True else 'CX installs new releases only when you run cx update.')
+        print('CX looks for a new release once an hour and installs it by itself.' if settings(home).get('auto') is True else 'CX installs new releases only when you run cx update.')
     elif len(rest) in (1, 2) and rest[0] == '--sessions':
         if len(rest) == 2:
             if rest[1] not in ('on', 'off'):

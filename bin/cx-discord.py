@@ -552,7 +552,7 @@ async def serve(where, data_home, running):
         since, began = None, time.time()
         while True:
             await asyncio.sleep(RENEW_LOOK)
-            await asyncio.to_thread(cx_update.start_daily, data_home, IMAGE)
+            await asyncio.to_thread(cx_update.start_look, data_home, IMAGE)
             note = cx_update.read(cx_update.note_path(data_home))
             if note.get('program') != str(ROOT) or note.get('at', 0) < began or not bot.outdated():
                 since = None

@@ -48,7 +48,7 @@ Run these on your computer, outside CX.
 | `cx --setup-slurm ALIAS --shared-dir DIR` | [Set up Slurm for a server](#interactive-cpu-and-gpu-sessions) |
 | `cx --build` | Build the image and reuse cached layers |
 | `cx --rebuild` | Build every layer again |
-| `cx update` | [Install the newest release](UPGRADING.md#update-with-one-command). `--check` only looks, `--auto on` does it once a day |
+| `cx update` | [Install the newest release](UPGRADING.md#update-with-one-command). `--check` only looks, `--auto on` does it by itself, once an hour |
 | `cx --doctor` | [Check the installation](#check-the-installation) |
 | `cx --version` | Show the version of CX |
 | `cx --help` | Show the built-in help |
