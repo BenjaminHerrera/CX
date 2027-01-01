@@ -62,6 +62,7 @@ if group queue; then
   node tests/workflow-queue.mjs
   node tests/workflow-queue.mjs machines
   node tests/workflow-queue.mjs marathon
+  node tests/workflow-queue.mjs saved
 fi
 
 if group native-dispatch; then

@@ -2630,12 +2630,13 @@ async function reviewIssue(state, backend, head, signal, turn = ask) {
     if (state.github?.maintainerFeedback) state.github.reviewerCursor = state.github.maintainerFeedback.length;
     if (state.active.bashDenied) p.review.bashDenied = true;
     if (answer) answer.judged = true;
+    p.review.secrets = [...new Set([...(state.secrets || []), ...watchSecrets(state)])];  // As they were now, so that a second try posts the same.
   }
   const review = p.review;
   if (novel) review.novel = true;
   save(state);
   if (review.head !== head) throw Error('Review round HEAD changed');
-  await backend.postReview(state,review);
+  await backend.postReview(state, {...review, body:facts.hideIn(review.body, review.secrets, namedByIssue(state).join('\n'))});
   review.failedChecks = state.checks.filter(row => row.code !== 0).map(row => row.name);
   review.failedHosted = failures.map(row => String(row.name || row.file || 'Actions workflow ' + row.workflow));
   // The checks started with the push, and a review with findings sends the next worker before anybody looks at them again.
@@ -4532,12 +4533,12 @@ function batchSource(batch, dir, {backend, saveBatch, note, wake, outage, stoppi
       for (const asked of batch.watch) {
         if (stop()) return;
         const [row] = facts.references([asked], repository);
-        rows.push({asked, ...await facts.lookAt(execute, row, {belongs:pull => preset.issuesOfPull({title:pull.title, body:pull.body, head:{ref:pull.headRefName || ''}}, row.repository).has(row.number)})});
+        rows.push({asked, ...await facts.lookAt(execute, row, {issuesOf:(pull, home) => preset.issuesOfPull({title:pull.title, body:pull.body, head:{ref:pull.headRefName || ''}}, home)})});
       }
       batch.watched = {at:new Date().toISOString(), rows};
       delete batch.watchFailed;
       // As in githubStates: this may help to decide, and is never published.
-      const foreign = rows.flatMap(row => row.pulls).filter(pull => !pull.name.toLowerCase().startsWith(repository.toLowerCase() + '#')).flatMap(pull => [pull.name, pull.commit]).filter(Boolean).map(value => value.toLowerCase());
+      const foreign = rows.flatMap(row => [{name:row.name}, ...row.pulls]).filter(pull => !pull.name.toLowerCase().startsWith(repository.toLowerCase() + '#')).flatMap(pull => [pull.name, pull.commit]).filter(Boolean).map(value => value.toLowerCase());
       if (foreign.length) batch.watchSecrets = [...new Set([...(batch.watchSecrets || []), ...foreign])].slice(-100);
       watchNext = now() + 120000 + 5000 * rows.length;
     } catch (error) {
@@ -4960,7 +4961,7 @@ async function issueBatch(args, restart) {
     source.apply();  // What was asked for while nothing ran, for example another limit
     for (const row of batch.dryRun ? [] : batch.plan) settleTier(batch, row);
     if (!batch.dryRun && refreshBatch(batch, false, true)) saveBatch(batch);  // It can have brought a stopped issue back.
-    if (batch.status === 'finished' && !batch.dryRun && (await source(true) || batch.plan.some(row => row.outcome === 'announcing' || row.outcome === 'pending' && !row.parked))) {
+    if (batch.status === 'finished' && !batch.dryRun && (await source(true) || !batch.stopped && batch.watch?.length || batch.plan.some(row => row.outcome === 'announcing' || row.outcome === 'pending' && !row.parked))) {
       delete batch.finished;
       batch.status = 'running';
       saveBatch(batch);

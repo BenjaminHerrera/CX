@@ -741,7 +741,8 @@ def display_text(value, limit=100):
     # Runtime output is already redacted. Repeat its patterns for older stores
     # and remove terminal escapes before rendering any host-local text.
     value = ''.join(c for c in str(value) if c.isprintable())
-    value = re.sub(r'sk-[\w-]{8,}|gh[pousr]_[a-z0-9]{8,}|github_pat_\w{8,}|bearer\s+\S+',
+    # Not inside a word such as task-scheduler, as in cx-workflow. After \n in quoted text, it counts.
+    value = re.sub(r'(?:(?<![a-z0-9])|(?<=\\n))sk-[\w-]{8,}|gh[pousr]_[a-z0-9]{8,}|github_pat_\w{8,}|bearer\s+\S+',
                    '[REDACTED]', value, flags=re.I)
     value = re.sub(r'((?:api[_-]?key|access[_-]?token|password|secret)\s*[:=]\s*)\S+',
                    r'\1[REDACTED]', value, flags=re.I)

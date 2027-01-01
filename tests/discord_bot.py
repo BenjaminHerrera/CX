@@ -7131,7 +7131,7 @@ else:
             await poll(working)
         # An answer that is saved for exactly this question waits for other issues.
         record = store.read(f'{queue}.json')
-        store.write(f'{queue}.json', dict(record, held={'34': dict(question='1', revision=1, text='Go on.', after=['me/backend#62', '#85'])}))
+        store.write(f'{queue}.json', dict(record, held={'34': dict(workflow=identity, question='1', revision=1, text='Go on.', after=['me/backend#62', '#85'])}))
         await poll(question(1))
         self.assertIn('It has a saved answer. CX gives it as soon as me/backend#62, #85 are merged and closed', card()['embeds'][0]['description'])
         await poll(question(3))

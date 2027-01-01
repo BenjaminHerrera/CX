@@ -920,8 +920,10 @@ pull requests. Give the words with `--text` or `--text-file`, up to 6,000 charac
 saved answers of one queue can wait for 20 of them together. `--question ID` refuses if the issue asks something else by now.
 `waitsFor` in `supervision-status --json` shows the last state of each one: `open`, `done`, `dropped` (closed as not planned or without a
 merge), `unproven` (closed without a merged pull request that belongs to it) or `hidden` (CX cannot read it). CX looks about every two minutes with
-the GitHub login of the queue. Commits and pull requests of other repositories only go to the workers, never into a comment of CX. A queue with a saved answer
-does not end. With an older CX version in its container, the queue starts to look after it has moved to the new one.
+the GitHub login of the queue. The workers get the names, pull requests and commits. Before CX posts a plan or a review, it removes those of other
+repositories that the issue does not name itself. The workers are told not to write them into files and commits, which CX cannot check. A queue with a saved answer
+does not end. With an older CX version in its container, the queue starts to look after it has moved to the new one. If it cannot move by itself, CX tells you.
+If the answer cannot be given, for example because Docker does not answer, CX tells you once and tries again with longer pauses. Other options of `supervise` cannot be used together with `--answer`.
 
 `supervise QUEUE --restart` starts the container of a queue again, for example after an upgrade. It
 refuses while an issue is in progress. If the queue runs inside a session, close that session first.

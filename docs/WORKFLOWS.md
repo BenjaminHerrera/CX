@@ -471,11 +471,14 @@ cx workflows supervise QUEUE --answer 38 --text "Repeat the test on both merges.
 cx workflows supervise QUEUE --answer 38 --withdraw     # take it back
 ```
 
-- **Done means proven.** Each issue has to be closed as completed, and a merged pull request has to belong to it. If you name a
+- **Done means proven.** Each issue has to be closed as completed, and a merged pull request has to belong to it: one of CX, one that GitHub
+  links with the issue, or one that says `Refs #62` or `Part of #62` and was merged into the default branch within the last hour before the issue was closed. A revert does not count. If you name a
   pull request, it has to be merged. CX adds the pull requests and their merge commits to your answer, so that the worker knows them.
 - **CX asks you instead of guessing** if an issue was closed without such a pull request, was closed as not planned or cannot be read. It keeps
   looking, so reopening an issue is enough.
-- **It belongs to one question.** If the issue asks something else meanwhile, or its brief changes, CX does not give the answer and tells you.
+- **It belongs to one question.** If the issue asks something else meanwhile, CX does not give the answer and tells you. If you answer the question
+  yourself or give the issue a new brief, the saved answer is dropped.
+- **Two issues cannot wait for each other.** CX refuses that. If what it waits for stands still or was cancelled in the same queue, CX tells you.
 - Until then, no assistant decides this question. You can still answer it yourself at any time. The other issues of the queue go on.
 
 In a session, just say it: *when #62 of the backend and #85 are merged, give this answer to #38*.

@@ -74,7 +74,7 @@ const ROLES = [['preflight', 'CX execution preflight'], ['reviewer', 'Fresh revi
     const open = does === 'long-finding' || does === 'asks', known = prompt.includes('"id":"F1"');
     if (does === 'finds-more') return say({head, notes:[], summary:'Results', findings:[{id:'F1', status:'withdrawn', kind:'withdrawal', evidence:'The answer of the worker holds'}, {id:'F2', status:'open', kind:'wrong-output', evidence:'The last item is lost'}]});
     return say({head:does === 'wrong-head' ? 'b'.repeat(40) : head, notes:[], coverage:{full:true, check:'CI test 1', evidence:'The item exists'},
-      summary:does === 'bad-words' ? 'It checks that password: secret1 works.\nIt fixes #1 in part.' : 'Results',
+      summary:does === 'quotes' ? 'The brief says: ' + state.brief.decisions.join(' ') : does === 'bad-words' ? 'It checks that password: secret1 works.\nIt fixes #1 in part.' : 'Results',
       ...(does === 'complete' && {completeIssue:true}), findings:open ? [{id:'F1', status:'open', kind:'wrong-output', evidence:does === 'asks' ? 'The result was not verified on this commit' : 'word '.repeat(300)}] : known ? [{id:'F1', status:'fixed-with-evidence', kind:'passing-test', evidence:'It is right now'}] : []});
   }
   const accepted = /Answer of the owner: /.test(prompt), incomplete = does === 'incomplete' && !accepted;

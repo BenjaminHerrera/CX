@@ -153,9 +153,9 @@ http.createServer((request, response) => {
       else if (url.pathname === '/graphql' && 'k' in body.variables) {
         const {o, n, k} = body.variables, own = o + '/' + n === REPO, row = own ? issues.get(k) : world.elsewhere?.[o + '/' + n + '#' + k], at = '2027-01-01T00:00:00Z';
         const merged = own ? [...pulls.values()].filter(pull => pull.merged && issueOf(pull.ref) === k).map(pull => ({number:pull.number, title:pull.title, body:pull.body, headRefName:pull.ref, commit:pull.merged})) : row?.pulls || [];
-        const named = merged.map(({commit, ...pull}) => ({source:{__typename:'PullRequest', merged:true, mergedAt:at, baseRefName:'main', mergeCommit:{oid:commit}, repository:{nameWithOwner:o + '/' + n}, ...pull}}));
+        const named = merged.map(({commit, ...pull}) => ({source:{__typename:'PullRequest', merged:true, mergedAt:at, baseRefName:pull.baseRefName || 'main', mergeCommit:{oid:commit}, repository:{nameWithOwner:o + '/' + n}, ...pull}}));
         note('watched', {name:o + '/' + n + '#' + k});
-        answer = {status:200, body:{data:{repository:row ? {issueOrPullRequest:{__typename:'Issue', state:row.state.toUpperCase(), stateReason:row.state === 'closed' ? 'COMPLETED' : null, closedAt:row.state === 'closed' ? at : null,
+        answer = {status:200, body:{data:{repository:row ? {defaultBranchRef:{name:'main'}, issueOrPullRequest:{__typename:'Issue', state:row.state.toUpperCase(), stateReason:row.state === 'closed' ? 'COMPLETED' : null, closedAt:row.state === 'closed' ? at : null,
           closed:{nodes:[{closer:null}]}, named:{nodes:named}}} : null}, ...(!row && {errors:[{type:'NOT_FOUND'}]})}};
       }
       else if (url.pathname === '/graphql' && body.query.includes('issueOrPullRequest')) {

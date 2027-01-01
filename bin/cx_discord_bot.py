@@ -4810,7 +4810,7 @@ class Bot:
             queue = item['id'] if item['id'] in looked_after else item.get('batch')
             item['supervised'] = queue in looked_after
             item['asker'] = looked_after.get(queue)
-            item['waitsFor'] = saved.get((queue, item.get('task'), (item.get('question') or {}).get('id')))
+            item['waitsFor'] = saved.get((item['id'], (item.get('question') or {}).get('id')))
             card = cards.get(item['id'])
             if card is None:
                 # An old question that nobody answered is no news after an update.
@@ -4832,10 +4832,10 @@ class Bot:
         return {}
 
     def saved_answers(self):
-        """What the saved answers of active queues still wait for, by queue, issue and question."""
+        """What the saved answers of active queues still wait for, by workflow and question."""
         with contextlib.suppress(supervisor.Problem, OSError):
-            return {(record['id'], f'issue-{number}', held['question']): held['after'] for record in supervisor.Store(self.data_home).queues().values() if record and record.get('active')
-                    for number, held in (record.get('held') or {}).items() if not held.get('given')}
+            return {(held.get('workflow'), held['question']): held['after'] for record in supervisor.Store(self.data_home).queues().values() if record and record.get('active')
+                    for held in (record.get('held') or {}).values() if not held.get('given')}
         return {}
 
     async def tell(self, places, reply=()):
