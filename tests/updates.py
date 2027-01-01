@@ -323,6 +323,27 @@ class Update(unittest.TestCase):
         self.assertEqual((saved()['auto'], saved()['tried'], saved()['failed']), (True, {}, None))
         self.assertIn('only when you run', self.cx('--auto', 'off'))
 
+    def test_an_update_that_somebody_asked_for_notes_how_it_ended(self):
+        self.install()
+        self.publish('3.0.1')
+        update = str(self.program / 'bin' / 'cx_update.py')
+        ask = lambda: subprocess.run([sys.executable, '-B', update, str(self.data), 'local/codex-isolated:latest', '--asked', '3.0.1'], env=self.environment, check=True, timeout=100)
+        self.set(fail='build')
+        ask()
+        saved = json.loads((self.data / 'update.json').read_text())
+        self.assertEqual((saved['failed']['version'], saved['failed']['asked'], saved.get('tried')), ('3.0.1', True, None))  # It costs no automatic try.
+        self.assertIn('The last try failed', self.cx('--check'))
+        self.set(fail=None)
+        with mock.patch.object(cx_update, 'prefix', return_value=self.home / '.local'):
+            self.assertFalse(cx_update.busy())
+            with cx_update.alone(self.home / '.local'):
+                self.assertTrue(cx_update.busy())
+                ask()
+            self.assertIn('Another update is running', json.loads((self.data / 'update.json').read_text())['failed']['reason'])
+        ask()
+        self.assertEqual(self.version(), '3.0.1')
+        self.assertIsNone(json.loads((self.data / 'update.json').read_text())['failed'])
+
     def test_other_copies_of_cx_say_what_to_do(self):
         for name, words in (('portable', 'portable copy'), ('.git', 'Git checkout')):
             copy = self.base / ('copy' + name)

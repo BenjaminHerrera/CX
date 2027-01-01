@@ -200,6 +200,7 @@ its work.
 | `/workflow ISSUE` | Start an [issue workflow](WORKFLOWS.md) |
 | `/timer` | Send a text to this conversation at regular times. See [Timers](#timers) |
 | `/status`, `/refresh` | Show running work and the usage of your accounts, or refresh the menu |
+| `/update` | Look for a new version of CX and [install it](UPGRADING.md#update-from-discord), or switch automatic updates on or off |
 
 In an existing conversation, use `/model` to see the current settings. Choose
 a model from the active account, then pick an effort level if the model offers
@@ -625,6 +626,7 @@ for passwords or codes.
 - It accepts one Discord user in one server. It ignores everyone else, other bots
   and direct messages.
 - It connects to Discord. Your computer opens no port.
+- `/update` installs only published releases of CX, and only after you tap **Install**. It checks them like `cx update`.
 - Its category is visible only to you and the bot. An administrator of the server
   can see every channel.
 - The token stays in the service on your computer. It is never in a container, a

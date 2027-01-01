@@ -2,6 +2,16 @@
 
 # 📜 Changelog
 
+<a id="next"></a>
+
+## 🔄 Next version
+
+### ✨ New
+
+- **Update CX from Discord:** `/update` shows the installed version and the newest one, installs it after a tap on **Install**, and switches
+  automatic updates on or off. The bot says in the same channel when it is done, or why it failed.
+  See [Update from Discord](docs/UPGRADING.md#update-from-discord). ([#194](https://github.com/BenjaminHerrera/CX/issues/194))
+
 <a id="2111"></a>
 
 ## 🔄 2.11.1 — 2027-01-01

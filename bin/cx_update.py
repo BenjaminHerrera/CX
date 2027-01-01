@@ -209,6 +209,16 @@ def alone(place):
         yield
 
 
+def busy():
+    """Whether an update of this installation runs, whoever started it."""
+    place = prefix()
+    try:
+        with alone(place):
+            return False
+    except Problem:
+        return True
+
+
 def install(home, image, place, package, log):
     """Run the installer of the new version. If it fails or somebody stops it, the program and its image stay a pair."""
     before, program = image_id(image), place / 'share' / 'cx' / 'program'
@@ -314,6 +324,29 @@ def start_look(home, image):
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, cwd='/')
 
 
+def start_asked(home, image, version):
+    """Update for somebody who cannot see this program, and outlive the bot, which starts again afterwards."""
+    prefix()
+    subprocess.Popen([sys.executable, '-B', str(Path(__file__).resolve()), str(home), image, '--asked', version], stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, cwd='/')
+
+
+def asked(home, image, version):
+    try:
+        place = prefix()
+        with alone(place):
+            update(home, image, place, show=lambda *_: None)
+    except (Problem, OSError, ValueError, subprocess.SubprocessError) as problem:
+        change(home, failed=dict(version=version, reason=str(problem)[:600], at=time.time(), asked=True))
+
+
+def automatic(home, on):
+    """Switch automatic updates on or off. A release that failed gets new tries."""
+    if on:
+        prefix()
+    change(home, auto=on, checked=None, tried={})
+
+
 def stopped(*_):
     raise KeyboardInterrupt
 
@@ -331,20 +364,20 @@ def main(arguments):
         start_look(home, image)
     elif rest in (['--look'], ['--daily']):  # A bot or session of 2.10 or 2.11 that still runs uses the second name.
         look(home, image)
+    elif len(rest) == 2 and rest[0] == '--asked':
+        asked(home, image, rest[1])
     elif rest == ['--check']:
         version, _ = newest()
         newer = number(version) > number(current())
         print(f'CX {version} is available. You have {current()}. Install it with: cx update' if newer else f'CX {current()} is the newest release.')
         failed = settings(home).get('failed')
         if newer and failed and failed.get('version') == version:
-            print(f'The last automatic try failed: {failed.get("reason")}')
+            print(f'The last {"" if failed.get("asked") else "automatic "}try failed: {failed.get("reason")}')
     elif len(rest) in (1, 2) and rest[0] == '--auto':
         if len(rest) == 2:
             if rest[1] not in ('on', 'off'):
                 raise Problem('Use cx update --auto on or cx update --auto off.')
-            if rest[1] == 'on':
-                prefix()
-            change(home, auto=rest[1] == 'on', checked=None, tried={})
+            automatic(home, rest[1] == 'on')
         print('CX looks for a new release once an hour and installs it by itself.' if settings(home).get('auto') is True else 'CX installs new releases only when you run cx update.')
     elif len(rest) in (1, 2) and rest[0] == '--sessions':
         if len(rest) == 2:
