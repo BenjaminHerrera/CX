@@ -1316,12 +1316,11 @@ reset or you signed in again.
 
 ### Locks
 
-- **Git locks.** A killed Git process can leave a file such as `index.lock`. A recovery removes
-  the locks of the workflow's own worktree and branch, after it has proven that no process of
-  the workflow is alive, and records `git-locks-removed`. A shared lock, such as
-  `packed-refs.lock` or `config.lock`, can belong to another Git process. `gitLocks` in `status`
-  names it, and CX starts no new worker until it is gone. Make sure that no Git process uses the
-  repository, then remove the file yourself.
+- **Git locks.** A killed Git process can leave a file such as `index.lock`. CX removes this one
+  in the worktree that it made for the issue, if no process of the workflow can be alive, and
+  records `git-lock-removed`. Any other lock, such as `packed-refs.lock` or `config.lock`, can
+  belong to another Git process. `gitLocks` in `status` names it, and CX starts no new worker
+  until it is gone. Make sure that no Git process uses the repository, then remove the file yourself.
 - **`consumer.lock`.** A command that was killed can leave this file, for example an answer that
   arrived while the container of its queue ended. The next start of the issue removes it, if no
   process holds the issue any more, and records `lock-left-behind`.

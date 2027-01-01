@@ -1395,9 +1395,12 @@ await test('stacked starts isolate ignored artifacts and require a clean idle ac
  await assert.rejects(start({consumer:123}),/idle/);
  const lock=path.join(dir,'consumer.lock');
  fs.writeFileSync(lock,'123');
+ const release=alive(path.basename(dir));
  await assert.rejects(start(),/busy/);
  assert.equal(fs.readFileSync(lock,'utf8'),'123');
- fs.unlinkSync(lock);
+ release();
+ await assert.rejects(start({status:'running'}),/terminal/);  // What a killed command has left does not count.
+ assert(!fs.existsSync(lock));
  const external=path.join(tree,'build/external');
  fs.symlinkSync(repo,external);
  fs.mkdirSync(path.join(tree,'.cx-test-routing-old'));

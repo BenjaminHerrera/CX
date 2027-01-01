@@ -11,8 +11,10 @@
 - **A queue stood still after an answer that arrived in the second in which it ended.** The answer was saved, but a lock stayed
   behind. The queue then ended after each start, and nothing named the reason. It now removes such a lock if nobody holds it
   any more, and says why if it cannot go on with an issue. ([#176](https://github.com/BenjaminHerrera/CX/issues/176))
-- **A crash in the middle of a Git command no longer needs you.** A recovery removes the Git locks of the worktree and the branch
-  of this issue. Shared locks still stop it. ([#175](https://github.com/BenjaminHerrera/CX/issues/175))
+- The same for what a killed recovery leaves behind, and for a consumer that the state still names although it died before the answer.
+- **A crash in the middle of a Git command no longer needs you.** CX removes `index.lock` in the worktree of the issue, if none of
+  its processes can be alive, and its own checks no longer take this lock. Other locks still stop the issue.
+  ([#175](https://github.com/BenjaminHerrera/CX/issues/175))
 
 <a id="290"></a>
 
