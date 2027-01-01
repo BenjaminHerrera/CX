@@ -1797,6 +1797,16 @@ class Alone(Case):
         self.look(1, 5)
         self.assertEqual((len(self.texts('cannot use the project board')), len(self.texts('#66: Issue exceeds 100 comments'))), (1, 1))
         self.assertEqual(self.report()['board'], dict(ref='me/4', title='Plan', key=None, error='The GitHub token cannot use project boards', next=None, taken=[], left={}))
+        # The same for a link that GitHub refuses. It is only for the eye.
+        world.batch['board']['linkError'] = 'The GitHub token may not link pull requests to issues'
+        world.live(True)
+        self.look(1, 5)
+        text, = self.texts('"Linked pull requests"')
+        self.assertIn('may not link pull requests to issues. Everything else goes on.', text)
+        del world.batch['board']['linkError']
+        world.live(True)
+        self.look()
+        self.assertEqual(self.queue.open('links'), [])
         world.batch['board'].update(next='2027-01-15T09:00:00Z')
         world.live(True)
         self.look()
