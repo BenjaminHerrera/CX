@@ -27,7 +27,7 @@ say what to do instead.
 | What | How it gets the new version |
 |---|---|
 | A session in a terminal | Its container ends, and the same conversation goes on in the same terminal, with your options, folders and the files in `/tmp`. Links and empty folders in `/tmp` are not kept, and its files are then only readable for you. With SSH, the connection and the remote shell stay |
-| The Discord bot | Starts again between two answers |
+| The Discord bot | Starts again between two answers, and at most about five minutes later if a conversation in a terminal still works. It always ends its own answers first |
 | A [queue](WORKFLOWS.md#keep-a-queue-moving) | Each issue ends its step first |
 | A single workflow | Keeps the version that it started with |
 
