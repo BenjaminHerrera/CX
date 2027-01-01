@@ -2291,7 +2291,9 @@ class Decisions(Case):
     def test_an_assistant_can_decide_to_wait(self):
         world, asked = self.waiting_assistant('WAIT CODE: me/backend#62, #85: Use the new endpoint.')
         with self.patched():
-            self.look(1, 3)
+            self.look()
+            self.assertEqual(self.asked, [dict(watch=['me/backend#62', '#85'])])  # In the same look, so that a batch that is started again has something to do
+            self.look(1, 2)
             self.assertEqual((len(asked), self.answers()), (1, []))  # It does not go on without them.
             self.assertRegex(asked[0], r'or "WAIT [0-9a-f]{6}: OWNER/REPO#12, #34: " and your decision')
             self.assertEqual(self.asked, [dict(watch=['me/backend#62', '#85'])])
