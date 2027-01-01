@@ -18,6 +18,8 @@ Queues keep to a shared limit, and wait for work that they need.
 
 - **Queues with one shared limit no longer exceed it.** If issues of two queues asked something and were answered within about a minute, both
   could go on at the same time. ([#197](https://github.com/BenjaminHerrera/CX/issues/197))
+- **The Discord bot uses a new version within minutes.** It waited up to an hour for a moment in which no conversation works. Now it waits
+  five minutes at most for those in a terminal, which go on without it. ([#202](https://github.com/BenjaminHerrera/CX/issues/202))
 
 <a id="2112"></a>
 
