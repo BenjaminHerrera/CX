@@ -331,14 +331,16 @@ class Renewal:
             return 'a menu is open'
         if bridge.delivery.owner or bridge.terminal.pasting:
             return 'a message is arriving'
-        if time.time() - self.heard < QUIET:
-            return 'the assistant is working'
         return None
 
-    def draft(self):
-        """Text that was typed and not sent would be lost."""
+    def unsettled(self):
+        """What the history does not show: text that was typed and not sent, and work such as /compact."""
         from cx_discord_terminal import codex_empty, composer
-        if not self.typed or self.force:
+        if self.force:
+            return None
+        if time.time() - self.heard < QUIET:
+            return 'the assistant is working'
+        if not self.typed:
             return None
         with contextlib.suppress(Exception):
             screen = self.bridge.terminal.display.pane(self.bridge.local).screen
@@ -393,7 +395,7 @@ class Renewal:
             self.buffer += os.read(self.process.stdout.fileno(), 65536)
         if self.task == 'move' and self.buffer.startswith(b'ready\n') and not self.holding:
             why = self.blocked()
-            why = self.draft() if why is None else why
+            why = self.unsettled() if why is None else why
             with contextlib.suppress(OSError):
                 self.process.stdin.write(b'stop\n' if why is not None else b'go\n')
                 self.process.stdin.flush()
@@ -426,7 +428,7 @@ class Renewal:
         if self.typed and (answer.get('began') or 0) > self.typed:
             self.typed = None  # It was sent.
         if answer.get('why') is None:
-            answer['why'] = self.draft()
+            answer['why'] = self.unsettled()
         if task == 'look' and (answer.get('why') is None or self.force and not any(answer.get(name) for name in ('works', 'fixed', 'fresh', 'gone'))):
             self.moved = dict(version=self.note.get('version'), watches=answer.get('watches') or [])
             return self.start('move')
