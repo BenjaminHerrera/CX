@@ -3286,7 +3286,7 @@ class Records(Case):
     def test_one_limit_for_several_queues(self):
         """Whatever happens in between, there are never more issues at once than allowed, and all of them get their turn."""
         import random
-        saved, asked, older = {}, {}, 0
+        saved, asked, older, questions = {}, {}, 0, 0
         # Kept in memory, because this runs through many thousand steps.
         store = mock.Mock(root=Path('/nowhere/supervisor'), queues=lambda: saved, read=lambda name: json.loads(json.dumps(saved[name.removesuffix('.json')])), write=lambda name, value: saved.update({name.removesuffix('.json'): value}),
                           editing=lambda identity: contextlib.nullcontext())
@@ -3294,9 +3294,10 @@ class Records(Case):
         def request(run, record, value):
             asked.setdefault(record['id'], []).append(value)
         with mock.patch.object(supervisor, 'request', side_effect=request), mock.patch.object(supervisor, 'runner'):
-            for seed in range(150):
+            for seed in range(600):
                 chance = random.Random(seed)
                 limit, now, asked, wide = chance.choice((1, 1, 2, 3)), 1_800_000_000.0, {}, chance.random() < .6
+                reads, looks = chance.choice(((.4, .3), (.8, .08)))  # How soon a batch reads a request, and CX looks
                 queues = {}
                 for index in range(chance.choice((2, 3))):
                     identity = str(uuid.UUID(int=seed * 10 + index + 1, version=4))
@@ -3307,21 +3308,29 @@ class Records(Case):
                         job['older'] = job['state'] == 'working' and chance.random() < .5
                         older += job['older']
                     seen = lambda job: dict(state=job['state'], ready=job['state'] == 'pending', progress=now, **(dict(own=True, older=True) if job['older'] else {}))
-                    queues[identity] = dict(kind=kind, jobs=jobs, places=0 if kind == 'batch' else None)
+                    queues[identity] = dict(kind=kind, jobs=jobs, places=0 if kind == 'batch' else None, alive=True, asks=kind == 'batch' and chance.random() < .5)
                     store.write(f'{identity}.json', dict(id=identity, project='/p', repository=chance.choice(('/p/a', '/p/b')), kind=kind, workflows=[None] * len(jobs), active=True, created=now + index, share='project' if wide else True, max=limit, places=0 if kind == 'batch' else None, settings={}, items={str(number): seen(job) for number, job in enumerate(jobs)} if any(job['older'] for job in jobs) else {}))
                 for step in range(4000):
                     now += 5
                     for identity, queue in queues.items():
                         record = saved[identity]
                         busy = sum(job['state'] == 'working' for job in queue['jobs'])
-                        if queue['kind'] == 'batch':
-                            if chance.random() < .4:  # It reads a new number late, and can start several issues in the meantime.
+                        for job in queue['jobs']:  # Somebody answers a question. A batch that has ended starts again and reads first what was asked for.
+                            if job['state'] == 'question' and chance.random() < .1:
+                                job['state'], questions = 'pending', questions + 1
+                                if not queue['alive']:
+                                    queue.update(alive=True, begins=True)
+                        if queue['kind'] == 'batch' and not any(job['state'] in ('working', 'pending') for job in queue['jobs']):
+                            queue['alive'] = False  # Nothing is left that it could do.
+                        if queue['kind'] == 'batch' and queue['alive']:
+                            if chance.random() < reads:  # It reads a new number late, and can start several issues in the meantime.
+                                queue['begins'] = False
                                 for value in asked.pop(identity, []):
                                     queue['places'] = value['places']
                             for job in queue['jobs']:
-                                if job['state'] == 'pending' and busy < (limit if queue['places'] is None else queue['places']) and chance.random() < .7:  # Alone, its own limit counts
+                                if job['state'] == 'pending' and not queue.get('begins') and busy < (limit if queue['places'] is None else queue['places']) and chance.random() < .7:  # Alone, its own limit counts
                                     job['state'], busy = 'working', busy + 1
-                        if chance.random() < .3:  # A look
+                        if chance.random() < looks:  # A look
                             entries = {}
                             for number, job in enumerate(queue['jobs']):
                                 if queue['kind'] == 'workflows' and record['places'] is not None and not job['older']:
@@ -3329,13 +3338,15 @@ class Records(Case):
                                     if job['state'] in ('working', 'pending') and turn != (job['state'] == 'working'):
                                         job['state'] = 'working' if turn else 'pending'
                                 entries[str(number)] = seen(job)
-                            record.update(items=entries, known=dict(places=queue['places']))
+                            record.update(items=entries, known=dict(places=queue['places']), alive=queue['alive'])
+                            if queue['kind'] == 'batch':
+                                supervisor.heard(record, now)
                             store.write(f'{identity}.json', record)
                             supervisor.share_places(store, 'cx', now)
                         for job in queue['jobs']:
                             if job['state'] == 'working' and chance.random() < .1:
                                 job['left'] -= 1
-                                job['state'] = 'working' if job['left'] else 'done'
+                                job['state'] = ('question' if queue['asks'] and chance.random() < .5 else 'working') if job['left'] else 'done'
                     for repository in (None,) if wide else ('/p/a', '/p/b'):
                         active = sum(job['state'] == 'working' for identity, queue in queues.items() if repository in (None, saved[identity]['repository']) for job in queue['jobs'])
                         self.assertLessEqual(active, limit, f'seed {seed}, step {step}')
@@ -3345,6 +3356,7 @@ class Records(Case):
                     self.fail(f'seed {seed}: not everything had its turn')
                 saved.clear()
         self.assertGreater(older, 5)  # It really happened.
+        self.assertGreater(questions, 50)
 
     def test_who_shares_a_limit(self):
         put = lambda number, repository, share, project='/p', **more: self.store.write(f'{number:08d}-1111-4111-8111-111111111111.json', dict(dict(id=str(number), project=project, repository=repository, share=share, active=True, kind='batch', max=1), **more))
@@ -3436,6 +3448,17 @@ class Records(Case):
             supervisor.share_places(self.store, 'cx', 100)
             self.assertEqual(places(), [0, 0])  # Both could have used a place until now.
             supervisor.share_places(self.store, 'cx', 160)
+            self.assertEqual(places(), [0, 0])  # No look has shown yet that they have read it.
+
+            def look(began):
+                for identity in (one, two):
+                    record = dict(self.store.read(f'{identity}.json'), known=dict(places=0), alive=True)
+                    supervisor.heard(record, began)
+                    self.store.write(f'{identity}.json', record)
+                supervisor.share_places(self.store, 'cx', 170)
+            look(99)
+            self.assertEqual(places(), [0, 0])  # A look from before says nothing about it.
+            look(165)
             self.assertEqual(places(), [1, 0])  # The older one first
             # Another repository of the same workspace does not count.
             put(two, 2, kind='batch', max=1, share=True, repository='/p/b', places=0)
