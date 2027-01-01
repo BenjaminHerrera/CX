@@ -4662,7 +4662,8 @@ function batchSource(batch, dir, {backend, saveBatch, note, wake, outage, stoppi
       } catch (error) {
         const tries = (link.tries || 0) + 1, reason = redact(error.message).slice(0,240);
         links[row.issue] = {...link, tries, ...(tries > 2 && {done:true})};
-        if ((error.scope || tries > 2) && batch.board.linkError !== reason) { batch.board.linkError = reason; note('link-error', {reason}); }
+        // If only the second look at the card failed, the link is there.
+        if (!link.at && (error.scope || tries > 2) && batch.board.linkError !== reason) { batch.board.linkError = reason; note('link-error', {reason}); }
         saveBatch(batch);
         break;
       }

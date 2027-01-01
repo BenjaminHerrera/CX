@@ -29,6 +29,7 @@ function github(cards, {columns = ['Backlog','Todo','In Progress','Blocking','In
       linked.push([Number(variables.issue.slice(2)), Number(variables.pulls[0].slice(2))]);
       return data({});
     }
+    if (query.includes('STATUS_CHANGED') && linkFail?.changes) return {code:1, out:JSON.stringify({errors:[linkFail.changes]})};
     if (query.includes('STATUS_CHANGED')) return data({node:{content:{timelineItems:{nodes:changes[variables.item.slice(2)] || []}}}});
     if (fail?.current && (!fail.moves || query.startsWith('mutation'))) return {code:1, out:(fail.headers || '') + JSON.stringify({errors:[fail.current]})};
     if (query.startsWith('mutation')) {
@@ -236,6 +237,15 @@ async function main() {
     other.later(6);
     await other.source(true);
     assert.deepEqual([other.hub.linked, other.notes.some(([kind]) => kind === 'link-error')], [[[1,11]], false]);
+  });
+  await test('a look at the card that fails does not say that the link is missing', async () => {
+    const {batch, hub, source, notes, clock} = setup({1:['In review',false]}, {linkFail:{changes:{type:'FORBIDDEN', message:'Resource not accessible by personal access token'}}});
+    finish(batch, 1);
+    await source(true);
+    hub.cards[1][0] = 'In Progress';
+    for (let look = 0; look < 8; look++) { clock.now += 25000; await source(true); }
+    assert.deepEqual([hub.linked, batch.board.linkError, batch.board.error, batch.board.links[1].done, source.waits()], [[[1,11]], undefined, undefined, true, false]);
+    assert.equal(notes.some(([kind]) => /error/.test(kind)), false);
   });
   await test('many finished issues are linked over several looks', async () => {
     const numbers = Array.from({length:23}, (_, index) => index + 1), {batch, hub, source, later} = setup(Object.fromEntries(numbers.map(number => [number, ['Done',false]])));
