@@ -29,6 +29,7 @@ from cx_agent import ssh_overrides
 from cx_handoff import APPROVAL_WARNING, UnsupportedApproval, terminal_launch, ConversationFile, save
 from cx_sessions import SessionMenu
 from cx_help import HelpMenu
+from cx_renew import Renewal
 
 
 class TerminalIO:
@@ -369,9 +370,11 @@ class Bridge:
         self.manual_startup = False
         self.open_requested_menu = bool(self.menu and os.environ.get('CX_SESSION_OPEN') == '1')
         self.help = HelpMenu(self)
+        self.renewal = Renewal(self)
 
     def deliver_terminal(self, owner, data):
         if owner is not None and (owner is self.remote or owner is self.local):
+            self.renewal.key(owner, data)
             while data:
                 count = os.write(owner[0], data)
                 data = data[count:]
@@ -699,7 +702,10 @@ class Bridge:
     def spawn_assistant(self, args, env):
         self.binding = None
         try:
-            args = terminal_launch(self, args, env)
+            notice, wake = self.renewal.words()
+            args = terminal_launch(self, args, env, *([notice] if notice else []))
+            if wake:  # Commands that only waited have ended. Without a turn, nobody would start them again.
+                args = [*args, wake]
         except Exception as error:
             # All entry points, including automatic shell setup and menu startup,
             # must fail closed without taking down the authenticated supervisor.
@@ -723,6 +729,7 @@ class Bridge:
         # Associate retry with this exact child, never an unrelated Sessions launch.
         self.returned = (item, self.phone) if self.phone else None
         self.phone = None
+        self.renewal.launched()
         return item
 
     def park(self):
@@ -1304,6 +1311,8 @@ class Bridge:
                 elif byte == ord('q'):
                     self.result = 130
                     self.running = False
+                elif byte == ord('u'):
+                    self.renewal.now()
                 elif byte == ord('b'):
                     self.terminal.display.follow(self.remote if self.focus == 'remote' else self.local)
                 elif byte == ord('m'):
@@ -1325,6 +1334,7 @@ class Bridge:
                     if self.focus == 'remote' and self.interactive:
                         self.interactive['ready'] = False
                     self.terminal.display.follow(item)
+                    self.renewal.key(item, bytes([byte]))
                     os.write(item[0], bytes([byte]))
                     if byte == 3 and self.focus == 'remote' and self.pending:
                         self.finish(130, 'User interrupted remote work; outcome may be unknown.')
@@ -1334,6 +1344,7 @@ class Bridge:
         while self.running:
             self.delivery.poll(self)
             self.poll_return()
+            self.renewal.poll()
             if self.handoff_warning:
                 self.notice(self.handoff_warning)
                 self.handoff_warning = None
@@ -1367,7 +1378,7 @@ class Bridge:
                     data = os.read(0, 4096)
                     if not data:
                         return
-                    if not self.delivery.hold(data):
+                    if not self.renewal.hold() and not self.delivery.hold(data):
                         self.keyboard(data)
                 elif source is self.server:
                     client, _ = self.server.accept()
@@ -1401,6 +1412,7 @@ class Bridge:
                         if item is self.remote:
                             self.output(data)
                         else:
+                            self.renewal.output(item)
                             self.terminal.render(item, data)
                     else:
                         os.close(source)
@@ -1425,6 +1437,7 @@ class Bridge:
                             if self.menu:
                                 self.menu.release()
                                 if parked:
+                                    self.renewal.parked()
                                     continue
                                 if self.result and returned and returned[0] is item:
                                     # The launcher may already have published a fresh
@@ -1539,7 +1552,8 @@ def main():
     if not host or host.startswith('-'):
         sys.exit('cx: invalid SSH host')
     try:
-        return Bridge(host, directory, sys.argv[3:]).run()
+        bridge = Bridge(host, directory, sys.argv[3:])
+        return bridge.run()
     except (OSError, ValueError) as exc:
         sys.exit('cx SSH: ' + str(exc))
 

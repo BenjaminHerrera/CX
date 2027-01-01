@@ -20,6 +20,8 @@ class LocalBridge(module.Bridge):
 
     def connect(self):
         self.focus = 'local'
+        if self.renewal.arrive():
+            return
         if os.environ.get('CX_SESSION_OPEN') == '1':
             self.menu.open(start_if_empty=True)
         else:
@@ -50,7 +52,10 @@ def main():
     if not (os.isatty(0) and os.isatty(1)):
         sys.exit('cx: the session menu requires an interactive terminal.')
     try:
-        return LocalBridge('', '', sys.argv[1:]).run()
+        bridge = LocalBridge('', '', sys.argv[1:])
+        result = bridge.run()
+        bridge.renewal.succeed()  # After an update, the new program goes on here and does not return.
+        return result
     except (OSError, ValueError) as exc:
         sys.exit('cx sessions: '+str(exc))
 

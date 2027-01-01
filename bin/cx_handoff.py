@@ -721,7 +721,7 @@ def bind_new(home, launch, identity):
         candidate.unlink(missing_ok=True)
 
 
-def terminal_launch(bridge, args, env):
+def terminal_launch(bridge, args, env, notice=None):
     """Stage an exact launch, or give a new Codex terminal a private launch UUID."""
     menu = bridge.menu
     if not menu:
@@ -793,7 +793,7 @@ def terminal_launch(bridge, args, env):
             missing.append('SSH')
         if missing:
             warning = ('Missing: ' + ', '.join(missing) + '. ' + warning).strip()
-        guidance(agent, overrides, env, note('computer', bool(connect), missing))
+        guidance(agent, overrides, env, notice or note('computer', bool(connect), missing))
         native = native_args(flags)
         args = bridge.launcher[:2] + ['--agent', agent, '--account', account] + extra + ['--'] + overrides + native
         args += ['resume' if agent == 'codex' else '--resume', identity]

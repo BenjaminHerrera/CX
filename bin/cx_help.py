@@ -62,6 +62,7 @@ class HelpMenu:
         yield 'Ctrl-] c', ('Unavailable in local mode; the assistant is already the local view.' if not bridge.host else 'After closing help, start/return to the assistant. Complete SSH authentication first.')
         yield 'Ctrl-] r', remote
         yield 'Ctrl-] q', 'Exit CX and stop all its saved assistants. Also works from help and Sessions.'
+        yield 'Ctrl-] u', 'After an update of CX, move this session to the new version at once. It otherwise waits until the session is idle.'
         yield 'Ctrl-] b', 'After closing help, return the current terminal to its live view from scrollback.'
         yield 'Ctrl-] m', 'After closing help, toggle wheel capture. Currently '+('on.' if bridge.terminal.mouse_scroll else 'off.')
         yield 'Shift-drag', 'Select text with the terminal while wheel capture is on. When off, ordinary drag selects text.'
