@@ -2961,6 +2961,9 @@ async function prepareIssue(state, backend, signal) {
       save(state);
       return;
     }
+    // The title of the pull request is public as well.
+    const title = state.brief.github?.title, shown = facts.hideIn(title, [...(state.secrets || []), ...watchSecrets(state)], namedByIssue(state).join('\n'));
+    if (title !== shown) state.brief = {...state.brief, github:{...state.brief.github, title:shown}};
     progress.authored = true;
     save(state);
     journal(state, 'issue-authored', {digest: briefDigest(state.brief)});

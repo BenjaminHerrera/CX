@@ -2250,9 +2250,9 @@ class Decisions(Case):
             self.seen('done', names=('#90',))
             self.look()
             self.assertRegex(self.answers()[0], '^Only after the other one')
-            # Nobody knows yet whether that one arrived.
-            for arguments in (('--after', '#85', '--text', 'x'), ('--withdraw',)):
-                with self.assertRaisesRegex(supervisor.Problem, 'has just given an answer'):
+            # It was accepted, and the issue has not gone on yet.
+            for arguments, words in ((('--after', '#85', '--text', 'x'), 'has just given an answer'), (('--withdraw',), 'no saved answer that still waits')):
+                with self.assertRaisesRegex(supervisor.Problem, words):
                     self.save_answer(*arguments)
 
     def test_a_name_with_sk_in_a_word(self):
@@ -2265,6 +2265,9 @@ class Decisions(Case):
         self.assertIn('Go on with risk-analysis-tools. (Added by CX', self.answers()[0])
         self.assertIn(name, self.answers()[0])
         self.assertEqual(supervisor.display_text('key=sk-abcdefgh1234 and \\nsk-abcdefgh1234', 200), 'key=[REDACTED] and \\n[REDACTED]')
+        key = 'sk-proj-' + 'aB3_' * 12
+        for text in (f'Use this key\n{key}', f'a\t{key}', f'\x1b[0m{key}', f'token%3D{key}', f'"line\\t{key}"', key):
+            self.assertNotIn('aB3', supervisor.display_text(text, 500), text)
         with self.assertRaisesRegex(supervisor.Problem, 'takes a part of the name'):
             self.save_answer('--after', 'me/sk-abcdefgh1234#5', '--text', 'x')
 
@@ -2293,6 +2296,60 @@ class Decisions(Case):
             self.look(1, 30)
             text, = self.texts('Nothing moves')
             self.assertIn('#1 has a saved answer that waits for #2. But #2 is cancelled', text)
+
+            # Cancelled before the answer is saved, when CX has already said that nothing moves
+            world.told.clear()
+            self.assertIn('#2 is cancelled in this queue.', self.save_answer('--after', '#2', '--text', 'Go on then.'))
+            self.seen('open', names=('#2',))
+            self.look(1, 30)
+            self.assertEqual(len(self.texts('#1 has a saved answer that waits for #2. But #2 is cancelled')), 1)
+
+    def test_what_it_waits_for_was_the_last_that_worked(self):
+        world, _ = self.saved_queue(onlyOwner=True)
+        world.plan(2, 'pending', dependencies=[], unmerged=[])
+        world.work(2)
+        self.save_answer('--after', '#2', '--text', 'Go on.')
+        world.told.clear()
+        with self.patched():
+            self.seen('open', names=('#2',))
+            self.look(1, 3)
+            world.done(2)  # The queue has looked a moment before.
+            self.look(1, 3)
+            self.assertEqual((self.texts(), self.answers()), ([], []))
+            self.seen('done', names=('#2',))
+            self.look()
+            self.assertEqual((self.texts(), len(self.answers())), ([], 1))
+
+    def test_a_saved_answer_can_be_taken_back_while_nobody_gets_it(self):
+        for failure, words in ((supervisor.Problem('busy'), 'an earlier try can still have arrived'), (supervisor.Unknown('No answer in time'), 'an earlier try can still have arrived')):
+            with self.subTest(str(failure)):
+                world, _ = self.saved_queue(onlyOwner=True)
+                self.save_answer('--after', '#85', '--text', 'Go on.')
+                with self.patched():
+                    self.seen('done', names=('#85',))
+                    world.refuse['answer'] = failure
+                    self.look(1, 90)
+                    self.assertIn(words, self.save_answer('--withdraw'))
+                    world.refuse.clear()
+                    world.log.clear()
+                    self.look(1, 60 * 8)
+                    self.assertEqual(self.answers(), [])
+                    self.save_answer('--after', '#85', '--text', 'The other one.')
+                    self.seen('done', names=('#85',))
+                    self.look()
+                    self.assertRegex(self.answers()[0], '^The other one')
+
+    def test_the_morning_summary_and_saved_answers(self):
+        world, _ = self.saved_queue(onlyOwner=True)
+        self.record['policy']['summary'] = True
+        self.save_answer('--after', '#85', '--text', 'Go on.')
+        with self.patched():
+            self.seen('open', names=('#85',))
+            self.look(60, 25)
+            self.assertNotIn('you:', self.texts('nothing finished')[0])
+            self.seen('dropped', names=('#85',))
+            self.look(60, 24)
+            self.assertIn(' you: #1 asks:', self.texts('nothing finished')[-1])
 
     def test_an_older_queue_cannot_look(self):
         world, _ = self.saved_queue(onlyOwner=True)
