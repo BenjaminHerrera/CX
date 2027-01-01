@@ -2,6 +2,23 @@
 
 # 📜 Changelog
 
+<a id="2113"></a>
+
+## 🔄 2.11.3 — 2027-01-01
+
+Queues keep to a shared limit, and wait for work that they need.
+
+### ✨ New
+
+- **An assistant that decides for a queue can decide to wait.** If an issue needs another one first, CX keeps the decision and gives it to the
+  workers when the other one is merged. Until now, the issue went on at once without it.
+  See [An Answer That Waits](docs/WORKFLOWS.md#saved-answers). ([#198](https://github.com/BenjaminHerrera/CX/issues/198))
+
+### 🐛 Fixed
+
+- **Queues with one shared limit no longer exceed it.** If issues of two queues asked something and were answered within about a minute, both
+  could go on at the same time. ([#197](https://github.com/BenjaminHerrera/CX/issues/197))
+
 <a id="2112"></a>
 
 ## 🔄 2.11.2 — 2027-01-01
