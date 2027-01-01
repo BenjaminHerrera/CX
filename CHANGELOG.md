@@ -2,6 +2,18 @@
 
 # 📜 Changelog
 
+<a id="2111"></a>
+
+## 🔄 2.11.1 — 2027-01-01
+
+Automatic updates arrive within about an hour.
+
+### 🔄 Changed
+
+- **CX looks for a new release once an hour** instead of once a day, if you have switched automatic updates on with `cx update --auto on`.
+  An installation that failed still waits for a day before the next try, and after three failed tries for you.
+  See [Update With One Command](docs/UPGRADING.md#update-with-one-command). ([#191](https://github.com/BenjaminHerrera/CX/issues/191))
+
 <a id="2110"></a>
 
 ## 🔄 2.11.0 — 2027-01-01
@@ -466,7 +478,7 @@ restart of the computer, and they no longer stop because of a check that failed 
   [Work in a Conversation](docs/DISCORD.md#work-in-a-conversation).
 - **Up to 25 correction rounds** for a workflow. New issue workflows allow 10 instead of 5.
 
-### 🔧 Changed
+### 🔄 Changed
 
 - **Only real rounds count.** A step that never started and a check that failed by chance
   use up no round. A failed check runs a second time before CX sends the work back.
@@ -509,7 +521,7 @@ in one step, and keep workflows running when you use your phone.
   Sessions or a command appear in the menu and the channels within seconds. The bot
   catches up after it was off.
 
-### 🔧 Changed
+### 🔄 Changed
 
 - **Deleting a conversation ends its open workflows itself,** also after a restart of the
   computer. You confirm once and need no `recover` or `cancel` first. CX still asks
@@ -551,7 +563,7 @@ or an issue workflow needs you.
   collaborators on the issue or the pull request reach the assistant and the reviewer in
   the next round. They cannot change the plan or skip a check.
 
-### 🔧 Changed
+### 🔄 Changed
 
 - **CX tells you when the Discord bot is outdated,** in `cx discord status`, in the menu
   and after `./install.sh`.
@@ -586,7 +598,7 @@ Discord menu to your own conversations.
   **Archived** to see them, with their issue number or task name. The bot remembers
   your choice.
 
-### 🔧 Changed
+### 🔄 Changed
 
 - CX opens a normal pull request marked as work in progress if GitHub refuses a draft.
   It removes the mark before it merges.
@@ -623,7 +635,7 @@ and see work from the computer in Discord while it happens.
   channel shows your prompts and each finished reply. It stays silent until the
   assistant asks you something. See [Follow Work from the Computer](docs/DISCORD.md#follow-work-from-the-computer).
 
-### 🔧 Changed
+### 🔄 Changed
 
 - CX also asks whether you trust a folder that you add with `--add-dir` before it
   starts Claude. It remembers only a yes.
@@ -666,7 +678,7 @@ answers in seconds and hands them back to your computer when you return.
 - Only you can use the bot, and only for projects that you add with `cx discord add`.
   Nothing connects to Discord until you set it up.
 
-### 🔧 Changed
+### 🔄 Changed
 
 - The image contains Codex CLI 0.180.0 and Claude Code 2.1.358.
 - Before CX starts Claude in a project for the first time, it asks whether you trust the
@@ -740,7 +752,7 @@ installs. CX is now available under the MIT license.
   inspect or adopt stores with `cx env which` and `cx env adopt`.
 - Find editable installs that point at temporary worktrees with `cx-env doctor`.
 
-### 🔧 Changed
+### 🔄 Changed
 
 - The image pins Codex CLI 0.178.0 instead of installing `latest`, and includes
   Python 3. Rebuild the image when you upgrade.

@@ -57,6 +57,7 @@ automatic updates on or off. The installation runs on your computer, so you can 
 the same channel when it is done, or why it failed. If it failed, your version stays in use.
 
 <a id="upgrade-to-v2100"></a>
+<a id="upgrade-to-v2111"></a>
 <a id="upgrade-to-v2110"></a>
 <a id="upgrade-to-v291"></a>
 <a id="upgrade-to-v290"></a>
@@ -78,9 +79,9 @@ the same channel when it is done, or why it failed. If it failed, your version s
 <a id="upgrade-to-v230"></a>
 <a id="update-from-an-earlier-cx-checkout"></a>
 
-## 🚀 Upgrade to 2.11.0
+## 🚀 Upgrade to 2.11.1
 
-**From 2.10, run `cx update`.** Open sessions, the Discord bot and queues [move by themselves](#update-with-one-command).
+**From 2.10 or 2.11, run `cx update`.** Open sessions, the Discord bot and queues [move by themselves](#update-with-one-command).
 
 From an earlier version:
 
@@ -94,14 +95,14 @@ From an earlier version:
    ./install.sh
    ```
 
-   From a release, extract `cx-2.11.0-install.tar.gz` and run `./install.sh`
+   From a release, extract `cx-2.11.1-install.tar.gz` and run `./install.sh`
    inside it. If you installed with `--prefix`, use the same prefix again.
 4. Restart the Discord bot, also for the last time: `cx discord stop`, then `cx discord start`. If you
    started it with `cx discord enable`, run that command again instead.
 5. Check the result and start a new session:
 
    ```bash
-   cx --version     # cx 2.11.0
+   cx --version     # cx 2.11.1
    cx --doctor
    cx update --auto on   # if CX should update itself from now on
    ```
