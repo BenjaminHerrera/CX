@@ -1808,6 +1808,18 @@ await test('each tier allows what its table says, and a single limit of the owne
  }
  for(const limits of [{tier:'endless'},{tier:null},{reviewSeconds:59},{reviewSeconds:7201}])assert.throws(()=>workflow.validateBrief({...baseBrief,limits}),/limits/);
 });
+await test('a refusal of the provider is sent at most twice, and a worker that has ended counts more than an uncertain one',async()=>{
+ const {eachWorker,noteRefusal,refused}=workflow,flagged='The Codex turn failed: This content was flagged for possible cybersecurity risk. Check your network policy.';
+ const state=fixture({...baseBrief,limits:{retries:2}}),calls=[];
+ await assert.rejects(workflow.ask(state,'coordinator',{head:'a',probe:true},undefined,{wait:async()=>{},turn:async()=>{calls.push(1);noteRefusal(state,'coordinator',flagged);throw Object.assign(Error(flagged),{busy:true});}}),/flagged/);
+ assert.deepEqual([calls.length,refused(state),state.refusals],[2,true,{coordinator:2}]);
+ // One in each role is no second time, and other errors do not count.
+ const other=fixture();for(const role of ['coordinator','reviewer'])assert.equal(noteRefusal(other,role,flagged),true);
+ assert.equal(noteRefusal(other,'reviewer','Selected model is at capacity'),false);assert.equal(refused(other),false);
+ const ended=Object.assign(Error('ended'),{endedTurn:{}}),seen=[],prove=async row=>{seen.push(row);if(row===1)throw Error('uncertain');if(row===2)throw ended;return row;};
+ await assert.rejects(eachWorker([1,2],prove),error=>error===ended);assert.deepEqual(seen,[1,2]);
+ await assert.rejects(eachWorker([1,3],prove),/uncertain/);assert.deepEqual(await eachWorker([3,4],prove),[3,4]);
+});
 await test('another tier keeps approvals and continues only what stopped at a limit',async()=>{
  const {changeTier,takeTier,goesOnWith,correctionLimit}=workflow;
  const plan=(maxRounds,source)=>({posted:true,plan:{maxRounds,sources:{maxRounds:source}},rounds:3}),make=(limits,values)=>Object.assign(fixture({...baseBrief,limits}),values);

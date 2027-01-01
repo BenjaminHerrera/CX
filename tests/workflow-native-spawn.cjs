@@ -112,6 +112,8 @@ function recoverable(){const runtime=require('../container/cx-workflow');process
       assert.deepEqual(found.endedTurn,{kind:'cyberPolicy',reason:'This content was flagged for possible cybersecurity risk. Try rephrasing.'});return true;});
     await assert.rejects(failed({childError:{message:'',codexErrorInfo:{responseStreamDisconnected:{httpStatusCode:502}}}}),found=>{assert.deepEqual(found.endedTurn,{kind:'responseStreamDisconnected'});return true;});
     // A second turn, another lineage or a history that can belong to a worker that still runs stays uncertain.
+    // A coordinator that was cut off or still ends does not hide it.
+    for(const status of ['interrupted','inProgress','failed'])await assert.rejects(failed({status}),found=>{assert.equal(found.endedTurn?.kind,'cyberPolicy');return true;});
     for(const more of [{extraTurn:true},{childStatus:'interrupted'},{childStatus:'inProgress'}])await assert.rejects(failed(more),found=>{assert.equal(found.endedTurn,undefined);assert.match(found.message,/evidence unavailable/);return true;});
     await assert.rejects(failed({worker:{id:randomUUID()}}),found=>{assert.equal(found.endedTurn,undefined);return true;});
   });
@@ -148,6 +150,7 @@ function recoverable(){const runtime=require('../container/cx-workflow');process
     assert.equal(unresolvedChild(state),false);serve('failed',flagged);
     await assert.rejects(r.recover(),/re-verification: The provider has ended the worker with an error: This content was flagged/);
     assert.deepEqual([r.saved().active.nativeSpawn.childFailed,r.saved().refusals],[{kind:'cyberPolicy',reason:flagged.message},{dispatcher:1}]);assert.equal(unresolvedChild(r.saved()),true);
+    assert.match(r.saved().error||'The provider has ended',/^The provider has ended/);
     await assert.rejects(r.recover());assert.deepEqual(r.saved().refusals,{dispatcher:1},'The same worker counts once');
     Object.assign(state,r.saved());delete state.active.nativeSpawn.childFailed;delete state.refusals;r.interrupt({child,toolUseId:f.event.tool_use_id,parentCompleted:true,waitObserved:true});
     serve('completed');await r.recover();const s=r.saved();assert.equal(s.active,null);assert.equal(s.implemented,true);assert.equal(s.next,'review');assert.equal(s.corrections,2);assert.equal(r.events().length,0);

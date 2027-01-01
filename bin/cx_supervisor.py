@@ -1076,7 +1076,7 @@ class Queue:
     def may_recover(self, item):
         """Whether the owner leaves this recovery to CX, and CX can do it at all."""
         policy, command = self.record['policy'], (item['row'] or {}).get('nextCommand') or ''
-        return policy['recover'] and not (item['row'] or {}).get('refused') and ('--abandon-native' not in command or policy['abandon']) and '--container-gone' not in command
+        return policy['recover'] and (not (item['row'] or {}).get('refused') or bool((item.get('entry') or {}).get('again'))) and ('--abandon-native' not in command or policy['abandon']) and '--container-gone' not in command
 
     def told(self, state, incident, key, text):
         """Tell the owner once. It only counts when the message has arrived, also if the incident has ended by then."""
@@ -1094,8 +1094,8 @@ class Queue:
             entry.get('recovery', {}).update(may=False)
             if incident.get('asked') != command:
                 incident['asked'] = command
-                self.notify(incident, f'{incident["summary"]} This is the second time in a row, and the same words would be refused again. CX does not reword them to get around that. '
-                            f'Change the issue or its brief, or ask the provider for access. To try it once more, run: {command}' if row.get('refused') else f'{incident["summary"]} To continue, inspect it and run: {command}')
+                self.notify(incident, f'{name} was interrupted.{reason} This is the second time in a row, and the same words would be refused again. CX does not reword them to get around that. '
+                            f'Change the issue or its brief, or ask the provider for access. To try it once more, run: {command}' if row.get('refused') else f'{name} was interrupted.{reason} To continue, inspect it and run: {command}')
             return
         if incident.get('due'):  # It was just accepted. See follow_up().
             if incident.get('mark') == row['progress']:
@@ -1110,10 +1110,12 @@ class Queue:
             state.update(count=0, at=now + LOGIN_WAITS[0], told=False, anew=now)
         for old in [old for old in plan['tries'] if old != mark][:-50]:
             del plan['tries'][old]
-        if state.get('command') not in (None, command):  # The last try has found out what it needs, or an update knows more. That does not have to wait.
-            state.update(command=None, at=min(state['at'], now))
         waits, allowed = LOGIN_WAITS if login else WAITS, limits(entry, self.record)
         most = allowed['loginTries' if login else 'recoveriesInARow']  # None means no end.
+        if state.get('command') not in (None, command) or state['count'] and 'command' not in state:
+            # A failed try has found out what it needs, or an update knows more. That does not have to wait, also if CX had given up.
+            state.update(command=None, at=min(state['at'], now), count=state['count'] if most is None else min(state['count'], max(0, most - 1)))
+            incident.pop('over', None)
         plan.update(now=mark, may=True, over=bool(state.get('gone')) or most is not None and state['count'] >= most or plan['total'] >= allowed['recoveries'])
         key = ['recovery', item['key'], mark]
         if plan['over']:
@@ -1144,10 +1146,12 @@ class Queue:
         plan = item['entry']['recovery']
         incident.update(mark=item['row']['progress'], again=None)
         if not late:
-            state.update(count=state['count'] + 1, since=now, command=command)
+            state.update(count=state['count'] + 1, since=now)
             plan['total'] += waits is WAITS
         state['at'] = now + waits[min(state['count'], len(waits) - 1)]
+        item['entry'].pop('again', None)
         error = self.recover(item, incident, 'recover', command)
+        state['command'] = command if error else None
         if not error:
             self.record['owed'] = True  # The batch may start once more for it. See handle_batch().
         elif re.search(r'remains alive|still alive|survived|stays unreadable|is still running', str(error)) and state['count'] == 1 and now - state['since'] < LATE:
@@ -2303,6 +2307,7 @@ def retry(store, identity, project, args):
         for entry in entries.values():
             entry.pop('recovery', None)
             entry.pop('limit', None)
+            entry['again'] = True  # Once also against a refusal of the provider. The owner can have cleared that up.
         for incident in record.get('incidents', []):
             if not incident.get('closed') and incident.get('issue') in numbers and incident['kind'] in ('recovery', 'limit', 'unreadable') or not incident.get('closed') and incident['kind'] == 'batch':
                 incident.update(closed=time.time(), result='Tried again on request')

@@ -1966,6 +1966,7 @@ class Decisions(Case):
         world.refuse['recover'] = 'Consumed native worker without validated completion'
         self.look(1, 12)
         tries = len(world.log)
+        self.assertLess(tries, 5)  # With pauses
         self.assertEqual([('--abandon-native' in row) for row in world.log], [False] * tries)
         world.refuse.clear()
         known = json.loads((world.store / 'workflows' / world.id(1) / 'state.json').read_text())
@@ -1981,6 +1982,47 @@ class Decisions(Case):
         text, = self.texts('flagged for possible')
         self.assertIn('This is the second time in a row, and the same words would be refused again.', text)
         self.assertIn('--abandon-native', text)
+        # The owner has cleared that up, and wants one more try.
+        args = SimpleNamespace(retry='1', from_session=False)
+        supervisor.retry(self.store, BATCH, self.record['project'], args)
+        self.record.update(self.store.read(f'{BATCH}.json'))
+        self.look(1, 3)
+        self.assertEqual([(row[0], '--abandon-native' in row) for row in world.log], [('recover', True)])
+
+    def test_a_queue_that_had_given_up_goes_on_after_the_update(self):
+        """With 2.10.0, all tries were used up for a worker that had ended long before."""
+        for known in (False, True):
+            with self.subTest(known=known):
+                world, _ = self.decided(1)
+                self.record['policy']['abandon'] = True
+                spawn = dict(phase='implement', child=identity(1, 9), toolUseId='call_1', waitObserved=True, parentCompleted=True)
+                world.interrupt(1, 'Native completed turn evidence unavailable', **world.active(nativeSpawn=dict(spawn)))
+                world.refuse['recover'] = 'Consumed native worker without validated completion'
+                self.look(30, 60)
+                self.assertEqual(len(world.log), 8)
+                self.assertEqual(len(self.texts('does not try it again by itself')), 1)
+                if not known:  # As the older version has saved it
+                    for state in next(iter(self.record['items'].values()))['recovery']['tries'].values():
+                        del state['command']
+                else:  # The owner ran the command from the notice, and that found it out.
+                    path = world.store / 'workflows' / world.id(1) / 'state.json'
+                    world.write(path, dict(json.loads(path.read_text()), active=dict(world.states[1]['active'], nativeSpawn=dict(spawn, childFailed=dict(kind='serverOverloaded')))))
+                world.refuse.clear()
+                self.look(1, 2)
+                self.assertEqual((len(world.log), '--abandon-native' in world.log[-1]), (9, known))
+
+    def test_stops_of_different_kinds_keep_their_pauses(self):
+        world, _ = self.decided(1)
+        self.record['policy']['abandon'] = True
+        spawn = dict(phase='implement', child=identity(1, 9), toolUseId='call_1', waitObserved=True, parentCompleted=True)
+        times = []
+        for minute in range(40):
+            if len(world.log) > len(times):
+                times.append(minute)
+            more = dict(childFailed=dict(kind='serverOverloaded')) if len(times) % 2 else {}
+            world.interrupt(1, 'x', **world.active(nativeSpawn=dict(spawn, **more)))
+            self.look()
+        self.assertLess(len(world.log), 5, times)
 
     def test_files_that_the_owner_has_approved_by_name(self):
         """The real case: the rules of a queue approved a file in words, and CX still stopped there, because words approve no files."""
