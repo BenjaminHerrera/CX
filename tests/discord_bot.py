@@ -2518,7 +2518,7 @@ class Handover(Case):
         term = self.term
         long = ' '.join(f'word{i:03d}' for i in range(75))
         for foreign, text in [('fix ', 'message'), ('x'*400 + '\n', long)]:
-            with self.subTest(text=text[:20]), mock.patch.object(module.sessions.terminal, 'DELIVERY_TIMEOUT', .3):
+            with self.subTest(text=text[:20]):
                 term.draft = ''
                 await self.send(text)
                 term.tick()
@@ -2526,7 +2526,7 @@ class Handover(Case):
                 self.assertTrue(term.delivery.hold(b' more\r\x1b[200~a\rb\x1b[201~'))
                 term.tick()
                 self.assertIsNotNone(term.delivery.owner)
-                await asyncio.sleep(.35)
+                term.delivery.deadline = 0  # Its time is over. A short real one ends too early on a slow machine.
                 term.tick()
                 self.assertIsNone(term.delivery.owner)
                 self.assertEqual(term.draft, foreign + text + ' more\x1b[200~a\rb\x1b[201~')
