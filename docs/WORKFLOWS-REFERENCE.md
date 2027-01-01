@@ -898,11 +898,12 @@ new batch, and so do `--check`, `--check-for`, `--skip-check`, `--draft` and `--
 | `--across-repositories` | With `--share-limit`: one limit for all repositories in the project folder. If one queue of a repository has it, it counts for the others that share a limit there |
 | `--limits TIER` | [How far CX goes](WORKFLOWS.md#limit-tiers) by itself: `standard`, `extended` or `marathon` |
 | `--limits-for ISSUE=TIER` | Other limits for this issue only. Repeatable |
+| `--max-rounds N` or `tier` | The correction rounds of each issue, also for a queue that runs. A number counts more than the tier of the queue. `tier` goes back to what the tier allows |
 | `--tokens-per-day N` | Start no new step after this many input and output tokens on one day, such as `50M`, until the next midnight of your computer. The conversations that answer questions are not measured. `none` removes it |
 | `--check-for ISSUE:NAME=COMMAND` | A local test for this issue only. It replaces one with the same name. Repeatable |
 | `--skip-check ISSUE=NAME` | This issue goes without this check. The checks `offline`, `docs` and `diff` always run, and one other test has to remain. Repeatable |
 
-`supervise QUEUE` with `--max-active`, `--share-limit`, `--limits`, `--limits-for`, `--tokens-per-day`, `--continue-drafts`,
+`supervise QUEUE` with `--max-active`, `--share-limit`, `--limits`, `--limits-for`, `--max-rounds`, `--tokens-per-day`, `--continue-drafts`,
 `--draft`, `--check-for` or `--skip-check` changes a queue that runs. A new limit does not interrupt anything: what works already ends its step first.
 For several single workflows, `--max-active` also keeps their order: CX pauses the later ones
 between two steps and continues them one after the other. If you continue one yourself, CX leaves
@@ -947,6 +948,7 @@ commands as you do and holds no credentials.
 | Policy setting | Meaning | Default |
 |---|---|---|
 | `[[answers]]` with `answer`, and `match`, `issues` or both | Rules for questions, at most 50 | None |
+| `[[answers]]` with `files` and `issues` | Sensitive files that these issues may change, by their exact names in the repository. CX approves them, at most twice for the same files of an issue | None |
 | `questions` | Who decides other questions: `"owner"` or `"assistant"`. `--decide` chooses the second if the policy says nothing | `"owner"` |
 | `guidance` | What an assistant should know for its decisions, at most 8,000 characters. If it says what to do, it also answers a question that [only you can answer](WORKFLOWS.md#keep-a-queue-moving), at most twice for an issue. CX then passes it on as a whole, or if it is longer than 3,500 characters, its sections under the highest headings | Empty |
 | `conversation` | `"codex:ID"` or `"claude:ID"` of a conversation in the same project that decides, through the Discord bot | A new one that can only read |
@@ -965,7 +967,7 @@ computer. With `conversation`, the bot puts the question there as a
 message. The assistant ends its reply with a decision or hands the question to you, and CX
 applies the decision. If it does not decide after three tries of 30 minutes, you are asked. The same
 applies after five questions in a row without a new commit, or after 20 questions of one issue, or later with [higher limits](WORKFLOWS.md#limit-tiers). You get
-a notice before the last decision. Questions about sensitive files and limits always go to you.
+a notice before the last decision. Questions about sensitive files and limits always go to you, except files that a rule with `files` names.
 
 `supervision-status QUEUE --json` has `"schema": 1` and these fields. Times are UTC or `null`:
 

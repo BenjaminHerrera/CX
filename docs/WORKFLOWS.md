@@ -337,6 +337,7 @@ cx workflows supervision-status                      # what moves, what waits, a
 cx workflows supervise QUEUE --add 45,46             # more issues
 cx workflows supervise QUEUE --max-active 1          # another number of issues at once
 cx workflows supervise QUEUE --limits marathon       # let it go further by itself
+cx workflows supervise QUEUE --max-rounds 60         # or tier, for what its limits allow
 cx workflows supervise QUEUE --skip-check 81=unit    # one issue goes without a check
 cx workflows supervise QUEUE --retry 45              # try to recover an interrupted issue again
 cx workflows supervise QUEUE --restart               # use the CX version that is installed now
@@ -457,8 +458,12 @@ cannot confirm that an issue is complete, this is a question like others: an ass
 once where the proof is or what is still to do. Only you can accept that something is missing. The other issues go on meanwhile.
 If only you can answer a question, for example about a test on a physical phone, an assistant first looks whether you already
 have, in `guidance` or in a rule with only `issues` for this one. CX then gives the workers your own words. You can approve sensitive
-files [in Discord](DISCORD.md#follow-issue-workflows). To avoid the stop, approve known files
-at the start, for example with `-- --approve-sensitive-path deploy/app.yaml`.
+files [in Discord](DISCORD.md#follow-issue-workflows). To avoid the stop, approve known files by their exact names in
+[the policy](#keep-a-queue-moving), or for all issues at the start with `-- --approve-sensitive-path deploy/app.yaml`.
+
+**What CX looks up itself:** the state of the issues and pull requests that an issue or a question names, the first 20, also in
+other repositories that the login of the queue can read. So nobody has to ask whether something is closed or merged. These
+states only go to the assistants. Before CX posts the plan of an issue, it removes commits and pull requests of other repositories that the issue does not name itself.
 
 **What you hear in Discord:** a message for each finished issue, one when the whole queue has
 ended, and one when something needs you. Questions and interruptions that CX handles itself
@@ -486,13 +491,18 @@ answer = "Use Refs #N. CX closes the issue after the merge."
 [[answers]]
 issues = [41, 42]                 # your decision for these issues, whatever the words are
 answer = "The greeting is in upper case."
+
+[[answers]]
+issues = [43]                     # sensitive files that this issue may change
+files = ["src/login/ResetPassword.tsx"]
 ```
 
 `match` is a regular expression without regard to case. An assistant writes the questions,
 so the words can differ from what you expect. If you know what an issue will ask, use
 `issues`, or write the decision into the issue. A rule with `match` answers at most two
 questions of an issue, and one with only `issues` answers one. If the question is one that only you can answer, a
-rule with only `issues` counts if an assistant finds that it settles every point. All settings are in the
+rule with only `issues` counts if an assistant finds that it settles every point. A rule with `files` names whole
+files, without patterns. If an issue also changes another sensitive file, CX asks you. All settings are in the
 [reference](WORKFLOWS-REFERENCE.md#supervision).
 
 <a id="list-and-watch-workflows"></a>

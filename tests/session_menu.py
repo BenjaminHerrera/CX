@@ -1120,12 +1120,79 @@ class WorkflowMenuTests(unittest.TestCase):
         self.assertTrue(self.menu.text.startswith('/host/計画 file.json'))
         self.menu.request.assert_not_called()
 
+    def test_a_queue_is_one_row_and_ended_work_leaves(self):
+        menu, batch, now = self.menu, 'a'*8+'-1111-4111-8111-111111111111', time.time()
+        name = lambda number: f'{number:08}-2222-4222-8222-222222222222'
+        issue = lambda number, status, **more: dict(dict(id=name(number), platform='codex', title=f'#{number} Task', status=status, batchId=batch, context='c', updated=now,
+                                                         sessions=[dict(agent='codex', id=name(number+50), role='coordinator')]), **more)
+        menu.workflows = [issue(35, 'ready', action='a'), issue(38, 'waiting'), issue(39, 'ready'), issue(37, 'completed', unread=True), issue(36, 'completed'),
+                          issue(34, 'cancelled', unread=True, updated=now-90000), issue(9, 'completed', batchId=None, title='Single', unread=True)]
+        menu.replace([])
+        names = lambda: [menu.display_name(row) for row in menu.rows]
+        # A read notice, or one that is a day old, does not keep an ended workflow here.
+        self.assertEqual(names(), ['Queue aaaaaaaa · #35 Task in progress · 2 waiting · 1 ended', '[CX-WORKFLOW] Single'])
+        self.assertTrue(menu.rows[0]['unread'])
+        menu.cursor = 0
+        menu.request.reset_mock()
+        for key in (b'a', b'r', b'd'):
+            menu.handle(key)
+            self.assertIn('This is a whole queue', menu.message)
+        menu.request.assert_not_called()
+        menu.handle(b'\r')  # Enter opens it, like Space.
+        self.assertEqual(names()[1:5], [f'[CX-WORKFLOW] [Batch aaaaaaaa] #{number} Task' for number in (35, 37, 38, 39)])
+        self.assertEqual([row.get('depth') for row in menu.rows[1:5]], [1]*4)
+        menu.cursor = 1
+        menu.handle(b' ')
+        self.assertEqual((menu.rows[2]['role'], menu.rows[2]['depth']), ('coordinator', 2))
+        menu.handle(b'-')
+        menu.cursor = 0
+        menu.handle(b'-')
+        self.assertEqual(len(menu.rows), 2)
+        menu.workflows[1]['status'] = 'needs-recovery'
+        menu.replace([])
+        self.assertIn('#38 Task needs a look · #35 Task in progress', names()[0])
+        # Only the step says that an issue works, and a paused one does not.
+        menu.workflows[0].update(action=None, status='paused')
+        menu.workflows[2]['action'] = 'b'
+        menu.replace([])
+        self.assertIn('#38 Task needs a look · #39 Task in progress · 1 paused · 1 ended', names()[0])
+        menu.status_filter = 'All'
+        menu.replace([])
+        self.assertIn('3 ended', names()[0])
+        menu.status_filter, menu.query = 'Active', '#36'  # Who searches finds it.
+        menu.replace([])
+        self.assertTrue(any('#36 Task' in name for name in names()))
+
+    def test_the_menu_remembers_its_filters(self):
+        menu = self.menu
+        self.assertEqual((menu.status_filter, menu.sort, menu.dense), ('Active', 'Name', True))
+        menu.control = 'sort'
+        menu.handle(b'\x1b[C')
+        menu.control = 'status'
+        menu.handle(b'\x1b[C')
+        menu.handle(b'\x0f')
+        again = type(menu)(self.bridge)
+        self.assertEqual((again.status_filter, again.sort, again.dense, again.workflows_filter), ('Archived', 'Updated', False, 'All'))
+        file = menu.data_home / 'menu.json'
+        self.assertEqual(file.stat().st_mode & 0o777, 0o600)
+        # CX showed the archived ones itself, because there are no others. That is no choice.
+        again.status_filter, again.automatic, again.control = 'Archived', True, 'sort'
+        again.change_option(1)
+        self.assertEqual(type(menu)(self.bridge).status_filter, 'Active')
+        again.control = 'status'
+        again.change_option(1)
+        self.assertEqual(type(menu)(self.bridge).status_filter, 'All')
+        for text in ('{"sort": "odd", "status_filter": ["x"], "dense": "yes", "cli_filter": "Codex"}', 'no json', '[]'):
+            file.write_text(text)
+            again = type(menu)(self.bridge)
+            self.assertEqual((again.status_filter, again.sort, again.dense), ('Active', 'Name', True))
+
     def test_workflows_filter_and_display_names(self):
         menu = self.menu
         root = Path(self.temp.name)/'history/claude/cx-workflow-owned'
         root.mkdir(parents=True, mode=0o700)
         (root/(OTHER+'.json')).write_text('{}')
-        menu.workflows = [dict(id=OTHER, platform='codex', title='Issue', status='completed',
+        menu.workflows = [dict(id=OTHER, platform='codex', title='Issue', status='running',
                                sessions=[dict(agent='codex', id=ID, role='worker')])]
         menu.expanded_workflows.add(OTHER)
         owned = dict(menu.rows[1], id=OTHER, name='[CX-WORKFLOW] Orphan')
@@ -1249,6 +1316,7 @@ class WorkflowMenuTests(unittest.TestCase):
         menu.workflows = [dict(id=OTHER, platform='codex', title='Issue', status='completed',
                                sessions=[dict(agent='codex', id=ID)])]
         menu.expanded_workflows.add(OTHER)
+        menu.status_filter = 'All'  # It has ended.
         menu.replace(menu.rows[:1])
         menu.cursor = 1
         menu.request.reset_mock()

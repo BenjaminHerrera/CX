@@ -354,7 +354,8 @@ can retry Discord cleanup without repeating the deletion on your computer.
 | Symptom | What to do |
 |---|---|
 | The bot stops with *Discord rejected the bot token* | Reset the token in the developer portal and run `cx discord setup` |
-| The menu warns that the bot is outdated | Check both builds with `cx discord status`. Run `cx discord stop`, then `cx discord start`, even if the version matches but the build differs or is unknown |
+| The menu says that CX was updated | Nothing. The bot starts again by itself when no conversation works. A bot of 2.9.1 or earlier warns that it is outdated: run `cx discord stop`, then `cx discord start` |
+| A session keeps its old version after an [update](UPGRADING.md#update-with-one-command) | It names the reason in its terminal and, after half an hour, in Discord. Press Ctrl-] u to move it at once |
 | The menu hides conversations | Check the counts by reason. Run `cx discord status` for folders and `cx discord add PROJECT` to add one. For unknown projects open the conversation once from Sessions. Use **F2** there for internal threads, or **Show workflows** in Discord for verified workflow projects |
 | Codex offers Take over instead of joining | Check `cx discord join`, rebuild an older image with `cx --rebuild` and reopen the terminal. Close any `/side` conversation and check that just one terminal shows this conversation with the same project and account. Options such as `--profile` and an unavailable experimental Codex server use the ordinary handoff. Check `cx discord logs` |
 | Claude Code offers Take over instead of joining | Check `cx discord join` and reopen one CX terminal with the matching account and project. If your organization disables hooks or `chat:stash` in `keybindings.json` uses an unsupported shortcut, use the ordinary handoff |

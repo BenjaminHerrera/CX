@@ -155,7 +155,7 @@ class World:
                 self.processes[number] = []
                 return 0, json.dumps(dict(id=target, found=len(names), stopped=len(names), remaining=0, processes=[dict(name=name) for name in names])), ''
             return 0, json.dumps(dict(id=target, found=len(names), processes=[dict(name=name) for name in names])), ''
-        self.log.append((operation, number, *([given] if given else []), *(option for option in arguments if option in ('--stop-leftovers', '--supervised', '--continue', '--abandon-native', '--between-steps'))))
+        self.log.append((operation, number, *([given] if given else []), *(option for option in arguments if option in ('--stop-leftovers', '--supervised', '--continue', '--abandon-native', '--between-steps', '--approve-files'))))
         refuse = self.refuse.get(operation)
         if isinstance(refuse, BaseException):
             raise refuse
@@ -1132,12 +1132,12 @@ class Tiers(Case):
         for value in ('0', '-1', 'much', '5G', '', '1,5M'):
             with self.assertRaises(supervisor.Problem):
                 supervisor.day_limit(value)
-        args = SimpleNamespace(limits='marathon', limits_for=['#37=extended', '4=standard'])
+        args = SimpleNamespace(limits='marathon', limits_for=['#37=extended', '4=standard'], max_rounds=None)
         supervisor.limit_options(args)
         self.assertEqual(supervisor.chosen_limits(args), dict(tier='marathon', issues={'37': 'extended', '4': 'standard'}))
         for value in ('37', '37=endless', 'x=marathon', '0=extended'):
             with self.assertRaises(supervisor.Problem):
-                supervisor.limit_options(SimpleNamespace(limits_for=[value]))
+                supervisor.limit_options(SimpleNamespace(limits_for=[value], max_rounds=None))
 
     def test_a_record_from_before_the_tiers(self):
         world = self.begin(1)
@@ -1947,6 +1947,64 @@ class Decisions(Case):
         self.assertEqual((asked, world.log), ([], []))
         self.assertIn('It is about something that no assistant can deliver or decide.', self.texts('physical phone')[0])
         self.assertEqual((self.question()['answeredBy'], self.question()['decisionsLeft']), ('owner', 5))
+
+    def test_files_that_the_owner_has_approved_by_name(self):
+        """The real case: the rules of a queue approved a file in words, and CX still stopped there, because words approve no files."""
+        def rule(text):
+            path = self.data / 'policy.toml'
+            path.write_text('questions = "assistant"\n[[answers]]\n' + text)
+            return supervisor.read_policy(str(path))
+        for wrong in ('files = ["a.ts"]', 'files = ["a.ts"]\nissues = [1]\nanswer = "Yes"', 'files = []\nissues = [1]', 'files = ["src/*.ts"]\nissues = [1]', 'files = ["src/"]\nissues = [1]',
+                      'files = ["../a.ts"]\nissues = [1]', 'files = ["/etc/passwd"]\nissues = [1]', 'files = "a.ts"\nissues = [1]', 'files = ["a.ts"]\nissues = ["1"]', 'files = ["a.ts"]\nmatch = "a"'):
+            with self.subTest(wrong), self.assertRaisesRegex(supervisor.Problem, 'Answer rule 1 (approves files|needs the exact names)'):
+                rule(wrong)
+        policy = rule('issues = [1]\nfiles = ["src/ResetPassword.tsx", "src/login.ts"]\n[[answers]]\nissues = [2]\nfiles = ["src/other.ts"]')
+        self.assertEqual(policy['answers'][0], dict(issues=[1], files=['src/ResetPassword.tsx', 'src/login.ts']))
+        world, asked = self.decided(1, 2)
+        self.record['policy'].update(answers=policy['answers'])
+        ask = lambda number, *files: world.ask(number, f'Approve sensitive paths {json.dumps(files)}?', files=list(files))
+        ask(1, 'src/ResetPassword.tsx')
+        self.look(1, 2)
+        self.assertEqual((world.log, asked, self.texts()), ([('answer', 1, '--approve-files')], [], []))
+        # One more file, another issue, or the same again and again: the owner decides.
+        ask(1, 'src/login.ts', 'src/secrets.ts')
+        ask(2, 'src/ResetPassword.tsx')
+        self.look(1, 3)
+        self.assertEqual((len(world.log), asked), (1, []))
+        self.assertEqual(len(self.texts('asks:')), 2)
+        for times in (2, 2):
+            ask(1, 'src/ResetPassword.tsx')
+            self.look(1, 2)
+            self.assertEqual(len(world.log), times)
+        # A question that only names a file in its words, without the check of CX, gets nothing.
+        world.ask(1, 'May I change src/login.ts?')
+        self.look(1, 2)
+        self.assertNotIn('--approve-files', world.log[-1])
+
+    def test_what_cx_has_looked_up_goes_with_the_question(self):
+        """The real case (#181): nobody could confirm that two issues of another repository were closed, and the queue waited."""
+        world, asked = self.decided(1)
+        texts = []
+
+        def decide(values):
+            texts.append(values['text'])
+            return dict(ok=True, state='waiting')
+        world.decision = decide
+        states = dict(at='2027-01-01T06:36Z', states=['me/other#20: issue, closed as completed on 2026-12-31', 'me/other#21: issue, open'])
+        world.set(1, 'blocked', 'blocked', questions=1, question=dict(number=1, text='Are both prerequisites closed?', states=states))
+        self.look(1)
+        self.assertIn('CX looked this up on GitHub at 2027-01-01T06:36Z. These are facts about what the question or the issue names, no approval of anything. '
+                      'Do not repeat commits or pull requests of other repositories in your reply, because it can become public:\n'
+                      '- me/other#20: issue, closed as completed on 2026-12-31\n- me/other#21: issue, open\n', texts[0])
+        self.assertLess(texts[0].index('> Are both'), texts[0].index('CX looked this up'))
+        # The bot passes on 12,000 characters. The line that asks for the decision counts more than the facts.
+        self.record['policy']['guidance'] = 'x' * 7900
+        states['states'] = [f'me/other#{number}: issue, closed as completed' + ' y' * 150 for number in range(20)]
+        world.set(1, 'blocked', 'blocked', questions=2, question=dict(number=2, text='And these?', states=states))
+        self.look(1, 2)
+        self.assertLess(len(texts[-1]), 12000)
+        self.assertRegex(texts[-1], r'"ANSWER [0-9a-f]{6}: " and your decision')
+        self.assertIn('me/other#0: issue', texts[-1])
 
     def test_what_the_owner_has_already_written(self):
         """The real case (#174): the rule of an issue and the guidance answered the question, and it still went to the owner."""
@@ -2973,6 +3031,34 @@ class Records(Case):
         self.assertEqual(asked[0]['limits'], dict(tier='marathon', issues={'81': 'extended'}))
         record = self.store.read(f'{BATCH}.json')
         self.assertEqual((record['tier'], record['incidents']), ('marathon', []))
+        # A number of rounds that somebody set once counts more than a tier. Nobody noticed that before.
+        answers = dict(fixedRounds=dict(issues=[], rounds=25), **{'9': dict(ok=True, when='from its next step on', fixed=25)})
+        self.assertEqual(cx('--limits', 'marathon'), f'CX has given the queue {BATCH[:8]} Marathon limits. #9 uses them from its next step on.\nThe limit of 25 correction rounds stays, '
+                         f'because somebody has set this number. To use what the limits allow: cx workflows supervise {BATCH[:8]} --max-rounds tier')
+        said = cx('--limits-for', '9=extended')  # Alone, it ended in an error before.
+        self.assertIn('has given #9 Extended limits', said)
+        self.assertIn('\n#9: The limit of 25 correction rounds stays', said)
+        answers = {'9': dict(ok=True, when='from its next step on'), 'rounds': 'tier'}
+        self.assertEqual(cx('--max-rounds', 'tier'), f'CX has given the queue {BATCH[:8]} as many correction rounds as its limits allow. #9 uses them from its next step on.')
+        self.assertEqual(asked[0]['limits'], dict(rounds='tier', issues={}))
+        self.assertEqual(self.store.read(f'{BATCH}.json')['tier'], 'marathon')
+        answers['rounds'] = 60
+        self.assertIn('60 correction rounds', cx('--max-rounds', '60'))
+        self.assertEqual(asked[0]['limits'], dict(rounds=60, issues={}))
+        # Right after an update, the batch can still be an older one. It does not say that it has taken the number.
+        del answers['rounds']
+        with self.assertRaisesRegex(supervisor.Problem, 'older CX version, which cannot change the number of correction rounds. It has taken the other limits'):
+            cx('--limits', 'marathon', '--max-rounds', 'tier', '--from-session')
+        notice = self.store.read(f'{BATCH}.json')['incidents'][-1]['notice']['text']  # The owner hears what was changed all the same.
+        self.assertIn('Marathon limits', notice)
+        self.assertNotIn('rounds', notice)
+        answers = dict(error='Unknown limits')
+        with self.assertRaisesRegex(supervisor.Problem, 'older CX version, which cannot change the limits in this way'):
+            cx('--max-rounds', '60')
+        for wrong in ('0', '101', 'many', '1.5'):
+            with self.assertRaisesRegex(supervisor.Problem, 'Use --max-rounds with a number from 1 to 100, or with tier'):
+                cx('--max-rounds', wrong)
+        answers = {'9': dict(ok=True, when='from its next step on')}
         cx('--limits', 'standard', '--from-session')
         self.assertIn('has given the queue', self.store.read(f'{BATCH}.json')['incidents'][-1]['notice']['text'])
         self.assertEqual(cx('--tokens-per-day', '50M'), f'The queue {BATCH[:8]} uses at most 50.0 million tokens on one day.')
@@ -3311,7 +3397,7 @@ class Records(Case):
         fake = self.data / 'cx'
         fake.write_text(f'#!/bin/sh\necho "$CX_LOOK_ONLY$CX_ENV_SHARED_WRITE $@" > "{self.data}/how"\nsleep .3\ncat\n')
         fake.chmod(0o755)
-        for cli, option in (('codex', '-'), ('claude', '--restricted --strict-mcp-config --permission-mode dontAsk --tools=Read,Grep,Glob --settings=\S+/cx-env/workflows\S+ -')):
+        for cli, option in (('codex', '--ephemeral -'), ('claude', '--no-session-persistence --restricted --strict-mcp-config --permission-mode dontAsk --tools=Read,Grep,Glob --settings=\S+/cx-env/workflows\S+ -')):
             think = supervisor.Thinker(str(fake))
             record = dict(cli=cli, account='work', project='/project', settings=dict(CX_ENV_SHARED_WRITE='1'))
             self.assertEqual(think(record, 'k', 'Tabs?')['state'], 'asking')
@@ -3320,6 +3406,19 @@ class Records(Case):
                 time.sleep(.05)
             self.assertEqual(think(record, 'k', 'Tabs?'), dict(state='answered', text='Tabs?'))
             self.assertRegex((self.data / 'how').read_text(), f'^10 --agent {cli} --account work /project exec {option}$')
+
+    def test_an_older_cli_keeps_its_conversation(self):
+        fake = self.data / 'cx'
+        for cli, words in (('codex', "error: unexpected argument '--ephemeral' found"), ('claude', "error: unknown option '--no-session-persistence'")):
+            fake.write_text(f'#!/bin/sh\necho "$@" >> "{self.data}/how-{cli}"\ncase "$*" in *--ephemeral*|*--no-session-persistence*) echo "{words}" >&2; exit 2;; esac\ncat\n')
+            fake.chmod(0o755)
+            think = supervisor.Thinker(str(fake))
+            think.run(cli, 'work', '/project', {}, 'k', 'Tabs?')
+            self.assertEqual(think.found['k'], dict(state='answered', text='Tabs?'))
+            self.assertEqual(len((self.data / f'how-{cli}').read_text().splitlines()), 2)
+            fake.write_text('#!/bin/sh\necho "no connection" >&2; exit 1\n')  # Any other failure is not repeated here.
+            think.run(cli, 'work', '/project', {}, 'k', 'Tabs?')
+            self.assertEqual(think.found['k'], dict(state='failed', error='no connection'))
 
     def test_a_hanging_command_is_ended_with_its_children(self):
         fake = self.data / 'cx'

@@ -187,7 +187,7 @@ cx --doctor
 
 ## 🔄 Upgrade or Roll Back
 
-Run the new version's `./install.sh` with your original options. Your settings,
+`cx update` installs the newest release. To install another version, run its `./install.sh` with your original options. Your settings,
 accounts, conversations and environments are kept.
 [Upgrade and Back Up](UPGRADING.md) covers backups, portable bundles, rolling
 back and older versions.

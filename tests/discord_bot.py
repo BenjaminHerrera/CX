@@ -1649,11 +1649,84 @@ class Menu(Case):
         self.assertIn('1 hidden as internal', str(bot.menu()))
         self.assertIn('F2 in Sessions', str(bot.menu()))
         self.assertNotIn('Private agent', str(bot.menu()))
-        self.assertNotIn('Bot outdated', str(bot.menu()))
+        self.assertNotIn('CX was updated', str(bot.menu()))
         bot.outdated = lambda: True
-        self.assertIn('Bot outdated', str(bot.menu()))
+        self.assertIn('CX was updated. The bot starts again by itself', str(bot.menu()))
         bot.outdated = lambda: False
-        self.assertNotIn('Bot outdated', str(bot.menu()))
+        self.assertNotIn('CX was updated', str(bot.menu()))
+
+    async def test_tells_about_updates_once(self):
+        bot = await self.begin()
+        await self.until(lambda: bot.ready.is_set())
+        texts = lambda: '\n'.join(text for channel in self.discord.channels for text in self.discord.texts(channel))
+        bot.version = '3.0.0'
+        await bot.tell_update()
+        self.assertEqual(bot.store.state['version'], '3.0.0')
+        self.assertNotIn('CX was updated', texts())  # The first start with this version has nothing to compare.
+        bot.version = '3.0.1'
+        await bot.tell_update()
+        await bot.tell_update()
+        self.assertEqual(texts().count('**CX was updated** from 3.0.0 to 3.0.1'), 1)
+        for last, words in ((False, 'It tries again tomorrow'), (True, 'Run `cx update` on your computer')):
+            module.cx_update.change(self.data, failed=dict(version='3.0.2', reason='No space <@123> left', at=time.time(), last=last))
+            await bot.tell_update()
+            await bot.tell_update()
+            self.assertEqual(texts().count(words), 1)
+        self.assertEqual(texts().count('CX 3.0.2 could not be installed'), 2)
+
+    async def test_a_session_that_never_rests_gets_a_button(self):
+        bot = await self.begin()
+        await self.until(lambda: bot.ready.is_set() and bot.recovered.is_set())
+        channel, _ = await bot.open_channel('codex', str(self.project), 'work', title='Long work')
+        talk = bot.talks[channel]
+        talk.driver = mock.Mock(joined=True, container='cx-100-4711', busy=True, active=True, asks={}, workflows=[])
+        self.addCleanup(setattr, talk, 'driver', None)
+        path = self.data / 'conversations' / f'renew-{os.getpid()}.json'
+        note = dict(since=time.time(), why='a command runs in the background: npm run dev', version='3.0.1', pid=os.getpid(), launch=4711)
+        module.cx_update.write(path, note)
+        await bot.tell_waiting()
+        self.assertNotIn('is installed', str(self.discord.texts(channel)))  # Most sessions move within minutes.
+        module.cx_update.write(path, dict(note, since=time.time() - 3600))
+        await bot.tell_waiting()
+        await bot.tell_waiting()
+        self.assertEqual(str(self.discord.texts(channel)).count('It still waits because a command runs in the background: npm run dev'), 1)
+        act = mock.Mock(update=mock.AsyncMock())
+        await bot.on_renew(act, f'{os.getpid()}:3.0.0')
+        self.assertFalse(path.with_suffix('.go').exists())  # A card of an earlier version
+        await bot.on_renew(act, f'{os.getpid()}:3.0.1')
+        self.assertTrue(path.with_suffix('.go').exists())
+        self.assertIn('The session moves to CX', act.update.await_args.args[0])
+        path.unlink()
+        await bot.tell_waiting()
+        self.assertIn('no longer waits for CX 3.0.1', str(self.discord.texts(channel)))
+        self.assertEqual(bot.store.state['renewals'], {})
+
+    async def test_rest_before_a_restart(self):
+        bot = await self.begin()
+        await self.until(lambda: bot.ready.is_set() and bot.recovered.is_set() and bot.caught_up)
+        channel, _ = await bot.open_channel('codex', str(self.project), 'work', title='Work')
+        talk, record = bot.talks[channel], bot.store.state['channels'][channel]
+        await self.until(lambda: not bot.occupied(channel))
+        self.assertTrue(await bot.at_rest())
+        talk.driver = mock.Mock(joined=False, busy=True, activity=mock.AsyncMock(return_value=[]))
+        self.assertFalse(await bot.at_rest() or await bot.at_rest(patient=False))  # It works for the phone.
+        # Its answer is over, and a server or a workflow goes on in a container that ends with the bot.
+        talk.driver = mock.Mock(joined=False, busy=False, finishing=0, activity=mock.AsyncMock(return_value=['npm run dev']))
+        with mock.patch.object(bot, 'occupied', return_value=False):
+            self.assertFalse(await bot.at_rest() or await bot.at_rest(patient=False))
+            talk.driver.activity.return_value = []
+            self.assertTrue(await bot.at_rest())
+        # A message arrives while Docker answers.
+        arrived = []
+        talk.driver.activity = mock.AsyncMock(side_effect=lambda: arrived.append(1) or [])
+        with mock.patch.object(bot, 'occupied', side_effect=lambda _: bool(arrived)):
+            self.assertFalse(await bot.at_rest())
+        talk.driver = mock.Mock(joined=True, busy=True)
+        self.assertFalse(await bot.at_rest())
+        self.assertTrue(await bot.at_rest(patient=False))  # The terminal goes on without the bot.
+        record['pending'] = dict(a=dict(state='queued'))
+        self.assertFalse(await bot.at_rest(patient=False))
+        record['pending'], talk.driver = {}, None
 
     async def test_revive_hides_other_projects_and_loads_history(self):
         self.rows(dict(id=self.ONE, name='Old Plan'), dict(id=self.TWO, name='Private Things'), dict(id=str(uuid.uuid4()), name='Unknown Place'))
@@ -7879,7 +7952,7 @@ class Commands(Case):
         (program / 'bin').mkdir(parents=True)
         for file in (ROOT / 'bin').glob('cx*discord*.py'):
             (program / 'bin' / file.name).write_bytes(file.read_bytes())
-        for name in ('cx_conversation.py', 'cx_open_session.py', 'cx_workflows.py', 'cx_handoff.py', 'cx_scratch.py', 'cx_supervisor.py', 'cx_calls.py', 'cx_agent.py'):
+        for name in ('cx_conversation.py', 'cx_open_session.py', 'cx_workflows.py', 'cx_handoff.py', 'cx_scratch.py', 'cx_supervisor.py', 'cx_calls.py', 'cx_agent.py', 'cx_update.py'):
             (program / 'bin' / name).write_bytes((ROOT / 'bin' / name).read_bytes())
         (program / 'bin' / 'cx').write_text(f'#!/bin/sh\nexec {sys.executable} {ROOT}/tests/fixtures/discord-cx.py "$@"\n')
         (program / 'bin' / 'cx').chmod(0o755)
@@ -7941,6 +8014,32 @@ class Commands(Case):
                 os.write(main, reply.encode() + b'\n')
         os.close(main)
         return await asyncio.wait_for(process.wait(), 10), shown.decode('utf-8', 'replace')
+
+    async def test_the_service_goes_on_with_a_new_version(self):
+        self.token.write_text(TOKEN)
+        self.token.chmod(0o600)
+        module.Store(self.data / 'discord').write('config.json', self.config)
+        self.environment.update(CX_RENEW_LOOK='.3', CX_IMAGE='test/image')
+        code, shown = await self.cx('start')
+        self.assertEqual(code, 0, shown)
+        program = Path(self.command[2]).parents[1]
+        state = lambda: json.loads((self.data / 'discord' / 'service.lock').read_text() or '{}')
+        before = (await self.cx('status'))[1]
+        self.assertIn('cx 9.9.9', before)
+        (program / 'VERSION').write_text('9.9.10\n')
+        await asyncio.sleep(1.5)
+        self.assertEqual(state()['version'], '9.9.9')  # The installation is not complete before its note.
+        self.assertIn('It starts again by itself', (await self.cx('status'))[1])
+        module.cx_update.write(self.data / 'installed.json', dict(program=str(program.resolve()), version='9.9.10', image='test/image', id=None, at=time.time()))
+        await self.until(lambda: state().get('version') == '9.9.10', 30)
+        for _ in range(100):
+            after = (await self.cx('status'))[1]
+            if 'Connected (cx 9.9.10' in after:
+                break
+            await asyncio.sleep(.2)
+        process = lambda shown: re.search(r'process (\d+)', shown)[1]
+        self.assertEqual(process(after), process(before), after)
+        self.assertIn('starts again with the new version', (await self.cx('logs'))[1])
 
     async def test_legacy_status_prefers_startup_version(self):
         root = self.data / 'discord'
@@ -8029,7 +8128,7 @@ class Commands(Case):
                 self.assertEqual(code, 0)
                 self.assertIn('running cx 9.9.9', warning)
                 self.assertIn('Installed cx ' + expected, warning)
-                self.assertIn('cx discord stop followed by cx discord start', warning)
+            self.assertIn('It starts again by itself as soon as no conversation works', warning)
             source.write_text(before)
         pid = int(shown.split('process ')[1].split(')')[0])
         for part in ('cmdline', 'environ'):

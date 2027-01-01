@@ -32,6 +32,7 @@ Usage:
   cx workflows remove ID [--yes] [--end-running] [--discard ITEM]...
   cx sessions select [PROJECT] [--agent codex|claude --account NAME]
   cx calls [list | read CODE | end CODE|--all | off | on]
+  cx update [--check | --auto on|off | --sessions on|off]
   cx discord setup|start|stop|status|enable|disable|logs
   cx discord add PROJECT | remove PROJECT | projects | appearance | join [on|off]
   cx workflows issue NN [--project DIR [--repository DIR]] [--add-dir DIR] [--cli CLI --account NAME] [preset flags] --authorize [--background]
@@ -72,6 +73,7 @@ Examples:
     This can consume usage. Returns 1 if either check fails.
   cx --build                 Build the image (cached layers allowed)
   cx --rebuild               Rebuild with fresh layers
+  cx update                  Install the newest release (--check only looks)
   cx --doctor                Check local prerequisites and paths
   cx --version
 
@@ -1434,6 +1436,14 @@ build_image() {
     docker run --rm --entrypoint claude "$IMAGE" --version
     docker run --rm --entrypoint bwrap "$IMAGE" --version
     printf 'cx: built %s\n' "$IMAGE"
+    # install.sh notes it itself, as soon as the program is there too.
+    [[ "${CX_INSTALLING:-}" == 1 ]] || note_installed
+}
+
+note_installed() {
+    # Open sessions, the bot and queues compare themselves with this note.
+    [[ -d "$DATA_HOME" ]] && command -v python3 >/dev/null || return 0
+    python3 -B "$CX_ROOT/bin/cx_update.py" "$DATA_HOME" "$IMAGE" --installed </dev/null >/dev/null 2>&1 || true
 }
 
 doctor() {
@@ -1697,6 +1707,12 @@ main() {
         check_data_home
         exec python3 -B "$CX_ROOT/bin/cx_calls.py" "$DATA_HOME" "$@"
     fi
+    if [[ "${1:-}" == update ]]; then
+        shift
+        command -v python3 >/dev/null || die "cx update requires Python 3.11 or newer on the host."
+        check_data_home
+        exec python3 -B "$CX_ROOT/bin/cx_update.py" "$DATA_HOME" "$IMAGE" "$@"
+    fi
     if [[ "${1:-}" == discord ]]; then
         shift
         command -v python3 >/dev/null || die "The Discord bot requires Python 3.11 or newer on the host."
@@ -1875,6 +1891,10 @@ main() {
         local image_protocol
         image_protocol="$(docker image inspect --format '{{index .Config.Labels "io.cx.accounts"}}' "$IMAGE")"
         [[ "$image_protocol" == 1 ]] || die "Image lacks account/Claude support. Run cx --rebuild."
+        # Nothing else looks for a new release if neither the bot nor another session is open.
+        if [[ "$launch_mode" == --cx-session && "${CX_LOOK_ONLY:-}" != 1 && -f "$DATA_HOME/update.json" ]]; then
+            python3 -B "$CX_ROOT/bin/cx_update.py" "$DATA_HOME" "$IMAGE" --due </dev/null >/dev/null 2>&1 || true
+        fi
         # Queues go on after a restart of the computer, also if the Discord bot does not run.
         if [[ "$launch_mode" != --cx-workflow-control ]] && compgen -G "$DATA_HOME/supervisor/*-*.json" >/dev/null; then
             python3 -B "$CX_ROOT/bin/cx_supervisor.py" ensure "$DATA_HOME" "$CX_ROOT/bin/cx" </dev/null >/dev/null 2>&1 || true

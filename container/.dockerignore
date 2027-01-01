@@ -29,6 +29,7 @@
 !cx-limits.json
 !cx-workflow-issue.cjs
 !cx-workflow-board.cjs
+!cx-workflow-facts.cjs
 !cx-workflow-sessions.cjs
 !cx-session-menu.mjs
 !cx-sessions.mjs

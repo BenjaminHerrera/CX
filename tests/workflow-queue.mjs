@@ -47,7 +47,7 @@ const world = {
   deletesBranches:true,
   ...(MACHINES && {withoutMachine:{1:2}}),
   issues:Object.entries(ISSUES).map(([number, [, does, {after} = {}]]) => ({number:Number(number), title:'Add Item ' + number, does,
-    body:(after ? 'Depends on #' + after + '\n\n' : '') + 'Add `items/' + number + '.txt`.'})),
+    body:(after ? 'Depends on #' + after + '\n\n' : '') + (number === '18' ? 'Use the result of #2 and of other/app#5.\n\n' : '') + 'Add `items/' + number + '.txt`.'})),
   refusals:MACHINES || MARATHON ? [] : [
     {method:'GET', path:'/pulls/\\d+$', status:401, after:9}, {method:'GET', path:'/pulls/\\d+$', status:403, after:30}, {method:'GET', path:'/issues/3$', status:404, after:2},
     {method:'POST', path:'/issues/\\d+/comments$', status:403, after:14},
@@ -294,6 +294,11 @@ try {
     assert.match(child(18).question.text, /^The issue wants a result from a physical phone/);
     assert.equal(child(18).question.onlyOwner, true);
     assert.equal(child(18).implemented, undefined);
+    // Whoever answers it cannot look on GitHub, so CX has done it. Nothing of that is public.
+    const {states} = child(18).question.states;
+    assert.match(states[0], /^#2: issue, (open|closed as completed on 2027-01-01\. GitHub names no pull request that closed it)$/);
+    assert.match(states[1], /^other\/app#5: CX cannot read it\./);
+    assert.ok(!JSON.stringify(github.comments ?? '').includes('CX cannot read it'));
     // The words of a limit in a question of an assistant do not continue anything.
     assert.deepEqual([child(20).questions, child(20).atLimit, child(20).question.raise], [1, null, undefined]);
     assert.equal(issues.find(row => row.number === 20).turns.author, 1);

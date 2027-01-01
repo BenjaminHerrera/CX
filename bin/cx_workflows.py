@@ -237,7 +237,36 @@ def read_projections(directory, context, snapshot=None):
         return []
 
 
-def grouped(native, projections, expanded, predicate, sort_key, reverse=False, searching=False):
+OVER = ('completed', 'cancelled', 'failed')
+
+
+def outdated(row, now=None):
+    """An ended workflow leaves the active ones as soon as its notice was read, and otherwise after a day."""
+    return row.get('status') in OVER and (not row.get('unread') or (time.time() if now is None else now) - float(row.get('updated') or 0) > 86400)
+
+
+def queue_row(batch, context, members):
+    """One row for all issues of a queue. What needs the owner comes first."""
+    def name(row):
+        return re.sub(r'^\[Batch [0-9a-f]{8}\] ', '', row['name'])
+    status = [row['status'] for row in members]
+    asks = [row for row in members if row['status'] in ('blocked', 'needs-recovery', 'interrupted', 'stale')]
+    rest = [row for row in members if row['status'] not in OVER and row not in asks]
+    busy = [row for row in rest if row.get('action')]  # An issue at work is `ready`. Only its step says that something happens.
+    paused = [row for row in rest if row['status'] == 'paused' and row not in busy]
+    waits = [row for row in rest if row not in busy and row not in paused]
+    parts = [f'{name(asks[0])} needs a look' + (f' (and {len(asks) - 1} more)' if len(asks) > 1 else '')] if asks else []
+    parts += [f'{name(busy[0])} in progress' + (f' (and {len(busy) - 1} more)' if len(busy) > 1 else '')] if busy else []
+    parts += [f'{len(waits)} waiting'] if waits else []
+    parts += [f'{len(paused)} paused'] if paused else []
+    parts += [f'{sum(value in OVER for value in status)} ended'] if any(value in OVER for value in status) else []
+    return dict(kind='queue', agent=members[0]['agent'], id=batch, batchId=batch, workflow_context=context, name=f'Queue {batch[:8]} · ' + ' · '.join(parts), project='',
+                updated=max(float(row.get('updated') or 0) for row in members), archived=all(row.get('archived') for row in members),
+                unread=any(row.get('unread') for row in members), status='ended' if not asks and not rest else 'open', tree=('queue', context, batch),
+                started=min((row['started'] for row in members if row.get('started')), default=None), ended=None)
+
+
+def grouped(native, projections, expanded, predicate, sort_key, reverse=False, searching=False, skip=None):
     sources = {(r['agent'], r['id']): r for r in native if r.get('kind') != 'workflow'}
     membership = {(s['agent'], s['id']) for w in projections for s in w['sessions'] if s.get('id')}
     groups = {}
@@ -259,7 +288,7 @@ def grouped(native, projections, expanded, predicate, sort_key, reverse=False, s
                       started=workflow.get('authorizedAt'),
                       ended=(workflow.get('reportedAt') or workflow.get('updated')) if status in (
                           'completed', 'cancelled', 'failed', 'paused', 'needs-recovery', 'stale') else None)
-        header = dict(nextCommand=workflow.get('nextCommand'), kind='workflow', batchId=batch, archived=archived, agent=agent, id=wid,
+        header = dict(nextCommand=workflow.get('nextCommand'), kind='workflow', action=workflow.get('action'), batchId=batch, archived=archived, agent=agent, id=wid,
                       name=title or 'Unknown workflow '+wid[:8], project='', updated=workflow.get('updated', 0),
                       status=status, summary=workflow.get('summary', ''), recovery=workflow.get('recovery', ''),
                       checkFailures=workflow.get('checkFailures', []),
@@ -285,7 +314,7 @@ def grouped(native, projections, expanded, predicate, sort_key, reverse=False, s
                 child['unread'] = header['unread']
                 child['name'] = child['task'] = header['name']
             children.append(child)
-        if not predicate(header) and not any(map(predicate, children)):
+        if not predicate(header) and not any(map(predicate, children)) or skip and not searching and skip(header):
             continue
         starter = agent, workflow.get('startingSession')
         owner = sources.get(starter) if isinstance(starter[1], str) and starter not in membership else None
@@ -300,11 +329,31 @@ def grouped(native, projections, expanded, predicate, sort_key, reverse=False, s
     for key, row in sources.items():
         if key not in membership and key not in groups and predicate(row):
             groups[key] = row, []
+    # The issues of a queue stand below one row. Each one opens on its own.
+    queues = {}
+    for key, (parent, children) in list(groups.items()):
+        if parent.get('kind') == 'workflow' and parent.get('batchId'):
+            queues.setdefault((parent.get('workflow_context'), parent['batchId']), []).append(key)
+    for (context, batch), keys in queues.items():
+        if len(keys) > 1:
+            members = [groups.pop(key) for key in keys]
+            groups['queue', context, batch] = queue_row(batch, context, [parent for parent, _ in members]), members
     result = []
-    for parent, children in sorted(groups.values(), key=lambda pair: sort_key(pair[0]), reverse=reverse):
-        result.append(parent)
-        if searching or parent.get('tree') in expanded:
-            result.extend(children)
+
+    def order(pairs):
+        return sorted(pairs, key=lambda pair: sort_key(pair[0]), reverse=reverse)
+
+    def show(parent, children, deeper):
+        result.append(dict(parent, depth=deeper) if deeper else parent)
+        if not searching and parent.get('tree') not in expanded:
+            return
+        for child in order(children) if parent.get('kind') == 'queue' else children:
+            if parent.get('kind') == 'queue':
+                show(*child, deeper + 1)
+            else:
+                result.append(dict(child, depth=child.get('depth', 0) + deeper) if deeper else child)
+    for parent, children in order(groups.values()):
+        show(parent, children, 0)
     return result
 
 
@@ -737,6 +786,9 @@ def open_question(state):
         question['onlyOwner'] = True
     if isinstance(known, dict) and isinstance(known.get('raise'), list):  # It stands still at a limit, and goes on by itself with one of these tiers.
         question['raise'] = [tier for tier in ('standard', 'extended', 'marathon') if tier in known['raise']]
+    looked = known.get('states') if isinstance(known, dict) else None
+    if isinstance(looked, dict) and isinstance(looked.get('states'), list) and re.fullmatch(r'[0-9T:Z-]{10,20}', str(looked.get('at'))):
+        question['states'] = dict(at=looked['at'], states=[display_text(item, 400) for item in looked['states'][:20] if isinstance(item, str)])
     if state.get('atLimit'):  # Also if no tier would help, for example at a limit that the owner has set.
         question['limit'] = True
     if re.search(r'it is not confirmed that issue #\d+ is complete', words):

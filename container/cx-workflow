@@ -21,12 +21,13 @@ const NATIVE_EVENT_LIMIT = 16 * 1024 * 1024;
 const preset = require('./cx-workflow-issue.cjs');
 const {BUILT_IN, TIERS, limitOf} = require('./cx-workflow-preset.cjs');
 const boards = require('./cx-workflow-board.cjs');
+const facts = require('./cx-workflow-facts.cjs');
 const terminal = new Set(['completed', 'cancelled', 'failed', 'blocked', 'needs-recovery']);
 const usage = `Usage: cx-workflow issue NN [--repo OWNER/REPO] [--project DIR] [--continue-drafts | --draft NN=PR] [--limits standard|extended|marathon] [--dry-run] [--restart] [--approve-sensitive-path PATH] --authorize [--background]
        cx-workflow issues NN NN... [--parallel [--ignore-overlap] [--max N] [--budget TOKENS]] [--limits TIER] [--limits-for NN=TIER] [--dry-run] --authorize [--background [--parent-current | --parent-target FILE]]
        cx-workflow issues --resume ID --authorize [--background]
-       cx-workflow supervise NN...|--board REF [--project DIR] [--board-status A,B] [--max-active N [--share-limit [--across-repositories]]] [--limits TIER] [--limits-for NN=TIER] [--tokens-per-day N] [--exclusive N,N] [--check NAME=CMD] [--check-for NN:NAME=CMD] [--skip-check NN=NAME] [--continue-drafts | --draft NN=PR] [--policy FILE|-] [--ask-owner] --authorize [-- BATCH OPTIONS]
-       cx-workflow supervise QUEUE --add NN[,NN...]|--retry NN|--max-active N|--share-limit [--across-repositories]|--check-for NN:NAME=CMD|--skip-check NN=NAME|--limits TIER|--limits-for NN=TIER|--tokens-per-day N|none|--restart|--stop | supervision-status [QUEUE] [--json] | supervision-events QUEUE [--since N]
+       cx-workflow supervise NN...|--board REF [--project DIR] [--board-status A,B] [--max-active N [--share-limit [--across-repositories]]] [--limits TIER] [--limits-for NN=TIER] [--max-rounds N] [--tokens-per-day N] [--exclusive N,N] [--check NAME=CMD] [--check-for NN:NAME=CMD] [--skip-check NN=NAME] [--continue-drafts | --draft NN=PR] [--policy FILE|-] [--ask-owner] --authorize [-- BATCH OPTIONS]
+       cx-workflow supervise QUEUE --add NN[,NN...]|--retry NN|--max-active N|--share-limit [--across-repositories]|--check-for NN:NAME=CMD|--skip-check NN=NAME|--limits TIER|--limits-for NN=TIER|--max-rounds N|tier|--tokens-per-day N|none|--restart|--stop | supervision-status [QUEUE] [--json] | supervision-events QUEUE [--since N]
        cx-workflow validate --brief FILE
        cx-workflow start --brief FILE --authorize [--background] [--parent-target FILE | --parent-current]
        cx-workflow parent register ID (--target FILE | --current) --authorize
@@ -632,6 +633,7 @@ function reviseState(state,brief) {
   }
   // Whoever changes the tier in a brief means this issue, whatever the queue has.
   if ((brief.limits?.tier || 'standard') !== (state.brief.limits?.tier || 'standard')) takeTier(state, brief.limits?.tier || 'standard');
+  if (brief.limits?.correctionRounds !== state.brief.limits?.correctionRounds) delete state.rounds;
   const revisions=path.join(location(state.id),'revisions');privateDir(revisions);atomic(path.join(revisions,String(state.revision)+'.json'),{revision:state.revision,brief:state.brief,acceptance:state.accepted||null,at:state.updated});
   if (state.runLimitPause) { delete state.runLimitPause; delete state.error; }
   if (state.batchId) { state.batchRevisionPending = true; delete state.error; }
@@ -2476,7 +2478,7 @@ function lastDisagreement(state) {
   if (!found) return;
   state.onlyOwner = true;
   return found.text + (failed.length ? ' Failed as well: ' + failed.join(', ') + '.' : '') + ' No correction round is left (' + state.corrections + ' used, limit ' + correctionLimit(state) +
-    '). If it has to change, raise limits.correctionRounds in the brief, or finish it yourself.';
+    '). If it has to change, ' + (moreRounds(state) ? moreRounds(state)[0].toLowerCase() + moreRounds(state).slice(1) + ', or ' : '') + 'finish it yourself.';
 }
 // What a round has left open: findings, failed checks, or what the acceptance asked for
 function leftOpen(state, decision) {
@@ -2701,6 +2703,7 @@ async function reviewCompletion(state, backend, signal, turn = ask, executeGit =
     state.error = incomplete(state,state.decisions);
   }
   journal(state,'action-complete',{id:state.active.id, head, status:state.status});
+  await addStates(state,signal);
   state.active = null;
   save(state);
 }
@@ -2713,11 +2716,18 @@ function workflowHeads(state) {
 
 function limitMessage(state) {
   const limit = correctionLimit(state);
-  return 'Correction round limit reached (' + state.corrections + ' used, limit ' + limit + '). ' +
-    (Math.max(state.corrections,limit) < TIERS.marathon.correctionRounds ? 'Revise limits.correctionRounds up to ' + TIERS.marathon.correctionRounds + ' or finish manually?' : 'Review and finish the remaining work manually?');
+  return 'Correction round limit reached (' + state.corrections + ' used, limit ' + limit + '). ' + (moreRounds(state) ? moreRounds(state) + ' or finish manually?' : 'Review and finish the remaining work manually?');
+}
+// How the owner allows more rounds. A number for the queue counts more than the one in the brief.
+function moreRounds(state) {
+  const most = TIERS.marathon.correctionRounds, used = Math.max(state.corrections, correctionLimit(state));
+  if (used >= most) return '';
+  return Number.isInteger(state.rounds) ? 'Allow up to ' + most + ' with cx workflows supervise QUEUE --max-rounds N' + (TIERS[tierOf(state)].correctionRounds > used ? ' (or tier)' : '') : 'Revise limits.correctionRounds up to ' + most;
 }
 
-function correctionLimit(state, tier = tierOf(state)) {
+function correctionLimit(state, tier = tierOf(state), rounds = state.rounds) {
+  // What the owner chose for the running queue, as a number or as what its tier allows.
+  if (rounds) return rounds === 'tier' ? TIERS[tier].correctionRounds : rounds;
   const own = state.brief.limits?.correctionRounds, plan = state.preset?.plan;
   // The brief of an issue always has a number. It only stays with another tier if somebody chose it, or if it comes from an old
   // version of CX that had another default.
@@ -2740,11 +2750,23 @@ function takeTier(state, tier) {
 function choiceFor(batch, issue) {
   const options = batch.shared || [], tier = issue && preset.tierFor(options, issue), marks = batch.limitMarks || {};
   const own = tier && options.some(option => option.startsWith('--limits-for=') && preset.limitsFor(option.slice(13)).issue === issue);
-  return tier ? {tier, mark:tier + ' ' + (own ? 'for ' + (marks[issue] || 0) : marks.all || 0)} : undefined;
+  const rounds = batch.rounds && {rounds:batch.rounds.value, roundsMark:batch.rounds.mark};
+  return tier || rounds ? {...(tier && {tier, mark:tier + ' ' + (own ? 'for ' + (marks[issue] || 0) : marks.all || 0)}), ...rounds} : undefined;
+}
+const validRounds = value => value === 'tier' || Number.isSafeInteger(value) && value >= 1 && value <= TIERS.marathon.correctionRounds;
+function takeRounds(state, {rounds, roundsMark}) {
+  if (!rounds || roundsMark === state.chosenRounds) return false;
+  journal(state,'limits-changed',{correctionRounds:rounds, before:correctionLimit(state)});
+  if (state.dispatch) state.dispatch.limit = Math.max(state.dispatch.limit || 0, correctionLimit(state));  // As in takeTier
+  state.rounds = rounds;
+  state.chosenRounds = roundsMark;
+  save(state);
+  return true;
 }
 // It counts once. In between, a new brief can choose something else for its issue.
 function takeChoice(state, choice) {
-  if (!choice || choice.mark === state.chosenTier) return;
+  if (choice) takeRounds(state, choice);
+  if (!choice?.mark || choice.mark === state.chosenTier) return;
   state.chosenTier = choice.mark;
   if (!takeTier(state, choice.tier)) save(state);
 }
@@ -2761,30 +2783,35 @@ function reachedLimit(state) {
   return !state.onlyOwner && Object.keys(LIMIT_WORDS).find(key => { const found = LIMIT_WORDS[key].exec(text); return found && (!found[1] || +found[1] > 0 && +found[1] === used[key]); }) || null;
 }
 // Whether an issue only stands still because it has reached a limit, and whether this tier allows it more.
-function goesOnWith(state, tier) {
+function goesOnWith(state, tier, rounds = state.rounds) {
   if (!state.brief || state.active || state.github?.intent || state.github?.merge) return false;
   const limit = reachedLimit(state);
   if (!limit) return false;
-  if (limit === 'correctionRounds') return state.corrections < correctionLimit(state,tier);
+  if (limit === 'correctionRounds') return state.corrections < correctionLimit(state,tier,rounds);
   const used = {updates:state.github?.catchUps || 0, nothingNew:state.preset?.stalls?.count || 0, checkSeconds:state.checkTook,
     sameCheck:Math.max(0, ...Object.values(state.preset?.ciFailures || {}).map(row => row.count))}[limit];
   return used < limitOf(state.brief,limit,tier);
 }
-function changeTier(id, tier, mark) {
+function changeTier(id, tier, mark, more = {}) {
   let state = read(id);
+  const other = more.rounds && more.roundsMark !== state.chosenRounds, rounds = other ? more.rounds : state.rounds;
   if (['completed','cancelled','failed'].includes(state.status)) throw Error('It has ended already');
-  if (tier === tierOf(state) && !goesOnWith(state,tier)) return 'nothing to change';
+  const same = tier === tierOf(state) && correctionLimit(state,tier,rounds) === correctionLimit(state) && !goesOnWith(state,tier,rounds);
+  const noted = !other && (!mark || mark === state.chosenTier);
+  if (same && noted) return 'nothing to change';
   assertIdentity(state);
   // The queue tells an issue that works between two steps.
-  if (liveConsumer(path.join(location(id),'consumer.lock'), state) || state.active || state.github?.intent) return 'from its next step on';
+  if (liveConsumer(path.join(location(id),'consumer.lock'), state) || state.active || state.github?.intent) return same ? 'nothing to change' : 'from its next step on';
   const lease = claimConsumer(id);
   try {
     state = read(id);
     clearForeignPids(state);
     clearDeadConsumer(state);
-    const goesOn = goesOnWith(state, tier);
+    const goesOn = goesOnWith(state, tier, rounds);
+    takeRounds(state, more);
     if (mark) state.chosenTier = mark;
     takeTier(state, tier);
+    if (same) { save(state); return 'nothing to change'; }  // Only the choice is noted, so that it does not count again after a new brief.
     if (!goesOn) return state.status === 'blocked' ? 'after its question is answered' : 'when it goes on';
     // As with a new brief that only raises this limit: the same commit gets a new review, and the work goes on from there.
     reviseState(state, structuredClone(state.brief));
@@ -2798,8 +2825,9 @@ function changeTier(id, tier, mark) {
 function settleTier(batch, row) {
   if (!row.workflowId || row.outcome !== 'blocked') return;
   try {
-    const child = read(row.workflowId), choice = choiceFor(batch, row.issue), tier = choice && choice.mark !== child.chosenTier ? choice.tier : tierOf(child);
-    if (tier !== tierOf(child) || goesOnWith(child,tier)) changeTier(row.workflowId, tier, choice?.mark);
+    const child = read(row.workflowId), choice = choiceFor(batch, row.issue), tier = choice?.mark && choice.mark !== child.chosenTier ? choice.tier : tierOf(child);
+    const rounds = choice?.rounds && choice.roundsMark !== child.chosenRounds ? choice.rounds : child.rounds;
+    if (tier !== tierOf(child) || goesOnWith(child,tier,rounds)) changeTier(row.workflowId, tier, choice?.mark, choice);
   } catch (error) { console.error('Issue #'+row.issue+' did not take other limits: '+redact(error.message)); }
 }
 function assertImplementationDispatch(state) {
@@ -2810,6 +2838,36 @@ function assertImplementationDispatch(state) {
       !state.coordinator || dispatch.coordinator!==state.coordinator || dispatch.corrections!==state.corrections ||
       !Number.isSafeInteger(dispatch.corrections) || dispatch.corrections<0 || dispatch.corrections + (dispatch.correction ? 1 : 0) > Math.max(correctionLimit(state), dispatch.limit || 0) || state.github?.intent)
     throw Error('Implementation dispatch is missing or stale; owner reconciliation or brief revision is required');
+}
+// What the issue itself names. A question about it can use fewer words.
+function namedByIssue(state) {
+  let issue = {};
+  try { issue = JSON.parse(fs.readFileSync(path.join(location(state.id), 'issue.json'), 'utf8')); } catch {}
+  const own = (issue.blockers || []).map(number => '#' + number);
+  return [issue.title, issue.body, ...own, ...(issue.elsewhere || []), ...(issue.comments || []).filter(c => ['OWNER','MEMBER','COLLABORATOR'].includes(c.association)).map(c => c.body)];
+}
+async function githubStates(state, texts, signal) {
+  const repository = state.github?.repository || state.brief.github?.repository;
+  if (!repository || signal?.aborted) return null;
+  try {
+    const found = await facts.lookUp(execute, facts.references(texts, repository, [state.github?.issue || state.brief.github?.issue]), {signal});
+    if (!found) return null;
+    if (found.secret.length) state.secrets = [...new Set([...(state.secrets || []), ...found.secret])].slice(-100);
+    return {at:found.at, states:found.states};
+  } catch { return null; }  // It only saves a question. Without it, everything works as before.
+}
+const asking = new WeakSet();
+// A question often only asks whether something else is finished. Whoever answers it cannot look.
+async function addStates(state, signal) {
+  if (state.status !== 'blocked' || state.question?.states) return;
+  // Before it is saved. As soon as others can see the question, somebody may answer it. An event of the watcher would save it
+  // half finished in between, so they wait.
+  asking.add(state);
+  try {
+    trackQuestion(state);
+    const found = await githubStates(state, [state.question.text, ...namedByIssue(state)], signal);
+    if (found) state.question.states = found;
+  } finally { asking.delete(state); }
 }
 async function prepareIssue(state, backend, signal) {
   const {id, preset: progress} = state;
@@ -2848,6 +2906,8 @@ async function prepareIssue(state, backend, signal) {
       authorIssue.ownerClarification = {scope, objective, acceptance, decisions, exclusions, constraints};
       delete state.error;
     }
+    const known = await githubStates(state, [...namedByIssue(state), JSON.stringify(authorIssue.ownerClarification || '')], signal);
+    if (known) authorIssue.githubStates = known;
     const response = await ask(state, 'coordinator', {authorIssue, head: state.base}, signal);
     if (git(state.worktree, ['rev-parse','HEAD']) !== state.base || git(state.worktree, ['status','--porcelain']))
       throw Error('Worktree changed during issue planning');
@@ -2860,6 +2920,7 @@ async function prepareIssue(state, backend, signal) {
       state.onlyOwner = planningQuestion && response.onlyOwner === true;
       explainBlockedReview(state, null, {planningQuestion});
       journal(state, 'issue-question', {question: state.error});
+      await addStates(state, signal);
       state.active = null;
       save(state);
       return;
@@ -2869,7 +2930,7 @@ async function prepareIssue(state, backend, signal) {
     journal(state, 'issue-authored', {digest: briefDigest(state.brief)});
   }
   takeChecks(state);  // So that the public plan names the checks that count.
-  const body = preset.publicBrief(state);
+  const body = preset.publicBrief({...state, brief:facts.hideIn(state.brief, state.secrets, namedByIssue(state).join('\n'))});
   if (Buffer.byteLength(body) > 49152 || redact(body) !== body) {
     // Nothing was sent. Plan again with the next answer instead of asking for a recovery.
     Object.assign(state, {status:'blocked', active:null, error:'CX did not post the plan. It is too long, or a part of it looks like a token or password, such as "password: value". How should CX word it?'});
@@ -3177,7 +3238,7 @@ async function runOnce(id, requestMerge, resumeClosure, ending = {}) {
     const data=Buffer.alloc(size-from),fd=fs.openSync(spool,'r');
     try{return {from,text:data.subarray(0,fs.readSync(fd,data,0,data.length,from)).toString()};}finally{fs.closeSync(fd);}
   };
-  const drain=()=>{if(!fs.existsSync(spool))return;const {from,text}=unread(),whole=text.slice(0,text.lastIndexOf('\n')+1);for(const line of whole.split('\n').filter(Boolean)){
+  const drain=()=>{if(asking.has(state)||!fs.existsSync(spool))return;const {from,text}=unread(),whole=text.slice(0,text.lastIndexOf('\n')+1);for(const line of whole.split('\n').filter(Boolean)){
     const event=JSON.parse(line);
     if(!backend){enqueue(state,event);continue;}
     const key=event.deliveryId||createHash('sha256').update(line).digest('hex');state.github.watchSeen ||= [];
@@ -3613,7 +3674,8 @@ async function runOnce(id, requestMerge, resumeClosure, ending = {}) {
           if (state.noteSeen) { delete state.reviewNote; delete state.noteSeen; }
         }
         if (state.active) journal(state,'action-complete',{id:state.active.id,head:git(state.worktree,['rev-parse','HEAD']),status:state.status});
-        state.active=null;if(state.status==='blocked')state.atLimit??=null;save(state);
+        if(state.status==='blocked'){state.atLimit??=null;await addStates(state,childController.signal);}
+        state.active=null;save(state);
       } finally {clearInterval(poll);childController=undefined;}
     } catch (error) { if (!await again(error)) throw error; }
     if(stop.signal.aborted && !terminal.has(state.status)){
@@ -4334,26 +4396,40 @@ function batchSource(batch, dir, {backend, saveBatch, note, wake, outage, stoppi
     return again;
   };
   // Other limits for the queue or for single issues of it. An issue that has stopped at one of them goes on.
-  const otherLimits = ({tier, issues}, reply) => {
+  const otherLimits = ({tier, issues, rounds}, reply) => {
     const results = {};
     let again = 0;
     try {
       const single = Object.entries(issues || {}).map(([issue, value]) => preset.limitsFor(issue + '=' + value));
-      if (tier !== undefined && !Object.hasOwn(TIERS, tier) || tier === undefined && !single.length) throw Error('Unknown limits');
+      if (tier !== undefined && !Object.hasOwn(TIERS, tier) || rounds !== undefined && !validRounds(rounds) || tier === undefined && rounds === undefined && !single.length) throw Error('Unknown limits');
       const of = option => option.startsWith('--limits-for=') ? preset.limitsFor(option.slice(13)).issue : null;
       batch.shared = [...batch.shared.filter(option => !(tier !== undefined && option.startsWith('--limits=')) && !single.some(row => row.issue === of(option))),
         ...(tier !== undefined ? ['--limits=' + tier] : []), ...single.map(row => '--limits-for=' + row.issue + '=' + row.tier)];
       const marks = batch.limitMarks ||= {}, mark = marks.count = (marks.count || 0) + 1;
       if (tier !== undefined) marks.all = mark;
+      if (rounds !== undefined) {
+        batch.shared = [...batch.shared.filter(option => !option.startsWith('--max-rounds=')), ...(rounds === 'tier' ? [] : ['--max-rounds=' + rounds])];
+        batch.rounds = {value:rounds, mark};
+      }
+      // A number that somebody set once still counts with a higher tier. Nobody would notice before an issue stops there.
+      const fixed = Number(batch.shared.findLast(option => option.startsWith('--max-rounds='))?.slice(13));
+      if (rounds === undefined && (tier !== undefined && fixed < TIERS[tier].correctionRounds || single.some(row => !batch.plan.find(other => other.issue === row.issue)?.workflowId && fixed < TIERS[row.tier].correctionRounds)))
+        results.fixedRounds = {issues:tier !== undefined ? [] : single.map(row => row.issue), rounds:fixed};
+      if (rounds !== undefined) results.rounds = rounds;  // An older version does not say this, because it does not know it.
       for (const row of single) marks[row.issue] = mark;
       for (const row of batch.plan) {
         const chosen = choiceFor(batch, row.issue);
-        if (!row.workflowId || settled(row) || tier === undefined && !single.some(other => other.issue === row.issue)) continue;
-        try { results[row.issue] = {ok:true, tier:chosen.tier, when:changeTier(row.workflowId, chosen.tier, chosen.mark)}; }
+        if (!row.workflowId || settled(row) || tier === undefined && rounds === undefined && !single.some(other => other.issue === row.issue)) continue;
+        try {
+          // A brief can have another tier since the last choice for the queue. That one counts once.
+          const child = read(row.workflowId), now = chosen.mark && chosen.mark !== child.chosenTier ? chosen.tier : tierOf(child);
+          const left = correctionLimit(child, now, chosen.rounds && chosen.roundsMark !== child.chosenRounds ? chosen.rounds : child.rounds);
+          results[row.issue] = {ok:true, tier:now, when:changeTier(row.workflowId, now, chosen.mark, chosen), ...(rounds === undefined && left < TIERS[now].correctionRounds && {fixed:left})};
+        }
         catch (error) { results[row.issue] = {ok:false, error:redact(error.message).slice(0,400)}; }
       }
       for (const {issue, tier:chosen} of single) results[issue] ||= {ok:true, tier:chosen, when:'at its start'};
-      note('limits-changed', {...(tier !== undefined && {tier}), ...(single.length && {issues:single})});
+      note('limits-changed', {...(tier !== undefined && {tier}), ...(rounds !== undefined && {correctionRounds:rounds}), ...(single.length && {issues:single})});
     } catch (error) { results.error = redact(error.message).slice(0,400); }
     if (nativeSpawn.UUID.test(reply || '')) atomic(path.join(dir,'reply-'+reply+'.json'), results);
     return again;
@@ -4998,7 +5074,7 @@ async function main(args, dispatch, stoppedBatch) {
   if (['supervise','supervision-status','supervision-events'].includes(args[0])) {
     if (process.env.CX_WORKFLOW_ID) throw Error('Workflow workers cannot authorize owner controls');
     const op = args[0], border = args.includes('--') ? args.indexOf('--') : args.length;
-    const given = [...args.slice(1,border).flatMap(arg => { const [, name, value] = /^(--(?:board|board-status|max-active|exclusive|interval|add|retry|since|check|check-for|skip-check|limits|limits-for|tokens-per-day|draft|policy|project))=([^]*)$/.exec(arg) || []; return name ? [name, value] : [arg]; }), ...args.slice(border)];
+    const given = [...args.slice(1,border).flatMap(arg => { const [, name, value] = /^(--(?:board|board-status|max-active|exclusive|interval|add|retry|since|check|check-for|skip-check|limits|limits-for|max-rounds|tokens-per-day|draft|policy|project))=([^]*)$/.exec(arg) || []; return name ? [name, value] : [arg]; }), ...args.slice(border)];
     if (given.includes('--help')) return console.log(usage);
     let policy;
     // The repository is the one in which the command runs. The host only knows the folder that the session shares.
@@ -5556,5 +5632,5 @@ async function main(args, dispatch, stoppedBatch) {
   }
   throw Error('Unknown workflow command');
 }
-module.exports={changeTier,takeChoice,choiceFor,goesOnWith,takeTier,findingsFor,correctionLimit,standstill,standstillQuestion,disagreement,settleTree,safeOutput,onlyHere,currentInstructions,ask,work,verdict,reviewCompletion,answerJson,codexFailure,takeGuard,resultMark,correctChecks,takeChecks,correctedBrief,batchSource,waitsOutside,githubOutage,save,prepareIssue,leftovers,workflowHeads,refreshBatch,dispatchSequential,sanitizeFeedback,runCheck,recordBashDenial,explainBlockedReview,trackWait,batchContext,catchUp,withMergeLease,mergeScheduler,failedRequired,reviewRecord,reviewIssue,nativeOutput,cleanupSuccess,withShutdownGuard,redact,shortTemp,actionTiming,checkTiming,nativeFailure,environState,stopLeftovers,batchArguments,captureIdentity,validateBrief,prompt,accept,enqueue,native,capabilities,execute,groupAlive,run,main,revisionUI,briefDigest};
+module.exports={limitMessage,reviseState,changeTier,takeChoice,choiceFor,goesOnWith,takeTier,findingsFor,correctionLimit,standstill,standstillQuestion,disagreement,settleTree,safeOutput,onlyHere,currentInstructions,ask,work,verdict,reviewCompletion,answerJson,codexFailure,takeGuard,resultMark,correctChecks,takeChecks,correctedBrief,batchSource,waitsOutside,githubOutage,save,prepareIssue,leftovers,workflowHeads,refreshBatch,dispatchSequential,sanitizeFeedback,runCheck,recordBashDenial,explainBlockedReview,trackWait,batchContext,catchUp,withMergeLease,mergeScheduler,failedRequired,reviewRecord,reviewIssue,nativeOutput,cleanupSuccess,withShutdownGuard,redact,shortTemp,actionTiming,checkTiming,nativeFailure,environState,stopLeftovers,batchArguments,captureIdentity,validateBrief,prompt,accept,enqueue,native,capabilities,execute,groupAlive,run,main,revisionUI,briefDigest};
 if(require.main===module)main(process.argv.slice(2)).catch(error=>{console.error('cx-workflow: '+(process.argv[2]==='revision-ui'?'Sessions revision unavailable; inspect/reconcile before a fresh preview':redact(error.message)));process.exitCode=1;});

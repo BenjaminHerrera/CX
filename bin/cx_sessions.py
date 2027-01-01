@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from cx_screen import wcwidth
 from cx_handoff import ALIASES, CLAUDE, CODEX, SWITCHES, CLAUDE_LISTS
 from cx_workflows import participant_tail, duration, elapsed_seconds
-from cx_workflows import read_projections, grouped, displayed_claims, native_claim, mark_notice_read, registry_for, read_all_projections, start_message
+from cx_workflows import read_projections, grouped, outdated, displayed_claims, native_claim, mark_notice_read, registry_for, read_all_projections, start_message
 
 
 def clean(text):
@@ -104,6 +104,7 @@ class SessionMenu:
         self.workflows = []
         self.query, self.cli_filter, self.status_filter, self.sort = '', 'All', 'Active', 'Name'
         self.workflows_filter = 'All'
+        self.automatic = False
         self.workflow_keys = set()
         self.control = None
         self.dense = True
@@ -122,6 +123,7 @@ class SessionMenu:
         self.pasting = False
         self.cx_escape = False
         self.data_home = Path(os.environ['CX_DATA_HOME'])
+        self.remembered()
         agent = os.environ.get('CX_AGENT', 'codex')
         if agent == 'claude':
             prepare_claude_session(bridge.launcher)
@@ -133,7 +135,33 @@ class SessionMenu:
                 if re.fullmatch(r'[0-9a-fA-F-]{36}', value):
                     self.active = (agent, value.lower())
 
+    FILTERS = dict(cli_filter=('All', 'Codex', 'Claude'), status_filter=('Active', 'Archived', 'All'), sort=('Updated', 'Name'),
+                   workflows_filter=('All', 'Hide', 'Only'), dense=(True, False), include_internal=(True, False))
+
+    def remembered(self):
+        """The filters and the sorting of the last time, also from another terminal."""
+        try:
+            with open(self.data_home / 'menu.json', 'rb') as file:
+                saved = json.loads(file.read(4096))
+            for name, values in self.FILTERS.items():
+                if saved.get(name) in values:
+                    setattr(self, name, saved[name])
+        except (OSError, ValueError, AttributeError, TypeError):
+            pass
+
+    def remember(self):
+        try:
+            temporary = self.data_home / f'.menu.{os.getpid()}'
+            with open(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), 'w') as file:
+                # CX itself can show the archived ones, if there are no others. Nobody chose that.
+                json.dump({name: 'Active' if name == 'status_filter' and self.automatic else getattr(self, name) for name in self.FILTERS}, file)
+            os.replace(temporary, self.data_home / 'menu.json')
+        except OSError:
+            pass
+
     def key(self, row):
+        if row.get('kind') == 'queue':
+            return 'queue:' + str(row.get('workflow_context', '')), row['id']
         if row.get('view_only'):
             return 'participant:'+row['workflow'], row['id']
         return ('workflow:'+row['agent']+':'+str(row.get('workflow_context', '')) if row.get('kind') == 'workflow' else row['agent']), row['id']
@@ -146,10 +174,12 @@ class SessionMenu:
         self.apply_filters()
 
     def is_workflow(self, row):
-        return row.get('kind') == 'workflow' or bool(row.get('workflow')) or self.key(row) in self.workflow_keys
+        return row.get('kind') in ('workflow', 'queue') or bool(row.get('workflow')) or self.key(row) in self.workflow_keys
 
     def display_name(self, row, name=None):
         name = row['name'] if name is None else name
+        if row.get('kind') == 'queue':
+            return name
         if row.get('task') and name != row['task']:
             name = row['task']+' · '+name
         return workflow_name(name) if self.is_workflow(row) else name
@@ -182,7 +212,8 @@ class SessionMenu:
             return all(term in text for term in terms)
 
         sort_key = (lambda row: str(row['name']).casefold()) if self.sort == 'Name' else (lambda row: float(row.get('updated', 0)))
-        rows = grouped(list(sources.values()), self.workflows, self.expanded_workflows, predicate, sort_key, self.sort == 'Updated', bool(terms))
+        rows = grouped(list(sources.values()), self.workflows, self.expanded_workflows, predicate, sort_key, self.sort == 'Updated', bool(terms),
+                       skip=outdated if self.status_filter == 'Active' else None)
         self.rows = rows
         self.cursor = next((i for i, row in enumerate(rows) if self.key(row) == key), min(self.cursor, max(0, len(rows)-1)))
 
@@ -191,8 +222,10 @@ class SessionMenu:
                              'status': ('status_filter', ['Active', 'Archived', 'All']),
                              'sort': ('sort', ['Updated', 'Name']),
                              'workflows': ('workflows_filter', ['All', 'Hide', 'Only'])}[self.control]
+        self.automatic = self.automatic and self.control != 'status'
         setattr(self, attribute, values[(values.index(getattr(self, attribute))+direction) % len(values)])
         self.apply_filters()
+        self.remember()
 
     def plan_removal(self, row):
         self.mode, self.target, self.deletion = 'delete', dict(row), None
@@ -204,7 +237,7 @@ class SessionMenu:
 
     def activate_selected(self):
         row = self.selected()
-        if not row:
+        if not row or row.get('kind') == 'queue':
             return
         if row.get('details'):
             row = row['details']
@@ -304,7 +337,8 @@ class SessionMenu:
                 self.workflows = workflows
                 self.apply_filters()
                 if self.mode == 'workflow' and self.target.get('kind') == 'workflow':
-                    headers = (row.get('details', row) for row in self.rows)
+                    # Also if it stands below a closed row now.
+                    headers = (row.get('details', row) for row in grouped([], self.workflows, (), lambda row: True, lambda row: '', searching=True))
                     refreshed = next((row for row in headers if row.get('kind') == 'workflow'
                                       and row['id'] == self.target['id']
                                       and row.get('workflow_context') == self.target.get('workflow_context')), None)
@@ -383,7 +417,7 @@ class SessionMenu:
                     self.start_if_empty = False
                     eligible = [row for row in rows if self.accounts(row['agent'])]
                     if eligible and not self.rows and any(row.get('archived') for row in eligible):
-                        self.status_filter = 'Archived'
+                        self.status_filter, self.automatic = 'Archived', True
                         self.apply_filters()
                         self.message = 'Archived conversations available. Enter restores and resumes; u restores only; n starts fresh.'
                     if self.opened and not eligible and not self.workflows and self.bridge.ready and not self.bridge.local:
@@ -542,7 +576,7 @@ class SessionMenu:
             self.bridge.binding = None
         self.saved[self.key(row)] = dict(row=row, item=self.bridge.local, lease=self.lease, binding=binding,
                                         launcher=self.bridge.launcher[:], account=os.environ.get('CX_ACCOUNT'),
-                                        active=self.active, label=self.bridge.assistant_label)
+                                        active=self.active, label=self.bridge.assistant_label, renewal=self.bridge.renewal.keep())
         self.bridge.local, self.lease, self.live_row = None, None, None
 
     def background_exited(self, item, status):
@@ -644,6 +678,7 @@ class SessionMenu:
                 state.path.with_suffix('.child-' + generation).write_text(str(self.bridge.local[1].pid))
             self.bridge.launcher = saved['launcher']
             self.bridge.assistant_label = saved['label']
+            self.bridge.renewal.restore(saved.get('renewal'))
             self.active = saved['active']
             self.live_row = saved['row']
             self.bridge.focus = 'local'
@@ -783,10 +818,12 @@ class SessionMenu:
                 return
             if packet == b'\x0f':
                 self.dense = not self.dense
+                self.remember()
                 self.draw()
                 return
             if packet in (b'\x1bOQ', b'\x1b[12~') and not self.worker:
                 self.include_internal = not self.include_internal
+                self.remember()
                 self.apply_filters()
                 self.request('list')
                 self.draw()
@@ -905,13 +942,17 @@ class SessionMenu:
         elif not self.worker and packet == b'n':
             self.new_conversation()
         elif not self.worker and row:
-            if 'tree' in row and packet in (b' ', b'+', b'-'):
+            if 'tree' in row and (packet in (b' ', b'+', b'-') or row.get('kind') == 'queue' and packet in (b'\r', b'\n')):
                 tree = row['tree']
-                if packet == b'-' or packet == b' ' and tree in self.expanded_workflows:
+                if packet == b'-' or packet != b'+' and tree in self.expanded_workflows:
                     self.expanded_workflows.discard(tree)
                 else:
                     self.expanded_workflows.add(tree)
                 self.apply_filters()
+                self.draw()
+                return
+            if row.get('kind') == 'queue':
+                self.message = 'This is a whole queue. Open it with Space and choose one of its issues.'
                 self.draw()
                 return
             if packet in (b'd', b'\x1b[3~') and (row.get('kind') == 'workflow' or row.get('details')):

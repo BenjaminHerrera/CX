@@ -70,6 +70,8 @@ result, Esc ends the search input and Ctrl-U clears it.
 | Sort | Name, Updated |
 | Workflows | [All, Hide, Only](#filter-workflows) |
 
+CX remembers the filters, the sorting and the detail for the next time.
+
 ### Marks in the List
 
 Codex rows are light blue and Claude rows are orange. The bottom of the screen
@@ -81,6 +83,7 @@ shows the full ID of the selected conversation.
 | `[running]` | An assistant that keeps running in the background |
 | `[internal]` | An internal Codex thread, shown with F2 |
 | `[notice]` | A workflow update that you have not opened |
+| `Queue 1a2b3c4d · …` | All issues of a [queue](#read-the-rows), with what needs a look first |
 | `Untitled Session [1a2b3c4d]` | A conversation without a name |
 
 Two conversations can have the same name. Compare the assistant and the ID.
@@ -300,6 +303,18 @@ Below it are the coordinator and then the workers.
 | **+** / **-** | Open / close the tree |
 
 Trees start closed. A search opens the trees that match.
+
+**A queue has one row** for all its issues. It names what needs a look, what is in progress, and how many are open or have ended:
+
+```text
+› + Queue 51016394 · #35 Login in progress · 2 more open · 1 ended
+```
+
+Space or Enter opens its issues, and each of them opens in the same way.
+
+**Ended workflows leave the *Active* view** as soon as you have opened their notice, and otherwise after a day. Status *All* and a
+search still find them. The short conversations in which an assistant decides a question of a queue are not saved any more. Those
+of earlier versions are hidden like internal threads, and **F2** shows them.
 
 ### Filter Workflows
 

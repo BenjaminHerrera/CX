@@ -74,7 +74,7 @@ prune_backups() {
 }
 
 # Build before changing the installed program, so failed builds leave it usable.
-if [[ "$build" == true ]]; then "$package_root/bin/cx" --build; fi
+if [[ "$build" == true ]]; then CX_INSTALLING=1 "$package_root/bin/cx" --build; fi
 mkdir -p -- "$prefix/bin" "$install_root/config"
 staging="$(mktemp -d "$install_root/.install.XXXXXX")"
 cleanup() { [[ ! -d "$staging" ]] || rm -rf -- "$staging"; }
@@ -151,7 +151,9 @@ if [[ -d "$program" ]]; then
 fi
 mv -- "$staging" "$program"
 ln -sfn -- ../share/cx/program/bin/cx "$launcher"
-if [[ "$keep_backups" != all ]]; then prune_backups; fi
+printf '%s\n' "$prefix" >"$program/.cx-prefix"
+# The new version is in place. An old backup that cannot be deleted is no reason to fail.
+if [[ "$keep_backups" != all ]]; then prune_backups || printf 'install: an old backup could not be removed from %s\n' "$install_root" >&2; fi
 printf 'Installed cx %s at %s\n' "$(cat "$program/VERSION")" "$launcher"
 case ":$PATH:" in
     *":$prefix/bin:"*) ;;
@@ -162,6 +164,10 @@ printf 'Create an account: %q accounts add --agent codex --account personal --au
 # Optional and local only. A missing interpreter, old service or unreadable
 # lock must never turn a successful installation into a failure.
 data_home="${CX_DATA_HOME:-$HOME/.local/share/cx/data}"
+# Now the program and its image belong together. Open sessions and the bot look at this note.
+if [[ -d "$data_home" ]]; then
+    python3 -B "$program/bin/cx_update.py" "$(realpath -m -- "$data_home")" "${CX_IMAGE:-local/codex-isolated:latest}" --installed </dev/null >/dev/null 2>&1 || true
+fi
 if [[ -f "$data_home/discord/service.lock" ]] && data_home="$(realpath -m -- "$data_home" 2>/dev/null)"; then
     python3 -B "$program/bin/cx-discord.py" install_check "$data_home" 2>/dev/null || true
 fi

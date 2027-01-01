@@ -53,6 +53,7 @@ fi
 if group workflow; then
   node tests/workflow-preset.cjs
   node tests/workflow-board.cjs
+  node tests/workflow-facts.cjs
   node tests/workflow-place.cjs
   node tests/workflow.cjs
 fi
@@ -129,6 +130,7 @@ if group workflow-menu; then
   python3 -B tests/workflow_sessions.py
   python3 -B tests/supervisor.py
   python3 -B tests/calls.py
+  python3 -B tests/updates.py
 fi
 
 if group discord; then
