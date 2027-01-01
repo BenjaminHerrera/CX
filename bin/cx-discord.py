@@ -29,6 +29,7 @@ CX = ROOT / 'bin' / 'cx'
 IMAGE = os.environ.get('CX_IMAGE') or 'local/codex-isolated:latest'
 RENEW = 75  # The exit of a bot that goes on with a new version
 RENEW_LOOK = float(os.environ.get('CX_RENEW_LOOK') or 20)
+RENEW_PATIENCE = 300  # So long the bot waits for a moment in which no conversation works. Those in a terminal go on without it
 USAGE = '''Usage: cx discord COMMAND
 
   setup                     Connect your own bot. Asks for its token
@@ -558,7 +559,7 @@ async def serve(where, data_home, running):
                 since = None
                 continue
             since = since or time.monotonic()
-            if await bot.at_rest(patient=time.monotonic() - since < 3600):
+            if await bot.at_rest(patient=time.monotonic() - since < RENEW_PATIENCE):
                 return
 
     async def control(reader, writer):
