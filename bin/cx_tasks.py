@@ -80,6 +80,17 @@ def line(words):
     return ' '.join(' '.join(words).split())
 
 
+def typed(words):
+    """What the assistant wrote, without the shell and the preparations around it."""
+    for index, word in enumerate(words[:-1]):
+        if index and re.fullmatch('-[a-z]*c[a-z]*', word):
+            text = words[index + 1]
+            if 'shell-snapshots/' in text and (match := re.search(r"&& eval '((?:[^']|'\"'\"'|'\\'')*)'", text)):  # Claude
+                text = re.sub(r"'\"'\"'|'\\''", "'", match[1])
+            return line([text])
+    return line(words)
+
+
 def tasks(found, me, known=()):
     children = {}
     for pid, item in found.items():
@@ -93,6 +104,15 @@ def tasks(found, me, known=()):
     def leaves(pid):
         rows = [child for child in below(pid) if not children.get(child)]
         return rows or [pid]
+    def title(pid, shell):
+        """The programs right below the shell, as the assistant started them. Steps deep inside would tell it nothing."""
+        rows, level = [], [pid] if shell else []
+        while level:
+            inner = [child for parent in level for child in children.get(parent, [])]
+            rows += [child for child in inner if found[child]['words'] != found[pid]['words']]
+            level = [child for child in inner if found[child]['words'] == found[pid]['words']]  # A part in brackets or a loop
+        names = [line(found[row]['words']) for row in rows if os.path.basename(found[row]['words'][0]) != 'sleep']
+        return '; '.join(dict.fromkeys(names)) or (typed(found[pid]['words']) if shell else line(found[pid]['words']))
     # Each `docker exec` is a tree of its own. This one and the ones of the Discord bot are not part of the session.
     mine = me
     while mine in found and found[mine]['parent'] in found:
@@ -125,8 +145,7 @@ def tasks(found, me, known=()):
                 return
             ends = [line(found[leaf]['words']) for leaf in leaves(pid)]
             kind = 'watch' if ends and all(WATCH.search(end) for end in ends) else 'command'
-            # The words after `-c` begin with the preparations of the assistant. What runs below says more.
-            rows.append(dict(kind=kind, command='; '.join(dict.fromkeys(ends))[:200]))
+            rows.append(dict(kind=kind, command=('; '.join(dict.fromkeys(ends)) if kind == 'watch' else title(pid, shell))[:200]))
             return
         for child in children.get(pid, []):
             if child not in seen:

@@ -38,7 +38,8 @@ It waits, and after ten minutes says why. Commands that only wait, `cx-call wait
 the assistant gets one message to start them again.
 
 To move such a session at once, press **Ctrl-]**, let go, then **u**. In Discord, its channel offers **Move now**
-after half an hour. An answer is always finished first, but commands in the background end.
+after half an hour. An answer is always finished first, but commands, other assistants, workflows and planned wake-ups in the
+background end. The assistant gets one message that names them. It checks how far they came before it runs anything again.
 
 | Setting | Effect |
 |---|---|

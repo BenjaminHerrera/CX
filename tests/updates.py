@@ -386,7 +386,7 @@ class Tasks(unittest.TestCase):
                  152: process(30, 400, '/x/bin/codex-code-mode-host', '--listen'), 900: process(0, 5000, '/usr/bin/python3', '-IS', '-c', 'script')}
         self.assertEqual(cx_tasks.tasks(found, 900), [])
         found[160] = process(152, 500, '/bin/bash', '-lc', 'npm run dev')
-        self.assertEqual(cx_tasks.tasks(found, 900), [dict(kind='command', command='/bin/bash -lc npm run dev')])
+        self.assertEqual(cx_tasks.tasks(found, 900), [dict(kind='command', command='npm run dev')])
         # What the settings of Codex name as an MCP server is none of its commands.
         folder = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, folder)
@@ -406,6 +406,22 @@ class Tasks(unittest.TestCase):
     def test_shell_commands_are_work(self):
         rows = self.look(p80=process(7, 103, '/bin/bash', '-c', self.SNAPSHOT), p81=process(80, 103, 'npm', 'run', 'dev'))
         self.assertEqual(rows, [dict(kind='command', command='npm run dev')])
+
+    def test_commands_have_the_name_that_the_assistant_gave_them(self):
+        """A script that pauses runs `sleep`, and a test runs something else in each second. Neither would tell the assistant what has ended."""
+        claude = lambda text: 'source /claude-home/shell-snapshots/snapshot-bash-a.sh 2>/dev/null || true && eval \'' + text + "' < /dev/null && pwd -P >| /tmp/claude-1-cwd"
+        shell = lambda text, pid=7: process(pid, 900, '/bin/bash', '-c', claude(text))
+        names = lambda **more: [row['command'] for row in self.look(**more)]
+        script = process(80, 901, 'bash', '/x/ci.sh', '6a51486')
+        self.assertEqual(names(p80=shell('bash /x/ci.sh 6a51486'), p81=script, p82=process(81, 950, 'sleep', '60')), ['bash /x/ci.sh 6a51486'])
+        self.assertEqual(names(p80=shell('bash /x/ci.sh 6a51486'), p81=script, p82=process(81, 950, 'node', 'deep.js'), p83=process(82, 951, 'git', 'status')), ['bash /x/ci.sh 6a51486'])
+        loop = 'while true; do check; sleep 5; done'
+        self.assertEqual(names(p80=shell(loop), p81=process(80, 950, 'sleep', '5')), [loop])
+        self.assertEqual(names(p80=shell(f'({loop})'), p81=shell(f'({loop})', 80), p82=process(81, 950, 'sleep', '5')), [f'({loop})'])
+        self.assertEqual(names(p80=shell(f'({loop})'), p81=shell(f'({loop})', 80), p82=process(81, 950, 'check')), ['check'])
+        for quote in ("'\"'\"'", "'\\''"):
+            self.assertEqual(names(p80=shell(f'while grep {quote}a b{quote} x; do sleep 5; done')), ["while grep 'a b' x; do sleep 5; done"])
+        self.assertEqual(names(p80=shell('x' * 500)), ['x' * 200])
 
     def test_what_left_its_shell_is_work(self):
         self.assertEqual(self.look(p90=process(1, 900, 'python3', 'server.py')), [dict(kind='command', command='python3 server.py')])
@@ -608,7 +624,7 @@ class Terminal(unittest.TestCase):
         self.assertEqual(arguments, ['/cx', '/project', '--agent', 'codex', '--account', 'work', '--add-dir', '/extra', '--', '--model', 'x', '--search', 'resume', 'ID'])
         self.assertEqual((program, environment['KEEP']), ('/cx', 'yes'))
         self.assertFalse([name for name in environment if name.startswith('CX_SESSION_') or name in ('CX_AGENT', 'CX_ACCOUNT', 'CX_WORKFLOW_CONTEXT')])
-        self.assertEqual(json.loads(environment['CX_RENEWED']), dict(version='3.0.1', at=1000, watches=['node /usr/local/bin/cx-call wait abc'], lost=[]))
+        self.assertEqual(json.loads(environment['CX_RENEWED']), dict(version='3.0.1', at=1000, watches=['node /usr/local/bin/cx-call wait abc'], work=[], others=[], lost=[]))
 
     def test_the_conversation_on_the_screen_moves(self):
         """After /clear or /new, the one of the start is finished, and the work is in another one."""
@@ -639,6 +655,32 @@ class Terminal(unittest.TestCase):
                 notice, wake = self.renewal.words()
             self.assertIn(words, wake)
             self.assertIn('is gone as well, with ~/.gitconfig', notice)
+
+    def test_everything_that_ended_is_named_to_the_assistant(self):
+        self.bridge.phone = mock.Mock(key=dict(agent='codex', id='ID'))
+        def wake(active=False, **moved):
+            self.renewal.moved = dict(version='3.0.1', **moved)
+            with mock.patch.object(cx_renew, 'turn', lambda *_: dict(active=active)):
+                return self.renewal.words()[1]
+        unchanged = 'Nothing else has changed.'
+        self.assertIsNone(wake())
+        self.assertIsNone(wake(watches=[], work=[], others=[]))
+        self.assertTrue(wake(watches=['cx-call wait abc']).endswith(unchanged))
+        words = wake(watches=['cx-call wait abc'], work=['bash ci.sh', 'npm run dev'])
+        self.assertIn('waiting commands ended with the old container: `cx-call wait abc`. Start them again', words)
+        self.assertIn('cut off in the middle: `bash ci.sh`; `npm run dev`. Nobody knows how far they came. Check', words)
+        self.assertNotIn(unchanged, words)
+        words = wake(work=['bash ci.sh'])  # Without a command that only waited, the assistant heard nothing.
+        self.assertIn('`bash ci.sh`', words)
+        self.assertNotIn('Start them again', words)
+        self.assertIn('This ended as well: the wake-ups that you had planned.', wake(others=['the wake-ups that you had planned']))
+        self.assertNotIn(unchanged, wake(watches=['cx-call wait abc'], lost=['~/.gitconfig']))
+        words = wake(work=[f'command {number}' for number in range(12)])
+        self.assertIn('`command 7` and 4 more.', words)
+        self.assertNotIn('command 8', words)
+        words = wake(active=True, work=['bash ci.sh'])
+        self.assertIn('that turn was cut off', words)
+        self.assertIn('`bash ci.sh`', words)
 
     def test_it_moves_once_for_each_installation(self):
         """The name of the image can belong to another one than the note says. Then every new container looks old."""
@@ -881,6 +923,14 @@ class Look(unittest.TestCase):
             setattr(self, name, value)
             self.assertIn(words, self.look()['why'])
             setattr(self, name, before)
+        # Moved at once, all of it ends. So each part is there, and the first one is the reason.
+        self.helpers, self.planned, self.workflows = True, True, ['Issue 5 (abc, worker)']
+        self.inside.update(tasks=[dict(kind='command', command='bash ci.sh'), dict(kind='watch', command='cx-call wait a'), dict(kind='program', command='curl -H ghp_' + 'a' * 36)], lost=['~/.gitconfig'])
+        look = self.look()
+        self.assertEqual((look['why'], look['watches'], look['work'], look['lost']), ('another assistant works for it in the background', ['cx-call wait a'], ['bash ci.sh', 'curl -H [redacted]'], ['~/.gitconfig']))
+        self.assertEqual(look['others'], ['another assistant that worked for you in the background', 'the wake-ups that you had planned', 'work of the workflow Issue 5 (abc, worker)'])
+        self.workflows = self.inside['tasks'] = None
+        self.assertEqual([words.split(',')[0] for words in self.look()['others'][2:]], ['perhaps work of a workflow', 'perhaps commands in the background'])
         (self.home / 'conversations' / 'deliver-1').write_text('{}')
         self.assertTrue(self.look()['works'])
 
