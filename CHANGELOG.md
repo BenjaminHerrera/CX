@@ -2,9 +2,11 @@
 
 # 📜 Changelog
 
-<a id="unreleased"></a>
+<a id="291"></a>
 
-## 🔄 Unreleased
+## 🔄 2.9.1 — 2026-12-31
+
+A queue goes on by itself after locks that a killed command has left.
 
 ### 🐛 Fixed
 
