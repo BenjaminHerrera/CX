@@ -3999,6 +3999,18 @@ class Handover(Case):
         await self.until(lambda: 'low' in latest[-1]['content'])
         self.assertIsNone(talk.driver.effort)
         self.assertIn('low', (await self.model_card(channel))['content'])
+        # The bot is still busy with the card when the terminal changes the effort again.
+        latest = self.discord.followups[talk.last_card[0].token]
+        async with talk.opening:
+            self.event('thread/settings/updated', threadSettings=dict(model='alpha', effort='ultra'))
+            await self.until(lambda: talk.driver.effort == 'ultra')
+            count = len(latest)
+        await self.until(lambda: 'ultra' in latest[-1]['content'])
+        self.assertEqual(len(latest), count + 1)
+        # What the card already shows is not written again. That would also remove the words that the change was accepted.
+        self.event('thread/settings/updated', threadSettings=dict(model='alpha', effort='ultra'))
+        await asyncio.sleep(.2)
+        self.assertEqual(len(latest), count + 1)
 
     async def test_live_terminal_receives_one_copy_and_can_switch(self):
         bot, channel, talk = await self.shared_codex()
