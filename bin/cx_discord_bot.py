@@ -5087,6 +5087,8 @@ class Bot:
             if before and self.store.state.get('update_told') != self.version:
                 words = updated(before, self.version)
             saved['version'] = self.version
+            if asked and cx_update.number(asked['version']) > cx_update.number(self.version):  # Sent before this first look. It still runs.
+                saved['update_asked'] = asked
         elif asked and self.outdated():  # The bot can take an hour to start again. Whoever asked hears about it now.
             now = cx_update.current()
             words = updated(self.version, now)

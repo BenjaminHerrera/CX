@@ -1749,6 +1749,15 @@ class Menu(Case):
             await bot.tell_update()
             self.assertIn('from 3.0.1 to 3.0.2', texts(bot.store.state['board']))
 
+            # Somebody asked before the first look of a bot that has just started.
+            for before in (None, '3.0.1'):
+                bot.store.state.update(version=before, update_told=None, update_asked=dict(channel=menu, at=time.time(), version='3.0.3'))
+                count = texts().count('could not be installed')
+                update.change(self.data, failed=dict(version='3.0.3', reason='No space left', at=time.time(), asked=True))
+                await bot.tell_update()
+                await bot.tell_update()
+                self.assertEqual((texts().count('could not be installed'), state()), (count + 1, None))
+
             with mock.patch.object(update, 'busy', side_effect=update.Problem('This CX runs from a Git checkout.')):
                 self.assertIn('runs from a Git checkout', (await send())['content'])
 
