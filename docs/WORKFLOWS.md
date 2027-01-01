@@ -480,6 +480,8 @@ cx workflows supervise QUEUE --answer 38 --withdraw     # take it back
   yourself or give the issue a new brief, the saved answer is dropped.
 - **Two issues cannot wait for each other.** CX refuses that. If what it waits for stands still or was cancelled in the same queue, CX tells you.
 - Until then, no assistant decides this question. You can still answer it yourself at any time. The other issues of the queue go on.
+- **An assistant that decides for the queue can do the same.** If its decision needs other issues first, CX keeps the answer instead of
+  letting the issue go on without them, and tells you. Take it back with `--withdraw`, or answer the question yourself.
 
 In a session, just say it: *when #62 of the backend and #85 are merged, give this answer to #38*.
 
