@@ -3311,7 +3311,7 @@ class Records(Case):
         fake = self.data / 'cx'
         fake.write_text(f'#!/bin/sh\necho "$CX_LOOK_ONLY$CX_ENV_SHARED_WRITE $@" > "{self.data}/how"\nsleep .3\ncat\n')
         fake.chmod(0o755)
-        for cli, option in (('codex', '-'), ('claude', '--restricted --strict-mcp-config --permission-mode dontAsk --tools=Read,Grep,Glob --settings=\S+/cx-env/workflows\S+ -')):
+        for cli, option in (('codex', '--ephemeral -'), ('claude', '--no-session-persistence --restricted --strict-mcp-config --permission-mode dontAsk --tools=Read,Grep,Glob --settings=\S+/cx-env/workflows\S+ -')):
             think = supervisor.Thinker(str(fake))
             record = dict(cli=cli, account='work', project='/project', settings=dict(CX_ENV_SHARED_WRITE='1'))
             self.assertEqual(think(record, 'k', 'Tabs?')['state'], 'asking')
@@ -3320,6 +3320,19 @@ class Records(Case):
                 time.sleep(.05)
             self.assertEqual(think(record, 'k', 'Tabs?'), dict(state='answered', text='Tabs?'))
             self.assertRegex((self.data / 'how').read_text(), f'^10 --agent {cli} --account work /project exec {option}$')
+
+    def test_an_older_cli_keeps_its_conversation(self):
+        fake = self.data / 'cx'
+        for cli, words in (('codex', "error: unexpected argument '--ephemeral' found"), ('claude', "error: unknown option '--no-session-persistence'")):
+            fake.write_text(f'#!/bin/sh\necho "$@" >> "{self.data}/how-{cli}"\ncase "$*" in *--ephemeral*|*--no-session-persistence*) echo "{words}" >&2; exit 2;; esac\ncat\n')
+            fake.chmod(0o755)
+            think = supervisor.Thinker(str(fake))
+            think.run(cli, 'work', '/project', {}, 'k', 'Tabs?')
+            self.assertEqual(think.found['k'], dict(state='answered', text='Tabs?'))
+            self.assertEqual(len((self.data / f'how-{cli}').read_text().splitlines()), 2)
+            fake.write_text('#!/bin/sh\necho "no connection" >&2; exit 1\n')  # Any other failure is not repeated here.
+            think.run(cli, 'work', '/project', {}, 'k', 'Tabs?')
+            self.assertEqual(think.found['k'], dict(state='failed', error='no connection'))
 
     def test_a_hanging_command_is_ended_with_its_children(self):
         fake = self.data / 'cx'

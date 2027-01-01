@@ -68,6 +68,21 @@ try {
     assert.equal(all.length,3);assert.equal(all.find(x=>x.id===guardian).internal,true);
     assert.ok(queries.every(x=>x.sourceKinds.includes('subAgentOther')));
   });
+  await test('assistants that decided a question of a queue are internal, and other untitled conversations are not',async()=>{
+    const words='CX looks after a queue of issues, and #5 has stopped with a question.';
+    const ids=[3,4,5,6].map(number=>String(number).repeat(8)+'-3333-4333-8333-333333333333');
+    const codex={async rpc(){return {data:[{id:ids[0],source:'exec',preview:words},{id:ids[1],source:'exec',preview:'What does this mean: '+words},
+      {id:ids[2],source:'cli',preview:words},{id:ids[3],source:'exec'}],nextCursor:null};}};
+    const claude=path.join(path.dirname(codexRoot),'decides'),folder=path.join(claude,'projects/x');fs.mkdirSync(folder,{recursive:true,mode:0o700});
+    const write=(id,...rows)=>fs.writeFileSync(path.join(folder,id+'.jsonl'),rows.map(row=>JSON.stringify(row)).join('\n')+'\n',{mode:0o600});
+    const user=content=>({type:'user',message:{content}});
+    write(ids[0],{type:'queue-operation'},user([{type:'text',text:words}]));write(ids[1],user('Look at this'),user(words));
+    write(ids[2],user(words),{type:'custom-title',sessionId:ids[2],customTitle:'Kept'});write(ids[3],user(words));
+    const shown=rows=>rows.map(row=>row.agent[1]+ids.indexOf(row.id)).sort();
+    assert.deepEqual(shown(await listSessions({codexRoot,client:codex,claudeRoot:claude})),['l1','l2','o1','o2','o3']);
+    const all=await listSessions({codexRoot,client:codex,claudeRoot:claude,includeInternal:true});
+    assert.equal(all.length,8);assert.deepEqual(shown(all.filter(row=>row.internal)),['l0','l3','o0']);
+  });
   await test('a pending workflow start guards native and local renames for both CLIs',async()=>{
     for(const agent of ['codex','claude']){
       const root=path.join(path.dirname(codexRoot),'rename-'+agent);

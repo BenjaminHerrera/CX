@@ -117,6 +117,16 @@ export function internalSource(source) {
   return typeof source==='string' ? /^subagent/i.test(source) :
     !!source && typeof source==='object' && Object.keys(source).some(key=>/^subagent$/i.test(key));
 }
+// Until 2.9.1, an assistant that decided a question of a queue stayed in the history. Nobody continues it.
+// Only the first words that CX itself wrote count. A conversation without a title can belong to the user.
+const DECIDES='CX looks after a queue of issues, and ';
+const decides=text=>typeof text==='string'&&text.startsWith(DECIDES);
+function firstPrompt(line) {
+  try {
+    const row=JSON.parse(line),content=row.type==='user'&&!row.isMeta?row.message?.content:null;
+    return typeof content==='string'?content:Array.isArray(content)?String(content.find(part=>part?.type==='text')?.text??''):null;
+  } catch {return null;}
+}
 export async function listSessions({codexRoot,claudeRoot,client,includeInternal=false}) {
   const rows=[],keys=new Set();
   const add=row=>{const key=row.agent+':'+row.id;if(!keys.has(key)){keys.add(key);rows.push(row);}};
@@ -128,8 +138,8 @@ export async function listSessions({codexRoot,claudeRoot,client,includeInternal=
         ...(!includeInternal?{sourceKinds:['cli','vscode','exec','appServer','unknown']}:{})});
       if(!Array.isArray(page?.data)||page.data.some(row=>!validId(row?.id))||
           (page.nextCursor!=null&&typeof page.nextCursor!=='string'))throw Error('Invalid native history page.');
-      for(const row of page.data)if(includeInternal||!internalSource(row.source))
-        add({agent:'codex',id:row.id.toLowerCase(),name:name(codexRoot,row),project:clean(row.cwd),updated:row.updatedAt??0,created:row.createdAt??null,archived,internal:internalSource(row.source)});
+      for(const row of page.data){const internal=internalSource(row.source)||row.source==='exec'&&decides(row.preview);if(includeInternal||!internal)
+        add({agent:'codex',id:row.id.toLowerCase(),name:name(codexRoot,row),project:clean(row.cwd),updated:row.updatedAt??0,created:row.createdAt??null,archived,internal});}
       cursor=page.nextCursor;
       if(cursor && seen.has(cursor))throw Error('Native history pagination repeated a cursor.');
       seen.add(cursor);
@@ -150,18 +160,19 @@ export async function listSessions({codexRoot,claudeRoot,client,includeInternal=
         const entry=index.entries?.find(x=>x.sessionId?.toLowerCase()===id.toLowerCase());
         // Only explicit native titles count. Summaries and first/last messages
         // are intentionally never used as names. Avoid reading conversation text.
-        let title=entry?.customTitle,created=null;
+        let title=entry?.customTitle,created=null,prompt=null;
         for await (const line of createInterface({input:fs.createReadStream(source),crlfDelay:Infinity})) {
           // Native /rename persists a title metadata record, not a chat preview.
           if(created===null){const at=Date.parse(line.match(/"timestamp":"([^"]{1,40})"/)?.[1]);if(at)created=at/1000;}
+          if(prompt===null&&line.includes('"type":"user"'))prompt=firstPrompt(line);
           if(!line.includes('"custom-title"'))continue;
           try {const meta=JSON.parse(line);if(meta.type==='custom-title'&&meta.sessionId?.toLowerCase()===id.toLowerCase())title=meta.customTitle;}catch {}
         }
-        if(pending.has(id.toLowerCase()))continue;
+        if(pending.has(id.toLowerCase())||decides(prompt)&&!title&&!includeInternal)continue;
         const archive=names(claudeRoot,id,'cx-archive');
         const archiveState=fs.existsSync(archive.file)?JSON.parse(fs.readFileSync(archive.file,'utf8')):{archived:false};
         if(typeof archiveState.archived!=='boolean')throw Error('Invalid Claude archive metadata.');
-        const row={agent:'claude',id:id.toLowerCase(),name:title,project:clean(entry?.projectPath??index.originalPath??dir),updated:stat.mtimeMs/1000,created,archived:archiveState.archived};
+        const row={agent:'claude',id:id.toLowerCase(),name:title,project:clean(entry?.projectPath??index.originalPath??dir),updated:stat.mtimeMs/1000,created,archived:archiveState.archived,...decides(prompt)&&!title&&{internal:true}};
         row.name=name(claudeRoot,row);
         add(row);
       }

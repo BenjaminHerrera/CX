@@ -1607,6 +1607,9 @@ class Thinker:
     OPTIONS = dict(codex=[], claude=['--restricted', '--strict-mcp-config', '--permission-mode', 'dontAsk', '--tools=Read,Grep,Glob',
                                             '--settings={"permissions":{"additionalDirectories":["/cx-env/workflows"]}}'])
 
+    # Nobody continues these conversations, so they stay out of the history. An older CLI may not know the option.
+    UNSAVED = dict(codex='--ephemeral', claude='--no-session-persistence')
+
     def __init__(self, cx):
         self.cx, self.found = cx, {}
 
@@ -1618,7 +1621,10 @@ class Thinker:
 
     def run(self, cli, account, project, settings, key, text):
         try:
-            code, output, errors = runner(self.cx, settings, CX_LOOK_ONLY='1', CX_ENV_SHARED_WRITE='0')('--agent', cli, '--account', account, project, 'exec', *self.OPTIONS[cli], '-', given=text, timeout=900)
+            ask = lambda *more: runner(self.cx, settings, CX_LOOK_ONLY='1', CX_ENV_SHARED_WRITE='0')('--agent', cli, '--account', account, project, 'exec', *more, *self.OPTIONS[cli], '-', given=text, timeout=900)
+            code, output, errors = ask(self.UNSAVED[cli])
+            if code and re.search(r'(?i)(unexpected argument|unknown option|unrecognized)[^\n]*' + self.UNSAVED[cli], errors):
+                code, output, errors = ask()
             self.found[key] = dict(state='answered', text=output[-20000:]) if code == 0 and output.strip() else dict(state='failed', error=words((errors.strip() or 'no answer').split('\n')[-1]))
         except (OSError, subprocess.SubprocessError, ValueError) as error:
             self.found[key] = dict(state='failed', error=type(error).__name__)
