@@ -2,6 +2,19 @@
 
 # 📜 Changelog
 
+<a id="next"></a>
+
+## 🔄 Next version
+
+An answer can wait for other issues, and nobody has to be there when they are done.
+
+### ✨ New
+
+- **Save an answer until other issues are merged:** `cx workflows supervise QUEUE --answer 38 --text "…" --after OWNER/REPO#62,#85`. The queue
+  looks itself, also in other repositories, and gives the answer once, together with the merge commits. It survives an update, a restart of the computer
+  and the end of the session. If an issue was closed without a merged pull request, or the question has changed, CX asks you instead.
+  See [An Answer That Waits](docs/WORKFLOWS.md#saved-answers). ([#186](https://github.com/BenjaminHerrera/CX/issues/186))
+
 <a id="2101"></a>
 
 ## 🔄 2.10.1 — 2027-01-01

@@ -4804,12 +4804,13 @@ class Bot:
                     found = value.get('workflows', []) if isinstance(value, dict) else value
                     items += [dict(item, path=project['path']) for item in found if isinstance(item, dict) and item.get('id')]
         self.workflows = items
-        looked_after = await asyncio.to_thread(self.supervised)
+        looked_after, saved = await asyncio.to_thread(self.supervised), await asyncio.to_thread(self.saved_answers)
         cards = self.store.state['workflows']
         for item in items:
             queue = item['id'] if item['id'] in looked_after else item.get('batch')
             item['supervised'] = queue in looked_after
             item['asker'] = looked_after.get(queue)
+            item['waitsFor'] = saved.get((queue, item.get('task'), (item.get('question') or {}).get('id')))
             card = cards.get(item['id'])
             if card is None:
                 # An old question that nobody answered is no news after an update.
@@ -4828,6 +4829,13 @@ class Bot:
         """The batches and workflows of active queues. Their supervisor answers, recovers, and asks the owner only if it has to."""
         with contextlib.suppress(supervisor.Problem, OSError):
             return {identity: record.get('session') for record in supervisor.Store(self.data_home).queues().values() if record and record.get('active') for identity in (record['id'], *(record.get('workflows') or []))}
+        return {}
+
+    def saved_answers(self):
+        """What the saved answers of active queues still wait for, by queue, issue and question."""
+        with contextlib.suppress(supervisor.Problem, OSError):
+            return {(record['id'], f'issue-{number}', held['question']): held['after'] for record in supervisor.Store(self.data_home).queues().values() if record and record.get('active')
+                    for number, held in (record.get('held') or {}).items() if not held.get('given')}
         return {}
 
     async def tell(self, places, reply=()):
@@ -4869,6 +4877,7 @@ class Bot:
         task = f'Issue #{named[1]}' if named else redact(item['task'], self.secrets)
         words = ('Its new brief is saved. It continues when its batch is started again' if item.get('revised') else 'It continues with its batch' if item.get('queued') else
                  'Your answer has arrived' if answered else
+                 f'It has a saved answer. CX gives it as soon as {", ".join(item["waitsFor"])} {"is" if len(item["waitsFor"]) == 1 else "are"} merged and closed' if stuck and item.get('waitsFor') else
                  ('It has a question' if item.get('question') else 'Interrupted') + '. The queue looks after it and tells you if it needs you' if stuck and item.get('supervised') else workflow_words(item))
         lines = [f'**{words}**']
         if item.get('waitReason'):

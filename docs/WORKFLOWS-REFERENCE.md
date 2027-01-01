@@ -915,6 +915,14 @@ waited for its turn.
 its checks. It is the way for a session if the worker ran in another container, because only the
 computer can prove that this container has stopped. It approves nothing.
 
+`supervise QUEUE --answer NN --after REF[,REF...]` saves [an answer that waits](WORKFLOWS.md#saved-answers) for other issues or
+pull requests. Give the words with `--text` or `--text-file`, up to 6,000 characters. `REF` is `#85`, `OWNER/REPO#62` or a link, and the
+saved answers of one queue can wait for 20 of them together. `--question ID` refuses if the issue asks something else by now.
+`waitsFor` in `supervision-status --json` shows the last state of each one: `open`, `done`, `dropped` (closed as not planned or without a
+merge), `unproven` (closed without a merged pull request that belongs to it) or `hidden` (CX cannot read it). CX looks about every two minutes with
+the GitHub login of the queue. Commits and pull requests of other repositories only go to the workers, never into a comment of CX. A queue with a saved answer
+does not end. With an older CX version in its container, the queue starts to look after it has moved to the new one.
+
 `supervise QUEUE --restart` starts the container of a queue again, for example after an upgrade. It
 refuses while an issue is in progress. If the queue runs inside a session, close that session first.
 After `--stop`, issues that wait for others outside of the queue do not start. The batch ends, and

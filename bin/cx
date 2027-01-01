@@ -45,7 +45,7 @@ Usage:
   cx workflows answer ID [PROJECT] --text ANSWER | --approve-files --authorize
   cx workflows leftovers ID [PROJECT] [--stop --authorize]
   cx workflows supervise NN...|--board REF [--project DIR [--repository DIR]] [--add-dir DIR] [--max-active N] [--limits standard|extended|marathon] [--tokens-per-day N] [--policy FILE] [--decide] --authorize
-  cx workflows supervise BATCH_ID|WORKFLOW_ID... [--project DIR] [--policy FILE] --authorize | QUEUE --stop | QUEUE --restart | QUEUE --add NN,NN | QUEUE --retry NN | QUEUE --max-active N [--share-limit] | QUEUE --limits TIER | QUEUE --limits-for NN=TIER | QUEUE --tokens-per-day N|none
+  cx workflows supervise BATCH_ID|WORKFLOW_ID... [--project DIR] [--policy FILE] --authorize | QUEUE --stop | QUEUE --restart | QUEUE --add NN,NN | QUEUE --retry NN | QUEUE --max-active N [--share-limit] | QUEUE --limits TIER | QUEUE --limits-for NN=TIER | QUEUE --tokens-per-day N|none | QUEUE --answer NN --text ANSWER|--text-file FILE --after OWNER/REPO#NN[,#NN...] | QUEUE --answer NN --withdraw
   cx workflows supervision-status [QUEUE] [--json] | supervision-events QUEUE [--since ID]
   cx workflows revise ID [PROJECT] --brief FILE --authorize [--resume|--between-steps]
   cx workflows status|events|cleanup|pause|cancel|resume|recover ID [PROJECT] [--reconciled] [--container-gone | --cleanup-only | [--stop-leftovers] [--abandon-native]]

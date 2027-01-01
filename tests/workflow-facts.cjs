@@ -68,5 +68,33 @@ assert.equal(names([Array.from({length:50}, (_, i) => '#' + (i + 1)).join(' ')])
   await assert.rejects(look(undefined, {code:1, errors:[{type:'RATE_LIMITED'}]}), /did not answer/);
   await assert.rejects(look(undefined, {code:1, text:''}));
   assert.equal(await facts.lookUp(async () => { throw Error('not asked'); }, []), null);
+  // What a saved answer waits for: closed as completed, and a merged pull request that belongs to it.
+  const {issuesOfPull} = require('../container/cx-workflow-issue.cjs');
+  const look2 = async (found, {errors, code = 0, text} = {}) => {
+    let asked;
+    const execute = async (argv, options) => { asked = JSON.parse(options.input); return {code, out:text ?? 'HTTP/2.0 200 OK\r\n\r\n' + JSON.stringify({data:{repository:found === undefined ? null : {issueOrPullRequest:found}}, errors}), err:''}; };
+    const result = await facts.lookAt(execute, {repository:'me/other', number:20}, {belongs:pull => issuesOfPull({title:pull.title, body:pull.body, head:{ref:pull.headRefName || ''}}, 'me/other').has(20)});
+    return {asked, ...result};
+  };
+  const naming = (...pulls) => issue({named:{nodes:pulls.map(source => ({source}))}}), early = {mergedAt:'2026-12-31T05:54:09Z'};
+  const byPull = await look2(issue({closed:{nodes:[{closer:pull(49)}]}}));
+  assert.deepEqual([byPull.mark, byPull.pulls, byPull.asked.variables], ['done', [{name:'me/other#49', commit:sha}], {o:'me', n:'other', k:20}]);
+  assert.equal(byPull.line, `me/other#20: issue, closed as completed on 2026-12-31. Merged pull request: me/other#49 merged on 2026-12-31 into main (commit ${sha})`);
+  for (const [found, mark, pulls = []] of [
+    [naming(pull(5, {...early, body:'Refs #20', title:'Add it'})), 'done', ['me/other#5']],  // CX merges, and then closes the issue itself.
+    [naming(pull(6, {...early, body:'', headRefName:'cx-workflow/20-add-it'})), 'done', ['me/other#6']],
+    // Somebody only mentions it, it was merged later, it belongs to another repository, or it is not merged.
+    [naming(pull(5, {...early, body:'Like in #20, but for #21. Fixes #21'})), 'unproven'],
+    [naming(pull(5, {body:'Refs #20', mergedAt:'2027-01-02T00:00:00Z'})), 'unproven'],
+    [naming(pull(5, {...early, body:'Refs me/other#20', repository:{nameWithOwner:'me/fork'}})), 'unproven'],
+    [naming(pull(5, {...early, body:'Refs #20', merged:false})), 'unproven'],
+    [issue({closed:{nodes:[{closer:pull(49, {merged:false})}]}}), 'unproven'], [issue(), 'unproven'],
+    [issue({state:'OPEN', stateReason:'REOPENED', closedAt:null, closed:{nodes:[{closer:pull(49)}]}}), 'open'],
+    [issue({stateReason:'NOT_PLANNED', closed:{nodes:[{closer:pull(49)}]}}), 'dropped'], [issue({stateReason:'DUPLICATE'}), 'dropped'],
+    [pull(20), 'done', ['me/other#49'.replace('49','20')]], [pull(20, {merged:false, state:'OPEN'}), 'open'], [pull(20, {merged:false, state:'CLOSED'}), 'dropped'],
+    [null, 'hidden'],
+  ]) { const seen = await look2(found); assert.deepEqual([seen.mark, seen.pulls.map(row => row.name)], [mark, pulls], seen.line); }
+  assert.equal((await look2(undefined, {code:1, errors:[{type:'NOT_FOUND'}]})).mark, 'hidden');
+  for (const more of [{code:1, errors:[{type:'RATE_LIMITED'}]}, {code:1, text:''}, {code:4, text:'no login'}]) await assert.rejects(look2(undefined, more), /did not answer/);  // Never a wrong "not found"
   console.log('facts about named issues passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });

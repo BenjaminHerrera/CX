@@ -63,6 +63,34 @@ async function lookUp(execute, rows, {signal, now = () => new Date()} = {}) {
   return {at:now().toISOString().slice(0, 16) + 'Z', states:rows.map((row, i) => words(row, found[i])), secret:[...new Set(rows.flatMap((row, i) => secrets(row, found[i])))]};
 }
 
+// Whether an issue that an answer waits for is really done: closed as completed, and a merged pull request belongs to it. Either
+// GitHub names that one as the reason, or it was merged before and says itself that it belongs to this issue, as the ones of CX do.
+// Each name gets a request of its own, because the texts of many pull requests can be long.
+const EVIDENCE = 'query($o:String!,$n:String!,$k:Int!){repository(owner:$o,name:$n){issueOrPullRequest(number:$k){__typename ' +
+  `... on Issue{state stateReason closedAt closed:timelineItems(last:1,itemTypes:[CLOSED_EVENT]){nodes{... on ClosedEvent{closer{__typename ... on PullRequest{${PULL}}}}}} ` +
+  `named:timelineItems(last:10,itemTypes:[CROSS_REFERENCED_EVENT]){nodes{... on CrossReferencedEvent{source{__typename ... on PullRequest{${PULL} title body headRefName}}}}}} ` +
+  `... on PullRequest{state closedAt ${PULL}}}}}`;
+async function lookAt(execute, {repository, number}, {signal, belongs = () => false} = {}) {
+  const [o, n] = repository.split('/'), name = repository + '#' + number;
+  const result = await execute(['gh', 'api', 'graphql', '--include', '--input', '-'], {githubRead:true, keepErrors:true, timeout:30000, signal, input:JSON.stringify({query:EVIDENCE, variables:{o, n, k:number}})});
+  const [, text = result.out] = /^HTTP\/[\s\S]*?\r?\n\r?\n([\s\S]*)$/.exec(result.out) || [];
+  let answer;
+  try { answer = JSON.parse(text); } catch { throw Error('GitHub did not answer'); }
+  if (!answer?.data || answer.errors?.some(error => error.type !== 'NOT_FOUND' && error.type !== 'FORBIDDEN')) throw Error('GitHub did not answer');
+  const found = answer.data.repository?.issueOrPullRequest, told = (mark, line, pulls = []) => ({name, mark, line:name + ': ' + line, pulls});
+  const merged = pulls => pulls.map(pull => pullName(pull) + ' ' + merge(pull)).join('; '), proof = pulls => pulls.map(pull => ({name:pullName(pull), commit:pull.mergeCommit?.oid || null}));
+  if (!found) return told('hidden', 'CX cannot read it. It does not exist, or the login of this queue has no access');
+  if (found.__typename === 'PullRequest')
+    return found.merged ? told('done', 'pull request, ' + merge(found), proof([found])) : found.state === 'OPEN' ? told('open', 'pull request, open') : told('dropped', 'pull request, closed without a merge' + day(found.closedAt));
+  if (found.state !== 'CLOSED') return told('open', 'issue, open');
+  if (['NOT_PLANNED', 'DUPLICATE'].includes(found.stateReason)) return told('dropped', 'issue, closed as ' + (found.stateReason === 'DUPLICATE' ? 'a duplicate' : 'not planned') + day(found.closedAt));
+  const closer = found.closed?.nodes?.at(-1)?.closer, before = pull => Date.parse(pull.mergedAt) <= Date.parse(found.closedAt) + 60000;
+  const pulls = closer?.__typename === 'PullRequest' ? [closer].filter(pull => pull.merged && pullName(pull))
+    : (found.named?.nodes || []).map(node => node?.source).filter(pull => pull?.__typename === 'PullRequest' && pull.merged && before(pull) && pullName(pull)?.toLowerCase().startsWith(repository.toLowerCase() + '#') && belongs(pull));
+  const head = 'issue, closed as completed' + day(found.closedAt);
+  return pulls.length ? told('done', head + '. Merged pull request: ' + merged(pulls.slice(-3)), proof(pulls.slice(-3))) : told('unproven', head + ', but CX finds no merged pull request that belongs to it');
+}
+
 // What GitHub only says about another repository, which can be private: its commits, and the pull requests in it. This helps to
 // plan and to decide, but it does not belong into a public comment. What the issue itself names stays.
 function secrets({repository, own}, found) {
@@ -90,4 +118,4 @@ function hideIn(value, secret, open) {
   return value && typeof value === 'object' ? Object.fromEntries(Object.entries(value).map(([key, item]) => [key, hideIn(item, secret, open)])) : value;
 }
 
-module.exports = {references, lookUp, hide, hideIn, MOST};
+module.exports = {references, lookUp, lookAt, hide, hideIn, MOST};

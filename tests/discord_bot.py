@@ -7129,6 +7129,14 @@ else:
             await poll(item)
             self.assertIn(words, card()['embeds'][0]['description'])
             await poll(working)
+        # An answer that is saved for exactly this question waits for other issues.
+        record = store.read(f'{queue}.json')
+        store.write(f'{queue}.json', dict(record, held={'34': dict(question='1', revision=1, text='Go on.', after=['me/backend#62', '#85'])}))
+        await poll(question(1))
+        self.assertIn('It has a saved answer. CX gives it as soon as me/backend#62, #85 are merged and closed', card()['embeds'][0]['description'])
+        await poll(question(3))
+        self.assertIn('It has a question. The queue looks after it', card()['embeds'][0]['description'])
+        store.write(f'{queue}.json', record)
         self.assertEqual(loud(), [])
         # The supervisor asks if the owner has to decide. The button goes away afterwards.
         await poll(question(2))

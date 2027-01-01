@@ -223,7 +223,21 @@ try {
     const lock = gitLock(1);
     // A request that nobody has read is no reason to stop the new version.
     fs.writeFileSync(path.join(store, 'batches', batch, 'add-' + randomUUID() + '.json'), JSON.stringify({move:'a'.repeat(16)}));
+    // An answer of the owner waits for an issue of this queue and for one in another repository. The queue looks, and does not end before that.
+    const tell = value => fs.writeFileSync(path.join(store, 'batches', batch, 'add-' + randomUUID() + '.json'), JSON.stringify(value)), sha = 'c'.repeat(40), seen = [];
+    await ask({elsewhere:{'other/app#9':{state:'open'}}});
+    tell({watch:['#1', 'other/app#9', 'not a name', '#1']});
+    const watch = setInterval(async () => {
+      try {
+        const {watched, plan:rows} = read(path.join(store, 'batches', batch, 'state.json')), marks = watched?.rows.map(row => row.mark).join();
+        if (!marks || seen.at(-1)?.marks === marks) return;
+        seen.push({marks, rows:watched.rows, left:rows.filter(row => row.outcome !== 'merged').length});
+        if (marks === 'done,open') setTimeout(() => ask({elsewhere:{'other/app#9':{state:'closed', pulls:[{number:12, title:'Add it', body:'Refs #9', headRefName:'add-it', commit:sha}]}}}), 1500);
+        if (marks === 'done,done') { clearInterval(watch); tell({watch:[]}); }
+      } catch { /* It is being written. */ }
+    }, 20);
     await work('--resume', batch);
+    clearInterval(watch);
     const {log, issues} = await ask({}), one = child(1), order = log.filter(row => row.kind === 'merged').map(row => row.issue);
     check('a queue goes on while one issue has no machine, and finishes that one as well', () => assert.deepEqual(states(), Object.fromEntries(Object.keys(ISSUES).map(number => [number, 'merged'])), why()));
     check('a Git lock from between two steps stops nothing', () => assert.ok(!fs.existsSync(lock) && events(1).some(row => row.kind === 'git-lock-removed')));
@@ -231,6 +245,14 @@ try {
     check('it costs no correction, and no review for each merge of the others', () => {
       assert.deepEqual([one.corrections, one.question], [0, undefined]);
       assert.ok(issues.find(row => row.number === 1).turns.reviewer <= 2, JSON.stringify(issues[0]));
+    });
+    check('the queue finds out when everything is merged that a saved answer waits for, and only then ends', () => {
+      const {watch:left, watched, watchSecrets, status} = read(path.join(store, 'batches', batch, 'state.json'));
+      assert.deepEqual(seen.map(row => row.marks), ['open,open', 'done,open', 'done,done'], JSON.stringify(seen));
+      assert.match(seen[2].rows[0].line, /^sim\/board#1: issue, closed as completed on 2027-01-01\. Merged pull request: sim\/board#\d+ merged on 2027-01-01 into main \(commit [0-9a-f]{40}\)$/);
+      assert.equal(seen[2].rows[1].line, 'other/app#9: issue, closed as completed on 2027-01-01. Merged pull request: other/app#12 merged on 2027-01-01 into main (commit ' + sha + ')');
+      assert.deepEqual([left, watched, watchSecrets, status], [[], undefined, ['other/app#12', sha], 'finished']);  // What another repository says is never published.
+      assert.ok(log.filter(row => row.kind === 'watched').length < 60, 'too many requests');
     });
     check('CX starts the checks again, each time once', () => {
       assert.equal(log.filter(row => row.kind === 'rerun').length, 2);

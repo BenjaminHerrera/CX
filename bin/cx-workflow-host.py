@@ -277,8 +277,8 @@ def make_room(brief):
 
 
 SUPERVISION = ('supervise', 'supervision-status', 'supervision-events')
-QUEUE_VALUES = ('--board', '--board-status', '--max-active', '--exclusive', '--interval', '--add', '--retry', '--since', '--check', '--check-for', '--skip-check', '--draft', '--limits', '--limits-for', '--max-rounds', '--tokens-per-day')
-QUEUE_FLAGS = ('--share-limit', '--across-repositories', '--continue-drafts', '--restart', '--authorize', '--stop', '--decide', '--json')
+QUEUE_VALUES = ('--board', '--board-status', '--max-active', '--exclusive', '--interval', '--add', '--retry', '--since', '--check', '--check-for', '--skip-check', '--draft', '--limits', '--limits-for', '--max-rounds', '--tokens-per-day', '--answer', '--after', '--question')
+QUEUE_FLAGS = ('--withdraw', '--share-limit', '--across-repositories', '--continue-drafts', '--restart', '--authorize', '--stop', '--decide', '--json')
 # What a session may say after `--`. Everything else, such as another folder, project or account, is fixed by the host.
 BATCH_VALUES = ('--check', '--check-for', '--skip-check', '--draft', '--stop-at', '--max-rounds', '--limits', '--limits-for', '--owner', '--approve-sensitive-path', '--budget')
 BATCH_FLAGS = ('--continue-drafts', '--no-merge', '--keep-sessions', '--ignore-overlap')
@@ -334,12 +334,13 @@ def shared_place(place, folders):
 
 def supervision_request(arguments, request):
     """A session starts or reads a queue of its own project. The project and the account are those of the session."""
-    given, policy = request.get('arguments'), request.get('policy')
+    given, policy, text = request.get('arguments'), request.get('policy'), request.get('text')
     # The workers of a batch read what strangers write in issues. They must not start or stop a queue on the computer.
     if os.environ.get('CX_HOST_BATCH_INSTANCE') or any(item in ('--cx-workflow-control', '--cx-workflow-service') for item in arguments):
         raise ValueError('Workflow workers cannot authorize owner controls')
     if (request['op'] not in SUPERVISION or not isinstance(given, list) or len(given) > 200 or not all(isinstance(item, str) and len(item) <= 1000 and '\0' not in item for item in given)
-            or policy is not None and (not isinstance(policy, str) or len(policy.encode()) > 65536)):
+            or policy is not None and (not isinstance(policy, str) or len(policy.encode()) > 65536)
+            or text is not None and (not isinstance(text, str) or len(text.encode()) > 65536 or '--answer' not in given)):
         raise ValueError('Invalid supervision request')
     end = given.index('--') if '--' in given else len(given)
     position = 0
@@ -371,7 +372,7 @@ def supervision_request(arguments, request):
                     with nullcontext() if fresh else suppress(ValueError):
                         command += ['--repository', shared_place(place, [(project, '/workspace/main'), *folders])]
             # Discord reports in the channel of this conversation.
-            ours = not any(name in given for name in ('--stop', '--add', '--retry', '--restart'))  # What a new or taken over queue gets from the session
+            ours = not any(name in given for name in ('--stop', '--add', '--retry', '--restart', '--answer'))  # What a new or taken over queue gets from the session
             if ours and isinstance(request.get('session'), str) and UUID.fullmatch(request['session']):
                 command += ['--session', session_setting(arguments, 'CX_AGENT') + ':' + request['session']]
             if ours:
@@ -380,6 +381,12 @@ def supervision_request(arguments, request):
                 file.write(policy)
                 file.flush()
                 command += ['--policy', file.name]
+            if text is not None:  # `--answer` and a policy never come together.
+                file.seek(0)
+                file.truncate()
+                file.write(text)
+                file.flush()
+                command += ['--text-file', file.name]
         else:
             command += ['--of-project', project]
         result = subprocess.run(command + (['--', *options] if options else []), stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace', timeout=1200, env=environment)
@@ -1616,6 +1623,15 @@ def batch_snapshot(store, identity, isolated=None):
             snapshot['board']['others'] = {display_text(name, 200): numbers[:50] for name, numbers in list(others.items())[:20]}
     if isinstance(batch.get('outage'), dict):
         snapshot['outage'] = dict(since=display_text(batch['outage'].get('since') or '', 40), answers=batch['outage'].get('answers') is True, error=display_text(batch['outage'].get('error') or '', 240))
+    # What a saved answer waits for. An older version of CX does not know this, so nothing is shown then.
+    snapshot['watch'] = [display_text(name, 200) for name in batch['watch'] if isinstance(name, str)][:20] if isinstance(batch.get('watch'), list) else None
+    snapshot['github'] = display_text((batch.get('github') or {}).get('repository') or '', 200) or None
+    if isinstance(batch.get('watched'), dict) and isinstance(batch['watched'].get('rows'), list):
+        snapshot['watched'] = dict(at=display_text(batch['watched'].get('at') or '', 40), rows=[
+            dict(asked=display_text(row.get('asked') or '', 200), name=display_text(row.get('name') or '', 200), mark=row.get('mark') if row.get('mark') in ('open', 'done', 'dropped', 'hidden', 'unproven') else 'hidden',
+                 line=display_text(row.get('line') or '', 900)) for row in batch['watched']['rows'][:20] if isinstance(row, dict)])
+    if isinstance(batch.get('watchFailed'), dict):
+        snapshot['watchFailed'] = dict(since=display_text(batch['watchFailed'].get('since') or '', 40), error=display_text(batch['watchFailed'].get('error') or '', 240))
     if isinstance(batch.get('refused'), dict):
         snapshot['refused'] = {str(number): display_text((value or {}).get('reason') or '', 240) for number, value in list(batch['refused'].items())[:100]}
     if batch['status'] == 'finished' and any(row['outcome'] in ('pending', 'blocked', 'paused') and not row['parked'] for row in rows):
