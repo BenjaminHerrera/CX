@@ -2,9 +2,11 @@
 
 # 📜 Changelog
 
-<a id="next"></a>
+<a id="2112"></a>
 
-## 🔄 Next version
+## 🔄 2.11.2 — 2027-01-01
+
+You can update CX from Discord.
 
 ### ✨ New
 
