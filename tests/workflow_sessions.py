@@ -1510,6 +1510,10 @@ class RevisionHostTests(unittest.TestCase):
         state = dict(id=A, status='blocked', revision=2, brief=dict(task='issue-1', decisions=[]))
         self.assertIsNone(open_question(dict(state, status='paused')))
         new = open_question(dict(state, question=dict(number=4, text='New?'), error='Old?'))
+        looked = lambda value: open_question(dict(state, question=dict(number=4, text='New?', states=value))).get('states')
+        self.assertEqual(looked(dict(at='2027-01-01T06:36Z', states=['a/b#1: issue, open', 5, 'x\n' + 'y' * 900])), dict(at='2027-01-01T06:36Z', states=['a/b#1: issue, open', ('x' + 'y' * 900)[:400]]))
+        for odd in (None, [], dict(at='now', states=['x']), dict(at='2027-01-01T06:36Z', states='x')):
+            self.assertIsNone(looked(odd))
         self.assertEqual(new, dict(id='4', revision=2, text='New?', answerable=True))
         # Without the number, an answered reason is recognized. Otherwise both are shown.
         old = dict(state, error='Old question?', decisions='Scope change needed?')

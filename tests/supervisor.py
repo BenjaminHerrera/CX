@@ -1132,12 +1132,12 @@ class Tiers(Case):
         for value in ('0', '-1', 'much', '5G', '', '1,5M'):
             with self.assertRaises(supervisor.Problem):
                 supervisor.day_limit(value)
-        args = SimpleNamespace(limits='marathon', limits_for=['#37=extended', '4=standard'])
+        args = SimpleNamespace(limits='marathon', limits_for=['#37=extended', '4=standard'], max_rounds=None)
         supervisor.limit_options(args)
         self.assertEqual(supervisor.chosen_limits(args), dict(tier='marathon', issues={'37': 'extended', '4': 'standard'}))
         for value in ('37', '37=endless', 'x=marathon', '0=extended'):
             with self.assertRaises(supervisor.Problem):
-                supervisor.limit_options(SimpleNamespace(limits_for=[value]))
+                supervisor.limit_options(SimpleNamespace(limits_for=[value], max_rounds=None))
 
     def test_a_record_from_before_the_tiers(self):
         world = self.begin(1)
@@ -1947,6 +1947,22 @@ class Decisions(Case):
         self.assertEqual((asked, world.log), ([], []))
         self.assertIn('It is about something that no assistant can deliver or decide.', self.texts('physical phone')[0])
         self.assertEqual((self.question()['answeredBy'], self.question()['decisionsLeft']), ('owner', 5))
+
+    def test_what_cx_has_looked_up_goes_with_the_question(self):
+        """The real case (#181): nobody could confirm that two issues of another repository were closed, and the queue waited."""
+        world, asked = self.decided(1)
+        texts = []
+
+        def decide(values):
+            texts.append(values['text'])
+            return dict(ok=True, state='waiting')
+        world.decision = decide
+        states = dict(at='2027-01-01T06:36Z', states=['me/other#20: issue, closed as completed on 2026-12-31', 'me/other#21: issue, open'])
+        world.set(1, 'blocked', 'blocked', questions=1, question=dict(number=1, text='Are both prerequisites closed?', states=states))
+        self.look(1)
+        self.assertIn('CX looked this up on GitHub at 2027-01-01T06:36Z. These are facts about what the question or the issue names, no approval of anything:\n'
+                      '- me/other#20: issue, closed as completed on 2026-12-31\n- me/other#21: issue, open\n', texts[0])
+        self.assertLess(texts[0].index('> Are both'), texts[0].index('CX looked this up'))
 
     def test_what_the_owner_has_already_written(self):
         """The real case (#174): the rule of an issue and the guidance answered the question, and it still went to the owner."""
@@ -2973,6 +2989,20 @@ class Records(Case):
         self.assertEqual(asked[0]['limits'], dict(tier='marathon', issues={'81': 'extended'}))
         record = self.store.read(f'{BATCH}.json')
         self.assertEqual((record['tier'], record['incidents']), ('marathon', []))
+        # A number of rounds that somebody set once counts more than a tier. Nobody noticed that before.
+        answers = dict(fixedRounds=25, **{'9': dict(ok=True, when='from its next step on')})
+        self.assertEqual(cx('--limits', 'marathon'), f'CX has given the queue {BATCH[:8]} Marathon limits. #9 uses them from its next step on.\nThe 25 correction rounds stay, '
+                         f'because somebody has set this number. To use what the limits allow: cx workflows supervise {BATCH[:8]} --max-rounds tier')
+        self.assertIn('has given #9 Extended limits', cx('--limits-for', '9=extended'))  # Alone, it ended in an error before.
+        answers = {'9': dict(ok=True, when='from its next step on')}
+        self.assertEqual(cx('--max-rounds', 'tier'), f'CX has given the queue {BATCH[:8]} as many correction rounds as its limits allow. #9 uses them from its next step on.')
+        self.assertEqual(asked[0]['limits'], dict(rounds='tier', issues={}))
+        self.assertEqual(self.store.read(f'{BATCH}.json')['tier'], 'marathon')
+        self.assertIn('60 correction rounds', cx('--max-rounds', '60'))
+        self.assertEqual(asked[0]['limits'], dict(rounds=60, issues={}))
+        for wrong in ('0', '101', 'many', '1.5'):
+            with self.assertRaisesRegex(supervisor.Problem, 'Use --max-rounds with a number from 1 to 100, or with tier'):
+                cx('--max-rounds', wrong)
         cx('--limits', 'standard', '--from-session')
         self.assertIn('has given the queue', self.store.read(f'{BATCH}.json')['incidents'][-1]['notice']['text'])
         self.assertEqual(cx('--tokens-per-day', '50M'), f'The queue {BATCH[:8]} uses at most 50.0 million tokens on one day.')

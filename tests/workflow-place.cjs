@@ -179,6 +179,8 @@ process.exitCode = status < 400 ? 0 : 1;
         validateBrief({...brief, scope:['x'], acceptance:['y']});
         assert.deepEqual([brief.base, brief.github.pr, brief.actions.includes('merge')], [head, 80, true]);
         assert.match(preset.authorPrompt(context, plan), /continues the open pull request #80\. HEAD is its latest commit/);
+        assert.ok(!preset.authorPrompt(context, plan).includes('githubStates'));
+        assert.match(preset.authorPrompt({...context, githubStates:{at:'x', states:['me/other#5: issue, open']}}, plan), /never ask whether one of these is open, closed or merged[\s\S]*me\/other#5: issue, open/);
         // What CX does itself is no question, and what nobody here can deliver is one for the owner (#174).
         assert.match(preset.authorPrompt(context, plan), /never ask who reads the history .* or who reviews: the worker and CX do/);
         assert.match(preset.authorPrompt(context, plan), /Nobody here has a physical device, .* approval of a certain person .*"onlyOwner":true/);

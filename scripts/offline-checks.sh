@@ -53,6 +53,7 @@ fi
 if group workflow; then
   node tests/workflow-preset.cjs
   node tests/workflow-board.cjs
+  node tests/workflow-facts.cjs
   node tests/workflow-place.cjs
   node tests/workflow.cjs
 fi

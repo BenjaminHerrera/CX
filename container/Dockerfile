@@ -48,7 +48,7 @@ COPY --chown=0:0 --chmod=0644 cx-env-profile.sh /etc/profile.d/cx-env.sh
 COPY cx-entrypoint cx-env cx-remote cx-agent cx-codex-resume.mjs cx-codex-config.mjs cx-claude-config.mjs cx-claude-trust.mjs /usr/local/bin/
 COPY --chown=0:0 --chmod=0755 cx-gh /usr/local/bin/gh
 COPY --chown=0:0 --chmod=0755 cx-watch cx-workflow cx-call /usr/local/bin/
-COPY --chown=0:0 --chmod=0644 cx_codex_open.py cx-watch-github.cjs cx-workflow-github.cjs cx-workflow-preset.cjs cx-limits.json cx-workflow-issue.cjs cx-workflow-board.cjs /usr/local/bin/
+COPY --chown=0:0 --chmod=0644 cx_codex_open.py cx-watch-github.cjs cx-workflow-github.cjs cx-workflow-preset.cjs cx-limits.json cx-workflow-issue.cjs cx-workflow-board.cjs cx-workflow-facts.cjs /usr/local/bin/
 COPY --chown=0:0 --chmod=0644 cx-workflow-sessions.cjs cx-workflow-service.cjs cx-session-menu.mjs cx-sessions.mjs /usr/local/bin/
 COPY --chown=0:0 --chmod=0644 cx-workflow-parent.cjs cx-workflow-parent-rpc.cjs /usr/local/bin/
 COPY --chown=0:0 --chmod=0644 cx-workflow-native-spawn.cjs /usr/local/bin/

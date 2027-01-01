@@ -756,6 +756,8 @@ function authorPrompt(context, plan) {
     'Check for every requirement who can deliver its evidence. A worker has this repository and the other folders of the workspace, a shell, local programs, databases and test environments, and the hosted checks. ' +
     // Asking who does this once stopped a queue, although CX does it anyway.
     'CX itself waits until the issues that this one depends on are closed, has an independent reviewer judge the exact commit, and merges. So never ask who reads the history of a repository, who coordinates, uses or cleans up a local test environment, or who reviews: the worker and CX do. Write into constraints what the issue says about it, for example that the worker checks that the environment is free and leaves it clean. ' +
+    // A question whether two closed issues are closed once stopped a queue for half an hour.
+    (context.githubStates ? 'CX looked up on GitHub what this issue names, also in other repositories: "githubStates" has the result and its time. Rely on it, and never ask whether one of these is open, closed or merged, by what, or for its commit. Do not write states of other repositories into your result. ' : '') +
     'Nobody here has a physical device, a deployment or production data, an account, a purchase, or the approval of a certain person that the issue names, such as a sign-off by the legal department. ' +
     'If the issue says what to do when such evidence is missing, for example to record it as unavailable with an owner, write exactly that into acceptance, and never demand more than the issue does. ' +
     'If it does not, return only {"question":"...","onlyOwner":true}. Name all such requirements in one question, only those, and propose how the issue can be finished without them. ' +

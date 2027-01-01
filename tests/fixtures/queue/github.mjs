@@ -148,6 +148,14 @@ http.createServer((request, response) => {
       if (refusal) { refusal.used = true; note('refused', {path:url.pathname, status:refusal.status}); }
       if (url.pathname === '/__world') answer = {status:200, body:control(body)};
       else if (refusal && !refusal.done) answer = {status:refusal.status, body:{message:'Refused by the test'}};
+      else if (url.pathname === '/graphql' && body.query.includes('issueOrPullRequest')) {
+        const {variables} = body, data = {};
+        for (let i = 0; 'k' + i in variables; i++) {
+          const row = variables['o' + i] + '/' + variables['n' + i] === 'owner/repo' ? issues.get(variables['k' + i]) : null;
+          data['r' + i] = {issueOrPullRequest:row ? {__typename:'Issue', state:(row.state || 'open').toUpperCase(), stateReason:'COMPLETED', closedAt:'2027-01-01T00:00:00Z'} : null};
+        }
+        answer = {status:200, body:{data}};
+      }
       else if (url.pathname === '/graphql') {
         pulls.get(Number(body.variables.id.slice(3))).draft = false;
         answer = {status:200, body:{data:{markPullRequestReadyForReview:{pullRequest:{id:body.variables.id, isDraft:false}}}}};

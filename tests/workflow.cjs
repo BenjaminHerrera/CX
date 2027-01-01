@@ -1867,6 +1867,22 @@ await test('another tier keeps approvals and continues only what stopped at a li
  queue.shared.push('--limits-for=7=standard');queue.limitMarks={count:2,all:1,7:2};say();assert.equal(mine.tier,'standard');
  queue.limitMarks={count:3,all:3,7:2};takeTier(mine,'marathon');say();assert.equal(mine.tier,'marathon');
  assert.equal(workflow.choiceFor({shared:['--limits-for=8=standard']},7),undefined);takeChoice(mine,undefined);assert.equal(mine.tier,'marathon');
+ // Another number of rounds for the running queue. A number that somebody set once otherwise counts more than any tier.
+ const limited=values=>blocked('Correction round limit reached (7 used, limit 7).',{corrections:7,preset:plan(7,'flags'),...values},{correctionRounds:7});
+ assert.deepEqual(['tier',7,8].map(rounds=>goesOnWith(limited(),'standard',rounds)),[true,false,true]);
+ const more=put(limited());
+ assert.equal(changeTier(more,'standard',undefined,{rounds:30,roundsMark:4}),'now');
+ assert.deepEqual([read(more).rounds,read(more).chosenRounds,correctionLimit(read(more)),read(more).status,read(more).next],[30,4,30,'paused','review']);
+ assert.equal(changeTier(more,'standard',undefined,{rounds:30,roundsMark:5}),'nothing to change');
+ const works=make({correctionRounds:25,tier:'extended'},{preset:plan(25,'flags'),dispatch:{}}),numbers={shared:['--limits=marathon','--max-rounds=25']},tell=()=>takeChoice(works,workflow.choiceFor(numbers,7));
+ tell();assert.deepEqual([works.tier,correctionLimit(works)],['marathon',25]);
+ numbers.rounds={value:'tier',mark:2};tell();assert.deepEqual([works.tier,correctionLimit(works),works.dispatch.limit],['marathon',100,25]);
+ takeTier(works,'standard');assert.equal(correctionLimit(works),10,'It follows the tier');
+ numbers.rounds={value:60,mark:3};tell();tell();assert.equal(correctionLimit(works),60);
+ // Who then writes a number into the brief of this issue means this issue.
+ Object.assign(works,{status:'paused'});delete works.dispatch;workflow.reviseState(works,{...structuredClone(works.brief),limits:{...works.brief.limits,correctionRounds:40}});
+ tell();assert.deepEqual([works.rounds,correctionLimit(works)],[undefined,40]);
+ assert.deepEqual(workflow.choiceFor({shared:[],rounds:{value:5,mark:1}},7),{rounds:5,roundsMark:1});
  // Words alone are never a limit in a question of this version.
  const forged=blocked('Correction round limit reached (10 used, limit 10).',{corrections:10});workflow.save(forged);
  assert.deepEqual([forged.atLimit,forged.question.raise,goesOnWith(forged,'marathon')],[null,undefined,false]);

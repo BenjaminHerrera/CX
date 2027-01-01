@@ -783,6 +783,9 @@ def open_question(state):
         question['onlyOwner'] = True
     if isinstance(known, dict) and isinstance(known.get('raise'), list):  # It stands still at a limit, and goes on by itself with one of these tiers.
         question['raise'] = [tier for tier in ('standard', 'extended', 'marathon') if tier in known['raise']]
+    looked = known.get('states') if isinstance(known, dict) else None
+    if isinstance(looked, dict) and isinstance(looked.get('states'), list) and re.fullmatch(r'[0-9T:Z-]{10,20}', str(looked.get('at'))):
+        question['states'] = dict(at=looked['at'], states=[display_text(item, 400) for item in looked['states'][:20] if isinstance(item, str)])
     if state.get('atLimit'):  # Also if no tier would help, for example at a limit that the owner has set.
         question['limit'] = True
     if re.search(r'it is not confirmed that issue #\d+ is complete', words):
