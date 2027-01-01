@@ -1983,11 +1983,28 @@ class Decisions(Case):
         self.assertIn('This is the second time in a row, and the same words would be refused again.', text)
         self.assertIn('--abandon-native', text)
         # The owner has cleared that up, and wants one more try.
-        args = SimpleNamespace(retry='1', from_session=False)
-        supervisor.retry(self.store, BATCH, self.record['project'], args)
-        self.record.update(self.store.read(f'{BATCH}.json'))
-        self.look(1, 3)
-        self.assertEqual([(row[0], '--abandon-native' in row) for row in world.log], [('recover', True)])
+        def again():
+            supervisor.retry(self.store, BATCH, self.record['project'], SimpleNamespace(retry='1', from_session=False))
+            self.record.update(self.store.read(f'{BATCH}.json'))
+        again()
+        world.refuse['recover'] = 'Process 5 of the last step remains alive'
+        self.look(1, 1)
+        self.assertEqual([row[0] for row in world.log], ['recover'] * len(world.log))
+        tries = len(world.log)
+        world.refuse.clear()  # The process has ended. The word of the owner still counts.
+        self.look(1, 5)
+        self.assertEqual((len(world.log), '--abandon-native' in world.log[-1]), (tries + 1, True))
+        # Afterwards, a refusal is a question again, also if the issue went on in another way.
+        for way in ('recovered', 'by hand'):
+            with self.subTest(way):
+                if way == 'by hand':
+                    again()
+                world.work(1)
+                self.look()
+                world.log.clear()
+                world.interrupt(1, reason, **world.active(**ended()), refusals=dict(dispatcher=2))
+                self.look(1, 20)
+                self.assertEqual(world.log, [])
 
     def test_a_queue_that_had_given_up_goes_on_after_the_update(self):
         """With 2.10.0, all tries were used up for a worker that had ended long before."""
