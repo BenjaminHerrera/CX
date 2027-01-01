@@ -2,6 +2,31 @@
 
 # 📜 Changelog
 
+<a id="2120"></a>
+
+## 🔄 2.12.0 — 2027-01-01
+
+Your board shows the pull requests of finished issues, and a session knows what an update has ended.
+
+### ✨ New
+
+- **A queue fills the column "Linked pull requests" of your board.** After the merge, CX links the pull request to the closed issue. If an
+  automation of the board moves the card because of that, CX puts it back once. A card that you have moved stays.
+  See [A Board](docs/WORKFLOWS.md#keep-a-queue-moving). ([#188](https://github.com/BenjaminHerrera/CX/issues/188))
+
+### 🐛 Fixed
+
+- **After "Move now" or Ctrl-] u, the assistant hears about everything that has ended.** It only heard about commands that wait. Now the message
+  also names scripts that were cut off, other assistants, work of workflows and planned wake-ups, and asks the assistant to check how far
+  they came. ([#204](https://github.com/BenjaminHerrera/CX/issues/204))
+- **The model card in Discord shows each change from the terminal.** One that arrived while the bot was busy with the card was lost.
+  ([#208](https://github.com/BenjaminHerrera/CX/issues/208))
+
+### 🔧 For Developers
+
+- The tests on GitHub run in four parallel parts and take about 6 minutes instead of 19 to 24.
+  ([#205](https://github.com/BenjaminHerrera/CX/issues/205))
+
 <a id="2113"></a>
 
 ## 🔄 2.11.3 — 2027-01-01

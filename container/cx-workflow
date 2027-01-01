@@ -4272,6 +4272,7 @@ function refuseEarlierWork({invocation, plan}) {
 
 // Where new issues of a running batch come from: a project board, or a request of the
 // owner. Only the holder of the batch lock runs this, one step at a time.
+const SETTLES = 20000;  // An automation of a board has answered a new link by then.
 function batchSource(batch, dir, {backend, saveBatch, note, wake, outage, stopping = () => false, execute:command = execute, now = Date.now}) {
   const {repository} = batch.github;
   const gh = (argv, options) => command(['env','GH_PROMPT_DISABLED=1','GH_HOST=github.com',...argv],
@@ -4625,6 +4626,51 @@ function batchSource(batch, dir, {backend, saveBatch, note, wake, outage, stoppi
     }
     return found;
   };
+  const pullOf = row => {
+    try {
+      const {github} = JSON.parse(fs.readFileSync(path.join(location(row.workflowId),'state.json'),'utf8'));
+      return github?.merge && Number.isSafeInteger(github.pr) ? github.pr : null;
+    } catch { return null; }  // For example, its history was removed.
+  };
+  // Shows the pull requests of finished issues on the board. It is only for the eye, so a failure holds nothing up and is said once.
+  // An automation of the board can move the card because of the link. So CX looks at it once more after a moment.
+  const linkPulls = async (board, stage) => {
+    const links = batch.board.links ||= {}, done = boards.columnFor(board, 'done');
+    let count = 0;
+    for (const row of batch.plan) {
+      const card = board.cards.get(row.issue), link = links[row.issue] || {};
+      if (link.done || stage.get(row.issue) !== 'done' || !card || card.open || card.archived) continue;
+      if (stop() || count === 10) break;  // The rest follows with the next looks.
+      try {
+        if (!link.at) {
+          const pull = pullOf(row);
+          if (!pull) continue;
+          count++;
+          const result = await boards.linkPull(gh, repository, row.issue, pull);
+          if (result === 'linked') {
+            links[row.issue] = {pull, at:now()};
+            note('pull-linked', {issue:row.issue, pull});
+          } else links[row.issue] = result === 'known' || link.tries === 2 ? {pull, done:true} : {pull, tries:(link.tries || 0) + 1};
+          delete batch.board.linkError;
+        } else if (now() - link.at >= SETTLES) {
+          if (done && card.option !== done.id && await boards.movedByAutomation(gh, board, card, link.at - 10000)) {
+            const cards = await boards.moveCards(gh, board, new Map([[row.issue, 'done']]));
+            if (cards.length) note('cards-moved', {cards});
+          }
+          links[row.issue] = {pull:link.pull, done:true};
+        }
+      } catch (error) {
+        const tries = (link.tries || 0) + 1, reason = redact(error.message).slice(0,240);
+        links[row.issue] = {...link, tries, ...(tries > 2 && {done:true})};
+        // If only the second look at the card failed, the link is there.
+        if (!link.at && (error.scope || tries > 2) && batch.board.linkError !== reason) { batch.board.linkError = reason; note('link-error', {reason}); }
+        saveBatch(batch);
+        break;
+      }
+      saveBatch(batch);
+    }
+  };
+  const settling = () => Object.values(batch.board?.links || {}).some(link => link.at && !link.done && now() - link.at < 120000);
   // The owner can move cards too. A waiting issue can be parked, and finished work is not done twice.
   const follow = board => {
     let freed = 0;
@@ -4670,8 +4716,9 @@ function batchSource(batch, dir, {backend, saveBatch, note, wake, outage, stoppi
         if (cards.length) note('cards-moved', {cards});
         saveBatch(batch);
       }
+      await linkPulls(board, stage);
       last = mark;
-      next = now() + 300000;
+      next = now() + (settling() ? SETTLES : 300000);
       if (batch.board.failed || batch.board.title !== board.title) {
         batch.board.title = board.title;
         delete batch.board.error;
@@ -4720,7 +4767,7 @@ function batchSource(batch, dir, {backend, saveBatch, note, wake, outage, stoppi
   // The same applies while an issue waits for one outside of the queue.
   // A board that has just failed: its cards still show an earlier state, and the owner can have moved some back. Three tries, a few minutes.
   const boardAgain = () => batch.board?.failed > 0 && batch.board.failed <= 3 && !batch.board.lasting && next > now() - 60000 && next <= now() + 300000;
-  source.waits = () => boardAgain() || !!batch.asked?.some(number => !known(number) && unread.has(number) && !batch.refused?.[number]) || !batch.stopped && (batch.plan.some(outside) || !!batch.watch?.length);
+  source.waits = () => boardAgain() || settling() || !!batch.asked?.some(number => !known(number) && unread.has(number) && !batch.refused?.[number]) || !batch.stopped && (batch.plan.some(outside) || !!batch.watch?.length);
   // Before the lock is released. A later step would write over the next owner of the batch.
   source.apply = requests;
   source.close = async () => { closed = true; await running?.catch(() => {}); };

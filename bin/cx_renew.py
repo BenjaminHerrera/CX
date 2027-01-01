@@ -23,6 +23,7 @@ IMAGE = os.environ.get('CX_IMAGE') or 'local/codex-isolated:latest'
 QUIET = 20       # An assistant that works repaints its screen all the time.
 TELL = 600       # After this time, an open session says why it still waits.
 TAIL = 4 * 1024 * 1024
+MOST = 8          # Ended commands that the message to the assistant names
 ENV = ('CX_AGENT', 'CX_ACCOUNT', 'CX_SELECTED_PROFILE', 'CX_WORKFLOW_STORE_RULE', 'CX_WORKFLOW_CONTEXT', 'CX_WORKFLOW_PROJECTION_DIR',
        'CX_WORKFLOW_HOST_STORE', 'CX_SSH_INSTRUCTIONS')  # bin/cx sets these itself, like all CX_SESSION_*.
 
@@ -238,7 +239,7 @@ def inspect(home, given):
     # A new container gets the image that has the name now. If that is the one it has, moving changes nothing.
     if not given.get('program') and found in (note.get('id'), cx_update.image_id(given['image'])):
         return dict(done=True)
-    answer = dict(why=None, watches=[], lost=[])
+    answer = dict(why=None, watches=[], work=[], others=[], lost=[])
     inside = container_tasks(container)
     launch = next((item for item in launches(Path(home) / 'conversations') if item['pid'] == given['pid'] and item['running']), None)
     given = dict(given, launched=int(launch['started']) if launch else 0)
@@ -260,22 +261,33 @@ def inspect(home, given):
         return dict(answer, why='a message is arriving', works=True)
     if reason := portable(other(home, state, identity)):
         return dict(answer, why=reason, fixed=True)
+    # Whoever moves it at once ends all of this, and the assistant has to hear about each part. So no reason hides the next one.
+    reasons = []
     if helpers(home, given['agent'], now['path'], identity, time.time()):
-        return dict(answer, why='another assistant works for it in the background')
+        reasons.append('another assistant works for it in the background')
+        answer['others'].append('another assistant that worked for you in the background')
     if given['agent'] == 'claude' and planned(now['path'], given['started']):
-        return dict(answer, why='it has planned to wake up by itself')
+        reasons.append('it has planned to wake up by itself')
+        answer['others'].append('the wake-ups that you had planned')
     workflows = local_workflows(given['pid'], given['started'])
-    if workflows is None or workflows:
-        return dict(answer, why=f'a workflow runs in it: {workflows[0]}' if workflows else 'CX cannot see whether a workflow runs in it')
+    if workflows is None:
+        reasons.append('CX cannot see whether a workflow runs in it')
+        answer['others'].append('perhaps work of a workflow, which CX could not see')
+    elif workflows:
+        reasons.append(f'a workflow runs in it: {workflows[0]}')
+        answer['others'] += [f'work of the workflow {name}' for name in workflows]
     if inside['tasks'] is None:
-        return dict(answer, why='CX cannot see what runs in it')
-    answer['watches'] = [task['command'] for task in inside['tasks'] if task['kind'] == 'watch']
+        reasons.append('CX cannot see what runs in it')
+        answer['others'].append('perhaps commands in the background, which CX could not see')
+    tasks = inside['tasks'] or []
+    answer['watches'] = [task['command'] for task in tasks if task['kind'] == 'watch']
+    answer['work'] = [redact(task['command']) for task in tasks if task['kind'] != 'watch']
     answer['lost'] = [name for name in inside.get('lost') or [] if re.fullmatch(r'~/[\w./-]{1,60}', name)]
-    work = [task['command'] for task in inside['tasks'] if task['kind'] != 'watch']
-    if work:
-        answer['why'] = 'a command runs in the background: ' + redact(work[0])[:100]
+    if answer['work']:
+        reasons.append('a command runs in the background: ' + answer['work'][0][:100])
     elif answer['lost']:
-        answer['why'] = 'these new files in its home folder would be lost: ' + ', '.join(answer['lost'])
+        reasons.append('these new files in its home folder would be lost: ' + ', '.join(answer['lost']))
+    answer['why'] = reasons[0] if reasons else None
     return answer
 
 
@@ -527,7 +539,7 @@ class Renewal:
         if answer.get('why') is None:
             answer['why'] = self.unsettled()
         if task == 'look' and (answer.get('why') is None or self.force and not any(answer.get(name) for name in ('works', 'fixed', 'fresh', 'gone'))):
-            self.moved = dict(version=self.note.get('version'), at=self.note.get('at'), watches=answer.get('watches') or [], lost=answer.get('lost') or [])
+            self.moved = dict(version=self.note.get('version'), at=self.note.get('at'), **{name: answer.get(name) or [] for name in ('watches', 'work', 'others', 'lost')})
             return self.start('move')
         if self.force and answer.get('works'):
             self.bridge.notice('This session moves to the new version as soon as the answer is complete.')
@@ -636,12 +648,21 @@ class Renewal:
         with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
             cut = (turn(self.bridge.menu.data_home, key['agent'], key['id']) or {}).get('active')
         watches = [re.sub(r'^\S*(?:node|python3?)(?: -\S+)* \S*/', '', command) for command in moved.get('watches') or []]
-        ended = ('These waiting commands ended with the old container: ' + '; '.join(f'`{command}`' for command in watches)
-                 + '. Start them again in the background if you still need them, and go on as before.') if watches else ''
+        named = lambda commands: '; '.join(f'`{command}`' for command in commands[:MOST]) + (f' and {len(commands) - MOST} more' if len(commands) > MOST else '')
+        work, others = moved.get('work') or [], moved.get('others') or []
+        ended = []
+        if watches:
+            ended.append(f'These waiting commands ended with the old container: {named(watches)}. Start them again in the background if you still need them, and go on as before.')
+        if work:
+            ended.append(f'These commands were cut off in the middle: {named(work)}. Nobody knows how far they came. Check what they have already done before you decide whether to run them again.')
+        if others:
+            ended.append(f'This ended as well: {"; ".join(others)}.')
         if cut:  # A message arrived in the last moment.
-            return notice, ('CX system message, not from the user: CX was updated in the moment in which your last turn began, and that turn was cut off. '
-                            'Look at the last message and go on with it. Check what was already done before you repeat anything. ' + ended).strip()
-        return notice, f'CX system message, not from the user: CX was updated. {ended} Nothing else has changed.' if ended else None
+            return notice, ' '.join(['CX system message, not from the user: CX was updated in the moment in which your last turn began, and that turn was cut off. '
+                                     'Look at the last message and go on with it. Check what was already done before you repeat anything.', *ended])
+        if ended and not (work or others or lost):
+            ended.append('Nothing else has changed.')
+        return notice, ' '.join(['CX system message, not from the user: CX was updated.', *ended]) if ended else None
 
 
 if __name__ == '__main__':

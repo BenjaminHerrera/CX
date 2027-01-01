@@ -6,20 +6,43 @@ unset CX_WORKFLOW_PROJECTION_DIR CX_WORKFLOW_CONTEXT
 # Set under systemd, also on GitHub. CX would start long work in a group of its own.
 unset INVOCATION_ID
 
-# Keep the CI steps in this order. Stop at the first failed command.
+# CI runs these parts at the same time, each on a machine of its own. They take about equally long.
+# A group that no part names runs in part 1, so that a new one cannot be forgotten.
+parts=(
+  "queue smoke ssh screens watch"
+  "accounts github-write native-dispatch parent"
+  "workflow-menu github-merge github parent-claude"
+  "workflow discord sessions"
+)
+
+# Stop at the first failed command.
 if (( $# != 1 )); then
-  echo "Usage: bash scripts/offline-checks.sh all|GROUP" >&2
+  echo "Usage: bash scripts/offline-checks.sh all|GROUP|PART/${#parts[@]}" >&2
   exit 2
 fi
 selected=$1
-matched=false
-group() {
-  if [[ $selected == all || $selected == "$1" ]]; then
-    matched=true
-    echo "Offline checks ($1)"
-    return 0
+lane=
+if [[ $selected == */* ]]; then
+  lane=${selected%%/*}
+  if [[ ! $lane =~ ^[1-9][0-9]*$ || $selected != "$lane/${#parts[@]}" ]] || (( lane > ${#parts[@]} )); then
+    echo "There are ${#parts[@]} parts, from 1/${#parts[@]} to ${#parts[@]}/${#parts[@]}." >&2
+    exit 2
   fi
-  return 1
+fi
+matched=false
+chosen() {
+  if [[ -z $lane ]]; then
+    [[ $selected == all || $selected == "$1" ]]
+  elif [[ $1 == setup || " ${parts[lane-1]} " == *" $1 "* ]]; then
+    return 0
+  else
+    (( lane == 1 )) && [[ " ${parts[*]} " != *" $1 "* ]]
+  fi
+}
+group() {
+  chosen "$1" || return 1
+  matched=true
+  echo "Offline checks ($1), $(date +%T)"
 }
 
 if group setup; then

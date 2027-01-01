@@ -656,7 +656,7 @@ class Queue:
                 notice['error'] = 'The Discord bot is not running' if answer is None else words((answer or {}).get('error') or 'The bot could not post it')
         if self.record['policy']['remind']:
             # A standstill names everything that is open. One reminder is enough for all of it.
-            told = [incident for incident in self.open() if incident.get('notice') and incident['kind'] not in ('quiet', 'finished', 'refused', 'failed', 'started', 'outage', 'summary', 'limits', 'held', 'day') and not incident.get('retries') and not incident['notice'].get('once')]
+            told = [incident for incident in self.open() if incident.get('notice') and incident['kind'] not in ('quiet', 'finished', 'refused', 'links', 'failed', 'started', 'outage', 'summary', 'limits', 'held', 'day') and not incident.get('retries') and not incident['notice'].get('once')]
             for incident in [item for item in told if item['kind'] == 'standstill'] or told:
                 notice = incident['notice']
                 if notice['delivered'] and self.now() - notice['delivered'] >= REMINDERS[min(notice['reminded'], len(REMINDERS) - 1)]:
@@ -776,6 +776,12 @@ class Queue:
                 self.close('board', 'The board can be used again' if not error else 'The reason changed', incident)
         if error:
             self.incident('board', 'queue', error, f'{error if error.startswith("CX cannot") else "CX cannot use the project board. " + error}. The issues that it knows go on.', owner=True)
+        error = board.get('linkError')
+        for incident in self.open('links'):
+            if incident['trigger'] != error:
+                self.close('links', 'Pull requests can be linked again' if not error else 'The reason changed', incident)
+        if error:
+            self.incident('links', 'queue', error, f'The column "Linked pull requests" of the board stays empty for finished issues: {error}. Everything else goes on.', owner=True)
         trigger = digest(sorted(refused.items()))
         for incident in self.open('refused'):
             if incident['trigger'] != trigger:
@@ -1702,7 +1708,7 @@ class Queue:
                 self.close('finished', 'The queue goes on', incident)
             return False
         for incident in self.open():
-            if incident['kind'] not in ('finished', 'board', 'source', 'refused', 'started', 'summary', 'limits', 'held', 'day'):
+            if incident['kind'] not in ('finished', 'board', 'links', 'source', 'refused', 'started', 'summary', 'limits', 'held', 'day'):
                 self.close(incident['kind'], 'The queue ended', incident)
         count = lambda state: sum(item['state'] == state for item in items)
         parts = [f'{count(state)} {label}' for state, label in (('done', 'done'), ('failed', 'failed'), ('cancelled', 'cancelled'), ('skipped', 'left out'), ('parked', 'parked on the board')) if count(state)]

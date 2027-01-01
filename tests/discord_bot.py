@@ -2518,7 +2518,7 @@ class Handover(Case):
         term = self.term
         long = ' '.join(f'word{i:03d}' for i in range(75))
         for foreign, text in [('fix ', 'message'), ('x'*400 + '\n', long)]:
-            with self.subTest(text=text[:20]), mock.patch.object(module.sessions.terminal, 'DELIVERY_TIMEOUT', .3):
+            with self.subTest(text=text[:20]):
                 term.draft = ''
                 await self.send(text)
                 term.tick()
@@ -2526,7 +2526,7 @@ class Handover(Case):
                 self.assertTrue(term.delivery.hold(b' more\r\x1b[200~a\rb\x1b[201~'))
                 term.tick()
                 self.assertIsNotNone(term.delivery.owner)
-                await asyncio.sleep(.35)
+                term.delivery.deadline = 0  # Its time is over. A short real one ends too early on a slow machine.
                 term.tick()
                 self.assertIsNone(term.delivery.owner)
                 self.assertEqual(term.draft, foreign + text + ' more\x1b[200~a\rb\x1b[201~')
@@ -3999,6 +3999,18 @@ class Handover(Case):
         await self.until(lambda: 'low' in latest[-1]['content'])
         self.assertIsNone(talk.driver.effort)
         self.assertIn('low', (await self.model_card(channel))['content'])
+        # The bot is still busy with the card when the terminal changes the effort again.
+        latest = self.discord.followups[talk.last_card[0].token]
+        async with talk.opening:
+            self.event('thread/settings/updated', threadSettings=dict(model='alpha', effort='ultra'))
+            await self.until(lambda: talk.driver.effort == 'ultra')
+            count = len(latest)
+        await self.until(lambda: 'ultra' in latest[-1]['content'])
+        self.assertEqual(len(latest), count + 1)
+        # What the card already shows is not written again. That would also remove the words that the change was accepted.
+        self.event('thread/settings/updated', threadSettings=dict(model='alpha', effort='ultra'))
+        await asyncio.sleep(.2)
+        self.assertEqual(len(latest), count + 1)
 
     async def test_live_terminal_receives_one_copy_and_can_switch(self):
         bot, channel, talk = await self.shared_codex()

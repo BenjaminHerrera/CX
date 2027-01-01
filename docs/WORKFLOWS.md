@@ -352,7 +352,8 @@ cards of an earlier script.
 
 New cards join within five minutes, or within half an hour if everything was done. CX moves
 its cards to the columns that your board has, such as *In Progress*, *In Review*, *Blocked*
-and *Done*. With `-- --no-merge`, a card stays in review until you merge. You can move cards too: put a waiting card into *Backlog*, and CX leaves it until
+and *Done*. After the merge, it also links the pull request to the closed issue, so that the
+column *Linked pull requests* of the board shows it. With `-- --no-merge`, a card stays in review until you merge. You can move cards too: put a waiting card into *Backlog*, and CX leaves it until
 you take it out again. The GitHub token needs [access to projects](#github-token-permissions).
 
 <a id="several-repositories"></a>

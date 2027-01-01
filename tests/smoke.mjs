@@ -642,6 +642,33 @@ check('clean releases exclude runtime data and run after extraction',()=>{
     else { reset(); run('bash',[path.join(bundle,'cx'),project],{env:{...env,CX_CODEX_HOME:path.join(bundle,'data/codex')}}); contains(lastRun(),`src=${bundle}/data/codex`); }
   }
 });
+check('each part of the tests runs on GitHub',() => {
+  const ci=fs.readFileSync(path.join(root,'.github/workflows/ci.yml'),'utf8'),script=fs.readFileSync(path.join(root,'scripts/offline-checks.sh'),'utf8');
+  const parts=script.match(/^parts=\(\n([^)]*)\n\)/m)[1].split('\n').map(line => line.trim().replaceAll('"','').split(' '));
+  const groups=[...script.matchAll(/^if group ([a-z-]+);/gm)].map(match => match[1]),named=parts.flat();
+  assert.deepEqual(JSON.parse(ci.match(/^ +part: (\[.*\])$/m)[1]),parts.map((_,index) => index+1));
+  assert.ok(ci.includes(`offline-checks.sh \${{ matrix.part }}/${parts.length}`));
+  assert.equal(new Set(named).size,named.length);
+  assert.deepEqual(named.filter(name => !groups.includes(name)),[]);
+  // The rules of main name this check. Skipped instead of failed, it would count as passed.
+  assert.match(ci,/\n  offline:\n    name: Offline checks\n    needs: parts\n(?: +#.*\n)?    if: always\(\)\n/);
+  // With programs that only note how they were called, all parts together do what `all` does.
+  const copy=path.join(temp,'parts'),bin=path.join(copy,'bin'),log=path.join(copy,'log');
+  for (const folder of ['scripts','bin','container/mcp/node_modules']) fs.mkdirSync(path.join(copy,folder),{recursive:true});
+  fs.copyFileSync(path.join(root,'scripts/offline-checks.sh'),path.join(copy,'scripts/offline-checks.sh'));
+  for (const name of ['package-lock.json','node_modules/.cx-lock']) fs.writeFileSync(path.join(copy,'container/mcp',name),'{}');
+  for (const name of ['node','python3','npm','git','tmux']) fs.writeFileSync(path.join(bin,name),`#!/bin/bash\necho "${name} $*" >> "$CALLS"\n`,{mode:0o755});
+  const calls=selected => {
+    fs.writeFileSync(log,'');
+    const result=spawnSync('bash',[path.join(copy,'scripts/offline-checks.sh'),selected],{encoding:'utf8',env:{PATH:bin+':'+process.env.PATH,CALLS:log}});
+    assert.equal(result.status,0,selected+': '+result.stderr);
+    return fs.readFileSync(log,'utf8').split('\n').filter(line => line && !line.startsWith('npm '));
+  };
+  const all=calls('all').sort(),split=parts.map((_,index) => calls(`${index+1}/${parts.length}`));
+  assert.ok(all.length > 50 && split.every(commands => commands.length > 2));
+  assert.deepEqual(split.flat().sort(),all);
+  for (const wrong of ['0/4','5/4','1/3','01/4','x/4']) assert.equal(spawnSync('bash',[path.join(root,'scripts/offline-checks.sh'),wrong]).status,2);
+});
 console.log(`\n${checks} offline checks passed. Docker build/runtime and live login were not tested.`);
 } finally {
   fs.rmSync(temp,{recursive:true,force:true});

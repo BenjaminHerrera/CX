@@ -38,7 +38,8 @@ It waits, and after ten minutes says why. Commands that only wait, `cx-call wait
 the assistant gets one message to start them again.
 
 To move such a session at once, press **Ctrl-]**, let go, then **u**. In Discord, its channel offers **Move now**
-after half an hour. An answer is always finished first, but commands in the background end.
+after half an hour. An answer is always finished first, but commands, other assistants, workflows and planned wake-ups in the
+background end. The assistant gets one message that names them. It checks how far they came before it runs anything again.
 
 | Setting | Effect |
 |---|---|
@@ -81,7 +82,7 @@ the same channel when it is done, or why it failed. If it failed, your version s
 <a id="upgrade-to-v230"></a>
 <a id="update-from-an-earlier-cx-checkout"></a>
 
-## 🚀 Upgrade to 2.11.3
+## 🚀 Upgrade to 2.12.0
 
 **From 2.10 or 2.11, run `cx update`.** Open sessions, the Discord bot and queues [move by themselves](#update-with-one-command).
 
@@ -97,14 +98,14 @@ From an earlier version:
    ./install.sh
    ```
 
-   From a release, extract `cx-2.11.3-install.tar.gz` and run `./install.sh`
+   From a release, extract `cx-2.12.0-install.tar.gz` and run `./install.sh`
    inside it. If you installed with `--prefix`, use the same prefix again.
 4. Restart the Discord bot, also for the last time: `cx discord stop`, then `cx discord start`. If you
    started it with `cx discord enable`, run that command again instead.
 5. Check the result and start a new session:
 
    ```bash
-   cx --version     # cx 2.11.3
+   cx --version     # cx 2.12.0
    cx --doctor
    cx update --auto on   # if CX should update itself from now on
    ```

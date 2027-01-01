@@ -688,7 +688,7 @@ class Talk:
         self.returning = False
         self.shared = False
         self.linked, self.relink = None, (0, 0, None)  # When the bot linked an open session by itself
-        self.last_card = self.after_reply = None
+        self.last_card = self.card_shows = self.after_reply = None
         self.newest = None     # The last message in the channel, as far as the bot knows
         self.moved_at = 0.0
         self.note_shown = None
@@ -770,15 +770,16 @@ class Talk:
         if pages > 1:
             rows.append(row(*(button(title, f'model:{target}:{stamp}') for target, title in
                               [(page-1, 'Previous'), (page+1, 'Next')] if 0 <= target < pages)))
-        self.last_card = act, choices, time.monotonic()
+        self.last_card, self.card_shows = (act, choices, time.monotonic()), (model, effort)
         await act.reply(content, rows)
 
     async def refresh_model_card(self, driver):
         async with self.opening:
             if self.driver is driver and self.last_card and self.bot.computer_access(self.channel, self.record):
                 act, choices, opened = self.last_card
-                if time.monotonic() - opened < 840:
-                    await self.model_card(act, driver.current_settings(choices))
+                settings = driver.current_settings(choices)
+                if time.monotonic() - opened < 840 and settings[1:] != self.card_shows:
+                    await self.model_card(act, settings)
                     self.last_card = act, choices, opened
 
     async def join(self):
@@ -1396,7 +1397,7 @@ class Talk:
                     if level is None and self.last_card:
                         level = self.last_card[1].get(data['model'], {}).get('default')
                     self.handoff().remember_model(data['model'], level)
-                if self.last_card and not self.opening.locked():
+                if self.last_card:  # Also during a change by the card itself. Another one can arrive from the terminal meanwhile.
                     self.bot.spawn(self.refresh_model_card(self.driver))
             return
         if kind == 'done' and self.after_reply:
