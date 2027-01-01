@@ -1958,10 +1958,26 @@ class Decisions(Case):
         self.look()
         self.assertEqual([(row[0], row[1], '--abandon-native' in row) for row in world.log], [('recover', 1, True)])
         self.assertEqual(self.texts(), [])
+        # Before, CX did not know how the worker had ended. The try that finds it out fails, and the next one does not wait.
+        world.log.clear()
+        unknown = ended()
+        del unknown['nativeSpawn']['childFailed']
+        world.interrupt(1, 'Native completed turn evidence unavailable', **world.active(**unknown), refusals={})
+        world.refuse['recover'] = 'Consumed native worker without validated completion'
+        self.look(1, 12)
+        tries = len(world.log)
+        self.assertEqual([('--abandon-native' in row) for row in world.log], [False] * tries)
+        world.refuse.clear()
+        known = json.loads((world.store / 'workflows' / world.id(1) / 'state.json').read_text())
+        known['active']['nativeSpawn']['childFailed'] = dict(kind='serverOverloaded')
+        world.write(world.store / 'workflows' / world.id(1) / 'state.json', known)
+        self.look()
+        self.assertEqual((len(world.log), '--abandon-native' in world.log[-1]), (tries + 1, True))
+        world.log.clear()
         # A new worker got the same answer. CX does not try that for ever, and never with other words.
         world.interrupt(1, reason, **world.active(**ended()), refusals=dict(dispatcher=2))
         self.look(1, 40)
-        self.assertEqual(len(world.log), 1)
+        self.assertEqual(world.log, [])
         text, = self.texts('flagged for possible')
         self.assertIn('This is the second time in a row, and the same words would be refused again.', text)
         self.assertIn('--abandon-native', text)

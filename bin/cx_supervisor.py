@@ -1110,6 +1110,8 @@ class Queue:
             state.update(count=0, at=now + LOGIN_WAITS[0], told=False, anew=now)
         for old in [old for old in plan['tries'] if old != mark][:-50]:
             del plan['tries'][old]
+        if state.get('command') not in (None, command):  # The last try has found out what it needs, or an update knows more. That does not have to wait.
+            state.update(command=None, at=min(state['at'], now))
         waits, allowed = LOGIN_WAITS if login else WAITS, limits(entry, self.record)
         most = allowed['loginTries' if login else 'recoveriesInARow']  # None means no end.
         plan.update(now=mark, may=True, over=bool(state.get('gone')) or most is not None and state['count'] >= most or plan['total'] >= allowed['recoveries'])
@@ -1142,7 +1144,7 @@ class Queue:
         plan = item['entry']['recovery']
         incident.update(mark=item['row']['progress'], again=None)
         if not late:
-            state.update(count=state['count'] + 1, since=now)
+            state.update(count=state['count'] + 1, since=now, command=command)
             plan['total'] += waits is WAITS
         state['at'] = now + waits[min(state['count'], len(waits) - 1)]
         error = self.recover(item, incident, 'recover', command)
