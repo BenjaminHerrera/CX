@@ -210,6 +210,7 @@ function projectSessions(state) {
 function unresolvedChild(state) {
   const spawn=state.active?.nativeSpawn;
   if(spawn?.phase!=='implement' || state.github?.intent)return false;
+  if(spawn.childFailed)return true;  // Its turn has ended without a result, so nothing can prove one any more.
   if(spawn.parentCompleted){
     // Only Codex with an observed wait can reverify missing completion evidence.
     if(state.brief.platform==='codex'&&spawn.waitObserved)return false;

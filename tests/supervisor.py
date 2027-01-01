@@ -1948,6 +1948,24 @@ class Decisions(Case):
         self.assertIn('It is about something that no assistant can deliver or decide.', self.texts('physical phone')[0])
         self.assertEqual((self.question()['answeredBy'], self.question()['decisionsLeft']), ('owner', 5))
 
+    def test_a_worker_that_its_provider_has_ended(self):
+        """The real case (#184): a safety filter ended the worker, and CX looked for its result again and again."""
+        reason = 'The provider has ended the worker with an error: This content was flagged for possible cybersecurity risk.'
+        world, _ = self.decided(1)
+        self.record['policy']['abandon'] = True  # As in a queue in which an assistant decides
+        ended = lambda **more: dict(nativeSpawn=dict(phase='implement', child=identity(1, 9), toolUseId='call_1', waitObserved=True, parentCompleted=True, childFailed=dict(kind='cyberPolicy', reason='x')), **more)
+        world.interrupt(1, reason, **world.active(**ended()), refusals=dict(dispatcher=1))
+        self.look()
+        self.assertEqual([(row[0], row[1], '--abandon-native' in row) for row in world.log], [('recover', 1, True)])
+        self.assertEqual(self.texts(), [])
+        # A new worker got the same answer. CX does not try that for ever, and never with other words.
+        world.interrupt(1, reason, **world.active(**ended()), refusals=dict(dispatcher=2))
+        self.look(1, 40)
+        self.assertEqual(len(world.log), 1)
+        text, = self.texts('flagged for possible')
+        self.assertIn('This is the second time in a row, and the same words would be refused again.', text)
+        self.assertIn('--abandon-native', text)
+
     def test_files_that_the_owner_has_approved_by_name(self):
         """The real case: the rules of a queue approved a file in words, and CX still stopped there, because words approve no files."""
         def rule(text):

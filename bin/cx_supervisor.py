@@ -1076,7 +1076,7 @@ class Queue:
     def may_recover(self, item):
         """Whether the owner leaves this recovery to CX, and CX can do it at all."""
         policy, command = self.record['policy'], (item['row'] or {}).get('nextCommand') or ''
-        return policy['recover'] and ('--abandon-native' not in command or policy['abandon']) and '--container-gone' not in command
+        return policy['recover'] and not (item['row'] or {}).get('refused') and ('--abandon-native' not in command or policy['abandon']) and '--container-gone' not in command
 
     def told(self, state, incident, key, text):
         """Tell the owner once. It only counts when the message has arrived, also if the incident has ended by then."""
@@ -1094,7 +1094,8 @@ class Queue:
             entry.get('recovery', {}).update(may=False)
             if incident.get('asked') != command:
                 incident['asked'] = command
-                self.notify(incident, f'{incident["summary"]} To continue, inspect it and run: {command}')
+                self.notify(incident, f'{incident["summary"]} This is the second time in a row, and the same words would be refused again. CX does not reword them to get around that. '
+                            f'Change the issue or its brief, or ask the provider for access. To try it once more, run: {command}' if row.get('refused') else f'{incident["summary"]} To continue, inspect it and run: {command}')
             return
         if incident.get('due'):  # It was just accepted. See follow_up().
             if incident.get('mark') == row['progress']:

@@ -515,10 +515,10 @@ os.read(0, 1)
                         file.write_text(json.dumps(dict(instance=instance)))
                         file.chmod(0o600)
                 row['brief']['platform'] = 'codex'
-                for completed, waited in ((False, False), (True, False), (True, True)):
-                    pending = not waited
+                for completed, waited, failed in ((False, False, False), (True, False, False), (True, True, False), (True, True, True)):
+                    pending = not waited or failed
                     row['active']['nativeSpawn'] = dict(phase='implement', child=A, parentCompleted=completed,
-                                                       waitObserved=waited)
+                                                       waitObserved=waited, **(dict(childFailed=dict(kind='serverOverloaded')) if failed else {}))
                     projection = dict(row, unresolvedChild=pending)
                     del projection['active']
                     for file, data in ((root/(B+'.json'), projection), (store/'state.json', row)):

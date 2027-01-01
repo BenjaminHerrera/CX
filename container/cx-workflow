@@ -634,6 +634,7 @@ function reviseState(state,brief) {
   // Whoever changes the tier in a brief means this issue, whatever the queue has.
   if ((brief.limits?.tier || 'standard') !== (state.brief.limits?.tier || 'standard')) takeTier(state, brief.limits?.tier || 'standard');
   if (brief.limits?.correctionRounds !== state.brief.limits?.correctionRounds) delete state.rounds;
+  delete state.refusals;  // Other words, or a decision of the owner
   const revisions=path.join(location(state.id),'revisions');privateDir(revisions);atomic(path.join(revisions,String(state.revision)+'.json'),{revision:state.revision,brief:state.brief,acceptance:state.accepted||null,at:state.updated});
   if (state.runLimitPause) { delete state.runLimitPause; delete state.error; }
   if (state.batchId) { state.batchRevisionPending = true; delete state.error; }
@@ -1882,7 +1883,7 @@ async function nativeTurn(state, role, context, signal, usage) {
     }}});
     stopWatch?.();
     await batchPending;if(claudePollError)throw claudePollError;
-    const limit=nativeFailure(cli,response.out,claudeResult);if(limit)throw limit;
+    const limit=nativeFailure(cli,response.out,claudeResult);if(limit){if(noteRefusal(state,role,limit.message))save(state);throw limit;}
     if(response.code!==0&&!(cutoff&&[null,143,130].includes(response.code)))throw Error('Native worker failed without a reason ('+(response.code===null?'ended by a signal':'exit code '+response.code)+'); authentication, permissions or quota may require owner action');
     let text='',session;
     if(cli==='codex'){
@@ -1913,7 +1914,7 @@ async function nativeTurn(state, role, context, signal, usage) {
           const member=batchMembers.get(slot.name),args=inputs.find(row=>row.name===slot.name).args;
           proofs.push(cli==='claude'
             ? nativeClaude.foregroundProof(spawnFile,batchResults.get(member.nativeId),claudeResult,slot)
-            : await nativeSpawn.verifyCompletion(spawnFile,{cwd:state.worktree,baseFlags:[...(state.brief.profile?['--profile',state.brief.profile]:[])],dispatchText:prompt(state,role,context),workerText:args.message,child:member.id,slot}));
+            : await provenWorker(state,spawnFile,{cwd:state.worktree,baseFlags:[...(state.brief.profile?['--profile',state.brief.profile]:[])],dispatchText:prompt(state,role,context),workerText:args.message,child:member.id,slot}));
         }
         state.active.nativeSpawn.parentCompleted=true;
         // Both proofs are verified: record them durably, commit the writer's owned
@@ -1923,13 +1924,13 @@ async function nativeTurn(state, role, context, signal, usage) {
         commitAndFenceBatch(state,spawnConfig,spawnFile,proofs,report);
       }else{
         if(!spawnChild||!state.active.nativeSpawn.waitObserved||(!state.active.nativeSpawn.parentCompleted&&!historyPending))throw Error('Native dispatch did not establish its child and parent turn');
-        const proof=cli==='claude'?nativeClaude.foregroundProof(spawnFile,claudeToolResult,claudeResult):await nativeSpawn.verifyCompletion(spawnFile,{cwd:state.worktree,baseFlags:[...(state.brief.profile?['--profile',state.brief.profile]:[])],dispatchText:prompt(state,role,context),workerText:prompt(state,'implementer',context),child:spawnChild.id});
+        const proof=cli==='claude'?nativeClaude.foregroundProof(spawnFile,claudeToolResult,claudeResult):await provenWorker(state,spawnFile,{cwd:state.worktree,baseFlags:[...(state.brief.profile?['--profile',state.brief.profile]:[])],dispatchText:prompt(state,role,context),workerText:prompt(state,'implementer',context),child:spawnChild.id});
         state.active.nativeSpawn.parentCompleted=true;
         spawnChild.status='completed';state.active.nativeSpawn.childCompleted=true;state.active.nativeSpawn.completionProof=proof;save(state);
         atomic(path.join(path.dirname(spawnFile),'completion.json'),{schema:1,workflow:state.id,action:state.active.id,revision:state.revision,coordinator:state.coordinator,child:cli==='claude'?spawnChild.nativeId:spawnChild.id,toolUseId:state.active.nativeSpawn.toolUseId,proof,report:redact(String(text||'').slice(0,8000))});
       }
     }
-    participant.status=coordinating?'waiting':'completed';save(state);
+    participant.status=coordinating?'waiting':'completed';if(state.refusals)delete state.refusals[role];save(state);
     if(context.probe)return String(text || '').trim();
     if(role==='reviewer'){
       try{return answerJson(text);}catch{throw unusable('Invalid reviewer JSON response');}
@@ -2033,6 +2034,28 @@ function implementerResult(state){
 }
 function recordRuntimeCommit(state,commit,slot){if(!commit)return;state.lastRuntimeCommit={sha:commit.sha,paths:commit.paths,slot,action:state.active.id,at:new Date().toISOString()};journal(state,'runtime-commit',state.lastRuntimeCommit);}
 const REVERIFIED_REPORT='Native completion was verified from native metadata during explicit recovery; the coordinator handoff text was not retained.';
+// A provider that refuses a text for its safety rules refuses it again. CX never rewords it. After the second time in the same role, the owner decides.
+const REFUSAL = /flagged for possible|\b(?:cyber|bio)[_ -]?policy\b|misalignment policy/i, REFUSALS = 2;
+function noteRefusal(state, role, text) {
+  if (!REFUSAL.test(text || '')) return false;
+  state.refusals = {...state.refusals, [role]:(state.refusals?.[role] || 0) + 1};
+  return true;
+}
+const refused = state => Object.values(state.refusals || {}).some(count => count >= REFUSALS);
+// The proof of a worker that has finished. If its turn has ended without a result, this is noted, so that a recovery can give it up at once.
+async function provenWorker(state, file, options) {
+  try { return await nativeSpawn.verifyCompletion(file, options); }
+  catch (error) {
+    const info = state.active?.nativeSpawn;
+    if (error.endedTurn && info && !info.childFailed) {
+      const {kind, reason} = error.endedTurn;
+      info.childFailed = {...(kind && {kind}), ...(reason && {reason:redact(reason)})};
+      noteRefusal(state, 'dispatcher', [reason, kind?.replace(/Policy/, ' policy')].join(' '));
+      save(state);
+    }
+    throw error;
+  }
+}
 async function reverifyCompletion(state) {
   const info=state.active?.nativeSpawn;
   if(state.brief.platform!=='codex'||info?.phase!=='implement'||!info.parentCompleted||!info.waitObserved)return null;
@@ -2043,11 +2066,11 @@ async function reverifyCompletion(state) {
   if(info.batch){
     const children=nativeBatch.starts(config,info.file);if(children.length!==config.batch.slots.length)return null;
     const inputs=batchArguments(state,context),proofs=[];
-    for(const slot of config.batch.slots)proofs.push(await nativeSpawn.verifyCompletion(info.file,{cwd:state.worktree,baseFlags,dispatchText,workerText:inputs.find(row=>row.name===slot.name).args.message,child:children.find(row=>row.slot.name===slot.name).nativeId,slot}));
+    for(const slot of config.batch.slots)proofs.push(await provenWorker(state,info.file,{cwd:state.worktree,baseFlags,dispatchText,workerText:inputs.find(row=>row.name===slot.name).args.message,child:children.find(row=>row.slot.name===slot.name).nativeId,slot}));
     for(const row of state.sessions||[])if(row.actionId===state.active.id&&row.role==='implementer')row.status='completed';proveBatch(state,config,info.file,proofs,REVERIFIED_REPORT);value=commitAndFenceBatch(state,config,info.file,proofs,REVERIFIED_REPORT);journal(state,'native-completion-reverified',{action:state.active.id});return value;
   }else{
     if(!info.child)return null;
-    const proof=await nativeSpawn.verifyCompletion(info.file,{cwd:state.worktree,baseFlags,dispatchText,workerText:prompt(state,'implementer',context),child:info.child});
+    const proof=await provenWorker(state,info.file,{cwd:state.worktree,baseFlags,dispatchText,workerText:prompt(state,'implementer',context),child:info.child});
     value={schema:1,workflow:state.id,action:state.active.id,revision:state.revision,coordinator:state.coordinator,child:info.child,toolUseId:info.toolUseId,proof,report:REVERIFIED_REPORT};info.completionProof=proof;
   }
   for(const row of state.sessions||[])if(row.actionId===state.active.id&&row.role==='implementer')row.status='completed';
@@ -3322,6 +3345,7 @@ async function runOnce(id, requestMerge, resumeClosure, ending = {}) {
   const again = async error => {
     const retries = state.brief.limits?.retries ?? STEP_PAUSES.length;
     if (stop.signal.aborted || error.unreconciledGroup || error.nativeLimit || state.active && state.active.phase !== 'review' || fs.existsSync(control)) return false;
+    if (refused(state)) return false;
     const mark = resultMark(state), count = state.stumbles?.mark === mark ? state.stumbles.count + 1 : 1, reason = redact(error.message).slice(0,400);
     if (count > retries) return false;
     const pause = Math.max(STEP_PAUSES[count-1] * 1000, (error.retryAt || 0) - Date.now());
@@ -5541,6 +5565,7 @@ async function main(args, dispatch, stoppedBatch) {
       }
       removeOwnIndexLock(state,!!(restarted||rebooted));
       state.gitLocks=gitLocks(state.worktree);
+      if (refused(state)) delete state.refusals;  // Only the owner recovers this, and wants another try.
       // Only a committed, unlaunched action can reuse the coordinator's existing verdict.
       let reverifyError=null;if(!abandonment)try{await reverifyCompletion(state);}catch(error){reverifyError=error;}
       if(!abandonment)resumeProvenCommit(state);
@@ -5632,5 +5657,5 @@ async function main(args, dispatch, stoppedBatch) {
   }
   throw Error('Unknown workflow command');
 }
-module.exports={limitMessage,reviseState,changeTier,takeChoice,choiceFor,goesOnWith,takeTier,findingsFor,correctionLimit,standstill,standstillQuestion,disagreement,settleTree,safeOutput,onlyHere,currentInstructions,ask,work,verdict,reviewCompletion,answerJson,codexFailure,takeGuard,resultMark,correctChecks,takeChecks,correctedBrief,batchSource,waitsOutside,githubOutage,save,prepareIssue,leftovers,workflowHeads,refreshBatch,dispatchSequential,sanitizeFeedback,runCheck,recordBashDenial,explainBlockedReview,trackWait,batchContext,catchUp,withMergeLease,mergeScheduler,failedRequired,reviewRecord,reviewIssue,nativeOutput,cleanupSuccess,withShutdownGuard,redact,shortTemp,actionTiming,checkTiming,nativeFailure,environState,stopLeftovers,batchArguments,captureIdentity,validateBrief,prompt,accept,enqueue,native,capabilities,execute,groupAlive,run,main,revisionUI,briefDigest};
+module.exports={provenWorker,noteRefusal,refused,limitMessage,reviseState,changeTier,takeChoice,choiceFor,goesOnWith,takeTier,findingsFor,correctionLimit,standstill,standstillQuestion,disagreement,settleTree,safeOutput,onlyHere,currentInstructions,ask,work,verdict,reviewCompletion,answerJson,codexFailure,takeGuard,resultMark,correctChecks,takeChecks,correctedBrief,batchSource,waitsOutside,githubOutage,save,prepareIssue,leftovers,workflowHeads,refreshBatch,dispatchSequential,sanitizeFeedback,runCheck,recordBashDenial,explainBlockedReview,trackWait,batchContext,catchUp,withMergeLease,mergeScheduler,failedRequired,reviewRecord,reviewIssue,nativeOutput,cleanupSuccess,withShutdownGuard,redact,shortTemp,actionTiming,checkTiming,nativeFailure,environState,stopLeftovers,batchArguments,captureIdentity,validateBrief,prompt,accept,enqueue,native,capabilities,execute,groupAlive,run,main,revisionUI,briefDigest};
 if(require.main===module)main(process.argv.slice(2)).catch(error=>{console.error('cx-workflow: '+(process.argv[2]==='revision-ui'?'Sessions revision unavailable; inspect/reconcile before a fresh preview':redact(error.message)));process.exitCode=1;});
