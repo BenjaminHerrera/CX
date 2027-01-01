@@ -52,6 +52,7 @@ TIMER_LOOK = 10            # How often the bot looks for due timers
 MOVE_STATUS = 6            # How soon the status returns to the end of the channel
 STOP_WAIT = 10             # Then the assistant is ended
 LOOK = 5                   # How soon work on the computer appears
+UPDATE_STARTS = 60         # By then an update that was asked for here holds its lock, or it has ended
 RENEW_TELL = 1800           # An open session that waits this long for a new version of CX gets a button
 RELINK = 10                # How soon a session that was opened again is joined
 RELINK_STABLE = 60         # A link that breaks sooner is tried less often
@@ -80,6 +81,14 @@ def button(label, identity, style=2, emoji=None, disabled=False):
 
 def row(*items):
     return dict(type=1, components=list(items))
+
+
+def release(version):
+    return f'https://github.com/{cx_update.REPOSITORY}/releases/tag/v{version}'
+
+
+def updated(before, now):
+    return f'🎉 **CX was updated** from {before} to {now}. Open sessions move to it as soon as they are idle.\nWhat is new: <{release(now)}>'
 
 
 def select(identity, placeholder, options, many=False):
@@ -1925,6 +1934,7 @@ class Bot:
         self.reasons, self.unadded = {}, {}
         self.outdated = lambda: False
         self.version = None  # Of the running program. None says nothing about updates.
+        self.image = None
         self.accounts = []
 
     def set_aside(self):
@@ -2495,6 +2505,7 @@ class Bot:
                 dict(words, name='notify', description='When Discord notifies you',
                      choices=[dict(name='After every run', value='always'), dict(name='Only if there is something new', value='news')])]),
             dict(name='status', description='Show what CX is doing'),
+            dict(name='update', description='Look for a new version of CX and install it'),
             dict(name='refresh', description='Refresh the menu'),
         ]
         await self.rest.request('PUT', f'/applications/{self.application}/guilds/{self.guild}/commands',
@@ -3599,7 +3610,7 @@ class Bot:
                 name, _, value = act.payload.get('custom_id', '').partition(':')
                 self.store.audit('button' if kind == 3 else 'form', act.user, name=name, channel=act.channel)
                 await getattr(self, 'on_' + name, self.unknown)(act, value)
-        except (DriverError, DiscordError, Busy, RateLimited, Uncertain, ConnectionError, ValueError, OSError) as error:
+        except (DriverError, DiscordError, Busy, RateLimited, Uncertain, ConnectionError, ValueError, OSError, cx_update.Problem) as error:
             await act.reply('⚠️ ' + text.escape(text.plain(redact(str(error), self.secrets), 600)))
 
     async def unknown(self, act, _value):
@@ -3647,6 +3658,9 @@ class Bot:
             await act.defer()
             await asyncio.gather(*(talk.driver.activity() for talk in self.talks.values() if talk.driver))
             await act.reply(self.summary())
+        elif name == 'update':
+            await act.defer()
+            await act.reply(*await self.offer_update())
         elif record is None:
             await act.reply('Use this command in the channel of a conversation.')
         elif name == 'model':
@@ -5065,27 +5079,72 @@ class Bot:
         return self.ready.is_set() and self.recovered.is_set()
 
     async def tell_update(self):
-        """Once after each update, and once after an automatic one that failed."""
-        before, state = self.store.state.get('version'), cx_update.settings(self.data_home)
+        """Once after each update, and once after one that failed without anybody at the computer."""
+        before, state, asked = self.store.state.get('version'), cx_update.settings(self.data_home), self.store.state.get('update_asked')
         failed = state.get('failed') or {}
-        words = None
+        words, saved = None, dict(update_asked=None)
         if self.version and before != self.version:
-            if before:
-                words = (f'🎉 **CX was updated** from {before} to {self.version}. Open sessions move to it as soon as they are idle.\n'
-                         f'What is new: <https://github.com/{cx_update.REPOSITORY}/releases/tag/v{self.version}>')
-            saved = dict(version=self.version)
+            if before and self.store.state.get('update_told') != self.version:
+                words = updated(before, self.version)
+            saved['version'] = self.version
+        elif asked and self.outdated():  # The bot can take an hour to start again. Whoever asked hears about it now.
+            now = cx_update.current()
+            words = updated(self.version, now)
+            saved['update_told'] = now
         elif failed.get('at') and failed['at'] != self.store.state.get('update_failed'):
             words = (f'⚠️ **CX {failed.get("version")} could not be installed.** The old version stays in use, and nothing is broken.\n> '
                      + text.escape(text.plain(redact(str(failed.get('reason')), self.secrets), 400))
-                     + ('\nIt does not try again by itself. Run `cx update` on your computer.' if failed.get('last') else '\nIt tries again tomorrow.'))
-            saved = dict(update_failed=failed['at'])
+                     + ('\nTo try it again, send `/update`.' if failed.get('last') or failed.get('asked') else '\nIt tries again tomorrow.'))
+            saved['update_failed'] = failed['at']
+        elif asked and time.time() - asked['at'] > UPDATE_STARTS and not await asyncio.to_thread(cx_update.busy):
+            # It notes each failure, so somebody stopped it, or the computer restarted.
+            words = f'⚠️ **The installation of CX {asked["version"]} was interrupted.** The old version stays in use. To try it again, send `/update`.'
         else:
             return
-        board = await self.board() if words else None
-        if words and not (board and await self.post(board, words, forever=True)):
+        if words and not await self.announce((asked or {}).get('channel'), words):
             return  # The next look tries it again.
         self.store.state.update(saved)
         self.store.save()
+
+    async def announce(self, channel, words):
+        """Where the owner asked, or with the workflows if nobody asked or that channel is gone."""
+        if channel:
+            with contextlib.suppress(DiscordError):
+                return await self.post(channel, words, forever=True)
+        board = await self.board()
+        return board and await self.post(board, words, forever=True)
+
+    async def offer_update(self):
+        """The words and buttons of /update."""
+        if await asyncio.to_thread(cx_update.busy):
+            return ('⏳ **CX is being updated.** This can take several minutes.',)
+        newest, _ = await asyncio.to_thread(cx_update.newest)
+        have, auto = cx_update.current(), cx_update.settings(self.data_home).get('auto') is True
+        switch = button('Turn automatic updates ' + ('off' if auto else 'on'), 'autoupdate:' + ('off' if auto else 'on'))
+        about = '\nAutomatic updates are ' + ('on. CX looks once an hour.' if auto else 'off.')
+        if cx_update.number(newest) <= cx_update.number(have):
+            return f'✅ **CX {have} is the newest version.**' + about, [row(switch)]
+        return (f'⬆️ **CX {newest} is available.** You have {have}.\nWhat is new: <{release(newest)}>\n'
+                'You can go on working while it installs.' + about, [row(button(f'Install {newest}', f'install:{newest}', 1), switch)])
+
+    async def on_install(self, act, version):
+        if not re.fullmatch(r'[0-9]{1,4}(\.[0-9]{1,4}){2}', version):
+            raise DriverError('This button is out of date. Send /update again')
+        if cx_update.number(version) <= cx_update.number(cx_update.current()):
+            await act.update(f'✅ CX {cx_update.current()} is already installed.')
+            return
+        if await asyncio.to_thread(cx_update.busy):
+            await act.update('⏳ **CX is already being updated.** This can take several minutes.')
+            return
+        self.store.state['update_asked'] = dict(channel=act.channel, at=time.time(), version=version)
+        self.store.save()
+        await asyncio.to_thread(cx_update.start_asked, self.data_home, self.image, version)
+        await act.update(f'⏳ **CX {version} is being installed.** This can take several minutes. You get a message here when it is done.')
+
+    async def on_autoupdate(self, act, value):
+        await asyncio.to_thread(cx_update.automatic, self.data_home, value == 'on')
+        await act.update('✅ Automatic updates are on. CX looks for a new version once an hour and installs it by itself.' if value == 'on' else
+                         '✅ Automatic updates are off. To look for a new version, send `/update`.')
 
     async def tell_waiting(self):
         """Offer the move to a session that is never idle."""

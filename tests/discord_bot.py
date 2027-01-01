@@ -1667,12 +1667,90 @@ class Menu(Case):
         await bot.tell_update()
         await bot.tell_update()
         self.assertEqual(texts().count('**CX was updated** from 3.0.0 to 3.0.1'), 1)
-        for last, words in ((False, 'It tries again tomorrow'), (True, 'Run `cx update` on your computer')):
+        for last, words in ((False, 'It tries again tomorrow'), (True, 'To try it again, send `/update`')):
             module.cx_update.change(self.data, failed=dict(version='3.0.2', reason='No space <@123> left', at=time.time(), last=last))
             await bot.tell_update()
             await bot.tell_update()
             self.assertEqual(texts().count(words), 1)
         self.assertEqual(texts().count('CX 3.0.2 could not be installed'), 2)
+
+    async def test_update_from_discord(self):
+        bot = await self.begin()
+        await self.until(lambda: bot.ready.is_set() and bot.store.state.get('menu'))
+        update, menu, state = module.cx_update, bot.store.state['menu'], lambda: bot.store.state.get('update_asked')
+        bot.version, bot.image, installed, busy, started = '3.0.0', 'local/x', ['3.0.0'], [False], []
+        await bot.tell_update()
+        texts = lambda channel=menu: '\n'.join(self.discord.texts(channel))
+        with mock.patch.multiple(update, prefix=lambda: self.home, busy=lambda: busy[0], current=lambda: installed[0], newest=lambda: ('3.0.1', {}),
+                                 start_asked=lambda *values: started.append(values)):
+            async def send(identity=None):
+                if identity:
+                    act = self.discord.press(menu, identity)
+                    return (await self.until(lambda: self.answer(act)))['data']
+                act = 't' + self.discord.command(menu, 'update')
+                return (await self.until(lambda: self.discord.followups.get(act)))[-1]
+            offer = await send()
+            self.assertIn('CX 3.0.1 is available.** You have 3.0.0', offer['content'])
+            self.assertIn('Automatic updates are off', offer['content'])
+            self.assertEqual([item['custom_id'] for item in self.discord.buttons(offer)], ['install:3.0.1', 'autoupdate:on'])
+            self.assertEqual(started, [])  # Nothing starts without the button.
+
+            self.assertIn('are on', (await send('autoupdate:on'))['content'])
+            self.assertIs(update.settings(self.data)['auto'], True)
+            self.assertEqual([item['custom_id'] for item in self.discord.buttons(await send())], ['install:3.0.1', 'autoupdate:off'])
+            self.assertIn('are off', (await send('autoupdate:off'))['content'])
+            self.assertIs(update.settings(self.data)['auto'], False)
+
+            self.assertIn('Send /update again', (await send('install:$(id)'))['content'])
+            self.assertIn('already installed', (await send('install:3.0.0'))['content'])  # A button of an older message
+            self.assertEqual((started, state()), ([], None))
+
+            self.assertIn('is being installed', (await send('install:3.0.1'))['content'])
+            self.assertEqual(started, [(self.data, 'local/x', '3.0.1')])
+            busy[0] = True
+            self.assertIn('already being updated', (await send('install:3.0.1'))['content'])
+            self.assertIn('is being updated', (await send())['content'])
+            self.assertEqual(len(started), 1)
+            state()['at'] -= 7200
+            await bot.tell_update()
+            self.assertNotIn('interrupted', texts())  # It still runs.
+
+            # It failed, and somebody tries it again.
+            busy[0] = False
+            update.change(self.data, failed=dict(version='3.0.1', reason='No space left', at=time.time(), asked=True))
+            await bot.tell_update()
+            await bot.tell_update()
+            self.assertEqual((texts().count('could not be installed'), texts().count('To try it again, send `/update`'), state()), (1, 1, None))
+
+            # The computer restarted in the middle.
+            await send('install:3.0.1')
+            await bot.tell_update()
+            self.assertNotIn('interrupted', texts())  # It may not have started yet.
+            state()['at'] -= 7200
+            await bot.tell_update()
+            await bot.tell_update()
+            self.assertEqual((texts().count('was interrupted'), state()), (1, None))
+
+            # It worked. The bot still has to wait for somebody, and starts again later.
+            await send('install:3.0.1')
+            installed[0], bot.outdated = '3.0.1', lambda: True
+            await bot.tell_update()
+            await bot.tell_update()
+            self.assertEqual((texts().count('**CX was updated** from 3.0.0 to 3.0.1'), state()), (1, None))
+            bot.version, bot.outdated = '3.0.1', lambda: False
+            await bot.tell_update()
+            self.assertEqual(sum(texts(channel).count('CX was updated') for channel in self.discord.channels), 1)
+            self.assertEqual(bot.store.state['version'], '3.0.1')
+            self.assertIn('CX 3.0.1 is the newest version', (await send())['content'])
+
+            # The bot started again before it could say so, and the channel is gone.
+            bot.store.state['update_asked'] = dict(channel='1', at=time.time(), version='3.0.2')
+            bot.version = '3.0.2'
+            await bot.tell_update()
+            self.assertIn('from 3.0.1 to 3.0.2', texts(bot.store.state['board']))
+
+            with mock.patch.object(update, 'busy', side_effect=update.Problem('This CX runs from a Git checkout.')):
+                self.assertIn('runs from a Git checkout', (await send())['content'])
 
     async def test_a_session_that_never_rests_gets_a_button(self):
         bot = await self.begin()

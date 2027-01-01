@@ -48,6 +48,14 @@ after half an hour. An answer is always finished first, but commands in the back
 
 Sessions that were opened with 2.9.1 or earlier do not know this yet. Close them once and open them again.
 
+<a id="update-from-discord"></a>
+
+### Update from Discord
+
+Send `/update` to [the bot](DISCORD.md). It shows the installed version and the newest one. Tap **Install** to update, or switch
+automatic updates on or off. The installation runs on your computer, so you can go on working or close Discord. The bot tells you in
+the same channel when it is done, or why it failed. If it failed, your version stays in use.
+
 <a id="upgrade-to-v2100"></a>
 <a id="upgrade-to-v2110"></a>
 <a id="upgrade-to-v291"></a>
