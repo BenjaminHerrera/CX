@@ -22,11 +22,15 @@ The full CI mirror requires `tmux` on `PATH` for tests. CI installs it with
 includes `tmux`, such as `tools`. Setup fails if it cannot find `tmux`.
 
 For this repository, use `bash scripts/offline-checks.sh all` as the recommended
-brief check. It runs setup and each Offline checks step in CI order. To focus
-on a step, run `bash scripts/offline-checks.sh setup` once, then replace
-`setup` with the group from the [CI workflow](../.github/workflows/ci.yml),
-such as `workflow` or `github`. Run `node scripts/docs.mjs --check` separately
-for handbook changes.
+brief check. It runs setup and then each group of tests. To focus on one, run
+`bash scripts/offline-checks.sh setup` once, then replace `setup` with the name
+of the group, such as `workflow` or `github`. Run `node scripts/docs.mjs --check`
+separately for handbook changes.
+
+GitHub runs the same groups in parallel parts, such as
+`bash scripts/offline-checks.sh 1/4`. The list `parts` at the top of the script
+says which group belongs to which part. The check `Offline checks` passes only
+if every part has passed.
 
 Use an existing named development environment when working inside cx. Obtain
 permission before installing into a user's persistent environment; never use
