@@ -21,22 +21,22 @@ if (( $# != 1 )); then
   exit 2
 fi
 selected=$1
-part=
+lane=
 if [[ $selected == */* ]]; then
-  part=${selected%%/*}
-  if [[ ! $part =~ ^[1-9][0-9]*$ || $selected != "$part/${#parts[@]}" ]] || (( part > ${#parts[@]} )); then
+  lane=${selected%%/*}
+  if [[ ! $lane =~ ^[1-9][0-9]*$ || $selected != "$lane/${#parts[@]}" ]] || (( lane > ${#parts[@]} )); then
     echo "There are ${#parts[@]} parts, from 1/${#parts[@]} to ${#parts[@]}/${#parts[@]}." >&2
     exit 2
   fi
 fi
 matched=false
 chosen() {
-  if [[ -z $part ]]; then
+  if [[ -z $lane ]]; then
     [[ $selected == all || $selected == "$1" ]]
-  elif [[ $1 == setup || " ${parts[part-1]} " == *" $1 "* ]]; then
+  elif [[ $1 == setup || " ${parts[lane-1]} " == *" $1 "* ]]; then
     return 0
   else
-    (( part == 1 )) && [[ " ${parts[*]} " != *" $1 "* ]]
+    (( lane == 1 )) && [[ " ${parts[*]} " != *" $1 "* ]]
   fi
 }
 group() {
