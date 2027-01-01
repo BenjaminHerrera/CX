@@ -135,7 +135,7 @@ async function inspectTurns(file,{cwd,baseFlags=[],dispatchText,workerText,child
     if(parent?.id!==config.coordinator||worker?.id!==child||worker.parentThreadId!==config.coordinator||worker.forkedFromId!==null||worker.cwd!==cwd||worker.cliVersion!=='0.180.0')throw Error('Native child lineage, freshness or worktree changed');
     async function turn(id,only=false){const page=await client.rpc('thread/turns/list',{threadId:id,limit:only?2:1,sortDirection:'desc',itemsView:'notLoaded'});const ended=only&&Array.isArray(page.data)&&page.data.length===1&&!page.nextCursor&&endedWorker(page.data[0]);if(ended)throw ended;if(!Array.isArray(page.data)||!page.data.length||page.data.length>(only?2:1)||only&&(page.data.length!==1||page.nextCursor)||typeof page.itemsRevision!=='string'||!page.itemsRevision||page.data[0].status!=='completed'||!UUID.test(page.data[0].id||''))throw Error('Native completed turn evidence unavailable');return page;}
     if(childOnly){await turn(child,true);return;}
-    const parentTurn=await turn(config.coordinator),childTurn=await turn(child,true);
+    const childTurn=await turn(child,true),parentTurn=await turn(config.coordinator);  // The worker first: that it has ended says more than an uncertain coordinator.
     if(parentTurn.data[0].id===config.boundary)throw Error('Native dispatch did not complete a new coordinator turn');
     for(const [id,before,only]of [[config.coordinator,parentTurn,false],[child,childTurn,true]]){const after=await turn(id,only);if(after.itemsRevision!==before.itemsRevision||after.data[0].id!==before.data[0].id)throw Error('Native completion history changed during verification');}
     // The pre-tool intent owns the exact no-history arguments; native metadata

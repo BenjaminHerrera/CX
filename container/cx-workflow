@@ -1596,7 +1596,7 @@ async function ask(state, role, context, signal, {turn = native, wait = turnPaus
     }
     endLeftovers(state, before);
     if (tree) tidyTree(state, tree, role);
-    if (failure.nativeLimit || over) throw failure;
+    if (failure.nativeLimit || over || refused(state)) throw failure;
     again = failure.answer ? redact(failure.message).slice(0,400) : undefined;
     journal(state, 'turn-again', {role, tries, reason:redact(failure.message).slice(0,240)});
     await wait(failure.answer ? 0 : failure.busy ? Math.min(5000 * 2 ** (tries - 1), 300000) : 1000 * tries, signal);
@@ -1909,13 +1909,12 @@ async function nativeTurn(state, role, context, signal, usage) {
       const historyPending=cutoff&&cli==='codex'&&!state.active.nativeSpawn.parentCompleted;
       if(spawnConfig.batch){
         if(batchMembers.size!==2||!state.active.nativeSpawn.waitObserved||(!state.active.nativeSpawn.parentCompleted&&!historyPending))throw Error('Concurrent dispatch did not complete all workers');
-        const proofs=[],inputs=batchArguments(state,context);
-        for(const slot of spawnConfig.batch.slots){
+        const inputs=batchArguments(state,context),proofs=await eachWorker(spawnConfig.batch.slots,async slot=>{
           const member=batchMembers.get(slot.name),args=inputs.find(row=>row.name===slot.name).args;
-          proofs.push(cli==='claude'
+          return cli==='claude'
             ? nativeClaude.foregroundProof(spawnFile,batchResults.get(member.nativeId),claudeResult,slot)
-            : await provenWorker(state,spawnFile,{cwd:state.worktree,baseFlags:[...(state.brief.profile?['--profile',state.brief.profile]:[])],dispatchText:prompt(state,role,context),workerText:args.message,child:member.id,slot}));
-        }
+            : await provenWorker(state,spawnFile,{cwd:state.worktree,baseFlags:[...(state.brief.profile?['--profile',state.brief.profile]:[])],dispatchText:prompt(state,role,context),workerText:args.message,child:member.id,slot});
+        });
         state.active.nativeSpawn.parentCompleted=true;
         // Both proofs are verified: record them durably, commit the writer's owned
         // leftovers, then fence and write the completion.
@@ -1991,6 +1990,7 @@ function finishImplementation(state) {
   }
   // Only a proven completion acknowledges the immutable assignment snapshot.
   if (state.active.feedbackEnd !== undefined) state.github.workerCursor = state.active.feedbackEnd;
+  if (state.refusals) delete state.refusals.dispatcher;
   state.implemented = true;
   state.next = 'review';
   state.currentHead = git(state.worktree, ['rev-parse', 'HEAD']);
@@ -2051,10 +2051,18 @@ async function provenWorker(state, file, options) {
       const {kind, reason} = error.endedTurn;
       info.childFailed = {...(kind && {kind}), ...(reason && {reason:redact(reason)})};
       noteRefusal(state, 'dispatcher', [reason, kind?.replace(/Policy/, ' policy')].join(' '));
+      if (state.error) state.error = redact(error.message);  // A recovery can find out later why it has stopped.
       save(state);
     }
     throw error;
   }
+}
+// Looks at all workers of a dispatch, because one that has ended says more than one that is uncertain.
+async function eachWorker(rows, prove) {
+  const proofs = [], errors = [];
+  for (const row of rows) try { proofs.push(await prove(row)); } catch (error) { errors.push(error); }
+  if (errors.length) throw errors.find(error => error.endedTurn) || errors[0];
+  return proofs;
 }
 async function reverifyCompletion(state) {
   const info=state.active?.nativeSpawn;
@@ -2065,8 +2073,7 @@ async function reverifyCompletion(state) {
   const dispatchText=prompt(state,'dispatcher',context),baseFlags=[...(state.brief.profile?['--profile',state.brief.profile]:[])];let value;
   if(info.batch){
     const children=nativeBatch.starts(config,info.file);if(children.length!==config.batch.slots.length)return null;
-    const inputs=batchArguments(state,context),proofs=[];
-    for(const slot of config.batch.slots)proofs.push(await provenWorker(state,info.file,{cwd:state.worktree,baseFlags,dispatchText,workerText:inputs.find(row=>row.name===slot.name).args.message,child:children.find(row=>row.slot.name===slot.name).nativeId,slot}));
+    const inputs=batchArguments(state,context),proofs=await eachWorker(config.batch.slots,slot=>provenWorker(state,info.file,{cwd:state.worktree,baseFlags,dispatchText,workerText:inputs.find(row=>row.name===slot.name).args.message,child:children.find(row=>row.slot.name===slot.name).nativeId,slot}));
     for(const row of state.sessions||[])if(row.actionId===state.active.id&&row.role==='implementer')row.status='completed';proveBatch(state,config,info.file,proofs,REVERIFIED_REPORT);value=commitAndFenceBatch(state,config,info.file,proofs,REVERIFIED_REPORT);journal(state,'native-completion-reverified',{action:state.active.id});return value;
   }else{
     if(!info.child)return null;
@@ -5657,5 +5664,5 @@ async function main(args, dispatch, stoppedBatch) {
   }
   throw Error('Unknown workflow command');
 }
-module.exports={provenWorker,noteRefusal,refused,limitMessage,reviseState,changeTier,takeChoice,choiceFor,goesOnWith,takeTier,findingsFor,correctionLimit,standstill,standstillQuestion,disagreement,settleTree,safeOutput,onlyHere,currentInstructions,ask,work,verdict,reviewCompletion,answerJson,codexFailure,takeGuard,resultMark,correctChecks,takeChecks,correctedBrief,batchSource,waitsOutside,githubOutage,save,prepareIssue,leftovers,workflowHeads,refreshBatch,dispatchSequential,sanitizeFeedback,runCheck,recordBashDenial,explainBlockedReview,trackWait,batchContext,catchUp,withMergeLease,mergeScheduler,failedRequired,reviewRecord,reviewIssue,nativeOutput,cleanupSuccess,withShutdownGuard,redact,shortTemp,actionTiming,checkTiming,nativeFailure,environState,stopLeftovers,batchArguments,captureIdentity,validateBrief,prompt,accept,enqueue,native,capabilities,execute,groupAlive,run,main,revisionUI,briefDigest};
+module.exports={eachWorker,provenWorker,noteRefusal,refused,limitMessage,reviseState,changeTier,takeChoice,choiceFor,goesOnWith,takeTier,findingsFor,correctionLimit,standstill,standstillQuestion,disagreement,settleTree,safeOutput,onlyHere,currentInstructions,ask,work,verdict,reviewCompletion,answerJson,codexFailure,takeGuard,resultMark,correctChecks,takeChecks,correctedBrief,batchSource,waitsOutside,githubOutage,save,prepareIssue,leftovers,workflowHeads,refreshBatch,dispatchSequential,sanitizeFeedback,runCheck,recordBashDenial,explainBlockedReview,trackWait,batchContext,catchUp,withMergeLease,mergeScheduler,failedRequired,reviewRecord,reviewIssue,nativeOutput,cleanupSuccess,withShutdownGuard,redact,shortTemp,actionTiming,checkTiming,nativeFailure,environState,stopLeftovers,batchArguments,captureIdentity,validateBrief,prompt,accept,enqueue,native,capabilities,execute,groupAlive,run,main,revisionUI,briefDigest};
 if(require.main===module)main(process.argv.slice(2)).catch(error=>{console.error('cx-workflow: '+(process.argv[2]==='revision-ui'?'Sessions revision unavailable; inspect/reconcile before a fresh preview':redact(error.message)));process.exitCode=1;});
