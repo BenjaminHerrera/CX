@@ -298,6 +298,8 @@ class Renewal:
 
     def launched(self):
         self.began = self.heard = time.time()
+        if self.moved and self.bridge.phone is None:
+            self.bridge.handoff_warning = self.bridge.handoff_warning or f'This session now runs with CX {self.moved.get("version")}.'
         self.typed = self.waits = self.why = self.moved = None
         self.told = self.holding = self.force = False
 
@@ -372,11 +374,19 @@ class Renewal:
         cx_update.start_daily(home, os.environ.get('CX_IMAGE') or 'local/codex-isolated:latest')
         if not self.wanted():
             return
+        self.tidy()
         why = self.blocked()
         if why is None:
             self.start('look')
         elif why:
             self.wait(why)
+
+    def tidy(self):
+        """A terminal that was killed leaves its note."""
+        for path in self.path().parent.glob('renew-*.json'):
+            if not os.path.exists('/proc/' + path.stem.removeprefix('renew-')):
+                with contextlib.suppress(OSError):
+                    path.unlink()
 
     def advance(self):
         with contextlib.suppress(BlockingIOError):
