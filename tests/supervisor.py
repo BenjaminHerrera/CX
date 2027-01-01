@@ -1948,6 +1948,99 @@ class Decisions(Case):
         self.assertIn('It is about something that no assistant can deliver or decide.', self.texts('physical phone')[0])
         self.assertEqual((self.question()['answeredBy'], self.question()['decisionsLeft']), ('owner', 5))
 
+    def test_a_worker_that_its_provider_has_ended(self):
+        """The real case (#184): a safety filter ended the worker, and CX looked for its result again and again."""
+        reason = 'The provider has ended the worker with an error: This content was flagged for possible cybersecurity risk.'
+        world, _ = self.decided(1)
+        self.record['policy']['abandon'] = True  # As in a queue in which an assistant decides
+        ended = lambda **more: dict(nativeSpawn=dict(phase='implement', child=identity(1, 9), toolUseId='call_1', waitObserved=True, parentCompleted=True, childFailed=dict(kind='cyberPolicy', reason='x')), **more)
+        world.interrupt(1, reason, **world.active(**ended()), refusals=dict(dispatcher=1))
+        self.look()
+        self.assertEqual([(row[0], row[1], '--abandon-native' in row) for row in world.log], [('recover', 1, True)])
+        self.assertEqual(self.texts(), [])
+        # Before, CX did not know how the worker had ended. The try that finds it out fails, and the next one does not wait.
+        world.log.clear()
+        unknown = ended()
+        del unknown['nativeSpawn']['childFailed']
+        world.interrupt(1, 'Native completed turn evidence unavailable', **world.active(**unknown), refusals={})
+        world.refuse['recover'] = 'Consumed native worker without validated completion'
+        self.look(1, 12)
+        tries = len(world.log)
+        self.assertLess(tries, 5)  # With pauses
+        self.assertEqual([('--abandon-native' in row) for row in world.log], [False] * tries)
+        world.refuse.clear()
+        known = json.loads((world.store / 'workflows' / world.id(1) / 'state.json').read_text())
+        known['active']['nativeSpawn']['childFailed'] = dict(kind='serverOverloaded')
+        world.write(world.store / 'workflows' / world.id(1) / 'state.json', known)
+        self.look()
+        self.assertEqual((len(world.log), '--abandon-native' in world.log[-1]), (tries + 1, True))
+        world.log.clear()
+        # A new worker got the same answer. CX does not try that for ever, and never with other words.
+        world.interrupt(1, reason, **world.active(**ended()), refusals=dict(dispatcher=2))
+        self.look(1, 40)
+        self.assertEqual(world.log, [])
+        text, = self.texts('flagged for possible')
+        self.assertIn('This is the second time in a row, and the same words would be refused again.', text)
+        self.assertIn('--abandon-native', text)
+        # The owner has cleared that up, and wants one more try.
+        def again():
+            supervisor.retry(self.store, BATCH, self.record['project'], SimpleNamespace(retry='1', from_session=False))
+            self.record.update(self.store.read(f'{BATCH}.json'))
+        again()
+        world.refuse['recover'] = 'Process 5 of the last step remains alive'
+        self.look(1, 1)
+        self.assertEqual([row[0] for row in world.log], ['recover'] * len(world.log))
+        tries = len(world.log)
+        world.refuse.clear()  # The process has ended. The word of the owner still counts.
+        self.look(1, 5)
+        self.assertEqual((len(world.log), '--abandon-native' in world.log[-1]), (tries + 1, True))
+        # Afterwards, a refusal is a question again, also if the issue went on in another way.
+        for way in ('recovered', 'by hand'):
+            with self.subTest(way):
+                if way == 'by hand':
+                    again()
+                world.work(1)
+                self.look()
+                world.log.clear()
+                world.interrupt(1, reason, **world.active(**ended()), refusals=dict(dispatcher=2))
+                self.look(1, 20)
+                self.assertEqual(world.log, [])
+
+    def test_a_queue_that_had_given_up_goes_on_after_the_update(self):
+        """With 2.10.0, all tries were used up for a worker that had ended long before."""
+        for known in (False, True):
+            with self.subTest(known=known):
+                world, _ = self.decided(1)
+                self.record['policy']['abandon'] = True
+                spawn = dict(phase='implement', child=identity(1, 9), toolUseId='call_1', waitObserved=True, parentCompleted=True)
+                world.interrupt(1, 'Native completed turn evidence unavailable', **world.active(nativeSpawn=dict(spawn)))
+                world.refuse['recover'] = 'Consumed native worker without validated completion'
+                self.look(30, 60)
+                self.assertEqual(len(world.log), 8)
+                self.assertEqual(len(self.texts('does not try it again by itself')), 1)
+                if not known:  # As the older version has saved it
+                    for state in next(iter(self.record['items'].values()))['recovery']['tries'].values():
+                        del state['command']
+                else:  # The owner ran the command from the notice, and that found it out.
+                    path = world.store / 'workflows' / world.id(1) / 'state.json'
+                    world.write(path, dict(json.loads(path.read_text()), active=dict(world.states[1]['active'], nativeSpawn=dict(spawn, childFailed=dict(kind='serverOverloaded')))))
+                world.refuse.clear()
+                self.look(1, 2)
+                self.assertEqual((len(world.log), '--abandon-native' in world.log[-1]), (9, known))
+
+    def test_stops_of_different_kinds_keep_their_pauses(self):
+        world, _ = self.decided(1)
+        self.record['policy']['abandon'] = True
+        spawn = dict(phase='implement', child=identity(1, 9), toolUseId='call_1', waitObserved=True, parentCompleted=True)
+        times = []
+        for minute in range(40):
+            if len(world.log) > len(times):
+                times.append(minute)
+            more = dict(childFailed=dict(kind='serverOverloaded')) if len(times) % 2 else {}
+            world.interrupt(1, 'x', **world.active(nativeSpawn=dict(spawn, **more)))
+            self.look()
+        self.assertLess(len(world.log), 5, times)
+
     def test_files_that_the_owner_has_approved_by_name(self):
         """The real case: the rules of a queue approved a file in words, and CX still stopped there, because words approve no files."""
         def rule(text):

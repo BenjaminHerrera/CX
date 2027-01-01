@@ -117,8 +117,15 @@ function recordDenial(file,event,error){
 function denials(file){try{const value=common.record(path.join(path.dirname(file),DENIAL_FILE));if(value.schema!==1||!Number.isInteger(value.count)||!Array.isArray(value.denials))return null;const rows=value.denials.slice(-DENIAL_LIMIT).map(row=>({at:String(row.at).slice(0,32),check:/^[a-z-]{1,32}$/.test(row.check)?row.check:'internal',reason:String(row.reason||'').slice(0,160),tool:typeof row.tool==='string'?row.tool.slice(0,128):null,toolUseId:typeof row.toolUseId==='string'?row.toolUseId.slice(0,128):null,agent:row.agent===true}));return rows.length?{count:value.count,denials:rows}:null;}catch{return null;}}
 function recordIntent(file){const config=record(file),value=record(path.join(path.dirname(file),'spawn-intent.json'));for(const key of ['workflow','action','revision','coordinator','head','argumentsDigest'])if(value[key]!==config[key])throw Error('Native spawn intent identity changed');if(!/^[A-Za-z0-9_-]{1,128}$/.test(value.toolUseId||''))throw Error('Native spawn tool identity unavailable');if(value.messageForm!==undefined&&(!['plaintext','encrypted'].includes(value.messageForm)||!/^[a-f0-9]{64}$/.test(value.messageDigest||'')||!Number.isInteger(value.messageBytes)))throw Error('Native spawn input record changed');return value;}
 // Child observation only starts a grace period. Never return a completion proof here.
-async function childFinished(file,options){await inspectTurns(file,options,true);}
+async function childFinished(file,options){try{await inspectTurns(file,options,true);}catch(error){if(!error.endedTurn)throw error;}}
 async function verifyCompletion(file,options){return inspectTurns(file,options,false);}
+// The provider has ended the only turn of the worker with an error. That proves that nothing more comes, and never a result.
+// Not for `interrupted`: a history that is read from outside can say that of a turn that still runs.
+function endedWorker(row){
+  if(row?.status!=='failed'||!UUID.test(row.id||''))return null;
+  const info=row.error?.codexErrorInfo,kind=typeof info==='string'?info:info&&typeof info==='object'?Object.keys(info)[0]:null,reason=String(row.error?.message||'').replace(/\s+/g,' ').trim().slice(0,300);
+  return Object.assign(Error('The provider has ended the worker with an error'+(reason?': '+reason:'')),{endedTurn:{...(/^[A-Za-z]{1,60}$/.test(kind||'')&&{kind}),...(reason&&{reason})}});
+}
 async function inspectTurns(file,{cwd,baseFlags=[],dispatchText,workerText,child,createClient,slot}={},childOnly){
   const config=record(file),intent=slot?require('./cx-workflow-native-batch.cjs').intent(config,file,slot):recordIntent(file);if(!UUID.test(child||'')||child===config.coordinator||!UUID.test(config.boundary||'')||digest(argumentsFor(workerText,config.action,slot?.name))!==(slot?.argumentsDigest||config.argumentsDigest)||digest(dispatchText)!==config.dispatchDigest)throw Error('Native child identity or authorized input unavailable');
   const {historyClient}=await import('./cx-codex-resume.mjs');createClient ||= historyClient;const client=createClient({config:baseFlags});
@@ -126,9 +133,9 @@ async function inspectTurns(file,{cwd,baseFlags=[],dispatchText,workerText,child
     await client.rpc('initialize',{clientInfo:{name:'cx-native-dispatch-completion',version:'1'},capabilities:{experimentalApi:true}});client.notify('initialized');
     const parent=(await client.rpc('thread/read',{threadId:config.coordinator,includeTurns:false})).thread,worker=(await client.rpc('thread/read',{threadId:child,includeTurns:false})).thread;
     if(parent?.id!==config.coordinator||worker?.id!==child||worker.parentThreadId!==config.coordinator||worker.forkedFromId!==null||worker.cwd!==cwd||worker.cliVersion!=='0.180.0')throw Error('Native child lineage, freshness or worktree changed');
-    async function turn(id,only=false){const page=await client.rpc('thread/turns/list',{threadId:id,limit:only?2:1,sortDirection:'desc',itemsView:'notLoaded'});if(!Array.isArray(page.data)||!page.data.length||page.data.length>(only?2:1)||only&&(page.data.length!==1||page.nextCursor)||typeof page.itemsRevision!=='string'||!page.itemsRevision||page.data[0].status!=='completed'||!UUID.test(page.data[0].id||''))throw Error('Native completed turn evidence unavailable');return page;}
+    async function turn(id,only=false){const page=await client.rpc('thread/turns/list',{threadId:id,limit:only?2:1,sortDirection:'desc',itemsView:'notLoaded'});const ended=only&&Array.isArray(page.data)&&page.data.length===1&&!page.nextCursor&&endedWorker(page.data[0]);if(ended)throw ended;if(!Array.isArray(page.data)||!page.data.length||page.data.length>(only?2:1)||only&&(page.data.length!==1||page.nextCursor)||typeof page.itemsRevision!=='string'||!page.itemsRevision||page.data[0].status!=='completed'||!UUID.test(page.data[0].id||''))throw Error('Native completed turn evidence unavailable');return page;}
     if(childOnly){await turn(child,true);return;}
-    const parentTurn=await turn(config.coordinator),childTurn=await turn(child,true);
+    const childTurn=await turn(child,true),parentTurn=await turn(config.coordinator);  // The worker first: that it has ended says more than an uncertain coordinator.
     if(parentTurn.data[0].id===config.boundary)throw Error('Native dispatch did not complete a new coordinator turn');
     for(const [id,before,only]of [[config.coordinator,parentTurn,false],[child,childTurn,true]]){const after=await turn(id,only);if(after.itemsRevision!==before.itemsRevision||after.data[0].id!==before.data[0].id)throw Error('Native completion history changed during verification');}
     // The pre-tool intent owns the exact no-history arguments; native metadata

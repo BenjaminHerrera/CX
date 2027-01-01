@@ -119,7 +119,9 @@ def next_command(row, status, managed=True, root=None):
         if spawn.get('phase') == 'implement':
             # Match reverifyCompletion. Parent success alone cannot recover a missing proof.
             codex = (row.get('brief') or {}).get('platform') == 'codex'
-            if codex and spawn.get('parentCompleted') and spawn.get('waitObserved'):
+            if spawn.get('childFailed'):
+                unresolved = True
+            elif codex and spawn.get('parentCompleted') and spawn.get('waitObserved'):
                 unresolved = False
             elif spawn.get('parentCompleted') and spawn.get('childCompleted'):
                 unresolved = pending_intent(root, row['active'])
@@ -972,6 +974,8 @@ def workflow_summary(state, project, snapshot=None):
         extra['savedStatus'] = display_text(state['savedStatus'], 32)
     if state.get('error') and status in ('needs-recovery', 'interrupted', 'failed', 'paused'):
         extra['stopReason'] = display_text(' '.join(str(state['error']).split()), 400)
+    if any(type(count) is int and count >= 2 for count in (state.get('refusals') or {}).values()):
+        extra['refused'] = True
     if isinstance(state.get('escalation'), dict):
         extra['escalation'] = display_text(state['escalation'].get('kind') or 'limit', 32)
     if active.get('checkRunning') and running:

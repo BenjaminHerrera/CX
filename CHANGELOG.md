@@ -2,6 +2,17 @@
 
 # 📜 Changelog
 
+<a id="unreleased"></a>
+
+## 🔄 Unreleased
+
+### 🐛 Fixed
+
+- **A queue gives up a worker that its provider has ended,** for example because of a safety filter, an overload or a lost connection. Until now, CX looked
+  for the result of that worker again and again, and the issue stood still. The notice now names the reason of the provider.
+  ([#184](https://github.com/BenjaminHerrera/CX/issues/184))
+- If a provider refuses the same step twice for its safety rules, CX asks you at once. It never rewords an issue to get around such a filter.
+
 <a id="2100"></a>
 
 ## 🔄 2.10.0 — 2027-01-01
