@@ -286,6 +286,14 @@ class Tasks(unittest.TestCase):
         # The Discord bot looks at the same container.
         self.assertEqual(self.look(p70=process(0, 4000, '/usr/bin/python3', '-I', '/usr/local/bin/cx_codex_open.py', 'peer'), p71=process(70, 4001, 'cat')), [])
 
+    def test_codex_starts_parts_of_itself_later(self):
+        found = {1: process(0, 100, '/usr/bin/tini', '--', '/usr/local/bin/cx-agent'), 8: process(1, 101, '/x/bin/codex', '--remote', 'unix:///tmp/a'),
+                 30: process(8, 101, '/x/bin/codex', 'app-server'), 31: process(8, 101, '/usr/bin/python3', '-I', '/usr/local/bin/cx_codex_open.py', 'serve'),
+                 152: process(30, 400, '/x/bin/codex-code-mode-host', '--listen'), 900: process(0, 5000, '/usr/bin/python3', '-IS', '-c', 'script')}
+        self.assertEqual(cx_tasks.tasks(found, 900), [])
+        found[160] = process(152, 500, '/bin/bash', '-lc', 'npm run dev')
+        self.assertEqual(cx_tasks.tasks(found, 900), [dict(kind='command', command='/bin/bash -lc npm run dev')])
+
     def test_shell_commands_are_work(self):
         rows = self.look(p80=process(7, 103, '/bin/bash', '-c', self.SNAPSHOT), p81=process(80, 103, 'npm', 'run', 'dev'))
         self.assertEqual(rows, [dict(kind='command', command='npm run dev')])
@@ -348,6 +356,9 @@ class Turns(unittest.TestCase):
                  ('assistant', text('x'), dict(isSidechain=True, stop='tool_use'))]
         self.assertFalse(self.claude(ask, done, *noise)['active'])
         self.assertIsNone(self.claude(*noise)['active'])
+        with self.path.open('a') as file:  # Some records have no time.
+            file.write(json.dumps(dict(type='last-prompt', lastPrompt='x')) + '\n')
+        self.assertIsNone(cx_renew.claude_turn(self.path)['active'])
 
     def test_claude_plans(self):
         plan = lambda name, **given: ('assistant', [dict(type='tool_use', name=name, input=given)], dict(stop='tool_use'))

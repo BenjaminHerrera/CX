@@ -53,7 +53,7 @@ def rows(path, size=TAIL):
 
 def moment(row):
     from datetime import datetime
-    with contextlib.suppress(ValueError, TypeError, AttributeError):
+    with contextlib.suppress(ValueError, TypeError, AttributeError, KeyError):
         return datetime.fromisoformat(row['timestamp'].replace('Z', '+00:00')).timestamp()
     return None
 
@@ -216,7 +216,7 @@ def inspect(home, given):
     answer['watches'] = [task['command'] for task in tasks if task['kind'] == 'watch']
     work = [task['command'] for task in tasks if task['kind'] != 'watch']
     if work:
-        from cx_discord_text import redact
+        from cx_conversation import redact
         answer['why'] = 'a command runs in the background: ' + redact(work[0])[:100]
     return answer
 
@@ -331,17 +331,19 @@ class Renewal:
             return 'a message is arriving'
         if time.time() - self.heard < QUIET:
             return 'the assistant is working'
-        if self.typed and not self.empty():
-            return 'there may be text in the input line'
         return None
 
-    def empty(self):
-        from cx_discord_terminal import composer
-        if os.environ.get('CX_AGENT') == 'claude':
-            with contextlib.suppress(Exception):
-                frame = composer(self.bridge.terminal.display.pane(self.bridge.local).screen)
-                return bool(frame) and frame[0] == '' and not frame[1]
-        return False
+    def draft(self):
+        """Text that was typed and not sent would be lost."""
+        from cx_discord_terminal import codex_empty, composer
+        if not self.typed or self.force:
+            return None
+        with contextlib.suppress(Exception):
+            screen = self.bridge.terminal.display.pane(self.bridge.local).screen
+            frame = composer(screen) if os.environ.get('CX_AGENT') == 'claude' else None
+            if frame and frame[0] == '' and not frame[1] or os.environ.get('CX_AGENT') != 'claude' and codex_empty(screen):
+                return None
+        return 'there may be text in the input line'
 
     def given(self):
         state, generation = self.bridge.binding
@@ -381,6 +383,7 @@ class Renewal:
             self.buffer += os.read(self.process.stdout.fileno(), 65536)
         if self.task == 'move' and self.buffer.startswith(b'ready\n') and not self.holding:
             why = self.blocked()
+            why = self.draft() if why is None else why
             with contextlib.suppress(OSError):
                 self.process.stdin.write(b'stop\n' if why is not None else b'go\n')
                 self.process.stdin.flush()
@@ -412,6 +415,8 @@ class Renewal:
             return
         if self.typed and (answer.get('began') or 0) > self.typed:
             self.typed = None  # It was sent.
+        if answer.get('why') is None:
+            answer['why'] = self.draft()
         if task == 'look' and (answer.get('why') is None or self.force and not any(answer.get(name) for name in ('works', 'fixed', 'fresh', 'gone'))):
             self.moved = dict(version=self.note.get('version'), watches=answer.get('watches') or [])
             return self.start('move')

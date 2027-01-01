@@ -85,7 +85,8 @@ def tasks(found, me):
         item = found[pid]
         name = os.path.basename(item['words'][0]).lstrip('-')
         shell = name in SHELLS and any(re.fullmatch('-[a-z]*c[a-z]*', word) for word in item['words'][1:3])
-        if pid not in above and pid not in outside and item['start'] >= began and (shell or item['start'] > began + STARTUP):
+        part = not shell and name.startswith('codex')  # Codex starts parts of itself with the first turn. What they run counts.
+        if pid not in above and pid not in outside and not part and item['start'] >= began and (shell or item['start'] > began + STARTUP):
             if program(item['words']) and not shell:
                 rows.append(dict(kind='program', command=line(item['words'])[:200]))
                 return

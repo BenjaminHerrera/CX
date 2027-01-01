@@ -87,6 +87,13 @@ def composer(screen):
     return draft, 'draft stashed' in ' '.join(lines[max(0, top-2):top]).lower(), bottom-top-1+hidden, hidden
 
 
+def codex_empty(screen):
+    """Codex 0.180 shows a dim hint behind its prompt as long as nothing is typed."""
+    row = screen.buffer[screen.cursor.y]
+    return (screen.cursor.x == 2 and row[0].data == '›' and not row[1].data.strip()
+            and all(row[x].dim for x in range(2, screen.columns) if row[x].data.strip()))
+
+
 def plain(text):
     """Terminals drop or redraw parts of emoji and accents. Compare the rest."""
     return re.sub(r'[^\w!-~]', '', unicodedata.normalize('NFC', text))
